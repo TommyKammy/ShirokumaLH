@@ -7,10 +7,33 @@
 //! - I/O・時刻・乱数・ID生成を内部で行わない。必要な値は外から渡す。
 //! - `wasm32-unknown-unknown` とネイティブの両方でビルドする。
 //! - テストは `tests/` に置く（テストのcrateは `std` を使ってよい）。
+//!
+//! 製品の意味は [Snowflake互換仕様](../../docs/spec/snowflake-compat.md) に従う。
+//!
+//! | モジュール | 仕様書 |
+//! |---|---|
+//! | [`ident`] | §3.4 識別子と名前 |
+//! | [`kind`]・[`privilege`] | §3.1 オブジェクトモデル、§4.2 権限の一覧 |
+//! | [`catalog`] | §3〜§4、§7（オブジェクト、権限の判定、DROP・UNDROP・CLONE、ポリシーの割り当て） |
+//! | [`session`]・[`param`] | §5 セッションとパラメータ |
+//! | [`warehouse`] | §6 仮想ウェアハウス |
+//! | [`error`] | §10.3 エラー |
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+pub mod catalog;
+pub mod error;
+pub mod id;
+pub mod ident;
+pub mod kind;
+pub mod param;
+pub mod privilege;
+pub mod session;
+pub mod warehouse;
+
+pub use error::{Error, ErrorCode, Result};
 
 /// コアのバージョン。ビルドとwasmの読み込みの確認に使う。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

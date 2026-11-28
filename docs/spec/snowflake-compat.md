@@ -2,7 +2,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| 状態 | 草案（段階0 計画02） |
+| 状態 | 確定（段階0 計画02、2026-11-29）。以後の変更は下の「更新の規則」に従い、コアの型・判定・テストと同じPRで直す |
 | 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §3（コア）、§8（エンジン内のポリシー強制）、§9（Snowflake互換の範囲） |
 | UIモックアップ | [docs/ui/mockups](../ui/mockups/README.md)（2026-11-28採用。13画面。ワークベンチの実装は段階1A） |
 | 更新の規則 | 新しい管理機能は、実装より先にこの文書のコマンド一覧に追加する。Snowflakeと違う振る舞いは「Snowflakeとの差異」に必ず書く |
@@ -310,7 +310,25 @@ ACCOUNTADMIN
     - **CLONEで継承した割り当ての解除**には、さらにポリシーの `OWNERSHIP`（または `MANAGE GRANTS`）が必要（この規則を正本とし、§7.2と§11はここを参照する）。複製した人は複製先の所有者になるが、`APPLY` を持つだけでは、元のデータの保護を外せない（§7.2）。
 15. **名前の衝突**: 見えないオブジェクトと同じ名前で作成しようとした場合は、`OBJECT_ALREADY_EXISTS` を返す。名前の衝突だけは、存在を知らせることを許す（Snowflakeと同じ。名前を二重に使えないため）。`CREATE ... IF NOT EXISTS` も、見えないオブジェクトがある場合は成功扱いにせず同じエラーを返す（自分のオブジェクトがあると誤解させないため）。`DROP ... IF EXISTS` と `ALTER ... IF EXISTS` は、見えないオブジェクトを存在しないものとして扱い、何もせずに成功を返す。
 
-### 4.4 データベースロール
+### 4.4 判定の細則（計画02で確定）
+
+§4.3を実装するときに決めた細部。コア（`crates/core`）の判定とテストはこの節に従う。
+
+- **見える**: オブジェクトが公開済みで、親を使え（スキーマ内のオブジェクトはデータベースとスキーマの `USAGE`、スキーマはデータベースの `USAGE`）、いずれかの権限（所有を含む）を持つこと。ロールは、有効なロールの集合に含まれるか、いずれかの権限を持てば見える。見えないものへの操作は `OBJECT_NOT_FOUND`、見えるが権限が足りない操作は `INSUFFICIENT_PRIVILEGES`。
+- **付与の対象の特定**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール（そのスキーマの中のオブジェクトだけ）は、自分に権限のないオブジェクトも `GRANT`・`REVOKE`・`SHOW GRANTS` の対象として特定できる。中のデータを読めるようにはならない。ポリシーは、アカウントの `APPLY MASKING POLICY`・`APPLY ROW ACCESS POLICY` を持つロールも、親を使えれば割り当ての対象として特定できる。
+- **「自分が付与者」**（§4.3の6）: 付与者が、実行者の有効なロールの集合に含まれる付与。
+- **再付与分**（§4.3の6）: 取り消しの結果、付与者が付与の根拠（所有、`WITH GRANT OPTION`、`MANAGE GRANTS`）を失う付与。`REVOKE GRANT OPTION FOR` でも同じに扱う。`MANAGE GRANTS` の取り消しでは、それを根拠にしていたすべての対象の付与を再付与分として見る。根拠として数える `MANAGE GRANTS` は、デプロイ時の付与（SECURITYADMIN）からたどれるものだけとする（下流のロールどうしの付与し合いは根拠にならない）。`RESTRICT` で再付与分があれば `DEPENDENT_GRANTS_EXIST`。
+- **将来の付与の定義と取り消し**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール。内部ステージの `WRITE` は、将来の付与でも `READ` が先に要る（`READ` のない `WRITE` の定義と、`WRITE` を残した `READ` の取り消しは `INVALID_PRIVILEGE`）。通常の付与でも、`REVOKE`・`REVOKE ROLE`・`DROP ROLE`・所有権の移転・CLONEの結果、内部ステージの `WRITE` を持つロールに `READ` がなくなる操作は `INVALID_PRIVILEGE`（先に `WRITE` を取り消す）。
+- **所有権の移転**: 所有ロール（管理アクセススキーマの中のオブジェクトでは、スキーマの所有ロール）と `MANAGE GRANTS` を持つロール。`WITH GRANT OPTION` の保持者は移転できない。既存の付与があり、`COPY`／`REVOKE CURRENT GRANTS` のどちらもなければ `CURRENT_GRANTS_EXIST`。`COPY CURRENT GRANTS` では、旧所有を根拠にしていた付与の付与者を新しい所有ロールに付け替え、後の `RESTRICT`・`CASCADE` の判定を保つ。
+- **ロールの付与と取り消し**: `PUBLIC` は付与できない（暗黙に付く）。システムロールの間の付与（§4.1の階層）は取り消せない（`SYSTEM_OBJECT_PROTECTED`）。循環は `ROLE_GRANT_CYCLE`。
+- **システムロールの初期状態**: 所有ロールは、ACCOUNTADMIN・SECURITYADMIN・SYSADMIN・PUBLICがACCOUNTADMIN、USERADMINがSECURITYADMIN。アカウントの権限は、SECURITYADMINに `MANAGE GRANTS`、USERADMINに `CREATE USER`・`CREATE ROLE`、SYSADMINに `CREATE WAREHOUSE`・`CREATE DATABASE`、ACCOUNTADMINに `APPLY MASKING POLICY`・`APPLY ROW ACCESS POLICY`・`APPLY TAG`・`EXECUTE TASK`・`MONITOR EXECUTION`・`MONITOR USAGE`。システムロールは削除・置き換え・改名・所有権の移転ができない。Resource MonitorはACCOUNTADMINだけが作れる。
+- **取り消されたロール**: セッションを開いた後に取り消されたロールは、次の文から有効なロールの集合に含めない。主ロールが取り消されていれば、文を `OBJECT_NOT_FOUND` で拒否する。現在の主ロールは `DROP ROLE` できない（`INVALID_STATE`）。
+- **公開前の状態**: カタログを更新するDDL（§4.3の13）で作ったオブジェクトは、公開まで名前が見えず、判定の対象にもならない。公開の時点で、作成の権限・複製元を読む権限・名前の衝突を確かめ直す。`CREATE OR REPLACE` では、置き換える対象とその版が準備の時点と違えば公開しない（`CATALOG_VERSION_CHANGED`）。公開できなかった操作は、呼び出し側が捨てて、Iceberg側の回収（§7.4）に回す。
+- **依存の保護**（§7.2、§9.10）: ポリシーは、消す範囲（自分と子孫）の外の対象に割り当てられている間と、CLONEで引き継いだ割り当てがある間は、`DROP`・`CREATE OR REPLACE`・親の `DROP` ができない。マッピングテーブルは、CLONEで引き継いだ割り当てのあるポリシーが参照している間は同じく消せない。どちらも `OBJECT_HAS_DEPENDENTS`。削除済みで保持期間内の対象の割り当ても数える。ポリシーの割り当てで循環（ポリシーが参照するテーブルをたどって対象に戻る）ができる場合は `INVALID_STATE`。
+- **管理者を0人にしない**（§4.1）: 数えるのは、無効でなく、ACCOUNTADMINを（継承を含めて）使えるユーザー。1人以上いた状態から0人になる変更は、経路の途中のロールの取り消しや削除も含めて `LAST_ACCOUNTADMIN`。外部IDの付け替えは、その人が最後の1人なら拒否する。
+- **登録待ちの上限**: 上限に達したら新しい登録待ちだけを受け付けない（`REGISTRATION_LIMIT_REACHED`。ログインの画面では「管理者に連絡してください」）。期限切れの登録待ちは数えない。
+
+### 4.5 データベースロール
 
 Snowflakeのデータベースロール（`CREATE DATABASE ROLE`）は段階2で検討する。段階0〜1では、アカウントのロールだけを持つ。
 
@@ -419,6 +437,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06で決める。
 - データベース・スキーマのCLONEは、中のオブジェクトをすべてCLONEする。ビュー・ステージ・File Format・シーケンス・関数は定義を複製する。ポリシーとマッピングテーブルは複製しない（下記の「ポリシーの割り当て」）。全体を作り終えてから1回で公開する（§3.3）。
 - 権限:
   - CLONEで作ったオブジェクトそのものの所有者は、実行した主ロール。
+  - データベース・スキーマのCLONEでは、中の子オブジェクトの所有ロールは元の子オブジェクトの所有ロールを引き継ぐ（Snowflakeと同じ）。
   - データベース・スキーマのCLONEでは、中の子オブジェクトが元の子オブジェクトへの付与を引き継ぐ。
   - CLONE元そのものへの付与は引き継がない。ただしテーブル単体のCLONEで `COPY GRANTS` を指定した場合は引き継ぐ。
   - CLONE元のFUTURE GRANTSは引き継がない。作られた先（スキーマ・データベース）のFUTURE GRANTSは、新しいオブジェクトに適用する（§4.3の8）。
@@ -814,6 +833,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
   ```
 
 - 主なエラーコード: `SYNTAX_ERROR`、`OBJECT_NOT_FOUND`、`OBJECT_ALREADY_EXISTS`、`INSUFFICIENT_PRIVILEGES`（存在を知っているオブジェクトへの操作が足りない場合だけ）、`NO_CURRENT_DATABASE`、`NO_CURRENT_SCHEMA`、`NO_CURRENT_WAREHOUSE`、`WAREHOUSE_SUSPENDED`、`WAREHOUSE_SIZE_NOT_AVAILABLE`、`STATEMENT_TIMEOUT`、`QUEUE_TIMEOUT`、`QUERY_CANCELLED`、`TIME_TRAVEL_DATA_NOT_AVAILABLE`、`NUMERIC_VALUE_OUT_OF_RANGE`、`POLICY_VIOLATION`（書き込み後の検査）、`COMMIT_CONFLICT`、`OPERATION_ID_CONFLICT`、`OPERATION_OUTCOME_UNKNOWN`（結果不明の操作に依存する処理を止めている）、`OPERATION_ID_EXPIRED`（重複防止の期間を過ぎた操作ID）、`OPERATION_ID_CLOCK_SKEW`（端末の時計が進みすぎた操作ID）、`FEATURE_NOT_SUPPORTED`、`CATALOG_VERSION_CHANGED`（再試行可能）。
+- 計画02で加えたエラーコード: `INVALID_PRIVILEGE`（対象に付けられない権限、`OWNERSHIP` の通常の付与、`READ` のない `WRITE` など）、`ROLE_GRANT_CYCLE`、`DEPENDENT_GRANTS_EXIST`、`CURRENT_GRANTS_EXIST`、`LAST_ACCOUNTADMIN`、`SYSTEM_OBJECT_PROTECTED`、`OBJECT_HAS_DEPENDENTS`、`INVALID_STATE`（ウェアハウスの状態の遷移、1つの列に2つ目のマスキングポリシーなど）、`INVALID_PARAMETER_VALUE`、`REGISTRATION_LIMIT_REACHED`、`INTERNAL_ERROR`。SQLSTATEとの対応はコア（`crates/core/src/error.rs`）が持つ。
 
 ## 11. Snowflakeとの差異
 

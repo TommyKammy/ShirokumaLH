@@ -34,7 +34,7 @@ jobs:
         run: cargo test --workspace
 
   wasm:
-    name: wasm32のビルド（core・application）
+    name: wasm32のビルドとテスト（core・application）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,6 +43,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: ビルド
         run: cargo build -p shirokuma-core -p shirokuma-application --target wasm32-unknown-unknown
+      # 計画02: ネイティブとwasmで同じテストが同じ結果になる（wasm32-wasip1 をwasmtimeで実行。.cargo/config.toml）
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - name: テスト（wasm32-wasip1）
+        run: cargo test -p shirokuma-core -p shirokuma-application --target wasm32-wasip1
 
   typescript:
     name: TypeScript（型検査・テスト）

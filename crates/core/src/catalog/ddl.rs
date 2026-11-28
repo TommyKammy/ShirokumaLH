@@ -1,0 +1,1338 @@
+//! オブジェクトの作成・公開・CLONE・DROP・UNDROP・改名（仕様書 §3.3、§4.3の8・14・15、§7.2、§7.3）。
+//!
+//! カタログを更新するDDLは「認可して意図を永続化する時点」と「公開する時点」を分ける（仕様書 §4.3の13）。
+//! 操作IDを付けて準備すると、オブジェクトは公開前（Pending）の状態で作られ、名前は見えない。
+//! [`Catalog::publish`] で認可と名前を確かめ直して公開し、失敗したら [`Catalog::abandon`] で捨てる。
+//! 操作IDを付けなければ、準備と公開を1つの変更で行う。
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{
+    AssignmentKey, Catalog, Detail, FutureKey, GrantKey, GrantTarget, NameContext, Object,
+    ObjectState, Principal, RoleSet,
+};
+use crate::error::{Error, ErrorCode, Result};
+use crate::id::{IdAllocator, ObjectId, OperationId, Timestamp};
+use crate::ident::{Ident, ObjectName};
+use crate::kind::{ObjectKind, Scope};
+use crate::param::{Param, ParamLevel, ParamValue, Params};
+use crate::privilege::{Privilege, object_privileges, read_privilege};
+
+/// 作成の方法。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreateMode {
+    Create,
+    OrReplace,
+    IfNotExists,
+}
+
+/// 作るオブジェクト。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NewObject {
+    pub kind: ObjectKind,
+    pub name: ObjectName,
+    pub mode: CreateMode,
+    pub detail: Detail,
+    pub params: Params,
+    pub comment: Option<String>,
+}
+
+impl NewObject {
+    pub fn new(kind: ObjectKind, name: ObjectName, detail: Detail) -> NewObject {
+        NewObject {
+            kind,
+            name,
+            mode: CreateMode::Create,
+            detail,
+            params: Params::new(),
+            comment: None,
+        }
+    }
+
+    pub fn mode(mut self, mode: CreateMode) -> NewObject {
+        self.mode = mode;
+        self
+    }
+}
+
+/// 作成の結果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreateOutcome {
+    Created(ObjectId),
+    Replaced {
+        created: ObjectId,
+        replaced: ObjectId,
+    },
+    /// `IF NOT EXISTS` で、見える同名のものがあった（何もしない）。
+    Existing(ObjectId),
+    /// 公開前の状態で作った。[`Catalog::publish`] で公開する。
+    Pending(ObjectId),
+}
+
+/// 公開の結果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublishOutcome {
+    Published {
+        root: ObjectId,
+        replaced: Option<ObjectId>,
+    },
+    /// `IF NOT EXISTS` で、公開の時点で見える同名のものがあった。作ったものは捨てた。
+    Existing(ObjectId),
+}
+
+/// CLONEの指定（仕様書 §7.2）。現在の時点の複製だけを扱う（過去の時点は段階1B以降）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CloneSpec {
+    pub kind: ObjectKind,
+    pub source: ObjectName,
+    pub target: ObjectName,
+    pub mode: CreateMode,
+    /// テーブル単体のCLONEで、元のテーブルへの付与を引き継ぐ。
+    pub copy_grants: bool,
+}
+
+/// DROPの結果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropOutcome {
+    /// 削除済みの状態にした（保持期間のあいだ `UNDROP` できる）。
+    Dropped(ObjectId),
+    /// 即時に消した。
+    Removed(ObjectId),
+    /// `IF EXISTS` で、見えるものがなかった（何もしない）。
+    NotFound,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct CloneInfo {
+    /// (新しいID, 複製元のID)。先頭がCLONEの対象そのもの。
+    pairs: Vec<(ObjectId, ObjectId)>,
+    copy_grants: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct PendingOp {
+    principal: Principal,
+    kind: ObjectKind,
+    parent: Option<ObjectId>,
+    name: Ident,
+    mode: CreateMode,
+    root: ObjectId,
+    objects: Vec<ObjectId>,
+    clone: Option<CloneInfo>,
+    /// 準備の時点で置き換える予定だったオブジェクトとその版。公開の時点で変わっていれば公開しない（仕様書 §4.3の13）。
+    expected: Option<(ObjectId, u64)>,
+}
+
+enum CreatePlan {
+    New,
+    Replace(ObjectId),
+    Existing(ObjectId),
+}
+
+/// 操作IDなしの作成で、準備と公開を同じ変更の中で行うための内部の印。クライアントの操作ID（UUIDv7）は0にならない。
+const IMMEDIATE: OperationId = OperationId(0);
+
+fn param_level(kind: ObjectKind) -> Option<ParamLevel> {
+    match kind {
+        ObjectKind::Database => Some(ParamLevel::Database),
+        ObjectKind::Schema => Some(ParamLevel::Schema),
+        ObjectKind::Table => Some(ParamLevel::Table),
+        ObjectKind::Warehouse => Some(ParamLevel::Warehouse),
+        ObjectKind::User => Some(ParamLevel::User),
+        _ => None,
+    }
+}
+
+impl Catalog {
+    pub(crate) fn is_system_object(&self, id: ObjectId) -> bool {
+        self.system.contains(id)
+    }
+
+    fn display_in(&self, parent: Option<ObjectId>, name: &Ident) -> String {
+        match parent {
+            Some(p) => format!("{}.{}", self.qualified_name(p), name.to_sql()),
+            None => name.to_sql(),
+        }
+    }
+
+    /// 作成の権限（仕様書 §4.3の9・14）。主ロールとその継承だけで判定する。
+    fn check_create_privilege(
+        &self,
+        rs: &RoleSet,
+        kind: ObjectKind,
+        parent: Option<ObjectId>,
+        display: &str,
+    ) -> Result<()> {
+        let roles = rs.primary_closure();
+        let what = format!("create {}", kind.keyword());
+        match kind.scope() {
+            Scope::Account => {
+                let ok = match kind.create_privilege() {
+                    Some(p) => self.holds(roles, GrantTarget::Account, p),
+                    None => roles.contains(&self.system.accountadmin),
+                };
+                if ok {
+                    Ok(())
+                } else {
+                    Err(Error::insufficient(&what, display))
+                }
+            }
+            Scope::Database | Scope::Schema => {
+                let parent = parent.ok_or_else(|| Error::internal("missing parent"))?;
+                let mut chain = alloc::vec![parent];
+                if kind.scope() == Scope::Schema
+                    && let Some(db) = self.objects.get(&parent).and_then(|o| o.parent)
+                {
+                    chain.push(db);
+                }
+                if !chain
+                    .iter()
+                    .all(|c| self.holds(roles, GrantTarget::Object(*c), Privilege::Usage))
+                {
+                    return Err(Error::not_found(display));
+                }
+                let create = kind
+                    .create_privilege()
+                    .ok_or_else(|| Error::internal("no create privilege"))?;
+                if self.holds(roles, GrantTarget::Object(parent), create) {
+                    Ok(())
+                } else {
+                    Err(Error::insufficient(&what, &self.qualified_name(parent)))
+                }
+            }
+        }
+    }
+
+    /// 同じ名前の扱い（仕様書 §4.3の14・15）。
+    fn plan_create(
+        &self,
+        rs: &RoleSet,
+        kind: ObjectKind,
+        parent: Option<ObjectId>,
+        name: &Ident,
+        mode: CreateMode,
+        display: &str,
+    ) -> Result<CreatePlan> {
+        let roles = rs.primary_closure();
+        let Some(existing) = self.lookup_namespace(kind.namespace(), parent, name) else {
+            return Ok(CreatePlan::New);
+        };
+        let visible = self.is_visible(roles, existing);
+        let same_kind = self.objects[&existing].kind == kind;
+        match mode {
+            CreateMode::Create => Err(Error::already_exists(display)),
+            CreateMode::IfNotExists => {
+                if visible && same_kind {
+                    Ok(CreatePlan::Existing(existing))
+                } else {
+                    Err(Error::already_exists(display))
+                }
+            }
+            CreateMode::OrReplace => {
+                if !visible || !same_kind {
+                    return Err(Error::already_exists(display));
+                }
+                if self.is_system_object(existing) {
+                    return Err(Error::new(
+                        ErrorCode::SystemObjectProtected,
+                        format!("System object '{display}' cannot be replaced."),
+                    ));
+                }
+                if !roles.contains(&self.objects[&existing].owner) {
+                    return Err(Error::insufficient("replace", display));
+                }
+                self.check_drop_dependents(existing)?;
+                Ok(CreatePlan::Replace(existing))
+            }
+        }
+    }
+
+    /// 作るオブジェクトの属性を確かめる。ビューとポリシーの参照先は主ロールで読めること。
+    fn validate_detail(
+        &self,
+        rs: &RoleSet,
+        detail: &Detail,
+        replacing: Option<ObjectId>,
+    ) -> Result<()> {
+        let roles = rs.primary_closure();
+        let check_refs = |refs: &[ObjectId]| -> Result<()> {
+            for r in refs {
+                let Some(o) = self.objects.get(r) else {
+                    return Err(Error::not_found("referenced object"));
+                };
+                let name = self.qualified_name(*r);
+                if !self.is_visible(roles, *r) {
+                    return Err(Error::not_found(&name));
+                }
+                let need = read_privilege(o.kind, o.detail.is_external_stage());
+                if !self.holds(roles, GrantTarget::Object(*r), need) {
+                    return Err(Error::insufficient(need.name(), &name));
+                }
+            }
+            Ok(())
+        };
+        match detail {
+            Detail::View { referenced, .. } => check_refs(referenced),
+            Detail::MaskingPolicy(p) | Detail::RowAccessPolicy(p) => {
+                check_refs(&p.referenced_tables)
+            }
+            Detail::User(u) => match self.user_by_external_id(&u.external_id) {
+                Some(other) if Some(other) != replacing => Err(Error::new(
+                    ErrorCode::ObjectAlreadyExists,
+                    "The external ID is already linked to another user.",
+                )),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_params(kind: ObjectKind, params: &Params) -> Result<()> {
+        if params.is_empty() {
+            return Ok(());
+        }
+        let level = param_level(kind).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidParameterValue,
+                format!("A {} does not take parameters.", kind.keyword()),
+            )
+        })?;
+        for (param, value) in params {
+            param.validate(level, value)?;
+        }
+        Ok(())
+    }
+
+    /// オブジェクトを作る。操作IDなしで準備と公開をまとめて行う。
+    pub fn create(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        id: ObjectId,
+        new: NewObject,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        self.transact(|c| {
+            match c.prepare_create_inner(p, ctx, IMMEDIATE, id, new, now)? {
+                CreateOutcome::Pending(_) => {}
+                other => return Ok(other),
+            }
+            Ok(match c.finish(IMMEDIATE, now)? {
+                PublishOutcome::Published {
+                    root,
+                    replaced: None,
+                } => CreateOutcome::Created(root),
+                PublishOutcome::Published {
+                    root,
+                    replaced: Some(old),
+                } => CreateOutcome::Replaced {
+                    created: root,
+                    replaced: old,
+                },
+                PublishOutcome::Existing(e) => CreateOutcome::Existing(e),
+            })
+        })
+    }
+
+    /// オブジェクトを公開前の状態で作る（カタログを更新するDDL。仕様書 §4.3の13）。
+    pub fn prepare_create(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: OperationId,
+        id: ObjectId,
+        new: NewObject,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        if op == IMMEDIATE {
+            return Err(Error::new(
+                ErrorCode::OperationIdConflict,
+                "Invalid operation ID.",
+            ));
+        }
+        self.transact(|c| c.prepare_create_inner(p, ctx, op, id, new, now))
+    }
+
+    fn prepare_create_inner(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: OperationId,
+        id: ObjectId,
+        new: NewObject,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        if !new.detail.matches(new.kind) {
+            return Err(Error::internal("detail does not match kind"));
+        }
+        if self.objects.contains_key(&id) {
+            return Err(Error::internal("object ID is already in use"));
+        }
+        if self.pending_ops.contains_key(&op) {
+            return Err(Error::new(
+                ErrorCode::OperationIdConflict,
+                "The operation ID is already in use.",
+            ));
+        }
+        let rs = self.role_set(p)?;
+        let display = Self::display(&new.name);
+        let parent = self.resolve_parent(new.kind, ctx, &new.name)?;
+        self.check_create_privilege(&rs, new.kind, parent, &display)?;
+        Self::validate_params(new.kind, &new.params)?;
+        let replacing =
+            match self.plan_create(&rs, new.kind, parent, new.name.name(), new.mode, &display)? {
+                CreatePlan::Existing(e) => return Ok(CreateOutcome::Existing(e)),
+                CreatePlan::Replace(old) => Some(old),
+                CreatePlan::New => None,
+            };
+        self.validate_detail(&rs, &new.detail, replacing)?;
+        self.objects.insert(
+            id,
+            Object {
+                id,
+                kind: new.kind,
+                name: new.name.name().clone(),
+                parent,
+                owner: rs.primary(),
+                created_at: now,
+                state: ObjectState::Pending(op),
+                version: 1,
+                comment: new.comment,
+                params: new.params,
+                detail: new.detail,
+                cloned_from: None,
+            },
+        );
+        self.pending_ops.insert(
+            op,
+            PendingOp {
+                principal: p.clone(),
+                kind: new.kind,
+                parent,
+                name: new.name.name().clone(),
+                mode: new.mode,
+                root: id,
+                objects: alloc::vec![id],
+                clone: None,
+                expected: replacing.map(|o| (o, self.objects[&o].version)),
+            },
+        );
+        Ok(CreateOutcome::Pending(id))
+    }
+
+    /// 公開前のオブジェクトを公開する。認可と名前を確かめ直し、変わっていれば公開しない
+    /// （エラーを返し、何も変えない。呼び出し側は [`Catalog::abandon`] で捨てる）。
+    pub fn publish(&mut self, op: OperationId, now: Timestamp) -> Result<PublishOutcome> {
+        self.transact(|c| c.finish(op, now))
+    }
+
+    /// 公開前のオブジェクトを捨てる。消したオブジェクトのIDを返す（Iceberg側の回収に使う。仕様書 §7.4）。
+    pub fn abandon(&mut self, op: OperationId) -> Result<Vec<ObjectId>> {
+        self.transact(|c| {
+            let pending = c.pending_ops.remove(&op).ok_or_else(|| {
+                Error::new(ErrorCode::ObjectNotFound, "Operation does not exist.")
+            })?;
+            for id in &pending.objects {
+                c.remove_object_fully(*id);
+            }
+            Ok(pending.objects)
+        })
+    }
+
+    /// 公開前の操作の一覧（再起動後の照合に使う）。
+    pub fn pending_operations(&self) -> impl Iterator<Item = (OperationId, ObjectId)> + '_ {
+        self.pending_ops
+            .iter()
+            .filter(|(op, _)| **op != IMMEDIATE)
+            .map(|(op, p)| (*op, p.root))
+    }
+
+    fn finish(&mut self, op: OperationId, now: Timestamp) -> Result<PublishOutcome> {
+        let pending = self
+            .pending_ops
+            .remove(&op)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        let rs = self.role_set(&pending.principal)?;
+        let display = self.display_in(pending.parent, &pending.name);
+        if let Some(parent) = pending.parent
+            && !self.is_live(parent)
+        {
+            return Err(Error::not_found(&display));
+        }
+        self.check_create_privilege(&rs, pending.kind, pending.parent, &display)?;
+        if let Some(ci) = &pending.clone {
+            self.check_clone_sources(&rs, ci)?;
+        }
+        let replaced = match self.plan_create(
+            &rs,
+            pending.kind,
+            pending.parent,
+            &pending.name,
+            pending.mode,
+            &display,
+        )? {
+            CreatePlan::Existing(e) => {
+                for id in &pending.objects {
+                    self.remove_object_fully(*id);
+                }
+                return Ok(PublishOutcome::Existing(e));
+            }
+            CreatePlan::Replace(old) => Some(old),
+            CreatePlan::New => None,
+        };
+        let observed = replaced.map(|o| (o, self.objects[&o].version));
+        if observed != pending.expected {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                format!(
+                    "'{display}' changed after the statement was prepared. Retry the statement."
+                ),
+            ));
+        }
+        if pending.clone.is_none() {
+            let detail = self.objects[&pending.root].detail.clone();
+            self.validate_detail(&rs, &detail, replaced)?;
+        }
+        if let Some(old) = replaced {
+            if self.objects[&old].kind == ObjectKind::Role {
+                // 置き換えるロールの所有物と付与者は、ロールの削除と同じく主ロールへ移す（仕様書 §4.3の10）。
+                self.drop_role_internal(old, rs.primary())?;
+            } else {
+                self.drop_internal(old, now)?;
+            }
+        }
+        for id in &pending.objects {
+            self.object_mut(*id)?.state = ObjectState::Active;
+            self.index_add(*id)?;
+        }
+        if let Some(ci) = &pending.clone {
+            self.apply_clone_grants(pending.kind, ci);
+            self.check_stage_read_prerequisite(None)?;
+        }
+        for id in &pending.objects {
+            self.apply_future_grants(*id);
+        }
+        if let Detail::User(u) = &self.objects[&pending.root].detail {
+            let ext = u.external_id.clone();
+            self.registrations.retain(|_, r| r.external_id != ext);
+        }
+        Ok(PublishOutcome::Published {
+            root: pending.root,
+            replaced,
+        })
+    }
+
+    /// 将来の付与を新しいオブジェクトに適用する。同じ種類にスキーマとデータベースの両方の指定が
+    /// あれば、スキーマの指定だけを使う（仕様書 §4.3の8）。
+    fn apply_future_grants(&mut self, id: ObjectId) {
+        let Some(o) = self.objects.get(&id) else {
+            return;
+        };
+        let kind = o.kind;
+        let external = o.detail.is_external_stage();
+        let (schema, db) = self.schema_and_database(id);
+        let pick = |scope: ObjectId| -> Vec<(FutureKey, super::FutureGrant)> {
+            let lo = FutureKey {
+                scope,
+                kind,
+                privilege: Privilege::FIRST,
+                grantee: ObjectId::MIN,
+            };
+            let hi = FutureKey {
+                scope,
+                kind,
+                privilege: Privilege::LAST,
+                grantee: ObjectId::MAX,
+            };
+            self.future_grants
+                .range(lo..=hi)
+                .map(|(k, v)| (*k, *v))
+                .collect()
+        };
+        let mut rows = schema.map(pick).unwrap_or_default();
+        if rows.is_empty() {
+            rows = db.map(pick).unwrap_or_default();
+        }
+        let valid = object_privileges(kind, external);
+        // 内部ステージの WRITE には READ が先に要る（仕様書 §4.2）。将来の付与でも同じにする。
+        let gets_read: BTreeSet<ObjectId> = rows
+            .iter()
+            .filter(|(k, _)| k.privilege == Privilege::Read)
+            .map(|(k, _)| k.grantee)
+            .collect();
+        for (k, fg) in rows {
+            if !valid.contains(&k.privilege) {
+                continue;
+            }
+            if k.privilege == Privilege::Write && !gets_read.contains(&k.grantee) {
+                continue;
+            }
+            let key = GrantKey {
+                target: GrantTarget::Object(id),
+                privilege: k.privilege,
+                grantee: k.grantee,
+                grantor: fg.grantor,
+            };
+            let entry = self.grants.entry(key).or_insert(false);
+            *entry |= fg.grant_option;
+        }
+    }
+
+    // ---- CLONE ----
+
+    /// ポリシーの本体が参照するテーブル（マッピングテーブル）。CLONEの対象にしない（仕様書 §7.2）。
+    fn mapping_tables(&self) -> BTreeSet<ObjectId> {
+        self.objects
+            .values()
+            .filter(|o| !matches!(o.state, ObjectState::Pending(_)))
+            .filter_map(|o| o.detail.policy())
+            .flat_map(|p| p.referenced_tables.iter().copied())
+            .collect()
+    }
+
+    /// CLONEする（仕様書 §7.2）。`op` を付けると公開前の状態で作る。
+    pub fn clone_object(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: Option<OperationId>,
+        spec: &CloneSpec,
+        ids: &mut dyn IdAllocator,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        if op == Some(IMMEDIATE) {
+            return Err(Error::new(
+                ErrorCode::OperationIdConflict,
+                "Invalid operation ID.",
+            ));
+        }
+        self.transact(|c| {
+            let op_id = op.unwrap_or(IMMEDIATE);
+            match c.prepare_clone_inner(p, ctx, op_id, spec, ids, now)? {
+                CreateOutcome::Pending(root) if op.is_some() => Ok(CreateOutcome::Pending(root)),
+                CreateOutcome::Pending(_) => Ok(match c.finish(IMMEDIATE, now)? {
+                    PublishOutcome::Published {
+                        root,
+                        replaced: None,
+                    } => CreateOutcome::Created(root),
+                    PublishOutcome::Published {
+                        root,
+                        replaced: Some(old),
+                    } => CreateOutcome::Replaced {
+                        created: root,
+                        replaced: old,
+                    },
+                    PublishOutcome::Existing(e) => CreateOutcome::Existing(e),
+                }),
+                other => Ok(other),
+            }
+        })
+    }
+
+    fn prepare_clone_inner(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: OperationId,
+        spec: &CloneSpec,
+        ids: &mut dyn IdAllocator,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        if !matches!(
+            spec.kind,
+            ObjectKind::Database | ObjectKind::Schema | ObjectKind::Table
+        ) {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!("CLONE of a {} is not supported.", spec.kind.keyword()),
+            ));
+        }
+        if self.pending_ops.contains_key(&op) {
+            return Err(Error::new(
+                ErrorCode::OperationIdConflict,
+                "The operation ID is already in use.",
+            ));
+        }
+        let rs = self.role_set(p)?;
+        let roles = rs.primary_closure().clone();
+        let source = self.resolve_visible(&roles, spec.kind, ctx, &spec.source)?;
+        let display = Self::display(&spec.target);
+        let parent = self.resolve_parent(spec.kind, ctx, &spec.target)?;
+        self.check_create_privilege(&rs, spec.kind, parent, &display)?;
+        let replacing = match self.plan_create(
+            &rs,
+            spec.kind,
+            parent,
+            spec.target.name(),
+            spec.mode,
+            &display,
+        )? {
+            CreatePlan::Existing(e) => return Ok(CreateOutcome::Existing(e)),
+            CreatePlan::Replace(old) => Some(old),
+            CreatePlan::New => None,
+        };
+        if replacing == Some(source) {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "A CLONE cannot replace its own source.",
+            ));
+        }
+
+        // 複製する範囲: 公開済みの子孫のうち、ポリシーとマッピングテーブルを除く。
+        let mapping = self.mapping_tables();
+        let mut members = alloc::vec![source];
+        let mut frontier = alloc::vec![source];
+        while let Some(parent_id) = frontier.pop() {
+            let children: Vec<ObjectId> = self
+                .objects
+                .values()
+                .filter(|o| o.parent == Some(parent_id) && o.is_active())
+                .filter(|o| !o.kind.is_policy() && !mapping.contains(&o.id))
+                .map(|o| o.id)
+                .collect();
+            for c in children {
+                members.push(c);
+                frontier.push(c);
+            }
+        }
+        let mut pairs: Vec<(ObjectId, ObjectId)> = Vec::with_capacity(members.len());
+        for src in &members {
+            let new = ids.allocate();
+            if self.objects.contains_key(&new) || pairs.iter().any(|(n, _)| *n == new) {
+                return Err(Error::internal("allocated object ID is already in use"));
+            }
+            pairs.push((new, *src));
+        }
+        let info = CloneInfo {
+            pairs: pairs.clone(),
+            copy_grants: spec.copy_grants,
+        };
+        self.check_clone_sources(&rs, &info)?;
+
+        let map = |src: ObjectId| pairs.iter().find(|(_, s)| *s == src).map(|(n, _)| *n);
+        let root = pairs[0].0;
+        for (new, src) in &pairs {
+            let o = self.objects[src].clone();
+            let is_root = *src == source;
+            let new_parent = if is_root {
+                parent
+            } else {
+                o.parent.and_then(map)
+            };
+            self.objects.insert(
+                *new,
+                Object {
+                    id: *new,
+                    kind: o.kind,
+                    name: if is_root {
+                        spec.target.name().clone()
+                    } else {
+                        o.name.clone()
+                    },
+                    parent: new_parent,
+                    // CLONEで作ったオブジェクトそのものは主ロールが所有する。子は元の子の所有ロールを引き継ぐ。
+                    owner: if is_root { rs.primary() } else { o.owner },
+                    created_at: now,
+                    state: ObjectState::Pending(op),
+                    version: 1,
+                    comment: o.comment.clone(),
+                    params: o.params.clone(),
+                    detail: o.detail.clone(),
+                    cloned_from: Some(*src),
+                },
+            );
+        }
+        self.pending_ops.insert(
+            op,
+            PendingOp {
+                principal: p.clone(),
+                kind: spec.kind,
+                parent,
+                name: spec.target.name().clone(),
+                mode: spec.mode,
+                root,
+                objects: pairs.iter().map(|(n, _)| *n).collect(),
+                clone: Some(info),
+                expected: replacing.map(|o| (o, self.objects[&o].version)),
+            },
+        );
+        Ok(CreateOutcome::Pending(root))
+    }
+
+    /// 複製元のすべてを主ロールで読めるか（仕様書 §4.3の14）。読めない子が1つでもあればエラー。
+    fn check_clone_sources(&self, rs: &RoleSet, ci: &CloneInfo) -> Result<()> {
+        let roles = rs.primary_closure();
+        let (_, source) = ci.pairs[0];
+        let source_name = self.qualified_name(source);
+        if !self.is_visible(roles, source) {
+            return Err(Error::not_found(&source_name));
+        }
+        for (_, src) in &ci.pairs {
+            let o = self
+                .objects
+                .get(src)
+                .filter(|_| self.is_live(*src))
+                .ok_or_else(|| Error::not_found(&source_name))?;
+            let need = read_privilege(o.kind, o.detail.is_external_stage());
+            if !self.holds(roles, GrantTarget::Object(*src), need) {
+                return Err(Error::insufficient(
+                    "read every object in the clone source",
+                    &source_name,
+                ));
+            }
+            for a in self.assignments.values().filter(|a| a.target == *src) {
+                if !self.is_live(a.policy) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "The clone source is protected by a policy that is no longer available.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// CLONEの付与と割り当て（仕様書 §7.2）。子は元の子への付与を引き継ぐ。CLONE元そのものへの付与は、
+    /// テーブル単体の `COPY GRANTS` のときだけ引き継ぐ。ポリシーの割り当ては、元のポリシーを指したまま引き継ぐ。
+    fn apply_clone_grants(&mut self, kind: ObjectKind, ci: &CloneInfo) {
+        let root_src = ci.pairs[0].1;
+        for (new, src) in &ci.pairs {
+            let copy = *src != root_src || (ci.copy_grants && kind == ObjectKind::Table);
+            if copy {
+                let rows: Vec<(GrantKey, bool)> = self
+                    .grants_on(GrantTarget::Object(*src))
+                    .map(|(k, v)| (*k, *v))
+                    .collect();
+                let new_owner = self.objects[new].owner;
+                for (k, v) in rows {
+                    // 複製元で所有を根拠にしていた付与が、複製先の所有のもとで根拠を失うなら、
+                    // 付与者を複製先の所有ロールに付け替える（所有権の移転と同じ。後の RESTRICT・CASCADE を保つ）。
+                    let closure = self.role_closure([k.grantor]);
+                    let grantor = if self.root_authority(&closure, GrantTarget::Object(*src))
+                        && !self.root_authority(&closure, GrantTarget::Object(*new))
+                    {
+                        new_owner
+                    } else {
+                        k.grantor
+                    };
+                    let entry = self
+                        .grants
+                        .entry(GrantKey {
+                            target: GrantTarget::Object(*new),
+                            grantor,
+                            ..k
+                        })
+                        .or_insert(false);
+                    *entry |= v;
+                }
+            }
+            let inherited: Vec<(AssignmentKey, super::PolicyAssignment)> = self
+                .assignments
+                .iter()
+                .filter(|(_, a)| a.target == *src)
+                .map(|(k, a)| (*k, a.clone()))
+                .collect();
+            for (k, a) in inherited {
+                let key = match k {
+                    AssignmentKey::Masking { column, .. } => AssignmentKey::Masking {
+                        target: *new,
+                        column,
+                    },
+                    AssignmentKey::RowAccess { .. } => AssignmentKey::RowAccess { target: *new },
+                };
+                self.assignments.insert(
+                    key,
+                    super::PolicyAssignment {
+                        target: *new,
+                        policy: a.policy,
+                        columns: a.columns,
+                        inherited_from_clone: true,
+                    },
+                );
+            }
+        }
+    }
+
+    // ---- DROP・UNDROP ----
+
+    /// 生きた依存の保護（仕様書 §7.2、§9.10）。消す範囲（自分と子孫）の外から参照されているポリシーと、
+    /// CLONEで引き継いだ割り当てのあるポリシーが参照するマッピングテーブルは消せない。
+    pub(crate) fn check_drop_dependents(&self, id: ObjectId) -> Result<()> {
+        let mut subtree: BTreeSet<ObjectId> = self.descendants(id).into_iter().collect();
+        subtree.insert(id);
+        let blocked = || {
+            Error::new(
+                ErrorCode::ObjectHasDependents,
+                format!(
+                    "'{}' is still referenced by policy assignments. Check SHOW POLICY REFERENCES.",
+                    self.qualified_name(id)
+                ),
+            )
+        };
+        for a in self.assignments.values() {
+            if subtree.contains(&a.policy)
+                && (a.inherited_from_clone || !subtree.contains(&a.target))
+            {
+                return Err(blocked());
+            }
+        }
+        for t in &subtree {
+            if self.objects.get(t).map(|o| o.kind) != Some(ObjectKind::Table) {
+                continue;
+            }
+            let protected = self.objects.values().any(|q| {
+                q.detail
+                    .policy()
+                    .is_some_and(|pd| pd.referenced_tables.contains(t))
+                    && self
+                        .assignments
+                        .values()
+                        .any(|a| a.policy == q.id && a.inherited_from_clone)
+            });
+            if protected {
+                return Err(blocked());
+            }
+        }
+        Ok(())
+    }
+
+    /// 削除の本体。データベース・スキーマ・テーブルは削除済みにし、それ以外は即時に消す。
+    pub(crate) fn drop_internal(&mut self, id: ObjectId, now: Timestamp) -> Result<DropOutcome> {
+        let kind = self
+            .objects
+            .get(&id)
+            .ok_or_else(|| Error::internal("unknown object"))?
+            .kind;
+        self.index_remove(id);
+        if kind.retained_on_drop() {
+            let days = match self.object_param(id, Param::DataRetentionTimeInDays) {
+                ParamValue::Int(n) => n,
+                _ => 1,
+            };
+            self.object_mut(id)?.state = ObjectState::Dropped {
+                at: now,
+                purge_after: now.plus_days(days),
+            };
+            Ok(DropOutcome::Dropped(id))
+        } else {
+            self.remove_object_fully(id);
+            Ok(DropOutcome::Removed(id))
+        }
+    }
+
+    /// `DROP <種類> [IF EXISTS] name`。見えないものは、`IF EXISTS` なら何もせず成功、なければ存在しないエラー。
+    pub fn drop(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        if_exists: bool,
+        now: Timestamp,
+    ) -> Result<DropOutcome> {
+        if kind == ObjectKind::Role {
+            return self.drop_role(p, name.name(), if_exists);
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let display = Self::display(name);
+            let parent = match c.resolve_parent(kind, ctx, name) {
+                Ok(parent) => parent,
+                Err(e) if if_exists && e.code == ErrorCode::ObjectNotFound => {
+                    return Ok(DropOutcome::NotFound);
+                }
+                Err(e) => return Err(e),
+            };
+            let found = c
+                .lookup(kind, parent, name.name())
+                .filter(|id| c.is_visible(roles, *id));
+            let Some(id) = found else {
+                return if if_exists {
+                    Ok(DropOutcome::NotFound)
+                } else {
+                    Err(Error::not_found(&display))
+                };
+            };
+            if !roles.contains(&c.objects[&id].owner) {
+                return Err(Error::insufficient("drop", &c.qualified_name(id)));
+            }
+            c.check_drop_dependents(id)?;
+            c.drop_internal(id, now)
+        })
+    }
+
+    /// `UNDROP <種類> name`。同じ論理名で最後に削除されたものを戻す（仕様書 §7.3）。
+    pub fn undrop(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        now: Timestamp,
+    ) -> Result<ObjectId> {
+        if !kind.retained_on_drop() {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!("UNDROP {} is not supported.", kind.keyword()),
+            ));
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let display = Self::display(name);
+            let parent = c.resolve_parent(kind, ctx, name)?;
+            let candidate = c
+                .objects
+                .values()
+                .filter(|o| o.kind == kind && o.parent == parent && &o.name == name.name())
+                .filter_map(|o| match o.state {
+                    ObjectState::Dropped { at, purge_after } if purge_after > now => {
+                        Some((at, o.id))
+                    }
+                    _ => None,
+                })
+                .max();
+            // 最後に削除されたものを先に選び、それから権限を見る（見えるものの中から古いものを戻さない）。
+            let Some((_, id)) = candidate.filter(|(_, id)| c.is_visible_ignoring_state(roles, *id))
+            else {
+                return Err(Error::not_found(&display));
+            };
+            if !roles.contains(&c.objects[&id].owner) {
+                return Err(Error::insufficient("undrop", &display));
+            }
+            if c.lookup_namespace(kind.namespace(), parent, name.name())
+                .is_some()
+            {
+                return Err(Error::already_exists(&display));
+            }
+            c.object_mut(id)?.state = ObjectState::Active;
+            c.index_add(id)?;
+            Ok(id)
+        })
+    }
+
+    /// 保持期間を過ぎた削除済みのオブジェクトと、期限切れの登録待ちを消す。消したオブジェクトのIDを返す
+    /// （Iceberg側の回収に使う。仕様書 §7.4）。
+    pub fn purge_expired(&mut self, now: Timestamp) -> Result<Vec<ObjectId>> {
+        self.transact(|c| {
+            let roots: Vec<ObjectId> = c
+                .objects
+                .values()
+                .filter(|o| matches!(o.state, ObjectState::Dropped { purge_after, .. } if purge_after <= now))
+                .map(|o| o.id)
+                .collect();
+            let mut all = BTreeSet::new();
+            for r in roots {
+                all.insert(r);
+                all.extend(c.descendants(r));
+            }
+            for id in &all {
+                c.remove_object_fully(*id);
+            }
+            c.registrations.retain(|_, r| r.expires_at() > now);
+            Ok(all.into_iter().collect())
+        })
+    }
+
+    // ---- 改名・入れ替え ----
+
+    /// `ALTER <種類> name RENAME TO new_name`。テーブルなどは別のスキーマへ移せる。
+    pub fn rename(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        new_name: &ObjectName,
+        if_exists: bool,
+    ) -> Result<Option<ObjectId>> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let id = match c.resolve_visible(roles, kind, ctx, name) {
+                Ok(id) => id,
+                Err(e) if if_exists && e.code == ErrorCode::ObjectNotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let qualified = c.qualified_name(id);
+            if c.is_system_object(id) {
+                return Err(Error::new(
+                    ErrorCode::SystemObjectProtected,
+                    format!("System object '{qualified}' cannot be renamed."),
+                ));
+            }
+            if !roles.contains(&c.objects[&id].owner) {
+                return Err(Error::insufficient("rename", &qualified));
+            }
+            let new_display = Self::display(new_name);
+            let old_parent = c.objects[&id].parent;
+            let new_parent = c.resolve_parent(kind, ctx, new_name)?;
+            if new_parent != old_parent {
+                if kind.scope() == Scope::Database {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "A schema cannot be moved to another database.",
+                    ));
+                }
+                let target = new_parent.ok_or_else(|| Error::internal("missing parent"))?;
+                if !c.is_visible(roles, target)
+                    || !c.parents_usable(roles, target)
+                    || !c.holds(roles, GrantTarget::Object(target), Privilege::Usage)
+                {
+                    return Err(Error::not_found(&new_display));
+                }
+            }
+            if let Some(other) = c.lookup_namespace(kind.namespace(), new_parent, new_name.name())
+                && other != id
+            {
+                return Err(Error::already_exists(&new_display));
+            }
+            c.index_remove(id);
+            let o = c.object_mut(id)?;
+            o.name = new_name.name().clone();
+            o.parent = new_parent;
+            c.index_add(id)?;
+            c.bump_object_version(id);
+            Ok(Some(id))
+        })
+    }
+
+    /// `ALTER <種類> a SWAP WITH b`（データベース・スキーマ・テーブル。仕様書 §9）。両方の `OWNERSHIP` が要る。
+    pub fn swap(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        a: &ObjectName,
+        b: &ObjectName,
+    ) -> Result<()> {
+        if !kind.retained_on_drop() {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!("SWAP WITH is not supported for a {}.", kind.keyword()),
+            ));
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let ia = c.resolve_visible(roles, kind, ctx, a)?;
+            let ib = c.resolve_visible(roles, kind, ctx, b)?;
+            for id in [ia, ib] {
+                if !roles.contains(&c.objects[&id].owner) {
+                    return Err(Error::insufficient("swap", &c.qualified_name(id)));
+                }
+            }
+            if ia == ib {
+                return Ok(());
+            }
+            c.index_remove(ia);
+            c.index_remove(ib);
+            let (na, pa) = (c.objects[&ia].name.clone(), c.objects[&ia].parent);
+            let (nb, pb) = (c.objects[&ib].name.clone(), c.objects[&ib].parent);
+            {
+                let oa = c.object_mut(ia)?;
+                oa.name = nb;
+                oa.parent = pb;
+            }
+            {
+                let ob = c.object_mut(ib)?;
+                ob.name = na;
+                ob.parent = pa;
+            }
+            c.index_add(ia)?;
+            c.index_add(ib)?;
+            c.bump_object_version(ia);
+            c.bump_object_version(ib);
+            Ok(())
+        })
+    }
+
+    // ---- パラメータ ----
+
+    /// `ALTER ACCOUNT SET|UNSET param`（ACCOUNTADMINだけ）。`value` が `None` なら `UNSET`。
+    pub fn set_account_param(
+        &mut self,
+        p: &Principal,
+        param: Param,
+        value: Option<ParamValue>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            if !rs.contains(c.system.accountadmin) {
+                return Err(Error::insufficient("alter", "ACCOUNT"));
+            }
+            match value {
+                Some(v) => {
+                    param.validate(ParamLevel::Account, &v)?;
+                    c.account_params.insert(param, v);
+                }
+                None => {
+                    c.account_params.remove(&param);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// オブジェクトのパラメータ（データベースは `MODIFY`、それ以外は `OWNERSHIP`。仕様書 §9.5・§9.6）。
+    pub fn set_object_param(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        param: Param,
+        value: Option<ParamValue>,
+    ) -> Result<()> {
+        let level = match kind {
+            ObjectKind::Database
+            | ObjectKind::Schema
+            | ObjectKind::Table
+            | ObjectKind::Warehouse => {
+                param_level(kind).ok_or_else(|| Error::internal("no level"))?
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    format!("A {} does not take parameters.", kind.keyword()),
+                ));
+            }
+        };
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let id = c.resolve_visible(rs.all(), kind, ctx, name)?;
+            let need = match kind {
+                ObjectKind::Database | ObjectKind::Warehouse => Privilege::Modify,
+                _ => Privilege::Ownership,
+            };
+            c.check_privilege_with(&rs, id, need)?;
+            let o = c.object_mut(id)?;
+            match value {
+                Some(v) => {
+                    param.validate(level, &v)?;
+                    o.params.insert(param, v);
+                }
+                None => {
+                    o.params.remove(&param);
+                }
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
+    }
+
+    /// 見えるオブジェクトの一覧（`SHOW`）。`include_dropped` で削除済みも含める（`SHOW ... HISTORY`）。
+    pub fn list_visible(
+        &self,
+        p: &Principal,
+        kind: ObjectKind,
+        parent: Option<ObjectId>,
+        include_dropped: bool,
+    ) -> Result<Vec<Object>> {
+        let rs = self.role_set(p)?;
+        let roles = rs.all();
+        Ok(self
+            .objects
+            .values()
+            .filter(|o| o.kind == kind && (parent.is_none() || o.parent == parent))
+            .filter(|o| {
+                if o.is_active() {
+                    self.is_visible(roles, o.id)
+                } else {
+                    include_dropped
+                        && o.is_dropped()
+                        && o.parent.is_none_or(|p| self.is_live(p))
+                        && self.is_visible_ignoring_state(roles, o.id)
+                }
+            })
+            .map(|o| Self::redact(roles, o))
+            .collect())
+    }
+
+    /// 利用者に返す形。Secure Viewとsecureな関数の定義と参照先は、所有ロールにだけ見せる（仕様書 §8.3）。
+    pub fn redact(roles: &BTreeSet<ObjectId>, o: &Object) -> Object {
+        let mut out = o.clone();
+        if !roles.contains(&o.owner) {
+            match &mut out.detail {
+                Detail::View {
+                    secure: true,
+                    definition,
+                    referenced,
+                    ..
+                } => {
+                    definition.clear();
+                    referenced.clear();
+                }
+                Detail::Function {
+                    secure: true, body, ..
+                } => body.clear(),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl Catalog {
+    fn warehouse_mut(&mut self, id: ObjectId) -> Result<&mut crate::warehouse::Warehouse> {
+        match &mut self.object_mut(id)?.detail {
+            Detail::Warehouse(w) => Ok(w),
+            _ => Err(Error::internal("not a warehouse")),
+        }
+    }
+
+    /// `ALTER WAREHOUSE w SUSPEND | RESUME [IF SUSPENDED] | SET WAREHOUSE_SIZE = ...`（仕様書 §6.3、§9.4）。
+    /// 起動・停止は `OPERATE`、サイズの変更は `MODIFY` が要る。状態が変わったら `true`。
+    pub fn alter_warehouse_state(
+        &mut self,
+        p: &Principal,
+        name: &Ident,
+        event: crate::warehouse::WarehouseEvent,
+        if_suspended: bool,
+    ) -> Result<bool> {
+        use crate::warehouse::{WarehouseEvent as E, WarehouseState as S};
+        let need = match event {
+            E::Resume | E::Suspend => Privilege::Operate,
+            E::Resize(_) => Privilege::Modify,
+            _ => {
+                return Err(Error::internal("not a statement event"));
+            }
+        };
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let id = c.resolve_visible(
+                rs.all(),
+                ObjectKind::Warehouse,
+                NameContext::default(),
+                &ObjectName::simple(name.clone()),
+            )?;
+            c.check_privilege_with(&rs, id, need)?;
+            let w = c.warehouse_mut(id)?;
+            if if_suspended && event == E::Resume && w.state != S::Suspended {
+                return Ok(false);
+            }
+            w.apply(event)
+        })
+    }
+
+    /// 実体（ComputeLauncher）や実行の側から届く出来事（準備完了、実行の終了、自動停止、クエリの到着）。
+    pub fn warehouse_event(
+        &mut self,
+        id: ObjectId,
+        event: crate::warehouse::WarehouseEvent,
+    ) -> Result<bool> {
+        self.transact(|c| {
+            if !c.is_live(id) {
+                return Err(Error::new(
+                    ErrorCode::ObjectNotFound,
+                    "Warehouse does not exist.",
+                ));
+            }
+            c.warehouse_mut(id)?.apply(event)
+        })
+    }
+}

@@ -1,0 +1,4 @@
+# wasm32-wasip1 のテストはwasmtimeで実行する（段階0の計画02: ネイティブとwasmで同じテストが同じ結果になる）。
+# `--dir=.` はテストが作業ディレクトリを参照する場合のため。
+[target.wasm32-wasip1]
+runner = "wasmtime run --dir=."
