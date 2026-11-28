@@ -1672,3 +1672,122 @@ fn grant_set_all_excludes_ownership() {
     assert_eq!(granted.len(), 6);
     assert!(!granted.contains(&Privilege::Ownership));
 }
+
+// ---- PR #3 のレビューで見つかった穴 ----
+
+#[test]
+fn rule_06_cascade_removes_mutually_supporting_downstream_grants() {
+    let mut g = governed();
+    g.fx.role_new("C_ROLE");
+    g.fx.grant_role("C_ROLE", "SYSADMIN");
+    g.fx.user_new("C_U", &["C_ROLE"]);
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    for kind_name in [
+        (ObjectKind::Database, "SALES"),
+        (ObjectKind::Schema, "SALES.CORE"),
+    ] {
+        g.fx.grant(
+            &owner,
+            &[Privilege::Usage],
+            kind_name.0,
+            kind_name.1,
+            "C_ROLE",
+        )
+        .unwrap();
+    }
+    let grant_go = |fx: &mut Fx, p: &shirokuma_core::catalog::Principal, to: &str| {
+        fx.cat
+            .grant(
+                p,
+                ctx(),
+                &privs(&[Privilege::Select]),
+                &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+                &n(to),
+                true,
+            )
+            .unwrap();
+    };
+    // OWNER → ANALYST → RESTRICTED → C_ROLE、さらに C_ROLE → RESTRICTED（互いに支え合う）。
+    grant_go(&mut g.fx, &owner, "ANALYST");
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    grant_go(&mut g.fx, &analyst, "RESTRICTED");
+    let restricted = g.fx.p("RESTRICTED_U", "RESTRICTED");
+    grant_go(&mut g.fx, &restricted, "C_ROLE");
+    let c = g.fx.p("C_U", "C_ROLE");
+    grant_go(&mut g.fx, &c, "RESTRICTED");
+
+    g.fx.cat
+        .revoke(
+            &owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("ANALYST"),
+            false,
+            true,
+        )
+        .unwrap();
+    for p in [&analyst, &restricted, &c] {
+        assert_eq!(
+            code(g.fx.can(p, g.orders, Privilege::Select)),
+            ErrorCode::ObjectNotFound
+        );
+    }
+    assert!(!g.fx.cat.privilege_grants().any(
+        |(k, _)| k.target == GrantTarget::Object(g.orders) && k.privilege == Privilege::Select
+    ));
+}
+
+#[test]
+fn rule_06_deployment_privileges_of_system_roles_cannot_be_revoked() {
+    let mut fx = Fx::new();
+    let sa = fx.admin("SECURITYADMIN");
+    let err = fx
+        .cat
+        .revoke(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::ManageGrants]),
+            &TargetName::Account,
+            &n("SECURITYADMIN"),
+            false,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SystemObjectProtected);
+    let err = fx
+        .cat
+        .revoke(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::CreateDatabase]),
+            &TargetName::Account,
+            &n("SYSADMIN"),
+            true,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SystemObjectProtected);
+    // MANAGE GRANTS は残っている。
+    fx.grant_account(&[Privilege::CreateDatabase], "PUBLIC");
+}
+
+#[test]
+fn rule_10_replacing_a_role_moves_its_ownership_like_drop_role() {
+    let mut g = governed();
+    let ua = g.fx.admin("USERADMIN");
+    let out =
+        g.fx.create_mode(
+            &ua,
+            ObjectKind::Role,
+            "OWNER_ROLE",
+            Detail::Role,
+            CreateMode::OrReplace,
+        )
+        .unwrap();
+    assert!(matches!(out, CreateOutcome::Replaced { .. }));
+    let useradmin = g.fx.role("USERADMIN");
+    assert_eq!(g.fx.cat.object(g.db).unwrap().owner, useradmin);
+    assert_eq!(g.fx.cat.object(g.orders).unwrap().owner, useradmin);
+    g.fx.invariants();
+}

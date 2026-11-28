@@ -731,3 +731,103 @@ fn list_visible_and_history() {
             .any(|o| o.name == n("GONE") && o.is_dropped())
     );
 }
+
+// ---- PR #3 のレビューで見つかった穴 ----
+
+#[test]
+fn pending_policies_do_not_turn_tables_into_mapping_tables() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    let now = g.fx.now;
+    let op = OperationId(0x0190_0000_0000_7000_8000_0000_0000_0030);
+    let id = g.fx.id();
+    g.fx.cat
+        .prepare_create(
+            &owner,
+            ctx(),
+            op,
+            id,
+            NewObject::new(
+                ObjectKind::RowAccessPolicy,
+                name("SALES.SEC.STAGED"),
+                Detail::RowAccessPolicy(Fx::policy_detail("TRUE", vec![g.orders])),
+            ),
+            now,
+        )
+        .unwrap();
+    let mut ids = Ids(94_000);
+    let CreateOutcome::Created(copy) =
+        g.fx.cat
+            .clone_object(
+                &owner,
+                ctx(),
+                None,
+                &Fx::clone_spec(ObjectKind::Schema, "SALES.CORE", "SALES.CORE_C"),
+                &mut ids,
+                now,
+            )
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        g.fx.cat
+            .lookup(ObjectKind::Table, Some(copy), &n("ORDERS"))
+            .is_some(),
+        "公開前のポリシーは判定に加わらない"
+    );
+}
+
+#[test]
+fn undrop_restores_only_the_latest_drop_even_if_an_older_one_is_visible() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.grant(
+        &owner,
+        &[Privilege::CreateTable],
+        ObjectKind::Schema,
+        "SALES.CORE",
+        "ANALYST",
+    )
+    .unwrap();
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    let now = g.fx.now;
+    let old = g.fx.table(&analyst, "SALES.CORE.T", &["A"]);
+    g.fx.cat
+        .drop(
+            &analyst,
+            ctx(),
+            ObjectKind::Table,
+            &name("SALES.CORE.T"),
+            false,
+            now,
+        )
+        .unwrap();
+    let later = now.plus_seconds(10);
+    g.fx.table(&owner, "SALES.CORE.T", &["B"]);
+    g.fx.cat
+        .drop(
+            &owner,
+            ctx(),
+            ObjectKind::Table,
+            &name("SALES.CORE.T"),
+            false,
+            later,
+        )
+        .unwrap();
+    let err =
+        g.fx.cat
+            .undrop(
+                &analyst,
+                ctx(),
+                ObjectKind::Table,
+                &name("SALES.CORE.T"),
+                later,
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ObjectNotFound);
+    assert!(
+        g.fx.cat.object(old).unwrap().is_dropped(),
+        "古いものを代わりに戻さない"
+    );
+}

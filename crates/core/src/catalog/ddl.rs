@@ -485,7 +485,12 @@ impl Catalog {
             self.validate_detail(&rs, &detail, replaced)?;
         }
         if let Some(old) = replaced {
-            self.drop_internal(old, now)?;
+            if self.objects[&old].kind == ObjectKind::Role {
+                // 置き換えるロールの所有物と付与者は、ロールの削除と同じく主ロールへ移す（仕様書 §4.3の10）。
+                self.drop_role_internal(old, rs.primary())?;
+            } else {
+                self.drop_internal(old, now)?;
+            }
         }
         for id in &pending.objects {
             self.object_mut(*id)?.state = ObjectState::Active;
@@ -560,6 +565,7 @@ impl Catalog {
     fn mapping_tables(&self) -> BTreeSet<ObjectId> {
         self.objects
             .values()
+            .filter(|o| !matches!(o.state, ObjectState::Pending(_)))
             .filter_map(|o| o.detail.policy())
             .flat_map(|p| p.referenced_tables.iter().copied())
             .collect()
@@ -953,9 +959,10 @@ impl Catalog {
                     }
                     _ => None,
                 })
-                .filter(|(_, id)| c.is_visible_ignoring_state(roles, *id))
                 .max();
-            let Some((_, id)) = candidate else {
+            // 最後に削除されたものを先に選び、それから権限を見る（見えるものの中から古いものを戻さない）。
+            let Some((_, id)) = candidate.filter(|(_, id)| c.is_visible_ignoring_state(roles, *id))
+            else {
                 return Err(Error::not_found(&display));
             };
             if !roles.contains(&c.objects[&id].owner) {

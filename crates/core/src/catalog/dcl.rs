@@ -326,7 +326,16 @@ impl Catalog {
             if !rs.contains(c.objects[&r].owner) {
                 return Err(Error::insufficient("drop", &display));
             }
-            let heir = rs.primary();
+            c.drop_role_internal(r, rs.primary())?;
+            Ok(super::DropOutcome::Removed(r))
+        })
+    }
+
+    /// ロールの削除の本体（仕様書 §4.3の10）。`DROP ROLE` と `CREATE OR REPLACE ROLE` が使う。
+    /// `r` が所有していたもの（削除済みを含む）の所有権と、`r` が付与者だった付与の付与者を `heir` に移す。
+    pub(crate) fn drop_role_internal(&mut self, r: ObjectId, heir: ObjectId) -> Result<()> {
+        let c = self;
+        {
             if heir == r {
                 return Err(Error::new(
                     ErrorCode::InvalidState,
@@ -363,8 +372,8 @@ impl Catalog {
                 }
             }
             c.remove_object_fully(r);
-            Ok(super::DropOutcome::Removed(r))
-        })
+        }
+        Ok(())
     }
 
     // ---- 権限の付与 ----
@@ -503,7 +512,17 @@ impl Catalog {
         })
     }
 
-    /// 付与者が付与の根拠を失った付与（`RESTRICT`・`CASCADE` の判定に使う）。
+    /// 付与の根拠を自分で持つか（所有、`MANAGE GRANTS`、管理アクセススキーマの所有）。
+    /// `WITH GRANT OPTION` による根拠は含めない。
+    fn root_authority(&self, roles: &BTreeSet<ObjectId>, target: GrantTarget) -> bool {
+        self.can_revoke_any(roles, target)
+    }
+
+    /// 根拠のない付与（`RESTRICT`・`CASCADE` の判定に使う）。
+    ///
+    /// 付与が有効なのは、付与者が自分で根拠を持つか、付与者の継承するロールが「有効な付与」で
+    /// `WITH GRANT OPTION` 付きの権限を受け取っている場合だけ。根拠からたどれる付与を不動点まで集めるので、
+    /// 下流のロールどうしが互いに付与し合っていても、根拠からの経路が切れれば両方とも根拠なしになる。
     fn orphaned(&self, target: GrantTarget, privilege: Privilege) -> BTreeSet<GrantKey> {
         let lo = GrantKey {
             target,
@@ -517,10 +536,43 @@ impl Catalog {
             grantee: ObjectId::MAX,
             grantor: ObjectId::MAX,
         };
-        self.grants
-            .range(lo..=hi)
-            .map(|(k, _)| *k)
-            .filter(|k| !self.can_grant(&self.role_closure([k.grantor]), target, privilege))
+        let rows: Vec<(GrantKey, bool)> =
+            self.grants.range(lo..=hi).map(|(k, v)| (*k, *v)).collect();
+        let managed =
+            matches!(target, GrantTarget::Object(id) if self.managed_schema_of(id).is_some());
+        let closures: Vec<BTreeSet<ObjectId>> = rows
+            .iter()
+            .map(|(k, _)| self.role_closure([k.grantor]))
+            .collect();
+        let mut valid = alloc::vec![false; rows.len()];
+        for (i, c) in closures.iter().enumerate() {
+            valid[i] = self.root_authority(c, target);
+        }
+        if !managed {
+            loop {
+                let mut changed = false;
+                for i in 0..rows.len() {
+                    if valid[i] {
+                        continue;
+                    }
+                    let supported = rows
+                        .iter()
+                        .zip(&valid)
+                        .any(|((k, go), ok)| *ok && *go && closures[i].contains(&k.grantee));
+                    if supported {
+                        valid[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        rows.iter()
+            .zip(valid)
+            .filter(|(_, ok)| !ok)
+            .map(|((k, _), _)| *k)
             .collect()
     }
 
@@ -563,6 +615,12 @@ impl Catalog {
                     }
                     return Err(Error::insufficient(&format!("revoke {}", privilege.name()), &display));
                 }
+                if mine.iter().any(|k| c.system_grants.contains(k)) {
+                    return Err(Error::new(
+                        ErrorCode::SystemObjectProtected,
+                        "Privileges that system roles hold from deployment cannot be revoked.",
+                    ));
+                }
                 for k in &mine {
                     if grant_option_only {
                         c.grants.insert(*k, false);
@@ -586,6 +644,12 @@ impl Catalog {
                                 "{} on {display} has been granted onward with WITH GRANT OPTION. Use CASCADE to revoke those grants too.",
                                 privilege.name()
                             ),
+                        ));
+                    }
+                    if dependents.iter().any(|k| c.system_grants.contains(k)) {
+                        return Err(Error::new(
+                            ErrorCode::SystemObjectProtected,
+                            "Privileges that system roles hold from deployment cannot be revoked.",
                         ));
                     }
                     for k in dependents {
