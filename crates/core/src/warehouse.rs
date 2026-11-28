@@ -1,0 +1,318 @@
+//! 仮想ウェアハウスの属性と状態機械（仕様書 §6）。
+//!
+//! 実体（Container・プロセス）はComputeLauncherのポートが扱う。コアは状態の遷移だけを決める。
+
+use alloc::format;
+
+use crate::error::{Error, ErrorCode, Result};
+
+/// ウェアハウスのサイズ（仕様書 §6.2）。パースはすべて受け付け、使えるかは別に判定する。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum WarehouseSize {
+    XSmall,
+    Small,
+    Medium,
+    Large,
+    XLarge,
+    X2Large,
+    X3Large,
+    X4Large,
+    X5Large,
+    X6Large,
+}
+
+impl WarehouseSize {
+    pub const ALL: &'static [WarehouseSize] = &[
+        WarehouseSize::XSmall,
+        WarehouseSize::Small,
+        WarehouseSize::Medium,
+        WarehouseSize::Large,
+        WarehouseSize::XLarge,
+        WarehouseSize::X2Large,
+        WarehouseSize::X3Large,
+        WarehouseSize::X4Large,
+        WarehouseSize::X5Large,
+        WarehouseSize::X6Large,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            WarehouseSize::XSmall => "XSMALL",
+            WarehouseSize::Small => "SMALL",
+            WarehouseSize::Medium => "MEDIUM",
+            WarehouseSize::Large => "LARGE",
+            WarehouseSize::XLarge => "XLARGE",
+            WarehouseSize::X2Large => "XXLARGE",
+            WarehouseSize::X3Large => "XXXLARGE",
+            WarehouseSize::X4Large => "X4LARGE",
+            WarehouseSize::X5Large => "X5LARGE",
+            WarehouseSize::X6Large => "X6LARGE",
+        }
+    }
+
+    /// Snowflakeの別名（`X-SMALL`、`2X-LARGE` など）も受け付ける。
+    pub fn from_name(name: &str) -> Option<WarehouseSize> {
+        let mut key = [0u8; 16];
+        let mut len = 0;
+        for b in name.bytes().filter(|b| *b != b'-' && *b != b'_') {
+            if len == key.len() {
+                return None;
+            }
+            key[len] = b.to_ascii_uppercase();
+            len += 1;
+        }
+        let key = &key[..len];
+        let size = match key {
+            b"XSMALL" => WarehouseSize::XSmall,
+            b"SMALL" => WarehouseSize::Small,
+            b"MEDIUM" => WarehouseSize::Medium,
+            b"LARGE" => WarehouseSize::Large,
+            b"XLARGE" => WarehouseSize::XLarge,
+            b"XXLARGE" | b"2XLARGE" => WarehouseSize::X2Large,
+            b"XXXLARGE" | b"3XLARGE" => WarehouseSize::X3Large,
+            b"X4LARGE" | b"4XLARGE" => WarehouseSize::X4Large,
+            b"X5LARGE" | b"5XLARGE" => WarehouseSize::X5Large,
+            b"X6LARGE" | b"6XLARGE" => WarehouseSize::X6Large,
+            _ => return None,
+        };
+        Some(size)
+    }
+
+    /// 使えるサイズか。`LARGE` 以上は作成時にエラー（仕様書 §6.2）。
+    pub const fn available(self) -> bool {
+        matches!(
+            self,
+            WarehouseSize::XSmall | WarehouseSize::Small | WarehouseSize::Medium
+        )
+    }
+
+    pub fn ensure_available(self) -> Result<()> {
+        if self.available() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::WarehouseSizeNotAvailable,
+                format!("Warehouse size {} is not available.", self.name()),
+            ))
+        }
+    }
+}
+
+/// ウェアハウスの状態（`SHOW WAREHOUSES` の `state`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WarehouseState {
+    Suspended,
+    Resuming,
+    Started,
+    Suspending,
+    Resizing,
+}
+
+impl WarehouseState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            WarehouseState::Suspended => "SUSPENDED",
+            WarehouseState::Resuming => "RESUMING",
+            WarehouseState::Started => "STARTED",
+            WarehouseState::Suspending => "SUSPENDING",
+            WarehouseState::Resizing => "RESIZING",
+        }
+    }
+}
+
+/// 状態を変える出来事。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WarehouseEvent {
+    /// `ALTER WAREHOUSE ... RESUME`。
+    Resume,
+    /// 停止中にクエリかDMLが来た（自動起動）。
+    QueryArrived,
+    /// インスタンスの準備ができた。
+    Ready,
+    /// `ALTER WAREHOUSE ... SUSPEND`。
+    Suspend,
+    /// `AUTO_SUSPEND` の時間が過ぎた。
+    AutoSuspend,
+    /// 実行中のクエリがすべて終わった。
+    Drained,
+    /// `ALTER WAREHOUSE ... SET WAREHOUSE_SIZE`。
+    Resize(WarehouseSize),
+    /// 新しいサイズのインスタンスの準備ができた。
+    ResizeReady,
+}
+
+/// 作成時の属性（仕様書 §6.1）。`None` は既定値。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct WarehouseOptions {
+    pub size: Option<WarehouseSize>,
+    /// `Some(None)` は `AUTO_SUSPEND = NULL`（自動停止しない）。
+    pub auto_suspend: Option<Option<u32>>,
+    pub auto_resume: Option<bool>,
+    pub initially_suspended: Option<bool>,
+    pub max_concurrency_level: Option<u32>,
+}
+
+/// ウェアハウスの属性と状態。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Warehouse {
+    pub size: WarehouseSize,
+    /// サイズ変更中の新しいサイズ。
+    pub target_size: Option<WarehouseSize>,
+    pub state: WarehouseState,
+    /// 自動停止までの秒数。`None` は自動停止しない。
+    pub auto_suspend: Option<u32>,
+    pub auto_resume: bool,
+    pub initially_suspended: bool,
+    pub max_concurrency_level: u32,
+}
+
+impl Warehouse {
+    pub const DEFAULT_AUTO_SUSPEND: u32 = 60;
+    pub const MIN_AUTO_SUSPEND: u32 = 60;
+    pub const DEFAULT_MAX_CONCURRENCY_LEVEL: u32 = 8;
+
+    pub fn new(options: &WarehouseOptions) -> Result<Warehouse> {
+        let size = options.size.unwrap_or(WarehouseSize::XSmall);
+        size.ensure_available()?;
+        let auto_suspend = normalize_auto_suspend(
+            options
+                .auto_suspend
+                .unwrap_or(Some(Self::DEFAULT_AUTO_SUSPEND)),
+        )?;
+        let max_concurrency_level = options
+            .max_concurrency_level
+            .unwrap_or(Self::DEFAULT_MAX_CONCURRENCY_LEVEL);
+        if max_concurrency_level == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "MAX_CONCURRENCY_LEVEL must be at least 1.",
+            ));
+        }
+        let initially_suspended = options.initially_suspended.unwrap_or(false);
+        Ok(Warehouse {
+            size,
+            target_size: None,
+            state: if initially_suspended {
+                WarehouseState::Suspended
+            } else {
+                WarehouseState::Resuming
+            },
+            auto_suspend,
+            auto_resume: options.auto_resume.unwrap_or(true),
+            initially_suspended,
+            max_concurrency_level,
+        })
+    }
+
+    /// 出来事を適用する。状態が変わったら `true`。
+    pub fn apply(&mut self, event: WarehouseEvent) -> Result<bool> {
+        use WarehouseEvent as E;
+        use WarehouseState as S;
+        let invalid = |state: WarehouseState, what: &str| {
+            Err(Error::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Invalid state. Warehouse is {} and cannot {what}.",
+                    state.name()
+                ),
+            ))
+        };
+        let before = self.clone();
+        match (self.state, event) {
+            (S::Suspended, E::Resume) => self.state = S::Resuming,
+            (S::Suspended, E::QueryArrived) => {
+                if !self.auto_resume {
+                    return Err(Error::new(
+                        ErrorCode::WarehouseSuspended,
+                        "Warehouse is suspended and AUTO_RESUME is FALSE.",
+                    ));
+                }
+                self.state = S::Resuming;
+            }
+            (S::Suspended, E::Resize(size)) => {
+                size.ensure_available()?;
+                self.size = size;
+            }
+            (S::Suspended, E::Suspend) => return invalid(self.state, "be suspended"),
+            (S::Suspended | S::Suspending, E::AutoSuspend | E::Drained) => {
+                self.state = S::Suspended;
+            }
+
+            (S::Resuming, E::Ready) => {
+                if let Some(size) = self.target_size.take() {
+                    self.size = size;
+                }
+                self.state = S::Started;
+            }
+            (S::Resuming, E::Resize(size)) => {
+                size.ensure_available()?;
+                self.size = size;
+                self.target_size = None;
+            }
+
+            (S::Started, E::Resize(size)) => {
+                size.ensure_available()?;
+                if size != self.size {
+                    self.target_size = Some(size);
+                    self.state = S::Resizing;
+                }
+            }
+
+            (S::Resizing, E::ResizeReady) => {
+                if let Some(size) = self.target_size.take() {
+                    self.size = size;
+                }
+                self.state = S::Started;
+            }
+            (S::Resizing, E::Resize(size)) => {
+                size.ensure_available()?;
+                if size == self.size {
+                    self.target_size = None;
+                    self.state = S::Started;
+                } else {
+                    self.target_size = Some(size);
+                }
+            }
+
+            (S::Resuming | S::Started | S::Resizing, E::Suspend | E::AutoSuspend) => {
+                if let Some(size) = self.target_size.take() {
+                    self.size = size;
+                }
+                self.state = S::Suspending;
+            }
+            (S::Resuming | S::Started | S::Resizing, E::QueryArrived) => {}
+            (S::Resuming | S::Started | S::Resizing, E::Resume) => {
+                return invalid(self.state, "be resumed");
+            }
+            (S::Suspending, E::QueryArrived) => self.state = S::Resuming,
+            (S::Suspending, E::Resume) => return invalid(self.state, "be resumed"),
+            (S::Suspending, E::Suspend) => return invalid(self.state, "be suspended"),
+            (S::Suspending, E::Resize(size)) => {
+                size.ensure_available()?;
+                self.size = size;
+            }
+            (state, _) => return invalid(state, "handle this event"),
+        }
+        Ok(*self != before)
+    }
+
+    pub fn set_auto_suspend(&mut self, value: Option<u32>) -> Result<()> {
+        self.auto_suspend = normalize_auto_suspend(value)?;
+        Ok(())
+    }
+}
+
+/// `AUTO_SUSPEND`: `NULL` か0で自動停止しない。それ以外は60秒以上（仕様書 §6.1）。
+fn normalize_auto_suspend(value: Option<u32>) -> Result<Option<u32>> {
+    match value {
+        None | Some(0) => Ok(None),
+        Some(n) if n < Warehouse::MIN_AUTO_SUSPEND => Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            format!(
+                "AUTO_SUSPEND must be 0, NULL, or at least {} seconds.",
+                Warehouse::MIN_AUTO_SUSPEND
+            ),
+        )),
+        Some(n) => Ok(Some(n)),
+    }
+}
