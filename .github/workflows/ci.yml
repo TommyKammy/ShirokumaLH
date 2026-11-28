@@ -1,0 +1,61 @@
+# 段階0の計画01のCI。
+# Cloudflare上の本番測定はCIでは回さない（docs/measurements/README.md）。
+# ネイティブ版の結合テスト（docker compose）は計画03、wrangler devでの確認は計画06bで加える。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust（fmt・clippy・テスト・ゼロ依存）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: ゼロ依存の境界
+        run: scripts/check-zero-deps.sh
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: テスト
+        run: cargo test --workspace
+
+  wasm:
+    name: wasm32のビルド（core・application）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: ビルド
+        run: cargo build -p shirokuma-core -p shirokuma-application --target wasm32-unknown-unknown
+
+  typescript:
+    name: TypeScript（型検査・テスト）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 型検査
+        run: pnpm typecheck
+      - name: テスト
+        run: pnpm test

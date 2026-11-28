@@ -1,0 +1,13 @@
+[package]
+name = "shirokuma-engine"
+description = "DataFusionとiceberg-rustのエンジンと、ポリシーの論理プランの書き換え（計画03・04）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,1 +1,11 @@
 .DS_Store
+
+# Rust
+/target/
+
+# Node
+node_modules/
+
+# wrangler
+.wrangler/
+.dev.vars*

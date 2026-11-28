@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shirokumalh-container-smoke",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "containers": [
+    { "class_name": "SmokeContainer", "image": "./Dockerfile", "max_instances": 1 }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "SMOKE", "class_name": "SmokeContainer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SmokeContainer"] }]
+}
