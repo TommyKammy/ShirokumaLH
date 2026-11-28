@@ -318,12 +318,12 @@ ACCOUNTADMIN
 - **付与の対象の特定**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール（そのスキーマの中のオブジェクトだけ）は、自分に権限のないオブジェクトも `GRANT`・`REVOKE`・`SHOW GRANTS` の対象として特定できる。中のデータを読めるようにはならない。
 - **「自分が付与者」**（§4.3の6）: 付与者が、実行者の有効なロールの集合に含まれる付与。
 - **再付与分**（§4.3の6）: 取り消しの結果、付与者が付与の根拠（所有、`WITH GRANT OPTION`、`MANAGE GRANTS`）を失う付与。`REVOKE GRANT OPTION FOR` でも同じに扱う。`RESTRICT` で再付与分があれば `DEPENDENT_GRANTS_EXIST`。
-- **将来の付与の定義と取り消し**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール。
+- **将来の付与の定義と取り消し**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール。内部ステージの `WRITE` は、将来の付与でも `READ` が先に要る（`READ` のない `WRITE` の定義と、`WRITE` を残した `READ` の取り消しは `INVALID_PRIVILEGE`）。
 - **所有権の移転**: 所有ロール（管理アクセススキーマの中のオブジェクトでは、スキーマの所有ロール）と `MANAGE GRANTS` を持つロール。`WITH GRANT OPTION` の保持者は移転できない。既存の付与があり、`COPY`／`REVOKE CURRENT GRANTS` のどちらもなければ `CURRENT_GRANTS_EXIST`。
 - **ロールの付与と取り消し**: `PUBLIC` は付与できない（暗黙に付く）。システムロールの間の付与（§4.1の階層）は取り消せない（`SYSTEM_OBJECT_PROTECTED`）。循環は `ROLE_GRANT_CYCLE`。
 - **システムロールの初期状態**: 所有ロールは、ACCOUNTADMIN・SECURITYADMIN・SYSADMIN・PUBLICがACCOUNTADMIN、USERADMINがSECURITYADMIN。アカウントの権限は、SECURITYADMINに `MANAGE GRANTS`、USERADMINに `CREATE USER`・`CREATE ROLE`、SYSADMINに `CREATE WAREHOUSE`・`CREATE DATABASE`、ACCOUNTADMINに `APPLY MASKING POLICY`・`APPLY ROW ACCESS POLICY`・`APPLY TAG`・`EXECUTE TASK`・`MONITOR EXECUTION`・`MONITOR USAGE`。システムロールは削除・置き換え・改名・所有権の移転ができない。Resource MonitorはACCOUNTADMINだけが作れる。
 - **取り消されたロール**: セッションを開いた後に取り消されたロールは、次の文から有効なロールの集合に含めない。主ロールが取り消されていれば、文を `OBJECT_NOT_FOUND` で拒否する。現在の主ロールは `DROP ROLE` できない（`INVALID_STATE`）。
-- **公開前の状態**: カタログを更新するDDL（§4.3の13）で作ったオブジェクトは、公開まで名前が見えず、判定の対象にもならない。公開の時点で、作成の権限・複製元を読む権限・名前の衝突を確かめ直す。公開できなかった操作は、呼び出し側が捨てて、Iceberg側の回収（§7.4）に回す。
+- **公開前の状態**: カタログを更新するDDL（§4.3の13）で作ったオブジェクトは、公開まで名前が見えず、判定の対象にもならない。公開の時点で、作成の権限・複製元を読む権限・名前の衝突を確かめ直す。`CREATE OR REPLACE` では、置き換える対象とその版が準備の時点と違えば公開しない（`CATALOG_VERSION_CHANGED`）。公開できなかった操作は、呼び出し側が捨てて、Iceberg側の回収（§7.4）に回す。
 - **依存の保護**（§7.2、§9.10）: ポリシーは、消す範囲（自分と子孫）の外の対象に割り当てられている間と、CLONEで引き継いだ割り当てがある間は、`DROP`・`CREATE OR REPLACE`・親の `DROP` ができない。マッピングテーブルは、CLONEで引き継いだ割り当てのあるポリシーが参照している間は同じく消せない。どちらも `OBJECT_HAS_DEPENDENTS`。削除済みで保持期間内の対象の割り当ても数える。ポリシーの割り当てで循環（ポリシーが参照するテーブルをたどって対象に戻る）ができる場合は `INVALID_STATE`。
 - **管理者を0人にしない**（§4.1）: 数えるのは、無効でなく、ACCOUNTADMINを（継承を含めて）使えるユーザー。1人以上いた状態から0人になる変更は、経路の途中のロールの取り消しや削除も含めて `LAST_ACCOUNTADMIN`。外部IDの付け替えは、その人が最後の1人なら拒否する。
 - **登録待ちの上限**: 上限に達したら新しい登録待ちだけを受け付けない（`REGISTRATION_LIMIT_REACHED`。ログインの画面では「管理者に連絡してください」）。期限切れの登録待ちは数えない。

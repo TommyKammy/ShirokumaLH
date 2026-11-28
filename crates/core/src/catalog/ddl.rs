@@ -122,6 +122,8 @@ pub(crate) struct PendingOp {
     root: ObjectId,
     objects: Vec<ObjectId>,
     clone: Option<CloneInfo>,
+    /// 準備の時点で置き換える予定だったオブジェクトとその版。公開の時点で変わっていれば公開しない（仕様書 §4.3の13）。
+    expected: Option<(ObjectId, u64)>,
 }
 
 enum CreatePlan {
@@ -415,6 +417,7 @@ impl Catalog {
                 root: id,
                 objects: alloc::vec![id],
                 clone: None,
+                expected: replacing.map(|o| (o, self.objects[&o].version)),
             },
         );
         Ok(CreateOutcome::Pending(id))
@@ -480,6 +483,15 @@ impl Catalog {
             CreatePlan::Replace(old) => Some(old),
             CreatePlan::New => None,
         };
+        let observed = replaced.map(|o| (o, self.objects[&o].version));
+        if observed != pending.expected {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                format!(
+                    "'{display}' changed after the statement was prepared. Retry the statement."
+                ),
+            ));
+        }
         if pending.clone.is_none() {
             let detail = self.objects[&pending.root].detail.clone();
             self.validate_detail(&rs, &detail, replaced)?;
@@ -544,8 +556,17 @@ impl Catalog {
             rows = db.map(pick).unwrap_or_default();
         }
         let valid = object_privileges(kind, external);
+        // 内部ステージの WRITE には READ が先に要る（仕様書 §4.2）。将来の付与でも同じにする。
+        let gets_read: BTreeSet<ObjectId> = rows
+            .iter()
+            .filter(|(k, _)| k.privilege == Privilege::Read)
+            .map(|(k, _)| k.grantee)
+            .collect();
         for (k, fg) in rows {
             if !valid.contains(&k.privilege) {
+                continue;
+            }
+            if k.privilege == Privilege::Write && !gets_read.contains(&k.grantee) {
                 continue;
             }
             let key = GrantKey {
@@ -734,6 +755,7 @@ impl Catalog {
                 root,
                 objects: pairs.iter().map(|(n, _)| *n).collect(),
                 clone: Some(info),
+                expected: replacing.map(|o| (o, self.objects[&o].version)),
             },
         );
         Ok(CreateOutcome::Pending(root))
@@ -1196,7 +1218,7 @@ impl Catalog {
         kind: ObjectKind,
         parent: Option<ObjectId>,
         include_dropped: bool,
-    ) -> Result<Vec<&Object>> {
+    ) -> Result<Vec<Object>> {
         let rs = self.role_set(p)?;
         let roles = rs.all();
         Ok(self
@@ -1213,7 +1235,31 @@ impl Catalog {
                         && self.is_visible_ignoring_state(roles, o.id)
                 }
             })
+            .map(|o| Self::redact(roles, o))
             .collect())
+    }
+
+    /// 利用者に返す形。Secure Viewとsecureな関数の定義と参照先は、所有ロールにだけ見せる（仕様書 §8.3）。
+    pub fn redact(roles: &BTreeSet<ObjectId>, o: &Object) -> Object {
+        let mut out = o.clone();
+        if !roles.contains(&o.owner) {
+            match &mut out.detail {
+                Detail::View {
+                    secure: true,
+                    definition,
+                    referenced,
+                    ..
+                } => {
+                    definition.clear();
+                    referenced.clear();
+                }
+                Detail::Function {
+                    secure: true, body, ..
+                } => body.clear(),
+                _ => {}
+            }
+        }
+        out
     }
 }
 

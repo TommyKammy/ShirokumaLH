@@ -738,6 +738,21 @@ impl Catalog {
             let rs = c.role_set(p)?;
             let s = c.resolve_future_scope(rs.all(), ctx, scope)?;
             let list = c.future_privileges(kind, s, privileges)?;
+            let g0 = c.resolve_role(grantee)?;
+            if kind == ObjectKind::Stage
+                && list.contains(&Privilege::Write)
+                && !list.contains(&Privilege::Read)
+                && !c.future_grants.contains_key(&FutureKey {
+                    scope: s,
+                    kind,
+                    privilege: Privilege::Read,
+                    grantee: g0,
+                })
+            {
+                return Err(invalid(
+                    "WRITE on future stages requires READ on future stages to be granted first.",
+                ));
+            }
             let g = c.resolve_role(grantee)?;
             let grantor = c
                 .basis_role(&rs, |cl| c.can_define_future(cl, s))
@@ -783,6 +798,18 @@ impl Catalog {
                     "revoke future privileges on",
                     &c.qualified_name(s),
                 ));
+            }
+            if kind == ObjectKind::Stage
+                && list.contains(&Privilege::Read)
+                && !list.contains(&Privilege::Write)
+                && c.future_grants.contains_key(&FutureKey {
+                    scope: s,
+                    kind,
+                    privilege: Privilege::Write,
+                    grantee: g,
+                })
+            {
+                return Err(invalid("Revoke WRITE on future stages before READ."));
             }
             for privilege in list {
                 c.future_grants.remove(&FutureKey {

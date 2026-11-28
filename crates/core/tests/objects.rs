@@ -831,3 +831,179 @@ fn undrop_restores_only_the_latest_drop_even_if_an_older_one_is_visible() {
         "古いものを代わりに戻さない"
     );
 }
+
+#[test]
+fn publish_rejects_a_replacement_whose_target_changed() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    let a = g.fx.table(&owner, "SALES.CORE.R", &["A"]);
+    let now = g.fx.now;
+    let op = OperationId(0x0190_0000_0000_7000_8000_0000_0000_0040);
+    let staged = g.fx.id();
+    g.fx.cat
+        .prepare_create(
+            &owner,
+            ctx(),
+            op,
+            staged,
+            NewObject::new(ObjectKind::Table, name("SALES.CORE.R"), table())
+                .mode(CreateMode::OrReplace),
+            now,
+        )
+        .unwrap();
+    // 準備の後に、別の文が同じ名前を置き換えた。
+    let out =
+        g.fx.create_mode(
+            &owner,
+            ObjectKind::Table,
+            "SALES.CORE.R",
+            table(),
+            CreateMode::OrReplace,
+        )
+        .unwrap();
+    let CreateOutcome::Replaced {
+        created: b,
+        replaced,
+    } = out
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!(replaced, a);
+    assert_eq!(
+        code(g.fx.cat.publish(op, now)),
+        ErrorCode::CatalogVersionChanged
+    );
+    assert_eq!(
+        g.fx.cat.lookup(ObjectKind::Table, Some(g.core), &n("R")),
+        Some(b),
+        "新しい方を消さない"
+    );
+    g.fx.cat.abandon(op).unwrap();
+    g.fx.invariants();
+}
+
+#[test]
+fn future_write_on_stages_needs_future_read() {
+    let mut g = governed();
+    let sa = g.fx.admin("SECURITYADMIN");
+    let scope = shirokuma_core::catalog::FutureScope::Schema(name("SALES.CORE"));
+    let err =
+        g.fx.cat
+            .grant_future(
+                &sa,
+                ctx(),
+                &privs(&[Privilege::Write]),
+                ObjectKind::Stage,
+                &scope,
+                &n("ANALYST"),
+                false,
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPrivilege);
+    g.fx.cat
+        .grant_future(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::Read, Privilege::Write]),
+            ObjectKind::Stage,
+            &scope,
+            &n("ANALYST"),
+            false,
+        )
+        .unwrap();
+    let err =
+        g.fx.cat
+            .revoke_future(
+                &sa,
+                ctx(),
+                &privs(&[Privilege::Read]),
+                ObjectKind::Stage,
+                &scope,
+                &n("ANALYST"),
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPrivilege);
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    let stage = g.fx.ok(
+        &owner,
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+        },
+    );
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.can(&analyst, stage, Privilege::Read).unwrap();
+    g.fx.can(&analyst, stage, Privilege::Write).unwrap();
+}
+
+#[test]
+fn listings_hide_secure_view_definitions_from_non_owners() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.ok(
+        &owner,
+        ObjectKind::View,
+        "SALES.CORE.SV",
+        Detail::View {
+            secure: true,
+            definition: "SELECT ID FROM SALES.CORE.ORDERS WHERE REGION = 'JAPAN'".into(),
+            columns: cols(&["ID"]),
+            referenced: vec![g.orders],
+        },
+    );
+    g.fx.grant(
+        &owner,
+        &[Privilege::Select],
+        ObjectKind::View,
+        "SALES.CORE.SV",
+        "ANALYST",
+    )
+    .unwrap();
+    let find = |list: Vec<shirokuma_core::catalog::Object>| {
+        list.into_iter().find(|o| o.name == n("SV")).unwrap()
+    };
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    let seen = find(
+        g.fx.cat
+            .list_visible(&analyst, ObjectKind::View, Some(g.core), false)
+            .unwrap(),
+    );
+    let Detail::View {
+        definition,
+        referenced,
+        ..
+    } = seen.detail
+    else {
+        panic!()
+    };
+    assert!(definition.is_empty() && referenced.is_empty());
+    let seen = find(
+        g.fx.cat
+            .list_visible(&owner, ObjectKind::View, Some(g.core), false)
+            .unwrap(),
+    );
+    let Detail::View { definition, .. } = seen.detail else {
+        panic!()
+    };
+    assert!(definition.contains("JAPAN"));
+    // 通常のビューの定義は隠さない（Secure Viewだけ）。
+    let v = find_name(
+        g.fx.cat
+            .list_visible(&analyst, ObjectKind::View, Some(g.core), false)
+            .unwrap(),
+        "V_ORDERS",
+    );
+    let Detail::View { definition, .. } = v.detail else {
+        panic!()
+    };
+    assert!(!definition.is_empty());
+}
+
+fn find_name(
+    list: Vec<shirokuma_core::catalog::Object>,
+    s: &str,
+) -> shirokuma_core::catalog::Object {
+    list.into_iter().find(|o| o.name == n(s)).unwrap()
+}
