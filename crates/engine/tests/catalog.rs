@@ -1,0 +1,349 @@
+//! Lakekeeper＋SeaweedFS（deploy/native/compose.yaml）に対する結合テスト（段階0の計画03の受け入れ条件）。
+//!
+//! `SHIROKUMA_CATALOG_URI` が設定されていなければ、何もせずに終わる。
+//!
+//! ```bash
+//! docker compose -f deploy/native/compose.yaml up -d --wait
+//! source deploy/native/env.sh
+//! cargo test -p shirokuma-engine --test catalog -- --nocapture
+//! ```
+
+use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::Int64Type;
+use serde_json::json;
+use shirokuma_core::id::{ObjectId, OperationId};
+use shirokuma_engine::error::ErrorCode;
+use shirokuma_engine::physical::{namespace_name, table_name};
+use shirokuma_engine::{Binding, ColumnSpec, Engine, EngineConfig, Evidence, StatementResult};
+
+fn config() -> Option<EngineConfig> {
+    if std::env::var("SHIROKUMA_CATALOG_URI").is_err() {
+        eprintln!("SHIROKUMA_CATALOG_URI is not set; skipping catalog tests");
+        return None;
+    }
+    Some(EngineConfig::from_env().unwrap())
+}
+
+fn fresh_id() -> u128 {
+    uuid::Uuid::now_v7().as_u128()
+}
+
+fn evidence(child: u32) -> Evidence {
+    Evidence {
+        operation: OperationId(fresh_id()),
+        child,
+    }
+}
+
+struct Fixture {
+    engine: Engine,
+    ns: String,
+    table: String,
+}
+
+async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
+    let cfg = config()?;
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let cols: Vec<ColumnSpec> = columns
+        .iter()
+        .map(|(n, t)| ColumnSpec {
+            name: n.to_string(),
+            logical_type: t.to_string(),
+            nullable: true,
+        })
+        .collect();
+    engine
+        .create_table(&ns, &table, &cols, evidence(0))
+        .await
+        .unwrap();
+    Some(Fixture { engine, ns, table })
+}
+
+impl Fixture {
+    fn binding(&self, name: &str) -> Binding {
+        Binding {
+            name: name.to_string(),
+            namespace: self.ns.clone(),
+            table: self.table.clone(),
+            snapshot_id: None,
+            schema_id: None,
+        }
+    }
+
+    async fn run(&self, sql: &str) -> StatementResult {
+        self.engine
+            .execute(sql, &[self.binding("DB.S.T")], Some(evidence(1)))
+            .await
+            .unwrap()
+    }
+}
+
+fn ints(batches: &[RecordBatch], col: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let a = b.column(col).as_primitive::<Int64Type>();
+            (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn create_insert_select_and_read_again_after_restart() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("NAME", "VARCHAR")]).await else {
+        return;
+    };
+    let ins = f
+        .run("INSERT INTO DB.S.T VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .await;
+    assert_eq!(
+        ins.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+    let snapshot = ins.committed_snapshot.unwrap();
+
+    let sel = f.run("SELECT ID, NAME FROM DB.S.T").await;
+    assert_eq!(ints(&sel.batches, 0), vec![1, 2, 3]);
+    assert_eq!(sel.pinned[0].1.snapshot_id, Some(snapshot));
+
+    // コミットのsummaryに証跡が残る（仕様書 §3.6.3）。
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let summary = &table
+        .metadata()
+        .current_snapshot()
+        .unwrap()
+        .summary()
+        .additional_properties;
+    assert!(
+        summary.keys().any(|k| k.starts_with("shirokuma.op.")),
+        "{summary:?}"
+    );
+
+    // 再起動: 新しいエンジン（状態を持たない）から、Iceberg経由で同じ結果を読める。
+    drop(f.engine);
+    let engine = Engine::connect(&config().unwrap()).await.unwrap();
+    let b = Binding {
+        name: "DB.S.T".into(),
+        namespace: f.ns.clone(),
+        table: f.table.clone(),
+        snapshot_id: None,
+        schema_id: None,
+    };
+    let again = engine
+        .execute("SELECT ID FROM DB.S.T", &[b], None)
+        .await
+        .unwrap();
+    assert_eq!(ints(&again.batches, 0), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_statement_reads_the_snapshot_pinned_at_its_start() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    // 文の開始時に固定する。
+    let pinned = f.engine.pin(&f.binding("DB.S.T")).await.unwrap();
+    // 実行の前に、別のコミットが入る。
+    f.run("INSERT INTO DB.S.T VALUES (3)").await;
+    let r = f
+        .engine
+        .execute_with("SELECT ID FROM DB.S.T", &[("DB.S.T".into(), pinned)], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ints(&r.batches, 0),
+        vec![1, 2],
+        "開始時のスナップショットの結果"
+    );
+    // 次の文は新しいスナップショットを読む。
+    assert_eq!(
+        ints(&f.run("SELECT ID FROM DB.S.T").await.batches, 0),
+        vec![1, 2, 3]
+    );
+}
+
+#[tokio::test]
+async fn renaming_a_column_affects_only_statements_started_after_it() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("AMOUNT", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1, 10), (2, 20)").await;
+    let before = f.engine.pin(&f.binding("DB.S.T")).await.unwrap();
+    let old_schema = before.version().schema_id;
+    let snapshot = before.version().snapshot_id;
+
+    // データを書かずに列だけを改名する（スナップショットは変わらない）。
+    let (_, after) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", old_schema, evidence(2))
+        .await
+        .unwrap();
+    assert_eq!(after.snapshot_id, snapshot, "メタデータだけの変更");
+    assert_ne!(after.schema_id, old_schema);
+
+    // 開始済みの文は古い定義で完了する。
+    let r = f
+        .engine
+        .execute_with(
+            "SELECT AMOUNT FROM DB.S.T",
+            &[("DB.S.T".into(), before)],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ints(&r.batches, 0), vec![10, 20]);
+    // 次の文は新しい定義で完了する（古い名前は見つからない）。
+    assert_eq!(
+        ints(&f.run("SELECT TOTAL FROM DB.S.T").await.batches, 0),
+        vec![10, 20]
+    );
+    let err = f
+        .engine
+        .execute("SELECT AMOUNT FROM DB.S.T", &[f.binding("DB.S.T")], None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+
+    // メタデータだけの変更の証跡は、テーブルのプロパティに残る。
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    assert!(
+        table
+            .metadata()
+            .properties()
+            .values()
+            .any(|v| v == "rename-column")
+    );
+
+    // 期待するschema IDが古ければ、改名しない。
+    let err = f
+        .engine
+        .rename_column(&f.ns, &f.table, "TOTAL", "X", old_schema, evidence(3))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+}
+
+#[tokio::test]
+async fn a_lost_create_response_is_recovered_by_name_and_evidence() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let ev = evidence(0);
+    let cols = [ColumnSpec {
+        name: "ID".into(),
+        logical_type: "BIGINT".into(),
+        nullable: true,
+    }];
+    // 最初の応答を落とした（受け取らなかった）とみなす。
+    let _ = engine.create_table(&ns, &table, &cols, ev).await;
+    let found = engine.find_created(&ns, &table, ev).await.unwrap();
+    assert!(
+        found.is_some(),
+        "作成の要求に含めた印でテーブルを見つけられる"
+    );
+    // 別の操作の印では見つからない（取り違えない）。
+    assert!(
+        engine
+            .find_created(&ns, &table, evidence(0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // 作っていない物理名では見つからない。
+    let missing = table_name(ObjectId(fresh_id()));
+    assert!(
+        engine
+            .find_created(&ns, &missing, ev)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_advertises_idempotency_and_replays_a_commit() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let lifetime = f.engine.idempotency_key_lifetime().map(String::from);
+    eprintln!("idempotency-key-lifetime: {lifetime:?}");
+    assert!(
+        lifetime.is_some(),
+        "Lakekeeperは /v1/config で冪等キーを広告する"
+    );
+
+    // 同じ冪等キーでプロパティの更新を2回送り、再送で返る応答の種類を採る（計画05bで使う）。
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let uuid = table.metadata().uuid().to_string();
+    let ev = evidence(5);
+    let requirements = json!([{ "type": "assert-table-uuid", "uuid": uuid }]);
+    let updates = json!([{ "action": "set-properties", "updates": { ev.key(): "probe" } }]);
+    let key = ev.idempotency_key();
+    let first = f
+        .engine
+        .resend_commit(&f.ns, &f.table, requirements.clone(), updates.clone(), &key)
+        .await
+        .unwrap();
+    let second = f
+        .engine
+        .resend_commit(&f.ns, &f.table, requirements.clone(), updates.clone(), &key)
+        .await
+        .unwrap();
+    eprintln!(
+        "idempotent replay: first={} second={}",
+        first.status, second.status
+    );
+    assert!((200..300).contains(&first.status), "{}", first.body);
+    assert!(
+        (200..300).contains(&second.status),
+        "再送は成功として返る: {}",
+        second.body
+    );
+    // 同じキーで違う本文を送ると、拒否されるか、元の結果が返る（どちらかを記録する）。
+    let other = json!([{ "action": "set-properties", "updates": { ev.key(): "different" } }]);
+    let third = f
+        .engine
+        .resend_commit(&f.ns, &f.table, requirements, other, &key)
+        .await
+        .unwrap();
+    eprintln!(
+        "same key, different body: status={} body={}",
+        third.status, third.body
+    );
+    let after = f.engine.load(&f.ns, &f.table).await.unwrap();
+    eprintln!(
+        "property after replay: {:?}",
+        after.metadata().properties().get(&ev.key())
+    );
+}
+
+#[tokio::test]
+async fn result_schema_reflects_the_numeric_rules() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let r = f
+        .run("SELECT ID, SUM(ID) AS S FROM DB.S.T GROUP BY ID ORDER BY ID")
+        .await;
+    let expected = datafusion::arrow::datatypes::DataType::Decimal128(38, 0);
+    assert_eq!(r.schema.field(1).data_type(), &expected, "返すスキーマ");
+    assert_eq!(
+        r.batches[0].schema().field(1).data_type(),
+        &expected,
+        "データ"
+    );
+}

@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "shirokuma-dev",
+      "credentials": [
+        { "accessKey": "shirokuma-dev", "secretKey": "shirokuma-dev-secret" }
+      ],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

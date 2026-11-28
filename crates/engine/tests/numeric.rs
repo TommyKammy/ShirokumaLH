@@ -1,0 +1,151 @@
+//! 数値演算の規則（仕様書 §10.2）の契約テスト。カタログを使わず、メモリ上の表で確かめる。
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, Decimal128Array, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::MemTable;
+use shirokuma_engine::engine::session;
+use shirokuma_engine::error::{EngineError, ErrorCode};
+
+async fn ctx() -> datafusion::prelude::SessionContext {
+    let ctx = session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("N", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX, 7]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    ctx
+}
+
+async fn run(sql: &str) -> Result<Vec<RecordBatch>, EngineError> {
+    let ctx = ctx().await;
+    let df = ctx.sql(sql).await.map_err(EngineError::from)?;
+    df.collect().await.map_err(EngineError::from)
+}
+
+#[tokio::test]
+async fn integer_overflow_is_an_error_not_a_wraparound() {
+    let err = run("SELECT N + 1 FROM T").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    let err = run("SELECT N * 2 FROM T").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    let err = run("SELECT 9223372036854775807 + 1").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
+
+#[tokio::test]
+async fn sum_of_integers_is_decimal_38_0_and_does_not_overflow() {
+    let batches = run("SELECT SUM(N) AS S FROM T").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 0));
+    let v = col
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(v, 2 * i64::MAX as i128 + 7);
+    // 別名なしでも、列名は元の式の名前のまま。
+    let batches = run("SELECT SUM(N) FROM T").await.unwrap();
+    assert_eq!(batches[0].schema().field(0).name(), "sum(T.N)");
+    assert_eq!(
+        batches[0].column(0).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}
+
+#[tokio::test]
+async fn avg_of_integers_and_integer_division_are_decimal_38_6() {
+    let batches = run("SELECT AVG(N) FROM T WHERE N = 7").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        7_000_000
+    );
+
+    let batches = run("SELECT N / 2 AS Q FROM T WHERE N = 7").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        3_500_000
+    );
+
+    let batches = run("SELECT 1 / 3").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        333_333
+    );
+}
+
+#[tokio::test]
+async fn sum_inside_an_expression_keeps_working() {
+    let batches = run("SELECT SUM(N) - SUM(N) + 1 AS X FROM T").await.unwrap();
+    let col = batches[0].column(0);
+    assert!(
+        matches!(col.data_type(), DataType::Decimal128(_, 0)),
+        "{:?}",
+        col.data_type()
+    );
+    assert_eq!(col.len(), 1);
+}
+
+#[tokio::test]
+async fn sum_with_group_by_is_decimal_38_0() {
+    let ctx = ctx().await;
+    let df = ctx
+        .sql("SELECT N, SUM(N) AS S FROM T GROUP BY N ORDER BY N")
+        .await
+        .unwrap();
+    let batches = df.collect().await.unwrap();
+    assert_eq!(
+        batches[0].schema().field(1).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}
+
+#[tokio::test]
+async fn sum_with_group_by_on_a_nullable_column_with_field_ids() {
+    let ctx = session(&[]).unwrap();
+    let field = Field::new("ID", DataType::Int64, true).with_metadata(
+        std::collections::HashMap::from([("PARQUET:field_id".to_string(), "1".to_string())]),
+    );
+    let schema = Arc::new(Schema::new(vec![field]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    let df = ctx
+        .sql("SELECT ID, SUM(ID) AS S FROM T GROUP BY ID ORDER BY ID")
+        .await
+        .unwrap();
+    let batches = df.collect().await.unwrap();
+    assert_eq!(
+        batches[0].schema().field(1).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}

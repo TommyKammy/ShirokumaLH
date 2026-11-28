@@ -1,6 +1,6 @@
 # 段階0の計画01のCI。
 # Cloudflare上の本番測定はCIでは回さない（docs/measurements/README.md）。
-# ネイティブ版の結合テスト（docker compose）は計画03、wrangler devでの確認は計画06bで加える。
+# ネイティブ版の結合テスト（docker compose）は計画03で加えた。wrangler devでの確認は計画06bで加える。
 name: CI
 
 on:
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust（fmt・clippy・テスト・ゼロ依存）
+    name: Rust（fmt・clippy・テスト・ゼロ依存・ネイティブ版の結合）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,8 +30,16 @@ jobs:
         run: scripts/check-zero-deps.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # 計画03: Lakekeeper・SeaweedFS・PostgreSQLを立ち上げ、エンジンとサーバーの結合テストも流す。
+      - name: ネイティブ版の依存（docker compose）
+        run: docker compose -f deploy/native/compose.yaml up -d --wait
       - name: テスト
-        run: cargo test --workspace
+        run: |
+          source deploy/native/env.sh
+          cargo test --workspace
+      - name: 依存のログ（失敗時）
+        if: failure()
+        run: docker compose -f deploy/native/compose.yaml logs --no-color | tail -200
 
   wasm:
     name: wasm32のビルドとテスト（core・application）

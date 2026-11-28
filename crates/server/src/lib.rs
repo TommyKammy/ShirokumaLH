@@ -1,0 +1,220 @@
+//! ネイティブ版のエンジンサーバー（段階0の計画03）。
+//!
+//! 制御プレーン（計画07・09）から、文と「論理名 → 物理名」の束縛を受け取って実行し、結果をArrow IPCの
+//! ストリーム（`application/vnd.apache.arrow.stream`）で返す。エンジンは論理名の正本を持たない。
+//!
+//! | メソッドとパス | 内容 |
+//! |---|---|
+//! | `GET /healthz` | 生存確認 |
+//! | `GET /v1/catalog` | カタログの設定（冪等キーの有効期間） |
+//! | `POST /v1/tables` | 空のテーブルを作る（作成の要求に証跡を含める） |
+//! | `GET /v1/tables/{namespace}/{table}` | 現在の版 |
+//! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
+//! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned` |
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use datafusion::arrow::ipc::writer::StreamWriter;
+use serde::Deserialize;
+use serde_json::json;
+use shirokuma_core::ErrorCode;
+use shirokuma_core::id::OperationId;
+use shirokuma_engine::{Binding, ColumnSpec, Engine, EngineError, Evidence, StatementResult};
+
+pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+
+/// エラーの応答（仕様書 §10.3 の `{ code, sqlstate, message, query_id }`）。
+pub struct ApiError(pub EngineError);
+
+impl From<EngineError> for ApiError {
+    fn from(e: EngineError) -> Self {
+        ApiError(e)
+    }
+}
+
+/// HTTPステータスとの対応は、計画11で crates/contracts に移す。
+fn status_of(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::SyntaxError
+        | ErrorCode::NumericValueOutOfRange
+        | ErrorCode::InvalidParameterValue => StatusCode::BAD_REQUEST,
+        ErrorCode::ObjectNotFound => StatusCode::NOT_FOUND,
+        ErrorCode::ObjectAlreadyExists
+        | ErrorCode::CommitConflict
+        | ErrorCode::CatalogVersionChanged
+        | ErrorCode::OperationIdConflict => StatusCode::CONFLICT,
+        ErrorCode::InsufficientPrivileges => StatusCode::FORBIDDEN,
+        ErrorCode::PolicyViolation => StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::FeatureNotSupported => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "code": self.0.code.as_str(),
+            "sqlstate": self.0.code.sqlstate(),
+            "message": self.0.message,
+            "query_id": null,
+        });
+        (status_of(self.0.code), Json(body)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn parse_operation(s: &str) -> ApiResult<OperationId> {
+    uuid::Uuid::parse_str(s)
+        .map(|u| OperationId(u.as_u128()))
+        .map_err(|_| {
+            ApiError(EngineError::new(
+                ErrorCode::SyntaxError,
+                format!("invalid operation_id: {s}"),
+            ))
+        })
+}
+
+#[derive(Deserialize)]
+struct CreateTable {
+    namespace: String,
+    table: String,
+    columns: Vec<ColumnSpec>,
+    operation_id: String,
+    #[serde(default)]
+    child_id: u32,
+}
+
+#[derive(Deserialize)]
+struct RenameColumn {
+    from: String,
+    to: String,
+    expected_schema_id: i32,
+    operation_id: String,
+    #[serde(default)]
+    child_id: u32,
+}
+
+#[derive(Deserialize)]
+struct ExecuteStatement {
+    sql: String,
+    #[serde(default)]
+    bindings: Vec<Binding>,
+    /// 書き込みの文では必須（証跡に使う）。
+    #[serde(default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    child_id: u32,
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn catalog_info(State(engine): State<Arc<Engine>>) -> Json<serde_json::Value> {
+    Json(json!({ "idempotency_key_lifetime": engine.idempotency_key_lifetime() }))
+}
+
+async fn create_table(
+    State(engine): State<Arc<Engine>>,
+    Json(req): Json<CreateTable>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation_id)?,
+        child: req.child_id,
+    };
+    let version = engine
+        .create_table(&req.namespace, &req.table, &req.columns, evidence)
+        .await?;
+    Ok((StatusCode::CREATED, Json(version)).into_response())
+}
+
+async fn table_version(
+    State(engine): State<Arc<Engine>>,
+    Path((namespace, table)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    Ok(Json(engine.current_version(&namespace, &table).await?).into_response())
+}
+
+async fn rename_column(
+    State(engine): State<Arc<Engine>>,
+    Path((namespace, table)): Path<(String, String)>,
+    Json(req): Json<RenameColumn>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation_id)?,
+        child: req.child_id,
+    };
+    let (_, version) = engine
+        .rename_column(
+            &namespace,
+            &table,
+            &req.from,
+            &req.to,
+            req.expected_schema_id,
+            evidence,
+        )
+        .await?;
+    Ok(Json(version).into_response())
+}
+
+/// 結果をArrow IPCのストリームにする。
+pub fn to_ipc(result: &StatementResult) -> Result<Vec<u8>, EngineError> {
+    let mut buf = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut buf, &result.schema)?;
+        for b in &result.batches {
+            writer.write(b)?;
+        }
+        writer.finish()?;
+    }
+    Ok(buf)
+}
+
+async fn execute(
+    State(engine): State<Arc<Engine>>,
+    Json(req): Json<ExecuteStatement>,
+) -> ApiResult<Response> {
+    let evidence = match &req.operation_id {
+        Some(op) => Some(Evidence {
+            operation: parse_operation(op)?,
+            child: req.child_id,
+        }),
+        None => None,
+    };
+    let result = engine.execute(&req.sql, &req.bindings, evidence).await?;
+    let body = to_ipc(&result)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
+    let pinned: Vec<_> = result
+        .pinned
+        .iter()
+        .map(|(name, v)| json!({ "name": name, "version": v }))
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&serde_json::Value::Array(pinned).to_string()) {
+        headers.insert("x-shirokuma-pinned", v);
+    }
+    if let Some(s) = result.committed_snapshot {
+        headers.insert("x-shirokuma-committed-snapshot", HeaderValue::from(s));
+    }
+    Ok((StatusCode::OK, headers, body).into_response())
+}
+
+pub fn router(engine: Arc<Engine>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/catalog", get(catalog_info))
+        .route("/v1/tables", post(create_table))
+        .route("/v1/tables/{namespace}/{table}", get(table_version))
+        .route(
+            "/v1/tables/{namespace}/{table}/rename-column",
+            post(rename_column),
+        )
+        .route("/v1/statements", post(execute))
+        .with_state(engine)
+}
