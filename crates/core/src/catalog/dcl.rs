@@ -297,8 +297,30 @@ impl Catalog {
                 ));
             }
             c.role_edges.remove(&(grantee, r));
+            c.check_stage_read_prerequisite(None)?;
             Ok(())
         })
+    }
+
+    /// 内部ステージの `WRITE` を持つロールが `READ` も持つことを確かめる（仕様書 §4.2）。
+    /// `target` を指定すればそのステージだけ、`None` ならすべての内部ステージを見る。
+    fn check_stage_read_prerequisite(&self, target: Option<GrantTarget>) -> Result<()> {
+        let writers: Vec<(GrantTarget, ObjectId)> = self
+            .grants
+            .keys()
+            .filter(|k| k.privilege == Privilege::Write)
+            .filter(|k| target.is_none_or(|t| t == k.target))
+            .map(|k| (k.target, k.grantee))
+            .collect();
+        for (t, role) in writers {
+            if !self.holds(&self.role_closure([role]), t, Privilege::Read) {
+                return Err(invalid(format!(
+                    "This would leave WRITE on stage '{}' without READ. Revoke WRITE first.",
+                    self.target_display(t)
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `DROP ROLE r`（仕様書 §4.3の10）。`r` が所有していたもの（削除済みを含む）の所有権と、
@@ -373,7 +395,7 @@ impl Catalog {
             }
             c.remove_object_fully(r);
         }
-        Ok(())
+        c.check_stage_read_prerequisite(None)
     }
 
     // ---- 権限の付与 ----
@@ -665,6 +687,7 @@ impl Catalog {
                     }
                 }
             }
+            c.check_stage_read_prerequisite(Some(t))?;
             Ok(())
         })
     }

@@ -1007,3 +1007,74 @@ fn find_name(
 ) -> shirokuma_core::catalog::Object {
     list.into_iter().find(|o| o.name == n(s)).unwrap()
 }
+
+#[test]
+fn revoking_read_cannot_leave_write_on_a_stage() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.ok(
+        &owner,
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+        },
+    );
+    g.fx.grant(
+        &owner,
+        &[Privilege::Read, Privilege::Write],
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        "ANALYST",
+    )
+    .unwrap();
+    let revoke = |fx: &mut Fx, list: &[Privilege]| {
+        let owner = fx.p("OWNER", "OWNER_ROLE");
+        fx.cat.revoke(
+            &owner,
+            ctx(),
+            &privs(list),
+            &on(ObjectKind::Stage, "SALES.CORE.ST"),
+            &n("ANALYST"),
+            false,
+            false,
+        )
+    };
+    assert_eq!(
+        code(revoke(&mut g.fx, &[Privilege::Read])),
+        ErrorCode::InvalidPrivilege
+    );
+    // READ を別の経路（継承するロール）で持っていれば取り消せる。
+    g.fx.role_new("READERS");
+    g.fx.grant(
+        &owner,
+        &[Privilege::Read],
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        "READERS",
+    )
+    .unwrap();
+    g.fx.grant_role("READERS", "ANALYST");
+    revoke(&mut g.fx, &[Privilege::Read]).unwrap();
+    // その継承を外すと READ がなくなるので拒否する。
+    let sa = g.fx.admin("SECURITYADMIN");
+    let err =
+        g.fx.cat
+            .revoke_role(
+                &sa,
+                &n("READERS"),
+                &shirokuma_core::catalog::GranteeName::Role(n("ANALYST")),
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPrivilege);
+    // WRITE と一緒なら取り消せる。
+    revoke(&mut g.fx, &[Privilege::Write]).unwrap();
+    g.fx.cat
+        .revoke_role(
+            &sa,
+            &n("READERS"),
+            &shirokuma_core::catalog::GranteeName::Role(n("ANALYST")),
+        )
+        .unwrap();
+}
