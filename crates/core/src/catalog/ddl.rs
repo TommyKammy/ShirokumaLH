@@ -805,14 +805,27 @@ impl Catalog {
                     .grants_on(GrantTarget::Object(*src))
                     .map(|(k, v)| (*k, *v))
                     .collect();
+                let new_owner = self.objects[new].owner;
                 for (k, v) in rows {
-                    self.grants.insert(
-                        GrantKey {
+                    // 複製元で所有を根拠にしていた付与が、複製先の所有のもとで根拠を失うなら、
+                    // 付与者を複製先の所有ロールに付け替える（所有権の移転と同じ。後の RESTRICT・CASCADE を保つ）。
+                    let closure = self.role_closure([k.grantor]);
+                    let grantor = if self.root_authority(&closure, GrantTarget::Object(*src))
+                        && !self.root_authority(&closure, GrantTarget::Object(*new))
+                    {
+                        new_owner
+                    } else {
+                        k.grantor
+                    };
+                    let entry = self
+                        .grants
+                        .entry(GrantKey {
                             target: GrantTarget::Object(*new),
+                            grantor,
                             ..k
-                        },
-                        v,
-                    );
+                        })
+                        .or_insert(false);
+                    *entry |= v;
                 }
             }
             let inherited: Vec<(AssignmentKey, super::PolicyAssignment)> = self

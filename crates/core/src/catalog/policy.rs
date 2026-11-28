@@ -349,9 +349,15 @@ impl Catalog {
             let rs = c.role_set(p)?;
             let pol = c.resolve_visible(rs.all(), kind, ctx, policy)?;
             c.check_privilege_with(&rs, pol, Privilege::Ownership)?;
+            // 参照先は、ポリシーの所有ロールで読めなければならない（作成時と同じ。評価は所有ロールで行う。仕様書 §4.3の12）。
+            let owner_roles = c.role_closure([c.objects[&pol].owner]);
             for t in &referenced_tables {
-                if !c.is_visible(rs.all(), *t) {
-                    return Err(Error::not_found(&c.qualified_name(*t)));
+                let name = c.qualified_name(*t);
+                if !c.is_visible(rs.all(), *t) || !c.is_visible(&owner_roles, *t) {
+                    return Err(Error::not_found(&name));
+                }
+                if !c.holds(&owner_roles, GrantTarget::Object(*t), Privilege::Select) {
+                    return Err(Error::insufficient("select", &name));
                 }
             }
             let targets: Vec<ObjectId> = c

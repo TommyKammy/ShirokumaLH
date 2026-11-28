@@ -514,7 +514,7 @@ impl Catalog {
 
     /// 付与の根拠を自分で持つか（所有、`MANAGE GRANTS`、管理アクセススキーマの所有）。
     /// `WITH GRANT OPTION` による根拠は含めない。
-    fn root_authority(&self, roles: &BTreeSet<ObjectId>, target: GrantTarget) -> bool {
+    pub(crate) fn root_authority(&self, roles: &BTreeSet<ObjectId>, target: GrantTarget) -> bool {
         self.can_revoke_any(roles, target)
     }
 
@@ -628,11 +628,18 @@ impl Catalog {
                         c.grants.remove(k);
                     }
                 }
+                // 再付与分: 取り消しで新たに根拠を失った付与と、取り消したロールから受け継いだ根拠のない付与。
+                // 後者を含めるので、所有者の変わる操作で取り消しの前から根拠なしに見えていた付与も取りこぼさない。
+                let mut lost: BTreeSet<ObjectId> = BTreeSet::new();
+                lost.insert(g);
                 loop {
                     let dependents: Vec<GrantKey> = c
                         .orphaned(t, privilege)
-                        .difference(&before)
-                        .copied()
+                        .into_iter()
+                        .filter(|k| {
+                            !before.contains(k)
+                                || c.role_closure([k.grantor]).iter().any(|r| lost.contains(r))
+                        })
                         .collect();
                     if dependents.is_empty() {
                         break;
@@ -654,6 +661,7 @@ impl Catalog {
                     }
                     for k in dependents {
                         c.grants.remove(&k);
+                        lost.insert(k.grantee);
                     }
                 }
             }

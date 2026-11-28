@@ -1906,3 +1906,199 @@ fn rule_14_account_level_apply_is_enough_to_name_the_policy() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::ObjectNotFound);
 }
+
+#[test]
+fn rule_07_clone_with_copy_grants_keeps_the_chain_under_the_new_owner() {
+    let mut g = governed();
+    g.fx.role_new("NEW_OWNER");
+    g.fx.grant_role("NEW_OWNER", "SYSADMIN");
+    g.fx.user_new("NEW_OWNER_U", &["NEW_OWNER"]);
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    for (kind, s) in [
+        (ObjectKind::Database, "SALES"),
+        (ObjectKind::Schema, "SALES.CORE"),
+    ] {
+        g.fx.grant(&owner, &[Privilege::Usage], kind, s, "NEW_OWNER")
+            .unwrap();
+    }
+    g.fx.grant(
+        &owner,
+        &[Privilege::CreateTable],
+        ObjectKind::Schema,
+        "SALES.CORE",
+        "NEW_OWNER",
+    )
+    .unwrap();
+    g.fx.grant(
+        &owner,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "NEW_OWNER",
+    )
+    .unwrap();
+    g.fx.cat
+        .grant(
+            &owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("ANALYST"),
+            true,
+        )
+        .unwrap();
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.grant(
+        &analyst,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "RESTRICTED",
+    )
+    .unwrap();
+    let new_owner = g.fx.p("NEW_OWNER_U", "NEW_OWNER");
+    let mut spec = Fx::clone_spec(
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "SALES.CORE.ORDERS_COPY",
+    );
+    spec.copy_grants = true;
+    let mut ids = Ids(95_000);
+    let now = g.fx.now;
+    let CreateOutcome::Created(copy) =
+        g.fx.cat
+            .clone_object(&new_owner, ctx(), None, &spec, &mut ids, now)
+            .unwrap()
+    else {
+        panic!()
+    };
+    let revoke = |fx: &mut Fx, cascade: bool| {
+        fx.cat.revoke(
+            &new_owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS_COPY"),
+            &n("ANALYST"),
+            false,
+            cascade,
+        )
+    };
+    assert_eq!(
+        code(revoke(&mut g.fx, false)),
+        ErrorCode::DependentGrantsExist
+    );
+    revoke(&mut g.fx, true).unwrap();
+    let restricted = g.fx.p("RESTRICTED_U", "RESTRICTED");
+    assert_eq!(
+        code(g.fx.can(&restricted, copy, Privilege::Select)),
+        ErrorCode::ObjectNotFound
+    );
+    // 元のテーブルの付与はそのまま。
+    g.fx.can(&restricted, g.orders, Privilege::Select).unwrap();
+}
+
+#[test]
+fn rule_12_new_policy_body_references_must_be_readable_by_the_policy_owner() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.grant(
+        &owner,
+        &[Privilege::CreateTable, Privilege::CreateRowAccessPolicy],
+        ObjectKind::Schema,
+        "SALES.CORE",
+        "ANALYST",
+    )
+    .unwrap();
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.ok(
+        &analyst,
+        ObjectKind::RowAccessPolicy,
+        "SALES.CORE.CONST",
+        Detail::RowAccessPolicy(Fx::policy_detail("TRUE", vec![])),
+    );
+    // ANALYSTはORDERSにINSERTだけを持つ状態にする。
+    g.fx.cat
+        .revoke(
+            &owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("ANALYST"),
+            false,
+            false,
+        )
+        .unwrap();
+    g.fx.grant(
+        &owner,
+        &[Privilege::Insert],
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "ANALYST",
+    )
+    .unwrap();
+    let err =
+        g.fx.cat
+            .set_policy_body(
+                &analyst,
+                ctx(),
+                ObjectKind::RowAccessPolicy,
+                &name("SALES.CORE.CONST"),
+                "EXISTS (SELECT 1 FROM SALES.CORE.ORDERS)".into(),
+                vec![g.orders],
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InsufficientPrivileges);
+}
+
+#[test]
+fn rule_06_grant_option_revoke_with_cascade_reaches_onward_grants() {
+    // MANAGE GRANTS が、所有者の付与した WITH GRANT OPTION だけを CASCADE で取り消すと、MID からの再付与分も消える。
+    let mut g = governed();
+    g.fx.role_new("MID");
+    g.fx.grant_role("MID", "SYSADMIN");
+    g.fx.user_new("MID_U", &["MID"]);
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    for (kind, s) in [
+        (ObjectKind::Database, "SALES"),
+        (ObjectKind::Schema, "SALES.CORE"),
+    ] {
+        g.fx.grant(&owner, &[Privilege::Usage], kind, s, "MID")
+            .unwrap();
+    }
+    g.fx.cat
+        .grant(
+            &owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("MID"),
+            true,
+        )
+        .unwrap();
+    let mid = g.fx.p("MID_U", "MID");
+    g.fx.grant(
+        &mid,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "RESTRICTED",
+    )
+    .unwrap();
+    let sa = g.fx.admin("SECURITYADMIN");
+    g.fx.cat
+        .revoke(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("MID"),
+            true,
+            true,
+        )
+        .unwrap();
+    let restricted = g.fx.p("RESTRICTED_U", "RESTRICTED");
+    assert_eq!(
+        code(g.fx.can(&restricted, g.orders, Privilege::Select)),
+        ErrorCode::ObjectNotFound
+    );
+}
