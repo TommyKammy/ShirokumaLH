@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ロールとユーザー — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#f3e3d3;color:#7a4410;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn.pri{background:#4f5bd5;border-color:#4f5bd5;color:#fff}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-green{background:#e6f4ec;color:#17643d}.b-amber{background:#fdf1dc;color:#8a4b00}.b-blue{background:#eceefc;color:#3640a8}
+.muted{color:#6b6b66}
+.kw{color:#4049c0;font-weight:500}
+.card{background:#fff;border:1px solid #e6e6e3;border-radius:10px}
+.sec{font-size:12px;font-weight:600;margin:0}
+.role{display:flex;align-items:center;gap:6px;min-height:32px;padding:0 8px;border-radius:6px;color:#1a1a19;text-decoration:none;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.role:hover{background:#f0f0ee}
+.role.sel{background:#eceefc;color:#2a338f}
+.tab{height:38px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;font:inherit;font-size:13px;color:#6b6b66;cursor:pointer}
+.tab.on{border-bottom-color:#1a1a19;color:#1a1a19;font-weight:500}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a href="worksheet.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5h16v14H4z"></path><path d="M8 9l3 3-3 3M13 15h3"></path></svg>ワークシート</a>
+        <a href="query-history-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>クエリ履歴</a>
+        <a href="table-detail.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path></svg>データ</a>
+      </div>
+    </div>
+    <div>
+      <div class="navh">管理</div>
+      <div class="nav">
+        <a href="warehouses.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1"></rect><rect x="4" y="14" width="16" height="6" rx="1"></rect><path d="M8 7h.01M8 17h.01"></path></svg>ウェアハウス</a>
+        <a class="on" href="roles-and-users.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3.5"></circle><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M16 4.5a3.5 3.5 0 010 7M18 14c1.8.8 3 2.6 3 6"></path></svg>ロールとユーザー</a>
+        <a href="policies.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"></path></svg>ポリシー</a>
+        <a href="audit-log-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"></path><path d="M9 12h7M9 16h7M9 8h3"></path></svg>監査ログ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">SZ</span><div><div style="font-size:12.5px; font-weight:500">鈴木 一郎</div><div class="muted" style="font-size:11px">admin@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <h1 style="font-size:15px; font-weight:600; margin:0">ロールとユーザー</h1>
+      <nav style="display:flex; gap:4px; margin-left:12px" aria-label="表示の切り替え">
+        <a class="tab on" href="roles-and-users.html" aria-current="page" style="text-decoration:none; display:inline-flex; align-items:center">ロール</a>
+        <a class="tab" href="users.html" style="text-decoration:none; display:inline-flex; align-items:center">ユーザー</a>
+      </nav>
+      <span style="flex:1"></span>
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>SECURITYADMIN</button>
+      <button class="btn pri" type="button">＋ ロールを作成</button>
+    </header>
+
+    <div style="display:flex; flex-wrap:wrap; gap:20px; padding:20px 24px; align-items:flex-start">
+      <!-- ロール階層 -->
+      <section class="card" style="flex:1 1 260px; max-width:300px; padding:12px" aria-label="ロールの階層">
+        <p class="sec" style="padding:4px 8px 8px">ロールの階層</p>
+        <a class="role" href="#">ACCOUNTADMIN<span class="badge" style="margin-left:auto">システム</span></a>
+        <a class="role" href="#" style="padding-left:24px">SECURITYADMIN<span class="badge" style="margin-left:auto">システム</span></a>
+        <a class="role" href="#" style="padding-left:40px">USERADMIN<span class="badge" style="margin-left:auto">システム</span></a>
+        <a class="role" href="#" style="padding-left:24px">SYSADMIN<span class="badge" style="margin-left:auto">システム</span></a>
+        <a class="role" href="#" style="padding-left:40px">SALES_ADMIN</a>
+        <a class="role sel" href="#" style="padding-left:56px" aria-current="true">ANALYST</a>
+        <a class="role" href="#" style="padding-left:40px">ETL_ROLE</a>
+        <div style="border-top:1px solid #f0f0ee; margin:8px 0"></div>
+        <a class="role" href="#">TEMP_RESEARCH<span class="badge b-amber" style="margin-left:auto">階層外</span></a>
+        <p class="muted" style="font-size:11.5px; margin:4px 8px 8px; line-height:1.5">SYSADMIN の下に付いていないロールです。所有するオブジェクトはACCOUNTADMINからも見えません。</p>
+        <div style="border-top:1px solid #f0f0ee; margin:8px 0"></div>
+        <a class="role" href="#">PUBLIC<span class="badge" style="margin-left:auto">全員</span></a>
+      </section>
+
+      <!-- 選択したロール -->
+      <section style="flex:999 1 560px; min-width:0; display:flex; flex-direction:column; gap:16px">
+        <div class="card" style="padding:16px; display:flex; gap:24px; flex-wrap:wrap; align-items:center">
+          <div style="flex:1; min-width:240px">
+            <h2 class="mono" style="font-size:16px; margin:0">ANALYST</h2>
+            <p class="muted" style="margin:6px 0 0; font-size:12.5px">所有者 USERADMIN · 親ロール SALES_ADMIN · 付与されたユーザー 2人</p>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap">
+            <button class="btn" type="button">ロールを付与</button>
+            <button class="btn pri" type="button">権限を付与</button>
+          </div>
+        </div>
+
+        <div class="card" style="overflow-x:auto">
+          <div style="display:flex; align-items:center; padding:12px 16px"><p class="sec">権限（SHOW GRANTS TO ROLE ANALYST）</p><span style="flex:1"></span><label class="muted" style="font-size:12px; display:flex; gap:6px; align-items:center"><input type="checkbox"> 継承した権限も表示</label></div>
+          <table class="tbl">
+            <thead><tr><th>権限</th><th>種類</th><th>オブジェクト</th><th>GRANT OPTION</th><th>付与者</th><th></th></tr></thead>
+            <tbody>
+              
+                <tr><td class="mono">USAGE</td><td class="muted">ウェアハウス</td><td class="mono">ANALYST_WH</td><td class="muted">—</td><td class="muted">SYSADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+                <tr><td class="mono">USAGE</td><td class="muted">データベース</td><td class="mono">ANALYTICS</td><td class="muted">—</td><td class="muted">SYSADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+                <tr><td class="mono">USAGE</td><td class="muted">スキーマ</td><td class="mono">ANALYTICS.SALES</td><td class="muted">—</td><td class="muted">SALES_ADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+                <tr><td class="mono">SELECT</td><td class="muted">テーブル</td><td class="mono">ANALYTICS.SALES.CUSTOMERS</td><td class="muted">—</td><td class="muted">SALES_ADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+                <tr><td class="mono">SELECT</td><td class="muted">テーブル</td><td class="mono">ANALYTICS.SALES.ORDERS</td><td class="muted">—</td><td class="muted">SALES_ADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+                <tr><td class="mono">SELECT</td><td class="muted">ビュー</td><td class="mono">ANALYTICS.SALES.V_REGION_SALES</td><td class="muted">—</td><td class="muted">SALES_ADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card" style="overflow-x:auto">
+          <div style="padding:12px 16px"><p class="sec">将来の付与（FUTURE GRANTS）</p></div>
+          <table class="tbl">
+            <thead><tr><th>権限</th><th>対象</th><th>範囲</th><th></th></tr></thead>
+            <tbody>
+              <tr><td class="mono">SELECT</td><td class="muted">今後作られるテーブル</td><td class="mono">スキーマ ANALYTICS.SALES</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+              <tr><td class="mono">SELECT</td><td class="muted">今後作られるビュー</td><td class="mono">スキーマ ANALYTICS.SALES</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">取り消す</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card" style="overflow-x:auto">
+          <div style="padding:12px 16px"><p class="sec">付与されたユーザー</p></div>
+          <table class="tbl">
+            <thead><tr><th>ユーザー</th><th>既定のロール</th><th>既定のウェアハウス</th><th>状態</th><th></th></tr></thead>
+            <tbody>
+              <tr><td>山田 花子 <span class="muted">yamada@example.com</span></td><td class="mono">ANALYST</td><td class="mono">ANALYST_WH</td><td><span class="badge b-green">有効</span></td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">外す</button></td></tr>
+              <tr><td>佐藤 大輔 <span class="muted">sato@example.com</span></td><td class="mono">ANALYST</td><td class="mono">ANALYST_WH</td><td><span class="badge b-green">有効</span></td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">外す</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div>
+          <p class="sec" style="margin-bottom:6px">「権限を付与」で実行されるSQLの例</p>
+          <div class="mono" style="background:#fafaf9; border:1px solid #ececea; border-radius:8px; padding:12px; white-space:pre; line-height:1.6; overflow-x:auto"><span class="kw">GRANT SELECT ON FUTURE TABLES IN SCHEMA</span> ANALYTICS.SALES <span class="kw">TO ROLE</span> ANALYST;</div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

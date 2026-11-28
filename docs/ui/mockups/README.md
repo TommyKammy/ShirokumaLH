@@ -1,0 +1,97 @@
+# UIモックアップ
+
+2026-11-28に採用したワークベンチのUIモックアップ。ワークベンチ（`apps/web`）は、[段階1](../../plans/stage-1.md)の計画1A-07と1B-09で、この画面のとおりに実装する。
+
+ブラウザで [index.html](index.html) を開くと、13画面と、ユーザー画面の別の状態（外部IDの直接入力）の一覧が表示される。13画面すべて採用済み（最初の7画面と、レビューを受けて追加した6画面。どちらも2026-11-28に採用）。各画面は単独で開けるHTMLで、ビルドは要らない（フォントだけGoogle Fontsから読み込む）。サイドバーのメニューから画面同士を行き来できる。
+
+| ファイル | 画面 | 対象 |
+|---|---|---|
+| [worksheet.html](worksheet.html) | ワークシート | 利用者 |
+| [query-history.html](query-history.html) | クエリ履歴 | 利用者 |
+| [table-detail.html](table-detail.html) | テーブル詳細 | 利用者 |
+| [warehouses.html](warehouses.html) | ウェアハウス | 管理者 |
+| [roles-and-users.html](roles-and-users.html) | ロールとユーザー | 管理者 |
+| [policies.html](policies.html) | ポリシー | 管理者 |
+| [audit-log.html](audit-log.html) | 監査ログ | 管理者 |
+| [login.html](login.html) | ログインと最初の管理者のセットアップ | 全員 |
+| [query-history-empty.html](query-history-empty.html) | クエリ履歴（照会前） | 利用者 |
+| [upload.html](upload.html) | ファイルの取り込み | 利用者 |
+| [errors.html](errors.html) | エラーの表示（5つの例） | 利用者 |
+| [users.html](users.html) | ユーザー（作成と外部IDのひも付け） | 管理者 |
+| [users-direct.html](users-direct.html) | ユーザー（外部IDを直接入力して作成） | 管理者 |
+| [audit-log-empty.html](audit-log-empty.html) | 監査ログ（照会前） | 管理者 |
+
+どの画面もスタイルを各ファイルに持ち、ほかのファイルに依存しない。
+
+## 画面の原則
+
+- 設計書（[ADR-0001](../../adr/0001-platform-and-dependencies.md)、[Snowflake互換仕様](../../spec/snowflake-compat.md)）にある機能だけを載せる。
+- 管理操作の画面には、実行されるSQLを表示する。ワークベンチは独自の管理APIを持たず、SQL文を送るクライアントにする（仕様書 §1の1）。
+- オブジェクトの閲覧は `SHOW`／`DESCRIBE` だけで行い、ウェアハウスを起こさない。クエリ履歴・監査ログ・過去の時点のデータは、利用者が明示的に実行したときだけウェアハウスで照会する（仕様書 §1の6）。サイドバーの「クエリ履歴」「監査ログ」は照会前の画面（`*-empty.html`）を開き、「照会する」を押すと照会した後の画面に移る。
+- 管理メニューは、現在の有効なロールが管理の権限を持つときに、その権限で使える項目だけを表示する（システムロールに限らない）。
+- ポリシーの内側の情報（スキャンした行数など）は、ポリシーの所有者以外に表示しない（仕様書 §8.5）。
+- 見た目はモダンでクリーンな方向（Inter・Noto Sans JP、中間色の背景、アクセントは藍色 `#4F5BD5` の1色）。
+
+## 画面の操作とSQLの対応
+
+ワークベンチの操作は、すべてこの表のSQLを発行して行う。表にない操作は実装しない。WHは、ウェアハウスを起こすかどうか。
+
+| 画面 | 操作 | 発行するSQL | 必要な権限 | 段階 | WH |
+|---|---|---|---|---|---|
+| ワークシート | コンテキストの切り替え | `USE ROLE`／`USE SECONDARY ROLES`／`USE WAREHOUSE`／`USE DATABASE`／`USE SCHEMA` | ロールの付与、各 `USAGE` | 0〜1A | 起こさない |
+| ワークシート | オブジェクトブラウザ | `SHOW DATABASES`／`SHOW SCHEMAS`／`SHOW TABLES`／`SHOW VIEWS` | 見える権限のあるものだけ | 0 | 起こさない |
+| ワークシート | 実行 | 利用者が書いたSQL | 文による | 0〜 | 文による |
+| クエリ履歴 | 一覧の照会（明示的な実行） | `INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER()` | 本人のもの | 1A | 起こす |
+| クエリ履歴 | プラン | 実行時に保存したプランを表示する（現在の定義で `EXPLAIN` し直すのではない）。可視性の規則（仕様書 §8.5）を当てる | 本人、または監視者・所有者 | 1A | 起こす（履歴の照会と同じ） |
+| クエリ履歴 | 中断 | `SYSTEM$CANCEL_QUERY` | 本人、またはウェアハウスの `OPERATE` | 1A | 起こさない |
+| クエリ履歴 | 結果を開く・プロファイル | `RESULT_SCAN`／`GET_QUERY_OPERATOR_STATS` | 本人（読むたびに再認可） | 1B | 起こす |
+| テーブル詳細 | 列・ポリシー・権限 | `DESCRIBE TABLE`／`SHOW GRANTS ON TABLE` | いずれかの権限 | 0 | 起こさない |
+| テーブル詳細 | Time Travel（明示的な実行） | Time Travelの変更一覧を返す文（仕様書に追加が必要） | `SELECT` | 1B | 未定 |
+| テーブル詳細 | CLONE・DROP・DDLの表示 | `CREATE TABLE ... CLONE`／`DROP TABLE`／`GET_DDL` | 仕様書 §9.6 | 1A〜1B | `GET_DDL` は起こす |
+| ウェアハウス | 一覧と状態 | `SHOW WAREHOUSES` | いずれかの権限 | 0 | 起こさない |
+| ウェアハウス | 作成 | `CREATE WAREHOUSE` | `CREATE WAREHOUSE` | 0 | 起こさない（`INITIALLY_SUSPENDED` でなければ作成後に起動する） |
+| ウェアハウス | 実行中のクエリ | 実行中のクエリを返す文（仕様書に追加が必要） | `MONITOR` | 1A | 起こさない予定 |
+| ウェアハウス | 設定の変更・停止・中断 | `ALTER WAREHOUSE ... SET`／`SUSPEND`／`ABORT ALL QUERIES` | `MODIFY`／`OPERATE` | 1A | 起こさない |
+| ロールとユーザー | 階層・権限・将来の付与 | `SHOW ROLES`／`SHOW GRANTS TO ROLE`／`SHOW FUTURE GRANTS IN SCHEMA` | 仕様書 §9.2〜9.3 | 0〜1A | 起こさない |
+| ロールとユーザー | 付与・取り消し | `GRANT`／`REVOKE` | 仕様書 §4.3 | 0 | 起こさない |
+| ロールとユーザー | ロールの作成 | `CREATE ROLE` | `CREATE ROLE` | 0 | 起こさない |
+| ロールとユーザー | ユーザーの付与を外す | `REVOKE ROLE ... FROM USER` | ロールの `OWNERSHIP` または `MANAGE GRANTS` | 0 | 起こさない |
+| ポリシー | 一覧・本体 | `SHOW MASKING POLICIES`／`DESCRIBE MASKING POLICY` など | 所有者または `APPLY` | 0 | 起こさない |
+| ポリシー | 割り当ての逆引き | `SHOW POLICY REFERENCES FOR POLICY ...`（削除済みの複製先を含む。権限のない人には見えない複製先の名前を返さない） | ポリシーの所有者 | 1A | 起こさない |
+| ポリシー | 割り当て・解除 | `ALTER TABLE ... SET｜UNSET MASKING POLICY`／`ADD｜DROP ROW ACCESS POLICY` | 仕様書 §4.3の14 | 0 | 起こさない |
+| ポリシー | 作成 | `CREATE MASKING POLICY`／`CREATE ROW ACCESS POLICY` | スキーマの `CREATE MASKING POLICY` など | 0 | 起こさない |
+| ポリシー | 本体の編集 | `ALTER MASKING POLICY ... SET BODY` など | ポリシーの `OWNERSHIP` | 0 | 起こさない |
+| ポリシー | DROP | `DROP MASKING POLICY` など（割り当て中は拒否） | ポリシーの `OWNERSHIP` | 1A | 起こさない |
+| テーブル詳細 | ワークシートで照会 | ワークシートを開くだけ（SQLは発行しない） | ― | 1A | 起こさない |
+| ワークシート | CSVで保存 | 結果のページを取り直す（読むたびに再認可。仕様書 §9.12）。時刻に依存するポリシーで保護された結果は、ページを取り直さず、受信済みの最初のストリームから保存する。切断した後は再実行が必要と表示する | 本人 | 1A | 起こさない |
+| 監査ログ | 照会（明示的な実行） | `SELECT ... FROM SHIROKUMA.ACCOUNT_USAGE.*` | ウェアハウスの `USAGE` と、監査ログの閲覧権限（既定はACCOUNTADMIN） | 1A | 起こす |
+| 監査ログ | 停止中で自動起動がオフのウェアハウスを起動 | `ALTER WAREHOUSE ... RESUME` | ウェアハウスの `OPERATE`（ない人には切り替えだけを出す） | 1A | 起こす |
+| ログイン | ログイン・CLIの承認 | なし（Better Authの処理。ログインは監査ログに残る） | ― | 1A | 起こさない |
+| ログイン | 最初の管理者の確定 | なし（セットアップ用の資格情報の検証と、ACCOUNTADMINの付与） | セットアップ用の資格情報 | 1A | 起こさない |
+| ユーザー | 一覧 | `SHOW USERS` | `OWNERSHIP` または `MONITOR` | 1A | 起こさない |
+| ユーザー | 作成 | `CREATE USER ... EXTERNAL_ID = (ISSUER = ..., SUBJECT = ...)`＋`GRANT ROLE ... TO USER` | `CREATE USER`、付与するロールの `OWNERSHIP` または `MANAGE GRANTS`（2文目だけが失敗したら「作成済み・付与未完了」と表示し、付与から再開） | 1A | 起こさない |
+| ユーザー | 登録待ちの一覧 | `SHOW REGISTRATIONS` | `CREATE USER` | 1A | 起こさない |
+| ユーザー | 登録待ちからユーザーを作成 | `CREATE USER ... FROM REGISTRATION 'reg_id'`（サーバーが保持する組を使う） | `CREATE USER` | 1A | 起こさない |
+| ユーザー | 無効にする・有効にする | `ALTER USER ... SET DISABLED = TRUE｜FALSE`（最後の管理者は拒否） | `OWNERSHIP` | 1A | 起こさない |
+| ファイルの取り込み | 取り込む | なし（エッジ経由のバルク書き込み。`INSERT` と同じ認可・書き込み後の検査。監査ログには実行主体・対象のID・操作ID・結果を残す。仕様書 §8.4・§9.8） | テーブルの `INSERT` | 1A | 起こす |
+| エラーの表示 | 書き込みの状態の確認 | `SHOW OPERATIONS ID = '...'` | 本人の操作 | 1A | 起こさない |
+
+「仕様書に追加が必要」の2つの操作は、画面で使う列を返す制御プレーンの文がまだ仕様書にない。段階1Aの計画1A-07の前に仕様書へ加える。
+
+## レビューを受けて追加した画面
+
+段階1Aで必要な次の6画面を追加し、2026-11-28に採用した。
+
+- ログインと最初の管理者のセットアップ（[login.html](login.html)）
+- ユーザーの作成と外部IDのひも付け（[users.html](users.html)）
+- ファイルの取り込み（[upload.html](upload.html)）
+- 権限のエラー、書き込み後の検査、停止中のウェアハウス、セッション切れ、書き込みの結果不明の表示（[errors.html](errors.html)）
+- クエリ履歴と監査ログの照会前の状態（[query-history-empty.html](query-history-empty.html)、[audit-log-empty.html](audit-log-empty.html)）
+
+仕様書の追加が要る操作（実行中のクエリの一覧、Time Travelの変更一覧）は、まだ仕様書にない。
+
+## 更新の規則
+
+- 画面を変えるときは、先にモックアップを直して採用し直してから実装する。段階2のAIアシスタント（計画2-24）のように新しい画面要素を加える場合も同じ。
+- 人名・メールアドレス・数値は架空のサンプルで、実在の人物やデータではない。
+- 元のデザインはデザインキャンバスで作った。このディレクトリのHTMLは、キャンバスの各画面を単独で開ける形に書き出したもの。

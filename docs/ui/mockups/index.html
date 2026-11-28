@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:14px}
+main{max-width:880px;margin:0 auto;padding:56px 24px}
+h1{font-size:24px;font-weight:600;margin:0 0 8px}
+h2{font-size:13px;font-weight:600;color:#6b6b66;margin:36px 0 10px}
+p{color:#6b6b66;margin:0;line-height:1.7}
+ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+a{display:block;background:#fff;border:1px solid #e6e6e3;border-radius:10px;padding:14px 16px;color:#1a1a19;text-decoration:none}
+a:hover{border-color:#4f5bd5}
+a span{display:block;font-size:12.5px;color:#6b6b66;margin-top:4px}
+</style>
+</head>
+<body>
+<main>
+  <h1>ShirokumaLH UIモックアップ</h1>
+  <p>2026-11-28に採用。ワークベンチ（<code>apps/web</code>）は段階1Aでこの画面のとおりに実装する。データはすべて架空のサンプル。</p>
+
+  <h2>共通</h2>
+  <ul>
+    <li><a href="login.html">ログイン<span>最初の管理者のセットアップ</span></a></li>
+  </ul>
+
+  <h2>利用者向け（ワークベンチ）</h2>
+  <ul>
+    <li><a href="worksheet.html">ワークシート<span>コンテキストの切り替え、オブジェクトブラウザ、SQLエディタ、結果</span></a></li>
+    <li><a href="query-history.html">クエリ履歴<span>状態・タグでの絞り込み、プラン、プロファイル</span></a></li>
+    <li><a href="table-detail.html">テーブル詳細<span>列の論理型、ポリシー、権限、Time Travel</span></a></li>
+    <li><a href="query-history-empty.html">クエリ履歴（照会前）<span>ウェアハウスを使う旨と照会ボタン</span></a></li>
+    <li><a href="upload.html">ファイルの取り込み<span>列の対応と書き込み後の検査</span></a></li>
+    <li><a href="errors.html">エラーの表示<span>5つの例</span></a></li>
+  </ul>
+
+  <h2>管理者向け</h2>
+  <ul>
+    <li><a href="warehouses.html">ウェアハウス<span>状態、サイズ、自動停止、実行中のクエリ</span></a></li>
+    <li><a href="roles-and-users.html">ロールとユーザー<span>ロールの階層、権限、将来の付与</span></a></li>
+    <li><a href="policies.html">ポリシー<span>マスキング・行アクセスの本体と割り当て</span></a></li>
+    <li><a href="audit-log.html">監査ログ<span>SHIROKUMA.ACCOUNT_USAGE の付与の履歴</span></a></li>
+    <li><a href="users.html">ユーザー<span>作成と外部IDのひも付け</span></a></li>
+    <li><a href="users-direct.html">ユーザー（直接入力）<span>外部IDの組を直接入力して作成</span></a></li>
+    <li><a href="audit-log-empty.html">監査ログ（照会前）<span>照会する前の状態</span></a></li>
+  </ul>
+</main>
+</body>
+</html>

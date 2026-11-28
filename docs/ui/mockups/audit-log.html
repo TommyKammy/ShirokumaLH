@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>監査ログ — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#f3e3d3;color:#7a4410;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-green{background:#e6f4ec;color:#17643d}.b-red{background:#fde8e6;color:#a8231a}.b-blue{background:#eceefc;color:#3640a8}.b-amber{background:#fdf1dc;color:#8a4b00}
+.muted{color:#6b6b66}
+.kw{color:#4049c0;font-weight:500}.str{color:#9a5200}
+.card{background:#fff;border:1px solid #e6e6e3;border-radius:10px}
+.sec{font-size:12px;font-weight:600;margin:0}
+.tab{height:38px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;font:inherit;font-size:13px;color:#6b6b66;cursor:pointer}
+.tab.on{border-bottom-color:#1a1a19;color:#1a1a19;font-weight:500}
+.inp{height:32px;border:1px solid #e0e0dc;border-radius:6px;padding:0 8px;font:inherit;font-size:12.5px;background:#fff}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a href="worksheet.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5h16v14H4z"></path><path d="M8 9l3 3-3 3M13 15h3"></path></svg>ワークシート</a>
+        <a href="query-history-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>クエリ履歴</a>
+        <a href="table-detail.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path></svg>データ</a>
+      </div>
+    </div>
+    <div>
+      <div class="navh">管理</div>
+      <div class="nav">
+        <a href="warehouses.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1"></rect><rect x="4" y="14" width="16" height="6" rx="1"></rect><path d="M8 7h.01M8 17h.01"></path></svg>ウェアハウス</a>
+        <a href="roles-and-users.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3.5"></circle><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M16 4.5a3.5 3.5 0 010 7M18 14c1.8.8 3 2.6 3 6"></path></svg>ロールとユーザー</a>
+        <a href="policies.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"></path></svg>ポリシー</a>
+        <a class="on" href="audit-log-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"></path><path d="M9 12h7M9 16h7M9 8h3"></path></svg>監査ログ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">SZ</span><div><div style="font-size:12.5px; font-weight:500">鈴木 一郎</div><div class="muted" style="font-size:11px">admin@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <h1 style="font-size:15px; font-weight:600; margin:0">監査ログ</h1>
+      <span class="muted mono" style="font-size:12px">SHIROKUMA.ACCOUNT_USAGE</span>
+      <span style="flex:1"></span>
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>ACCOUNTADMIN</button>
+      <button class="chip" type="button" aria-label="ウェアハウスを切り替える"><span class="k">ウェアハウス</span>ADHOC_WH</button>
+    </header>
+
+    <div style="padding:0 24px; background:#fff; border-bottom:1px solid #e6e6e3; display:flex; gap:4px; flex-wrap:wrap" role="tablist" aria-label="監査ログの種類">
+      <button class="tab" type="button" role="tab" aria-selected="false">クエリ履歴</button>
+      <button class="tab" type="button" role="tab" aria-selected="false">ログイン履歴</button>
+      <button class="tab on" type="button" role="tab" aria-selected="true">付与の履歴</button>
+      <button class="tab" type="button" role="tab" aria-selected="false">ウェアハウスのイベント</button>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:16px; padding:20px 24px">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+        <label class="muted" for="period" style="font-size:12px">期間</label>
+        <select id="period" class="inp"><option>過去7日間</option><option>過去30日間</option><option>過去90日間</option></select>
+        <label class="muted" for="act" style="font-size:12px">操作</label>
+        <select id="act" class="inp"><option>すべて</option><option>GRANT</option><option>REVOKE</option></select>
+        <label class="muted" for="role" style="font-size:12px">ロール</label>
+        <input id="role" class="inp" placeholder="ロール名" style="width:160px">
+        <span style="flex:1"></span>
+        <a class="btn" href="worksheet.html">ワークシートでSQLとして開く</a>
+      </div>
+
+      <div class="card" style="overflow-x:auto">
+        <table class="tbl">
+          <thead><tr><th>時刻（UTC）</th><th>操作</th><th>権限</th><th>オブジェクト</th><th>付与先</th><th>付与者のロール</th><th>実行ユーザー</th><th>経路</th></tr></thead>
+          <tbody>
+            
+              <tr><td class="muted">2026-11-28 10:05</td><td><span class="badge b-green">GRANT</span></td><td class="mono">SELECT</td><td class="mono">FUTURE TABLES IN ANALYTICS.SALES</td><td class="mono">ANALYST</td><td class="mono muted">SECURITYADMIN</td><td>admin@example.com</td><td class="muted">Web</td></tr>
+            
+              <tr><td class="muted">2026-11-28 09:58</td><td><span class="badge b-red">REVOKE</span></td><td class="mono">USAGE</td><td class="mono">WAREHOUSE REPORTING_WH</td><td class="mono">TEMP_RESEARCH</td><td class="mono muted">SECURITYADMIN</td><td>admin@example.com</td><td class="muted">SQL</td></tr>
+            
+              <tr><td class="muted">2026-11-27 17:20</td><td><span class="badge b-green">GRANT</span></td><td class="mono">ROLE ANALYST</td><td class="mono">—</td><td class="mono">USER sato@example.com</td><td class="mono muted">USERADMIN</td><td>admin@example.com</td><td class="muted">Web</td></tr>
+            
+              <tr><td class="muted">2026-11-27 11:02</td><td><span class="badge b-green">GRANT</span></td><td class="mono">OWNERSHIP</td><td class="mono">TABLE ANALYTICS.SALES.ORDERS</td><td class="mono">SALES_ADMIN</td><td class="mono muted">SYSADMIN</td><td>admin@example.com</td><td class="muted">SQL</td></tr>
+            
+              <tr><td class="muted">2026-11-26 15:44</td><td><span class="badge b-green">GRANT</span></td><td class="mono">APPLY</td><td class="mono">MASKING POLICY EMAIL_MASK</td><td class="mono">SALES_ADMIN</td><td class="mono muted">SECURITYADMIN</td><td>admin@example.com</td><td class="muted">MCP</td></tr>
+            
+              <tr><td class="muted">2026-11-26 15:40</td><td><span class="badge b-green">GRANT</span></td><td class="mono">INSERT, UPDATE</td><td class="mono">TABLE ANALYTICS.SALES.CUSTOMERS</td><td class="mono">ETL_ROLE</td><td class="mono muted">SALES_ADMIN</td><td>sato@example.com</td><td class="muted">SQL</td></tr>
+            
+              <tr><td class="muted">2026-11-25 09:12</td><td><span class="badge b-red">REVOKE</span></td><td class="mono">SELECT</td><td class="mono">TABLE ANALYTICS.RAW.EVENTS</td><td class="mono">ANALYST</td><td class="mono muted">SECURITYADMIN</td><td>admin@example.com</td><td class="muted">Web</td></tr>
+            
+              <tr><td class="muted">2026-11-24 13:30</td><td><span class="badge b-green">GRANT</span></td><td class="mono">USAGE</td><td class="mono">WAREHOUSE ANALYST_WH</td><td class="mono">ANALYST</td><td class="mono muted">SYSADMIN</td><td>admin@example.com</td><td class="muted">Web</td></tr>
+            
+          </tbody>
+        </table>
+      </div>
+
+      <div>
+        <p class="sec" style="margin-bottom:6px">この表のSQL</p>
+        <div class="mono" style="background:#fafaf9; border:1px solid #ececea; border-radius:8px; padding:12px; white-space:pre; line-height:1.6; overflow-x:auto"><span class="kw">SELECT</span> *
+<span class="kw">FROM</span> SHIROKUMA.ACCOUNT_USAGE.GRANTS_TO_ROLES
+<span class="kw">WHERE</span> created_on &gt;= DATEADD(<span class="str">'day'</span>, -7, CURRENT_TIMESTAMP())
+<span class="kw">ORDER BY</span> created_on <span class="kw">DESC</span>;</div>
+        <p class="muted" style="font-size:12px; margin:8px 0 0">監査ログはIcebergテーブルに保存され、SQLで照会できます。照会にはウェアハウスを使います。</p>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

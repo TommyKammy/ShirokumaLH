@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>エラーの表示 — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+/* 追加した画面で共有するスタイル（既存の7画面と同じ値） */
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#dfe1f7;color:#3640a8;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.av.admin{background:#f3e3d3;color:#7a4410}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none;box-sizing:border-box}
+.btn.pri{background:#4f5bd5;border-color:#4f5bd5;color:#fff}
+.btn.danger{color:#a8231a}
+.btn.sm{height:28px;font-size:12px}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-green{background:#e6f4ec;color:#17643d}.b-amber{background:#fdf1dc;color:#8a4b00}.b-red{background:#fde8e6;color:#a8231a}.b-blue{background:#eceefc;color:#3640a8}
+.muted{color:#6b6b66}
+.kw{color:#4049c0;font-weight:500}.str{color:#9a5200}.num{color:#17643d}
+.card{background:#fff;border:1px solid #e6e6e3;border-radius:10px}
+.sec{font-size:12px;font-weight:600;margin:0}
+.sql{background:#fafaf9;border:1px solid #ececea;border-radius:8px;padding:12px;white-space:pre;line-height:1.6;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.tab{height:38px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;font:inherit;font-size:13px;color:#6b6b66;cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
+.tab.on{border-bottom-color:#1a1a19;color:#1a1a19;font-weight:500}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:12px;font-weight:500}
+.inp{height:34px;border:1px solid #e0e0dc;border-radius:6px;padding:0 10px;font:inherit;font-size:13px;background:#fff;box-sizing:border-box}
+.hint{font-size:11.5px;color:#6b6b66;line-height:1.5}
+.note{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:8px;font-size:12.5px;line-height:1.6}
+.note.info{background:#f3f4fd;color:#2a338f}
+.note.warn{background:#fdf4e4;color:#6e3b00}
+.note.err{background:#fdeceb;color:#8e1d15}
+</style>
+<style>
+.case{display:flex;flex-direction:column;gap:0;overflow:hidden}
+.case h2{font-size:13px;margin:0;padding:12px 16px;border-bottom:1px solid #e6e6e3;background:#fafaf9}
+.editor{padding:10px 16px;white-space:pre;line-height:1.7;border-bottom:1px solid #f0f0ee;overflow-x:auto}
+.result{padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.dialog-bg{position:relative;background:#e9e9e6;border-radius:0 0 10px 10px;padding:40px 16px;display:flex;justify-content:center}
+.dialog{background:#fff;border-radius:12px;border:1px solid #e0e0dc;box-shadow:0 8px 24px rgba(0,0,0,.08);padding:22px;max-width:420px;display:flex;flex-direction:column;gap:12px}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a class="on" href="worksheet.html">ワークシート</a>
+        <a href="query-history-empty.html">クエリ履歴</a>
+        <a href="table-detail.html">データ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">YM</span><div><div style="font-size:12.5px; font-weight:500">山田 花子</div><div class="muted" style="font-size:11px">yamada@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <h1 style="font-size:15px; font-weight:600; margin:0">エラーの表示</h1>
+      <span class="muted" style="font-size:12px">ワークシートでの5つの例</span>
+    </header>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:20px; padding:20px 24px">
+      <section class="card case" aria-labelledby="c1">
+        <h2 id="c1">見えない、または存在しないオブジェクト</h2>
+        <div class="editor mono"><span class="kw">SELECT</span> * <span class="kw">FROM</span> ANALYTICS.FINANCE.PAYROLL;</div>
+        <div class="result">
+          <div class="note err" role="alert"><div><strong>OBJECT_NOT_FOUND</strong><br>Object 'ANALYTICS.FINANCE.PAYROLL' does not exist or not authorized.</div></div>
+          <p class="hint" style="margin:0">存在しない場合と権限がない場合で、表示を変えません。現在のロールは ANALYST です。別のロールで試す場合は、上部でロールを切り替えてください。</p>
+        </div>
+      </section>
+
+      <section class="card case" aria-labelledby="c2">
+        <h2 id="c2">書き込み後の検査で拒否</h2>
+        <div class="editor mono"><span class="kw">UPDATE</span> ORDERS <span class="kw">SET</span> region = <span class="str">'EMEA'</span> <span class="kw">WHERE</span> order_id = 500121;</div>
+        <div class="result">
+          <div class="note err" role="alert"><div><strong>POLICY_VIOLATION</strong><br>変更後の行が、現在のロールの行アクセスポリシーを満たしません。何も変更していません。</div></div>
+          <p class="hint" style="margin:0">自分に見えない範囲へ行を移す変更は、文全体がエラーになります。</p>
+        </div>
+      </section>
+
+      <section class="card case" aria-labelledby="c3">
+        <h2 id="c3">ウェアハウスが停止中で、自動起動しない</h2>
+        <div class="editor mono"><span class="kw">SELECT</span> <span class="kw">COUNT</span>(*) <span class="kw">FROM</span> ORDERS;</div>
+        <div class="result">
+          <div class="note warn" role="alert"><div><strong>WAREHOUSE_SUSPENDED</strong><br>ウェアハウス ADHOC_WH は停止中で、自動起動（AUTO_RESUME）がオフです。</div></div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap"><button class="btn" type="button">ウェアハウスを切り替える</button><span class="hint" style="align-self:center">起動には ADHOC_WH の OPERATE 権限が要ります。</span></div>
+        </div>
+      </section>
+
+      <section class="card case" aria-labelledby="c5">
+        <h2 id="c5">書き込みの結果を確認中（結果不明）</h2>
+        <div class="editor mono"><span class="kw">DELETE FROM</span> ORDERS <span class="kw">WHERE</span> order_date &lt; <span class="str">'2025-01-01'</span>;</div>
+        <div class="result">
+          <div class="note warn" role="status"><div><strong>OPERATION_OUTCOME_UNKNOWN</strong><br>カタログからの応答が途切れたため、この削除が反映されたかをまだ確かめられません。同じ文を送り直さないでください（二重に実行されるおそれがあります）。</div></div>
+          <div class="kv" style="display:grid; grid-template-columns:110px minmax(0,1fr); gap:4px 12px; font-size:12.5px"><span class="muted">操作ID</span><span class="mono">op_01j9x5a2…c71e</span><span class="muted">状態</span><span>照合中（自動で決着を試みています）</span></div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap"><button class="btn" type="button">状態を確かめる</button><span class="hint" style="align-self:center">再読み込みやログインし直しの後も、この操作IDで状態を確かめられます（<span class="mono">SHOW OPERATIONS</span>）。自動で決着できない場合は、管理者に知らせます。</span></div>
+        </div>
+      </section>
+
+      <section class="card case" aria-labelledby="c4">
+        <h2 id="c4">セッション切れ</h2>
+        <div class="dialog-bg">
+          <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="d-h">
+            <h3 id="d-h" style="font-size:15px; margin:0">セッションの有効期限が切れました</h3>
+            <p class="muted" style="margin:0; line-height:1.6">もう一度ログインしてください。ワークシートの内容は、このブラウザに保存されています。実行中だったクエリの結果は、ログイン後にクエリ履歴から確認できます。</p>
+            <div style="display:flex; gap:8px"><a class="btn pri" href="login.html">ログイン</a></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>
