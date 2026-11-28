@@ -714,7 +714,8 @@ impl Catalog {
                     }
                 }
             }
-            c.check_stage_read_prerequisite(Some(t))?;
+            // CASCADE は別の対象（ステージ）の付与も消しうるので、すべての内部ステージを確かめる。
+            c.check_stage_read_prerequisite(None)?;
             Ok(())
         })
     }

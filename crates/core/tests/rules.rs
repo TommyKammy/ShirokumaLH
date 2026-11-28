@@ -2142,3 +2142,50 @@ fn rule_06_revoking_manage_grants_reaches_object_grants_it_backed() {
             .any(|(k, _)| k.target == GrantTarget::Object(g.region_map) && k.grantee == restricted)
     );
 }
+
+#[test]
+fn rule_06_cascading_manage_grants_cannot_leave_write_without_read() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.ok(
+        &owner,
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+        },
+    );
+    g.fx.grant_account(&[Privilege::ManageGrants], "ANALYST");
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.grant(
+        &analyst,
+        &[Privilege::Read],
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        "RESTRICTED",
+    )
+    .unwrap();
+    g.fx.grant(
+        &owner,
+        &[Privilege::Write],
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        "RESTRICTED",
+    )
+    .unwrap();
+    let sa = g.fx.admin("SECURITYADMIN");
+    let err =
+        g.fx.cat
+            .revoke(
+                &sa,
+                ctx(),
+                &privs(&[Privilege::ManageGrants]),
+                &TargetName::Account,
+                &n("ANALYST"),
+                false,
+                true,
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPrivilege);
+}
