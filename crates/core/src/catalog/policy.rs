@@ -39,6 +39,28 @@ pub struct PolicyReference {
 }
 
 impl Catalog {
+    /// ポリシーを名前で特定する。ポリシーに権限がなくても、アカウントの `APPLY MASKING POLICY`・
+    /// `APPLY ROW ACCESS POLICY` を持ち、親を使えれば特定できる（仕様書 §4.3の14）。
+    fn resolve_policy(
+        &self,
+        roles: &BTreeSet<ObjectId>,
+        kind: ObjectKind,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<ObjectId> {
+        let account_apply = match kind {
+            ObjectKind::MaskingPolicy => Privilege::ApplyMaskingPolicy,
+            _ => Privilege::ApplyRowAccessPolicy,
+        };
+        if !self.holds(roles, GrantTarget::Account, account_apply) {
+            return self.resolve_visible(roles, kind, ctx, name);
+        }
+        let parent = self.resolve_parent(kind, ctx, name)?;
+        self.lookup(kind, parent, name.name())
+            .filter(|id| self.is_live(*id) && self.parents_usable(roles, *id))
+            .ok_or_else(|| Error::not_found(&name.to_sql()))
+    }
+
     fn resolve_columns(&self, target: ObjectId, names: &[Ident]) -> Result<Vec<u32>> {
         let columns = self.objects[&target].detail.columns().unwrap_or(&[]);
         names
@@ -80,7 +102,7 @@ impl Catalog {
         }
         let t = self.resolve_visible(roles, target_kind, ctx, target)?;
         self.check_privilege_with(rs, t, Privilege::Ownership)?;
-        let pol = self.resolve_visible(roles, policy_kind, ctx, policy)?;
+        let pol = self.resolve_policy(roles, policy_kind, ctx, policy)?;
         let account_apply = match policy_kind {
             ObjectKind::MaskingPolicy => Privilege::ApplyMaskingPolicy,
             _ => Privilege::ApplyRowAccessPolicy,
@@ -253,7 +275,7 @@ impl Catalog {
             let rs = c.role_set(p)?;
             let t = c.resolve_visible(rs.all(), target_kind, ctx, target)?;
             let key = AssignmentKey::RowAccess { target: t };
-            let pol = c.resolve_visible(rs.all(), ObjectKind::RowAccessPolicy, ctx, policy)?;
+            let pol = c.resolve_policy(rs.all(), ObjectKind::RowAccessPolicy, ctx, policy)?;
             match c.assignments.get(&key) {
                 Some(a) if a.policy == pol => {}
                 _ => {

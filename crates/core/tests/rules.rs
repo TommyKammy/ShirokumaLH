@@ -1791,3 +1791,118 @@ fn rule_10_replacing_a_role_moves_its_ownership_like_drop_role() {
     assert_eq!(g.fx.cat.object(g.orders).unwrap().owner, useradmin);
     g.fx.invariants();
 }
+
+#[test]
+fn rule_07_copied_grants_keep_their_chain_for_later_revocations() {
+    let mut g = governed();
+    g.fx.role_new("NEW_OWNER");
+    g.fx.grant_role("NEW_OWNER", "SYSADMIN");
+    g.fx.user_new("NEW_OWNER_U", &["NEW_OWNER"]);
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    for (kind, s) in [
+        (ObjectKind::Database, "SALES"),
+        (ObjectKind::Schema, "SALES.CORE"),
+    ] {
+        g.fx.grant(&owner, &[Privilege::Usage], kind, s, "NEW_OWNER")
+            .unwrap();
+    }
+    g.fx.cat
+        .grant(
+            &owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("ANALYST"),
+            true,
+        )
+        .unwrap();
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.grant(
+        &analyst,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.CORE.ORDERS",
+        "RESTRICTED",
+    )
+    .unwrap();
+    g.fx.cat
+        .grant_ownership(
+            &owner,
+            ctx(),
+            ObjectKind::Table,
+            &name("SALES.CORE.ORDERS"),
+            &n("NEW_OWNER"),
+            Some(CurrentGrants::Copy),
+        )
+        .unwrap();
+    let new_owner = g.fx.p("NEW_OWNER_U", "NEW_OWNER");
+    let revoke = |fx: &mut Fx, cascade: bool| {
+        fx.cat.revoke(
+            &new_owner,
+            ctx(),
+            &privs(&[Privilege::Select]),
+            &on(ObjectKind::Table, "SALES.CORE.ORDERS"),
+            &n("ANALYST"),
+            false,
+            cascade,
+        )
+    };
+    assert_eq!(
+        code(revoke(&mut g.fx, false)),
+        ErrorCode::DependentGrantsExist
+    );
+    revoke(&mut g.fx, true).unwrap();
+    let restricted = g.fx.p("RESTRICTED_U", "RESTRICTED");
+    assert_eq!(
+        code(g.fx.can(&restricted, g.orders, Privilege::Select)),
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn rule_14_account_level_apply_is_enough_to_name_the_policy() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.grant(
+        &owner,
+        &[Privilege::CreateTable],
+        ObjectKind::Schema,
+        "SALES.CORE",
+        "ANALYST",
+    )
+    .unwrap();
+    g.fx.grant(
+        &owner,
+        &[Privilege::Usage],
+        ObjectKind::Schema,
+        "SALES.SEC",
+        "ANALYST",
+    )
+    .unwrap();
+    g.fx.grant_account(&[Privilege::ApplyMaskingPolicy], "ANALYST");
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    g.fx.table(&analyst, "SALES.CORE.MINE", &["EMAIL"]);
+    g.fx.cat
+        .set_masking_policy(
+            &analyst,
+            ctx(),
+            &name("SALES.CORE.MINE"),
+            &n("EMAIL"),
+            &name("SALES.SEC.EMAIL_MASK"),
+            &[],
+        )
+        .unwrap();
+    // 行アクセスポリシーには及ばない（種類ごとのアカウント権限）。
+    let err =
+        g.fx.cat
+            .add_row_access_policy(
+                &analyst,
+                ctx(),
+                ObjectKind::Table,
+                &name("SALES.CORE.MINE"),
+                &name("SALES.SEC.REGION_POLICY"),
+                &[n("EMAIL")],
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ObjectNotFound);
+}

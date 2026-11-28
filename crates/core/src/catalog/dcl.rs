@@ -916,7 +916,30 @@ impl Catalog {
             }
             _ => {}
         }
+        let target = GrantTarget::Object(id);
+        let had_root: Vec<GrantKey> = self
+            .grants_on(target)
+            .map(|(k, _)| *k)
+            .filter(|k| self.root_authority(&self.role_closure([k.grantor]), target))
+            .collect();
         self.object_mut(id)?.owner = new_owner;
+        // COPY CURRENT GRANTS: 所有を根拠にしていた付与は、付与者を新しい所有ロールに付け替える。
+        // こうしないと、付け替えなかった付与が根拠なしに見え、後の RESTRICT・CASCADE が効かなくなる。
+        for k in had_root {
+            if self.root_authority(&self.role_closure([k.grantor]), target) {
+                continue;
+            }
+            if let Some(go) = self.grants.remove(&k) {
+                let entry = self
+                    .grants
+                    .entry(GrantKey {
+                        grantor: new_owner,
+                        ..k
+                    })
+                    .or_insert(false);
+                *entry |= go;
+            }
+        }
         Ok(())
     }
 
