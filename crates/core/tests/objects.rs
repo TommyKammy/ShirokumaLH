@@ -1078,3 +1078,51 @@ fn revoking_read_cannot_leave_write_on_a_stage() {
         )
         .unwrap();
 }
+
+#[test]
+fn ownership_transfer_cannot_leave_write_without_read_on_a_stage() {
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    g.fx.ok(
+        &owner,
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+        },
+    );
+    // SYSADMIN は所有ロールを継承するので READ を持つ。そこへ WRITE を直接付与する。
+    g.fx.grant(
+        &owner,
+        &[Privilege::Write],
+        ObjectKind::Stage,
+        "SALES.CORE.ST",
+        "SYSADMIN",
+    )
+    .unwrap();
+    g.fx.role_new("ISLAND");
+    let err =
+        g.fx.cat
+            .grant_ownership(
+                &owner,
+                ctx(),
+                ObjectKind::Stage,
+                &name("SALES.CORE.ST"),
+                &n("ISLAND"),
+                Some(shirokuma_core::catalog::CurrentGrants::Copy),
+            )
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidPrivilege);
+    // 既存の付与を取り消す移転なら通る。
+    g.fx.cat
+        .grant_ownership(
+            &owner,
+            ctx(),
+            ObjectKind::Stage,
+            &name("SALES.CORE.ST"),
+            &n("ISLAND"),
+            Some(shirokuma_core::catalog::CurrentGrants::Revoke),
+        )
+        .unwrap();
+}

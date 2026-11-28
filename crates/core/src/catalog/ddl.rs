@@ -510,6 +510,7 @@ impl Catalog {
         }
         if let Some(ci) = &pending.clone {
             self.apply_clone_grants(pending.kind, ci);
+            self.check_stage_read_prerequisite(None)?;
         }
         for id in &pending.objects {
             self.apply_future_grants(*id);

@@ -304,7 +304,7 @@ impl Catalog {
 
     /// 内部ステージの `WRITE` を持つロールが `READ` も持つことを確かめる（仕様書 §4.2）。
     /// `target` を指定すればそのステージだけ、`None` ならすべての内部ステージを見る。
-    fn check_stage_read_prerequisite(&self, target: Option<GrantTarget>) -> Result<()> {
+    pub(crate) fn check_stage_read_prerequisite(&self, target: Option<GrantTarget>) -> Result<()> {
         let writers: Vec<(GrantTarget, ObjectId)> = self
             .grants
             .keys()
@@ -971,6 +971,8 @@ impl Catalog {
                 *entry |= go;
             }
         }
+        // 所有で得ていた READ がなくなり、WRITE だけが残る移転は拒否する（仕様書 §4.2）。
+        self.check_stage_read_prerequisite(Some(target))?;
         Ok(())
     }
 
