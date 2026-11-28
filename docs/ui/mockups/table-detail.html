@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>テーブル詳細 — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#dfe1f7;color:#3640a8;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn.danger{color:#a8231a}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-blue{background:#eceefc;color:#3640a8}.b-amber{background:#fdf1dc;color:#8a4b00}
+.muted{color:#6b6b66}
+.tab{height:38px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;font:inherit;font-size:13px;color:#6b6b66;cursor:pointer}
+.tab.on{border-bottom-color:#1a1a19;color:#1a1a19;font-weight:500}
+.card{background:#fff;border:1px solid #e6e6e3;border-radius:10px;padding:16px}
+.sec{font-size:12px;font-weight:600;margin:0 0 10px}
+.row{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid #f0f0ee;font-size:12.5px}
+.row:first-of-type{border-top:0}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a href="worksheet.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5h16v14H4z"></path><path d="M8 9l3 3-3 3M13 15h3"></path></svg>ワークシート</a>
+        <a href="query-history-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>クエリ履歴</a>
+        <a class="on" href="table-detail.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path></svg>データ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">YM</span><div><div style="font-size:12.5px; font-weight:500">山田 花子</div><div class="muted" style="font-size:11px">yamada@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <nav aria-label="パンくず" style="font-size:12.5px"><a href="#" style="color:#6b6b66; text-decoration:none">ANALYTICS</a> <span class="muted">/</span> <a href="#" style="color:#6b6b66; text-decoration:none">SALES</a> <span class="muted">/</span> <span>CUSTOMERS</span></nav>
+      <span style="flex:1"></span>
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>SALES_ADMIN</button>
+      <button class="chip" type="button" aria-label="ウェアハウスを切り替える"><span class="k">ウェアハウス</span>ANALYST_WH</button>
+    </header>
+
+    <div style="padding:20px 24px 0; background:#fff; border-bottom:1px solid #e6e6e3">
+      <div style="display:flex; align-items:flex-start; gap:12px; flex-wrap:wrap">
+        <div style="flex:1; min-width:280px">
+          <div style="display:flex; align-items:center; gap:8px"><h1 style="font-size:20px; font-weight:600; margin:0">CUSTOMERS</h1><span class="badge">テーブル</span><span class="badge b-blue">ポリシー 3件</span></div>
+          <p class="muted" style="margin:6px 0 0; font-size:12.5px">所有者 SALES_ADMIN · 作成 2026-09-14 · Time Travelの保持 7日</p>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <a class="btn" href="worksheet.html">ワークシートで照会</a>
+          <a class="btn" href="upload.html">ファイルを取り込む</a>
+          <button class="btn" type="button">CLONE</button>
+          <button class="btn" type="button">DDLを表示</button>
+          <button class="btn danger" type="button">DROP</button>
+        </div>
+      </div>
+      <div style="display:flex; gap:4px; margin-top:14px" role="tablist" aria-label="テーブルの情報">
+        <button class="tab on" type="button" role="tab" aria-selected="true">列</button>
+        <button class="tab" type="button" role="tab" aria-selected="false">権限</button>
+        <button class="tab" type="button" role="tab" aria-selected="false">Time Travel</button>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-wrap:wrap; gap:20px; padding:20px 24px; align-items:flex-start">
+      <section style="flex:999 1 560px; min-width:0; display:flex; flex-direction:column; gap:20px">
+        <div class="card" style="padding:0; overflow-x:auto">
+          <table class="tbl">
+            <thead><tr><th>列</th><th>型</th><th>NULL</th><th>ポリシー</th><th>コメント</th></tr></thead>
+            <tbody>
+              
+                <tr><td class="mono">CUSTOMER_ID</td><td class="mono muted">BIGINT</td><td class="muted">NOT NULL</td><td></td><td class="muted">主キー（強制しない）</td></tr>
+              
+                <tr><td class="mono">NAME</td><td class="mono muted">VARCHAR(200)</td><td class="muted"></td><td></td><td class="muted"></td></tr>
+              
+                <tr><td class="mono">EMAIL</td><td class="mono muted">VARCHAR(320)</td><td class="muted"></td><td><span class="badge b-blue">マスキング EMAIL_MASK</span></td><td class="muted"></td></tr>
+              
+                <tr><td class="mono">REGION</td><td class="mono muted">VARCHAR(16)</td><td class="muted">NOT NULL</td><td><span class="badge b-amber">行アクセス REGION_POLICY</span></td><td class="muted"></td></tr>
+              
+                <tr><td class="mono">SALARY</td><td class="mono muted">NUMBER(12,2)</td><td class="muted"></td><td><span class="badge b-blue">マスキング SALARY_MASK</span></td><td class="muted"></td></tr>
+              
+                <tr><td class="mono">CREATED_AT</td><td class="mono muted">TIMESTAMP_LTZ</td><td class="muted">NOT NULL</td><td></td><td class="muted"></td></tr>
+              
+                <tr><td class="mono">UPDATED_AT</td><td class="mono muted">TIMESTAMP_NTZ</td><td class="muted"></td><td></td><td class="muted"></td></tr>
+              
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div style="display:flex; align-items:center; margin-bottom:10px"><p class="sec" style="margin:0">Time Travel（直近の変更）</p><span style="flex:1"></span><span class="muted" style="font-size:12px">保持期間内のスナップショット</span></div>
+          <table class="tbl">
+            <thead><tr><th>時刻</th><th>操作</th><th>実行者</th><th>クエリID</th><th></th></tr></thead>
+            <tbody>
+              
+                <tr><td>2026-11-28 09:15</td><td class="mono">UPDATE</td><td class="muted">ETL_ROLE</td><td class="mono muted" style="font-size:11px">01j9x1c8-…-a41f</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">この時点を照会</button></td></tr>
+              
+                <tr><td>2026-11-28 03:00</td><td class="mono">INSERT</td><td class="muted">ETL_ROLE</td><td class="mono muted" style="font-size:11px">01j9w8e2-…-77b0</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">この時点を照会</button></td></tr>
+              
+                <tr><td>2026-11-27 03:00</td><td class="mono">INSERT</td><td class="muted">ETL_ROLE</td><td class="mono muted" style="font-size:11px">01j9t5k1-…-0c3d</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">この時点を照会</button></td></tr>
+              
+                <tr><td>2026-11-26 16:20</td><td class="mono">DELETE</td><td class="muted">SALES_ADMIN</td><td class="mono muted" style="font-size:11px">01j9r2m9-…-e915</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">この時点を照会</button></td></tr>
+              
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside style="flex:1 1 320px; max-width:380px; display:flex; flex-direction:column; gap:16px" aria-label="テーブルの設定">
+        <div class="card">
+          <p class="sec">行アクセスポリシー</p>
+          <div class="row"><span class="mono">REGION_POLICY</span><span class="muted">ON (REGION)</span></div>
+        </div>
+        <div class="card">
+          <p class="sec">マスキングポリシー</p>
+          <div class="row"><span class="mono">EMAIL_MASK</span><span class="muted">EMAIL</span></div>
+          <div class="row"><span class="mono">SALARY_MASK</span><span class="muted">SALARY</span></div>
+        </div>
+        <div class="card">
+          <p class="sec">権限（SHOW GRANTS ON TABLE）</p>
+          <div class="row"><span class="mono" style="width:96px">OWNERSHIP</span><span>SALES_ADMIN</span></div>
+          <div class="row"><span class="mono" style="width:96px">SELECT</span><span>ANALYST</span><span class="badge" style="margin-left:auto">FUTURE由来</span></div>
+          <div class="row"><span class="mono" style="width:96px">SELECT</span><span>ETL_ROLE</span></div>
+          <div class="row"><span class="mono" style="width:96px">INSERT</span><span>ETL_ROLE</span></div>
+          <div class="row"><span class="mono" style="width:96px">UPDATE</span><span>ETL_ROLE</span></div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</body>
+</html>

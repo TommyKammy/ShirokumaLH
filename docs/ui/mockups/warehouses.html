@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ウェアハウス — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#f3e3d3;color:#7a4410;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn.pri{background:#4f5bd5;border-color:#4f5bd5;color:#fff}
+.btn.danger{color:#a8231a}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:10px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.tbl tr.sel td{background:#f3f4fd}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-green{background:#e6f4ec;color:#17643d}.b-amber{background:#fdf1dc;color:#8a4b00}.b-blue{background:#eceefc;color:#3640a8}
+.muted{color:#6b6b66}
+.kw{color:#4049c0;font-weight:500}.str{color:#9a5200}.num{color:#17643d}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:12px;font-weight:500}
+.inp{height:34px;border:1px solid #e0e0dc;border-radius:6px;padding:0 10px;font:inherit;font-size:13px;background:#fff}
+.hint{font-size:11.5px;color:#6b6b66}
+.sec{font-size:12px;font-weight:600;margin:0 0 10px}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a href="worksheet.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5h16v14H4z"></path><path d="M8 9l3 3-3 3M13 15h3"></path></svg>ワークシート</a>
+        <a href="query-history-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>クエリ履歴</a>
+        <a href="table-detail.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path></svg>データ</a>
+      </div>
+    </div>
+    <div>
+      <div class="navh">管理</div>
+      <div class="nav">
+        <a class="on" href="warehouses.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1"></rect><rect x="4" y="14" width="16" height="6" rx="1"></rect><path d="M8 7h.01M8 17h.01"></path></svg>ウェアハウス</a>
+        <a href="roles-and-users.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3.5"></circle><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M16 4.5a3.5 3.5 0 010 7M18 14c1.8.8 3 2.6 3 6"></path></svg>ロールとユーザー</a>
+        <a href="policies.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"></path></svg>ポリシー</a>
+        <a href="audit-log-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"></path><path d="M9 12h7M9 16h7M9 8h3"></path></svg>監査ログ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">SZ</span><div><div style="font-size:12.5px; font-weight:500">鈴木 一郎</div><div class="muted" style="font-size:11px">admin@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <h1 style="font-size:15px; font-weight:600; margin:0">ウェアハウス</h1>
+      <span class="muted" style="font-size:12px">SHOW WAREHOUSES</span>
+      <span style="flex:1"></span>
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>SYSADMIN</button>
+      <button class="btn pri" type="button">＋ ウェアハウスを作成</button>
+    </header>
+
+    <div style="display:flex; flex-wrap:wrap; flex:1; min-height:0">
+      <section style="flex:999 1 560px; min-width:0; display:flex; flex-direction:column">
+        <div style="overflow-x:auto; background:#fff; border-bottom:1px solid #e6e6e3">
+          <table class="tbl">
+            <thead><tr><th>名前</th><th>状態</th><th>サイズ</th><th>自動停止</th><th>自動起動</th><th>実行中</th><th>キュー</th><th>所有者</th><th></th></tr></thead>
+            <tbody>
+              
+                <tr class="sel"><td class="mono" style="font-weight:500">ANALYST_WH</td><td><span class="badge b-green">STARTED</span></td><td class="mono">XSMALL</td><td>60 秒</td><td>オン</td><td>2</td><td>0</td><td class="muted">SYSADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">一時停止</button></td></tr>
+              
+                <tr class=""><td class="mono" style="font-weight:500">REPORTING_WH</td><td><span class="badge b-amber">RESUMING</span></td><td class="mono">MEDIUM</td><td>300 秒</td><td>オン</td><td>0</td><td>3</td><td class="muted">SYSADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">一時停止</button></td></tr>
+              
+                <tr class=""><td class="mono" style="font-weight:500">ETL_WH</td><td><span class="badge ">SUSPENDED</span></td><td class="mono">SMALL</td><td>60 秒</td><td>オン</td><td>0</td><td>0</td><td class="muted">ETL_ROLE</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">起動</button></td></tr>
+              
+                <tr class=""><td class="mono" style="font-weight:500">ADHOC_WH</td><td><span class="badge ">SUSPENDED</span></td><td class="mono">XSMALL</td><td>60 秒</td><td>オフ</td><td>0</td><td>0</td><td class="muted">SYSADMIN</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">起動</button></td></tr>
+              
+            </tbody>
+          </table>
+        </div>
+
+        <div style="padding:20px 24px">
+          <p class="sec">ANALYST_WH で実行中のクエリ</p>
+          <div style="background:#fff; border:1px solid #e6e6e3; border-radius:10px; overflow-x:auto">
+            <table class="tbl">
+              <thead><tr><th>クエリID</th><th>ユーザー</th><th>ロール</th><th>経過</th><th>クエリ</th><th></th></tr></thead>
+              <tbody>
+                <tr><td class="mono muted" style="font-size:11px">01j9x4m7-…-c2a8</td><td>sato@example.com</td><td>ANALYST</td><td>14 秒</td><td class="mono">SELECT region, COUNT(*) FROM ORDERS …</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">中断</button></td></tr>
+                <tr><td class="mono muted" style="font-size:11px">01j9x4m9-…-04f1</td><td>yamada@example.com</td><td>ANALYST</td><td>3 秒</td><td class="mono">SELECT * FROM V_REGION_SALES …</td><td style="text-align:right"><button class="btn" type="button" style="height:28px; font-size:12px">中断</button></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <aside style="flex:1 1 380px; max-width:440px; border-left:1px solid #e6e6e3; background:#fff; padding:20px; box-sizing:border-box; display:flex; flex-direction:column; gap:16px" aria-label="ANALYST_WH の設定">
+        <div style="display:flex; align-items:center; gap:8px"><h2 class="mono" style="font-size:15px; margin:0">ANALYST_WH</h2><span class="badge b-green">STARTED</span></div>
+        <div class="field">
+          <label for="size">サイズ</label>
+          <select id="size" class="inp">
+            <option>XSMALL — 1 vCPU / 6 GiB</option>
+            <option selected>SMALL — 2 vCPU / 8 GiB</option>
+            <option>MEDIUM — 4 vCPU / 12 GiB</option>
+            <option disabled>LARGE 以上 — Cloudflareでは利用不可</option>
+          </select>
+          <span class="hint">実行中のクエリは元のサイズで最後まで実行し、新しいクエリから新しいサイズを使います。</span>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px">
+          <div class="field"><label for="as">自動停止（秒）</label><input id="as" class="inp" value="120"></div>
+          <div class="field"><label for="mc">同時実行の上限</label><input id="mc" class="inp" value="8"></div>
+          <div class="field"><label for="st">文のタイムアウト（秒）</label><input id="st" class="inp" value="172800"></div>
+          <div class="field"><label for="qt">キュー待ちの上限（秒）</label><input id="qt" class="inp" value="0"></div>
+        </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:13px"><input type="checkbox" checked> クエリが来たら自動で起動する（AUTO_RESUME）</label>
+
+        <div>
+          <p class="sec" style="margin-bottom:6px">実行されるSQL</p>
+          <div class="mono" style="background:#fafaf9; border:1px solid #ececea; border-radius:8px; padding:12px; white-space:pre; line-height:1.6; overflow-x:auto"><span class="kw">ALTER WAREHOUSE</span> ANALYST_WH <span class="kw">SET</span>
+  WAREHOUSE_SIZE = <span class="str">'SMALL'</span>
+  AUTO_SUSPEND = <span class="num">120</span>;</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button class="btn pri" type="button">変更を適用</button>
+          <button class="btn" type="button">一時停止</button>
+          <button class="btn danger" type="button">すべてのクエリを中断</button>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</body>
+</html>

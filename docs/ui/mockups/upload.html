@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ファイルの取り込み — ShirokumaLH UIモックアップ</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Noto+Sans+JP:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+/* 追加した画面で共有するスタイル（既存の7画面と同じ値） */
+body{margin:0;font-family:Inter,"Noto Sans JP",system-ui,sans-serif;color:#1a1a19;background:#fbfbfa;font-size:13px}
+a{color:#3d48c4}a:hover{color:#2a338f}
+.shell{display:flex;flex-wrap:wrap;min-height:960px}
+.side{flex:0 1 232px;background:#f4f4f2;border-right:1px solid #e6e6e3;padding:14px 10px;display:flex;flex-direction:column;gap:18px;box-sizing:border-box}
+.main{flex:999 1 560px;min-width:0;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px}
+.logo{width:22px;height:22px;border-radius:6px;background:#1a1a19;color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.navh{font-size:11px;color:#6b6b66;padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none}
+.nav a:hover{background:#ebebe8;color:#1a1a19}
+.nav a.on{background:#e6e6e2;color:#1a1a19;font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid #e6e6e3}
+.av{width:26px;height:26px;border-radius:50%;background:#dfe1f7;color:#3640a8;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600}
+.av.admin{background:#f3e3d3;color:#7a4410}
+.top{min-height:52px;border-bottom:1px solid #e6e6e3;display:flex;align-items:center;gap:8px;padding:8px 20px;background:#fff;flex-wrap:wrap;box-sizing:border-box}
+.chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:1px solid #e6e6e3;border-radius:6px;background:#fff;font:inherit;font-size:12px;color:#1a1a19;cursor:pointer}
+.chip .k{color:#6b6b66}
+.btn{height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;font:inherit;font-size:13px;color:#1a1a19;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none;box-sizing:border-box}
+.btn.pri{background:#4f5bd5;border-color:#4f5bd5;color:#fff}
+.btn.danger{color:#a8231a}
+.btn.sm{height:28px;font-size:12px}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:#6b6b66;padding:8px 12px;border-bottom:1px solid #e6e6e3;background:#fafaf9;white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid #f0f0ee;white-space:nowrap}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap}
+.b-green{background:#e6f4ec;color:#17643d}.b-amber{background:#fdf1dc;color:#8a4b00}.b-red{background:#fde8e6;color:#a8231a}.b-blue{background:#eceefc;color:#3640a8}
+.muted{color:#6b6b66}
+.kw{color:#4049c0;font-weight:500}.str{color:#9a5200}.num{color:#17643d}
+.card{background:#fff;border:1px solid #e6e6e3;border-radius:10px}
+.sec{font-size:12px;font-weight:600;margin:0}
+.sql{background:#fafaf9;border:1px solid #ececea;border-radius:8px;padding:12px;white-space:pre;line-height:1.6;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.tab{height:38px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;font:inherit;font-size:13px;color:#6b6b66;cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
+.tab.on{border-bottom-color:#1a1a19;color:#1a1a19;font-weight:500}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:12px;font-weight:500}
+.inp{height:34px;border:1px solid #e0e0dc;border-radius:6px;padding:0 10px;font:inherit;font-size:13px;background:#fff;box-sizing:border-box}
+.hint{font-size:11.5px;color:#6b6b66;line-height:1.5}
+.note{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:8px;font-size:12.5px;line-height:1.6}
+.note.info{background:#f3f4fd;color:#2a338f}
+.note.warn{background:#fdf4e4;color:#6e3b00}
+.note.err{background:#fdeceb;color:#8e1d15}
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div>
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a href="worksheet.html">ワークシート</a>
+        <a href="query-history-empty.html">クエリ履歴</a>
+        <a class="on" href="table-detail.html">データ</a>
+      </div>
+    </div>
+    <div class="me"><span class="av">YM</span><div><div style="font-size:12.5px; font-weight:500">山田 花子</div><div class="muted" style="font-size:11px">yamada@example.com</div></div></div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <nav aria-label="パンくず" style="font-size:12.5px"><a href="table-detail.html" style="color:#6b6b66; text-decoration:none">ANALYTICS / SALES / CUSTOMERS</a> <span class="muted">/</span> <span>ファイルを取り込む</span></nav>
+      <span style="flex:1"></span>
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>ETL_ROLE</button>
+      <button class="chip" type="button" aria-label="ウェアハウスを切り替える"><span class="k">ウェアハウス</span>ETL_WH</button>
+    </header>
+
+    <div style="display:flex; flex-wrap:wrap; gap:20px; padding:20px 24px; align-items:flex-start">
+      <section style="flex:999 1 560px; min-width:0; display:flex; flex-direction:column; gap:16px">
+        <div class="card" style="padding:16px; display:flex; flex-direction:column; gap:12px">
+          <p class="sec">ファイル</p>
+          <label for="file" style="display:flex; flex-direction:column; align-items:center; gap:6px; padding:28px; border:1.5px dashed #d6d6d2; border-radius:10px; background:#fafaf9; cursor:pointer">
+            <span style="font-weight:500">ファイルをここにドロップ、またはクリックして選ぶ</span>
+            <span class="hint">CSV・Parquet・JSON（1ファイル）</span>
+          </label>
+          <input id="file" type="file" style="position:absolute; width:1px; height:1px; opacity:0">
+          <div style="display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid #e6e6e3; border-radius:8px">
+            <span class="mono">customers_2026-11.csv</span><span class="muted">2.4 MB</span><span style="flex:1"></span><button class="btn sm" type="button">外す</button>
+          </div>
+        </div>
+
+        <div class="card" style="overflow-x:auto">
+          <div style="padding:12px 16px; display:flex; align-items:center"><p class="sec">先頭の5行（列の対応）</p><span style="flex:1"></span><span class="hint">ファイルの見出しとテーブルの列を名前で対応させます</span></div>
+          <table class="tbl">
+            <thead><tr><th>CUSTOMER_ID ← customer_id</th><th>NAME ← name</th><th>EMAIL ← email</th><th>REGION ← region</th><th>CREATED_AT ← created_at</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">100501</td><td>中村 陽介</td><td class="mono">nakamura@example.com</td><td>JAPAN</td><td>2026-11-01 09:12</td></tr>
+              <tr><td class="mono">100502</td><td>Lim Wei Ling</td><td class="mono">lim@example.com</td><td>APAC</td><td>2026-11-01 10:40</td></tr>
+              <tr><td class="mono">100503</td><td>松本 彩</td><td class="mono">matsumoto@example.com</td><td>JAPAN</td><td>2026-11-02 08:05</td></tr>
+              <tr><td class="mono">100504</td><td>Arjun Mehta</td><td class="mono">mehta@example.com</td><td>APAC</td><td>2026-11-02 14:22</td></tr>
+              <tr><td class="mono">100505</td><td>井上 健太</td><td class="mono">inoue@example.com</td><td>JAPAN</td><td>2026-11-03 11:50</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="card" style="flex:1 1 340px; max-width:400px; padding:18px; display:flex; flex-direction:column; gap:14px" aria-label="取り込みの設定">
+        <div class="field"><label for="tgt">取り込み先</label><input id="tgt" class="inp mono" value="ANALYTICS.SALES.CUSTOMERS" readonly></div>
+        <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px">
+          <div class="field"><label for="fmt">形式</label><select id="fmt" class="inp"><option>CSV</option><option>Parquet</option><option>JSON</option></select></div>
+          <div class="field"><label for="hdr">見出し行</label><select id="hdr" class="inp"><option>1行目</option><option>なし</option></select></div>
+        </div>
+        <div class="note info">テーブルへの <span class="mono">INSERT</span> と同じ認可・書き込み後の検査・監査を通ります。行アクセスポリシーを満たさない行が1行でもあれば、何も取り込まずにエラーになります。</div>
+        <button class="btn pri" type="button" style="align-self:flex-start">ANALYTICS.SALES.CUSTOMERS に取り込む</button>
+        <p class="hint" style="margin:0">取り込みにはウェアハウス ETL_WH を使います（停止中なら起動します）。</p>
+      </aside>
+    </div>
+  </main>
+</div>
+</body>
+</html>
