@@ -2189,3 +2189,54 @@ fn rule_06_cascading_manage_grants_cannot_leave_write_without_read() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidPrivilege);
 }
+
+#[test]
+fn rule_06_cascade_removes_mutually_granted_manage_grants() {
+    let mut fx = Fx::new();
+    for r in ["MA", "MB", "MC"] {
+        fx.role_new(r);
+        fx.user_new(&format!("{r}_U"), &[r]);
+    }
+    let sa = fx.admin("SECURITYADMIN");
+    let mg = |fx: &mut Fx, p: &shirokuma_core::catalog::Principal, to: &str| {
+        fx.cat
+            .grant(
+                p,
+                ctx(),
+                &privs(&[Privilege::ManageGrants]),
+                &TargetName::Account,
+                &n(to),
+                false,
+            )
+            .unwrap();
+    };
+    mg(&mut fx, &sa, "MA");
+    let a = fx.p("MA_U", "MA");
+    mg(&mut fx, &a, "MB");
+    let b = fx.p("MB_U", "MB");
+    mg(&mut fx, &b, "MC");
+    let c = fx.p("MC_U", "MC");
+    mg(&mut fx, &c, "MB");
+    fx.cat
+        .revoke(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::ManageGrants]),
+            &TargetName::Account,
+            &n("MA"),
+            false,
+            true,
+        )
+        .unwrap();
+    for role in ["MA", "MB", "MC"] {
+        let id = fx.role(role);
+        assert!(
+            !fx.cat
+                .privilege_grants()
+                .any(|(k, _)| k.privilege == Privilege::ManageGrants && k.grantee == id),
+            "{role} still holds MANAGE GRANTS"
+        );
+    }
+    // デプロイ時の SECURITYADMIN の MANAGE GRANTS は残る。
+    fx.grant_account(&[Privilege::CreateRole], "MA");
+}

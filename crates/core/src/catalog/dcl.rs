@@ -537,7 +537,64 @@ impl Catalog {
     /// 付与の根拠を自分で持つか（所有、`MANAGE GRANTS`、管理アクセススキーマの所有）。
     /// `WITH GRANT OPTION` による根拠は含めない。
     pub(crate) fn root_authority(&self, roles: &BTreeSet<ObjectId>, target: GrantTarget) -> bool {
-        self.can_revoke_any(roles, target)
+        self.root_authority_with(&self.valid_manage_grants_holders(), roles, target)
+    }
+
+    fn root_authority_with(
+        &self,
+        manage_grants: &BTreeSet<ObjectId>,
+        roles: &BTreeSet<ObjectId>,
+        target: GrantTarget,
+    ) -> bool {
+        if roles.iter().any(|r| manage_grants.contains(r)) {
+            return true;
+        }
+        match target {
+            GrantTarget::Account => false,
+            GrantTarget::Object(id) => match self.managed_schema_of(id) {
+                Some(schema) => roles.contains(&self.objects[&schema].owner),
+                None => self
+                    .objects
+                    .get(&id)
+                    .is_some_and(|o| roles.contains(&o.owner)),
+            },
+        }
+    }
+
+    /// 有効な `MANAGE GRANTS` を直接受け取っているロール。デプロイ時の付与（SECURITYADMIN）を起点に、
+    /// 有効な保持者が付与したものだけを不動点までたどる。下流のロールどうしが互いに付与し合っても、
+    /// 起点からの経路がなければ有効にならない。
+    fn valid_manage_grants_holders(&self) -> BTreeSet<ObjectId> {
+        let rows: Vec<GrantKey> = self
+            .grants
+            .keys()
+            .filter(|k| k.target == GrantTarget::Account && k.privilege == Privilege::ManageGrants)
+            .copied()
+            .collect();
+        let mut holders: BTreeSet<ObjectId> = rows
+            .iter()
+            .filter(|k| self.system_grants.contains(k))
+            .map(|k| k.grantee)
+            .collect();
+        loop {
+            let mut changed = false;
+            for k in &rows {
+                if holders.contains(&k.grantee) {
+                    continue;
+                }
+                if self
+                    .role_closure([k.grantor])
+                    .iter()
+                    .any(|r| holders.contains(r))
+                {
+                    holders.insert(k.grantee);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return holders;
+            }
+        }
     }
 
     /// 根拠のない付与（`RESTRICT`・`CASCADE` の判定に使う）。
@@ -545,7 +602,12 @@ impl Catalog {
     /// 付与が有効なのは、付与者が自分で根拠を持つか、付与者の継承するロールが「有効な付与」で
     /// `WITH GRANT OPTION` 付きの権限を受け取っている場合だけ。根拠からたどれる付与を不動点まで集めるので、
     /// 下流のロールどうしが互いに付与し合っていても、根拠からの経路が切れれば両方とも根拠なしになる。
-    fn orphaned(&self, target: GrantTarget, privilege: Privilege) -> BTreeSet<GrantKey> {
+    fn orphaned(
+        &self,
+        manage_grants: &BTreeSet<ObjectId>,
+        target: GrantTarget,
+        privilege: Privilege,
+    ) -> BTreeSet<GrantKey> {
         let lo = GrantKey {
             target,
             privilege,
@@ -568,7 +630,7 @@ impl Catalog {
             .collect();
         let mut valid = alloc::vec![false; rows.len()];
         for (i, c) in closures.iter().enumerate() {
-            valid[i] = self.root_authority(c, target);
+            valid[i] = self.root_authority_with(manage_grants, c, target);
         }
         if !managed {
             loop {
@@ -617,9 +679,10 @@ impl Catalog {
     }
 
     fn orphaned_in(&self, pairs: &[(GrantTarget, Privilege)]) -> BTreeSet<GrantKey> {
+        let manage_grants = self.valid_manage_grants_holders();
         pairs
             .iter()
-            .flat_map(|(t, p)| self.orphaned(*t, *p))
+            .flat_map(|(t, p)| self.orphaned(&manage_grants, *t, *p))
             .collect()
     }
 
