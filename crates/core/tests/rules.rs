@@ -2102,3 +2102,43 @@ fn rule_06_grant_option_revoke_with_cascade_reaches_onward_grants() {
         ErrorCode::ObjectNotFound
     );
 }
+
+#[test]
+fn rule_06_revoking_manage_grants_reaches_object_grants_it_backed() {
+    let mut g = governed();
+    g.fx.grant_account(&[Privilege::ManageGrants], "ANALYST");
+    let analyst = g.fx.p("ANALYST_U", "ANALYST");
+    // ANALYST は MANAGE GRANTS だけを根拠に、REGION_MAP（ANALYST には権限がない）の SELECT を付与する。
+    g.fx.grant(
+        &analyst,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.SEC.REGION_MAP",
+        "RESTRICTED",
+    )
+    .unwrap();
+    let revoke = |fx: &mut Fx, cascade: bool| {
+        let sa = fx.admin("SECURITYADMIN");
+        fx.cat.revoke(
+            &sa,
+            ctx(),
+            &privs(&[Privilege::ManageGrants]),
+            &TargetName::Account,
+            &n("ANALYST"),
+            false,
+            cascade,
+        )
+    };
+    assert_eq!(
+        code(revoke(&mut g.fx, false)),
+        ErrorCode::DependentGrantsExist
+    );
+    revoke(&mut g.fx, true).unwrap();
+    let restricted = g.fx.role("RESTRICTED");
+    assert!(
+        !g.fx
+            .cat
+            .privilege_grants()
+            .any(|(k, _)| k.target == GrantTarget::Object(g.region_map) && k.grantee == restricted)
+    );
+}

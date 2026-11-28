@@ -598,6 +598,31 @@ impl Catalog {
             .collect()
     }
 
+    /// 取り消しで根拠が変わりうる (対象, 権限) の組。
+    fn affected_pairs(
+        &self,
+        target: GrantTarget,
+        privilege: Privilege,
+    ) -> Vec<(GrantTarget, Privilege)> {
+        if target == GrantTarget::Account && privilege == Privilege::ManageGrants {
+            let set: BTreeSet<(GrantTarget, Privilege)> = self
+                .grants
+                .keys()
+                .map(|k| (k.target, k.privilege))
+                .collect();
+            set.into_iter().collect()
+        } else {
+            alloc::vec![(target, privilege)]
+        }
+    }
+
+    fn orphaned_in(&self, pairs: &[(GrantTarget, Privilege)]) -> BTreeSet<GrantKey> {
+        pairs
+            .iter()
+            .flat_map(|(t, p)| self.orphaned(*t, *p))
+            .collect()
+    }
+
     /// `REVOKE [GRANT OPTION FOR] priv ON <対象> FROM ROLE r [RESTRICT | CASCADE]`（仕様書 §4.3の6）。
     #[allow(clippy::too_many_arguments)]
     pub fn revoke(
@@ -619,7 +644,9 @@ impl Catalog {
             let g = c.resolve_role(grantee)?;
             let any = c.can_revoke_any(&roles, t);
             for privilege in list {
-                let before = c.orphaned(t, privilege);
+                // MANAGE GRANTS は任意の対象の付与の根拠になるので、取り消すときはすべての対象の付与を見る。
+                let pairs = c.affected_pairs(t, privilege);
+                let before = c.orphaned_in(&pairs);
                 let rows: Vec<GrantKey> = c
                     .grants
                     .keys()
@@ -656,7 +683,7 @@ impl Catalog {
                 lost.insert(g);
                 loop {
                     let dependents: Vec<GrantKey> = c
-                        .orphaned(t, privilege)
+                        .orphaned_in(&pairs)
                         .into_iter()
                         .filter(|k| {
                             !before.contains(k)

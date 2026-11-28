@@ -317,7 +317,7 @@ ACCOUNTADMIN
 - **見える**: オブジェクトが公開済みで、親を使え（スキーマ内のオブジェクトはデータベースとスキーマの `USAGE`、スキーマはデータベースの `USAGE`）、いずれかの権限（所有を含む）を持つこと。ロールは、有効なロールの集合に含まれるか、いずれかの権限を持てば見える。見えないものへの操作は `OBJECT_NOT_FOUND`、見えるが権限が足りない操作は `INSUFFICIENT_PRIVILEGES`。
 - **付与の対象の特定**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール（そのスキーマの中のオブジェクトだけ）は、自分に権限のないオブジェクトも `GRANT`・`REVOKE`・`SHOW GRANTS` の対象として特定できる。中のデータを読めるようにはならない。ポリシーは、アカウントの `APPLY MASKING POLICY`・`APPLY ROW ACCESS POLICY` を持つロールも、親を使えれば割り当ての対象として特定できる。
 - **「自分が付与者」**（§4.3の6）: 付与者が、実行者の有効なロールの集合に含まれる付与。
-- **再付与分**（§4.3の6）: 取り消しの結果、付与者が付与の根拠（所有、`WITH GRANT OPTION`、`MANAGE GRANTS`）を失う付与。`REVOKE GRANT OPTION FOR` でも同じに扱う。`RESTRICT` で再付与分があれば `DEPENDENT_GRANTS_EXIST`。
+- **再付与分**（§4.3の6）: 取り消しの結果、付与者が付与の根拠（所有、`WITH GRANT OPTION`、`MANAGE GRANTS`）を失う付与。`REVOKE GRANT OPTION FOR` でも同じに扱う。`MANAGE GRANTS` の取り消しでは、それを根拠にしていたすべての対象の付与を再付与分として見る。`RESTRICT` で再付与分があれば `DEPENDENT_GRANTS_EXIST`。
 - **将来の付与の定義と取り消し**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール。内部ステージの `WRITE` は、将来の付与でも `READ` が先に要る（`READ` のない `WRITE` の定義と、`WRITE` を残した `READ` の取り消しは `INVALID_PRIVILEGE`）。通常の付与でも、`REVOKE`・`REVOKE ROLE`・`DROP ROLE`・所有権の移転・CLONEの結果、内部ステージの `WRITE` を持つロールに `READ` がなくなる操作は `INVALID_PRIVILEGE`（先に `WRITE` を取り消す）。
 - **所有権の移転**: 所有ロール（管理アクセススキーマの中のオブジェクトでは、スキーマの所有ロール）と `MANAGE GRANTS` を持つロール。`WITH GRANT OPTION` の保持者は移転できない。既存の付与があり、`COPY`／`REVOKE CURRENT GRANTS` のどちらもなければ `CURRENT_GRANTS_EXIST`。`COPY CURRENT GRANTS` では、旧所有を根拠にしていた付与の付与者を新しい所有ロールに付け替え、後の `RESTRICT`・`CASCADE` の判定を保つ。
 - **ロールの付与と取り消し**: `PUBLIC` は付与できない（暗黙に付く）。システムロールの間の付与（§4.1の階層）は取り消せない（`SYSTEM_OBJECT_PROTECTED`）。循環は `ROLE_GRANT_CYCLE`。
