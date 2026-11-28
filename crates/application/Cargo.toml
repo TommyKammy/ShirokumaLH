@@ -1,0 +1,15 @@
+[package]
+name = "shirokuma-application"
+description = "ユースケースとポートのトレイト（ゼロ依存。依存できるのはshirokuma-coreだけ）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# shirokuma-core 以外の依存を加えてはいけない（scripts/check-zero-deps.sh）
+[dependencies]
+shirokuma-core = { path = "../core" }

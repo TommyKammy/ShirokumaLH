@@ -1,0 +1,7 @@
+// 段階0の計画01: エッジのWorkerだけ。Durable ObjectsとContainersは計画06b・07で加える。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shirokumalh-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01"
+}
