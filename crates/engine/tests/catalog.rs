@@ -221,7 +221,7 @@ async fn renaming_a_column_affects_only_statements_started_after_it() {
             .metadata()
             .properties()
             .values()
-            .any(|v| v == "rename-column")
+            .any(|v| v.starts_with("rename-column"))
     );
 
     // 期待するschema IDが古ければ、改名しない。
@@ -407,4 +407,69 @@ async fn retrying_a_rename_whose_response_was_lost_succeeds() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ObjectNotFound);
+}
+
+#[tokio::test]
+async fn insert_converts_values_strictly_and_applies_numeric_rules() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("RATIO", "NUMBER(38,6)")]).await else {
+        return;
+    };
+    let err = f
+        .engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES ('not-a-number', 1)",
+            &[f.binding("DB.S.T")],
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidValueForType, "{err}");
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None,
+        "何もコミットしない"
+    );
+    // 引用符付きの列名は、引用符を外した値で比べる。整数の除算は NUMBER(38,6)。
+    f.run("INSERT INTO DB.S.T (\"ID\", RATIO) VALUES (1, 1 / 2)")
+        .await;
+    let r = f
+        .run("SELECT CAST(RATIO * 1000000 AS BIGINT) AS M FROM DB.S.T")
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![500_000]);
+}
+
+#[tokio::test]
+async fn a_rename_retry_returns_its_own_version_even_after_later_renames() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("AMOUNT", "BIGINT")]).await else {
+        return;
+    };
+    let s0 = f
+        .engine
+        .current_version(&f.ns, &f.table)
+        .await
+        .unwrap()
+        .schema_id;
+    let a = evidence(9);
+    let (_, va) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", s0, a)
+        .await
+        .unwrap();
+    let (_, vb) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "TOTAL", "X", va.schema_id, evidence(10))
+        .await
+        .unwrap();
+    assert_ne!(va.schema_id, vb.schema_id);
+    // A の応答を失って再試行しても、A のコミットの版が返る（B の版ではない）。
+    let (_, again) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", s0, a)
+        .await
+        .unwrap();
+    assert_eq!(again, va);
 }

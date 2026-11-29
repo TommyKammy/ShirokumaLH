@@ -190,3 +190,42 @@ async fn group_by_expressions_follow_the_numeric_rules() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
 }
+
+#[tokio::test]
+async fn values_follow_the_numeric_rules() {
+    let batches = run("SELECT * FROM (VALUES (1 / 2))").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        500_000
+    );
+    let err = run("SELECT * FROM (VALUES (9223372036854775807 + 1))")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
+
+#[test]
+fn idempotency_keys_differ_for_every_operation_child_pair() {
+    use shirokuma_core::id::OperationId;
+    use shirokuma_engine::Evidence;
+    let a = Evidence {
+        operation: OperationId(0x0190_0000_0000_7000_8000_0000_0000_0000),
+        child: 1,
+    };
+    let b = Evidence {
+        operation: OperationId(0x0190_0000_0000_7000_8000_0000_0000_0001),
+        child: 0,
+    };
+    assert_ne!(a.idempotency_key(), b.idempotency_key());
+    assert_eq!(
+        a.idempotency_key(),
+        a.idempotency_key(),
+        "同じ組からは同じキー"
+    );
+    assert!(uuid::Uuid::parse_str(&a.idempotency_key()).is_ok());
+}

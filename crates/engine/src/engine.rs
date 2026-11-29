@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, new_null_array};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::{
     CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
@@ -17,7 +17,7 @@ use datafusion::optimizer::Analyzer;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
-use datafusion::sql::sqlparser::ast::{Insert, Statement, TableObject};
+use datafusion::sql::sqlparser::ast::{Insert, ObjectNamePart, Statement, TableObject};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{DataFileFormat, NestedField, Schema};
@@ -281,8 +281,9 @@ impl Engine {
         let metadata = current.metadata();
         // 応答を失った改名の再試行: 同じ操作・子要求の証跡がすでにあれば、完了した操作として扱う
         // （確定した版は証跡から決める。仕様書 §3.6.3）。
-        if metadata.properties().contains_key(&evidence.key()) {
-            let version = PinnedTable::pin(current.clone(), None, None)?.version();
+        if let Some(recorded) = metadata.properties().get(&evidence.key()) {
+            // 証跡に記録した、この操作のコミットの版を返す（後のコミットの版ではない）。
+            let version = parse_rename_evidence(recorded, metadata.uuid().to_string())?;
             let replay = CommitResponse {
                 status: 200,
                 body: json!({ "completed-by-evidence": evidence.key() }),
@@ -321,14 +322,23 @@ impl Engine {
             .with_fields(fields)
             .with_identifier_field_ids(schema.identifier_field_ids())
             .build()?;
+        // 改名の版（テーブルUUID、スナップショット、新しいschema ID）をコミットの前に決め、証跡に記録する。
+        // スナップショットも要件にするので、このコミットの直前の状態は読み込んだメタデータと同じになる。
+        let snapshot = metadata.current_snapshot_id();
+        let version = PinnedVersion {
+            table_uuid: metadata.uuid().to_string(),
+            snapshot_id: snapshot,
+            schema_id: new_id,
+        };
         let requirements = json!([
             { "type": "assert-table-uuid", "uuid": metadata.uuid().to_string() },
             { "type": "assert-current-schema-id", "current-schema-id": expected_schema_id },
+            { "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": snapshot },
         ]);
         let updates = json!([
             { "action": "add-schema", "schema": serde_json::to_value(&new_schema)? },
             { "action": "set-current-schema", "schema-id": -1 },
-            { "action": "set-properties", "updates": { evidence.key(): "rename-column" } },
+            { "action": "set-properties", "updates": { evidence.key(): rename_evidence(&version) } },
         ]);
         let key = evidence.idempotency_key();
         let resp = self
@@ -353,7 +363,17 @@ impl Engine {
                 )));
             }
         }
-        let version = self.current_version(namespace, table).await?;
+        // カタログがschema IDを付け替えていないことを、このコミットの応答で確かめる。
+        let committed = resp
+            .body
+            .get("metadata")
+            .and_then(|m| m.get("current-schema-id"))
+            .and_then(|v| v.as_i64());
+        if committed != Some(i64::from(new_id)) {
+            return Err(EngineError::internal(format!(
+                "the catalog assigned schema {committed:?} instead of {new_id}"
+            )));
+        }
         Ok((resp, version))
     }
 
@@ -370,6 +390,35 @@ impl Engine {
             .commit(namespace, table, requirements, updates, Some(key))
             .await
     }
+}
+
+/// 列の改名の証跡の値。この操作のコミットの版を記録する。
+fn rename_evidence(v: &PinnedVersion) -> String {
+    match v.snapshot_id {
+        Some(s) => format!("rename-column schema-id={} snapshot-id={s}", v.schema_id),
+        None => format!("rename-column schema-id={} snapshot-id=none", v.schema_id),
+    }
+}
+
+fn parse_rename_evidence(value: &str, table_uuid: String) -> Result<PinnedVersion> {
+    let bad = || EngineError::internal(format!("unexpected rename evidence: {value}"));
+    let mut schema_id = None;
+    let mut snapshot_id = None;
+    for part in value.split_whitespace().skip(1) {
+        match part.split_once('=') {
+            Some(("schema-id", v)) => schema_id = Some(v.parse::<i32>().map_err(|_| bad())?),
+            Some(("snapshot-id", "none")) => snapshot_id = Some(None),
+            Some(("snapshot-id", v)) => {
+                snapshot_id = Some(Some(v.parse::<i64>().map_err(|_| bad())?))
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(PinnedVersion {
+        table_uuid,
+        snapshot_id: snapshot_id.ok_or_else(bad)?,
+        schema_id: schema_id.ok_or_else(bad)?,
+    })
 }
 
 /// 固定したテーブルを登録したDataFusionのセッション。Snowflakeの方言で読み、§10.2の規則を入れる。
@@ -548,7 +597,18 @@ async fn insert_into(
     let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
         (0..target_fields.len()).map(Some).collect()
     } else {
-        let names: Vec<String> = insert.columns.iter().map(|c| c.to_string()).collect();
+        // 引用符は外した値で比べる（`"ID"` は ID）。
+        let mut names: Vec<String> = Vec::with_capacity(insert.columns.len());
+        for c in &insert.columns {
+            match c.0.as_slice() {
+                [ObjectNamePart::Identifier(i)] => names.push(i.value.clone()),
+                _ => {
+                    return Err(EngineError::syntax(format!(
+                        "invalid column name '{c}' in INSERT"
+                    )));
+                }
+            }
+        }
         // 指定した列がすべて表にあり、重複しないこと（黙って値を捨てない）。
         for (i, n) in names.iter().enumerate() {
             if !target_fields.iter().any(|f| f.name == *n) {
@@ -583,7 +643,15 @@ async fn insert_into(
         let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
         for (i, field) in arrow_target.fields().iter().enumerate() {
             let col = match positions[i] {
-                Some(p) => cast(b.column(p), field.data_type())?,
+                // 変換できない値をNULLにしない（安全でない変換はエラー）。
+                Some(p) => cast_with_options(
+                    b.column(p),
+                    field.data_type(),
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?,
                 None => new_null_array(field.data_type(), b.num_rows()),
             };
             if !field.is_nullable() && col.null_count() > 0 {

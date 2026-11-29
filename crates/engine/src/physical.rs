@@ -27,18 +27,16 @@ impl Evidence {
         format!("{}{:032x}.{}", Self::PREFIX, self.operation.0, self.child)
     }
 
-    /// Iceberg RESTの `Idempotency-Key` に使う値。操作ID（UUIDv7）の下位ビットに子要求IDを混ぜ、
-    /// UUIDの形と版のビットを保ったまま子要求ごとに別の値にする。
+    /// Iceberg RESTの `Idempotency-Key` に使う値。操作IDと子要求IDの組の全体からUUIDv5を作る
+    /// （組が違えば、衝突しない限り別の値。同じ組からは常に同じ値）。
     pub fn idempotency_key(&self) -> String {
-        let v = self.operation.0 ^ u128::from(self.child);
-        let hex = format!("{v:032x}");
-        format!(
-            "{}-{}-{}-{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        )
+        let mut name = [0u8; 20];
+        name[..16].copy_from_slice(&self.operation.0.to_be_bytes());
+        name[16..].copy_from_slice(&self.child.to_be_bytes());
+        uuid::Uuid::new_v5(&Self::KEY_NAMESPACE, &name).to_string()
     }
+
+    /// 冪等キーの名前空間（ShirokumaLHの証跡用に固定した値）。
+    const KEY_NAMESPACE: uuid::Uuid =
+        uuid::Uuid::from_u128(0x5f1c_7d2a_8b3e_4c90_a6d1_2e7b_9f04_c3a8);
 }

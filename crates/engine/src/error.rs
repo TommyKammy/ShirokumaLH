@@ -70,6 +70,10 @@ impl From<ArrowError> for EngineError {
             {
                 Self::new(ErrorCode::NumericValueOutOfRange, e.to_string())
             }
+            // 型に変換できない値（INSERT の 'abc' → BIGINT など）。
+            ArrowError::CastError(_) | ArrowError::ParseError(_) => {
+                Self::new(ErrorCode::InvalidValueForType, e.to_string())
+            }
             _ => Self::internal(e.to_string()),
         }
     }
@@ -100,6 +104,7 @@ fn clone_arrow(e: &ArrowError) -> ArrowError {
         ArrowError::ArithmeticOverflow(m) => ArrowError::ArithmeticOverflow(m.clone()),
         ArrowError::DivideByZero => ArrowError::DivideByZero,
         ArrowError::CastError(m) => ArrowError::CastError(m.clone()),
+        ArrowError::ParseError(m) => ArrowError::ParseError(m.clone()),
         ArrowError::ComputeError(m) => ArrowError::ComputeError(m.clone()),
         ArrowError::InvalidArgumentError(m) => ArrowError::InvalidArgumentError(m.clone()),
         other => ArrowError::ExternalError(other.to_string().into()),

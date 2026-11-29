@@ -257,6 +257,29 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             })?
             .data
         }
+        // INSERT ... VALUES の値の式も同じ規則で書き換え、値の型からスキーマを作り直す。
+        LogicalPlan::Values(v) => {
+            let empty = DFSchema::empty();
+            let mut rows = Vec::with_capacity(v.values.len());
+            let mut changed = false;
+            for row in v.values {
+                let mut out = Vec::with_capacity(row.len());
+                for e in row {
+                    let t = rewrite_division(e, &empty)?;
+                    changed |= t.transformed;
+                    out.push(t.data);
+                }
+                rows.push(out);
+            }
+            if changed {
+                datafusion::logical_expr::LogicalPlanBuilder::values(rows)?.build()?
+            } else {
+                LogicalPlan::Values(datafusion::logical_expr::Values {
+                    schema: v.schema,
+                    values: rows,
+                })
+            }
+        }
         other => other,
     };
     Ok(Transformed::yes(plan.recompute_schema()?))

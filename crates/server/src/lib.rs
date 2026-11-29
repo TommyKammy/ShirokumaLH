@@ -42,6 +42,7 @@ fn status_of(code: ErrorCode) -> StatusCode {
     match code {
         ErrorCode::SyntaxError
         | ErrorCode::NumericValueOutOfRange
+        | ErrorCode::InvalidValueForType
         | ErrorCode::InvalidParameterValue => StatusCode::BAD_REQUEST,
         ErrorCode::ObjectNotFound => StatusCode::NOT_FOUND,
         ErrorCode::ObjectAlreadyExists

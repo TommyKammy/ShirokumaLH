@@ -42,6 +42,8 @@ pub enum ErrorCode {
     InvalidState,
     InvalidParameterValue,
     RegistrationLimitReached,
+    // 計画03で加えたもの
+    InvalidValueForType,
     InternalError,
 }
 
@@ -80,6 +82,7 @@ impl ErrorCode {
         ErrorCode::InvalidState,
         ErrorCode::InvalidParameterValue,
         ErrorCode::RegistrationLimitReached,
+        ErrorCode::InvalidValueForType,
         ErrorCode::InternalError,
     ];
 
@@ -118,6 +121,7 @@ impl ErrorCode {
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::InvalidParameterValue => "INVALID_PARAMETER_VALUE",
             ErrorCode::RegistrationLimitReached => "REGISTRATION_LIMIT_REACHED",
+            ErrorCode::InvalidValueForType => "INVALID_VALUE_FOR_TYPE",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -151,6 +155,7 @@ impl ErrorCode {
             | ErrorCode::SystemObjectProtected
             | ErrorCode::InvalidState => "55000",
             ErrorCode::RegistrationLimitReached => "53400",
+            ErrorCode::InvalidValueForType => "22018",
             ErrorCode::InternalError => "XX000",
         }
     }
