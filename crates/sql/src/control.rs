@@ -497,8 +497,7 @@ impl Control<'_> {
                             ObjectKind::MaskingPolicy,
                             &policy,
                             1 + using.len(),
-                            ObjectKind::Table,
-                            &table,
+                            (ObjectKind::Table, &table),
                         )?;
                         if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
                             // `FORCE`: 解除と割り当てを作業用の複製で行い、両方が成功したときだけ反映する
@@ -540,8 +539,7 @@ impl Control<'_> {
                             ObjectKind::RowAccessPolicy,
                             &policy,
                             cols.len(),
-                            kind,
-                            &target,
+                            (kind, &target),
                         )?;
                         self.catalog
                             .add_row_access_policy(&p, ctx, kind, &target, &policy, &cols)?;
@@ -899,8 +897,7 @@ impl Control<'_> {
         kind: ObjectKind,
         policy: &ObjectName,
         columns: usize,
-        target_kind: ObjectKind,
-        target: &ObjectName,
+        (target_kind, target): (ObjectKind, &ObjectName),
     ) -> Result<()> {
         let name_of = |id: Option<ObjectId>| {
             id.and_then(|i| self.catalog.object(i))
