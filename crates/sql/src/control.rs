@@ -92,21 +92,57 @@ fn ts(t: Timestamp) -> Value {
 }
 
 /// SQLの `LIKE`（大文字・小文字を区別しない。`%` と `_`、`\` でエスケープ）。
+///
+/// 動的計画法で、型紙と文字列の長さの積に比例する手間で判定する（`%` が多くても指数的にならない）。
 pub fn like(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('%', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
-            Some(('_', rest)) => !t.is_empty() && go(rest, &t[1..]),
-            Some(('\\', rest)) if !rest.is_empty() => {
-                !t.is_empty() && t[0] == rest[0] && go(&rest[1..], &t[1..])
-            }
-            Some((c, rest)) => !t.is_empty() && t[0] == *c && go(rest, &t[1..]),
-        }
+    enum Tok {
+        Any,
+        One,
+        Lit(char),
     }
-    let p: Vec<char> = pattern.to_uppercase().chars().collect();
+    let mut toks = Vec::new();
+    let mut chars = pattern
+        .to_uppercase()
+        .chars()
+        .collect::<Vec<_>>()
+        .into_iter();
+    while let Some(c) = chars.next() {
+        toks.push(match c {
+            '%' => Tok::Any,
+            '_' => Tok::One,
+            '\\' => match chars.next() {
+                Some(n) => Tok::Lit(n),
+                None => Tok::Lit('\\'),
+            },
+            other => Tok::Lit(other),
+        });
+    }
     let t: Vec<char> = text.to_uppercase().chars().collect();
-    go(&p, &t)
+    // prev[j]: 型紙のここまでが文字列の先頭j文字に一致するか。
+    let mut prev = vec![false; t.len() + 1];
+    prev[0] = true;
+    for tok in &toks {
+        let mut cur = vec![false; t.len() + 1];
+        match tok {
+            Tok::Any => {
+                let mut seen = false;
+                for j in 0..=t.len() {
+                    seen |= prev[j];
+                    cur[j] = seen;
+                }
+            }
+            Tok::One => {
+                cur[1..].copy_from_slice(&prev[..t.len()]);
+            }
+            Tok::Lit(c) => {
+                for j in 1..=t.len() {
+                    cur[j] = prev[j - 1] && t[j - 1] == *c;
+                }
+            }
+        }
+        prev = cur;
+    }
+    prev[t.len()]
 }
 
 /// 文が参照する関係の名前（正規化済み）。CTEの名前は除く。
@@ -364,7 +400,7 @@ impl Control<'_> {
                     // 列の数と形を作成時に確かめる。
                     rename_projection(stmt.clone(), columns)?;
                 }
-                let cols = self.view_columns(&stmt, columns, &referenced)?;
+                let cols = self.view_columns(&p, vctx, &stmt, columns)?;
                 // 列の名前を宣言した場合は、定義の射影に別名として書き込み、実行する定義の出力の名前を合わせる。
                 let definition = if columns.is_empty() {
                     text.clone()
@@ -816,16 +852,50 @@ impl Control<'_> {
     /// ビューの列（名前を明示したもの、または射影から分かるもの）。
     fn view_columns(
         &self,
+        p: &Principal,
+        ctx: NameContext,
         stmt: &sqlparser::ast::Statement,
         explicit: &[String],
-        referenced: &[ObjectId],
     ) -> Result<Vec<Column>> {
-        let source_columns: Vec<&Column> = referenced
-            .iter()
-            .filter_map(|id| self.catalog.object(*id))
-            .filter_map(|o| o.detail.columns())
-            .flatten()
-            .collect();
+        // 最も外側のSELECTのFROMにあるテーブル・ビュー（別名か名前の最後の部分と、列）。
+        let mut from: Vec<(String, Vec<Column>)> = Vec::new();
+        if let sqlparser::ast::Statement::Query(q) = stmt
+            && let SetExpr::Select(select) = q.body.as_ref()
+        {
+            for t in &select.from {
+                for factor in
+                    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
+                {
+                    let sqlparser::ast::TableFactor::Table { name, alias, .. } = factor else {
+                        continue;
+                    };
+                    let Some(parts) = normalize_name(name) else {
+                        continue;
+                    };
+                    let oname =
+                        ObjectName::new(parts.iter().map(|s| ident(s)).collect::<Result<_>>()?)?;
+                    let id = match self.catalog.resolve(p, ObjectKind::Table, ctx, &oname) {
+                        Ok(id) => id,
+                        Err(_) => match self.catalog.resolve(p, ObjectKind::View, ctx, &oname) {
+                            Ok(id) => id,
+                            Err(_) => continue,
+                        },
+                    };
+                    let qualifier = alias
+                        .as_ref()
+                        .map(|a| crate::classify::normalize_ident(&a.name))
+                        .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
+                    let cols = self
+                        .catalog
+                        .object(id)
+                        .and_then(|o| o.detail.columns())
+                        .map(<[Column]>::to_vec)
+                        .unwrap_or_default();
+                    from.push((qualifier, cols));
+                }
+            }
+        }
+        let source_columns: Vec<&Column> = from.iter().flat_map(|(_, c)| c.iter()).collect();
         let find = |n: &str| source_columns.iter().find(|c| c.name.as_str() == n);
         let mut derived: Vec<(String, String, bool)> = Vec::new();
         if let sqlparser::ast::Statement::Query(q) = stmt
@@ -853,7 +923,27 @@ impl Control<'_> {
                     SelectItem::ExprWithAliases { .. } => {
                         return Err(unsupported("Multiple aliases in a view are not supported."));
                     }
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                    SelectItem::QualifiedWildcard(kind, _) => {
+                        // `t.*` は、その別名（または名前）のテーブル・ビューの列だけ。
+                        let qualifier = match kind {
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n) => {
+                                normalize_name(n).and_then(|p| p.last().cloned())
+                            }
+                            _ => None,
+                        };
+                        let cols = from
+                            .iter()
+                            .filter(|(q, _)| Some(q) == qualifier.as_ref())
+                            .flat_map(|(_, c)| c.iter());
+                        for c in cols {
+                            derived.push((
+                                c.name.as_str().to_string(),
+                                c.logical_type.clone(),
+                                c.nullable,
+                            ));
+                        }
+                    }
+                    SelectItem::Wildcard(_) => {
                         for c in &source_columns {
                             derived.push((
                                 c.name.as_str().to_string(),

@@ -95,6 +95,9 @@ struct Walker<'d> {
     caps: Capabilities,
     /// 書き込みの対象（基本の読取を加えない関係）。
     skip_read: BTreeSet<Vec<String>>,
+    /// 見えているCTEの名前と、入れ子のクエリに入る前の状態。
+    ctes: BTreeSet<String>,
+    cte_scopes: Vec<BTreeSet<String>>,
 }
 
 impl Walker<'_> {
@@ -117,11 +120,16 @@ impl Walker<'_> {
         }
         let saved = std::mem::replace(&mut self.scope, def.scope.clone());
         let saved_skip = std::mem::take(&mut self.skip_read);
+        // 定義の中では、外側の文のCTEは見えない。
+        let saved_ctes = std::mem::take(&mut self.ctes);
+        let saved_scopes = std::mem::take(&mut self.cte_scopes);
         self.stack.push(def.key.clone());
         let r = f(self);
         self.stack.pop();
         self.scope = saved;
         self.skip_read = saved_skip;
+        self.ctes = saved_ctes;
+        self.cte_scopes = saved_scopes;
         r
     }
 
@@ -154,6 +162,10 @@ impl Walker<'_> {
         let target = self.skip_read.remove(&parts);
         if !target {
             self.caps.insert(Capabilities::READ);
+        }
+        // CTEの参照（本体はその場で分類する）。
+        if !target && parts.len() == 1 && self.ctes.contains(&parts[0]) {
+            return Ok(());
         }
         match self.defs.relation(&self.scope, &parts) {
             Relation::Table { policies } => {
@@ -207,6 +219,23 @@ impl Walker<'_> {
 
 impl Visitor for Walker<'_> {
     type Break = Error;
+
+    fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> ControlFlow<Error> {
+        self.cte_scopes.push(self.ctes.clone());
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                self.ctes.insert(normalize_ident(&cte.alias.name));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _q: &sqlparser::ast::Query) -> ControlFlow<Error> {
+        if let Some(outer) = self.cte_scopes.pop() {
+            self.ctes = outer;
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Error> {
         match self.relation(relation) {
@@ -275,6 +304,8 @@ pub fn statement_capabilities(
         stack: Vec::new(),
         caps: Capabilities::NONE,
         skip_read: BTreeSet::new(),
+        ctes: BTreeSet::new(),
+        cte_scopes: Vec::new(),
     };
     match stmt {
         Statement::Query(_) => {

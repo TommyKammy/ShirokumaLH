@@ -538,3 +538,56 @@ fn review_fixes_for_views_ctes_and_masking() {
         ErrorCode::InvalidParameterValue
     );
 }
+
+#[test]
+fn like_patterns_and_view_metadata() {
+    use shirokuma_sql::control::like;
+    assert!(like("ord%", "ORDERS"));
+    assert!(like("o_d%s", "orders"));
+    assert!(!like("ord_", "ORDERS"));
+    assert!(like("100\\%", "100%"));
+    assert!(!like("100\\%", "1000"));
+    assert!(like("%", ""));
+    // `%` が多くても指数的にならない。
+    let pattern = format!("{}X", "%".repeat(30));
+    let start = std::time::Instant::now();
+    assert!(!like(&pattern, &"a".repeat(30)));
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE a (id NUMBER);
+         CREATE TABLE b (region VARCHAR);
+         CREATE VIEW only_a AS SELECT a.* FROM a CROSS JOIN b;
+         CREATE VIEW aliased AS SELECT y.* FROM a AS x CROSS JOIN b AS y;
+         CREATE VIEW both_tables AS SELECT * FROM a CROSS JOIN b",
+    );
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW only_a"), "name"), ["ID"]);
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW aliased"), "name"), ["REGION"]);
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW both_tables"), "name"),
+        ["ID", "REGION"]
+    );
+    fx.rows("CREATE ROW ACCESS POLICY rp AS (r VARCHAR) RETURNS BOOLEAN -> TRUE");
+    assert_ne!(
+        fx.try_run("ALTER VIEW only_a ADD ROW ACCESS POLICY rp ON (region)")
+            .err()
+            .map(|e| e.code),
+        None
+    );
+
+    // CTEが同じ名前のビューを隠す場合は、ビューを展開しない。
+    fx.rows("CREATE VIEW v AS WITH v AS (SELECT 1 AS id) SELECT id FROM v");
+    let a = parse("SELECT * FROM v").unwrap();
+    let defs = shirokuma_sql::definitions::CatalogDefinitions { catalog: &fx.cat };
+    let scope = shirokuma_sql::classify::NameScope {
+        database: Some("SALES".into()),
+        schema: Some("RAW".into()),
+    };
+    assert_eq!(
+        a.capabilities(&defs, &scope).unwrap(),
+        shirokuma_contracts::capability::Capabilities::READ
+    );
+    fx.request("SELECT * FROM v");
+}
