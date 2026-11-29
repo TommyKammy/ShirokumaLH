@@ -930,3 +930,46 @@ async fn an_interrupted_dml_does_not_restart_on_an_unpublished_schema() {
     let batches = env.read("SELECT ID, B FROM DB.S.T").await;
     assert_eq!(ints(&batches, 1), vec![10, 20], "削除した列の値が残る");
 }
+
+#[tokio::test]
+async fn cleanup_completion_is_recorded_even_if_the_evidence_is_already_gone() {
+    let Some(env) = Env::new(&[("A", "BIGINT")], None).await else {
+        return;
+    };
+    let id = op();
+    let req = SchemaChangeRequest {
+        id,
+        principal: "OWNER".into(),
+        namespace: env.ns.clone(),
+        table: env.table.clone(),
+        change: SchemaChange::AddColumn(col("B", "BIGINT")),
+    };
+    env.worker(Faults::default())
+        .change_schema(&req)
+        .await
+        .unwrap();
+    // 前回の掃除が証跡を消したが、応答を失って台帳を更新できなかった（台帳を通さずに消して再現する）。
+    let store = Arc::clone(&env.store);
+    env.engine
+        .cleanup_evidence(&env.ns, &env.table, &move |e: &Evidence| {
+            store.read(|l| l.evidence_removable(e.operation))
+        })
+        .await
+        .unwrap();
+    assert!(
+        env.store
+            .read(|l| l.operation(id).unwrap().needs_evidence_cleanup())
+    );
+    // 再開した掃除は、消すキーがなくても完了を記録する。
+    assert_eq!(
+        env.worker(Faults::default())
+            .cleanup_evidence(&env.ns, &env.table)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        !env.store
+            .read(|l| l.operation(id).unwrap().needs_evidence_cleanup())
+    );
+}

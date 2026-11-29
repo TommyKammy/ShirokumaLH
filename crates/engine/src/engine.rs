@@ -931,6 +931,22 @@ impl Engine {
         Ok(keys.iter().filter_map(|k| Evidence::parse_key(k)).collect())
     }
 
+    /// テーブルUUIDと、テーブルのプロパティに残っている証跡。
+    pub async fn evidence_keys(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Result<(String, Vec<Evidence>)> {
+        let current = self.load(namespace, table).await?;
+        let metadata = current.metadata();
+        let keys = metadata
+            .properties()
+            .keys()
+            .filter_map(|k| Evidence::parse_key(k))
+            .collect();
+        Ok((metadata.uuid().to_string(), keys))
+    }
+
     /// テーブルのプロパティのうち、証跡（`shirokuma.op.*`）の件数とバイト数。
     pub async fn evidence_footprint(&self, namespace: &str, table: &str) -> Result<(usize, usize)> {
         let current = self.load(namespace, table).await?;

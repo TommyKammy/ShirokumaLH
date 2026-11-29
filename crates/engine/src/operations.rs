@@ -1229,9 +1229,23 @@ impl Coordinator {
                 store.read(|l| l.evidence_removable(e.operation))
             })
             .await?;
-        let ops: Vec<OperationId> = removed.iter().map(|e| e.operation).collect();
+        // 掃除の完了は、今回消したキーだけでなく、テーブルに証跡が残っていない決着済みの操作すべてについて記録する
+        // （前回の削除の応答を失った場合や、台帳を更新する前に止まった場合も、ここで完了にする）。
+        let (uuid, present) = self.engine.evidence_keys(namespace, table).await?;
+        let present: std::collections::BTreeSet<OperationId> =
+            present.iter().map(|e| e.operation).collect();
+        let done: Vec<OperationId> = self.store.read(|l| {
+            l.operations()
+                .filter(|o| {
+                    o.needs_evidence_cleanup()
+                        && o.target_table.as_deref() == Some(uuid.as_str())
+                        && !present.contains(&o.id)
+                })
+                .map(|o| o.id)
+                .collect()
+        });
         self.store.update(|l| {
-            l.mark_evidence_cleaned(&ops);
+            l.mark_evidence_cleaned(&done);
             Ok(())
         })?;
         Ok(removed.len())
