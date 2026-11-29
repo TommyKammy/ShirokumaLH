@@ -990,12 +990,13 @@ impl<'a> Parser<'a> {
                         } else {
                             Vec::new()
                         };
-                        self.eat_word("FORCE");
+                        let force = self.eat_word("FORCE");
                         return Ok(Command::AlterColumnMasking {
                             table: target,
                             column,
                             policy: Some(policy),
                             using,
+                            force,
                         });
                     }
                     if self.eat_words(&["UNSET", "MASKING", "POLICY"]) {
@@ -1004,6 +1005,7 @@ impl<'a> Parser<'a> {
                             column,
                             policy: None,
                             using: Vec::new(),
+                            force: false,
                         });
                     }
                     return Err(unsupported(

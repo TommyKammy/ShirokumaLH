@@ -716,3 +716,48 @@ fn nested_unnamed_expressions_and_parenthesized_joins() {
         r#"SELECT * FROM ("SALES"."RAW"."ORDERS" AS "A" JOIN "SALES"."RAW"."ORDERS" AS "B" USING("ID"))"#
     );
 }
+
+#[test]
+fn force_replaces_masking_policies_and_policy_bodies_reject_views() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY m1 AS (v VARCHAR) RETURNS VARCHAR -> '1';
+         CREATE MASKING POLICY m2 AS (v VARCHAR) RETURNS VARCHAR -> '2';
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m1",
+    );
+    let policy_of = |fx: &mut Fx| {
+        let d = fx.rows("DESCRIBE TABLE orders");
+        texts(&d, "policy name")[2].clone()
+    };
+    // `FORCE` なしでは置き換えない。
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m2"),
+        ErrorCode::InvalidState
+    );
+    fx.rows("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m2 FORCE");
+    assert_eq!(policy_of(&mut fx), "SALES.RAW.M2");
+    // 置き換えに失敗しても、元の割り当ては残る（保護のない時点を作らない）。
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY nothing FORCE"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(policy_of(&mut fx), "SALES.RAW.M2");
+
+    // ポリシーの本体はビューを参照できない（作成と本体の変更の両方）。
+    fx.all(
+        "CREATE TABLE mapping (r VARCHAR);
+         CREATE VIEW mapping_view AS SELECT r FROM mapping;
+         CREATE ROW ACCESS POLICY rp AS (x VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM mapping WHERE r = x)",
+    );
+    assert_eq!(
+        fx.err("CREATE ROW ACCESS POLICY rv AS (x VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM mapping_view WHERE r = x)"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        fx.err(
+            "ALTER ROW ACCESS POLICY rp SET BODY -> EXISTS (SELECT 1 FROM mapping_view WHERE r = x)"
+        ),
+        ErrorCode::FeatureNotSupported
+    );
+}

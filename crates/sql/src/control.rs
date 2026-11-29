@@ -426,7 +426,7 @@ impl Control<'_> {
                 let target = object_name(name)?;
                 let pctx = self.object_context(kind, &target)?;
                 let expr = query::parse_expr(body)?;
-                let referenced_tables = self.resolve_references(&p, pctx, &expr)?;
+                let referenced_tables = self.resolve_policy_tables(&p, pctx, &expr)?;
                 let signature = args
                     .iter()
                     .map(|a| {
@@ -462,7 +462,7 @@ impl Control<'_> {
                 let id = self.catalog.resolve(&p, kind, ctx, &target)?;
                 let pctx = self.context_of(id);
                 let expr = query::parse_expr(body)?;
-                let referenced = self.resolve_references(&p, pctx, &expr)?;
+                let referenced = self.resolve_policy_tables(&p, pctx, &expr)?;
                 self.catalog
                     .set_policy_body(&p, ctx, kind, &target, body.clone(), referenced)?;
                 done(ok())
@@ -472,6 +472,7 @@ impl Control<'_> {
                 column,
                 policy,
                 using,
+                force,
             } => {
                 let table = object_name(table)?;
                 let column = ident(column)?;
@@ -489,14 +490,18 @@ impl Control<'_> {
                             }
                         };
                         let using = extra.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
-                        self.catalog.set_masking_policy(
-                            &p,
-                            ctx,
-                            &table,
-                            &column,
-                            &object_name(policy)?,
-                            &using,
-                        )?;
+                        let policy = object_name(policy)?;
+                        if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
+                            // `FORCE`: 解除と割り当てを作業用の複製で行い、両方が成功したときだけ反映する
+                            // （保護のない時点を作らない）。
+                            let mut work = self.catalog.clone();
+                            work.unset_masking_policy(&p, ctx, &table, &column)?;
+                            work.set_masking_policy(&p, ctx, &table, &column, &policy, &using)?;
+                            *self.catalog = work;
+                        } else {
+                            self.catalog
+                                .set_masking_policy(&p, ctx, &table, &column, &policy, &using)?;
+                        }
                     }
                     None => self
                         .catalog
@@ -839,6 +844,57 @@ impl Control<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// ポリシーの本体が参照するテーブル。ビューは参照できない（束縛でも拒否するので、作成・変更の時点で拒否する）。
+    fn resolve_policy_tables<V: Visit>(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        node: &V,
+    ) -> Result<Vec<ObjectId>> {
+        let ids = self.resolve_references(p, ctx, node)?;
+        if let Some(view) = ids.iter().find(|id| {
+            self.catalog
+                .object(**id)
+                .is_some_and(|o| o.kind == ObjectKind::View)
+        }) {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!(
+                    "A policy body can reference tables only ({} is a view).",
+                    self.catalog.qualified_name(*view)
+                ),
+            ));
+        }
+        Ok(ids)
+    }
+
+    /// 列にマスキングポリシーが割り当て済みか。
+    fn has_masking_policy(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        table: &ObjectName,
+        column: &Ident,
+    ) -> Result<bool> {
+        let id = self.catalog.resolve(p, ObjectKind::Table, ctx, table)?;
+        let Some(field) = self
+            .catalog
+            .object(id)
+            .and_then(|o| o.detail.columns())
+            .and_then(|cols| cols.iter().find(|c| &c.name == column))
+            .map(|c| c.field_id)
+        else {
+            return Ok(false);
+        };
+        Ok(self.catalog.assignments_on(id).any(|a| {
+            a.columns.first() == Some(&field)
+                && self
+                    .catalog
+                    .object(a.policy)
+                    .is_some_and(|o| o.kind == ObjectKind::MaskingPolicy)
+        }))
     }
 
     fn grant_row(&self, r: &mut ResultSet, g: &GrantInfo) {

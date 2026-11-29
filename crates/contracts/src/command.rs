@@ -281,12 +281,15 @@ pub enum Command {
         name: Name,
         body: String,
     },
-    /// `ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p [USING (...)]`（`policy` が `None` なら `UNSET`）。
+    /// `ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p [USING (...)] [FORCE]`（`policy` が `None` なら `UNSET`）。
+    /// `force` は、列に割り当て済みのポリシーを同じ文の中で置き換える。
     AlterColumnMasking {
         table: Name,
         column: String,
         policy: Option<Name>,
         using: Vec<String>,
+        #[serde(default)]
+        force: bool,
     },
     /// `ALTER TABLE|VIEW t ADD|DROP ROW ACCESS POLICY p [ON (cols)]`。
     AlterRowAccess {

@@ -271,6 +271,7 @@ fn alter_table_policies() {
             column: "EMAIL".into(),
             policy: Some(name(&["MASK_EMAIL"])),
             using: vec!["EMAIL".into(), "REGION".into()],
+            force: false,
         }
     );
     assert_eq!(
@@ -280,6 +281,7 @@ fn alter_table_policies() {
             column: "EMAIL".into(),
             policy: None,
             using: vec![],
+            force: false,
         }
     );
     assert_eq!(
