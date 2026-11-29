@@ -432,7 +432,9 @@ impl Coordinator {
             .table_uuid;
         let hash = request_hash(
             format!(
-                "{}\u{0}{}",
+                "{}\u{0}{}\u{0}{}\u{0}{}",
+                req.namespace,
+                req.table,
                 req.sql,
                 serde_json::to_string(&req.scope).unwrap_or_default()
             )
@@ -776,7 +778,10 @@ impl Coordinator {
             .store
             .read(|l| l.published(&uuid).cloned())
             .ok_or_else(|| EngineError::internal("the table is not registered in the ledger"))?;
-        let hash = request_hash(format!("{:?}", req.change).as_bytes());
+        // 対象のテーブルも要求の内容に含める（同じ操作IDを別のテーブルに使い回させない）。
+        let hash = request_hash(
+            format!("{}\u{0}{}\u{0}{:?}", req.namespace, req.table, req.change).as_bytes(),
+        );
         let now = self.now();
         let begun = self.store.update(|l| {
             l.begin(
@@ -981,6 +986,12 @@ impl Coordinator {
             Begun::Existing(op) => return self.recover_create(req, *op).await,
         };
         self.faults.hit(FaultPoint::AfterBegin)?;
+        // 型は送信の境界の前に確かめる（送る前の失敗を、結果不明にしない）。
+        for c in &req.columns {
+            if let Err(e) = crate::types::iceberg_type(&c.logical_type) {
+                return self.fail(req.id, epoch, e);
+            }
+        }
         let publish = PublishedVersion {
             schema_id: 0,
             columns: req
@@ -1166,12 +1177,22 @@ fn set_result(l: &mut Ledger, id: OperationId, summary: String) {
     let _ = l.set_result(id, summary);
 }
 
-/// 本文のスナップショット（`add-snapshot` の `snapshot-id`）。
+/// 本文が確定させるスナップショット。新しいスナップショット（`add-snapshot`）があればそれ、なければ
+/// （列の変更）要件の `assert-ref-snapshot-id` が固定した既存のスナップショット。
 fn snapshot_of(body: &CommitBody) -> Option<i64> {
-    body.updates.as_array()?.iter().find_map(|u| {
-        (u.get("action")?.as_str()? == "add-snapshot")
-            .then(|| u.get("snapshot")?.get("snapshot-id")?.as_i64())
-            .flatten()
+    let added = body.updates.as_array().and_then(|updates| {
+        updates.iter().find_map(|u| {
+            (u.get("action")?.as_str()? == "add-snapshot")
+                .then(|| u.get("snapshot")?.get("snapshot-id")?.as_i64())
+                .flatten()
+        })
+    });
+    added.or_else(|| {
+        body.requirements.as_array()?.iter().find_map(|r| {
+            (r.get("type")?.as_str()? == "assert-ref-snapshot-id")
+                .then(|| r.get("snapshot-id")?.as_i64())
+                .flatten()
+        })
     })
 }
 

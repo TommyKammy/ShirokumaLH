@@ -265,6 +265,10 @@ pub async fn build_commit(
             r#ref: "main".to_string(),
             snapshot_id: parent_id,
         },
+        // 列の変更はスナップショットを変えないので、schemaも要件にする（準備の後に列の変更が確定したら拒否させる）。
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: schema.schema_id(),
+        },
     ];
     let updates = vec![
         TableUpdate::AddSnapshot { snapshot },

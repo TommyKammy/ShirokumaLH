@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use shirokuma_core::catalog::{Detail, NewObject};
+use shirokuma_core::catalog::{CreateMode, Detail, NewObject};
 use shirokuma_core::error::ErrorCode;
 use shirokuma_core::id::{OperationId, Timestamp};
 use shirokuma_core::kind::ObjectKind;
@@ -511,6 +511,16 @@ fn analyst_can_create_tables(g: &mut Governed) {
 }
 
 fn prepare_table(g: &mut Governed, l: &mut Ledger, op: OperationId, now: Timestamp) -> u32 {
+    prepare_table_mode(g, l, op, now, CreateMode::Create)
+}
+
+fn prepare_table_mode(
+    g: &mut Governed,
+    l: &mut Ledger,
+    op: OperationId,
+    now: Timestamp,
+    mode: CreateMode,
+) -> u32 {
     let analyst = g.fx.p("ANALYST_U", "ANALYST");
     let id = g.fx.id();
     g.fx.cat
@@ -525,7 +535,8 @@ fn prepare_table(g: &mut Governed, l: &mut Ledger, op: OperationId, now: Timesta
                 Detail::Table {
                     columns: cols(&["A"]),
                 },
-            ),
+            )
+            .mode(mode),
             now,
         )
         .unwrap();
@@ -644,4 +655,53 @@ fn terminal_record_is_small() {
     // 1子要求のDMLの終端の記録の大きさ（docs/measurements/05a-cow-dml.md の見積もりに使う）。
     println!("terminal record bytes (1 child): {}", bytes.len());
     assert!(bytes.len() <= 128, "{}", bytes.len());
+}
+
+#[test]
+fn create_if_not_exists_that_finds_an_existing_name_reclaims_its_table() {
+    let mut g = governed();
+    analyst_can_create_tables(&mut g);
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let op = v7(T0_MS, 1);
+    prepare_table_mode(&mut g, &mut l, op, now, CreateMode::IfNotExists);
+    // 準備の後に、別の文が同じ名前を作った。
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    let winner = g.fx.table(&owner, "SALES.CORE.NEW_T", &["A"]);
+    // 見える同名のもの（見えなければ名前の衝突のエラーになる。仕様書 §4.3の15）。
+    g.fx.grant(
+        &owner,
+        &[Privilege::Select],
+        ObjectKind::Table,
+        "SALES.CORE.NEW_T",
+        "ANALYST",
+    )
+    .unwrap();
+    let out = shirokuma_core::operation::publish_create(&mut g.fx.cat, &mut l, op, now).unwrap();
+    assert_eq!(out, CreatePublication::Existing(winner));
+    assert_eq!(
+        l.operation(op).unwrap().state,
+        OperationState::EndedUnpublished
+    );
+    assert!(
+        l.published("uuid-new").is_none(),
+        "使わない物理的なテーブルを公開済みにしない"
+    );
+    assert!(l.reclaim_items().iter().any(|r| matches!(
+        r,
+        ReclaimItem::Table { table_uuid, .. } if table_uuid.as_deref() == Some("uuid-new")
+    )));
+}
+
+#[test]
+fn the_same_id_for_another_table_is_a_conflict() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let id = v7(T0_MS, 1);
+    commit_one(&mut l, id, "t1", at_ms(T0_MS));
+    assert_eq!(
+        l.begin(req(id, OperationKind::Data, Some("t2")), at_ms(T0_MS))
+            .unwrap_err()
+            .code,
+        ErrorCode::OperationIdConflict
+    );
 }

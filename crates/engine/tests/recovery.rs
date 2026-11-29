@@ -425,6 +425,8 @@ async fn dropping_a_column_and_stopping_keeps_its_values() {
         .await
         .unwrap();
     assert_eq!(r.state, OperationState::Committed);
+    // 列の変更は既存のスナップショットを保つ。記録する版にもそのスナップショットを残す。
+    assert_eq!(r.committed[0].snapshot_id, env.snapshot().await);
     let uuid = env.table_uuid().await;
     let published = env.store.read(|l| l.published(&uuid).cloned()).unwrap();
     assert!(published.columns.iter().all(|c| c.name != "B"));
@@ -763,4 +765,80 @@ async fn a_write_that_fails_its_check_is_recorded_and_replayed() {
         ErrorCode::OperationIdConflict
     );
     assert_eq!(env.ids().await, vec![1]);
+}
+
+#[tokio::test]
+async fn schema_change_on_a_table_with_data_records_its_snapshot() {
+    let Some(env) = Env::new(&[("ID", "BIGINT")], Some("(1)")).await else {
+        return;
+    };
+    let req = SchemaChangeRequest {
+        id: op(),
+        principal: "OWNER".into(),
+        namespace: env.ns.clone(),
+        table: env.table.clone(),
+        change: SchemaChange::AddColumn(col("B", "BIGINT")),
+    };
+    let r = env
+        .worker(Faults::default())
+        .change_schema(&req)
+        .await
+        .unwrap();
+    assert!(r.committed[0].snapshot_id.is_some());
+    assert_eq!(r.committed[0].snapshot_id, env.snapshot().await);
+    // 同じ操作IDを別のテーブルに使い回すと拒否する。
+    let mut other = req.clone();
+    other.table = table_name(ObjectId(fresh_id()));
+    env.engine
+        .create_table(
+            &env.ns,
+            &other.table,
+            &[col("ID", "BIGINT")],
+            Evidence {
+                operation: op(),
+                child: 0,
+            },
+        )
+        .await
+        .unwrap();
+    env.worker(Faults::default())
+        .adopt_table(&env.ns, &other.table, &[("ID", "BIGINT")])
+        .await
+        .unwrap();
+    assert_eq!(
+        env.worker(Faults::default())
+            .change_schema(&other)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::OperationIdConflict
+    );
+}
+
+#[tokio::test]
+async fn create_table_with_an_invalid_type_fails_before_sending() {
+    let Some(env) = Env::new(&[("X", "BIGINT")], None).await else {
+        return;
+    };
+    let req = CreateTableRequest {
+        id: op(),
+        principal: "OWNER".into(),
+        object: ObjectId(10),
+        namespace: env.ns.clone(),
+        physical_name: table_name(ObjectId(fresh_id())),
+        columns: vec![col("A", "NO_SUCH_TYPE")],
+    };
+    let err = env
+        .worker(Faults::default())
+        .create_table(&req)
+        .await
+        .unwrap_err();
+    assert_ne!(err.code, ErrorCode::OperationOutcomeUnknown, "{err}");
+    assert_eq!(env.state(req.id), Some(OperationState::Failed));
+    let again = env
+        .worker(Faults::default())
+        .create_table(&req)
+        .await
+        .unwrap_err();
+    assert_eq!(again.code, err.code);
 }

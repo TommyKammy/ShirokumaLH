@@ -448,3 +448,75 @@ async fn update_converts_values_strictly() {
     assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
     assert_eq!(f.snapshot().await, before);
 }
+
+#[tokio::test]
+async fn wildcard_subqueries_on_the_target_see_only_its_columns() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2), (3), (4)")
+        .await;
+    let r = f
+        .owner("DELETE FROM DB.S.T WHERE ID IN (SELECT * FROM DB.S.T WHERE ID > 2)")
+        .await;
+    assert_eq!(count(&r), 2);
+    let r = f
+        .owner("UPDATE DB.S.T AS x SET ID = (SELECT MAX(t.ID) FROM (SELECT * FROM DB.S.T) t) + x.ID WHERE x.ID = 1")
+        .await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![2, 3]);
+}
+
+#[tokio::test]
+async fn a_column_change_after_preparation_rejects_the_dml_commit() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let scope = StatementScope {
+        bindings: vec![f.binding()],
+        ..Default::default()
+    };
+    let w = match f
+        .engine
+        .prepare_scoped("DELETE FROM DB.S.T WHERE ID = 1", &scope, Some(evidence()))
+        .await
+        .unwrap()
+    {
+        Prepared::Write(w) => w,
+        Prepared::Done(_) => panic!(),
+    };
+    // 準備の後に列の変更が確定する（スナップショットは変わらない）。
+    let schema_id = f
+        .engine
+        .current_version(&f.ns, &f.table)
+        .await
+        .unwrap()
+        .schema_id;
+    let change = f
+        .engine
+        .prepare_add_column(
+            &f.ns,
+            &f.table,
+            &ColumnSpec {
+                name: "B".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            },
+            schema_id,
+            evidence(),
+        )
+        .await
+        .unwrap();
+    let resp = f
+        .engine
+        .send_body(&f.ns, &f.table, &change.body, None)
+        .await
+        .unwrap();
+    assert!((200..300).contains(&resp.status), "{}", resp.body);
+    let err = f.engine.commit_prepared(&w, None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitConflict, "{err}");
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+}

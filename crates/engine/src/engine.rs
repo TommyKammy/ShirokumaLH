@@ -1326,23 +1326,26 @@ impl Resolved {
         .await
     }
 
-    /// 書き込みの対象だけを、別のプロバイダ（生の読み込み）に差し替えたセッション。ポリシーはそのまま掛ける。
+    /// 書き込みの対象の生の読み込み（隠れた列付き）を、隠れた名前 `hidden` で足したセッション。ポリシーは対象と
+    /// 同じものを掛ける。対象の名前はそのまま通常の包みを指す（利用者の副問い合わせの `*` に隠れた列を出さない）。
     async fn session_with_target(
         &self,
         target: &str,
+        hidden: &str,
         provider: Arc<dyn datafusion::catalog::TableProvider>,
     ) -> Result<SessionContext> {
-        let tables = self
+        let mut tables: Vec<ResolvedTable> = self.tables.clone();
+        let policies = self
             .tables
             .iter()
-            .map(|t| {
-                let mut t = t.clone();
-                if t.name == target {
-                    t.provider = Arc::clone(&provider);
-                }
-                t
-            })
-            .collect();
+            .find(|t| t.name == target)
+            .map(|t| t.policies.clone())
+            .unwrap_or_else(ResolvedPolicies::none);
+        tables.push(ResolvedTable {
+            name: hidden.to_string(),
+            provider,
+            policies,
+        });
         build_session(
             self.security.clone(),
             Scope {
@@ -1711,8 +1714,22 @@ async fn prepare_rewrite(
     let tasks = dml::file_tasks(table).await?;
     let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
     let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+    // 外側の走査だけが隠れた名前の生の読み込みを使い、元の名前（またはその別名）で列を参照できるようにする。
+    let mut reserved: std::collections::BTreeSet<String> =
+        resolved.tables.iter().map(|t| t.name.clone()).collect();
+    reserved.extend(resolved.views.iter().map(|v| v.name.clone()));
+    let scan_name = (0..)
+        .map(|n| {
+            if n == 0 {
+                "__shirokuma_target".to_string()
+            } else {
+                format!("__shirokuma_target_{n}")
+            }
+        })
+        .find(|c| !reserved.contains(c))
+        .unwrap_or_default();
     let ctx = resolved
-        .session_with_target(&target.name, Arc::new(raw))
+        .session_with_target(&target.name, &scan_name, Arc::new(raw))
         .await?;
     let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
     for (k, e) in set_exprs.iter().enumerate() {
@@ -1721,11 +1738,24 @@ async fn prepare_rewrite(
             quote_ident(&format!("__shirokuma_set_{k}"))
         ));
     }
-    let alias_sql = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
+    let alias_name = match alias {
+        Some(a) if !a.columns.is_empty() => {
+            return Err(EngineError::unsupported(
+                "a column alias list on a DML target is not supported",
+            ));
+        }
+        Some(a) => a.name.value.clone(),
+        None => match name.0.last() {
+            Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
+            _ => return Err(EngineError::syntax(format!("invalid table name '{name}'"))),
+        },
+    };
+    let alias_sql = format!(" AS {}", quote_ident(&alias_name));
     let where_sql = selection.map(|e| format!(" WHERE {e}")).unwrap_or_default();
     let query = format!(
-        "SELECT {} FROM {name}{alias_sql}{where_sql}",
-        select.join(", ")
+        "SELECT {} FROM {}{alias_sql}{where_sql}",
+        select.join(", "),
+        quote_ident(&scan_name)
     );
     let targets: Vec<Arc<Field>> = assign
         .iter()

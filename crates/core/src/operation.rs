@@ -386,6 +386,9 @@ impl Ledger {
             if existing.principal != req.principal
                 || existing.request_hash != req.request_hash
                 || existing.kind != req.kind
+                || (existing.target_table.is_some()
+                    && req.target_table.is_some()
+                    && existing.target_table != req.target_table)
             {
                 return Err(Error::new(
                     ErrorCode::OperationIdConflict,
@@ -1004,6 +1007,9 @@ pub fn encode_terminal_record(op: &Operation) -> Vec<u8> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CreatePublication {
     Published(crate::catalog::PublishOutcome),
+    /// `IF NOT EXISTS` で、公開の時点で見える同名のものがあった（SQLとしては成功）。作った物理的なテーブルは
+    /// 使わないので、操作を「未公開で終了」にして回収の手順に渡す。
+    Existing(ObjectId),
     /// 再認可や名前の照合に失敗し、公開をあきらめた（未公開で終了）。作ったオブジェクトのIDを返す。
     Abandoned(Vec<ObjectId>),
 }
@@ -1025,6 +1031,13 @@ pub fn publish_create(
     let mut published = ledger.clone();
     published.publish(op, now)?;
     match catalog.publish(op, now) {
+        Ok(crate::catalog::PublishOutcome::Existing(existing)) => {
+            // カタログは公開前のオブジェクトをすでに捨てた。物理的なテーブルだけを回収の手順に渡す。
+            let mut abandoned = ledger.clone();
+            abandoned.abandon_publish(op, now)?;
+            *ledger = abandoned;
+            Ok(CreatePublication::Existing(existing))
+        }
         Ok(outcome) => {
             *ledger = published;
             Ok(CreatePublication::Published(outcome))
