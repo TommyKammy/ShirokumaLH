@@ -1,0 +1,502 @@
+//! Copy-on-WriteのDML（ADR-0001 §8、仕様書 §8.4）。段階0の計画05a。
+//!
+//! `DELETE`・`UPDATE` は、対象のデータファイルを書き換えて、新しいスナップショットでコミットする。
+//!
+//! 1. **生の読み込み**: データファイルを、Icebergの削除ファイル（位置・等値）を適用した後、ポリシーを適用する前の
+//!    行として読む（[`RawFiles`]）。各行に、ファイルの番号とファイルの中の位置の隠れた列を付ける。削除を無視して
+//!    読むと、削除済みの行が書き戻されて復活する。
+//! 2. **利用者の式**: 生の読み込みをポリシーで包んだもの（行アクセスで絞り、マスクを掛けた値）を、対象の名前で
+//!    登録し、利用者の `WHERE` と `SET` の右辺をそれに対して評価する。見えない行は該当しない。
+//! 3. **書き換え**: 該当した行を持つファイルだけを、生の読み込みでもう一度読み、該当した行を除く（`DELETE`）か、
+//!    代入する列だけを新しい値に差し替える（`UPDATE`）。変更しない列は元の値のまま書き戻す。見えない行もそのまま残る。
+//! 4. **書き込み後の検査**: `UPDATE` 後の行と `INSERT` する行が、行アクセスポリシーを満たすこと（見えない範囲へ
+//!    移せない）。満たさない行があれば、文全体を `POLICY_VIOLATION` にし、何もコミットしない。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array, UInt64Array,
+    new_null_array,
+};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, filter_record_batch, interleave};
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+use datafusion::catalog::Session;
+use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::Expr;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::prelude::SessionContext;
+use futures::StreamExt;
+use iceberg::Runtime;
+use iceberg::arrow::ArrowReaderBuilder;
+use iceberg::io::FileIO;
+use iceberg::scan::FileScanTask;
+use iceberg::spec::{DataFile, DataFileFormat};
+use iceberg::table::Table;
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+
+use crate::context::SecurityContext;
+use crate::engine::{base_session, register_provider};
+use crate::error::{EngineError, ErrorCode, Result};
+use crate::physical::Evidence;
+use crate::policy::{ResolvedPolicies, ResolvedTable, guard};
+use crate::snapshot::operation_tag;
+
+const FIELD_ID_KEY: &str = "PARQUET:field_id";
+
+/// 生の読み込みに付ける隠れた列の名前。表の列とポリシーの引数の名前と重ならないものを選ぶ。
+#[derive(Clone, Debug)]
+pub struct Hidden {
+    pub file: String,
+    pub row: String,
+}
+
+impl Hidden {
+    pub fn choose(reserved: &BTreeSet<String>) -> Hidden {
+        let pick = |base: &str| {
+            let mut n = 0usize;
+            loop {
+                let c = if n == 0 {
+                    base.to_string()
+                } else {
+                    format!("{base}_{n}")
+                };
+                if !reserved.contains(&c) {
+                    return c;
+                }
+                n += 1;
+            }
+        };
+        Hidden {
+            file: pick("__shirokuma_file"),
+            row: pick("__shirokuma_row"),
+        }
+    }
+}
+
+/// 名前の予約（表の列と、ポリシーの引数の名前）。
+pub fn reserved_names(schema: &ArrowSchema, policies: &ResolvedPolicies) -> BTreeSet<String> {
+    let mut r: BTreeSet<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    for a in policies.row_access.iter().flat_map(|p| p.args.iter()) {
+        r.insert(a.name.clone());
+    }
+    for a in policies.masks.iter().flat_map(|m| m.args.iter()) {
+        r.insert(a.name.clone());
+    }
+    r
+}
+
+/// 書き込みの対象のファイル（現在のスナップショットの、削除ファイル付きの読み込みの単位）。
+pub async fn file_tasks(table: &Table) -> Result<Vec<FileScanTask>> {
+    let Some(snapshot) = table.metadata().current_snapshot_id() else {
+        return Ok(Vec::new());
+    };
+    let scan = table.scan().snapshot_id(snapshot).select_all().build()?;
+    let mut stream = scan.plan_files().await?;
+    let mut tasks = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(t) = stream.next().await {
+        let t = t?;
+        if !seen.insert(t.data_file_path().to_string()) {
+            // 1つのファイルを複数の読み込みに分けた場合は、位置を数え直せないので書き換えない。
+            return Err(EngineError::unsupported(
+                "a data file split into several scan tasks cannot be rewritten yet",
+            ));
+        }
+        tasks.push(t);
+    }
+    Ok(tasks)
+}
+
+/// 読んだバッチを、書き込みの対象のスキーマにfield IDで合わせる（後から追加した列はNULL、型の拡大は変換）。
+fn align(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    let source = batch.schema();
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+    for field in target.fields() {
+        let id = field.metadata().get(FIELD_ID_KEY);
+        let pos = source
+            .fields()
+            .iter()
+            .position(|f| id.is_some() && f.metadata().get(FIELD_ID_KEY) == id);
+        let col = match pos {
+            Some(p) if batch.column(p).data_type() == field.data_type() => {
+                Arc::clone(batch.column(p))
+            }
+            Some(p) => cast_with_options(
+                batch.column(p),
+                field.data_type(),
+                &CastOptions {
+                    safe: false,
+                    ..Default::default()
+                },
+            )?,
+            None => new_null_array(field.data_type(), batch.num_rows()),
+        };
+        cols.push(col);
+    }
+    Ok(RecordBatch::try_new(Arc::clone(target), cols)?)
+}
+
+/// 1つのファイルを、削除ファイルを適用して読む（ポリシーは掛けない）。
+fn read_task(task: FileScanTask, file_io: FileIO) -> Result<iceberg::scan::ArrowRecordBatchStream> {
+    let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
+        .with_data_file_concurrency_limit(1)
+        .build();
+    let stream = reader.read(Box::pin(futures::stream::iter(vec![Ok(task)])))?;
+    Ok(stream.stream())
+}
+
+/// 1つのファイルの生の行（対象のスキーマに合わせたもの）。
+pub async fn read_file(
+    task: &FileScanTask,
+    file_io: &FileIO,
+    target: &SchemaRef,
+) -> Result<Vec<RecordBatch>> {
+    let mut stream = read_task(task.clone(), file_io.clone())?;
+    let mut out = Vec::new();
+    while let Some(b) = stream.next().await {
+        out.push(align(&b?, target)?);
+    }
+    Ok(out)
+}
+
+/// 生の読み込み（削除ファイルを適用した後、ポリシーを適用する前）を、隠れた列付きで返すテーブルプロバイダ。
+#[derive(Debug)]
+pub struct RawFiles {
+    schema: SchemaRef,
+    partitions: Vec<Arc<dyn PartitionStream>>,
+}
+
+impl RawFiles {
+    pub fn new(
+        tasks: &[FileScanTask],
+        file_io: &FileIO,
+        base: &SchemaRef,
+        hidden: &Hidden,
+    ) -> RawFiles {
+        let mut fields: Vec<Arc<Field>> = base.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new(&hidden.file, DataType::UInt32, false)));
+        fields.push(Arc::new(Field::new(&hidden.row, DataType::UInt64, false)));
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let partitions = tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                Arc::new(FilePart {
+                    index: i as u32,
+                    task: t.clone(),
+                    file_io: file_io.clone(),
+                    base: Arc::clone(base),
+                    schema: Arc::clone(&schema),
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        RawFiles { schema, partitions }
+    }
+}
+
+#[async_trait]
+impl TableProvider for RawFiles {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if self.partitions.is_empty() {
+            let schema = match projection {
+                Some(p) => Arc::new(self.schema.project(p)?),
+                None => Arc::clone(&self.schema),
+            };
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                schema,
+            )));
+        }
+        Ok(Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&self.schema),
+            self.partitions.clone(),
+            projection,
+            Vec::new(),
+            false,
+            limit,
+        )?))
+    }
+}
+
+#[derive(Debug)]
+struct FilePart {
+    index: u32,
+    task: FileScanTask,
+    file_io: FileIO,
+    base: SchemaRef,
+    schema: SchemaRef,
+}
+
+impl PartitionStream for FilePart {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = Arc::clone(&self.schema);
+        let base = Arc::clone(&self.base);
+        let index = self.index;
+        let inner = match read_task(self.task.clone(), self.file_io.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                let err = DataFusionError::External(Box::new(e));
+                return Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    futures::stream::once(async move { Err(err) }),
+                ));
+            }
+        };
+        let out_schema = Arc::clone(&schema);
+        let stream = inner.scan(0u64, move |offset, batch| {
+            let result = (|| -> Result<RecordBatch> {
+                let batch = align(&batch.map_err(EngineError::from)?, &base)?;
+                let n = batch.num_rows();
+                let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+                cols.push(Arc::new(UInt32Array::from(vec![index; n])));
+                cols.push(Arc::new(UInt64Array::from_iter_values(
+                    (*offset..*offset + n as u64).collect::<Vec<_>>(),
+                )));
+                *offset += n as u64;
+                Ok(RecordBatch::try_new(Arc::clone(&out_schema), cols)?)
+            })();
+            futures::future::ready(Some(
+                result.map_err(|e| DataFusionError::External(Box::new(e))),
+            ))
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+}
+
+/// 該当した行（ファイルの番号 → 位置 → 新しい値のある場所）。`DELETE` では値の場所を使わない。
+#[derive(Default, Debug)]
+pub struct Hits {
+    pub rows: BTreeMap<u32, BTreeMap<u64, (usize, usize)>>,
+    /// `UPDATE` の新しい値（代入する列の順。対象の型に変換済み）。
+    pub values: Vec<Vec<ArrayRef>>,
+}
+
+impl Hits {
+    pub fn count(&self) -> usize {
+        self.rows.values().map(|m| m.len()).sum()
+    }
+}
+
+/// 利用者の問い合わせ（隠れた列を先頭に、`SET` の右辺を後ろに並べたもの）を実行し、該当した行を集める。
+/// `targets` は、`SET` の右辺を変換する列の型。
+pub async fn collect_hits(ctx: &SessionContext, sql: &str, targets: &[Arc<Field>]) -> Result<Hits> {
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let mut hits = Hits::default();
+    for (bi, b) in batches.iter().enumerate() {
+        let files = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| EngineError::internal("unexpected file column"))?;
+        let rows = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| EngineError::internal("unexpected row column"))?;
+        let mut values = Vec::with_capacity(targets.len());
+        for (k, field) in targets.iter().enumerate() {
+            // 代入できない値をNULLにしない（安全でない変換はエラー）。
+            values.push(cast_with_options(
+                b.column(2 + k),
+                field.data_type(),
+                &CastOptions {
+                    safe: false,
+                    ..Default::default()
+                },
+            )?);
+        }
+        hits.values.push(values);
+        for i in 0..b.num_rows() {
+            let previous = hits
+                .rows
+                .entry(files.value(i))
+                .or_default()
+                .insert(rows.value(i), (bi, i));
+            if previous.is_some() {
+                return Err(EngineError::internal(
+                    "a row matched more than once in a single statement",
+                ));
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// 1つのファイルを書き換えた結果。
+pub struct Rewritten {
+    pub kept: Vec<RecordBatch>,
+    /// `UPDATE` で変更した行（書き込み後の検査に使う）。
+    pub updated: Vec<RecordBatch>,
+}
+
+/// 1つのファイルの生の行から、該当した行を除くか、代入する列を差し替える。
+/// `assign` は、代入する列の位置（対象のスキーマの中）。`None` なら `DELETE`。
+pub fn rewrite_file(
+    batches: Vec<RecordBatch>,
+    file_hits: &BTreeMap<u64, (usize, usize)>,
+    values: &[Vec<ArrayRef>],
+    assign: Option<&[usize]>,
+) -> Result<Rewritten> {
+    let mut kept = Vec::with_capacity(batches.len());
+    let mut updated = Vec::new();
+    let mut offset = 0u64;
+    for b in batches {
+        let n = b.num_rows();
+        let hit: BooleanArray = (0..n)
+            .map(|i| Some(file_hits.contains_key(&(offset + i as u64))))
+            .collect();
+        match assign {
+            None => {
+                let keep = datafusion::arrow::compute::not(&hit)?;
+                kept.push(filter_record_batch(&b, &keep)?);
+            }
+            Some(assign) => {
+                let mut cols = b.columns().to_vec();
+                for (k, pos) in assign.iter().enumerate() {
+                    let mut sources: Vec<&dyn Array> = vec![b.column(*pos).as_ref()];
+                    for v in values {
+                        sources.push(v[k].as_ref());
+                    }
+                    let indices: Vec<(usize, usize)> = (0..n)
+                        .map(|i| match file_hits.get(&(offset + i as u64)) {
+                            Some((bi, ri)) => (1 + *bi, *ri),
+                            None => (0, i),
+                        })
+                        .collect();
+                    cols[*pos] = interleave(&sources, &indices)?;
+                }
+                let nb = RecordBatch::try_new(b.schema(), cols)?;
+                updated.push(filter_record_batch(&nb, &hit)?);
+                kept.push(nb);
+            }
+        }
+        offset += n as u64;
+    }
+    Ok(Rewritten { kept, updated })
+}
+
+/// NOT NULLの列にNULLを書こうとしていないか。
+pub fn check_not_null(batches: &[RecordBatch]) -> Result<()> {
+    for b in batches {
+        for (i, f) in b.schema().fields().iter().enumerate() {
+            if !f.is_nullable() && b.column(i).null_count() > 0 {
+                return Err(EngineError::new(
+                    ErrorCode::PolicyViolation,
+                    format!("NULL result in a non-nullable column {}", f.name()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 書き込み後の検査（ADR-0001 §8）: 行アクセスポリシーを満たさない行があれば `POLICY_VIOLATION`。
+/// ポリシーの本体は、実行者の文脈で、新しい生の値に対して評価する（マスクは掛けない）。
+pub async fn check_row_access(
+    security: &SecurityContext,
+    policies: &ResolvedPolicies,
+    schema: &SchemaRef,
+    rows: Vec<RecordBatch>,
+) -> Result<()> {
+    let Some(row_access) = &policies.row_access else {
+        return Ok(());
+    };
+    let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+    if total == 0 {
+        return Ok(());
+    }
+    let mem = MemTable::try_new(Arc::clone(schema), vec![rows])?;
+    let guarded = guard(
+        security.clone(),
+        ResolvedTable {
+            name: "__shirokuma_check".into(),
+            provider: Arc::new(mem),
+            policies: ResolvedPolicies {
+                row_access: Some(row_access.clone()),
+                masks: Vec::new(),
+                mapping: policies.mapping.clone(),
+            },
+        },
+    )
+    .await?;
+    let ctx = base_session(security);
+    register_provider(&ctx, "__shirokuma_check", guarded)?;
+    let batches = ctx
+        .sql("SELECT count(*) FROM __shirokuma_check")
+        .await?
+        .collect()
+        .await?;
+    let visible = batches
+        .first()
+        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
+        .map(|a| a.value(0))
+        .unwrap_or(0);
+    if visible as usize != total {
+        return Err(EngineError::new(
+            ErrorCode::PolicyViolation,
+            "The new row violates the row access policy of the table.",
+        ));
+    }
+    Ok(())
+}
+
+/// 行をParquetのデータファイルに書く。ファイルの名前は操作IDで始める（借用のプレフィックス）。
+pub async fn write_data_files(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+) -> Result<Vec<DataFile>> {
+    if batches.iter().all(|b| b.num_rows() == 0) {
+        return Ok(Vec::new());
+    }
+    let schema = table.metadata().current_schema().clone();
+    let parquet = ParquetWriterBuilder::new(Default::default(), schema);
+    let location = DefaultLocationGenerator::new(table.metadata())?;
+    let file_name = DefaultFileNameGenerator::new(
+        format!("{}-{}", operation_tag(evidence), uuid::Uuid::now_v7()),
+        None,
+        DataFileFormat::Parquet,
+    );
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        parquet,
+        table.file_io().clone(),
+        location,
+        file_name,
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
+    for b in batches {
+        if b.num_rows() > 0 {
+            writer.write(b).await?;
+        }
+    }
+    Ok(writer.close().await?)
+}

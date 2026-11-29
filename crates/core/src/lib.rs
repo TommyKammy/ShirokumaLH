@@ -17,6 +17,7 @@
 //! | [`catalog`] | §3〜§4、§7（オブジェクト、権限の判定、DROP・UNDROP・CLONE、ポリシーの割り当て） |
 //! | [`session`]・[`param`] | §5 セッションとパラメータ |
 //! | [`warehouse`] | §6 仮想ウェアハウス |
+//! | [`operation`] | §3.6 操作の台帳と結果不明の復旧、§7.4 書き込みの借用 |
 //! | [`error`] | §10.3 エラー |
 #![no_std]
 #![forbid(unsafe_code)]
@@ -28,6 +29,7 @@ pub mod error;
 pub mod id;
 pub mod ident;
 pub mod kind;
+pub mod operation;
 pub mod param;
 pub mod privilege;
 pub mod session;

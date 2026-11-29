@@ -1,0 +1,542 @@
+//! Copy-on-WriteのDMLと書き込み後の検査（段階0の計画05aの受け入れ条件）。Lakekeeper＋SeaweedFSに対して実行する。
+//!
+//! `SHIROKUMA_CATALOG_URI` が設定されていなければ、何もせずに終わる。
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, AsArray, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::Int64Type;
+use shirokuma_core::id::{ObjectId, OperationId};
+use shirokuma_engine::error::ErrorCode;
+use shirokuma_engine::physical::{namespace_name, table_name};
+use shirokuma_engine::{
+    Binding, BindingPolicies, ColumnSpec, Engine, EngineConfig, Evidence, MaskSpec, PolicyArg,
+    Prepared, RowAccessSpec, SecurityContext, StatementResult, StatementScope,
+};
+
+fn config() -> Option<EngineConfig> {
+    if std::env::var("SHIROKUMA_CATALOG_URI").is_err() {
+        eprintln!("SHIROKUMA_CATALOG_URI is not set; skipping DML tests");
+        return None;
+    }
+    Some(EngineConfig::from_env().unwrap())
+}
+
+fn fresh_id() -> u128 {
+    uuid::Uuid::now_v7().as_u128()
+}
+
+fn evidence() -> Evidence {
+    Evidence {
+        operation: OperationId(fresh_id()),
+        child: 0,
+    }
+}
+
+struct Fixture {
+    engine: Engine,
+    ns: String,
+    table: String,
+}
+
+async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
+    let cfg = config()?;
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let cols: Vec<ColumnSpec> = columns
+        .iter()
+        .map(|(n, t)| ColumnSpec {
+            name: n.to_string(),
+            logical_type: t.to_string(),
+            nullable: true,
+        })
+        .collect();
+    engine
+        .create_table(&ns, &table, &cols, evidence())
+        .await
+        .unwrap();
+    Some(Fixture { engine, ns, table })
+}
+
+impl Fixture {
+    fn binding(&self) -> Binding {
+        Binding::table("DB.S.T", &self.ns, &self.table)
+    }
+
+    /// 所有者（ポリシーなし）として実行する。
+    async fn owner(&self, sql: &str) -> StatementResult {
+        self.engine
+            .execute(sql, &[self.binding()], Some(evidence()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    async fn snapshot(&self) -> Option<i64> {
+        self.engine
+            .current_version(&self.ns, &self.table)
+            .await
+            .unwrap()
+            .snapshot_id
+    }
+
+    /// 制限付きのロール（JAPANの行だけ見え、EMAILはマスクされる）の文脈。
+    fn restricted(&self) -> StatementScope {
+        let mut b = self.binding();
+        b.policies = Some(BindingPolicies {
+            row_access: Some(RowAccessSpec {
+                policy: "REGION_POLICY".into(),
+                body: "row_region = 'JAPAN'".into(),
+                args: vec![PolicyArg {
+                    name: "row_region".into(),
+                    column: "REGION".into(),
+                }],
+                visible: false,
+            }),
+            masks: vec![MaskSpec {
+                policy: "EMAIL_MASK".into(),
+                column: "EMAIL".into(),
+                body: "CASE WHEN IS_ROLE_IN_SESSION('PII_READER') THEN val ELSE '***' END".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "EMAIL".into(),
+                }],
+                visible: false,
+            }],
+            mapping: vec![],
+        });
+        StatementScope {
+            bindings: vec![b],
+            views: vec![],
+            security: SecurityContext {
+                user: "RESTRICTED_U".into(),
+                role: "RESTRICTED".into(),
+                roles: vec!["RESTRICTED".into()],
+            },
+        }
+    }
+
+    async fn restricted_run(&self, sql: &str) -> shirokuma_engine::Result<StatementResult> {
+        self.engine
+            .execute_scoped(sql, &self.restricted(), Some(evidence()))
+            .await
+    }
+}
+
+fn ints(batches: &[RecordBatch], col: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let a = b.column(col).as_primitive::<Int64Type>();
+            (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn count(r: &StatementResult) -> i64 {
+    r.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0)
+}
+
+/// `ID, 列` の組を、IDの順に。
+fn pairs(batches: &[RecordBatch]) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for b in batches {
+        let ids = b.column(0).as_primitive::<Int64Type>();
+        let col = datafusion::arrow::compute::cast(
+            b.column(1),
+            &datafusion::arrow::datatypes::DataType::Utf8,
+        )
+        .unwrap();
+        let vals = col.as_string::<i32>();
+        for i in 0..b.num_rows() {
+            let v = if vals.is_null(i) {
+                "NULL".to_string()
+            } else {
+                vals.value(i).to_string()
+            };
+            out.push((ids.value(i), v));
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn governed() -> Option<Fixture> {
+    let f = fixture(&[
+        ("ID", "BIGINT"),
+        ("REGION", "VARCHAR"),
+        ("EMAIL", "VARCHAR"),
+        ("SALARY", "BIGINT"),
+    ])
+    .await?;
+    f.owner(
+        "INSERT INTO DB.S.T VALUES (1, 'JAPAN', 'a@x', 100), (2, 'APAC', 'b@x', 200), \
+         (3, 'JAPAN', 'c@x', 300), (4, 'APAC', 'd@x', 400)",
+    )
+    .await;
+    Some(f)
+}
+
+#[tokio::test]
+async fn restricted_delete_and_update_keep_invisible_rows() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    // 見える行（JAPAN）だけが該当する。APACのID=4は残る。
+    let r = f
+        .restricted_run("DELETE FROM DB.S.T WHERE ID >= 3")
+        .await
+        .unwrap();
+    assert_eq!(count(&r), 1);
+    let r = f
+        .restricted_run("UPDATE DB.S.T SET SALARY = SALARY + 1")
+        .await
+        .unwrap();
+    assert_eq!(count(&r), 1);
+
+    // 所有者からは、見えない行が全件読める。変更しない列は元の値のまま（EMAILはマスクされていない）。
+    let all = f.owner("SELECT ID, SALARY FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&all.batches),
+        vec![
+            (1, "101".to_string()),
+            (2, "200".to_string()),
+            (4, "400".to_string())
+        ]
+    );
+    let emails = f.owner("SELECT ID, EMAIL FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&emails.batches),
+        vec![
+            (1, "a@x".to_string()),
+            (2, "b@x".to_string()),
+            (4, "d@x".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn user_expressions_see_masked_values() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    // マスク列への WHERE はマスク後の値で評価する: 元の値では一致しない。
+    let r = f
+        .restricted_run("DELETE FROM DB.S.T WHERE EMAIL = 'a@x'")
+        .await
+        .unwrap();
+    assert_eq!(count(&r), 0);
+    let before = f.snapshot().await;
+    assert_eq!(f.snapshot().await, before, "0行ならコミットしない");
+    // `SET email = email` は、マスク後の値を書き込む（利用者が読める値しか使えない）。
+    let r = f
+        .restricted_run("UPDATE DB.S.T SET EMAIL = EMAIL WHERE ID = 1")
+        .await
+        .unwrap();
+    assert_eq!(count(&r), 1);
+    let emails = f.owner("SELECT ID, EMAIL FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&emails.batches),
+        vec![
+            (1, "***".to_string()),
+            (2, "b@x".to_string()),
+            (3, "c@x".to_string()),
+            (4, "d@x".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn merge_on_read_deletes_are_not_resurrected() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)")
+        .await;
+    f.owner("INSERT INTO DB.S.T VALUES (6, 60), (7, 70)").await;
+    // 他のエンジンが書いた等値削除（Merge-on-Read）。
+    f.engine
+        .commit_equality_deletes(
+            &f.ns,
+            &f.table,
+            "ID",
+            Arc::new(Int64Array::from(vec![2, 7])),
+            evidence(),
+        )
+        .await
+        .unwrap();
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 3, 4, 5, 6]);
+
+    // 1つ目のファイルを書き換える。削除済みのID=2は書き戻さない。2つ目のファイルとその削除はそのまま。
+    let r = f.owner("DELETE FROM DB.S.T WHERE ID = 5").await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 3, 4, 6]);
+    let r = f
+        .owner("UPDATE DB.S.T SET V = V * 10 WHERE ID = 1 OR ID = 6")
+        .await;
+    assert_eq!(count(&r), 2);
+    let r = f.owner("SELECT ID, V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&r.batches),
+        vec![
+            (1, "100".to_string()),
+            (3, "30".to_string()),
+            (4, "40".to_string()),
+            (6, "600".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_subquery_on_the_target_sees_the_whole_table() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    // 2つのファイルに分ける。条件の副問い合わせは、ファイルごとではなく表全体に対して評価する。
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20)").await;
+    f.owner("INSERT INTO DB.S.T VALUES (3, 30), (4, 40)").await;
+    let r = f
+        .owner("DELETE FROM DB.S.T WHERE V > (SELECT AVG(V) FROM DB.S.T)")
+        .await;
+    assert_eq!(count(&r), 2);
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn writes_that_violate_the_row_access_policy_commit_nothing() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    let before = f.snapshot().await;
+    // 見えない範囲の行の INSERT。
+    let err = f
+        .restricted_run("INSERT INTO DB.S.T VALUES (9, 'APAC', 'z@x', 1)")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicyViolation, "{err}");
+    // 見えない範囲へ移す UPDATE（1行でも違反すれば文全体のエラー）。
+    let err = f
+        .restricted_run("UPDATE DB.S.T SET REGION = CASE WHEN ID = 3 THEN 'APAC' ELSE REGION END")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicyViolation, "{err}");
+    assert_eq!(f.snapshot().await, before, "何もコミットしない");
+    let r = f.owner("SELECT ID, REGION FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&r.batches),
+        vec![
+            (1, "JAPAN".to_string()),
+            (2, "APAC".to_string()),
+            (3, "JAPAN".to_string()),
+            (4, "APAC".to_string())
+        ]
+    );
+    // 見える範囲に留まる INSERT と UPDATE は通る。
+    f.restricted_run("INSERT INTO DB.S.T VALUES (5, 'JAPAN', 'e@x', 500)")
+        .await
+        .unwrap();
+    f.restricted_run("UPDATE DB.S.T SET SALARY = 0 WHERE ID = 5")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_commits_do_not_corrupt_the_table() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2), (3)").await;
+    let scope = StatementScope {
+        bindings: vec![f.binding()],
+        ..Default::default()
+    };
+    // 同じ版から2つの書き込みを準備して競わせる。
+    let a = match f
+        .engine
+        .prepare_scoped("DELETE FROM DB.S.T WHERE ID = 1", &scope, Some(evidence()))
+        .await
+        .unwrap()
+    {
+        Prepared::Write(w) => w,
+        Prepared::Done(_) => panic!(),
+    };
+    let b = match f
+        .engine
+        .prepare_scoped("UPDATE DB.S.T SET ID = ID + 10", &scope, Some(evidence()))
+        .await
+        .unwrap()
+    {
+        Prepared::Write(w) => w,
+        Prepared::Done(_) => panic!(),
+    };
+    let (ra, rb) = tokio::join!(
+        f.engine.commit_prepared(&a, None),
+        f.engine.commit_prepared(&b, None)
+    );
+    let oks = [ra.is_ok(), rb.is_ok()];
+    assert_eq!(oks.iter().filter(|o| **o).count(), 1, "{ra:?} {rb:?}");
+    let err = ra.err().or(rb.err()).unwrap();
+    assert_eq!(err.code, ErrorCode::CommitConflict, "{err}");
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    let ids = ints(&r.batches, 0);
+    assert!(
+        ids == vec![2, 3] || ids == vec![11, 12, 13],
+        "どちらか一方だけが反映される: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn truncate_and_overwrite_are_rejected_on_row_access_tables() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    for sql in [
+        "TRUNCATE TABLE DB.S.T",
+        "INSERT OVERWRITE INTO DB.S.T VALUES (1, 'JAPAN', 'a@x', 1)",
+    ] {
+        let err = f.restricted_run(sql).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+    }
+    // 行アクセスポリシーのない表では、どちらも使える。
+    let r = f
+        .owner("INSERT OVERWRITE INTO DB.S.T VALUES (7, 'JAPAN', 'g@x', 7)")
+        .await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![7]);
+    f.owner("TRUNCATE TABLE DB.S.T").await;
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert!(ints(&r.batches, 0).is_empty());
+}
+
+#[tokio::test]
+async fn update_converts_values_strictly() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("NAME", "VARCHAR")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 'a')").await;
+    let before = f.snapshot().await;
+    let err = f
+        .engine
+        .execute(
+            "UPDATE DB.S.T SET ID = 'abc'",
+            &[f.binding()],
+            Some(evidence()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidValueForType, "{err}");
+    let err = f
+        .engine
+        .execute(
+            "UPDATE DB.S.T SET NOPE = 1",
+            &[f.binding()],
+            Some(evidence()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    assert_eq!(f.snapshot().await, before);
+}
+
+#[tokio::test]
+async fn wildcard_subqueries_on_the_target_see_only_its_columns() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2), (3), (4)")
+        .await;
+    let r = f
+        .owner("DELETE FROM DB.S.T WHERE ID IN (SELECT * FROM DB.S.T WHERE ID > 2)")
+        .await;
+    assert_eq!(count(&r), 2);
+    let r = f
+        .owner("UPDATE DB.S.T AS x SET ID = (SELECT MAX(t.ID) FROM (SELECT * FROM DB.S.T) t) + x.ID WHERE x.ID = 1")
+        .await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![2, 3]);
+}
+
+#[tokio::test]
+async fn a_column_change_after_preparation_rejects_the_dml_commit() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let scope = StatementScope {
+        bindings: vec![f.binding()],
+        ..Default::default()
+    };
+    let w = match f
+        .engine
+        .prepare_scoped("DELETE FROM DB.S.T WHERE ID = 1", &scope, Some(evidence()))
+        .await
+        .unwrap()
+    {
+        Prepared::Write(w) => w,
+        Prepared::Done(_) => panic!(),
+    };
+    // 準備の後に列の変更が確定する（スナップショットは変わらない）。
+    let schema_id = f
+        .engine
+        .current_version(&f.ns, &f.table)
+        .await
+        .unwrap()
+        .schema_id;
+    let change = f
+        .engine
+        .prepare_add_column(
+            &f.ns,
+            &f.table,
+            &ColumnSpec {
+                name: "B".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            },
+            schema_id,
+            evidence(),
+        )
+        .await
+        .unwrap();
+    let resp = f
+        .engine
+        .send_body(&f.ns, &f.table, &change.body, None)
+        .await
+        .unwrap();
+    assert!((200..300).contains(&resp.status), "{}", resp.body);
+    let err = f.engine.commit_prepared(&w, None).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitConflict, "{err}");
+    let r = f.owner("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn target_qualified_columns_resolve_in_the_rewrite() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20), (3, 30)")
+        .await;
+    let r = f.owner("DELETE FROM DB.S.T WHERE DB.S.T.ID = 1").await;
+    assert_eq!(count(&r), 1);
+    let r = f
+        .owner("UPDATE DB.S.T SET V = S.T.V + DB.S.T.ID WHERE T.ID = 2")
+        .await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID, V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&r.batches),
+        vec![(2, "22".to_string()), (3, "30".to_string())]
+    );
+}

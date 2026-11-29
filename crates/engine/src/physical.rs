@@ -27,6 +27,19 @@ impl Evidence {
         format!("{}{:032x}.{}", Self::PREFIX, self.operation.0, self.child)
     }
 
+    /// `shirokuma.op.<操作ID>.<子要求ID>` を読む。証跡のキーでなければ `None`。
+    pub fn parse_key(key: &str) -> Option<Evidence> {
+        let rest = key.strip_prefix(Self::PREFIX)?;
+        let (op, child) = rest.split_once('.')?;
+        if op.len() != 32 {
+            return None;
+        }
+        Some(Evidence {
+            operation: OperationId(u128::from_str_radix(op, 16).ok()?),
+            child: child.parse().ok()?,
+        })
+    }
+
     /// Iceberg RESTの `Idempotency-Key` に使う値。操作IDと子要求IDの組の全体からUUIDv5を作る
     /// （組が違えば、衝突しない限り別の値。同じ組からは常に同じ値）。
     pub fn idempotency_key(&self) -> String {

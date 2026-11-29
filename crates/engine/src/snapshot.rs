@@ -1,0 +1,330 @@
+//! スナップショットのコミットを自前で組み立てる（計画05a）。
+//!
+//! iceberg-rust 0.11 のトランザクションには、データファイルを取り除く操作（overwrite、row delta）がなく、
+//! コミットに `Idempotency-Key` を付けることもできない。そこで、マニフェストとマニフェストリストを
+//! iceberg-rust の公開の書き手で書き、Iceberg RESTのコミットの本文（requirements と updates）を
+//! このモジュールで作る。本文は送る前に台帳へ永続化でき、同じ本文を同じ冪等キーで送り直せる（仕様書 §3.6.2）。
+//!
+//! - 追加したデータファイル・削除ファイルは、新しいマニフェストに書く。
+//! - 取り除くデータファイルを含むマニフェストは、残すファイルを existing、取り除くファイルを deleted として
+//!   書き直す。それ以外のマニフェストは、そのまま引き継ぐ（削除ファイルのマニフェストを含む）。
+//! - コミットの要件は、テーブルUUIDと `main` の現在のスナップショット。間に別のコミットがあれば、
+//!   カタログが要求を拒む（`409`。同時の書き込みのどちらかがエラーになり、データは壊れない）。
+//! - 書くファイルの名前は、操作IDで始める（書き込みの借用のプレフィックス。仕様書 §7.4）。
+
+use std::collections::{BTreeSet, HashMap};
+
+use iceberg::spec::{
+    DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestFile,
+    ManifestListWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotReference,
+    SnapshotRetention, Summary,
+};
+use iceberg::table::Table;
+use iceberg::{TableRequirement, TableUpdate};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{EngineError, Result};
+use crate::physical::Evidence;
+
+/// コミットの本文（Iceberg RESTの `POST .../tables/{table}`）。台帳に保存する不変の要求本文。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommitBody {
+    pub requirements: Value,
+    pub updates: Value,
+}
+
+impl CommitBody {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_json(s: &str) -> Result<CommitBody> {
+        Ok(serde_json::from_str(s)?)
+    }
+}
+
+/// スナップショットで行う変更。
+#[derive(Debug, Default)]
+pub struct SnapshotChange {
+    pub added_data: Vec<DataFile>,
+    pub added_deletes: Vec<DataFile>,
+    /// 取り除くデータファイルのパス。
+    pub removed: BTreeSet<String>,
+    /// すべてのデータファイルと削除ファイルを取り除く（`TRUNCATE`、`INSERT OVERWRITE`）。
+    pub remove_all: bool,
+}
+
+/// 組み立てたコミット。
+#[derive(Clone, Debug)]
+pub struct BuiltCommit {
+    pub body: CommitBody,
+    pub snapshot_id: i64,
+    pub parent_snapshot_id: Option<i64>,
+}
+
+/// 操作IDの16進（書くファイルの名前の先頭。借用のプレフィックスに使う）。
+pub fn operation_tag(evidence: &Evidence) -> String {
+    format!("{:032x}", evidence.operation.0)
+}
+
+/// 操作が書くファイルのプレフィックス（データとメタデータ）。
+pub fn write_prefixes(table: &Table, evidence: &Evidence) -> Vec<String> {
+    let location = table
+        .metadata()
+        .location()
+        .trim_end_matches('/')
+        .to_string();
+    let tag = operation_tag(evidence);
+    let data = table
+        .metadata()
+        .properties()
+        .get("write.data.path")
+        .map(|p| p.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("{location}/data"));
+    vec![
+        format!("{data}/{tag}"),
+        format!("{location}/metadata/{tag}"),
+    ]
+}
+
+fn new_snapshot_id() -> i64 {
+    // UUIDv7の下位64ビットは乱数（版とバリアントのビットを含む）。正の値にする。
+    let low = uuid::Uuid::now_v7().as_u128() as u64;
+    let id = (low & 0x7fff_ffff_ffff_ffff) as i64;
+    if id == 0 { 1 } else { id }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 変更からスナップショットのコミットを組み立てる。マニフェストとマニフェストリストはここで書く
+/// （借用のプレフィックスの下）。`table` は文の開始時に読んだメタデータで、その `main` を親にする。
+pub async fn build_commit(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+) -> Result<BuiltCommit> {
+    let metadata = table.metadata();
+    if metadata.format_version() != FormatVersion::V2 {
+        return Err(EngineError::unsupported(
+            "only Iceberg format version 2 tables can be written",
+        ));
+    }
+    let file_io = table.file_io();
+    let parent = metadata.current_snapshot().cloned();
+    let parent_id = parent.as_ref().map(|s| s.snapshot_id());
+    let snapshot_id = new_snapshot_id();
+    let sequence = metadata.last_sequence_number() + 1;
+    let schema = metadata.current_schema().clone();
+    let spec = metadata.default_partition_spec().as_ref().clone();
+    // 書くデータファイルはパーティションを持たない（段階0の表は分割しない）。分割した表は書き換えない。
+    if !spec.is_unpartitioned() {
+        return Err(EngineError::unsupported(
+            "writing to a partitioned table is not supported yet",
+        ));
+    }
+    let location = metadata.location().trim_end_matches('/').to_string();
+    let tag = operation_tag(evidence);
+    let mut manifest_count = 0usize;
+    let mut manifest_path = || {
+        manifest_count += 1;
+        format!("{location}/metadata/{tag}-{snapshot_id}-m{manifest_count}.avro")
+    };
+
+    let mut manifests: Vec<ManifestFile> = Vec::new();
+    let mut deleted_files = 0u64;
+    let mut deleted_records = 0u64;
+    let mut removed_deletes = 0u64;
+    if let Some(parent) = &parent {
+        let list = table.manifest_list_reader(parent).load().await?;
+        for mf in list.entries() {
+            if mf.content == ManifestContentType::Deletes {
+                if change.remove_all {
+                    removed_deletes += 1;
+                } else {
+                    manifests.push(mf.clone());
+                }
+                continue;
+            }
+            let manifest = table.manifest_reader().read(mf).await?;
+            let touches = change.remove_all
+                || manifest
+                    .entries()
+                    .iter()
+                    .any(|e| e.is_alive() && change.removed.contains(e.data_file().file_path()));
+            if !touches {
+                manifests.push(mf.clone());
+                continue;
+            }
+            // 書き直すマニフェストは、元のマニフェストのパーティションの指定のまま書く（指定を変えた表で、
+            // 既存のファイルのパーティションの値を別の指定の下に置かない）。
+            let source_spec = metadata
+                .partition_spec_by_id(mf.partition_spec_id)
+                .ok_or_else(|| {
+                    EngineError::internal(format!(
+                        "partition spec {} of a manifest is not in the table metadata",
+                        mf.partition_spec_id
+                    ))
+                })?
+                .as_ref()
+                .clone();
+            let output = file_io.new_output(manifest_path())?;
+            let mut writer =
+                ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), source_spec)
+                    .build_v2_data();
+            for e in manifest.entries() {
+                if !e.is_alive() {
+                    continue;
+                }
+                let seq = e.sequence_number().unwrap_or(mf.sequence_number);
+                let file_seq = e.file_sequence_number.or(Some(mf.sequence_number));
+                let df = e.data_file().clone();
+                if change.remove_all || change.removed.contains(df.file_path()) {
+                    deleted_files += 1;
+                    deleted_records += df.record_count();
+                    writer.add_delete_file(df, seq, file_seq)?;
+                } else {
+                    let added_by = e.snapshot_id().unwrap_or(mf.added_snapshot_id);
+                    writer.add_existing_file(df, added_by, seq, file_seq)?;
+                }
+            }
+            manifests.push(writer.write_manifest_file().await?);
+        }
+    }
+    if !change.remove_all && deleted_files as usize != change.removed.len() {
+        return Err(EngineError::new(
+            shirokuma_core::ErrorCode::CatalogVersionChanged,
+            "a data file to rewrite is no longer in the table",
+        ));
+    }
+
+    let added_records: u64 = change.added_data.iter().map(|f| f.record_count()).sum();
+    if !change.added_data.is_empty() {
+        let output = file_io.new_output(manifest_path())?;
+        let mut writer =
+            ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), spec.clone())
+                .build_v2_data();
+        for df in &change.added_data {
+            if df.content_type() != DataContentType::Data {
+                return Err(EngineError::internal("expected a data file"));
+            }
+            writer.add_file(df.clone(), sequence)?;
+        }
+        manifests.push(writer.write_manifest_file().await?);
+    }
+    if !change.added_deletes.is_empty() {
+        let output = file_io.new_output(manifest_path())?;
+        let mut writer =
+            ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), spec.clone())
+                .build_v2_deletes();
+        for df in &change.added_deletes {
+            writer.add_file(df.clone(), sequence)?;
+        }
+        manifests.push(writer.write_manifest_file().await?);
+    }
+
+    let list_path = format!("{location}/metadata/{tag}-snap-{snapshot_id}.avro");
+    let list_out = file_io.new_output(&list_path)?;
+    let mut list_writer =
+        ManifestListWriter::v2(list_out.writer().await?, snapshot_id, parent_id, sequence);
+    list_writer.add_manifests(manifests.into_iter())?;
+    list_writer.close().await?;
+
+    let operation = if change.added_data.is_empty() && change.added_deletes.is_empty() {
+        if deleted_files == 0 && removed_deletes == 0 {
+            Operation::Append
+        } else {
+            Operation::Delete
+        }
+    } else if deleted_files == 0 && change.added_deletes.is_empty() && !change.remove_all {
+        Operation::Append
+    } else {
+        Operation::Overwrite
+    };
+    let mut props = HashMap::from([
+        (evidence.key(), statement.to_string()),
+        (
+            "added-data-files".to_string(),
+            change.added_data.len().to_string(),
+        ),
+        ("added-records".to_string(), added_records.to_string()),
+        ("deleted-data-files".to_string(), deleted_files.to_string()),
+        ("deleted-records".to_string(), deleted_records.to_string()),
+    ]);
+    if !change.added_deletes.is_empty() {
+        props.insert(
+            "added-delete-files".to_string(),
+            change.added_deletes.len().to_string(),
+        );
+    }
+    let snapshot = Snapshot::builder()
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(parent_id)
+        .with_sequence_number(sequence)
+        .with_timestamp_ms(now_millis())
+        .with_manifest_list(list_path)
+        .with_summary(Summary {
+            operation,
+            additional_properties: props,
+        })
+        .with_schema_id(schema.schema_id())
+        .build();
+    let requirements = vec![
+        TableRequirement::UuidMatch {
+            uuid: metadata.uuid(),
+        },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: parent_id,
+        },
+        // 列の変更はスナップショットを変えないので、schemaも要件にする（準備の後に列の変更が確定したら拒否させる）。
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: schema.schema_id(),
+        },
+    ];
+    let updates = vec![
+        TableUpdate::AddSnapshot { snapshot },
+        TableUpdate::SetSnapshotRef {
+            ref_name: "main".to_string(),
+            reference: SnapshotReference {
+                snapshot_id,
+                retention: SnapshotRetention::branch(None, None, None),
+            },
+        },
+    ];
+    Ok(BuiltCommit {
+        body: CommitBody {
+            requirements: serde_json::to_value(requirements)?,
+            updates: serde_json::to_value(updates)?,
+        },
+        snapshot_id,
+        parent_snapshot_id: parent_id,
+    })
+}
+
+/// 現在のスナップショットの生きているデータファイル（パス → 行数）。
+pub async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
+    let Some(snapshot) = table.metadata().current_snapshot().cloned() else {
+        return Ok(Vec::new());
+    };
+    let list = table.manifest_list_reader(&snapshot).load().await?;
+    let mut out = Vec::new();
+    for mf in list.entries() {
+        if mf.content != ManifestContentType::Data {
+            continue;
+        }
+        let manifest = table.manifest_reader().read(mf).await?;
+        for e in manifest.entries() {
+            if e.is_alive() {
+                out.push(e.data_file().clone());
+            }
+        }
+    }
+    Ok(out)
+}

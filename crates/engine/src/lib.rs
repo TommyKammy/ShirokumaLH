@@ -8,24 +8,29 @@
 //!
 //! - [`policy`](mod@policy)・[`barrier`](mod@barrier)・[`explain`](mod@explain): ポリシーの強制と表示の可視性（計画04）
 //!
-//! DMLの書き換えと書き込み後の検査（計画05a）は、まだ入れていない。
+//! - [`snapshot`](mod@snapshot)・[`dml`](mod@dml): Copy-on-WriteのDMLと書き込み後の検査（計画05a）
+//! - [`operations`](mod@operations): 操作の台帳を通した書き込みと、結果が分からなくなったときの復旧（計画05a）
 
 pub mod barrier;
 pub mod context;
+pub mod dml;
 pub mod engine;
 pub mod error;
 pub mod explain;
 pub mod numeric;
+pub mod operations;
 pub mod physical;
 pub mod pinned;
 pub mod policy;
 pub mod rest;
+pub mod snapshot;
 pub mod types;
 
 pub use context::SecurityContext;
 pub use engine::{
-    Binding, BindingPolicies, ColumnSpec, Engine, EngineConfig, StatementResult, StatementScope,
-    ViewBinding,
+    Binding, BindingPolicies, ColumnSpec, CommitOutcome, Engine, EngineConfig, Prepared,
+    PreparedSchemaChange, PreparedWrite, StatementResult, StatementScope, ViewBinding,
+    commit_outcome,
 };
 pub use error::{EngineError, Result};
 pub use physical::Evidence;
