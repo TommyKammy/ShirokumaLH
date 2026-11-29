@@ -554,7 +554,17 @@ async fn insert_into(
     catalog: &dyn Catalog,
 ) -> Result<(i64, i64)> {
     let target_name = match &insert.table {
-        TableObject::TableName(n) => n.to_string(),
+        // 引用符を外した各部分の値で名前を作る（`"DB"."S"."T"` は DB.S.T）。
+        TableObject::TableName(n) => {
+            let mut parts = Vec::with_capacity(n.0.len());
+            for p in &n.0 {
+                match p {
+                    ObjectNamePart::Identifier(i) => parts.push(i.value.clone()),
+                    _ => return Err(EngineError::syntax(format!("invalid table name '{n}'"))),
+                }
+            }
+            parts.join(".")
+        }
         other => {
             return Err(EngineError::unsupported(format!(
                 "insert target {other} is not supported"

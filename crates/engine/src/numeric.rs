@@ -14,6 +14,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result};
 use datafusion::config::ConfigOptions;
+use datafusion::logical_expr::WindowFunctionDefinition;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan, Operator,
@@ -25,6 +26,10 @@ use datafusion::optimizer::AnalyzerRule;
 
 pub const SUM_TYPE: DataType = DataType::Decimal128(38, 0);
 pub const FRACTION_TYPE: DataType = DataType::Decimal128(38, 6);
+/// `AVG(整数)` の引数の型。DataFusionの `AVG(decimal(p,s))` は `decimal(p+4, s+4)` を返すので、
+/// `decimal(34,2)` にすると結果がちょうど `decimal(38,6)` になる（外側の型変換が要らず、ウィンドウ関数でも使える）。
+/// 64ビット整数は19桁なので、整数部32桁に収まる。
+pub const AVG_ARG_TYPE: DataType = DataType::Decimal128(34, 2);
 
 #[derive(Debug, Default)]
 pub struct NumericRules;
@@ -162,20 +167,41 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
                     let target = if name == "sum" {
                         SUM_TYPE
                     } else {
-                        FRACTION_TYPE
+                        AVG_ARG_TYPE
                     };
                     let mut params = params.clone();
-                    params.args = vec![cast(params.args[0].clone(), target.clone())];
-                    let agg = Expr::AggregateFunction(AggregateFunction {
-                        func: Arc::clone(func),
-                        params,
-                    });
-                    // AVG(decimal) は小数部を広げるので、規則の型に揃える。
-                    return Ok(Transformed::yes(if name == "avg" {
-                        cast(agg, target)
+                    params.args = vec![cast(params.args[0].clone(), target)];
+                    return Ok(Transformed::yes(Expr::AggregateFunction(
+                        AggregateFunction {
+                            func: Arc::clone(func),
+                            params,
+                        },
+                    )));
+                }
+            }
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// ウィンドウ関数の `SUM(整数)`・`AVG(整数)` を書き換える（`SUM(N) OVER (...)` など）。
+fn rewrite_window(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    expr.transform_up(|e| {
+        if let Expr::WindowFunction(w) = &e
+            && let WindowFunctionDefinition::AggregateUDF(func) = &w.fun
+        {
+            let name = func.name().to_ascii_lowercase();
+            if (name == "sum" || name == "avg") && w.params.args.len() == 1 {
+                let arg_type = w.params.args[0].get_type(schema)?;
+                if is_integer(&arg_type) {
+                    let target = if name == "sum" {
+                        SUM_TYPE
                     } else {
-                        agg
-                    }));
+                        AVG_ARG_TYPE
+                    };
+                    let mut w = (**w).clone();
+                    w.params.args = vec![cast(w.params.args[0].clone(), target)];
+                    return Ok(Transformed::yes(Expr::WindowFunction(Box::new(w))));
                 }
             }
         }
@@ -239,6 +265,16 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 });
             }
             LogicalPlan::Aggregate(Aggregate::try_new(agg.input, group, aggr)?)
+        }
+        LogicalPlan::Window(w) => {
+            let input_schema = Arc::clone(w.input.schema());
+            let mut exprs = Vec::with_capacity(w.window_expr.len());
+            for e in &w.window_expr {
+                let t = rewrite_division(e.clone(), &input_schema)?;
+                let t = t.transform_data(|x| rewrite_window(x, &input_schema))?;
+                exprs.push(keep_name(e, t)?);
+            }
+            LogicalPlan::Window(datafusion::logical_expr::Window::try_new(exprs, w.input)?)
         }
         LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
             let input_schema = match plan.inputs().first() {

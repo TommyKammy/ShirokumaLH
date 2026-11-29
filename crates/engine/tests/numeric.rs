@@ -229,3 +229,27 @@ fn idempotency_keys_differ_for_every_operation_child_pair() {
     );
     assert!(uuid::Uuid::parse_str(&a.idempotency_key()).is_ok());
 }
+
+#[tokio::test]
+async fn window_aggregates_follow_the_numeric_rules() {
+    let batches = run("SELECT N, SUM(N) OVER () AS S, AVG(N) OVER () AS A FROM T ORDER BY N")
+        .await
+        .unwrap();
+    let schema = batches[0].schema();
+    assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(38, 0));
+    assert_eq!(schema.field(2).data_type(), &DataType::Decimal128(38, 6));
+    let s = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(s, 2 * i64::MAX as i128 + 7, "64ビットを超える合計");
+    // 別名なしでも、列名は元の式の名前のまま。
+    let batches = run("SELECT SUM(N) OVER () FROM T").await.unwrap();
+    assert!(
+        batches[0].schema().field(0).name().starts_with("sum(T.N)"),
+        "{}",
+        batches[0].schema().field(0).name()
+    );
+}

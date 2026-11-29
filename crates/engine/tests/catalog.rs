@@ -473,3 +473,13 @@ async fn a_rename_retry_returns_its_own_version_even_after_later_renames() {
         .unwrap();
     assert_eq!(again, va);
 }
+
+#[tokio::test]
+async fn insert_target_may_be_written_with_quoted_identifiers() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO \"DB\".\"S\".\"T\" VALUES (42)").await;
+    let r = f.run("SELECT ID FROM DB.S.T").await;
+    assert_eq!(ints(&r.batches, 0), vec![42]);
+}
