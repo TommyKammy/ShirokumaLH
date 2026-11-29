@@ -646,3 +646,87 @@ async fn protected_insert_targets_are_matched_by_identifier_value() {
         None
     );
 }
+
+#[tokio::test]
+async fn explain_runs_queries_only() {
+    use shirokuma_engine::StatementScope;
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let scope = StatementScope {
+        bindings: vec![f.binding("DB.S.T")],
+        ..Default::default()
+    };
+    for sql in [
+        "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/shirokuma-should-not-exist.parquet' STORED AS PARQUET",
+        "EXPLAIN ANALYZE INSERT INTO DB.S.T VALUES (1)",
+    ] {
+        let err = f
+            .engine
+            .execute_scoped(sql, &scope, Some(evidence(1)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+    }
+    assert!(!std::path::Path::new("/tmp/shirokuma-should-not-exist.parquet").exists());
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn pinned_versions_include_view_and_mapping_dependencies() {
+    use shirokuma_engine::{
+        BindingPolicies, PolicyArg, RowAccessSpec, StatementScope, ViewBinding,
+    };
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let mut inner = f.binding("DB.S.T");
+    inner.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "EXISTS (SELECT 1 FROM DB.S.MAP m WHERE m.ID = i)".into(),
+            args: vec![PolicyArg {
+                name: "i".into(),
+                column: "ID".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![],
+        mapping: vec![f.binding("DB.S.MAP")],
+    });
+    let scope = StatementScope {
+        bindings: vec![],
+        views: vec![ViewBinding {
+            name: "DB.S.V".into(),
+            sql: "SELECT ID FROM DB.S.T".into(),
+            secure: false,
+            visible: false,
+            bindings: vec![inner],
+            views: vec![],
+            row_access: None,
+            row_access_mapping: vec![],
+        }],
+        security: Default::default(),
+    };
+    let r = f
+        .engine
+        .execute_scoped("SELECT ID FROM DB.S.V", &scope, None)
+        .await
+        .unwrap();
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+    let names: Vec<&str> = r.pinned.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"DB.S.V > DB.S.T"), "{names:?}");
+    assert!(
+        names.iter().any(|n| n.contains("policy mapping DB.S.MAP")),
+        "{names:?}"
+    );
+    assert!(r.pinned.iter().all(|(_, v)| v.snapshot_id.is_some()));
+}

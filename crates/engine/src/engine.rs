@@ -336,24 +336,29 @@ impl Engine {
         let mut pinned = Vec::with_capacity(scope.bindings.len());
         let mut tables = Vec::with_capacity(scope.bindings.len());
         let mut protected = Vec::new();
+        // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
+        let report: VersionReport = std::sync::Mutex::new(Vec::new());
         for b in &scope.bindings {
             let t = self.pin(b).await?;
             if b.policies.as_ref().is_some_and(|p| p.row_access.is_some()) {
                 protected.push(b.name.clone());
             }
-            tables.push(self.resolve_table(b, Arc::new(t.clone())).await?);
+            push_version(&report, b.name.clone(), t.version());
+            tables.push(self.resolve_table(b, Arc::new(t.clone()), &report).await?);
             pinned.push((b.name.clone(), t));
         }
         let mut views = Vec::with_capacity(scope.views.len());
         for v in &scope.views {
-            views.push(self.resolve_view(v).await?);
+            views.push(self.resolve_view(v, v.name.clone(), &report).await?);
         }
         let ctx = build_session(scope.security.clone(), Scope { tables, views }).await?;
+        let versions = report.into_inner().unwrap_or_default();
         execute_on(
             &ctx,
             sql,
             &pinned,
             &protected,
+            versions,
             evidence,
             self.catalog.as_ref(),
         )
@@ -364,6 +369,7 @@ impl Engine {
         &'a self,
         b: &'a Binding,
         provider: Arc<dyn datafusion::catalog::TableProvider>,
+        report: &'a VersionReport,
     ) -> futures::future::BoxFuture<'a, Result<ResolvedTable>> {
         Box::pin(async move {
             let policies = match &b.policies {
@@ -372,7 +378,12 @@ impl Engine {
                     let mut mapping = Vec::with_capacity(p.mapping.len());
                     for m in &p.mapping {
                         let t = self.pin(m).await?;
-                        mapping.push(self.resolve_table(m, Arc::new(t)).await?);
+                        push_version(
+                            report,
+                            format!("{} policy mapping {}", b.name, m.name),
+                            t.version(),
+                        );
+                        mapping.push(self.resolve_table(m, Arc::new(t), report).await?);
                     }
                     ResolvedPolicies {
                         row_access: p.row_access.clone(),
@@ -389,19 +400,26 @@ impl Engine {
         })
     }
 
+    /// `path` はビューの入れ子をたどった名前（版の報告に使う）。
     fn resolve_view<'a>(
         &'a self,
         v: &'a ViewBinding,
+        path: String,
+        report: &'a VersionReport,
     ) -> futures::future::BoxFuture<'a, Result<ResolvedView>> {
         Box::pin(async move {
             let mut tables = Vec::with_capacity(v.bindings.len());
             for b in &v.bindings {
                 let t = self.pin(b).await?;
-                tables.push(self.resolve_table(b, Arc::new(t)).await?);
+                push_version(report, format!("{path} > {}", b.name), t.version());
+                tables.push(self.resolve_table(b, Arc::new(t), report).await?);
             }
             let mut views = Vec::with_capacity(v.views.len());
             for inner in &v.views {
-                views.push(self.resolve_view(inner).await?);
+                views.push(
+                    self.resolve_view(inner, format!("{path} > {}", inner.name), report)
+                        .await?,
+                );
             }
             let row_access = match &v.row_access {
                 None => None,
@@ -409,7 +427,12 @@ impl Engine {
                     let mut mapping = Vec::with_capacity(v.row_access_mapping.len());
                     for m in &v.row_access_mapping {
                         let t = self.pin(m).await?;
-                        mapping.push(self.resolve_table(m, Arc::new(t)).await?);
+                        push_version(
+                            report,
+                            format!("{path} policy mapping {}", m.name),
+                            t.version(),
+                        );
+                        mapping.push(self.resolve_table(m, Arc::new(t), report).await?);
                     }
                     Some((spec.clone(), mapping))
                 }
@@ -434,7 +457,20 @@ impl Engine {
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
         let ctx = session(pinned)?;
-        execute_on(&ctx, sql, pinned, &[], evidence, self.catalog.as_ref()).await
+        let versions = pinned
+            .iter()
+            .map(|(n, t)| (n.clone(), t.version()))
+            .collect();
+        execute_on(
+            &ctx,
+            sql,
+            pinned,
+            &[],
+            versions,
+            evidence,
+            self.catalog.as_ref(),
+        )
+        .await
     }
 
     /// データを書かずに列を改名する（メタデータだけのコミット）。同じコミットで証跡のプロパティを書き、
@@ -661,20 +697,25 @@ pub fn register_provider(
     Ok(())
 }
 
-/// 用意したセッションで文を実行する。`pinned` は束縛の生の表（書き込みの対象と、固定した版の報告に使う）、
-/// `protected` は行アクセスポリシーのある表の名前。
+type VersionReport = std::sync::Mutex<Vec<(String, PinnedVersion)>>;
+
+fn push_version(report: &VersionReport, name: String, version: PinnedVersion) {
+    if let Ok(mut r) = report.lock() {
+        r.push((name, version));
+    }
+}
+
+/// 用意したセッションで文を実行する。`pinned` は束縛の生の表（書き込みの対象）、`protected` は
+/// 行アクセスポリシーのある表の名前、`versions` は固定したすべての依存先の版。
 async fn execute_on(
     ctx: &SessionContext,
     sql: &str,
     pinned: &[(String, PinnedTable)],
     protected: &[String],
+    versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
     catalog: &dyn Catalog,
 ) -> Result<StatementResult> {
-    let versions: Vec<(String, PinnedVersion)> = pinned
-        .iter()
-        .map(|(n, t)| (n.clone(), t.version()))
-        .collect();
     let mut statements = DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})?;
     if statements.len() != 1 {
         return Err(EngineError::syntax("exactly one statement is expected"));
@@ -734,6 +775,11 @@ async fn execute_on(
         },
         // EXPLAIN は境界の内側を伏せて自前で描く（仕様書 §8.5）。DataFusionの EXPLAIN には渡さない。
         Some(DFStatement::Explain(e)) => {
+            // EXPLAIN [ANALYZE] の中の文は問い合わせだけ（書き込みや COPY を診断の経路で実行させない）。
+            if !matches!(e.statement.as_ref(), DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
+            {
+                return Err(EngineError::unsupported("EXPLAIN supports queries only"));
+            }
             let (schema, batches) =
                 crate::explain::explain(ctx, &e.statement.to_string(), e.analyze).await?;
             Ok(StatementResult {

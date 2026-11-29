@@ -176,8 +176,30 @@ fn args_select(args: &[PolicyArg], columns: &[String]) -> Result<String> {
     Ok(parts.join(", "))
 }
 
+/// 所有者でない保護対象を作る途中のエラーは、中身（表・列・ポリシーの名前）を伏せる（仕様書 §8.5）。
+fn redact_unless(
+    visible: bool,
+    r: Result<Arc<dyn TableProvider>>,
+) -> Result<Arc<dyn TableProvider>> {
+    match r {
+        Err(e) if !visible => Err(EngineError::new(e.code, crate::barrier::REDACTED_ERROR)),
+        other => other,
+    }
+}
+
 /// 生の表をポリシーで包んだプロバイダを作る。ポリシーがなければ生のプロバイダをそのまま返す。
+/// 所有者でなければ、作る途中のエラーの中身を伏せる。
 pub fn guard(
+    security: SecurityContext,
+    table: ResolvedTable,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        let visible = table.policies.visible();
+        redact_unless(visible, guard_inner(security, table).await)
+    })
+}
+
+fn guard_inner(
     security: SecurityContext,
     table: ResolvedTable,
 ) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
@@ -217,6 +239,31 @@ pub fn guard(
         // マスクごとに1段ずつ、元の列はそのまま残して結果を別の列 `__shirokuma_mask_<k>` に足していく
         // （引数の名前がマスクごとに同じでもよいように）。最後に、マスクした列をその結果に差し替える。
         let mut carried: Vec<String> = columns.clone();
+        // 内部の列名は、元の列名とすべてのポリシーの引数名のどれとも重ならないものを選ぶ。
+        let mut reserved: std::collections::BTreeSet<String> = columns.iter().cloned().collect();
+        for a in policies.row_access.iter().flat_map(|r| r.args.iter()) {
+            reserved.insert(a.name.clone());
+        }
+        for a in policies.masks.iter().flat_map(|m| m.args.iter()) {
+            reserved.insert(a.name.clone());
+        }
+        let mut aliases: Vec<String> = Vec::with_capacity(policies.masks.len());
+        for k in 0..policies.masks.len() {
+            let mut n = 0usize;
+            let alias = loop {
+                let candidate = if n == 0 {
+                    format!("__shirokuma_mask_{k}")
+                } else {
+                    format!("__shirokuma_mask_{k}_{n}")
+                };
+                if !reserved.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
+            reserved.insert(alias.clone());
+            aliases.push(alias);
+        }
         for (k, m) in policies.masks.iter().enumerate() {
             if m.args.first().map(|a| &a.column) != Some(&m.column) {
                 return Err(EngineError::syntax(format!(
@@ -237,7 +284,7 @@ pub fn guard(
                 .map(|c| quote(c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let out = format!("__shirokuma_mask_{k}");
+            let out = aliases[k].clone();
             from = format!(
                 "(SELECT {keep}, ({body}) AS {} FROM (SELECT *, {args} FROM {from}) AS __m{k}_in) AS __m{k}",
                 quote(&out)
@@ -248,11 +295,7 @@ pub fn guard(
             .iter()
             .map(
                 |c| match policies.masks.iter().position(|m| m.column == *c) {
-                    Some(k) => format!(
-                        "{} AS {}",
-                        quote(&format!("__shirokuma_mask_{k}")),
-                        quote(c)
-                    ),
+                    Some(k) => format!("{} AS {}", quote(&aliases[k]), quote(c)),
                     None => quote(c),
                 },
             )
@@ -289,7 +332,18 @@ pub fn guard(
 }
 
 /// ビューのプロバイダを作る。定義はビューの所有者向けの束縛だけを持つセッションで計画する。
+/// 所有者でなければ、Secure Viewの定義を計画する途中のエラーの中身を伏せる。
 pub fn view(
+    security: SecurityContext,
+    v: ResolvedView,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        let visible = !v.secure || v.visible;
+        redact_unless(visible, view_inner(security, v).await)
+    })
+}
+
+fn view_inner(
     security: SecurityContext,
     v: ResolvedView,
 ) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {

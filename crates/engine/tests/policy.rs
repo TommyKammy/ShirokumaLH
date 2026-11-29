@@ -747,3 +747,97 @@ async fn arithmetic_masks_keep_the_column_type_after_numeric_rules() {
     );
     assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 50);
 }
+
+#[tokio::test]
+async fn planning_errors_of_secure_views_are_redacted_for_non_owners() {
+    // 下の表の列が改名されて、ビューの定義が計画できなくなった状態。
+    let mut v = plain_view(
+        "SALES.CORE.SV_BROKEN",
+        "SELECT SECRET_COLUMN FROM SALES.CORE.ORDERS",
+        true,
+    );
+    let err = build_session(
+        analyst(),
+        Scope {
+            tables: vec![],
+            views: vec![v.clone()],
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        err.message
+            .contains(shirokuma_engine::barrier::REDACTED_ERROR),
+        "{err}"
+    );
+    assert!(
+        !err.message.contains("SECRET_COLUMN") && !err.message.contains("ORDERS"),
+        "{err}"
+    );
+    v.visible = true;
+    let err = build_session(
+        analyst(),
+        Scope {
+            tables: vec![],
+            views: vec![v],
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        err.message.contains("SECRET_COLUMN"),
+        "所有者には詳しいエラー: {err}"
+    );
+}
+
+#[tokio::test]
+async fn internal_mask_aliases_do_not_collide_with_real_columns() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ID", DataType::Int64, false),
+        Field::new("EMAIL", DataType::Utf8, true),
+        Field::new("__shirokuma_mask_0", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a@x"])),
+            Arc::new(StringArray::from(vec!["real"])),
+        ],
+    )
+    .unwrap();
+    let t = ResolvedTable {
+        name: "S.T".into(),
+        provider: Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        policies: ResolvedPolicies {
+            row_access: None,
+            masks: vec![MaskSpec {
+                policy: "M".into(),
+                column: "EMAIL".into(),
+                body: "'***'".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "EMAIL".into(),
+                }],
+                visible: false,
+            }],
+            mapping: vec![],
+        },
+    };
+    let ctx = build_session(
+        analyst(),
+        Scope {
+            tables: vec![t],
+            views: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let b = run(&ctx, "SELECT EMAIL, \"__shirokuma_mask_0\" FROM S.T")
+        .await
+        .unwrap();
+    assert_eq!(strings(&b, 0), vec![Some("***".into())]);
+    assert_eq!(strings(&b, 1), vec![Some("real".into())]);
+}
