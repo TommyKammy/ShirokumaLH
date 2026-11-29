@@ -844,3 +844,47 @@ fn policy_args_and_view_column_budget() {
     assert_eq!(fx.err(&sql), ErrorCode::FeatureNotSupported);
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn duplicate_policy_args_semi_joins_and_secure_view_errors() {
+    let mut fx = Fx::new();
+    fx.setup();
+    assert_eq!(
+        fx.err("CREATE ROW ACCESS POLICY dup AS (v NUMBER, V NUMBER) RETURNS BOOLEAN -> v > 0"),
+        ErrorCode::SyntaxError
+    );
+    // 半結合・反結合の `*` は片側の列だけ。
+    fx.all(
+        "CREATE TABLE sa (id NUMBER);
+         CREATE TABLE sb (other_id NUMBER);
+         CREATE VIEW semi (id) AS SELECT * FROM sa LEFT SEMI JOIN sb ON sa.id = sb.other_id;
+         CREATE VIEW anti AS SELECT * FROM sa LEFT ANTI JOIN sb ON sa.id = sb.other_id;
+         CREATE VIEW rsemi AS SELECT * FROM sa RIGHT SEMI JOIN sb ON sa.id = sb.other_id",
+    );
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW semi"), "name"), ["ID"]);
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW anti"), "name"), ["ID"]);
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW rsemi"), "name"), ["OTHER_ID"]);
+
+    // Secure Viewの所有者が参照先の権限を失っても、読む人に参照先の名前を見せない。
+    fx.all(
+        "CREATE ROLE view_owner;
+         GRANT ROLE view_owner TO ROLE ACCOUNTADMIN;
+         GRANT USAGE ON DATABASE sales TO ROLE view_owner;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE view_owner;
+         GRANT CREATE VIEW ON SCHEMA sales.raw TO ROLE view_owner;
+         CREATE TABLE hidden_source (k NUMBER);
+         GRANT SELECT ON TABLE hidden_source TO ROLE view_owner;
+         USE ROLE view_owner;
+         CREATE SECURE VIEW sv AS SELECT k FROM hidden_source;
+         GRANT SELECT ON VIEW sv TO ROLE analyst;
+         USE ROLE ACCOUNTADMIN;
+         REVOKE SELECT ON TABLE hidden_source FROM ROLE view_owner;
+         USE ROLE analyst",
+    );
+    let e = match fx.try_run("SELECT * FROM sv") {
+        Err(e) => e,
+        Ok(_) => panic!("expected an error"),
+    };
+    assert!(!e.message.contains("HIDDEN_SOURCE"), "{}", e.message);
+    assert_eq!(e.message, shirokuma_sql::bind::REDACTED_ERROR);
+}

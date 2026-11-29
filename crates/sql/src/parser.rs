@@ -858,6 +858,10 @@ impl<'a> Parser<'a> {
         if args.is_empty() {
             return Err(syntax("a policy needs at least one argument"));
         }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = args.iter().find(|a| !seen.insert(a.name.clone())) {
+            return Err(syntax(format!("duplicate argument name '{}'", dup.name)));
+        }
         self.expect_word("RETURNS")?;
         let return_type = self.data_type()?;
         if policy_type == PolicyType::RowAccess && return_type != "BOOLEAN" {

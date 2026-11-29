@@ -299,13 +299,19 @@ impl Deriver<'_> {
                     _ => Vec::new(),
                 };
                 self.charge(right.1.len())?;
-                star.extend(
-                    right
-                        .1
-                        .iter()
-                        .filter(|c| !shared.contains(&c.name))
-                        .cloned(),
-                );
+                use sqlparser::ast::JoinOperator as J;
+                match &j.join_operator {
+                    // 半結合・反結合は片側の列だけを出力する。
+                    J::Semi(_) | J::LeftSemi(_) | J::Anti(_) | J::LeftAnti(_) => {}
+                    J::RightSemi(_) | J::RightAnti(_) => star = right.1.clone(),
+                    _ => star.extend(
+                        right
+                            .1
+                            .iter()
+                            .filter(|c| !shared.contains(&c.name))
+                            .cloned(),
+                    ),
+                }
                 from.push(right);
             }
         }

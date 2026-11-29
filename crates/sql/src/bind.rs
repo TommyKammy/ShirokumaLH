@@ -448,7 +448,11 @@ impl Binder<'_> {
                 depth + 1,
             );
             r.policy_body = true;
-            r.rewrite(&mut expr)?;
+            // ポリシーの所有者でなければ、本体を束縛する途中のエラーの中身を伏せる（仕様書 §8.5）。
+            redact_unless(
+                self.invoker.all().contains(&policy.owner),
+                r.rewrite(&mut expr),
+            )?;
             out.mapping.extend(r.tables);
             let visible = self.invoker.all().contains(&policy.owner);
             let name = self.catalog.qualified_name(a.policy);
@@ -498,14 +502,16 @@ impl Binder<'_> {
         else {
             return Err(Error::internal("not a view"));
         };
-        let mut stmt = query::parse_statement(definition)?;
+        // Secure Viewの所有者でなければ、内側を束縛する途中のエラーの中身（参照先の名前など）を伏せる（仕様書 §8.5）。
+        let visible = !*secure || self.invoker.all().contains(&o.owner);
+        let mut stmt = redact_unless(visible, query::parse_statement(definition))?;
         let mut r = Rewriter::new(
             self,
             Principal::role(o.owner),
             self.context_of(id),
             depth + 1,
         );
-        r.rewrite(&mut stmt)?;
+        redact_unless(visible, r.rewrite(&mut stmt))?;
         let policies = self.policies(id, columns, depth)?;
         Ok(ViewBinding {
             name,
@@ -517,6 +523,16 @@ impl Binder<'_> {
             row_access: policies.row_access,
             row_access_mapping: policies.mapping,
         })
+    }
+}
+
+/// 保護対象の内側のエラーで、利用者に見せる文（エンジンと同じ文言）。
+pub const REDACTED_ERROR: &str = "An error occurred while evaluating a protected object.";
+
+fn redact_unless<T>(visible: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if !visible => Err(Error::new(e.code, REDACTED_ERROR)),
+        other => other,
     }
 }
 
