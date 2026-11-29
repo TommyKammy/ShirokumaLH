@@ -71,7 +71,7 @@
 
 ### 3.3 論理名と物理名
 
-- **Icebergカタログ上の名前は、不変のオブジェクトIDから作る**。namespaceは `d_<データベースID>`、テーブルは `t_<テーブルID>`。論理名との対応は制御プレーンだけが持つ。
+- **Icebergカタログ上の名前は、不変のオブジェクトIDから作る**。namespaceは `d_<データベースID>`、テーブルは `t_<テーブルID>`（IDは32桁の小文字の16進数。計画11）。論理名との対応は制御プレーンだけが持つ。
 - これにより、`DROP`・`UNDROP`・`RENAME`・`SWAP WITH`・スキーマ間の移動は、制御プレーンの1つのトランザクションで完結し、Icebergカタログを触らない。`DROP` の直後に同じ論理名で `CREATE` しても、物理名は衝突しない。
 - テーブルを作るDDLとCLONEは、Iceberg側のテーブルを先に作り、制御プレーンの更新で公開する。途中で失敗したIcebergのテーブルは、制御プレーンから参照されない孤児として、回収処理（§7.4）が消す。データベース・スキーマのCLONEのように複数のテーブルにまたがる文も、全テーブルを作り終えてから1回の更新で公開する。
 - 外部のツールにIcebergのテーブルを直接読ませる仕組み（Iceberg RESTのファサードと、プレフィックスに限定した資格情報の払い出し）は、初版では提供しない（§1の7）。データファイルにはマスク前の値と見えない行が含まれ、CLONE先のファイルは元のテーブルのプレフィックスに残り、払い出した資格情報には後からの `REVOKE` が効かないため。段階3以降に、マスクと行の絞り込みを済ませた書き出しを公開する方式として再検討する。
@@ -560,16 +560,16 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 **必要な能力**: すべての文と関数に、必要な能力を「読取」「書込」「管理」「外部送信」の組み合わせで割り当てる。分類は文の先頭の語ではなく、パースした結果（呼び出す関数を含む）で決め、さらに**参照するビュー・SQL UDF・ポリシー本体を、固定した定義（§4.3の13）で展開した後の依存先まで合成する**。たとえばビューの定義の中の `NEXTVAL` やAIの関数も、そのビューを読む文の必要な能力に含める。たとえば `SELECT` でも、`NEXTVAL`（書込）、`SYSTEM$CANCEL_QUERY`（管理）、AIの関数（外部送信）を含めばその能力が要る。実行時は、ロールの権限とトークンのスコープ（MCP・CLI）の両方で判定する。分類のない文と関数は拒否する。分類は段階0の計画11で `crates/sql` に入れ、計画08のMCPのトークンから使う。直接の呼び出しと、ビュー・UDF越しの呼び出しに、同じスコープの判定が効くことを確かめる。
 
-**パーサ**: 「手書き」は `crates/sql` の手書きパーサで `contracts` のコマンド型に直接変換する（管理系の文）。「sqlparser」はsqlparser-rsの `SnowflakeDialect` に任せる（クエリ、DML、ビューの本体、ポリシーと関数の本体の式）。手書きの文に含まれる式やSELECT（`CREATE VIEW ... AS` の本体、ポリシーの本体、`CTAS` の `SELECT`）は、手書きパーサが切り出してsqlparserに渡す。**確認**欄は、計画11でパースの確認が済んだかを書く（未確認、可）。
+**パーサ**: 「手書き」は `crates/sql` の手書きパーサで `contracts` のコマンド型に直接変換する（管理系の文）。「sqlparser」はsqlparser-rsの `SnowflakeDialect` に任せる（クエリ、DML、ビューの本体、ポリシーと関数の本体の式）。手書きの文に含まれる式やSELECT（`CREATE VIEW ... AS` の本体、ポリシーの本体、`CTAS` の `SELECT`）は、手書きパーサが切り出してsqlparserに渡す。手書きの文の文法は [手書きの文の文法](sql-grammar.md) に定める。**確認**欄は、計画11でパースの確認が済んだかを書く（未確認、可）。手書きの文は `crates/sql/tests/parse.rs`、sqlparserに任せる文は `crates/sql/tests/sqlparser_coverage.rs`（版は `=0.62.0`）で確かめた。
 
 ### 9.1 セッション
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `USE ROLE r` | 0 | 制御 | ロールが付与されている | 手書き | 未確認 |
+| `USE ROLE r` | 0 | 制御 | ロールが付与されている | 手書き | 可 |
 | `USE SECONDARY ROLES ALL｜NONE｜r, ...` | 1A | 制御 | 同上 | 手書き | 未確認 |
-| `USE WAREHOUSE w` | 0 | 制御 | ウェアハウスの `USAGE` | 手書き | 未確認 |
-| `USE [DATABASE] d`、`USE SCHEMA s` | 0 | 制御 | `USAGE` | 手書き | 未確認 |
+| `USE WAREHOUSE w` | 0 | 制御 | ウェアハウスの `USAGE` | 手書き | 可 |
+| `USE [DATABASE] d`、`USE SCHEMA s` | 0 | 制御 | `USAGE` | 手書き | 可 |
 | `ALTER SESSION SET｜UNSET param` | 1A | 制御 | なし | 手書き | 未確認 |
 | `SHOW PARAMETERS [IN SESSION｜ACCOUNT｜USER｜WAREHOUSE｜DATABASE｜SCHEMA｜TABLE ...]` | 1A | 制御 | 対象を見られること | 手書き | 未確認 |
 | `ALTER ACCOUNT SET｜UNSET param` | 1A | 制御 | ACCOUNTADMIN | 手書き | 未確認 |
@@ -585,11 +585,11 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `DESCRIBE USER u`、`SHOW USERS [LIKE]` | 1A | 制御 | `OWNERSHIP` または `MONITOR` | 手書き | 未確認 |
 | `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
 | `CREATE USER u [属性] FROM REGISTRATION 'reg_id'` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
-| `CREATE [OR REPLACE] ROLE [IF NOT EXISTS] r` | 0 | 制御 | `CREATE ROLE` | 手書き | 未確認 |
-| `DROP ROLE [IF EXISTS] r` | 0 | 制御 | `OWNERSHIP`（§4.3の10） | 手書き | 未確認 |
+| `CREATE [OR REPLACE] ROLE [IF NOT EXISTS] r` | 0 | 制御 | `CREATE ROLE` | 手書き | 可 |
+| `DROP ROLE [IF EXISTS] r` | 0 | 制御 | `OWNERSHIP`（§4.3の10） | 手書き | 可 |
 | `ALTER ROLE r RENAME TO`、`SHOW ROLES [LIKE]` | 1A | 制御 | `OWNERSHIP`／なし | 手書き | 未確認 |
-| `GRANT ROLE r TO ROLE r2｜USER u` | 0 | 制御 | ロールの `OWNERSHIP` または `MANAGE GRANTS` | 手書き | 未確認 |
-| `REVOKE ROLE r FROM ROLE r2｜USER u` | 0 | 制御 | 同上 | 手書き | 未確認 |
+| `GRANT ROLE r TO ROLE r2｜USER u` | 0 | 制御 | ロールの `OWNERSHIP` または `MANAGE GRANTS` | 手書き | 可 |
+| `REVOKE ROLE r FROM ROLE r2｜USER u` | 0 | 制御 | 同上 | 手書き | 可 |
 
 ユーザーのパスワードはSQLでは扱わない（§11）。
 
@@ -597,14 +597,14 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 | コマンド | 段階 | 振り分け | パーサ | 確認 |
 |---|---|---|---|---|
-| `GRANT priv [, ...] ON <種類> name TO ROLE r [WITH GRANT OPTION]` | 0 | 制御 | 手書き | 未確認 |
-| `GRANT priv ON ALL <種類>S IN SCHEMA｜DATABASE name TO ROLE r` | 1A | 制御 | 手書き | 未確認 |
-| `GRANT priv ON FUTURE <種類>S IN SCHEMA｜DATABASE name TO ROLE r` | 0 | 制御 | 手書き | 未確認 |
-| `GRANT priv ON ACCOUNT TO ROLE r` | 0 | 制御 | 手書き | 未確認 |
-| `REVOKE [GRANT OPTION FOR] priv ON ... FROM ROLE r [RESTRICT｜CASCADE]` | 0 | 制御 | 手書き | 未確認 |
-| `GRANT OWNERSHIP ON <種類> name｜ALL ... TO ROLE r [COPY｜REVOKE CURRENT GRANTS]` | 0 | 制御 | 手書き | 未確認 |
-| `SHOW GRANTS [ON <種類> name｜TO ROLE r｜TO USER u｜OF ROLE r]` | 0 | 制御 | 手書き | 未確認 |
-| `SHOW FUTURE GRANTS IN SCHEMA｜DATABASE name` | 1A | 制御 | 手書き | 未確認 |
+| `GRANT priv [, ...] ON <種類> name TO ROLE r [WITH GRANT OPTION]` | 0 | 制御 | 手書き | 可 |
+| `GRANT priv ON ALL <種類>S IN SCHEMA｜DATABASE name TO ROLE r` | 1A | 制御 | 手書き | 可 |
+| `GRANT priv ON FUTURE <種類>S IN SCHEMA｜DATABASE name TO ROLE r` | 0 | 制御 | 手書き | 可 |
+| `GRANT priv ON ACCOUNT TO ROLE r` | 0 | 制御 | 手書き | 可 |
+| `REVOKE [GRANT OPTION FOR] priv ON ... FROM ROLE r [RESTRICT｜CASCADE]` | 0 | 制御 | 手書き | 可 |
+| `GRANT OWNERSHIP ON <種類> name｜ALL ... TO ROLE r [COPY｜REVOKE CURRENT GRANTS]` | 0 | 制御 | 手書き | 可 |
+| `SHOW GRANTS [ON <種類> name｜TO ROLE r｜TO USER u｜OF ROLE r]` | 0 | 制御 | 手書き | 可 |
+| `SHOW FUTURE GRANTS IN SCHEMA｜DATABASE name` | 1A | 制御 | 手書き | 可 |
 
 権限の判定は §4.3。
 
@@ -612,34 +612,34 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `CREATE [OR REPLACE] WAREHOUSE [IF NOT EXISTS] w [WITH 属性]` | 0 | 制御 | `CREATE WAREHOUSE` | 手書き | 未確認 |
+| `CREATE [OR REPLACE] WAREHOUSE [IF NOT EXISTS] w [WITH 属性]` | 0 | 制御 | `CREATE WAREHOUSE` | 手書き | 可 |
 | `ALTER WAREHOUSE w SET｜UNSET 属性` | 1A | 制御 | `MODIFY` | 手書き | 未確認 |
 | `ALTER WAREHOUSE w SUSPEND｜RESUME [IF SUSPENDED]` | 1A | 制御 | `OPERATE` | 手書き | 未確認 |
 | `ALTER WAREHOUSE w ABORT ALL QUERIES` | 1A | 制御 | `OPERATE` | 手書き | 未確認 |
 | `ALTER WAREHOUSE w RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `DROP WAREHOUSE [IF EXISTS] w` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `SHOW WAREHOUSES [LIKE]`、`DESCRIBE WAREHOUSE w` | 0 | 制御 | いずれかの権限 | 手書き | 未確認 |
+| `DROP WAREHOUSE [IF EXISTS] w` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
+| `SHOW WAREHOUSES [LIKE]`、`DESCRIBE WAREHOUSE w` | 0 | 制御 | いずれかの権限 | 手書き | 可 |
 
 ### 9.5 データベースとスキーマ
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] d [DATA_RETENTION_TIME_IN_DAYS = n]` | 0 | 制御 | `CREATE DATABASE` | 手書き | 未確認 |
+| `CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] d [DATA_RETENTION_TIME_IN_DAYS = n]` | 0 | 制御 | `CREATE DATABASE` | 手書き | 可 |
 | `CREATE DATABASE d CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE DATABASE`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
 | `CREATE DATABASE｜SCHEMA ... CLONE src AT｜BEFORE (...)` | 未定 | 制御 | ― | 手書き | 未確認 |
 | `ALTER DATABASE d RENAME TO｜SET｜UNSET` | 1A | 制御 | `OWNERSHIP`（`SET` は `MODIFY`） | 手書き | 未確認 |
 | `ALTER DATABASE d SWAP WITH d2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
-| `DROP DATABASE [IF EXISTS] d` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `DROP DATABASE [IF EXISTS] d` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `UNDROP DATABASE d` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `SHOW DATABASES [LIKE]`、`DESCRIBE DATABASE d` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 未確認 |
+| `SHOW DATABASES [LIKE]`、`DESCRIBE DATABASE d` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 可 |
 | `SHOW DATABASES HISTORY` | 1B | 制御 | 同上 | 手書き | 未確認 |
-| `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] s [WITH MANAGED ACCESS]` | 0 | 制御 | `CREATE SCHEMA` | 手書き | 未確認 |
+| `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] s [WITH MANAGED ACCESS]` | 0 | 制御 | `CREATE SCHEMA` | 手書き | 可 |
 | `CREATE SCHEMA s CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE SCHEMA`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
 | `ALTER SCHEMA s RENAME TO｜SET｜UNSET｜ENABLE｜DISABLE MANAGED ACCESS` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 | `ALTER SCHEMA s SWAP WITH s2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
-| `DROP SCHEMA [IF EXISTS] s` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `DROP SCHEMA [IF EXISTS] s` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `UNDROP SCHEMA s`、`SHOW SCHEMAS HISTORY` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
-| `SHOW SCHEMAS [IN DATABASE d]`、`DESCRIBE SCHEMA s` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 未確認 |
+| `SHOW SCHEMAS [IN DATABASE d]`、`DESCRIBE SCHEMA s` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 可 |
 
 CLONEはメタデータの操作なので制御プレーンで処理する（Iceberg側のテーブル作成は制御プレーンからカタログへ直接行う。ただし§7.2の3でコピーになる場合はウェアハウスで行う）。過去の時点のデータベース・スキーマのCLONEは、§7.2のとおり段階を決めていない。`CREATE OR REPLACE` で既存のものを置き換える場合の権限は §4.3の14。
 
@@ -647,7 +647,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 未確認 |
+| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 可 |
 | `CREATE TABLE t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT` | 手書き＋sqlparser | 未確認 |
 | `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
 | `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
@@ -655,13 +655,13 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `ALTER TABLE t SWAP WITH t2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
 | `ALTER TABLE t ADD｜DROP｜RENAME COLUMN` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 | `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `ALTER TABLE t MODIFY COLUMN c SET｜UNSET MASKING POLICY` | 0 | 制御 | §8.1 | 手書き | 未確認 |
-| `ALTER TABLE t ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 未確認 |
+| `ALTER TABLE t MODIFY COLUMN c SET｜UNSET MASKING POLICY` | 0 | 制御 | §8.1 | 手書き | 可 |
+| `ALTER TABLE t ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
 | `ALTER TABLE t SET｜UNSET DATA_RETENTION_TIME_IN_DAYS ...` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `DROP TABLE [IF EXISTS] t` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `DROP TABLE [IF EXISTS] t` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `UNDROP TABLE t`、`SHOW TABLES HISTORY` | 1B | 制御 | `OWNERSHIP`／いずれかの権限 | 手書き | 未確認 |
-| `TRUNCATE [TABLE] [IF EXISTS] t` | 1A | WH | `TRUNCATE` | 手書き | 未確認 |
-| `SHOW TABLES [LIKE] [IN ...]`、`SHOW COLUMNS [IN TABLE t]`、`DESCRIBE TABLE t` | 0 | 制御 | いずれかの権限のあるものだけ表示 | 手書き | 未確認 |
+| `TRUNCATE [TABLE] [IF EXISTS] t` | 1A | WH | `TRUNCATE` | 手書き | 可 |
+| `SHOW TABLES [LIKE] [IN ...]`、`SHOW COLUMNS [IN TABLE t]`、`DESCRIBE TABLE t` | 0 | 制御 | いずれかの権限のあるものだけ表示 | 手書き | 可 |
 | `ALTER TABLE t CLUSTER BY (...)` | 2 | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 
 - `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY` は情報としてだけ保持し、強制しない（Snowflakeと同じ）。`NOT NULL` は強制する。
@@ -673,11 +673,11 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `CREATE [OR REPLACE] [SECURE] VIEW [IF NOT EXISTS] v [(列)] AS SELECT ...` | 0 | 制御 | `CREATE VIEW`、参照先の `SELECT`（作成時に検査） | 手書き＋sqlparser | 未確認 |
+| `CREATE [OR REPLACE] [SECURE] VIEW [IF NOT EXISTS] v [(列)] AS SELECT ...` | 0 | 制御 | `CREATE VIEW`、参照先の `SELECT`（作成時に検査） | 手書き＋sqlparser | 可 |
 | `ALTER VIEW v RENAME TO｜SET SECURE｜UNSET SECURE｜SET COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `ALTER VIEW v ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 未確認 |
-| `DROP VIEW [IF EXISTS] v` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `SHOW VIEWS`、`DESCRIBE VIEW v` | 0 | 制御 | いずれかの権限のあるものだけ表示（定義は所有者だけ。§8.3） | 手書き | 未確認 |
+| `ALTER VIEW v ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
+| `DROP VIEW [IF EXISTS] v` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
+| `SHOW VIEWS`、`DESCRIBE VIEW v` | 0 | 制御 | いずれかの権限のあるものだけ表示（定義は所有者だけ。§8.3） | 手書き | 可 |
 | `CREATE [OR REPLACE] [SECURE] FUNCTION f(args) RETURNS type [LANGUAGE SQL] AS 'expr'` | 1B | 制御 | `CREATE FUNCTION` | 手書き＋sqlparser | 未確認 |
 | `DROP FUNCTION f(argtypes)`、`SHOW USER FUNCTIONS`、`DESCRIBE FUNCTION` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
 
@@ -699,7 +699,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `PUT file://... @st`、`GET @st/... file://...` | 1B | 制御（CLIが署名付きURLで直接転送） | `WRITE`／`READ` | 手書き | 未確認 |
 | `COPY INTO t FROM @st [FILES｜PATTERN] [FILE_FORMAT] [ON_ERROR] [MATCH_BY_COLUMN_NAME] [FORCE]` | 1B | WH | `INSERT`、ステージの `READ`／`USAGE` | 手書き | 未確認 |
 | `COPY INTO @st FROM t｜(SELECT ...)`（書き出し） | 2 | WH | `SELECT`、ステージの `WRITE` | 手書き＋sqlparser | 未確認 |
-| `SELECT ... FROM @st (FILE_FORMAT => ...)`（ステージの直接参照） | 2 | WH | ステージの `READ`／`USAGE` | sqlparser | 未確認 |
+| `SELECT ... FROM @st (FILE_FORMAT => ...)`（ステージの直接参照） | 2 | WH | ステージの `READ`／`USAGE` | sqlparser | 可 |
 
 - 内部ステージは、オブジェクトストレージの `stages/<stage_id>/` に置く。ユーザーステージ（`@~`）とテーブルステージ（`@%t`）は段階2。
 - 外部ステージの資格情報は制御プレーンに暗号化して保存し、`DESCRIBE` では見せない。クエリ履歴・監査ログには、保存する前に取り除いた文を記録する（§8.5）。Storage Integrationは段階2。
@@ -715,7 +715,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 |---|---|---|---|---|
 | `CREATE [OR REPLACE] SEQUENCE s [START = n] [INCREMENT = n]` | 1B | 制御 | 手書き | 未確認 |
 | `ALTER｜DROP SEQUENCE`、`SHOW SEQUENCES`、`DESCRIBE SEQUENCE` | 1B | 制御 | 手書き | 未確認 |
-| `s.NEXTVAL`（式の中） | 1B | WH（値の範囲は制御プレーンからまとめて受け取る） | sqlparser | 未確認 |
+| `s.NEXTVAL`（式の中） | 1B | WH（値の範囲は制御プレーンからまとめて受け取る） | sqlparser | 可 |
 
 値は一意で増加するが、連続は保証しない（Snowflakeと同じ）。
 
@@ -723,10 +723,10 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 | コマンド | 段階 | 振り分け | パーサ | 確認 |
 |---|---|---|---|---|
-| `CREATE [OR REPLACE] MASKING POLICY ...`、`ALTER｜DROP MASKING POLICY`、`SHOW MASKING POLICIES`、`DESCRIBE MASKING POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 未確認 |
-| `CREATE [OR REPLACE] ROW ACCESS POLICY ...`、`ALTER｜DROP ROW ACCESS POLICY`、`SHOW ROW ACCESS POLICIES`、`DESCRIBE ROW ACCESS POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 未確認 |
+| `CREATE [OR REPLACE] MASKING POLICY ...`、`ALTER｜DROP MASKING POLICY`、`SHOW MASKING POLICIES`、`DESCRIBE MASKING POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 可 |
+| `CREATE [OR REPLACE] ROW ACCESS POLICY ...`、`ALTER｜DROP ROW ACCESS POLICY`、`SHOW ROW ACCESS POLICIES`、`DESCRIBE ROW ACCESS POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 可 |
 | `SHOW POLICY REFERENCES FOR POLICY p` | 1A | 制御 | 手書き | 未確認 |
-| `POLICY_REFERENCES(...)`（表関数） | 1B | WH | sqlparser | 未確認 |
+| `POLICY_REFERENCES(...)`（表関数） | 1B | WH | sqlparser | 可 |
 | `CREATE TAG`、`ALTER <種類> name SET｜UNSET TAG`、`ALTER TAG t SET MASKING POLICY`、`TAG_REFERENCES(...)` | 2 | 制御／WH | 手書き／sqlparser | 未確認 |
 
 ポリシーを割り当て中のままでは `DROP` できない（先に解除する）。ポリシー本体の変更（`ALTER ... SET BODY`）は、次に始まる文から適用する。
@@ -735,15 +735,15 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `SELECT`（`WITH`、`QUALIFY`、`SAMPLE` を含む） | 0 | WH | `SELECT`、ウェアハウスの `USAGE` | sqlparser | 未確認 |
-| `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 未確認 |
-| `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 未確認 |
-| `INSERT OVERWRITE INTO t SELECT` | 1B | WH | `INSERT`、`DELETE` | sqlparser | 未確認 |
-| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 未確認 |
-| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 未確認 |
-| `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 使う句に応じた権限 | sqlparser | 未確認 |
-| `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 未確認 |
-| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 未確認 |
+| `SELECT`（`WITH`、`QUALIFY`、`SAMPLE` を含む） | 0 | WH | `SELECT`、ウェアハウスの `USAGE` | sqlparser | 可 |
+| `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 可 |
+| `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 可 |
+| `INSERT OVERWRITE INTO t SELECT` | 1B | WH | `INSERT`、`DELETE` | sqlparser | 可 |
+| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可 |
+| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可 |
+| `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 使う句に応じた権限 | sqlparser | 可 |
+| `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 一部（`USING TEXT｜JSON` は不可） |
+| `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
 - すべての文は自動コミット。複数の文にまたがるトランザクションは持たない（§11）。`BEGIN`・`START TRANSACTION` は `FEATURE_NOT_SUPPORTED`。開いているトランザクションがないので、`COMMIT`・`ROLLBACK` は何もせず成功を返す（Snowflakeでも、トランザクションがないときの `COMMIT` は成功する）。

@@ -1,0 +1,489 @@
+//! 制御プレーンの実行とウェアハウスの文の束縛（計画11）。I/Oなしで、コアのカタログに対して確かめる。
+
+use shirokuma_contracts::capability::Route;
+use shirokuma_contracts::result::{ResultSet, Value};
+use shirokuma_contracts::scope::WarehouseRequest;
+use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
+use shirokuma_core::error::{ErrorCode, Result};
+use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
+use shirokuma_core::ident::Ident;
+use shirokuma_core::session::{SecondaryRoles, Session};
+use shirokuma_sql::bind::{Bound, bind};
+use shirokuma_sql::control::{Control, Outcome};
+use shirokuma_sql::{Statement, parse};
+
+struct Ids(u128);
+
+impl IdAllocator for Ids {
+    fn allocate(&mut self) -> ObjectId {
+        self.0 += 1;
+        ObjectId(self.0)
+    }
+}
+
+struct Fx {
+    cat: Catalog,
+    session: Session,
+    ids: Ids,
+    ops: u128,
+}
+
+enum Out {
+    Rows(ResultSet),
+    Request(WarehouseRequest),
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let now = Timestamp(1_800_000_000 * Timestamp::MICROS_PER_SECOND);
+        let cat = Catalog::bootstrap(BootstrapConfig {
+            account_name: Ident::unquoted("ACME").unwrap(),
+            system_roles: SystemRoles {
+                accountadmin: ObjectId(1),
+                securityadmin: ObjectId(2),
+                useradmin: ObjectId(3),
+                sysadmin: ObjectId(4),
+                public: ObjectId(5),
+            },
+            first_admin: FirstAdmin::ExternalId {
+                user_id: ObjectId(10),
+                name: Ident::unquoted("ADMIN").unwrap(),
+                external_id: ExternalId::new("https://idp.example.test", "admin"),
+            },
+            registration_limit: 100,
+            now,
+        })
+        .unwrap();
+        let mut session = cat.open_session(ObjectId(10)).unwrap();
+        // 既定のセカンダリロール（ALL）では、主ロールを替えても管理者のロールが有効なまま残る。
+        // `USE SECONDARY ROLES NONE`（段階1A）の代わりに外しておく。
+        session.secondary_roles = SecondaryRoles::None;
+        Fx {
+            cat,
+            session,
+            ids: Ids(1000),
+            ops: 0,
+        }
+    }
+
+    fn try_run(&mut self, sql: &str) -> Result<Out> {
+        let a = parse(sql)?;
+        match a.route {
+            Route::Control => {
+                let Statement::Command(cmd) = &a.statement else {
+                    panic!("control route without a command")
+                };
+                self.ops += 1;
+                let mut c = Control {
+                    catalog: &mut self.cat,
+                    session: &mut self.session,
+                    now: Timestamp(1_800_000_100 * Timestamp::MICROS_PER_SECOND),
+                    ids: &mut self.ids,
+                };
+                match c.execute(cmd, OperationId(self.ops))? {
+                    Outcome::Done(r) => Ok(Out::Rows(r)),
+                    // Iceberg側のテーブルを作ったものとして公開する。
+                    Outcome::CreateTable(p) => {
+                        assert!(p.namespace.starts_with("d_"));
+                        assert!(p.physical.starts_with("t_"));
+                        Ok(Out::Rows(c.publish_table(&p)?))
+                    }
+                }
+            }
+            Route::Warehouse => match bind(&self.cat, &self.session, &a.statement, None)? {
+                Bound::Request(r) => Ok(Out::Request(r)),
+                Bound::Done(r) => Ok(Out::Rows(r)),
+            },
+        }
+    }
+
+    fn rows(&mut self, sql: &str) -> ResultSet {
+        match self.try_run(sql) {
+            Ok(Out::Rows(r)) => r,
+            Ok(Out::Request(r)) => panic!("{sql}: routed to the warehouse: {r:?}"),
+            Err(e) => panic!("{sql}: {e:?}"),
+        }
+    }
+
+    fn request(&mut self, sql: &str) -> WarehouseRequest {
+        match self.try_run(sql) {
+            Ok(Out::Request(r)) => r,
+            Ok(Out::Rows(r)) => panic!("{sql}: not routed to the warehouse: {r:?}"),
+            Err(e) => panic!("{sql}: {e:?}"),
+        }
+    }
+
+    fn err(&mut self, sql: &str) -> ErrorCode {
+        match self.try_run(sql) {
+            Ok(_) => panic!("{sql}: expected an error"),
+            Err(e) => e.code,
+        }
+    }
+
+    fn all(&mut self, script: &str) {
+        for sql in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            self.rows(sql);
+        }
+    }
+
+    /// 管理者の環境: ウェアハウス、データベース、スキーマ、テーブル。
+    fn setup(&mut self) {
+        self.all(
+            "USE ROLE ACCOUNTADMIN;
+             CREATE WAREHOUSE wh WITH WAREHOUSE_SIZE = XSMALL;
+             USE WAREHOUSE wh;
+             CREATE DATABASE sales;
+             CREATE SCHEMA sales.raw;
+             CREATE TABLE orders (id NUMBER NOT NULL, region VARCHAR, email VARCHAR, amount NUMBER(10,2));
+             CREATE ROLE analyst;
+             GRANT ROLE analyst TO USER admin;
+             GRANT USAGE ON WAREHOUSE wh TO ROLE analyst;
+             GRANT USAGE ON DATABASE sales TO ROLE analyst;
+             GRANT USAGE ON SCHEMA sales.raw TO ROLE analyst",
+        );
+    }
+}
+
+fn texts(r: &ResultSet, column: &str) -> Vec<String> {
+    r.column(column)
+        .unwrap_or_else(|| panic!("no column {column}: {r:?}"))
+        .into_iter()
+        .map(|v| match v {
+            Value::Text(s) => s.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn stage0_flow_on_the_control_plane() {
+    let mut fx = Fx::new();
+    // CREATE WAREHOUSE → USE WAREHOUSE → CREATE DATABASE → CREATE SCHEMA → CREATE TABLE → GRANT → SHOW GRANTS → SELECT
+    assert_eq!(
+        texts(&fx.rows("USE ROLE ACCOUNTADMIN"), "status"),
+        ["Statement executed successfully."]
+    );
+    assert_eq!(
+        texts(&fx.rows("CREATE WAREHOUSE wh"), "status"),
+        ["Warehouse WH successfully created."]
+    );
+    fx.rows("USE WAREHOUSE wh");
+    assert_eq!(
+        texts(&fx.rows("CREATE DATABASE sales"), "status"),
+        ["Database SALES successfully created."]
+    );
+    fx.rows("CREATE SCHEMA raw");
+    assert_eq!(
+        texts(
+            &fx.rows("CREATE TABLE orders (id NUMBER NOT NULL, region VARCHAR)"),
+            "status"
+        ),
+        ["Table ORDERS successfully created."]
+    );
+    fx.rows("CREATE ROLE analyst");
+    fx.rows("GRANT SELECT ON TABLE orders TO ROLE analyst");
+    let grants = fx.rows("SHOW GRANTS ON TABLE sales.raw.orders");
+    assert_eq!(texts(&grants, "privilege"), ["OWNERSHIP", "SELECT"]);
+    assert_eq!(texts(&grants, "grantee_name"), ["ACCOUNTADMIN", "ANALYST"]);
+    assert_eq!(
+        texts(&grants, "name"),
+        ["SALES.RAW.ORDERS", "SALES.RAW.ORDERS"]
+    );
+    let req = fx.request("select id, region from orders where region = 'east'");
+    assert_eq!(
+        req.sql,
+        r#"SELECT "ID", "REGION" FROM "SALES"."RAW"."ORDERS" WHERE "REGION" = 'east'"#
+    );
+    assert_eq!(req.bindings.len(), 1);
+    assert_eq!(req.bindings[0].name, "SALES.RAW.ORDERS");
+    assert!(req.bindings[0].namespace.starts_with("d_"));
+    assert!(req.bindings[0].table.starts_with("t_"));
+    assert!(req.bindings[0].policies.is_none());
+    assert_eq!(req.security.role, "ACCOUNTADMIN");
+    assert_eq!(req.security.user, "ADMIN");
+}
+
+#[test]
+fn grants_decide_access_in_the_binder() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("USE ROLE analyst");
+    // SELECT の権限がなければ見えない。
+    assert_eq!(fx.err("SELECT * FROM orders"), ErrorCode::ObjectNotFound);
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    fx.rows("GRANT SELECT ON TABLE orders TO ROLE analyst");
+    fx.rows("USE ROLE analyst");
+    let req = fx.request("SELECT o.id FROM sales.raw.orders AS o");
+    assert_eq!(
+        req.sql,
+        r#"SELECT "O"."ID" FROM "SALES"."RAW"."ORDERS" AS "O""#
+    );
+    assert_eq!(
+        fx.err("INSERT INTO orders (id) VALUES (1)"),
+        ErrorCode::InsufficientPrivileges
+    );
+    assert_eq!(
+        fx.err("DELETE FROM orders WHERE id = 1"),
+        ErrorCode::InsufficientPrivileges
+    );
+    assert_eq!(
+        fx.err("TRUNCATE TABLE orders"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    fx.rows("GRANT INSERT, DELETE ON TABLE orders TO ROLE analyst");
+    fx.rows("USE ROLE analyst");
+    let req = fx.request("insert into orders (id, region) select id, region from orders");
+    assert_eq!(
+        req.sql,
+        r#"INSERT INTO "SALES"."RAW"."ORDERS" ("ID", "REGION") SELECT "ID", "REGION" FROM "SALES"."RAW"."ORDERS""#
+    );
+    assert_eq!(req.bindings.len(), 1);
+    fx.request("DELETE FROM orders WHERE id = 1");
+    // UPDATE の権限はない。
+    assert_eq!(
+        fx.err("UPDATE orders SET region = 'x'"),
+        ErrorCode::InsufficientPrivileges
+    );
+    // ウェアハウスがなければ実行しない。
+    fx.session.warehouse = None;
+    assert_eq!(fx.err("SELECT 1"), ErrorCode::NoCurrentWarehouse);
+}
+
+#[test]
+fn identifiers_are_normalized() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows(r#"CREATE TABLE "Mixed" ("lower" INT, upper_col INT)"#);
+    let req = fx.request(
+        r#"WITH x AS (SELECT "lower" AS l, upper_col FROM "Mixed") SELECT X.L, x.upper_col u FROM x JOIN orders USING (id) ORDER BY l"#,
+    );
+    assert_eq!(
+        req.sql,
+        r#"WITH "X" AS (SELECT "lower" AS "L", "UPPER_COL" FROM "SALES"."RAW"."Mixed") SELECT "X"."L", "X"."UPPER_COL" AS "U" FROM "X" JOIN "SALES"."RAW"."ORDERS" USING("ID") ORDER BY "L""#
+    );
+    assert_eq!(req.bindings.len(), 2);
+    assert_eq!(req.bindings[0].name, "SALES.RAW.Mixed");
+    // 見つからない名前（引用符付きは大文字・小文字を区別する）。
+    assert_eq!(
+        fx.err(r#"SELECT * FROM "orders""#),
+        ErrorCode::ObjectNotFound
+    );
+    let req = fx.request(r#"UPDATE orders SET "REGION" = upper(region) WHERE id = 1"#);
+    assert_eq!(
+        req.sql,
+        r#"UPDATE "SALES"."RAW"."ORDERS" SET "REGION" = upper("REGION") WHERE "ID" = 1"#
+    );
+}
+
+#[test]
+fn show_and_describe() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE TABLE customers (id NUMBER)");
+    let w = fx.rows("SHOW WAREHOUSES");
+    assert_eq!(texts(&w, "name"), ["WH"]);
+    assert_eq!(texts(&w, "size"), ["XSMALL"]);
+    assert_eq!(texts(&w, "is_current"), ["Y"]);
+    assert_eq!(texts(&fx.rows("SHOW DATABASES"), "name"), ["SALES"]);
+    let s = fx.rows("SHOW SCHEMAS");
+    assert!(texts(&s, "name").contains(&"RAW".to_string()));
+    let t = fx.rows("SHOW TABLES");
+    assert_eq!(texts(&t, "name"), ["CUSTOMERS", "ORDERS"]);
+    assert_eq!(texts(&t, "schema_name"), ["RAW", "RAW"]);
+    assert_eq!(
+        texts(&fx.rows("SHOW TABLES LIKE 'ord%'"), "name"),
+        ["ORDERS"]
+    );
+    assert_eq!(
+        texts(&fx.rows("SHOW TABLES IN SCHEMA sales.raw"), "name"),
+        ["CUSTOMERS", "ORDERS"]
+    );
+    let d = fx.rows("DESCRIBE TABLE orders");
+    assert_eq!(texts(&d, "name"), ["ID", "REGION", "EMAIL", "AMOUNT"]);
+    assert_eq!(
+        texts(&d, "type"),
+        ["NUMBER", "VARCHAR", "VARCHAR", "NUMBER(10,2)"]
+    );
+    assert_eq!(texts(&d, "null?"), ["N", "Y", "Y", "Y"]);
+    let c = fx.rows("SHOW COLUMNS IN TABLE orders");
+    assert_eq!(
+        texts(&c, "column_name"),
+        ["ID", "REGION", "EMAIL", "AMOUNT"]
+    );
+    // 分析者には、権限のあるものだけが見える。
+    fx.rows("USE ROLE analyst");
+    assert_eq!(texts(&fx.rows("SHOW TABLES"), "name"), Vec::<String>::new());
+    assert_eq!(fx.err("DESCRIBE TABLE orders"), ErrorCode::ObjectNotFound);
+    assert_eq!(texts(&fx.rows("SHOW WAREHOUSES"), "name"), ["WH"]);
+}
+
+#[test]
+fn policies_are_bound_for_the_engine() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE region_map (role_name VARCHAR, region VARCHAR);
+         CREATE MASKING POLICY mask_email AS (val VARCHAR) RETURNS VARCHAR ->
+           CASE WHEN CURRENT_ROLE() IN ('ACCOUNTADMIN') THEN val ELSE '***' END;
+         CREATE ROW ACCESS POLICY by_region AS (r VARCHAR) RETURNS BOOLEAN ->
+           EXISTS (SELECT 1 FROM region_map m WHERE m.role_name = CURRENT_ROLE() AND m.region = r);
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY mask_email;
+         ALTER TABLE orders ADD ROW ACCESS POLICY by_region ON (region);
+         GRANT SELECT ON TABLE orders TO ROLE analyst",
+    );
+    let p = fx.rows("SHOW MASKING POLICIES");
+    assert_eq!(texts(&p, "name"), ["MASK_EMAIL"]);
+    let d = fx.rows("DESCRIBE MASKING POLICY mask_email");
+    assert_eq!(texts(&d, "signature"), ["(VAL VARCHAR)"]);
+    fx.rows("USE ROLE analyst");
+    let req = fx.request("SELECT email FROM orders");
+    let b = &req.bindings[0];
+    let pol = b.policies.as_ref().expect("policies");
+    let mask = &pol.masks[0];
+    assert_eq!(mask.column, "EMAIL");
+    assert_eq!(mask.args[0].name, "VAL");
+    assert_eq!(mask.args[0].column, "EMAIL");
+    assert_eq!(
+        mask.body,
+        r#"CASE WHEN CURRENT_ROLE() IN ('ACCOUNTADMIN') THEN "VAL" ELSE '***' END"#
+    );
+    assert!(!mask.visible);
+    let ra = pol.row_access.as_ref().expect("row access");
+    assert_eq!(ra.args[0].name, "R");
+    assert_eq!(ra.args[0].column, "REGION");
+    assert_eq!(
+        ra.body,
+        r#"EXISTS (SELECT 1 FROM "SALES"."RAW"."REGION_MAP" "M" WHERE "M"."ROLE_NAME" = CURRENT_ROLE() AND "M"."REGION" = "R")"#
+    );
+    // マッピングテーブルはポリシーの所有ロールの権限で解決する（分析者には権限がない）。
+    assert_eq!(pol.mapping.len(), 1);
+    assert_eq!(pol.mapping[0].name, "SALES.RAW.REGION_MAP");
+    // 分析者は本体を見られない。
+    assert_eq!(
+        fx.rows("SHOW MASKING POLICIES").rows.len(),
+        0,
+        "the analyst has no privilege on the policy"
+    );
+}
+
+#[test]
+fn views_are_bound_with_the_owner_rights() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE VIEW east AS SELECT id, region FROM orders WHERE region = 'east';
+         CREATE SECURE VIEW east_ids (ident) AS SELECT id FROM east;
+         GRANT SELECT ON VIEW east_ids TO ROLE analyst",
+    );
+    let v = fx.rows("SHOW VIEWS");
+    assert_eq!(texts(&v, "name"), ["EAST", "EAST_IDS"]);
+    let cols = fx.rows("DESCRIBE VIEW east_ids");
+    assert_eq!(texts(&cols, "name"), ["IDENT"]);
+    assert_eq!(texts(&cols, "type"), ["NUMBER"]);
+    fx.rows("USE ROLE analyst");
+    // 分析者はテーブルにも内側のビューにも権限がないが、ビューの所有者の権限で読める。
+    let req = fx.request("SELECT ident FROM east_ids");
+    assert_eq!(req.sql, r#"SELECT "IDENT" FROM "SALES"."RAW"."EAST_IDS""#);
+    assert!(req.bindings.is_empty());
+    let outer = &req.views[0];
+    assert_eq!(outer.name, "SALES.RAW.EAST_IDS");
+    assert!(outer.secure);
+    assert!(!outer.visible);
+    assert_eq!(outer.sql, r#"SELECT "ID" FROM "SALES"."RAW"."EAST""#);
+    let inner = &outer.views[0];
+    assert_eq!(
+        inner.sql,
+        r#"SELECT "ID", "REGION" FROM "SALES"."RAW"."ORDERS" WHERE "REGION" = 'east'"#
+    );
+    assert_eq!(inner.bindings[0].name, "SALES.RAW.ORDERS");
+    assert_eq!(fx.err("SELECT * FROM east"), ErrorCode::ObjectNotFound);
+    // Secure Viewの定義は所有者だけ。
+    let v = fx.rows("SHOW VIEWS");
+    assert_eq!(v.column("text").unwrap(), vec![&Value::Null]);
+    // ビューへの書き込みは拒否する。
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    assert_eq!(fx.err("DELETE FROM east"), ErrorCode::FeatureNotSupported);
+    // 作成時に参照先を検査する。
+    assert_eq!(
+        fx.err("CREATE VIEW broken AS SELECT * FROM nothing"),
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn other_statements() {
+    let mut fx = Fx::new();
+    fx.setup();
+    assert_eq!(fx.err("BEGIN"), ErrorCode::FeatureNotSupported);
+    assert_eq!(
+        texts(&fx.rows("COMMIT"), "status"),
+        ["Statement executed successfully."]
+    );
+    let req = fx.request("TRUNCATE TABLE orders");
+    assert_eq!(req.sql, r#"TRUNCATE TABLE "SALES"."RAW"."ORDERS""#);
+    assert_eq!(
+        texts(&fx.rows("TRUNCATE TABLE IF EXISTS nothing"), "status"),
+        ["NOTHING does not exist, statement succeeded."]
+    );
+    assert_eq!(
+        texts(
+            &fx.rows("CREATE TABLE IF NOT EXISTS orders (x INT)"),
+            "status"
+        ),
+        ["ORDERS already exists, statement succeeded."]
+    );
+    assert_eq!(
+        fx.err("CREATE TABLE orders (x INT)"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(
+        fx.err("CREATE TABLE t2 (x INT, X INT)"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(
+        fx.err("CREATE TABLE t3 (x INT DEFAULT 1)"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        fx.err("GRANT FLY ON TABLE orders TO ROLE analyst"),
+        ErrorCode::InvalidPrivilege
+    );
+    assert_eq!(
+        texts(&fx.rows("DROP TABLE orders"), "status"),
+        ["ORDERS successfully dropped."]
+    );
+    assert_eq!(fx.err("SELECT * FROM orders"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        texts(&fx.rows("DROP TABLE IF EXISTS orders"), "status"),
+        ["Drop statement executed successfully (ORDERS already dropped)."]
+    );
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        fx.err("CREATE DATABASE nope"),
+        ErrorCode::InsufficientPrivileges
+    );
+    assert_eq!(fx.err("USE ROLE nobody"), ErrorCode::ObjectNotFound);
+}
+
+#[test]
+fn cyclic_policy_mappings_are_rejected() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE a (k VARCHAR);
+         CREATE TABLE b (k VARCHAR);
+         CREATE ROW ACCESS POLICY pa AS (v VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM b WHERE b.k = v);
+         CREATE ROW ACCESS POLICY pb AS (v VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM a WHERE a.k = v);
+         ALTER TABLE a ADD ROW ACCESS POLICY pa ON (k)",
+    );
+    // 循環する割り当てはコアが拒否する（束縛と能力の分類にも深さの上限がある）。
+    assert_eq!(
+        fx.err("ALTER TABLE b ADD ROW ACCESS POLICY pb ON (k)"),
+        ErrorCode::InvalidState
+    );
+    let req = fx.request("SELECT * FROM a");
+    let pol = req.bindings[0].policies.as_ref().unwrap();
+    assert_eq!(pol.mapping[0].name, "SALES.RAW.B");
+    assert!(pol.mapping[0].policies.is_none());
+}

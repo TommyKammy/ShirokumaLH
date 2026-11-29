@@ -4411,6 +4411,11 @@ dependencies = [
 [[package]]
 name = "shirokuma-contracts"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shirokuma-core",
+]
 
 [[package]]
 name = "shirokuma-core"
@@ -4444,8 +4449,10 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "shirokuma-contracts",
  "shirokuma-core",
  "shirokuma-engine",
+ "shirokuma-sql",
  "tokio",
  "uuid",
 ]
@@ -4453,6 +4460,12 @@ dependencies = [
 [[package]]
 name = "shirokuma-sql"
 version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "shirokuma-contracts",
+ "shirokuma-core",
+ "sqlparser",
+]
 
 [[package]]
 name = "shlex"

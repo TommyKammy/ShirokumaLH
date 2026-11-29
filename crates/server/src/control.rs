@@ -1,0 +1,397 @@
+//! ネイティブ版の制御プレーン（段階0の計画11）。
+//!
+//! SQL文を `crates/sql` でパースして振り分け、制御プレーンの文はコアで実行し、ウェアハウスの文は
+//! 名前を解決して認可を確定してからエンジンで実行する。結果はどちらもArrow IPCで返す。
+//!
+//! 段階0では、カタログとセッションをメモリに置く（再起動で消える）。永続化（SQLite／PostgreSQL）と
+//! 認証は後の計画で入れる。`POST /v1/sessions` は利用者の名前だけでセッションを作るので、
+//! 開発用の環境（既定は `127.0.0.1` で待ち受け）でだけ使う。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use datafusion::arrow::array::{
+    ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, StringBuilder, TimestampMicrosecondBuilder,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use shirokuma_contracts::capability::{Capabilities, Route};
+use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
+use shirokuma_core::ErrorCode;
+use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
+use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
+use shirokuma_core::ident::Ident;
+use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::session::Session;
+use shirokuma_engine::{
+    ColumnSpec, Engine, EngineError, Evidence, StatementResult, StatementScope,
+};
+use shirokuma_sql::bind::{Bound, bind};
+use shirokuma_sql::classify::NameScope;
+use shirokuma_sql::control::{Control, Outcome, PendingTable};
+use shirokuma_sql::definitions::CatalogDefinitions;
+use shirokuma_sql::{Statement, parse};
+
+/// 開発用の初期設定。
+#[derive(Clone, Debug)]
+pub struct ControlConfig {
+    pub account: String,
+    /// 最初のACCOUNTADMINの利用者名。
+    pub admin_user: String,
+}
+
+impl ControlConfig {
+    /// 環境変数 `SHIROKUMA_ACCOUNT`（既定 `SHIROKUMA`）と `SHIROKUMA_ADMIN_USER`（既定 `ADMIN`）。
+    pub fn from_env() -> ControlConfig {
+        ControlConfig {
+            account: std::env::var("SHIROKUMA_ACCOUNT").unwrap_or_else(|_| "SHIROKUMA".into()),
+            admin_user: std::env::var("SHIROKUMA_ADMIN_USER").unwrap_or_else(|_| "ADMIN".into()),
+        }
+    }
+}
+
+struct UuidIds;
+
+impl IdAllocator for UuidIds {
+    fn allocate(&mut self) -> ObjectId {
+        ObjectId(uuid::Uuid::now_v7().as_u128())
+    }
+}
+
+fn now() -> Timestamp {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0);
+    Timestamp(micros)
+}
+
+fn core_err(e: shirokuma_core::Error) -> EngineError {
+    EngineError::new(e.code, e.message)
+}
+
+/// 制御プレーンの状態。
+pub struct ControlPlane {
+    catalog: Mutex<Catalog>,
+    sessions: Mutex<HashMap<String, Session>>,
+}
+
+/// 文の結果と、振り分け・必要な能力。
+pub struct SqlResult {
+    pub route: Route,
+    pub capabilities: Capabilities,
+    pub result: StatementResult,
+}
+
+impl ControlPlane {
+    pub fn bootstrap(cfg: &ControlConfig) -> Result<ControlPlane, EngineError> {
+        let mut ids = UuidIds;
+        let id = |ids: &mut UuidIds| ids.allocate();
+        let system = SystemRoles {
+            accountadmin: id(&mut ids),
+            securityadmin: id(&mut ids),
+            useradmin: id(&mut ids),
+            sysadmin: id(&mut ids),
+            public: id(&mut ids),
+        };
+        let admin = Ident::parse(&cfg.admin_user, false).map_err(core_err)?;
+        let catalog = Catalog::bootstrap(BootstrapConfig {
+            account_name: Ident::parse(&cfg.account, false).map_err(core_err)?,
+            system_roles: system,
+            first_admin: FirstAdmin::ExternalId {
+                user_id: id(&mut ids),
+                external_id: ExternalId::new("shirokuma-native-dev", admin.as_str()),
+                name: admin,
+            },
+            registration_limit: 100,
+            now: now(),
+        })
+        .map_err(core_err)?;
+        Ok(ControlPlane {
+            catalog: Mutex::new(catalog),
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {
+        self.catalog.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 利用者の名前でセッションを作る（開発用）。
+    pub fn open_session(&self, user: &str) -> Result<String, EngineError> {
+        let user = Ident::parse(user, false).map_err(core_err)?;
+        let session = {
+            let catalog = self.catalog();
+            let id = catalog
+                .lookup(ObjectKind::User, None, &user)
+                .ok_or_else(|| {
+                    EngineError::new(ErrorCode::ObjectNotFound, "User does not exist.")
+                })?;
+            catalog.open_session(id).map_err(core_err)?
+        };
+        let key = uuid::Uuid::new_v4().to_string();
+        self.sessions().insert(key.clone(), session);
+        Ok(key)
+    }
+
+    fn session(&self, key: &str) -> Result<Session, EngineError> {
+        self.sessions()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| EngineError::new(ErrorCode::ObjectNotFound, "Session does not exist."))
+    }
+
+    fn store_session(&self, key: &str, session: Session) {
+        self.sessions().insert(key.to_string(), session);
+    }
+
+    /// 文を1つ実行する。`allowed` はトークンのスコープ（与えられたら、必要な能力をすべて含むこと）。
+    pub async fn execute(
+        &self,
+        engine: &Engine,
+        session_key: &str,
+        sql: &str,
+        allowed: Option<Capabilities>,
+    ) -> Result<SqlResult, EngineError> {
+        let analysis = parse(sql).map_err(core_err)?;
+        let mut session = self.session(session_key)?;
+        let capabilities = {
+            let catalog = self.catalog();
+            let scope = name_scope(&catalog, &session);
+            analysis
+                .capabilities(&CatalogDefinitions { catalog: &catalog }, &scope)
+                .map_err(core_err)?
+        };
+        if let Some(allowed) = allowed
+            && !capabilities.is_subset_of(allowed)
+        {
+            return Err(EngineError::new(
+                ErrorCode::InsufficientPrivileges,
+                format!(
+                    "The statement requires capabilities ({}) that the token scope does not allow.",
+                    capabilities.missing(allowed)
+                ),
+            ));
+        }
+        let result = match analysis.route {
+            Route::Control => {
+                let Statement::Command(cmd) = &analysis.statement else {
+                    return Err(EngineError::new(ErrorCode::InternalError, "invalid route"));
+                };
+                let op = OperationId(uuid::Uuid::now_v7().as_u128());
+                let outcome = {
+                    let mut catalog = self.catalog();
+                    let mut ids = UuidIds;
+                    let mut c = Control {
+                        catalog: &mut catalog,
+                        session: &mut session,
+                        now: now(),
+                        ids: &mut ids,
+                    };
+                    c.execute(cmd, op).map_err(core_err)?
+                };
+                let rows = match outcome {
+                    Outcome::Done(r) => r,
+                    Outcome::CreateTable(pending) => {
+                        self.create_table(engine, &mut session, &pending).await?
+                    }
+                };
+                self.store_session(session_key, session);
+                to_statement_result(&rows)?
+            }
+            Route::Warehouse => {
+                let write =
+                    capabilities.contains(shirokuma_contracts::capability::Capability::Write);
+                let op = uuid::Uuid::now_v7();
+                let bound = {
+                    let catalog = self.catalog();
+                    bind(
+                        &catalog,
+                        &session,
+                        &analysis.statement,
+                        write.then(|| op.to_string()),
+                    )
+                    .map_err(core_err)?
+                };
+                match bound {
+                    Bound::Done(rows) => to_statement_result(&rows)?,
+                    Bound::Request(req) => {
+                        let scope: StatementScope =
+                            serde_json::from_value(serde_json::to_value(&req).map_err(|e| {
+                                EngineError::new(ErrorCode::InternalError, e.to_string())
+                            })?)
+                            .map_err(|e| {
+                                EngineError::new(ErrorCode::InternalError, e.to_string())
+                            })?;
+                        let evidence = write.then(|| Evidence {
+                            operation: OperationId(op.as_u128()),
+                            child: req.child_id,
+                        });
+                        engine.execute_scoped(&req.sql, &scope, evidence).await?
+                    }
+                }
+            }
+        };
+        Ok(SqlResult {
+            route: analysis.route,
+            capabilities,
+            result,
+        })
+    }
+
+    /// Iceberg側のテーブルを作ってから公開する。失敗したら公開しない（仕様書 §3.3）。
+    async fn create_table(
+        &self,
+        engine: &Engine,
+        session: &mut Session,
+        pending: &PendingTable,
+    ) -> Result<ResultSet, EngineError> {
+        let columns: Vec<ColumnSpec> = pending
+            .columns
+            .iter()
+            .map(|c| ColumnSpec {
+                name: c.name.clone(),
+                logical_type: c.logical_type.clone(),
+                nullable: c.nullable,
+            })
+            .collect();
+        let created = async {
+            for c in &columns {
+                shirokuma_engine::types::iceberg_type(&c.logical_type)?;
+            }
+            engine
+                .create_table(
+                    &pending.namespace,
+                    &pending.physical,
+                    &columns,
+                    Evidence {
+                        operation: pending.operation,
+                        child: 0,
+                    },
+                )
+                .await
+        }
+        .await;
+        let mut catalog = self.catalog();
+        let mut ids = UuidIds;
+        let mut c = Control {
+            catalog: &mut catalog,
+            session,
+            now: now(),
+            ids: &mut ids,
+        };
+        match created {
+            Ok(_) => match c.publish_table(pending) {
+                Ok(rows) => Ok(rows),
+                Err(e) => {
+                    // 公開できなかった（名前や認可が変わった）。Iceberg側のテーブルは回収の手順に任せる（仕様書 §7.4）。
+                    let _ = c.abandon_table(pending);
+                    Err(core_err(e))
+                }
+            },
+            Err(e) => {
+                let _ = c.abandon_table(pending);
+                Err(e)
+            }
+        }
+    }
+}
+
+fn name_scope(catalog: &Catalog, session: &Session) -> NameScope {
+    let name = |id: Option<ObjectId>| {
+        id.and_then(|i| catalog.object(i))
+            .map(|o| o.name.as_str().to_string())
+    };
+    NameScope {
+        database: name(session.database),
+        schema: name(session.schema),
+    }
+}
+
+/// 制御プレーンの結果セットをArrowにする。
+pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineError> {
+    let fields: Vec<Field> = rows
+        .columns
+        .iter()
+        .map(|c| {
+            let ty = match c.column_type {
+                ColumnType::Text => DataType::Utf8,
+                ColumnType::Int => DataType::Int64,
+                ColumnType::Bool => DataType::Boolean,
+                ColumnType::Timestamp => {
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+                }
+            };
+            Field::new(&c.name, ty, true)
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(rows.columns.len());
+    for (i, c) in rows.columns.iter().enumerate() {
+        let values = rows.rows.iter().map(|r| &r[i]);
+        let mismatch = || {
+            EngineError::new(
+                ErrorCode::InternalError,
+                format!("column {} has a value of another type", c.name),
+            )
+        };
+        let array: ArrayRef = match c.column_type {
+            ColumnType::Text => {
+                let mut b = StringBuilder::new();
+                for v in values {
+                    match v {
+                        Value::Text(s) => b.append_value(s),
+                        Value::Null => b.append_null(),
+                        _ => return Err(mismatch()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            ColumnType::Int => {
+                let mut b = Int64Builder::new();
+                for v in values {
+                    match v {
+                        Value::Int(n) => b.append_value(*n),
+                        Value::Null => b.append_null(),
+                        _ => return Err(mismatch()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            ColumnType::Bool => {
+                let mut b = BooleanBuilder::new();
+                for v in values {
+                    match v {
+                        Value::Bool(x) => b.append_value(*x),
+                        Value::Null => b.append_null(),
+                        _ => return Err(mismatch()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            ColumnType::Timestamp => {
+                let mut b = TimestampMicrosecondBuilder::new().with_timezone("UTC");
+                for v in values {
+                    match v {
+                        Value::Int(n) => b.append_value(*n),
+                        Value::Null => b.append_null(),
+                        _ => return Err(mismatch()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        arrays.push(array);
+    }
+    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+    Ok(StatementResult {
+        schema,
+        batches: vec![batch],
+        pinned: Vec::new(),
+        committed_snapshot: None,
+    })
+}

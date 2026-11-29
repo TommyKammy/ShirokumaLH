@@ -1,0 +1,377 @@
+//! 管理系の文のコマンド型（仕様書 §9「手書き」）。
+//!
+//! 手書きパーサ（crates/sql）が文から直接作る。識別子は正規化済み（引用符なしは大文字、
+//! 引用符付きはそのまま。仕様書 §3.4）。式やSELECTの本体（ビューの定義、ポリシーの本体、列の既定値）は、
+//! パーサが切り出した原文を持つ（sqlparserで検査済み）。
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use serde::{Deserialize, Serialize};
+
+use crate::capability::{Capabilities, Route};
+
+/// 正規化済みの名前（1〜3個の部分）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Name(pub Vec<String>);
+
+impl Name {
+    pub fn simple(s: impl Into<String>) -> Name {
+        Name(alloc::vec![s.into()])
+    }
+
+    /// 最後の部分。
+    pub fn last(&self) -> &str {
+        self.0.last().map(String::as_str).unwrap_or("")
+    }
+}
+
+/// オブジェクトの種類（SQLの `<種類>`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectType {
+    User,
+    Role,
+    Warehouse,
+    ResourceMonitor,
+    Database,
+    Schema,
+    Table,
+    View,
+    Stage,
+    FileFormat,
+    Sequence,
+    Function,
+    MaskingPolicy,
+    RowAccessPolicy,
+    Tag,
+    Stream,
+    Task,
+}
+
+/// 作成の方法。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateMode {
+    #[default]
+    Create,
+    OrReplace,
+    IfNotExists,
+}
+
+/// ポリシーの種類。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyType {
+    Masking,
+    RowAccess,
+}
+
+impl PolicyType {
+    pub const fn object_type(self) -> ObjectType {
+        match self {
+            PolicyType::Masking => ObjectType::MaskingPolicy,
+            PolicyType::RowAccess => ObjectType::RowAccessPolicy,
+        }
+    }
+}
+
+/// ロールの付与先。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grantee {
+    Role(String),
+    User(String),
+}
+
+/// 権限の並び。名前は大文字で、語の間を空白1つにしたもの（例: `CREATE SCHEMA`）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Privileges {
+    /// `ALL [PRIVILEGES]`。
+    All,
+    List(Vec<String>),
+}
+
+/// `IN DATABASE d`・`IN SCHEMA s`。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Container {
+    Database(Name),
+    Schema(Name),
+}
+
+/// 権限の対象。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantOn {
+    Account,
+    Object {
+        object_type: ObjectType,
+        name: Name,
+    },
+    /// `ON ALL <種類>S IN ...`（段階1A）。
+    All {
+        object_type: ObjectType,
+        container: Container,
+    },
+    /// `ON FUTURE <種類>S IN ...`。
+    Future {
+        object_type: ObjectType,
+        container: Container,
+    },
+}
+
+/// 所有権の移転で、既存の付与をどうするか。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurrentGrants {
+    Copy,
+    Revoke,
+}
+
+/// `SHOW GRANTS` の形。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowGrants {
+    /// `SHOW GRANTS`（現在のユーザーに付与されたロール）。
+    Current,
+    On(GrantOn),
+    ToRole(String),
+    ToUser(String),
+    OfRole(String),
+    /// `SHOW FUTURE GRANTS IN ...`（段階1A）。
+    Future(Container),
+}
+
+/// `SHOW` の対象。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowKind {
+    Warehouses,
+    Databases,
+    Schemas,
+    Tables,
+    Views,
+    Columns,
+    MaskingPolicies,
+    RowAccessPolicies,
+}
+
+/// `SHOW ... IN` の範囲。
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowIn {
+    /// 省略（現在のデータベース・スキーマ。なければアカウント全体）。
+    #[default]
+    Current,
+    Account,
+    Database(Name),
+    Schema(Name),
+    Table(Name),
+    View(Name),
+}
+
+/// ウェアハウスの属性（仕様書 §6.1）。省略は `None`。
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct WarehouseOptions {
+    pub size: Option<String>,
+    /// `Some(None)` は `AUTO_SUSPEND = NULL`。
+    pub auto_suspend: Option<Option<u32>>,
+    pub auto_resume: Option<bool>,
+    pub initially_suspended: Option<bool>,
+    pub max_concurrency_level: Option<u32>,
+    pub comment: Option<String>,
+}
+
+/// 列の定義。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub name: String,
+    /// 宣言した型（大文字、引数を含む。例: `NUMBER(10,2)`）。
+    pub data_type: String,
+    pub nullable: bool,
+    /// 既定値の式の原文（sqlparserで検査済み）。
+    pub default: Option<String>,
+    pub comment: Option<String>,
+}
+
+/// ポリシーの引数。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PolicyArg {
+    pub name: String,
+    pub data_type: String,
+}
+
+/// `ADD` か `DROP` か。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddOrDrop {
+    Add,
+    Drop,
+}
+
+/// 管理系の文。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    UseRole {
+        name: String,
+    },
+    UseWarehouse {
+        name: String,
+    },
+    UseDatabase {
+        name: String,
+    },
+    UseSchema {
+        name: Name,
+    },
+    CreateRole {
+        mode: CreateMode,
+        name: String,
+        comment: Option<String>,
+    },
+    CreateWarehouse {
+        mode: CreateMode,
+        name: String,
+        options: WarehouseOptions,
+    },
+    CreateDatabase {
+        mode: CreateMode,
+        name: String,
+        data_retention_time_in_days: Option<i64>,
+        comment: Option<String>,
+    },
+    CreateSchema {
+        mode: CreateMode,
+        name: Name,
+        managed_access: bool,
+        data_retention_time_in_days: Option<i64>,
+        comment: Option<String>,
+    },
+    CreateTable {
+        mode: CreateMode,
+        name: Name,
+        columns: Vec<ColumnDef>,
+        comment: Option<String>,
+    },
+    CreateView {
+        mode: CreateMode,
+        secure: bool,
+        name: Name,
+        columns: Vec<String>,
+        /// `AS` の後のSELECTの原文（sqlparserで検査済み）。
+        query: String,
+        comment: Option<String>,
+    },
+    CreatePolicy {
+        policy_type: PolicyType,
+        mode: CreateMode,
+        name: Name,
+        args: Vec<PolicyArg>,
+        return_type: String,
+        /// `->` の後の式の原文（sqlparserで検査済み）。
+        body: String,
+        comment: Option<String>,
+    },
+    /// `ALTER MASKING|ROW ACCESS POLICY p SET BODY -> expr`。
+    AlterPolicyBody {
+        policy_type: PolicyType,
+        name: Name,
+        body: String,
+    },
+    /// `ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p [USING (...)]`（`policy` が `None` なら `UNSET`）。
+    AlterColumnMasking {
+        table: Name,
+        column: String,
+        policy: Option<Name>,
+        using: Vec<String>,
+    },
+    /// `ALTER TABLE|VIEW t ADD|DROP ROW ACCESS POLICY p [ON (cols)]`。
+    AlterRowAccess {
+        action: AddOrDrop,
+        object_type: ObjectType,
+        target: Name,
+        policy: Name,
+        columns: Vec<String>,
+    },
+    Drop {
+        object_type: ObjectType,
+        if_exists: bool,
+        name: Name,
+    },
+    GrantRole {
+        role: String,
+        to: Grantee,
+    },
+    RevokeRole {
+        role: String,
+        from: Grantee,
+    },
+    Grant {
+        privileges: Privileges,
+        on: GrantOn,
+        to: String,
+        with_grant_option: bool,
+    },
+    Revoke {
+        grant_option_for: bool,
+        privileges: Privileges,
+        on: GrantOn,
+        from: String,
+        cascade: bool,
+    },
+    GrantOwnership {
+        on: GrantOn,
+        to: String,
+        current_grants: Option<CurrentGrants>,
+    },
+    ShowGrants {
+        target: ShowGrants,
+    },
+    Show {
+        kind: ShowKind,
+        like: Option<String>,
+        scope: ShowIn,
+    },
+    Describe {
+        object_type: ObjectType,
+        name: Name,
+    },
+    /// `TRUNCATE [TABLE] [IF EXISTS] t`（ウェアハウスで実行する）。
+    Truncate {
+        if_exists: bool,
+        name: Name,
+    },
+    /// `BEGIN`・`START TRANSACTION`（`FEATURE_NOT_SUPPORTED`。仕様書 §9.11）。
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl Command {
+    /// 振り分け先。
+    pub const fn route(&self) -> Route {
+        match self {
+            Command::Truncate { .. } => Route::Warehouse,
+            _ => Route::Control,
+        }
+    }
+
+    /// 必要な能力（仕様書 §9）。
+    pub const fn capabilities(&self) -> Capabilities {
+        match self {
+            Command::UseRole { .. }
+            | Command::UseWarehouse { .. }
+            | Command::UseDatabase { .. }
+            | Command::UseSchema { .. }
+            | Command::ShowGrants { .. }
+            | Command::Show { .. }
+            | Command::Describe { .. } => Capabilities::READ,
+            Command::Truncate { .. } => Capabilities::WRITE,
+            Command::Begin | Command::Commit | Command::Rollback => Capabilities::NONE,
+            _ => Capabilities::ADMIN,
+        }
+    }
+}

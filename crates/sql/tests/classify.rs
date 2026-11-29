@@ -1,0 +1,231 @@
+//! 必要な能力の分類（計画11、仕様書 §9「必要な能力」）。
+//!
+//! 文の先頭の語ではなく、パースした結果（呼び出す関数を含む）で決まる。ビュー・SQL UDF・ポリシーの
+//! 本体を展開した後の依存先まで合成する。分類のない関数は拒否する。
+
+use std::collections::BTreeMap;
+
+use shirokuma_contracts::capability::{Capabilities, Capability};
+use shirokuma_core::error::ErrorCode;
+use shirokuma_sql::classify::{Definition, Definitions, NameScope, NoDefinitions, Relation};
+use shirokuma_sql::parse;
+
+const R: Capabilities = Capabilities::READ;
+const W: Capabilities = Capabilities::WRITE;
+const A: Capabilities = Capabilities::ADMIN;
+const E: Capabilities = Capabilities::EGRESS;
+
+fn caps_with(sql: &str, defs: &dyn Definitions) -> Capabilities {
+    parse(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        .capabilities(defs, &scope())
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn caps(sql: &str) -> Capabilities {
+    caps_with(sql, &NoDefinitions)
+}
+
+fn rejected(sql: &str, defs: &dyn Definitions) -> ErrorCode {
+    match parse(sql) {
+        Err(e) => e.code,
+        Ok(a) => a.capabilities(defs, &scope()).expect_err(sql).code,
+    }
+}
+
+fn scope() -> NameScope {
+    NameScope {
+        database: Some("DB".into()),
+        schema: Some("S".into()),
+    }
+}
+
+fn def(key: &str, text: &str) -> Definition {
+    Definition {
+        key: key.into(),
+        text: text.into(),
+        scope: scope(),
+    }
+}
+
+/// 名前（`DB.S.NAME` に補ったもの）で定義を引くテスト用の表。
+#[derive(Default)]
+struct Defs {
+    views: BTreeMap<String, String>,
+    tables: BTreeMap<String, Vec<String>>,
+    functions: BTreeMap<String, String>,
+}
+
+fn full(scope: &NameScope, name: &[String]) -> String {
+    match name {
+        [o] => format!(
+            "{}.{}.{o}",
+            scope.database.clone().unwrap_or_default(),
+            scope.schema.clone().unwrap_or_default()
+        ),
+        [s, o] => format!("{}.{s}.{o}", scope.database.clone().unwrap_or_default()),
+        _ => name.join("."),
+    }
+}
+
+impl Definitions for Defs {
+    fn relation(&self, scope: &NameScope, name: &[String]) -> Relation {
+        let key = full(scope, name);
+        if let Some(v) = self.views.get(&key) {
+            return Relation::View {
+                definition: def(&key, v),
+                policies: vec![],
+            };
+        }
+        if let Some(p) = self.tables.get(&key) {
+            return Relation::Table {
+                policies: p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| def(&format!("{key}#{i}"), b))
+                    .collect(),
+            };
+        }
+        Relation::Unknown
+    }
+
+    fn function(&self, scope: &NameScope, name: &[String]) -> Option<Definition> {
+        let key = full(scope, name);
+        self.functions.get(&key).map(|b| def(&key, b))
+    }
+}
+
+#[test]
+fn statements_by_parse_result() {
+    assert_eq!(caps("SELECT 1"), R);
+    assert_eq!(caps("SELECT a FROM t WHERE b > 1"), R);
+    assert_eq!(caps("INSERT INTO t VALUES (1)"), W);
+    assert_eq!(caps("INSERT INTO t SELECT * FROM u"), W.union(R));
+    // 対象と同じテーブルを読む場合も読取を数える。
+    assert_eq!(caps("INSERT INTO t SELECT * FROM t"), W.union(R));
+    assert_eq!(caps("UPDATE t SET a = 1"), W.union(R));
+    assert_eq!(caps("DELETE FROM t WHERE a = 1"), W.union(R));
+    assert_eq!(caps("TRUNCATE TABLE t"), W);
+    assert_eq!(caps("EXPLAIN SELECT 1"), R);
+    assert_eq!(caps("EXPLAIN DELETE FROM t"), W.union(R));
+    assert_eq!(caps("SHOW TABLES"), R);
+    assert_eq!(caps("DESCRIBE TABLE t"), R);
+    assert_eq!(caps("USE ROLE r"), R);
+    assert_eq!(caps("SHOW GRANTS TO ROLE r"), R);
+    assert_eq!(caps("CREATE TABLE t (a INT)"), A);
+    assert_eq!(caps("GRANT SELECT ON TABLE t TO ROLE r"), A);
+    assert_eq!(caps("DROP TABLE t"), A);
+    assert_eq!(caps("CREATE VIEW v AS SELECT s.nextval"), A);
+    assert_eq!(caps("COMMIT"), Capabilities::NONE);
+}
+
+#[test]
+fn functions_decide_capabilities() {
+    // `SELECT` でも、`NEXTVAL`（書込）・`SYSTEM$CANCEL_QUERY`（管理）・AIの関数（外部送信）を含めばその能力が要る。
+    assert_eq!(caps("SELECT seq.NEXTVAL"), R.union(W));
+    assert_eq!(caps("SELECT db.s.seq.nextval FROM t"), R.union(W));
+    assert_eq!(caps("SELECT SYSTEM$CANCEL_QUERY('01a')"), R.union(A));
+    assert_eq!(caps("SELECT AI_COMPLETE('model', note) FROM t"), R.union(E));
+    assert_eq!(
+        caps("SELECT snowflake.cortex.complete('m', 'p')"),
+        R.union(E)
+    );
+    assert_eq!(
+        caps("SELECT x FROM t WHERE x IN (SELECT ai_classify(y, ['a']) FROM u)"),
+        R.union(E)
+    );
+    assert_eq!(caps("INSERT INTO t VALUES (s.nextval)"), W);
+    // `a[0].nextval` はVARIANTのパス（JSONの参照）で、シーケンスではない。
+    assert_eq!(caps("SELECT a[0].nextval FROM t"), R);
+    assert_eq!(
+        caps("SELECT COUNT(*), upper(a), CURRENT_ROLE() FROM t GROUP BY a"),
+        R
+    );
+    assert_eq!(caps("SELECT * FROM TABLE(FLATTEN(input => x))"), R);
+    // 分類のない関数は拒否する。
+    assert_eq!(
+        rejected("SELECT not_a_function(1)", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected("SELECT SYSTEM$WHATEVER()", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected("SELECT a.b.c.d()", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected("UPDATE t SET a = mystery(a)", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn views_udfs_and_policies_are_expanded() {
+    let mut d = Defs::default();
+    d.views
+        .insert("DB.S.V_SEQ".into(), "SELECT seq.NEXTVAL AS id".into());
+    d.views
+        .insert("DB.S.V_OUTER".into(), "SELECT * FROM v_seq".into());
+    d.views.insert(
+        "DB.S.V_AI".into(),
+        "SELECT AI_SENTIMENT(note) FROM db.s.notes".into(),
+    );
+    d.views
+        .insert("DB.S.V_PLAIN".into(), "SELECT a FROM t".into());
+    d.views
+        .insert("DB.S.LOOP_A".into(), "SELECT * FROM loop_b".into());
+    d.views
+        .insert("DB.S.LOOP_B".into(), "SELECT * FROM loop_a".into());
+    d.functions
+        .insert("DB.S.NEXT_ID".into(), "seq.nextval + 0".into());
+    d.functions.insert("DB.S.SHOUT".into(), "UPPER(x)".into());
+    d.tables.insert(
+        "DB.S.GUARDED".into(),
+        vec!["EXISTS (SELECT 1 FROM mapping WHERE AI_FILTER(region))".into()],
+    );
+    d.tables.insert(
+        "DB.S.PLAIN_POLICY".into(),
+        vec!["CURRENT_ROLE() = 'ADMIN'".into()],
+    );
+
+    // 直接の呼び出しと、ビュー・UDF越しの呼び出しに、同じ分類が効く。
+    assert_eq!(caps_with("SELECT * FROM v_seq", &d), R.union(W));
+    assert_eq!(caps_with("SELECT * FROM v_outer", &d), R.union(W));
+    assert_eq!(caps_with("SELECT * FROM DB.S.V_AI", &d), R.union(E));
+    assert_eq!(caps_with("SELECT * FROM s.v_plain", &d), R);
+    assert_eq!(caps_with("SELECT next_id()", &d), R.union(W));
+    assert_eq!(caps_with("SELECT db.s.shout(a) FROM t", &d), R);
+    // テーブルに掛かったポリシーの本体も合成する（書き込みの対象でも）。
+    assert_eq!(caps_with("SELECT * FROM guarded", &d), R.union(E));
+    assert_eq!(
+        caps_with("INSERT INTO guarded VALUES (1)", &d),
+        W.union(R).union(E)
+    );
+    assert_eq!(caps_with("SELECT * FROM plain_policy", &d), R);
+    // 書き込み先のビューも展開する（実行は束縛で拒否する）。
+    assert_eq!(
+        caps_with("DELETE FROM t WHERE a IN (SELECT id FROM v_seq)", &d),
+        R.union(W)
+    );
+    // 循環する定義は拒否する。
+    assert_eq!(rejected("SELECT * FROM loop_a", &d), ErrorCode::SyntaxError);
+}
+
+#[test]
+fn capability_sets() {
+    let read_only = R;
+    assert!(caps("SELECT 1").is_subset_of(read_only));
+    assert!(!caps("SELECT s.nextval").is_subset_of(read_only));
+    assert_eq!(caps("SELECT s.nextval").missing(read_only), W);
+    assert_eq!(
+        R.union(E).to_vec(),
+        vec![Capability::Read, Capability::Egress]
+    );
+    assert_eq!(R.union(W).to_string(), "read,write");
+    let json = serde_json::to_string(&R.union(A)).unwrap();
+    assert_eq!(json, r#"["read","admin"]"#);
+    let back: Capabilities = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, R.union(A));
+}

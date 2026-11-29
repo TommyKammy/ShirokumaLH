@@ -1,0 +1,86 @@
+//! 文のパースと振り分け（仕様書 §9「振り分け」「パーサ」）。
+//!
+//! 管理系の文は手書きパーサで `contracts` のコマンド型に、クエリ・DMLはsqlparserの文にする。
+//! どちらでもない文と、分類のない文は拒否する。
+
+use shirokuma_contracts::capability::{Capabilities, Route};
+use shirokuma_contracts::command::Command;
+use shirokuma_core::error::{Error, ErrorCode, Result};
+
+use crate::classify::{self, Definitions, NameScope};
+use crate::lexer::{Kind, tokenize};
+use crate::parser::{ADMIN_KEYWORDS, parse_command};
+use crate::query;
+
+/// パースした文。
+#[derive(Clone, Debug)]
+pub enum Statement {
+    /// 手書きパーサの文。
+    Command(Command),
+    /// sqlparserの文（クエリ・DML）。
+    Query(Box<sqlparser::ast::Statement>),
+}
+
+/// パースと振り分けの結果。
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub statement: Statement,
+    pub route: Route,
+}
+
+impl Analysis {
+    /// 必要な能力。ビュー・UDF・ポリシーの本体を `defs` で展開して合成する。
+    pub fn capabilities(&self, defs: &dyn Definitions, scope: &NameScope) -> Result<Capabilities> {
+        match &self.statement {
+            Statement::Command(c) => Ok(c.capabilities()),
+            Statement::Query(s) => classify::statement_capabilities(s, defs, scope),
+        }
+    }
+}
+
+/// 文を1つパースし、振り分け先を決める。
+pub fn parse(sql: &str) -> Result<Analysis> {
+    let tokens = tokenize(sql)?;
+    let first = tokens
+        .first()
+        .ok_or_else(|| Error::new(ErrorCode::SyntaxError, "empty statement"))?;
+    if let Kind::Word(w) = &first.kind
+        && ADMIN_KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k))
+    {
+        let command = parse_command(sql)?;
+        let route = command.route();
+        return Ok(Analysis {
+            statement: Statement::Command(command),
+            route,
+        });
+    }
+    let stmt = query::parse_statement(sql)?;
+    check_supported(&stmt)?;
+    Ok(Analysis {
+        statement: Statement::Query(Box::new(stmt)),
+        route: Route::Warehouse,
+    })
+}
+
+/// sqlparserに任せる文のうち、受け付ける種類か。
+fn check_supported(stmt: &sqlparser::ast::Statement) -> Result<()> {
+    use sqlparser::ast::Statement as S;
+    match stmt {
+        S::Query(_) | S::Update(_) | S::Delete(_) => Ok(()),
+        S::Insert(i) => {
+            if i.overwrite {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "INSERT OVERWRITE is not supported yet (planned for stage 1B).",
+                ));
+            }
+            Ok(())
+        }
+        S::Merge(_) => Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "MERGE is not supported yet (planned for stage 1B).",
+        )),
+        S::Explain { statement, .. } => check_supported(statement),
+        other => Err(classify::unclassified(other)),
+    }
+}

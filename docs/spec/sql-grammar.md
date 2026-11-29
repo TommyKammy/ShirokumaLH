@@ -1,0 +1,233 @@
+# 手書きの文の文法
+
+| 項目 | 内容 |
+|---|---|
+| 状態 | 段階0の計画11で定義（2026-11-29） |
+| 根拠 | [Snowflake互換仕様](snowflake-compat.md) §9（コマンド一覧の「手書き」の文） |
+| 実装 | `crates/sql/src/parser.rs`（手書きパーサ）、`crates/contracts/src/command.rs`（コマンド型） |
+
+仕様書 §9 で「手書き」とした管理系の文の文法を定める。手書きパーサは文から `contracts` のコマンド型を直接作る。式やSELECTの本体は原文を切り出し、sqlparser-rs（`SnowflakeDialect`、版は `=0.62.0` に固定）で構文を確かめてから持たせる。
+
+- **段階0**の文はパースと実行を実装した。
+- **段階1A・1B**の文は、この文書で文法だけを定める。パーサは文を見分けて `FEATURE_NOT_SUPPORTED`（「段階Xで対応予定」）を返し、`SYNTAX_ERROR` にはしない。実装するときは、この文法に沿ってコマンド型を足す。
+- 段階0の実装のうち、仕様書で段階1Aとした文（`DROP`、`GRANT ... ON ALL`、`SHOW FUTURE GRANTS`、`TRUNCATE`）もパースと実行を入れた。表では「実装」の列に示す。
+
+## 表記
+
+- 大文字の語はキーワード。大文字・小文字を区別しない。
+- `[ x ]` は省略できる。`{ a | b }` はどれか1つ。`x ...` は1回以上の繰り返し、`x [, ...]` はカンマ区切りの繰り返し。
+- `<名前>` などの山括弧は、下の「共通の要素」で定める。
+- 文の末尾の `;` は1つまで書ける。1回の要求で受け付ける文は1つだけ（2つ以上は `SYNTAX_ERROR`）。
+
+## 字句
+
+| 要素 | 規則 |
+|---|---|
+| 引用符なしの識別子 | `[A-Za-z_][A-Za-z0-9_$]*`。大文字に正規化する（仕様書 §3.4） |
+| 引用符付きの識別子 | `"..."`。中の `""` は `"`。大文字・小文字を区別し、そのまま保持する。空は不可 |
+| 文字列 | `'...'`（中の `''` は `'`、`\` でエスケープ）または `$$...$$` |
+| 数値 | 10進の整数・小数・指数表記 |
+| コメント | `-- ...`、`// ...`（行末まで）、`/* ... */` |
+
+識別子の位置では、キーワードと同じ綴りの語も識別子として読む（例: `CREATE ROLE comment` はロール `COMMENT` を作る）。識別子のあとに続く句の位置では、キーワードとして読む。
+
+## 共通の要素
+
+```text
+<名前>          ::= <識別子> [ . <識別子> [ . <識別子> ] ]          -- 1〜3個の部分
+<単純名>        ::= <識別子>                                       -- アカウント直下（ロール・ウェアハウス・データベース・ユーザー）
+<スキーマ名>    ::= [ <識別子> . ] <識別子>
+<作成の方法>    ::= CREATE [ OR REPLACE ] ... <種類> [ IF NOT EXISTS ]   -- OR REPLACE と IF NOT EXISTS は併用不可
+<コメント句>    ::= COMMENT [ = ] '<文字列>'
+<種類>          ::= WAREHOUSE | DATABASE | SCHEMA | TABLE | VIEW | ROLE | USER
+                  | MASKING POLICY | ROW ACCESS POLICY | STAGE | FILE FORMAT | SEQUENCE
+                  | FUNCTION | TAG | STREAM | TASK | RESOURCE MONITOR
+<種類の複数形>  ::= 上の各語の複数形（WAREHOUSES、MASKING POLICIES、FILE FORMATS など）
+<型>            ::= <語> [ PRECISION | VARYING ] [ ( <整数> [, ...] ) ]   -- 大文字にして保持（例: NUMBER(10,2)）
+<権限の並び>    ::= ALL [ PRIVILEGES ] | <権限> [, ...]                    -- <権限> は語の並び（例: CREATE SCHEMA）
+<範囲>          ::= IN DATABASE <単純名> | IN SCHEMA <スキーマ名>
+<付与の対象>    ::= ACCOUNT
+                  | <種類> <名前>
+                  | ALL <種類の複数形> <範囲>
+                  | FUTURE <種類の複数形> <範囲>
+<ロール>        ::= [ ROLE ] <単純名>
+<SELECT>        ::= sqlparserがクエリとして受け付ける文（文の終わりまで）
+<式>            ::= sqlparserが式として受け付けるもの
+```
+
+## 段階0
+
+| 文 | 実装 |
+|---|---|
+| `USE ROLE <単純名>` | 済 |
+| `USE WAREHOUSE <単純名>` | 済 |
+| `USE [ DATABASE ] <単純名>`、`USE SCHEMA <スキーマ名>`、`USE <識別子> . <識別子>` | 済 |
+| `CREATE [ OR REPLACE ] ROLE [ IF NOT EXISTS ] <単純名> [ <コメント句> ]` | 済 |
+| `DROP ROLE [ IF EXISTS ] <単純名>` | 済 |
+| `GRANT ROLE <単純名> TO { ROLE \| USER } <単純名>` | 済 |
+| `REVOKE ROLE <単純名> FROM { ROLE \| USER } <単純名>` | 済 |
+| `GRANT <権限の並び> ON <付与の対象> TO <ロール> [ WITH GRANT OPTION ]` | 済（`ON ALL` は段階1Aの文） |
+| `REVOKE [ GRANT OPTION FOR ] <権限の並び> ON <付与の対象> FROM <ロール> [ RESTRICT \| CASCADE ]` | 済（`ON ALL` は段階1A） |
+| `GRANT OWNERSHIP ON { <種類> <名前> \| ALL <種類の複数形> <範囲> } TO <ロール> [ { COPY \| REVOKE } CURRENT GRANTS ]` | 済 |
+| `SHOW GRANTS [ ON <付与の対象> \| TO ROLE <単純名> \| TO USER <単純名> \| OF ROLE <単純名> ]` | 済（省略は現在のユーザーへの付与） |
+| `SHOW FUTURE GRANTS <範囲>` | 済（段階1Aの文） |
+| `CREATE [ OR REPLACE ] WAREHOUSE [ IF NOT EXISTS ] <単純名> [ WITH ] [ <ウェアハウスの属性> ... ]` | 済 |
+| `SHOW WAREHOUSES [ LIKE '<型紙>' ]`、`DESCRIBE WAREHOUSE <単純名>` | 済 |
+| `CREATE [ OR REPLACE ] DATABASE [ IF NOT EXISTS ] <単純名> [ DATA_RETENTION_TIME_IN_DAYS = <整数> ] [ <コメント句> ]` | 済 |
+| `SHOW DATABASES [ LIKE '<型紙>' ]`、`DESCRIBE DATABASE <単純名>` | 済 |
+| `CREATE [ OR REPLACE ] SCHEMA [ IF NOT EXISTS ] <スキーマ名> [ WITH MANAGED ACCESS ] [ DATA_RETENTION_TIME_IN_DAYS = <整数> ] [ <コメント句> ]` | 済 |
+| `SHOW SCHEMAS [ LIKE '<型紙>' ] [ IN { ACCOUNT \| DATABASE [ <単純名> ] } ]`、`DESCRIBE SCHEMA <スキーマ名>` | 済 |
+| `CREATE [ OR REPLACE ] TABLE [ IF NOT EXISTS ] <名前> ( <列の定義> [, ...] [, <表の制約> ...] ) [ <コメント句> ]` | 済 |
+| `ALTER TABLE <名前> { MODIFY \| ALTER } [ COLUMN ] <識別子> SET MASKING POLICY <名前> [ USING ( <識別子> [, ...] ) ] [ FORCE ]` | 済 |
+| `ALTER TABLE <名前> { MODIFY \| ALTER } [ COLUMN ] <識別子> UNSET MASKING POLICY` | 済 |
+| `ALTER { TABLE \| VIEW } <名前> ADD ROW ACCESS POLICY <名前> ON ( <識別子> [, ...] )` | 済 |
+| `ALTER { TABLE \| VIEW } <名前> DROP ROW ACCESS POLICY <名前>` | 済 |
+| `SHOW TABLES [ LIKE '<型紙>' ] [ IN { ACCOUNT \| DATABASE [ <単純名> ] \| SCHEMA [ <スキーマ名> ] } ]` | 済 |
+| `SHOW COLUMNS [ LIKE '<型紙>' ] [ IN { ACCOUNT \| DATABASE [ <単純名> ] \| SCHEMA [ <スキーマ名> ] \| TABLE <名前> \| VIEW <名前> } ]` | 済 |
+| `DESCRIBE TABLE <名前> [ TYPE = COLUMNS ]` | 済 |
+| `CREATE [ OR REPLACE ] [ SECURE ] VIEW [ IF NOT EXISTS ] <名前> [ ( <識別子> [, ...] ) ] [ <コメント句> ] AS <SELECT>` | 済 |
+| `SHOW VIEWS [ LIKE ] [ IN ... ]`、`DESCRIBE VIEW <名前>` | 済 |
+| `CREATE [ OR REPLACE ] MASKING POLICY [ IF NOT EXISTS ] <名前> AS ( <識別子> <型> [, ...] ) RETURNS <型> -> <式> [ <コメント句> ]` | 済 |
+| `CREATE [ OR REPLACE ] ROW ACCESS POLICY [ IF NOT EXISTS ] <名前> AS ( <識別子> <型> [, ...] ) RETURNS BOOLEAN -> <式> [ <コメント句> ]` | 済 |
+| `ALTER { MASKING \| ROW ACCESS } POLICY <名前> SET BODY -> <式>` | 済 |
+| `DROP { MASKING \| ROW ACCESS } POLICY [ IF EXISTS ] <名前>` | 済 |
+| `SHOW { MASKING \| ROW ACCESS } POLICIES [ LIKE ] [ IN ... ]`、`DESCRIBE { MASKING \| ROW ACCESS } POLICY <名前>` | 済 |
+| `BEGIN [ TRANSACTION \| WORK ] [ NAME <識別子> ]`、`START TRANSACTION [ NAME <識別子> ]` | 済（`FEATURE_NOT_SUPPORTED`。仕様書 §9.11） |
+| `COMMIT [ WORK ]`、`ROLLBACK [ WORK ]` | 済（何もせず成功） |
+
+```text
+<ウェアハウスの属性> ::= [ , ] { WAREHOUSE_SIZE = { <語> | '<文字列>' }
+                                | AUTO_SUSPEND = { <整数> | NULL }
+                                | AUTO_RESUME = { TRUE | FALSE }
+                                | INITIALLY_SUSPENDED = { TRUE | FALSE }
+                                | MAX_CONCURRENCY_LEVEL = <整数>
+                                | <コメント句> }
+<列の定義>   ::= <識別子> <型> [ <列の制約> ... ]
+<列の制約>   ::= NOT NULL | NULL | DEFAULT <式> | <コメント句> | PRIMARY KEY | UNIQUE
+               | REFERENCES <名前> [ ( <識別子> [, ...] ) ]
+<表の制約>   ::= [ CONSTRAINT <識別子> ] { PRIMARY KEY | UNIQUE | FOREIGN KEY } ( ... ) [ ... ]
+```
+
+- `DEFAULT <式>` は、深さ0の `,`・`)`・次の制約の語の手前までを式として切り出す。段階0は式を検査して保持するだけで、実行は `FEATURE_NOT_SUPPORTED`（段階1A）。
+- `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY`・`REFERENCES` は受け付けるが強制しない（仕様書 §9.6）。段階0では保持もしない。
+- ポリシーの本体の `<式>` は、深さ0の `COMMENT =` の手前までとする。
+- `DROP <種類> [ IF EXISTS ] <名前> [ CASCADE | RESTRICT ]` は、ロール・ウェアハウス・データベース・スキーマ・テーブル・ビュー・ポリシーで実装した（`CASCADE`・`RESTRICT` は受け付けて無視し、依存の扱いはコアの規則に従う）。
+- `TRUNCATE [ TABLE ] [ IF EXISTS ] <名前>` はウェアハウスに振り分ける。
+
+## 段階1A
+
+```text
+USE SECONDARY ROLES { ALL | NONE | <単純名> [, ...] }
+ALTER SESSION { SET <パラメータ> = <値> [ , ... ] | UNSET <パラメータ> [, ...] }
+ALTER ACCOUNT { SET <パラメータ> = <値> [ , ... ] | UNSET <パラメータ> [, ...] }
+SHOW PARAMETERS [ LIKE '<型紙>' ] [ IN { SESSION | ACCOUNT | USER [ <単純名> ] | WAREHOUSE <単純名>
+                                       | DATABASE <単純名> | SCHEMA <スキーマ名> | TABLE <名前> } ]
+SHOW OPERATIONS [ LIKE '<型紙>' ] [ ID = '<操作ID>' ]
+
+CREATE [ OR REPLACE ] USER [ IF NOT EXISTS ] <単純名> [ <ユーザーの属性> ... ]
+CREATE USER <単純名> [ <ユーザーの属性> ... ] FROM REGISTRATION '<登録ID>'
+ALTER USER [ IF EXISTS ] <単純名> { SET <ユーザーの属性> ... | UNSET <属性名> [, ...] | RENAME TO <単純名> }
+DROP USER [ IF EXISTS ] <単純名>
+DESCRIBE USER <単純名>
+SHOW USERS [ LIKE '<型紙>' ]
+SHOW REGISTRATIONS
+<ユーザーの属性> ::= LOGIN_NAME = '<文字列>' | DISPLAY_NAME = '<文字列>' | EMAIL = '<文字列>'
+                  | DISABLED = { TRUE | FALSE } | DEFAULT_ROLE = <単純名>
+                  | DEFAULT_SECONDARY_ROLES = ( { 'ALL' } ) | DEFAULT_SECONDARY_ROLES = ()
+                  | DEFAULT_WAREHOUSE = <単純名> | DEFAULT_NAMESPACE = <スキーマ名>
+                  | EXTERNAL_ID = ( ISSUER = '<文字列>' SUBJECT = '<文字列>' )
+                  | <パラメータ> = <値> | <コメント句>
+                  -- PASSWORD などの資格情報の属性は受け付けない（仕様書 §9.2、§11）
+
+ALTER ROLE [ IF EXISTS ] <単純名> RENAME TO <単純名>
+SHOW ROLES [ LIKE '<型紙>' ]
+
+ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET <ウェアハウスの属性> ... | UNSET <属性名> [, ...]
+                                      | SUSPEND | RESUME [ IF SUSPENDED ] | ABORT ALL QUERIES
+                                      | RENAME TO <単純名> }
+
+ALTER DATABASE [ IF EXISTS ] <単純名> { RENAME TO <単純名> | SET <属性> ... | UNSET <属性名> [, ...] }
+ALTER SCHEMA [ IF EXISTS ] <スキーマ名> { RENAME TO <スキーマ名> | SET <属性> ... | UNSET <属性名> [, ...]
+                                       | { ENABLE | DISABLE } MANAGED ACCESS }
+
+CREATE [ OR REPLACE ] TABLE [ IF NOT EXISTS ] <名前> [ ( <識別子> [, ...] ) ] [ <コメント句> ] AS <SELECT>
+CREATE [ OR REPLACE ] TABLE [ IF NOT EXISTS ] <名前> LIKE <名前>
+ALTER TABLE [ IF EXISTS ] <名前> RENAME TO <名前>
+ALTER TABLE <名前> ADD [ COLUMN ] [ IF NOT EXISTS ] <列の定義>
+ALTER TABLE <名前> DROP [ COLUMN ] [ IF EXISTS ] <識別子> [, ...]
+ALTER TABLE <名前> RENAME COLUMN <識別子> TO <識別子>
+ALTER TABLE <名前> { ALTER | MODIFY } [ COLUMN ] <識別子>
+      { SET DATA TYPE <型> | SET NOT NULL | DROP NOT NULL | COMMENT '<文字列>' | UNSET COMMENT }
+
+ALTER VIEW [ IF EXISTS ] <名前> { RENAME TO <名前> | SET SECURE | UNSET SECURE | SET <コメント句> | UNSET COMMENT }
+SHOW POLICY REFERENCES FOR POLICY <名前>
+```
+
+- `SET DATA TYPE` は拡大だけ（仕様書 §9.6）。
+- `CREATE TABLE ... AS` の `<SELECT>` はウェアハウスで実行する（仕様書 §9.6）。
+
+## 段階1B
+
+```text
+CREATE [ OR REPLACE ] { DATABASE | SCHEMA | TABLE } [ IF NOT EXISTS ] <名前> CLONE <名前>
+      [ { AT | BEFORE } ( { TIMESTAMP => <式> | OFFSET => <式> | STATEMENT => '<クエリID>' } ) ]   -- 過去の時点はテーブルだけ（仕様書 §7.2）
+      [ COPY GRANTS ]                                                                             -- テーブル単体だけ
+ALTER { DATABASE | SCHEMA | TABLE } <名前> SWAP WITH <名前>
+UNDROP { DATABASE | SCHEMA | TABLE } <名前>
+SHOW { DATABASES | SCHEMAS | TABLES } HISTORY [ LIKE '<型紙>' ] [ IN ... ]
+ALTER TABLE <名前> { SET DATA_RETENTION_TIME_IN_DAYS = <整数> | UNSET DATA_RETENTION_TIME_IN_DAYS }
+SHOW TERSE <種類の複数形> [ LIKE '<型紙>' ] [ IN ... ]
+
+CREATE [ OR REPLACE ] [ SECURE ] FUNCTION [ IF NOT EXISTS ] <名前> ( [ <識別子> <型> [, ...] ] )
+      RETURNS <型> [ LANGUAGE SQL ] [ <コメント句> ] AS { '<式>' | $$<式>$$ }
+DROP FUNCTION [ IF EXISTS ] <名前> ( [ <型> [, ...] ] )
+SHOW USER FUNCTIONS [ LIKE '<型紙>' ] [ IN ... ]
+DESCRIBE FUNCTION <名前> ( [ <型> [, ...] ] )
+
+CREATE [ OR REPLACE ] FILE FORMAT [ IF NOT EXISTS ] <名前> TYPE = { CSV | PARQUET | JSON } [ <書式の属性> ... ]
+ALTER FILE FORMAT [ IF EXISTS ] <名前> { SET <書式の属性> ... | RENAME TO <名前> }
+DROP FILE FORMAT [ IF EXISTS ] <名前>
+SHOW FILE FORMATS [ LIKE ] [ IN ... ]、DESCRIBE FILE FORMAT <名前>
+
+CREATE [ OR REPLACE ] STAGE [ IF NOT EXISTS ] <名前>
+      [ URL = '<URL>' CREDENTIALS = ( <鍵> = '<文字列>' ... ) ]
+      [ FILE_FORMAT = { <名前> | ( <書式の属性> ... ) } ] [ <コメント句> ]
+ALTER STAGE [ IF EXISTS ] <名前> { SET ... | RENAME TO <名前> }
+DROP STAGE [ IF EXISTS ] <名前>
+SHOW STAGES [ LIKE ] [ IN ... ]、DESCRIBE STAGE <名前>
+<ステージの場所> ::= @<名前> [ /<パス> ]
+LIST <ステージの場所> [ PATTERN = '<正規表現>' ]          -- LS も可
+REMOVE <ステージの場所> [ PATTERN = '<正規表現>' ]        -- RM も可
+PUT 'file://<パス>' <ステージの場所> [ <転送の属性> ... ]  -- 引用符なしの file://... も可
+GET <ステージの場所> 'file://<パス>' [ <転送の属性> ... ]
+COPY INTO <名前> [ ( <識別子> [, ...] ) ] FROM <ステージの場所>
+      [ FILES = ( '<文字列>' [, ...] ) | PATTERN = '<正規表現>' ]
+      [ FILE_FORMAT = { ( FORMAT_NAME = <名前> ) | ( <書式の属性> ... ) } ]
+      [ ON_ERROR = { ABORT_STATEMENT | CONTINUE | SKIP_FILE } ]
+      [ MATCH_BY_COLUMN_NAME = { CASE_SENSITIVE | CASE_INSENSITIVE | NONE } ]
+      [ FORCE = { TRUE | FALSE } ]
+
+CREATE [ OR REPLACE ] SEQUENCE [ IF NOT EXISTS ] <名前> [ START [ WITH ] [ = ] <整数> ] [ INCREMENT [ BY ] [ = ] <整数> ] [ <コメント句> ]
+ALTER SEQUENCE [ IF EXISTS ] <名前> { SET INCREMENT [ BY ] [ = ] <整数> | RENAME TO <名前> | SET <コメント句> }
+DROP SEQUENCE [ IF EXISTS ] <名前>
+SHOW SEQUENCES [ LIKE ] [ IN ... ]、DESCRIBE SEQUENCE <名前>
+```
+
+- `CREDENTIALS` の値は `DESCRIBE` で見せず、クエリ履歴・監査ログには取り除いた文を記録する（仕様書 §9.8）。手書きパーサは、文の記録に使う「資格情報を伏せた原文」もコマンドと一緒に返す。
+- `COPY INTO @st FROM ...`（書き出し）とステージの直接参照は段階2。
+
+## 必要な能力
+
+手書きの文の必要な能力（仕様書 §9）は、コマンドの種類で決まる（`Command::capabilities`）。
+
+| 文 | 能力 |
+|---|---|
+| `USE`、`SHOW`、`DESCRIBE` | 読取 |
+| `CREATE`・`ALTER`・`DROP`・`GRANT`・`REVOKE` | 管理 |
+| `TRUNCATE` | 書込 |
+| `COMMIT`・`ROLLBACK`・`BEGIN` | なし |
+| `COPY INTO <テーブル>`、`PUT`、`REMOVE`（段階1B） | 書込 |
+| `LIST`、`GET`（段階1B） | 読取 |
+| `COPY INTO @ステージ`（段階2） | 読取＋外部送信（外部ステージの場合） |
+
+ビューの定義やポリシーの本体の中の関数は、作る文では評価しないので、作る文の能力には含めない。そのビューを読む文や、ポリシーの掛かったテーブルを読み書きする文の能力に合成する（`crates/sql/src/classify.rs`）。

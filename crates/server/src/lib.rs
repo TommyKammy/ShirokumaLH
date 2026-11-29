@@ -11,10 +11,17 @@
 //! | `GET /v1/tables/{namespace}/{table}` | 現在の版 |
 //! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
 //! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned` |
+//! | `POST /v1/sessions` | セッションを作る（計画11。開発用で、利用者の名前だけで作る） |
+//! | `POST /v1/sql` | SQL文を振り分けて実行する（計画11）。結果はArrow IPC。振り分け先は `x-shirokuma-route`、必要な能力は `x-shirokuma-capabilities` |
+//!
+//! `/v1/statements` は制御プレーンが束縛を作った後の文を受ける。`/v1/sql` はネイティブ版の制御プレーン
+//! （[`control`]）が文をパースし、制御プレーンの文はコアで、ウェアハウスの文はエンジンで実行する。
+
+pub mod control;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -40,23 +47,10 @@ impl From<EngineError> for ApiError {
     }
 }
 
-/// HTTPステータスとの対応は、計画11で crates/contracts に移す。
+/// HTTPステータス（crates/contracts の対応に従う）。
 fn status_of(code: ErrorCode) -> StatusCode {
-    match code {
-        ErrorCode::SyntaxError
-        | ErrorCode::NumericValueOutOfRange
-        | ErrorCode::InvalidValueForType
-        | ErrorCode::InvalidParameterValue => StatusCode::BAD_REQUEST,
-        ErrorCode::ObjectNotFound => StatusCode::NOT_FOUND,
-        ErrorCode::ObjectAlreadyExists
-        | ErrorCode::CommitConflict
-        | ErrorCode::CatalogVersionChanged
-        | ErrorCode::OperationIdConflict => StatusCode::CONFLICT,
-        ErrorCode::InsufficientPrivileges => StatusCode::FORBIDDEN,
-        ErrorCode::PolicyViolation => StatusCode::UNPROCESSABLE_ENTITY,
-        ErrorCode::FeatureNotSupported => StatusCode::NOT_IMPLEMENTED,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    StatusCode::from_u16(shirokuma_contracts::status::http_status(code))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 impl IntoResponse for ApiError {
@@ -120,6 +114,65 @@ struct ExecuteStatement {
     operation_id: Option<String>,
     #[serde(default)]
     child_id: u32,
+}
+
+/// サーバーの状態。
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub control: Arc<control::ControlPlane>,
+}
+
+impl FromRef<AppState> for Arc<Engine> {
+    fn from_ref(s: &AppState) -> Arc<Engine> {
+        Arc::clone(&s.engine)
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenSession {
+    user: String,
+}
+
+#[derive(Deserialize)]
+struct ExecuteSql {
+    session_id: String,
+    sql: String,
+    /// トークンのスコープ（計画08）。与えた場合は、文の必要な能力をすべて含まなければ拒否する。
+    #[serde(default)]
+    scope: Option<shirokuma_contracts::capability::Capabilities>,
+}
+
+async fn open_session(
+    State(state): State<AppState>,
+    Json(req): Json<OpenSession>,
+) -> ApiResult<Response> {
+    let id = state.control.open_session(&req.user)?;
+    Ok((StatusCode::CREATED, Json(json!({ "session_id": id }))).into_response())
+}
+
+async fn execute_sql(
+    State(state): State<AppState>,
+    Json(req): Json<ExecuteSql>,
+) -> ApiResult<Response> {
+    let out = state
+        .control
+        .execute(&state.engine, &req.session_id, &req.sql, req.scope)
+        .await?;
+    let body = to_ipc(&out.result)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
+    headers.insert(
+        "x-shirokuma-route",
+        HeaderValue::from_static(out.route.as_str()),
+    );
+    if let Ok(v) = HeaderValue::from_str(&out.capabilities.to_string()) {
+        headers.insert("x-shirokuma-capabilities", v);
+    }
+    if let Some(s) = out.result.committed_snapshot {
+        headers.insert("x-shirokuma-committed-snapshot", HeaderValue::from(s));
+    }
+    Ok((StatusCode::OK, headers, body).into_response())
 }
 
 async fn healthz() -> &'static str {
@@ -220,7 +273,14 @@ async fn execute(
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
+/// 開発用の制御プレーン（環境変数の設定）付きのルーター。
 pub fn router(engine: Arc<Engine>) -> Router {
+    let control = control::ControlPlane::bootstrap(&control::ControlConfig::from_env())
+        .unwrap_or_else(|e| panic!("cannot bootstrap the control plane: {}", e.message));
+    router_with(engine, Arc::new(control))
+}
+
+pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/catalog", get(catalog_info))
@@ -231,5 +291,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
             post(rename_column),
         )
         .route("/v1/statements", post(execute))
-        .with_state(engine)
+        .route("/v1/sessions", post(open_session))
+        .route("/v1/sql", post(execute_sql))
+        .with_state(AppState { engine, control })
 }
