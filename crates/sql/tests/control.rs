@@ -1046,3 +1046,26 @@ fn invisible_views_do_not_leak_through_classification() {
         .unwrap_err();
     assert_eq!(e.message, shirokuma_sql::bind::REDACTED_ERROR);
 }
+
+#[test]
+fn union_by_name_and_inferred_duplicate_columns() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE VIEW by_name (a, b) AS SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS b");
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW by_name"), "name"), ["A", "B"]);
+    fx.rows("CREATE VIEW by_name2 AS SELECT 1 AS a UNION BY NAME SELECT 2 AS b, 3 AS a");
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW by_name2"), "name"),
+        ["A", "B"]
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW dup_inferred AS SELECT 1 AS x, 2 AS X"),
+        ErrorCode::SyntaxError
+    );
+    fx.all("CREATE TABLE ja (id NUMBER); CREATE TABLE jb (id NUMBER)");
+    assert_eq!(
+        fx.err("CREATE VIEW dup_star AS SELECT * FROM ja JOIN jb ON ja.id = jb.id"),
+        ErrorCode::SyntaxError
+    );
+    fx.rows("CREATE VIEW ok_star AS SELECT * FROM ja JOIN jb USING (id)");
+}

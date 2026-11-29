@@ -75,6 +75,17 @@ pub fn plan_view(
     };
     let cols = d.query(q, &BTreeMap::new())?;
     if declared.is_empty() {
+        // 出力の名前が重なるビューは、エンジンが計画できない（Snowflakeでもエラー）。
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = cols.iter().find(|c| !seen.insert(c.name.as_str())) {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                format!(
+                    "SQL compilation error: duplicate column name '{}' in the view; give the columns distinct aliases",
+                    dup.name
+                ),
+            ));
+        }
         return Ok(ViewPlan {
             definition: stmt.to_string(),
             columns: cols,
@@ -208,7 +219,28 @@ impl Deriver<'_> {
     fn set_expr(&self, body: &SetExpr, ctes: &Ctes) -> Result<Vec<OutCol>> {
         match body {
             SetExpr::Select(s) => self.select(s, ctes),
-            SetExpr::SetOperation { left, .. } => self.set_expr(left, ctes),
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => {
+                use sqlparser::ast::SetQuantifier as Q;
+                let mut cols = self.set_expr(left, ctes)?;
+                // `BY NAME` は名前で揃え、右にだけある列も出力する。
+                if matches!(set_quantifier, Q::ByName | Q::AllByName | Q::DistinctByName) {
+                    for c in self.set_expr(right, ctes)? {
+                        if !cols.iter().any(|l| l.name == c.name) {
+                            self.charge(1)?;
+                            cols.push(OutCol {
+                                nullable: true,
+                                ..c
+                            });
+                        }
+                    }
+                }
+                Ok(cols)
+            }
             SetExpr::Query(q) => self.query(q, ctes),
             _ => Err(undetermined("only SELECT and set operations are supported")),
         }
