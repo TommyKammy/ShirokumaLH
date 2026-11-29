@@ -1,0 +1,565 @@
+//! 手書きパーサと振り分け（計画11）。段階0の文がパースでき、振り分け先が仕様書 §9 のとおりになる。
+
+use shirokuma_contracts::capability::Route;
+use shirokuma_contracts::command::*;
+use shirokuma_core::error::ErrorCode;
+use shirokuma_sql::{Statement, parse};
+
+fn command(sql: &str) -> Command {
+    let a = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    match a.statement {
+        Statement::Command(c) => c,
+        Statement::Query(q) => panic!("{sql}: parsed as a query: {q}"),
+    }
+}
+
+fn route(sql: &str) -> Route {
+    parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")).route
+}
+
+fn err(sql: &str) -> ErrorCode {
+    parse(sql).expect_err(sql).code
+}
+
+fn name(parts: &[&str]) -> Name {
+    Name(parts.iter().map(|s| s.to_string()).collect())
+}
+
+#[test]
+fn use_statements() {
+    assert_eq!(
+        command("use role analyst"),
+        Command::UseRole {
+            name: "ANALYST".into()
+        }
+    );
+    assert_eq!(
+        command("USE WAREHOUSE \"my wh\";"),
+        Command::UseWarehouse {
+            name: "my wh".into()
+        }
+    );
+    assert_eq!(
+        command("USE DATABASE d"),
+        Command::UseDatabase { name: "D".into() }
+    );
+    assert_eq!(command("USE d"), Command::UseDatabase { name: "D".into() });
+    assert_eq!(
+        command("USE SCHEMA s"),
+        Command::UseSchema { name: name(&["S"]) }
+    );
+    assert_eq!(
+        command("USE d.s"),
+        Command::UseSchema {
+            name: name(&["D", "S"])
+        }
+    );
+    assert_eq!(
+        err("USE SECONDARY ROLES ALL"),
+        ErrorCode::FeatureNotSupported
+    );
+    for sql in [
+        "USE ROLE r",
+        "USE WAREHOUSE w",
+        "USE DATABASE d",
+        "USE SCHEMA s",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+}
+
+#[test]
+fn create_statements() {
+    assert_eq!(
+        command("CREATE OR REPLACE ROLE analyst COMMENT = 'reads'"),
+        Command::CreateRole {
+            mode: CreateMode::OrReplace,
+            name: "ANALYST".into(),
+            comment: Some("reads".into()),
+        }
+    );
+    assert_eq!(
+        command(
+            "CREATE WAREHOUSE IF NOT EXISTS wh WITH WAREHOUSE_SIZE = 'SMALL' AUTO_SUSPEND = 300 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE"
+        ),
+        Command::CreateWarehouse {
+            mode: CreateMode::IfNotExists,
+            name: "WH".into(),
+            options: WarehouseOptions {
+                size: Some("SMALL".into()),
+                auto_suspend: Some(Some(300)),
+                auto_resume: Some(true),
+                initially_suspended: Some(true),
+                max_concurrency_level: None,
+                comment: None,
+            },
+        }
+    );
+    assert_eq!(
+        command("create warehouse w warehouse_size = xsmall auto_suspend = null"),
+        Command::CreateWarehouse {
+            mode: CreateMode::Create,
+            name: "W".into(),
+            options: WarehouseOptions {
+                size: Some("XSMALL".into()),
+                auto_suspend: Some(None),
+                ..WarehouseOptions::default()
+            },
+        }
+    );
+    assert_eq!(
+        command("CREATE DATABASE sales DATA_RETENTION_TIME_IN_DAYS = 3"),
+        Command::CreateDatabase {
+            mode: CreateMode::Create,
+            name: "SALES".into(),
+            data_retention_time_in_days: Some(3),
+            comment: None,
+        }
+    );
+    assert_eq!(
+        command("CREATE SCHEMA sales.raw WITH MANAGED ACCESS"),
+        Command::CreateSchema {
+            mode: CreateMode::Create,
+            name: name(&["SALES", "RAW"]),
+            managed_access: true,
+            data_retention_time_in_days: None,
+            comment: None,
+        }
+    );
+    assert_eq!(
+        err("CREATE OR REPLACE ROLE IF NOT EXISTS r"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        err("CREATE DATABASE d CLONE e"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(err("CREATE USER u"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("CREATE STAGE st"), ErrorCode::FeatureNotSupported);
+    assert_eq!(
+        err("CREATE TRANSIENT TABLE t (a INT)"),
+        ErrorCode::FeatureNotSupported
+    );
+}
+
+#[test]
+fn create_table() {
+    let c = command(
+        "CREATE TABLE IF NOT EXISTS db.s.\"Orders\" (\n  id NUMBER(38,0) NOT NULL PRIMARY KEY,\n  amount number(10, 2),\n  note varchar COMMENT 'free text',\n  ts TIMESTAMP_NTZ(9) NULL,\n  d double precision,\n  CONSTRAINT pk UNIQUE (id)\n) COMMENT = 'orders'",
+    );
+    let Command::CreateTable {
+        mode,
+        name: n,
+        columns,
+        comment,
+    } = c
+    else {
+        panic!("{c:?}")
+    };
+    assert_eq!(mode, CreateMode::IfNotExists);
+    assert_eq!(n, name(&["DB", "S", "Orders"]));
+    assert_eq!(comment.as_deref(), Some("orders"));
+    let got: Vec<_> = columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.data_type.as_str(), c.nullable))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("ID", "NUMBER(38,0)", false),
+            ("AMOUNT", "NUMBER(10,2)", true),
+            ("NOTE", "VARCHAR", true),
+            ("TS", "TIMESTAMP_NTZ(9)", true),
+            ("D", "DOUBLE PRECISION", true),
+        ]
+    );
+    assert_eq!(columns[2].comment.as_deref(), Some("free text"));
+    let Command::CreateTable { columns, .. } =
+        command("CREATE TABLE t (a INT DEFAULT 1 + 2 NOT NULL, b INT DEFAULT (3))")
+    else {
+        panic!()
+    };
+    assert_eq!(columns[0].default.as_deref(), Some("1 + 2"));
+    assert!(!columns[0].nullable);
+    assert_eq!(columns[1].default.as_deref(), Some("(3)"));
+    assert_eq!(
+        err("CREATE TABLE t (a INT DEFAULT )"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        err("CREATE TABLE t AS SELECT 1"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(err("CREATE TABLE t ()"), ErrorCode::SyntaxError);
+    assert_eq!(route("CREATE TABLE t (a INT)"), Route::Control);
+}
+
+#[test]
+fn create_view_and_policies() {
+    assert_eq!(
+        command(
+            "CREATE OR REPLACE SECURE VIEW v (a, b) COMMENT = 'x' AS SELECT id, amount FROM t WHERE id > 1;"
+        ),
+        Command::CreateView {
+            mode: CreateMode::OrReplace,
+            secure: true,
+            name: name(&["V"]),
+            columns: vec!["A".into(), "B".into()],
+            query: "SELECT id, amount FROM t WHERE id > 1".into(),
+            comment: Some("x".into()),
+        }
+    );
+    // 本体のSELECTはsqlparserで確かめる。
+    assert_eq!(
+        err("CREATE VIEW v AS SELECT FROM WHERE"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        err("CREATE VIEW v AS DELETE FROM t"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        command(
+            "CREATE MASKING POLICY mask_email AS (val STRING) RETURNS STRING ->\n  CASE WHEN CURRENT_ROLE() IN ('ADMIN') THEN val ELSE '***' END\n  COMMENT = 'hide'"
+        ),
+        Command::CreatePolicy {
+            policy_type: PolicyType::Masking,
+            mode: CreateMode::Create,
+            name: name(&["MASK_EMAIL"]),
+            args: vec![PolicyArg {
+                name: "VAL".into(),
+                data_type: "STRING".into()
+            }],
+            return_type: "STRING".into(),
+            body: "CASE WHEN CURRENT_ROLE() IN ('ADMIN') THEN val ELSE '***' END".into(),
+            comment: Some("hide".into()),
+        }
+    );
+    let Command::CreatePolicy { body, args, .. } = command(
+        "CREATE ROW ACCESS POLICY rap AS (r VARCHAR, n NUMBER) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM mapping m WHERE m.region = r)",
+    ) else {
+        panic!()
+    };
+    assert_eq!(args.len(), 2);
+    assert_eq!(body, "EXISTS (SELECT 1 FROM mapping m WHERE m.region = r)");
+    assert_eq!(
+        err("CREATE ROW ACCESS POLICY p AS (r VARCHAR) RETURNS STRING -> TRUE"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        err("CREATE MASKING POLICY p AS (v STRING) RETURNS STRING -> CASE WHEN"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        command("ALTER MASKING POLICY p SET BODY -> 'x'"),
+        Command::AlterPolicyBody {
+            policy_type: PolicyType::Masking,
+            name: name(&["P"]),
+            body: "'x'".into(),
+        }
+    );
+}
+
+#[test]
+fn alter_table_policies() {
+    assert_eq!(
+        command(
+            "ALTER TABLE t MODIFY COLUMN email SET MASKING POLICY mask_email USING (email, region)"
+        ),
+        Command::AlterColumnMasking {
+            table: name(&["T"]),
+            column: "EMAIL".into(),
+            policy: Some(name(&["MASK_EMAIL"])),
+            using: vec!["EMAIL".into(), "REGION".into()],
+            force: false,
+        }
+    );
+    assert_eq!(
+        command("ALTER TABLE t ALTER COLUMN email UNSET MASKING POLICY"),
+        Command::AlterColumnMasking {
+            table: name(&["T"]),
+            column: "EMAIL".into(),
+            policy: None,
+            using: vec![],
+            force: false,
+        }
+    );
+    assert_eq!(
+        command("ALTER VIEW v ADD ROW ACCESS POLICY rap ON (region)"),
+        Command::AlterRowAccess {
+            action: AddOrDrop::Add,
+            object_type: ObjectType::View,
+            target: name(&["V"]),
+            policy: name(&["RAP"]),
+            columns: vec!["REGION".into()],
+        }
+    );
+    assert_eq!(
+        command("ALTER TABLE t DROP ROW ACCESS POLICY rap"),
+        Command::AlterRowAccess {
+            action: AddOrDrop::Drop,
+            object_type: ObjectType::Table,
+            target: name(&["T"]),
+            policy: name(&["RAP"]),
+            columns: vec![],
+        }
+    );
+    assert_eq!(
+        err("ALTER TABLE t RENAME TO u"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        err("ALTER SESSION SET TIMEZONE = 'UTC'"),
+        ErrorCode::FeatureNotSupported
+    );
+}
+
+#[test]
+fn grants() {
+    assert_eq!(
+        command("GRANT ROLE analyst TO ROLE sysadmin"),
+        Command::GrantRole {
+            role: "ANALYST".into(),
+            to: Grantee::Role("SYSADMIN".into()),
+        }
+    );
+    assert_eq!(
+        command("REVOKE ROLE analyst FROM USER alice"),
+        Command::RevokeRole {
+            role: "ANALYST".into(),
+            from: Grantee::User("ALICE".into()),
+        }
+    );
+    assert_eq!(
+        command("GRANT usage, create  schema ON DATABASE d TO ROLE r WITH GRANT OPTION"),
+        Command::Grant {
+            privileges: Privileges::List(vec!["USAGE".into(), "CREATE SCHEMA".into()]),
+            on: GrantOn::Object {
+                object_type: ObjectType::Database,
+                name: name(&["D"]),
+            },
+            to: "R".into(),
+            with_grant_option: true,
+        }
+    );
+    assert_eq!(
+        command("GRANT SELECT ON FUTURE TABLES IN SCHEMA d.s TO ROLE r"),
+        Command::Grant {
+            privileges: Privileges::List(vec!["SELECT".into()]),
+            on: GrantOn::Future {
+                object_type: ObjectType::Table,
+                container: Container::Schema(name(&["D", "S"])),
+            },
+            to: "R".into(),
+            with_grant_option: false,
+        }
+    );
+    assert_eq!(
+        command("GRANT ALL PRIVILEGES ON ACCOUNT TO r"),
+        Command::Grant {
+            privileges: Privileges::All,
+            on: GrantOn::Account,
+            to: "R".into(),
+            with_grant_option: false,
+        }
+    );
+    assert_eq!(
+        command("GRANT APPLY MASKING POLICY ON ACCOUNT TO ROLE r"),
+        Command::Grant {
+            privileges: Privileges::List(vec!["APPLY MASKING POLICY".into()]),
+            on: GrantOn::Account,
+            to: "R".into(),
+            with_grant_option: false,
+        }
+    );
+    assert_eq!(
+        command("REVOKE GRANT OPTION FOR SELECT ON TABLE t FROM ROLE r CASCADE"),
+        Command::Revoke {
+            grant_option_for: true,
+            privileges: Privileges::List(vec!["SELECT".into()]),
+            on: GrantOn::Object {
+                object_type: ObjectType::Table,
+                name: name(&["T"]),
+            },
+            from: "R".into(),
+            cascade: true,
+        }
+    );
+    assert_eq!(
+        command("GRANT OWNERSHIP ON TABLE t TO ROLE r COPY CURRENT GRANTS"),
+        Command::GrantOwnership {
+            on: GrantOn::Object {
+                object_type: ObjectType::Table,
+                name: name(&["T"]),
+            },
+            to: "R".into(),
+            current_grants: Some(CurrentGrants::Copy),
+        }
+    );
+    assert_eq!(
+        command("SHOW GRANTS ON MASKING POLICY p"),
+        Command::ShowGrants {
+            target: ShowGrants::On(GrantOn::Object {
+                object_type: ObjectType::MaskingPolicy,
+                name: name(&["P"]),
+            }),
+        }
+    );
+    assert_eq!(
+        command("SHOW GRANTS TO ROLE r"),
+        Command::ShowGrants {
+            target: ShowGrants::ToRole("R".into()),
+        }
+    );
+    assert_eq!(
+        command("show grants"),
+        Command::ShowGrants {
+            target: ShowGrants::Current,
+        }
+    );
+    assert_eq!(
+        err("GRANT SELECT ON TABLE t TO SHARE s"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        err("GRANT DATABASE ROLE d.r TO ROLE x"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(err("GRANT SELECT ON TABLE t"), ErrorCode::SyntaxError);
+    for sql in [
+        "GRANT ROLE a TO ROLE b",
+        "GRANT SELECT ON TABLE t TO ROLE r",
+        "SHOW GRANTS",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+}
+
+#[test]
+fn show_describe_drop() {
+    assert_eq!(
+        command("SHOW TABLES LIKE 'ord%' IN SCHEMA d.s"),
+        Command::Show {
+            kind: ShowKind::Tables,
+            like: Some("ord%".into()),
+            scope: ShowIn::Schema(name(&["D", "S"])),
+        }
+    );
+    assert_eq!(
+        command("SHOW SCHEMAS IN DATABASE"),
+        Command::Show {
+            kind: ShowKind::Schemas,
+            like: None,
+            scope: ShowIn::Database(Name(vec![])),
+        }
+    );
+    assert_eq!(
+        command("SHOW COLUMNS IN TABLE t"),
+        Command::Show {
+            kind: ShowKind::Columns,
+            like: None,
+            scope: ShowIn::Table(name(&["T"])),
+        }
+    );
+    assert_eq!(
+        command("SHOW ROW ACCESS POLICIES"),
+        Command::Show {
+            kind: ShowKind::RowAccessPolicies,
+            like: None,
+            scope: ShowIn::Current,
+        }
+    );
+    assert_eq!(
+        command("DESC TABLE t"),
+        Command::Describe {
+            object_type: ObjectType::Table,
+            name: name(&["T"]),
+        }
+    );
+    assert_eq!(
+        command("DESCRIBE WAREHOUSE w"),
+        Command::Describe {
+            object_type: ObjectType::Warehouse,
+            name: name(&["W"]),
+        }
+    );
+    assert_eq!(
+        command("DROP ROLE IF EXISTS r"),
+        Command::Drop {
+            object_type: ObjectType::Role,
+            if_exists: true,
+            name: name(&["R"]),
+        }
+    );
+    assert_eq!(err("SHOW USERS"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("SHOW TABLES HISTORY"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("UNDROP TABLE t"), ErrorCode::FeatureNotSupported);
+    assert_eq!(route("SHOW WAREHOUSES"), Route::Control);
+    assert_eq!(route("DESCRIBE TABLE t"), Route::Control);
+}
+
+#[test]
+fn transactions_and_truncate() {
+    assert_eq!(command("BEGIN"), Command::Begin);
+    assert_eq!(command("START TRANSACTION"), Command::Begin);
+    assert_eq!(command("commit work"), Command::Commit);
+    assert_eq!(command("ROLLBACK"), Command::Rollback);
+    assert_eq!(
+        command("TRUNCATE TABLE IF EXISTS t"),
+        Command::Truncate {
+            if_exists: true,
+            name: name(&["T"]),
+        }
+    );
+    assert_eq!(route("TRUNCATE t"), Route::Warehouse);
+    assert_eq!(route("COMMIT"), Route::Control);
+}
+
+#[test]
+fn queries_go_to_the_warehouse() {
+    for sql in [
+        "SELECT 1",
+        "with x as (select 1 a) select * from x",
+        "INSERT INTO t (a) VALUES (1)",
+        "UPDATE t SET a = 1 WHERE b = 2",
+        "DELETE FROM t WHERE a = 1",
+        "(SELECT 1)",
+        "EXPLAIN SELECT 1",
+    ] {
+        let a = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(a.route, Route::Warehouse, "{sql}");
+        assert!(matches!(a.statement, Statement::Query(_)), "{sql}");
+    }
+    assert_eq!(
+        err("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        err("INSERT OVERWRITE INTO t SELECT 1"),
+        ErrorCode::FeatureNotSupported
+    );
+    // 分類のない文は拒否する。
+    assert_eq!(err("SET x = 1"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("CALL proc()"), ErrorCode::FeatureNotSupported);
+}
+
+#[test]
+fn one_statement_per_request() {
+    assert_eq!(err("SELECT 1; SELECT 2"), ErrorCode::SyntaxError);
+    assert_eq!(err("USE ROLE a; USE ROLE b"), ErrorCode::SyntaxError);
+    assert_eq!(err(""), ErrorCode::SyntaxError);
+    assert_eq!(err("-- only a comment"), ErrorCode::SyntaxError);
+    assert_eq!(err("SELEC 1"), ErrorCode::SyntaxError);
+    assert_eq!(err("USE ROLE 'x'"), ErrorCode::SyntaxError);
+    // 識別子に使えない文字（英数字でないUnicodeの文字）は止まらずに拒否する。
+    assert_eq!(err("USE ROLE \u{1F600}"), ErrorCode::SyntaxError);
+    assert_eq!(err("SELECT \u{1F600}"), ErrorCode::SyntaxError);
+    // 引用符なしの識別子はASCIIだけ（仕様書 §3.4）。引用符付きなら使える。
+    assert_eq!(err("USE ROLE ロール"), ErrorCode::SyntaxError);
+    assert_eq!(
+        command("USE ROLE \"ロール\""),
+        Command::UseRole {
+            name: "ロール".into()
+        }
+    );
+}

@@ -92,7 +92,7 @@ fn default_true() -> bool {
 /// 文が参照するテーブルの束縛。`snapshot_id`・`schema_id` を省くと、文の開始時の現在の版で固定する。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
-    /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子の正規化は計画11で入れる。
+    /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子は正規化済みの値で比べる（制御プレーンが文の識別子を正規化して書き換える。crates/sql の bind）。
     pub name: String,
     pub namespace: String,
     pub table: String,

@@ -1,0 +1,89 @@
+//! ウェアハウスに送る文と束縛。
+//!
+//! JSONの形は、エンジンサーバーの `POST /v1/statements` の本文（crates/engine の `StatementScope` と
+//! 証跡）と同じにする。制御プレーンが名前を解決し、認可を確定してから作る（仕様書 §4.3の13）。
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use serde::{Deserialize, Serialize};
+
+/// ポリシーの引数と、束縛する列。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PolicyArgBinding {
+    pub name: String,
+    pub column: String,
+}
+
+/// 行アクセスポリシーの割り当て。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RowAccessBinding {
+    pub policy: String,
+    pub body: String,
+    pub args: Vec<PolicyArgBinding>,
+    pub visible: bool,
+}
+
+/// マスキングポリシーの割り当て。`args` の先頭がマスクする列。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct MaskBinding {
+    pub policy: String,
+    pub column: String,
+    pub body: String,
+    pub args: Vec<PolicyArgBinding>,
+    pub visible: bool,
+}
+
+/// 表に掛かるポリシー。
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct PolicyBindings {
+    pub row_access: Option<RowAccessBinding>,
+    pub masks: Vec<MaskBinding>,
+    /// 本体が参照するマッピングテーブル。
+    pub mapping: Vec<TableBinding>,
+}
+
+/// テーブルの束縛。`name` は文の中の名前（`DB.SCHEMA.TABLE`）、`namespace`・`table` はIcebergの物理名。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TableBinding {
+    pub name: String,
+    pub namespace: String,
+    pub table: String,
+    pub snapshot_id: Option<i64>,
+    pub schema_id: Option<i32>,
+    pub policies: Option<PolicyBindings>,
+}
+
+/// ビューの束縛。`bindings`・`views` はビューの所有者向けに解決したもの（definer）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ViewBinding {
+    pub name: String,
+    pub sql: String,
+    pub secure: bool,
+    pub visible: bool,
+    pub bindings: Vec<TableBinding>,
+    pub views: Vec<ViewBinding>,
+    pub row_access: Option<RowAccessBinding>,
+    pub row_access_mapping: Vec<TableBinding>,
+}
+
+/// 実行者の文脈。
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct SecurityContext {
+    pub user: String,
+    pub role: String,
+    pub roles: Vec<String>,
+}
+
+/// ウェアハウスで実行する文。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WarehouseRequest {
+    /// 名前を正規化し、テーブルとビューを完全な名前に書き換えた文。
+    pub sql: String,
+    pub bindings: Vec<TableBinding>,
+    pub views: Vec<ViewBinding>,
+    pub security: SecurityContext,
+    /// 書き込みの文の操作ID（UUIDの文字列）。
+    pub operation_id: Option<String>,
+    pub child_id: u32,
+}

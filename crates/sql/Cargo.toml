@@ -11,3 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+shirokuma-core = { path = "../core" }
+shirokuma-contracts = { path = "../contracts" }
+# DataFusion 54.2.0 が使う版に合わせて固定する（クエリ・DMLの方言の対応範囲は、この版で記録する）。
+sqlparser = { version = "=0.62.0", features = ["visitor"] }
+
+[dev-dependencies]
+serde_json = "1"

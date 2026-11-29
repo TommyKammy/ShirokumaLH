@@ -1,0 +1,885 @@
+//! ウェアハウスの文の束縛（仕様書 §3.4、§4.3の13、§8）。
+//!
+//! 制御プレーンが文の開始時に、名前を解決し、認可を確定してから、ウェアハウスに送る形
+//! （[`WarehouseRequest`]）を作る。エンジンは論理名の正本を持たず、受け取った束縛だけで実行する。
+//!
+//! - 識別子を正規化する。引用符なしは大文字にして引用符で囲み、エンジンが大文字・小文字を区別して
+//!   比べても同じ意味になるようにする（エンジンは識別子の正規化を無効にしている）。
+//! - テーブル・ビューの名前は `"DB"."SCHEMA"."NAME"` の完全な名前に書き換え、束縛の名前と揃える。
+//! - ビューの中は所有ロールの権限で解決する（definer）。ポリシーの本体の中のマッピングテーブルは、
+//!   ポリシーの所有ロールの権限で解決する。ポリシーは常に実行者のロールで評価する（エンジンが行う）。
+
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
+use shirokuma_contracts::command::Command;
+use shirokuma_contracts::result::ResultSet;
+use shirokuma_contracts::scope::{
+    MaskBinding, PolicyArgBinding, PolicyBindings, RowAccessBinding, SecurityContext, TableBinding,
+    ViewBinding, WarehouseRequest,
+};
+use shirokuma_core::catalog::{Catalog, Detail, GrantTarget, NameContext, Principal, RoleSet};
+use shirokuma_core::error::{Error, ErrorCode, Result};
+use shirokuma_core::id::ObjectId;
+use shirokuma_core::ident::{Ident, ObjectName};
+use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::privilege::Privilege;
+use shirokuma_core::session::Session;
+use sqlparser::ast::{
+    AssignmentTarget, Expr, Ident as SqlIdent, JoinConstraint, ObjectName as SqlObjectName,
+    ObjectNamePart, Query, Select, SelectItem, Statement, TableAlias, TableFactor, TableObject,
+    VisitMut, VisitorMut,
+};
+
+use crate::analyze;
+use crate::classify::{normalize_ident, normalize_name};
+use crate::control::{physical_namespace, physical_table};
+use crate::names::ident;
+use crate::query;
+
+/// 束縛の結果。
+#[derive(Clone, PartialEq, Debug)]
+pub enum Bound {
+    /// ウェアハウスで実行する。
+    Request(WarehouseRequest),
+    /// 実行するまでもなく終わった（`TRUNCATE IF EXISTS` で対象がない場合など）。
+    Done(ResultSet),
+}
+
+/// 1つの文で作る束縛（テーブル・ビュー）の数の上限。
+const MAX_BINDINGS: usize = 1000;
+
+/// 入れ子のビュー・ポリシーの深さの上限。
+const MAX_DEPTH: usize = 16;
+
+/// ウェアハウスの文を束縛する。`operation_id` は書き込みの文の操作ID。
+pub fn bind(
+    catalog: &Catalog,
+    session: &Session,
+    statement: &analyze::Statement,
+    operation_id: Option<String>,
+) -> Result<Bound> {
+    let principal = catalog.principal(session);
+    let roles = catalog.role_set(&principal)?;
+    check_warehouse(catalog, session, &roles)?;
+    let name_of = |id: Option<ObjectId>| {
+        id.and_then(|i| catalog.object(i))
+            .map(|o| o.name.as_str().to_string())
+    };
+    let binder = Binder {
+        catalog,
+        invoker: &roles,
+        budget: std::cell::Cell::new(MAX_BINDINGS),
+        // 文の開始時のセッションの文脈。ビュー・ポリシーの中でも実行者のセッションの値を使う（Snowflakeと同じ）。
+        context: vec![
+            ("CURRENT_DATABASE", name_of(session.database)),
+            ("CURRENT_SCHEMA", name_of(session.schema)),
+            ("CURRENT_WAREHOUSE", name_of(session.warehouse)),
+            (
+                "CURRENT_ACCOUNT",
+                Some(catalog.account_name().as_str().to_string()),
+            ),
+        ],
+    };
+    let ctx = session.name_context();
+    let (sql, tables, views) = match statement {
+        analyze::Statement::Command(Command::Truncate { if_exists, name }) => {
+            let name = crate::names::object_name(name)?;
+            let id = match catalog.resolve(&principal, ObjectKind::Table, ctx, &name) {
+                Ok(id) => id,
+                Err(e) if e.code == ErrorCode::ObjectNotFound && *if_exists => {
+                    return Ok(Bound::Done(ResultSet::status(format!(
+                        "{} does not exist, statement succeeded.",
+                        name.name().as_str()
+                    ))));
+                }
+                Err(e) => return Err(e),
+            };
+            catalog.check_privilege(&principal, id, Privilege::Truncate)?;
+            let (canonical, quoted) = binder.canonical(id)?;
+            let binding = binder.table_binding(id, canonical, 0)?;
+            (
+                format!("TRUNCATE TABLE {quoted}"),
+                vec![binding],
+                Vec::new(),
+            )
+        }
+        analyze::Statement::Command(_) => {
+            return Err(Error::internal(
+                "control-plane statement passed to the binder",
+            ));
+        }
+        analyze::Statement::Query(stmt) => {
+            let mut stmt = stmt.as_ref().clone();
+            let target = write_target(&stmt)?;
+            let mut r = Rewriter::new(&binder, principal.clone(), ctx, 0);
+            r.target = target;
+            r.rewrite(&mut stmt)?;
+            (stmt.to_string(), r.tables, r.views)
+        }
+    };
+    Ok(Bound::Request(WarehouseRequest {
+        sql,
+        bindings: tables,
+        views,
+        security: security_context(catalog, session, &roles),
+        operation_id,
+        child_id: 0,
+    }))
+}
+
+/// 実行者の文脈（`CURRENT_ROLE()`・`IS_ROLE_IN_SESSION()` とポリシーの評価に使う）。
+pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -> SecurityContext {
+    let name = |id: ObjectId| {
+        catalog
+            .object(id)
+            .map(|o| o.name.as_str().to_string())
+            .unwrap_or_default()
+    };
+    SecurityContext {
+        user: name(session.user),
+        role: name(roles.primary()),
+        roles: roles.all().iter().map(|r| name(*r)).collect(),
+    }
+}
+
+/// 現在のウェアハウスがあり、使えるか（`USAGE`）。
+fn check_warehouse(catalog: &Catalog, session: &Session, roles: &RoleSet) -> Result<()> {
+    let usable = session.warehouse.is_some_and(|w| {
+        catalog.is_live(w)
+            && catalog.is_visible(roles.all(), w)
+            && catalog.holds(roles.all(), GrantTarget::Object(w), Privilege::Usage)
+    });
+    if usable {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::NoCurrentWarehouse,
+            "No active warehouse selected in the current session. Select an active warehouse with the 'use warehouse' command.",
+        ))
+    }
+}
+
+/// 書き込みの対象の名前と、要る権限。
+fn write_target(stmt: &Statement) -> Result<Option<(Vec<String>, Vec<Privilege>)>> {
+    let name_of = |n: &SqlObjectName| {
+        normalize_name(n)
+            .ok_or_else(|| Error::new(ErrorCode::SyntaxError, format!("invalid table name '{n}'")))
+    };
+    Ok(match stmt {
+        Statement::Insert(i) => match &i.table {
+            TableObject::TableName(n) => Some((name_of(n)?, vec![Privilege::Insert])),
+            other => {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    format!("INSERT INTO {other} is not supported."),
+                ));
+            }
+        },
+        Statement::Update(u) => {
+            let TableFactor::Table { name, .. } = &u.table.relation else {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "UPDATE target must be a table.",
+                ));
+            };
+            let mut privs = vec![Privilege::Update];
+            // 条件や右辺で列を読むなら `SELECT` も要る（仕様書 §9.11）。
+            if u.selection.is_some()
+                || u.from.is_some()
+                || u.assignments.iter().any(|a| reads_columns(&a.value))
+            {
+                privs.push(Privilege::Select);
+            }
+            Some((name_of(name)?, privs))
+        }
+        Statement::Delete(d) => {
+            let tables = match &d.from {
+                sqlparser::ast::FromTable::WithFromKeyword(t)
+                | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+            };
+            let [first] = tables.as_slice() else {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "DELETE from more than one table is not supported.",
+                ));
+            };
+            let TableFactor::Table { name, .. } = &first.relation else {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "DELETE target must be a table.",
+                ));
+            };
+            let mut privs = vec![Privilege::Delete];
+            if d.selection.is_some() || d.using.is_some() {
+                privs.push(Privilege::Select);
+            }
+            Some((name_of(name)?, privs))
+        }
+        Statement::Explain { statement, .. } => write_target(statement)?,
+        _ => None,
+    })
+}
+
+/// 式が列を読むか。
+fn reads_columns(e: &Expr) -> bool {
+    struct V(bool);
+    impl sqlparser::ast::Visitor for V {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, _: &SqlObjectName) -> ControlFlow<()> {
+            self.0 = true;
+            ControlFlow::Break(())
+        }
+    }
+    let mut v = V(false);
+    let _ = sqlparser::ast::Visit::visit(e, &mut v);
+    v.0
+}
+
+struct Binder<'a> {
+    catalog: &'a Catalog,
+    /// 実行者の有効なロール（ビュー・ポリシーの所有者かの判定に使う）。
+    invoker: &'a RoleSet,
+    /// エンジンが持たないコンテキスト関数の値（束縛のときに文字列に置き換える）。
+    context: Vec<(&'static str, Option<String>)>,
+    /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
+    budget: std::cell::Cell<usize>,
+}
+
+fn quoted_ident(v: &str) -> SqlIdent {
+    SqlIdent::with_quote('"', v)
+}
+
+/// 正規化した識別子に置き換える（引用符なしは大文字にして引用符で囲む）。
+fn normalize_in_place(i: &mut SqlIdent) {
+    if i.quote_style != Some('"') {
+        *i = quoted_ident(&normalize_ident(i));
+    }
+}
+
+fn normalize_object_name(n: &mut SqlObjectName) {
+    for p in &mut n.0 {
+        if let ObjectNamePart::Identifier(i) = p {
+            normalize_in_place(i);
+        }
+    }
+}
+
+/// `* EXCLUDE ... | EXCEPT ... | REPLACE (... AS c) | RENAME (c AS d)` の列名（式は式の訪問で正規化する）。
+fn normalize_wildcard_options(o: &mut sqlparser::ast::WildcardAdditionalOptions) {
+    use sqlparser::ast::{ExcludeSelectItem, RenameSelectItem};
+    match &mut o.opt_exclude {
+        Some(ExcludeSelectItem::Single(n)) => normalize_object_name(n),
+        Some(ExcludeSelectItem::Multiple(ns)) => ns.iter_mut().for_each(normalize_object_name),
+        None => {}
+    }
+    if let Some(e) = &mut o.opt_except {
+        normalize_in_place(&mut e.first_element);
+        e.additional_elements
+            .iter_mut()
+            .for_each(normalize_in_place);
+    }
+    if let Some(r) = &mut o.opt_replace {
+        for item in &mut r.items {
+            normalize_in_place(&mut item.column_name);
+        }
+    }
+    let renames: &mut [sqlparser::ast::IdentWithAlias] = match &mut o.opt_rename {
+        Some(RenameSelectItem::Single(r)) => std::slice::from_mut(r),
+        Some(RenameSelectItem::Multiple(rs)) => rs,
+        None => &mut [],
+    };
+    for r in renames {
+        normalize_in_place(&mut r.ident);
+        normalize_in_place(&mut r.alias);
+    }
+}
+
+/// `OVER w`・`OVER (w ...)` の窓の名前。
+fn normalize_window_type(w: &mut sqlparser::ast::WindowType) {
+    match w {
+        sqlparser::ast::WindowType::NamedWindow(n) => normalize_in_place(n),
+        sqlparser::ast::WindowType::WindowSpec(spec) => {
+            if let Some(n) = &mut spec.window_name {
+                normalize_in_place(n);
+            }
+        }
+    }
+}
+
+/// 結合の条件（条件を持つすべての結合の種類。半結合・反結合・ASOFを含む）。
+pub(crate) fn join_constraint(op: &sqlparser::ast::JoinOperator) -> Option<&JoinConstraint> {
+    use sqlparser::ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c)
+        | J::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
+fn join_constraint_mut(op: &mut sqlparser::ast::JoinOperator) -> Option<&mut JoinConstraint> {
+    use sqlparser::ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c)
+        | J::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
+/// 結合の `USING (...)` の列を正規化する。
+fn normalize_join_columns(t: &mut sqlparser::ast::TableWithJoins) {
+    for j in &mut t.joins {
+        if let Some(JoinConstraint::Using(cols)) = join_constraint_mut(&mut j.join_operator) {
+            for c in cols {
+                normalize_object_name(c);
+            }
+        }
+    }
+}
+
+fn normalize_alias(a: &mut Option<TableAlias>) {
+    if let Some(a) = a {
+        normalize_in_place(&mut a.name);
+        for c in &mut a.columns {
+            normalize_in_place(&mut c.name);
+        }
+    }
+}
+
+impl Binder<'_> {
+    fn spend(&self) -> Result<()> {
+        let left = self.budget.get();
+        if left == 0 {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!(
+                    "The statement references too many tables and views through nested definitions (more than {MAX_BINDINGS})."
+                ),
+            ));
+        }
+        self.budget.set(left - 1);
+        Ok(())
+    }
+
+    /// 完全な名前（束縛の名前と、文に書き戻す引用符付きの形）。
+    fn canonical(&self, id: ObjectId) -> Result<(String, String)> {
+        let o = self
+            .catalog
+            .object(id)
+            .ok_or_else(|| Error::internal("object is missing"))?;
+        let schema = o
+            .parent
+            .and_then(|s| self.catalog.object(s))
+            .ok_or_else(|| Error::internal("object without a schema"))?;
+        let db = schema
+            .parent
+            .and_then(|d| self.catalog.object(d))
+            .ok_or_else(|| Error::internal("schema without a database"))?;
+        let parts = [db.name.as_str(), schema.name.as_str(), o.name.as_str()];
+        if parts.iter().any(|p| p.contains('.')) {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Names containing '.' are not supported in queries yet.",
+            ));
+        }
+        let quoted = parts
+            .iter()
+            .map(|p| quoted_ident(p).to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        Ok((parts.join("."), quoted))
+    }
+
+    fn context_of(&self, id: ObjectId) -> NameContext {
+        let schema = self.catalog.object(id).and_then(|o| o.parent);
+        NameContext {
+            database: schema
+                .and_then(|s| self.catalog.object(s))
+                .and_then(|s| s.parent),
+            schema,
+        }
+    }
+
+    fn table_binding(&self, id: ObjectId, name: String, depth: usize) -> Result<TableBinding> {
+        self.spend()?;
+        let o = self
+            .catalog
+            .object(id)
+            .ok_or_else(|| Error::internal("table is missing"))?;
+        let database = self
+            .context_of(id)
+            .database
+            .ok_or_else(|| Error::internal("table without a database"))?;
+        let policies = self.policies(id, o.detail.columns().unwrap_or(&[]), depth)?;
+        Ok(TableBinding {
+            name,
+            namespace: physical_namespace(database),
+            table: physical_table(id),
+            snapshot_id: None,
+            schema_id: None,
+            policies: if policies == PolicyBindings::default() {
+                None
+            } else {
+                Some(policies)
+            },
+        })
+    }
+
+    /// 表・ビューに掛かったポリシー。本体の中の名前は、ポリシーの所有ロールの権限で解決する。
+    fn policies(
+        &self,
+        target: ObjectId,
+        columns: &[shirokuma_core::catalog::Column],
+        depth: usize,
+    ) -> Result<PolicyBindings> {
+        let mut out = PolicyBindings::default();
+        if depth >= MAX_DEPTH && self.catalog.assignments_on(target).next().is_some() {
+            // マッピングテーブルのポリシーが元のテーブルを参照する循環など。
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "SQL compilation error: policies are nested too deeply",
+            ));
+        }
+        let column_name = |field: u32| {
+            columns
+                .iter()
+                .find(|c| c.field_id == field)
+                .map(|c| c.name.as_str().to_string())
+                .ok_or_else(|| Error::internal("policy column is missing"))
+        };
+        for a in self.catalog.assignments_on(target) {
+            let policy = self
+                .catalog
+                .object(a.policy)
+                .ok_or_else(|| Error::internal("policy is missing"))?;
+            let detail = policy
+                .detail
+                .policy()
+                .ok_or_else(|| Error::internal("not a policy"))?;
+            let arg_names = signature_names(&detail.signature)?;
+            if arg_names.len() != a.columns.len() {
+                return Err(Error::internal("policy arguments do not match the columns"));
+            }
+            let args = arg_names
+                .iter()
+                .zip(&a.columns)
+                .map(|(n, f)| {
+                    Ok(PolicyArgBinding {
+                        name: n.clone(),
+                        column: column_name(*f)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut expr = query::parse_expr(&detail.body)?;
+            let mut r = Rewriter::new(
+                self,
+                Principal::role(policy.owner),
+                self.context_of(a.policy),
+                depth + 1,
+            );
+            r.policy_body = true;
+            // ポリシーの所有者でなければ、本体を束縛する途中のエラーの中身を伏せる（仕様書 §8.5）。
+            redact_unless(
+                self.invoker.all().contains(&policy.owner),
+                r.rewrite(&mut expr),
+            )?;
+            // 複数のポリシーが同じマッピングテーブルを参照しても、束縛は1つにする（エンジンが同じ名前を二度登録しない）。
+            for t in r.tables {
+                if !out.mapping.iter().any(|m| m.name == t.name) {
+                    out.mapping.push(t);
+                }
+            }
+            let visible = self.invoker.all().contains(&policy.owner);
+            let name = self.catalog.qualified_name(a.policy);
+            match policy.kind {
+                ObjectKind::RowAccessPolicy => {
+                    out.row_access = Some(RowAccessBinding {
+                        policy: name,
+                        body: expr.to_string(),
+                        args,
+                        visible,
+                    });
+                }
+                ObjectKind::MaskingPolicy => out.masks.push(MaskBinding {
+                    policy: name,
+                    column: args
+                        .first()
+                        .map(|a| a.column.clone())
+                        .ok_or_else(|| Error::internal("masking policy without arguments"))?,
+                    body: expr.to_string(),
+                    args,
+                    visible,
+                }),
+                _ => return Err(Error::internal("not a policy")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn view_binding(&self, id: ObjectId, name: String, depth: usize) -> Result<ViewBinding> {
+        self.spend()?;
+        if depth >= MAX_DEPTH {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "SQL compilation error: views are nested too deeply",
+            ));
+        }
+        let o = self
+            .catalog
+            .object(id)
+            .ok_or_else(|| Error::internal("view is missing"))?;
+        let Detail::View {
+            secure,
+            definition,
+            columns,
+            ..
+        } = &o.detail
+        else {
+            return Err(Error::internal("not a view"));
+        };
+        // Secure Viewの所有者でなければ、内側を束縛する途中のエラーの中身（参照先の名前など）を伏せる（仕様書 §8.5）。
+        let visible = !*secure || self.invoker.all().contains(&o.owner);
+        let mut stmt = redact_unless(visible, query::parse_statement(definition))?;
+        let mut r = Rewriter::new(
+            self,
+            Principal::role(o.owner),
+            self.context_of(id),
+            depth + 1,
+        );
+        redact_unless(visible, r.rewrite(&mut stmt))?;
+        let policies = self.policies(id, columns, depth)?;
+        Ok(ViewBinding {
+            name,
+            sql: stmt.to_string(),
+            secure: *secure,
+            visible: self.invoker.all().contains(&o.owner),
+            bindings: r.tables,
+            views: r.views,
+            row_access: policies.row_access,
+            row_access_mapping: policies.mapping,
+        })
+    }
+}
+
+/// 保護対象の内側のエラーで、利用者に見せる文（エンジンと同じ文言）。
+pub const REDACTED_ERROR: &str = "An error occurred while evaluating a protected object.";
+
+fn redact_unless<T>(visible: bool, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if !visible => Err(Error::new(e.code, REDACTED_ERROR)),
+        other => other,
+    }
+}
+
+/// ポリシーの引数の名前（`"VAL" STRING, R VARCHAR` から `["VAL", "R"]`）。
+pub(crate) fn signature_names(signature: &str) -> Result<Vec<String>> {
+    let tokens = crate::lexer::tokenize(signature)?;
+    let mut out = Vec::new();
+    let mut expect_name = true;
+    let mut depth = 0usize;
+    for t in &tokens {
+        if t.is_symbol("(") {
+            depth += 1;
+        } else if t.is_symbol(")") {
+            depth = depth.saturating_sub(1);
+        } else if t.is_symbol(",") && depth == 0 {
+            expect_name = true;
+        } else if expect_name {
+            let name = match &t.kind {
+                crate::lexer::Kind::Word(w) => Ident::unquoted(w)?,
+                crate::lexer::Kind::Quoted(q) => Ident::quoted(q, false)?,
+                _ => return Err(Error::internal("invalid policy signature")),
+            };
+            out.push(name.as_str().to_string());
+            expect_name = false;
+        }
+    }
+    Ok(out)
+}
+
+/// 名前の解決と識別子の正規化。
+struct Rewriter<'b, 'a> {
+    binder: &'b Binder<'a>,
+    principal: Principal,
+    ctx: NameContext,
+    depth: usize,
+    /// 書き込みの対象（最初の出現にだけ、`SELECT` の代わりにこの権限を求める）。
+    target: Option<(Vec<String>, Vec<Privilege>)>,
+    /// ポリシーの本体（ビューは参照できない）。
+    policy_body: bool,
+    ctes: crate::classify::CteScopes,
+    seen: BTreeSet<ObjectId>,
+    tables: Vec<TableBinding>,
+    views: Vec<ViewBinding>,
+}
+
+impl<'b, 'a> Rewriter<'b, 'a> {
+    fn new(binder: &'b Binder<'a>, principal: Principal, ctx: NameContext, depth: usize) -> Self {
+        Rewriter {
+            binder,
+            principal,
+            ctx,
+            depth,
+            target: None,
+            policy_body: false,
+            ctes: Default::default(),
+            seen: BTreeSet::new(),
+            tables: Vec::new(),
+            views: Vec::new(),
+        }
+    }
+
+    fn rewrite<V: VisitMut>(&mut self, node: &mut V) -> Result<()> {
+        match node.visit(self) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(e) => Err(e),
+        }
+    }
+
+    fn relation(&mut self, relation: &mut SqlObjectName) -> Result<()> {
+        let parts = normalize_name(relation).ok_or_else(|| {
+            Error::new(
+                ErrorCode::SyntaxError,
+                format!("invalid table name '{relation}'"),
+            )
+        })?;
+        let is_target = self.target.as_ref().is_some_and(|(t, _)| *t == parts);
+        if parts.len() == 1 && self.ctes.contains(&parts[0]) && !is_target {
+            normalize_object_name(relation);
+            return Ok(());
+        }
+        let catalog = self.binder.catalog;
+        let name = ObjectName::new(parts.iter().map(|s| ident(s)).collect::<Result<_>>()?)?;
+        let (id, kind) = match catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name)
+        {
+            Ok(id) => (id, ObjectKind::Table),
+            Err(e) if e.code == ErrorCode::ObjectNotFound => (
+                catalog.resolve(&self.principal, ObjectKind::View, self.ctx, &name)?,
+                ObjectKind::View,
+            ),
+            Err(e) => return Err(e),
+        };
+        let privileges = if is_target {
+            let (_, privs) = self.target.take().unwrap_or_default();
+            if kind != ObjectKind::Table {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    format!("Cannot write to view {}.", catalog.qualified_name(id)),
+                ));
+            }
+            privs
+        } else {
+            vec![Privilege::Select]
+        };
+        for p in privileges {
+            catalog.check_privilege(&self.principal, id, p)?;
+        }
+        let (canonical, _) = self.binder.canonical(id)?;
+        *relation = SqlObjectName(
+            canonical
+                .split('.')
+                .map(|p| ObjectNamePart::Identifier(quoted_ident(p)))
+                .collect(),
+        );
+        if !self.seen.insert(id) {
+            return Ok(());
+        }
+        match kind {
+            ObjectKind::Table => {
+                let b = self.binder.table_binding(id, canonical, self.depth)?;
+                self.tables.push(b);
+            }
+            _ => {
+                if self.policy_body {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "A policy body can reference tables only.",
+                    ));
+                }
+                let v = self.binder.view_binding(id, canonical, self.depth)?;
+                self.views.push(v);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn brk<T>(r: Result<T>) -> ControlFlow<Error> {
+    match r {
+        Ok(_) => ControlFlow::Continue(()),
+        Err(e) => ControlFlow::Break(e),
+    }
+}
+
+impl VisitorMut for Rewriter<'_, '_> {
+    type Break = Error;
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Error> {
+        if let Some(with) = &mut q.with {
+            for cte in &mut with.cte_tables {
+                normalize_in_place(&mut cte.alias.name);
+                for c in &mut cte.alias.columns {
+                    normalize_in_place(&mut c.name);
+                }
+            }
+        }
+        self.ctes.enter(q);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<Error> {
+        self.ctes.leave(q);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<Error> {
+        for item in &mut s.projection {
+            match item {
+                SelectItem::Wildcard(opts) => normalize_wildcard_options(opts),
+                SelectItem::ExprWithAlias { alias, .. } => normalize_in_place(alias),
+                SelectItem::ExprWithAliases { aliases, .. } => {
+                    for a in aliases {
+                        normalize_in_place(a);
+                    }
+                }
+                SelectItem::QualifiedWildcard(kind, opts) => {
+                    if let sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n) = kind {
+                        normalize_object_name(n);
+                    }
+                    normalize_wildcard_options(opts);
+                }
+                _ => {}
+            }
+        }
+        for t in &mut s.from {
+            normalize_join_columns(t);
+        }
+        // `WINDOW w AS (...)` の名前と、継承する窓の名前。
+        for sqlparser::ast::NamedWindowDefinition(name, expr) in &mut s.named_window {
+            normalize_in_place(name);
+            match expr {
+                sqlparser::ast::NamedWindowExpr::NamedWindow(n) => normalize_in_place(n),
+                sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => {
+                    if let Some(n) = &mut spec.window_name {
+                        normalize_in_place(n);
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &mut SqlObjectName) -> ControlFlow<Error> {
+        brk(self.relation(relation))
+    }
+
+    fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
+        match f {
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                // 括弧で囲んだ結合の `USING` の列も正規化する。
+                normalize_join_columns(table_with_joins);
+                normalize_alias(alias);
+            }
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::UNNEST { alias, .. } => normalize_alias(alias),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
+        if let Expr::Function(f) = e {
+            // `CURRENT_DATABASE()` などは、文の開始時のセッションの値に置き換える。
+            if let Some(parts) = normalize_name(&f.name)
+                && let [name] = parts.as_slice()
+                && matches!(&f.args, sqlparser::ast::FunctionArguments::None)
+                    | matches!(&f.args, sqlparser::ast::FunctionArguments::List(l) if l.args.is_empty())
+                && let Some((_, value)) = self.binder.context.iter().find(|(n, _)| n == name)
+            {
+                *e = match value {
+                    Some(v) => Expr::value(sqlparser::ast::Value::SingleQuotedString(v.clone())),
+                    None => Expr::value(sqlparser::ast::Value::Null),
+                };
+                return ControlFlow::Continue(());
+            }
+            if let Some(over) = &mut f.over {
+                normalize_window_type(over);
+            }
+        }
+        match e {
+            Expr::Identifier(i) => normalize_in_place(i),
+            Expr::CompoundIdentifier(parts) => {
+                for p in parts {
+                    normalize_in_place(p);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Error> {
+        match s {
+            Statement::Insert(i) => {
+                for c in &mut i.columns {
+                    normalize_object_name(c);
+                }
+            }
+            Statement::Update(u) => {
+                for a in &mut u.assignments {
+                    match &mut a.target {
+                        AssignmentTarget::ColumnName(n) => normalize_object_name(n),
+                        AssignmentTarget::Tuple(ns) => {
+                            for n in ns {
+                                normalize_object_name(n);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}

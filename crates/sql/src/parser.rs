@@ -1,0 +1,1403 @@
+//! 管理系の文の手書きパーサ（仕様書 §9「手書き」、文法は docs/spec/sql-grammar.md）。
+//!
+//! 文から `contracts` の [`Command`] を直接作る。式やSELECTの本体は原文を切り出し、
+//! sqlparserで構文を確かめてから持たせる。段階0で実行しない文（段階1A以降）は
+//! `FEATURE_NOT_SUPPORTED` を返す。
+
+use shirokuma_contracts::command::{
+    AddOrDrop, ColumnDef, Command, Container, CreateMode, CurrentGrants, GrantOn, Grantee, Name,
+    ObjectType, PolicyArg, PolicyType, Privileges, ShowGrants, ShowIn, ShowKind, WarehouseOptions,
+};
+use shirokuma_core::error::{Error, ErrorCode, Result};
+use shirokuma_core::ident::Ident;
+
+use crate::lexer::{Kind, Token, tokenize};
+use crate::query;
+
+/// 手書きパーサで扱う文の先頭の語。
+pub const ADMIN_KEYWORDS: &[&str] = &[
+    "USE", "CREATE", "ALTER", "DROP", "UNDROP", "GRANT", "REVOKE", "SHOW", "DESCRIBE", "DESC",
+    "TRUNCATE", "BEGIN", "START", "COMMIT", "ROLLBACK", "COPY", "LIST", "LS", "REMOVE", "RM",
+    "PUT", "GET",
+];
+
+fn syntax(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::SyntaxError, message)
+}
+
+fn unsupported(what: &str, stage: &str) -> Error {
+    Error::new(
+        ErrorCode::FeatureNotSupported,
+        format!("{what} is not supported yet (planned for stage {stage})."),
+    )
+}
+
+/// 管理系の文を1つパースする。
+pub fn parse_command(sql: &str) -> Result<Command> {
+    let tokens = tokenize(sql)?;
+    let mut p = Parser {
+        sql,
+        tokens,
+        pos: 0,
+    };
+    let cmd = p.statement()?;
+    p.finish()?;
+    Ok(cmd)
+}
+
+struct Parser<'a> {
+    sql: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+/// 種類の語（単数形と複数形）。
+const KINDS: &[(&[&str], &[&str], ObjectType)] = &[
+    (&["WAREHOUSE"], &["WAREHOUSES"], ObjectType::Warehouse),
+    (&["DATABASE"], &["DATABASES"], ObjectType::Database),
+    (&["SCHEMA"], &["SCHEMAS"], ObjectType::Schema),
+    (&["TABLE"], &["TABLES"], ObjectType::Table),
+    (&["VIEW"], &["VIEWS"], ObjectType::View),
+    (&["ROLE"], &["ROLES"], ObjectType::Role),
+    (&["USER"], &["USERS"], ObjectType::User),
+    (
+        &["MASKING", "POLICY"],
+        &["MASKING", "POLICIES"],
+        ObjectType::MaskingPolicy,
+    ),
+    (
+        &["ROW", "ACCESS", "POLICY"],
+        &["ROW", "ACCESS", "POLICIES"],
+        ObjectType::RowAccessPolicy,
+    ),
+    (&["STAGE"], &["STAGES"], ObjectType::Stage),
+    (
+        &["FILE", "FORMAT"],
+        &["FILE", "FORMATS"],
+        ObjectType::FileFormat,
+    ),
+    (&["SEQUENCE"], &["SEQUENCES"], ObjectType::Sequence),
+    (&["FUNCTION"], &["FUNCTIONS"], ObjectType::Function),
+    (&["TAG"], &["TAGS"], ObjectType::Tag),
+    (&["STREAM"], &["STREAMS"], ObjectType::Stream),
+    (&["TASK"], &["TASKS"], ObjectType::Task),
+    (
+        &["RESOURCE", "MONITOR"],
+        &["RESOURCE", "MONITORS"],
+        ObjectType::ResourceMonitor,
+    ),
+];
+
+impl<'a> Parser<'a> {
+    // ---- 基本の操作 ----
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&Token> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn peek_word(&self, kw: &str) -> bool {
+        self.peek().is_some_and(|t| t.is_word(kw))
+    }
+
+    fn peek_words(&self, kws: &[&str]) -> bool {
+        kws.iter()
+            .enumerate()
+            .all(|(i, kw)| self.peek_at(i).is_some_and(|t| t.is_word(kw)))
+    }
+
+    fn eat_word(&mut self, kw: &str) -> bool {
+        if self.peek_word(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_words(&mut self, kws: &[&str]) -> bool {
+        if self.peek_words(kws) {
+            self.pos += kws.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, kw: &str) -> Result<()> {
+        if self.eat_word(kw) {
+            Ok(())
+        } else {
+            Err(self.unexpected(kw))
+        }
+    }
+
+    fn expect_words(&mut self, kws: &[&str]) -> Result<()> {
+        for kw in kws {
+            self.expect_word(kw)?;
+        }
+        Ok(())
+    }
+
+    fn peek_symbol(&self, s: &str) -> bool {
+        self.peek().is_some_and(|t| t.is_symbol(s))
+    }
+
+    fn eat_symbol(&mut self, s: &str) -> bool {
+        if self.peek_symbol(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_symbol(&mut self, s: &str) -> Result<()> {
+        if self.eat_symbol(s) {
+            Ok(())
+        } else {
+            Err(self.unexpected(s))
+        }
+    }
+
+    fn unexpected(&self, expected: &str) -> Error {
+        match self.peek() {
+            Some(t) => syntax(format!(
+                "syntax error at position {}: expected {expected}, found '{}'",
+                t.start + 1,
+                &self.sql[t.start..t.end]
+            )),
+            None => syntax(format!(
+                "syntax error: expected {expected}, found end of statement"
+            )),
+        }
+    }
+
+    /// 文の終わり（末尾の `;` は1つまで）。
+    fn finish(&mut self) -> Result<()> {
+        self.eat_symbol(";");
+        if self.peek().is_some() {
+            return Err(self.unexpected("end of statement"));
+        }
+        Ok(())
+    }
+
+    fn at_end(&self) -> bool {
+        match self.peek() {
+            None => true,
+            Some(t) => t.is_symbol(";") && self.peek_at(1).is_none(),
+        }
+    }
+
+    /// 識別子（正規化済み）。
+    fn ident(&mut self) -> Result<String> {
+        let t = self
+            .peek()
+            .cloned()
+            .ok_or_else(|| self.unexpected("identifier"))?;
+        let v = match &t.kind {
+            Kind::Word(w) => Ident::unquoted(w)?.as_str().to_string(),
+            Kind::Quoted(q) => Ident::quoted(q, false)?.as_str().to_string(),
+            _ => return Err(self.unexpected("identifier")),
+        };
+        self.pos += 1;
+        Ok(v)
+    }
+
+    /// 1〜3個の部分の名前。
+    fn name(&mut self) -> Result<Name> {
+        let mut parts = vec![self.ident()?];
+        while self.peek_symbol(".") {
+            self.pos += 1;
+            parts.push(self.ident()?);
+        }
+        if parts.len() > 3 {
+            return Err(syntax("a name has one to three parts"));
+        }
+        Ok(Name(parts))
+    }
+
+    /// アカウント直下のオブジェクトの名前（1個の部分）。
+    fn simple_name(&mut self) -> Result<String> {
+        let n = self.name()?;
+        if n.0.len() != 1 {
+            return Err(syntax(format!("'{}' must be a simple name", n.0.join("."))));
+        }
+        Ok(n.0.into_iter().next().unwrap_or_default())
+    }
+
+    fn string(&mut self) -> Result<String> {
+        match self.peek().map(|t| t.kind.clone()) {
+            Some(Kind::Str(s)) => {
+                self.pos += 1;
+                Ok(s)
+            }
+            _ => Err(self.unexpected("string literal")),
+        }
+    }
+
+    fn integer(&mut self) -> Result<i64> {
+        match self.peek().map(|t| t.kind.clone()) {
+            Some(Kind::Number(n)) => {
+                self.pos += 1;
+                n.parse::<i64>()
+                    .map_err(|_| syntax(format!("'{n}' is not an integer")))
+            }
+            _ => Err(self.unexpected("integer")),
+        }
+    }
+
+    fn boolean(&mut self) -> Result<bool> {
+        if self.eat_word("TRUE") {
+            Ok(true)
+        } else if self.eat_word("FALSE") {
+            Ok(false)
+        } else {
+            Err(self.unexpected("TRUE or FALSE"))
+        }
+    }
+
+    /// `= value` の `=`（Snowflakeでは省略できる箇所がある）。
+    fn equals(&mut self) {
+        self.eat_symbol("=");
+    }
+
+    /// `COMMENT = 'text'`。
+    fn comment_clause(&mut self) -> Result<Option<String>> {
+        if self.eat_word("COMMENT") {
+            self.equals();
+            Ok(Some(self.string()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// 単数形の種類の語。
+    fn kind(&mut self) -> Option<ObjectType> {
+        for (singular, _, kind) in KINDS {
+            if self.eat_words(singular) {
+                return Some(*kind);
+            }
+        }
+        None
+    }
+
+    /// 複数形の種類の語。
+    fn kind_plural(&mut self) -> Option<ObjectType> {
+        for (_, plural, kind) in KINDS {
+            if self.eat_words(plural) {
+                return Some(*kind);
+            }
+        }
+        None
+    }
+
+    fn expect_kind(&mut self) -> Result<ObjectType> {
+        self.kind().ok_or_else(|| self.unexpected("object type"))
+    }
+
+    /// 原文の `from` 番目のトークンから文の終わり（末尾の `;` を除く）まで。
+    fn rest_from(&mut self, from: usize) -> Result<String> {
+        let mut end = self.tokens.len();
+        if end > from && self.tokens[end - 1].is_symbol(";") {
+            end -= 1;
+        }
+        if end <= from {
+            return Err(syntax("syntax error: unexpected end of statement"));
+        }
+        let text = self.sql[self.tokens[from].start..self.tokens[end - 1].end].to_string();
+        self.pos = end;
+        Ok(text)
+    }
+
+    /// `CREATE` の後の `OR REPLACE`。
+    fn or_replace(&mut self) -> bool {
+        self.eat_words(&["OR", "REPLACE"])
+    }
+
+    /// 種類の語の後の `IF NOT EXISTS` と、`OR REPLACE` を合わせた作成の方法。
+    fn create_mode(&mut self, or_replace: bool) -> Result<CreateMode> {
+        let if_not_exists = self.eat_words(&["IF", "NOT", "EXISTS"]);
+        match (or_replace, if_not_exists) {
+            (true, true) => Err(syntax(
+                "OR REPLACE and IF NOT EXISTS cannot be used together",
+            )),
+            (true, false) => Ok(CreateMode::OrReplace),
+            (false, true) => Ok(CreateMode::IfNotExists),
+            (false, false) => Ok(CreateMode::Create),
+        }
+    }
+
+    // ---- 文 ----
+
+    fn statement(&mut self) -> Result<Command> {
+        let Some(first) = self.peek().cloned() else {
+            return Err(syntax("empty statement"));
+        };
+        let Kind::Word(w) = &first.kind else {
+            return Err(self.unexpected("statement"));
+        };
+        self.pos += 1;
+        match w.to_ascii_uppercase().as_str() {
+            "USE" => self.use_stmt(),
+            "CREATE" => self.create(),
+            "ALTER" => self.alter(),
+            "DROP" => self.drop_stmt(),
+            "UNDROP" => Err(unsupported("UNDROP", "1B")),
+            "GRANT" => self.grant(),
+            "REVOKE" => self.revoke(),
+            "SHOW" => self.show(),
+            "DESCRIBE" | "DESC" => self.describe(),
+            "TRUNCATE" => self.truncate(),
+            "BEGIN" => {
+                // BEGIN [TRANSACTION | WORK] [NAME n]
+                let _ = self.eat_word("TRANSACTION") || self.eat_word("WORK");
+                if self.eat_word("NAME") {
+                    self.ident()?;
+                }
+                Ok(Command::Begin)
+            }
+            "START" => {
+                self.expect_word("TRANSACTION")?;
+                if self.eat_word("NAME") {
+                    self.ident()?;
+                }
+                Ok(Command::Begin)
+            }
+            "COMMIT" => {
+                self.eat_word("WORK");
+                Ok(Command::Commit)
+            }
+            "ROLLBACK" => {
+                self.eat_word("WORK");
+                Ok(Command::Rollback)
+            }
+            "COPY" => Err(unsupported("COPY INTO", "1B")),
+            "LIST" | "LS" | "REMOVE" | "RM" | "PUT" | "GET" => {
+                Err(unsupported(&w.to_ascii_uppercase(), "1B"))
+            }
+            _ => Err(self.unexpected("statement")),
+        }
+    }
+
+    fn use_stmt(&mut self) -> Result<Command> {
+        if self.eat_word("ROLE") {
+            return Ok(Command::UseRole {
+                name: self.simple_name()?,
+            });
+        }
+        if self.eat_words(&["SECONDARY", "ROLES"]) {
+            return Err(unsupported("USE SECONDARY ROLES", "1A"));
+        }
+        if self.eat_word("WAREHOUSE") {
+            return Ok(Command::UseWarehouse {
+                name: self.simple_name()?,
+            });
+        }
+        if self.eat_word("SCHEMA") {
+            let name = self.name()?;
+            if name.0.len() > 2 {
+                return Err(syntax("a schema name has one or two parts"));
+            }
+            return Ok(Command::UseSchema { name });
+        }
+        // USE [DATABASE] d、USE d.s（スキーマ）
+        let explicit_db = self.eat_word("DATABASE");
+        let name = self.name()?;
+        match (explicit_db, name.0.len()) {
+            (_, 1) => Ok(Command::UseDatabase {
+                name: name.0.into_iter().next().unwrap_or_default(),
+            }),
+            (false, 2) => Ok(Command::UseSchema { name }),
+            _ => Err(syntax("invalid name in USE")),
+        }
+    }
+
+    fn create(&mut self) -> Result<Command> {
+        let or_replace = self.or_replace();
+        let secure = self.eat_word("SECURE");
+        if self.eat_words(&["TEMPORARY"]) || self.eat_words(&["TEMP"]) || self.eat_word("TRANSIENT")
+        {
+            return Err(unsupported("TEMPORARY and TRANSIENT objects", "2"));
+        }
+        if self.eat_word("VIEW") {
+            return self.create_view(or_replace, secure);
+        }
+        if secure {
+            if self.peek_word("FUNCTION") {
+                return Err(unsupported("CREATE FUNCTION", "1B"));
+            }
+            return Err(self.unexpected("VIEW"));
+        }
+        if self.eat_words(&["MATERIALIZED", "VIEW"]) {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Materialized views are not supported.",
+            ));
+        }
+        let Some(kind) = self.kind() else {
+            return Err(self.unexpected("object type"));
+        };
+        match kind {
+            ObjectType::Role => {
+                let mode = self.create_mode(or_replace)?;
+                let name = self.simple_name()?;
+                let comment = self.comment_clause()?;
+                Ok(Command::CreateRole {
+                    mode,
+                    name,
+                    comment,
+                })
+            }
+            ObjectType::Warehouse => {
+                let mode = self.create_mode(or_replace)?;
+                let name = self.simple_name()?;
+                let options = self.warehouse_options()?;
+                Ok(Command::CreateWarehouse {
+                    mode,
+                    name,
+                    options,
+                })
+            }
+            ObjectType::Database => {
+                let mode = self.create_mode(or_replace)?;
+                let name = self.simple_name()?;
+                if self.peek_word("CLONE") {
+                    return Err(unsupported("CREATE DATABASE ... CLONE", "1B"));
+                }
+                let (retention, comment) = self.retention_and_comment()?;
+                Ok(Command::CreateDatabase {
+                    mode,
+                    name,
+                    data_retention_time_in_days: retention,
+                    comment,
+                })
+            }
+            ObjectType::Schema => {
+                let mode = self.create_mode(or_replace)?;
+                let name = self.name()?;
+                if name.0.len() > 2 {
+                    return Err(syntax("a schema name has one or two parts"));
+                }
+                if self.peek_word("CLONE") {
+                    return Err(unsupported("CREATE SCHEMA ... CLONE", "1B"));
+                }
+                let managed_access = self.eat_words(&["WITH", "MANAGED", "ACCESS"]);
+                let (retention, comment) = self.retention_and_comment()?;
+                Ok(Command::CreateSchema {
+                    mode,
+                    name,
+                    managed_access,
+                    data_retention_time_in_days: retention,
+                    comment,
+                })
+            }
+            ObjectType::Table => self.create_table(or_replace),
+            ObjectType::MaskingPolicy => self.create_policy(PolicyType::Masking, or_replace),
+            ObjectType::RowAccessPolicy => self.create_policy(PolicyType::RowAccess, or_replace),
+            ObjectType::User => Err(unsupported("CREATE USER", "1A")),
+            ObjectType::Stage
+            | ObjectType::FileFormat
+            | ObjectType::Sequence
+            | ObjectType::Function => {
+                Err(unsupported(&format!("CREATE {}", kind_keyword(kind)), "1B"))
+            }
+            ObjectType::Tag
+            | ObjectType::Stream
+            | ObjectType::Task
+            | ObjectType::ResourceMonitor => {
+                Err(unsupported(&format!("CREATE {}", kind_keyword(kind)), "2"))
+            }
+            ObjectType::View => Err(self.unexpected("object type")),
+        }
+    }
+
+    /// `DATA_RETENTION_TIME_IN_DAYS = n`、`COMMENT = '...'`（順不同）。
+    fn retention_and_comment(&mut self) -> Result<(Option<i64>, Option<String>)> {
+        let mut retention = None;
+        let mut comment = None;
+        loop {
+            if self.eat_word("DATA_RETENTION_TIME_IN_DAYS") {
+                self.equals();
+                retention = Some(self.integer()?);
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        Ok((retention, comment))
+    }
+
+    fn warehouse_options(&mut self) -> Result<WarehouseOptions> {
+        let mut o = WarehouseOptions::default();
+        self.eat_word("WITH");
+        loop {
+            self.eat_symbol(",");
+            if self.eat_word("WAREHOUSE_SIZE") {
+                self.equals();
+                let size = match self.peek().map(|t| t.kind.clone()) {
+                    Some(Kind::Str(s)) | Some(Kind::Word(s)) => {
+                        self.pos += 1;
+                        s
+                    }
+                    _ => return Err(self.unexpected("warehouse size")),
+                };
+                o.size = Some(size.to_ascii_uppercase());
+            } else if self.eat_word("AUTO_SUSPEND") {
+                self.equals();
+                o.auto_suspend = Some(if self.eat_word("NULL") {
+                    None
+                } else {
+                    let n = self.integer()?;
+                    Some(u32::try_from(n).map_err(|_| {
+                        Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "AUTO_SUSPEND must be a non-negative integer.",
+                        )
+                    })?)
+                });
+            } else if self.eat_word("AUTO_RESUME") {
+                self.equals();
+                o.auto_resume = Some(self.boolean()?);
+            } else if self.eat_word("INITIALLY_SUSPENDED") {
+                self.equals();
+                o.initially_suspended = Some(self.boolean()?);
+            } else if self.eat_word("MAX_CONCURRENCY_LEVEL") {
+                self.equals();
+                let n = self.integer()?;
+                o.max_concurrency_level = Some(u32::try_from(n).map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "MAX_CONCURRENCY_LEVEL must be a positive integer.",
+                    )
+                })?);
+            } else if self.peek_word("COMMENT") {
+                o.comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        Ok(o)
+    }
+
+    fn create_table(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        if self.peek_word("AS") {
+            return Err(unsupported("CREATE TABLE ... AS SELECT", "1A"));
+        }
+        if self.peek_word("LIKE") {
+            return Err(unsupported("CREATE TABLE ... LIKE", "1A"));
+        }
+        if self.peek_word("CLONE") {
+            return Err(unsupported("CREATE TABLE ... CLONE", "1B"));
+        }
+        self.expect_symbol("(")?;
+        let mut columns = Vec::new();
+        loop {
+            if self.table_constraint()? {
+                // 表の制約は情報としてだけ受け付ける（強制しない。仕様書 §9.6）。
+            } else {
+                columns.push(self.column_def()?);
+            }
+            if self.eat_symbol(",") {
+                continue;
+            }
+            self.expect_symbol(")")?;
+            break;
+        }
+        if columns.is_empty() {
+            return Err(syntax("a table needs at least one column"));
+        }
+        let mut comment = None;
+        loop {
+            if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else if self.peek_words(&["CLUSTER", "BY"]) {
+                return Err(unsupported("CLUSTER BY", "2"));
+            } else if self.peek_word("DATA_RETENTION_TIME_IN_DAYS") {
+                return Err(unsupported("DATA_RETENTION_TIME_IN_DAYS on tables", "1B"));
+            } else {
+                break;
+            }
+        }
+        Ok(Command::CreateTable {
+            mode,
+            name,
+            columns,
+            comment,
+        })
+    }
+
+    /// 表の制約（`[CONSTRAINT n] PRIMARY KEY (...)` など）なら読み飛ばして `true`。
+    fn table_constraint(&mut self) -> Result<bool> {
+        let start = self.pos;
+        if self.eat_word("CONSTRAINT") {
+            self.ident()?;
+        }
+        if self.eat_words(&["PRIMARY", "KEY"])
+            || self.eat_word("UNIQUE")
+            || self.eat_words(&["FOREIGN", "KEY"])
+        {
+            self.skip_to_list_end()?;
+            return Ok(true);
+        }
+        self.pos = start;
+        Ok(false)
+    }
+
+    /// 括弧の深さ0の `,` か `)` の手前まで進む。
+    fn skip_to_list_end(&mut self) -> Result<()> {
+        let mut depth = 0usize;
+        while let Some(t) = self.peek() {
+            if t.is_symbol("(") {
+                depth += 1;
+            } else if t.is_symbol(")") {
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+            } else if t.is_symbol(",") && depth == 0 {
+                return Ok(());
+            }
+            self.pos += 1;
+        }
+        Err(syntax("syntax error: unexpected end of statement"))
+    }
+
+    /// 型の名前（例: `NUMBER(10,2)`、`DOUBLE PRECISION`、`TIMESTAMP_NTZ(9)`）。大文字にする。
+    fn data_type(&mut self) -> Result<String> {
+        let mut out = match self.peek().map(|t| t.kind.clone()) {
+            Some(Kind::Word(w)) => {
+                self.pos += 1;
+                w.to_ascii_uppercase()
+            }
+            _ => return Err(self.unexpected("data type")),
+        };
+        for second in ["PRECISION", "VARYING"] {
+            if self.eat_word(second) {
+                out.push(' ');
+                out.push_str(second);
+            }
+        }
+        if self.eat_symbol("(") {
+            out.push('(');
+            let mut first = true;
+            loop {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                match self.peek().map(|t| t.kind.clone()) {
+                    Some(Kind::Number(n)) => {
+                        self.pos += 1;
+                        out.push_str(&n);
+                    }
+                    _ => return Err(self.unexpected("type argument")),
+                }
+                if self.eat_symbol(",") {
+                    continue;
+                }
+                self.expect_symbol(")")?;
+                break;
+            }
+            out.push(')');
+        }
+        Ok(out)
+    }
+
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.ident()?;
+        let data_type = self.data_type()?;
+        let mut nullable = true;
+        let mut default = None;
+        let mut comment = None;
+        loop {
+            if self.eat_words(&["NOT", "NULL"]) {
+                nullable = false;
+            } else if self.eat_word("NULL") {
+                nullable = true;
+            } else if self.eat_word("DEFAULT") {
+                default = Some(self.column_default()?);
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else if self.eat_words(&["PRIMARY", "KEY"]) || self.eat_word("UNIQUE") {
+                // 情報としてだけ受け付ける（強制しない）。
+            } else if self.peek_word("REFERENCES") {
+                self.pos += 1;
+                self.name()?;
+                if self.peek_symbol("(") {
+                    self.pos += 1;
+                    self.skip_to_list_end()?;
+                    self.expect_symbol(")")?;
+                }
+            } else if self.peek_word("COLLATE") {
+                return Err(unsupported("COLLATE", "2"));
+            } else if self.peek_word("AUTOINCREMENT") || self.peek_word("IDENTITY") {
+                return Err(unsupported("AUTOINCREMENT and IDENTITY", "1B"));
+            } else if self.peek_words(&["WITH", "MASKING"])
+                || self.peek_words(&["MASKING", "POLICY"])
+            {
+                return Err(unsupported(
+                    "column masking policies in CREATE TABLE (use ALTER TABLE)",
+                    "1A",
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(ColumnDef {
+            name,
+            data_type,
+            nullable,
+            default,
+            comment,
+        })
+    }
+
+    /// 列の既定値の式。深さ0の `,`・`)`・制約の語の手前までを切り出し、sqlparserで確かめる。
+    fn column_default(&mut self) -> Result<String> {
+        let start = self.pos;
+        let mut depth = 0usize;
+        while let Some(t) = self.peek() {
+            if self.pos > start && depth == 0 {
+                let stop = t.is_symbol(",")
+                    || t.is_symbol(")")
+                    || ["NOT", "NULL", "COMMENT", "PRIMARY", "UNIQUE", "REFERENCES"]
+                        .iter()
+                        .any(|kw| t.is_word(kw));
+                if stop {
+                    break;
+                }
+            }
+            if t.is_symbol("(") {
+                depth += 1;
+            } else if t.is_symbol(")") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.unexpected("default expression"));
+        }
+        let text = &self.sql[self.tokens[start].start..self.tokens[self.pos - 1].end];
+        query::check_expr(text)?;
+        Ok(text.to_string())
+    }
+
+    fn create_view(&mut self, or_replace: bool, secure: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        let mut columns = Vec::new();
+        if self.eat_symbol("(") {
+            loop {
+                columns.push(self.ident()?);
+                if self.peek_word("COMMENT") {
+                    return Err(unsupported("column comments on views", "1A"));
+                }
+                if self.eat_symbol(",") {
+                    continue;
+                }
+                self.expect_symbol(")")?;
+                break;
+            }
+        }
+        let mut comment = None;
+        loop {
+            if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else if self.peek_words(&["COPY", "GRANTS"]) {
+                return Err(unsupported("COPY GRANTS", "1B"));
+            } else {
+                break;
+            }
+        }
+        self.expect_word("AS")?;
+        let start = self.pos;
+        let text = self.rest_from(start)?;
+        query::check_query(&text)?;
+        Ok(Command::CreateView {
+            mode,
+            secure,
+            name,
+            columns,
+            query: text,
+            comment,
+        })
+    }
+
+    /// `AS (arg type, ...) RETURNS type -> body [COMMENT = '...']`。
+    fn create_policy(&mut self, policy_type: PolicyType, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        self.expect_word("AS")?;
+        self.expect_symbol("(")?;
+        let mut args = Vec::new();
+        if !self.peek_symbol(")") {
+            loop {
+                let arg = self.ident()?;
+                let data_type = self.data_type()?;
+                args.push(PolicyArg {
+                    name: arg,
+                    data_type,
+                });
+                if self.eat_symbol(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_symbol(")")?;
+        if args.is_empty() {
+            return Err(syntax("a policy needs at least one argument"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = args.iter().find(|a| !seen.insert(a.name.clone())) {
+            return Err(syntax(format!("duplicate argument name '{}'", dup.name)));
+        }
+        self.expect_word("RETURNS")?;
+        let return_type = self.data_type()?;
+        if policy_type == PolicyType::RowAccess && return_type != "BOOLEAN" {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "A row access policy must return BOOLEAN.",
+            ));
+        }
+        self.expect_symbol("->")?;
+        let (body, comment) = self.policy_body()?;
+        Ok(Command::CreatePolicy {
+            policy_type,
+            mode,
+            name,
+            args,
+            return_type,
+            body,
+            comment,
+        })
+    }
+
+    /// ポリシーの本体の式。深さ0の `COMMENT =` があれば、その手前までを本体にする。
+    fn policy_body(&mut self) -> Result<(String, Option<String>)> {
+        let start = self.pos;
+        let mut depth = 0usize;
+        let mut end = self.tokens.len();
+        if end > start && self.tokens[end - 1].is_symbol(";") {
+            end -= 1;
+        }
+        let mut body_end = end;
+        let mut i = start;
+        while i < end {
+            let t = &self.tokens[i];
+            if t.is_symbol("(") {
+                depth += 1;
+            } else if t.is_symbol(")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0
+                && i > start
+                && t.is_word("COMMENT")
+                && self.tokens.get(i + 1).is_some_and(|n| n.is_symbol("="))
+            {
+                body_end = i;
+                break;
+            }
+            i += 1;
+        }
+        if body_end <= start {
+            return Err(self.unexpected("policy body"));
+        }
+        let body = self.sql[self.tokens[start].start..self.tokens[body_end - 1].end].to_string();
+        query::check_expr(&body)?;
+        self.pos = body_end;
+        let comment = self.comment_clause()?;
+        Ok((body, comment))
+    }
+
+    fn alter(&mut self) -> Result<Command> {
+        let Some(kind) = self.kind() else {
+            if self.peek_word("SESSION") || self.peek_word("ACCOUNT") {
+                return Err(unsupported(
+                    &format!(
+                        "ALTER {}",
+                        self.sql[self.tokens[self.pos].start..self.tokens[self.pos].end]
+                            .to_ascii_uppercase()
+                    ),
+                    "1A",
+                ));
+            }
+            return Err(self.unexpected("object type"));
+        };
+        match kind {
+            ObjectType::MaskingPolicy | ObjectType::RowAccessPolicy => {
+                let policy_type = if kind == ObjectType::MaskingPolicy {
+                    PolicyType::Masking
+                } else {
+                    PolicyType::RowAccess
+                };
+                let name = self.name()?;
+                if !self.eat_words(&["SET", "BODY"]) {
+                    return Err(unsupported(
+                        &format!("this form of ALTER {}", kind_keyword(kind)),
+                        "1A",
+                    ));
+                }
+                self.expect_symbol("->")?;
+                let start = self.pos;
+                let body = self.rest_from(start)?;
+                query::check_expr(&body)?;
+                Ok(Command::AlterPolicyBody {
+                    policy_type,
+                    name,
+                    body,
+                })
+            }
+            ObjectType::Table | ObjectType::View => {
+                let target = self.name()?;
+                if self.eat_word("ADD") {
+                    self.expect_words(&["ROW", "ACCESS", "POLICY"])?;
+                    let policy = self.name()?;
+                    self.expect_word("ON")?;
+                    let columns = self.ident_list()?;
+                    return Ok(Command::AlterRowAccess {
+                        action: AddOrDrop::Add,
+                        object_type: kind,
+                        target,
+                        policy,
+                        columns,
+                    });
+                }
+                if self.peek_words(&["DROP", "ROW", "ACCESS", "POLICY"]) {
+                    self.pos += 4;
+                    let policy = self.name()?;
+                    return Ok(Command::AlterRowAccess {
+                        action: AddOrDrop::Drop,
+                        object_type: kind,
+                        target,
+                        policy,
+                        columns: Vec::new(),
+                    });
+                }
+                if kind == ObjectType::Table && (self.eat_word("MODIFY") || self.eat_word("ALTER"))
+                {
+                    self.eat_word("COLUMN");
+                    let column = self.ident()?;
+                    if self.eat_words(&["SET", "MASKING", "POLICY"]) {
+                        let policy = self.name()?;
+                        let using = if self.eat_word("USING") {
+                            self.ident_list()?
+                        } else {
+                            Vec::new()
+                        };
+                        let force = self.eat_word("FORCE");
+                        return Ok(Command::AlterColumnMasking {
+                            table: target,
+                            column,
+                            policy: Some(policy),
+                            using,
+                            force,
+                        });
+                    }
+                    if self.eat_words(&["UNSET", "MASKING", "POLICY"]) {
+                        return Ok(Command::AlterColumnMasking {
+                            table: target,
+                            column,
+                            policy: None,
+                            using: Vec::new(),
+                            force: false,
+                        });
+                    }
+                    return Err(unsupported(
+                        "this form of ALTER TABLE ... ALTER COLUMN",
+                        "1A",
+                    ));
+                }
+                Err(unsupported(
+                    &format!("this form of ALTER {}", kind_keyword(kind)),
+                    "1A",
+                ))
+            }
+            _ => Err(unsupported(&format!("ALTER {}", kind_keyword(kind)), "1A")),
+        }
+    }
+
+    /// `(a, b, ...)`。
+    fn ident_list(&mut self) -> Result<Vec<String>> {
+        self.expect_symbol("(")?;
+        let mut out = Vec::new();
+        loop {
+            out.push(self.ident()?);
+            if self.eat_symbol(",") {
+                continue;
+            }
+            self.expect_symbol(")")?;
+            break;
+        }
+        Ok(out)
+    }
+
+    fn drop_stmt(&mut self) -> Result<Command> {
+        let kind = self.expect_kind()?;
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.name()?;
+        match kind {
+            ObjectType::Role
+            | ObjectType::Warehouse
+            | ObjectType::Database
+            | ObjectType::Schema
+            | ObjectType::Table
+            | ObjectType::View
+            | ObjectType::MaskingPolicy
+            | ObjectType::RowAccessPolicy => {}
+            ObjectType::User => return Err(unsupported("DROP USER", "1A")),
+            other => {
+                return Err(unsupported(&format!("DROP {}", kind_keyword(other)), "1B"));
+            }
+        }
+        // CASCADE・RESTRICT は受け付けて無視する（依存の扱いはコアの規則に従う）。
+        let _ = self.eat_word("CASCADE") || self.eat_word("RESTRICT");
+        Ok(Command::Drop {
+            object_type: kind,
+            if_exists,
+            name,
+        })
+    }
+
+    /// 権限の並び（`ON` の手前まで）。
+    fn privileges(&mut self) -> Result<Privileges> {
+        if self.eat_word("ALL") {
+            self.eat_word("PRIVILEGES");
+            return Ok(Privileges::All);
+        }
+        let mut list = Vec::new();
+        loop {
+            let mut words: Vec<String> = Vec::new();
+            while let Some(t) = self.peek() {
+                if t.is_word("ON") || t.is_symbol(",") {
+                    break;
+                }
+                match &t.kind {
+                    Kind::Word(w) => words.push(w.to_ascii_uppercase()),
+                    _ => return Err(self.unexpected("privilege")),
+                }
+                self.pos += 1;
+            }
+            if words.is_empty() {
+                return Err(self.unexpected("privilege"));
+            }
+            list.push(words.join(" "));
+            if self.eat_symbol(",") {
+                continue;
+            }
+            break;
+        }
+        Ok(Privileges::List(list))
+    }
+
+    /// `IN DATABASE d` か `IN SCHEMA s`。
+    fn container(&mut self) -> Result<Container> {
+        self.expect_word("IN")?;
+        if self.eat_word("DATABASE") {
+            Ok(Container::Database(Name::simple(self.simple_name()?)))
+        } else if self.eat_word("SCHEMA") {
+            let n = self.name()?;
+            if n.0.len() > 2 {
+                return Err(syntax("a schema name has one or two parts"));
+            }
+            Ok(Container::Schema(n))
+        } else {
+            Err(self.unexpected("DATABASE or SCHEMA"))
+        }
+    }
+
+    /// `ON` の後の対象。
+    fn grant_on(&mut self, allow_bulk: bool) -> Result<GrantOn> {
+        if self.eat_word("ACCOUNT") {
+            return Ok(GrantOn::Account);
+        }
+        if allow_bulk && (self.peek_word("ALL") || self.peek_word("FUTURE")) {
+            let future = self.eat_word("FUTURE");
+            if !future {
+                self.pos += 1;
+            }
+            let object_type = self
+                .kind_plural()
+                .ok_or_else(|| self.unexpected("object type (plural)"))?;
+            let container = self.container()?;
+            return Ok(if future {
+                GrantOn::Future {
+                    object_type,
+                    container,
+                }
+            } else {
+                GrantOn::All {
+                    object_type,
+                    container,
+                }
+            });
+        }
+        let object_type = self.expect_kind()?;
+        if object_type == ObjectType::Function {
+            return Err(unsupported("privileges on functions", "1B"));
+        }
+        let name = self.name()?;
+        Ok(GrantOn::Object { object_type, name })
+    }
+
+    /// `TO|FROM [ROLE] r`（ロール以外は未対応）。
+    fn role_grantee(&mut self) -> Result<String> {
+        if self.peek_words(&["DATABASE", "ROLE"]) {
+            return Err(unsupported("database roles", "2"));
+        }
+        if self.peek_word("SHARE") {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Shares are not supported.",
+            ));
+        }
+        self.eat_word("ROLE");
+        self.simple_name()
+    }
+
+    fn grantee(&mut self) -> Result<Grantee> {
+        if self.eat_word("USER") {
+            Ok(Grantee::User(self.simple_name()?))
+        } else {
+            self.expect_word("ROLE")?;
+            Ok(Grantee::Role(self.simple_name()?))
+        }
+    }
+
+    fn grant(&mut self) -> Result<Command> {
+        if self.eat_word("ROLE") {
+            let role = self.simple_name()?;
+            self.expect_word("TO")?;
+            let to = self.grantee()?;
+            return Ok(Command::GrantRole { role, to });
+        }
+        if self.peek_words(&["DATABASE", "ROLE"]) {
+            return Err(unsupported("database roles", "2"));
+        }
+        if self.eat_word("OWNERSHIP") {
+            self.expect_word("ON")?;
+            let on = self.grant_on(true)?;
+            if matches!(on, GrantOn::Account | GrantOn::Future { .. }) {
+                return Err(syntax(
+                    "OWNERSHIP can be granted on an object or ON ALL ... IN",
+                ));
+            }
+            self.expect_word("TO")?;
+            let to = self.role_grantee()?;
+            let current_grants = if self.eat_words(&["COPY", "CURRENT", "GRANTS"]) {
+                Some(CurrentGrants::Copy)
+            } else if self.eat_words(&["REVOKE", "CURRENT", "GRANTS"]) {
+                Some(CurrentGrants::Revoke)
+            } else {
+                None
+            };
+            return Ok(Command::GrantOwnership {
+                on,
+                to,
+                current_grants,
+            });
+        }
+        let privileges = self.privileges()?;
+        self.expect_word("ON")?;
+        let on = self.grant_on(true)?;
+        self.expect_word("TO")?;
+        let to = self.role_grantee()?;
+        let with_grant_option = self.eat_words(&["WITH", "GRANT", "OPTION"]);
+        Ok(Command::Grant {
+            privileges,
+            on,
+            to,
+            with_grant_option,
+        })
+    }
+
+    fn revoke(&mut self) -> Result<Command> {
+        if self.eat_word("ROLE") {
+            let role = self.simple_name()?;
+            self.expect_word("FROM")?;
+            let from = self.grantee()?;
+            return Ok(Command::RevokeRole { role, from });
+        }
+        if self.peek_words(&["DATABASE", "ROLE"]) {
+            return Err(unsupported("database roles", "2"));
+        }
+        let grant_option_for = self.eat_words(&["GRANT", "OPTION", "FOR"]);
+        let privileges = self.privileges()?;
+        self.expect_word("ON")?;
+        let on = self.grant_on(true)?;
+        if matches!(on, GrantOn::All { .. }) {
+            return Err(unsupported("REVOKE ... ON ALL", "1A"));
+        }
+        self.expect_word("FROM")?;
+        let from = self.role_grantee()?;
+        let cascade = if self.eat_word("CASCADE") {
+            true
+        } else {
+            self.eat_word("RESTRICT");
+            false
+        };
+        Ok(Command::Revoke {
+            grant_option_for,
+            privileges,
+            on,
+            from,
+            cascade,
+        })
+    }
+
+    fn show(&mut self) -> Result<Command> {
+        if self.eat_word("TERSE") {
+            return Err(unsupported("SHOW TERSE", "1B"));
+        }
+        if self.eat_word("GRANTS") {
+            let target = if self.eat_word("ON") {
+                let on = self.grant_on(false)?;
+                ShowGrants::On(on)
+            } else if self.eat_word("TO") {
+                if self.eat_word("ROLE") {
+                    ShowGrants::ToRole(self.simple_name()?)
+                } else if self.eat_word("USER") {
+                    ShowGrants::ToUser(self.simple_name()?)
+                } else {
+                    return Err(self.unexpected("ROLE or USER"));
+                }
+            } else if self.eat_words(&["OF", "ROLE"]) {
+                ShowGrants::OfRole(self.simple_name()?)
+            } else {
+                ShowGrants::Current
+            };
+            return Ok(Command::ShowGrants { target });
+        }
+        if self.eat_words(&["FUTURE", "GRANTS"]) {
+            let container = self.container()?;
+            return Ok(Command::ShowGrants {
+                target: ShowGrants::Future(container),
+            });
+        }
+        let kind = if self.eat_word("WAREHOUSES") {
+            ShowKind::Warehouses
+        } else if self.eat_word("DATABASES") {
+            ShowKind::Databases
+        } else if self.eat_word("SCHEMAS") {
+            ShowKind::Schemas
+        } else if self.eat_word("TABLES") {
+            ShowKind::Tables
+        } else if self.eat_word("VIEWS") {
+            ShowKind::Views
+        } else if self.eat_word("COLUMNS") {
+            ShowKind::Columns
+        } else if self.eat_words(&["MASKING", "POLICIES"]) {
+            ShowKind::MaskingPolicies
+        } else if self.eat_words(&["ROW", "ACCESS", "POLICIES"]) {
+            ShowKind::RowAccessPolicies
+        } else {
+            let what = self
+                .peek()
+                .map(|t| self.sql[t.start..t.end].to_ascii_uppercase())
+                .unwrap_or_default();
+            return Err(unsupported(&format!("SHOW {what}"), "1A"));
+        };
+        if self.peek_word("HISTORY") {
+            return Err(unsupported("SHOW ... HISTORY", "1B"));
+        }
+        let like = if self.eat_word("LIKE") {
+            Some(self.string()?)
+        } else {
+            None
+        };
+        let scope = if self.eat_word("IN") {
+            self.show_in(kind)?
+        } else {
+            ShowIn::Current
+        };
+        if !self.at_end() {
+            if self.peek_word("STARTS") || self.peek_word("LIMIT") {
+                return Err(unsupported("SHOW ... STARTS WITH and LIMIT", "1A"));
+            }
+            return Err(self.unexpected("end of statement"));
+        }
+        Ok(Command::Show { kind, like, scope })
+    }
+
+    /// `IN ACCOUNT | DATABASE [d] | SCHEMA [s] | TABLE t | VIEW v`。名前を省いた場合は現在のものを使う
+    /// （空の [`Name`]）。
+    fn show_in(&mut self, kind: ShowKind) -> Result<ShowIn> {
+        if self.eat_word("ACCOUNT") {
+            return Ok(ShowIn::Account);
+        }
+        if self.eat_word("DATABASE") {
+            let name = if self.at_end() {
+                Name(Vec::new())
+            } else {
+                Name::simple(self.simple_name()?)
+            };
+            return Ok(ShowIn::Database(name));
+        }
+        if self.eat_word("SCHEMA") {
+            let name = if self.at_end() {
+                Name(Vec::new())
+            } else {
+                self.name()?
+            };
+            return Ok(ShowIn::Schema(name));
+        }
+        if kind == ShowKind::Columns {
+            if self.eat_word("TABLE") {
+                return Ok(ShowIn::Table(self.name()?));
+            }
+            if self.eat_word("VIEW") {
+                return Ok(ShowIn::View(self.name()?));
+            }
+        }
+        Err(self.unexpected("ACCOUNT, DATABASE or SCHEMA"))
+    }
+
+    fn describe(&mut self) -> Result<Command> {
+        let object_type = self.expect_kind()?;
+        match object_type {
+            ObjectType::Warehouse
+            | ObjectType::Database
+            | ObjectType::Schema
+            | ObjectType::Table
+            | ObjectType::View
+            | ObjectType::MaskingPolicy
+            | ObjectType::RowAccessPolicy => {}
+            ObjectType::User => return Err(unsupported("DESCRIBE USER", "1A")),
+            other => {
+                return Err(unsupported(
+                    &format!("DESCRIBE {}", kind_keyword(other)),
+                    "1B",
+                ));
+            }
+        }
+        let name = self.name()?;
+        if object_type == ObjectType::Table && self.eat_word("TYPE") {
+            self.equals();
+            if !self.eat_word("COLUMNS") {
+                return Err(unsupported("DESCRIBE TABLE ... TYPE = STAGE", "1B"));
+            }
+        }
+        Ok(Command::Describe { object_type, name })
+    }
+
+    fn truncate(&mut self) -> Result<Command> {
+        self.eat_word("TABLE");
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.name()?;
+        Ok(Command::Truncate { if_exists, name })
+    }
+}
+
+/// 種類のSQLの語。
+pub fn kind_keyword(kind: ObjectType) -> &'static str {
+    crate::names::object_kind(kind).keyword()
+}
