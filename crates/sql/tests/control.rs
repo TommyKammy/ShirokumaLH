@@ -390,7 +390,10 @@ fn views_are_bound_with_the_owner_rights() {
     assert_eq!(outer.name, "SALES.RAW.EAST_IDS");
     assert!(outer.secure);
     assert!(!outer.visible);
-    assert_eq!(outer.sql, r#"SELECT "ID" FROM "SALES"."RAW"."EAST""#);
+    assert_eq!(
+        outer.sql,
+        r#"SELECT "ID" AS "IDENT" FROM "SALES"."RAW"."EAST""#
+    );
     let inner = &outer.views[0];
     assert_eq!(
         inner.sql,
@@ -486,4 +489,52 @@ fn cyclic_policy_mappings_are_rejected() {
     let pol = req.bindings[0].policies.as_ref().unwrap();
     assert_eq!(pol.mapping[0].name, "SALES.RAW.B");
     assert!(pol.mapping[0].policies.is_none());
+}
+
+#[test]
+fn review_fixes_for_views_ctes_and_masking() {
+    let mut fx = Fx::new();
+    fx.setup();
+    // 宣言した列の名前を、実行する定義の出力の名前にする。
+    fx.rows("CREATE VIEW renamed (ident, area) AS SELECT id, region FROM orders");
+    let req = fx.request("SELECT ident, area FROM renamed");
+    assert_eq!(
+        req.views[0].sql,
+        r#"SELECT "ID" AS "IDENT", "REGION" AS "AREA" FROM "SALES"."RAW"."ORDERS""#
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW starred (a, b, c, d) AS SELECT * FROM orders"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW short (a) AS SELECT id, region FROM orders"),
+        ErrorCode::SyntaxError
+    );
+    // 入れ子のクエリのCTEは、そのクエリの外では見えない。
+    let req = fx.request(
+        "SELECT * FROM (WITH orders AS (SELECT 1 AS id) SELECT * FROM orders) AS x CROSS JOIN orders",
+    );
+    assert_eq!(
+        req.sql,
+        r#"SELECT * FROM (WITH "ORDERS" AS (SELECT 1 AS "ID") SELECT * FROM "ORDERS") AS "X" CROSS JOIN "SALES"."RAW"."ORDERS""#
+    );
+    assert_eq!(req.bindings.len(), 1);
+    // `USING` の先頭はマスクする列。コアに渡す列は1回だけ含む。
+    fx.all(
+        "CREATE MASKING POLICY by_region AS (val VARCHAR, r VARCHAR) RETURNS VARCHAR -> CASE WHEN r = 'east' THEN val ELSE '***' END;
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY by_region USING (email, region)",
+    );
+    let req = fx.request("SELECT email FROM orders");
+    let mask = &req.bindings[0].policies.as_ref().unwrap().masks[0];
+    let args: Vec<_> = mask
+        .args
+        .iter()
+        .map(|a| (a.name.as_str(), a.column.as_str()))
+        .collect();
+    assert_eq!(args, [("VAL", "EMAIL"), ("R", "REGION")]);
+    fx.rows("ALTER TABLE orders MODIFY COLUMN email UNSET MASKING POLICY");
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY by_region USING (region, email)"),
+        ErrorCode::InvalidParameterValue
+    );
 }

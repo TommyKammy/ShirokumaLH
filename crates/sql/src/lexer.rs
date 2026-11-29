@@ -173,7 +173,8 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
             });
             continue;
         }
-        if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+        let first_char = sql[i..].chars().next().unwrap_or(' ');
+        if c.is_ascii_alphabetic() || c == b'_' || (c >= 0x80 && first_char.is_alphanumeric()) {
             while i < bytes.len() {
                 let ch = sql[i..].chars().next().unwrap_or(' ');
                 if ch.is_alphanumeric() || ch == '_' || ch == '$' {

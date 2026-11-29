@@ -549,4 +549,15 @@ fn one_statement_per_request() {
     assert_eq!(err("-- only a comment"), ErrorCode::SyntaxError);
     assert_eq!(err("SELEC 1"), ErrorCode::SyntaxError);
     assert_eq!(err("USE ROLE 'x'"), ErrorCode::SyntaxError);
+    // 識別子に使えない文字（英数字でないUnicodeの文字）は止まらずに拒否する。
+    assert_eq!(err("USE ROLE \u{1F600}"), ErrorCode::SyntaxError);
+    assert_eq!(err("SELECT \u{1F600}"), ErrorCode::SyntaxError);
+    // 引用符なしの識別子はASCIIだけ（仕様書 §3.4）。引用符付きなら使える。
+    assert_eq!(err("USE ROLE ロール"), ErrorCode::SyntaxError);
+    assert_eq!(
+        command("USE ROLE \"ロール\""),
+        Command::UseRole {
+            name: "ロール".into()
+        }
+    );
 }

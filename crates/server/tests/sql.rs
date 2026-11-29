@@ -230,6 +230,11 @@ async fn stage0_statements_over_http() {
     let r = c.sql("SHOW TABLES").await;
     assert_eq!(r.route.as_deref(), Some("control"));
     assert_eq!(r.texts("name"), [Some("ORDERS".into())]);
+    // 宣言した列の名前でビューを読める。
+    c.sql("CREATE VIEW renamed (ident, area) AS SELECT id, region FROM orders")
+        .await;
+    let r = c.sql("SELECT area FROM renamed WHERE ident = 2").await;
+    assert_eq!(r.texts("AREA"), [Some("west".into())]);
     let r = c.sql("DESCRIBE TABLE orders").await;
     assert_eq!(
         r.texts("name"),

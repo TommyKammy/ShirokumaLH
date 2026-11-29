@@ -113,11 +113,19 @@ pub fn like(pattern: &str, text: &str) -> bool {
 pub fn referenced_relations<V: Visit>(node: &V) -> Vec<Vec<String>> {
     struct C {
         ctes: BTreeSet<String>,
+        scopes: Vec<BTreeSet<String>>,
         out: Vec<Vec<String>>,
     }
     impl Visitor for C {
         type Break = ();
+        fn post_visit_query(&mut self, _q: &Query) -> ControlFlow<()> {
+            if let Some(outer) = self.scopes.pop() {
+                self.ctes = outer;
+            }
+            ControlFlow::Continue(())
+        }
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.scopes.push(self.ctes.clone());
             if let Some(with) = &q.with {
                 for cte in &with.cte_tables {
                     self.ctes
@@ -138,6 +146,7 @@ pub fn referenced_relations<V: Visit>(node: &V) -> Vec<Vec<String>> {
     }
     let mut c = C {
         ctes: BTreeSet::new(),
+        scopes: Vec::new(),
         out: Vec::new(),
     };
     let _ = node.visit(&mut c);
@@ -351,13 +360,23 @@ impl Control<'_> {
                 let vctx = self.object_context(ObjectKind::View, &target)?;
                 let stmt = query::parse_statement(text)?;
                 let referenced = self.resolve_references(&p, vctx, &stmt)?;
+                if !columns.is_empty() {
+                    // 列の数と形を作成時に確かめる。
+                    rename_projection(stmt.clone(), columns)?;
+                }
                 let cols = self.view_columns(&stmt, columns, &referenced)?;
+                // 列の名前を宣言した場合は、定義の射影に別名として書き込み、実行する定義の出力の名前を合わせる。
+                let definition = if columns.is_empty() {
+                    text.clone()
+                } else {
+                    rename_projection(stmt, columns)?.to_string()
+                };
                 let mut new = NewObject::new(
                     ObjectKind::View,
                     target,
                     Detail::View {
                         secure: *secure,
-                        definition: text.clone(),
+                        definition,
                         columns: cols,
                         referenced,
                     },
@@ -430,7 +449,18 @@ impl Control<'_> {
                 let column = ident(column)?;
                 match policy {
                     Some(policy) => {
-                        let using = using.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
+                        // `USING` の先頭はマスクする列そのもの（Snowflakeと同じ）。コアには追加の列だけを渡す。
+                        let extra = match using.split_first() {
+                            None => &[][..],
+                            Some((first, rest)) if ident(first)? == column => rest,
+                            Some(_) => {
+                                return Err(Error::new(
+                                    ErrorCode::InvalidParameterValue,
+                                    "The first column in USING must be the masked column.",
+                                ));
+                            }
+                        };
+                        let using = extra.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
                         self.catalog.set_masking_policy(
                             &p,
                             ctx,
@@ -1384,6 +1414,58 @@ impl Control<'_> {
             }
         }
     }
+}
+
+/// ビューの宣言した列の名前を、定義の（最も左の）SELECTの射影に別名として書き込む。
+fn rename_projection(
+    mut stmt: sqlparser::ast::Statement,
+    columns: &[String],
+) -> Result<sqlparser::ast::Statement> {
+    let sqlparser::ast::Statement::Query(q) = &mut stmt else {
+        return Err(Error::new(ErrorCode::SyntaxError, "a query is expected"));
+    };
+    let mut body = q.body.as_mut();
+    let select = loop {
+        match body {
+            SetExpr::Select(s) => break s,
+            SetExpr::SetOperation { left, .. } => body = left.as_mut(),
+            SetExpr::Query(inner) => body = inner.body.as_mut(),
+            _ => {
+                return Err(unsupported(
+                    "Column lists are supported only for views defined by SELECT.",
+                ));
+            }
+        }
+    };
+    if select.projection.iter().any(|i| {
+        !matches!(
+            i,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+        )
+    }) {
+        return Err(unsupported(
+            "Column lists with * in a view are not supported yet.",
+        ));
+    }
+    if select.projection.len() != columns.len() {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            "SQL compilation error: the number of view columns does not match the query",
+        ));
+    }
+    for (item, name) in select.projection.iter_mut().zip(columns) {
+        let alias = sqlparser::ast::Ident::with_quote('"', name);
+        let expr = match std::mem::replace(item, SelectItem::Wildcard(Default::default())) {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+            _ => {
+                return Err(unsupported(
+                    "Column lists with * in a view are not supported yet.",
+                ));
+            }
+        };
+        *item = SelectItem::ExprWithAlias { expr, alias };
+    }
+    Ok(stmt)
 }
 
 fn no_db() -> Error {

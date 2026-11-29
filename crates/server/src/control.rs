@@ -73,7 +73,9 @@ fn core_err(e: shirokuma_core::Error) -> EngineError {
 /// 制御プレーンの状態。
 pub struct ControlPlane {
     catalog: Mutex<Catalog>,
-    sessions: Mutex<HashMap<String, Session>>,
+    /// セッションごとの非同期のロック。同じセッションの文は1つずつ実行する（I/Oを待つ間に別の文が
+    /// セッションを変えて、古い写しで上書きされないようにする）。
+    sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Session>>>>,
 }
 
 /// 文の結果と、振り分け・必要な能力。
@@ -117,7 +119,9 @@ impl ControlPlane {
         self.catalog.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+    fn sessions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<Session>>>> {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -134,19 +138,16 @@ impl ControlPlane {
             catalog.open_session(id).map_err(core_err)?
         };
         let key = uuid::Uuid::new_v4().to_string();
-        self.sessions().insert(key.clone(), session);
+        self.sessions()
+            .insert(key.clone(), Arc::new(tokio::sync::Mutex::new(session)));
         Ok(key)
     }
 
-    fn session(&self, key: &str) -> Result<Session, EngineError> {
+    fn session(&self, key: &str) -> Result<Arc<tokio::sync::Mutex<Session>>, EngineError> {
         self.sessions()
             .get(key)
             .cloned()
             .ok_or_else(|| EngineError::new(ErrorCode::ObjectNotFound, "Session does not exist."))
-    }
-
-    fn store_session(&self, key: &str, session: Session) {
-        self.sessions().insert(key.to_string(), session);
     }
 
     /// 文を1つ実行する。`allowed` はトークンのスコープ（与えられたら、必要な能力をすべて含むこと）。
@@ -158,10 +159,12 @@ impl ControlPlane {
         allowed: Option<Capabilities>,
     ) -> Result<SqlResult, EngineError> {
         let analysis = parse(sql).map_err(core_err)?;
-        let mut session = self.session(session_key)?;
+        let handle = self.session(session_key)?;
+        let mut guard = handle.lock().await;
+        let session: &mut Session = &mut guard;
         let capabilities = {
             let catalog = self.catalog();
-            let scope = name_scope(&catalog, &session);
+            let scope = name_scope(&catalog, session);
             analysis
                 .capabilities(&CatalogDefinitions { catalog: &catalog }, &scope)
                 .map_err(core_err)?
@@ -188,7 +191,7 @@ impl ControlPlane {
                     let mut ids = UuidIds;
                     let mut c = Control {
                         catalog: &mut catalog,
-                        session: &mut session,
+                        session: &mut *session,
                         now: now(),
                         ids: &mut ids,
                     };
@@ -197,10 +200,9 @@ impl ControlPlane {
                 let rows = match outcome {
                     Outcome::Done(r) => r,
                     Outcome::CreateTable(pending) => {
-                        self.create_table(engine, &mut session, &pending).await?
+                        self.create_table(engine, session, &pending).await?
                     }
                 };
-                self.store_session(session_key, session);
                 to_statement_result(&rows)?
             }
             Route::Warehouse => {
@@ -211,7 +213,7 @@ impl ControlPlane {
                     let catalog = self.catalog();
                     bind(
                         &catalog,
-                        &session,
+                        session,
                         &analysis.statement,
                         write.then(|| op.to_string()),
                     )
