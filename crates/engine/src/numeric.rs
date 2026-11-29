@@ -276,20 +276,16 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             }
             LogicalPlan::Window(datafusion::logical_expr::Window::try_new(exprs, w.input)?)
         }
-        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
+        // 射影は列名を参照されるので、書き換えた式に元の名前を付ける。
+        LogicalPlan::Projection(_) => {
             let input_schema = match plan.inputs().first() {
                 Some(i) => Arc::clone(i.schema()),
                 None => return Ok(Transformed::no(plan)),
             };
-            let is_projection = matches!(plan, LogicalPlan::Projection(_));
             plan.map_expressions(|e| {
                 let original = e.clone();
                 let t = rewrite_division(e, &input_schema)?;
-                if is_projection {
-                    Ok(Transformed::yes(keep_name(&original, t)?))
-                } else {
-                    Ok(t)
-                }
+                Ok(Transformed::yes(keep_name(&original, t)?))
             })?
             .data
         }
@@ -316,7 +312,30 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 })
             }
         }
-        other => other,
+        // それ以外のノード（Filter、Sort、Join の条件、Limit など）も、入力のスキーマに対して式を書き換える。
+        // ノードの種類ごとに漏れが出ないよう、特別な扱いが要るもの（上の4つ）以外は一律に扱う。
+        other => {
+            let inputs = other.inputs();
+            let schema = match inputs.as_slice() {
+                [] => None,
+                [only] => Some(Arc::clone(only.schema())),
+                many => {
+                    let mut merged = (*many[0].schema()).as_ref().clone();
+                    for i in &many[1..] {
+                        merged.merge(i.schema());
+                    }
+                    Some(Arc::new(merged))
+                }
+            };
+            match schema {
+                Some(schema) => {
+                    other
+                        .map_expressions(|e| rewrite_division(e, &schema))?
+                        .data
+                }
+                None => other,
+            }
+        }
     };
     Ok(Transformed::yes(plan.recompute_schema()?))
 }

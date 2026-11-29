@@ -253,3 +253,33 @@ async fn window_aggregates_follow_the_numeric_rules() {
         batches[0].schema().field(0).name()
     );
 }
+
+#[tokio::test]
+async fn sort_join_and_filter_expressions_follow_the_numeric_rules() {
+    // ORDER BY だけにある式のあふれもエラー（折り返した値で並べない）。
+    let err = run("SELECT N FROM T ORDER BY N + 1 LIMIT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    // ORDER BY の除算は decimal: 7/2 = 3.5 と 3 を区別して並べる。
+    let batches = run("SELECT N FROM T WHERE N < 10 ORDER BY N / 2 DESC")
+        .await
+        .unwrap();
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        7
+    );
+    // 結合の条件の式も同じ（あふれはエラー）。
+    let err = run("SELECT A.N FROM T A JOIN T B ON A.N + 1 = B.N")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    // WHERE の除算も decimal: 7 / 2 = 3.5 は 3 ではない。
+    let batches = run("SELECT N FROM T WHERE N / 2 = 3").await.unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}
