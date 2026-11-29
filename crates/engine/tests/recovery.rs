@@ -973,3 +973,74 @@ async fn cleanup_completion_is_recorded_even_if_the_evidence_is_already_gone() {
             .read(|l| l.operation(id).unwrap().needs_evidence_cleanup())
     );
 }
+
+#[tokio::test]
+async fn administrative_reconciliation_finds_a_created_table() {
+    let Some(env) = Env::new(&[("X", "BIGINT")], None).await else {
+        return;
+    };
+    let physical = table_name(ObjectId(fresh_id()));
+    let req = CreateTableRequest {
+        id: op(),
+        principal: "OWNER".into(),
+        object: ObjectId(11),
+        namespace: env.ns.clone(),
+        physical_name: physical.clone(),
+        columns: vec![col("A", "BIGINT")],
+    };
+    let err = env
+        .faulty(FaultPoint::AfterSend)
+        .create_table(&req)
+        .await
+        .unwrap_err();
+    assert!(is_injected_stop(&err));
+    // 管理者の再照合（作成の印で、作ったテーブルを見つける）。
+    let r = env
+        .worker(Faults::default())
+        .reconcile(req.id, &env.ns, &physical)
+        .await
+        .unwrap();
+    assert_eq!(r.state, OperationState::PublishPending);
+    let uuid = env
+        .engine
+        .current_version(&env.ns, &physical)
+        .await
+        .unwrap()
+        .table_uuid;
+    assert_eq!(r.committed[0].table_uuid, uuid);
+}
+
+#[tokio::test]
+async fn adding_a_not_null_column_is_rejected_before_commit() {
+    let Some(env) = Env::new(&[("A", "BIGINT")], None).await else {
+        return;
+    };
+    let mut c = col("B", "BIGINT");
+    c.nullable = false;
+    let req = SchemaChangeRequest {
+        id: op(),
+        principal: "OWNER".into(),
+        namespace: env.ns.clone(),
+        table: env.table.clone(),
+        change: SchemaChange::AddColumn(c),
+    };
+    let before = env
+        .engine
+        .current_version(&env.ns, &env.table)
+        .await
+        .unwrap();
+    let err = env
+        .worker(Faults::default())
+        .change_schema(&req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    assert_eq!(env.state(req.id), Some(OperationState::Failed));
+    assert_eq!(
+        env.engine
+            .current_version(&env.ns, &env.table)
+            .await
+            .unwrap(),
+        before
+    );
+}

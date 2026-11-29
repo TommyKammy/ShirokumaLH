@@ -745,6 +745,12 @@ impl Engine {
                 "the table schema changed after the statement started",
             ));
         }
+        if !column.nullable {
+            // 既存の行に値がないので、NOT NULL の列は（既定値の指定とともに）段階1で扱う。
+            return Err(EngineError::unsupported(
+                "adding a NOT NULL column is not supported yet",
+            ));
+        }
         if schema
             .as_struct()
             .fields()

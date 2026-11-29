@@ -748,23 +748,37 @@ impl Coordinator {
         namespace: &str,
         table: &str,
     ) -> Result<()> {
-        let pending: Vec<u32> = self.store.read(|l| {
+        let pending: Vec<(u32, ChildTarget)> = self.store.read(|l| {
             l.operation(id)
                 .map(|o| {
                     o.children
                         .iter()
                         .filter(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
-                        .map(|c| c.id)
+                        .map(|c| (c.id, c.target.clone()))
                         .collect()
                 })
                 .unwrap_or_default()
         });
-        for child in pending {
+        for (child, target) in pending {
             let evidence = Self::evidence(id, child);
-            let found = self
-                .engine
-                .find_evidence(namespace, table, &evidence)
-                .await?;
+            // 子要求の対象で探し方を分ける: 作るテーブルは物理名と作成の印、既存のテーブルはスナップショットか
+            // プロパティの証跡。
+            let found = match &target {
+                ChildTarget::NewTable {
+                    namespace: ns,
+                    physical_name,
+                    ..
+                } => {
+                    self.engine
+                        .find_created(ns, physical_name, evidence)
+                        .await?
+                }
+                ChildTarget::Table { .. } => {
+                    self.engine
+                        .find_evidence(namespace, table, &evidence)
+                        .await?
+                }
+            };
             let now = self.now();
             match found {
                 Some(v) => {
