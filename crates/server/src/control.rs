@@ -165,14 +165,14 @@ impl ControlPlane {
         let capabilities = {
             let catalog = self.catalog();
             let scope = name_scope(&catalog, session);
-            let roles = catalog
-                .role_set(&catalog.principal(session))
-                .map_err(core_err)?;
+            // 主ロールが取り消された後でも `USE ROLE` で切り替えられるように、ここでは失敗させない
+            // （ロールの集合が作れなければ、保護の境界の内側のエラーはすべて伏せる）。
+            let roles = catalog.role_set(&catalog.principal(session)).ok();
             analysis
                 .capabilities(
                     &CatalogDefinitions {
                         catalog: &catalog,
-                        invoker: Some(roles.all()),
+                        invoker: roles.as_ref().map(|r| r.all()),
                     },
                     &scope,
                 )

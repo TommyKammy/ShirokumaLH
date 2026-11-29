@@ -244,6 +244,18 @@ async fn stage0_statements_over_http() {
         .await;
     assert_eq!(r.texts("D"), [Some("SALES".into())]);
     assert_eq!(r.texts("S"), [Some("RAW".into())]);
+    // 主ロールが取り消されても、`USE ROLE` で別のロールへ切り替えられる。
+    c.sql("CREATE ROLE temp_role").await;
+    c.sql("GRANT ROLE temp_role TO USER admin").await;
+    c.sql("USE ROLE temp_role").await;
+    let other = Client {
+        http: reqwest::Client::new(),
+        base: c.base.clone(),
+        session: Client::new(&c.base).await.session,
+    };
+    other.sql("USE ROLE ACCOUNTADMIN").await;
+    other.sql("REVOKE ROLE temp_role FROM USER admin").await;
+    c.sql("USE ROLE ACCOUNTADMIN").await;
     let r = c.sql("DESCRIBE TABLE orders").await;
     assert_eq!(
         r.texts("name"),

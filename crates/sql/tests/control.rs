@@ -1164,3 +1164,35 @@ fn cycles_through_replaced_views_are_detected() {
     );
     fx.request("SELECT * FROM w");
 }
+
+#[test]
+fn set_operation_types_and_role_switch_after_revoke() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE nt (id NUMBER);
+         CREATE TABLE tt (id VARCHAR);
+         CREATE VIEW mixed AS SELECT id FROM nt UNION ALL SELECT id FROM tt;
+         CREATE VIEW same AS SELECT id FROM nt UNION ALL SELECT id FROM nt;
+         CREATE VIEW mixed_by_name AS SELECT id FROM nt UNION ALL BY NAME SELECT id FROM tt",
+    );
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW mixed"), "type"), ["UNKNOWN"]);
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW same"), "type"), ["NUMBER"]);
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW mixed_by_name"), "type"),
+        ["UNKNOWN"]
+    );
+
+    // 主ロールが取り消されても、別のロールへ切り替えられる。
+    fx.rows("USE ROLE analyst");
+    fx.cat
+        .revoke_role(
+            &shirokuma_core::catalog::Principal::role(ObjectId(2)),
+            &Ident::unquoted("ANALYST").unwrap(),
+            &shirokuma_core::catalog::GranteeName::User(Ident::unquoted("ADMIN").unwrap()),
+        )
+        .unwrap();
+    assert!(fx.cat.role_set(&fx.cat.principal(&fx.session)).is_err());
+    fx.rows("USE ROLE PUBLIC");
+    assert!(fx.cat.role_set(&fx.cat.principal(&fx.session)).is_ok());
+}

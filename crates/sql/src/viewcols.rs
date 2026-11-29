@@ -240,14 +240,20 @@ impl Deriver<'_> {
                             ),
                         ));
                     }
+                    for (l, r) in cols.iter_mut().zip(&right_cols) {
+                        reconcile(l, r);
+                    }
                 } else {
                     for c in right_cols {
-                        if !cols.iter().any(|l| l.name == c.name) {
-                            self.charge(1)?;
-                            cols.push(OutCol {
-                                nullable: true,
-                                ..c
-                            });
+                        match cols.iter_mut().find(|l| l.name == c.name) {
+                            Some(l) => reconcile(l, &c),
+                            None => {
+                                self.charge(1)?;
+                                cols.push(OutCol {
+                                    nullable: true,
+                                    ..c
+                                });
+                            }
                         }
                     }
                 }
@@ -460,6 +466,14 @@ impl Deriver<'_> {
         }
         Ok(out)
     }
+}
+
+/// 集合演算で対応する列の型を合わせる。型が違えば（エンジンが共通の型に強制するので）型は分からないとする。
+fn reconcile(left: &mut OutCol, right: &OutCol) {
+    if left.logical_type != right.logical_type {
+        left.logical_type = UNKNOWN.into();
+    }
+    left.nullable |= right.nullable;
 }
 
 /// オブジェクトの完全な名前の部分（データベース、スキーマ、名前）。
