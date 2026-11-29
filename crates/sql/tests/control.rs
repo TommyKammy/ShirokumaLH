@@ -1196,3 +1196,24 @@ fn set_operation_types_and_role_switch_after_revoke() {
     fx.rows("USE ROLE PUBLIC");
     assert!(fx.cat.role_set(&fx.cat.principal(&fx.session)).is_ok());
 }
+
+#[test]
+fn unresolved_view_columns_are_rejected() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE VIEW good AS SELECT id FROM orders");
+    assert_eq!(
+        fx.err("CREATE OR REPLACE VIEW good AS SELECT missing_column FROM orders"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW bad2 AS SELECT o.missing FROM orders o"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW bad3 AS SELECT nothing"),
+        ErrorCode::ObjectNotFound
+    );
+    // 元のビューは残る。
+    fx.request("SELECT id FROM good");
+}

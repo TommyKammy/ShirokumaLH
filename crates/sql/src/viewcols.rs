@@ -379,38 +379,52 @@ impl Deriver<'_> {
         }
         // 列の型を引く。修飾子（`t`・`s.t`・`d.s.t`）は、項目の修飾子の末尾と比べる（`t.*` と同じ）。
         // 一致する列が複数あって型が違えば、型は分からないとする。
-        let find = |qualifier: &[String], name: &str| -> Option<&OutCol> {
+        // 列を引く。`Err` は見つからない（定義が読めないので公開しない）、`Ok(None)` は複数あって型が違う。
+        let find = |qualifier: &[String], name: &str| -> Result<Option<&OutCol>> {
             let mut hits = from
                 .iter()
                 .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
                 .flat_map(|(_, c)| c.iter())
                 .filter(|c| c.name == name);
-            let first = hits.next()?;
+            let Some(first) = hits.next() else {
+                let shown = qualifier
+                    .iter()
+                    .chain(std::iter::once(&name.to_string()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(".");
+                return Err(Error::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("SQL compilation error: invalid identifier '{shown}'"),
+                ));
+            };
             if hits.any(|c| c.logical_type != first.logical_type || c.nullable != first.nullable) {
-                return None;
+                return Ok(None);
             }
-            Some(first)
+            Ok(Some(first))
         };
-        let typed = |e: &Expr| -> (String, bool) {
+        // 射影の式の型。列をそのまま出す式は列を引き（見つからなければエラー）、それ以外は型が分からない。
+        let typed = |e: &Expr| -> Result<(String, bool)> {
             let col = match e {
-                Expr::Identifier(i) => find(&[], &normalize_ident(i)),
+                Expr::Identifier(i) => find(&[], &normalize_ident(i))?,
                 Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
                     let qualifier: Vec<String> = parts[..parts.len() - 1]
                         .iter()
                         .map(normalize_ident)
                         .collect();
-                    find(&qualifier, &normalize_ident(&parts[parts.len() - 1]))
+                    find(&qualifier, &normalize_ident(&parts[parts.len() - 1]))?
                 }
                 _ => None,
             };
-            col.map(|c| (c.logical_type.clone(), c.nullable))
-                .unwrap_or_else(|| (UNKNOWN.into(), true))
+            Ok(col
+                .map(|c| (c.logical_type.clone(), c.nullable))
+                .unwrap_or_else(|| (UNKNOWN.into(), true)))
         };
         let mut out = Vec::new();
         for item in &s.projection {
             match item {
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    let (t, n) = typed(expr);
+                    let (t, n) = typed(expr)?;
                     out.push(OutCol {
                         name: normalize_ident(alias),
                         logical_type: t,
@@ -425,7 +439,7 @@ impl Deriver<'_> {
                         }
                         other => other.to_string().to_uppercase(),
                     };
-                    let (t, n) = typed(expr);
+                    let (t, n) = typed(expr)?;
                     out.push(OutCol {
                         name,
                         logical_type: t,
