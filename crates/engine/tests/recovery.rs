@@ -884,3 +884,49 @@ async fn a_settled_operation_replays_without_reading_the_catalog() {
         ErrorCode::OperationIdConflict
     );
 }
+
+#[tokio::test]
+async fn an_interrupted_dml_does_not_restart_on_an_unpublished_schema() {
+    let Some(env) = Env::new(
+        &[("ID", "BIGINT"), ("B", "BIGINT")],
+        Some("(1, 10), (2, 20)"),
+    )
+    .await
+    else {
+        return;
+    };
+    // DMLが受付の直後に止まる。
+    let id = op();
+    let req = env.write(id, "UPDATE DB.S.T SET ID = ID + 1");
+    let err = env
+        .faulty(FaultPoint::AfterBegin)
+        .execute(&req)
+        .await
+        .unwrap_err();
+    assert!(is_injected_stop(&err));
+    // 別の操作が列Bを物理的に削除し、公開の前に止まる。
+    let drop = SchemaChangeRequest {
+        id: op(),
+        principal: "OWNER".into(),
+        namespace: env.ns.clone(),
+        table: env.table.clone(),
+        change: SchemaChange::DropColumn("B".into()),
+    };
+    let err = env
+        .faulty(FaultPoint::BeforePublish)
+        .change_schema(&drop)
+        .await
+        .unwrap_err();
+    assert!(is_injected_stop(&err));
+    let before = env.snapshot().await;
+    // 中断したDMLを再送しても、未公開の物理スキーマで書き直さない。
+    let err = env
+        .worker(Faults::default())
+        .execute(&req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CatalogVersionChanged, "{err}");
+    assert_eq!(env.snapshot().await, before);
+    let batches = env.read("SELECT ID, B FROM DB.S.T").await;
+    assert_eq!(ints(&batches, 1), vec![10, 20], "削除した列の値が残る");
+}

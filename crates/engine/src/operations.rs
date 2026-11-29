@@ -496,6 +496,25 @@ impl Coordinator {
             }
             Err(e) => return self.fail(id, epoch, e),
         };
+        // 準備は、公開済みの版の組と同じ物理スキーマで行ったものだけを送る。準備の間（または中断した操作を
+        // 再開するまでの間）に列の変更が物理的に確定して未公開なら、新しい物理スキーマで書き直すと、公開中の
+        // 古い版が要る値（削除した列の値など）を落とすので送らない（仕様書 §3.6.5）。準備の後に確定する列の
+        // 変更は、コミットの要件（current-schema-id）でカタログが拒む。
+        let quarantined = self.store.read(|l| {
+            l.check_writable(&prepared.table_uuid).is_err()
+                || l.published(&prepared.table_uuid)
+                    .is_some_and(|p| p.schema_id != prepared.schema_id)
+        });
+        if quarantined {
+            return self.fail(
+                id,
+                epoch,
+                EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "the table has a schema change that is not published; retry with a new operation ID later",
+                ),
+            );
+        }
         let now = self.now();
         let Some(body) = prepared.body.clone() else {
             let rows = prepared.rows.map(|n| n.to_string());
