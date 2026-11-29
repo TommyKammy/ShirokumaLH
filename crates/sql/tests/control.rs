@@ -1121,3 +1121,30 @@ fn projection_types_use_the_full_qualifier() {
         ["NUMBER"]
     );
 }
+
+#[test]
+fn recursive_view_replacements_and_set_operation_widths() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE VIEW v AS SELECT 1 AS id;
+         CREATE VIEW w AS SELECT * FROM v",
+    );
+    assert_eq!(
+        fx.err("CREATE OR REPLACE VIEW v AS SELECT * FROM v"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        fx.err("CREATE OR REPLACE VIEW v AS SELECT * FROM w"),
+        ErrorCode::SyntaxError
+    );
+    // 元のビューは残る。
+    fx.request("SELECT * FROM w");
+    fx.rows("CREATE OR REPLACE VIEW v AS SELECT 2 AS id");
+    assert_eq!(
+        fx.err("CREATE VIEW bad_union (a) AS SELECT 1 AS a UNION ALL SELECT 2 AS b, 3 AS c"),
+        ErrorCode::SyntaxError
+    );
+    fx.rows("CREATE VIEW ok_union AS SELECT 1 AS a UNION ALL SELECT 2 AS b");
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW ok_union"), "name"), ["A"]);
+}

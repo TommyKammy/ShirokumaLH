@@ -227,9 +227,21 @@ impl Deriver<'_> {
             } => {
                 use sqlparser::ast::SetQuantifier as Q;
                 let mut cols = self.set_expr(left, ctes)?;
-                // `BY NAME` は名前で揃え、右にだけある列も出力する。
-                if matches!(set_quantifier, Q::ByName | Q::AllByName | Q::DistinctByName) {
-                    for c in self.set_expr(right, ctes)? {
+                let right_cols = self.set_expr(right, ctes)?;
+                // `BY NAME` は名前で揃え、右にだけある列も出力する。位置で揃える場合は列の数が同じであること。
+                if !matches!(set_quantifier, Q::ByName | Q::AllByName | Q::DistinctByName) {
+                    if right_cols.len() != cols.len() {
+                        return Err(Error::new(
+                            ErrorCode::SyntaxError,
+                            format!(
+                                "SQL compilation error: the operands of a set operation have different numbers of columns ({} and {})",
+                                cols.len(),
+                                right_cols.len()
+                            ),
+                        ));
+                    }
+                } else {
+                    for c in right_cols {
                         if !cols.iter().any(|l| l.name == c.name) {
                             self.charge(1)?;
                             cols.push(OutCol {

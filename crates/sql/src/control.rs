@@ -384,6 +384,22 @@ impl Control<'_> {
                 let vctx = self.object_context(ObjectKind::View, &target)?;
                 let stmt = query::parse_statement(text)?;
                 let referenced = self.resolve_references(&p, vctx, &stmt)?;
+                // 置き換える前のビューに（ほかのビューを通してでも）依存する定義は、公開すると
+                // 自分自身を参照して読めなくなるので拒否する。
+                if let Some(schema) = vctx.schema
+                    && let Some(existing) =
+                        self.catalog
+                            .lookup(ObjectKind::View, Some(schema), target.name())
+                    && self.depends_on(&referenced, existing)
+                {
+                    return Err(Error::new(
+                        ErrorCode::SyntaxError,
+                        format!(
+                            "SQL compilation error: view {} cannot reference itself",
+                            target.to_sql()
+                        ),
+                    ));
+                }
                 let plan = crate::viewcols::plan_view(self.catalog, &p, vctx, stmt, columns)?;
                 let cols = plan
                     .columns
@@ -989,6 +1005,26 @@ impl Control<'_> {
             ));
         }
         Ok(())
+    }
+
+    /// 参照先（ビューの参照先を順にたどる）に `target` が含まれるか。
+    fn depends_on(&self, referenced: &[ObjectId], target: ObjectId) -> bool {
+        let mut stack: Vec<ObjectId> = referenced.to_vec();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if id == target {
+                return true;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(Detail::View { referenced, .. }) =
+                self.catalog.object(id).map(|o| &o.detail)
+            {
+                stack.extend(referenced.iter().copied());
+            }
+        }
+        false
     }
 
     /// 列にマスキングポリシーが割り当て済みか。
