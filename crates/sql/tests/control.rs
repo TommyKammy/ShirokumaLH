@@ -392,7 +392,7 @@ fn views_are_bound_with_the_owner_rights() {
     assert!(!outer.visible);
     assert_eq!(
         outer.sql,
-        r#"SELECT "ID" AS "IDENT" FROM "SALES"."RAW"."EAST""#
+        r#"SELECT "ID" AS "IDENT" FROM (SELECT "ID" FROM "SALES"."RAW"."EAST") AS "__SHIROKUMA_VIEW""#
     );
     let inner = &outer.views[0];
     assert_eq!(
@@ -500,11 +500,13 @@ fn review_fixes_for_views_ctes_and_masking() {
     let req = fx.request("SELECT ident, area FROM renamed");
     assert_eq!(
         req.views[0].sql,
-        r#"SELECT "ID" AS "IDENT", "REGION" AS "AREA" FROM "SALES"."RAW"."ORDERS""#
+        r#"SELECT "ID" AS "IDENT", "REGION" AS "AREA" FROM (SELECT "ID", "REGION" FROM "SALES"."RAW"."ORDERS") AS "__SHIROKUMA_VIEW""#
     );
+    // 列の名前の宣言は、`*` の定義にも使える。
+    fx.rows("CREATE VIEW starred (a, b, c, d) AS SELECT * FROM orders");
     assert_eq!(
-        fx.err("CREATE VIEW starred (a, b, c, d) AS SELECT * FROM orders"),
-        ErrorCode::FeatureNotSupported
+        texts(&fx.rows("DESCRIBE VIEW starred"), "name"),
+        ["A", "B", "C", "D"]
     );
     assert_eq!(
         fx.err("CREATE VIEW short (a) AS SELECT id, region FROM orders"),
@@ -611,4 +613,45 @@ fn wildcard_options_and_union_views() {
     assert_eq!(texts(&fx.rows("DESCRIBE VIEW u"), "name"), ["ID"]);
     fx.rows("CREATE ROW ACCESS POLICY rp AS (r NUMBER) RETURNS BOOLEAN -> TRUE");
     fx.rows("ALTER VIEW u ADD ROW ACCESS POLICY rp ON (id)");
+}
+
+#[test]
+fn view_columns_follow_the_definition() {
+    let mut fx = Fx::new();
+    fx.setup();
+    // 宣言した列の名前は外側で付け、定義の中の別名への参照を壊さない。
+    fx.rows("CREATE VIEW sorted (renamed) AS SELECT id AS original FROM orders ORDER BY original");
+    let req = fx.request("SELECT renamed FROM sorted");
+    assert_eq!(
+        req.views[0].sql,
+        r#"SELECT "ORIGINAL" AS "RENAMED" FROM (SELECT "ID" AS "ORIGINAL" FROM "SALES"."RAW"."ORDERS" ORDER BY "ORIGINAL") AS "__SHIROKUMA_VIEW""#
+    );
+    // ワイルドカードの修飾を列に反映する。
+    fx.rows(
+        "CREATE VIEW renamed_star AS SELECT * EXCLUDE amount RENAME (email AS mail) FROM orders",
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW renamed_star"), "name"),
+        ["ID", "REGION", "MAIL"]
+    );
+    fx.rows("CREATE ROW ACCESS POLICY rp AS (r VARCHAR) RETURNS BOOLEAN -> TRUE");
+    fx.rows("ALTER VIEW renamed_star ADD ROW ACCESS POLICY rp ON (mail)");
+    // 派生表とCTEの列もたどる。
+    fx.rows("CREATE VIEW derived AS SELECT * FROM (SELECT 1 AS id) AS x");
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW derived"), "name"), ["ID"]);
+    fx.rows("CREATE VIEW with_cte AS WITH c (k) AS (SELECT region FROM orders) SELECT c.* FROM c");
+    let d = fx.rows("DESCRIBE VIEW with_cte");
+    assert_eq!(texts(&d, "name"), ["K"]);
+    assert_eq!(texts(&d, "type"), ["VARCHAR"]);
+    // 名前のない式には、式の文字列を大文字にした名前を付ける。
+    fx.rows("CREATE VIEW counted AS SELECT count(*) FROM orders");
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW counted"), "name"),
+        ["COUNT(*)"]
+    );
+    // 決められない列は公開しない。
+    assert_eq!(
+        fx.err("CREATE VIEW flat AS SELECT * FROM TABLE(FLATTEN(input => 1))"),
+        ErrorCode::FeatureNotSupported
+    );
 }

@@ -9,6 +9,7 @@
 //! | [`control`] | 制御プレーンの文をコアで実行する |
 //! | [`bind`] | ウェアハウスの文の名前を解決し、認可を確定して束縛を作る |
 //! | [`definitions`] | カタログから定義を引く（能力の合成に使う） |
+//! | [`viewcols`] | ビューの出力の列と、実行する定義 |
 //!
 //! wasm（エッジ）とネイティブ（サーバー）の両方でビルドする。I/O・時刻・ID生成は外から渡す。
 
@@ -22,5 +23,6 @@ pub mod lexer;
 pub mod names;
 pub mod parser;
 pub mod query;
+pub mod viewcols;
 
 pub use analyze::{Analysis, Statement, parse};

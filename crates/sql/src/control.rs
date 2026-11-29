@@ -25,9 +25,7 @@ use shirokuma_core::param::{Param, ParamValue, Params};
 use shirokuma_core::privilege::Privilege;
 use shirokuma_core::session::Session;
 use shirokuma_core::warehouse::{self, Warehouse, WarehouseSize};
-use sqlparser::ast::{
-    Expr, ObjectName as SqlObjectName, Query, SelectItem, SetExpr, Visit, Visitor,
-};
+use sqlparser::ast::{ObjectName as SqlObjectName, Query, Visit, Visitor};
 
 use crate::classify::normalize_name;
 use crate::names::{self, ident, object_kind, object_name};
@@ -396,17 +394,21 @@ impl Control<'_> {
                 let vctx = self.object_context(ObjectKind::View, &target)?;
                 let stmt = query::parse_statement(text)?;
                 let referenced = self.resolve_references(&p, vctx, &stmt)?;
-                if !columns.is_empty() {
-                    // 列の数と形を作成時に確かめる。
-                    rename_projection(stmt.clone(), columns)?;
-                }
-                let cols = self.view_columns(&p, vctx, &stmt, columns)?;
-                // 列の名前を宣言した場合は、定義の射影に別名として書き込み、実行する定義の出力の名前を合わせる。
-                let definition = if columns.is_empty() {
-                    text.clone()
-                } else {
-                    rename_projection(stmt, columns)?.to_string()
-                };
+                let plan = crate::viewcols::plan_view(self.catalog, &p, vctx, stmt, columns)?;
+                let cols = plan
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        Ok(Column {
+                            field_id: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                            name: ident(&c.name)?,
+                            logical_type: c.logical_type.clone(),
+                            nullable: c.nullable,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let definition = plan.definition;
                 let mut new = NewObject::new(
                     ObjectKind::View,
                     target,
@@ -847,147 +849,6 @@ impl Control<'_> {
             }
         }
         Ok(out)
-    }
-
-    /// ビューの列（名前を明示したもの、または射影から分かるもの）。
-    fn view_columns(
-        &self,
-        p: &Principal,
-        ctx: NameContext,
-        stmt: &sqlparser::ast::Statement,
-        explicit: &[String],
-    ) -> Result<Vec<Column>> {
-        // 最も外側のSELECTのFROMにあるテーブル・ビュー（別名か名前の最後の部分と、列）。
-        let mut from: Vec<(String, Vec<Column>)> = Vec::new();
-        let leftmost = leftmost_select(stmt);
-        if let Some(select) = leftmost {
-            for t in &select.from {
-                for factor in
-                    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
-                {
-                    let sqlparser::ast::TableFactor::Table { name, alias, .. } = factor else {
-                        continue;
-                    };
-                    let Some(parts) = normalize_name(name) else {
-                        continue;
-                    };
-                    let oname =
-                        ObjectName::new(parts.iter().map(|s| ident(s)).collect::<Result<_>>()?)?;
-                    let id = match self.catalog.resolve(p, ObjectKind::Table, ctx, &oname) {
-                        Ok(id) => id,
-                        Err(_) => match self.catalog.resolve(p, ObjectKind::View, ctx, &oname) {
-                            Ok(id) => id,
-                            Err(_) => continue,
-                        },
-                    };
-                    let qualifier = alias
-                        .as_ref()
-                        .map(|a| crate::classify::normalize_ident(&a.name))
-                        .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
-                    let cols = self
-                        .catalog
-                        .object(id)
-                        .and_then(|o| o.detail.columns())
-                        .map(<[Column]>::to_vec)
-                        .unwrap_or_default();
-                    from.push((qualifier, cols));
-                }
-            }
-        }
-        let source_columns: Vec<&Column> = from.iter().flat_map(|(_, c)| c.iter()).collect();
-        let find = |n: &str| source_columns.iter().find(|c| c.name.as_str() == n);
-        let mut derived: Vec<(String, String, bool)> = Vec::new();
-        if let Some(select) = leftmost {
-            for item in &select.projection {
-                match item {
-                    SelectItem::ExprWithAlias { alias, expr } => {
-                        let n = crate::classify::normalize_ident(alias);
-                        let (t, nullable) = expr_type(expr, &find);
-                        derived.push((n, t, nullable));
-                    }
-                    SelectItem::UnnamedExpr(expr) => {
-                        let n = match expr {
-                            Expr::Identifier(i) => crate::classify::normalize_ident(i),
-                            Expr::CompoundIdentifier(parts) => parts
-                                .last()
-                                .map(crate::classify::normalize_ident)
-                                .unwrap_or_default(),
-                            other => other.to_string().to_ascii_uppercase(),
-                        };
-                        let (t, nullable) = expr_type(expr, &find);
-                        derived.push((n, t, nullable));
-                    }
-                    SelectItem::ExprWithAliases { .. } => {
-                        return Err(unsupported("Multiple aliases in a view are not supported."));
-                    }
-                    SelectItem::QualifiedWildcard(kind, _) => {
-                        // `t.*` は、その別名（または名前）のテーブル・ビューの列だけ。
-                        let qualifier = match kind {
-                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n) => {
-                                normalize_name(n).and_then(|p| p.last().cloned())
-                            }
-                            _ => None,
-                        };
-                        let cols = from
-                            .iter()
-                            .filter(|(q, _)| Some(q) == qualifier.as_ref())
-                            .flat_map(|(_, c)| c.iter());
-                        for c in cols {
-                            derived.push((
-                                c.name.as_str().to_string(),
-                                c.logical_type.clone(),
-                                c.nullable,
-                            ));
-                        }
-                    }
-                    SelectItem::Wildcard(_) => {
-                        for c in &source_columns {
-                            derived.push((
-                                c.name.as_str().to_string(),
-                                c.logical_type.clone(),
-                                c.nullable,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        if !explicit.is_empty() {
-            if !derived.is_empty() && derived.len() != explicit.len() {
-                return Err(Error::new(
-                    ErrorCode::SyntaxError,
-                    "SQL compilation error: the number of view columns does not match the query",
-                ));
-            }
-            return explicit
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let (t, nullable) = derived
-                        .get(i)
-                        .map(|(_, t, nl)| (t.clone(), *nl))
-                        .unwrap_or_else(|| ("UNKNOWN".into(), true));
-                    Ok(Column {
-                        field_id: u32::try_from(i + 1).unwrap_or(u32::MAX),
-                        name: ident(n)?,
-                        logical_type: t,
-                        nullable,
-                    })
-                })
-                .collect();
-        }
-        derived
-            .into_iter()
-            .enumerate()
-            .map(|(i, (n, t, nullable))| {
-                Ok(Column {
-                    field_id: u32::try_from(i + 1).unwrap_or(u32::MAX),
-                    name: ident(&n)?,
-                    logical_type: t,
-                    nullable,
-                })
-            })
-            .collect()
     }
 
     fn grant_row(&self, r: &mut ResultSet, g: &GrantInfo) {
@@ -1503,74 +1364,6 @@ impl Control<'_> {
     }
 }
 
-/// 定義の出力の名前を決める、最も左のSELECT（`UNION` などでは先頭の枝）。
-fn leftmost_select(stmt: &sqlparser::ast::Statement) -> Option<&sqlparser::ast::Select> {
-    let sqlparser::ast::Statement::Query(q) = stmt else {
-        return None;
-    };
-    let mut body = q.body.as_ref();
-    loop {
-        match body {
-            SetExpr::Select(s) => return Some(s),
-            SetExpr::SetOperation { left, .. } => body = left.as_ref(),
-            SetExpr::Query(inner) => body = inner.body.as_ref(),
-            _ => return None,
-        }
-    }
-}
-
-/// ビューの宣言した列の名前を、定義の（最も左の）SELECTの射影に別名として書き込む。
-fn rename_projection(
-    mut stmt: sqlparser::ast::Statement,
-    columns: &[String],
-) -> Result<sqlparser::ast::Statement> {
-    let sqlparser::ast::Statement::Query(q) = &mut stmt else {
-        return Err(Error::new(ErrorCode::SyntaxError, "a query is expected"));
-    };
-    let mut body = q.body.as_mut();
-    let select = loop {
-        match body {
-            SetExpr::Select(s) => break s,
-            SetExpr::SetOperation { left, .. } => body = left.as_mut(),
-            SetExpr::Query(inner) => body = inner.body.as_mut(),
-            _ => {
-                return Err(unsupported(
-                    "Column lists are supported only for views defined by SELECT.",
-                ));
-            }
-        }
-    };
-    if select.projection.iter().any(|i| {
-        !matches!(
-            i,
-            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
-        )
-    }) {
-        return Err(unsupported(
-            "Column lists with * in a view are not supported yet.",
-        ));
-    }
-    if select.projection.len() != columns.len() {
-        return Err(Error::new(
-            ErrorCode::SyntaxError,
-            "SQL compilation error: the number of view columns does not match the query",
-        ));
-    }
-    for (item, name) in select.projection.iter_mut().zip(columns) {
-        let alias = sqlparser::ast::Ident::with_quote('"', name);
-        let expr = match std::mem::replace(item, SelectItem::Wildcard(Default::default())) {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            _ => {
-                return Err(unsupported(
-                    "Column lists with * in a view are not supported yet.",
-                ));
-            }
-        };
-        *item = SelectItem::ExprWithAlias { expr, alias };
-    }
-    Ok(stmt)
-}
-
 fn no_db() -> Error {
     Error::new(
         ErrorCode::NoCurrentDatabase,
@@ -1647,21 +1440,6 @@ fn warehouse_size_name(size: WarehouseSize) -> &'static str {
 
 fn warehouse_state(w: &Warehouse) -> &'static str {
     w.state.name()
-}
-
-/// 射影の式の型（列をそのまま出すものだけ分かる）。
-fn expr_type<'c>(expr: &Expr, find: &impl Fn(&str) -> Option<&'c &'c Column>) -> (String, bool) {
-    let col = match expr {
-        Expr::Identifier(i) => find(&crate::classify::normalize_ident(i)),
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .and_then(|p| find(&crate::classify::normalize_ident(p))),
-        _ => None,
-    };
-    match col {
-        Some(c) => (c.logical_type.clone(), c.nullable),
-        None => ("UNKNOWN".into(), true),
-    }
 }
 
 /// 権限の名前（テストと表示用）。
