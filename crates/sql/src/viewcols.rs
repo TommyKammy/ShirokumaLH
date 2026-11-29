@@ -41,6 +41,9 @@ pub struct ViewPlan {
 
 const UNKNOWN: &str = "UNKNOWN";
 
+/// 1つのビューの定義で導く列の総数の上限（自己結合を重ねて列が指数的に増えるのを防ぐ）。
+const MAX_DERIVED_COLUMNS: usize = 10_000;
+
 fn undetermined(what: &str) -> Error {
     Error::new(
         ErrorCode::FeatureNotSupported,
@@ -68,6 +71,7 @@ pub fn plan_view(
         catalog,
         principal,
         ctx,
+        budget: std::cell::Cell::new(MAX_DERIVED_COLUMNS),
     };
     let cols = d.query(q, &BTreeMap::new())?;
     if declared.is_empty() {
@@ -139,6 +143,8 @@ struct Deriver<'a> {
     catalog: &'a Catalog,
     principal: &'a Principal,
     ctx: NameContext,
+    /// 残りの列の数。列を写す・増やす前に差し引く。
+    budget: std::cell::Cell<usize>,
 }
 
 fn rename_by_alias(cols: &mut [OutCol], alias: &Option<TableAlias>) -> Result<()> {
@@ -159,6 +165,17 @@ fn rename_by_alias(cols: &mut [OutCol], alias: &Option<TableAlias>) -> Result<()
 }
 
 impl Deriver<'_> {
+    fn charge(&self, n: usize) -> Result<()> {
+        let left = self.budget.get();
+        if n > left {
+            return Err(undetermined(&format!(
+                "more than {MAX_DERIVED_COLUMNS} columns are derived"
+            )));
+        }
+        self.budget.set(left - n);
+        Ok(())
+    }
+
     fn query(&self, q: &Query, outer: &Ctes) -> Result<Vec<OutCol>> {
         let mut ctes = outer.clone();
         if let Some(with) = &q.with {
@@ -207,6 +224,7 @@ impl Deriver<'_> {
                 let mut cols = if parts.len() == 1
                     && let Some(c) = ctes.get(&parts[0])
                 {
+                    self.charge(c.len())?;
                     c.clone()
                 } else {
                     let oname =
@@ -262,6 +280,7 @@ impl Deriver<'_> {
         let mut star: Vec<OutCol> = Vec::new();
         for t in &s.from {
             let first = self.relation_columns(&t.relation, ctes)?;
+            self.charge(first.1.len())?;
             star.extend(first.1.iter().cloned());
             from.push(first);
             for j in &t.joins {
@@ -279,6 +298,7 @@ impl Deriver<'_> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                self.charge(right.1.len())?;
                 star.extend(
                     right
                         .1
@@ -337,6 +357,7 @@ impl Deriver<'_> {
                     return Err(undetermined("multiple aliases"));
                 }
                 SelectItem::Wildcard(opts) => {
+                    self.charge(star.len())?;
                     out.extend(apply_options(star.clone(), opts));
                 }
                 SelectItem::QualifiedWildcard(kind, opts) => {
@@ -346,6 +367,12 @@ impl Deriver<'_> {
                     let qualifier = normalize_name(n)
                         .and_then(|p| p.last().cloned())
                         .unwrap_or_default();
+                    self.charge(
+                        from.iter()
+                            .filter(|(q, _)| *q == qualifier)
+                            .map(|(_, c)| c.len())
+                            .sum(),
+                    )?;
                     let cols: Vec<OutCol> = from
                         .iter()
                         .filter(|(q, _)| *q == qualifier)

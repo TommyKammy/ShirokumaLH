@@ -491,12 +491,14 @@ impl Control<'_> {
                         };
                         let using = extra.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
                         let policy = object_name(policy)?;
-                        self.check_policy_arity(
+                        self.check_policy_args(
                             &p,
                             ctx,
                             ObjectKind::MaskingPolicy,
                             &policy,
                             1 + using.len(),
+                            ObjectKind::Table,
+                            &table,
                         )?;
                         if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
                             // `FORCE`: 解除と割り当てを作業用の複製で行い、両方が成功したときだけ反映する
@@ -532,12 +534,14 @@ impl Control<'_> {
                             .iter()
                             .map(|c| ident(c))
                             .collect::<Result<Vec<_>>>()?;
-                        self.check_policy_arity(
+                        self.check_policy_args(
                             &p,
                             ctx,
                             ObjectKind::RowAccessPolicy,
                             &policy,
                             cols.len(),
+                            kind,
+                            &target,
                         )?;
                         self.catalog
                             .add_row_access_policy(&p, ctx, kind, &target, &policy, &cols)?;
@@ -884,28 +888,64 @@ impl Control<'_> {
         Ok(ids)
     }
 
-    /// ポリシーの引数の数と、割り当てる列の数が一致するか（割り当てを公開する前に確かめる）。
-    fn check_policy_arity(
+    /// 割り当てを公開する前に、ポリシーの引数を確かめる（数が列の数と一致し、名前が対象の列と重ならない）。
+    ///
+    /// ポリシーは権限を見ずに名前で引く（認可はコアの割り当ての処理が行う。アカウントの `APPLY` だけで
+    /// ポリシーを名指しできる場合がある）。見つからなければ、コアにエラーを任せる。
+    fn check_policy_args(
         &self,
         p: &Principal,
         ctx: NameContext,
         kind: ObjectKind,
         policy: &ObjectName,
         columns: usize,
+        target_kind: ObjectKind,
+        target: &ObjectName,
     ) -> Result<()> {
-        let id = self.catalog.resolve(p, kind, ctx, policy)?;
-        let detail = self
-            .catalog
-            .object(id)
-            .and_then(|o| o.detail.policy())
-            .ok_or_else(|| Error::internal("not a policy"))?;
-        let args = crate::bind::signature_names(&detail.signature)?.len();
-        if args != columns {
+        let name_of = |id: Option<ObjectId>| {
+            id.and_then(|i| self.catalog.object(i))
+                .map(|o| o.name.as_str().to_string())
+        };
+        let scope = crate::classify::NameScope {
+            database: name_of(ctx.database),
+            schema: name_of(ctx.schema),
+        };
+        let parts: Vec<String> = policy
+            .parts()
+            .iter()
+            .map(|i| i.as_str().to_string())
+            .collect();
+        let Some(detail) =
+            crate::definitions::lookup_in_schema(self.catalog, &scope, &[kind], &parts)
+                .and_then(|id| self.catalog.object(id))
+                .and_then(|o| o.detail.policy())
+        else {
+            return Ok(());
+        };
+        let args = crate::bind::signature_names(&detail.signature)?;
+        if args.len() != columns {
             return Err(Error::new(
                 ErrorCode::InvalidParameterValue,
                 format!(
-                    "Policy {} takes {args} argument(s), but {columns} column(s) were given.",
-                    policy.to_sql()
+                    "Policy {} takes {} argument(s), but {columns} column(s) were given.",
+                    policy.to_sql(),
+                    args.len()
+                ),
+            ));
+        }
+        // エンジンは引数を対象の列と並べて評価するので、同じ名前の列があると読めなくなる。
+        if let Ok(t) = self.catalog.resolve(p, target_kind, ctx, target)
+            && let Some(cols) = self.catalog.object(t).and_then(|o| o.detail.columns())
+            && let Some(dup) = args
+                .iter()
+                .find(|a| cols.iter().any(|c| c.name.as_str() == a.as_str()))
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                format!(
+                    "The argument {dup} of policy {} has the same name as a column of {}; rename the argument.",
+                    policy.to_sql(),
+                    target.to_sql()
                 ),
             ));
         }

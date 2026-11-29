@@ -800,3 +800,47 @@ fn policy_arity_and_binding_budget() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     fx.request("SELECT * FROM l1_0");
 }
+
+#[test]
+fn policy_args_and_view_column_budget() {
+    let mut fx = Fx::new();
+    fx.setup();
+    // 引数名が対象の列と同じなら割り当てない。
+    fx.all(
+        "CREATE ROW ACCESS POLICY same AS (id NUMBER) RETURNS BOOLEAN -> id > 0;
+         CREATE MASKING POLICY msame AS (email VARCHAR) RETURNS VARCHAR -> email",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders ADD ROW ACCESS POLICY same ON (id)"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY msame"),
+        ErrorCode::InvalidParameterValue
+    );
+    // アカウントの APPLY だけでポリシーを名指しできる場合も、引数の検査で止めない。
+    fx.all(
+        "CREATE ROW ACCESS POLICY ok_rap AS (r VARCHAR) RETURNS BOOLEAN -> TRUE;
+         CREATE ROLE owner_role;
+         GRANT ROLE owner_role TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE owner_role;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE owner_role;
+         GRANT APPLY ROW ACCESS POLICY ON ACCOUNT TO ROLE owner_role;
+         GRANT OWNERSHIP ON TABLE orders TO ROLE owner_role COPY CURRENT GRANTS;
+         USE ROLE owner_role;
+         ALTER TABLE orders ADD ROW ACCESS POLICY ok_rap ON (region);
+         USE ROLE ACCOUNTADMIN",
+    );
+    // 自己結合を重ねて列が倍々に増える定義は、上限で止める。
+    let mut sql = String::from("CREATE VIEW blowup AS WITH x0 AS (SELECT 1 AS id)");
+    for i in 1..=30 {
+        sql.push_str(&format!(
+            ", x{i} AS (SELECT a.*, b.* FROM x{p} a CROSS JOIN x{p} b)",
+            p = i - 1
+        ));
+    }
+    sql.push_str(" SELECT * FROM x30");
+    let start = std::time::Instant::now();
+    assert_eq!(fx.err(&sql), ErrorCode::FeatureNotSupported);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
