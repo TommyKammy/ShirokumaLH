@@ -1223,11 +1223,18 @@ impl Coordinator {
             return Err(EngineError::internal("injected cleanup failure"));
         }
         let store = Arc::clone(&self.store);
-        self.engine
+        let removed = self
+            .engine
             .cleanup_evidence(namespace, table, &move |e: &Evidence| {
                 store.read(|l| l.evidence_removable(e.operation))
             })
-            .await
+            .await?;
+        let ops: Vec<OperationId> = removed.iter().map(|e| e.operation).collect();
+        self.store.update(|l| {
+            l.mark_evidence_cleaned(&ops);
+            Ok(())
+        })?;
+        Ok(removed.len())
     }
 }
 

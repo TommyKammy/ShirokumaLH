@@ -123,6 +123,12 @@ pub async fn build_commit(
     let sequence = metadata.last_sequence_number() + 1;
     let schema = metadata.current_schema().clone();
     let spec = metadata.default_partition_spec().as_ref().clone();
+    // 書くデータファイルはパーティションを持たない（段階0の表は分割しない）。分割した表は書き換えない。
+    if !spec.is_unpartitioned() {
+        return Err(EngineError::unsupported(
+            "writing to a partitioned table is not supported yet",
+        ));
+    }
     let location = metadata.location().trim_end_matches('/').to_string();
     let tag = operation_tag(evidence);
     let mut manifest_count = 0usize;
@@ -156,9 +162,21 @@ pub async fn build_commit(
                 manifests.push(mf.clone());
                 continue;
             }
+            // 書き直すマニフェストは、元のマニフェストのパーティションの指定のまま書く（指定を変えた表で、
+            // 既存のファイルのパーティションの値を別の指定の下に置かない）。
+            let source_spec = metadata
+                .partition_spec_by_id(mf.partition_spec_id)
+                .ok_or_else(|| {
+                    EngineError::internal(format!(
+                        "partition spec {} of a manifest is not in the table metadata",
+                        mf.partition_spec_id
+                    ))
+                })?
+                .as_ref()
+                .clone();
             let output = file_io.new_output(manifest_path())?;
             let mut writer =
-                ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), spec.clone())
+                ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), source_spec)
                     .build_v2_data();
             for e in manifest.entries() {
                 if !e.is_alive() {

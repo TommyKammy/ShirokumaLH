@@ -896,13 +896,13 @@ impl Engine {
     }
 
     /// 確定した証跡（`shirokuma.op.*` のテーブルのプロパティ）を消す（仕様書 §3.6.3の掃除）。`removable` が真を
-    /// 返すキーだけを、まとめて1回のメタデータのコミットで消す。掃除は新しい証跡を作らない。消した件数を返す。
+    /// 返すキーだけを、まとめて1回のメタデータのコミットで消す。掃除は新しい証跡を作らない。消した証跡を返す。
     pub async fn cleanup_evidence(
         &self,
         namespace: &str,
         table: &str,
         removable: &dyn Fn(&Evidence) -> bool,
-    ) -> Result<usize> {
+    ) -> Result<Vec<Evidence>> {
         let current = self.load(namespace, table).await?;
         let metadata = current.metadata();
         let keys: Vec<String> = metadata
@@ -912,7 +912,7 @@ impl Engine {
             .cloned()
             .collect();
         if keys.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let requirements = json!([
             { "type": "assert-table-uuid", "uuid": metadata.uuid().to_string() },
@@ -928,7 +928,7 @@ impl Engine {
                 resp.status, resp.body
             )));
         }
-        Ok(keys.len())
+        Ok(keys.iter().filter_map(|k| Evidence::parse_key(k)).collect())
     }
 
     /// テーブルのプロパティのうち、証跡（`shirokuma.op.*`）の件数とバイト数。

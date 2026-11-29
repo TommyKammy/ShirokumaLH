@@ -727,3 +727,31 @@ fn the_original_sender_can_reject_a_child_marked_unknown_by_a_concurrent_retry()
     assert_eq!(l.settle(id, now).unwrap(), OperationState::Failed);
     l.check_writable("t1").unwrap();
 }
+
+#[test]
+fn a_record_whose_evidence_is_not_cleaned_is_kept_until_cleanup() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    l.register_published("t1", published(0, &[(1, "A")]));
+    let id = v7(T0_MS, 1);
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::SchemaChange, Some("t1")), now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let c = l
+        .add_child(id, epoch, spec("t1"), None, Some(published(1, &[])), now)
+        .unwrap();
+    l.claim_send(id, epoch, c, None, now).unwrap();
+    l.record_committed(id, c, version("t1", 1), now).unwrap();
+    l.settle(id, now).unwrap();
+    l.publish(id, now).unwrap();
+    // 掃除がずっと失敗している間は、保持の期間を過ぎても記録を消さない。
+    let later = at_ms(T0_MS + 60 * DAY_MS);
+    assert_eq!(l.purge(later), 0);
+    assert!(l.evidence_removable(id));
+    // 掃除を終えたら、消してよい。
+    l.mark_evidence_cleaned(&[id]);
+    assert_eq!(l.purge(later), 1);
+}

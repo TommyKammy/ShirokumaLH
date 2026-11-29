@@ -207,6 +207,9 @@ pub struct Operation {
     pub lease: Option<Lease>,
     /// 公開する版の組（列の変更とテーブルの作成）。
     pub publish: Option<PublishedVersion>,
+    /// テーブルのプロパティの証跡（`shirokuma.op.*`）の掃除を終えたか。掃除を終えるまで、終端の記録を消さない
+    /// （記録を消すと、残った証跡を確定済みと判定できなくなるため）。
+    pub evidence_cleaned: bool,
 }
 
 impl Operation {
@@ -219,6 +222,16 @@ impl Operation {
 
     pub fn child(&self, child: u32) -> Option<&Child> {
         self.children.iter().find(|c| c.id == child)
+    }
+
+    /// テーブルのプロパティに証跡を残す操作か（確定した列の変更とテーブルの作成）。DMLの証跡はスナップショットの
+    /// summaryにあり、プロパティの掃除の対象ではない。
+    pub fn needs_evidence_cleanup(&self) -> bool {
+        matches!(
+            self.kind,
+            OperationKind::SchemaChange | OperationKind::CreateTable
+        ) && self.state == OperationState::Committed
+            && !self.evidence_cleaned
     }
 
     /// 送信した可能性のある子要求（結果不明を含む）が残っているか。
@@ -436,6 +449,7 @@ impl Ledger {
                 children: Vec::new(),
                 lease: None,
                 publish: None,
+                evidence_cleaned: false,
             },
         );
         Ok(Begun::New { epoch: 0 })
@@ -941,7 +955,8 @@ impl Ledger {
     }
 
     /// 終わった操作の記録を消す（§3.6.7）。IDが新しい操作として受け付けられなくなり（IDの時刻が、受け付ける
-    /// 最古の時刻より古い）、かつ決着から一覧の表示期間が過ぎた記録だけ。消した件数を返す。
+    /// 最古の時刻より古い）、かつ決着から一覧の表示期間が過ぎた記録だけ。テーブルのプロパティの証跡の掃除を
+    /// 終えていない操作の記録は残す。消した件数を返す。
     pub fn purge(&mut self, now: Timestamp) -> usize {
         self.advance(now);
         let window = self.config.list_days * MILLIS_PER_DAY;
@@ -953,9 +968,18 @@ impl Ledger {
             };
             let expired = operation_id_millis(*id).is_some_and(|t| t < oldest);
             let listed = millis(now) - millis(decided) < window;
-            !(expired && !listed)
+            !(expired && !listed && !op.needs_evidence_cleanup())
         });
         before - self.operations.len()
+    }
+
+    /// 証跡の掃除を終えた操作を記録する（その後は、保持の期間が過ぎれば終端の記録を消してよい）。
+    pub fn mark_evidence_cleaned(&mut self, ids: &[OperationId]) {
+        for id in ids {
+            if let Some(op) = self.operations.get_mut(id) {
+                op.evidence_cleaned = true;
+            }
+        }
     }
 
     /// 確定した証跡を消してよいか（§3.6.3の掃除）。確定を永続化した操作の証跡だけ。
