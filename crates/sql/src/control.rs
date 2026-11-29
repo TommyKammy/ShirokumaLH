@@ -491,6 +491,15 @@ impl Control<'_> {
                         };
                         let using = extra.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
                         let policy = object_name(policy)?;
+                        // 割り当ては作業用の複製で行い、コアの認可（ポリシーが見えるか、`APPLY` があるか）を
+                        // 通った後で引数を確かめる。見えないポリシーの引数の数を明かさない。
+                        let mut work = self.catalog.clone();
+                        if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
+                            // `FORCE`: 解除と割り当てを同じ複製で行い、両方が成功したときだけ反映する
+                            // （保護のない時点を作らない）。
+                            work.unset_masking_policy(&p, ctx, &table, &column)?;
+                        }
+                        work.set_masking_policy(&p, ctx, &table, &column, &policy, &using)?;
                         self.check_policy_args(
                             &p,
                             ctx,
@@ -499,17 +508,7 @@ impl Control<'_> {
                             1 + using.len(),
                             (ObjectKind::Table, &table),
                         )?;
-                        if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
-                            // `FORCE`: 解除と割り当てを作業用の複製で行い、両方が成功したときだけ反映する
-                            // （保護のない時点を作らない）。
-                            let mut work = self.catalog.clone();
-                            work.unset_masking_policy(&p, ctx, &table, &column)?;
-                            work.set_masking_policy(&p, ctx, &table, &column, &policy, &using)?;
-                            *self.catalog = work;
-                        } else {
-                            self.catalog
-                                .set_masking_policy(&p, ctx, &table, &column, &policy, &using)?;
-                        }
+                        *self.catalog = work;
                     }
                     None => self
                         .catalog
@@ -533,6 +532,9 @@ impl Control<'_> {
                             .iter()
                             .map(|c| ident(c))
                             .collect::<Result<Vec<_>>>()?;
+                        // 認可を通った後で引数を確かめる（上と同じ）。
+                        let mut work = self.catalog.clone();
+                        work.add_row_access_policy(&p, ctx, kind, &target, &policy, &cols)?;
                         self.check_policy_args(
                             &p,
                             ctx,
@@ -541,8 +543,7 @@ impl Control<'_> {
                             cols.len(),
                             (kind, &target),
                         )?;
-                        self.catalog
-                            .add_row_access_policy(&p, ctx, kind, &target, &policy, &cols)?;
+                        *self.catalog = work;
                     }
                     AddOrDrop::Drop => self
                         .catalog
@@ -888,8 +889,8 @@ impl Control<'_> {
 
     /// 割り当てを公開する前に、ポリシーの引数を確かめる（数が列の数と一致し、名前が対象の列と重ならない）。
     ///
-    /// ポリシーは権限を見ずに名前で引く（認可はコアの割り当ての処理が行う。アカウントの `APPLY` だけで
-    /// ポリシーを名指しできる場合がある）。見つからなければ、コアにエラーを任せる。
+    /// コアの割り当て（認可を含む）が成功した後に呼ぶ。ポリシーは権限を見ずに名前で引く（アカウントの
+    /// `APPLY` だけでポリシーを名指しできる場合がある）。
     fn check_policy_args(
         &self,
         p: &Principal,

@@ -165,8 +165,17 @@ impl ControlPlane {
         let capabilities = {
             let catalog = self.catalog();
             let scope = name_scope(&catalog, session);
+            let roles = catalog
+                .role_set(&catalog.principal(session))
+                .map_err(core_err)?;
             analysis
-                .capabilities(&CatalogDefinitions { catalog: &catalog }, &scope)
+                .capabilities(
+                    &CatalogDefinitions {
+                        catalog: &catalog,
+                        invoker: Some(roles.all()),
+                    },
+                    &scope,
+                )
                 .map_err(core_err)?
         };
         if let Some(allowed) = allowed

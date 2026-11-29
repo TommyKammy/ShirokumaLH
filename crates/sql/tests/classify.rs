@@ -45,6 +45,7 @@ fn def(key: &str, text: &str) -> Definition {
         key: key.into(),
         text: text.into(),
         scope: scope(),
+        redact: false,
     }
 }
 

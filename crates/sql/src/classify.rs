@@ -30,6 +30,8 @@ pub struct Definition {
     pub key: String,
     pub text: String,
     pub scope: NameScope,
+    /// 保護の境界（Secure View・ポリシーの本体）で、実行者が所有者でない。展開の途中のエラーの中身を伏せる。
+    pub redact: bool,
 }
 
 /// 名前で引いた関係（テーブル・ビュー）。
@@ -195,7 +197,11 @@ impl Walker<'_> {
         let saved_ctes = std::mem::take(&mut self.ctes);
         self.stack.push(def.key.clone());
         let outer_caps = std::mem::replace(&mut self.caps, Capabilities::NONE);
-        let r = f(self);
+        let r = match f(self) {
+            // 所有者でない保護の境界の内側のエラーは、中身（関数や参照先の名前）を伏せる（仕様書 §8.5）。
+            Err(e) if def.redact => Err(Error::new(e.code, crate::bind::REDACTED_ERROR)),
+            other => other,
+        };
         let own = std::mem::replace(&mut self.caps, outer_caps);
         self.caps.insert(own);
         if r.is_ok() {

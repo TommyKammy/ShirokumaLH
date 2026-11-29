@@ -3,6 +3,8 @@
 //! 能力の合成は認可と別に行う。見えない定義も、文が実際に評価するものは合成に含める
 //! （広く分類する側に倒す）。名前を引けないものは [`Relation::Unknown`] にし、エラーは束縛に任せる。
 
+use std::collections::BTreeSet;
+
 use shirokuma_core::catalog::{Catalog, Detail};
 use shirokuma_core::id::ObjectId;
 use shirokuma_core::ident::Ident;
@@ -13,6 +15,15 @@ use crate::classify::{Definition, Definitions, NameScope, Relation};
 /// カタログの定義（文の開始時に固定した版を渡す）。
 pub struct CatalogDefinitions<'a> {
     pub catalog: &'a Catalog,
+    /// 実行者の有効なロール。保護の境界の所有者でなければ、展開の途中のエラーを伏せる。
+    /// `None` なら、保護の境界の内側はすべて伏せる。
+    pub invoker: Option<&'a BTreeSet<ObjectId>>,
+}
+
+impl CatalogDefinitions<'_> {
+    fn hidden(&self, owner: ObjectId) -> bool {
+        self.invoker.is_none_or(|roles| !roles.contains(&owner))
+    }
 }
 
 /// オブジェクトの親のデータベースとスキーマの名前（定義の中の名前を補う文脈）。
@@ -54,8 +65,12 @@ pub fn lookup_in_schema(
         .filter(|id| catalog.is_live(*id))
 }
 
-/// テーブルに掛かったポリシーの本体。
-pub fn table_policies(catalog: &Catalog, table: ObjectId) -> Vec<Definition> {
+/// テーブルに掛かったポリシーの本体。`hidden(所有ロール)` が真なら、展開の途中のエラーを伏せる。
+pub fn table_policies(
+    catalog: &Catalog,
+    table: ObjectId,
+    hidden: impl Fn(ObjectId) -> bool,
+) -> Vec<Definition> {
     catalog
         .assignments_on(table)
         .filter_map(|a| {
@@ -65,6 +80,7 @@ pub fn table_policies(catalog: &Catalog, table: ObjectId) -> Vec<Definition> {
                 key: format!("{:x}", a.policy.0),
                 text: detail.body.clone(),
                 scope: scope_of(catalog, a.policy),
+                redact: hidden(policy.owner),
             })
         })
         .collect()
@@ -85,15 +101,18 @@ impl Definitions for CatalogDefinitions<'_> {
         };
         match &o.detail {
             Detail::Table { .. } => Relation::Table {
-                policies: table_policies(self.catalog, id),
+                policies: table_policies(self.catalog, id, |o| self.hidden(o)),
             },
-            Detail::View { definition, .. } => Relation::View {
+            Detail::View {
+                definition, secure, ..
+            } => Relation::View {
                 definition: Definition {
                     key: format!("{:x}", id.0),
                     text: definition.clone(),
                     scope: scope_of(self.catalog, id),
+                    redact: *secure && self.hidden(o.owner),
                 },
-                policies: table_policies(self.catalog, id),
+                policies: table_policies(self.catalog, id, |o| self.hidden(o)),
             },
             _ => Relation::Unknown,
         }
@@ -101,11 +120,13 @@ impl Definitions for CatalogDefinitions<'_> {
 
     fn function(&self, scope: &NameScope, name: &[String]) -> Option<Definition> {
         let id = lookup_in_schema(self.catalog, scope, &[ObjectKind::Function], name)?;
-        match &self.catalog.object(id)?.detail {
-            Detail::Function { body, .. } => Some(Definition {
+        let o = self.catalog.object(id)?;
+        match &o.detail {
+            Detail::Function { body, secure, .. } => Some(Definition {
                 key: format!("{:x}", id.0),
                 text: body.clone(),
                 scope: scope_of(self.catalog, id),
+                redact: *secure && self.hidden(o.owner),
             }),
             _ => None,
         }

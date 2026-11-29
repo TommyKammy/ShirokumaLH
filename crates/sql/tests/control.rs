@@ -582,7 +582,10 @@ fn like_patterns_and_view_metadata() {
     // CTEが同じ名前のビューを隠す場合は、ビューを展開しない。
     fx.rows("CREATE VIEW v AS WITH v AS (SELECT 1 AS id) SELECT id FROM v");
     let a = parse("SELECT * FROM v").unwrap();
-    let defs = shirokuma_sql::definitions::CatalogDefinitions { catalog: &fx.cat };
+    let defs = shirokuma_sql::definitions::CatalogDefinitions {
+        catalog: &fx.cat,
+        invoker: None,
+    };
     let scope = shirokuma_sql::classify::NameScope {
         database: Some("SALES".into()),
         schema: Some("RAW".into()),
@@ -915,4 +918,48 @@ fn using_columns_of_semi_and_anti_joins_are_normalized() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn inaccessible_policies_and_secure_views_do_not_leak() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE ROW ACCESS POLICY private_rap AS (a NUMBER, b NUMBER) RETURNS BOOLEAN -> TRUE;
+         CREATE TABLE analyst_table (k NUMBER);
+         GRANT OWNERSHIP ON TABLE analyst_table TO ROLE analyst;
+         CREATE SECURE VIEW formula AS SELECT secret_formula(1) AS n;
+         GRANT SELECT ON VIEW formula TO ROLE analyst;
+         USE ROLE analyst",
+    );
+    // 見えないポリシーは、引数の数が違っても「見つからない」と同じに扱う。
+    let code = fx.err("ALTER TABLE analyst_table ADD ROW ACCESS POLICY private_rap ON (k)");
+    assert_ne!(code, ErrorCode::InvalidParameterValue);
+    // Secure Viewの内側の分類のエラーは、所有者でなければ中身を伏せる。
+    let roles = fx.cat.role_set(&fx.cat.principal(&fx.session)).unwrap();
+    let defs = shirokuma_sql::definitions::CatalogDefinitions {
+        catalog: &fx.cat,
+        invoker: Some(roles.all()),
+    };
+    let scope = shirokuma_sql::classify::NameScope {
+        database: Some("SALES".into()),
+        schema: Some("RAW".into()),
+    };
+    let e = parse("SELECT * FROM formula")
+        .unwrap()
+        .capabilities(&defs, &scope)
+        .unwrap_err();
+    assert_eq!(e.message, shirokuma_sql::bind::REDACTED_ERROR);
+    // 所有者には中身を見せる。
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    let roles = fx.cat.role_set(&fx.cat.principal(&fx.session)).unwrap();
+    let defs = shirokuma_sql::definitions::CatalogDefinitions {
+        catalog: &fx.cat,
+        invoker: Some(roles.all()),
+    };
+    let e = parse("SELECT * FROM formula")
+        .unwrap()
+        .capabilities(&defs, &scope)
+        .unwrap_err();
+    assert!(e.message.contains("SECRET_FORMULA"), "{}", e.message);
 }
