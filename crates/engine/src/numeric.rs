@@ -1,0 +1,351 @@
+//! 数値演算の規則（仕様書 §10.2）をDataFusionの論理プランに入れる解析規則。
+//!
+//! - `SUM(整数)` は `NUMBER(38,0)`（`decimal(38,0)`）を返し、64ビットを超える合計でもあふれない。
+//! - `AVG(整数)` と整数の除算 `/` は `NUMBER(38,6)` を返す。
+//! - 整数の `+`・`-`・`*` のあふれはエラー。DataFusionの物理プランは既定で折り返す（ラップアラウンド）ので、
+//!   あふれを検査する関数（Arrowのchecked演算）に置き換える。
+//!
+//! 書き換えた式は元の名前で別名を付け、上のノードからの参照を保つ。型が変わるので、各ノードのスキーマを作り直す。
+
+use std::sync::Arc;
+
+use datafusion::arrow::compute::kernels::numeric;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, Result};
+use datafusion::config::ConfigOptions;
+use datafusion::logical_expr::WindowFunctionDefinition;
+use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::{
+    Aggregate, BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan, Operator,
+};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
+use datafusion::optimizer::AnalyzerRule;
+
+pub const SUM_TYPE: DataType = DataType::Decimal128(38, 0);
+pub const FRACTION_TYPE: DataType = DataType::Decimal128(38, 6);
+/// `AVG(整数)` の引数の型。DataFusionの `AVG(decimal(p,s))` は `decimal(p+4, s+4)` を返すので、
+/// `decimal(34,2)` にすると結果がちょうど `decimal(38,6)` になる（外側の型変換が要らず、ウィンドウ関数でも使える）。
+/// 64ビット整数は19桁なので、整数部32桁に収まる。
+pub const AVG_ARG_TYPE: DataType = DataType::Decimal128(34, 2);
+
+#[derive(Debug, Default)]
+pub struct NumericRules;
+
+fn is_integer(t: &DataType) -> bool {
+    matches!(
+        t,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+fn cast(e: Expr, t: DataType) -> Expr {
+    Expr::Cast(Cast::new(Box::new(e), t))
+}
+
+/// あふれを検査する64ビット整数の演算（`+`・`-`・`*`）。
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct CheckedIntegerOp {
+    op: Operator,
+    name: &'static str,
+    signature: Signature,
+}
+
+impl CheckedIntegerOp {
+    pub fn udf(op: Operator) -> ScalarUDF {
+        let name = match op {
+            Operator::Plus => "shirokuma_checked_add",
+            Operator::Minus => "shirokuma_checked_sub",
+            _ => "shirokuma_checked_mul",
+        };
+        ScalarUDF::new_from_impl(CheckedIntegerOp {
+            op,
+            name,
+            signature: Signature::exact(
+                vec![DataType::Int64, DataType::Int64],
+                Volatility::Immutable,
+            ),
+        })
+    }
+}
+
+impl ScalarUDFImpl for CheckedIntegerOp {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let (l, r) = (&arrays[0], &arrays[1]);
+        // Arrowの numeric::add/sub/mul は、あふれたら ArithmeticOverflow を返す。
+        let out = match self.op {
+            Operator::Plus => numeric::add(l, r)?,
+            Operator::Minus => numeric::sub(l, r)?,
+            _ => numeric::mul(l, r)?,
+        };
+        if scalar {
+            Ok(ColumnarValue::Scalar(
+                datafusion::scalar::ScalarValue::try_from_array(&out, 0)?,
+            ))
+        } else {
+            Ok(ColumnarValue::Array(out))
+        }
+    }
+}
+
+/// 式の中の整数の演算を書き換える: 除算は `NUMBER(38,6)`、`+`・`-`・`*` はあふれを検査する。
+fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    expr.transform_up(|e| {
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
+            && matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
+        {
+            let lt = left.get_type(schema)?;
+            let rt = right.get_type(schema)?;
+            if is_integer(&lt) && is_integer(&rt) {
+                let udf = Arc::new(CheckedIntegerOp::udf(*op));
+                return Ok(Transformed::yes(Expr::ScalarFunction(
+                    datafusion::logical_expr::expr::ScalarFunction::new_udf(
+                        udf,
+                        vec![
+                            cast((**left).clone(), DataType::Int64),
+                            cast((**right).clone(), DataType::Int64),
+                        ],
+                    ),
+                )));
+            }
+        }
+        if let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Divide,
+            right,
+        }) = &e
+        {
+            let lt = left.get_type(schema)?;
+            let rt = right.get_type(schema)?;
+            if is_integer(&lt) && is_integer(&rt) {
+                let division = Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(cast((**left).clone(), FRACTION_TYPE)),
+                    Operator::Divide,
+                    Box::new(cast((**right).clone(), FRACTION_TYPE)),
+                ));
+                return Ok(Transformed::yes(cast(division, FRACTION_TYPE)));
+            }
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// 集約の `SUM(整数)` と `AVG(整数)` を書き換える。
+fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    expr.transform_up(|e| {
+        if let Expr::AggregateFunction(AggregateFunction { func, params }) = &e {
+            let name = func.name().to_ascii_lowercase();
+            if (name == "sum" || name == "avg") && params.args.len() == 1 {
+                let arg_type = params.args[0].get_type(schema)?;
+                if is_integer(&arg_type) {
+                    let target = if name == "sum" {
+                        SUM_TYPE
+                    } else {
+                        AVG_ARG_TYPE
+                    };
+                    let mut params = params.clone();
+                    params.args = vec![cast(params.args[0].clone(), target)];
+                    return Ok(Transformed::yes(Expr::AggregateFunction(
+                        AggregateFunction {
+                            func: Arc::clone(func),
+                            params,
+                        },
+                    )));
+                }
+            }
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// ウィンドウ関数の `SUM(整数)`・`AVG(整数)` を書き換える（`SUM(N) OVER (...)` など）。
+fn rewrite_window(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    expr.transform_up(|e| {
+        if let Expr::WindowFunction(w) = &e
+            && let WindowFunctionDefinition::AggregateUDF(func) = &w.fun
+        {
+            let name = func.name().to_ascii_lowercase();
+            if (name == "sum" || name == "avg") && w.params.args.len() == 1 {
+                let arg_type = w.params.args[0].get_type(schema)?;
+                if is_integer(&arg_type) {
+                    let target = if name == "sum" {
+                        SUM_TYPE
+                    } else {
+                        AVG_ARG_TYPE
+                    };
+                    let mut w = (**w).clone();
+                    w.params.args = vec![cast(w.params.args[0].clone(), target)];
+                    return Ok(Transformed::yes(Expr::WindowFunction(Box::new(w))));
+                }
+            }
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// 書き換えた式に元の名前の別名を付ける。
+fn keep_name(original: &Expr, rewritten: Transformed<Expr>) -> Result<Expr> {
+    if !rewritten.transformed {
+        return Ok(rewritten.data);
+    }
+    let name = original.schema_name().to_string();
+    Ok(match rewritten.data {
+        e @ Expr::Alias(_) => e,
+        e => e.alias(name),
+    })
+}
+
+fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let plan = match plan {
+        LogicalPlan::Aggregate(agg) => {
+            let input_schema = Arc::clone(agg.input.schema());
+            let mut aggr = Vec::with_capacity(agg.aggr_expr.len());
+            for e in &agg.aggr_expr {
+                let inner = match e {
+                    Expr::Alias(a) => {
+                        let t = rewrite_division(*a.expr.clone(), &input_schema)?;
+                        let t = t.transform_data(|x| rewrite_aggregate(x, &input_schema))?;
+                        Expr::Alias(datafusion::logical_expr::expr::Alias::new(
+                            t.data,
+                            a.relation.clone(),
+                            a.name.clone(),
+                        ))
+                    }
+                    other => {
+                        let t = rewrite_division(other.clone(), &input_schema)?;
+                        let t = t.transform_data(|x| rewrite_aggregate(x, &input_schema))?;
+                        keep_name(other, t)?
+                    }
+                };
+                aggr.push(inner);
+            }
+            // グループ化の式も同じ規則で書き換え、元の名前を保つ（GROUPING SETS などはそのまま）。
+            let mut group = Vec::with_capacity(agg.group_expr.len());
+            for e in &agg.group_expr {
+                group.push(match e {
+                    Expr::GroupingSet(_) => e.clone(),
+                    Expr::Alias(a) => {
+                        let t = rewrite_division(*a.expr.clone(), &input_schema)?;
+                        Expr::Alias(datafusion::logical_expr::expr::Alias::new(
+                            t.data,
+                            a.relation.clone(),
+                            a.name.clone(),
+                        ))
+                    }
+                    other => {
+                        let t = rewrite_division(other.clone(), &input_schema)?;
+                        keep_name(other, t)?
+                    }
+                });
+            }
+            LogicalPlan::Aggregate(Aggregate::try_new(agg.input, group, aggr)?)
+        }
+        LogicalPlan::Window(w) => {
+            let input_schema = Arc::clone(w.input.schema());
+            let mut exprs = Vec::with_capacity(w.window_expr.len());
+            for e in &w.window_expr {
+                let t = rewrite_division(e.clone(), &input_schema)?;
+                let t = t.transform_data(|x| rewrite_window(x, &input_schema))?;
+                exprs.push(keep_name(e, t)?);
+            }
+            LogicalPlan::Window(datafusion::logical_expr::Window::try_new(exprs, w.input)?)
+        }
+        // 射影は列名を参照されるので、書き換えた式に元の名前を付ける。
+        LogicalPlan::Projection(_) => {
+            let input_schema = match plan.inputs().first() {
+                Some(i) => Arc::clone(i.schema()),
+                None => return Ok(Transformed::no(plan)),
+            };
+            plan.map_expressions(|e| {
+                let original = e.clone();
+                let t = rewrite_division(e, &input_schema)?;
+                Ok(Transformed::yes(keep_name(&original, t)?))
+            })?
+            .data
+        }
+        // INSERT ... VALUES の値の式も同じ規則で書き換え、値の型からスキーマを作り直す。
+        LogicalPlan::Values(v) => {
+            let empty = DFSchema::empty();
+            let mut rows = Vec::with_capacity(v.values.len());
+            let mut changed = false;
+            for row in v.values {
+                let mut out = Vec::with_capacity(row.len());
+                for e in row {
+                    let t = rewrite_division(e, &empty)?;
+                    changed |= t.transformed;
+                    out.push(t.data);
+                }
+                rows.push(out);
+            }
+            if changed {
+                datafusion::logical_expr::LogicalPlanBuilder::values(rows)?.build()?
+            } else {
+                LogicalPlan::Values(datafusion::logical_expr::Values {
+                    schema: v.schema,
+                    values: rows,
+                })
+            }
+        }
+        // それ以外のノード（Filter、Sort、Join の条件、Limit など）も、入力のスキーマに対して式を書き換える。
+        // ノードの種類ごとに漏れが出ないよう、特別な扱いが要るもの（上の4つ）以外は一律に扱う。
+        other => {
+            let inputs = other.inputs();
+            let schema = match inputs.as_slice() {
+                [] => None,
+                [only] => Some(Arc::clone(only.schema())),
+                many => {
+                    let mut merged = (*many[0].schema()).as_ref().clone();
+                    for i in &many[1..] {
+                        merged.merge(i.schema());
+                    }
+                    Some(Arc::new(merged))
+                }
+            };
+            match schema {
+                Some(schema) => {
+                    other
+                        .map_expressions(|e| rewrite_division(e, &schema))?
+                        .data
+                }
+                None => other,
+            }
+        }
+    };
+    Ok(Transformed::yes(plan.recompute_schema()?))
+}
+
+impl AnalyzerRule for NumericRules {
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        Ok(plan.transform_up_with_subqueries(rewrite_node)?.data)
+    }
+
+    fn name(&self) -> &str {
+        "shirokuma_numeric_rules"
+    }
+}

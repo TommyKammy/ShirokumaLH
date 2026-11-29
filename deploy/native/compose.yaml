@@ -1,0 +1,81 @@
+# ネイティブ版の依存（段階0の計画03）: Iceberg RESTカタログ（Lakekeeper）、S3互換ストレージ（SeaweedFS）、PostgreSQL。
+# 開発とCIの結合テスト専用。資格情報は開発用の固定値で、本番には使わない。
+#
+#   deploy/native/up.sh                               # 起動して初期設定の完了を待つ
+#   docker compose -f deploy/native/compose.yaml down -v
+name: shirokumalh-native
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: lakekeeper
+      POSTGRES_DB: lakekeeper
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lakekeeper -d lakekeeper"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.55
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=1024"]
+    volumes:
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "8333:8333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  create-bucket:
+    image: chrislusf/seaweedfs:4.55
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    # すでにあれば作らない（何度起動しても通るように）。
+    entrypoint: ["/bin/sh", "-c", "echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q warehouse || echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
+    restart: "no"
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["migrate"]
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:lakekeeper@postgres:5432/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: shirokuma-dev-only-encryption-key
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["serve"]
+    environment: *lakekeeper-env
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Lakekeeperの初期設定と、SeaweedFSのバケットを使うウェアハウスの作成（1回だけ）。
+  lakekeeper-setup:
+    image: curlimages/curl:latest
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+      create-bucket:
+        condition: service_completed_successfully
+    volumes:
+      - ./setup-lakekeeper.sh:/setup.sh:ro
+    entrypoint: ["/bin/sh", "/setup.sh"]
+    restart: "no"

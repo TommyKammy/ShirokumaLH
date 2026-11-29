@@ -1,0 +1,285 @@
+//! 数値演算の規則（仕様書 §10.2）の契約テスト。カタログを使わず、メモリ上の表で確かめる。
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, Decimal128Array, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::MemTable;
+use shirokuma_engine::engine::session;
+use shirokuma_engine::error::{EngineError, ErrorCode};
+
+async fn ctx() -> datafusion::prelude::SessionContext {
+    let ctx = session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("N", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX, 7]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    ctx
+}
+
+async fn run(sql: &str) -> Result<Vec<RecordBatch>, EngineError> {
+    let ctx = ctx().await;
+    let df = ctx.sql(sql).await.map_err(EngineError::from)?;
+    df.collect().await.map_err(EngineError::from)
+}
+
+#[tokio::test]
+async fn integer_overflow_is_an_error_not_a_wraparound() {
+    let err = run("SELECT N + 1 FROM T").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    let err = run("SELECT N * 2 FROM T").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    let err = run("SELECT 9223372036854775807 + 1").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
+
+#[tokio::test]
+async fn sum_of_integers_is_decimal_38_0_and_does_not_overflow() {
+    let batches = run("SELECT SUM(N) AS S FROM T").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 0));
+    let v = col
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(v, 2 * i64::MAX as i128 + 7);
+    // 別名なしでも、列名は元の式の名前のまま。
+    let batches = run("SELECT SUM(N) FROM T").await.unwrap();
+    assert_eq!(batches[0].schema().field(0).name(), "sum(T.N)");
+    assert_eq!(
+        batches[0].column(0).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}
+
+#[tokio::test]
+async fn avg_of_integers_and_integer_division_are_decimal_38_6() {
+    let batches = run("SELECT AVG(N) FROM T WHERE N = 7").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        7_000_000
+    );
+
+    let batches = run("SELECT N / 2 AS Q FROM T WHERE N = 7").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        3_500_000
+    );
+
+    let batches = run("SELECT 1 / 3").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        333_333
+    );
+}
+
+#[tokio::test]
+async fn sum_inside_an_expression_keeps_working() {
+    let batches = run("SELECT SUM(N) - SUM(N) + 1 AS X FROM T").await.unwrap();
+    let col = batches[0].column(0);
+    assert!(
+        matches!(col.data_type(), DataType::Decimal128(_, 0)),
+        "{:?}",
+        col.data_type()
+    );
+    assert_eq!(col.len(), 1);
+}
+
+#[tokio::test]
+async fn sum_with_group_by_is_decimal_38_0() {
+    let ctx = ctx().await;
+    let df = ctx
+        .sql("SELECT N, SUM(N) AS S FROM T GROUP BY N ORDER BY N")
+        .await
+        .unwrap();
+    let batches = df.collect().await.unwrap();
+    assert_eq!(
+        batches[0].schema().field(1).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}
+
+#[tokio::test]
+async fn sum_with_group_by_on_a_nullable_column_with_field_ids() {
+    let ctx = session(&[]).unwrap();
+    let field = Field::new("ID", DataType::Int64, true).with_metadata(
+        std::collections::HashMap::from([("PARQUET:field_id".to_string(), "1".to_string())]),
+    );
+    let schema = Arc::new(Schema::new(vec![field]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    let df = ctx
+        .sql("SELECT ID, SUM(ID) AS S FROM T GROUP BY ID ORDER BY ID")
+        .await
+        .unwrap();
+    let batches = df.collect().await.unwrap();
+    assert_eq!(
+        batches[0].schema().field(1).data_type(),
+        &DataType::Decimal128(38, 0)
+    );
+}
+
+#[tokio::test]
+async fn group_by_expressions_follow_the_numeric_rules() {
+    let ctx = session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("N", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![2, 3, i64::MAX]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    // 2/2 と 3/2 は、decimal の除算では別のグループ（1.000000 と 1.500000）。
+    let batches = ctx
+        .sql("SELECT N / 2 AS K, COUNT(*) AS C FROM T WHERE N < 10 GROUP BY N / 2 ORDER BY K")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 2);
+    assert_eq!(
+        batches[0].schema().field(0).data_type(),
+        &DataType::Decimal128(38, 6)
+    );
+    // グループ化の式の整数のあふれもエラー。
+    let err = ctx
+        .sql("SELECT COUNT(*) FROM T GROUP BY N + 1")
+        .await
+        .map_err(EngineError::from)
+        .unwrap()
+        .collect()
+        .await
+        .map_err(EngineError::from)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
+
+#[tokio::test]
+async fn values_follow_the_numeric_rules() {
+    let batches = run("SELECT * FROM (VALUES (1 / 2))").await.unwrap();
+    let col = batches[0].column(0);
+    assert_eq!(col.data_type(), &DataType::Decimal128(38, 6));
+    assert_eq!(
+        col.as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        500_000
+    );
+    let err = run("SELECT * FROM (VALUES (9223372036854775807 + 1))")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}
+
+#[test]
+fn idempotency_keys_differ_for_every_operation_child_pair() {
+    use shirokuma_core::id::OperationId;
+    use shirokuma_engine::Evidence;
+    let a = Evidence {
+        operation: OperationId(0x0190_0000_0000_7000_8000_0000_0000_0000),
+        child: 1,
+    };
+    let b = Evidence {
+        operation: OperationId(0x0190_0000_0000_7000_8000_0000_0000_0001),
+        child: 0,
+    };
+    assert_ne!(a.idempotency_key(), b.idempotency_key());
+    assert_eq!(
+        a.idempotency_key(),
+        a.idempotency_key(),
+        "同じ組からは同じキー"
+    );
+    assert!(uuid::Uuid::parse_str(&a.idempotency_key()).is_ok());
+}
+
+#[tokio::test]
+async fn window_aggregates_follow_the_numeric_rules() {
+    let batches = run("SELECT N, SUM(N) OVER () AS S, AVG(N) OVER () AS A FROM T ORDER BY N")
+        .await
+        .unwrap();
+    let schema = batches[0].schema();
+    assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(38, 0));
+    assert_eq!(schema.field(2).data_type(), &DataType::Decimal128(38, 6));
+    let s = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(s, 2 * i64::MAX as i128 + 7, "64ビットを超える合計");
+    // 別名なしでも、列名は元の式の名前のまま。
+    let batches = run("SELECT SUM(N) OVER () FROM T").await.unwrap();
+    assert!(
+        batches[0].schema().field(0).name().starts_with("sum(T.N)"),
+        "{}",
+        batches[0].schema().field(0).name()
+    );
+}
+
+#[tokio::test]
+async fn sort_join_and_filter_expressions_follow_the_numeric_rules() {
+    // ORDER BY だけにある式のあふれもエラー（折り返した値で並べない）。
+    let err = run("SELECT N FROM T ORDER BY N + 1 LIMIT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    // ORDER BY の除算は decimal: 7/2 = 3.5 と 3 を区別して並べる。
+    let batches = run("SELECT N FROM T WHERE N < 10 ORDER BY N / 2 DESC")
+        .await
+        .unwrap();
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        7
+    );
+    // 結合の条件の式も同じ（あふれはエラー）。
+    let err = run("SELECT A.N FROM T A JOIN T B ON A.N + 1 = B.N")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+    // WHERE の除算も decimal: 7 / 2 = 3.5 は 3 ではない。
+    let batches = run("SELECT N FROM T WHERE N / 2 = 3").await.unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}

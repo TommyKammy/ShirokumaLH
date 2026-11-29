@@ -1,0 +1,200 @@
+//! スナップショットと列の解決に使うメタデータを固定して読むテーブルプロバイダ（仕様書 §4.3の13）。
+//!
+//! 文の開始時に、テーブルのメタデータ（テーブルUUID、スナップショット、schema ID）を固定する。
+//! 実行中にカタログの最新のメタデータを取り直さない。
+//!
+//! 列の改名や追加はスナップショットを変えないので、スナップショットだけを固定しても列の名前は固定されない。
+//! そこで、列の名前と型は固定したschema IDのスキーマで決め、データはスナップショットから field ID で読む。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::catalog::Session;
+use datafusion::common::metadata::FieldMetadata;
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::scalar::ScalarValue;
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::spec::SchemaRef as IcebergSchemaRef;
+use iceberg::table::Table;
+use iceberg_datafusion::IcebergStaticTableProvider;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineError, Result};
+
+/// 文が固定したテーブルの版。結果と一緒に返し、制御プレーンの照合に使う。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedVersion {
+    pub table_uuid: String,
+    /// 空のテーブルでは `None`。
+    pub snapshot_id: Option<i64>,
+    pub schema_id: i32,
+}
+
+/// 固定したテーブル。
+#[derive(Debug, Clone)]
+pub struct PinnedTable {
+    table: Table,
+    snapshot_id: Option<i64>,
+    schema: IcebergSchemaRef,
+    arrow_schema: SchemaRef,
+}
+
+/// 固定したスキーマのArrowの形。field IDのメタデータ（`PARQUET:field_id`）を付けたままにする。
+/// スナップショットから読んだ列も同じfield IDを持つので、論理プランと物理プランのスキーマが揃う。
+fn pinned_arrow_schema(schema: &iceberg::spec::Schema) -> Result<SchemaRef> {
+    Ok(Arc::new(schema_to_arrow_schema(schema)?))
+}
+
+impl PinnedTable {
+    /// 読み込んだメタデータで固定する。`snapshot_id`・`schema_id` を省くと、そのメタデータの現在の値を使う。
+    pub fn pin(
+        table: Table,
+        snapshot_id: Option<i64>,
+        schema_id: Option<i32>,
+    ) -> Result<PinnedTable> {
+        let metadata = table.metadata();
+        let snapshot_id = match snapshot_id {
+            Some(id) => {
+                metadata.snapshot_by_id(id).ok_or_else(|| {
+                    EngineError::new(
+                        shirokuma_core::ErrorCode::CatalogVersionChanged,
+                        format!("snapshot {id} is not in the table metadata"),
+                    )
+                })?;
+                Some(id)
+            }
+            None => metadata.current_snapshot_id(),
+        };
+        let schema = match schema_id {
+            Some(id) => metadata.schema_by_id(id).cloned().ok_or_else(|| {
+                EngineError::new(
+                    shirokuma_core::ErrorCode::CatalogVersionChanged,
+                    format!("schema {id} is not in the table metadata"),
+                )
+            })?,
+            None => metadata.current_schema().clone(),
+        };
+        let arrow_schema = pinned_arrow_schema(&schema)?;
+        Ok(PinnedTable {
+            table,
+            snapshot_id,
+            schema,
+            arrow_schema,
+        })
+    }
+
+    pub fn version(&self) -> PinnedVersion {
+        PinnedVersion {
+            table_uuid: self.table.metadata().uuid().to_string(),
+            snapshot_id: self.snapshot_id,
+            schema_id: self.schema.schema_id(),
+        }
+    }
+
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    pub fn iceberg_schema(&self) -> &IcebergSchemaRef {
+        &self.schema
+    }
+}
+
+#[async_trait]
+impl TableProvider for PinnedTable {
+    fn schema(&self) -> SchemaRef {
+        self.arrow_schema.clone()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let wanted: Vec<usize> = match projection {
+            Some(p) => p.clone(),
+            None => (0..self.arrow_schema.fields().len()).collect(),
+        };
+        let out_schema = Arc::new(self.arrow_schema.project(&wanted)?);
+        let Some(snapshot_id) = self.snapshot_id else {
+            return Ok(Arc::new(EmptyExec::new(out_schema)));
+        };
+
+        // スナップショットのスキーマで読み、field IDで固定したスキーマの列に対応付ける。
+        let inner = IcebergStaticTableProvider::try_new_from_table_snapshot(
+            self.table.clone(),
+            snapshot_id,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let snapshot = self
+            .table
+            .metadata()
+            .snapshot_by_id(snapshot_id)
+            .ok_or_else(|| DataFusionError::Plan(format!("snapshot {snapshot_id} disappeared")))?;
+        let snapshot_schema = snapshot
+            .schema(self.table.metadata())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let pinned_fields = self.schema.as_struct().fields();
+        let mut inner_projection: Vec<usize> = Vec::new();
+        let mut sources: Vec<Option<usize>> = Vec::new();
+        for i in &wanted {
+            let field_id = pinned_fields[*i].id;
+            match snapshot_schema
+                .as_struct()
+                .fields()
+                .iter()
+                .position(|f| f.id == field_id)
+            {
+                Some(pos) => {
+                    sources.push(Some(inner_projection.len()));
+                    inner_projection.push(pos);
+                }
+                // 固定したスキーマにあってスナップショットにない列（後から追加した列）はNULL。
+                None => sources.push(None),
+            }
+        }
+        let inner_plan = inner
+            .scan(state, Some(&inner_projection), &[], limit)
+            .await?;
+        let inner_schema = inner_plan.schema();
+
+        let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(wanted.len());
+        for (k, source) in sources.iter().enumerate() {
+            let target = out_schema.field(k);
+            let expr: Arc<dyn PhysicalExpr> = match source {
+                Some(j) => {
+                    let col: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(inner_schema.field(*j).name(), *j));
+                    if inner_schema.field(*j).data_type() == target.data_type() {
+                        col
+                    } else {
+                        // 型の拡大（int → long など）。
+                        Arc::new(CastExpr::new(col, target.data_type().clone(), None))
+                    }
+                }
+                None => Arc::new(Literal::new_with_metadata(
+                    ScalarValue::try_from(target.data_type())?,
+                    Some(FieldMetadata::from(target.metadata().clone())),
+                )),
+            };
+            exprs.push((expr, target.name().clone()));
+        }
+        Ok(Arc::new(ProjectionExec::try_new(exprs, inner_plan)?))
+    }
+}

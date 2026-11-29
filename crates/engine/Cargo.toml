@@ -10,4 +10,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# 版は計画03で固定した（docs/measurements/03-native-engine.md）。iceberg-rust 0.11 は DataFusion 54・Arrow 58 に揃う。
 [dependencies]
+shirokuma-core = { path = "../core" }
+datafusion = "=54.2.0"
+iceberg = "=0.11.0"
+iceberg-catalog-rest = "=0.11.0"
+iceberg-datafusion = "=0.11.0"
+iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
+async-trait = "0.1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v5", "v7"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
