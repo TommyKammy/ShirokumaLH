@@ -213,7 +213,10 @@ pub fn guard(
                 "(SELECT {column_list} FROM (SELECT *, {args} FROM {from}) AS __ra_in WHERE ({body})) AS __ra"
             );
         }
-        // マスクは列ごとに1段ずつ（引数の名前がマスクごとに同じでもよいように）。
+        // マスクは、すべて同じ元の値（行アクセスで絞った後、どのマスクも掛ける前）に対して評価する。
+        // マスクごとに1段ずつ、元の列はそのまま残して結果を別の列 `__shirokuma_mask_<k>` に足していく
+        // （引数の名前がマスクごとに同じでもよいように）。最後に、マスクした列をその結果に差し替える。
+        let mut carried: Vec<String> = columns.clone();
         for (k, m) in policies.masks.iter().enumerate() {
             if m.args.first().map(|a| &a.column) != Some(&m.column) {
                 return Err(EngineError::syntax(format!(
@@ -221,23 +224,41 @@ pub fn guard(
                     m.policy
                 )));
             }
+            if !columns.contains(&m.column) {
+                return Err(EngineError::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("masked column {} does not exist", m.column),
+                ));
+            }
             let body = canonical_expr(&m.body)?;
             let args = args_select(&m.args, &columns)?;
-            let select = columns
+            let keep = carried
                 .iter()
-                .map(|c| {
-                    if *c == m.column {
-                        format!("({body}) AS {}", quote(c))
-                    } else {
-                        quote(c)
-                    }
-                })
+                .map(|c| quote(c))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let out = format!("__shirokuma_mask_{k}");
             from = format!(
-                "(SELECT {select} FROM (SELECT *, {args} FROM {from}) AS __m{k}_in) AS __m{k}"
+                "(SELECT {keep}, ({body}) AS {} FROM (SELECT *, {args} FROM {from}) AS __m{k}_in) AS __m{k}",
+                quote(&out)
             );
+            carried.push(out);
         }
+        let select = columns
+            .iter()
+            .map(
+                |c| match policies.masks.iter().position(|m| m.column == *c) {
+                    Some(k) => format!(
+                        "{} AS {}",
+                        quote(&format!("__shirokuma_mask_{k}")),
+                        quote(c)
+                    ),
+                    None => quote(c),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        from = format!("(SELECT {select} FROM {from}) AS __masked");
         let sql = format!("SELECT * FROM {from}");
         let plan = pctx.state().create_logical_plan(&sql).await?;
 
@@ -246,7 +267,10 @@ pub fn guard(
         for (i, field) in schema.fields().iter().enumerate() {
             let (q, f) = plan.schema().qualified_field(i);
             let c = Expr::Column(datafusion::common::Column::new(q.cloned(), f.name()));
-            let e = if c.get_type(plan.schema())? == *field.data_type() {
+            // マスクした列には常に元の型への変換を付ける。数値演算の規則（§10.2）が後でマスク式の型を変えても
+            // （`val / 2` が decimal になるなど）、公開する列の型は変わらない。
+            let masked = policies.masks.iter().any(|m| m.column == *field.name());
+            let e = if !masked && c.get_type(plan.schema())? == *field.data_type() {
                 c
             } else {
                 cast(c, field.data_type().clone())

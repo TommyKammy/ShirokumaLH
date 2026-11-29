@@ -598,3 +598,152 @@ async fn explain_hides_the_inside_of_secure_views_from_non_owners() {
         .join("\n");
     assert!(text.contains("SV_JAPAN") && text.contains("100"), "{text}");
 }
+
+// ---- PR #5 のレビューで見つかった穴 ----
+
+fn region_dependent_masks(region_first: bool) -> Vec<MaskSpec> {
+    let region = MaskSpec {
+        policy: "REGION_MASK".into(),
+        column: "REGION".into(),
+        body: "'PUBLIC'".into(),
+        args: vec![PolicyArg {
+            name: "val".into(),
+            column: "REGION".into(),
+        }],
+        visible: false,
+    };
+    // 地域が 'PUBLIC' の行だけメールを見せる条件付きマスク（USING で REGION を受け取る）。
+    let email = MaskSpec {
+        policy: "EMAIL_BY_REGION".into(),
+        column: "EMAIL".into(),
+        body: "CASE WHEN r = 'PUBLIC' THEN val ELSE '***' END".into(),
+        args: vec![
+            PolicyArg {
+                name: "val".into(),
+                column: "EMAIL".into(),
+            },
+            PolicyArg {
+                name: "r".into(),
+                column: "REGION".into(),
+            },
+        ],
+        visible: false,
+    };
+    if region_first {
+        vec![region, email]
+    } else {
+        vec![email, region]
+    }
+}
+
+#[tokio::test]
+async fn every_mask_sees_the_original_values_regardless_of_order() {
+    for region_first in [true, false] {
+        let mut t = orders_table(false);
+        t.policies.masks = region_dependent_masks(region_first);
+        let ctx = build_session(
+            analyst(),
+            Scope {
+                tables: vec![t],
+                views: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let b = run(&ctx, "SELECT ID, EMAIL, REGION FROM SALES.CORE.ORDERS")
+            .await
+            .unwrap();
+        assert!(
+            strings(&b, 1).iter().all(|e| e.as_deref() == Some("***")),
+            "マスクの順序に関係なく、元の REGION（JAPAN）で判定する: region_first={region_first}"
+        );
+        assert!(
+            strings(&b, 2)
+                .iter()
+                .all(|r| r.as_deref() == Some("PUBLIC"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn errors_inside_protected_objects_do_not_reveal_values() {
+    let mut v = plain_view(
+        "SALES.CORE.SV_CAST",
+        "SELECT CAST(EMAIL AS BIGINT) AS X FROM SALES.CORE.ORDERS",
+        true,
+    );
+    // ビューの所有者の束縛では、EMAIL をマスクしない（所有者は生の値を読める）。
+    let mut t = orders_table(false);
+    t.policies.masks.clear();
+    v.tables = vec![t];
+    let ctx = build_session(
+        analyst(),
+        Scope {
+            tables: vec![],
+            views: vec![v.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    let err = run(&ctx, "SELECT X FROM SALES.CORE.SV_CAST")
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains(shirokuma_engine::barrier::REDACTED_ERROR),
+        "{err}"
+    );
+    assert!(!err.message.contains("a@x") && !err.message.contains("c@x"));
+    // ビューの所有者には詳しいエラーを返す。
+    v.visible = true;
+    let ctx = build_session(
+        analyst(),
+        Scope {
+            tables: vec![],
+            views: vec![v],
+        },
+    )
+    .await
+    .unwrap();
+    let err = run(&ctx, "SELECT X FROM SALES.CORE.SV_CAST")
+        .await
+        .unwrap_err();
+    assert!(
+        !err.message
+            .contains(shirokuma_engine::barrier::REDACTED_ERROR),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn arithmetic_masks_keep_the_column_type_after_numeric_rules() {
+    let mut t = orders_table(false);
+    t.policies.masks = vec![MaskSpec {
+        policy: "HALF".into(),
+        column: "SALARY".into(),
+        body: "val / 2".into(),
+        args: vec![PolicyArg {
+            name: "val".into(),
+            column: "SALARY".into(),
+        }],
+        visible: false,
+    }];
+    let ctx = build_session(
+        analyst(),
+        Scope {
+            tables: vec![t],
+            views: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let b = run(&ctx, "SELECT SALARY FROM SALES.CORE.ORDERS ORDER BY ID")
+        .await
+        .unwrap();
+    assert_eq!(
+        b[0].schema().field(0).data_type(),
+        &DataType::Int64,
+        "公開する列の型は変えない"
+    );
+    assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 50);
+}

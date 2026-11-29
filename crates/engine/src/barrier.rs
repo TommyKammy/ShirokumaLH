@@ -20,8 +20,10 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{
     Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
+use futures::StreamExt;
 
 /// 境界の種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -201,12 +203,25 @@ impl ExecutionPlan for BarrierExec {
         )))
     }
 
+    /// 所有者でなければ、境界の内側で起きたエラーの中身を伏せる（エラーのメッセージにマスク前の値や
+    /// 見えない行の値が含まれうるため。仕様書 §8.5）。
     fn execute(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.input.execute(partition, context)
+        if self.visible {
+            return self.input.execute(partition, context);
+        }
+        let stream = self
+            .input
+            .execute(partition, context)
+            .map_err(|_| redacted())?;
+        let schema = stream.schema();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream.map(|r| r.map_err(|_| redacted())),
+        )))
     }
 
     /// 統計を外に出さない（行数などを見せず、プルーニングにも使わせない）。
@@ -215,6 +230,13 @@ impl ExecutionPlan for BarrierExec {
     }
 
     // gather_filters_for_pushdown は既定（すべて押し下げない）のまま。
+}
+
+/// 境界の内側のエラーの代わりに返すエラー。中身（値・式・オブジェクト名）を含めない。
+pub const REDACTED_ERROR: &str = "An error occurred while evaluating a protected object.";
+
+fn redacted() -> datafusion::error::DataFusionError {
+    datafusion::error::DataFusionError::Execution(REDACTED_ERROR.to_string())
 }
 
 /// [`Barrier`] を [`BarrierExec`] にする。

@@ -684,7 +684,8 @@ async fn execute_on(
             Statement::Insert(insert) => {
                 let evidence = evidence
                     .ok_or_else(|| EngineError::internal("a write needs an operation ID"))?;
-                let target = insert.table.to_string().replace('"', "");
+                // 書き込みと同じ方法（識別子の値）で対象の名前を決めてから、保護を確かめる。
+                let target = insert_target_name(&insert)?;
                 if protected.contains(&target) {
                     // 書き込み後の行の検査（ADR-0001 §8、仕様書 §8.4）は計画05aで入れる。それまでは書かせない。
                     return Err(EngineError::unsupported(
@@ -748,6 +749,26 @@ async fn execute_on(
     }
 }
 
+/// INSERTの対象の名前。引用符を外した各部分の値で作る（`"DB"."S"."T"` は DB.S.T）。
+/// 保護の判定と実際の書き込みで、必ず同じ関数を使う。
+fn insert_target_name(insert: &Insert) -> Result<String> {
+    match &insert.table {
+        TableObject::TableName(n) => {
+            let mut parts = Vec::with_capacity(n.0.len());
+            for p in &n.0 {
+                match p {
+                    ObjectNamePart::Identifier(i) => parts.push(i.value.clone()),
+                    _ => return Err(EngineError::syntax(format!("invalid table name '{n}'"))),
+                }
+            }
+            Ok(parts.join("."))
+        }
+        other => Err(EngineError::unsupported(format!(
+            "insert target {other} is not supported"
+        ))),
+    }
+}
+
 /// `INSERT INTO t [(cols)] VALUES|SELECT`。元の行をDataFusionで作り、Parquetに書いてappendでコミットする。
 /// コミットするスナップショットのsummaryに証跡を書く（仕様書 §3.6.3）。
 async fn insert_into(
@@ -757,24 +778,7 @@ async fn insert_into(
     evidence: Evidence,
     catalog: &dyn Catalog,
 ) -> Result<(i64, Option<i64>)> {
-    let target_name = match &insert.table {
-        // 引用符を外した各部分の値で名前を作る（`"DB"."S"."T"` は DB.S.T）。
-        TableObject::TableName(n) => {
-            let mut parts = Vec::with_capacity(n.0.len());
-            for p in &n.0 {
-                match p {
-                    ObjectNamePart::Identifier(i) => parts.push(i.value.clone()),
-                    _ => return Err(EngineError::syntax(format!("invalid table name '{n}'"))),
-                }
-            }
-            parts.join(".")
-        }
-        other => {
-            return Err(EngineError::unsupported(format!(
-                "insert target {other} is not supported"
-            )));
-        }
-    };
+    let target_name = insert_target_name(insert)?;
     let target = pinned
         .iter()
         .find(|(n, _)| *n == target_name)

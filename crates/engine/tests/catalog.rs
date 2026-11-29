@@ -601,3 +601,48 @@ async fn policies_apply_to_pinned_iceberg_tables() {
     );
     assert!(!text.iter().any(|l| l.contains("JAPAN")), "{text:?}");
 }
+
+#[tokio::test]
+async fn protected_insert_targets_are_matched_by_identifier_value() {
+    use shirokuma_engine::{BindingPolicies, PolicyArg, RowAccessSpec, StatementScope};
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let mut b = f.binding("T\"Q");
+    b.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "i > 0".into(),
+            args: vec![PolicyArg {
+                name: "i".into(),
+                column: "ID".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![],
+        mapping: vec![],
+    });
+    let scope = StatementScope {
+        bindings: vec![b],
+        ..Default::default()
+    };
+    // 引用符を含む名前でも、保護の判定は書き込みと同じ名前で行う。
+    let err = f
+        .engine
+        .execute_scoped(
+            "INSERT INTO \"T\"\"Q\" VALUES (1)",
+            &scope,
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None
+    );
+}
