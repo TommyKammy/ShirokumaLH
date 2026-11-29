@@ -111,26 +111,26 @@ pub fn plan_view(
     })
 }
 
-/// 最も左のSELECTの、名前のない式に別名を付ける。
+/// 定義の中のすべてのSELECT（派生表・CTE・サブクエリを含む）の、名前のない式に別名を付ける。
+/// 出力の名前を決めた名前と、エンジンが実際に付ける名前を一致させる。
 fn name_unnamed(q: &mut Query) {
-    let mut body = q.body.as_mut();
-    let select = loop {
-        match body {
-            SetExpr::Select(s) => break s,
-            SetExpr::SetOperation { left, .. } => body = left.as_mut(),
-            SetExpr::Query(inner) => body = inner.body.as_mut(),
-            _ => return,
-        }
-    };
-    for item in &mut select.projection {
-        if let SelectItem::UnnamedExpr(e) = item
-            && !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-        {
-            let alias = SqlIdent::with_quote('"', e.to_string().to_uppercase());
-            let expr = e.clone();
-            *item = SelectItem::ExprWithAlias { expr, alias };
+    struct Namer;
+    impl sqlparser::ast::VisitorMut for Namer {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut Select) -> std::ops::ControlFlow<()> {
+            for item in &mut select.projection {
+                if let SelectItem::UnnamedExpr(e) = item
+                    && !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                {
+                    let alias = SqlIdent::with_quote('"', e.to_string().to_uppercase());
+                    let expr = e.clone();
+                    *item = SelectItem::ExprWithAlias { expr, alias };
+                }
+            }
+            std::ops::ControlFlow::Continue(())
         }
     }
+    let _ = sqlparser::ast::VisitMut::visit(q, &mut Namer);
 }
 
 type Ctes = BTreeMap<String, Vec<OutCol>>;

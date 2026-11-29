@@ -280,6 +280,27 @@ fn normalize_wildcard_options(o: &mut sqlparser::ast::WildcardAdditionalOptions)
     }
 }
 
+/// 結合の `USING (...)` の列を正規化する。
+fn normalize_join_columns(t: &mut sqlparser::ast::TableWithJoins) {
+    for j in &mut t.joins {
+        let constraint = match &mut j.join_operator {
+            sqlparser::ast::JoinOperator::Join(c)
+            | sqlparser::ast::JoinOperator::Inner(c)
+            | sqlparser::ast::JoinOperator::Left(c)
+            | sqlparser::ast::JoinOperator::LeftOuter(c)
+            | sqlparser::ast::JoinOperator::Right(c)
+            | sqlparser::ast::JoinOperator::RightOuter(c)
+            | sqlparser::ast::JoinOperator::FullOuter(c) => Some(c),
+            _ => None,
+        };
+        if let Some(JoinConstraint::Using(cols)) = constraint {
+            for c in cols {
+                normalize_object_name(c);
+            }
+        }
+    }
+}
+
 fn normalize_alias(a: &mut Option<TableAlias>) {
     if let Some(a) = a {
         normalize_in_place(&mut a.name);
@@ -658,23 +679,7 @@ impl VisitorMut for Rewriter<'_, '_> {
             }
         }
         for t in &mut s.from {
-            for j in &mut t.joins {
-                let constraint = match &mut j.join_operator {
-                    sqlparser::ast::JoinOperator::Join(c)
-                    | sqlparser::ast::JoinOperator::Inner(c)
-                    | sqlparser::ast::JoinOperator::Left(c)
-                    | sqlparser::ast::JoinOperator::LeftOuter(c)
-                    | sqlparser::ast::JoinOperator::Right(c)
-                    | sqlparser::ast::JoinOperator::RightOuter(c)
-                    | sqlparser::ast::JoinOperator::FullOuter(c) => Some(c),
-                    _ => None,
-                };
-                if let Some(JoinConstraint::Using(cols)) = constraint {
-                    for c in cols {
-                        normalize_object_name(c);
-                    }
-                }
-            }
+            normalize_join_columns(t);
         }
         ControlFlow::Continue(())
     }
@@ -685,11 +690,18 @@ impl VisitorMut for Rewriter<'_, '_> {
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
         match f {
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                // 括弧で囲んだ結合の `USING` の列も正規化する。
+                normalize_join_columns(table_with_joins);
+                normalize_alias(alias);
+            }
             TableFactor::Table { alias, .. }
             | TableFactor::Derived { alias, .. }
             | TableFactor::TableFunction { alias, .. }
             | TableFactor::Function { alias, .. }
-            | TableFactor::NestedJoin { alias, .. }
             | TableFactor::UNNEST { alias, .. } => normalize_alias(alias),
             _ => {}
         }

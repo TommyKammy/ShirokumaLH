@@ -235,6 +235,10 @@ async fn stage0_statements_over_http() {
         .await;
     let r = c.sql("SELECT area FROM renamed WHERE ident = 2").await;
     assert_eq!(r.texts("AREA"), [Some("west".into())]);
+    c.sql("CREATE VIEW counted (n) AS SELECT * FROM (SELECT count(*) FROM orders) AS x")
+        .await;
+    let r = c.sql("SELECT n FROM counted").await;
+    assert_eq!(r.rows(), 1);
     let r = c.sql("DESCRIBE TABLE orders").await;
     assert_eq!(
         r.texts("name"),

@@ -699,3 +699,20 @@ fn ctes_are_visible_in_declaration_order_and_using_joins() {
         ["ID", "BV"]
     );
 }
+
+#[test]
+fn nested_unnamed_expressions_and_parenthesized_joins() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE VIEW nested_count (n) AS SELECT * FROM (SELECT count(*) FROM orders) AS x");
+    let req = fx.request("SELECT n FROM nested_count");
+    assert_eq!(
+        req.views[0].sql,
+        r#"SELECT "COUNT(*)" AS "N" FROM (SELECT * FROM (SELECT count(*) AS "COUNT(*)" FROM "SALES"."RAW"."ORDERS") AS "X") AS "__SHIROKUMA_VIEW""#
+    );
+    let req = fx.request("SELECT * FROM (orders AS a JOIN orders AS b USING (id))");
+    assert_eq!(
+        req.sql,
+        r#"SELECT * FROM ("SALES"."RAW"."ORDERS" AS "A" JOIN "SALES"."RAW"."ORDERS" AS "B" USING("ID"))"#
+    );
+}
