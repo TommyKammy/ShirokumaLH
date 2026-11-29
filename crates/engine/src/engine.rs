@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, new_null_array};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, new_null_array};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::{
@@ -17,19 +17,14 @@ use datafusion::optimizer::Analyzer;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
-use datafusion::sql::sqlparser::ast::{Insert, ObjectNamePart, Statement, TableObject};
+use datafusion::sql::sqlparser::ast::{
+    Assignment, AssignmentTarget, Delete, FromTable, Insert, ObjectName, ObjectNamePart, Statement,
+    TableAlias, TableFactor, TableObject, TableWithJoins, Update,
+};
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use iceberg::arrow::schema_to_arrow_schema;
-use iceberg::spec::{DataFileFormat, NestedField, Schema};
+use iceberg::spec::{NestedField, Schema};
 use iceberg::table::Table;
-use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
-use iceberg::writer::file_writer::ParquetWriterBuilder;
-use iceberg::writer::file_writer::location_generator::{
-    DefaultFileNameGenerator, DefaultLocationGenerator,
-};
-use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
-use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
 use iceberg_storage_opendal::OpenDalStorageFactory;
@@ -38,6 +33,7 @@ use serde_json::json;
 
 use crate::barrier::ShirokumaQueryPlanner;
 use crate::context::SecurityContext;
+use crate::dml;
 use crate::error::{EngineError, ErrorCode, Result};
 use crate::numeric::NumericRules;
 use crate::physical::Evidence;
@@ -46,6 +42,7 @@ use crate::policy::{
     MaskSpec, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec, Scope, build_session,
 };
 use crate::rest::{CommitResponse, RawRest};
+use crate::snapshot::{BuiltCommit, CommitBody, SnapshotChange, build_commit};
 use crate::types::iceberg_type;
 
 /// 接続先の設定。カタログとS3の接続先は設定で切り替える（R2 Data CatalogとR2にも同じ形で向ける）。
@@ -327,42 +324,142 @@ impl Engine {
 
     /// 文を実行する。束縛（ポリシーのマッピングテーブルとビューの中の束縛を含む）はすべて文の開始時に固定し、
     /// 実行中に取り直さない。保護する表はポリシーで包み、ビューは所有者の文脈で計画する（計画04）。
+    /// 書き込みは、準備（[`Engine::prepare_scoped`]）の直後にコミットする（台帳を通さない経路）。
     pub async fn execute_scoped(
         &self,
         sql: &str,
         scope: &StatementScope,
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
-        let mut pinned = Vec::with_capacity(scope.bindings.len());
+        match self.prepare_scoped(sql, scope, evidence).await? {
+            Prepared::Done(r) => Ok(r),
+            Prepared::Write(w) => self.commit_prepared(&w, None).await,
+        }
+    }
+
+    /// 文を実行の直前まで進める。問い合わせは実行して結果を返す。書き込みはデータファイルとマニフェストを書き、
+    /// コミットの本文を作って、送らずに返す（本文を台帳に永続化してから送るため。仕様書 §3.6.2）。
+    pub async fn prepare_scoped(
+        &self,
+        sql: &str,
+        scope: &StatementScope,
+        evidence: Option<Evidence>,
+    ) -> Result<Prepared> {
+        let stmt = parse_one(sql)?;
+        let target_name = write_target(&stmt)?;
         let mut tables = Vec::with_capacity(scope.bindings.len());
-        let mut protected = Vec::new();
+        let mut target = None;
         // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
         let report: VersionReport = std::sync::Mutex::new(Vec::new());
         for b in &scope.bindings {
             let t = self.pin(b).await?;
-            if b.policies.as_ref().is_some_and(|p| p.row_access.is_some()) {
-                protected.push(b.name.clone());
-            }
             push_version(&report, b.name.clone(), t.version());
-            tables.push(self.resolve_table(b, Arc::new(t.clone()), &report).await?);
-            pinned.push((b.name.clone(), t));
+            let resolved = self.resolve_table(b, Arc::new(t.clone()), &report).await?;
+            if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {
+                target = Some(WriteTarget {
+                    name: b.name.clone(),
+                    namespace: b.namespace.clone(),
+                    table: b.table.clone(),
+                    pinned: t,
+                    policies: resolved.policies.clone(),
+                });
+            }
+            tables.push(resolved);
         }
         let mut views = Vec::with_capacity(scope.views.len());
         for v in &scope.views {
             views.push(self.resolve_view(v, v.name.clone(), &report).await?);
         }
-        let ctx = build_session(scope.security.clone(), Scope { tables, views }).await?;
         let versions = report.into_inner().unwrap_or_default();
-        execute_on(
-            &ctx,
+        let resolved = Resolved {
+            tables,
+            views,
+            security: scope.security.clone(),
+        };
+        run_statement(
+            stmt,
             sql,
-            &pinned,
-            &protected,
+            &resolved,
+            target_name.as_deref(),
+            target.as_ref(),
             versions,
             evidence,
-            self.catalog.as_ref(),
         )
         .await
+    }
+
+    /// 準備した書き込みを送り、応答を文の結果にする。`idempotency_key` を省くと、カタログが冪等キーの
+    /// 有効期間を広告していれば、証跡から作ったキーを付ける。
+    pub async fn commit_prepared(
+        &self,
+        w: &PreparedWrite,
+        idempotency_key: Option<&str>,
+    ) -> Result<StatementResult> {
+        match self.send_prepared(w, idempotency_key).await? {
+            None => Ok(w.result(None)),
+            Some(resp) => match commit_outcome(&resp) {
+                CommitOutcome::Committed => Ok(w.result(w.snapshot_id)),
+                CommitOutcome::Rejected => Err(EngineError::new(
+                    ErrorCode::CommitConflict,
+                    format!(
+                        "the table changed before the statement was committed: {}",
+                        resp.body
+                    ),
+                )),
+                CommitOutcome::Unknown => Err(EngineError::new(
+                    ErrorCode::OperationOutcomeUnknown,
+                    format!(
+                        "the commit outcome is unknown ({}): {}",
+                        resp.status, resp.body
+                    ),
+                )),
+            },
+        }
+    }
+
+    /// 準備した書き込みのコミットの本文を送る（成否の判断は呼び出し側）。本文がなければ（変更なし）`None`。
+    pub async fn send_prepared(
+        &self,
+        w: &PreparedWrite,
+        idempotency_key: Option<&str>,
+    ) -> Result<Option<CommitResponse>> {
+        let Some(body) = &w.body else {
+            return Ok(None);
+        };
+        let default_key = self
+            .idempotency_key_lifetime()
+            .map(|_| w.evidence.idempotency_key());
+        let key = idempotency_key.map(String::from).or(default_key);
+        Ok(Some(
+            self.rest
+                .commit(
+                    &w.namespace,
+                    &w.table,
+                    body.requirements.clone(),
+                    body.updates.clone(),
+                    key.as_deref(),
+                )
+                .await?,
+        ))
+    }
+
+    /// 本文をそのまま送る（台帳に保存した不変の要求本文の送信）。
+    pub async fn send_body(
+        &self,
+        namespace: &str,
+        table: &str,
+        body: &CommitBody,
+        idempotency_key: Option<&str>,
+    ) -> Result<CommitResponse> {
+        self.rest
+            .commit(
+                namespace,
+                table,
+                body.requirements.clone(),
+                body.updates.clone(),
+                idempotency_key,
+            )
+            .await
     }
 
     fn resolve_table<'a>(
@@ -456,21 +553,396 @@ impl Engine {
         pinned: &[(String, PinnedTable)],
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
-        let ctx = session(pinned)?;
+        let stmt = parse_one(sql)?;
+        let target_name = write_target(&stmt)?;
+        let tables = pinned
+            .iter()
+            .map(|(n, t)| ResolvedTable {
+                name: n.clone(),
+                provider: Arc::new(t.clone()),
+                policies: ResolvedPolicies::none(),
+            })
+            .collect();
+        let target = target_name.as_deref().and_then(|name| {
+            pinned.iter().find(|(n, _)| n == name).map(|(n, t)| {
+                let ident = t.table().identifier();
+                WriteTarget {
+                    name: n.clone(),
+                    namespace: ident.namespace().as_ref().join("."),
+                    table: ident.name().to_string(),
+                    pinned: t.clone(),
+                    policies: ResolvedPolicies::none(),
+                }
+            })
+        });
         let versions = pinned
             .iter()
             .map(|(n, t)| (n.clone(), t.version()))
             .collect();
-        execute_on(
-            &ctx,
+        let resolved = Resolved {
+            tables,
+            views: Vec::new(),
+            security: SecurityContext::default(),
+        };
+        match run_statement(
+            stmt,
             sql,
-            pinned,
-            &[],
+            &resolved,
+            target_name.as_deref(),
+            target.as_ref(),
             versions,
             evidence,
-            self.catalog.as_ref(),
         )
-        .await
+        .await?
+        {
+            Prepared::Done(r) => Ok(r),
+            Prepared::Write(w) => self.commit_prepared(&w, None).await,
+        }
+    }
+
+    /// Merge-on-Readの等値削除をコミットする（`column` の値が `values` の行を消す）。ShirokumaLHの書き込みは
+    /// Copy-on-Writeで、削除ファイルを書かない。他のエンジンが書いた削除ファイルのある表を書き換えても、削除済みの
+    /// 行が復活しないことを確かめるために使う（仕様書 §8.4）。
+    pub async fn commit_equality_deletes(
+        &self,
+        namespace: &str,
+        table: &str,
+        column: &str,
+        values: ArrayRef,
+        evidence: Evidence,
+    ) -> Result<i64> {
+        use iceberg::arrow::arrow_schema_to_schema;
+        use iceberg::spec::DataFileFormat;
+        use iceberg::writer::base_writer::equality_delete_writer::{
+            EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig,
+        };
+        use iceberg::writer::file_writer::ParquetWriterBuilder;
+        use iceberg::writer::file_writer::location_generator::{
+            DefaultFileNameGenerator, DefaultLocationGenerator,
+        };
+        use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+        use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+
+        let t = self.load(namespace, table).await?;
+        let schema = t.metadata().current_schema().clone();
+        let field = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .find(|f| f.name == column)
+            .ok_or_else(|| EngineError::new(ErrorCode::ObjectNotFound, "no such column"))?;
+        let config = EqualityDeleteWriterConfig::new(vec![field.id], schema.clone())?;
+        let delete_schema = Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref())?);
+        let parquet = ParquetWriterBuilder::new(Default::default(), delete_schema);
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            parquet,
+            t.file_io().clone(),
+            DefaultLocationGenerator::new(t.metadata())?,
+            DefaultFileNameGenerator::new(
+                format!("{}-eqdel", crate::snapshot::operation_tag(&evidence)),
+                None,
+                DataFileFormat::Parquet,
+            ),
+        );
+        let mut writer = EqualityDeleteFileWriterBuilder::new(rolling, config)
+            .build(None)
+            .await?;
+        let arrow = Arc::new(schema_to_arrow_schema(&schema)?);
+        let n = values.len();
+        let cols: Vec<ArrayRef> = arrow
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == column {
+                    cast_with_options(&values, f.data_type(), &CastOptions::default())
+                        .map_err(EngineError::from)
+                } else {
+                    Ok(new_null_array(f.data_type(), n))
+                }
+            })
+            .collect::<Result<_>>()?;
+        writer.write(RecordBatch::try_new(arrow, cols)?).await?;
+        let deletes = writer.close().await?;
+        let built = build_commit(
+            &t,
+            SnapshotChange {
+                added_deletes: deletes,
+                ..Default::default()
+            },
+            &evidence,
+            "equality-delete",
+        )
+        .await?;
+        let resp = self.send_body(namespace, table, &built.body, None).await?;
+        if commit_outcome(&resp) != CommitOutcome::Committed {
+            return Err(EngineError::internal(format!(
+                "equality delete commit failed ({}): {}",
+                resp.status, resp.body
+            )));
+        }
+        Ok(built.snapshot_id)
+    }
+
+    /// 書き込みの借用に登録するプレフィックス（データファイルとマニフェスト。仕様書 §7.4）。
+    pub async fn write_prefixes(
+        &self,
+        namespace: &str,
+        table: &str,
+        evidence: &Evidence,
+    ) -> Result<Vec<String>> {
+        let t = self.load(namespace, table).await?;
+        Ok(crate::snapshot::write_prefixes(&t, evidence))
+    }
+
+    /// 証跡を探す（仕様書 §3.6.3、§3.6.4の1）。スナップショットのsummaryか、テーブルのプロパティに証跡があれば、
+    /// その子要求が確定した版を返す。版は証跡から決める（後のコミットの版ではない）。
+    pub async fn find_evidence(
+        &self,
+        namespace: &str,
+        table: &str,
+        evidence: &Evidence,
+    ) -> Result<Option<PinnedVersion>> {
+        let t = match self.load(namespace, table).await {
+            Ok(t) => t,
+            Err(e) if e.code == ErrorCode::ObjectNotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let metadata = t.metadata();
+        let key = evidence.key();
+        let uuid = metadata.uuid().to_string();
+        for snap in metadata.snapshots() {
+            if snap.summary().additional_properties.contains_key(&key) {
+                return Ok(Some(PinnedVersion {
+                    table_uuid: uuid,
+                    snapshot_id: Some(snap.snapshot_id()),
+                    schema_id: snap
+                        .schema_id()
+                        .unwrap_or_else(|| metadata.current_schema().schema_id()),
+                }));
+            }
+        }
+        if let Some(recorded) = metadata.properties().get(&key) {
+            return Ok(Some(parse_schema_evidence(recorded, uuid)?));
+        }
+        Ok(None)
+    }
+
+    /// 列の追加の本文を作る（送らない）。追加する列は省略可能（既存の行はNULL）。
+    pub async fn prepare_add_column(
+        &self,
+        namespace: &str,
+        table: &str,
+        column: &ColumnSpec,
+        expected_schema_id: i32,
+        evidence: Evidence,
+    ) -> Result<PreparedSchemaChange> {
+        let current = self.load(namespace, table).await?;
+        let metadata = current.metadata();
+        let schema = metadata.current_schema();
+        if schema.schema_id() != expected_schema_id {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "the table schema changed after the statement started",
+            ));
+        }
+        if schema
+            .as_struct()
+            .fields()
+            .iter()
+            .any(|f| f.name == column.name)
+        {
+            return Err(EngineError::new(
+                ErrorCode::ObjectAlreadyExists,
+                format!("column {} already exists", column.name),
+            ));
+        }
+        let field_id = metadata.last_column_id() + 1;
+        let mut fields: Vec<_> = schema.as_struct().fields().to_vec();
+        fields.push(Arc::new(NestedField::optional(
+            field_id,
+            &column.name,
+            iceberg_type(&column.logical_type)?,
+        )));
+        self.schema_change(
+            namespace,
+            table,
+            &current,
+            fields,
+            "add-column",
+            evidence,
+            Some((field_id, column.name.clone())),
+            None,
+        )
+    }
+
+    /// 列の削除の本文を作る（送らない）。データファイルの値は消さない（古い版で読める）。
+    pub async fn prepare_drop_column(
+        &self,
+        namespace: &str,
+        table: &str,
+        column: &str,
+        expected_schema_id: i32,
+        evidence: Evidence,
+    ) -> Result<PreparedSchemaChange> {
+        let current = self.load(namespace, table).await?;
+        let metadata = current.metadata();
+        let schema = metadata.current_schema();
+        if schema.schema_id() != expected_schema_id {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "the table schema changed after the statement started",
+            ));
+        }
+        let field = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .find(|f| f.name == column)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("column {column} does not exist"),
+                )
+            })?;
+        if schema.identifier_field_ids().any(|id| id == field.id) {
+            return Err(EngineError::unsupported(
+                "an identifier column cannot be dropped",
+            ));
+        }
+        if schema.as_struct().fields().len() == 1 {
+            return Err(EngineError::unsupported(
+                "the last column cannot be dropped",
+            ));
+        }
+        let fields: Vec<_> = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .filter(|f| f.id != field.id)
+            .cloned()
+            .collect();
+        self.schema_change(
+            namespace,
+            table,
+            &current,
+            fields,
+            "drop-column",
+            evidence,
+            None,
+            Some(field.id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schema_change(
+        &self,
+        namespace: &str,
+        table: &str,
+        current: &Table,
+        fields: Vec<Arc<NestedField>>,
+        kind: &str,
+        evidence: Evidence,
+        added: Option<(i32, String)>,
+        dropped: Option<i32>,
+    ) -> Result<PreparedSchemaChange> {
+        let metadata = current.metadata();
+        let schema = metadata.current_schema();
+        let new_id = metadata
+            .schemas_iter()
+            .map(|s| s.schema_id())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let new_schema = Schema::builder()
+            .with_schema_id(new_id)
+            .with_fields(fields)
+            .with_identifier_field_ids(schema.identifier_field_ids())
+            .build()?;
+        let snapshot = metadata.current_snapshot_id();
+        let version = PinnedVersion {
+            table_uuid: metadata.uuid().to_string(),
+            snapshot_id: snapshot,
+            schema_id: new_id,
+        };
+        let requirements = json!([
+            { "type": "assert-table-uuid", "uuid": metadata.uuid().to_string() },
+            { "type": "assert-current-schema-id", "current-schema-id": schema.schema_id() },
+            { "type": "assert-last-assigned-field-id", "last-assigned-field-id": metadata.last_column_id() },
+            { "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": snapshot },
+        ]);
+        let mut add_schema =
+            json!({ "action": "add-schema", "schema": serde_json::to_value(&new_schema)? });
+        if let Some((field_id, _)) = &added {
+            add_schema["last-column-id"] = json!(field_id);
+        }
+        let updates = json!([
+            add_schema,
+            { "action": "set-current-schema", "schema-id": -1 },
+            { "action": "set-properties", "updates": { evidence.key(): schema_evidence(kind, &version) } },
+        ]);
+        Ok(PreparedSchemaChange {
+            namespace: namespace.to_string(),
+            table: table.to_string(),
+            evidence,
+            body: CommitBody {
+                requirements,
+                updates,
+            },
+            version,
+            added,
+            dropped,
+        })
+    }
+
+    /// 確定した証跡（`shirokuma.op.*` のテーブルのプロパティ）を消す（仕様書 §3.6.3の掃除）。`removable` が真を
+    /// 返すキーだけを、まとめて1回のメタデータのコミットで消す。掃除は新しい証跡を作らない。消した件数を返す。
+    pub async fn cleanup_evidence(
+        &self,
+        namespace: &str,
+        table: &str,
+        removable: &dyn Fn(&Evidence) -> bool,
+    ) -> Result<usize> {
+        let current = self.load(namespace, table).await?;
+        let metadata = current.metadata();
+        let keys: Vec<String> = metadata
+            .properties()
+            .keys()
+            .filter(|k| Evidence::parse_key(k).is_some_and(|e| removable(&e)))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let requirements = json!([
+            { "type": "assert-table-uuid", "uuid": metadata.uuid().to_string() },
+        ]);
+        let updates = json!([{ "action": "remove-properties", "removals": keys }]);
+        let resp = self
+            .rest
+            .commit(namespace, table, requirements, updates, None)
+            .await?;
+        if commit_outcome(&resp) != CommitOutcome::Committed {
+            return Err(EngineError::internal(format!(
+                "evidence cleanup failed ({}): {}",
+                resp.status, resp.body
+            )));
+        }
+        Ok(keys.len())
+    }
+
+    /// テーブルのプロパティのうち、証跡（`shirokuma.op.*`）の件数とバイト数。
+    pub async fn evidence_footprint(&self, namespace: &str, table: &str) -> Result<(usize, usize)> {
+        let current = self.load(namespace, table).await?;
+        let mut count = 0;
+        let mut bytes = 0;
+        for (k, v) in current.metadata().properties() {
+            if k.starts_with(Evidence::PREFIX) {
+                count += 1;
+                bytes += k.len() + v.len();
+            }
+        }
+        Ok((count, bytes))
     }
 
     /// データを書かずに列を改名する（メタデータだけのコミット）。同じコミットで証跡のプロパティを書き、
@@ -628,6 +1100,18 @@ fn parse_rename_evidence(value: &str, table_uuid: String) -> Result<PinnedVersio
     })
 }
 
+/// 列の変更の証跡の値（`<種類> schema-id=N snapshot-id=S`）。この操作のコミットの版を記録する。
+fn schema_evidence(kind: &str, v: &PinnedVersion) -> String {
+    match v.snapshot_id {
+        Some(s) => format!("{kind} schema-id={} snapshot-id={s}", v.schema_id),
+        None => format!("{kind} schema-id={} snapshot-id=none", v.schema_id),
+    }
+}
+
+fn parse_schema_evidence(value: &str, table_uuid: String) -> Result<PinnedVersion> {
+    parse_rename_evidence(value, table_uuid)
+}
+
 /// 固定したテーブルを登録したDataFusionのセッション。Snowflakeの方言で読み、§10.2の規則を入れる。
 pub fn session(pinned: &[(String, PinnedTable)]) -> Result<SessionContext> {
     let ctx = base_session(&SecurityContext::default());
@@ -705,63 +1189,388 @@ fn push_version(report: &VersionReport, name: String, version: PinnedVersion) {
     }
 }
 
-/// 用意したセッションで文を実行する。`pinned` は束縛の生の表（書き込みの対象）、`protected` は
-/// 行アクセスポリシーのある表の名前、`versions` は固定したすべての依存先の版。
-async fn execute_on(
-    ctx: &SessionContext,
-    sql: &str,
-    pinned: &[(String, PinnedTable)],
-    protected: &[String],
-    versions: Vec<(String, PinnedVersion)>,
-    evidence: Option<Evidence>,
-    catalog: &dyn Catalog,
-) -> Result<StatementResult> {
+/// 送る前の列の変更（メタデータだけのコミット）。
+#[derive(Clone, Debug)]
+pub struct PreparedSchemaChange {
+    pub namespace: String,
+    pub table: String,
+    pub evidence: Evidence,
+    pub body: CommitBody,
+    /// コミットした後の版（新しいschema ID）。
+    pub version: PinnedVersion,
+    /// 追加した列（field IDと名前）。
+    pub added: Option<(i32, String)>,
+    /// 削除した列のfield ID。
+    pub dropped: Option<i32>,
+}
+
+/// 文の準備の結果。
+pub enum Prepared {
+    /// 問い合わせ・EXPLAINの結果（書き込みなし）。
+    Done(StatementResult),
+    /// 書き込み。コミットの本文を送る前の状態。
+    Write(PreparedWrite),
+}
+
+/// 送る前の書き込み。
+#[derive(Clone, Debug)]
+pub struct PreparedWrite {
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: String,
+    pub evidence: Evidence,
+    /// コミットの本文。変更がなければ `None`（コミットしない）。
+    pub body: Option<CommitBody>,
+    /// コミットするスナップショット。
+    pub snapshot_id: Option<i64>,
+    /// 書き込みの時点のschema ID。
+    pub schema_id: i32,
+    /// 結果の列の名前と、変更した行数（`None` なら状態の文字列を返す）。
+    pub label: String,
+    pub rows: Option<i64>,
+    pub pinned: Vec<(String, PinnedVersion)>,
+}
+
+impl PreparedWrite {
+    /// 文の結果（変更した行数）。
+    pub fn result(&self, committed: Option<i64>) -> StatementResult {
+        let (schema, column): (SchemaRef, ArrayRef) = match self.rows {
+            Some(n) => (
+                Arc::new(ArrowSchema::new(vec![Field::new(
+                    self.label.clone(),
+                    DataType::Int64,
+                    false,
+                )])),
+                Arc::new(Int64Array::from(vec![n])),
+            ),
+            None => (
+                Arc::new(ArrowSchema::new(vec![Field::new(
+                    "status",
+                    DataType::Utf8,
+                    false,
+                )])),
+                Arc::new(StringArray::from(vec!["Statement executed successfully."])),
+            ),
+        };
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])
+            .unwrap_or_else(|_| RecordBatch::new_empty(Arc::clone(&schema)));
+        StatementResult {
+            schema,
+            batches: vec![batch],
+            pinned: self.pinned.clone(),
+            committed_snapshot: committed,
+        }
+    }
+}
+
+/// コミットの応答の解釈（元の要求への直接の応答）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Committed,
+    /// カタログが要求を拒んだ（要件の不一致、不正な要求、テーブルがない）。何も変わっていない。
+    Rejected,
+    /// 成否が分からない（5xx、処理中、認証・認可、出所を特定できない応答）。
+    Unknown,
+}
+
+/// 元の要求への直接の応答を解釈する。`409` は、コミットの要件の不一致だけを拒否とし、
+/// 処理中を示す応答などは結果不明とする（仕様書 §3.6.4）。再送の応答の解釈には使わない（計画05b）。
+pub fn commit_outcome(resp: &CommitResponse) -> CommitOutcome {
+    let error_type = resp
+        .body
+        .get("error")
+        .and_then(|e| e.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    match resp.status {
+        200..=299 => CommitOutcome::Committed,
+        // Iceberg RESTの仕様では `CommitFailedException`。Lakekeeper v0.15.1 は `CatalogCommitConflicts` を返す
+        // （docs/measurements/05a-cow-dml.md）。処理中（`RequestInProgress` など）は結果不明のまま。
+        409 if matches!(
+            error_type,
+            "CommitFailedException" | "CatalogCommitConflicts"
+        ) =>
+        {
+            CommitOutcome::Rejected
+        }
+        400 | 404 => CommitOutcome::Rejected,
+        _ => CommitOutcome::Unknown,
+    }
+}
+
+/// 書き込みの対象（束縛の生の表とポリシー）。
+pub struct WriteTarget {
+    pub name: String,
+    pub namespace: String,
+    pub table: String,
+    pub pinned: PinnedTable,
+    pub policies: ResolvedPolicies,
+}
+
+/// 解決済みの表・ビューと、実行者の文脈。
+struct Resolved {
+    tables: Vec<ResolvedTable>,
+    views: Vec<ResolvedView>,
+    security: SecurityContext,
+}
+
+impl Resolved {
+    async fn session(&self) -> Result<SessionContext> {
+        build_session(
+            self.security.clone(),
+            Scope {
+                tables: self.tables.clone(),
+                views: self.views.clone(),
+            },
+        )
+        .await
+    }
+
+    /// 書き込みの対象だけを、別のプロバイダ（生の読み込み）に差し替えたセッション。ポリシーはそのまま掛ける。
+    async fn session_with_target(
+        &self,
+        target: &str,
+        provider: Arc<dyn datafusion::catalog::TableProvider>,
+    ) -> Result<SessionContext> {
+        let tables = self
+            .tables
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                if t.name == target {
+                    t.provider = Arc::clone(&provider);
+                }
+                t
+            })
+            .collect();
+        build_session(
+            self.security.clone(),
+            Scope {
+                tables,
+                views: self.views.clone(),
+            },
+        )
+        .await
+    }
+}
+
+fn parse_one(sql: &str) -> Result<DFStatement> {
     let mut statements = DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})?;
     if statements.len() != 1 {
         return Err(EngineError::syntax("exactly one statement is expected"));
     }
-    match statements.pop_front() {
-        Some(DFStatement::Statement(stmt)) => match *stmt {
-            Statement::Insert(insert) => {
-                let evidence = evidence
-                    .ok_or_else(|| EngineError::internal("a write needs an operation ID"))?;
-                // 書き込みと同じ方法（識別子の値）で対象の名前を決めてから、保護を確かめる。
-                let target = insert_target_name(&insert)?;
-                if protected.contains(&target) {
-                    // 書き込み後の行の検査（ADR-0001 §8、仕様書 §8.4）は計画05aで入れる。それまでは書かせない。
-                    return Err(EngineError::unsupported(
-                        "writing to a table with a row access policy is not supported yet",
-                    ));
-                }
-                let (rows, snapshot) = insert_into(ctx, pinned, &insert, evidence, catalog).await?;
-                let schema = Arc::new(ArrowSchema::new(vec![Field::new(
-                    "number of rows inserted",
-                    DataType::Int64,
-                    false,
-                )]));
-                let batch = RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![Arc::new(Int64Array::from(vec![rows]))],
-                )?;
-                Ok(StatementResult {
-                    schema,
-                    batches: vec![batch],
-                    pinned: versions,
-                    committed_snapshot: snapshot,
-                })
-            }
+    statements
+        .pop_front()
+        .ok_or_else(|| EngineError::syntax("exactly one statement is expected"))
+}
+
+/// 名前の各部分の値（引用符を外したもの）を `.` でつないだもの。保護の判定と書き込みで同じ関数を使う。
+fn object_name_value(n: &ObjectName) -> Result<String> {
+    let mut parts = Vec::with_capacity(n.0.len());
+    for p in &n.0 {
+        match p {
+            ObjectNamePart::Identifier(i) => parts.push(i.value.clone()),
+            _ => return Err(EngineError::syntax(format!("invalid table name '{n}'"))),
+        }
+    }
+    Ok(parts.join("."))
+}
+
+/// INSERTの対象の名前。引用符を外した各部分の値で作る（`"DB"."S"."T"` は DB.S.T）。
+fn insert_target_name(insert: &Insert) -> Result<String> {
+    match &insert.table {
+        TableObject::TableName(n) => object_name_value(n),
+        other => Err(EngineError::unsupported(format!(
+            "insert target {other} is not supported"
+        ))),
+    }
+}
+
+/// 単一の表（結合なし）の名前と別名。
+fn single_table(t: &TableWithJoins) -> Result<(ObjectName, Option<TableAlias>)> {
+    if !t.joins.is_empty() {
+        return Err(EngineError::unsupported(
+            "a DML statement with joins is not supported yet",
+        ));
+    }
+    match &t.relation {
+        TableFactor::Table { name, alias, .. } => Ok((name.clone(), alias.clone())),
+        other => Err(EngineError::unsupported(format!(
+            "DML target {other} is not supported"
+        ))),
+    }
+}
+
+fn delete_table(d: &Delete) -> Result<(ObjectName, Option<TableAlias>)> {
+    if !d.tables.is_empty()
+        || d.using.is_some()
+        || d.returning.is_some()
+        || d.output.is_some()
+        || !d.order_by.is_empty()
+        || d.limit.is_some()
+    {
+        return Err(EngineError::unsupported(
+            "DELETE supports a single table with an optional WHERE clause",
+        ));
+    }
+    let tables = match &d.from {
+        FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+    };
+    match tables.as_slice() {
+        [t] => single_table(t),
+        _ => Err(EngineError::unsupported(
+            "DELETE supports a single table with an optional WHERE clause",
+        )),
+    }
+}
+
+fn update_table(u: &Update) -> Result<(ObjectName, Option<TableAlias>)> {
+    if u.from.is_some()
+        || u.returning.is_some()
+        || u.output.is_some()
+        || u.or.is_some()
+        || !u.order_by.is_empty()
+        || u.limit.is_some()
+    {
+        return Err(EngineError::unsupported(
+            "UPDATE supports a single table with SET and an optional WHERE clause",
+        ));
+    }
+    single_table(&u.table)
+}
+
+/// 書き込みの対象の名前（書き込みでなければ `None`）。
+fn write_target(stmt: &DFStatement) -> Result<Option<String>> {
+    let DFStatement::Statement(s) = stmt else {
+        return Ok(None);
+    };
+    match s.as_ref() {
+        Statement::Insert(i) => Ok(Some(insert_target_name(i)?)),
+        Statement::Delete(d) => Ok(Some(object_name_value(&delete_table(d)?.0)?)),
+        Statement::Update(u) => Ok(Some(object_name_value(&update_table(u)?.0)?)),
+        Statement::Truncate(t) => match t.table_names.as_slice() {
+            [one] => Ok(Some(object_name_value(&one.name)?)),
+            _ => Err(EngineError::unsupported("TRUNCATE supports a single table")),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn not_found(name: &str) -> EngineError {
+    EngineError::new(
+        ErrorCode::ObjectNotFound,
+        format!("Object '{name}' does not exist or not authorized."),
+    )
+}
+
+/// 書き込みは、文の開始時の現在の版に対して行う。固定した版が現在の版でなければ止める。
+fn check_current(target: &WriteTarget) -> Result<()> {
+    let metadata = target.pinned.table().metadata();
+    let v = target.pinned.version();
+    if v.snapshot_id != metadata.current_snapshot_id()
+        || v.schema_id != metadata.current_schema().schema_id()
+    {
+        return Err(EngineError::new(
+            ErrorCode::CatalogVersionChanged,
+            "the table changed after the statement started",
+        ));
+    }
+    Ok(())
+}
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// 文を実行するか、書き込みをコミットの直前まで進める。
+async fn run_statement(
+    stmt: DFStatement,
+    sql: &str,
+    resolved: &Resolved,
+    target_name: Option<&str>,
+    target: Option<&WriteTarget>,
+    versions: Vec<(String, PinnedVersion)>,
+    evidence: Option<Evidence>,
+) -> Result<Prepared> {
+    let is_write = target_name.is_some();
+    if is_write && evidence.is_none() {
+        return Err(EngineError::internal("a write needs an operation ID"));
+    }
+    let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));
+    match stmt {
+        DFStatement::Statement(s) => match *s {
             Statement::Query(_) => {
+                let ctx = resolved.session().await?;
                 // 結果のスキーマは実行する物理プランから取る（解析規則で型が変わるため、解析前の論理プランでは古い）。
                 let df = ctx.sql(sql).await?;
                 let plan = df.create_physical_plan().await?;
                 let schema: SchemaRef = plan.schema();
                 let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
-                Ok(StatementResult {
+                Ok(Prepared::Done(StatementResult {
                     schema,
                     batches,
                     pinned: versions,
                     committed_snapshot: None,
-                })
+                }))
+            }
+            Statement::Insert(insert) => {
+                let target = need_target()?;
+                let ctx = resolved.session().await?;
+                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                prepare_insert(
+                    &ctx,
+                    target,
+                    &insert,
+                    evidence,
+                    &resolved.security,
+                    versions,
+                )
+                .await
+                .map(Prepared::Write)
+            }
+            Statement::Delete(d) => {
+                let target = need_target()?;
+                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                let (name, alias) = delete_table(&d)?;
+                prepare_rewrite(
+                    resolved,
+                    target,
+                    &name,
+                    alias.as_ref(),
+                    &[],
+                    d.selection.as_ref(),
+                    evidence,
+                    versions,
+                )
+                .await
+                .map(Prepared::Write)
+            }
+            Statement::Update(u) => {
+                let target = need_target()?;
+                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                let (name, alias) = update_table(&u)?;
+                if u.assignments.is_empty() {
+                    return Err(EngineError::syntax("UPDATE needs SET"));
+                }
+                prepare_rewrite(
+                    resolved,
+                    target,
+                    &name,
+                    alias.as_ref(),
+                    &u.assignments,
+                    u.selection.as_ref(),
+                    evidence,
+                    versions,
+                )
+                .await
+                .map(Prepared::Write)
+            }
+            Statement::Truncate(_) => {
+                let target = need_target()?;
+                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                prepare_truncate(target, evidence, versions)
+                    .await
+                    .map(Prepared::Write)
             }
             other => Err(EngineError::unsupported(format!(
                 "statement is not supported by the engine yet: {}",
@@ -774,20 +1583,21 @@ async fn execute_on(
             ))),
         },
         // EXPLAIN は境界の内側を伏せて自前で描く（仕様書 §8.5）。DataFusionの EXPLAIN には渡さない。
-        Some(DFStatement::Explain(e)) => {
+        DFStatement::Explain(e) => {
             // EXPLAIN [ANALYZE] の中の文は問い合わせだけ（書き込みや COPY を診断の経路で実行させない）。
             if !matches!(e.statement.as_ref(), DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
             {
                 return Err(EngineError::unsupported("EXPLAIN supports queries only"));
             }
+            let ctx = resolved.session().await?;
             let (schema, batches) =
-                crate::explain::explain(ctx, &e.statement.to_string(), e.analyze).await?;
-            Ok(StatementResult {
+                crate::explain::explain(&ctx, &e.statement.to_string(), e.analyze).await?;
+            Ok(Prepared::Done(StatementResult {
                 schema,
                 batches,
                 pinned: versions,
                 committed_snapshot: None,
-            })
+            }))
         }
         _ => Err(EngineError::unsupported(
             "statement is not supported by the engine yet",
@@ -795,49 +1605,199 @@ async fn execute_on(
     }
 }
 
-/// INSERTの対象の名前。引用符を外した各部分の値で作る（`"DB"."S"."T"` は DB.S.T）。
-/// 保護の判定と実際の書き込みで、必ず同じ関数を使う。
-fn insert_target_name(insert: &Insert) -> Result<String> {
-    match &insert.table {
-        TableObject::TableName(n) => {
-            let mut parts = Vec::with_capacity(n.0.len());
-            for p in &n.0 {
-                match p {
-                    ObjectNamePart::Identifier(i) => parts.push(i.value.clone()),
-                    _ => return Err(EngineError::syntax(format!("invalid table name '{n}'"))),
-                }
-            }
-            Ok(parts.join("."))
-        }
-        other => Err(EngineError::unsupported(format!(
-            "insert target {other} is not supported"
-        ))),
+fn write_result(
+    target: &WriteTarget,
+    evidence: Evidence,
+    built: Option<BuiltCommit>,
+    label: &str,
+    rows: Option<i64>,
+    pinned: Vec<(String, PinnedVersion)>,
+) -> PreparedWrite {
+    let metadata = target.pinned.table().metadata();
+    PreparedWrite {
+        namespace: target.namespace.clone(),
+        table: target.table.clone(),
+        table_uuid: metadata.uuid().to_string(),
+        evidence,
+        snapshot_id: built.as_ref().map(|b| b.snapshot_id),
+        body: built.map(|b| b.body),
+        schema_id: metadata.current_schema().schema_id(),
+        label: label.to_string(),
+        rows,
+        pinned,
     }
 }
 
-/// `INSERT INTO t [(cols)] VALUES|SELECT`。元の行をDataFusionで作り、Parquetに書いてappendでコミットする。
-/// コミットするスナップショットのsummaryに証跡を書く（仕様書 §3.6.3）。
-async fn insert_into(
+/// `TRUNCATE`。行アクセスポリシーのある表では、見えない行まで消すので拒否する（仕様書 §8.4）。
+async fn prepare_truncate(
+    target: &WriteTarget,
+    evidence: Evidence,
+    pinned: Vec<(String, PinnedVersion)>,
+) -> Result<PreparedWrite> {
+    if target.policies.row_access.is_some() {
+        return Err(EngineError::unsupported(
+            "TRUNCATE is not supported on a table with a row access policy. Use DELETE.",
+        ));
+    }
+    check_current(target)?;
+    let table = target.pinned.table();
+    let built = if table.metadata().current_snapshot().is_some() {
+        Some(
+            build_commit(
+                table,
+                SnapshotChange {
+                    remove_all: true,
+                    ..Default::default()
+                },
+                &evidence,
+                "truncate",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(write_result(
+        target, evidence, built, "status", None, pinned,
+    ))
+}
+
+/// `DELETE`・`UPDATE` のCopy-on-Write（[`crate::dml`]）。`assignments` が空なら `DELETE`。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_rewrite(
+    resolved: &Resolved,
+    target: &WriteTarget,
+    name: &ObjectName,
+    alias: Option<&TableAlias>,
+    assignments: &[Assignment],
+    selection: Option<&datafusion::sql::sqlparser::ast::Expr>,
+    evidence: Evidence,
+    pinned: Vec<(String, PinnedVersion)>,
+) -> Result<PreparedWrite> {
+    check_current(target)?;
+    let table = target.pinned.table();
+    let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
+    let is_update = !assignments.is_empty();
+
+    // 代入する列（引用符を外した値で比べる）。重複と存在しない列はエラー。
+    let mut assign: Vec<usize> = Vec::with_capacity(assignments.len());
+    let mut set_exprs: Vec<String> = Vec::with_capacity(assignments.len());
+    for a in assignments {
+        let column = match &a.target {
+            AssignmentTarget::ColumnName(n) => match n.0.last() {
+                Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
+                _ => return Err(EngineError::syntax(format!("invalid column name '{n}'"))),
+            },
+            AssignmentTarget::Tuple(_) => {
+                return Err(EngineError::unsupported(
+                    "assigning to a tuple of columns is not supported",
+                ));
+            }
+        };
+        let pos = base
+            .fields()
+            .iter()
+            .position(|f| *f.name() == column)
+            .ok_or_else(|| EngineError::syntax(format!("invalid identifier '{column}'")))?;
+        if assign.contains(&pos) {
+            return Err(EngineError::syntax(format!(
+                "duplicate column name '{column}' in UPDATE"
+            )));
+        }
+        assign.push(pos);
+        set_exprs.push(a.value.to_string());
+    }
+
+    let tasks = dml::file_tasks(table).await?;
+    let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
+    let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+    let ctx = resolved
+        .session_with_target(&target.name, Arc::new(raw))
+        .await?;
+    let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
+    for (k, e) in set_exprs.iter().enumerate() {
+        select.push(format!(
+            "({e}) AS {}",
+            quote_ident(&format!("__shirokuma_set_{k}"))
+        ));
+    }
+    let alias_sql = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
+    let where_sql = selection.map(|e| format!(" WHERE {e}")).unwrap_or_default();
+    let query = format!(
+        "SELECT {} FROM {name}{alias_sql}{where_sql}",
+        select.join(", ")
+    );
+    let targets: Vec<Arc<Field>> = assign
+        .iter()
+        .map(|p| Arc::new(base.field(*p).clone()))
+        .collect();
+    let hits = dml::collect_hits(&ctx, &query, &targets).await?;
+    let label = if is_update {
+        "number of rows updated"
+    } else {
+        "number of rows deleted"
+    };
+    let count = hits.count() as i64;
+    if count == 0 {
+        return Ok(write_result(target, evidence, None, label, Some(0), pinned));
+    }
+
+    let mut change = SnapshotChange::default();
+    let mut updated: Vec<RecordBatch> = Vec::new();
+    for (file, file_hits) in &hits.rows {
+        let task = tasks
+            .get(*file as usize)
+            .ok_or_else(|| EngineError::internal("unknown data file"))?;
+        let batches = dml::read_file(task, table.file_io(), &base).await?;
+        let rewritten = dml::rewrite_file(
+            batches,
+            file_hits,
+            &hits.values,
+            is_update.then_some(assign.as_slice()),
+        )?;
+        dml::check_not_null(&rewritten.updated)?;
+        updated.extend(rewritten.updated);
+        change
+            .added_data
+            .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);
+        change.removed.insert(task.data_file_path().to_string());
+    }
+    // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
+    // 残り、操作の決着の後に回収の手順に渡る）。
+    if is_update {
+        dml::check_row_access(&resolved.security, &target.policies, &base, updated).await?;
+    }
+    let built = build_commit(
+        table,
+        change,
+        &evidence,
+        if is_update { "update" } else { "delete" },
+    )
+    .await?;
+    Ok(write_result(
+        target,
+        evidence,
+        Some(built),
+        label,
+        Some(count),
+        pinned,
+    ))
+}
+
+/// `INSERT INTO t [(cols)] VALUES|SELECT` と `INSERT OVERWRITE`。元の行をDataFusionで作り、Parquetに書いて、
+/// コミットの本文を作る。行アクセスポリシーのある表では、入れる行がポリシーを満たすことを確かめる。
+async fn prepare_insert(
     ctx: &SessionContext,
-    pinned: &[(String, PinnedTable)],
+    target: &WriteTarget,
     insert: &Insert,
     evidence: Evidence,
-    catalog: &dyn Catalog,
-) -> Result<(i64, Option<i64>)> {
-    let target_name = insert_target_name(insert)?;
-    let target = pinned
-        .iter()
-        .find(|(n, _)| *n == target_name)
-        .map(|(_, t)| t)
-        .ok_or_else(|| {
-            EngineError::new(
-                ErrorCode::ObjectNotFound,
-                format!("Object '{target_name}' does not exist or not authorized."),
-            )
-        })?;
-    if insert.overwrite {
+    security: &SecurityContext,
+    pinned: Vec<(String, PinnedVersion)>,
+) -> Result<PreparedWrite> {
+    if insert.overwrite && target.policies.row_access.is_some() {
+        // 見えない行まで消すので拒否する（仕様書 §8.4）。
         return Err(EngineError::unsupported(
-            "INSERT OVERWRITE is not supported yet",
+            "INSERT OVERWRITE is not supported on a table with a row access policy",
         ));
     }
     let source = insert
@@ -845,9 +1805,10 @@ async fn insert_into(
         .as_ref()
         .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
     let df = ctx.sql(&source.to_string()).await?;
+    let pinned_schema = target.pinned.iceberg_schema();
     // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
     let expected = if insert.columns.is_empty() {
-        target.iceberg_schema().as_struct().fields().len()
+        pinned_schema.as_struct().fields().len()
     } else {
         insert.columns.len()
     };
@@ -860,14 +1821,9 @@ async fn insert_into(
     let batches = df.collect().await?;
 
     // 書く先は「書き込みの時点の現在のスキーマ」。固定したスキーマと違えば止める（列の変更と競合した）。
-    let table = target.table();
+    check_current(target)?;
+    let table = target.pinned.table();
     let current_schema = table.metadata().current_schema();
-    if current_schema.schema_id() != target.iceberg_schema().schema_id() {
-        return Err(EngineError::new(
-            ErrorCode::CatalogVersionChanged,
-            "the table schema changed after the statement started",
-        ));
-    }
     let arrow_target = Arc::new(schema_to_arrow_schema(current_schema)?);
     let target_fields = current_schema.as_struct().fields();
     let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
@@ -925,51 +1881,49 @@ async fn insert_into(
                 )?,
                 None => new_null_array(field.data_type(), b.num_rows()),
             };
-            if !field.is_nullable() && col.null_count() > 0 {
-                return Err(EngineError::new(
-                    ErrorCode::PolicyViolation,
-                    format!("NULL result in a non-nullable column {}", field.name()),
-                ));
-            }
             cols.push(col);
         }
         rows += b.num_rows() as i64;
         aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
     }
+    dml::check_not_null(&aligned)?;
+    // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。
+    dml::check_row_access(security, &target.policies, &arrow_target, aligned.clone()).await?;
 
-    // 0行なら何も書かず、コミットもしない。
-    if rows == 0 {
-        return Ok((0, None));
+    // 0行なら何も書かず、コミットもしない（OVERWRITE は、0行でも中身を空にする）。
+    if rows == 0 && !insert.overwrite {
+        return Ok(write_result(
+            target,
+            evidence,
+            None,
+            "number of rows inserted",
+            Some(0),
+            pinned,
+        ));
     }
-    let parquet = ParquetWriterBuilder::new(Default::default(), current_schema.clone());
-    let location = DefaultLocationGenerator::new(table.metadata())?;
-    let file_name = DefaultFileNameGenerator::new(
-        uuid::Uuid::now_v7().to_string(),
-        None,
-        DataFileFormat::Parquet,
-    );
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        parquet,
-        table.file_io().clone(),
-        location,
-        file_name,
-    );
-    let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-    for b in aligned {
-        writer.write(b).await?;
-    }
-    let data_files = writer.close().await?;
-
-    let tx = Transaction::new(table);
-    let action = tx
-        .fast_append()
-        .add_data_files(data_files)
-        .set_snapshot_properties(HashMap::from([(evidence.key(), "insert".to_string())]));
-    let tx = action.apply(tx)?;
-    let committed = tx.commit(catalog).await?;
-    let snapshot = committed
-        .metadata()
-        .current_snapshot_id()
-        .ok_or_else(|| EngineError::internal("append produced no snapshot"))?;
-    Ok((rows, Some(snapshot)))
+    let data_files = dml::write_data_files(table, aligned, &evidence).await?;
+    let change = SnapshotChange {
+        added_data: data_files,
+        remove_all: insert.overwrite,
+        ..Default::default()
+    };
+    let built = build_commit(
+        table,
+        change,
+        &evidence,
+        if insert.overwrite {
+            "insert-overwrite"
+        } else {
+            "insert"
+        },
+    )
+    .await?;
+    Ok(write_result(
+        target,
+        evidence,
+        Some(built),
+        "number of rows inserted",
+        Some(rows),
+        pinned,
+    ))
 }

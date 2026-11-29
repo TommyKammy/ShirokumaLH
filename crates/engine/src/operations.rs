@@ -1,0 +1,1190 @@
+//! 書き込みの担当（段階0の計画05a。仕様書 §3.6、§7.4）。
+//!
+//! 操作の台帳（[`shirokuma_core::operation::Ledger`]）を1手ずつ永続化しながら、Icebergへのコミットを進める。
+//! 台帳の正本は制御プレーン（Account DO。計画06以降）で、ここでは [`LedgerStore`] がその代わりをする。
+//! 各永続化の直後と送信の前後で、テストから処理を止められる（[`Faults`]）。止まった後に同じ操作IDで
+//! 呼び直す（再送）と、台帳と証跡から続きを決める。
+//!
+//! 1. 受付（操作IDの時刻、同じIDの再送、対象のテーブルの隔離を確かめる）
+//! 2. 書き込みの借用（ファイルを書く前に、プレフィックスを登録する）
+//! 3. 準備（データファイルとマニフェストを書き、コミットの本文を作る）
+//! 4. 子要求の記録（不変の要求本文、結果の要約）
+//! 5. **送信の境界**: 「送信した可能性あり」に移してから送る
+//! 6. 応答の記録と決着（確定・不成立・結果不明）、借用の解放
+//!
+//! 再送で決着させる順は、証跡 → （冪等キーの再送は計画05b）→ 結果不明のまま維持。
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use shirokuma_core::id::{ObjectId, OperationId, Timestamp};
+use shirokuma_core::operation::{
+    Begun, ChildSpec, ChildState, ChildTarget, CommittedVersion, Ledger, LedgerConfig, Operation,
+    OperationKind, OperationRequest, OperationState, PublishedColumn, PublishedVersion,
+    request_hash,
+};
+
+use crate::engine::{
+    Binding, ColumnSpec, CommitOutcome, Engine, Prepared, StatementScope, commit_outcome,
+};
+use crate::error::{EngineError, ErrorCode, Result};
+use crate::physical::Evidence;
+use crate::snapshot::CommitBody;
+
+/// 時計（テストでは固定の時計を使う）。
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+/// システムの時計。
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        Timestamp(micros)
+    }
+}
+
+/// 固定の時計（ミリ秒で進める）。
+pub struct FixedClock(AtomicI64);
+
+impl FixedClock {
+    pub fn at_millis(ms: i64) -> FixedClock {
+        FixedClock(AtomicI64::new(ms))
+    }
+
+    pub fn set_millis(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(Ordering::SeqCst) * 1000)
+    }
+}
+
+/// 処理を止める場所（障害の注入）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultPoint {
+    /// 操作の受付を永続化した直後。
+    AfterBegin,
+    /// 書き込みの借用を永続化した直後。
+    AfterLease,
+    /// 子要求（要求本文）を永続化した直後。
+    AfterChild,
+    /// 「送信した可能性あり」を永続化した直後・送る前。
+    AfterClaim,
+    /// 送った直後・応答を受ける前（応答の喪失）。
+    AfterSend,
+    /// 応答と決着を永続化した直後。
+    AfterRecord,
+    /// 公開の直前。
+    BeforePublish,
+    /// 公開を永続化した直後（公開のトランザクションの応答の喪失）。
+    AfterPublish,
+}
+
+/// 注入した停止のエラーのメッセージの先頭。
+pub const INJECTED_STOP: &str = "injected stop at";
+
+/// 障害の注入。止める場所を1回ずつ仕掛ける。
+#[derive(Default)]
+pub struct Faults {
+    armed: Mutex<Vec<FaultPoint>>,
+    cleanup_failures: AtomicUsize,
+}
+
+impl Faults {
+    pub fn arm(&self, point: FaultPoint) {
+        if let Ok(mut a) = self.armed.lock() {
+            a.push(point);
+        }
+    }
+
+    /// 証跡の掃除を `n` 回続けて失敗させる。
+    pub fn fail_cleanup(&self, n: usize) {
+        self.cleanup_failures.store(n, Ordering::SeqCst);
+    }
+
+    fn hit(&self, point: FaultPoint) -> Result<()> {
+        let fire = match self.armed.lock() {
+            Ok(mut a) => match a.iter().position(|p| *p == point) {
+                Some(i) => {
+                    a.remove(i);
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        if fire {
+            return Err(EngineError::internal(format!("{INJECTED_STOP} {point:?}")));
+        }
+        Ok(())
+    }
+}
+
+/// 注入した停止か。
+pub fn is_injected_stop(e: &EngineError) -> bool {
+    e.message.starts_with(INJECTED_STOP)
+}
+
+/// 台帳の保存先（Account DOの代わり）。変更は台帳の写しに当て、成功したときだけ置き換える（1回の永続化）。
+pub struct LedgerStore {
+    ledger: Mutex<Ledger>,
+    persists: AtomicUsize,
+}
+
+impl LedgerStore {
+    pub fn new(config: LedgerConfig) -> LedgerStore {
+        LedgerStore {
+            ledger: Mutex::new(Ledger::new(config)),
+            persists: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn update<R>(&self, f: impl FnOnce(&mut Ledger) -> shirokuma_core::Result<R>) -> Result<R> {
+        let mut guard = self
+            .ledger
+            .lock()
+            .map_err(|_| EngineError::internal("ledger lock poisoned"))?;
+        let mut next = guard.clone();
+        let r = f(&mut next).map_err(|e| EngineError::new(e.code, e.message))?;
+        *guard = next;
+        self.persists.fetch_add(1, Ordering::SeqCst);
+        Ok(r)
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&Ledger) -> R) -> R {
+        let guard = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        f(&guard)
+    }
+
+    /// 永続化の回数。
+    pub fn persists(&self) -> usize {
+        self.persists.load(Ordering::SeqCst)
+    }
+}
+
+/// 公開の時点の再認可（制御プレーンの権限の判定の代わり）。
+pub trait PublishGate: Send + Sync {
+    fn may_publish(&self, op: &Operation) -> bool;
+}
+
+/// 切り替えられる再認可（テスト用。間の `REVOKE` を表す）。
+pub struct FlagGate(AtomicBool);
+
+impl FlagGate {
+    pub fn new(allow: bool) -> FlagGate {
+        FlagGate(AtomicBool::new(allow))
+    }
+
+    pub fn set(&self, allow: bool) {
+        self.0.store(allow, Ordering::SeqCst);
+    }
+}
+
+impl PublishGate for FlagGate {
+    fn may_publish(&self, _op: &Operation) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// DMLの要求。
+#[derive(Clone, Debug)]
+pub struct WriteRequest {
+    pub id: OperationId,
+    pub principal: String,
+    pub sql: String,
+    pub scope: StatementScope,
+    /// 書き込みの対象の物理名。
+    pub namespace: String,
+    pub table: String,
+}
+
+/// 列の変更。
+#[derive(Clone, Debug)]
+pub enum SchemaChange {
+    AddColumn(ColumnSpec),
+    DropColumn(String),
+}
+
+/// 列の変更の要求。
+#[derive(Clone, Debug)]
+pub struct SchemaChangeRequest {
+    pub id: OperationId,
+    pub principal: String,
+    pub namespace: String,
+    pub table: String,
+    pub change: SchemaChange,
+}
+
+/// テーブルの作成の要求。
+#[derive(Clone, Debug)]
+pub struct CreateTableRequest {
+    pub id: OperationId,
+    pub principal: String,
+    pub object: ObjectId,
+    pub namespace: String,
+    pub physical_name: String,
+    pub columns: Vec<ColumnSpec>,
+}
+
+/// 操作の結果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationResult {
+    pub state: OperationState,
+    /// 結果の要約（変更した行数など）。
+    pub result: Option<String>,
+    /// 確定した版（子要求ごと）。
+    pub committed: Vec<CommittedVersion>,
+}
+
+impl OperationResult {
+    fn of(op: &Operation) -> OperationResult {
+        OperationResult {
+            state: op.state,
+            result: op.result.clone(),
+            committed: op
+                .children
+                .iter()
+                .filter_map(|c| c.committed.clone())
+                .collect(),
+        }
+    }
+}
+
+/// `PT30M`・`PT1H`・`P1D` などのISO 8601の期間を秒にする。読めなければ `None`。
+pub fn parse_duration_seconds(s: &str) -> Option<i64> {
+    let rest = s.strip_prefix('P')?;
+    let (days, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (rest, ""),
+    };
+    let mut total = 0i64;
+    if !days.is_empty() {
+        total += days.strip_suffix('D')?.parse::<i64>().ok()? * 86_400;
+    }
+    let mut num = String::new();
+    for ch in time.chars() {
+        match ch {
+            '0'..='9' => num.push(ch),
+            'H' | 'M' | 'S' => {
+                let v: i64 = num.parse().ok()?;
+                num.clear();
+                total += v * match ch {
+                    'H' => 3600,
+                    'M' => 60,
+                    _ => 1,
+                };
+            }
+            _ => return None,
+        }
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    Some(total)
+}
+
+fn error_summary(e: &EngineError) -> String {
+    format!("error {}: {}", e.code, e.message)
+}
+
+/// 失敗した操作の、記録した結果の要約からエラーを作り直す（再送は最初の結果を返す）。
+fn replay_error(op: &Operation) -> EngineError {
+    let fallback = || {
+        EngineError::new(
+            ErrorCode::CommitConflict,
+            "the operation failed; retry with a new operation ID",
+        )
+    };
+    let Some(r) = op.result.as_deref().and_then(|r| r.strip_prefix("error ")) else {
+        return fallback();
+    };
+    let Some((code, message)) = r.split_once(": ") else {
+        return fallback();
+    };
+    match shirokuma_core::ErrorCode::ALL
+        .iter()
+        .find(|c| c.as_str() == code)
+    {
+        Some(c) => EngineError::new(*c, message),
+        None => fallback(),
+    }
+}
+
+/// 書き込みの担当。
+pub struct Coordinator {
+    engine: Arc<Engine>,
+    store: Arc<LedgerStore>,
+    clock: Arc<dyn Clock>,
+    faults: Arc<Faults>,
+    gate: Arc<dyn PublishGate>,
+    /// 送信先のカタログの名前（台帳に記録する）。
+    catalog: String,
+    /// 書き込みの借用の期間（秒）。
+    lease_seconds: i64,
+}
+
+impl Coordinator {
+    pub fn new(
+        engine: Arc<Engine>,
+        store: Arc<LedgerStore>,
+        clock: Arc<dyn Clock>,
+        faults: Arc<Faults>,
+        gate: Arc<dyn PublishGate>,
+    ) -> Coordinator {
+        Coordinator {
+            engine,
+            store,
+            clock,
+            faults,
+            gate,
+            catalog: "default".into(),
+            lease_seconds: 3600,
+        }
+    }
+
+    pub fn store(&self) -> &Arc<LedgerStore> {
+        &self.store
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn key_lifetime(&self) -> Option<i64> {
+        self.engine
+            .idempotency_key_lifetime()
+            .and_then(parse_duration_seconds)
+    }
+
+    fn evidence(id: OperationId, child: u32) -> Evidence {
+        Evidence {
+            operation: id,
+            child,
+        }
+    }
+
+    /// 公開済みの版の組で、読み取りの束縛を作る（読み手はカタログの現在のschemaではなく、公開済みの組で
+    /// 列を解決する。仕様書 §3.6.5）。
+    pub async fn binding(&self, name: &str, namespace: &str, table: &str) -> Result<Binding> {
+        let uuid = self
+            .engine
+            .current_version(namespace, table)
+            .await?
+            .table_uuid;
+        let mut b = Binding::table(name, namespace, table);
+        b.schema_id = self.store.read(|l| l.published(&uuid).map(|p| p.schema_id));
+        Ok(b)
+    }
+
+    /// 既存のテーブルを台帳の管理下に置く（公開済みの版の組を登録する）。
+    pub async fn adopt_table(
+        &self,
+        namespace: &str,
+        table: &str,
+        logical_types: &[(&str, &str)],
+    ) -> Result<String> {
+        let t = self.engine.load(namespace, table).await?;
+        let schema = t.metadata().current_schema();
+        let columns = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| PublishedColumn {
+                field_id: f.id,
+                name: f.name.clone(),
+                logical_type: logical_types
+                    .iter()
+                    .find(|(n, _)| *n == f.name)
+                    .map(|(_, t)| t.to_string())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let uuid = t.metadata().uuid().to_string();
+        let version = PublishedVersion {
+            schema_id: schema.schema_id(),
+            columns,
+        };
+        let u = uuid.clone();
+        self.store.update(move |l| {
+            l.register_published(u, version);
+            Ok(())
+        })?;
+        Ok(uuid)
+    }
+
+    // ---- DML ----
+
+    /// DMLを台帳を通して実行する。同じ操作IDの再送は、最初の実行の結果を返すか、続きを完了させる。
+    pub async fn execute(&self, req: &WriteRequest) -> Result<OperationResult> {
+        let uuid = self
+            .engine
+            .current_version(&req.namespace, &req.table)
+            .await?
+            .table_uuid;
+        let hash = request_hash(
+            format!(
+                "{}\u{0}{}",
+                req.sql,
+                serde_json::to_string(&req.scope).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        let now = self.now();
+        let begun = self.store.update(|l| {
+            l.begin(
+                OperationRequest {
+                    id: req.id,
+                    principal: req.principal.clone(),
+                    request_hash: hash,
+                    kind: OperationKind::Data,
+                    target_table: Some(uuid.clone()),
+                    expected_version: 0,
+                },
+                now,
+            )
+        })?;
+        match begun {
+            Begun::New { epoch } => {
+                self.faults.hit(FaultPoint::AfterBegin)?;
+                self.run_dml(req, epoch).await
+            }
+            Begun::Existing(op) => self.recover_dml(req, *op).await,
+        }
+    }
+
+    async fn run_dml(&self, req: &WriteRequest, epoch: u32) -> Result<OperationResult> {
+        let id = req.id;
+        let child = self
+            .store
+            .read(|l| l.operation(id).map(|o| o.children.len() as u32))
+            .unwrap_or(0);
+        let evidence = Self::evidence(id, child);
+        let prefixes = self
+            .engine
+            .write_prefixes(&req.namespace, &req.table, &evidence)
+            .await?;
+        let now = self.now();
+        let expires = now.plus_seconds(self.lease_seconds);
+        self.store
+            .update(|l| l.register_lease(id, epoch, prefixes, expires, now))?;
+        self.faults.hit(FaultPoint::AfterLease)?;
+
+        let prepared = match self
+            .engine
+            .prepare_scoped(&req.sql, &req.scope, Some(evidence))
+            .await
+        {
+            Ok(Prepared::Write(w)) => w,
+            Ok(Prepared::Done(_)) => {
+                return self.fail(id, epoch, EngineError::syntax("not a write statement"));
+            }
+            Err(e) => return self.fail(id, epoch, e),
+        };
+        let now = self.now();
+        let Some(body) = prepared.body.clone() else {
+            let rows = prepared.rows.map(|n| n.to_string());
+            self.store
+                .update(|l| l.finish_without_changes(id, epoch, rows, now))?;
+            return self.result(id);
+        };
+        let key = self.key_lifetime().map(|_| evidence.idempotency_key());
+        let spec = ChildSpec {
+            target: ChildTarget::Table {
+                table_uuid: prepared.table_uuid.clone(),
+            },
+            catalog: self.catalog.clone(),
+            body: body.to_json(),
+            idempotency_key: key,
+        };
+        let rows = prepared.rows.map(|n| n.to_string());
+        let child = self
+            .store
+            .update(|l| l.add_child(id, epoch, spec, rows, None, now))?;
+        self.faults.hit(FaultPoint::AfterChild)?;
+        self.send_child(id, epoch, child, &req.namespace, &req.table)
+            .await
+    }
+
+    /// 送る前の失敗を記録して、エラーを返す。
+    fn fail(&self, id: OperationId, epoch: u32, e: EngineError) -> Result<OperationResult> {
+        if is_injected_stop(&e) {
+            return Err(e);
+        }
+        let now = self.now();
+        let summary = error_summary(&e);
+        self.store
+            .update(|l| l.fail_before_send(id, epoch, Some(summary), now))?;
+        let _ = self.store.update(|l| l.release_lease(id, now));
+        Err(e)
+    }
+
+    /// 記録済みの子要求を送る（送信の境界を通る）。
+    async fn send_child(
+        &self,
+        id: OperationId,
+        epoch: u32,
+        child: u32,
+        namespace: &str,
+        table: &str,
+    ) -> Result<OperationResult> {
+        let (body, key, table_uuid, schema_id) = self
+            .store
+            .read(|l| {
+                let op = l.operation(id)?;
+                let c = op.child(child)?;
+                let uuid = match &c.target {
+                    ChildTarget::Table { table_uuid } => table_uuid.clone(),
+                    ChildTarget::NewTable { .. } => String::new(),
+                };
+                Some((
+                    c.body.clone(),
+                    c.idempotency_key.clone(),
+                    uuid,
+                    op.expected_version,
+                ))
+            })
+            .ok_or_else(|| EngineError::internal("the child request disappeared"))?;
+        let body = CommitBody::from_json(
+            &body.ok_or_else(|| EngineError::internal("the request body was already removed"))?,
+        )?;
+        let now = self.now();
+        let lifetime = self.key_lifetime();
+        self.store
+            .update(|l| l.claim_send(id, epoch, child, lifetime, now))?;
+        self.faults.hit(FaultPoint::AfterClaim)?;
+
+        let sent = self
+            .engine
+            .send_body(namespace, table, &body, key.as_deref())
+            .await;
+        self.faults.hit(FaultPoint::AfterSend)?;
+        let now = self.now();
+        let snapshot = snapshot_of(&body);
+        let state = match sent {
+            Ok(resp) => match commit_outcome(&resp) {
+                CommitOutcome::Committed => {
+                    let version = CommittedVersion {
+                        table_uuid,
+                        snapshot_id: snapshot,
+                        schema_id: schema_of(&body).unwrap_or(schema_id as i32),
+                    };
+                    self.store.update(|l| {
+                        l.record_committed(id, child, version, now)?;
+                        l.settle(id, now)
+                    })?
+                }
+                CommitOutcome::Rejected => {
+                    let summary = error_summary(&EngineError::new(
+                        ErrorCode::CommitConflict,
+                        "the table changed before the statement was committed",
+                    ));
+                    self.store.update(|l| {
+                        l.record_rejected(id, epoch, child, now)?;
+                        let s = l.settle(id, now)?;
+                        set_result(l, id, summary);
+                        Ok(s)
+                    })?
+                }
+                CommitOutcome::Unknown => self.store.update(|l| {
+                    l.mark_unknown(id, child, now)?;
+                    l.settle(id, now)
+                })?,
+            },
+            // 送信の失敗（接続の切断、タイムアウト）は、要求が届いたかどうか分からない。
+            Err(_) => self.store.update(|l| {
+                l.mark_unknown(id, child, now)?;
+                l.settle(id, now)
+            })?,
+        };
+        self.faults.hit(FaultPoint::AfterRecord)?;
+        if state.is_decided() {
+            self.store.update(|l| l.release_lease(id, now))?;
+        }
+        self.finish(id)
+    }
+
+    fn result(&self, id: OperationId) -> Result<OperationResult> {
+        self.store
+            .read(|l| l.operation(id).map(OperationResult::of))
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))
+    }
+
+    /// 操作の状態を、文の結果かエラーにする。
+    fn finish(&self, id: OperationId) -> Result<OperationResult> {
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        match op.state {
+            OperationState::Committed => Ok(OperationResult::of(&op)),
+            OperationState::Failed | OperationState::EndedUnpublished => Err(replay_error(&op)),
+            OperationState::Unknown => Err(EngineError::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "The outcome of the operation is unknown. Query it later with its operation ID.",
+            )),
+            OperationState::PhysicallyChangedUnpublished => Err(EngineError::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "The change was applied to the table but could not be published.",
+            )),
+            OperationState::Running | OperationState::PublishPending => {
+                Ok(OperationResult::of(&op))
+            }
+        }
+    }
+
+    /// 再送: 台帳と証跡から続きを決める。
+    async fn recover_dml(&self, req: &WriteRequest, op: Operation) -> Result<OperationResult> {
+        let id = op.id;
+        if op.state.is_decided() {
+            // 決着を記録した直後に止まった場合: 借用の解放を続ける。
+            if op.lease.is_some() {
+                let now = self.now();
+                self.store.update(|l| l.release_lease(id, now))?;
+            }
+            return self.finish(id);
+        }
+        // 送信した可能性のある子要求は、証跡で決着させる。見えなければ結果不明のまま。
+        self.reconcile_children(id, &req.namespace, &req.table)
+            .await?;
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state != OperationState::Running {
+            return self.finish(id);
+        }
+        // 実行中: 担当を引き継ぐ（古い担当は、引き継いだ後に何も送れない）。
+        let now = self.now();
+        let epoch = self.store.update(|l| l.take_over(id, now))?;
+        if op.has_unsettled_children() {
+            let now = self.now();
+            let state = self.store.update(|l| l.settle(id, now))?;
+            let _ = state;
+            return self.finish(id);
+        }
+        if let Some(c) = op.children.iter().find(|c| c.state == ChildState::Unsent) {
+            // 送る前に止まった: 記録した不変の要求本文をそのまま送る（文の開始時の版のまま）。
+            return self
+                .send_child(id, epoch, c.id, &req.namespace, &req.table)
+                .await;
+        }
+        if op.children.is_empty() {
+            // 子要求を記録する前に止まった: 何も送っていないので、最初から実行し直す。
+            return self.run_dml(req, epoch).await;
+        }
+        let now = self.now();
+        self.store.update(|l| l.settle(id, now))?;
+        self.finish(id)
+    }
+
+    /// 送信した可能性のある子要求を、証跡で確かめる（仕様書 §3.6.4の1）。証跡がなければ結果不明にする。
+    async fn reconcile_children(
+        &self,
+        id: OperationId,
+        namespace: &str,
+        table: &str,
+    ) -> Result<()> {
+        let pending: Vec<u32> = self.store.read(|l| {
+            l.operation(id)
+                .map(|o| {
+                    o.children
+                        .iter()
+                        .filter(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
+                        .map(|c| c.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        for child in pending {
+            let evidence = Self::evidence(id, child);
+            let found = self
+                .engine
+                .find_evidence(namespace, table, &evidence)
+                .await?;
+            let now = self.now();
+            match found {
+                Some(v) => {
+                    let version = CommittedVersion {
+                        table_uuid: v.table_uuid,
+                        snapshot_id: v.snapshot_id,
+                        schema_id: v.schema_id,
+                    };
+                    self.store.update(|l| {
+                        let op = l
+                            .operation(id)
+                            .ok_or_else(|| shirokuma_core::Error::internal("no operation"))?;
+                        if op.state == OperationState::Unknown {
+                            l.resolve_with_evidence(id, child, version, now).map(|_| ())
+                        } else {
+                            l.record_committed(id, child, version, now)
+                        }
+                    })?;
+                }
+                None => {
+                    self.store.update(|l| l.mark_unknown(id, child, now))?;
+                }
+            }
+        }
+        // 証跡で決まった操作は、状態を決め直す（実行中で、未送信の子要求が残っていなければ）。
+        let settle = self.store.read(|l| {
+            l.operation(id).is_some_and(|o| {
+                matches!(o.state, OperationState::Running | OperationState::Unknown)
+                    && !o.children.is_empty()
+                    && o.children.iter().all(|c| c.state != ChildState::Unsent)
+            })
+        });
+        if settle {
+            let now = self.now();
+            let state = self.store.update(|l| l.settle(id, now))?;
+            if state.is_decided() {
+                self.store.update(|l| l.release_lease(id, now))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 管理者の再照合（仕様書 §3.6.6）: 結果不明の操作の証跡を探し、見えれば確定にする。「不成立」にはしない。
+    pub async fn reconcile(
+        &self,
+        id: OperationId,
+        namespace: &str,
+        table: &str,
+    ) -> Result<OperationResult> {
+        self.reconcile_children(id, namespace, table).await?;
+        self.result(id)
+    }
+
+    // ---- 列の変更 ----
+
+    /// 列の変更（メタデータだけのコミット）を台帳を通して実行し、公開する（仕様書 §3.6.5）。
+    pub async fn change_schema(&self, req: &SchemaChangeRequest) -> Result<OperationResult> {
+        let current = self
+            .engine
+            .current_version(&req.namespace, &req.table)
+            .await?;
+        let uuid = current.table_uuid.clone();
+        let published = self
+            .store
+            .read(|l| l.published(&uuid).cloned())
+            .ok_or_else(|| EngineError::internal("the table is not registered in the ledger"))?;
+        let hash = request_hash(format!("{:?}", req.change).as_bytes());
+        let now = self.now();
+        let begun = self.store.update(|l| {
+            l.begin(
+                OperationRequest {
+                    id: req.id,
+                    principal: req.principal.clone(),
+                    request_hash: hash,
+                    kind: OperationKind::SchemaChange,
+                    target_table: Some(uuid.clone()),
+                    expected_version: i64::from(published.schema_id),
+                },
+                now,
+            )
+        })?;
+        let epoch = match begun {
+            Begun::New { epoch } => epoch,
+            Begun::Existing(op) => return self.recover_schema(req, *op).await,
+        };
+        self.faults.hit(FaultPoint::AfterBegin)?;
+        let evidence = Self::evidence(req.id, 0);
+        let prepared = match &req.change {
+            SchemaChange::AddColumn(c) => {
+                self.engine
+                    .prepare_add_column(
+                        &req.namespace,
+                        &req.table,
+                        c,
+                        published.schema_id,
+                        evidence,
+                    )
+                    .await
+            }
+            SchemaChange::DropColumn(c) => {
+                self.engine
+                    .prepare_drop_column(
+                        &req.namespace,
+                        &req.table,
+                        c,
+                        published.schema_id,
+                        evidence,
+                    )
+                    .await
+            }
+        };
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => return self.fail(req.id, epoch, e),
+        };
+        let mut columns = published.columns.clone();
+        if let (Some((field_id, name)), SchemaChange::AddColumn(c)) = (&prepared.added, &req.change)
+        {
+            columns.push(PublishedColumn {
+                field_id: *field_id,
+                name: name.clone(),
+                logical_type: c.logical_type.clone(),
+            });
+        }
+        if let Some(dropped) = prepared.dropped {
+            columns.retain(|c| c.field_id != dropped);
+        }
+        let publish = PublishedVersion {
+            schema_id: prepared.version.schema_id,
+            columns,
+        };
+        let spec = ChildSpec {
+            target: ChildTarget::Table {
+                table_uuid: uuid.clone(),
+            },
+            catalog: self.catalog.clone(),
+            body: prepared.body.to_json(),
+            idempotency_key: self.key_lifetime().map(|_| evidence.idempotency_key()),
+        };
+        let now = self.now();
+        let child = self
+            .store
+            .update(|l| l.add_child(req.id, epoch, spec, None, Some(publish), now))?;
+        self.faults.hit(FaultPoint::AfterChild)?;
+        // 送信の結果は、公開待ちかどうかで決める（注入した停止だけはそのまま返す）。
+        if let Err(e) = self
+            .send_child(req.id, epoch, child, &req.namespace, &req.table)
+            .await
+            && is_injected_stop(&e)
+        {
+            return Err(e);
+        }
+        self.publish_if_pending(req.id)
+    }
+
+    /// 公開待ちなら、再認可してから公開する。再認可に失敗したら「物理変更済み・未公開」（列の変更）か
+    /// 「未公開で終了」（作成）にする。
+    fn publish_if_pending(&self, id: OperationId) -> Result<OperationResult> {
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state != OperationState::PublishPending {
+            return self.finish(id);
+        }
+        self.faults.hit(FaultPoint::BeforePublish)?;
+        let now = self.now();
+        if self.gate.may_publish(&op) {
+            self.store.update(|l| l.publish(id, now))?;
+            self.faults.hit(FaultPoint::AfterPublish)?;
+        } else {
+            self.store.update(|l| l.abandon_publish(id, now))?;
+        }
+        self.finish(id)
+    }
+
+    /// 物理変更済み・未公開の操作を、権限と期待する版を確かめ直して公開する（管理者による決着。§3.6.5）。
+    pub fn publish_unpublished(&self, id: OperationId) -> Result<OperationResult> {
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state != OperationState::PhysicallyChangedUnpublished {
+            return self.finish(id);
+        }
+        if !self.gate.may_publish(&op) {
+            return Err(EngineError::new(
+                ErrorCode::InsufficientPrivileges,
+                "Insufficient privileges to publish the change.",
+            ));
+        }
+        let now = self.now();
+        self.store.update(|l| l.publish(id, now))?;
+        self.finish(id)
+    }
+
+    async fn recover_schema(
+        &self,
+        req: &SchemaChangeRequest,
+        op: Operation,
+    ) -> Result<OperationResult> {
+        let id = op.id;
+        if op.state.is_decided() || op.state == OperationState::PhysicallyChangedUnpublished {
+            return self.finish(id);
+        }
+        self.reconcile_children(id, &req.namespace, &req.table)
+            .await?;
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state == OperationState::Running {
+            let now = self.now();
+            let epoch = self.store.update(|l| l.take_over(id, now))?;
+            if let Some(c) = op.children.iter().find(|c| c.state == ChildState::Unsent) {
+                if let Err(e) = self
+                    .send_child(id, epoch, c.id, &req.namespace, &req.table)
+                    .await
+                    && is_injected_stop(&e)
+                {
+                    return Err(e);
+                }
+            } else if op.children.is_empty() {
+                let now = self.now();
+                self.store
+                    .update(|l| l.fail_before_send(id, epoch, None, now))?;
+                return Err(EngineError::new(
+                    ErrorCode::CommitConflict,
+                    "the operation stopped before its change was recorded; retry with a new operation ID",
+                ));
+            } else {
+                let now = self.now();
+                self.store.update(|l| l.settle(id, now))?;
+            }
+        }
+        self.publish_if_pending(id)
+    }
+
+    // ---- テーブルの作成 ----
+
+    /// テーブルを作り、公開する。作成の要求のテーブルのプロパティに証跡を含め、応答を失っても物理名と証跡で
+    /// 見つけられるようにする（仕様書 §3.6.3）。
+    pub async fn create_table(&self, req: &CreateTableRequest) -> Result<OperationResult> {
+        let hash = request_hash(
+            format!(
+                "{}\u{0}{}\u{0}{}",
+                req.namespace,
+                req.physical_name,
+                serde_json::to_string(&req.columns).unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        let now = self.now();
+        let begun = self.store.update(|l| {
+            l.begin(
+                OperationRequest {
+                    id: req.id,
+                    principal: req.principal.clone(),
+                    request_hash: hash,
+                    kind: OperationKind::CreateTable,
+                    target_table: None,
+                    expected_version: 0,
+                },
+                now,
+            )
+        })?;
+        let epoch = match begun {
+            Begun::New { epoch } => epoch,
+            Begun::Existing(op) => return self.recover_create(req, *op).await,
+        };
+        self.faults.hit(FaultPoint::AfterBegin)?;
+        let publish = PublishedVersion {
+            schema_id: 0,
+            columns: req
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| PublishedColumn {
+                    field_id: i as i32 + 1,
+                    name: c.name.clone(),
+                    logical_type: c.logical_type.clone(),
+                })
+                .collect(),
+        };
+        let spec = ChildSpec {
+            target: ChildTarget::NewTable {
+                object: req.object,
+                namespace: req.namespace.clone(),
+                physical_name: req.physical_name.clone(),
+            },
+            catalog: self.catalog.clone(),
+            body: serde_json::to_string(&req.columns)?,
+            idempotency_key: None,
+        };
+        let now = self.now();
+        let child = self
+            .store
+            .update(|l| l.add_child(req.id, epoch, spec, None, Some(publish), now))?;
+        self.faults.hit(FaultPoint::AfterChild)?;
+        self.send_create(req, epoch, child).await
+    }
+
+    async fn send_create(
+        &self,
+        req: &CreateTableRequest,
+        epoch: u32,
+        child: u32,
+    ) -> Result<OperationResult> {
+        let id = req.id;
+        let now = self.now();
+        self.store
+            .update(|l| l.claim_send(id, epoch, child, None, now))?;
+        self.faults.hit(FaultPoint::AfterClaim)?;
+        let evidence = Self::evidence(id, child);
+        let created = self
+            .engine
+            .create_table(&req.namespace, &req.physical_name, &req.columns, evidence)
+            .await;
+        self.faults.hit(FaultPoint::AfterSend)?;
+        let now = self.now();
+        match created {
+            Ok(v) => {
+                let version = CommittedVersion {
+                    table_uuid: v.table_uuid,
+                    snapshot_id: v.snapshot_id,
+                    schema_id: v.schema_id,
+                };
+                self.store.update(|l| {
+                    l.record_committed(id, child, version, now)?;
+                    l.settle(id, now)
+                })?;
+            }
+            Err(e) if e.code == ErrorCode::ObjectAlreadyExists => {
+                // 同じ物理名のテーブルがある: 自分の証跡があれば確定、なければ（別の要求のもの）拒否。
+                match self
+                    .engine
+                    .find_created(&req.namespace, &req.physical_name, evidence)
+                    .await?
+                {
+                    Some(v) => {
+                        let version = CommittedVersion {
+                            table_uuid: v.table_uuid,
+                            snapshot_id: v.snapshot_id,
+                            schema_id: v.schema_id,
+                        };
+                        self.store.update(|l| {
+                            l.record_committed(id, child, version, now)?;
+                            l.settle(id, now)
+                        })?;
+                    }
+                    None => {
+                        self.store.update(|l| {
+                            l.record_rejected(id, epoch, child, now)?;
+                            l.settle(id, now)
+                        })?;
+                    }
+                }
+            }
+            Err(_) => {
+                self.store.update(|l| {
+                    l.mark_unknown(id, child, now)?;
+                    l.settle(id, now)
+                })?;
+            }
+        }
+        self.faults.hit(FaultPoint::AfterRecord)?;
+        self.publish_if_pending(id)
+    }
+
+    async fn recover_create(
+        &self,
+        req: &CreateTableRequest,
+        op: Operation,
+    ) -> Result<OperationResult> {
+        let id = op.id;
+        if op.state.is_decided() {
+            return self.finish(id);
+        }
+        // 送信した可能性のある子要求は、物理名と証跡でテーブルを探す。
+        for c in op
+            .children
+            .iter()
+            .filter(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
+        {
+            let evidence = Self::evidence(id, c.id);
+            let now = self.now();
+            match self
+                .engine
+                .find_created(&req.namespace, &req.physical_name, evidence)
+                .await?
+            {
+                Some(v) => {
+                    let version = CommittedVersion {
+                        table_uuid: v.table_uuid,
+                        snapshot_id: v.snapshot_id,
+                        schema_id: v.schema_id,
+                    };
+                    self.store.update(|l| {
+                        if l.operation(id)
+                            .is_some_and(|o| o.state == OperationState::Unknown)
+                        {
+                            l.resolve_with_evidence(id, c.id, version, now).map(|_| ())
+                        } else {
+                            l.record_committed(id, c.id, version, now)
+                        }
+                    })?;
+                }
+                None => self.store.update(|l| l.mark_unknown(id, c.id, now))?,
+            }
+        }
+        let op = self
+            .store
+            .read(|l| l.operation(id).cloned())
+            .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state == OperationState::Running {
+            let now = self.now();
+            let epoch = self.store.update(|l| l.take_over(id, now))?;
+            if let Some(c) = op.children.iter().find(|c| c.state == ChildState::Unsent) {
+                return self.send_create(req, epoch, c.id).await;
+            }
+            if op.children.is_empty() {
+                let now = self.now();
+                self.store
+                    .update(|l| l.fail_before_send(id, epoch, None, now))?;
+                return self.finish(id);
+            }
+            let now = self.now();
+            self.store.update(|l| l.settle(id, now))?;
+        }
+        self.publish_if_pending(id)
+    }
+
+    // ---- 証跡の掃除 ----
+
+    /// 確定した操作の証跡（テーブルのプロパティ）を消す（再開できる内部の保守。仕様書 §3.6.3）。
+    pub async fn cleanup_evidence(&self, namespace: &str, table: &str) -> Result<usize> {
+        let remaining = self.faults.cleanup_failures.load(Ordering::SeqCst);
+        if remaining > 0 {
+            self.faults
+                .cleanup_failures
+                .store(remaining - 1, Ordering::SeqCst);
+            return Err(EngineError::internal("injected cleanup failure"));
+        }
+        let store = Arc::clone(&self.store);
+        self.engine
+            .cleanup_evidence(namespace, table, &move |e: &Evidence| {
+                store.read(|l| l.evidence_removable(e.operation))
+            })
+            .await
+    }
+}
+
+fn set_result(l: &mut Ledger, id: OperationId, summary: String) {
+    let _ = l.set_result(id, summary);
+}
+
+/// 本文のスナップショット（`add-snapshot` の `snapshot-id`）。
+fn snapshot_of(body: &CommitBody) -> Option<i64> {
+    body.updates.as_array()?.iter().find_map(|u| {
+        (u.get("action")?.as_str()? == "add-snapshot")
+            .then(|| u.get("snapshot")?.get("snapshot-id")?.as_i64())
+            .flatten()
+    })
+}
+
+/// 本文が確定させるschema ID（`add-schema` の新しいschema、なければ `add-snapshot` のスナップショットのschema）。
+fn schema_of(body: &CommitBody) -> Option<i32> {
+    let updates = body.updates.as_array()?;
+    let pick = |action: &str, path: [&str; 2]| {
+        updates.iter().find_map(|u| {
+            (u.get("action")?.as_str()? == action)
+                .then(|| u.get(path[0])?.get(path[1])?.as_i64().map(|v| v as i32))
+                .flatten()
+        })
+    };
+    pick("add-schema", ["schema", "schema-id"])
+        .or_else(|| pick("add-snapshot", ["snapshot", "schema-id"]))
+}

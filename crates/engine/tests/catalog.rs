@@ -572,7 +572,7 @@ async fn policies_apply_to_pinned_iceberg_tables() {
         .await
         .unwrap();
     assert_eq!(ints(&r.batches, 0), vec![1, 3]);
-    // 書き込み後の検査（計画05a）が入るまで、行アクセスポリシーのある表には書かせない。
+    // 書き込み後の検査（計画05a）: 見えない範囲の行は入れられない。
     let err = f
         .engine
         .execute_scoped(
@@ -582,7 +582,7 @@ async fn policies_apply_to_pinned_iceberg_tables() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::FeatureNotSupported);
+    assert_eq!(err.code, ErrorCode::PolicyViolation);
     // EXPLAIN も同じ経路で、内側を伏せる。
     let r = f
         .engine
@@ -626,17 +626,17 @@ async fn protected_insert_targets_are_matched_by_identifier_value() {
         bindings: vec![b],
         ..Default::default()
     };
-    // 引用符を含む名前でも、保護の判定は書き込みと同じ名前で行う。
+    // 引用符を含む名前でも、保護の判定（書き込み後の検査）は書き込みと同じ名前で行う。
     let err = f
         .engine
         .execute_scoped(
-            "INSERT INTO \"T\"\"Q\" VALUES (1)",
+            "INSERT INTO \"T\"\"Q\" VALUES (0)",
             &scope,
             Some(evidence(1)),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    assert_eq!(err.code, ErrorCode::PolicyViolation, "{err}");
     assert_eq!(
         f.engine
             .current_version(&f.ns, &f.table)

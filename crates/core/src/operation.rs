@@ -1,0 +1,1040 @@
+//! 操作の台帳（仕様書 §3.6）と書き込みの借用（仕様書 §7.4）。段階0の計画05a。
+//!
+//! Icebergへのコミットと制御プレーンへの記録は別々の永続化なので、その間で止まっても、確かめられる範囲では
+//! 一度だけ実行した状態に収束させ、確かめられなければ「結果不明」のまま止める。この台帳はその状態機械で、
+//! I/Oを持たない。呼び出し側（エンジンの書き込みの担当、Account DO）が、台帳の変更を1回ずつ永続化してから
+//! 次の手順に進む。
+//!
+//! - **送信の境界**（§3.6.2）: 子要求は、HTTPの要求を送る**前に** [`Ledger::claim_send`] で
+//!   「送信した可能性あり」に移す。「未送信」は、取り消し（[`Ledger::cancel_child`]）の後にどの担当も
+//!   取得できない場合だけ、不成立の証拠になる。
+//! - **担当の世代**（epoch）: 再送で別の担当が引き継ぐときは [`Ledger::take_over`] で世代を進める。古い担当は、
+//!   子要求の追加と送信の取得が世代の比較で失敗するので、引き継いだ後に何も送れない。
+//! - **決着**（§3.6.4）: 証跡が見えれば確定。元の要求への直接の応答で、カタログが要求を拒んだと分かれば不成立。
+//!   それ以外（応答の喪失、タイムアウト、5xx）は結果不明のまま維持する。冪等キーの再送による自動の決着は、
+//!   カタログごとに計画05bで決める（ここでは使わない）。
+//! - **公開**（§3.6.4、§3.6.5）: 列の変更とテーブルの作成は、物理的な確定の後に、公開済みの版の組を進めて
+//!   公開する。公開と、操作の確定の記録は、同じ変更で行う。
+//! - **保持**（§3.6.7）: 受け付ける最古の時刻を永続化し、過去へ戻さない。
+//!
+//! 時刻は外から渡す。操作IDの時刻（UUIDv7のミリ秒）と比べるため、台帳の時刻の比較はミリ秒で行う。
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::error::{Error, ErrorCode, Result};
+use crate::id::{ObjectId, OperationId, Timestamp};
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// 台帳の設定（仕様書 §3.6.7。どれも初版の既定値で、設定で変えられる）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LedgerConfig {
+    /// 終わった操作を一覧に出す期間（決着した時刻から）。
+    pub list_days: i64,
+    /// 同じ操作IDを新しい操作として実行させない期間。
+    pub dedup_days: i64,
+    /// 未来の時刻の操作IDを受け付ける許容の幅（ミリ秒）。
+    pub clock_skew_millis: i64,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        LedgerConfig {
+            list_days: 7,
+            dedup_days: 30,
+            clock_skew_millis: 5 * 60 * 1000,
+        }
+    }
+}
+
+/// UUIDv7の操作IDに含まれる時刻（UNIXエポックからのミリ秒）。UUIDv7でなければ `None`。
+pub fn operation_id_millis(id: OperationId) -> Option<i64> {
+    let version = (id.0 >> 76) & 0xF;
+    let variant = (id.0 >> 62) & 0b11;
+    if version != 7 || variant != 0b10 {
+        return None;
+    }
+    Some((id.0 >> 80) as i64)
+}
+
+/// 要求の内容のハッシュ（FNV-1a 128ビット）。同じ操作IDで内容が違う要求を見分けるのに使う（§3.6.1）。
+/// 暗号学的なハッシュではない（衝突させて得をするのは、自分の操作IDを使う本人だけ）。
+pub fn request_hash(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+    let mut h = OFFSET;
+    for b in bytes {
+        h ^= u128::from(*b);
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+fn millis(t: Timestamp) -> i64 {
+    t.0.div_euclid(1000)
+}
+
+/// 操作の種類。公開の要否と、隔離の範囲が違う。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum OperationKind {
+    /// 既存のテーブルへのデータの書き込み（DML）。Icebergのコミットそのものが公開になる（§7.4）。
+    Data,
+    /// 既存のテーブルの列の変更。物理的な確定の後に、公開済みの版の組を進める（§3.6.5）。
+    SchemaChange,
+    /// テーブルの作成。物理的な確定の後に、制御プレーンで公開する。
+    CreateTable,
+}
+
+/// 操作（親）の状態（§3.6.4）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum OperationState {
+    /// 実行中（担当が子要求を作って送っている）。
+    Running,
+    /// すべての子要求が確定し、公開をまだ終えていない。
+    PublishPending,
+    /// 既存のテーブルの列の変更が物理的に確定したが、公開の時点の再認可に失敗した（§3.6.5）。
+    /// 公開するまで、そのテーブルを変える操作を止める。
+    PhysicallyChangedUnpublished,
+    Committed,
+    Failed,
+    /// 結果不明の子要求はないが、公開できる状態にならなかった。
+    EndedUnpublished,
+    /// 結果不明か送信した可能性ありの子要求が残っている。
+    Unknown,
+}
+
+impl OperationState {
+    /// 決着した（終端の）状態か。
+    pub fn is_decided(self) -> bool {
+        matches!(
+            self,
+            OperationState::Committed | OperationState::Failed | OperationState::EndedUnpublished
+        )
+    }
+}
+
+/// 子要求の状態（§3.6.2、§3.6.4）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ChildState {
+    Unsent,
+    Cancelled,
+    MaybeSent,
+    Committed,
+    Failed,
+    Unknown,
+}
+
+/// 子要求の対象。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ChildTarget {
+    /// 既存のテーブル（IcebergのテーブルUUID）。
+    Table { table_uuid: String },
+    /// 作るテーブル。IcebergのテーブルUUIDは照合の後に結び付ける。
+    NewTable {
+        object: ObjectId,
+        namespace: String,
+        physical_name: String,
+    },
+}
+
+/// 子要求が確定した版（証跡から決める。§3.6.3）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CommittedVersion {
+    pub table_uuid: String,
+    pub snapshot_id: Option<i64>,
+    pub schema_id: i32,
+}
+
+/// 子要求。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Child {
+    pub id: u32,
+    pub target: ChildTarget,
+    /// 送信先のカタログ。
+    pub catalog: String,
+    /// 再送できる不変の要求本文。決着した後に消す（§3.6.7）。
+    pub body: Option<String>,
+    /// 冪等キー。カタログが有効期間を広告していなければ `None`。
+    pub idempotency_key: Option<String>,
+    pub first_sent_at: Option<Timestamp>,
+    /// 冪等キーの期限。最初に送った時刻と有効期間から決め、延ばさない。
+    pub key_expires_at: Option<Timestamp>,
+    pub state: ChildState,
+    pub committed: Option<CommittedVersion>,
+}
+
+/// 子要求の作成に渡す内容。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ChildSpec {
+    pub target: ChildTarget,
+    pub catalog: String,
+    pub body: String,
+    pub idempotency_key: Option<String>,
+}
+
+/// 書き込みの借用（§7.4）。借用中のファイルは回収しない。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Lease {
+    /// 書くファイルのプレフィックス。
+    pub prefixes: Vec<String>,
+    pub expires_at: Timestamp,
+}
+
+/// 操作の記録。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Operation {
+    pub id: OperationId,
+    /// 実行主体（利用者）。
+    pub principal: String,
+    pub request_hash: u128,
+    pub kind: OperationKind,
+    /// 対象のテーブル（IcebergのテーブルUUID）。作成ではUUIDを照合の後に入れる。
+    pub target_table: Option<String>,
+    /// 期待する版（列の変更とDMLではschema ID、作成では0）。
+    pub expected_version: i64,
+    pub state: OperationState,
+    /// 担当の世代。
+    pub epoch: u32,
+    pub accepted_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub decided_at: Option<Timestamp>,
+    /// 利用者に返す結果の要約（変更した行数など）。子要求と同じ変更で記録する。
+    pub result: Option<String>,
+    pub children: Vec<Child>,
+    pub lease: Option<Lease>,
+    /// 公開する版の組（列の変更とテーブルの作成）。
+    pub publish: Option<PublishedVersion>,
+}
+
+impl Operation {
+    fn child_mut(&mut self, child: u32) -> Result<&mut Child> {
+        self.children
+            .iter_mut()
+            .find(|c| c.id == child)
+            .ok_or_else(|| Error::internal(format!("child request {child} does not exist")))
+    }
+
+    pub fn child(&self, child: u32) -> Option<&Child> {
+        self.children.iter().find(|c| c.id == child)
+    }
+
+    /// 送信した可能性のある子要求（結果不明を含む）が残っているか。
+    pub fn has_unsettled_children(&self) -> bool {
+        self.children
+            .iter()
+            .any(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
+    }
+}
+
+/// 公開済みの版の組の列（§3.6.5）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PublishedColumn {
+    pub field_id: i32,
+    pub name: String,
+    pub logical_type: String,
+}
+
+/// テーブルごとの公開済みの版の組。読み手はカタログの現在のschemaではなく、これで列を解決する。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PublishedVersion {
+    pub schema_id: i32,
+    pub columns: Vec<PublishedColumn>,
+}
+
+/// 回収の手順に渡したもの（§3.6.4の「未公開で終了」「不成立」）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ReclaimItem {
+    /// 作ったが公開しないテーブル。
+    Table {
+        operation: OperationId,
+        namespace: String,
+        physical_name: String,
+        table_uuid: Option<String>,
+    },
+    /// 書いたがコミットに含まれなかったファイルのプレフィックス。
+    Prefixes {
+        operation: OperationId,
+        prefixes: Vec<String>,
+    },
+}
+
+/// 操作の受付の結果。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Begun {
+    /// 新しい操作として受け付けた。担当の世代を返す。
+    New { epoch: u32 },
+    /// 同じ操作IDの記録がある（再送）。最初の実行の結果を返すか、続きを完了させる。
+    Existing(alloc::boxed::Box<Operation>),
+}
+
+/// 受け付ける操作の内容。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OperationRequest {
+    pub id: OperationId,
+    pub principal: String,
+    pub request_hash: u128,
+    pub kind: OperationKind,
+    pub target_table: Option<String>,
+    pub expected_version: i64,
+}
+
+/// 操作の台帳。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ledger {
+    config: LedgerConfig,
+    /// 新しい操作IDとして受け付ける最古の時刻（ミリ秒）。過去へ戻さない。
+    oldest_accepted_millis: i64,
+    operations: BTreeMap<OperationId, Operation>,
+    published: BTreeMap<String, PublishedVersion>,
+    reclaim: Vec<ReclaimItem>,
+}
+
+fn invalid_state(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InvalidState, message)
+}
+
+fn outcome_unknown(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::OperationOutcomeUnknown, message)
+}
+
+impl Ledger {
+    pub fn new(config: LedgerConfig) -> Ledger {
+        Ledger {
+            config,
+            oldest_accepted_millis: i64::MIN,
+            operations: BTreeMap::new(),
+            published: BTreeMap::new(),
+            reclaim: Vec::new(),
+        }
+    }
+
+    pub fn config(&self) -> LedgerConfig {
+        self.config
+    }
+
+    /// 設定を変える。重複防止の期間を延ばしても、受け付ける最古の時刻は戻さない（§3.6.7）。
+    pub fn set_config(&mut self, config: LedgerConfig) -> Result<()> {
+        if config.list_days < 0 || config.dedup_days <= 0 || config.clock_skew_millis < 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "Invalid operation retention.",
+            ));
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    pub fn oldest_accepted_millis(&self) -> i64 {
+        self.oldest_accepted_millis
+    }
+
+    /// 受け付ける最古の時刻を「現在時刻 − 重複防止の期間」まで進める（単調）。
+    pub fn advance(&mut self, now: Timestamp) {
+        let candidate = millis(now).saturating_sub(self.config.dedup_days * MILLIS_PER_DAY);
+        if candidate > self.oldest_accepted_millis {
+            self.oldest_accepted_millis = candidate;
+        }
+    }
+
+    pub fn operation(&self, id: OperationId) -> Option<&Operation> {
+        self.operations.get(&id)
+    }
+
+    pub fn operations(&self) -> impl Iterator<Item = &Operation> {
+        self.operations.values()
+    }
+
+    fn op_mut(&mut self, id: OperationId) -> Result<&mut Operation> {
+        self.operations
+            .get_mut(&id)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))
+    }
+
+    fn op_epoch_mut(&mut self, id: OperationId, epoch: u32) -> Result<&mut Operation> {
+        let op = self.op_mut(id)?;
+        if op.epoch != epoch {
+            return Err(invalid_state(
+                "Another worker has taken over the operation.",
+            ));
+        }
+        Ok(op)
+    }
+
+    /// テーブルの公開済みの版の組。
+    pub fn published(&self, table_uuid: &str) -> Option<&PublishedVersion> {
+        self.published.get(table_uuid)
+    }
+
+    /// 既存のテーブルの公開済みの版の組を登録する（テーブルを台帳の管理下に置く）。
+    pub fn register_published(&mut self, table_uuid: impl Into<String>, version: PublishedVersion) {
+        self.published.insert(table_uuid.into(), version);
+    }
+
+    /// 回収の手順に渡したもの。
+    pub fn reclaim_items(&self) -> &[ReclaimItem] {
+        &self.reclaim
+    }
+
+    /// 操作を受け付ける（§3.6.1）。同じ操作IDの記録があれば、内容が同じなら `Existing`、違えば
+    /// `OPERATION_ID_CONFLICT`。記録がなければ、操作IDの時刻を確かめてから新しい操作として受け付ける。
+    pub fn begin(&mut self, req: OperationRequest, now: Timestamp) -> Result<Begun> {
+        self.advance(now);
+        if let Some(existing) = self.operations.get(&req.id) {
+            if existing.principal != req.principal
+                || existing.request_hash != req.request_hash
+                || existing.kind != req.kind
+            {
+                return Err(Error::new(
+                    ErrorCode::OperationIdConflict,
+                    "The operation ID was already used for a different request.",
+                ));
+            }
+            return Ok(Begun::Existing(alloc::boxed::Box::new(existing.clone())));
+        }
+        let id_millis = operation_id_millis(req.id).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidParameterValue,
+                "The operation ID must be a UUIDv7.",
+            )
+        })?;
+        if id_millis < self.oldest_accepted_millis {
+            return Err(Error::new(
+                ErrorCode::OperationIdExpired,
+                "The operation ID is older than the duplicate protection period.",
+            ));
+        }
+        if id_millis > millis(now).saturating_add(self.config.clock_skew_millis) {
+            return Err(Error::new(
+                ErrorCode::OperationIdClockSkew,
+                "The operation ID is too far in the future. Check the client clock.",
+            ));
+        }
+        if let Some(table) = &req.target_table {
+            self.check_writable(table)?;
+        }
+        self.operations.insert(
+            req.id,
+            Operation {
+                id: req.id,
+                principal: req.principal,
+                request_hash: req.request_hash,
+                kind: req.kind,
+                target_table: req.target_table,
+                expected_version: req.expected_version,
+                state: OperationState::Running,
+                epoch: 0,
+                accepted_at: now,
+                updated_at: now,
+                decided_at: None,
+                result: None,
+                children: Vec::new(),
+                lease: None,
+                publish: None,
+            },
+        );
+        Ok(Begun::New { epoch: 0 })
+    }
+
+    /// テーブルを変える操作を止めている理由があれば `OPERATION_OUTCOME_UNKNOWN`（§3.6.5、§3.6.6）。
+    pub fn check_writable(&self, table_uuid: &str) -> Result<()> {
+        for op in self.operations.values() {
+            if op.target_table.as_deref() != Some(table_uuid) {
+                continue;
+            }
+            let blocking = match op.state {
+                OperationState::Unknown
+                | OperationState::PublishPending
+                | OperationState::PhysicallyChangedUnpublished => true,
+                // 実行中の列の変更は、送信した可能性のある時点から隔離する（物理的に変わったかもしれない）。
+                OperationState::Running => {
+                    op.kind == OperationKind::SchemaChange
+                        && op.children.iter().any(|c| {
+                            matches!(
+                                c.state,
+                                ChildState::MaybeSent | ChildState::Unknown | ChildState::Committed
+                            )
+                        })
+                }
+                _ => false,
+            };
+            if blocking {
+                return Err(outcome_unknown(
+                    "The table has an operation whose outcome is not settled.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 再送で担当を引き継ぐ。世代を進め、古い担当の子要求の追加と送信の取得を失敗させる。
+    /// 実行中の操作だけが対象。
+    pub fn take_over(&mut self, id: OperationId, now: Timestamp) -> Result<u32> {
+        let op = self.op_mut(id)?;
+        if op.state != OperationState::Running {
+            return Err(invalid_state("The operation is not running."));
+        }
+        op.epoch = op.epoch.wrapping_add(1);
+        op.updated_at = now;
+        Ok(op.epoch)
+    }
+
+    /// 書き込みの借用を登録する（ファイルを書く前）。
+    pub fn register_lease(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        prefixes: Vec<String>,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        let lease = op.lease.get_or_insert(Lease {
+            prefixes: Vec::new(),
+            expires_at,
+        });
+        for p in prefixes {
+            if !lease.prefixes.contains(&p) {
+                lease.prefixes.push(p);
+            }
+        }
+        if expires_at > lease.expires_at {
+            lease.expires_at = expires_at;
+        }
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 子要求を「未送信」で記録する（送る前に、不変の要求本文と一緒に永続化する）。
+    pub fn add_child(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        spec: ChildSpec,
+        result: Option<String>,
+        publish: Option<PublishedVersion>,
+        now: Timestamp,
+    ) -> Result<u32> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running {
+            return Err(invalid_state("The operation is not running."));
+        }
+        let child = op.children.iter().map(|c| c.id).max().map_or(0, |m| m + 1);
+        op.children.push(Child {
+            id: child,
+            target: spec.target,
+            catalog: spec.catalog,
+            body: Some(spec.body),
+            idempotency_key: spec.idempotency_key,
+            first_sent_at: None,
+            key_expires_at: None,
+            state: ChildState::Unsent,
+            committed: None,
+        });
+        if result.is_some() {
+            op.result = result;
+        }
+        if publish.is_some() {
+            op.publish = publish;
+        }
+        op.updated_at = now;
+        Ok(child)
+    }
+
+    /// 利用者に返す結果の要約を記録する（不成立の理由など）。
+    pub fn set_result(&mut self, id: OperationId, result: String) -> Result<()> {
+        let op = self.op_mut(id)?;
+        op.result = Some(result);
+        Ok(())
+    }
+
+    /// 送信の境界: HTTPの要求を送る前に、比較と交換で「送信した可能性あり」に移す。
+    /// 冪等キーの期限は、最初に送った時刻と有効期間（秒）から決め、延ばさない。
+    pub fn claim_send(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        child: u32,
+        key_lifetime_seconds: Option<i64>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running {
+            return Err(invalid_state("The operation is not running."));
+        }
+        let c = op.child_mut(child)?;
+        if c.state != ChildState::Unsent {
+            return Err(invalid_state("The child request was already claimed."));
+        }
+        c.state = ChildState::MaybeSent;
+        if c.first_sent_at.is_none() {
+            c.first_sent_at = Some(now);
+            if c.idempotency_key.is_some() {
+                c.key_expires_at = key_lifetime_seconds.map(|s| now.plus_seconds(s));
+            }
+        }
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 未送信の子要求を取り消す。取り消した後は、どの担当も取得できない（不成立の証拠になる）。
+    pub fn cancel_child(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        child: u32,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        let c = op.child_mut(child)?;
+        if c.state != ChildState::Unsent {
+            return Err(invalid_state(
+                "Only an unsent child request can be cancelled.",
+            ));
+        }
+        c.state = ChildState::Cancelled;
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 証跡（またはこの担当が受けた成功の応答）で、子要求を確定とする。結果不明の子要求も、
+    /// 後から証跡が見えれば確定にできる。
+    pub fn record_committed(
+        &mut self,
+        id: OperationId,
+        child: u32,
+        version: CommittedVersion,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if op.state.is_decided() {
+            return Err(invalid_state("The operation is already decided."));
+        }
+        if op.target_table.is_none() {
+            op.target_table = Some(version.table_uuid.clone());
+        }
+        let c = op.child_mut(child)?;
+        match c.state {
+            ChildState::MaybeSent | ChildState::Unknown | ChildState::Committed => {}
+            _ => return Err(invalid_state("The child request was not sent.")),
+        }
+        c.state = ChildState::Committed;
+        c.committed = Some(version);
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 元の要求への直接の応答で、カタログが要求を拒んだ（要件の不一致など）。同じ世代の担当が、
+    /// 自分で送った要求の応答を受けた場合だけ使える。再送の応答や、出所を特定できない応答には使わない。
+    pub fn record_rejected(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        child: u32,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        let c = op.child_mut(child)?;
+        if c.state != ChildState::MaybeSent {
+            return Err(invalid_state("The child request is not in flight."));
+        }
+        c.state = ChildState::Failed;
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 結果が分からない子要求を「結果不明」にする（タイムアウト、応答の喪失、担当の停止）。
+    pub fn mark_unknown(&mut self, id: OperationId, child: u32, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        let c = op.child_mut(child)?;
+        if c.state == ChildState::MaybeSent {
+            c.state = ChildState::Unknown;
+        }
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 変更がなかった書き込み（該当する行が0行など）を、子要求なしで確定にする。
+    pub fn finish_without_changes(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        result: Option<String>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running || !op.children.is_empty() {
+            return Err(invalid_state("The operation already has child requests."));
+        }
+        op.state = OperationState::Committed;
+        op.result = result;
+        op.updated_at = now;
+        self.decide(id, now)
+    }
+
+    /// 送る前に失敗した操作（書き込み後の検査の違反など）を不成立にする。未送信の子要求は取り消す。
+    /// 送信した可能性のある子要求や、確定した子要求があれば使えない。
+    pub fn fail_before_send(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        result: Option<String>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running {
+            return Err(invalid_state("The operation is not running."));
+        }
+        if op
+            .children
+            .iter()
+            .any(|c| !matches!(c.state, ChildState::Unsent | ChildState::Cancelled))
+        {
+            return Err(invalid_state("A child request may have been sent."));
+        }
+        for c in op.children.iter_mut() {
+            c.state = ChildState::Cancelled;
+        }
+        op.state = OperationState::Failed;
+        op.result = result;
+        op.updated_at = now;
+        self.decide(id, now)
+    }
+
+    /// 子要求の状態から、操作の状態を決める（§3.6.4）。送信した可能性のある子要求が残っていれば結果不明。
+    /// 決着したら、再送に要らない要求本文を消す。
+    pub fn settle(&mut self, id: OperationId, now: Timestamp) -> Result<OperationState> {
+        let op = self.op_mut(id)?;
+        if op.state.is_decided()
+            || matches!(
+                op.state,
+                OperationState::PublishPending | OperationState::PhysicallyChangedUnpublished
+            )
+        {
+            return Ok(op.state);
+        }
+        for c in op.children.iter_mut() {
+            if c.state == ChildState::MaybeSent {
+                c.state = ChildState::Unknown;
+            }
+        }
+        let any_unsent = op.children.iter().any(|c| c.state == ChildState::Unsent);
+        if any_unsent {
+            return Err(invalid_state(
+                "Cancel or send every child request before settling the operation.",
+            ));
+        }
+        let unknown = op.children.iter().any(|c| c.state == ChildState::Unknown);
+        let committed = op
+            .children
+            .iter()
+            .filter(|c| c.state == ChildState::Committed)
+            .count();
+        let state = if unknown {
+            OperationState::Unknown
+        } else if committed == 0 {
+            OperationState::Failed
+        } else if committed == op.children.len() {
+            match op.kind {
+                OperationKind::Data => OperationState::Committed,
+                OperationKind::SchemaChange | OperationKind::CreateTable => {
+                    OperationState::PublishPending
+                }
+            }
+        } else {
+            OperationState::EndedUnpublished
+        };
+        op.state = state;
+        op.updated_at = now;
+        if state.is_decided() {
+            self.decide(id, now)?;
+        }
+        Ok(state)
+    }
+
+    /// 決着の記録。再送に要らない要求本文を消し、作りかけのものを回収の手順に渡す。
+    fn decide(&mut self, id: OperationId, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        op.decided_at = Some(now);
+        for c in op.children.iter_mut() {
+            c.body = None;
+        }
+        let state = op.state;
+        let kind = op.kind;
+        let lease = op.lease.clone();
+        let created: Vec<(String, String, Option<String>)> = op
+            .children
+            .iter()
+            .filter(|c| c.state == ChildState::Committed)
+            .filter_map(|c| match &c.target {
+                ChildTarget::NewTable {
+                    namespace,
+                    physical_name,
+                    ..
+                } => Some((
+                    namespace.clone(),
+                    physical_name.clone(),
+                    c.committed.as_ref().map(|v| v.table_uuid.clone()),
+                )),
+                ChildTarget::Table { .. } => None,
+            })
+            .collect();
+        if state != OperationState::Committed {
+            if kind == OperationKind::CreateTable {
+                for (namespace, physical_name, table_uuid) in created {
+                    self.reclaim.push(ReclaimItem::Table {
+                        operation: id,
+                        namespace,
+                        physical_name,
+                        table_uuid,
+                    });
+                }
+            }
+            if let Some(lease) = lease
+                && !lease.prefixes.is_empty()
+            {
+                self.reclaim.push(ReclaimItem::Prefixes {
+                    operation: id,
+                    prefixes: lease.prefixes,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 公開する（§3.6.4、§3.6.5）。公開済みの版の組を進めることと、操作の確定の記録を同じ変更で行う。
+    /// 再認可と期待する版の照合は呼び出し側が行う。
+    pub fn publish(&mut self, id: OperationId, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        match op.state {
+            OperationState::PublishPending | OperationState::PhysicallyChangedUnpublished => {}
+            OperationState::Committed => return Ok(()),
+            _ => {
+                return Err(invalid_state(
+                    "The operation is not waiting for publication.",
+                ));
+            }
+        }
+        let table = op.target_table.clone();
+        let version = op.publish.clone();
+        if let Some(expected) = table.as_deref().and_then(|t| self.published.get(t)) {
+            let op = &self.operations[&id];
+            if op.kind == OperationKind::SchemaChange
+                && i64::from(expected.schema_id) != op.expected_version
+            {
+                return Err(Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The published version changed before the operation was published.",
+                ));
+            }
+        }
+        if let (Some(table), Some(version)) = (table, version) {
+            self.published.insert(table, version);
+        }
+        let op = self.op_mut(id)?;
+        op.state = OperationState::Committed;
+        op.updated_at = now;
+        self.decide(id, now)
+    }
+
+    /// 公開の時点の再認可や期待する版の照合に失敗した。既存のテーブルの列の変更なら「物理変更済み・未公開」
+    /// にして隔離を続け、テーブルの作成なら「未公開で終了」にして作ったテーブルを回収の手順に渡す。
+    pub fn abandon_publish(&mut self, id: OperationId, now: Timestamp) -> Result<OperationState> {
+        let op = self.op_mut(id)?;
+        if op.state != OperationState::PublishPending {
+            return Err(invalid_state(
+                "The operation is not waiting for publication.",
+            ));
+        }
+        let state = match op.kind {
+            OperationKind::SchemaChange => OperationState::PhysicallyChangedUnpublished,
+            _ => OperationState::EndedUnpublished,
+        };
+        op.state = state;
+        op.updated_at = now;
+        if state.is_decided() {
+            self.decide(id, now)?;
+        }
+        Ok(state)
+    }
+
+    /// 借用を解く。決着した操作だけ（結果不明の間は、期限を過ぎても解かない。§3.6.6）。
+    pub fn release_lease(&mut self, id: OperationId, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if !op.state.is_decided() {
+            return Err(outcome_unknown(
+                "The lease of an unsettled operation cannot be released.",
+            ));
+        }
+        op.lease = None;
+        op.updated_at = now;
+        Ok(())
+    }
+
+    /// 回収してよいファイルか（§7.4）。借用中のプレフィックスにあるファイルと、決着していない操作が
+    /// 対象にしているテーブルのファイルは回収しない。**期限切れは回収を再開する理由にしない**:
+    /// 決着していない操作の借用は、期限を過ぎても保護を続ける。
+    pub fn may_reclaim(&self, table_uuid: Option<&str>, path: &str, now: Timestamp) -> bool {
+        for op in self.operations.values() {
+            let decided = op.state.is_decided();
+            if !decided && table_uuid.is_some() && op.target_table.as_deref() == table_uuid {
+                return false;
+            }
+            if let Some(lease) = &op.lease {
+                let covers = lease.prefixes.iter().any(|p| path.starts_with(p.as_str()));
+                if covers && (!decided || lease.expires_at > now) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 再実行してよいか。決着していない操作は再実行しない（最初の実行の続きを完了させるか、結果不明のまま）。
+    pub fn may_rerun(&self, id: OperationId) -> bool {
+        self.operations
+            .get(&id)
+            .is_none_or(|op| op.state == OperationState::Running && op.children.is_empty())
+    }
+
+    /// 結果不明の操作を、立証済みの結果で決着させる（管理者の再照合の反映。§3.6.6）。
+    /// 「不成立」の宣言は設けない。確定の証跡が見えた子要求だけを確定にできる。
+    pub fn resolve_with_evidence(
+        &mut self,
+        id: OperationId,
+        child: u32,
+        version: CommittedVersion,
+        now: Timestamp,
+    ) -> Result<OperationState> {
+        {
+            let op = self.op_mut(id)?;
+            if op.state == OperationState::Unknown {
+                op.state = OperationState::Running;
+            }
+        }
+        self.record_committed(id, child, version, now)?;
+        self.settle(id, now)
+    }
+
+    /// 一覧に出す操作（§3.6.7）。未決着の操作は経過日数にかかわらず出し、決着した操作は決着から
+    /// 一覧の表示期間だけ出す。本人の操作だけを返す（他人の操作は、一覧と同じ認可を通す）。
+    pub fn list(&self, principal: &str, now: Timestamp) -> Vec<&Operation> {
+        let window = self.config.list_days * MILLIS_PER_DAY;
+        self.operations
+            .values()
+            .filter(|op| op.principal == principal)
+            .filter(|op| match op.decided_at {
+                None => true,
+                Some(d) => millis(now) - millis(d) < window,
+            })
+            .collect()
+    }
+
+    /// 終わった操作の記録を消す（§3.6.7）。IDが新しい操作として受け付けられなくなり（IDの時刻が、受け付ける
+    /// 最古の時刻より古い）、かつ決着から一覧の表示期間が過ぎた記録だけ。消した件数を返す。
+    pub fn purge(&mut self, now: Timestamp) -> usize {
+        self.advance(now);
+        let window = self.config.list_days * MILLIS_PER_DAY;
+        let oldest = self.oldest_accepted_millis;
+        let before = self.operations.len();
+        self.operations.retain(|id, op| {
+            let Some(decided) = op.decided_at else {
+                return true;
+            };
+            let expired = operation_id_millis(*id).is_some_and(|t| t < oldest);
+            let listed = millis(now) - millis(decided) < window;
+            !(expired && !listed)
+        });
+        before - self.operations.len()
+    }
+
+    /// 確定した証跡を消してよいか（§3.6.3の掃除）。確定を永続化した操作の証跡だけ。
+    pub fn evidence_removable(&self, id: OperationId) -> bool {
+        self.operations
+            .get(&id)
+            .is_some_and(|op| op.state.is_decided())
+    }
+}
+
+/// 終わった操作の小さな終端の記録（§3.6.7）。決着の後に残す内容だけを、固定の形で並べる。
+/// 保存量の見積もり（計画05a）に、この大きさを使う。
+pub fn encode_terminal_record(op: &Operation) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(&op.id.0.to_be_bytes());
+    out.extend_from_slice(&op.request_hash.to_be_bytes());
+    let principal = op.principal.as_bytes();
+    out.extend_from_slice(&(principal.len() as u16).to_be_bytes());
+    out.extend_from_slice(principal);
+    out.push(op.kind as u8);
+    out.push(op.state as u8);
+    out.extend_from_slice(&op.accepted_at.0.to_be_bytes());
+    out.extend_from_slice(&op.decided_at.map_or(0, |t| t.0).to_be_bytes());
+    // テーブルUUIDは16バイトで持つ（文字列から16進の桁だけを取る）。
+    let mut uuid = [0u8; 16];
+    if let Some(t) = &op.target_table {
+        let hex: Vec<u8> = t.bytes().filter(u8::is_ascii_hexdigit).collect();
+        for (i, pair) in hex.chunks(2).take(16).enumerate() {
+            let v = pair.iter().fold(0u8, |acc, b| {
+                acc * 16 + (*b as char).to_digit(16).unwrap_or(0) as u8
+            });
+            uuid[i] = v;
+        }
+    }
+    out.extend_from_slice(&uuid);
+    let result = op.result.as_deref().unwrap_or("").as_bytes();
+    out.extend_from_slice(&(result.len() as u16).to_be_bytes());
+    out.extend_from_slice(result);
+    out.push(op.children.len() as u8);
+    for c in &op.children {
+        out.extend_from_slice(&c.id.to_be_bytes());
+        out.push(c.state as u8);
+        let (snapshot, schema) = c
+            .committed
+            .as_ref()
+            .map_or((0, 0), |v| (v.snapshot_id.unwrap_or(0), v.schema_id));
+        out.extend_from_slice(&snapshot.to_be_bytes());
+        out.extend_from_slice(&schema.to_be_bytes());
+    }
+    out
+}
+
+/// テーブルの作成の公開の結果。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CreatePublication {
+    Published(crate::catalog::PublishOutcome),
+    /// 再認可や名前の照合に失敗し、公開をあきらめた（未公開で終了）。作ったオブジェクトのIDを返す。
+    Abandoned(Vec<ObjectId>),
+}
+
+/// テーブルの作成を公開する。カタログでの公開と、台帳での操作の確定を、同じ変更として行う
+/// （Account DOの同じトランザクション。公開済みのテーブルを、未公開の残骸として回収しないため。§3.6.4）。
+/// 公開の時点の再認可に失敗したら、カタログの公開前のオブジェクトを捨て、操作を「未公開で終了」にして、
+/// 作ったテーブルを回収の手順に渡す。
+pub fn publish_create(
+    catalog: &mut crate::catalog::Catalog,
+    ledger: &mut Ledger,
+    op: OperationId,
+    now: Timestamp,
+) -> Result<CreatePublication> {
+    match ledger.operation(op) {
+        Some(o) if o.kind == OperationKind::CreateTable => {}
+        _ => return Err(invalid_state("The operation is not a table creation.")),
+    }
+    let mut published = ledger.clone();
+    published.publish(op, now)?;
+    match catalog.publish(op, now) {
+        Ok(outcome) => {
+            *ledger = published;
+            Ok(CreatePublication::Published(outcome))
+        }
+        Err(_) => {
+            let mut abandoned = ledger.clone();
+            abandoned.abandon_publish(op, now)?;
+            let ids = catalog.abandon(op)?;
+            *ledger = abandoned;
+            Ok(CreatePublication::Abandoned(ids))
+        }
+    }
+}
