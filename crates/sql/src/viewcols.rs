@@ -285,7 +285,7 @@ impl Deriver<'_> {
             from.push(first);
             for j in &t.joins {
                 let right = self.relation_columns(&j.relation, ctes)?;
-                let shared: Vec<String> = match join_constraint(&j.join_operator) {
+                let shared: Vec<String> = match crate::bind::join_constraint(&j.join_operator) {
                     Some(sqlparser::ast::JoinConstraint::Using(cols)) => cols
                         .iter()
                         .filter_map(|n| normalize_name(n).and_then(|p| p.last().cloned()))
@@ -392,21 +392,6 @@ impl Deriver<'_> {
             }
         }
         Ok(out)
-    }
-}
-
-/// 結合の条件。
-fn join_constraint(op: &sqlparser::ast::JoinOperator) -> Option<&sqlparser::ast::JoinConstraint> {
-    use sqlparser::ast::JoinOperator as J;
-    match op {
-        J::Join(c)
-        | J::Inner(c)
-        | J::Left(c)
-        | J::LeftOuter(c)
-        | J::Right(c)
-        | J::RightOuter(c)
-        | J::FullOuter(c) => Some(c),
-        _ => None,
     }
 }
 

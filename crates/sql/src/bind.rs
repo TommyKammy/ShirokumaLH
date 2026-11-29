@@ -286,20 +286,57 @@ fn normalize_wildcard_options(o: &mut sqlparser::ast::WildcardAdditionalOptions)
     }
 }
 
+/// 結合の条件（条件を持つすべての結合の種類。半結合・反結合・ASOFを含む）。
+pub(crate) fn join_constraint(op: &sqlparser::ast::JoinOperator) -> Option<&JoinConstraint> {
+    use sqlparser::ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c)
+        | J::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
+fn join_constraint_mut(op: &mut sqlparser::ast::JoinOperator) -> Option<&mut JoinConstraint> {
+    use sqlparser::ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c)
+        | J::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
 /// 結合の `USING (...)` の列を正規化する。
 fn normalize_join_columns(t: &mut sqlparser::ast::TableWithJoins) {
     for j in &mut t.joins {
-        let constraint = match &mut j.join_operator {
-            sqlparser::ast::JoinOperator::Join(c)
-            | sqlparser::ast::JoinOperator::Inner(c)
-            | sqlparser::ast::JoinOperator::Left(c)
-            | sqlparser::ast::JoinOperator::LeftOuter(c)
-            | sqlparser::ast::JoinOperator::Right(c)
-            | sqlparser::ast::JoinOperator::RightOuter(c)
-            | sqlparser::ast::JoinOperator::FullOuter(c) => Some(c),
-            _ => None,
-        };
-        if let Some(JoinConstraint::Using(cols)) = constraint {
+        if let Some(JoinConstraint::Using(cols)) = join_constraint_mut(&mut j.join_operator) {
             for c in cols {
                 normalize_object_name(c);
             }

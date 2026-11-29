@@ -888,3 +888,31 @@ fn duplicate_policy_args_semi_joins_and_secure_view_errors() {
     assert!(!e.message.contains("HIDDEN_SOURCE"), "{}", e.message);
     assert_eq!(e.message, shirokuma_sql::bind::REDACTED_ERROR);
 }
+
+#[test]
+fn using_columns_of_semi_and_anti_joins_are_normalized() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all("CREATE TABLE ua (id NUMBER); CREATE TABLE ub (id NUMBER)");
+    for (sql, op) in [
+        (
+            "SELECT * FROM ua LEFT SEMI JOIN ub USING (id)",
+            "LEFT SEMI JOIN",
+        ),
+        (
+            "SELECT * FROM ua LEFT ANTI JOIN ub USING (id)",
+            "LEFT ANTI JOIN",
+        ),
+        (
+            "SELECT * FROM ua RIGHT SEMI JOIN ub USING (id)",
+            "RIGHT SEMI JOIN",
+        ),
+    ] {
+        let req = fx.request(sql);
+        assert_eq!(
+            req.sql,
+            format!(r#"SELECT * FROM "SALES"."RAW"."UA" {op} "SALES"."RAW"."UB" USING("ID")"#),
+            "{sql}"
+        );
+    }
+}
