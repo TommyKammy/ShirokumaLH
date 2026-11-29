@@ -963,3 +963,32 @@ fn inaccessible_policies_and_secure_views_do_not_leak() {
         .unwrap_err();
     assert!(e.message.contains("SECRET_FORMULA"), "{}", e.message);
 }
+
+#[test]
+fn windows_context_functions_shared_mappings_and_view_column_names() {
+    let mut fx = Fx::new();
+    fx.setup();
+    assert_eq!(
+        fx.err("CREATE VIEW dupcols (x, X) AS SELECT 1 AS a, 2 AS b"),
+        ErrorCode::SyntaxError
+    );
+    // 名前付きの窓（`WINDOW` 句）は、固定したsqlparserのSnowflakeの方言ではパースできない
+    // （Snowflakeにもない）。束縛は名前を正規化するが、ここまで届かない。
+    assert_eq!(
+        fx.err("SELECT SUM(id) OVER w FROM orders WINDOW W AS (PARTITION BY region)"),
+        ErrorCode::SyntaxError
+    );
+    let req = fx.request("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA(), current_warehouse() AS w");
+    assert_eq!(req.sql, r#"SELECT 'SALES', 'RAW', 'WH' AS "W""#);
+    // 2つのポリシーが同じマッピングテーブルを参照しても、束縛は1つ。
+    fx.all(
+        "CREATE TABLE region_map (role_name VARCHAR, region VARCHAR);
+         CREATE ROW ACCESS POLICY rap AS (r VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM region_map m WHERE m.region = r);
+         CREATE MASKING POLICY mp AS (v VARCHAR) RETURNS VARCHAR -> CASE WHEN EXISTS (SELECT 1 FROM region_map) THEN v ELSE '***' END;
+         ALTER TABLE orders ADD ROW ACCESS POLICY rap ON (region);
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY mp",
+    );
+    let req = fx.request("SELECT email FROM orders");
+    let pol = req.bindings[0].policies.as_ref().unwrap();
+    assert_eq!(pol.mapping.len(), 1);
+}

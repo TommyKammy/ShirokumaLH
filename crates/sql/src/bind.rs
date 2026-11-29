@@ -62,10 +62,24 @@ pub fn bind(
     let principal = catalog.principal(session);
     let roles = catalog.role_set(&principal)?;
     check_warehouse(catalog, session, &roles)?;
+    let name_of = |id: Option<ObjectId>| {
+        id.and_then(|i| catalog.object(i))
+            .map(|o| o.name.as_str().to_string())
+    };
     let binder = Binder {
         catalog,
         invoker: &roles,
         budget: std::cell::Cell::new(MAX_BINDINGS),
+        // 文の開始時のセッションの文脈。ビュー・ポリシーの中でも実行者のセッションの値を使う（Snowflakeと同じ）。
+        context: vec![
+            ("CURRENT_DATABASE", name_of(session.database)),
+            ("CURRENT_SCHEMA", name_of(session.schema)),
+            ("CURRENT_WAREHOUSE", name_of(session.warehouse)),
+            (
+                "CURRENT_ACCOUNT",
+                Some(catalog.account_name().as_str().to_string()),
+            ),
+        ],
     };
     let ctx = session.name_context();
     let (sql, tables, views) = match statement {
@@ -233,6 +247,8 @@ struct Binder<'a> {
     catalog: &'a Catalog,
     /// 実行者の有効なロール（ビュー・ポリシーの所有者かの判定に使う）。
     invoker: &'a RoleSet,
+    /// エンジンが持たないコンテキスト関数の値（束縛のときに文字列に置き換える）。
+    context: Vec<(&'static str, Option<String>)>,
     /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
     budget: std::cell::Cell<usize>,
 }
@@ -283,6 +299,18 @@ fn normalize_wildcard_options(o: &mut sqlparser::ast::WildcardAdditionalOptions)
     for r in renames {
         normalize_in_place(&mut r.ident);
         normalize_in_place(&mut r.alias);
+    }
+}
+
+/// `OVER w`・`OVER (w ...)` の窓の名前。
+fn normalize_window_type(w: &mut sqlparser::ast::WindowType) {
+    match w {
+        sqlparser::ast::WindowType::NamedWindow(n) => normalize_in_place(n),
+        sqlparser::ast::WindowType::WindowSpec(spec) => {
+            if let Some(n) = &mut spec.window_name {
+                normalize_in_place(n);
+            }
+        }
     }
 }
 
@@ -490,7 +518,12 @@ impl Binder<'_> {
                 self.invoker.all().contains(&policy.owner),
                 r.rewrite(&mut expr),
             )?;
-            out.mapping.extend(r.tables);
+            // 複数のポリシーが同じマッピングテーブルを参照しても、束縛は1つにする（エンジンが同じ名前を二度登録しない）。
+            for t in r.tables {
+                if !out.mapping.iter().any(|m| m.name == t.name) {
+                    out.mapping.push(t);
+                }
+            }
             let visible = self.invoker.all().contains(&policy.owner);
             let name = self.catalog.qualified_name(a.policy);
             match policy.kind {
@@ -756,6 +789,18 @@ impl VisitorMut for Rewriter<'_, '_> {
         for t in &mut s.from {
             normalize_join_columns(t);
         }
+        // `WINDOW w AS (...)` の名前と、継承する窓の名前。
+        for sqlparser::ast::NamedWindowDefinition(name, expr) in &mut s.named_window {
+            normalize_in_place(name);
+            match expr {
+                sqlparser::ast::NamedWindowExpr::NamedWindow(n) => normalize_in_place(n),
+                sqlparser::ast::NamedWindowExpr::WindowSpec(spec) => {
+                    if let Some(n) = &mut spec.window_name {
+                        normalize_in_place(n);
+                    }
+                }
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -784,6 +829,24 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
+        if let Expr::Function(f) = e {
+            // `CURRENT_DATABASE()` などは、文の開始時のセッションの値に置き換える。
+            if let Some(parts) = normalize_name(&f.name)
+                && let [name] = parts.as_slice()
+                && matches!(&f.args, sqlparser::ast::FunctionArguments::None)
+                    | matches!(&f.args, sqlparser::ast::FunctionArguments::List(l) if l.args.is_empty())
+                && let Some((_, value)) = self.binder.context.iter().find(|(n, _)| n == name)
+            {
+                *e = match value {
+                    Some(v) => Expr::value(sqlparser::ast::Value::SingleQuotedString(v.clone())),
+                    None => Expr::value(sqlparser::ast::Value::Null),
+                };
+                return ControlFlow::Continue(());
+            }
+            if let Some(over) = &mut f.over {
+                normalize_window_type(over);
+            }
+        }
         match e {
             Expr::Identifier(i) => normalize_in_place(i),
             Expr::CompoundIdentifier(parts) => {

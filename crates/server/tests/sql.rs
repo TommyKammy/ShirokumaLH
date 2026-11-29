@@ -239,6 +239,11 @@ async fn stage0_statements_over_http() {
         .await;
     let r = c.sql("SELECT n FROM counted").await;
     assert_eq!(r.rows(), 1);
+    let r = c
+        .sql("SELECT CURRENT_DATABASE() AS d, CURRENT_SCHEMA() AS s")
+        .await;
+    assert_eq!(r.texts("D"), [Some("SALES".into())]);
+    assert_eq!(r.texts("S"), [Some("RAW".into())]);
     let r = c.sql("DESCRIBE TABLE orders").await;
     assert_eq!(
         r.texts("name"),

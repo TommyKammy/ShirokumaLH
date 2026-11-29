@@ -86,6 +86,13 @@ pub fn plan_view(
             "SQL compilation error: the number of view columns does not match the query",
         ));
     }
+    let mut declared_seen = std::collections::BTreeSet::new();
+    if let Some(dup) = declared.iter().find(|n| !declared_seen.insert(n.as_str())) {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            format!("SQL compilation error: duplicate column name '{dup}' in the view column list"),
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     if let Some(dup) = cols.iter().find(|c| !seen.insert(c.name.clone())) {
         return Err(Error::new(
