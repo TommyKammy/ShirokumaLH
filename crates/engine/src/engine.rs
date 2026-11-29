@@ -512,7 +512,7 @@ async fn execute_pinned(
                     schema,
                     batches: vec![batch],
                     pinned: versions,
-                    committed_snapshot: Some(snapshot),
+                    committed_snapshot: snapshot,
                 })
             }
             Statement::Query(_) => {
@@ -552,7 +552,7 @@ async fn insert_into(
     insert: &Insert,
     evidence: Evidence,
     catalog: &dyn Catalog,
-) -> Result<(i64, i64)> {
+) -> Result<(i64, Option<i64>)> {
     let target_name = match &insert.table {
         // 引用符を外した各部分の値で名前を作る（`"DB"."S"."T"` は DB.S.T）。
         TableObject::TableName(n) => {
@@ -591,6 +591,18 @@ async fn insert_into(
         .as_ref()
         .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
     let df = ctx.sql(&source.to_string()).await?;
+    // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
+    let expected = if insert.columns.is_empty() {
+        target.iceberg_schema().as_struct().fields().len()
+    } else {
+        insert.columns.len()
+    };
+    let source_columns = df.schema().fields().len();
+    if source_columns != expected {
+        return Err(EngineError::syntax(format!(
+            "INSERT has {expected} target columns but the source has {source_columns}"
+        )));
+    }
     let batches = df.collect().await?;
 
     // 書く先は「書き込みの時点の現在のスキーマ」。固定したスキーマと違えば止める（列の変更と競合した）。
@@ -638,11 +650,6 @@ async fn insert_into(
     let mut rows: i64 = 0;
     let mut aligned = Vec::with_capacity(batches.len());
     for b in batches {
-        let expected = if insert.columns.is_empty() {
-            target_fields.len()
-        } else {
-            insert.columns.len()
-        };
         if b.num_columns() != expected {
             return Err(EngineError::syntax(format!(
                 "INSERT has {} target columns but the source has {}",
@@ -676,6 +683,10 @@ async fn insert_into(
         aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
     }
 
+    // 0行なら何も書かず、コミットもしない。
+    if rows == 0 {
+        return Ok((0, None));
+    }
     let parquet = ParquetWriterBuilder::new(Default::default(), current_schema.clone());
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let file_name = DefaultFileNameGenerator::new(
@@ -706,5 +717,5 @@ async fn insert_into(
         .metadata()
         .current_snapshot_id()
         .ok_or_else(|| EngineError::internal("append produced no snapshot"))?;
-    Ok((rows, snapshot))
+    Ok((rows, Some(snapshot)))
 }

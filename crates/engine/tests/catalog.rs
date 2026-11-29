@@ -483,3 +483,31 @@ async fn insert_target_may_be_written_with_quoted_identifiers() {
     let r = f.run("SELECT ID FROM DB.S.T").await;
     assert_eq!(ints(&r.batches, 0), vec![42]);
 }
+
+#[tokio::test]
+async fn insert_checks_column_count_even_when_the_source_is_empty() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let err = f
+        .engine
+        .execute(
+            "INSERT INTO DB.S.T SELECT 1, 2 WHERE FALSE",
+            &[f.binding("DB.S.T")],
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    // 列の数が合っていて0行なら、成功して何もコミットしない。
+    let ok = f.run("INSERT INTO DB.S.T SELECT 1 WHERE FALSE").await;
+    assert_eq!(ok.committed_snapshot, None);
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None
+    );
+}
