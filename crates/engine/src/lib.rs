@@ -6,17 +6,28 @@
 //! - [`engine`](mod@engine): カタログへの接続、テーブルの作成、文の実行、メタデータだけのコミット
 //! - [`rest`](mod@rest): Iceberg RESTへ直接送る要求（冪等キー、列の改名）
 //!
-//! ポリシーの強制（計画04）とDMLの書き換え（計画05a）は、まだ入れていない。
+//! - [`policy`](mod@policy)・[`barrier`](mod@barrier)・[`explain`](mod@explain): ポリシーの強制と表示の可視性（計画04）
+//!
+//! DMLの書き換えと書き込み後の検査（計画05a）は、まだ入れていない。
 
+pub mod barrier;
+pub mod context;
 pub mod engine;
 pub mod error;
+pub mod explain;
 pub mod numeric;
 pub mod physical;
 pub mod pinned;
+pub mod policy;
 pub mod rest;
 pub mod types;
 
-pub use engine::{Binding, ColumnSpec, Engine, EngineConfig, StatementResult};
+pub use context::SecurityContext;
+pub use engine::{
+    Binding, BindingPolicies, ColumnSpec, Engine, EngineConfig, StatementResult, StatementScope,
+    ViewBinding,
+};
 pub use error::{EngineError, Result};
 pub use physical::Evidence;
 pub use pinned::{PinnedTable, PinnedVersion};
+pub use policy::{MaskSpec, PolicyArg, RowAccessSpec};

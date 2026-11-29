@@ -1,0 +1,411 @@
+//! エンジン内のポリシー強制（ADR-0001 §8、仕様書 §4.3の11〜13、§8.1〜§8.3）。
+//!
+//! 制御プレーンが決めた「どの表のどの列に、どのポリシーが掛かるか」と、ポリシー本体のSQLを受け取り、
+//! 保護する表を次の形で包む。
+//!
+//! ```text
+//! 利用者のプラン
+//!   └─ PolicyBarrier                     利用者の条件はここより下へ押し下げない
+//!        └─ マスク（列ごとに CASE ... などのマスク式）
+//!             └─ 行アクセスの条件（WHERE 本体）
+//!                  └─ 生の表（ポリシー専用のセッションにだけ隠れた名前で登録する）
+//! ```
+//!
+//! 包んだプランは、利用者のセッションに元の名前のビューとして登録する。DataFusionはSQLの計画の時点で
+//! ビューをそのプランに展開するので、ビュー・CTE・副問い合わせ・DMLの元の行のどこから参照しても、同じ包みを通る。
+//! 生の表は利用者のセッションに名前を持たないので、利用者のSQLから直接は読めない（仕様書 §1の7）。
+//!
+//! - ポリシー本体の中の `CURRENT_ROLE()`・`IS_ROLE_IN_SESSION()` は、元の実行者の値を返す（invoker）。
+//! - マッピングテーブルは、ポリシー専用のセッションにだけ登録する（利用者のSQLからは見えない）。
+//!   マッピングテーブル自身のポリシーも、同じ実行者の文脈で包む（仕様書 §4.3の12）。
+//! - ビューの定義は、ビューの所有者向けに解決した束縛だけを持つセッションで計画する（definer）。
+
+use std::sync::Arc;
+
+use datafusion::catalog::TableProvider;
+use datafusion::datasource::ViewTable;
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlanBuilder, cast};
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::Token;
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::barrier::{Barrier, BarrierKind};
+use crate::context::SecurityContext;
+use crate::engine::{base_session, register_provider};
+use crate::error::{EngineError, ErrorCode, Result};
+
+/// 生の表を登録する隠れた名前（ポリシー専用のセッションの中だけ）。
+const RAW: &str = "__shirokuma_raw";
+
+/// ポリシーの引数と、それに束縛する列（仕様書 §8.2）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyArg {
+    pub name: String,
+    pub column: String,
+}
+
+/// 行アクセスポリシーの割り当て。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowAccessSpec {
+    /// ポリシーの名前（所有者にだけ見せる）。
+    pub policy: String,
+    /// 本体の式（真偽値）。
+    pub body: String,
+    pub args: Vec<PolicyArg>,
+    /// 実行者がポリシーの所有者か（境界の内側を見てよいか。仕様書 §8.5）。
+    #[serde(default)]
+    pub visible: bool,
+}
+
+/// マスキングポリシーの割り当て。`args` の先頭がマスクする列（仕様書 §8.1）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskSpec {
+    pub policy: String,
+    pub column: String,
+    pub body: String,
+    pub args: Vec<PolicyArg>,
+    #[serde(default)]
+    pub visible: bool,
+}
+
+/// 制御プレーンが解決したポリシーの束縛（プロバイダ付き）。
+#[derive(Clone)]
+pub struct ResolvedPolicies {
+    pub row_access: Option<RowAccessSpec>,
+    pub masks: Vec<MaskSpec>,
+    /// 本体が参照するマッピングテーブル（ポリシー専用のセッションにだけ登録する）。
+    pub mapping: Vec<ResolvedTable>,
+}
+
+impl ResolvedPolicies {
+    pub fn none() -> ResolvedPolicies {
+        ResolvedPolicies {
+            row_access: None,
+            masks: Vec::new(),
+            mapping: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.row_access.is_none() && self.masks.is_empty()
+    }
+
+    /// 境界の内側を見てよいか: すべてのポリシーの所有者であること。
+    fn visible(&self) -> bool {
+        self.row_access.as_ref().is_none_or(|r| r.visible) && self.masks.iter().all(|m| m.visible)
+    }
+
+    fn label(&self) -> String {
+        let mut names: Vec<&str> = self.row_access.iter().map(|r| r.policy.as_str()).collect();
+        names.extend(self.masks.iter().map(|m| m.policy.as_str()));
+        names.join(", ")
+    }
+}
+
+/// 名前と生のプロバイダと、それに掛かるポリシー。
+#[derive(Clone)]
+pub struct ResolvedTable {
+    pub name: String,
+    pub provider: Arc<dyn TableProvider>,
+    pub policies: ResolvedPolicies,
+}
+
+/// ビュー（仕様書 §3.2、§8.2、§8.3）。`tables`・`views` は、ビューの所有者向けに解決したもの（definer）。
+#[derive(Clone)]
+pub struct ResolvedView {
+    pub name: String,
+    pub sql: String,
+    pub secure: bool,
+    /// 実行者がビューの所有者か（Secure Viewの内側を見てよいか）。
+    pub visible: bool,
+    pub tables: Vec<ResolvedTable>,
+    pub views: Vec<ResolvedView>,
+    /// ビューに割り当てた行アクセスポリシー（ビューの出力に掛ける）。
+    pub row_access: Option<(RowAccessSpec, Vec<ResolvedTable>)>,
+}
+
+/// 文が見る表とビュー。
+#[derive(Clone, Default)]
+pub struct Scope {
+    pub tables: Vec<ResolvedTable>,
+    pub views: Vec<ResolvedView>,
+}
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// ポリシー本体を1つの式として読み、正規の形に書き戻す（埋め込んだSQLの構造を壊させない）。
+fn canonical_expr(body: &str) -> Result<String> {
+    let dialect = SnowflakeDialect {};
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(body)
+        .map_err(|e| EngineError::syntax(format!("invalid policy body: {e}")))?;
+    let expr = parser
+        .parse_expr()
+        .map_err(|e| EngineError::syntax(format!("invalid policy body: {e}")))?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(EngineError::syntax(
+            "a policy body must be a single expression",
+        ));
+    }
+    Ok(expr.to_string())
+}
+
+fn args_select(args: &[PolicyArg], columns: &[String]) -> Result<String> {
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        if !columns.contains(&a.column) {
+            return Err(EngineError::new(
+                ErrorCode::ObjectNotFound,
+                format!("policy argument column {} does not exist", a.column),
+            ));
+        }
+        if columns.contains(&a.name) {
+            // 仕様書 §8.2: 引数と列が同じ名前のポリシーは作成時にエラー。ここでも束縛を曖昧にしない。
+            return Err(EngineError::syntax(format!(
+                "policy argument {} has the same name as a column",
+                a.name
+            )));
+        }
+        parts.push(format!("{} AS {}", quote(&a.column), quote(&a.name)));
+    }
+    Ok(parts.join(", "))
+}
+
+/// 所有者でない保護対象を作る途中のエラーは、中身（表・列・ポリシーの名前）を伏せる（仕様書 §8.5）。
+fn redact_unless(
+    visible: bool,
+    r: Result<Arc<dyn TableProvider>>,
+) -> Result<Arc<dyn TableProvider>> {
+    match r {
+        Err(e) if !visible => Err(EngineError::new(e.code, crate::barrier::REDACTED_ERROR)),
+        other => other,
+    }
+}
+
+/// 生の表をポリシーで包んだプロバイダを作る。ポリシーがなければ生のプロバイダをそのまま返す。
+/// 所有者でなければ、作る途中のエラーの中身を伏せる。
+pub fn guard(
+    security: SecurityContext,
+    table: ResolvedTable,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        let visible = table.policies.visible();
+        redact_unless(visible, guard_inner(security, table).await)
+    })
+}
+
+fn guard_inner(
+    security: SecurityContext,
+    table: ResolvedTable,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        if table.policies.is_empty() {
+            return Ok(table.provider);
+        }
+        let policies = table.policies.clone();
+        let pctx = build_session(
+            security.clone(),
+            Scope {
+                tables: policies.mapping.clone(),
+                views: Vec::new(),
+            },
+        )
+        .await?;
+        register_provider(&pctx, RAW, Arc::clone(&table.provider))?;
+
+        let schema = table.provider.schema();
+        let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let column_list = columns
+            .iter()
+            .map(|c| quote(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        // 行アクセスの条件は生の値で評価する（マスクより先）。
+        let mut from = RAW.to_string();
+        if let Some(ra) = &policies.row_access {
+            let body = canonical_expr(&ra.body)?;
+            let args = args_select(&ra.args, &columns)?;
+            from = format!(
+                "(SELECT {column_list} FROM (SELECT *, {args} FROM {from}) AS __ra_in WHERE ({body})) AS __ra"
+            );
+        }
+        // マスクは、すべて同じ元の値（行アクセスで絞った後、どのマスクも掛ける前）に対して評価する。
+        // マスクごとに1段ずつ、元の列はそのまま残して結果を別の列 `__shirokuma_mask_<k>` に足していく
+        // （引数の名前がマスクごとに同じでもよいように）。最後に、マスクした列をその結果に差し替える。
+        let mut carried: Vec<String> = columns.clone();
+        // 内部の列名は、元の列名とすべてのポリシーの引数名のどれとも重ならないものを選ぶ。
+        let mut reserved: std::collections::BTreeSet<String> = columns.iter().cloned().collect();
+        for a in policies.row_access.iter().flat_map(|r| r.args.iter()) {
+            reserved.insert(a.name.clone());
+        }
+        for a in policies.masks.iter().flat_map(|m| m.args.iter()) {
+            reserved.insert(a.name.clone());
+        }
+        let mut aliases: Vec<String> = Vec::with_capacity(policies.masks.len());
+        for k in 0..policies.masks.len() {
+            let mut n = 0usize;
+            let alias = loop {
+                let candidate = if n == 0 {
+                    format!("__shirokuma_mask_{k}")
+                } else {
+                    format!("__shirokuma_mask_{k}_{n}")
+                };
+                if !reserved.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
+            reserved.insert(alias.clone());
+            aliases.push(alias);
+        }
+        for (k, m) in policies.masks.iter().enumerate() {
+            if m.args.first().map(|a| &a.column) != Some(&m.column) {
+                return Err(EngineError::syntax(format!(
+                    "the first argument of masking policy {} must bind the masked column",
+                    m.policy
+                )));
+            }
+            if !columns.contains(&m.column) {
+                return Err(EngineError::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("masked column {} does not exist", m.column),
+                ));
+            }
+            let body = canonical_expr(&m.body)?;
+            let args = args_select(&m.args, &columns)?;
+            let keep = carried
+                .iter()
+                .map(|c| quote(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let out = aliases[k].clone();
+            from = format!(
+                "(SELECT {keep}, ({body}) AS {} FROM (SELECT *, {args} FROM {from}) AS __m{k}_in) AS __m{k}",
+                quote(&out)
+            );
+            carried.push(out);
+        }
+        let select = columns
+            .iter()
+            .map(
+                |c| match policies.masks.iter().position(|m| m.column == *c) {
+                    Some(k) => format!("{} AS {}", quote(&aliases[k]), quote(c)),
+                    None => quote(c),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        from = format!("(SELECT {select} FROM {from}) AS __masked");
+        let sql = format!("SELECT * FROM {from}");
+        let plan = pctx.state().create_logical_plan(&sql).await?;
+
+        // マスク式の型を元の列の型に揃える（'***' や NULL を返すポリシーでも、列の型を変えない）。
+        let mut exprs: Vec<Expr> = Vec::with_capacity(columns.len());
+        for (i, field) in schema.fields().iter().enumerate() {
+            let (q, f) = plan.schema().qualified_field(i);
+            let c = Expr::Column(datafusion::common::Column::new(q.cloned(), f.name()));
+            // マスクした列には常に元の型への変換を付ける。数値演算の規則（§10.2）が後でマスク式の型を変えても
+            // （`val / 2` が decimal になるなど）、公開する列の型は変わらない。
+            let masked = policies.masks.iter().any(|m| m.column == *field.name());
+            let e = if !masked && c.get_type(plan.schema())? == *field.data_type() {
+                c
+            } else {
+                cast(c, field.data_type().clone())
+            };
+            exprs.push(e.alias(field.name()));
+        }
+        let plan = LogicalPlanBuilder::from(plan).project(exprs)?.build()?;
+        let plan = Barrier::wrap(
+            plan,
+            BarrierKind::Policy,
+            policies.label(),
+            policies.visible(),
+        );
+        Ok(Arc::new(ViewTable::new(plan, None)) as Arc<dyn TableProvider>)
+    })
+}
+
+/// ビューのプロバイダを作る。定義はビューの所有者向けの束縛だけを持つセッションで計画する。
+/// 所有者でなければ、Secure Viewの定義を計画する途中のエラーの中身を伏せる。
+pub fn view(
+    security: SecurityContext,
+    v: ResolvedView,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        let visible = !v.secure || v.visible;
+        redact_unless(visible, view_inner(security, v).await)
+    })
+}
+
+fn view_inner(
+    security: SecurityContext,
+    v: ResolvedView,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async move {
+        let dctx = build_session(
+            security.clone(),
+            Scope {
+                tables: v.tables.clone(),
+                views: v.views.clone(),
+            },
+        )
+        .await?;
+        let mut plan = dctx.state().create_logical_plan(&v.sql).await?;
+        if v.secure {
+            // 利用者の条件をビューの内側へ押し下げさせない（ビュー自身の条件の推測を防ぐ）。
+            plan = Barrier::wrap(plan, BarrierKind::SecureView, v.name.clone(), v.visible);
+        }
+        let provider: Arc<dyn TableProvider> = Arc::new(ViewTable::new(plan, None));
+        match v.row_access.clone() {
+            // ビューに割り当てた行アクセスポリシーは、ビューの出力全体を包む（仕様書 §8.2）。
+            Some((spec, mapping)) => {
+                guard(
+                    security,
+                    ResolvedTable {
+                        name: v.name.clone(),
+                        provider,
+                        policies: ResolvedPolicies {
+                            row_access: Some(spec),
+                            masks: Vec::new(),
+                            mapping,
+                        },
+                    },
+                )
+                .await
+            }
+            None => Ok(provider),
+        }
+    })
+}
+
+/// 表とビューを登録したセッション。保護する表は包み、ビューは所有者の文脈で計画する。
+pub fn build_session(
+    security: SecurityContext,
+    scope: Scope,
+) -> BoxFuture<'static, Result<SessionContext>> {
+    Box::pin(async move {
+        let ctx = base_session(&security);
+        for t in scope.tables {
+            let name = t.name.clone();
+            let provider = guard(security.clone(), t).await?;
+            register_provider(&ctx, &name, provider)?;
+        }
+        for v in scope.views {
+            let name = v.name.clone();
+            let provider = view(security.clone(), v).await?;
+            register_provider(&ctx, &name, provider)?;
+        }
+        Ok(ctx)
+    })
+}
+
+/// 列の参照（テストで、押し下げた条件が生の列を参照しないことを確かめるのに使う）。
+pub fn column_names(expr: &Expr) -> Vec<String> {
+    expr.column_refs().iter().map(|c| c.name.clone()).collect()
+}

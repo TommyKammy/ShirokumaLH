@@ -24,7 +24,10 @@ use serde::Deserialize;
 use serde_json::json;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
-use shirokuma_engine::{Binding, ColumnSpec, Engine, EngineError, Evidence, StatementResult};
+use shirokuma_engine::{
+    Binding, ColumnSpec, Engine, EngineError, Evidence, SecurityContext, StatementResult,
+    StatementScope, ViewBinding,
+};
 
 pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 
@@ -106,6 +109,12 @@ struct ExecuteStatement {
     sql: String,
     #[serde(default)]
     bindings: Vec<Binding>,
+    /// ビュー（所有者向けに解決した束縛を含む。計画04）。
+    #[serde(default)]
+    views: Vec<ViewBinding>,
+    /// 実行者の文脈（`CURRENT_ROLE()` などとポリシーの評価に使う）。
+    #[serde(default)]
+    security: SecurityContext,
     /// 書き込みの文では必須（証跡に使う）。
     #[serde(default)]
     operation_id: Option<String>,
@@ -188,7 +197,12 @@ async fn execute(
         }),
         None => None,
     };
-    let result = engine.execute(&req.sql, &req.bindings, evidence).await?;
+    let scope = StatementScope {
+        bindings: req.bindings,
+        views: req.views,
+        security: req.security,
+    };
+    let result = engine.execute_scoped(&req.sql, &scope, evidence).await?;
     let body = to_ipc(&result)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));

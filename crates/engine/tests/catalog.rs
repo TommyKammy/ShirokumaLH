@@ -69,6 +69,7 @@ impl Fixture {
             table: self.table.clone(),
             snapshot_id: None,
             schema_id: None,
+            policies: None,
         }
     }
 
@@ -137,6 +138,7 @@ async fn create_insert_select_and_read_again_after_restart() {
         table: f.table.clone(),
         snapshot_id: None,
         schema_id: None,
+        policies: None,
     };
     let again = engine
         .execute("SELECT ID FROM DB.S.T", &[b], None)
@@ -510,4 +512,221 @@ async fn insert_checks_column_count_even_when_the_source_is_empty() {
             .snapshot_id,
         None
     );
+}
+
+#[tokio::test]
+async fn policies_apply_to_pinned_iceberg_tables() {
+    use shirokuma_engine::{
+        BindingPolicies, MaskSpec, PolicyArg, RowAccessSpec, SecurityContext, StatementScope,
+    };
+    let Some(f) = fixture(&[
+        ("ID", "BIGINT"),
+        ("REGION", "VARCHAR"),
+        ("EMAIL", "VARCHAR"),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1, 'JAPAN', 'a@x'), (2, 'APAC', 'b@x'), (3, 'JAPAN', 'c@x')")
+        .await;
+    let mut b = f.binding("DB.S.T");
+    b.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "row_region = 'JAPAN'".into(),
+            args: vec![PolicyArg {
+                name: "row_region".into(),
+                column: "REGION".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![MaskSpec {
+            policy: "M".into(),
+            column: "EMAIL".into(),
+            body: "CASE WHEN IS_ROLE_IN_SESSION('PII') THEN val ELSE '***' END".into(),
+            args: vec![PolicyArg {
+                name: "val".into(),
+                column: "EMAIL".into(),
+            }],
+            visible: false,
+        }],
+        mapping: vec![],
+    });
+    let scope = StatementScope {
+        bindings: vec![b],
+        views: vec![],
+        security: SecurityContext {
+            user: "U".into(),
+            role: "ANALYST".into(),
+            roles: vec!["ANALYST".into()],
+        },
+    };
+    let r = f
+        .engine
+        .execute_scoped(
+            "SELECT ID, EMAIL FROM DB.S.T WHERE EMAIL = 'a@x' OR ID > 0",
+            &scope,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ints(&r.batches, 0), vec![1, 3]);
+    // 書き込み後の検査（計画05a）が入るまで、行アクセスポリシーのある表には書かせない。
+    let err = f
+        .engine
+        .execute_scoped(
+            "INSERT INTO DB.S.T VALUES (9, 'APAC', 'z')",
+            &scope,
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported);
+    // EXPLAIN も同じ経路で、内側を伏せる。
+    let r = f
+        .engine
+        .execute_scoped("EXPLAIN SELECT ID FROM DB.S.T", &scope, None)
+        .await
+        .unwrap();
+    let col = r.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .unwrap();
+    let text: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+    assert!(
+        text.iter().any(|l| l.contains("policy applied")),
+        "{text:?}"
+    );
+    assert!(!text.iter().any(|l| l.contains("JAPAN")), "{text:?}");
+}
+
+#[tokio::test]
+async fn protected_insert_targets_are_matched_by_identifier_value() {
+    use shirokuma_engine::{BindingPolicies, PolicyArg, RowAccessSpec, StatementScope};
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let mut b = f.binding("T\"Q");
+    b.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "i > 0".into(),
+            args: vec![PolicyArg {
+                name: "i".into(),
+                column: "ID".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![],
+        mapping: vec![],
+    });
+    let scope = StatementScope {
+        bindings: vec![b],
+        ..Default::default()
+    };
+    // 引用符を含む名前でも、保護の判定は書き込みと同じ名前で行う。
+    let err = f
+        .engine
+        .execute_scoped(
+            "INSERT INTO \"T\"\"Q\" VALUES (1)",
+            &scope,
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn explain_runs_queries_only() {
+    use shirokuma_engine::StatementScope;
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let scope = StatementScope {
+        bindings: vec![f.binding("DB.S.T")],
+        ..Default::default()
+    };
+    for sql in [
+        "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/shirokuma-should-not-exist.parquet' STORED AS PARQUET",
+        "EXPLAIN ANALYZE INSERT INTO DB.S.T VALUES (1)",
+    ] {
+        let err = f
+            .engine
+            .execute_scoped(sql, &scope, Some(evidence(1)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+    }
+    assert!(!std::path::Path::new("/tmp/shirokuma-should-not-exist.parquet").exists());
+    assert_eq!(
+        f.engine
+            .current_version(&f.ns, &f.table)
+            .await
+            .unwrap()
+            .snapshot_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn pinned_versions_include_view_and_mapping_dependencies() {
+    use shirokuma_engine::{
+        BindingPolicies, PolicyArg, RowAccessSpec, StatementScope, ViewBinding,
+    };
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let mut inner = f.binding("DB.S.T");
+    inner.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "EXISTS (SELECT 1 FROM DB.S.MAP m WHERE m.ID = i)".into(),
+            args: vec![PolicyArg {
+                name: "i".into(),
+                column: "ID".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![],
+        mapping: vec![f.binding("DB.S.MAP")],
+    });
+    let scope = StatementScope {
+        bindings: vec![],
+        views: vec![ViewBinding {
+            name: "DB.S.V".into(),
+            sql: "SELECT ID FROM DB.S.T".into(),
+            secure: false,
+            visible: false,
+            bindings: vec![inner],
+            views: vec![],
+            row_access: None,
+            row_access_mapping: vec![],
+        }],
+        security: Default::default(),
+    };
+    let r = f
+        .engine
+        .execute_scoped("SELECT ID FROM DB.S.V", &scope, None)
+        .await
+        .unwrap();
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+    let names: Vec<&str> = r.pinned.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"DB.S.V > DB.S.T"), "{names:?}");
+    assert!(
+        names.iter().any(|n| n.contains("policy mapping DB.S.MAP")),
+        "{names:?}"
+    );
+    assert!(r.pinned.iter().all(|(_, v)| v.snapshot_id.is_some()));
 }
