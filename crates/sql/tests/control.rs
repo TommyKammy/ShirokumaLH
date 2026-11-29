@@ -1022,3 +1022,27 @@ fn renames_qualified_wildcards_and_semi_joins_per_from_item() {
         ["CID", "BID"]
     );
 }
+
+#[test]
+fn invisible_views_do_not_leak_through_classification() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE VIEW plain_secret AS SELECT secret_formula(1) AS n;
+         USE ROLE analyst",
+    );
+    let roles = fx.cat.role_set(&fx.cat.principal(&fx.session)).unwrap();
+    let defs = shirokuma_sql::definitions::CatalogDefinitions {
+        catalog: &fx.cat,
+        invoker: Some(roles.all()),
+    };
+    let scope = shirokuma_sql::classify::NameScope {
+        database: Some("SALES".into()),
+        schema: Some("RAW".into()),
+    };
+    let e = parse("SELECT * FROM plain_secret")
+        .unwrap()
+        .capabilities(&defs, &scope)
+        .unwrap_err();
+    assert_eq!(e.message, shirokuma_sql::bind::REDACTED_ERROR);
+}

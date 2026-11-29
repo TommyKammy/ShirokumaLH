@@ -24,6 +24,12 @@ impl CatalogDefinitions<'_> {
     fn hidden(&self, owner: ObjectId) -> bool {
         self.invoker.is_none_or(|roles| !roles.contains(&owner))
     }
+
+    /// 実行者から見えないオブジェクトか（見えないものの定義から出たエラーで、中身を明かさない）。
+    fn invisible(&self, id: ObjectId) -> bool {
+        self.invoker
+            .is_none_or(|roles| !self.catalog.is_visible(roles, id))
+    }
 }
 
 /// オブジェクトの親のデータベースとスキーマの名前（定義の中の名前を補う文脈）。
@@ -110,7 +116,7 @@ impl Definitions for CatalogDefinitions<'_> {
                     key: format!("{:x}", id.0),
                     text: definition.clone(),
                     scope: scope_of(self.catalog, id),
-                    redact: *secure && self.hidden(o.owner),
+                    redact: self.invisible(id) || (*secure && self.hidden(o.owner)),
                 },
                 policies: table_policies(self.catalog, id, |o| self.hidden(o)),
             },
@@ -126,7 +132,7 @@ impl Definitions for CatalogDefinitions<'_> {
                 key: format!("{:x}", id.0),
                 text: body.clone(),
                 scope: scope_of(self.catalog, id),
-                redact: *secure && self.hidden(o.owner),
+                redact: self.invisible(id) || (*secure && self.hidden(o.owner)),
             }),
             _ => None,
         }
