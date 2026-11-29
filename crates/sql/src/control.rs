@@ -1007,7 +1007,10 @@ impl Control<'_> {
         Ok(())
     }
 
-    /// 参照先（ビューの参照先を順にたどる）に `target` が含まれるか。
+    /// 参照先（ビューの定義を順にたどる）に `target` が含まれるか。
+    ///
+    /// ビューの定義の中の名前は、読むときと同じく現在の名前で引き直す（作成時に記録したIDは、
+    /// 参照先が置き換えられると古くなるので使わない）。
     fn depends_on(&self, referenced: &[ObjectId], target: ObjectId) -> bool {
         let mut stack: Vec<ObjectId> = referenced.to_vec();
         let mut seen = BTreeSet::new();
@@ -1018,10 +1021,23 @@ impl Control<'_> {
             if !seen.insert(id) {
                 continue;
             }
-            if let Some(Detail::View { referenced, .. }) =
-                self.catalog.object(id).map(|o| &o.detail)
-            {
-                stack.extend(referenced.iter().copied());
+            let Some(Detail::View { definition, .. }) = self.catalog.object(id).map(|o| &o.detail)
+            else {
+                continue;
+            };
+            let Ok(stmt) = query::parse_statement(definition) else {
+                continue;
+            };
+            let scope = crate::definitions::scope_of(self.catalog, id);
+            for parts in referenced_relations(&stmt) {
+                if let Some(next) = crate::definitions::lookup_in_schema(
+                    self.catalog,
+                    &scope,
+                    &[ObjectKind::Table, ObjectKind::View],
+                    &parts,
+                ) {
+                    stack.push(next);
+                }
             }
         }
         false

@@ -1148,3 +1148,19 @@ fn recursive_view_replacements_and_set_operation_widths() {
     fx.rows("CREATE VIEW ok_union AS SELECT 1 AS a UNION ALL SELECT 2 AS b");
     assert_eq!(texts(&fx.rows("DESCRIBE VIEW ok_union"), "name"), ["A"]);
 }
+
+#[test]
+fn cycles_through_replaced_views_are_detected() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE VIEW v AS SELECT 1 AS id;
+         CREATE VIEW w AS SELECT * FROM v;
+         CREATE OR REPLACE VIEW v AS SELECT 2 AS id",
+    );
+    assert_eq!(
+        fx.err("CREATE OR REPLACE VIEW v AS SELECT * FROM w"),
+        ErrorCode::SyntaxError
+    );
+    fx.request("SELECT * FROM w");
+}
