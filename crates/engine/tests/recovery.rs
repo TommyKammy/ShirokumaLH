@@ -842,3 +842,45 @@ async fn create_table_with_an_invalid_type_fails_before_sending() {
         .unwrap_err();
     assert_eq!(again.code, err.code);
 }
+
+#[tokio::test]
+async fn a_settled_operation_replays_without_reading_the_catalog() {
+    let Some(env) = Env::new(&[("ID", "BIGINT")], Some("(1)")).await else {
+        return;
+    };
+    let id = op();
+    let req = env.write(id, "INSERT INTO DB.S.T VALUES (2)");
+    let first = env.worker(Faults::default()).execute(&req).await.unwrap();
+    assert_eq!(first.state, OperationState::Committed);
+    // 決着の後に、物理的なテーブルが消えた（カタログから読めない）。
+    let cfg = EngineConfig::from_env().unwrap();
+    let prefix = env
+        .engine
+        .rest()
+        .config()
+        .prefix
+        .clone()
+        .unwrap_or_default();
+    let url = format!(
+        "{}/v1/{}/namespaces/{}/tables/{}?purgeRequested=false",
+        cfg.catalog_uri.trim_end_matches('/'),
+        prefix,
+        env.ns,
+        env.table
+    );
+    let resp = reqwest::Client::new().delete(&url).send().await.unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    // 再送は、記録した結果をそのまま返す。
+    let again = env.worker(Faults::default()).execute(&req).await.unwrap();
+    assert_eq!(again, first);
+    // 内容が違えば、記録があるので衝突。
+    let other = env.write(id, "INSERT INTO DB.S.T VALUES (3)");
+    assert_eq!(
+        env.worker(Faults::default())
+            .execute(&other)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::OperationIdConflict
+    );
+}

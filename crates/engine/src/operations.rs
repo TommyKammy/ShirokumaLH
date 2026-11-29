@@ -425,11 +425,6 @@ impl Coordinator {
 
     /// DMLを台帳を通して実行する。同じ操作IDの再送は、最初の実行の結果を返すか、続きを完了させる。
     pub async fn execute(&self, req: &WriteRequest) -> Result<OperationResult> {
-        let uuid = self
-            .engine
-            .current_version(&req.namespace, &req.table)
-            .await?
-            .table_uuid;
         let hash = request_hash(
             format!(
                 "{}\u{0}{}\u{0}{}\u{0}{}",
@@ -440,6 +435,16 @@ impl Coordinator {
             )
             .as_bytes(),
         );
+        // 決着済みの操作の再送は、カタログを読まずに記録した結果を返す（表が消えていても、カタログが
+        // 止まっていても、最初の結果を返す）。
+        if let Some(r) = self.replay_settled(req.id, &req.principal, hash, OperationKind::Data)? {
+            return r;
+        }
+        let uuid = self
+            .engine
+            .current_version(&req.namespace, &req.table)
+            .await?
+            .table_uuid;
         let now = self.now();
         let begun = self.store.update(|l| {
             l.begin(
@@ -514,6 +519,34 @@ impl Coordinator {
         self.faults.hit(FaultPoint::AfterChild)?;
         self.send_child(id, epoch, child, &req.namespace, &req.table)
             .await
+    }
+
+    /// 同じ操作IDの決着済みの記録があれば、実行主体・要求の内容・種類を確かめてから、その結果を返す。
+    /// 内容が違えば `OPERATION_ID_CONFLICT`。記録がないか未決着なら `None`（通常の受付に進む）。
+    fn replay_settled(
+        &self,
+        id: OperationId,
+        principal: &str,
+        hash: u128,
+        kind: OperationKind,
+    ) -> Result<Option<Result<OperationResult>>> {
+        let Some(op) = self.store.read(|l| l.operation(id).cloned()) else {
+            return Ok(None);
+        };
+        if op.principal != principal || op.request_hash != hash || op.kind != kind {
+            return Err(EngineError::new(
+                ErrorCode::OperationIdConflict,
+                "The operation ID was already used for a different request.",
+            ));
+        }
+        if !op.state.is_decided() {
+            return Ok(None);
+        }
+        if op.lease.is_some() {
+            let now = self.now();
+            self.store.update(|l| l.release_lease(id, now))?;
+        }
+        Ok(Some(self.finish(id)))
     }
 
     /// 送る前の失敗を記録して、エラーを返す。
@@ -769,6 +802,15 @@ impl Coordinator {
 
     /// 列の変更（メタデータだけのコミット）を台帳を通して実行し、公開する（仕様書 §3.6.5）。
     pub async fn change_schema(&self, req: &SchemaChangeRequest) -> Result<OperationResult> {
+        // 対象のテーブルも要求の内容に含める（同じ操作IDを別のテーブルに使い回させない）。
+        let hash = request_hash(
+            format!("{}\u{0}{}\u{0}{:?}", req.namespace, req.table, req.change).as_bytes(),
+        );
+        if let Some(r) =
+            self.replay_settled(req.id, &req.principal, hash, OperationKind::SchemaChange)?
+        {
+            return r;
+        }
         let current = self
             .engine
             .current_version(&req.namespace, &req.table)
@@ -778,10 +820,6 @@ impl Coordinator {
             .store
             .read(|l| l.published(&uuid).cloned())
             .ok_or_else(|| EngineError::internal("the table is not registered in the ledger"))?;
-        // 対象のテーブルも要求の内容に含める（同じ操作IDを別のテーブルに使い回させない）。
-        let hash = request_hash(
-            format!("{}\u{0}{}\u{0}{:?}", req.namespace, req.table, req.change).as_bytes(),
-        );
         let now = self.now();
         let begun = self.store.update(|l| {
             l.begin(
