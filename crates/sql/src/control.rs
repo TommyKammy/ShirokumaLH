@@ -491,6 +491,13 @@ impl Control<'_> {
                         };
                         let using = extra.iter().map(|u| ident(u)).collect::<Result<Vec<_>>>()?;
                         let policy = object_name(policy)?;
+                        self.check_policy_arity(
+                            &p,
+                            ctx,
+                            ObjectKind::MaskingPolicy,
+                            &policy,
+                            1 + using.len(),
+                        )?;
                         if *force && self.has_masking_policy(&p, ctx, &table, &column)? {
                             // `FORCE`: 解除と割り当てを作業用の複製で行い、両方が成功したときだけ反映する
                             // （保護のない時点を作らない）。
@@ -525,6 +532,13 @@ impl Control<'_> {
                             .iter()
                             .map(|c| ident(c))
                             .collect::<Result<Vec<_>>>()?;
+                        self.check_policy_arity(
+                            &p,
+                            ctx,
+                            ObjectKind::RowAccessPolicy,
+                            &policy,
+                            cols.len(),
+                        )?;
                         self.catalog
                             .add_row_access_policy(&p, ctx, kind, &target, &policy, &cols)?;
                     }
@@ -868,6 +882,34 @@ impl Control<'_> {
             ));
         }
         Ok(ids)
+    }
+
+    /// ポリシーの引数の数と、割り当てる列の数が一致するか（割り当てを公開する前に確かめる）。
+    fn check_policy_arity(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        policy: &ObjectName,
+        columns: usize,
+    ) -> Result<()> {
+        let id = self.catalog.resolve(p, kind, ctx, policy)?;
+        let detail = self
+            .catalog
+            .object(id)
+            .and_then(|o| o.detail.policy())
+            .ok_or_else(|| Error::internal("not a policy"))?;
+        let args = crate::bind::signature_names(&detail.signature)?.len();
+        if args != columns {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                format!(
+                    "Policy {} takes {args} argument(s), but {columns} column(s) were given.",
+                    policy.to_sql()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// 列にマスキングポリシーが割り当て済みか。

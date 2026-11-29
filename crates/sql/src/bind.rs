@@ -46,6 +46,9 @@ pub enum Bound {
     Done(ResultSet),
 }
 
+/// 1つの文で作る束縛（テーブル・ビュー）の数の上限。
+const MAX_BINDINGS: usize = 1000;
+
 /// 入れ子のビュー・ポリシーの深さの上限。
 const MAX_DEPTH: usize = 16;
 
@@ -62,6 +65,7 @@ pub fn bind(
     let binder = Binder {
         catalog,
         invoker: &roles,
+        budget: std::cell::Cell::new(MAX_BINDINGS),
     };
     let ctx = session.name_context();
     let (sql, tables, views) = match statement {
@@ -229,6 +233,8 @@ struct Binder<'a> {
     catalog: &'a Catalog,
     /// 実行者の有効なロール（ビュー・ポリシーの所有者かの判定に使う）。
     invoker: &'a RoleSet,
+    /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
+    budget: std::cell::Cell<usize>,
 }
 
 fn quoted_ident(v: &str) -> SqlIdent {
@@ -311,6 +317,20 @@ fn normalize_alias(a: &mut Option<TableAlias>) {
 }
 
 impl Binder<'_> {
+    fn spend(&self) -> Result<()> {
+        let left = self.budget.get();
+        if left == 0 {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                format!(
+                    "The statement references too many tables and views through nested definitions (more than {MAX_BINDINGS})."
+                ),
+            ));
+        }
+        self.budget.set(left - 1);
+        Ok(())
+    }
+
     /// 完全な名前（束縛の名前と、文に書き戻す引用符付きの形）。
     fn canonical(&self, id: ObjectId) -> Result<(String, String)> {
         let o = self
@@ -351,6 +371,7 @@ impl Binder<'_> {
     }
 
     fn table_binding(&self, id: ObjectId, name: String, depth: usize) -> Result<TableBinding> {
+        self.spend()?;
         let o = self
             .catalog
             .object(id)
@@ -457,6 +478,7 @@ impl Binder<'_> {
     }
 
     fn view_binding(&self, id: ObjectId, name: String, depth: usize) -> Result<ViewBinding> {
+        self.spend()?;
         if depth >= MAX_DEPTH {
             return Err(Error::new(
                 ErrorCode::SyntaxError,
@@ -499,7 +521,7 @@ impl Binder<'_> {
 }
 
 /// ポリシーの引数の名前（`"VAL" STRING, R VARCHAR` から `["VAL", "R"]`）。
-fn signature_names(signature: &str) -> Result<Vec<String>> {
+pub(crate) fn signature_names(signature: &str) -> Result<Vec<String>> {
     let tokens = crate::lexer::tokenize(signature)?;
     let mut out = Vec::new();
     let mut expect_name = true;

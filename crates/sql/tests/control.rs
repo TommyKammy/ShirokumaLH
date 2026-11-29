@@ -761,3 +761,42 @@ fn force_replaces_masking_policies_and_policy_bodies_reject_views() {
         ErrorCode::FeatureNotSupported
     );
 }
+
+#[test]
+fn policy_arity_and_binding_budget() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE ROW ACCESS POLICY two AS (a NUMBER, b VARCHAR) RETURNS BOOLEAN -> TRUE;
+         CREATE MASKING POLICY m2 AS (v VARCHAR, r VARCHAR) RETURNS VARCHAR -> v",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders ADD ROW ACCESS POLICY two ON (id)"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m2"),
+        ErrorCode::InvalidParameterValue
+    );
+    fx.rows("ALTER TABLE orders ADD ROW ACCESS POLICY two ON (id, region)");
+    fx.rows("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m2 USING (email, region)");
+    fx.request("SELECT * FROM orders");
+
+    // 各段の10個のビューが前の段の10個をすべて参照する層。束縛の数に上限がある。
+    for j in 0..10 {
+        fx.rows(&format!("CREATE VIEW l0_{j} AS SELECT id FROM orders"));
+    }
+    for layer in 1..6 {
+        for j in 0..10 {
+            let refs = (0..10)
+                .map(|k| format!("SELECT id FROM l{}_{k}", layer - 1))
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
+            fx.rows(&format!("CREATE VIEW l{layer}_{j} AS {refs}"));
+        }
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(fx.err("SELECT * FROM l5_0"), ErrorCode::FeatureNotSupported);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    fx.request("SELECT * FROM l1_0");
+}
