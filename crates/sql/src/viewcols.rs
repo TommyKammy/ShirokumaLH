@@ -214,7 +214,11 @@ impl Deriver<'_> {
         }
     }
 
-    fn relation_columns(&self, factor: &TableFactor, ctes: &Ctes) -> Result<(String, Vec<OutCol>)> {
+    fn relation_columns(
+        &self,
+        factor: &TableFactor,
+        ctes: &Ctes,
+    ) -> Result<(Vec<String>, Vec<OutCol>)> {
         match factor {
             TableFactor::Table {
                 name,
@@ -224,14 +228,13 @@ impl Deriver<'_> {
             } => {
                 let parts =
                     normalize_name(name).ok_or_else(|| undetermined(&format!("table {name}")))?;
-                let qualifier = alias
-                    .as_ref()
-                    .map(|a| normalize_ident(&a.name))
-                    .unwrap_or_else(|| parts.last().cloned().unwrap_or_default());
+                // 修飾子: 別名があれば別名だけ、CTEはその名前、テーブル・ビューは完全な名前（スキーマの違う同名の表を区別する）。
+                let mut qualifier = alias.as_ref().map(|a| vec![normalize_ident(&a.name)]);
                 let mut cols = if parts.len() == 1
                     && let Some(c) = ctes.get(&parts[0])
                 {
                     self.charge(c.len())?;
+                    qualifier.get_or_insert_with(|| parts.clone());
                     c.clone()
                 } else {
                     let oname =
@@ -251,6 +254,7 @@ impl Deriver<'_> {
                         )?,
                         Err(e) => return Err(e),
                     };
+                    qualifier.get_or_insert_with(|| full_parts(self.catalog, id));
                     self.catalog
                         .object(id)
                         .and_then(|o| o.detail.columns())
@@ -264,7 +268,7 @@ impl Deriver<'_> {
                         .collect()
                 };
                 rename_by_alias(&mut cols, alias)?;
-                Ok((qualifier, cols))
+                Ok((qualifier.unwrap_or_default(), cols))
             }
             TableFactor::Derived {
                 subquery, alias, ..
@@ -273,7 +277,7 @@ impl Deriver<'_> {
                 rename_by_alias(&mut cols, alias)?;
                 let qualifier = alias
                     .as_ref()
-                    .map(|a| normalize_ident(&a.name))
+                    .map(|a| vec![normalize_ident(&a.name)])
                     .unwrap_or_default();
                 Ok((qualifier, cols))
             }
@@ -282,13 +286,14 @@ impl Deriver<'_> {
     }
 
     fn select(&self, s: &Select, ctes: &Ctes) -> Result<Vec<OutCol>> {
-        let mut from: Vec<(String, Vec<OutCol>)> = Vec::new();
-        // 修飾のない `*` の列。`JOIN ... USING`・`NATURAL JOIN` の共通の列は1回だけ数える。
+        let mut from: Vec<(Vec<String>, Vec<OutCol>)> = Vec::new();
+        // 修飾のない `*` の列。FROMの項目（カンマ区切り）ごとに結合の出力を求めてから並べる。
+        // `JOIN ... USING`・`NATURAL JOIN` の共通の列は1回だけ数え、半結合・反結合は片側だけを出力する。
         let mut star: Vec<OutCol> = Vec::new();
         for t in &s.from {
             let first = self.relation_columns(&t.relation, ctes)?;
             self.charge(first.1.len())?;
-            star.extend(first.1.iter().cloned());
+            let mut item: Vec<OutCol> = first.1.clone();
             from.push(first);
             for j in &t.joins {
                 let right = self.relation_columns(&j.relation, ctes)?;
@@ -300,7 +305,7 @@ impl Deriver<'_> {
                     Some(sqlparser::ast::JoinConstraint::Natural) => right
                         .1
                         .iter()
-                        .filter(|c| star.iter().any(|l| l.name == c.name))
+                        .filter(|c| item.iter().any(|l| l.name == c.name))
                         .map(|c| c.name.clone())
                         .collect(),
                     _ => Vec::new(),
@@ -308,10 +313,9 @@ impl Deriver<'_> {
                 self.charge(right.1.len())?;
                 use sqlparser::ast::JoinOperator as J;
                 match &j.join_operator {
-                    // 半結合・反結合は片側の列だけを出力する。
                     J::Semi(_) | J::LeftSemi(_) | J::Anti(_) | J::LeftAnti(_) => {}
-                    J::RightSemi(_) | J::RightAnti(_) => star = right.1.clone(),
-                    _ => star.extend(
+                    J::RightSemi(_) | J::RightAnti(_) => item = right.1.clone(),
+                    _ => item.extend(
                         right
                             .1
                             .iter()
@@ -321,10 +325,11 @@ impl Deriver<'_> {
                 }
                 from.push(right);
             }
+            star.extend(item);
         }
         let find = |qualifier: Option<&str>, name: &str| -> Option<&OutCol> {
             from.iter()
-                .filter(|(q, _)| qualifier.is_none_or(|x| x == q))
+                .filter(|(q, _)| qualifier.is_none_or(|x| q.last().is_some_and(|l| l == x)))
                 .flat_map(|(_, c)| c.iter())
                 .find(|c| c.name == name)
         };
@@ -377,18 +382,18 @@ impl Deriver<'_> {
                     let SelectItemQualifiedWildcardKind::ObjectName(n) = kind else {
                         return Err(undetermined("wildcard on an expression"));
                     };
-                    let qualifier = normalize_name(n)
-                        .and_then(|p| p.last().cloned())
-                        .unwrap_or_default();
+                    // `t.*`・`s.t.*`・`d.s.t.*` は、修飾子の末尾がその名前と一致する項目だけ。
+                    let wanted = normalize_name(n).unwrap_or_default();
+                    let hit = |q: &Vec<String>| !wanted.is_empty() && q.ends_with(&wanted);
                     self.charge(
                         from.iter()
-                            .filter(|(q, _)| *q == qualifier)
+                            .filter(|(q, _)| hit(q))
                             .map(|(_, c)| c.len())
                             .sum(),
                     )?;
                     let cols: Vec<OutCol> = from
                         .iter()
-                        .filter(|(q, _)| *q == qualifier)
+                        .filter(|(q, _)| hit(q))
                         .flat_map(|(_, c)| c.iter().cloned())
                         .collect();
                     if cols.is_empty() {
@@ -400,6 +405,18 @@ impl Deriver<'_> {
         }
         Ok(out)
     }
+}
+
+/// オブジェクトの完全な名前の部分（データベース、スキーマ、名前）。
+fn full_parts(catalog: &Catalog, id: shirokuma_core::id::ObjectId) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = Some(id);
+    while let Some(c) = current.and_then(|i| catalog.object(i)) {
+        parts.push(c.name.as_str().to_string());
+        current = c.parent;
+    }
+    parts.reverse();
+    parts
 }
 
 /// ワイルドカードの修飾を適用する。
@@ -442,8 +459,9 @@ fn apply_options(mut cols: Vec<OutCol>, o: &WildcardAdditionalOptions) -> Vec<Ou
             .collect(),
         None => Vec::new(),
     };
-    for (from, to) in renames {
-        for c in cols.iter_mut().filter(|c| c.name == from) {
+    // 改名は元の名前に一度だけ当てる（`RENAME (a AS b, b AS c)` は B, C）。
+    for c in &mut cols {
+        if let Some((_, to)) = renames.iter().find(|(from, _)| *from == c.name) {
             c.name = to.clone();
         }
     }

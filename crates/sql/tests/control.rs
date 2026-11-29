@@ -992,3 +992,33 @@ fn windows_context_functions_shared_mappings_and_view_column_names() {
     let pol = req.bindings[0].policies.as_ref().unwrap();
     assert_eq!(pol.mapping.len(), 1);
 }
+
+#[test]
+fn renames_qualified_wildcards_and_semi_joins_per_from_item() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE rt (a NUMBER, b NUMBER);
+         CREATE VIEW renamed_chain AS SELECT * RENAME (a AS b, b AS c) FROM rt;
+         CREATE SCHEMA sales.other;
+         USE SCHEMA sales.raw;
+         CREATE TABLE sales.other.rt (region VARCHAR);
+         CREATE VIEW only_raw AS SELECT raw.rt.* FROM raw.rt CROSS JOIN other.rt;
+         CREATE TABLE c (cid NUMBER);
+         CREATE TABLE a (aid NUMBER);
+         CREATE TABLE b (bid NUMBER);
+         CREATE VIEW comma_semi (cid, bid) AS SELECT * FROM c, a RIGHT SEMI JOIN b ON a.aid = b.bid",
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW renamed_chain"), "name"),
+        ["B", "C"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW only_raw"), "name"),
+        ["A", "B"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW comma_semi"), "name"),
+        ["CID", "BID"]
+    );
+}
