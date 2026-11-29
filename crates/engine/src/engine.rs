@@ -36,10 +36,15 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::barrier::ShirokumaQueryPlanner;
+use crate::context::SecurityContext;
 use crate::error::{EngineError, ErrorCode, Result};
 use crate::numeric::NumericRules;
 use crate::physical::Evidence;
 use crate::pinned::{PinnedTable, PinnedVersion};
+use crate::policy::{
+    MaskSpec, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec, Scope, build_session,
+};
 use crate::rest::{CommitResponse, RawRest};
 use crate::types::iceberg_type;
 
@@ -98,6 +103,70 @@ pub struct Binding {
     pub snapshot_id: Option<i64>,
     #[serde(default)]
     pub schema_id: Option<i32>,
+    /// この表に掛かるポリシー（計画04）。
+    #[serde(default)]
+    pub policies: Option<BindingPolicies>,
+}
+
+impl Binding {
+    /// ポリシーのない表の束縛。
+    pub fn table(
+        name: impl Into<String>,
+        namespace: impl Into<String>,
+        table: impl Into<String>,
+    ) -> Binding {
+        Binding {
+            name: name.into(),
+            namespace: namespace.into(),
+            table: table.into(),
+            snapshot_id: None,
+            schema_id: None,
+            policies: None,
+        }
+    }
+}
+
+/// 表に掛かるポリシーと、本体が参照するマッピングテーブルの束縛（制御プレーンが決める）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BindingPolicies {
+    #[serde(default)]
+    pub row_access: Option<RowAccessSpec>,
+    #[serde(default)]
+    pub masks: Vec<MaskSpec>,
+    #[serde(default)]
+    pub mapping: Vec<Binding>,
+}
+
+/// ビューの束縛。`bindings`・`views` はビューの所有者向けに解決したもの（definer）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewBinding {
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub secure: bool,
+    /// 実行者がビューの所有者か。
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub views: Vec<ViewBinding>,
+    #[serde(default)]
+    pub row_access: Option<RowAccessSpec>,
+    /// ビューの行アクセスポリシーの本体が参照するマッピングテーブル。
+    #[serde(default)]
+    pub row_access_mapping: Vec<Binding>,
+}
+
+/// 文が参照する表・ビューと、実行者の文脈。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StatementScope {
+    #[serde(default)]
+    pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub views: Vec<ViewBinding>,
+    #[serde(default)]
+    pub security: SecurityContext,
 }
 
 /// 文の結果。
@@ -242,18 +311,119 @@ impl Engine {
         Ok(PinnedTable::pin(self.load(namespace, table).await?, None, None)?.version())
     }
 
-    /// 文を実行する。束縛はすべて文の開始時に固定し、実行中に取り直さない。
+    /// 文を実行する（ポリシーのない表だけ、既定の実行者の文脈）。
     pub async fn execute(
         &self,
         sql: &str,
         bindings: &[Binding],
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
-        let mut pinned = Vec::with_capacity(bindings.len());
-        for b in bindings {
-            pinned.push((b.name.clone(), self.pin(b).await?));
+        let scope = StatementScope {
+            bindings: bindings.to_vec(),
+            ..Default::default()
+        };
+        self.execute_scoped(sql, &scope, evidence).await
+    }
+
+    /// 文を実行する。束縛（ポリシーのマッピングテーブルとビューの中の束縛を含む）はすべて文の開始時に固定し、
+    /// 実行中に取り直さない。保護する表はポリシーで包み、ビューは所有者の文脈で計画する（計画04）。
+    pub async fn execute_scoped(
+        &self,
+        sql: &str,
+        scope: &StatementScope,
+        evidence: Option<Evidence>,
+    ) -> Result<StatementResult> {
+        let mut pinned = Vec::with_capacity(scope.bindings.len());
+        let mut tables = Vec::with_capacity(scope.bindings.len());
+        let mut protected = Vec::new();
+        for b in &scope.bindings {
+            let t = self.pin(b).await?;
+            if b.policies.as_ref().is_some_and(|p| p.row_access.is_some()) {
+                protected.push(b.name.clone());
+            }
+            tables.push(self.resolve_table(b, Arc::new(t.clone())).await?);
+            pinned.push((b.name.clone(), t));
         }
-        execute_pinned(sql, &pinned, evidence, self.catalog.as_ref()).await
+        let mut views = Vec::with_capacity(scope.views.len());
+        for v in &scope.views {
+            views.push(self.resolve_view(v).await?);
+        }
+        let ctx = build_session(scope.security.clone(), Scope { tables, views }).await?;
+        execute_on(
+            &ctx,
+            sql,
+            &pinned,
+            &protected,
+            evidence,
+            self.catalog.as_ref(),
+        )
+        .await
+    }
+
+    fn resolve_table<'a>(
+        &'a self,
+        b: &'a Binding,
+        provider: Arc<dyn datafusion::catalog::TableProvider>,
+    ) -> futures::future::BoxFuture<'a, Result<ResolvedTable>> {
+        Box::pin(async move {
+            let policies = match &b.policies {
+                None => ResolvedPolicies::none(),
+                Some(p) => {
+                    let mut mapping = Vec::with_capacity(p.mapping.len());
+                    for m in &p.mapping {
+                        let t = self.pin(m).await?;
+                        mapping.push(self.resolve_table(m, Arc::new(t)).await?);
+                    }
+                    ResolvedPolicies {
+                        row_access: p.row_access.clone(),
+                        masks: p.masks.clone(),
+                        mapping,
+                    }
+                }
+            };
+            Ok(ResolvedTable {
+                name: b.name.clone(),
+                provider,
+                policies,
+            })
+        })
+    }
+
+    fn resolve_view<'a>(
+        &'a self,
+        v: &'a ViewBinding,
+    ) -> futures::future::BoxFuture<'a, Result<ResolvedView>> {
+        Box::pin(async move {
+            let mut tables = Vec::with_capacity(v.bindings.len());
+            for b in &v.bindings {
+                let t = self.pin(b).await?;
+                tables.push(self.resolve_table(b, Arc::new(t)).await?);
+            }
+            let mut views = Vec::with_capacity(v.views.len());
+            for inner in &v.views {
+                views.push(self.resolve_view(inner).await?);
+            }
+            let row_access = match &v.row_access {
+                None => None,
+                Some(spec) => {
+                    let mut mapping = Vec::with_capacity(v.row_access_mapping.len());
+                    for m in &v.row_access_mapping {
+                        let t = self.pin(m).await?;
+                        mapping.push(self.resolve_table(m, Arc::new(t)).await?);
+                    }
+                    Some((spec.clone(), mapping))
+                }
+            };
+            Ok(ResolvedView {
+                name: v.name.clone(),
+                sql: v.sql.clone(),
+                secure: v.secure,
+                visible: v.visible,
+                tables,
+                views,
+                row_access,
+            })
+        })
     }
 
     /// 固定済みのテーブルで文を実行する（固定の時点と実行の時点を分けて確かめるため）。
@@ -263,7 +433,8 @@ impl Engine {
         pinned: &[(String, PinnedTable)],
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
-        execute_pinned(sql, pinned, evidence, self.catalog.as_ref()).await
+        let ctx = session(pinned)?;
+        execute_on(&ctx, sql, pinned, &[], evidence, self.catalog.as_ref()).await
     }
 
     /// データを書かずに列を改名する（メタデータだけのコミット）。同じコミットで証跡のプロパティを書き、
@@ -423,6 +594,15 @@ fn parse_rename_evidence(value: &str, table_uuid: String) -> Result<PinnedVersio
 
 /// 固定したテーブルを登録したDataFusionのセッション。Snowflakeの方言で読み、§10.2の規則を入れる。
 pub fn session(pinned: &[(String, PinnedTable)]) -> Result<SessionContext> {
+    let ctx = base_session(&SecurityContext::default());
+    for (name, table) in pinned {
+        register_provider(&ctx, name, Arc::new(table.clone()))?;
+    }
+    Ok(ctx)
+}
+
+/// 表を登録していないセッション。Snowflakeの方言、§10.2の規則、barrierの物理プランナー、コンテキスト関数。
+pub fn base_session(security: &SecurityContext) -> SessionContext {
     let mut config = SessionConfig::new()
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(true);
@@ -441,15 +621,19 @@ pub fn session(pinned: &[(String, PinnedTable)]) -> Result<SessionContext> {
         .with_config(config)
         .with_default_features()
         .with_analyzer_rules(rules)
+        .with_query_planner(Arc::new(ShirokumaQueryPlanner))
         .build();
     let ctx = SessionContext::new_with_state(state);
-    for (name, table) in pinned {
-        register(&ctx, name, Arc::new(table.clone()))?;
-    }
-    Ok(ctx)
+    crate::context::register(&ctx, security);
+    ctx
 }
 
-fn register(ctx: &SessionContext, name: &str, provider: Arc<PinnedTable>) -> Result<()> {
+/// `DB.SCHEMA.TABLE` などの名前でプロバイダを登録する。
+pub fn register_provider(
+    ctx: &SessionContext,
+    name: &str,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
     let parts: Vec<&str> = name.split('.').collect();
     let (catalog, schema, table) = match parts.as_slice() {
         [t] => ("datafusion", "public", *t),
@@ -477,9 +661,13 @@ fn register(ctx: &SessionContext, name: &str, provider: Arc<PinnedTable>) -> Res
     Ok(())
 }
 
-async fn execute_pinned(
+/// 用意したセッションで文を実行する。`pinned` は束縛の生の表（書き込みの対象と、固定した版の報告に使う）、
+/// `protected` は行アクセスポリシーのある表の名前。
+async fn execute_on(
+    ctx: &SessionContext,
     sql: &str,
     pinned: &[(String, PinnedTable)],
+    protected: &[String],
     evidence: Option<Evidence>,
     catalog: &dyn Catalog,
 ) -> Result<StatementResult> {
@@ -491,14 +679,19 @@ async fn execute_pinned(
     if statements.len() != 1 {
         return Err(EngineError::syntax("exactly one statement is expected"));
     }
-    let ctx = session(pinned)?;
     match statements.pop_front() {
         Some(DFStatement::Statement(stmt)) => match *stmt {
             Statement::Insert(insert) => {
                 let evidence = evidence
                     .ok_or_else(|| EngineError::internal("a write needs an operation ID"))?;
-                let (rows, snapshot) =
-                    insert_into(&ctx, pinned, &insert, evidence, catalog).await?;
+                let target = insert.table.to_string().replace('"', "");
+                if protected.contains(&target) {
+                    // 書き込み後の行の検査（ADR-0001 §8、仕様書 §8.4）は計画05aで入れる。それまでは書かせない。
+                    return Err(EngineError::unsupported(
+                        "writing to a table with a row access policy is not supported yet",
+                    ));
+                }
+                let (rows, snapshot) = insert_into(ctx, pinned, &insert, evidence, catalog).await?;
                 let schema = Arc::new(ArrowSchema::new(vec![Field::new(
                     "number of rows inserted",
                     DataType::Int64,
@@ -538,6 +731,17 @@ async fn execute_pinned(
                     .join(" ")
             ))),
         },
+        // EXPLAIN は境界の内側を伏せて自前で描く（仕様書 §8.5）。DataFusionの EXPLAIN には渡さない。
+        Some(DFStatement::Explain(e)) => {
+            let (schema, batches) =
+                crate::explain::explain(ctx, &e.statement.to_string(), e.analyze).await?;
+            Ok(StatementResult {
+                schema,
+                batches,
+                pinned: versions,
+                committed_snapshot: None,
+            })
+        }
         _ => Err(EngineError::unsupported(
             "statement is not supported by the engine yet",
         )),

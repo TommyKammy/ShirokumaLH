@@ -69,6 +69,7 @@ impl Fixture {
             table: self.table.clone(),
             snapshot_id: None,
             schema_id: None,
+            policies: None,
         }
     }
 
@@ -137,6 +138,7 @@ async fn create_insert_select_and_read_again_after_restart() {
         table: f.table.clone(),
         snapshot_id: None,
         schema_id: None,
+        policies: None,
     };
     let again = engine
         .execute("SELECT ID FROM DB.S.T", &[b], None)
@@ -510,4 +512,92 @@ async fn insert_checks_column_count_even_when_the_source_is_empty() {
             .snapshot_id,
         None
     );
+}
+
+#[tokio::test]
+async fn policies_apply_to_pinned_iceberg_tables() {
+    use shirokuma_engine::{
+        BindingPolicies, MaskSpec, PolicyArg, RowAccessSpec, SecurityContext, StatementScope,
+    };
+    let Some(f) = fixture(&[
+        ("ID", "BIGINT"),
+        ("REGION", "VARCHAR"),
+        ("EMAIL", "VARCHAR"),
+    ])
+    .await
+    else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1, 'JAPAN', 'a@x'), (2, 'APAC', 'b@x'), (3, 'JAPAN', 'c@x')")
+        .await;
+    let mut b = f.binding("DB.S.T");
+    b.policies = Some(BindingPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "P".into(),
+            body: "row_region = 'JAPAN'".into(),
+            args: vec![PolicyArg {
+                name: "row_region".into(),
+                column: "REGION".into(),
+            }],
+            visible: false,
+        }),
+        masks: vec![MaskSpec {
+            policy: "M".into(),
+            column: "EMAIL".into(),
+            body: "CASE WHEN IS_ROLE_IN_SESSION('PII') THEN val ELSE '***' END".into(),
+            args: vec![PolicyArg {
+                name: "val".into(),
+                column: "EMAIL".into(),
+            }],
+            visible: false,
+        }],
+        mapping: vec![],
+    });
+    let scope = StatementScope {
+        bindings: vec![b],
+        views: vec![],
+        security: SecurityContext {
+            user: "U".into(),
+            role: "ANALYST".into(),
+            roles: vec!["ANALYST".into()],
+        },
+    };
+    let r = f
+        .engine
+        .execute_scoped(
+            "SELECT ID, EMAIL FROM DB.S.T WHERE EMAIL = 'a@x' OR ID > 0",
+            &scope,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ints(&r.batches, 0), vec![1, 3]);
+    // 書き込み後の検査（計画05a）が入るまで、行アクセスポリシーのある表には書かせない。
+    let err = f
+        .engine
+        .execute_scoped(
+            "INSERT INTO DB.S.T VALUES (9, 'APAC', 'z')",
+            &scope,
+            Some(evidence(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported);
+    // EXPLAIN も同じ経路で、内側を伏せる。
+    let r = f
+        .engine
+        .execute_scoped("EXPLAIN SELECT ID FROM DB.S.T", &scope, None)
+        .await
+        .unwrap();
+    let col = r.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .unwrap();
+    let text: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+    assert!(
+        text.iter().any(|l| l.contains("policy applied")),
+        "{text:?}"
+    );
+    assert!(!text.iter().any(|l| l.contains("JAPAN")), "{text:?}");
 }

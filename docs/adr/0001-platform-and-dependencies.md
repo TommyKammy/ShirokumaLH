@@ -135,7 +135,7 @@ tests/
 旧Shirokumaのsqlglotによる構文レベルの書き換えを、プランレベルの強制に置き換える。
 
 - **適用位置**: ビュー展開後・Optimizer実行前の `AnalyzerRule` で、すべての `TableScan` を「行アクセスフィルタ＋マスキングのProjection」でラップする。ビュー・CTE・サブクエリ・DMLの対象スキャンを区別せず、同じ書き換えを通す。
-- **行アクセスフィルタは security barrier として扱う**: 利用者の条件のうち、入力によってエラーを出し得るもの（ゼロ除算、キャスト）やUDFは、行アクセスフィルタより先に評価させない。barrierを越えて押し下げてよいのは、エラーを出さない組み込み比較（leakproof）だけにする。PostgreSQLの `security_barrier` と `LEAKPROOF` に相当する規則で、`PushDownFilter` などのOptimizerルールに対しては、barrierを専用のプランノードとして表現して守らせる。
+- **行アクセスフィルタは security barrier として扱う**: 利用者の条件のうち、入力によってエラーを出し得るもの（ゼロ除算、キャスト）やUDFは、行アクセスフィルタより先に評価させない。barrierを越えて押し下げてよいのは、エラーを出さない組み込み比較（leakproof）だけにする。PostgreSQLの `security_barrier` と `LEAKPROOF` に相当する規則で、`PushDownFilter` などのOptimizerルールに対しては、barrierを専用のプランノードとして表現して守らせる。（計画04の実装: 論理と物理の専用ノードで区切り、段階0ではbarrierを越える押し下げを一切しない。leakproofな比較の押し下げは計画06cの性能の測定の後に判断する。docs/measurements/04-policy-enforcement.md）
 - **マスキング**: マスク列への条件は、生の列ではなくマスク式に対して評価されなければならない。Optimizer通過後のプランで、押し下げられた条件が生の列を参照していないことを契約テストで確認する。マスク列については、Parquetのmin/max統計によるプルーニングを使わない。
 - **ビューの権限**: オブジェクトへのアクセスは所有者の権限（definer）で判定し、行アクセス・マスキングのポリシーは常に実行者の現在のロール（invoker）で評価する。ビューを経由してもポリシーを回避できない。
 - **メタデータ**: `EXPLAIN` ではポリシーの条件式を伏せて「ポリシー適用」とだけ表示する。`information_schema` はGRANTで絞り込む。行アクセスポリシーのあるテーブルの行数などの統計は、所有者以外に見せない。
