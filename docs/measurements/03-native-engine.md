@@ -67,7 +67,7 @@
 
 ```bash
 export DOCKER_HOST="unix://$HOME/.colima/shirokumalh/docker.sock"
-docker compose -f deploy/native/compose.yaml up -d --wait
+deploy/native/up.sh
 source deploy/native/env.sh
 cargo test -p shirokuma-engine -p shirokuma-server
 docker compose -f deploy/native/compose.yaml down -v

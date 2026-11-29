@@ -149,3 +149,44 @@ async fn sum_with_group_by_on_a_nullable_column_with_field_ids() {
         &DataType::Decimal128(38, 0)
     );
 }
+
+#[tokio::test]
+async fn group_by_expressions_follow_the_numeric_rules() {
+    let ctx = session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("N", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![2, 3, i64::MAX]))],
+    )
+    .unwrap();
+    ctx.register_table(
+        datafusion::sql::TableReference::bare("T"),
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    // 2/2 と 3/2 は、decimal の除算では別のグループ（1.000000 と 1.500000）。
+    let batches = ctx
+        .sql("SELECT N / 2 AS K, COUNT(*) AS C FROM T WHERE N < 10 GROUP BY N / 2 ORDER BY K")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 2);
+    assert_eq!(
+        batches[0].schema().field(0).data_type(),
+        &DataType::Decimal128(38, 6)
+    );
+    // グループ化の式の整数のあふれもエラー。
+    let err = ctx
+        .sql("SELECT COUNT(*) FROM T GROUP BY N + 1")
+        .await
+        .map_err(EngineError::from)
+        .unwrap()
+        .collect()
+        .await
+        .map_err(EngineError::from)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
+}

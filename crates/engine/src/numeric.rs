@@ -219,7 +219,26 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 };
                 aggr.push(inner);
             }
-            LogicalPlan::Aggregate(Aggregate::try_new(agg.input, agg.group_expr, aggr)?)
+            // グループ化の式も同じ規則で書き換え、元の名前を保つ（GROUPING SETS などはそのまま）。
+            let mut group = Vec::with_capacity(agg.group_expr.len());
+            for e in &agg.group_expr {
+                group.push(match e {
+                    Expr::GroupingSet(_) => e.clone(),
+                    Expr::Alias(a) => {
+                        let t = rewrite_division(*a.expr.clone(), &input_schema)?;
+                        Expr::Alias(datafusion::logical_expr::expr::Alias::new(
+                            t.data,
+                            a.relation.clone(),
+                            a.name.clone(),
+                        ))
+                    }
+                    other => {
+                        let t = rewrite_division(other.clone(), &input_schema)?;
+                        keep_name(other, t)?
+                    }
+                });
+            }
+            LogicalPlan::Aggregate(Aggregate::try_new(agg.input, group, aggr)?)
         }
         LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
             let input_schema = match plan.inputs().first() {

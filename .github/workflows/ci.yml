@@ -32,7 +32,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # 計画03: Lakekeeper・SeaweedFS・PostgreSQLを立ち上げ、エンジンとサーバーの結合テストも流す。
       - name: ネイティブ版の依存（docker compose）
-        run: docker compose -f deploy/native/compose.yaml up -d --wait
+        run: deploy/native/up.sh
       - name: テスト
         run: |
           source deploy/native/env.sh

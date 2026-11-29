@@ -1,7 +1,7 @@
 # ネイティブ版の依存（段階0の計画03）: Iceberg RESTカタログ（Lakekeeper）、S3互換ストレージ（SeaweedFS）、PostgreSQL。
 # 開発とCIの結合テスト専用。資格情報は開発用の固定値で、本番には使わない。
 #
-#   docker compose -f deploy/native/compose.yaml up -d --wait
+#   deploy/native/up.sh                               # 起動して初期設定の完了を待つ
 #   docker compose -f deploy/native/compose.yaml down -v
 name: shirokumalh-native
 
@@ -36,7 +36,8 @@ services:
     depends_on:
       seaweedfs:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "-c", "echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
+    # すでにあれば作らない（何度起動しても通るように）。
+    entrypoint: ["/bin/sh", "-c", "echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q warehouse || echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
     restart: "no"
 
   lakekeeper-migrate:

@@ -279,6 +279,16 @@ impl Engine {
     ) -> Result<(CommitResponse, PinnedVersion)> {
         let current = self.load(namespace, table).await?;
         let metadata = current.metadata();
+        // 応答を失った改名の再試行: 同じ操作・子要求の証跡がすでにあれば、完了した操作として扱う
+        // （確定した版は証跡から決める。仕様書 §3.6.3）。
+        if metadata.properties().contains_key(&evidence.key()) {
+            let version = PinnedTable::pin(current.clone(), None, None)?.version();
+            let replay = CommitResponse {
+                status: 200,
+                body: json!({ "completed-by-evidence": evidence.key() }),
+            };
+            return Ok((replay, version));
+        }
         let schema = metadata.current_schema();
         if !schema.as_struct().fields().iter().any(|f| f.name == from) {
             return Err(EngineError::new(
@@ -539,6 +549,17 @@ async fn insert_into(
         (0..target_fields.len()).map(Some).collect()
     } else {
         let names: Vec<String> = insert.columns.iter().map(|c| c.to_string()).collect();
+        // 指定した列がすべて表にあり、重複しないこと（黙って値を捨てない）。
+        for (i, n) in names.iter().enumerate() {
+            if !target_fields.iter().any(|f| f.name == *n) {
+                return Err(EngineError::syntax(format!("invalid identifier '{n}'")));
+            }
+            if names[..i].contains(n) {
+                return Err(EngineError::syntax(format!(
+                    "duplicate column name '{n}' in INSERT"
+                )));
+            }
+        }
         target_fields
             .iter()
             .map(|f| names.iter().position(|n| *n == f.name))

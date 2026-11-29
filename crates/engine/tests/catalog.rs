@@ -3,7 +3,7 @@
 //! `SHIROKUMA_CATALOG_URI` が設定されていなければ、何もせずに終わる。
 //!
 //! ```bash
-//! docker compose -f deploy/native/compose.yaml up -d --wait
+//! deploy/native/up.sh
 //! source deploy/native/env.sh
 //! cargo test -p shirokuma-engine --test catalog -- --nocapture
 //! ```
@@ -346,4 +346,65 @@ async fn result_schema_reflects_the_numeric_rules() {
         &expected,
         "データ"
     );
+}
+
+#[tokio::test]
+async fn insert_rejects_unknown_or_duplicate_target_columns() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("NAME", "VARCHAR")]).await else {
+        return;
+    };
+    for sql in [
+        "INSERT INTO DB.S.T (TYPO) VALUES (42)",
+        "INSERT INTO DB.S.T (ID, ID) VALUES (1, 2)",
+    ] {
+        let err = f
+            .engine
+            .execute(sql, &[f.binding("DB.S.T")], Some(evidence(1)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{sql}: {err}");
+    }
+    // 何もコミットされていない。
+    let v = f.engine.current_version(&f.ns, &f.table).await.unwrap();
+    assert_eq!(v.snapshot_id, None);
+    // 一部の列だけを指定すれば、残りはNULL。
+    f.run("INSERT INTO DB.S.T (NAME) VALUES ('x')").await;
+    let r = f
+        .run("SELECT COUNT(*) AS C FROM DB.S.T WHERE ID IS NULL")
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+}
+
+#[tokio::test]
+async fn retrying_a_rename_whose_response_was_lost_succeeds() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("AMOUNT", "BIGINT")]).await else {
+        return;
+    };
+    let schema_id = f
+        .engine
+        .current_version(&f.ns, &f.table)
+        .await
+        .unwrap()
+        .schema_id;
+    let ev = evidence(7);
+    let (_, first) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", schema_id, ev)
+        .await
+        .unwrap();
+    // 応答を受け取れなかったとみなし、同じ操作ID・子要求IDで再試行する。
+    let (replay, again) = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", schema_id, ev)
+        .await
+        .unwrap();
+    assert_eq!(again, first, "同じ版に決着する");
+    assert!(replay.body.get("completed-by-evidence").is_some());
+    // 別の操作なら、元の列名がないのでエラー。
+    let err = f
+        .engine
+        .rename_column(&f.ns, &f.table, "AMOUNT", "TOTAL", schema_id, evidence(8))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ObjectNotFound);
 }
