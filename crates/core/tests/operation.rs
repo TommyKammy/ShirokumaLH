@@ -705,3 +705,25 @@ fn the_same_id_for_another_table_is_a_conflict() {
         ErrorCode::OperationIdConflict
     );
 }
+
+#[test]
+fn the_original_sender_can_reject_a_child_marked_unknown_by_a_concurrent_retry() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::Data, Some("t1")), now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let c = l.add_child(id, epoch, spec("t1"), None, None, now).unwrap();
+    l.claim_send(id, epoch, c, None, now).unwrap();
+    // 同じIDの再送が、証跡を見つけられずに結果不明にした。
+    l.mark_unknown(id, c, now).unwrap();
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
+    // その後に、元の担当が拒否の応答を受けた。
+    l.record_rejected(id, epoch, c, now).unwrap();
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Failed);
+    l.check_writable("t1").unwrap();
+}

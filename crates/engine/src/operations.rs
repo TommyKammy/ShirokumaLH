@@ -716,15 +716,16 @@ impl Coordinator {
         if op.state != OperationState::Running {
             return self.finish(id);
         }
+        // 送信した可能性のある子要求が残っていれば、世代を進めずに結果不明にする（元の担当がまだ応答を待って
+        // いるかもしれない。その担当の確定や拒否の応答で決着できるように、世代を変えない）。
+        if op.has_unsettled_children() {
+            let now = self.now();
+            self.store.update(|l| l.settle(id, now))?;
+            return self.finish(id);
+        }
         // 実行中: 担当を引き継ぐ（古い担当は、引き継いだ後に何も送れない）。
         let now = self.now();
         let epoch = self.store.update(|l| l.take_over(id, now))?;
-        if op.has_unsettled_children() {
-            let now = self.now();
-            let state = self.store.update(|l| l.settle(id, now))?;
-            let _ = state;
-            return self.finish(id);
-        }
         if let Some(c) = op.children.iter().find(|c| c.state == ChildState::Unsent) {
             // 送る前に止まった: 記録した不変の要求本文をそのまま送る（文の開始時の版のまま）。
             return self

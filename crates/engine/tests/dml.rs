@@ -520,3 +520,23 @@ async fn a_column_change_after_preparation_rejects_the_dml_commit() {
     let r = f.owner("SELECT ID FROM DB.S.T").await;
     assert_eq!(ints(&r.batches, 0), vec![1, 2]);
 }
+
+#[tokio::test]
+async fn target_qualified_columns_resolve_in_the_rewrite() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20), (3, 30)")
+        .await;
+    let r = f.owner("DELETE FROM DB.S.T WHERE DB.S.T.ID = 1").await;
+    assert_eq!(count(&r), 1);
+    let r = f
+        .owner("UPDATE DB.S.T SET V = S.T.V + DB.S.T.ID WHERE T.ID = 2")
+        .await;
+    assert_eq!(count(&r), 1);
+    let r = f.owner("SELECT ID, V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&r.batches),
+        vec![(2, "22".to_string()), (3, "30".to_string())]
+    );
+}

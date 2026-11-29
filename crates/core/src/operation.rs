@@ -639,8 +639,13 @@ impl Ledger {
         now: Timestamp,
     ) -> Result<()> {
         let op = self.op_epoch_mut(id, epoch)?;
+        if op.state.is_decided() {
+            return Err(invalid_state("The operation is already decided."));
+        }
         let c = op.child_mut(child)?;
-        if c.state != ChildState::MaybeSent {
+        // 同時の再送の照合が、応答を待っている間に結果不明にしていてもよい（拒否された要求は証跡を残さないので、
+        // 元の担当の応答でしか決着できない）。
+        if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
             return Err(invalid_state("The child request is not in flight."));
         }
         c.state = ChildState::Failed;

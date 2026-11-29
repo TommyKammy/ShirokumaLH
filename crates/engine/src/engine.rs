@@ -1631,6 +1631,52 @@ fn write_result(
     }
 }
 
+/// 外側の式（副問い合わせの外）で、対象の名前で修飾した列を走査の別名で修飾し直す。副問い合わせの中の
+/// 修飾は、内側の表を指しうるので変えない。
+struct Requalify {
+    target: Vec<String>,
+    alias: datafusion::sql::sqlparser::ast::Ident,
+    depth: usize,
+}
+
+impl datafusion::sql::sqlparser::ast::VisitorMut for Requalify {
+    type Break = ();
+
+    fn pre_visit_query(
+        &mut self,
+        _query: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> std::ops::ControlFlow<()> {
+        self.depth += 1;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(
+        &mut self,
+        _query: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> std::ops::ControlFlow<()> {
+        self.depth -= 1;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(
+        &mut self,
+        expr: &mut datafusion::sql::sqlparser::ast::Expr,
+    ) -> std::ops::ControlFlow<()> {
+        use datafusion::sql::sqlparser::ast::Expr;
+        if self.depth == 0
+            && let Expr::CompoundIdentifier(parts) = expr
+            && parts.len() >= 3
+        {
+            let n = parts.len();
+            let prefix: Vec<String> = parts[..n - 1].iter().map(|i| i.value.clone()).collect();
+            if self.target.ends_with(&prefix) {
+                *expr = Expr::CompoundIdentifier(vec![self.alias.clone(), parts[n - 1].clone()]);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
 /// `TRUNCATE`。行アクセスポリシーのある表では、見えない行まで消すので拒否する（仕様書 §8.4）。
 async fn prepare_truncate(
     target: &WriteTarget,
@@ -1684,7 +1730,6 @@ async fn prepare_rewrite(
 
     // 代入する列（引用符を外した値で比べる）。重複と存在しない列はエラー。
     let mut assign: Vec<usize> = Vec::with_capacity(assignments.len());
-    let mut set_exprs: Vec<String> = Vec::with_capacity(assignments.len());
     for a in assignments {
         let column = match &a.target {
             AssignmentTarget::ColumnName(n) => match n.0.last() {
@@ -1708,7 +1753,6 @@ async fn prepare_rewrite(
             )));
         }
         assign.push(pos);
-        set_exprs.push(a.value.to_string());
     }
 
     let tasks = dml::file_tasks(table).await?;
@@ -1731,13 +1775,6 @@ async fn prepare_rewrite(
     let ctx = resolved
         .session_with_target(&target.name, &scan_name, Arc::new(raw))
         .await?;
-    let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
-    for (k, e) in set_exprs.iter().enumerate() {
-        select.push(format!(
-            "({e}) AS {}",
-            quote_ident(&format!("__shirokuma_set_{k}"))
-        ));
-    }
     let alias_name = match alias {
         Some(a) if !a.columns.is_empty() => {
             return Err(EngineError::unsupported(
@@ -1751,7 +1788,41 @@ async fn prepare_rewrite(
         },
     };
     let alias_sql = format!(" AS {}", quote_ident(&alias_name));
-    let where_sql = selection.map(|e| format!(" WHERE {e}")).unwrap_or_default();
+    // 別名がなければ、外側の式の中の対象の名前で修飾した列（`DB.S.T.ID`、`S.T.ID`）を、走査の別名で修飾し直す。
+    let requalify = |e: &datafusion::sql::sqlparser::ast::Expr| {
+        let mut e = e.clone();
+        if alias.is_none() {
+            let target: Vec<String> = name
+                .0
+                .iter()
+                .filter_map(|p| match p {
+                    ObjectNamePart::Identifier(i) => Some(i.value.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut v = Requalify {
+                target,
+                alias: datafusion::sql::sqlparser::ast::Ident::with_quote('"', alias_name.clone()),
+                depth: 0,
+            };
+            let _ = datafusion::sql::sqlparser::ast::VisitMut::visit(&mut e, &mut v);
+        }
+        e
+    };
+    let set_exprs: Vec<String> = assignments
+        .iter()
+        .map(|a| requalify(&a.value).to_string())
+        .collect();
+    let where_sql = selection
+        .map(|e| format!(" WHERE {}", requalify(e)))
+        .unwrap_or_default();
+    let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
+    for (k, e) in set_exprs.iter().enumerate() {
+        select.push(format!(
+            "({e}) AS {}",
+            quote_ident(&format!("__shirokuma_set_{k}"))
+        ));
+    }
     let query = format!(
         "SELECT {} FROM {}{alias_sql}{where_sql}",
         select.join(", "),
