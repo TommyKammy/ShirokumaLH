@@ -513,9 +513,7 @@ struct Rewriter<'b, 'a> {
     target: Option<(Vec<String>, Vec<Privilege>)>,
     /// ポリシーの本体（ビューは参照できない）。
     policy_body: bool,
-    ctes: BTreeSet<String>,
-    /// 入れ子のクエリに入る前のCTEの名前（クエリを出るときに戻す）。
-    cte_scopes: Vec<BTreeSet<String>>,
+    ctes: crate::classify::CteScopes,
     seen: BTreeSet<ObjectId>,
     tables: Vec<TableBinding>,
     views: Vec<ViewBinding>,
@@ -530,8 +528,7 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             depth,
             target: None,
             policy_body: false,
-            ctes: BTreeSet::new(),
-            cte_scopes: Vec::new(),
+            ctes: Default::default(),
             seen: BTreeSet::new(),
             tables: Vec::new(),
             views: Vec::new(),
@@ -624,23 +621,20 @@ impl VisitorMut for Rewriter<'_, '_> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Error> {
-        self.cte_scopes.push(self.ctes.clone());
         if let Some(with) = &mut q.with {
             for cte in &mut with.cte_tables {
                 normalize_in_place(&mut cte.alias.name);
                 for c in &mut cte.alias.columns {
                     normalize_in_place(&mut c.name);
                 }
-                self.ctes.insert(cte.alias.name.value.clone());
             }
         }
+        self.ctes.enter(q);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _q: &mut Query) -> ControlFlow<Error> {
-        if let Some(outer) = self.cte_scopes.pop() {
-            self.ctes = outer;
-        }
+    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<Error> {
+        self.ctes.leave(q);
         ControlFlow::Continue(())
     }
 

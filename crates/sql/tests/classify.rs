@@ -249,3 +249,23 @@ fn repeated_expansions_are_memoized() {
     assert_eq!(caps_with("SELECT * FROM v30", &d), R.union(W));
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[test]
+fn later_ctes_do_not_hide_views_from_earlier_ctes() {
+    let mut d = Defs::default();
+    d.views
+        .insert("DB.S.V".into(), "SELECT s.nextval AS id".into());
+    // 先のCTEの本体の `v` はビュー（後のCTEの `v` はまだ見えない）。
+    assert_eq!(
+        caps_with(
+            "WITH x AS (SELECT * FROM v), v AS (SELECT 1 AS id) SELECT * FROM x",
+            &d
+        ),
+        R.union(W)
+    );
+    // 主の本体の `v` はCTE。
+    assert_eq!(
+        caps_with("WITH v AS (SELECT 1 AS id) SELECT * FROM v", &d),
+        R
+    );
+}

@@ -146,26 +146,17 @@ pub fn like(pattern: &str, text: &str) -> bool {
 /// 文が参照する関係の名前（正規化済み）。CTEの名前は除く。
 pub fn referenced_relations<V: Visit>(node: &V) -> Vec<Vec<String>> {
     struct C {
-        ctes: BTreeSet<String>,
-        scopes: Vec<BTreeSet<String>>,
+        ctes: crate::classify::CteScopes,
         out: Vec<Vec<String>>,
     }
     impl Visitor for C {
         type Break = ();
-        fn post_visit_query(&mut self, _q: &Query) -> ControlFlow<()> {
-            if let Some(outer) = self.scopes.pop() {
-                self.ctes = outer;
-            }
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.ctes.enter(q);
             ControlFlow::Continue(())
         }
-        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-            self.scopes.push(self.ctes.clone());
-            if let Some(with) = &q.with {
-                for cte in &with.cte_tables {
-                    self.ctes
-                        .insert(crate::classify::normalize_ident(&cte.alias.name));
-                }
-            }
+        fn post_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.ctes.leave(q);
             ControlFlow::Continue(())
         }
         fn pre_visit_relation(&mut self, r: &SqlObjectName) -> ControlFlow<()> {
@@ -179,8 +170,7 @@ pub fn referenced_relations<V: Visit>(node: &V) -> Vec<Vec<String>> {
         }
     }
     let mut c = C {
-        ctes: BTreeSet::new(),
-        scopes: Vec::new(),
+        ctes: Default::default(),
         out: Vec::new(),
     };
     let _ = node.visit(&mut c);

@@ -258,10 +258,35 @@ impl Deriver<'_> {
 
     fn select(&self, s: &Select, ctes: &Ctes) -> Result<Vec<OutCol>> {
         let mut from: Vec<(String, Vec<OutCol>)> = Vec::new();
+        // 修飾のない `*` の列。`JOIN ... USING`・`NATURAL JOIN` の共通の列は1回だけ数える。
+        let mut star: Vec<OutCol> = Vec::new();
         for t in &s.from {
-            from.push(self.relation_columns(&t.relation, ctes)?);
+            let first = self.relation_columns(&t.relation, ctes)?;
+            star.extend(first.1.iter().cloned());
+            from.push(first);
             for j in &t.joins {
-                from.push(self.relation_columns(&j.relation, ctes)?);
+                let right = self.relation_columns(&j.relation, ctes)?;
+                let shared: Vec<String> = match join_constraint(&j.join_operator) {
+                    Some(sqlparser::ast::JoinConstraint::Using(cols)) => cols
+                        .iter()
+                        .filter_map(|n| normalize_name(n).and_then(|p| p.last().cloned()))
+                        .collect(),
+                    Some(sqlparser::ast::JoinConstraint::Natural) => right
+                        .1
+                        .iter()
+                        .filter(|c| star.iter().any(|l| l.name == c.name))
+                        .map(|c| c.name.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                star.extend(
+                    right
+                        .1
+                        .iter()
+                        .filter(|c| !shared.contains(&c.name))
+                        .cloned(),
+                );
+                from.push(right);
             }
         }
         let find = |qualifier: Option<&str>, name: &str| -> Option<&OutCol> {
@@ -312,9 +337,7 @@ impl Deriver<'_> {
                     return Err(undetermined("multiple aliases"));
                 }
                 SelectItem::Wildcard(opts) => {
-                    let cols: Vec<OutCol> =
-                        from.iter().flat_map(|(_, c)| c.iter().cloned()).collect();
-                    out.extend(apply_options(cols, opts));
+                    out.extend(apply_options(star.clone(), opts));
                 }
                 SelectItem::QualifiedWildcard(kind, opts) => {
                     let SelectItemQualifiedWildcardKind::ObjectName(n) = kind else {
@@ -336,6 +359,21 @@ impl Deriver<'_> {
             }
         }
         Ok(out)
+    }
+}
+
+/// 結合の条件。
+fn join_constraint(op: &sqlparser::ast::JoinOperator) -> Option<&sqlparser::ast::JoinConstraint> {
+    use sqlparser::ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c) => Some(c),
+        _ => None,
     }
 }
 

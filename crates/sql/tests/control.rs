@@ -655,3 +655,47 @@ fn view_columns_follow_the_definition() {
         ErrorCode::FeatureNotSupported
     );
 }
+
+#[test]
+fn ctes_are_visible_in_declaration_order_and_using_joins() {
+    let mut fx = Fx::new();
+    fx.setup();
+    // 先に宣言したCTEの本体からは、後のCTEは見えない（`orders` はテーブル）。
+    let req = fx.request(
+        "WITH x AS (SELECT id FROM orders), orders AS (SELECT 2 AS id) SELECT * FROM x JOIN orders USING (id)",
+    );
+    assert_eq!(
+        req.sql,
+        r#"WITH "X" AS (SELECT "ID" FROM "SALES"."RAW"."ORDERS"), "ORDERS" AS (SELECT 2 AS "ID") SELECT * FROM "X" JOIN "ORDERS" USING("ID")"#
+    );
+    assert_eq!(req.bindings.len(), 1);
+    // 再帰のCTEでは自分の名前が見える。
+    let req = fx.request(
+        "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+    );
+    assert!(req.bindings.is_empty());
+    fx.rows("CREATE VIEW cte_order AS WITH x AS (SELECT id FROM orders), orders AS (SELECT 2 AS id) SELECT * FROM x");
+    let req = fx.request("SELECT * FROM cte_order");
+    assert_eq!(req.views[0].bindings.len(), 1);
+
+    // `USING` の共通の列は1回だけ数える。
+    fx.all(
+        "CREATE TABLE ja (id NUMBER, av VARCHAR);
+         CREATE TABLE jb (id NUMBER, bv VARCHAR);
+         CREATE VIEW joined (id, av, bv) AS SELECT * FROM ja JOIN jb USING (id);
+         CREATE VIEW natural_joined AS SELECT * FROM ja NATURAL JOIN jb;
+         CREATE VIEW right_only AS SELECT jb.* FROM ja JOIN jb USING (id)",
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW joined"), "name"),
+        ["ID", "AV", "BV"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW natural_joined"), "name"),
+        ["ID", "AV", "BV"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW right_only"), "name"),
+        ["ID", "BV"]
+    );
+}

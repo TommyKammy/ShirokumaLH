@@ -88,6 +88,72 @@ pub fn normalize_name(n: &ObjectName) -> Option<Vec<String>> {
         .collect()
 }
 
+/// CTEの名前の見え方（宣言の順。`WITH RECURSIVE` ではすべて）。
+///
+/// クエリに入るときに [`CteScopes::enter`]、出るときに [`CteScopes::leave`] を呼ぶ。CTEの本体では、
+/// それより前に宣言したCTE（再帰では自分を含むすべて）だけが見え、主の本体ではすべてが見える。
+#[derive(Default)]
+pub struct CteScopes {
+    visible: BTreeSet<String>,
+    saved: Vec<BTreeSet<String>>,
+    frames: Vec<CteFrame>,
+}
+
+struct CteFrame {
+    owner: *const sqlparser::ast::Query,
+    bodies: Vec<*const sqlparser::ast::Query>,
+    names: Vec<String>,
+    recursive: bool,
+    base: BTreeSet<String>,
+}
+
+impl CteScopes {
+    pub fn enter(&mut self, q: &sqlparser::ast::Query) {
+        self.saved.push(self.visible.clone());
+        if let Some(f) = self.frames.last()
+            && let Some(i) = f.bodies.iter().position(|b| std::ptr::eq(*b, q))
+        {
+            let upto = if f.recursive { f.names.len() } else { i };
+            let mut v = f.base.clone();
+            v.extend(f.names[..upto].iter().cloned());
+            self.visible = v;
+        }
+        if let Some(with) = &q.with {
+            let names: Vec<String> = with
+                .cte_tables
+                .iter()
+                .map(|c| normalize_ident(&c.alias.name))
+                .collect();
+            let base = self.visible.clone();
+            self.visible.extend(names.iter().cloned());
+            self.frames.push(CteFrame {
+                owner: q,
+                bodies: with
+                    .cte_tables
+                    .iter()
+                    .map(|c| &*c.query as *const _)
+                    .collect(),
+                names,
+                recursive: with.recursive,
+                base,
+            });
+        }
+    }
+
+    pub fn leave(&mut self, q: &sqlparser::ast::Query) {
+        if self.frames.last().is_some_and(|f| std::ptr::eq(f.owner, q)) {
+            self.frames.pop();
+        }
+        if let Some(v) = self.saved.pop() {
+            self.visible = v;
+        }
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.visible.contains(name)
+    }
+}
+
 struct Walker<'d> {
     defs: &'d dyn Definitions,
     scope: NameScope,
@@ -96,8 +162,7 @@ struct Walker<'d> {
     /// 書き込みの対象（基本の読取を加えない関係）。
     skip_read: BTreeSet<Vec<String>>,
     /// 見えているCTEの名前と、入れ子のクエリに入る前の状態。
-    ctes: BTreeSet<String>,
-    cte_scopes: Vec<BTreeSet<String>>,
+    ctes: CteScopes,
     /// 展開し終えた定義の能力（同じ定義を何度も参照しても、展開は1回にする）。
     done: BTreeMap<String, Capabilities>,
 }
@@ -128,7 +193,6 @@ impl Walker<'_> {
         let saved_skip = std::mem::take(&mut self.skip_read);
         // 定義の中では、外側の文のCTEは見えない。
         let saved_ctes = std::mem::take(&mut self.ctes);
-        let saved_scopes = std::mem::take(&mut self.cte_scopes);
         self.stack.push(def.key.clone());
         let outer_caps = std::mem::replace(&mut self.caps, Capabilities::NONE);
         let r = f(self);
@@ -141,7 +205,6 @@ impl Walker<'_> {
         self.scope = saved;
         self.skip_read = saved_skip;
         self.ctes = saved_ctes;
-        self.cte_scopes = saved_scopes;
         r
     }
 
@@ -233,19 +296,12 @@ impl Visitor for Walker<'_> {
     type Break = Error;
 
     fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> ControlFlow<Error> {
-        self.cte_scopes.push(self.ctes.clone());
-        if let Some(with) = &q.with {
-            for cte in &with.cte_tables {
-                self.ctes.insert(normalize_ident(&cte.alias.name));
-            }
-        }
+        self.ctes.enter(q);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _q: &sqlparser::ast::Query) -> ControlFlow<Error> {
-        if let Some(outer) = self.cte_scopes.pop() {
-            self.ctes = outer;
-        }
+    fn post_visit_query(&mut self, q: &sqlparser::ast::Query) -> ControlFlow<Error> {
+        self.ctes.leave(q);
         ControlFlow::Continue(())
     }
 
@@ -316,8 +372,7 @@ pub fn statement_capabilities(
         stack: Vec::new(),
         caps: Capabilities::NONE,
         skip_read: BTreeSet::new(),
-        ctes: BTreeSet::new(),
-        cte_scopes: Vec::new(),
+        ctes: CteScopes::default(),
         done: BTreeMap::new(),
     };
     match stmt {
