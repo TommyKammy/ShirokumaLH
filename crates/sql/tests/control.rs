@@ -591,3 +591,24 @@ fn like_patterns_and_view_metadata() {
     );
     fx.request("SELECT * FROM v");
 }
+
+#[test]
+fn wildcard_options_and_union_views() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let req = fx.request("SELECT * EXCLUDE email FROM orders");
+    assert_eq!(
+        req.sql,
+        r#"SELECT * EXCLUDE "EMAIL" FROM "SALES"."RAW"."ORDERS""#
+    );
+    let req =
+        fx.request(r#"SELECT o.* EXCLUDE (email, "amount") RENAME (id AS ident) FROM orders o"#);
+    assert_eq!(
+        req.sql,
+        r#"SELECT "O".* EXCLUDE ("EMAIL", "amount") RENAME ("ID" AS "IDENT") FROM "SALES"."RAW"."ORDERS" "O""#
+    );
+    fx.rows("CREATE VIEW u AS SELECT 1 AS id UNION ALL SELECT id FROM orders");
+    assert_eq!(texts(&fx.rows("DESCRIBE VIEW u"), "name"), ["ID"]);
+    fx.rows("CREATE ROW ACCESS POLICY rp AS (r NUMBER) RETURNS BOOLEAN -> TRUE");
+    fx.rows("ALTER VIEW u ADD ROW ACCESS POLICY rp ON (id)");
+}

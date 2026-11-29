@@ -859,9 +859,8 @@ impl Control<'_> {
     ) -> Result<Vec<Column>> {
         // 最も外側のSELECTのFROMにあるテーブル・ビュー（別名か名前の最後の部分と、列）。
         let mut from: Vec<(String, Vec<Column>)> = Vec::new();
-        if let sqlparser::ast::Statement::Query(q) = stmt
-            && let SetExpr::Select(select) = q.body.as_ref()
-        {
+        let leftmost = leftmost_select(stmt);
+        if let Some(select) = leftmost {
             for t in &select.from {
                 for factor in
                     std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
@@ -898,9 +897,7 @@ impl Control<'_> {
         let source_columns: Vec<&Column> = from.iter().flat_map(|(_, c)| c.iter()).collect();
         let find = |n: &str| source_columns.iter().find(|c| c.name.as_str() == n);
         let mut derived: Vec<(String, String, bool)> = Vec::new();
-        if let sqlparser::ast::Statement::Query(q) = stmt
-            && let SetExpr::Select(select) = q.body.as_ref()
-        {
+        if let Some(select) = leftmost {
             for item in &select.projection {
                 match item {
                     SelectItem::ExprWithAlias { alias, expr } => {
@@ -1502,6 +1499,22 @@ impl Control<'_> {
                 ]);
                 Ok(r)
             }
+        }
+    }
+}
+
+/// 定義の出力の名前を決める、最も左のSELECT（`UNION` などでは先頭の枝）。
+fn leftmost_select(stmt: &sqlparser::ast::Statement) -> Option<&sqlparser::ast::Select> {
+    let sqlparser::ast::Statement::Query(q) = stmt else {
+        return None;
+    };
+    let mut body = q.body.as_ref();
+    loop {
+        match body {
+            SetExpr::Select(s) => return Some(s),
+            SetExpr::SetOperation { left, .. } => body = left.as_ref(),
+            SetExpr::Query(inner) => body = inner.body.as_ref(),
+            _ => return None,
         }
     }
 }

@@ -4,7 +4,7 @@
 //! ビュー・SQL UDF・テーブルに掛かったポリシーの本体を、固定した定義（仕様書 §4.3の13）で展開し、
 //! 依存先の能力まで合成する。定義の取得は [`Definitions`] で外から渡す。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use shirokuma_contracts::capability::Capabilities;
@@ -98,14 +98,20 @@ struct Walker<'d> {
     /// 見えているCTEの名前と、入れ子のクエリに入る前の状態。
     ctes: BTreeSet<String>,
     cte_scopes: Vec<BTreeSet<String>>,
+    /// 展開し終えた定義の能力（同じ定義を何度も参照しても、展開は1回にする）。
+    done: BTreeMap<String, Capabilities>,
 }
 
 impl Walker<'_> {
-    fn with_definition<T>(
+    fn with_definition(
         &mut self,
         def: &Definition,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
+        f: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(c) = self.done.get(&def.key) {
+            self.caps.insert(*c);
+            return Ok(());
+        }
         if self.stack.contains(&def.key) {
             return Err(Error::new(
                 ErrorCode::SyntaxError,
@@ -124,7 +130,13 @@ impl Walker<'_> {
         let saved_ctes = std::mem::take(&mut self.ctes);
         let saved_scopes = std::mem::take(&mut self.cte_scopes);
         self.stack.push(def.key.clone());
+        let outer_caps = std::mem::replace(&mut self.caps, Capabilities::NONE);
         let r = f(self);
+        let own = std::mem::replace(&mut self.caps, outer_caps);
+        self.caps.insert(own);
+        if r.is_ok() {
+            self.done.insert(def.key.clone(), own);
+        }
         self.stack.pop();
         self.scope = saved;
         self.skip_read = saved_skip;
@@ -306,6 +318,7 @@ pub fn statement_capabilities(
         skip_read: BTreeSet::new(),
         ctes: BTreeSet::new(),
         cte_scopes: Vec::new(),
+        done: BTreeMap::new(),
     };
     match stmt {
         Statement::Query(_) => {

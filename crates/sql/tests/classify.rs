@@ -229,3 +229,23 @@ fn capability_sets() {
     let back: Capabilities = serde_json::from_str(&json).unwrap();
     assert_eq!(back, R.union(A));
 }
+
+#[test]
+fn repeated_expansions_are_memoized() {
+    // 各段が前の段のビューを2回参照する30段の鎖。展開を覚えなければ2^30回になる。
+    let mut d = Defs::default();
+    d.views
+        .insert("DB.S.V0".into(), "SELECT s.nextval AS id".into());
+    for i in 1..=30 {
+        d.views.insert(
+            format!("DB.S.V{i}"),
+            format!(
+                "SELECT a.id FROM v{p} a JOIN v{p} b ON a.id = b.id",
+                p = i - 1
+            ),
+        );
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(caps_with("SELECT * FROM v30", &d), R.union(W));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}

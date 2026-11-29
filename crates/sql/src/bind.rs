@@ -250,6 +250,36 @@ fn normalize_object_name(n: &mut SqlObjectName) {
     }
 }
 
+/// `* EXCLUDE ... | EXCEPT ... | REPLACE (... AS c) | RENAME (c AS d)` の列名（式は式の訪問で正規化する）。
+fn normalize_wildcard_options(o: &mut sqlparser::ast::WildcardAdditionalOptions) {
+    use sqlparser::ast::{ExcludeSelectItem, RenameSelectItem};
+    match &mut o.opt_exclude {
+        Some(ExcludeSelectItem::Single(n)) => normalize_object_name(n),
+        Some(ExcludeSelectItem::Multiple(ns)) => ns.iter_mut().for_each(normalize_object_name),
+        None => {}
+    }
+    if let Some(e) = &mut o.opt_except {
+        normalize_in_place(&mut e.first_element);
+        e.additional_elements
+            .iter_mut()
+            .for_each(normalize_in_place);
+    }
+    if let Some(r) = &mut o.opt_replace {
+        for item in &mut r.items {
+            normalize_in_place(&mut item.column_name);
+        }
+    }
+    let renames: &mut [sqlparser::ast::IdentWithAlias] = match &mut o.opt_rename {
+        Some(RenameSelectItem::Single(r)) => std::slice::from_mut(r),
+        Some(RenameSelectItem::Multiple(rs)) => rs,
+        None => &mut [],
+    };
+    for r in renames {
+        normalize_in_place(&mut r.ident);
+        normalize_in_place(&mut r.alias);
+    }
+}
+
 fn normalize_alias(a: &mut Option<TableAlias>) {
     if let Some(a) = a {
         normalize_in_place(&mut a.name);
@@ -617,16 +647,19 @@ impl VisitorMut for Rewriter<'_, '_> {
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<Error> {
         for item in &mut s.projection {
             match item {
+                SelectItem::Wildcard(opts) => normalize_wildcard_options(opts),
                 SelectItem::ExprWithAlias { alias, .. } => normalize_in_place(alias),
                 SelectItem::ExprWithAliases { aliases, .. } => {
                     for a in aliases {
                         normalize_in_place(a);
                     }
                 }
-                SelectItem::QualifiedWildcard(
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n),
-                    _,
-                ) => normalize_object_name(n),
+                SelectItem::QualifiedWildcard(kind, opts) => {
+                    if let sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n) = kind {
+                        normalize_object_name(n);
+                    }
+                    normalize_wildcard_options(opts);
+                }
                 _ => {}
             }
         }
