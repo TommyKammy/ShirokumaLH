@@ -505,7 +505,9 @@ impl Control<'_> {
                             ctx,
                             ObjectKind::MaskingPolicy,
                             &policy,
-                            1 + using.len(),
+                            &std::iter::once(column.clone())
+                                .chain(using.iter().cloned())
+                                .collect::<Vec<_>>(),
                             (ObjectKind::Table, &table),
                         )?;
                         *self.catalog = work;
@@ -540,7 +542,7 @@ impl Control<'_> {
                             ctx,
                             ObjectKind::RowAccessPolicy,
                             &policy,
-                            cols.len(),
+                            &cols,
                             (kind, &target),
                         )?;
                         *self.catalog = work;
@@ -897,9 +899,10 @@ impl Control<'_> {
         ctx: NameContext,
         kind: ObjectKind,
         policy: &ObjectName,
-        columns: usize,
+        columns: &[Ident],
         (target_kind, target): (ObjectKind, &ObjectName),
     ) -> Result<()> {
+        let count = columns.len();
         let name_of = |id: Option<ObjectId>| {
             id.and_then(|i| self.catalog.object(i))
                 .map(|o| o.name.as_str().to_string())
@@ -921,19 +924,57 @@ impl Control<'_> {
             return Ok(());
         };
         let args = crate::bind::signature_names(&detail.signature)?;
-        if args.len() != columns {
+        if args.len() != count {
             return Err(Error::new(
                 ErrorCode::InvalidParameterValue,
                 format!(
-                    "Policy {} takes {} argument(s), but {columns} column(s) were given.",
+                    "Policy {} takes {} argument(s), but {count} column(s) were given.",
                     policy.to_sql(),
                     args.len()
                 ),
             ));
         }
+        let target_cols = self
+            .catalog
+            .resolve(p, target_kind, ctx, target)
+            .ok()
+            .and_then(|t| self.catalog.object(t))
+            .and_then(|o| o.detail.columns());
+        // 引数と列の型が合うか（マスキングでは戻り値の型もマスクする列と合うか）。
+        if let Some(cols) = target_cols {
+            let arg_types = signature_types(&detail.signature);
+            let col_type = |n: &Ident| {
+                cols.iter()
+                    .find(|c| &c.name == n)
+                    .map(|c| c.logical_type.as_str())
+            };
+            let mut pairs: Vec<(String, &str, &str)> = Vec::new();
+            for ((name, ty), col) in args.iter().zip(&arg_types).zip(columns) {
+                if let Some(ct) = col_type(col) {
+                    pairs.push((format!("argument {name}"), ty.as_str(), ct));
+                }
+            }
+            if kind == ObjectKind::MaskingPolicy
+                && let Some(ct) = columns.first().and_then(col_type)
+            {
+                pairs.push(("return type".into(), detail.return_type.as_str(), ct));
+            }
+            for (what, ty, ct) in pairs {
+                if let (Some(a), Some(b)) = (type_family(ty), type_family(ct))
+                    && a != b
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        format!(
+                            "The {what} of policy {} is {ty}, which does not match the column type {ct}.",
+                            policy.to_sql()
+                        ),
+                    ));
+                }
+            }
+        }
         // エンジンは引数を対象の列と並べて評価するので、同じ名前の列があると読めなくなる。
-        if let Ok(t) = self.catalog.resolve(p, target_kind, ctx, target)
-            && let Some(cols) = self.catalog.object(t).and_then(|o| o.detail.columns())
+        if let Some(cols) = target_cols
             && let Some(dup) = args
                 .iter()
                 .find(|a| cols.iter().any(|c| c.name.as_str() == a.as_str()))
@@ -1488,6 +1529,76 @@ impl Control<'_> {
             }
         }
     }
+}
+
+/// ポリシーの引数の型（`"VAL" VARCHAR, N NUMBER(10,2)` から `["VARCHAR", "NUMBER(10,2)"]`）。
+fn signature_types(signature: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut current = String::new();
+    for ch in signature.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => {
+                out.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    out.push(current);
+    out.iter()
+        .map(|piece| {
+            let piece = piece.trim();
+            // 先頭の引数名（引用符付きなら閉じる引用符まで）を除いた残りが型。
+            let rest = if let Some(after) = piece.strip_prefix('"') {
+                let mut chars = after.char_indices();
+                let mut end = after.len();
+                while let Some((i, c)) = chars.next() {
+                    if c == '"' {
+                        if after[i + 1..].starts_with('"') {
+                            chars.next();
+                            continue;
+                        }
+                        end = i + 1;
+                        break;
+                    }
+                }
+                &after[end..]
+            } else {
+                piece.split_once(char::is_whitespace).map_or("", |(_, r)| r)
+            };
+            rest.trim().to_ascii_uppercase()
+        })
+        .collect()
+}
+
+/// 型の系統（比べられない型は `None`）。
+fn type_family(ty: &str) -> Option<&'static str> {
+    let base = ty
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    Some(match base.as_str() {
+        "NUMBER" | "DECIMAL" | "NUMERIC" | "INT" | "INTEGER" | "BIGINT" | "SMALLINT"
+        | "TINYINT" | "BYTEINT" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION"
+        | "REAL" => "NUMBER",
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => "TEXT",
+        "BOOLEAN" => "BOOLEAN",
+        "DATE" => "DATE",
+        "TIME" => "TIME",
+        "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" | "DATETIME" => {
+            "TIMESTAMP"
+        }
+        "BINARY" | "VARBINARY" => "BINARY",
+        _ => return None,
+    })
 }
 
 fn no_db() -> Error {

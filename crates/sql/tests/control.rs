@@ -1069,3 +1069,32 @@ fn union_by_name_and_inferred_duplicate_columns() {
     );
     fx.rows("CREATE VIEW ok_star AS SELECT * FROM ja JOIN jb USING (id)");
 }
+
+#[test]
+fn policy_argument_types_must_match_the_columns() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY num_mask AS (val NUMBER) RETURNS NUMBER -> val + 1;
+         CREATE MASKING POLICY text_to_num AS (val VARCHAR) RETURNS NUMBER -> 0;
+         CREATE MASKING POLICY text_mask AS (val STRING, r VARCHAR(10)) RETURNS VARCHAR -> val;
+         CREATE ROW ACCESS POLICY bool_rap AS (b BOOLEAN) RETURNS BOOLEAN -> b",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY num_mask"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY text_to_num"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders ADD ROW ACCESS POLICY bool_rap ON (region)"),
+        ErrorCode::InvalidParameterValue
+    );
+    // 系統が同じ型（STRING と VARCHAR、NUMBER と NUMBER(10,2)）は合う。
+    fx.rows(
+        "ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY text_mask USING (email, region)",
+    );
+    fx.rows("ALTER TABLE orders MODIFY COLUMN amount SET MASKING POLICY num_mask");
+}
