@@ -359,19 +359,30 @@ impl Deriver<'_> {
             }
             star.extend(item);
         }
-        let find = |qualifier: Option<&str>, name: &str| -> Option<&OutCol> {
-            from.iter()
-                .filter(|(q, _)| qualifier.is_none_or(|x| q.last().is_some_and(|l| l == x)))
+        // 列の型を引く。修飾子（`t`・`s.t`・`d.s.t`）は、項目の修飾子の末尾と比べる（`t.*` と同じ）。
+        // 一致する列が複数あって型が違えば、型は分からないとする。
+        let find = |qualifier: &[String], name: &str| -> Option<&OutCol> {
+            let mut hits = from
+                .iter()
+                .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
                 .flat_map(|(_, c)| c.iter())
-                .find(|c| c.name == name)
+                .filter(|c| c.name == name);
+            let first = hits.next()?;
+            if hits.any(|c| c.logical_type != first.logical_type || c.nullable != first.nullable) {
+                return None;
+            }
+            Some(first)
         };
         let typed = |e: &Expr| -> (String, bool) {
             let col = match e {
-                Expr::Identifier(i) => find(None, &normalize_ident(i)),
-                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => find(
-                    Some(&normalize_ident(&parts[parts.len() - 2])),
-                    &normalize_ident(&parts[parts.len() - 1]),
-                ),
+                Expr::Identifier(i) => find(&[], &normalize_ident(i)),
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let qualifier: Vec<String> = parts[..parts.len() - 1]
+                        .iter()
+                        .map(normalize_ident)
+                        .collect();
+                    find(&qualifier, &normalize_ident(&parts[parts.len() - 1]))
+                }
                 _ => None,
             };
             col.map(|c| (c.logical_type.clone(), c.nullable))

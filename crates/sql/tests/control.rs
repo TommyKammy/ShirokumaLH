@@ -1098,3 +1098,26 @@ fn policy_argument_types_must_match_the_columns() {
     );
     fx.rows("ALTER TABLE orders MODIFY COLUMN amount SET MASKING POLICY num_mask");
 }
+
+#[test]
+fn projection_types_use_the_full_qualifier() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE SCHEMA sales.s1;
+         CREATE SCHEMA sales.s2;
+         USE SCHEMA sales.raw;
+         CREATE TABLE sales.s1.t (id NUMBER);
+         CREATE TABLE sales.s2.t (id VARCHAR);
+         CREATE VIEW typed_s2 AS SELECT s2.t.id FROM s1.t CROSS JOIN s2.t;
+         CREATE VIEW typed_s1 AS SELECT sales.s1.t.id FROM s1.t CROSS JOIN s2.t",
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW typed_s2"), "type"),
+        ["VARCHAR"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE VIEW typed_s1"), "type"),
+        ["NUMBER"]
+    );
+}
