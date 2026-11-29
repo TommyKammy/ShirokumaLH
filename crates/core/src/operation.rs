@@ -627,6 +627,13 @@ impl Ledger {
     ) -> Result<()> {
         let op = self.op_mut(id)?;
         if op.state.is_decided() {
+            // 同時の照合が先に同じ確定を記録した後に、元の担当の成功の応答が届いた: 同じ版なら何もしない。
+            let same = op.child(child).is_some_and(|c| {
+                c.state == ChildState::Committed && c.committed.as_ref() == Some(&version)
+            });
+            if same {
+                return Ok(());
+            }
             return Err(invalid_state("The operation is already decided."));
         }
         if op.target_table.is_none() {

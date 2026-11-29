@@ -755,3 +755,31 @@ fn a_record_whose_evidence_is_not_cleaned_is_kept_until_cleanup() {
     l.mark_evidence_cleaned(&[id]);
     assert_eq!(l.purge(later), 1);
 }
+
+#[test]
+fn a_late_success_after_reconciliation_is_idempotent() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::Data, Some("t1")), now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let c = l.add_child(id, epoch, spec("t1"), None, None, now).unwrap();
+    l.claim_send(id, epoch, c, None, now).unwrap();
+    // 同じIDの再送が証跡を見つけて確定にした。
+    l.record_committed(id, c, version("t1", 5), now).unwrap();
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Committed);
+    // その後に、元の担当の成功の応答が届いた（同じ版）。
+    l.record_committed(id, c, version("t1", 5), now).unwrap();
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Committed);
+    // 違う版は受け付けない。
+    assert_eq!(
+        l.record_committed(id, c, version("t1", 6), now)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidState
+    );
+}
