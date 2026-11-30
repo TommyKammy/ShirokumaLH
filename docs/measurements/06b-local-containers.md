@@ -38,7 +38,7 @@
 | 種別の許可リスト | `standard-4`（`ALLOW_LARGE_INSTANCE=0`） | 403 `instance_type_not_allowed` |
 | 停止スイッチ | 稼働中に入れる／入れたまま起動 | 61秒で停止／403 `halted` |
 | 連続稼働の上限 | `MAX_RUN_SECONDS=45` | 46秒で停止。台帳の稼働が閉じた |
-| `--max-lifetime` | ウェアハウスDOが `/shirokuma-server --max-lifetime 1200`（15分＋余裕5分）で起動 | `docker ps` で確認 |
+| `--max-lifetime` | ウェアハウスDOが `/shirokuma-server --max-lifetime <秒>` で起動。秒数は、台帳の `expiresAt`（許可の時刻＋15分＋余裕5分）までの残りから30秒を引いた値（Containerの用意と時計のずれの分。許可の応答が遅れても、台帳が稼働を数えなくなった後までエンジンが動かない）。1分未満しか残らなければ起動しない | `docker ps` で確認（検証時は1200秒をそのまま渡す版。レビューを受けて変更し、単体テストで確認） |
 
 ### テストで確かめた規則（`pnpm --filter @shirokumalh/warehouse test`）
 

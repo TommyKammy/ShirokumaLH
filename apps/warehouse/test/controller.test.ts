@@ -44,10 +44,13 @@ function harness(
   const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
   let releaseGate: Promise<void> | undefined;
   let acquireGate: Promise<void> | undefined;
+  let acquireDelayMs = 0;
   const budget: BudgetClient = opts.budget ?? {
     acquire: async (w, t) => {
       await acquireGate;
-      return policy.acquire(w, t, now);
+      const g = policy.acquire(w, t, now);
+      now += acquireDelayMs; // 許可の応答の遅れ
+      return g;
     },
     heartbeat: async (id) => policy.heartbeat(id, now),
     release: async (id) => {
@@ -131,6 +134,9 @@ function harness(
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
     },
+    setAcquireDelay: (ms: number) => {
+      acquireDelayMs = ms;
+    },
     holdAcquire: () => {
       let open!: () => void;
       acquireGate = new Promise((r) => (open = r));
@@ -163,7 +169,7 @@ describe("ウェアハウスDOの起動", () => {
     const h = harness();
     const r = await h.controller.start("lite");
     expect(r).toMatchObject({ ok: true, alreadyRunning: false });
-    expect(h.events).toEqual(["start lite --max-lifetime 1200"]);
+    expect(h.events).toEqual(["start lite --max-lifetime 1170"]);
     expect(h.isRunning()).toBe(true);
     expect([...h.ledger.leases.values()][0]?.endedAt).toBeNull();
   });
@@ -172,7 +178,7 @@ describe("ウェアハウスDOの起動", () => {
     const h = harness();
     await h.controller.start("lite");
     expect(await h.controller.start("lite")).toMatchObject({ ok: true, alreadyRunning: true });
-    expect(h.events).toEqual(["start lite --max-lifetime 1200"]);
+    expect(h.events).toEqual(["start lite --max-lifetime 1170"]);
   });
 
   it("動いているときに別のサイズでは起動しない", async () => {
@@ -356,5 +362,26 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.isRunning()).toBe(false);
     expect(h.stored()).toBeUndefined();
     expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
+  });
+
+  it("エンジンの寿命は、許可の時刻から数えた expiresAt までの残り（余裕を引く）にする", async () => {
+    const h = harness();
+    h.setAcquireDelay(10_000);
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    // 20分 − 応答の遅れ10秒 − 余裕30秒
+    expect(h.events).toEqual(["start lite --max-lifetime 1160"]);
+    if (!r.ok) return;
+    // エンジンは台帳の expiresAt より前に終わる
+    expect(T0 + 10_000 + 1160 * 1000).toBeLessThan(r.lease.expiresAt);
+  });
+
+  it("寿命がほとんど残っていない許可では起動せず、台帳の稼働を閉じる", async () => {
+    const h = harness();
+    h.setAcquireDelay(19 * 60_000);
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "start_failed" });
+    expect(h.events).toEqual([]);
+    expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
+    expect(h.stored()).toBeUndefined();
   });
 });

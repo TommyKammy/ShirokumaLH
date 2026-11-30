@@ -7,6 +7,13 @@
 import type { Denial, Grant, HeartbeatResult, InstanceType } from "./budget";
 
 export const HEARTBEAT_SECONDS = 60;
+/**
+ * エンジンの寿命を台帳の expiresAt より短くする余裕（秒）。エンジンは自分のプロセスが始まってから数えるので、
+ * Containerの用意にかかる時間と、DOどうしの時計のずれを見込む。
+ */
+export const LIFETIME_SLACK_SECONDS = 30;
+/** これより短い寿命しか残っていない許可では起動しない（秒）。 */
+export const MIN_LIFETIME_SECONDS = 60;
 /** destroy() に失敗したときに、もう一度止めるまでの間隔。 */
 export const DESTROY_RETRY_SECONDS = 30;
 
@@ -92,13 +99,20 @@ export class WarehouseController {
       return { ok: false, reason: "ledger_unavailable", detail: String(e) };
     }
     if (!grant.ok) return grant;
+    // 寿命は、許可を得た時刻から数えた expiresAt までの残りにする。許可の応答が遅れても、台帳が稼働を
+    // 数えなくなった後までContainerが動くことはない。
+    const lifetime = Math.floor((grant.lease.expiresAt - this.now()) / 1000) - LIFETIME_SLACK_SECONDS;
+    if (lifetime < MIN_LIFETIME_SECONDS) {
+      await this.budget.release(grant.lease.id).catch(() => undefined);
+      return { ok: false, reason: "start_failed", detail: `the grant left only ${lifetime}s of lifetime` };
+    }
     const lease: StoredLease = {
       id: grant.lease.id,
       instanceType,
       startedAt: grant.lease.startedAt,
       runDeadline: grant.lease.runDeadline,
       expiresAt: grant.lease.expiresAt,
-      maxLifetimeSeconds: grant.maxLifetimeSeconds,
+      maxLifetimeSeconds: lifetime,
     };
     await this.storage.put(lease);
     // 起動の前に止める予定を入れる。起動の途中で失敗・中断しても、alarmが後始末をする。
@@ -106,7 +120,7 @@ export class WarehouseController {
     await this.scheduler.schedule(Math.max(0, (lease.runDeadline - now) / 1000), "enforceMaxRun", lease.id);
     await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", lease.id);
     try {
-      await this.container.start(grant.maxLifetimeSeconds, instanceType);
+      await this.container.start(lifetime, instanceType);
     } catch (e) {
       // 止まったと確かめられたときだけ台帳の稼働を閉じる。止められなければ稼働を残し、alarmで止め直す
       // （閉じてしまうと、動いているContainerが同時稼働にも累計にも数えられなくなる）。
