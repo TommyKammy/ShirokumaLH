@@ -240,14 +240,7 @@ impl Engine {
         columns: &[ColumnSpec],
         evidence: Evidence,
     ) -> Result<PinnedVersion> {
-        let ns = NamespaceIdent::new(namespace.to_string());
-        if !self.catalog.namespace_exists(&ns).await? {
-            match self.catalog.create_namespace(&ns, HashMap::new()).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == iceberg::ErrorKind::NamespaceAlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let ns = self.ensure_namespace(namespace).await?;
         let mut fields = Vec::with_capacity(columns.len());
         for (i, c) in columns.iter().enumerate() {
             let ty = iceberg_type(&c.logical_type)?;
@@ -266,6 +259,19 @@ impl Engine {
             .build();
         let created = self.catalog.create_table(&ns, creation).await?;
         Ok(PinnedTable::pin(created, None, None)?.version())
+    }
+
+    /// namespace がなければ作る。
+    pub async fn ensure_namespace(&self, namespace: &str) -> Result<NamespaceIdent> {
+        let ns = NamespaceIdent::new(namespace.to_string());
+        if !self.catalog.namespace_exists(&ns).await? {
+            match self.catalog.create_namespace(&ns, HashMap::new()).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == iceberg::ErrorKind::NamespaceAlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(ns)
     }
 
     /// 作成の応答を失った場合に、物理名と証跡でテーブルを探す（仕様書 §3.6.3、§3.6.4）。

@@ -95,6 +95,73 @@ impl RawRest {
         )
     }
 
+    fn namespace_url(&self, namespace: &str) -> String {
+        let prefix = self
+            .config
+            .prefix
+            .as_deref()
+            .map(|p| format!("/{}", encode_segment(p)))
+            .unwrap_or_default();
+        format!(
+            "{}/v1{prefix}/namespaces/{}",
+            self.base,
+            encode_segment(namespace)
+        )
+    }
+
+    /// テーブルの作成（`POST .../namespaces/{ns}/tables`）。本文はIceberg RESTの `CreateTableRequest`。
+    /// カタログは列IDとパーティション仕様のIDを振り直してよい（Lakekeeperは振り直す）。
+    pub async fn create_table(&self, namespace: &str, body: &Value) -> Result<CommitResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/tables", self.namespace_url(namespace)))
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(CommitResponse { status, body })
+    }
+
+    /// 書いておいたメタデータファイルを登録する（`POST .../namespaces/{ns}/register`。仕様書 §7.2の1）。
+    pub async fn register_table(
+        &self,
+        namespace: &str,
+        name: &str,
+        metadata_location: &str,
+    ) -> Result<CommitResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/register", self.namespace_url(namespace)))
+            .json(&json!({ "name": name, "metadata-location": metadata_location }))
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(CommitResponse { status, body })
+    }
+
+    /// カタログからテーブルを外す。ファイルは消させない（`purgeRequested=false`）。共有するファイルの回収は
+    /// ShirokumaLHが参照を数えて行う（[`crate::clone`]）。
+    pub async fn drop_table_keep_files(&self, namespace: &str, table: &str) -> Result<()> {
+        let resp = self
+            .http
+            .delete(format!(
+                "{}?purgeRequested=false",
+                self.table_url(namespace, table)
+            ))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(EngineError::internal(format!(
+            "drop table failed: {status}: {body}"
+        )))
+    }
+
     /// テーブルのメタデータを読む（JSON のまま）。
     pub async fn load_table(&self, namespace: &str, table: &str) -> Result<Value> {
         let resp = self
