@@ -115,7 +115,7 @@ WorkersやDOがBlock usageで止まっても、Containerは自分で終わるよ
 | 今 | WorkersとDOのBlock usageを0.5ドルに下げ、通知メールを設定する。Budget alertsを2本作る | 開発者（ダッシュボード） |
 | 今 | `apps/edge` に `preview_urls: false` と `limits.cpu_ms` を設定する | 済（このブランチ） |
 | 最初のデプロイ前 | workers.devにAccessを有効にする。R2のバケットを非公開のまま作る | 開発者 |
-| 計画06b | Budget DO、ウェアハウスDOのalarmによる停止、エンジンの `--max-lifetime`。ContainerからR2への通信が請求に数えられるかの確認 | 実装 |
+| 計画06b | Budget DO、ウェアハウスDOのalarmによる停止、エンジンの `--max-lifetime`（済。`apps/warehouse`、[ローカルの記録](../measurements/06b-local-containers.md)）。ContainerからR2への通信が請求に数えられるかの確認（【本番】、未） | 実装 |
 | 計画08 | Rate LimitingバインディングとAccessのトークン検証をHonoのミドルウェアにする。D1の問い合わせに索引を付ける | 実装 |
 | 各計画の測定後 | リソースの削除と記録 | 開発者 |
 

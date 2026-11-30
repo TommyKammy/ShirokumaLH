@@ -400,7 +400,9 @@ Cloudflareのインスタンスタイプへの対応は計画06の測定で確�
 | `MEDIUM` | `standard-4`（4 vCPU／12 GiB） | 同上 |
 | `LARGE` 以上 | 作成時にエラー（`WAREHOUSE_SIZE_NOT_AVAILABLE`） | 同上 |
 
-Cloudflare Containersでのサイズの指定方法は、計画06で決める。候補は、サイズごとに別のContainerクラス（`WarehouseXSmall`・`WarehouseSmall`・`WarehouseMedium`）を定義する方式と、1つのクラスで起動時にインスタンスタイプを指定する方式（レビューで、Durable Objectからの起動時に指定できると指摘された。要確認）。どちらの場合も、サイズの変更は、新しいサイズのインスタンスを起動して新しいクエリをそちらへ送り、古いインスタンスは実行中のクエリが終わったら止める。変更中は2つのインスタンスが同時に動くので、その費用を利用者に示す。
+Cloudflare Containersでのサイズの指定方法は、計画06bで**1つのクラスで起動時にインスタンスタイプを指定する方式**に決めた（[06bの記録](../measurements/06b-local-containers.md)）。scheduling policyを `durable_object` にすると、wranglerの設定に `instance_type` を書けず（wrangler 4.168.0が拒否する）、インスタンスタイプとイメージは `ctx.container.start({ image, instance })` で起動のたびに渡すしかないため。サイズごとのクラスは不要になり、サイズの許可はBudget DO（[費用の上限](../ops/cloudflare-cost-guard.md) §3）が起動の前に判定する。
+
+1つのDurable Objectが持てるContainerは1つなので、サイズの変更は、同じウェアハウスの別のDurable Object（例: 名前にサイズの世代を付ける）で新しいサイズのインスタンスを起動して新しいクエリをそちらへ送り、古いインスタンスは実行中のクエリが終わったら止める。変更中は2つのインスタンスが同時に動くので、その費用を利用者に示す。段階0ではBudget DOが同時稼働を1に制限するので、サイズの変更は停止してから起動する。
 
 ### 6.3 状態
 

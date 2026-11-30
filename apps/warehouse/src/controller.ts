@@ -1,0 +1,156 @@
+// ウェアハウスDOの起動・停止の規則（計画06b）。サイズ（インスタンス種別）は起動のたびに指定する。Containerの実体から切り離し、テストで差し替えられるようにする。
+//
+// - 起動の前にBudget DOの許可を得る。許可が得られない・Budget DOと通信できないときは起動しない（fail closed）。
+// - 連続稼働の上限（runDeadline）でalarmから destroy() する。
+// - 一定の間隔でBudget DOに稼働を報告し、停止を求められたか、通信できなければ destroy() する。
+// - Containerが止まったら、台帳に停止を書く。
+import type { Denial, Grant, HeartbeatResult, InstanceType } from "./budget";
+
+export const HEARTBEAT_SECONDS = 60;
+
+export interface BudgetClient {
+  acquire(warehouse: string, instanceType: InstanceType): Promise<Grant | Denial>;
+  heartbeat(leaseId: string): Promise<HeartbeatResult>;
+  release(leaseId: string): Promise<void>;
+}
+
+export interface ContainerOps {
+  running(): boolean;
+  /** Containerを起動し、ポートが開くまで待つ。 */
+  start(maxLifetimeSeconds: number, instanceType: InstanceType): Promise<void>;
+  /** SIGKILLで止める（onStopが呼ばれる）。 */
+  destroy(): Promise<void>;
+}
+
+export type Callback = "enforceMaxRun" | "heartbeat";
+
+export interface Scheduler {
+  schedule(delaySeconds: number, callback: Callback, leaseId: string): Promise<void>;
+}
+
+export interface StoredLease {
+  id: string;
+  instanceType: InstanceType;
+  startedAt: number;
+  runDeadline: number;
+  expiresAt: number;
+  maxLifetimeSeconds: number;
+}
+
+export interface LeaseStorage {
+  get(): Promise<StoredLease | undefined>;
+  put(lease: StoredLease): Promise<void>;
+  delete(): Promise<void>;
+}
+
+export type StartResult =
+  | { ok: true; alreadyRunning: boolean; lease: StoredLease }
+  | { ok: false; reason: Denial["reason"] | "start_failed" | "size_mismatch"; detail?: string };
+
+export class WarehouseController {
+  constructor(
+    private readonly warehouse: string,
+    private readonly budget: BudgetClient,
+    private readonly container: ContainerOps,
+    private readonly scheduler: Scheduler,
+    private readonly storage: LeaseStorage,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async start(instanceType: InstanceType): Promise<StartResult> {
+    const current = await this.storage.get();
+    if (current !== undefined && this.container.running()) {
+      if (current.instanceType !== instanceType) {
+        return { ok: false, reason: "size_mismatch", detail: `running as ${current.instanceType}` };
+      }
+      return { ok: true, alreadyRunning: true, lease: current };
+    }
+    let grant: Grant | Denial;
+    try {
+      grant = await this.budget.acquire(this.warehouse, instanceType);
+    } catch (e) {
+      return { ok: false, reason: "ledger_unavailable", detail: String(e) };
+    }
+    if (!grant.ok) return grant;
+    const lease: StoredLease = {
+      id: grant.lease.id,
+      instanceType,
+      startedAt: grant.lease.startedAt,
+      runDeadline: grant.lease.runDeadline,
+      expiresAt: grant.lease.expiresAt,
+      maxLifetimeSeconds: grant.maxLifetimeSeconds,
+    };
+    await this.storage.put(lease);
+    // 起動の前に止める予定を入れる。起動の途中で失敗・中断しても、alarmが後始末をする。
+    const now = this.now();
+    await this.scheduler.schedule(Math.max(0, (lease.runDeadline - now) / 1000), "enforceMaxRun", lease.id);
+    await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", lease.id);
+    try {
+      await this.container.start(grant.maxLifetimeSeconds, instanceType);
+    } catch (e) {
+      await this.destroyQuietly();
+      await this.releaseLease(lease.id);
+      return { ok: false, reason: "start_failed", detail: String(e) };
+    }
+    return { ok: true, alreadyRunning: false, lease };
+  }
+
+  async stop(): Promise<void> {
+    await this.container.destroy();
+  }
+
+  /** alarm: 連続稼働の上限。 */
+  async enforceMaxRun(leaseId: string): Promise<boolean> {
+    const lease = await this.storage.get();
+    if (lease === undefined || lease.id !== leaseId) return false;
+    await this.destroyQuietly();
+    return true;
+  }
+
+  /** alarm: Budget DOへの稼働の報告。止めたら真。 */
+  async heartbeat(leaseId: string): Promise<boolean> {
+    const lease = await this.storage.get();
+    if (lease === undefined || lease.id !== leaseId) return false;
+    if (!this.container.running()) {
+      // 終了の通知（onStop）を取りこぼした。台帳に停止を書く。
+      await this.stopped();
+      return false;
+    }
+    let hb: HeartbeatResult;
+    try {
+      hb = await this.budget.heartbeat(leaseId);
+    } catch {
+      hb = { continue: false, reason: "ledger_unavailable" };
+    }
+    if (!hb.continue) {
+      await this.destroyQuietly();
+      return true;
+    }
+    await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", leaseId);
+    return false;
+  }
+
+  /** Containerが止まった（onStop）。 */
+  async stopped(): Promise<void> {
+    const lease = await this.storage.get();
+    if (lease === undefined) return;
+    await this.releaseLease(lease.id);
+  }
+
+  private async releaseLease(id: string): Promise<void> {
+    try {
+      await this.budget.release(id);
+    } catch {
+      // 台帳に書けなくても、稼働は expiresAt で終わったとみなされる（budget.ts）。
+    }
+    await this.storage.delete();
+  }
+
+  private async destroyQuietly(): Promise<void> {
+    try {
+      await this.container.destroy();
+    } catch {
+      // 既に止まっている。
+    }
+  }
+}

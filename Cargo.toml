@@ -23,3 +23,11 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+
+# Containers向けの静的リンクのバイナリ（計画06b）。イメージを100 MB未満にするため、LTOと1つのコード生成単位で小さくする。
+# panicの巻き戻しは残す（1本のクエリのpanicでサーバー全体を落とさない）。
+[profile.container]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
