@@ -18,6 +18,7 @@
 //! （[`control`]）が文をパースし、制御プレーンの文はコアで、ウェアハウスの文はエンジンで実行する。
 
 pub mod control;
+pub mod lifecycle;
 
 use std::sync::Arc;
 

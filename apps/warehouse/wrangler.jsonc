@@ -1,0 +1,44 @@
+// 段階0の計画06b: ウェアハウスのDOがContainer（エンジン）の起動・停止を制御し、Budget DOが費用を抑える。
+// 規則は docs/ops/cloudflare-cost-guard.md §3。サイズは起動のたびに指定する（docs/measurements/06b-local-containers.md）。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shirokumalh-warehouse",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // 費用の備え（cost-guard §2）。測定の期間だけ workers_dev を true にし、Accessで守る。
+  "workers_dev": false,
+  "preview_urls": false,
+  "limits": { "cpu_ms": 10000 },
+  "vars": {
+    // standard-4 は計画06cの測定の間だけ "1" にしてデプロイする。
+    "ALLOW_LARGE_INSTANCE": "0",
+    // 停止スイッチ。"1" で新規の起動を拒否し、走っているものを次の報告（60秒以内）で止める。
+    "CONTAINERS_HALT": "0",
+    "MAX_CONCURRENT_CONTAINERS": "1",
+    // 1回の連続稼働の上限（15分。06cは5400）。エンジンの --max-lifetime はこれに LIFETIME_MARGIN_SECONDS を足す。
+    "MAX_RUN_SECONDS": "900",
+    "LIFETIME_MARGIN_SECONDS": "300",
+    // 無料分の80%＋超過の許容額2ドルまで。
+    "FREE_FRACTION": "0.8",
+    "OVERAGE_USD": "2"
+  },
+  // scheduling_policy は後から変えられないので、最初から durable_object にする（default は非推奨）。
+  // この方式では instance_type と max_instances を書けない。インスタンス種別は起動のたびに
+  // ctx.container.start({ instance }) で渡し、許可するかと同時稼働数は Budget DO が決める。
+  "containers": [
+    {
+      "class_name": "Warehouse",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "engine": { "dockerfile": "./container/Dockerfile", "build_context": "./container" }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "BUDGET", "class_name": "BudgetDO" },
+      { "name": "WAREHOUSE", "class_name": "Warehouse" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BudgetDO", "Warehouse"] }]
+}

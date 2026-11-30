@@ -1,26 +1,55 @@
 //! ネイティブ版のエンジンサーバー（段階0の計画03）。設定は環境変数（`deploy/native/env.sh` を参照）。
 //!
 //! `SHIROKUMA_LISTEN`（既定 `127.0.0.1:8080`）で待ち受ける。
+//!
+//! 引数（計画06b）:
+//! - `--max-lifetime <秒>`: 起動からこの時間が経ったら、処理中のクエリを打ち切って終了する（終了コード0。lifecycle::Exit::code）。
+//!
+//! `SHIROKUMA_CATALOG_URI` がなければ、生存確認だけに答える待機の状態で起動する（Containerの起動の確認用）。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use shirokuma_engine::{Engine, EngineConfig};
+use shirokuma_server::lifecycle;
 
 #[tokio::main]
 async fn main() {
-    let config = match EngineConfig::from_env() {
-        Ok(c) => c,
+    let started = Instant::now();
+    let opts = match lifecycle::parse_args(std::env::args().skip(1)) {
+        Ok(o) => o,
         Err(e) => {
             eprintln!("shirokuma-server: {e}");
             std::process::exit(2);
         }
     };
-    let engine = match Engine::connect(&config).await {
-        Ok(e) => Arc::new(e),
-        Err(e) => {
-            eprintln!("shirokuma-server: cannot connect to the catalog: {e}");
-            std::process::exit(1);
-        }
+    // カタログへの接続など、待ち受けを始める前の待ちも寿命に含める。接続が返らなくても期限で終わる。
+    if let Some(limit) = opts.max_lifetime {
+        tokio::spawn(async move {
+            tokio::time::sleep(limit).await;
+            eprintln!("shirokuma-server: max lifetime reached during startup; exiting");
+            std::process::exit(lifecycle::Exit::LifetimeExpired.code());
+        });
+    }
+    let router = if std::env::var("SHIROKUMA_CATALOG_URI").is_ok_and(|v| !v.is_empty()) {
+        let config = match EngineConfig::from_env() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("shirokuma-server: {e}");
+                std::process::exit(2);
+            }
+        };
+        let engine = match Engine::connect(&config).await {
+            Ok(e) => Arc::new(e),
+            Err(e) => {
+                eprintln!("shirokuma-server: cannot connect to the catalog: {e}");
+                std::process::exit(1);
+            }
+        };
+        shirokuma_server::router(engine)
+    } else {
+        eprintln!("shirokuma-server: SHIROKUMA_CATALOG_URI is not set; serving /healthz only");
+        lifecycle::standby_router()
     };
     let listen = std::env::var("SHIROKUMA_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -29,14 +58,31 @@ async fn main() {
             eprintln!("shirokuma-server: cannot listen on {listen}: {e}");
             std::process::exit(1);
         });
+    // 寿命は起動の時点から数える（カタログへの接続の時間も含める）。
+    let remaining = opts
+        .max_lifetime
+        .map(|l| l.saturating_sub(started.elapsed()));
     eprintln!(
-        "shirokuma-server {} listening on {listen}",
-        shirokuma_core::VERSION
+        "shirokuma-server {} listening on {listen}{}",
+        shirokuma_core::VERSION,
+        match opts.max_lifetime {
+            Some(l) => format!(" (max lifetime {}s)", l.as_secs()),
+            None => String::new(),
+        }
     );
-    axum::serve(listener, shirokuma_server::router(engine))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .unwrap_or_else(|e| eprintln!("shirokuma-server: {e}"));
+    let exit =
+        match lifecycle::serve(listener, router, remaining, lifecycle::shutdown_signal()).await {
+            Ok(exit) => exit,
+            Err(e) => {
+                eprintln!("shirokuma-server: {e}");
+                std::process::exit(1);
+            }
+        };
+    if exit == lifecycle::Exit::LifetimeExpired {
+        eprintln!(
+            "shirokuma-server: max lifetime reached after {}s; aborting in-flight requests",
+            started.elapsed().as_secs()
+        );
+    }
+    std::process::exit(exit.code());
 }

@@ -1,0 +1,416 @@
+// ウェアハウスDOの起動・停止の規則（計画06b）。Budget DOとContainerは差し替える。
+import { describe, expect, it } from "vitest";
+import { BudgetPolicy, DEFAULT_CONFIG, type Lease, type LedgerStore } from "../src/budget";
+import {
+  HEARTBEAT_SECONDS,
+  WarehouseController,
+  type BudgetClient,
+  type Callback,
+  type StoredLease,
+} from "../src/controller";
+
+class MemoryLedger implements LedgerStore {
+  leases = new Map<string, Lease>();
+  halted = false;
+  leasesOverlapping(from: number) {
+    return [...this.leases.values()].filter((l) => (l.endedAt ?? l.expiresAt) > from).map((l) => ({ ...l }));
+  }
+  insert(l: Lease) {
+    this.leases.set(l.id, { ...l });
+  }
+  end(id: string, at: number) {
+    const l = this.leases.get(id);
+    if (l && l.endedAt === null) l.endedAt = at;
+  }
+  get(id: string) {
+    const l = this.leases.get(id);
+    return l ? { ...l } : null;
+  }
+  getHalted() {
+    return this.halted;
+  }
+  setHalted(h: boolean) {
+    this.halted = h;
+  }
+}
+
+const T0 = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+function harness(
+  opts: { budget?: BudgetClient; startFails?: boolean; launchThenFail?: boolean; slowStart?: boolean } = {},
+) {
+  let now = T0;
+  const ledger = new MemoryLedger();
+  const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
+  let releaseGate: Promise<void> | undefined;
+  let acquireGate: Promise<void> | undefined;
+  let acquireDelayMs = 0;
+  const budget: BudgetClient = opts.budget ?? {
+    acquire: async (w, t) => {
+      await acquireGate;
+      const g = policy.acquire(w, t, now);
+      now += acquireDelayMs; // 許可の応答の遅れ
+      return g;
+    },
+    heartbeat: async (id) => policy.heartbeat(id, now),
+    release: async (id) => {
+      await releaseGate;
+      policy.release(id, now);
+    },
+  };
+  let destroyFails = false;
+  let runningLease: string | undefined;
+  let delayStopNotice = false;
+  const lateNotices: string[] = [];
+  let heartbeatGate: Promise<void> | undefined;
+  const rawHeartbeat = budget.heartbeat.bind(budget);
+  budget.heartbeat = async (id) => {
+    await heartbeatGate;
+    return rawHeartbeat(id);
+  };
+  const events: string[] = [];
+  const schedules: { at: number; callback: Callback; leaseId: string }[] = [];
+  let running = false;
+  let stored: StoredLease | undefined;
+  let controller!: WarehouseController;
+  const container = {
+    running: () => running,
+    start: async (maxLifetimeSeconds: number, instanceType: string, leaseId: string) => {
+      runningLease = leaseId;
+      events.push(`start ${instanceType} --max-lifetime ${maxLifetimeSeconds}`);
+      if (opts.startFails) throw new Error("no instance");
+      if (opts.slowStart) await new Promise((r) => setTimeout(r, 5));
+      running = true;
+      if (opts.launchThenFail) throw new Error("not ready");
+    },
+    destroy: async () => {
+      events.push("destroy");
+      if (destroyFails) throw new Error("destroy failed");
+      if (running) {
+        running = false;
+        if (!delayStopNotice) await controller.stopped(runningLease!); // onStop
+        else lateNotices.push(runningLease!);
+      }
+    },
+  };
+  controller = new WarehouseController(
+    "WH",
+    budget,
+    container,
+    {
+      schedule: async (delaySeconds, callback, leaseId) => {
+        schedules.push({ at: now + delaySeconds * 1000, callback, leaseId });
+      },
+    },
+    {
+      get: async () => stored,
+      put: async (l) => {
+        stored = l;
+      },
+      delete: async () => {
+        stored = undefined;
+      },
+    },
+    () => now,
+  );
+  /** 時計を進め、期限の来た予定（alarm）を実行する。 */
+  const advance = async (ms: number) => {
+    now += ms;
+    for (;;) {
+      schedules.sort((a, b) => a.at - b.at);
+      const due = schedules[0];
+      if (due === undefined || due.at > now) break;
+      schedules.shift();
+      await controller[due.callback](due.leaseId);
+    }
+  };
+  const crash = () => {
+    running = false;
+  };
+  return {
+    controller,
+    ledger,
+    policy,
+    events,
+    advance,
+    crash,
+    isRunning: () => running,
+    stored: () => stored,
+    setDestroyFails: (v: boolean) => {
+      destroyFails = v;
+    },
+    delayStopNotices: () => {
+      delayStopNotice = true;
+    },
+    deliverLateNotices: async () => {
+      for (const id of lateNotices.splice(0)) await controller.stopped(id);
+    },
+    setAcquireDelay: (ms: number) => {
+      acquireDelayMs = ms;
+    },
+    holdAcquire: () => {
+      let open!: () => void;
+      acquireGate = new Promise((r) => (open = r));
+      return () => {
+        acquireGate = undefined;
+        open();
+      };
+    },
+    holdHeartbeat: () => {
+      let open!: () => void;
+      heartbeatGate = new Promise((r) => (open = r));
+      return () => {
+        heartbeatGate = undefined;
+        open();
+      };
+    },
+    holdRelease: () => {
+      let open!: () => void;
+      releaseGate = new Promise((r) => (open = r));
+      return () => {
+        releaseGate = undefined;
+        open();
+      };
+    },
+  };
+}
+
+describe("ウェアハウスDOの起動", () => {
+  it("Budget DOの許可を得て、--max-lifetime を付けて起動する", async () => {
+    const h = harness();
+    const r = await h.controller.start("lite");
+    expect(r).toMatchObject({ ok: true, alreadyRunning: false });
+    expect(h.events).toEqual(["start lite --max-lifetime 1170"]);
+    expect(h.isRunning()).toBe(true);
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBeNull();
+  });
+
+  it("動いていれば、もう一度は起動しない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    expect(await h.controller.start("lite")).toMatchObject({ ok: true, alreadyRunning: true });
+    expect(h.events).toEqual(["start lite --max-lifetime 1170"]);
+  });
+
+  it("動いているときに別のサイズでは起動しない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    expect(await h.controller.start("basic")).toMatchObject({ ok: false, reason: "size_mismatch" });
+  });
+
+  it("standard-4 は Budget DOが拒否し、起動しない", async () => {
+    const h = harness();
+    expect(await h.controller.start("standard-4")).toMatchObject({ ok: false, reason: "instance_type_not_allowed" });
+    expect(h.events).toEqual([]);
+  });
+
+  it("Budget DOが拒否したら起動しない", async () => {
+    const h = harness();
+    h.ledger.halted = true;
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "halted" });
+    expect(h.events).toEqual([]);
+  });
+
+  it("Budget DOと通信できなければ起動しない（fail closed）", async () => {
+    const h = harness({
+      budget: {
+        acquire: async () => {
+          throw new Error("Durable Object reset");
+        },
+        heartbeat: async () => ({ continue: true }),
+        release: async () => {},
+      },
+    });
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "ledger_unavailable" });
+    expect(h.events).toEqual([]);
+  });
+
+  it("起動に失敗したら、台帳の稼働を閉じる", async () => {
+    const h = harness({ startFails: true });
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "start_failed" });
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0);
+    expect(h.stored()).toBeUndefined();
+  });
+});
+
+describe("ウェアハウスDOの停止", () => {
+  it("連続稼働の上限（15分）で alarm から destroy() し、台帳に停止を書く", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    await h.advance(14 * 60_000);
+    expect(h.isRunning()).toBe(true);
+    await h.advance(60_000);
+    expect(h.isRunning()).toBe(false);
+    expect(h.events.at(-1)).toBe("destroy");
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + 15 * 60_000);
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("停止スイッチが入ったら、次の報告（60秒以内）で destroy() する", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    h.ledger.halted = true;
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect(h.isRunning()).toBe(false);
+  });
+
+  it("Budget DOと通信できなくなったら、走っている稼働を destroy() する（fail closed）", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    let broken = false;
+    const original = h.policy.heartbeat.bind(h.policy);
+    h.policy.heartbeat = (id, now) => {
+      if (broken) throw new Error("unreachable");
+      return original(id, now);
+    };
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect(h.isRunning()).toBe(true);
+    broken = true;
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect(h.isRunning()).toBe(false);
+  });
+
+  it("終了の通知を取りこぼしても、次の報告で台帳に停止を書く", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    h.crash();
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + HEARTBEAT_SECONDS * 1000);
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("古い稼働の alarm は、新しい稼働を止めない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    await h.controller.stop();
+    await h.advance(60_000);
+    await h.controller.start("lite");
+    // 最初の稼働の上限（T0+15分）が来ても、2回目（T0+1分に開始）はまだ動く
+    await h.advance(14 * 60_000 + 1);
+    expect(h.isRunning()).toBe(true);
+    await h.advance(60_000);
+    expect(h.isRunning()).toBe(false);
+  });
+
+  it("前の稼働の停止の後始末が、release を待つ間に始まった新しい稼働を消さない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const resume = h.holdRelease();
+    h.crash();
+    const cleanup = h.controller.stopped(h.stored()!.id); // onStop。release で止まっている
+    await h.advance(1000);
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    resume();
+    await cleanup;
+    expect(h.stored()?.id).toBe(r.ok ? r.lease.id : "");
+    // 新しい稼働は、引き続き連続稼働の上限で止まる
+    await h.advance(15 * 60_000);
+    expect(h.isRunning()).toBe(false);
+  });
+
+  it("起動の失敗の後始末で destroy() に失敗したら、稼働を残して止め直す", async () => {
+    const h = harness({ launchThenFail: true });
+    h.setDestroyFails(true);
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "start_failed" });
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()).toBeDefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBeNull();
+    // 別のウェアハウスは、まだ同時稼働の上限で拒否される
+    expect(h.policy.acquire("OTHER", "lite", T0)).toMatchObject({ ok: false, reason: "concurrency_limit" });
+    h.setDestroyFails(false);
+    await h.advance(30_000);
+    expect(h.isRunning()).toBe(false);
+    expect(h.stored()).toBeUndefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + 30_000);
+  });
+
+  it("同じウェアハウスへの同時の起動は1つずつ処理し、2つ目は動いている稼働を返す", async () => {
+    const h = harness({ slowStart: true });
+    const [a, b] = await Promise.all([h.controller.start("lite"), h.controller.start("lite")]);
+    expect(a).toMatchObject({ ok: true, alreadyRunning: false });
+    expect(b).toMatchObject({ ok: true, alreadyRunning: true });
+    expect(h.events.filter((e) => e.startsWith("start"))).toHaveLength(1);
+    expect(h.ledger.leases.size).toBe(1);
+    // 保存した稼働は台帳で開いている稼働で、報告で止められない
+    expect(h.ledger.get(h.stored()!.id)?.endedAt).toBeNull();
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect(h.isRunning()).toBe(true);
+  });
+
+  it("古い稼働への報告の応答が、待つ間に始まった新しい稼働を止めない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const old = h.stored()!.id;
+    h.ledger.halted = true; // 古い稼働への応答は「止めよ」になる
+    const resume = h.holdHeartbeat();
+    const pending = h.controller.heartbeat(old);
+    await new Promise((r) => setTimeout(r, 0)); // 報告が Budget DO への RPC で待っている
+    await h.controller.stop();
+    h.ledger.halted = false;
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    h.ledger.halted = true;
+    resume();
+    expect(await pending).toBe(false);
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()?.id).not.toBe(old);
+  });
+
+  it("起動が許可を待つ間に来た停止は、その起動の後に止める", async () => {
+    const h = harness();
+    const resume = h.holdAcquire();
+    const starting = h.controller.start("lite");
+    let stopped = false;
+    const stopping = h.controller.stop().then(() => {
+      stopped = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stopped).toBe(false); // 停止は起動を待つ
+    resume();
+    expect(await starting).toMatchObject({ ok: true });
+    await stopping;
+    expect(h.isRunning()).toBe(false);
+    expect(h.stored()).toBeUndefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
+  });
+
+  it("エンジンの寿命は、許可の時刻から数えた expiresAt までの残り（余裕を引く）にする", async () => {
+    const h = harness();
+    h.setAcquireDelay(10_000);
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    // 20分 − 応答の遅れ10秒 − 余裕30秒
+    expect(h.events).toEqual(["start lite --max-lifetime 1160"]);
+    if (!r.ok) return;
+    // エンジンは台帳の expiresAt より前に終わる
+    expect(T0 + 10_000 + 1160 * 1000).toBeLessThan(r.lease.expiresAt);
+  });
+
+  it("寿命がほとんど残っていない許可では起動せず、台帳の稼働を閉じる", async () => {
+    const h = harness();
+    h.setAcquireDelay(19 * 60_000);
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "start_failed" });
+    expect(h.events).toEqual([]);
+    expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("前の稼働の終了の通知が次の起動の後に届いても、新しい稼働を閉じない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const old = h.stored()!.id;
+    h.delayStopNotices();
+    await h.controller.stop(); // 通知はまだ届かない
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    const fresh = h.stored()!.id;
+    await h.deliverLateNotices();
+    expect(h.ledger.get(old)?.endedAt).not.toBeNull();
+    expect(h.ledger.get(fresh)?.endedAt).toBeNull();
+    expect(h.stored()?.id).toBe(fresh);
+    // 新しい稼働は、引き続き連続稼働の上限で止まる
+    await h.advance(15 * 60_000);
+    expect(h.isRunning()).toBe(false);
+  });
+});

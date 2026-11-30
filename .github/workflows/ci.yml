@@ -1,6 +1,7 @@
 # 段階0の計画01のCI。
 # Cloudflare上の本番測定はCIでは回さない（docs/measurements/README.md）。
-# ネイティブ版の結合テスト（docker compose）は計画03で加えた。wrangler devでの確認は計画06bで加える。
+# ネイティブ版の結合テスト（docker compose）は計画03で加えた。計画06bでContainerのイメージのビルドと大きさの検査を加えた
+# （wrangler dev 上の起動・停止は開発機で確かめる。docs/measurements/06b-local-containers.md）。
 name: CI
 
 on:
@@ -71,3 +72,35 @@ jobs:
         run: pnpm typecheck
       - name: テスト
         run: pnpm test
+
+  container:
+    name: Containerのイメージ（静的リンク・100 MB未満）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: container-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: cargo-zigbuild
+        run: pip install cargo-zigbuild==0.24.1
+      - name: エンジンの静的リンク（x86_64-unknown-linux-musl）
+        run: apps/warehouse/scripts/build-engine.sh
+      - name: イメージのビルドと大きさの検査
+        run: |
+          file apps/warehouse/container/shirokuma-server | grep -q "statically linked"
+          docker build --platform linux/amd64 -t shirokumalh-engine:ci apps/warehouse/container
+          size=$(docker image inspect shirokumalh-engine:ci --format '{{.Size}}')
+          echo "image size: $size bytes"
+          test "$size" -lt 100000000
+          # カタログなしで起動し、生存確認に答え、--max-lifetime で終了コード0で終わる
+          docker run -d --name engine -p 18080:8080 shirokumalh-engine:ci /shirokuma-server --max-lifetime 5
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:18080/healthz && break; sleep 0.5; done
+          code=$(docker wait engine)
+          docker logs engine 2>&1 | tee engine.log
+          test "$code" = 0
+          grep -q "max lifetime reached" engine.log

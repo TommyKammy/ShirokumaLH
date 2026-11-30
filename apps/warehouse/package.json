@@ -1,17 +1,17 @@
 {
-  "name": "@shirokumalh/container-smoke",
+  "name": "@shirokumalh/warehouse",
   "private": true,
   "type": "module",
   "scripts": {
+    "build:engine": "scripts/build-engine.sh",
     "dev": "wrangler dev",
-    "typecheck": "tsc -p ."
-  },
-  "dependencies": {
-    "@cloudflare/containers": "^0.3.7"
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261127.1",
     "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
     "wrangler": "^4.168.0"
   }
 }

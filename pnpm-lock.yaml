@@ -204,6 +204,21 @@ importers:
         specifier: ^4.168.0
         version: 4.168.0(@cloudflare/workers-types@5.20261127.1)(vitest@5.1.2(vite@8.4.0(esbuild@0.28.2)))
 
+  apps/warehouse:
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^5.20261127.1
+        version: 5.20261127.1
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(vite@8.4.0(esbuild@0.28.2))
+      wrangler:
+        specifier: ^4.168.0
+        version: 4.168.0(@cloudflare/workers-types@5.20261127.1)(vitest@5.1.2(vite@8.4.0(esbuild@0.28.2)))
+
   apps/web:
     devDependencies:
       typescript:
@@ -213,26 +228,7 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(vite@8.4.0(esbuild@0.28.2))
 
-  tools/container-smoke:
-    dependencies:
-      '@cloudflare/containers':
-        specifier: ^0.3.7
-        version: 0.3.7
-    devDependencies:
-      '@cloudflare/workers-types':
-        specifier: ^5.20261127.1
-        version: 5.20261127.1
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      wrangler:
-        specifier: ^4.168.0
-        version: 4.168.0(@cloudflare/workers-types@5.20261127.1)(@types/node@18.19.130)
-
 packages:
-
-  '@cloudflare/containers@0.3.7':
-    resolution: {integrity: sha512-DM9dm3FnIBSyiSJ1FLavKwl/lk3oAmTaynCzZQ9pZR0ncRPquSxkxd8Nu2MFILxmDDsPkxKsSNEh9mHHMty4Fw==}
 
   '@cloudflare/kv-asset-handler@0.5.1':
     resolution: {integrity: sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww==}
@@ -1406,8 +1402,6 @@ packages:
 
 snapshots:
 
-  '@cloudflare/containers@0.3.7': {}
-
   '@cloudflare/kv-asset-handler@0.5.1': {}
 
   '@cloudflare/unenv-preset@2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261123.1)':
@@ -2046,10 +2040,10 @@ snapshots:
     dependencies:
       mime-db: 1.52.0
 
-  miniflare@5.20261123.1-beta(@types/node@18.19.130):
+  miniflare@5.20261123.1-beta:
     dependencies:
       '@cspotcode/source-map-support': 0.8.1
-      sharp: 0.35.5(@types/node@18.19.130)
+      sharp: 0.35.5
       undici: 7.30.2
       workerd: 1.20261123.1
       ws: 8.21.0
@@ -2112,7 +2106,7 @@ snapshots:
 
   semver@7.8.6: {}
 
-  sharp@0.35.5(@types/node@18.19.130):
+  sharp@0.35.5:
     dependencies:
       '@img/colour': 1.1.0
       detect-libc: 2.1.2
@@ -2143,7 +2137,6 @@ snapshots:
       '@img/sharp-win32-arm64': 0.35.5
       '@img/sharp-win32-ia32': 0.35.5
       '@img/sharp-win32-x64': 0.35.5
-      '@types/node': 18.19.130
 
   source-map-js@1.2.4: {}
 
@@ -2246,32 +2239,6 @@ snapshots:
       '@cloudflare/workerd-linux-arm64': 1.20261123.1
       '@cloudflare/workerd-windows-64': 1.20261123.1
 
-  wrangler@4.168.0(@cloudflare/workers-types@5.20261127.1)(@types/node@18.19.130):
-    dependencies:
-      '@cloudflare/kv-asset-handler': 0.5.1
-      '@cloudflare/unenv-preset': 2.16.2(unenv@2.0.0-rc.24)(workerd@1.20261123.1)
-      '@cloudflare/workers-utils': 0.57.0(vitest@5.1.2(vite@8.4.0(esbuild@0.28.2)))
-      '@cspotcode/source-map-support': 0.8.1
-      '@types/yargs': 17.0.24
-      cloudflare: 5.2.0
-      devtools-protocol: 0.0.1182435
-      esbuild: 0.28.2
-      miniflare: 5.20261123.1-beta(@types/node@18.19.130)
-      path-to-regexp: 6.3.0
-      undici: 7.30.2
-      unenv: 2.0.0-rc.24
-      workerd: 1.20261123.1
-    optionalDependencies:
-      '@cloudflare/workers-types': 5.20261127.1
-      fsevents: 2.3.3
-    transitivePeerDependencies:
-      - '@types/node'
-      - bufferutil
-      - encoding
-      - kerberos
-      - utf-8-validate
-      - vitest
-
   wrangler@4.168.0(@cloudflare/workers-types@5.20261127.1)(vitest@5.1.2(vite@8.4.0(esbuild@0.28.2))):
     dependencies:
       '@cloudflare/kv-asset-handler': 0.5.1
@@ -2282,7 +2249,7 @@ snapshots:
       cloudflare: 5.2.0
       devtools-protocol: 0.0.1182435
       esbuild: 0.28.2
-      miniflare: 5.20261123.1-beta(@types/node@18.19.130)
+      miniflare: 5.20261123.1-beta
       path-to-regexp: 6.3.0
       undici: 7.30.2
       unenv: 2.0.0-rc.24
