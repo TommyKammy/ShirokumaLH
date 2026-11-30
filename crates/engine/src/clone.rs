@@ -715,7 +715,7 @@ impl Engine {
 
     /// CLONEの応答を失った場合に、複製先を照合する（仕様書 §3.6.3）。物理名のテーブルがあり、そのプロパティに
     /// 今回の子要求の証跡があり、その値が [`CLONE_DONE`]（複製を終えた）で、`expected_uuid` があればテーブルUUIDも
-    /// 一致するときだけ、その版を返す。ファイルの追加・コピーは、作成の時は [`CLONE_PENDING`] にしておき、最後の
+    /// 一致するときだけ、その版を返す。コピーで行のコミットまで済んでいれば、印を `clone` に進めてから返す。ファイルの追加・コピーは、作成の時は [`CLONE_PENDING`] にしておき、最後の
     /// コミットで `clone` にするので、作成だけ済んで止まった場合を確定にしない。
     pub async fn find_cloned(
         &self,
@@ -731,11 +731,37 @@ impl Engine {
         };
         let m = t.metadata();
         let key = evidence.key();
-        if m.properties().get(&key).map(String::as_str) != Some(CLONE_DONE) {
-            return Ok(None);
-        }
         if expected_uuid.is_some_and(|u| u != m.uuid().to_string()) {
             return Ok(None);
+        }
+        match m.properties().get(&key).map(String::as_str) {
+            Some(CLONE_DONE) => {}
+            // コピーは、行を書くコミット（証跡を持つスナップショット）と、印を `clone` にするコミットが分かれる。
+            // 行のコミットまで済んで止まった（またはその応答を失った）なら、行は書き終えているので、印を進めて
+            // 確定にする。ファイルの追加は印を同じコミットで進めるので、ここに来ない。
+            Some(CLONE_PENDING)
+                if m.current_snapshot()
+                    .is_some_and(|s| s.summary().additional_properties.contains_key(&key)) =>
+            {
+                let resp = self
+                    .rest()
+                    .commit(
+                        namespace,
+                        table,
+                        json!([{ "type": "assert-table-uuid", "uuid": m.uuid() }]),
+                        json!([mark_done(&evidence)]),
+                        None,
+                    )
+                    .await?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(catalog_error("mark the copy done", resp.status, &resp.body));
+                }
+                let t = self.load(namespace, table).await?;
+                return Ok(Some(
+                    crate::pinned::PinnedTable::pin(t, None, None)?.version(),
+                ));
+            }
+            _ => return Ok(None),
         }
         Ok(Some(
             crate::pinned::PinnedTable::pin(t, None, None)?.version(),

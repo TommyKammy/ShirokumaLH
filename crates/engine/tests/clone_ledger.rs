@@ -725,3 +725,57 @@ async fn evidence_cleanup_of_a_clone_covers_every_table() {
         assert_eq!(pending(), i + 1 < req.tables.len(), "after table {i}");
     }
 }
+
+/// コピーで、行を書くコミットまで済んで印を進める前に止まった（または行のコミットの応答を失った）場合も、
+/// 照合で、証跡を持つスナップショットを確かめて印を進め、確定にする。
+#[tokio::test]
+async fn a_copy_stopped_after_its_rows_is_completed_by_reconciliation() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    let e = ev(fresh_id(), 0);
+    let name = table_name(ObjectId(fresh_id()));
+    env.engine.ensure_namespace(&env.target_ns).await.unwrap();
+    let resp = env
+        .engine
+        .rest()
+        .create_table(
+            &env.target_ns,
+            &serde_json::json!({
+                "name": name,
+                "schema": { "type": "struct", "schema-id": 0, "fields": [
+                    { "id": 1, "name": "ID", "required": false, "type": "long" }]},
+                "properties": { e.key(): shirokuma_engine::clone::CLONE_PENDING },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    // 行を書くコミット（証跡つき）だけを済ませる。
+    env.engine
+        .execute(
+            "INSERT INTO CLONE.S.DST SELECT * FROM CLONE.S.SRC",
+            &[
+                Binding::table("CLONE.S.SRC", &env.source_ns, &env.sources[0]),
+                Binding::table("CLONE.S.DST", &env.target_ns, &name),
+            ],
+            Some(e),
+        )
+        .await
+        .unwrap();
+    let v = env
+        .engine
+        .find_cloned(&env.target_ns, &name, e, None)
+        .await
+        .unwrap();
+    assert!(v.is_some());
+    let t = env.engine.load(&env.target_ns, &name).await.unwrap();
+    assert_eq!(
+        t.metadata().properties().get(&e.key()).map(String::as_str),
+        Some(shirokuma_engine::clone::CLONE_DONE)
+    );
+    assert_eq!(
+        env.ids(&env.target_ns, &name).await,
+        env.ids(&env.source_ns, &env.sources[0]).await
+    );
+}

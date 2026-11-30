@@ -863,6 +863,8 @@ fn an_operation_without_children_can_wait_for_publication() {
     );
     l.publish(id, now).unwrap();
     assert_eq!(l.operation(id).unwrap().state, OperationState::Committed);
+    // テーブルを作らないので、証跡の掃除を待たない。
+    assert!(!l.operation(id).unwrap().needs_evidence_cleanup());
     // 子要求を持つ操作には使えない。
     let id2 = v7(T0_MS, 2);
     let epoch2 = two_table_create(&mut l, id2, now);

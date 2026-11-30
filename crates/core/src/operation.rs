@@ -1038,6 +1038,8 @@ impl Ledger {
         }
         op.state = OperationState::PublishPending;
         op.updated_at = now;
+        // テーブルを作らないので、消す証跡もない（掃除を待たずに、保持の期間が過ぎれば記録を消せる）。
+        op.evidence_cleaned = true;
         Ok(op.state)
     }
 
