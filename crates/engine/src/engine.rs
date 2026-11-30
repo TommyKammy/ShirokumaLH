@@ -1415,9 +1415,9 @@ fn parse_one(sql: &str) -> Result<DFStatement> {
 ///
 /// `(Q) AS x (k1, k2)` → `(SELECT "n1" AS "k1", "n2" AS "k2" FROM (Q') AS "__shirokuma_cols") AS x`
 ///
-/// 内側の問い合わせ `Q` の選択項目の別名は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING` が参照して
-/// いるかもしれない）。別名のない選択項目にだけ、誰も参照しない新しい別名（`__shirokuma_c<i>`）を付け、
-/// 外側から名前で選べるようにする。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
+/// 内側の問い合わせ `Q` の出力の名前は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING`、集合演算の
+/// `ORDER BY` が参照しているかもしれない）。別名のない列への参照には、その列名を別名として付け（名前は
+/// 変わらない）、式など名前を参照できない項目にだけ、既存の名前と重ならない新しい別名を付ける。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
 /// 書き換える（それ以外はそのまま）。集合演算では、出力の列名を決める最初の枝に付ける。
 struct ColumnAliases;
 
@@ -1443,12 +1443,44 @@ impl ColumnAliases {
         if select.projection.len() != names.len() {
             return None;
         }
+        // 各選択項目の出力の名前。明示の別名はそのまま。列への参照は、その列名を別名として付ける（暗黙の名前と
+        // 同じなので、内側の `ORDER BY` などの参照を変えない）。それ以外（式）と、同じ名前の列の2つ目以降には、
+        // 既存の出力の名前と重ならない新しい別名を付ける（暗黙の名前は文字列から参照されない）。
+        use datafusion::sql::sqlparser::ast::Expr;
+        let implicit = |item: &SelectItem| -> Option<Ident> {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(i.clone()),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts.last().cloned(),
+                _ => None,
+            }
+        };
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item
+                && !taken.insert(alias.value.clone())
+            {
+                // 明示の別名が重なっている: 外側から区別できないので書き換えない。
+                return None;
+            }
+        }
         let mut outputs: Vec<Ident> = Vec::with_capacity(names.len());
+        let mut used: std::collections::HashSet<String> = taken.clone();
         for (i, item) in select.projection.iter_mut().enumerate() {
+            let name = implicit(item);
             match item {
                 SelectItem::ExprWithAlias { alias, .. } => outputs.push(alias.clone()),
                 SelectItem::UnnamedExpr(expr) => {
-                    let alias = Ident::with_quote('"', format!("__shirokuma_c{i}"));
+                    let alias = match name {
+                        Some(n) if used.insert(n.value.clone()) => n,
+                        _ => {
+                            let mut fresh = format!("__shirokuma_c{i}");
+                            while !used.insert(fresh.clone()) {
+                                fresh.push('_');
+                            }
+                            Ident::with_quote('"', fresh)
+                        }
+                    };
                     outputs.push(alias.clone());
                     *item = SelectItem::ExprWithAlias {
                         expr: expr.clone(),

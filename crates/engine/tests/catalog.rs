@@ -777,4 +777,17 @@ async fn column_alias_lists_keep_upper_case_names() {
         .await;
     assert_eq!(ints(&r.batches, 0), vec![1]);
     assert_eq!(ints(&r.batches, 1), vec![11]);
+    // 集合演算の ORDER BY が、別名のない列の暗黙の名前を参照していても、その名前は変わらない。
+    let r = f
+        .run(
+            r#"SELECT "k" FROM (SELECT "a" FROM (SELECT 2 AS "a") AS "t" UNION ALL SELECT 1 AS "a" ORDER BY "a" LIMIT 1) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    // 新しく付ける別名は、既存の出力の名前と重ならない。
+    let r = f
+        .run(r#"SELECT "k", "l" FROM (SELECT 1, 2 AS "__shirokuma_c0") AS "x" ("k", "l")"#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    assert_eq!(ints(&r.batches, 1), vec![2]);
 }
