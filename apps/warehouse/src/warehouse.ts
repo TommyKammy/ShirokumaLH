@@ -9,6 +9,7 @@ import { isInstanceType, type InstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
 import { WarehouseController, type Callback, type StoredLease } from "./controller";
 import type { Env } from "./env";
+import { addSchedule, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "./schedules";
 
 const ENGINE_PORT = 8080;
 /** wrangler.jsonc の containers[].images のキー。 */
@@ -20,12 +21,6 @@ const PORT_READY_TIMEOUT_MS = 30_000;
 const LEASE_KEY = "lease";
 const NAME_KEY = "name";
 const SCHEDULES_KEY = "schedules";
-
-interface ScheduleEntry {
-  at: number;
-  callback: Callback;
-  leaseId: string;
-}
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
@@ -132,27 +127,25 @@ export class Warehouse extends DurableObject<Env> {
 
   // ---- alarm（連続稼働の上限と、Budget DOへの報告） ----
 
-  private async schedule(delaySeconds: number, callback: Callback, leaseId: string): Promise<void> {
-    const list = (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [];
-    list.push({ at: Date.now() + delaySeconds * 1000, callback, leaseId });
-    await this.ctx.storage.put(SCHEDULES_KEY, list);
-    await this.ctx.storage.setAlarm(Math.min(...list.map((s) => s.at)));
+  private readonly schedules: ScheduleStore = {
+    list: async () => (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [],
+    save: (list) => this.ctx.storage.put(SCHEDULES_KEY, list),
+    setAlarm: (at) => this.ctx.storage.setAlarm(at),
+  };
+
+  private schedule(delaySeconds: number, callback: Callback, leaseId: string): Promise<void> {
+    return addSchedule(this.schedules, { at: Date.now() + delaySeconds * 1000, callback, leaseId });
   }
 
   override async alarm(): Promise<void> {
-    const now = Date.now();
-    const list = (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [];
-    const due = list.filter((s) => s.at <= now);
-    const later = list.filter((s) => s.at > now);
-    await this.ctx.storage.put(SCHEDULES_KEY, later);
     const c = this.controller(await this.name());
-    for (const s of due) {
-      const stopped = await c[s.callback](s.leaseId);
-      if (stopped) console.log(`warehouse: ${s.callback} stopped lease ${s.leaseId}`);
-    }
-    // 実行中に予定が足されていることがあるので、読み直す。
-    const rest = (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [];
-    if (rest.length > 0) await this.ctx.storage.setAlarm(Math.min(...rest.map((s) => s.at)));
+    await runDueSchedules(
+      this.schedules,
+      async (s) => {
+        if (await c[s.callback](s.leaseId)) console.log(`warehouse: ${s.callback} stopped lease ${s.leaseId}`);
+      },
+      Date.now,
+    );
   }
 
   // ---- HTTP ----
