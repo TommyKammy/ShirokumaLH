@@ -4,7 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "containers": [
-    { "class_name": "SmokeContainer", "image": "./Dockerfile", "max_instances": 1 }
+    { "class_name": "SmokeContainer", "image": "./Dockerfile", "instance_type": "lite", "max_instances": 1 }
   ],
   "durable_objects": {
     "bindings": [{ "name": "SMOKE", "class_name": "SmokeContainer" }]
