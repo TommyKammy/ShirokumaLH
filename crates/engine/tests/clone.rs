@@ -1,0 +1,394 @@
+//! CLONEの3つの方式（段階0の計画06a、仕様書 §7.2）。Lakekeeper＋SeaweedFS に対する結合テスト。
+//!
+//! 複製元は、削除ファイル（等値削除）・スキーマ進化（列の削除と追加）・パーティション仕様の変更を含む。
+//! 各方式で、元と複製先の結果が一致し、それぞれを独立に更新でき、元を回収した後も複製先を読めることを確かめる。
+//!
+//! `SHIROKUMA_CATALOG_URI` が設定されていなければ、何もせずに終わる。
+//!
+//! ```bash
+//! deploy/native/up.sh
+//! source deploy/native/env.sh
+//! cargo test -p shirokuma-engine --test clone -- --nocapture
+//! ```
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::util::display::array_value_to_string;
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::spec::{DataFileFormat, Literal, PartitionKey, Struct};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use serde_json::json;
+use shirokuma_core::id::{ObjectId, OperationId};
+use shirokuma_engine::clone::{CloneMethod, CloneRequest};
+use shirokuma_engine::physical::{namespace_name, table_name};
+use shirokuma_engine::{Binding, ColumnSpec, Engine, EngineConfig, Evidence};
+
+fn config() -> Option<EngineConfig> {
+    if std::env::var("SHIROKUMA_CATALOG_URI").is_err() {
+        eprintln!("SHIROKUMA_CATALOG_URI is not set; skipping clone tests");
+        return None;
+    }
+    Some(EngineConfig::from_env().unwrap())
+}
+
+fn fresh_id() -> u128 {
+    uuid::Uuid::now_v7().as_u128()
+}
+
+fn evidence() -> Evidence {
+    Evidence {
+        operation: OperationId(fresh_id()),
+        child: 0,
+    }
+}
+
+type Row = Vec<String>;
+
+/// 表の全行（ID・REGION・SCOREを文字列にして並べ替えたもの）。
+async fn rows(engine: &Engine, ns: &str, table: &str) -> Vec<Row> {
+    let r = engine
+        .execute(
+            "SELECT ID, REGION, SCORE FROM DB.S.T",
+            &[Binding::table("DB.S.T", ns, table)],
+            None,
+        )
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    for b in &r.batches {
+        for i in 0..b.num_rows() {
+            out.push(
+                (0..b.num_columns())
+                    .map(|c| {
+                        let col = b.column(c);
+                        if col.is_null(i) {
+                            "NULL".to_string()
+                        } else {
+                            array_value_to_string(col, i).unwrap()
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out.sort();
+    out
+}
+
+fn row(id: i64, region: &str, score: Option<i64>) -> Row {
+    vec![
+        id.to_string(),
+        region.to_string(),
+        score
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "NULL".into()),
+    ]
+}
+
+/// 現在のスキーマ（ID・REGION・SCORE）と既定の仕様で、1つの地域の行をデータファイルに書いて追加する。
+/// 既定の仕様が分割していれば、REGIONの値をパーティションの値にする。
+async fn append(engine: &Engine, ns: &str, table: &str, region: &str, ids: &[i64]) -> i64 {
+    let t = engine.load(ns, table).await.unwrap();
+    let tm = t.metadata();
+    let schema = tm.current_schema().clone();
+    let spec = tm.default_partition_spec().as_ref().clone();
+    let key = (!spec.is_unpartitioned()).then(|| {
+        PartitionKey::new(
+            spec.clone(),
+            schema.clone(),
+            Struct::from_iter([Some(Literal::string(region))]),
+        )
+    });
+    let ev = evidence();
+    let parquet = ParquetWriterBuilder::new(Default::default(), schema.clone());
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        parquet,
+        t.file_io().clone(),
+        DefaultLocationGenerator::new(tm).unwrap(),
+        DefaultFileNameGenerator::new(
+            format!("{:032x}-data", ev.operation.0),
+            None,
+            DataFileFormat::Parquet,
+        ),
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling)
+        .build(key)
+        .await
+        .unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let n = ids.len();
+    let cols: Vec<ArrayRef> = arrow
+        .fields()
+        .iter()
+        .map(|f| -> ArrayRef {
+            match f.name().as_str() {
+                "ID" => Arc::new(Int64Array::from(ids.to_vec())),
+                "REGION" => Arc::new(StringArray::from(vec![region; n])),
+                "SCORE" => Arc::new(Int64Array::from(
+                    ids.iter().map(|i| i * 10).collect::<Vec<_>>(),
+                )),
+                other => panic!("unexpected column {other}"),
+            }
+        })
+        .collect();
+    writer
+        .write(RecordBatch::try_new(arrow, cols).unwrap())
+        .await
+        .unwrap();
+    let files = writer.close().await.unwrap();
+    let spec_id = spec.spec_id();
+    engine
+        .append_data_files(
+            ns,
+            table,
+            files.into_iter().map(|f| (spec_id, f)).collect(),
+            ev,
+        )
+        .await
+        .unwrap()
+}
+
+struct Source {
+    engine: Engine,
+    ns: String,
+    table: String,
+}
+
+/// 削除ファイル・スキーマ進化・パーティション仕様の変更を含む複製元を作る。
+///
+/// 1. (ID, NAME, REGION) で作り、3行を入れる（順序番号1）
+/// 2. ID=2 の等値削除（順序番号2）
+/// 3. ID=2 をもう一度入れる（順序番号3。2の削除より新しいので見える）
+/// 4. NAME を消し、SCORE を足す（列IDに欠番ができる）
+/// 5. REGION で分割する仕様に変え、分割した行を足す
+async fn source() -> Option<Source> {
+    let cfg = config()?;
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let cols: Vec<ColumnSpec> = [("ID", "BIGINT"), ("NAME", "VARCHAR"), ("REGION", "VARCHAR")]
+        .iter()
+        .map(|(n, t)| ColumnSpec {
+            name: n.to_string(),
+            logical_type: t.to_string(),
+            nullable: true,
+        })
+        .collect();
+    engine
+        .create_table(&ns, &table, &cols, evidence())
+        .await
+        .unwrap();
+    let b = [Binding::table("DB.S.T", &ns, &table)];
+    engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (1, 'a', 'east'), (2, 'b', 'west'), (3, 'c', 'east')",
+            &b,
+            Some(evidence()),
+        )
+        .await
+        .unwrap();
+    engine
+        .commit_equality_deletes(
+            &ns,
+            &table,
+            "ID",
+            Arc::new(Int64Array::from(vec![2])),
+            evidence(),
+        )
+        .await
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (2, 'b2', 'west')",
+            &b,
+            Some(evidence()),
+        )
+        .await
+        .unwrap();
+
+    let t = engine.load(&ns, &table).await.unwrap();
+    let resp = engine
+        .rest()
+        .commit(
+            &ns,
+            &table,
+            json!([
+                { "type": "assert-table-uuid", "uuid": t.metadata().uuid() },
+                { "type": "assert-current-schema-id", "current-schema-id": 0 },
+                { "type": "assert-default-spec-id", "default-spec-id": 0 },
+            ]),
+            json!([
+                { "action": "add-schema", "last-column-id": 4, "schema": {
+                    "type": "struct", "schema-id": 1, "fields": [
+                        { "id": 1, "name": "ID", "required": false, "type": "long" },
+                        { "id": 3, "name": "REGION", "required": false, "type": "string" },
+                        { "id": 4, "name": "SCORE", "required": false, "type": "long" },
+                    ]}},
+                { "action": "set-current-schema", "schema-id": -1 },
+                { "action": "add-spec", "spec": { "spec-id": 1, "fields": [
+                    { "source-id": 3, "field-id": 1000, "name": "REGION", "transform": "identity" },
+                ]}},
+                { "action": "set-default-spec", "spec-id": -1 },
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    append(&engine, &ns, &table, "east", &[4]).await;
+    Some(Source { engine, ns, table })
+}
+
+async fn check_method(method: CloneMethod) {
+    let Some(src) = source().await else {
+        return;
+    };
+    let e = &src.engine;
+    let expected = vec![
+        row(1, "east", None),
+        row(2, "west", None),
+        row(3, "east", None),
+        row(4, "east", Some(40)),
+    ];
+    assert_eq!(rows(e, &src.ns, &src.table).await, expected, "source");
+
+    let target_ns = namespace_name(ObjectId(fresh_id()));
+    let target = table_name(ObjectId(fresh_id()));
+    let ev = evidence();
+    e.clone_table(&CloneRequest {
+        source_namespace: src.ns.clone(),
+        source_table: src.table.clone(),
+        snapshot_id: None,
+        target_namespace: target_ns.clone(),
+        target_table: target.clone(),
+        method,
+        evidence: ev,
+    })
+    .await
+    .unwrap();
+
+    // 元と複製先の結果が一致する（削除済みの行が復活せず、後から入れ直した行は消えない）。
+    assert_eq!(
+        rows(e, &target_ns, &target).await,
+        expected,
+        "{method:?} clone"
+    );
+
+    // 複製先は新しいテーブルUUIDを持ち、証跡は今回の子要求のものだけ。
+    let s = e.load(&src.ns, &src.table).await.unwrap();
+    let c = e.load(&target_ns, &target).await.unwrap();
+    assert_ne!(s.metadata().uuid(), c.metadata().uuid());
+    let marks: Vec<&String> = c
+        .metadata()
+        .properties()
+        .keys()
+        .filter(|k| k.starts_with("shirokuma."))
+        .collect();
+    assert_eq!(marks, vec![&ev.key()], "{method:?} properties");
+
+    // 独立に更新できる。
+    append(e, &src.ns, &src.table, "west", &[5]).await;
+    append(e, &target_ns, &target, "east", &[6]).await;
+    let mut src_expected = expected.clone();
+    src_expected.push(row(5, "west", Some(50)));
+    src_expected.sort();
+    let mut clone_expected = expected.clone();
+    clone_expected.push(row(6, "east", Some(60)));
+    clone_expected.sort();
+    assert_eq!(rows(e, &src.ns, &src.table).await, src_expected);
+    assert_eq!(rows(e, &target_ns, &target).await, clone_expected);
+
+    // 元を回収しても、複製先を読める。共有するファイルは残り、元だけのファイルは消える。
+    let report = e
+        .collect_table(&src.ns, &src.table, &[(target_ns.clone(), target.clone())])
+        .await
+        .unwrap();
+    assert!(report.deleted > 0, "{method:?}: {report:?}");
+    if method == CloneMethod::Copy {
+        assert_eq!(report.shared, 0, "{method:?}: {report:?}");
+    } else {
+        assert!(report.shared > 0, "{method:?}: {report:?}");
+    }
+    assert!(e.load(&src.ns, &src.table).await.is_err());
+    let fresh = Engine::connect(&config().unwrap()).await.unwrap();
+    assert_eq!(
+        rows(&fresh, &target_ns, &target).await,
+        clone_expected,
+        "{method:?} after collecting the source"
+    );
+    // 回収の後も、複製先を更新できる。
+    append(&fresh, &target_ns, &target, "west", &[7]).await;
+    assert_eq!(rows(&fresh, &target_ns, &target).await.len(), 6);
+}
+
+#[tokio::test]
+async fn clone_by_register_table() {
+    check_method(CloneMethod::Register).await;
+}
+
+#[tokio::test]
+async fn clone_by_adding_files() {
+    check_method(CloneMethod::AddFiles).await;
+}
+
+#[tokio::test]
+async fn clone_by_copying_rows() {
+    check_method(CloneMethod::Copy).await;
+}
+
+/// ファイルを追加する方式で順序番号を揃えると、削除済みの行が復活するか、入れ直した行が消える。
+/// 複製元の順序番号を残していることを、マニフェストで確かめる。
+#[tokio::test]
+async fn adding_files_keeps_the_source_sequence_numbers() {
+    let Some(src) = source().await else {
+        return;
+    };
+    let e = &src.engine;
+    let target_ns = namespace_name(ObjectId(fresh_id()));
+    let target = table_name(ObjectId(fresh_id()));
+    e.clone_table(&CloneRequest {
+        source_namespace: src.ns.clone(),
+        source_table: src.table.clone(),
+        snapshot_id: None,
+        target_namespace: target_ns.clone(),
+        target_table: target.clone(),
+        method: CloneMethod::AddFiles,
+        evidence: evidence(),
+    })
+    .await
+    .unwrap();
+    async fn seqs(e: &Engine, ns: &str, t: &str) -> Vec<(String, i64)> {
+        let t = e.load(ns, t).await.unwrap();
+        let snap = t.metadata().current_snapshot().unwrap().clone();
+        let mut out = Vec::new();
+        for mf in t
+            .manifest_list_reader(&snap)
+            .load()
+            .await
+            .unwrap()
+            .entries()
+        {
+            for en in t.manifest_reader().read(mf).await.unwrap().entries() {
+                if en.is_alive() {
+                    out.push((
+                        en.data_file().file_path().to_string(),
+                        en.sequence_number().unwrap(),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    assert_eq!(
+        seqs(e, &src.ns, &src.table).await,
+        seqs(e, &target_ns, &target).await
+    );
+}

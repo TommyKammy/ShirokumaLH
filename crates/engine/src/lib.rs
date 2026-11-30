@@ -10,8 +10,11 @@
 //!
 //! - [`snapshot`](mod@snapshot)・[`dml`](mod@dml): Copy-on-WriteのDMLと書き込み後の検査（計画05a）
 //! - [`operations`](mod@operations): 操作の台帳を通した書き込みと、結果が分からなくなったときの復旧（計画05a）
+//!
+//! - [`clone`](mod@clone): テーブルのCLONEの3方式と、共有するファイルの回収（計画06a）
 
 pub mod barrier;
+pub mod clone;
 pub mod context;
 pub mod dml;
 pub mod engine;
