@@ -12,6 +12,7 @@
 //! - [`operations`](mod@operations): 操作の台帳を通した書き込みと、結果が分からなくなったときの復旧（計画05a）、台帳を通したCLONE（計画06a）
 //!
 //! - [`clone`](mod@clone): テーブルのCLONEの3方式と、共有するファイルの回収（計画06a）
+//! - [`load`](mod@load): Parquetファイルの一括の取り込み（計画06c）
 
 pub mod barrier;
 pub mod clone;
@@ -20,6 +21,7 @@ pub mod dml;
 pub mod engine;
 pub mod error;
 pub mod explain;
+pub mod load;
 pub mod numeric;
 pub mod operations;
 pub mod physical;

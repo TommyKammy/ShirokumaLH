@@ -72,7 +72,7 @@ pub async fn explain(
     inner_sql: &str,
     analyze: bool,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let df = ctx.sql(inner_sql).await?;
+    let df = ctx.sql(&crate::engine::rewrite_sql(inner_sql)?).await?;
     let lines = if analyze {
         let plan = df.create_physical_plan().await?;
         collect(Arc::clone(&plan), ctx.task_ctx()).await?;

@@ -730,3 +730,32 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
     );
     assert!(r.pinned.iter().all(|(_, v)| v.snapshot_id.is_some()));
 }
+
+/// 導出表とCTEの列の別名（`AS x (a, b)`）で、大文字の列名を参照できる（DataFusion 54 は列の別名を当てるときに
+/// 内側の列名を小文字にしてしまうので、エンジンが選択項目の別名に書き換える。TPC-HのQ13の形）。
+#[tokio::test]
+async fn column_alias_lists_keep_upper_case_names() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("NAME", "VARCHAR")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1, 'a'), (2, 'b'), (2, 'c')")
+        .await;
+    let r = f
+        .run(
+            r#"SELECT "K", "N" FROM (SELECT "ID", count(*) FROM DB.S.T GROUP BY "ID") AS "X" ("K", "N") ORDER BY "K""#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+    assert_eq!(ints(&r.batches, 1), vec![1, 2]);
+    let r = f
+        .run(r#"WITH "C" ("K") AS (SELECT "ID" FROM DB.S.T) SELECT "K" FROM "C" ORDER BY "K""#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2, 2]);
+    // 集合演算でも、最初の枝の選択項目に別名を付ける。
+    let r = f
+        .run(
+            r#"SELECT "K" FROM (SELECT "ID" FROM DB.S.T UNION ALL SELECT "ID" FROM DB.S.T) AS "X" ("K") ORDER BY "K""#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 1, 2, 2, 2, 2]);
+}
