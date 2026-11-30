@@ -67,7 +67,12 @@ impl Engine {
             t.file_io().clone(),
             DefaultLocationGenerator::new(tm)?,
             DefaultFileNameGenerator::new(
-                format!("{}-load", crate::snapshot::operation_tag(&evidence)),
+                // 取り込みごとに新しい名前にする（同じ操作IDの再送や子要求で、既存のファイルを上書きしない）。
+                format!(
+                    "{}-load-{}",
+                    crate::snapshot::operation_tag(&evidence),
+                    uuid::Uuid::now_v7()
+                ),
                 None,
                 DataFileFormat::Parquet,
             ),

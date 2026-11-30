@@ -1417,7 +1417,8 @@ fn parse_one(sql: &str) -> Result<DFStatement> {
 ///
 /// 内側の問い合わせ `Q` の出力の名前は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING`、集合演算の
 /// `ORDER BY` が参照しているかもしれない）。別名のない列への参照には、その列名を別名として付け（名前は
-/// 変わらない）、式など名前を参照できない項目にだけ、既存の名前と重ならない新しい別名を付ける。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
+/// 変わらない）、式など名前を参照できない項目にだけ、どの名前とも重ならない新しい別名（乱数入り）を付ける。
+/// 名前で列を揃える集合演算（`UNION BY NAME`）は、揃え方が変わるので書き換えない。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
 /// 書き換える（それ以外はそのまま）。集合演算では、出力の列名を決める最初の枝に付ける。
 struct ColumnAliases;
 
@@ -1437,6 +1438,28 @@ impl ColumnAliases {
                 SetExpr::Query(q) => first_select(&mut q.body),
                 _ => None,
             }
+        }
+        /// 名前で列を揃える集合演算（`UNION BY NAME`）を含むか。最初の枝の名前を変えると揃え方が変わるので、
+        /// 書き換えない。
+        fn by_name(body: &SetExpr) -> bool {
+            use datafusion::sql::sqlparser::ast::SetQuantifier as Q;
+            match body {
+                SetExpr::SetOperation {
+                    left,
+                    right,
+                    set_quantifier,
+                    ..
+                } => {
+                    matches!(set_quantifier, Q::ByName | Q::AllByName | Q::DistinctByName)
+                        || by_name(left)
+                        || by_name(right)
+                }
+                SetExpr::Query(q) => by_name(&q.body),
+                _ => false,
+            }
+        }
+        if by_name(&query.body) {
+            return None;
         }
         let mut inner = query.clone();
         let select = first_select(&mut inner.body)?;
@@ -1474,7 +1497,10 @@ impl ColumnAliases {
                     let alias = match name {
                         Some(n) if used.insert(n.value.clone()) => n,
                         _ => {
-                            let mut fresh = format!("__shirokuma_c{i}");
+                            // 問い合わせの中で参照されるどの名前（選択していない入力の列を含む）とも重ならないように、
+                            // 書き換えごとの乱数を入れる。
+                            let mut fresh =
+                                format!("__shirokuma_c{i}_{}", uuid::Uuid::now_v7().simple());
                             while !used.insert(fresh.clone()) {
                                 fresh.push('_');
                             }

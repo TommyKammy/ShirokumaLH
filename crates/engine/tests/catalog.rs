@@ -790,4 +790,19 @@ async fn column_alias_lists_keep_upper_case_names() {
         .await;
     assert_eq!(ints(&r.batches, 0), vec![1]);
     assert_eq!(ints(&r.batches, 1), vec![2]);
+    // 選択していない入力の列で並べ替えても、新しい別名がその列を隠さない。
+    let r = f
+        .run(
+            r#"SELECT "k" FROM (SELECT -"a" FROM (SELECT 1 AS "a", 1 AS "__shirokuma_c0" UNION ALL SELECT 2, 2) AS "t" ORDER BY "__shirokuma_c0" LIMIT 1) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![-1]);
+    // 名前で揃える集合演算は書き換えない（最初の枝だけ名前を変えると、揃え方が変わる）。両方の枝の行が
+    // 同じ列にそろって返る。
+    let r = f
+        .run(
+            r#"SELECT count("k") FROM (SELECT "ID" AS "a" FROM DB.S.T UNION ALL BY NAME SELECT "ID" AS "a" FROM DB.S.T) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![6]);
 }
