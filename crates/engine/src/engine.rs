@@ -384,7 +384,6 @@ impl Engine {
         };
         run_statement(
             stmt,
-            sql,
             &resolved,
             target_name.as_deref(),
             target.as_ref(),
@@ -592,7 +591,6 @@ impl Engine {
         };
         match run_statement(
             stmt,
-            sql,
             &resolved,
             target_name.as_deref(),
             target.as_ref(),
@@ -1385,14 +1383,195 @@ impl Resolved {
     }
 }
 
+/// 計画に渡す前の書き換え（[`ColumnAliases`]）を済ませたSQL。ビューの定義など、文字列のまま計画する箇所で使う。
+pub(crate) fn rewrite_sql(sql: &str) -> Result<String> {
+    Ok(match parse_one(sql)? {
+        DFStatement::Statement(s) => s.to_string(),
+        other => other.to_string(),
+    })
+}
+
 fn parse_one(sql: &str) -> Result<DFStatement> {
     let mut statements = DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})?;
     if statements.len() != 1 {
         return Err(EngineError::syntax("exactly one statement is expected"));
     }
-    statements
+    let mut stmt = statements
         .pop_front()
-        .ok_or_else(|| EngineError::syntax("exactly one statement is expected"))
+        .ok_or_else(|| EngineError::syntax("exactly one statement is expected"))?;
+    if let DFStatement::Statement(s) = &mut stmt {
+        use datafusion::sql::sqlparser::ast::VisitMut;
+        let _ = s.visit(&mut ColumnAliases);
+    }
+    Ok(stmt)
+}
+
+/// 導出表とCTEの列の別名（`(SELECT ...) AS x (a, b)`、`WITH x (a, b) AS (...)`）を、外側の選択項目の別名に
+/// 移す。
+///
+/// DataFusion 54は、列の別名を当てるときに内側の列名を文字列から作り直し、識別子の正規化（小文字化）を
+/// かけてしまう（`enable_ident_normalization = false` でも）。大文字の列名（引用符で囲んだ識別子）が
+/// 見つからなくなるので、計画の前に、同じ意味の形に書き換える:
+///
+/// `(Q) AS x (k1, k2)` → `(SELECT "n1" AS "k1", "n2" AS "k2" FROM (Q') AS "__shirokuma_cols") AS x`
+///
+/// 内側の問い合わせ `Q` の出力の名前は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING`、集合演算の
+/// `ORDER BY` が参照しているかもしれない）。別名のない列への参照には、その列名を別名として付け（名前は
+/// 変わらない）、式など名前を参照できない項目にだけ、どの名前とも重ならない新しい別名（乱数入り）を付ける。
+/// 名前で列を揃える集合演算（`UNION BY NAME`）は、揃え方が変わるので書き換えない。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
+/// 書き換える（それ以外はそのまま）。集合演算では、出力の列名を決める最初の枝に付ける。
+struct ColumnAliases;
+
+impl ColumnAliases {
+    /// 問い合わせを、出力の列に順に `names` の名前を付ける問い合わせで包む。包めなければ `None`。
+    fn wrap(
+        query: &datafusion::sql::sqlparser::ast::Query,
+        names: &[datafusion::sql::sqlparser::ast::Ident],
+    ) -> Option<datafusion::sql::sqlparser::ast::Query> {
+        use datafusion::sql::sqlparser::ast::{Ident, SelectItem, SetExpr, Statement};
+        fn first_select(
+            body: &mut SetExpr,
+        ) -> Option<&mut datafusion::sql::sqlparser::ast::Select> {
+            match body {
+                SetExpr::Select(s) => Some(s),
+                SetExpr::SetOperation { left, .. } => first_select(left),
+                SetExpr::Query(q) => first_select(&mut q.body),
+                _ => None,
+            }
+        }
+        /// 名前で列を揃える集合演算（`UNION BY NAME`）を含むか。最初の枝の名前を変えると揃え方が変わるので、
+        /// 書き換えない。
+        fn by_name(body: &SetExpr) -> bool {
+            use datafusion::sql::sqlparser::ast::SetQuantifier as Q;
+            match body {
+                SetExpr::SetOperation {
+                    left,
+                    right,
+                    set_quantifier,
+                    ..
+                } => {
+                    matches!(set_quantifier, Q::ByName | Q::AllByName | Q::DistinctByName)
+                        || by_name(left)
+                        || by_name(right)
+                }
+                SetExpr::Query(q) => by_name(&q.body),
+                _ => false,
+            }
+        }
+        if by_name(&query.body) {
+            return None;
+        }
+        let mut inner = query.clone();
+        let select = first_select(&mut inner.body)?;
+        if select.projection.len() != names.len() {
+            return None;
+        }
+        // 各選択項目の出力の名前。明示の別名はそのまま。列への参照は、その列名を別名として付ける（暗黙の名前と
+        // 同じなので、内側の `ORDER BY` などの参照を変えない）。それ以外（式）と、同じ名前の列の2つ目以降には、
+        // 既存の出力の名前と重ならない新しい別名を付ける（暗黙の名前は文字列から参照されない）。
+        use datafusion::sql::sqlparser::ast::Expr;
+        let implicit = |item: &SelectItem| -> Option<Ident> {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(i.clone()),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts.last().cloned(),
+                _ => None,
+            }
+        };
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item
+                && !taken.insert(alias.value.clone())
+            {
+                // 明示の別名が重なっている: 外側から区別できないので書き換えない。
+                return None;
+            }
+        }
+        let mut outputs: Vec<Ident> = Vec::with_capacity(names.len());
+        let mut used: std::collections::HashSet<String> = taken.clone();
+        for (i, item) in select.projection.iter_mut().enumerate() {
+            let name = implicit(item);
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => outputs.push(alias.clone()),
+                SelectItem::UnnamedExpr(expr) => {
+                    let alias = match name {
+                        Some(n) if used.insert(n.value.clone()) => n,
+                        _ => {
+                            // 問い合わせの中で参照されるどの名前（選択していない入力の列を含む）とも重ならないように、
+                            // 書き換えごとの乱数を入れる。
+                            let mut fresh =
+                                format!("__shirokuma_c{i}_{}", uuid::Uuid::now_v7().simple());
+                            while !used.insert(fresh.clone()) {
+                                fresh.push('_');
+                            }
+                            Ident::with_quote('"', fresh)
+                        }
+                    };
+                    outputs.push(alias.clone());
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias,
+                    };
+                }
+                _ => return None,
+            }
+        }
+        let projection = outputs
+            .iter()
+            .zip(names)
+            .map(|(from, to)| format!("{from} AS {to}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {projection} FROM ({inner}) AS \"__shirokuma_cols\"");
+        let mut parsed = DFParser::parse_sql_with_dialect(&sql, &SnowflakeDialect {}).ok()?;
+        match parsed.pop_front()? {
+            DFStatement::Statement(s) => match *s {
+                Statement::Query(q) => Some(*q),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl datafusion::sql::sqlparser::ast::VisitorMut for ColumnAliases {
+    type Break = ();
+
+    fn pre_visit_query(
+        &mut self,
+        q: &mut datafusion::sql::sqlparser::ast::Query,
+    ) -> std::ops::ControlFlow<()> {
+        if let Some(with) = &mut q.with {
+            for cte in &mut with.cte_tables {
+                if cte.alias.columns.is_empty() {
+                    continue;
+                }
+                let names: Vec<_> = cte.alias.columns.iter().map(|c| c.name.clone()).collect();
+                if let Some(wrapped) = Self::wrap(&cte.query, &names) {
+                    *cte.query = wrapped;
+                    cte.alias.columns.clear();
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> std::ops::ControlFlow<()> {
+        if let TableFactor::Derived {
+            subquery,
+            alias: Some(alias),
+            ..
+        } = t
+            && !alias.columns.is_empty()
+        {
+            let names: Vec<_> = alias.columns.iter().map(|c| c.name.clone()).collect();
+            if let Some(wrapped) = Self::wrap(subquery, &names) {
+                **subquery = wrapped;
+                alias.columns.clear();
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 /// 名前の各部分の値（引用符を外したもの）を `.` でつないだもの。保護の判定と書き込みで同じ関数を使う。
@@ -1516,7 +1695,6 @@ fn quote_ident(s: &str) -> String {
 /// 文を実行するか、書き込みをコミットの直前まで進める。
 async fn run_statement(
     stmt: DFStatement,
-    sql: &str,
     resolved: &Resolved,
     target_name: Option<&str>,
     target: Option<&WriteTarget>,
@@ -1530,10 +1708,11 @@ async fn run_statement(
     let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));
     match stmt {
         DFStatement::Statement(s) => match *s {
-            Statement::Query(_) => {
+            Statement::Query(q) => {
                 let ctx = resolved.session().await?;
+                // 書き換えた文（`parse_one` の列の別名の書き換え）から計画する。
                 // 結果のスキーマは実行する物理プランから取る（解析規則で型が変わるため、解析前の論理プランでは古い）。
-                let df = ctx.sql(sql).await?;
+                let df = ctx.sql(&q.to_string()).await?;
                 let plan = df.create_physical_plan().await?;
                 let schema: SchemaRef = plan.schema();
                 let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;

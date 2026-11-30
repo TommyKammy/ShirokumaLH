@@ -356,7 +356,10 @@ fn view_inner(
             },
         )
         .await?;
-        let mut plan = dctx.state().create_logical_plan(&v.sql).await?;
+        let mut plan = dctx
+            .state()
+            .create_logical_plan(&crate::engine::rewrite_sql(&v.sql)?)
+            .await?;
         if v.secure {
             // 利用者の条件をビューの内側へ押し下げさせない（ビュー自身の条件の推測を防ぐ）。
             plan = Barrier::wrap(plan, BarrierKind::SecureView, v.name.clone(), v.visible);

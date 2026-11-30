@@ -125,6 +125,33 @@ impl ControlPlane {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// テーブルのIcebergの物理名（namespace、テーブル名）。大量のデータを直接入れる道具（TPC-Hの取り込みなど）が使う。
+    /// 名前は引用符なしの識別子として解釈する（大文字にする）。
+    pub fn physical_table(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(String, String)>, EngineError> {
+        let parse = |s: &str| Ident::parse(s, false).map_err(core_err);
+        let (database, schema, table) = (parse(database)?, parse(schema)?, parse(table)?);
+        let catalog = self.catalog();
+        let Some(db) = catalog.lookup(ObjectKind::Database, None, &database) else {
+            return Ok(None);
+        };
+        let Some(sc) = catalog.lookup(ObjectKind::Schema, Some(db), &schema) else {
+            return Ok(None);
+        };
+        Ok(catalog
+            .lookup(ObjectKind::Table, Some(sc), &table)
+            .map(|t| {
+                (
+                    shirokuma_sql::control::physical_namespace(db),
+                    shirokuma_sql::control::physical_table(t),
+                )
+            }))
+    }
+
     /// 利用者の名前でセッションを作る（開発用）。
     pub fn open_session(&self, user: &str) -> Result<String, EngineError> {
         let user = Ident::parse(user, false).map_err(core_err)?;

@@ -730,3 +730,79 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
     );
     assert!(r.pinned.iter().all(|(_, v)| v.snapshot_id.is_some()));
 }
+
+/// 導出表とCTEの列の別名（`AS x (a, b)`）で、大文字の列名を参照できる（DataFusion 54 は列の別名を当てるときに
+/// 内側の列名を小文字にしてしまうので、エンジンが選択項目の別名に書き換える。TPC-HのQ13の形）。
+#[tokio::test]
+async fn column_alias_lists_keep_upper_case_names() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("NAME", "VARCHAR")]).await else {
+        return;
+    };
+    f.run("INSERT INTO DB.S.T VALUES (1, 'a'), (2, 'b'), (2, 'c')")
+        .await;
+    let r = f
+        .run(
+            r#"SELECT "K", "N" FROM (SELECT "ID", count(*) FROM DB.S.T GROUP BY "ID") AS "X" ("K", "N") ORDER BY "K""#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2]);
+    assert_eq!(ints(&r.batches, 1), vec![1, 2]);
+    let r = f
+        .run(r#"WITH "C" ("K") AS (SELECT "ID" FROM DB.S.T) SELECT "K" FROM "C" ORDER BY "K""#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 2, 2]);
+    // 集合演算でも、最初の枝の選択項目に別名を付ける。
+    let r = f
+        .run(
+            r#"SELECT "K" FROM (SELECT "ID" FROM DB.S.T UNION ALL SELECT "ID" FROM DB.S.T) AS "X" ("K") ORDER BY "K""#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1, 1, 2, 2, 2, 2]);
+    // 内側の ORDER BY・GROUP BY・HAVING が参照する別名は、そのまま残る。
+    let r = f
+        .run(
+            r#"SELECT "K" FROM (SELECT "ID" AS "A" FROM DB.S.T GROUP BY "A" HAVING "A" > 1 ORDER BY "A") AS "X" ("K")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![2]);
+    let r = f
+        .run(r#"SELECT "k" FROM (SELECT 1 AS "a" ORDER BY "a") AS "x" ("k")"#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    // 同じ名前の列を2つ選んでも、別々の名前を付けられる。
+    let r = f
+        .run(
+            r#"SELECT "P", "Q" FROM (SELECT "ID", "ID" + 10 FROM DB.S.T WHERE "ID" = 1) AS "X" ("P", "Q")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    assert_eq!(ints(&r.batches, 1), vec![11]);
+    // 集合演算の ORDER BY が、別名のない列の暗黙の名前を参照していても、その名前は変わらない。
+    let r = f
+        .run(
+            r#"SELECT "k" FROM (SELECT "a" FROM (SELECT 2 AS "a") AS "t" UNION ALL SELECT 1 AS "a" ORDER BY "a" LIMIT 1) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    // 新しく付ける別名は、既存の出力の名前と重ならない。
+    let r = f
+        .run(r#"SELECT "k", "l" FROM (SELECT 1, 2 AS "__shirokuma_c0") AS "x" ("k", "l")"#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    assert_eq!(ints(&r.batches, 1), vec![2]);
+    // 選択していない入力の列で並べ替えても、新しい別名がその列を隠さない。
+    let r = f
+        .run(
+            r#"SELECT "k" FROM (SELECT -"a" FROM (SELECT 1 AS "a", 1 AS "__shirokuma_c0" UNION ALL SELECT 2, 2) AS "t" ORDER BY "__shirokuma_c0" LIMIT 1) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![-1]);
+    // 名前で揃える集合演算は書き換えない（最初の枝だけ名前を変えると、揃え方が変わる）。両方の枝の行が
+    // 同じ列にそろって返る。
+    let r = f
+        .run(
+            r#"SELECT count("k") FROM (SELECT "ID" AS "a" FROM DB.S.T UNION ALL BY NAME SELECT "ID" AS "a" FROM DB.S.T) AS "x" ("k")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![6]);
+}
