@@ -164,6 +164,9 @@ pub struct Child {
     pub key_expires_at: Option<Timestamp>,
     pub state: ChildState,
     pub committed: Option<CommittedVersion>,
+    /// 確定した対象のテーブルから、この子要求の証跡を消し終えたか（§3.6.3の掃除。複数のテーブルを作る操作で、
+    /// テーブルごとに記録する）。
+    pub evidence_cleaned: bool,
 }
 
 /// 子要求の作成に渡す内容。
@@ -549,6 +552,7 @@ impl Ledger {
             key_expires_at: None,
             state: ChildState::Unsent,
             committed: None,
+            evidence_cleaned: false,
         });
         if result.is_some() {
             op.result = result;
@@ -908,7 +912,16 @@ impl Ledger {
     pub fn may_reclaim(&self, table_uuid: Option<&str>, path: &str, now: Timestamp) -> bool {
         for op in self.operations.values() {
             let decided = op.state.is_decided();
-            if !decided && table_uuid.is_some() && op.target_table.as_deref() == table_uuid {
+            // 決着していない操作が確定させた（または対象にしている）テーブルは、どの子要求のものでも回収しない
+            // （複数のテーブルを作る操作では、`target_table` は最初のテーブルだけを指す）。
+            if !decided
+                && table_uuid.is_some()
+                && (op.target_table.as_deref() == table_uuid
+                    || op
+                        .children
+                        .iter()
+                        .any(|c| c.committed.as_ref().map(|v| v.table_uuid.as_str()) == table_uuid))
+            {
                 return false;
             }
             if let Some(lease) = &op.lease {
@@ -978,6 +991,54 @@ impl Ledger {
             !(expired && !listed && !op.needs_evidence_cleanup())
         });
         before - self.operations.len()
+    }
+
+    /// 1つのテーブルから操作の証跡を消し終えたことを記録する。操作が確定させたすべてのテーブルで消し終えたら、
+    /// 操作の掃除を終えたことにする（複数のテーブルを作る操作で、最初のテーブルだけで終えたことにしない）。
+    pub fn mark_table_evidence_cleaned(&mut self, id: OperationId, table_uuid: &str) {
+        let Some(op) = self.operations.get_mut(&id) else {
+            return;
+        };
+        for c in op.children.iter_mut() {
+            if c.committed
+                .as_ref()
+                .is_some_and(|v| v.table_uuid == table_uuid)
+            {
+                c.evidence_cleaned = true;
+            }
+        }
+        let committed: Vec<&Child> = op
+            .children
+            .iter()
+            .filter(|c| c.committed.is_some())
+            .collect();
+        let all = if committed.is_empty() {
+            op.target_table.as_deref() == Some(table_uuid)
+        } else {
+            committed.iter().all(|c| c.evidence_cleaned)
+        };
+        if all {
+            op.evidence_cleaned = true;
+        }
+    }
+
+    /// 子要求を持たない操作（空のデータベース・スキーマのCLONE）を公開待ちにする。送るものがないので、
+    /// 公開の時点の再認可だけで決着させる。
+    pub fn ready_without_children(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        now: Timestamp,
+    ) -> Result<OperationState> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running || !op.children.is_empty() {
+            return Err(invalid_state(
+                "Only a running operation without child requests can be published directly.",
+            ));
+        }
+        op.state = OperationState::PublishPending;
+        op.updated_at = now;
+        Ok(op.state)
     }
 
     /// 証跡の掃除を終えた操作を記録する（その後は、保持の期間が過ぎれば終端の記録を消してよい）。

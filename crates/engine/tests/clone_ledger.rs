@@ -480,3 +480,248 @@ async fn a_table_with_another_uuid_is_not_taken_as_the_registration() {
     assert_eq!(e.code, ErrorCode::OperationOutcomeUnknown, "{e:?}");
     assert_eq!(env.states(req.id).1, vec![ChildState::Unknown]);
 }
+
+/// 空のデータベース・スキーマのCLONE（テーブルが0個）も、公開の時点の再認可を通って公開される。
+#[tokio::test]
+async fn an_empty_clone_is_published() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    let mut req = env.request(CloneMethod::Register);
+    req.tables.clear();
+    let r = env
+        .worker(Faults::default())
+        .clone_tables(&req)
+        .await
+        .unwrap();
+    assert_eq!(r.state, OperationState::Committed);
+    // 再認可に失敗すれば、空でも公開しない。
+    let mut req = env.request(CloneMethod::Register);
+    req.tables.clear();
+    env.gate.set(false);
+    assert!(
+        env.worker(Faults::default())
+            .clone_tables(&req)
+            .await
+            .is_err()
+    );
+    assert_eq!(env.states(req.id).0, OperationState::EndedUnpublished);
+}
+
+/// 存在しない時点を指定すると、何も送らずに終端のエラー（Time Travel）になり、結果不明にならない。
+#[tokio::test]
+async fn a_missing_snapshot_fails_before_anything_is_sent() {
+    for method in [
+        CloneMethod::Register,
+        CloneMethod::AddFiles,
+        CloneMethod::Copy,
+    ] {
+        let Some(env) = Env::new().await else {
+            return;
+        };
+        let mut req = env.request(method);
+        req.snapshot_id = Some(42);
+        let e = env
+            .worker(Faults::default())
+            .clone_tables(&req)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.code,
+            ErrorCode::TimeTravelDataNotAvailable,
+            "{method:?}: {e:?}"
+        );
+        let (state, children) = env.states(req.id);
+        assert_eq!(state, OperationState::Failed, "{method:?}");
+        assert!(
+            children.iter().all(|c| *c == ChildState::Cancelled),
+            "{method:?}: {children:?}"
+        );
+    }
+}
+
+/// 送信した可能性のある子要求が残っている間の再送は、世代を進めない（元の担当の応答で決着できるように）。
+#[tokio::test]
+async fn a_retry_keeps_the_epoch_while_a_child_may_have_been_sent() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    let req = env.request(CloneMethod::Copy);
+    let faults = Faults::default();
+    faults.arm(FaultPoint::AfterClaim);
+    assert!(env.worker(faults).clone_tables(&req).await.is_err());
+    let epoch = env.store.read(|l| l.operation(req.id).unwrap().epoch);
+    let e = env
+        .worker(Faults::default())
+        .clone_tables(&req)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::OperationOutcomeUnknown, "{e:?}");
+    assert_eq!(
+        env.store.read(|l| l.operation(req.id).unwrap().epoch),
+        epoch
+    );
+    assert_eq!(
+        env.states(req.id).1,
+        vec![
+            ChildState::Unknown,
+            ChildState::Cancelled,
+            ChildState::Cancelled
+        ]
+    );
+}
+
+/// 応答を失った後の照合は、複製を終えた印（証跡の値 `clone`）で確定する。0行のコピー（スナップショットが
+/// できない）と、スナップショットのない複製元のファイルの追加も、照合で確定できる。
+#[tokio::test]
+async fn lost_responses_of_empty_copies_and_add_files_are_reconciled() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    // 1つ目: 全行を等値削除した表（スナップショットはあるが0行）。
+    env.engine
+        .commit_equality_deletes(
+            &env.source_ns,
+            &env.sources[0],
+            "ID",
+            Arc::new(datafusion::arrow::array::Int64Array::from(vec![1, 2])),
+            ev(fresh_id(), 0),
+        )
+        .await
+        .unwrap();
+    // 2つ目: スナップショットのない表（列を足してスキーマを進化させる）。
+    let empty = table_name(ObjectId(fresh_id()));
+    env.engine
+        .create_table(
+            &env.source_ns,
+            &empty,
+            &[ColumnSpec {
+                name: "ID".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            }],
+            ev(fresh_id(), 0),
+        )
+        .await
+        .unwrap();
+    let t = env.engine.load(&env.source_ns, &empty).await.unwrap();
+    let resp = env
+        .engine
+        .rest()
+        .commit(
+            &env.source_ns,
+            &empty,
+            serde_json::json!([{ "type": "assert-table-uuid", "uuid": t.metadata().uuid() }]),
+            serde_json::json!([
+                { "action": "add-schema", "last-column-id": 2, "schema": {
+                    "type": "struct", "schema-id": 1, "fields": [
+                        { "id": 1, "name": "ID", "required": false, "type": "long" },
+                        { "id": 2, "name": "SCORE", "required": false, "type": "long" },
+                    ]}},
+                { "action": "set-current-schema", "schema-id": -1 },
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+
+    for (method, source) in [
+        (CloneMethod::Copy, env.sources[0].clone()),
+        (CloneMethod::AddFiles, empty.clone()),
+    ] {
+        let mut req = env.request(method);
+        req.tables.truncate(1);
+        req.tables[0].source_table = source;
+        let faults = Faults::default();
+        faults.arm(FaultPoint::AfterSend);
+        let e = env.worker(faults).clone_tables(&req).await.unwrap_err();
+        assert!(is_injected_stop(&e), "{method:?}: {e:?}");
+        let r = env
+            .worker(Faults::default())
+            .clone_tables(&req)
+            .await
+            .unwrap();
+        assert_eq!(r.state, OperationState::Committed, "{method:?}");
+        let c = env
+            .engine
+            .load(&env.target_ns, &req.tables[0].physical_name)
+            .await
+            .unwrap();
+        if method == CloneMethod::AddFiles {
+            let names: Vec<String> = c
+                .metadata()
+                .current_schema()
+                .as_struct()
+                .fields()
+                .iter()
+                .map(|f| f.name.clone())
+                .collect();
+            assert_eq!(names, vec!["ID", "SCORE"]);
+        }
+    }
+}
+
+/// 作成だけ済んだ（複製を終えていない）テーブルは、証跡があっても照合で確定にしない。
+#[tokio::test]
+async fn a_pending_clone_is_not_taken_as_done() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    let e = ev(fresh_id(), 0);
+    let name = table_name(ObjectId(fresh_id()));
+    env.engine.ensure_namespace(&env.target_ns).await.unwrap();
+    let resp = env
+        .engine
+        .rest()
+        .create_table(
+            &env.target_ns,
+            &serde_json::json!({
+                "name": name,
+                "schema": { "type": "struct", "schema-id": 0, "fields": [
+                    { "id": 1, "name": "ID", "required": false, "type": "long" }]},
+                "properties": { e.key(): shirokuma_engine::clone::CLONE_PENDING },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert!(
+        env.engine
+            .find_cloned(&env.target_ns, &name, e, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// 複数のテーブルを作ったCLONEの証跡の掃除は、すべてのテーブルで消し終えるまで完了にしない。
+#[tokio::test]
+async fn evidence_cleanup_of_a_clone_covers_every_table() {
+    let Some(env) = Env::new().await else {
+        return;
+    };
+    let req = env.request(CloneMethod::Register);
+    env.worker(Faults::default())
+        .clone_tables(&req)
+        .await
+        .unwrap();
+    let pending = || {
+        env.store
+            .read(|l| l.operation(req.id).unwrap().needs_evidence_cleanup())
+    };
+    assert!(pending());
+    for (i, item) in req.tables.iter().enumerate() {
+        env.worker(Faults::default())
+            .cleanup_evidence(&env.target_ns, &item.physical_name)
+            .await
+            .unwrap();
+        let (_, keys) = env
+            .engine
+            .evidence_keys(&env.target_ns, &item.physical_name)
+            .await
+            .unwrap();
+        assert!(keys.iter().all(|k| k.operation != req.id));
+        assert_eq!(pending(), i + 1 < req.tables.len(), "after table {i}");
+    }
+}

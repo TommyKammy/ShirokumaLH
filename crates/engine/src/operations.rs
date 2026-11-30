@@ -1261,18 +1261,24 @@ impl Coordinator {
         let (uuid, present) = self.engine.evidence_keys(namespace, table).await?;
         let present: std::collections::BTreeSet<OperationId> =
             present.iter().map(|e| e.operation).collect();
+        // 複数のテーブルを作る操作（CLONE）は、確定させたテーブルごとに記録し、すべてで消し終えたら完了にする。
         let done: Vec<OperationId> = self.store.read(|l| {
             l.operations()
                 .filter(|o| {
                     o.needs_evidence_cleanup()
-                        && o.target_table.as_deref() == Some(uuid.as_str())
+                        && (o.target_table.as_deref() == Some(uuid.as_str())
+                            || o.children.iter().any(|c| {
+                                c.committed.as_ref().is_some_and(|v| v.table_uuid == uuid)
+                            }))
                         && !present.contains(&o.id)
                 })
                 .map(|o| o.id)
                 .collect()
         });
         self.store.update(|l| {
-            l.mark_evidence_cleaned(&done);
+            for id in &done {
+                l.mark_table_evidence_cleaned(*id, &uuid);
+            }
             Ok(())
         })?;
         Ok(removed.len())

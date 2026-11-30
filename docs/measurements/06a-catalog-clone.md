@@ -72,9 +72,17 @@
 | 同じ物理名・同じ証跡でも、記録したUUIDと違うテーブルは自分の登録とみなさない | 合格（結果不明のまま止まる）。UUIDの照合を外すと、このテストが失敗することも確かめた | `a_table_with_another_uuid_is_not_taken_as_the_registration` |
 | カタログの保守の前後で、未照合の証跡（スナップショットと `shirokuma.op.*`）が残る | 合格（保守として、証跡の掃除を結果不明の前後で実行）。Lakekeeperは自動の保守をしない。Basin Catalogの自動の保守（compaction、snapshot expiration）は【本番】で無効にできることを確かめる | `a_mix_of_committed_unknown_and_unsent_is_not_published` |
 
+| 空のデータベース・スキーマのCLONE（テーブル0個）も、再認可を通れば公開される | 合格 | `an_empty_clone_is_published` |
+| 存在しない時点の指定は、何も送らずに `TIME_TRAVEL_DATA_NOT_AVAILABLE` で不成立（結果不明にしない） | 合格（3方式） | `a_missing_snapshot_fails_before_anything_is_sent` |
+| 送信した可能性のある子要求が残っている間の再送は、世代を進めず、残りの未送信を取り消して結果不明にする | 合格 | `a_retry_keeps_the_epoch_while_a_child_may_have_been_sent` |
+| 0行のコピー（スナップショットができない）と、スナップショットのない複製元のファイルの追加も、応答を失った後に照合で確定する | 合格 | `lost_responses_of_empty_copies_and_add_files_are_reconciled` |
+| 作成だけ済んだテーブルは、証跡があっても確定にしない | 合格 | `a_pending_clone_is_not_taken_as_done` |
+| 複数のテーブルを作ったCLONEの証跡の掃除は、すべてのテーブルで消し終えるまで完了にしない | 合格 | `evidence_cleanup_of_a_clone_covers_every_table` |
+
 補足:
 
-- ファイルの追加とコピーは、作成の後にコミットが続く。応答を失った子要求は、証跡を持つスナップショットまであるときだけ確定にし、作成だけ済んだテーブルを確定にしない（`Engine::find_cloned`）。
+- **複製を終えた印は証跡の値で表す。** registerTableは、登録するメタデータに最初から `clone` を入れる。ファイルの追加とコピーは、作成の時に `clone-pending` にしておき、最後のコミット（ファイルの追加のコミット、スキーマの積み直しのコミット、行を書いた後のプロパティのコミット）で `clone` にする。応答を失った子要求は、値が `clone` のときだけ確定にする（`Engine::find_cloned`）。
+- **台帳（core）の変更:** 決着していない操作が確定させたテーブルは、どの子要求のものでも回収しない（`may_reclaim`）。証跡の掃除は子要求ごとに記録し、すべてのテーブルで終えたら操作の掃除を完了にする（`mark_table_evidence_cleaned`）。子要求のない操作を公開待ちにする `ready_without_children` を加えた。
 - 台帳の公開済みの版の組（`PublishedVersion`）は1つのテーブル分しか持てないので、データベースのCLONEでは公開の版の組を記録していない。制御プレーン（Account DO。計画07）で、作った各テーブルを公開するときに記録する。
 - 障害の注入に「n回目で止める」（`Faults::arm_nth`）を加えた。特定の子要求で止めるため。
 - `/v1/config` の `idempotency-key-lifetime`（Lakekeeper: `PT30M`）は採取した。冪等キーの再送で返る応答の種類は、計画05bで採取する。

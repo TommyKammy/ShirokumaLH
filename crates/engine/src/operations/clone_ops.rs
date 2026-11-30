@@ -56,8 +56,6 @@ struct CloneBody {
     metadata_location: Option<String>,
     /// registerTableの方式で、そのメタデータファイルに入れた新しいテーブルUUID。
     table_uuid: Option<String>,
-    /// 複製元にスナップショットがあったか（ファイルの追加・コピーの完了の照合に使う）。
-    source_has_snapshot: bool,
 }
 
 fn method_name(m: CloneMethod) -> &'static str {
@@ -118,6 +116,19 @@ impl Coordinator {
                 Ok(t) => t,
                 Err(e) => return self.fail_clone(req, epoch, e),
             };
+            // 指定した時点がなければ、送る前に終端のエラーにする（送った後の失敗を結果不明にしない）。
+            if let Some(snapshot) = req.snapshot_id
+                && source.metadata().snapshot_by_id(snapshot).is_none()
+            {
+                return self.fail_clone(
+                    req,
+                    epoch,
+                    EngineError::new(
+                        ErrorCode::TimeTravelDataNotAvailable,
+                        format!("snapshot {snapshot} is not available in the source table"),
+                    ),
+                );
+            }
             let mut body = CloneBody {
                 method: method_name(req.method).into(),
                 source_namespace: req.source_namespace.clone(),
@@ -125,8 +136,6 @@ impl Coordinator {
                 snapshot_id: req.snapshot_id,
                 metadata_location: None,
                 table_uuid: None,
-                source_has_snapshot: req.snapshot_id.is_some()
-                    || source.metadata().current_snapshot().is_some(),
             };
             if req.method == CloneMethod::Register {
                 // 登録するメタデータファイルを先に書き、その場所とUUIDを台帳に記録してから送る。
@@ -276,7 +285,13 @@ impl Coordinator {
             }
         }
         let now = self.now();
-        self.store.update(|l| l.settle(id, now))?;
+        if req.tables.is_empty() {
+            // 空のデータベース・スキーマのCLONE: 送るものがないので、公開の時点の再認可だけで決着させる。
+            self.store
+                .update(|l| l.ready_without_children(id, epoch, now))?;
+        } else {
+            self.store.update(|l| l.settle(id, now))?;
+        }
         self.faults.hit(FaultPoint::AfterRecord)?;
         self.publish_if_pending(id)
     }
@@ -329,14 +344,12 @@ impl Coordinator {
         child: u32,
         body: &CloneBody,
     ) -> Result<Option<crate::pinned::PinnedVersion>> {
-        let register = req.method == CloneMethod::Register;
         self.engine
             .find_cloned(
                 &req.target_namespace,
                 &item.physical_name,
                 Self::evidence(req.id, child),
                 body.table_uuid.as_deref(),
-                !register && body.source_has_snapshot,
             )
             .await
     }
@@ -393,6 +406,25 @@ impl Coordinator {
             .store
             .read(|l| l.operation(id).cloned())
             .ok_or_else(|| EngineError::internal("the operation disappeared"))?;
+        if op.state == OperationState::Running && op.has_unsettled_children() {
+            // 送信した可能性のある子要求が残っている: 世代を進めずに、残りの未送信を取り消して結果不明にする
+            // （元の担当がまだ応答を待っているかもしれない。その担当の確定や拒否の応答で決着できるように）。
+            let now = self.now();
+            let epoch = op.epoch;
+            let unsent: Vec<u32> = op
+                .children
+                .iter()
+                .filter(|c| c.state == ChildState::Unsent)
+                .map(|c| c.id)
+                .collect();
+            self.store.update(|l| {
+                for c in &unsent {
+                    l.cancel_child(id, epoch, *c, now)?;
+                }
+                l.settle(id, now).map(|_| ())
+            })?;
+            return self.finish(id);
+        }
         if op.state == OperationState::Running {
             let now = self.now();
             let epoch = self.store.update(|l| l.take_over(id, now))?;
