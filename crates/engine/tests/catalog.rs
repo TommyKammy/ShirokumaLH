@@ -758,4 +758,23 @@ async fn column_alias_lists_keep_upper_case_names() {
         )
         .await;
     assert_eq!(ints(&r.batches, 0), vec![1, 1, 2, 2, 2, 2]);
+    // 内側の ORDER BY・GROUP BY・HAVING が参照する別名は、そのまま残る。
+    let r = f
+        .run(
+            r#"SELECT "K" FROM (SELECT "ID" AS "A" FROM DB.S.T GROUP BY "A" HAVING "A" > 1 ORDER BY "A") AS "X" ("K")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![2]);
+    let r = f
+        .run(r#"SELECT "k" FROM (SELECT 1 AS "a" ORDER BY "a") AS "x" ("k")"#)
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    // 同じ名前の列を2つ選んでも、別々の名前を付けられる。
+    let r = f
+        .run(
+            r#"SELECT "P", "Q" FROM (SELECT "ID", "ID" + 10 FROM DB.S.T WHERE "ID" = 1) AS "X" ("P", "Q")"#,
+        )
+        .await;
+    assert_eq!(ints(&r.batches, 0), vec![1]);
+    assert_eq!(ints(&r.batches, 1), vec![11]);
 }

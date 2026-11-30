@@ -47,7 +47,7 @@
 
 ## 分かったこと
 
-- **DataFusion 54は、導出表とCTEの列の別名（`(SELECT ...) AS x (a, b)`）で、内側の列名を小文字にしてしまう。** 列の別名を当てるときに、内側の列を名前の文字列から作り直し、識別子の正規化をかける（エンジンは `enable_ident_normalization = false` にしているが、この経路には効かない）。ShirokumaLHは識別子を大文字にして引用符で囲んで渡すので、`No field named c_custkey` で失敗した（Q13）。エンジンで、計画の前に、列の別名を中の問い合わせの選択項目の別名に移す書き換えを入れた（`ColumnAliases`。選択項目の数が同じで、ワイルドカードがないときだけ）。問い合わせ・ビューの定義・`EXPLAIN` を、書き換えた文から計画する。回帰のテスト: `crates/engine/tests/catalog.rs` の `column_alias_lists_keep_upper_case_names`。
+- **DataFusion 54は、導出表とCTEの列の別名（`(SELECT ...) AS x (a, b)`）で、内側の列名を小文字にしてしまう。** 列の別名を当てるときに、内側の列を名前の文字列から作り直し、識別子の正規化をかける（エンジンは `enable_ident_normalization = false` にしているが、この経路には効かない）。ShirokumaLHは識別子を大文字にして引用符で囲んで渡すので、`No field named c_custkey` で失敗した（Q13）。エンジンで、計画の前に、列の別名の付いた導出表・CTEを外側の `SELECT` で包み、外側の選択項目の別名で名前を付け直す書き換えを入れた（`ColumnAliases`。選択項目の数が同じで、ワイルドカードがないときだけ）。内側の選択項目の別名は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING` が参照していても壊さない）。別名のない選択項目にだけ、誰も参照しない新しい別名を付ける。問い合わせ・ビューの定義・`EXPLAIN` を、書き換えた文から計画する。回帰のテスト: `crates/engine/tests/catalog.rs` の `column_alias_lists_keep_upper_case_names`。
 - 残りの21本は、最初から通った。DuckDBのTPC-Hのクエリ（置換のパラメータを埋めたもの）を、そのまま使える（`CAST('1998-09-02' AS date)`、`substring(x FROM 1 FOR 2)`、`EXTRACT`、`EXISTS`、相関副問い合わせ、CTE）。
 
 ## 本番（06c）に向けて

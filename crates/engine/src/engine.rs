@@ -1406,22 +1406,28 @@ fn parse_one(sql: &str) -> Result<DFStatement> {
     Ok(stmt)
 }
 
-/// 導出表とCTEの列の別名（`(SELECT ...) AS x (a, b)`、`WITH x (a, b) AS (...)`）を、中の問い合わせの
-/// 選択項目の別名に移す。
+/// 導出表とCTEの列の別名（`(SELECT ...) AS x (a, b)`、`WITH x (a, b) AS (...)`）を、外側の選択項目の別名に
+/// 移す。
 ///
 /// DataFusion 54は、列の別名を当てるときに内側の列名を文字列から作り直し、識別子の正規化（小文字化）を
 /// かけてしまう（`enable_ident_normalization = false` でも）。大文字の列名（引用符で囲んだ識別子）が
-/// 見つからなくなるので、計画の前に、同じ意味の形（選択項目の別名）に書き換える。選択項目の数が列の別名の数と
-/// 同じで、ワイルドカードを含まないときだけ書き換える（それ以外はそのまま）。
+/// 見つからなくなるので、計画の前に、同じ意味の形に書き換える:
+///
+/// `(Q) AS x (k1, k2)` → `(SELECT "n1" AS "k1", "n2" AS "k2" FROM (Q') AS "__shirokuma_cols") AS x`
+///
+/// 内側の問い合わせ `Q` の選択項目の別名は変えない（内側の `ORDER BY`・`GROUP BY`・`HAVING` が参照して
+/// いるかもしれない）。別名のない選択項目にだけ、誰も参照しない新しい別名（`__shirokuma_c<i>`）を付け、
+/// 外側から名前で選べるようにする。選択項目の数が列の別名の数と同じで、ワイルドカードを含まないときだけ
+/// 書き換える（それ以外はそのまま）。集合演算では、出力の列名を決める最初の枝に付ける。
 struct ColumnAliases;
 
 impl ColumnAliases {
-    /// 問い合わせの出力の列に、順に別名を付ける。付けられたら `true`。
-    fn rename(
-        query: &mut datafusion::sql::sqlparser::ast::Query,
+    /// 問い合わせを、出力の列に順に `names` の名前を付ける問い合わせで包む。包めなければ `None`。
+    fn wrap(
+        query: &datafusion::sql::sqlparser::ast::Query,
         names: &[datafusion::sql::sqlparser::ast::Ident],
-    ) -> bool {
-        use datafusion::sql::sqlparser::ast::{SelectItem, SetExpr};
+    ) -> Option<datafusion::sql::sqlparser::ast::Query> {
+        use datafusion::sql::sqlparser::ast::{Ident, SelectItem, SetExpr, Statement};
         fn first_select(
             body: &mut SetExpr,
         ) -> Option<&mut datafusion::sql::sqlparser::ast::Select> {
@@ -1432,33 +1438,41 @@ impl ColumnAliases {
                 _ => None,
             }
         }
-        let Some(select) = first_select(&mut query.body) else {
-            return false;
-        };
-        if select.projection.len() != names.len()
-            || !select.projection.iter().all(|p| {
-                matches!(
-                    p,
-                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
-                )
-            })
-        {
-            return false;
+        let mut inner = query.clone();
+        let select = first_select(&mut inner.body)?;
+        if select.projection.len() != names.len() {
+            return None;
         }
-        for (item, name) in select.projection.iter_mut().zip(names) {
-            let expr = match std::mem::replace(item, SelectItem::Wildcard(Default::default())) {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-                other => {
-                    *item = other;
-                    return false;
+        let mut outputs: Vec<Ident> = Vec::with_capacity(names.len());
+        for (i, item) in select.projection.iter_mut().enumerate() {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => outputs.push(alias.clone()),
+                SelectItem::UnnamedExpr(expr) => {
+                    let alias = Ident::with_quote('"', format!("__shirokuma_c{i}"));
+                    outputs.push(alias.clone());
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias,
+                    };
                 }
-            };
-            *item = SelectItem::ExprWithAlias {
-                expr,
-                alias: name.clone(),
-            };
+                _ => return None,
+            }
         }
-        true
+        let projection = outputs
+            .iter()
+            .zip(names)
+            .map(|(from, to)| format!("{from} AS {to}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {projection} FROM ({inner}) AS \"__shirokuma_cols\"");
+        let mut parsed = DFParser::parse_sql_with_dialect(&sql, &SnowflakeDialect {}).ok()?;
+        match parsed.pop_front()? {
+            DFStatement::Statement(s) => match *s {
+                Statement::Query(q) => Some(*q),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -1475,7 +1489,8 @@ impl datafusion::sql::sqlparser::ast::VisitorMut for ColumnAliases {
                     continue;
                 }
                 let names: Vec<_> = cte.alias.columns.iter().map(|c| c.name.clone()).collect();
-                if Self::rename(&mut cte.query, &names) {
+                if let Some(wrapped) = Self::wrap(&cte.query, &names) {
+                    *cte.query = wrapped;
                     cte.alias.columns.clear();
                 }
             }
@@ -1492,7 +1507,8 @@ impl datafusion::sql::sqlparser::ast::VisitorMut for ColumnAliases {
             && !alias.columns.is_empty()
         {
             let names: Vec<_> = alias.columns.iter().map(|c| c.name.clone()).collect();
-            if Self::rename(subquery, &names) {
+            if let Some(wrapped) = Self::wrap(subquery, &names) {
+                **subquery = wrapped;
                 alias.columns.clear();
             }
         }
