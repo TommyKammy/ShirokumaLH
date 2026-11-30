@@ -74,7 +74,22 @@ fn new_snapshot_id() -> i64 {
 }
 
 /// `shirokuma.` で始まるプロパティを除き、今回の子要求の証跡だけを入れる（複製元の印と取り違えないため）。
-fn clone_properties(source: Option<&Value>, evidence: &Evidence, extra: &[(&str, &str)]) -> Value {
+/// 証跡の値: 複製を終えた（registerTableなら登録するメタデータに最初から入れる）。
+pub const CLONE_DONE: &str = "clone";
+/// 証跡の値: テーブルを作ったが、スキーマの積み直しやファイルの追加をまだ終えていない。
+pub const CLONE_PENDING: &str = "clone-pending";
+
+/// 証跡の値を `clone` にする更新（ファイルの追加・コピーの最後のコミットに入れる）。
+fn mark_done(evidence: &Evidence) -> Value {
+    json!({ "action": "set-properties", "updates": { evidence.key(): CLONE_DONE } })
+}
+
+fn clone_properties(
+    source: Option<&Value>,
+    evidence: &Evidence,
+    extra: &[(&str, &str)],
+    value: &str,
+) -> Value {
     let mut props = Map::new();
     if let Some(Value::Object(src)) = source {
         for (k, v) in src {
@@ -86,7 +101,7 @@ fn clone_properties(source: Option<&Value>, evidence: &Evidence, extra: &[(&str,
     for (k, v) in extra {
         props.insert((*k).to_string(), Value::String((*v).to_string()));
     }
-    props.insert(evidence.key(), Value::String("clone".into()));
+    props.insert(evidence.key(), Value::String(value.into()));
     Value::Object(props)
 }
 
@@ -173,7 +188,7 @@ impl Engine {
         obj.insert("table-uuid".into(), Value::String(uuid.clone()));
         obj.insert("location".into(), Value::String(location.clone()));
         obj.insert("last-updated-ms".into(), json!(now_millis()));
-        let props = clone_properties(obj.get("properties"), &req.evidence, &[]);
+        let props = clone_properties(obj.get("properties"), &req.evidence, &[], CLONE_DONE);
         obj.insert("properties".into(), props);
         // 複製元のメタデータファイルの履歴と統計は引き継がない（複製元を回収すると消える）。
         obj.insert("metadata-log".into(), json!([]));
@@ -288,7 +303,7 @@ impl Engine {
                     "schema": first_schema,
                     "partition-spec": first_spec,
                     "properties": clone_properties(meta.get("properties"), &req.evidence,
-                        &[("format-version", "2")]),
+                        &[("format-version", "2")], CLONE_PENDING),
                 }),
             )
             .await?;
@@ -335,6 +350,10 @@ impl Engine {
         updates.push(
             json!({ "action": "set-default-spec", "spec-id": src.default_partition_spec_id() }),
         );
+        // 追加するファイルがなければ、この積み直しのコミットで終える。
+        if chosen.is_none() {
+            updates.push(mark_done(&req.evidence));
+        }
         let resp = self
             .rest()
             .commit(
@@ -487,7 +506,14 @@ impl Engine {
                 &req.target_namespace,
                 &req.target_table,
                 serde_json::to_value(requirements)?,
-                serde_json::to_value(updates)?,
+                {
+                    // ファイルの追加と同じコミットで、証跡の値を `clone` にする。
+                    let mut u = serde_json::to_value(updates)?;
+                    if let Value::Array(a) = &mut u {
+                        a.push(mark_done(&req.evidence));
+                    }
+                    u
+                },
                 None,
             )
             .await?;
@@ -524,6 +550,7 @@ impl Engine {
                         raw.get("metadata").and_then(|m| m.get("properties")),
                         &req.evidence,
                         &[("format-version", "2")],
+                        CLONE_PENDING,
                     ),
                 }),
             )
@@ -531,12 +558,36 @@ impl Engine {
         if !(200..300).contains(&created.status) {
             return Err(catalog_error("create table", created.status, &created.body));
         }
-        if chosen.is_none() {
-            return Ok(());
+        if chosen.is_some() {
+            self.copy_rows(req, chosen, schema.schema_id()).await?;
         }
+        // 行を書き終えたら（0行でスナップショットができない場合も）、証跡の値を `clone` にする。
+        let target = self.load(&req.target_namespace, &req.target_table).await?;
+        let resp = self
+            .rest()
+            .commit(
+                &req.target_namespace,
+                &req.target_table,
+                json!([{ "type": "assert-table-uuid", "uuid": target.metadata().uuid() }]),
+                json!([mark_done(&req.evidence)]),
+                None,
+            )
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(catalog_error("mark the copy done", resp.status, &resp.body));
+        }
+        Ok(())
+    }
+
+    async fn copy_rows(
+        &self,
+        req: &CloneRequest,
+        chosen: Option<i64>,
+        schema_id: i32,
+    ) -> Result<()> {
         let src_binding = Binding {
             snapshot_id: chosen,
-            schema_id: Some(schema.schema_id()),
+            schema_id: Some(schema_id),
             ..Binding::table("CLONE.S.SRC", &req.source_namespace, &req.source_table)
         };
         let dst_binding = Binding::table("CLONE.S.DST", &req.target_namespace, &req.target_table);
@@ -660,6 +711,61 @@ impl Engine {
             return Err(catalog_error("append data files", resp.status, &resp.body));
         }
         Ok(new_id)
+    }
+
+    /// CLONEの応答を失った場合に、複製先を照合する（仕様書 §3.6.3）。物理名のテーブルがあり、そのプロパティに
+    /// 今回の子要求の証跡があり、その値が [`CLONE_DONE`]（複製を終えた）で、`expected_uuid` があればテーブルUUIDも
+    /// 一致するときだけ、その版を返す。コピーで行のコミットまで済んでいれば、印を `clone` に進めてから返す。ファイルの追加・コピーは、作成の時は [`CLONE_PENDING`] にしておき、最後の
+    /// コミットで `clone` にするので、作成だけ済んで止まった場合を確定にしない。
+    pub async fn find_cloned(
+        &self,
+        namespace: &str,
+        table: &str,
+        evidence: Evidence,
+        expected_uuid: Option<&str>,
+    ) -> Result<Option<PinnedVersion>> {
+        let t = match self.load(namespace, table).await {
+            Ok(t) => t,
+            Err(e) if e.code == ErrorCode::ObjectNotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m = t.metadata();
+        let key = evidence.key();
+        if expected_uuid.is_some_and(|u| u != m.uuid().to_string()) {
+            return Ok(None);
+        }
+        match m.properties().get(&key).map(String::as_str) {
+            Some(CLONE_DONE) => {}
+            // コピーは、行を書くコミット（証跡を持つスナップショット）と、印を `clone` にするコミットが分かれる。
+            // 行のコミットまで済んで止まった（またはその応答を失った）なら、行は書き終えているので、印を進めて
+            // 確定にする。ファイルの追加は印を同じコミットで進めるので、ここに来ない。
+            Some(CLONE_PENDING)
+                if m.current_snapshot()
+                    .is_some_and(|s| s.summary().additional_properties.contains_key(&key)) =>
+            {
+                let resp = self
+                    .rest()
+                    .commit(
+                        namespace,
+                        table,
+                        json!([{ "type": "assert-table-uuid", "uuid": m.uuid() }]),
+                        json!([mark_done(&evidence)]),
+                        None,
+                    )
+                    .await?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(catalog_error("mark the copy done", resp.status, &resp.body));
+                }
+                let t = self.load(namespace, table).await?;
+                return Ok(Some(
+                    crate::pinned::PinnedTable::pin(t, None, None)?.version(),
+                ));
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(
+            crate::pinned::PinnedTable::pin(t, None, None)?.version(),
+        ))
     }
 
     /// テーブルが参照するすべてのファイル（全スナップショットのマニフェストリスト・マニフェスト・

@@ -783,3 +783,90 @@ fn a_late_success_after_reconciliation_is_idempotent() {
         ErrorCode::InvalidState
     );
 }
+
+/// 2つのテーブルを作る操作（CLONE）を、両方確定させて公開待ちにする。
+fn two_table_create(l: &mut Ledger, id: OperationId, now: Timestamp) -> u32 {
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::CreateTable, None), now)
+        .unwrap()
+    else {
+        panic!("new")
+    };
+    for (i, t) in ["a", "b"].iter().enumerate() {
+        let spec = ChildSpec {
+            target: ChildTarget::NewTable {
+                object: shirokuma_core::id::ObjectId(i as u128 + 1),
+                namespace: "ns".into(),
+                physical_name: (*t).into(),
+            },
+            catalog: "lakekeeper".into(),
+            body: "{}".into(),
+            idempotency_key: None,
+        };
+        l.add_child(id, epoch, spec, None, None, now).unwrap();
+    }
+    epoch
+}
+
+#[test]
+fn every_committed_table_of_an_unsettled_operation_is_protected_from_reclaim() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let epoch = two_table_create(&mut l, id, now);
+    for (c, uuid) in [(0, "uuid-a"), (1, "uuid-b")] {
+        l.claim_send(id, epoch, c, None, now).unwrap();
+        l.record_committed(id, c, version(uuid, 1), now).unwrap();
+    }
+    // まだ決着していない（公開の前）間は、2つ目のテーブルも回収しない。
+    assert!(!l.may_reclaim(Some("uuid-a"), "s3://w/a/data/f", now));
+    assert!(!l.may_reclaim(Some("uuid-b"), "s3://w/b/data/f", now));
+    assert!(l.may_reclaim(Some("uuid-other"), "s3://w/x/data/f", now));
+}
+
+#[test]
+fn evidence_cleanup_finishes_only_after_every_created_table_is_cleaned() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let epoch = two_table_create(&mut l, id, now);
+    for (c, uuid) in [(0, "uuid-a"), (1, "uuid-b")] {
+        l.claim_send(id, epoch, c, None, now).unwrap();
+        l.record_committed(id, c, version(uuid, 1), now).unwrap();
+    }
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::PublishPending);
+    l.publish(id, now).unwrap();
+    assert!(l.operation(id).unwrap().needs_evidence_cleanup());
+    l.mark_table_evidence_cleaned(id, "uuid-a");
+    assert!(
+        l.operation(id).unwrap().needs_evidence_cleanup(),
+        "the second table still carries the evidence"
+    );
+    l.mark_table_evidence_cleaned(id, "uuid-b");
+    assert!(!l.operation(id).unwrap().needs_evidence_cleanup());
+}
+
+#[test]
+fn an_operation_without_children_can_wait_for_publication() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::CreateTable, None), now)
+        .unwrap()
+    else {
+        panic!("new")
+    };
+    assert_eq!(
+        l.ready_without_children(id, epoch, now).unwrap(),
+        OperationState::PublishPending
+    );
+    l.publish(id, now).unwrap();
+    assert_eq!(l.operation(id).unwrap().state, OperationState::Committed);
+    // テーブルを作らないので、証跡の掃除を待たない。
+    assert!(!l.operation(id).unwrap().needs_evidence_cleanup());
+    // 子要求を持つ操作には使えない。
+    let id2 = v7(T0_MS, 2);
+    let epoch2 = two_table_create(&mut l, id2, now);
+    assert!(l.ready_without_children(id2, epoch2, now).is_err());
+}

@@ -31,6 +31,9 @@ use crate::error::{EngineError, ErrorCode, Result};
 use crate::physical::Evidence;
 use crate::snapshot::CommitBody;
 
+mod clone_ops;
+pub use clone_ops::{CloneTableItem, CloneTablesRequest};
+
 /// 時計（テストでは固定の時計を使う）。
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -95,14 +98,20 @@ pub const INJECTED_STOP: &str = "injected stop at";
 /// 障害の注入。止める場所を1回ずつ仕掛ける。
 #[derive(Default)]
 pub struct Faults {
-    armed: Mutex<Vec<FaultPoint>>,
+    /// 止める場所と、あと何回目に止めるか（1なら次に通った時）。
+    armed: Mutex<Vec<(FaultPoint, usize)>>,
     cleanup_failures: AtomicUsize,
 }
 
 impl Faults {
     pub fn arm(&self, point: FaultPoint) {
+        self.arm_nth(point, 1);
+    }
+
+    /// `n` 回目にその場所を通った時に止める（複数の子要求のうち、特定の子要求で止めるため）。
+    pub fn arm_nth(&self, point: FaultPoint, n: usize) {
         if let Ok(mut a) = self.armed.lock() {
-            a.push(point);
+            a.push((point, n.max(1)));
         }
     }
 
@@ -111,12 +120,16 @@ impl Faults {
         self.cleanup_failures.store(n, Ordering::SeqCst);
     }
 
-    fn hit(&self, point: FaultPoint) -> Result<()> {
+    pub(crate) fn hit(&self, point: FaultPoint) -> Result<()> {
         let fire = match self.armed.lock() {
-            Ok(mut a) => match a.iter().position(|p| *p == point) {
-                Some(i) => {
+            Ok(mut a) => match a.iter().position(|(p, _)| *p == point) {
+                Some(i) if a[i].1 <= 1 => {
                     a.remove(i);
                     true
+                }
+                Some(i) => {
+                    a[i].1 -= 1;
+                    false
                 }
                 None => false,
             },
@@ -1248,18 +1261,24 @@ impl Coordinator {
         let (uuid, present) = self.engine.evidence_keys(namespace, table).await?;
         let present: std::collections::BTreeSet<OperationId> =
             present.iter().map(|e| e.operation).collect();
+        // 複数のテーブルを作る操作（CLONE）は、確定させたテーブルごとに記録し、すべてで消し終えたら完了にする。
         let done: Vec<OperationId> = self.store.read(|l| {
             l.operations()
                 .filter(|o| {
                     o.needs_evidence_cleanup()
-                        && o.target_table.as_deref() == Some(uuid.as_str())
+                        && (o.target_table.as_deref() == Some(uuid.as_str())
+                            || o.children.iter().any(|c| {
+                                c.committed.as_ref().is_some_and(|v| v.table_uuid == uuid)
+                            }))
                         && !present.contains(&o.id)
                 })
                 .map(|o| o.id)
                 .collect()
         });
         self.store.update(|l| {
-            l.mark_evidence_cleaned(&done);
+            for id in &done {
+                l.mark_table_evidence_cleaned(*id, &uuid);
+            }
             Ok(())
         })?;
         Ok(removed.len())
