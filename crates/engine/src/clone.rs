@@ -252,6 +252,14 @@ impl Engine {
             .ok_or_else(|| EngineError::internal("load table response has no metadata"))?;
         let chosen = Self::clone_snapshot(&source, req.snapshot_id)?;
         let src = source.metadata();
+        // 複製先の現在のスキーマ。過去の時点を複製するときは、その時点のスキーマ（registerTable・コピーと同じ）。
+        let current_schema_id = match chosen {
+            Some(id) if req.snapshot_id.is_some() => src
+                .snapshot_by_id(id)
+                .and_then(|s| s.schema_id())
+                .unwrap_or_else(|| src.current_schema_id()),
+            _ => src.current_schema_id(),
+        };
 
         let mut schemas: Vec<Value> = meta
             .get("schemas")
@@ -300,11 +308,30 @@ impl Engine {
                 json!({ "action": "add-schema", "schema": s, "last-column-id": last_column_id }),
             );
         }
-        updates
-            .push(json!({ "action": "set-current-schema", "schema-id": src.current_schema_id() }));
-        for s in specs.iter().skip(1) {
-            updates.push(json!({ "action": "add-spec", "spec": s }));
+        // 仕様は、その元の列をすべて含むスキーマを現在にしてから加える（カタログは、現在のスキーマで仕様を検査する。
+        // 古い仕様の元の列が、その後のスキーマで消えていることがある）。
+        for spec in specs.iter().skip(1) {
+            let sources: Vec<i64> = spec
+                .get("fields")
+                .and_then(|f| f.as_array())
+                .map(|f| {
+                    f.iter()
+                        .filter_map(|x| x.get("source-id")?.as_i64())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let holder = schemas
+                .iter()
+                .rev()
+                .find(|s| sources.iter().all(|id| has_field(s, *id)))
+                .and_then(|s| s.get("schema-id").and_then(|i| i.as_i64()))
+                .ok_or_else(|| {
+                    EngineError::unsupported("no schema has the source columns of a partition spec")
+                })?;
+            updates.push(json!({ "action": "set-current-schema", "schema-id": holder }));
+            updates.push(json!({ "action": "add-spec", "spec": spec }));
         }
+        updates.push(json!({ "action": "set-current-schema", "schema-id": current_schema_id }));
         updates.push(
             json!({ "action": "set-default-spec", "spec-id": src.default_partition_spec_id() }),
         );
@@ -326,7 +353,7 @@ impl Engine {
             ));
         }
         let target = self.load(&req.target_namespace, &req.target_table).await?;
-        same_ids(src, target.metadata())?;
+        same_ids(src, target.metadata(), current_schema_id)?;
 
         let Some(snapshot_id) = chosen else {
             return Ok(());
@@ -336,14 +363,17 @@ impl Engine {
             .ok_or_else(|| EngineError::internal("snapshot vanished"))?
             .clone();
 
-        // 生きているファイルを、内容（データ・削除）と仕様IDごとにまとめる。順序番号は複製元のまま。
-        type Group = (bool, i32);
+        // 生きているファイルを、内容（データ・削除）・仕様ID・マニフェストを書いた時のスキーマIDごとにまとめる。
+        // 古い仕様の元の列が現在のスキーマから消えていることがあるので、マニフェストは書いた時のスキーマで
+        // 書き直す（IDを保って積み直したので、同じIDのスキーマが複製先にある）。順序番号は複製元のまま。
+        type Group = (bool, i32, i32);
         let mut groups: BTreeMap<Group, Vec<(iceberg::spec::DataFile, i64)>> = BTreeMap::new();
         let list = source.manifest_list_reader(&snapshot).load().await?;
         let (mut data_files, mut delete_files, mut records) = (0usize, 0usize, 0u64);
         for mf in list.entries() {
             let is_delete = mf.content == ManifestContentType::Deletes;
             let manifest = source.manifest_reader().read(mf).await?;
+            let schema_id = manifest.metadata().schema_id();
             for e in manifest.entries() {
                 if !e.is_alive() {
                     continue;
@@ -357,7 +387,7 @@ impl Engine {
                     records += df.record_count();
                 }
                 groups
-                    .entry((is_delete, mf.partition_spec_id))
+                    .entry((is_delete, mf.partition_spec_id, schema_id))
                     .or_default()
                     .push((df, seq));
             }
@@ -367,10 +397,15 @@ impl Engine {
         let location = tm.location().trim_end_matches('/').to_string();
         let tag = crate::snapshot::operation_tag(&req.evidence);
         let new_id = new_snapshot_id();
-        let schema = tm.current_schema().clone();
         let file_io = target.file_io();
         let mut manifests = Vec::new();
-        for (n, ((is_delete, spec_id), files)) in groups.into_iter().enumerate() {
+        for (n, ((is_delete, spec_id, schema_id), files)) in groups.into_iter().enumerate() {
+            let schema = tm
+                .schema_by_id(schema_id)
+                .ok_or_else(|| {
+                    EngineError::internal(format!("schema {schema_id} is not in the clone"))
+                })?
+                .clone();
             let spec = tm
                 .partition_spec_by_id(spec_id)
                 .ok_or_else(|| {
@@ -380,7 +415,7 @@ impl Engine {
                 .clone();
             let out =
                 file_io.new_output(format!("{location}/metadata/{tag}-{new_id}-m{n}.avro"))?;
-            let builder = ManifestWriterBuilder::new(out, Some(new_id), schema.clone(), spec);
+            let builder = ManifestWriterBuilder::new(out, Some(new_id), schema, spec);
             let mut writer = if is_delete {
                 builder.build_v2_deletes()
             } else {
@@ -425,7 +460,7 @@ impl Engine {
                 .into_iter()
                 .collect(),
             })
-            .with_schema_id(schema.schema_id())
+            .with_schema_id(current_schema_id)
             .build();
         let requirements = vec![
             TableRequirement::UuidMatch { uuid: tm.uuid() },
@@ -684,6 +719,17 @@ impl Engine {
     }
 }
 
+/// スキーマ（JSON）の最上位の列に、そのIDがあるか。
+fn has_field(schema: &Value, id: i64) -> bool {
+    schema
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .is_some_and(|f| {
+            f.iter()
+                .any(|x| x.get("id").and_then(|i| i.as_i64()) == Some(id))
+        })
+}
+
 fn max_field_id(schema: &Value) -> i64 {
     fn walk(v: &Value, max: &mut i64) {
         match v {
@@ -710,6 +756,7 @@ fn max_field_id(schema: &Value) -> i64 {
 fn same_ids(
     source: &iceberg::spec::TableMetadata,
     target: &iceberg::spec::TableMetadata,
+    current_schema_id: i32,
 ) -> Result<()> {
     let mismatch = |what: String| {
         Err(EngineError::unsupported(format!(
@@ -728,7 +775,7 @@ fn same_ids(
             _ => return mismatch(format!("partition spec {}", s.spec_id())),
         }
     }
-    if target.current_schema_id() != source.current_schema_id()
+    if target.current_schema_id() != current_schema_id
         || target.default_partition_spec_id() != source.default_partition_spec_id()
     {
         return mismatch("current schema or default spec".into());

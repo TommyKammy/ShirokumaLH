@@ -159,6 +159,8 @@ struct Source {
     engine: Engine,
     ns: String,
     table: String,
+    /// スキーマ進化とパーティション仕様の変更の前のスナップショット（手順3の後）。
+    before_evolution: i64,
 }
 
 /// 削除ファイル・スキーマ進化・パーティション仕様の変更を含む複製元を作る。
@@ -214,6 +216,7 @@ async fn source() -> Option<Source> {
         .unwrap();
 
     let t = engine.load(&ns, &table).await.unwrap();
+    let before_evolution = t.metadata().current_snapshot().unwrap().snapshot_id();
     let resp = engine
         .rest()
         .commit(
@@ -243,7 +246,12 @@ async fn source() -> Option<Source> {
         .unwrap();
     assert_eq!(resp.status, 200, "{}", resp.body);
     append(&engine, &ns, &table, "east", &[4]).await;
-    Some(Source { engine, ns, table })
+    Some(Source {
+        engine,
+        ns,
+        table,
+        before_evolution,
+    })
 }
 
 async fn check_method(method: CloneMethod) {
@@ -391,4 +399,189 @@ async fn adding_files_keeps_the_source_sequence_numbers() {
         seqs(e, &src.ns, &src.table).await,
         seqs(e, &target_ns, &target).await
     );
+}
+
+/// 表の全行を、指定した列の文字列にして並べ替えたもの。
+async fn select(engine: &Engine, ns: &str, table: &str, columns: &str) -> Vec<Row> {
+    let r = engine
+        .execute(
+            &format!("SELECT {columns} FROM DB.S.T"),
+            &[Binding::table("DB.S.T", ns, table)],
+            None,
+        )
+        .await
+        .unwrap();
+    let mut out: Vec<Row> = r
+        .batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows())
+                .map(|i| {
+                    (0..b.num_columns())
+                        .map(|c| array_value_to_string(b.column(c), i).unwrap())
+                        .collect()
+                })
+                .collect::<Vec<Row>>()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+async fn clone_into(
+    src: &Source,
+    method: CloneMethod,
+    snapshot_id: Option<i64>,
+) -> (String, String) {
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    src.engine
+        .clone_table(&CloneRequest {
+            source_namespace: src.ns.clone(),
+            source_table: src.table.clone(),
+            snapshot_id,
+            target_namespace: ns.clone(),
+            target_table: table.clone(),
+            method,
+            evidence: evidence(),
+        })
+        .await
+        .unwrap();
+    (ns, table)
+}
+
+/// 過去の時点（スキーマ進化の前）を複製すると、3方式とも、その時点のスキーマ（NAMEがありSCOREがない）と行になる。
+#[tokio::test]
+async fn cloning_a_past_snapshot_restores_its_schema() {
+    let Some(src) = source().await else {
+        return;
+    };
+    let expected = vec![
+        vec!["1".to_string(), "a".into(), "east".into()],
+        vec!["2".to_string(), "b2".into(), "west".into()],
+        vec!["3".to_string(), "c".into(), "east".into()],
+    ];
+    for method in [
+        CloneMethod::Register,
+        CloneMethod::AddFiles,
+        CloneMethod::Copy,
+    ] {
+        let (ns, t) = clone_into(&src, method, Some(src.before_evolution)).await;
+        assert_eq!(
+            select(&src.engine, &ns, &t, "ID, NAME, REGION").await,
+            expected,
+            "{method:?}"
+        );
+        let c = src.engine.load(&ns, &t).await.unwrap();
+        let names: Vec<String> = c
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        assert_eq!(names, vec!["ID", "NAME", "REGION"], "{method:?}");
+    }
+}
+
+/// 古いパーティション仕様の元の列が現在のスキーマから消えていても、ファイルを追加する方式で複製できる
+/// （マニフェストは、書いた時のスキーマで書き直す）。
+#[tokio::test]
+async fn adding_files_handles_a_spec_whose_source_column_was_dropped() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let ns = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let cols: Vec<ColumnSpec> = [("ID", "BIGINT"), ("REGION", "VARCHAR")]
+        .iter()
+        .map(|(n, t)| ColumnSpec {
+            name: n.to_string(),
+            logical_type: t.to_string(),
+            nullable: true,
+        })
+        .collect();
+    engine
+        .create_table(&ns, &table, &cols, evidence())
+        .await
+        .unwrap();
+    let commit = |requirements: serde_json::Value, updates: serde_json::Value| {
+        let engine = &engine;
+        let (ns, table) = (ns.clone(), table.clone());
+        async move {
+            let resp = engine
+                .rest()
+                .commit(&ns, &table, requirements, updates, None)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "{}", resp.body);
+        }
+    };
+    // REGIONで分割し、分割した行を入れる。
+    commit(
+        json!([]),
+        json!([
+            { "action": "add-spec", "spec": { "spec-id": 1, "fields": [
+                { "source-id": 2, "field-id": 1000, "name": "REGION", "transform": "identity" },
+            ]}},
+            { "action": "set-default-spec", "spec-id": -1 },
+        ]),
+    )
+    .await;
+    append(&engine, &ns, &table, "east", &[1]).await;
+    // 分割をやめ、REGIONを消す。分割した行は古い仕様のまま残る。
+    commit(
+        json!([]),
+        json!([
+            { "action": "add-spec", "spec": { "spec-id": 2, "fields": [] } },
+            { "action": "set-default-spec", "spec-id": -1 },
+            { "action": "add-schema", "last-column-id": 2, "schema": {
+                "type": "struct", "schema-id": 1, "fields": [
+                    { "id": 1, "name": "ID", "required": false, "type": "long" },
+                ]}},
+            { "action": "set-current-schema", "schema-id": -1 },
+        ]),
+    )
+    .await;
+    append(&engine, &ns, &table, "west", &[2]).await;
+    let src = Source {
+        engine,
+        ns,
+        table,
+        before_evolution: 0,
+    };
+    // iceberg-rust 0.11 のスキャンは、このような表を読めない（古い仕様の元の列を現在のスキーマに探す）。
+    // そこで、複製できることと、各ファイルが同じ仕様ID・順序番号で複製先に入ることを確かめる。
+    let (cns, ct) = clone_into(&src, CloneMethod::AddFiles, None).await;
+    let source_files = live_files(&src.engine, &src.ns, &src.table).await;
+    assert_eq!(source_files.len(), 2);
+    assert_eq!(source_files, live_files(&src.engine, &cns, &ct).await);
+}
+
+/// 現在のスナップショットの生きているファイル（パス・仕様ID・順序番号）。
+async fn live_files(e: &Engine, ns: &str, t: &str) -> Vec<(String, i32, i64)> {
+    let t = e.load(ns, t).await.unwrap();
+    let snap = t.metadata().current_snapshot().unwrap().clone();
+    let mut out = Vec::new();
+    for mf in t
+        .manifest_list_reader(&snap)
+        .load()
+        .await
+        .unwrap()
+        .entries()
+    {
+        for en in t.manifest_reader().read(mf).await.unwrap().entries() {
+            if en.is_alive() {
+                out.push((
+                    en.data_file().file_path().to_string(),
+                    mf.partition_spec_id,
+                    en.sequence_number().unwrap(),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
 }
