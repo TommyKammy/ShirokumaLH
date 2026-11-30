@@ -31,6 +31,9 @@ use crate::error::{EngineError, ErrorCode, Result};
 use crate::physical::Evidence;
 use crate::snapshot::CommitBody;
 
+mod clone_ops;
+pub use clone_ops::{CloneTableItem, CloneTablesRequest};
+
 /// 時計（テストでは固定の時計を使う）。
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -95,14 +98,20 @@ pub const INJECTED_STOP: &str = "injected stop at";
 /// 障害の注入。止める場所を1回ずつ仕掛ける。
 #[derive(Default)]
 pub struct Faults {
-    armed: Mutex<Vec<FaultPoint>>,
+    /// 止める場所と、あと何回目に止めるか（1なら次に通った時）。
+    armed: Mutex<Vec<(FaultPoint, usize)>>,
     cleanup_failures: AtomicUsize,
 }
 
 impl Faults {
     pub fn arm(&self, point: FaultPoint) {
+        self.arm_nth(point, 1);
+    }
+
+    /// `n` 回目にその場所を通った時に止める（複数の子要求のうち、特定の子要求で止めるため）。
+    pub fn arm_nth(&self, point: FaultPoint, n: usize) {
         if let Ok(mut a) = self.armed.lock() {
-            a.push(point);
+            a.push((point, n.max(1)));
         }
     }
 
@@ -111,12 +120,16 @@ impl Faults {
         self.cleanup_failures.store(n, Ordering::SeqCst);
     }
 
-    fn hit(&self, point: FaultPoint) -> Result<()> {
+    pub(crate) fn hit(&self, point: FaultPoint) -> Result<()> {
         let fire = match self.armed.lock() {
-            Ok(mut a) => match a.iter().position(|p| *p == point) {
-                Some(i) => {
+            Ok(mut a) => match a.iter().position(|(p, _)| *p == point) {
+                Some(i) if a[i].1 <= 1 => {
                     a.remove(i);
                     true
+                }
+                Some(i) => {
+                    a[i].1 -= 1;
+                    false
                 }
                 None => false,
             },

@@ -9,7 +9,7 @@
 //! - [`policy`](mod@policy)・[`barrier`](mod@barrier)・[`explain`](mod@explain): ポリシーの強制と表示の可視性（計画04）
 //!
 //! - [`snapshot`](mod@snapshot)・[`dml`](mod@dml): Copy-on-WriteのDMLと書き込み後の検査（計画05a）
-//! - [`operations`](mod@operations): 操作の台帳を通した書き込みと、結果が分からなくなったときの復旧（計画05a）
+//! - [`operations`](mod@operations): 操作の台帳を通した書き込みと、結果が分からなくなったときの復旧（計画05a）、台帳を通したCLONE（計画06a）
 //!
 //! - [`clone`](mod@clone): テーブルのCLONEの3方式と、共有するファイルの回収（計画06a）
 

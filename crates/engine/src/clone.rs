@@ -662,6 +662,43 @@ impl Engine {
         Ok(new_id)
     }
 
+    /// CLONEの応答を失った場合に、複製先を照合する（仕様書 §3.6.3）。物理名のテーブルがあり、そのプロパティに
+    /// 今回の子要求の証跡があり、`expected_uuid` があればテーブルUUIDも一致するときだけ、その版を返す。
+    /// `needs_snapshot` なら、ファイルの追加・コピーのコミット（証跡を持つスナップショット）まで終わっていることも
+    /// 求める（作成だけ済んで、ファイルを入れる前に止まった場合を確定にしない）。
+    pub async fn find_cloned(
+        &self,
+        namespace: &str,
+        table: &str,
+        evidence: Evidence,
+        expected_uuid: Option<&str>,
+        needs_snapshot: bool,
+    ) -> Result<Option<PinnedVersion>> {
+        let t = match self.load(namespace, table).await {
+            Ok(t) => t,
+            Err(e) if e.code == ErrorCode::ObjectNotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m = t.metadata();
+        let key = evidence.key();
+        if !m.properties().contains_key(&key) {
+            return Ok(None);
+        }
+        if expected_uuid.is_some_and(|u| u != m.uuid().to_string()) {
+            return Ok(None);
+        }
+        if needs_snapshot
+            && !m
+                .current_snapshot()
+                .is_some_and(|s| s.summary().additional_properties.contains_key(&key))
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::pinned::PinnedTable::pin(t, None, None)?.version(),
+        ))
+    }
+
     /// テーブルが参照するすべてのファイル（全スナップショットのマニフェストリスト・マニフェスト・
     /// データファイル・削除ファイルと、メタデータファイル）。
     pub async fn referenced_files(&self, namespace: &str, table: &str) -> Result<BTreeSet<String>> {

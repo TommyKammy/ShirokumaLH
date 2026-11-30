@@ -1,8 +1,8 @@
-# 06a カタログの互換性とCLONEの方式（ローカル、テーブル単体）
+# 06a カタログの互換性とCLONEの方式（ローカル）
 
 | 項目 | 内容 |
 |---|---|
-| 計画 | 段階0の計画06a（ローカルで確かめる範囲のうち、テーブル単体のCLONEの3方式） |
+| 計画 | 段階0の計画06a（ローカルで確かめる範囲） |
 | 日時 | 2026-11-30 |
 | 版 | ブランチ `feat/stage0-06a-catalog-clone`。DataFusion 54.2.0、iceberg-rust 0.11.0、Lakekeeper v0.15.1、SeaweedFS 4.55 |
 | 環境 | ローカル。Colimaのプロファイル `shirokumalh` 上の `deploy/native/compose.yaml` |
@@ -11,7 +11,7 @@
 
 ## 結果
 
-テーブル単体のCLONEは、**3方式ともLakekeeperで合格**。データベースのCLONEと操作の台帳に関わる条件（下記「残り」）は、このPRでは確かめていない。
+**計画06aのローカルの受け入れ条件はすべて合格**。テーブル単体のCLONEは3方式ともLakekeeperで合格し、台帳を通したデータベースのCLONEの条件（下記「台帳を通したCLONE」）も合格。【本番】（Basin Catalog）は未測定。
 
 複製元は、仕様書 §7.2の条件どおり、次をすべて含む。
 
@@ -58,19 +58,31 @@
 
 ゼロコピーの方式を本番で採るには、Basin Catalogで (1) registerTableか、IDを保つ `add-schema`・`add-spec` が使えること、(2) 削除ファイルを含むマニフェストを受け付けること、(3) 自動の保守を無効のままにできることを確かめる。
 
-## 残り（計画06aのローカルの受け入れ条件のうち、このPRで確かめていないもの）
+## 台帳を通したCLONE（データベースのCLONE）
 
-操作の台帳（計画05a）と公開の手順に結び付ける部分。次のPRで行う。
+`Coordinator::clone_tables`（`crates/engine/src/operations/clone_ops.rs`）で、複製するテーブルごとに子要求を持つ1つの操作として行う。すべての子要求が確定したら、公開の時点で再認可して1回で公開する。子要求は送る前にすべて「未送信」で記録し、確定しなかった子要求（不成立・結果不明）が出たら残りを取り消す。registerTableの方式では、登録するメタデータファイルを先に書き、その場所と新しいテーブルUUIDを子要求の本文に記録してから登録する。
 
-- 子要求が「確定・結果不明・未送信」の混在したデータベースのCLONEが公開されず、すべての対象が保護される。「確定・終端の失敗・未送信」の混在で「未公開で終了」になり、作ったテーブルが回収の手順に渡り、共有ファイルが残る
-- 複数のテーブルのCLONEで、最後の子要求の成功の直後に `REVOKE` すると「未公開で終了」になる
-- registerTableの方式で登録の応答を落としても、複製元の印と取り違えず、複製先の物理名・テーブルUUID・子要求IDで照合できる（`Engine::write_register_metadata` が、登録の前に記録する場所とUUIDを返す）
-- カタログの保守の前後で、未照合の証跡（スナップショットと `shirokuma.op.*`）が残る
+| 条件（計画06aのローカルの受け入れ条件） | 結果 | テスト（`crates/engine/tests/clone_ledger.rs`） |
+|---|---|---|
+| すべての子要求が確定すると1回で公開される（3方式） | 合格 | `cloning_tables_publishes_once_when_every_child_commits` |
+| 「確定・結果不明・未送信」の混在が公開されず、すべての対象が保護される | 合格。2つ目の子要求を「送信した可能性あり」にした直後に止めると、操作は実行中のまま、何も回収の手順に渡さず、作ったテーブルが残る。再送すると、2つ目は証跡がないので結果不明、3つ目は取り消しになり、操作は結果不明のまま止まる | `a_mix_of_committed_unknown_and_unsent_is_not_published` |
+| 「確定・終端の失敗・未送信」の混在で「未公開で終了」になり、作ったテーブルが回収の手順に渡り、共有ファイルが残る | 合格（registerTable・ファイルの追加）。2つ目の物理名に別の要求のテーブルを置いて409で不成立にすると、3つ目は取り消し、1つ目が回収の手順に渡る。それを回収しても複製元を読め、別の要求のテーブルには触れない | `a_mix_of_committed_failed_and_unsent_ends_unpublished` |
+| 複数のテーブルのCLONEで、最後の子要求の成功の直後に `REVOKE` すると「未公開で終了」 | 合格。3つとも確定した後、公開の時点の再認可が失敗し、3つとも回収の手順に渡る。権限を戻して再送しても公開しない | `revoking_after_the_last_child_ends_unpublished` |
+| registerTableの登録の応答を落としても、複製元の印と取り違えず、物理名・テーブルUUID・子要求IDで照合できる | 合格。複製先には今回の子要求の印だけがあり、UUIDは登録の前に記録したものと一致する。再送で確定し、残りを送って公開する | `a_lost_register_response_is_reconciled_by_name_uuid_and_evidence` |
+| 同じ物理名・同じ証跡でも、記録したUUIDと違うテーブルは自分の登録とみなさない | 合格（結果不明のまま止まる）。UUIDの照合を外すと、このテストが失敗することも確かめた | `a_table_with_another_uuid_is_not_taken_as_the_registration` |
+| カタログの保守の前後で、未照合の証跡（スナップショットと `shirokuma.op.*`）が残る | 合格（保守として、証跡の掃除を結果不明の前後で実行）。Lakekeeperは自動の保守をしない。Basin Catalogの自動の保守（compaction、snapshot expiration）は【本番】で無効にできることを確かめる | `a_mix_of_committed_unknown_and_unsent_is_not_published` |
+
+補足:
+
+- ファイルの追加とコピーは、作成の後にコミットが続く。応答を失った子要求は、証跡を持つスナップショットまであるときだけ確定にし、作成だけ済んだテーブルを確定にしない（`Engine::find_cloned`）。
+- 台帳の公開済みの版の組（`PublishedVersion`）は1つのテーブル分しか持てないので、データベースのCLONEでは公開の版の組を記録していない。制御プレーン（Account DO。計画07）で、作った各テーブルを公開するときに記録する。
+- 障害の注入に「n回目で止める」（`Faults::arm_nth`）を加えた。特定の子要求で止めるため。
+- `/v1/config` の `idempotency-key-lifetime`（Lakekeeper: `PT30M`）は採取した。冪等キーの再送で返る応答の種類は、計画05bで採取する。
 
 ## 再現の手順
 
 ```bash
 deploy/native/up.sh
 source deploy/native/env.sh
-cargo test -p shirokuma-engine --test clone -- --nocapture
+cargo test -p shirokuma-engine --test clone --test clone_ledger -- --nocapture
 ```
