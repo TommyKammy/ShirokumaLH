@@ -36,7 +36,9 @@ class MemoryLedger implements LedgerStore {
 
 const T0 = Date.UTC(2026, 11, 10, 12, 0, 0);
 
-function harness(opts: { budget?: BudgetClient; startFails?: boolean; launchThenFail?: boolean } = {}) {
+function harness(
+  opts: { budget?: BudgetClient; startFails?: boolean; launchThenFail?: boolean; slowStart?: boolean } = {},
+) {
   let now = T0;
   const ledger = new MemoryLedger();
   const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
@@ -50,6 +52,12 @@ function harness(opts: { budget?: BudgetClient; startFails?: boolean; launchThen
     },
   };
   let destroyFails = false;
+  let heartbeatGate: Promise<void> | undefined;
+  const rawHeartbeat = budget.heartbeat.bind(budget);
+  budget.heartbeat = async (id) => {
+    await heartbeatGate;
+    return rawHeartbeat(id);
+  };
   const events: string[] = [];
   const schedules: { at: number; callback: Callback; leaseId: string }[] = [];
   let running = false;
@@ -60,6 +68,7 @@ function harness(opts: { budget?: BudgetClient; startFails?: boolean; launchThen
     start: async (maxLifetimeSeconds: number, instanceType: string) => {
       events.push(`start ${instanceType} --max-lifetime ${maxLifetimeSeconds}`);
       if (opts.startFails) throw new Error("no instance");
+      if (opts.slowStart) await new Promise((r) => setTimeout(r, 5));
       running = true;
       if (opts.launchThenFail) throw new Error("not ready");
     },
@@ -117,6 +126,14 @@ function harness(opts: { budget?: BudgetClient; startFails?: boolean; launchThen
     stored: () => stored,
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
+    },
+    holdHeartbeat: () => {
+      let open!: () => void;
+      heartbeatGate = new Promise((r) => (open = r));
+      return () => {
+        heartbeatGate = undefined;
+        open();
+      };
     },
     holdRelease: () => {
       let open!: () => void;
@@ -277,5 +294,37 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.isRunning()).toBe(false);
     expect(h.stored()).toBeUndefined();
     expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + 30_000);
+  });
+
+  it("同じウェアハウスへの同時の起動は1つずつ処理し、2つ目は動いている稼働を返す", async () => {
+    const h = harness({ slowStart: true });
+    const [a, b] = await Promise.all([h.controller.start("lite"), h.controller.start("lite")]);
+    expect(a).toMatchObject({ ok: true, alreadyRunning: false });
+    expect(b).toMatchObject({ ok: true, alreadyRunning: true });
+    expect(h.events.filter((e) => e.startsWith("start"))).toHaveLength(1);
+    expect(h.ledger.leases.size).toBe(1);
+    // 保存した稼働は台帳で開いている稼働で、報告で止められない
+    expect(h.ledger.get(h.stored()!.id)?.endedAt).toBeNull();
+    await h.advance(HEARTBEAT_SECONDS * 1000);
+    expect(h.isRunning()).toBe(true);
+  });
+
+  it("古い稼働への報告の応答が、待つ間に始まった新しい稼働を止めない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const old = h.stored()!.id;
+    h.ledger.halted = true; // 古い稼働への応答は「止めよ」になる
+    const resume = h.holdHeartbeat();
+    const pending = h.controller.heartbeat(old);
+    await new Promise((r) => setTimeout(r, 0)); // 報告が Budget DO への RPC で待っている
+    await h.controller.stop();
+    h.ledger.halted = false;
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    h.ledger.halted = true;
+    resume();
+    expect(await pending).toBe(false);
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()?.id).not.toBe(old);
   });
 });

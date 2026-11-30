@@ -50,7 +50,15 @@ export class Warehouse extends DurableObject<Env> {
     return (await this.ctx.storage.get<string>(NAME_KEY)) ?? this.ctx.id.toString();
   }
 
+  // 起動の直列化（controller.ts の start）が要求をまたいで効くように、DOごとに1つだけ作る。
+  private ctl: WarehouseController | undefined;
+
   private controller(warehouse: string): WarehouseController {
+    this.ctl ??= this.createController(warehouse);
+    return this.ctl;
+  }
+
+  private createController(warehouse: string): WarehouseController {
     const budget = this.env.BUDGET.get(this.env.BUDGET.idFromName(BUDGET_NAME));
     const storage = this.ctx.storage;
     return new WarehouseController(

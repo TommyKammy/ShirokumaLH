@@ -59,7 +59,20 @@ export class WarehouseController {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async start(instanceType: InstanceType): Promise<StartResult> {
+  /** 起動を1つずつ行う（許可の取得からポートが開くまで）。 */
+  private starting: Promise<unknown> = Promise.resolve();
+
+  /**
+   * 起動。同じウェアハウスへの起動の要求は1つずつ処理する。DOは別のDOへのRPCを待つ間に次の要求を進めるので、
+   * 直列にしないと、2つの要求がどちらも許可を得て、古い（閉じられた）稼働でストレージを上書きしうる。
+   */
+  start(instanceType: InstanceType): Promise<StartResult> {
+    const run = this.starting.then(() => this.startOne(instanceType));
+    this.starting = run.catch(() => undefined);
+    return run;
+  }
+
+  private async startOne(instanceType: InstanceType): Promise<StartResult> {
     const current = await this.storage.get();
     if (current !== undefined && this.container.running()) {
       if (current.instanceType !== instanceType) {
@@ -125,6 +138,8 @@ export class WarehouseController {
     } catch {
       hb = { continue: false, reason: "ledger_unavailable" };
     }
+    // RPCを待つ間に、停止と次の起動が済んでいることがある。古い稼働への応答で、新しい稼働を止めない。
+    if ((await this.storage.get())?.id !== leaseId) return false;
     if (!hb.continue) {
       await this.destroyAndConfirm(leaseId);
       return true;
