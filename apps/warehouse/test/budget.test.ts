@@ -162,6 +162,19 @@ describe("fail closed", () => {
     expect(c.overageUsd).toBe(DEFAULT_CONFIG.overageUsd);
     expect(c.maxConcurrent).toBe(1);
   });
+
+  it("秒数の設定は正の整数だけを受け、--max-lifetime も整数になる", () => {
+    const c = configFromEnv({ MAX_RUN_SECONDS: "45.5", LIFETIME_MARGIN_SECONDS: "0.5" });
+    expect(c.maxRunSeconds).toBe(DEFAULT_CONFIG.maxRunSeconds);
+    expect(c.lifetimeMarginSeconds).toBe(DEFAULT_CONFIG.lifetimeMarginSeconds);
+    const g = policy(new MemoryLedger(), configFromEnv({ MAX_RUN_SECONDS: "45", LIFETIME_MARGIN_SECONDS: "30" })).acquire(
+      "A",
+      "lite",
+      T0,
+    );
+    expect(g.ok && g.maxLifetimeSeconds).toBe(75);
+    expect(Number.isInteger(g.ok ? g.maxLifetimeSeconds : NaN)).toBe(true);
+  });
 });
 
 describe("連続稼働の上限と停止", () => {

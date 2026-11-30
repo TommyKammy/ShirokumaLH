@@ -23,6 +23,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // カタログへの接続など、待ち受けを始める前の待ちも寿命に含める。接続が返らなくても期限で終わる。
+    if let Some(limit) = opts.max_lifetime {
+        tokio::spawn(async move {
+            tokio::time::sleep(limit).await;
+            eprintln!("shirokuma-server: max lifetime reached during startup; exiting");
+            std::process::exit(lifecycle::Exit::LifetimeExpired.code());
+        });
+    }
     let router = if std::env::var("SHIROKUMA_CATALOG_URI").is_ok_and(|v| !v.is_empty()) {
         let config = match EngineConfig::from_env() {
             Ok(c) => c,

@@ -67,3 +67,32 @@ async fn signal_stops_gracefully_before_the_lifetime() {
     assert_eq!(exit, Exit::Signal);
     assert_eq!(exit.code(), 0);
 }
+
+#[tokio::test]
+async fn lifetime_covers_a_catalog_that_never_answers() {
+    // 接続は受けるが応答しないカタログ。起動時の接続で止まっても、寿命で終わる。
+    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/catalog", catalog.local_addr().unwrap());
+    let hold = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        loop {
+            let (c, _) = catalog.accept().await.unwrap();
+            conns.push(c);
+        }
+    });
+    let started = Instant::now();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_shirokuma-server"))
+        .args(["--max-lifetime", "2"])
+        .env("SHIROKUMA_CATALOG_URI", uri)
+        .env("SHIROKUMA_LISTEN", "127.0.0.1:0")
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(20), out)
+        .await
+        .expect("the server must exit by its lifetime")
+        .unwrap();
+    hold.abort();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max lifetime reached during startup"));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}

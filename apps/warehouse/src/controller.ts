@@ -7,6 +7,8 @@
 import type { Denial, Grant, HeartbeatResult, InstanceType } from "./budget";
 
 export const HEARTBEAT_SECONDS = 60;
+/** destroy() に失敗したときに、もう一度止めるまでの間隔。 */
+export const DESTROY_RETRY_SECONDS = 30;
 
 export interface BudgetClient {
   acquire(warehouse: string, instanceType: InstanceType): Promise<Grant | Denial>;
@@ -88,8 +90,9 @@ export class WarehouseController {
     try {
       await this.container.start(grant.maxLifetimeSeconds, instanceType);
     } catch (e) {
-      await this.destroyQuietly();
-      await this.releaseLease(lease.id);
+      // 止まったと確かめられたときだけ台帳の稼働を閉じる。止められなければ稼働を残し、alarmで止め直す
+      // （閉じてしまうと、動いているContainerが同時稼働にも累計にも数えられなくなる）。
+      if (await this.destroyAndConfirm(lease.id)) await this.releaseLease(lease.id);
       return { ok: false, reason: "start_failed", detail: String(e) };
     }
     return { ok: true, alreadyRunning: false, lease };
@@ -103,7 +106,7 @@ export class WarehouseController {
   async enforceMaxRun(leaseId: string): Promise<boolean> {
     const lease = await this.storage.get();
     if (lease === undefined || lease.id !== leaseId) return false;
-    await this.destroyQuietly();
+    await this.destroyAndConfirm(leaseId);
     return true;
   }
 
@@ -123,7 +126,7 @@ export class WarehouseController {
       hb = { continue: false, reason: "ledger_unavailable" };
     }
     if (!hb.continue) {
-      await this.destroyQuietly();
+      await this.destroyAndConfirm(leaseId);
       return true;
     }
     await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", leaseId);
@@ -143,14 +146,23 @@ export class WarehouseController {
     } catch {
       // 台帳に書けなくても、稼働は expiresAt で終わったとみなされる（budget.ts）。
     }
-    await this.storage.delete();
+    // release を待つ間に新しい稼働が始まっていることがある。消すのは、まだ同じ稼働のときだけ。
+    const current = await this.storage.get();
+    if (current?.id === id) await this.storage.delete();
   }
 
-  private async destroyQuietly(): Promise<void> {
+  /**
+   * Containerを止め、止まったかを返す。destroy() が失敗しても、もう動いていなければ止まったとみなす。
+   * 止められなければ、少し後にもう一度 enforceMaxRun で止める。
+   */
+  private async destroyAndConfirm(leaseId: string): Promise<boolean> {
     try {
       await this.container.destroy();
+      return true;
     } catch {
-      // 既に止まっている。
+      if (!this.container.running()) return true;
+      await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", leaseId);
+      return false;
     }
   }
 }

@@ -94,12 +94,17 @@ export function configFromEnv(env: Record<string, unknown>): BudgetConfig {
     const n = Number(v);
     return Number.isFinite(n) && n >= min ? n : d;
   };
+  const seconds = (k: string, d: number) => {
+    const n = num(k, d, 1);
+    return Number.isSafeInteger(n) ? n : d;
+  };
   return {
     allowLargeInstance: env.ALLOW_LARGE_INSTANCE === "1",
     halted: env.CONTAINERS_HALT === "1",
     maxConcurrent: Math.floor(num("MAX_CONCURRENT_CONTAINERS", DEFAULT_CONFIG.maxConcurrent, 1)),
-    maxRunSeconds: num("MAX_RUN_SECONDS", DEFAULT_CONFIG.maxRunSeconds, 1),
-    lifetimeMarginSeconds: num("LIFETIME_MARGIN_SECONDS", DEFAULT_CONFIG.lifetimeMarginSeconds, 1),
+    // エンジンの --max-lifetime は整数の秒しか受けないので、秒数は正の整数だけを受ける。
+    maxRunSeconds: seconds("MAX_RUN_SECONDS", DEFAULT_CONFIG.maxRunSeconds),
+    lifetimeMarginSeconds: seconds("LIFETIME_MARGIN_SECONDS", DEFAULT_CONFIG.lifetimeMarginSeconds),
     freeFraction: Math.min(1, num("FREE_FRACTION", DEFAULT_CONFIG.freeFraction, 0)),
     overageUsd: num("OVERAGE_USD", DEFAULT_CONFIG.overageUsd, 0),
   };

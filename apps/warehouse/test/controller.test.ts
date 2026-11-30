@@ -36,15 +36,20 @@ class MemoryLedger implements LedgerStore {
 
 const T0 = Date.UTC(2026, 11, 10, 12, 0, 0);
 
-function harness(opts: { budget?: BudgetClient; startFails?: boolean } = {}) {
+function harness(opts: { budget?: BudgetClient; startFails?: boolean; launchThenFail?: boolean } = {}) {
   let now = T0;
   const ledger = new MemoryLedger();
   const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
+  let releaseGate: Promise<void> | undefined;
   const budget: BudgetClient = opts.budget ?? {
     acquire: async (w, t) => policy.acquire(w, t, now),
     heartbeat: async (id) => policy.heartbeat(id, now),
-    release: async (id) => policy.release(id, now),
+    release: async (id) => {
+      await releaseGate;
+      policy.release(id, now);
+    },
   };
+  let destroyFails = false;
   const events: string[] = [];
   const schedules: { at: number; callback: Callback; leaseId: string }[] = [];
   let running = false;
@@ -56,9 +61,11 @@ function harness(opts: { budget?: BudgetClient; startFails?: boolean } = {}) {
       events.push(`start ${instanceType} --max-lifetime ${maxLifetimeSeconds}`);
       if (opts.startFails) throw new Error("no instance");
       running = true;
+      if (opts.launchThenFail) throw new Error("not ready");
     },
     destroy: async () => {
       events.push("destroy");
+      if (destroyFails) throw new Error("destroy failed");
       if (running) {
         running = false;
         await controller.stopped(); // onStop
@@ -99,7 +106,27 @@ function harness(opts: { budget?: BudgetClient; startFails?: boolean } = {}) {
   const crash = () => {
     running = false;
   };
-  return { controller, ledger, policy, events, advance, crash, isRunning: () => running, stored: () => stored };
+  return {
+    controller,
+    ledger,
+    policy,
+    events,
+    advance,
+    crash,
+    isRunning: () => running,
+    stored: () => stored,
+    setDestroyFails: (v: boolean) => {
+      destroyFails = v;
+    },
+    holdRelease: () => {
+      let open!: () => void;
+      releaseGate = new Promise((r) => (open = r));
+      return () => {
+        releaseGate = undefined;
+        open();
+      };
+    },
+  };
 }
 
 describe("ウェアハウスDOの起動", () => {
@@ -217,5 +244,38 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.isRunning()).toBe(true);
     await h.advance(60_000);
     expect(h.isRunning()).toBe(false);
+  });
+
+  it("前の稼働の停止の後始末が、release を待つ間に始まった新しい稼働を消さない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const resume = h.holdRelease();
+    h.crash();
+    const cleanup = h.controller.stopped(); // onStop。release で止まっている
+    await h.advance(1000);
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    resume();
+    await cleanup;
+    expect(h.stored()?.id).toBe(r.ok ? r.lease.id : "");
+    // 新しい稼働は、引き続き連続稼働の上限で止まる
+    await h.advance(15 * 60_000);
+    expect(h.isRunning()).toBe(false);
+  });
+
+  it("起動の失敗の後始末で destroy() に失敗したら、稼働を残して止め直す", async () => {
+    const h = harness({ launchThenFail: true });
+    h.setDestroyFails(true);
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "start_failed" });
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()).toBeDefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBeNull();
+    // 別のウェアハウスは、まだ同時稼働の上限で拒否される
+    expect(h.policy.acquire("OTHER", "lite", T0)).toMatchObject({ ok: false, reason: "concurrency_limit" });
+    h.setDestroyFails(false);
+    await h.advance(30_000);
+    expect(h.isRunning()).toBe(false);
+    expect(h.stored()).toBeUndefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + 30_000);
   });
 });
