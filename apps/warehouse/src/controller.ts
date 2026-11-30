@@ -25,8 +25,8 @@ export interface BudgetClient {
 
 export interface ContainerOps {
   running(): boolean;
-  /** Containerを起動し、ポートが開くまで待つ。 */
-  start(maxLifetimeSeconds: number, instanceType: InstanceType): Promise<void>;
+  /** Containerを起動し、ポートが開くまで待つ。終了の通知は、この稼働（leaseId）について行う。 */
+  start(maxLifetimeSeconds: number, instanceType: InstanceType, leaseId: string): Promise<void>;
   /** SIGKILLで止める（onStopが呼ばれる）。 */
   destroy(): Promise<void>;
 }
@@ -120,7 +120,7 @@ export class WarehouseController {
     await this.scheduler.schedule(Math.max(0, (lease.runDeadline - now) / 1000), "enforceMaxRun", lease.id);
     await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", lease.id);
     try {
-      await this.container.start(lifetime, instanceType);
+      await this.container.start(lifetime, instanceType, lease.id);
     } catch (e) {
       // 止まったと確かめられたときだけ台帳の稼働を閉じる。止められなければ稼働を残し、alarmで止め直す
       // （閉じてしまうと、動いているContainerが同時稼働にも累計にも数えられなくなる）。
@@ -149,7 +149,7 @@ export class WarehouseController {
     if (lease === undefined || lease.id !== leaseId) return false;
     if (!this.container.running()) {
       // 終了の通知（onStop）を取りこぼした。台帳に停止を書く。
-      await this.stopped();
+      await this.stopped(leaseId);
       return false;
     }
     let hb: HeartbeatResult;
@@ -168,11 +168,12 @@ export class WarehouseController {
     return false;
   }
 
-  /** Containerが止まった（onStop）。 */
-  async stopped(): Promise<void> {
-    const lease = await this.storage.get();
-    if (lease === undefined) return;
-    await this.releaseLease(lease.id);
+  /**
+   * Containerが止まった（onStop）。`leaseId` は止まったContainerの稼働で、終了を待ち始めたときに決めたもの。
+   * 通知が次の起動の後に届いても、新しい稼働を閉じない（台帳はその稼働だけを閉じ、保存した稼働は一致するときだけ消す）。
+   */
+  async stopped(leaseId: string): Promise<void> {
+    await this.releaseLease(leaseId);
   }
 
   private async releaseLease(id: string): Promise<void> {

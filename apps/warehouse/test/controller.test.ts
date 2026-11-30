@@ -59,6 +59,9 @@ function harness(
     },
   };
   let destroyFails = false;
+  let runningLease: string | undefined;
+  let delayStopNotice = false;
+  const lateNotices: string[] = [];
   let heartbeatGate: Promise<void> | undefined;
   const rawHeartbeat = budget.heartbeat.bind(budget);
   budget.heartbeat = async (id) => {
@@ -72,7 +75,8 @@ function harness(
   let controller!: WarehouseController;
   const container = {
     running: () => running,
-    start: async (maxLifetimeSeconds: number, instanceType: string) => {
+    start: async (maxLifetimeSeconds: number, instanceType: string, leaseId: string) => {
+      runningLease = leaseId;
       events.push(`start ${instanceType} --max-lifetime ${maxLifetimeSeconds}`);
       if (opts.startFails) throw new Error("no instance");
       if (opts.slowStart) await new Promise((r) => setTimeout(r, 5));
@@ -84,7 +88,8 @@ function harness(
       if (destroyFails) throw new Error("destroy failed");
       if (running) {
         running = false;
-        await controller.stopped(); // onStop
+        if (!delayStopNotice) await controller.stopped(runningLease!); // onStop
+        else lateNotices.push(runningLease!);
       }
     },
   };
@@ -133,6 +138,12 @@ function harness(
     stored: () => stored,
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
+    },
+    delayStopNotices: () => {
+      delayStopNotice = true;
+    },
+    deliverLateNotices: async () => {
+      for (const id of lateNotices.splice(0)) await controller.stopped(id);
     },
     setAcquireDelay: (ms: number) => {
       acquireDelayMs = ms;
@@ -286,7 +297,7 @@ describe("ウェアハウスDOの停止", () => {
     await h.controller.start("lite");
     const resume = h.holdRelease();
     h.crash();
-    const cleanup = h.controller.stopped(); // onStop。release で止まっている
+    const cleanup = h.controller.stopped(h.stored()!.id); // onStop。release で止まっている
     await h.advance(1000);
     const r = await h.controller.start("lite");
     expect(r.ok).toBe(true);
@@ -383,5 +394,23 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.events).toEqual([]);
     expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
     expect(h.stored()).toBeUndefined();
+  });
+
+  it("前の稼働の終了の通知が次の起動の後に届いても、新しい稼働を閉じない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const old = h.stored()!.id;
+    h.delayStopNotices();
+    await h.controller.stop(); // 通知はまだ届かない
+    const r = await h.controller.start("lite");
+    expect(r.ok).toBe(true);
+    const fresh = h.stored()!.id;
+    await h.deliverLateNotices();
+    expect(h.ledger.get(old)?.endedAt).not.toBeNull();
+    expect(h.ledger.get(fresh)?.endedAt).toBeNull();
+    expect(h.stored()?.id).toBe(fresh);
+    // 新しい稼働は、引き続き連続稼働の上限で止まる
+    await h.advance(15 * 60_000);
+    expect(h.isRunning()).toBe(false);
   });
 });

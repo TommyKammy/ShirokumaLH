@@ -27,12 +27,17 @@ function json(body: unknown, status = 200): Response {
 }
 
 export class Warehouse extends DurableObject<Env> {
-  private watching = false;
+  private watchedLease: string | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // DOが立ち直ったとき、動いているContainerの終了を再び待つ。
-    if (ctx.container?.running) this.watch();
+    // DOが立ち直ったとき、動いているContainerの終了を、その稼働として再び待つ。
+    if (ctx.container?.running) {
+      void ctx.blockConcurrencyWhile(async () => {
+        const lease = await ctx.storage.get<StoredLease>(LEASE_KEY);
+        if (lease !== undefined) this.watch(lease.id);
+      });
+    }
   }
 
   private get container(): Container {
@@ -65,7 +70,8 @@ export class Warehouse extends DurableObject<Env> {
       },
       {
         running: () => this.ctx.container?.running ?? false,
-        start: (maxLifetimeSeconds, instanceType) => this.startContainer(maxLifetimeSeconds, instanceType),
+        start: (maxLifetimeSeconds, instanceType, leaseId) =>
+          this.startContainer(maxLifetimeSeconds, instanceType, leaseId),
         destroy: () => this.container.destroy(),
       },
       { schedule: (delaySeconds, callback, leaseId) => this.schedule(delaySeconds, callback, leaseId) },
@@ -79,7 +85,7 @@ export class Warehouse extends DurableObject<Env> {
     );
   }
 
-  private async startContainer(maxLifetimeSeconds: number, instanceType: InstanceType): Promise<void> {
+  private async startContainer(maxLifetimeSeconds: number, instanceType: InstanceType, leaseId: string): Promise<void> {
     const c = this.container;
     const image = c.images[ENGINE_IMAGE];
     if (image === undefined) throw new Error(`image "${ENGINE_IMAGE}" is not configured`);
@@ -92,7 +98,7 @@ export class Warehouse extends DurableObject<Env> {
       // 06bではエンジンは外に出ない。R2への接続は計画06cで許可する先を絞って開ける。
       enableInternet: false,
     });
-    this.watch();
+    this.watch(leaseId);
     await c.setInactivityTimeout(SLEEP_AFTER_MS);
     const deadline = Date.now() + PORT_READY_TIMEOUT_MS;
     for (;;) {
@@ -108,14 +114,17 @@ export class Warehouse extends DurableObject<Env> {
     }
   }
 
-  /** Containerの終了を待ち、台帳に停止を書く。 */
-  private watch(): void {
-    if (this.watching) return;
-    this.watching = true;
+  /**
+   * Containerの終了を待ち、台帳にその稼働の停止を書く。稼働のIDは待ち始めるときに決める。
+   * 終了の通知が次の起動の後に届いても、新しい稼働を閉じない。
+   */
+  private watch(leaseId: string): void {
+    if (this.watchedLease === leaseId) return;
+    this.watchedLease = leaseId;
     const done = (exit: string) => {
-      this.watching = false;
-      console.log(`warehouse: container stopped (${exit})`);
-      return this.name().then((n) => this.controller(n).stopped());
+      if (this.watchedLease === leaseId) this.watchedLease = undefined;
+      console.log(`warehouse: container stopped (${exit}, lease ${leaseId})`);
+      return this.name().then((n) => this.controller(n).stopped(leaseId));
     };
     this.ctx.waitUntil(
       this.container.monitor().then(
