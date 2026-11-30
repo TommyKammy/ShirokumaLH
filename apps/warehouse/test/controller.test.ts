@@ -43,8 +43,12 @@ function harness(
   const ledger = new MemoryLedger();
   const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
   let releaseGate: Promise<void> | undefined;
+  let acquireGate: Promise<void> | undefined;
   const budget: BudgetClient = opts.budget ?? {
-    acquire: async (w, t) => policy.acquire(w, t, now),
+    acquire: async (w, t) => {
+      await acquireGate;
+      return policy.acquire(w, t, now);
+    },
     heartbeat: async (id) => policy.heartbeat(id, now),
     release: async (id) => {
       await releaseGate;
@@ -126,6 +130,14 @@ function harness(
     stored: () => stored,
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
+    },
+    holdAcquire: () => {
+      let open!: () => void;
+      acquireGate = new Promise((r) => (open = r));
+      return () => {
+        acquireGate = undefined;
+        open();
+      };
     },
     holdHeartbeat: () => {
       let open!: () => void;
@@ -326,5 +338,23 @@ describe("ウェアハウスDOの停止", () => {
     expect(await pending).toBe(false);
     expect(h.isRunning()).toBe(true);
     expect(h.stored()?.id).not.toBe(old);
+  });
+
+  it("起動が許可を待つ間に来た停止は、その起動の後に止める", async () => {
+    const h = harness();
+    const resume = h.holdAcquire();
+    const starting = h.controller.start("lite");
+    let stopped = false;
+    const stopping = h.controller.stop().then(() => {
+      stopped = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stopped).toBe(false); // 停止は起動を待つ
+    resume();
+    expect(await starting).toMatchObject({ ok: true });
+    await stopping;
+    expect(h.isRunning()).toBe(false);
+    expect(h.stored()).toBeUndefined();
+    expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
   });
 });

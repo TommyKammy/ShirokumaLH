@@ -59,17 +59,22 @@ export class WarehouseController {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** 起動を1つずつ行う（許可の取得からポートが開くまで）。 */
-  private starting: Promise<unknown> = Promise.resolve();
+  /** 起動と停止を1つずつ行う（起動は許可の取得からポートが開くまで）。 */
+  private queue: Promise<unknown> = Promise.resolve();
+
+  private serialize<T>(f: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(f);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
 
   /**
-   * 起動。同じウェアハウスへの起動の要求は1つずつ処理する。DOは別のDOへのRPCを待つ間に次の要求を進めるので、
-   * 直列にしないと、2つの要求がどちらも許可を得て、古い（閉じられた）稼働でストレージを上書きしうる。
+   * 起動。同じウェアハウスへの起動と停止の要求は1つずつ処理する。DOは別のDOへのRPCを待つ間に次の要求を進めるので、
+   * 直列にしないと、2つの起動がどちらも許可を得て古い（閉じられた）稼働でストレージを上書きしたり、
+   * 停止が成功を返した後に、待っていた起動がContainerを起動したりしうる。
    */
   start(instanceType: InstanceType): Promise<StartResult> {
-    const run = this.starting.then(() => this.startOne(instanceType));
-    this.starting = run.catch(() => undefined);
-    return run;
+    return this.serialize(() => this.startOne(instanceType));
   }
 
   private async startOne(instanceType: InstanceType): Promise<StartResult> {
@@ -111,8 +116,9 @@ export class WarehouseController {
     return { ok: true, alreadyRunning: false, lease };
   }
 
-  async stop(): Promise<void> {
-    await this.container.destroy();
+  /** 停止。処理中の起動があれば、それが終わってから止める。 */
+  stop(): Promise<void> {
+    return this.serialize(() => this.container.destroy());
   }
 
   /** alarm: 連続稼働の上限。 */
