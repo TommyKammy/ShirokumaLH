@@ -9,7 +9,7 @@ import { isInstanceType, type InstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
 import { WarehouseController, type Callback, type StartSource, type StoredLease } from "./controller";
 import type { Env } from "./env";
-import { addSchedule, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "./schedules";
+import { addSchedule, cancelSchedules, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "./schedules";
 
 const ENGINE_PORT = 8080;
 /** wrangler.jsonc の containers[].images のキー。 */
@@ -82,7 +82,10 @@ export class Warehouse extends DurableObject<Env> {
           this.startContainer(maxLifetimeSeconds, instanceType, source),
         destroy: () => this.container.destroy(),
       },
-      { schedule: (delaySeconds, callback, leaseId) => this.schedule(delaySeconds, callback, leaseId) },
+      {
+        schedule: (delaySeconds, callback, leaseId) => this.schedule(delaySeconds, callback, leaseId),
+        cancel: (leaseId) => cancelSchedules(this.schedules, leaseId),
+      },
       {
         get: () => storage.get<StoredLease>(LEASE_KEY),
         put: (l) => storage.put(LEASE_KEY, l),
@@ -143,6 +146,7 @@ export class Warehouse extends DurableObject<Env> {
     list: async () => (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [],
     save: (list) => this.ctx.storage.put(SCHEDULES_KEY, list),
     setAlarm: (at) => this.ctx.storage.setAlarm(at),
+    deleteAlarm: () => this.ctx.storage.deleteAlarm(),
   };
 
   private schedule(delaySeconds: number, callback: Callback, leaseId: string): Promise<void> {

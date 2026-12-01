@@ -1,6 +1,6 @@
 // ウェアハウスDOの予定（schedules.ts）。予定はコールバックが成功するまで消さない。
 import { describe, expect, it } from "vitest";
-import { RETRY_MS, addSchedule, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "../src/schedules";
+import { RETRY_MS, addSchedule, cancelSchedules, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "../src/schedules";
 
 function memoryStore() {
   let list: ScheduleEntry[] = [];
@@ -12,6 +12,9 @@ function memoryStore() {
     },
     setAlarm: async (at) => {
       alarms.push(at);
+    },
+    deleteAlarm: async () => {
+      alarms.push(-1);
     },
   };
   return { store, alarms, entries: () => list };
@@ -74,5 +77,35 @@ describe("予定", () => {
     );
     expect(m.entries()).toMatchObject([{ callback: "heartbeat", at: 160_000 }]);
     expect(m.alarms.at(-1)).toBe(160_000);
+  });
+
+  it("終わった稼働の予定を消し、残りに合わせてalarmを置き直す。なくなればalarmを消す", async () => {
+    const m = memoryStore();
+    await addSchedule(m.store, { at: 90, callback: "heartbeat", leaseId: "old" }, id);
+    await addSchedule(m.store, { at: 900, callback: "enforceMaxRun", leaseId: "old" }, id);
+    await addSchedule(m.store, { at: 140, callback: "heartbeat", leaseId: "new" }, id);
+    await cancelSchedules(m.store, "old");
+    expect(m.entries().map((e) => e.leaseId)).toEqual(["new"]);
+    expect(m.alarms.at(-1)).toBe(140);
+    await cancelSchedules(m.store, "new");
+    expect(m.entries()).toEqual([]);
+    expect(m.alarms.at(-1)).toBe(-1);
+  });
+
+  it("前のコールバックが消した予定は実行しない", async () => {
+    const m = memoryStore();
+    await addSchedule(m.store, { at: 1, callback: "heartbeat", leaseId: "a" }, id);
+    await addSchedule(m.store, { at: 2, callback: "enforceMaxRun", leaseId: "a" }, id);
+    const ran: string[] = [];
+    await runDueSchedules(
+      m.store,
+      async (e) => {
+        ran.push(e.callback);
+        await cancelSchedules(m.store, e.leaseId);
+      },
+      () => 10,
+    );
+    expect(ran).toEqual(["heartbeat"]);
+    expect(m.entries()).toEqual([]);
   });
 });

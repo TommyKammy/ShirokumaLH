@@ -19,7 +19,8 @@ set -euo pipefail
 : "${SHIROKUMA_WAREHOUSE_URL:?set SHIROKUMA_WAREHOUSE_URL}"
 : "${SHIROKUMA_CONTROL_TOKEN:?set SHIROKUMA_CONTROL_TOKEN}"
 base="${SHIROKUMA_WAREHOUSE_URL%/}"
-wh="${PROBE_WAREHOUSE:-PROBE}"
+# Workerは名前を大文字にしてから使う（台帳にも大文字で残る）。台帳と比べるので、こちらでもそろえる。
+wh="$(printf '%s' "${PROBE_WAREHOUSE:-PROBE}" | tr '[:lower:]' '[:upper:]')"
 rounds="${PROBE_ROUNDS:-3}"
 idle_limit="${PROBE_IDLE_LIMIT:-180}"
 yes=0

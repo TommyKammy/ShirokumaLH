@@ -102,6 +102,9 @@ function harness(
       schedule: async (delaySeconds, callback, leaseId) => {
         schedules.push({ at: now + delaySeconds * 1000, callback, leaseId });
       },
+      cancel: async (leaseId) => {
+        for (let i = schedules.length - 1; i >= 0; i--) if (schedules[i]!.leaseId === leaseId) schedules.splice(i, 1);
+      },
     },
     {
       get: async () => stored,
@@ -137,6 +140,7 @@ function harness(
     crash,
     isRunning: () => running,
     stored: () => stored,
+    pending: () => schedules.map((x) => `${x.callback} ${x.leaseId}`),
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
     },
@@ -294,6 +298,18 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.isRunning()).toBe(false);
     expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
     expect(h.stored()).toBeUndefined();
+  });
+
+  it("止めた稼働の予定（報告・連続稼働の上限）は消し、次の稼働のアイドル停止を遅らせない", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const first = h.stored()!.id;
+    await h.advance(50_000);
+    await h.controller.stop();
+    await h.controller.start("lite");
+    const second = h.stored()!.id;
+    expect(h.pending().some((p) => p.endsWith(first))).toBe(false);
+    expect(h.pending().filter((p) => p.endsWith(second))).toHaveLength(2);
   });
 
   it("古い稼働の alarm は、新しい稼働を止めない", async () => {

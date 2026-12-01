@@ -44,6 +44,8 @@ export type Callback = "enforceMaxRun" | "heartbeat";
 
 export interface Scheduler {
   schedule(delaySeconds: number, callback: Callback, leaseId: string): Promise<void>;
+  /** 終わった稼働の予定を消す（古いalarmがDOを動かし、次の稼働のアイドル停止を遅らせないように）。 */
+  cancel(leaseId: string): Promise<void>;
 }
 
 export interface StoredLease {
@@ -199,6 +201,7 @@ export class WarehouseController {
     // release を待つ間に新しい稼働が始まっていることがある。消すのは、まだ同じ稼働のときだけ。
     const current = await this.storage.get();
     if (current?.id === id) await this.storage.delete();
+    await this.scheduler.cancel(id);
   }
 
   /**
