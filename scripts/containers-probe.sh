@@ -6,6 +6,8 @@
 #   scripts/containers-probe.sh --yes    # 起動して測る（lite だけ。費用が発生する）
 #
 # 必要な環境変数: SHIROKUMA_WAREHOUSE_URL（https://…workers.dev）、SHIROKUMA_CONTROL_TOKEN。
+# workers.dev が Cloudflare Access で守られている場合は、先に `cloudflared access login <URL>` でログインしておく。
+# トークン（SHIROKUMA_ACCESS_TOKEN、なければ cloudflared access token）を cf-access-token ヘッダーで送る。
 # 任意: PROBE_ROUNDS（既定3）、PROBE_WAREHOUSE（既定 PROBE）、PROBE_IDLE_LIMIT（アイドル停止を待つ上限の秒、既定180）。
 # トークンは表示しない（curl には標準入力のヘッダーとして渡す）。結果はTSVで標準出力に出す。
 #
@@ -20,6 +22,14 @@ set -euo pipefail
 : "${SHIROKUMA_CONTROL_TOKEN:?set SHIROKUMA_CONTROL_TOKEN}"
 base="${SHIROKUMA_WAREHOUSE_URL%/}"
 # Workerは名前を大文字にしてから使う（台帳にも大文字で残る）。台帳と比べるので、こちらでもそろえる。
+access="${SHIROKUMA_ACCESS_TOKEN:-}"
+if [[ -z "$access" ]] && command -v cloudflared >/dev/null; then
+  access="$(cloudflared access token -app="$base" 2>/dev/null || true)"
+fi
+headers() {
+  printf 'Authorization: Bearer %s\n' "$SHIROKUMA_CONTROL_TOKEN"
+  [[ -z "$access" ]] || printf 'cf-access-token: %s\n' "$access"
+}
 wh="$(printf '%s' "${PROBE_WAREHOUSE:-PROBE}" | tr '[:lower:]' '[:upper:]')"
 rounds="${PROBE_ROUNDS:-3}"
 idle_limit="${PROBE_IDLE_LIMIT:-180}"
@@ -32,7 +42,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 call() {
   local out
-  out="$(printf 'Authorization: Bearer %s\n' "$SHIROKUMA_CONTROL_TOKEN" |
+  out="$(headers |
     curl -sS -H @- -X "$1" -w '\n%{http_code} %{time_total}' "$base$2")"
   printf '%s' "${out##*$'\n'}" >"$tmp/last"
   printf '%s' "${out%$'\n'*}"

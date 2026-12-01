@@ -45,7 +45,11 @@ apps/warehouse/scripts/deploy-measure.sh
 
 ```bash
 set -a; source ~/.config/shirokumalh/warehouse.env; set +a
-curl -s -o /dev/null -w '%{http_code}\n' "$SHIROKUMA_WAREHOUSE_URL/v1/budget"   # トークンなし → 401
+# workers.dev が Cloudflare Access で守られている場合（302 が返る）。開発者がブラウザーでログインする。
+# containers-probe.sh は cloudflared access token のトークンを cf-access-token ヘッダーで送る。
+cloudflared access login "$SHIROKUMA_WAREHOUSE_URL"
+printf 'cf-access-token: %s\n' "$(cloudflared access token -app="$SHIROKUMA_WAREHOUSE_URL")" |
+  curl -s -o /dev/null -w '%{http_code}\n' -H @- "$SHIROKUMA_WAREHOUSE_URL/v1/budget"   # ベアラートークンなし → 401
 scripts/containers-probe.sh                                                     # 確認だけ（Containerを起動しない）
 scripts/containers-probe.sh --yes | tee /tmp/06b-probe.tsv                      # 測る（了承の後）
 ```
@@ -53,8 +57,9 @@ scripts/containers-probe.sh --yes | tee /tmp/06b-probe.tsv                      
 止めたいときは停止スイッチ（次の報告で止まる）か、直接止める。
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$SHIROKUMA_CONTROL_TOKEN" | curl -sS -H @- -X POST "$SHIROKUMA_WAREHOUSE_URL/v1/warehouses/PROBE/stop"
-printf 'Authorization: Bearer %s\n' "$SHIROKUMA_CONTROL_TOKEN" | curl -sS -H @- -H 'content-type: application/json' -d '{"halted":true}' "$SHIROKUMA_WAREHOUSE_URL/v1/budget/halt"
+h() { printf 'Authorization: Bearer %s\ncf-access-token: %s\n' "$SHIROKUMA_CONTROL_TOKEN" "$(cloudflared access token -app="$SHIROKUMA_WAREHOUSE_URL")"; }
+h | curl -sS -H @- -X POST "$SHIROKUMA_WAREHOUSE_URL/v1/warehouses/PROBE/stop"
+h | curl -sS -H @- -H 'content-type: application/json' -d '{"halted":true}' "$SHIROKUMA_WAREHOUSE_URL/v1/budget/halt"
 ```
 
 ## 4. 本番で、あわせて確かめること
