@@ -56,6 +56,11 @@ pub struct EngineConfig {
     pub s3_access_key_id: Option<String>,
     pub s3_secret_access_key: Option<String>,
     pub s3_path_style: bool,
+    /// カタログの認証のトークン（Basin Catalogでは、R2とカタログの権限を持つR2のAPIトークン）。Bearerで送る。
+    pub catalog_token: Option<String>,
+    /// 真なら、ストレージの資格情報をカタログに払い出させる（`X-Iceberg-Access-Delegation: vended-credentials`）。
+    /// Basin Catalogでは、S3のアクセスキーを持たずに、トークンだけで読み書きする。
+    pub vended_credentials: bool,
 }
 
 impl EngineConfig {
@@ -71,6 +76,9 @@ impl EngineConfig {
             s3_access_key_id: get("SHIROKUMA_S3_ACCESS_KEY_ID"),
             s3_secret_access_key: get("SHIROKUMA_S3_SECRET_ACCESS_KEY"),
             s3_path_style: get("SHIROKUMA_S3_PATH_STYLE").is_none_or(|v| v != "false"),
+            catalog_token: get("SHIROKUMA_CATALOG_TOKEN"),
+            vended_credentials: get("SHIROKUMA_CATALOG_VENDED_CREDENTIALS")
+                .is_some_and(|v| v == "true"),
         })
     }
 }
@@ -202,13 +210,27 @@ impl Engine {
         if let Some(s) = &cfg.s3_secret_access_key {
             props.insert("s3.secret-access-key".into(), s.clone());
         }
+        if let Some(t) = &cfg.catalog_token {
+            props.insert("token".into(), t.clone());
+        }
+        if cfg.vended_credentials {
+            props.insert(
+                "header.X-Iceberg-Access-Delegation".into(),
+                "vended-credentials".into(),
+            );
+        }
         let catalog = RestCatalogBuilder::default()
             .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
                 customized_credential_load: None,
             }))
             .load("shirokuma", props)
             .await?;
-        let rest = RawRest::connect(&cfg.catalog_uri, &cfg.warehouse).await?;
+        let rest = RawRest::connect(
+            &cfg.catalog_uri,
+            &cfg.warehouse,
+            cfg.catalog_token.as_deref(),
+        )
+        .await?;
         Ok(Engine {
             catalog: Arc::new(catalog),
             rest,
