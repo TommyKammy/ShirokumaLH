@@ -1,13 +1,26 @@
 [package]
 name = "shirokuma-adapters-cloudflare"
-description = "Cloudflare向けのwasmバインディングとContainerのエントリポイント"
+description = "Cloudflare向けのwasmバインディング（エッジのcore.wasm。コアとSQL面をDurable Objectsから呼ぶ）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# wasmの入口（`src/ffi.rs`）だけが `#[unsafe(no_mangle)]` と生のポインタを使う。ワークスペースの
+# `unsafe_code = "forbid"` は crate の中で緩められないので、この crate だけ deny にして、ffi.rs で許す。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
 
 [dependencies]
+shirokuma-core = { path = "../../core" }
+shirokuma-contracts = { path = "../../contracts" }
+shirokuma-sql = { path = "../../sql" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

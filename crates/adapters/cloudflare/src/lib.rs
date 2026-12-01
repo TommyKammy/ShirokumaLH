@@ -1,3 +1,93 @@
-//! Cloudflare向けのwasmバインディングとContainerのエントリポイント
+//! Cloudflare向けのwasmバインディング（段階0の計画07）。
 //!
-//! 段階0の計画01では空の入口だけを置く。
+//! コア（権限の判定）とSQL面（パース・振り分け・束縛）を1つのwasm（エッジの `core.wasm`）にまとめ、
+//! Durable Objectsから呼ぶ。JSとの受け渡しはJSONの要求と応答だけにする（[`call`]）。wasmの中では時刻・乱数・
+//! I/Oを使わない（ADR-0001 §3）。
+//!
+//! | 要求の `op` | 内容 |
+//! |---|---|
+//! | `apply` | 記録（[`account::Entry`]）を適用する。応答の `changed` が真のときだけ、呼び出し側が記録を永続化する |
+//! | `version` | 権限の版 |
+//! | `session` | セッションの文脈（名前） |
+//! | `analyze` | 振り分け先と必要な能力 |
+//! | `bind` | ウェアハウスの文の束縛（名前の解決と認可の確定） |
+//! | `usable_warehouse` | セッションのウェアハウスを使えるなら、その名前 |
+//! | `classify` | 状態なしで、パースと振り分け先だけ（エッジの早期の振り分けと拒否） |
+
+pub mod account;
+#[cfg(target_arch = "wasm32")]
+mod ffi;
+
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use shirokuma_core::error::{Error, ErrorCode};
+
+use account::{Account, Entry, U128, error_json};
+
+/// 要求。
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Apply {
+        entry: Entry,
+    },
+    Version,
+    Session {
+        session: String,
+    },
+    Analyze {
+        session: String,
+        sql: String,
+    },
+    Bind {
+        session: String,
+        sql: String,
+        operation: U128,
+    },
+    Classify {
+        sql: String,
+    },
+    UsableWarehouse {
+        session: String,
+    },
+}
+
+/// 要求を1つ処理する。応答は `{ "ok": ... }` か `{ "error": { code, sqlstate, message, status } }`。
+pub fn call(account: &mut Account, request: &[u8]) -> Json {
+    let req: Request = match serde_json::from_slice(request) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_json(&Error::new(
+                ErrorCode::InternalError,
+                format!("invalid request: {e}"),
+            ));
+        }
+    };
+    let result = match req {
+        Request::Apply { entry } => account.apply(&entry).map(
+            |a| json!({ "changed": a.changed, "version": account.version(), "reply": a.reply }),
+        ),
+        Request::Version => Ok(json!({ "version": account.version() })),
+        Request::Session { session } => account.session_info(&session),
+        Request::Analyze { session, sql } => account
+            .analyze(&session, &sql)
+            .map(|(route, caps)| json!({ "route": route, "capabilities": caps })),
+        Request::Bind {
+            session,
+            sql,
+            operation,
+        } => account
+            .bind(&session, &sql, operation)
+            .map(|b| json!({ "version": account.version(), "bound": b })),
+        Request::UsableWarehouse { session } => account
+            .usable_warehouse(&session)
+            .map(|w| json!({ "warehouse": w })),
+        Request::Classify { sql } => {
+            shirokuma_sql::parse(&sql).map(|a| json!({ "route": a.route }))
+        }
+    };
+    match result {
+        Ok(v) => json!({ "ok": v }),
+        Err(e) => error_json(&e),
+    }
+}

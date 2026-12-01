@@ -144,7 +144,9 @@ pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -
 }
 
 /// 現在のウェアハウスがあり、使えるか（`USAGE`）。
-fn check_warehouse(catalog: &Catalog, session: &Session, roles: &RoleSet) -> Result<()> {
+/// セッションのウェアハウスを、有効なロールの集合で使えるか（ウェアハウスの文と、Iceberg側のテーブルの作成で
+/// Containerを起こす前に確かめる）。
+pub fn check_warehouse(catalog: &Catalog, session: &Session, roles: &RoleSet) -> Result<()> {
     let usable = session.warehouse.is_some_and(|w| {
         catalog.is_live(w)
             && catalog.is_visible(roles.all(), w)

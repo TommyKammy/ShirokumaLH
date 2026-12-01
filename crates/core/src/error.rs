@@ -44,6 +44,8 @@ pub enum ErrorCode {
     RegistrationLimitReached,
     // 計画03で加えたもの
     InvalidValueForType,
+    // 計画07で加えたもの
+    AuthorizationUnavailable,
     InternalError,
 }
 
@@ -83,6 +85,7 @@ impl ErrorCode {
         ErrorCode::InvalidParameterValue,
         ErrorCode::RegistrationLimitReached,
         ErrorCode::InvalidValueForType,
+        ErrorCode::AuthorizationUnavailable,
         ErrorCode::InternalError,
     ];
 
@@ -122,6 +125,7 @@ impl ErrorCode {
             ErrorCode::InvalidParameterValue => "INVALID_PARAMETER_VALUE",
             ErrorCode::RegistrationLimitReached => "REGISTRATION_LIMIT_REACHED",
             ErrorCode::InvalidValueForType => "INVALID_VALUE_FOR_TYPE",
+            ErrorCode::AuthorizationUnavailable => "AUTHORIZATION_UNAVAILABLE",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -156,6 +160,8 @@ impl ErrorCode {
             | ErrorCode::InvalidState => "55000",
             ErrorCode::RegistrationLimitReached => "53400",
             ErrorCode::InvalidValueForType => "22018",
+            // 接続の失敗（権限の正本と通信できない。推測で許可しない。仕様書 §4.3の13）
+            ErrorCode::AuthorizationUnavailable => "08006",
             ErrorCode::InternalError => "XX000",
         }
     }

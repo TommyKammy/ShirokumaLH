@@ -1,0 +1,237 @@
+// アカウントの権限の正本（Account DOの中身。段階0の計画07、ADR-0001 §3、仕様書 §4.3の13）。
+//
+// - 状態はcore.wasmの中にあり、状態を変えた記録（Entry）だけを順に永続化する。記録の数が権限の版。
+// - Account DOで完結する文（SHOW・DCL・USE・カタログを更新しないDDL）は、wasmの呼び出しと記録の永続化を
+//   同期的に（awaitを挟まずに）行う。DOは1つの要求の同期的な処理の間に別の要求を進めないので、判定と実行と
+//   永続化が1つの単位になる。応答は永続化の後に返る（DOのoutput gate）。
+// - カタログを更新するDDL（CREATE TABLE）は、認可と意図の永続化（execute）→ Iceberg側の作成 → 公開
+//   （publish。認可と期待する版を確かめ直す）に分ける。作成を待つ間に別の要求が進んでよい。
+// - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
+import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128, uuid7 } from "../core/wasm";
+import type { ApplyReply, Capability, Entry, PendingTable, ResultSet, SessionInfo, SyncPage } from "../core/types";
+
+/** 記録の保存先。append は同期的で、DOのSQLiteでは要求の応答より前に永続化される。 */
+export interface LogStore {
+  /** 保存してある記録の数（= 版）。 */
+  head(): number;
+  /** `version` 番目（1始まり）の記録として追加する。 */
+  append(version: number, entry: Entry): void;
+  /** `after` 番目の次から、最大 `limit` 件。 */
+  read(after: number, limit: number): Entry[];
+}
+
+/** Iceberg側のテーブルを作る（`warehouse` のエンジンの POST /v1/tables）。 */
+export interface PhysicalTables {
+  create(warehouse: string, pending: PendingTable): Promise<void>;
+}
+
+export interface AccountConfig {
+  account: string;
+  adminUser: string;
+  /** 最初の管理者の外部IDの発行元（計画08で認証の発行元に揃える）。 */
+  issuer: string;
+}
+
+export type ExecuteResult =
+  /** `warehouse` は文の後のセッションのウェアハウス（利用者が次のウェアハウスの文で知らせる）。 */
+  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null }
+  | { kind: "warehouse"; warehouse: string | null };
+
+const SYNC_LIMIT_MAX = 1000;
+
+export class AccountService {
+  private core: CoreWasm | undefined;
+
+  constructor(
+    private readonly module: WebAssembly.Module,
+    private readonly log: LogStore,
+    private readonly physical: PhysicalTables,
+    private readonly config: AccountConfig,
+    private readonly clock: () => number = Date.now,
+  ) {}
+
+  /** 記録をすべて適用した状態。初回は作る（Bootstrapを記録する）。 */
+  private state(): CoreWasm {
+    if (this.core !== undefined) return this.core;
+    const core = new CoreWasm(this.module);
+    const head = this.log.head();
+    let applied = 0;
+    while (applied < head) {
+      const entries = this.log.read(applied, SYNC_LIMIT_MAX);
+      if (entries.length === 0) throw edgeError("INTERNAL_ERROR", `the log ends at ${applied} but head is ${head}`);
+      for (const entry of entries) {
+        const r = core.call({ op: "apply", entry });
+        if (!r.changed || r.version !== applied + 1) {
+          throw edgeError("INTERNAL_ERROR", `replaying entry ${applied + 1} did not reproduce the state`);
+        }
+        applied++;
+      }
+    }
+    this.core = core;
+    if (head === 0) {
+      this.apply({
+        type: "bootstrap",
+        account: this.config.account,
+        admin_user: this.config.adminUser,
+        issuer: this.config.issuer,
+        seed: random128(),
+        now: this.clock(),
+      });
+    }
+    return core;
+  }
+
+  /**
+   * 記録を適用し、状態が変わったら永続化する。awaitを挟まない。
+   * wasmが落ちた・永続化に失敗した場合は、メモリの状態を捨てて次の要求で記録から作り直す。
+   */
+  private apply(entry: Entry): ApplyReply {
+    const core = this.state();
+    let r;
+    try {
+      r = core.call({ op: "apply", entry });
+    } catch (e) {
+      // コアのエラーでは状態は変わっていない。wasmが落ちたら作り直す。
+      if (e instanceof CoreFailure) throw e;
+      this.core = undefined;
+      throw edgeError("INTERNAL_ERROR", e instanceof CoreTrap ? e.message : String(e));
+    }
+    if (r.changed) {
+      try {
+        const expected = this.log.head() + 1;
+        if (r.version !== expected) throw edgeError("INTERNAL_ERROR", `version ${r.version} != ${expected}`);
+        this.log.append(r.version, entry);
+      } catch (e) {
+        // メモリの状態が記録より進んだ。捨てて、次の要求で記録から作り直す。
+        this.core = undefined;
+        throw e;
+      }
+    }
+    return r.reply;
+  }
+
+  version(): number {
+    this.state();
+    return this.log.head();
+  }
+
+  /** 写しのための記録。応答の head はこの時点の版。 */
+  sync(after: number, limit: number): SyncPage {
+    this.state();
+    const head = this.log.head();
+    const n = Math.max(1, Math.min(limit, SYNC_LIMIT_MAX));
+    return { head, entries: after >= head ? [] : this.log.read(Math.max(0, after), n) };
+  }
+
+  openSession(session: string, user: string): SessionInfo {
+    const r = this.apply({ type: "open_session", key: session, user });
+    if ("error" in r) throw new CoreFailure(r.error);
+    if (r.kind !== "session") throw edgeError("INTERNAL_ERROR", "unexpected reply");
+    return r.session;
+  }
+
+  /** 開発用の利用者の作成（計画08のログインが入るまで）。 */
+  devCreateUser(
+    session: string,
+    user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
+  ): void {
+    const r = this.apply({
+      type: "dev_create_user",
+      session,
+      name: user.name,
+      issuer: this.config.issuer,
+      subject: user.subject,
+      default_role: user.defaultRole ?? null,
+      no_secondary_roles: user.noSecondaryRoles ?? false,
+      seed: random128(),
+      now: this.clock(),
+    });
+    if ("error" in r) throw new CoreFailure(r.error);
+  }
+
+  sessionInfo(session: string): SessionInfo {
+    return this.state().call({ op: "session", session });
+  }
+
+  /**
+   * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
+   * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
+   */
+  async execute(session: string, sql: string, allowed?: Capability[]): Promise<ExecuteResult> {
+    const core = this.state();
+    const analysis = core.call({ op: "analyze", session, sql });
+    if (allowed !== undefined) {
+      const missing = analysis.capabilities.filter((c) => !allowed.includes(c));
+      if (missing.length > 0) {
+        throw new CoreFailure({
+          code: "INSUFFICIENT_PRIVILEGES",
+          sqlstate: "42501",
+          status: 403,
+          message: `The statement requires capabilities (${missing.join(",")}) that the token scope does not allow.`,
+        });
+      }
+    }
+    if (analysis.route === "warehouse") {
+      return { kind: "warehouse", warehouse: core.call({ op: "session", session }).warehouse };
+    }
+    const operation = uuid7(this.clock());
+    const reply = this.apply({ type: "execute", session, sql, operation, seed: random128(), now: this.clock() });
+    if ("error" in reply) throw new CoreFailure(reply.error);
+    switch (reply.kind) {
+      case "done":
+        return this.rows(session, reply.rows);
+      case "warehouse":
+        return { kind: "warehouse", warehouse: reply.warehouse };
+      case "create_table":
+        return this.createTable(session, reply.pending);
+      default:
+        throw edgeError("INTERNAL_ERROR", `unexpected reply ${reply.kind}`);
+    }
+  }
+
+  private async createTable(session: string, pending: PendingTable): Promise<ExecuteResult> {
+    let created = false;
+    let failure: unknown;
+    try {
+      // Containerを起こす前に、セッションのウェアハウスを使えるか確かめる（ウェアハウスの文と同じ判定）。
+      const { warehouse } = this.state().call({ op: "usable_warehouse", session });
+      await this.physical.create(warehouse, pending);
+      created = true;
+    } catch (e) {
+      failure = e;
+    }
+    if (!created) {
+      // 作れなかった。公開しない（作りかけのIceberg側のテーブルは回収の手順に任せる。仕様書 §7.4）。
+      this.apply({ type: "abandon_table", session, operation: pending.operation, now: this.clock() });
+      throw failure;
+    }
+    const reply = this.apply({ type: "publish_table", session, operation: pending.operation, now: this.clock() });
+    if ("error" in reply) throw new CoreFailure(reply.error);
+    if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");
+    return this.rows(session, reply.rows);
+  }
+
+  private rows(session: string, rows: ResultSet | undefined): ExecuteResult {
+    return {
+      kind: "rows",
+      rows: rows ?? { columns: [], rows: [] },
+      version: this.log.head(),
+      warehouse: this.sessionInfo(session).warehouse,
+    };
+  }
+}
+
+/** メモリの記録（テストとNodeの開発用。計画09でSQLiteにする）。 */
+export class MemoryLog implements LogStore {
+  readonly entries: Entry[] = [];
+  head(): number {
+    return this.entries.length;
+  }
+  append(version: number, entry: Entry): void {
+    if (version !== this.entries.length + 1) throw new Error(`append ${version} at ${this.entries.length}`);
+    this.entries.push(structuredClone(entry));
+  }
+  read(after: number, limit: number): Entry[] {
+    return structuredClone(this.entries.slice(after, after + limit));
+  }
+}

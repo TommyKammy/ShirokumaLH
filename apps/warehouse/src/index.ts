@@ -54,7 +54,7 @@ export default {
     if (path === "/_control/start") target.searchParams.set("size", size);
     else target.search = url.search;
     const forwarded = new Request(target, request);
-    forwarded.headers.set("x-shirokuma-warehouse", name);
+    forwarded.headers.set("x-shirokuma-warehouse", encodeURIComponent(name));
     return stub.fetch(forwarded);
   },
 } satisfies ExportedHandler<Env>;

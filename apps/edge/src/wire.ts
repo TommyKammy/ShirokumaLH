@@ -1,0 +1,76 @@
+// DO間・エッジとDOの間の受け渡し。DOのRPCはErrorのcodeなどを運ばないので、エラーも値で返す。
+import { CoreFailure, errorBody } from "./core/wasm";
+import type { CoreError, ResultSet } from "./core/types";
+import type { GateResult } from "./warehouse/gate";
+
+export type Outcome<T> = { ok: T } | { error: CoreError };
+
+export async function capture<T>(f: () => T | Promise<T>): Promise<Outcome<T>> {
+  try {
+    return { ok: await f() };
+  } catch (e) {
+    const { status, body } = errorBody(e);
+    return { error: { ...body, status } };
+  }
+}
+
+export function unwrap<T>(o: Outcome<T>): T {
+  if ("error" in o) throw new CoreFailure(o.error);
+  return o.ok;
+}
+
+/**
+ * ヘッダーに入れる名前（ウェアハウス名など）。引用符付きの識別子は日本語なども使えるが、ヘッダーの値は
+ * ByteStringでなければならないので、パーセント符号化して入れ、読む側で戻す。
+ */
+export function encodeHeaderName(name: string): string {
+  return encodeURIComponent(name);
+}
+
+export function decodeHeaderName(value: string | null): string | null {
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+export const ARROW_STREAM = "application/vnd.apache.arrow.stream";
+
+export function rowsResponse(
+  route: "control" | "warehouse",
+  rows: ResultSet,
+  version: number,
+  warehouse?: string | null,
+): Response {
+  const headers: Record<string, string> = { "x-shirokuma-route": route, "x-shirokuma-authz-version": String(version) };
+  const body: Record<string, unknown> = { route, version, columns: rows.columns, rows: rows.rows };
+  if (warehouse !== undefined) {
+    // 次のウェアハウスの文で `warehouse` として知らせる値（セッションの今のウェアハウス）。
+    body.warehouse = warehouse;
+    if (warehouse !== null) headers["x-shirokuma-warehouse"] = encodeHeaderName(warehouse);
+  }
+  return Response.json(body, { headers });
+}
+
+export function errorResponse(e: unknown): Response {
+  const { status, body } = errorBody(e);
+  return Response.json(body, { status });
+}
+
+/** 門の結果をHTTPの応答にする（ウェアハウスのDOの fetch と、テストで使う）。 */
+export function gateResponse(r: GateResult): Response {
+  switch (r.kind) {
+    case "rows":
+      return rowsResponse("warehouse", r.rows, r.version);
+    case "redirect":
+      return Response.json({ redirect: r.warehouse }, { status: 307, headers: { "x-shirokuma-redirect": encodeHeaderName(r.warehouse) } });
+    case "engine": {
+      const headers = new Headers(r.response.headers);
+      headers.set("x-shirokuma-route", "warehouse");
+      headers.set("x-shirokuma-authz-version", String(r.version));
+      return new Response(r.response.body, { status: r.response.status, headers });
+    }
+  }
+}

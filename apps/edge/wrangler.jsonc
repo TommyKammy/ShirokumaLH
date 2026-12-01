@@ -1,4 +1,6 @@
-// 段階0の計画01: エッジのWorkerだけ。Durable ObjectsとContainersは計画06b・07で加える。
+// 段階0の計画07: エッジのWorker、Account DO（権限の正本）、ウェアハウスのDO（文ごとの版の照合と認可の確定）。
+// Containerの起動・停止は apps/warehouse（shirokumalh-warehouse）の Warehouse DO に任せる。
+// core.wasm は scripts/build-core.sh で作る（wasm/ はgitに入れない）。
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "shirokumalh-edge",
@@ -6,5 +8,38 @@
   "compatibility_date": "2026-11-01",
   // 費用の備え（docs/ops/cloudflare-cost-guard.md §2）
   "preview_urls": false,
-  "limits": { "cpu_ms": 10000 }
+  "limits": { "cpu_ms": 10000 },
+  "vars": {
+    // 開発用のセッション（利用者の名前だけで開ける）。本番では "0" のまま（計画08の認証に置き換える）。
+    "ALLOW_DEV_SESSIONS": "0",
+    "ACCOUNT_NAME": "SHIROKUMA",
+    "ADMIN_USER": "ADMIN",
+    "ADMIN_ISSUER": "shirokuma-dev"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "AccountDO" },
+      { "name": "WAREHOUSE_GATE", "class_name": "WarehouseGateDO" },
+      { "name": "ENGINE", "class_name": "Warehouse", "script_name": "shirokumalh-warehouse" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "WarehouseGateDO"] }],
+  "env": {
+    // wrangler dev --env dev（開発用のセッションを許す）
+    "dev": {
+      "vars": {
+        "ALLOW_DEV_SESSIONS": "1",
+        "ACCOUNT_NAME": "SHIROKUMA",
+        "ADMIN_USER": "ADMIN",
+        "ADMIN_ISSUER": "shirokuma-dev"
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "ACCOUNT", "class_name": "AccountDO" },
+          { "name": "WAREHOUSE_GATE", "class_name": "WarehouseGateDO" },
+          { "name": "ENGINE", "class_name": "Warehouse", "script_name": "shirokumalh-warehouse" }
+        ]
+      }
+    }
+  }
 }

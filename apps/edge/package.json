@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "build:core": "scripts/build-core.sh",
+    "dev": "scripts/build-core.sh && wrangler dev --env dev",
     "typecheck": "tsc -p .",
     "test": "vitest run"
   },
@@ -12,6 +13,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261127.1",
+    "@types/node": "^22.20.7",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.168.0"

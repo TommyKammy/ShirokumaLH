@@ -62,6 +62,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # 計画07: エッジの契約テストは本物のcore.wasm（crates/adapters/cloudflare）で流す。
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: edge-core-wasm
+      - name: core.wasm のビルド
+        run: apps/edge/scripts/build-core.sh
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
