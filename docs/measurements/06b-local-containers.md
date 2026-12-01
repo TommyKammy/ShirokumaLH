@@ -62,7 +62,7 @@ scheduling policyを `durable_object` にすると、wrangler 4.168.0は `contai
 
 - このライブラリの `fetch()`・`containerFetch()` は、止まっているContainerを要求で自動起動する。Budget DOを通らない起動を作らないために、どのみち置き換える必要があった。
 - alarmを自分で持てる（ライブラリはalarmを使い、`schedule()` の利用を勧めている）。連続稼働の上限と報告の予定をストレージに置き、alarmで実行する。
-- アイドル停止は `ctx.container.setInactivityTimeout(60000)`（`sleepAfter` 60秒の代わり）。
+- アイドル停止は `ctx.container.setInactivityTimeout(60000)`（`sleepAfter` 60秒の代わり）。**2026-12-02に、これが効いていなかったことが分かった**（下の「追記」）。
 
 ### エンジンの終了コードは、寿命による終了でも0にする
 
@@ -80,6 +80,32 @@ scheduling policyを `durable_object` にすると、wrangler 4.168.0は `contai
 - `tools/container-smoke`（計画01）は消した。
 - `wrangler.jsonc` に `preview_urls: false`、`workers_dev: false`、`limits.cpu_ms: 10000` を置いた。workers.devは本番の測定の期間だけ有効にし、Accessで守る。
 - 月の累計はUTCの暦月で区切る。実際の請求期間の初日とはずれうるので、【本番】で請求画面の値と比べる。
+
+## 追記（2026-12-02、本番の準備で見つけたこと）
+
+### アイドル停止が効いていなかった
+
+`setInactivityTimeout` は「DOが動いていない時間」を数える（Containerへの要求の有無ではない。Containersの文書）。wrangler dev で確かめた。
+
+| 構成 | 結果 |
+|---|---|
+| 元の実装（Containerの終了を `ctx.waitUntil(container.monitor())` で待つ）、アイドル停止20秒 | 150秒たっても止まらない |
+| `monitor()` を `waitUntil` なしで待つ | 150秒たっても止まらない |
+| `monitor()` を待たない、アイドル停止20秒 | 約20秒で止まる |
+| 直した実装（`monitor()` を待たない、報告90秒）、アイドル停止60秒 | 61秒で止まり、次の報告で台帳が閉じた |
+
+`monitor()` の終了を待っている間はDOが動いているとみなされ、アイドル停止が始まらない。これまではアイドル停止が効かず、要求が止まっても連続稼働の上限（15分）まで動いていたことになる。直したこと:
+
+- **Containerの終了を `monitor()` で待たない。** 台帳の稼働は、止めた側（停止の要求、連続稼働の上限、報告での停止）が閉じる。Containerが自分で止まった場合（アイドル停止、寿命、異常終了）は、次の報告のalarmが `running` を見て閉じる。台帳が閉じるのが最大で報告の間隔だけ遅れるが、累計は多めに数えるので費用の側には安全。
+- **報告の間隔をアイドル停止より長くする**（アイドル停止＋30秒。既定90秒）。alarmもDOを動かすので、報告の間隔がアイドル停止以下だと、alarmのたびにアイドルの時間が数え直され、止まらない。停止スイッチが効くまでの時間は最大90秒になった。
+- **DOが作り直されたら、アイドル停止の時間を設定し直す**（設定はDOの作り直しで消える。文書の指示）。
+- アイドル停止の秒は変数 `SLEEP_AFTER_SECONDS` で変えられる（測定用）。
+
+### その他
+
+- `basic` は `durable_object` の方式では起動時に受け付けられない（文書の Scheduling Policy。`lite`・`standard-1`〜`standard-4` とカスタム）。許可リストから外した。
+- 制御のAPIに `Authorization: Bearer <CONTROL_TOKEN>`（secret）を求める。未設定なら、すべて401（fail closed）。DOとContainerに触れる前に断る。
+- スナップショット（`snapshotContainer()`、公開ベータ）からの起動を足した（`POST /snapshot`、`POST /start?from=snapshot`）。wrangler dev で動いた（参考値: 作成 約50 ms・37 MB、起動 約0.33秒。コールドは2回目以降 約0.31秒）。
 
 ## ローカルでは確かめられないこと（【本番】）
 
@@ -99,9 +125,11 @@ rustup target add x86_64-unknown-linux-musl
 pnpm --filter @shirokumalh/warehouse build:engine   # apps/warehouse/container/shirokuma-server
 export DOCKER_HOST="unix://$HOME/.colima/shirokumalh/docker.sock"
 cd apps/warehouse
-npx wrangler dev --var MAX_RUN_SECONDS:45 --var LIFETIME_MARGIN_SECONDS:30
-curl -X POST 'http://localhost:8787/v1/warehouses/WH1/start?size=lite'
-curl http://localhost:8787/v1/warehouses/WH1/engine/healthz
-curl http://localhost:8787/v1/budget
-curl -X POST http://localhost:8787/v1/warehouses/WH1/stop
+token="$(openssl rand -hex 32)"   # 制御のAPIは Bearer のトークンを求める（2026-12-02に追加。未設定なら401）
+npx wrangler dev --var MAX_RUN_SECONDS:45 --var LIFETIME_MARGIN_SECONDS:30 --var "CONTROL_TOKEN:$token"
+auth=(-H "Authorization: Bearer $token")
+curl "${auth[@]}" -X POST 'http://localhost:8787/v1/warehouses/WH1/start?size=lite'
+curl "${auth[@]}" http://localhost:8787/v1/warehouses/WH1/engine/healthz
+curl "${auth[@]}" http://localhost:8787/v1/budget
+curl "${auth[@]}" -X POST http://localhost:8787/v1/warehouses/WH1/stop
 ```

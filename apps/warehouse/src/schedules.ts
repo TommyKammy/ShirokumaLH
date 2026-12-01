@@ -20,6 +20,7 @@ export interface ScheduleStore {
   list(): Promise<ScheduleEntry[]>;
   save(list: ScheduleEntry[]): Promise<void>;
   setAlarm(at: number): Promise<void>;
+  deleteAlarm(): Promise<void>;
 }
 
 export async function addSchedule(
@@ -34,6 +35,18 @@ export async function addSchedule(
 }
 
 /**
+ * 終わった稼働の予定を消し、alarmを置き直す。古い稼働のalarmもDOを動かし、次の稼働のアイドル停止を遅らせるため。
+ */
+export async function cancelSchedules(store: ScheduleStore, leaseId: string): Promise<void> {
+  const list = await store.list();
+  const rest = list.filter((s) => s.leaseId !== leaseId);
+  if (rest.length === list.length) return;
+  await store.save(rest);
+  if (rest.length > 0) await store.setAlarm(Math.min(...rest.map((s) => s.at)));
+  else await store.deleteAlarm();
+}
+
+/**
  * 期限の来た予定を古い順に1つずつ実行する。成功したら消し、失敗したら `RETRY_MS` 後に回して次へ進む。
  * 最後に、残った予定の最も早い時刻にalarmを置く。
  */
@@ -44,6 +57,8 @@ export async function runDueSchedules(
 ): Promise<void> {
   const due = (await store.list()).filter((s) => s.at <= now()).sort((a, b) => a.at - b.at);
   for (const entry of due) {
+    // 前のコールバックが稼働を終え、その予定を消していることがある。
+    if (!(await store.list()).some((s) => s.id === entry.id)) continue;
     let ok = true;
     try {
       await run(entry);
@@ -60,4 +75,5 @@ export async function runDueSchedules(
   }
   const rest = await store.list();
   if (rest.length > 0) await store.setAlarm(Math.min(...rest.map((s) => s.at)));
+  else await store.deleteAlarm();
 }

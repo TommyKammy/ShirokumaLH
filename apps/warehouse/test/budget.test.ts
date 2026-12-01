@@ -230,6 +230,24 @@ describe("月の累計（CPU使用率100%と仮定）", () => {
     expect(costBeyondAllowance(u, 0)).toBeCloseTo(0.288 + 0.108 + 0.00504, 4);
   });
 
+  it("台帳に残る古い種別（basic）や知らない種別の稼働でも、累計を計算でき、起動を判定できる", () => {
+    const store = new MemoryLedger();
+    const old = (id: string, type: string): Lease => ({
+      id,
+      warehouse: "A",
+      instanceType: type as Lease["instanceType"],
+      startedAt: T0,
+      runDeadline: T0,
+      expiresAt: T0 + 60_000,
+      endedAt: T0 + 60_000,
+    });
+    store.insert(old("b", "basic"));
+    store.insert(old("u", "gone-type"));
+    const u = usageOf(store.leasesOverlapping(T0), T0, T0, true);
+    expect(u.vcpuSeconds).toBeCloseTo(0.25 * 60 + 4 * 60, 6); // 知らない種別は standard-4 として数える
+    expect(policy(store).acquire("B", "lite", T0 + 120_000).ok).toBe(true);
+  });
+
   it("無料分の80%＋2ドルを超える見込みなら、起動を拒否する", () => {
     const store = new MemoryLedger();
     const monthStart = Date.UTC(2026, 11, 1);
