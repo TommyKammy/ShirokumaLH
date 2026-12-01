@@ -5,15 +5,18 @@
   "name": "shirokumalh-warehouse",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  // 費用の備え（cost-guard §2）。測定の期間だけ workers_dev を true にし、Accessで守る。
+  // 費用の備え（cost-guard §2）。測定の期間だけ workers_dev を true にする（scripts/deploy-measure.sh が写しで変える）。
+  // 制御のAPIは secret の CONTROL_TOKEN（Bearer）を求め、未設定ならすべて拒否する。
   "workers_dev": false,
   "preview_urls": false,
   "limits": { "cpu_ms": 10000 },
   "vars": {
     // standard-4 は計画06cの測定の間だけ "1" にしてデプロイする。
     "ALLOW_LARGE_INSTANCE": "0",
-    // 停止スイッチ。"1" で新規の起動を拒否し、走っているものを次の報告（60秒以内）で止める。
+    // 停止スイッチ。"1" で新規の起動を拒否し、走っているものを次の報告（既定90秒以内）で止める。
     "CONTAINERS_HALT": "0",
+    // アイドル停止までの秒。Budget DOへの報告の間隔は、これに30秒を足す（報告のalarmもアイドルの時間を数え直させる）。
+    "SLEEP_AFTER_SECONDS": "60",
     "MAX_CONCURRENT_CONTAINERS": "1",
     // 1回の連続稼働の上限（15分。06cは5400）。エンジンの --max-lifetime はこれに LIFETIME_MARGIN_SECONDS を足す。
     "MAX_RUN_SECONDS": "900",

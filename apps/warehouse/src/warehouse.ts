@@ -7,37 +7,45 @@
 import { DurableObject } from "cloudflare:workers";
 import { isInstanceType, type InstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
-import { WarehouseController, type Callback, type StoredLease } from "./controller";
+import { WarehouseController, type Callback, type StartSource, type StoredLease } from "./controller";
 import type { Env } from "./env";
 import { addSchedule, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "./schedules";
 
 const ENGINE_PORT = 8080;
 /** wrangler.jsonc の containers[].images のキー。 */
 const ENGINE_IMAGE = "engine";
-/** アイドル停止（段階0の判定条件の既定値、cost-guard §3.2）。 */
-const SLEEP_AFTER_MS = 60_000;
+/** アイドル停止（段階0の判定条件の既定値、cost-guard §3.2）。変数 SLEEP_AFTER_SECONDS で変えられる（測定用）。 */
+const SLEEP_AFTER_SECONDS = 60;
 const PORT_READY_TIMEOUT_MS = 30_000;
 
 const LEASE_KEY = "lease";
 const NAME_KEY = "name";
 const SCHEDULES_KEY = "schedules";
+/** 最後に作ったスナップショットの控え（計画06b【本番】の測定）。スナップショットはイメージの版に結び付く。 */
+const SNAPSHOT_KEY = "snapshot";
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
 }
 
 export class Warehouse extends DurableObject<Env> {
-  private watchedLease: string | undefined;
-
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // DOが立ち直ったとき、動いているContainerの終了を、その稼働として再び待つ。
-    if (ctx.container?.running) {
-      void ctx.blockConcurrencyWhile(async () => {
-        const lease = await ctx.storage.get<StoredLease>(LEASE_KEY);
-        if (lease !== undefined) this.watch(lease.id);
-      });
+    // アイドル停止の時間はDOの作り直しで消えるので、動いているContainerがあれば設定し直す
+    // （Containersの文書 setInactivityTimeout）。
+    const container = ctx.container;
+    if (container?.running) {
+      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(this.sleepAfterMs()));
     }
+  }
+
+  private sleepAfterSeconds(): number {
+    const v = Number(this.env.SLEEP_AFTER_SECONDS ?? SLEEP_AFTER_SECONDS);
+    return Number.isFinite(v) && v > 0 ? Math.min(v, 21_600) : SLEEP_AFTER_SECONDS;
+  }
+
+  private sleepAfterMs(): number {
+    return this.sleepAfterSeconds() * 1000;
   }
 
   private get container(): Container {
@@ -70,8 +78,8 @@ export class Warehouse extends DurableObject<Env> {
       },
       {
         running: () => this.ctx.container?.running ?? false,
-        start: (maxLifetimeSeconds, instanceType, leaseId) =>
-          this.startContainer(maxLifetimeSeconds, instanceType, leaseId),
+        start: (maxLifetimeSeconds, instanceType, leaseId, source) =>
+          this.startContainer(maxLifetimeSeconds, instanceType, source),
         destroy: () => this.container.destroy(),
       },
       { schedule: (delaySeconds, callback, leaseId) => this.schedule(delaySeconds, callback, leaseId) },
@@ -82,15 +90,31 @@ export class Warehouse extends DurableObject<Env> {
           await storage.delete(LEASE_KEY);
         },
       },
+      Date.now,
+      // 報告のalarmもアイドル停止の時間を数え直させるので、アイドル停止より長い間隔にする。
+      this.sleepAfterSeconds() + 30,
     );
   }
 
-  private async startContainer(maxLifetimeSeconds: number, instanceType: InstanceType, leaseId: string): Promise<void> {
+  private async startContainer(
+    maxLifetimeSeconds: number,
+    instanceType: InstanceType,
+    source: StartSource,
+  ): Promise<void> {
     const c = this.container;
-    const image = c.images[ENGINE_IMAGE];
-    if (image === undefined) throw new Error(`image "${ENGINE_IMAGE}" is not configured`);
+    let from: { image: string } | { containerSnapshot: { id: string } };
+    if (source === "snapshot") {
+      // スナップショットはファイルシステムだけを戻し、エントリポイント（--max-lifetime 付き）をもう一度走らせる。
+      const snap = await this.ctx.storage.get<ContainerSnapshot>(SNAPSHOT_KEY);
+      if (snap === undefined) throw new Error("no snapshot has been taken for this warehouse");
+      from = { containerSnapshot: { id: snap.id } };
+    } else {
+      const image = c.images[ENGINE_IMAGE];
+      if (image === undefined) throw new Error(`image "${ENGINE_IMAGE}" is not configured`);
+      from = { image };
+    }
     c.start({
-      image,
+      ...from,
       instance: instanceType,
       // エンジンは自分の寿命を数えて終了する（cost-guard §3.3）。
       entrypoint: ["/shirokuma-server", "--max-lifetime", String(maxLifetimeSeconds)],
@@ -98,8 +122,7 @@ export class Warehouse extends DurableObject<Env> {
       // 06bではエンジンは外に出ない。R2への接続は計画06cで許可する先を絞って開ける。
       enableInternet: false,
     });
-    this.watch(leaseId);
-    await c.setInactivityTimeout(SLEEP_AFTER_MS);
+    await c.setInactivityTimeout(this.sleepAfterMs());
     const deadline = Date.now() + PORT_READY_TIMEOUT_MS;
     for (;;) {
       try {
@@ -112,26 +135,6 @@ export class Warehouse extends DurableObject<Env> {
       if (Date.now() > deadline) throw new Error("the engine did not become ready in time");
       await new Promise((r) => setTimeout(r, 250));
     }
-  }
-
-  /**
-   * Containerの終了を待ち、台帳にその稼働の停止を書く。稼働のIDは待ち始めるときに決める。
-   * 終了の通知が次の起動の後に届いても、新しい稼働を閉じない。
-   */
-  private watch(leaseId: string): void {
-    if (this.watchedLease === leaseId) return;
-    this.watchedLease = leaseId;
-    const done = (exit: string) => {
-      if (this.watchedLease === leaseId) this.watchedLease = undefined;
-      console.log(`warehouse: container stopped (${exit}, lease ${leaseId})`);
-      return this.name().then((n) => this.controller(n).stopped(leaseId));
-    };
-    this.ctx.waitUntil(
-      this.container.monitor().then(
-        () => done("exit 0"),
-        (e: unknown) => done(typeof e === "number" ? `exit ${e}` : String(e)),
-      ),
-    );
   }
 
   // ---- alarm（連続稼働の上限と、Budget DOへの報告） ----
@@ -177,11 +180,23 @@ export class Warehouse extends DurableObject<Env> {
       case "/_control/start": {
         const size = url.searchParams.get("size") ?? "lite";
         if (!isInstanceType(size)) return json({ ok: false, reason: "instance_type_not_allowed" }, 403);
-        const r = await c.start(size);
-        if (r.ok) return json(r, r.alreadyRunning ? 200 : 201);
+        const from = url.searchParams.get("from") ?? "image";
+        if (from !== "image" && from !== "snapshot") return json({ ok: false, reason: "invalid_source" }, 400);
+        // DOの中の時計は、I/Oを待つ間に進む。許可の取得からエンジンの /healthz が返るまでの時間（計画06b【本番】）。
+        const t0 = Date.now();
+        const r = await c.start(size, from);
+        const elapsedMs = Date.now() - t0;
+        if (r.ok) return json({ ...r, from, elapsedMs }, r.alreadyRunning ? 200 : 201);
         const status =
           r.reason === "start_failed" ? 502 : r.reason === "ledger_unavailable" ? 503 : r.reason === "size_mismatch" ? 409 : 403;
         return json(r, status);
+      }
+      case "/_control/snapshot": {
+        if (!(this.ctx.container?.running ?? false)) return json({ ok: false, reason: "not_running" }, 409);
+        const t0 = Date.now();
+        const snap = await this.container.snapshotContainer({ name: `${warehouse ?? (await this.name())}-${t0}` });
+        await this.ctx.storage.put(SNAPSHOT_KEY, snap);
+        return json({ ok: true, snapshot: snap, elapsedMs: Date.now() - t0 }, 201);
       }
       case "/_control/stop":
         await c.stop();
@@ -191,6 +206,7 @@ export class Warehouse extends DurableObject<Env> {
           running: this.ctx.container?.running ?? false,
           lease: (await this.ctx.storage.get<StoredLease>(LEASE_KEY)) ?? null,
           schedules: (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [],
+          snapshot: (await this.ctx.storage.get<ContainerSnapshot>(SNAPSHOT_KEY)) ?? null,
         });
     }
     // エンジンへの転送。動いていなければ起動せずに断る。

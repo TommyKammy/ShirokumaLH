@@ -75,9 +75,9 @@ function harness(
   let controller!: WarehouseController;
   const container = {
     running: () => running,
-    start: async (maxLifetimeSeconds: number, instanceType: string, leaseId: string) => {
+    start: async (maxLifetimeSeconds: number, instanceType: string, leaseId: string, source: string) => {
       runningLease = leaseId;
-      events.push(`start ${instanceType} --max-lifetime ${maxLifetimeSeconds}`);
+      events.push(`start ${instanceType}${source === "snapshot" ? " from snapshot" : ""} --max-lifetime ${maxLifetimeSeconds}`);
       if (opts.startFails) throw new Error("no instance");
       if (opts.slowStart) await new Promise((r) => setTimeout(r, 5));
       running = true;
@@ -88,8 +88,9 @@ function harness(
       if (destroyFails) throw new Error("destroy failed");
       if (running) {
         running = false;
-        if (!delayStopNotice) await controller.stopped(runningLease!); // onStop
-        else lateNotices.push(runningLease!);
+        // 終了の通知（monitor()）は使わない。止めた側（controller）が台帳を閉じる。
+        // delayStopNotices() は、古い稼働の stopped() が遅れて呼ばれる場合を作る。
+        if (delayStopNotice) lateNotices.push(runningLease!);
       }
     },
   };
@@ -195,7 +196,14 @@ describe("ウェアハウスDOの起動", () => {
   it("動いているときに別のサイズでは起動しない", async () => {
     const h = harness();
     await h.controller.start("lite");
-    expect(await h.controller.start("basic")).toMatchObject({ ok: false, reason: "size_mismatch" });
+    expect(await h.controller.start("standard-1")).toMatchObject({ ok: false, reason: "size_mismatch" });
+  });
+
+  it("スナップショットからの起動も、Budget DOの許可を得てから行う", async () => {
+    const h = harness();
+    expect(await h.controller.start("lite", "snapshot")).toMatchObject({ ok: true, alreadyRunning: false });
+    expect(h.events).toEqual(["start lite from snapshot --max-lifetime 1170"]);
+    expect(h.ledger.leases.size).toBe(1);
   });
 
   it("standard-4 は Budget DOが拒否し、起動しない", async () => {
@@ -246,7 +254,7 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.stored()).toBeUndefined();
   });
 
-  it("停止スイッチが入ったら、次の報告（60秒以内）で destroy() する", async () => {
+  it("停止スイッチが入ったら、次の報告（既定90秒以内）で destroy() する", async () => {
     const h = harness();
     await h.controller.start("lite");
     h.ledger.halted = true;
@@ -270,12 +278,21 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.isRunning()).toBe(false);
   });
 
-  it("終了の通知を取りこぼしても、次の報告で台帳に停止を書く", async () => {
+  it("Containerが自分で止まっていたら（アイドル停止・寿命）、次の報告で台帳に停止を書く", async () => {
     const h = harness();
     await h.controller.start("lite");
     h.crash();
     await h.advance(HEARTBEAT_SECONDS * 1000);
     expect([...h.ledger.leases.values()][0]?.endedAt).toBe(T0 + HEARTBEAT_SECONDS * 1000);
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("停止の要求で destroy() し、台帳の稼働を閉じる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    await h.controller.stop();
+    expect(h.isRunning()).toBe(false);
+    expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
     expect(h.stored()).toBeUndefined();
   });
 

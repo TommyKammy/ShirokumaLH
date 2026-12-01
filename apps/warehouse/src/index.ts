@@ -2,16 +2,19 @@
 //
 // | メソッドとパス | 内容 |
 // |---|---|
-// | `POST /v1/warehouses/{name}/start?size=lite` | 起動（Budget DOの許可が要る）。サイズは起動のたびに指定する |
+// | `POST /v1/warehouses/{name}/start?size=lite[&from=snapshot]` | 起動（Budget DOの許可が要る）。サイズは起動のたびに指定する。`from=snapshot` は保存したスナップショットから |
+// | `POST /v1/warehouses/{name}/snapshot` | 動いているContainerのファイルシステムのスナップショットを作り、次の `from=snapshot` に使う |
 // | `POST /v1/warehouses/{name}/stop` | 停止（destroy） |
 // | `GET /v1/warehouses/{name}/status` | 状態と台帳の稼働 |
 // | `* /v1/warehouses/{name}/engine/...` | エンジンへの転送（動いていなければ409） |
 // | `GET /v1/budget` | 月の累計の見積もりと稼働 |
 // | `POST /v1/budget/halt`（本文 `{"halted": true}`） | 停止スイッチ |
 //
-// 本番ではアカウントのWorkerはすべてCloudflare Accessの後ろにある（cost-guard §2）。
+// すべての要求に `Authorization: Bearer <CONTROL_TOKEN>` を求める（secret。未設定なら全部拒否する: fail closed）。
+// DOとContainerに触れる前に断る（cost-guard §2）。workers.dev を開ける測定の期間は、加えてAccessで守ってよい。
 import { isInstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
+import { authorized } from "./auth";
 import type { Env } from "./env";
 
 export { BudgetDO } from "./budget-do";
@@ -21,6 +24,7 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,254}$/;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    if (!(await authorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
     const url = new URL(request.url);
     const budget = () => env.BUDGET.get(env.BUDGET.idFromName(BUDGET_NAME));
 
@@ -45,13 +49,18 @@ export default {
     let path: string;
     if (rest === "/start" && request.method === "POST") path = "/_control/start";
     else if (rest === "/stop" && request.method === "POST") path = "/_control/stop";
+    else if (rest === "/snapshot" && request.method === "POST") path = "/_control/snapshot";
     else if (rest === "/status" && request.method === "GET") path = "/_control/status";
     else if (rest.startsWith("/engine/")) path = rest;
     else return Response.json({ error: "not found" }, { status: 404 });
 
     const stub = env.WAREHOUSE.get(env.WAREHOUSE.idFromName(name));
     const target = new URL(path, "http://warehouse");
-    if (path === "/_control/start") target.searchParams.set("size", size);
+    if (path === "/_control/start") {
+      target.searchParams.set("size", size);
+      const from = url.searchParams.get("from");
+      if (from !== null) target.searchParams.set("from", from);
+    }
     else target.search = url.search;
     const forwarded = new Request(target, request);
     forwarded.headers.set("x-shirokuma-warehouse", encodeURIComponent(name));

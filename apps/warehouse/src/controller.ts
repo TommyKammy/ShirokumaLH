@@ -3,10 +3,16 @@
 // - 起動の前にBudget DOの許可を得る。許可が得られない・Budget DOと通信できないときは起動しない（fail closed）。
 // - 連続稼働の上限（runDeadline）でalarmから destroy() する。
 // - 一定の間隔でBudget DOに稼働を報告し、停止を求められたか、通信できなければ destroy() する。
-// - Containerが止まったら、台帳に停止を書く。
+// - Containerを止めたとき、または報告の時に止まっていると分かったときに、台帳に停止を書く。
+//   Containerの終了を monitor() で待たない。待っている間はDOが動いているとみなされ、アイドル停止が始まらない
+//   （wrangler dev で確認。docs/measurements/06b-local-containers.md）。
 import type { Denial, Grant, HeartbeatResult, InstanceType } from "./budget";
 
-export const HEARTBEAT_SECONDS = 60;
+/**
+ * 報告の間隔（秒）の既定値。alarmもDOを動かし、アイドル停止の時間を数え直させるので、アイドル停止より長くする
+ * （ウェアハウスDOはアイドル停止＋30秒を渡す）。
+ */
+export const HEARTBEAT_SECONDS = 90;
 /**
  * エンジンの寿命を台帳の expiresAt より短くする余裕（秒）。エンジンは自分のプロセスが始まってから数えるので、
  * Containerの用意にかかる時間と、DOどうしの時計のずれを見込む。
@@ -25,11 +31,14 @@ export interface BudgetClient {
 
 export interface ContainerOps {
   running(): boolean;
-  /** Containerを起動し、ポートが開くまで待つ。終了の通知は、この稼働（leaseId）について行う。 */
-  start(maxLifetimeSeconds: number, instanceType: InstanceType, leaseId: string): Promise<void>;
-  /** SIGKILLで止める（onStopが呼ばれる）。 */
+  /** Containerを起動し、ポートが開くまで待つ。`leaseId` は記録用（終了は monitor() で待たない。冒頭の説明）。 */
+  start(maxLifetimeSeconds: number, instanceType: InstanceType, leaseId: string, source: StartSource): Promise<void>;
+  /** SIGKILLで止める。 */
   destroy(): Promise<void>;
 }
+
+/** 起動の元。`snapshot` はウェアハウスDOが保存したスナップショット（ファイルシステムだけ）から起動する（計画06b【本番】の測定）。 */
+export type StartSource = "image" | "snapshot";
 
 export type Callback = "enforceMaxRun" | "heartbeat";
 
@@ -64,6 +73,7 @@ export class WarehouseController {
     private readonly scheduler: Scheduler,
     private readonly storage: LeaseStorage,
     private readonly now: () => number = Date.now,
+    private readonly heartbeatSeconds: number = HEARTBEAT_SECONDS,
   ) {}
 
   /** 起動と停止を1つずつ行う（起動は許可の取得からポートが開くまで）。 */
@@ -80,11 +90,11 @@ export class WarehouseController {
    * 直列にしないと、2つの起動がどちらも許可を得て古い（閉じられた）稼働でストレージを上書きしたり、
    * 停止が成功を返した後に、待っていた起動がContainerを起動したりしうる。
    */
-  start(instanceType: InstanceType): Promise<StartResult> {
-    return this.serialize(() => this.startOne(instanceType));
+  start(instanceType: InstanceType, source: StartSource = "image"): Promise<StartResult> {
+    return this.serialize(() => this.startOne(instanceType, source));
   }
 
-  private async startOne(instanceType: InstanceType): Promise<StartResult> {
+  private async startOne(instanceType: InstanceType, source: StartSource): Promise<StartResult> {
     const current = await this.storage.get();
     if (current !== undefined && this.container.running()) {
       if (current.instanceType !== instanceType) {
@@ -118,13 +128,13 @@ export class WarehouseController {
     // 起動の前に止める予定を入れる。起動の途中で失敗・中断しても、alarmが後始末をする。
     const now = this.now();
     await this.scheduler.schedule(Math.max(0, (lease.runDeadline - now) / 1000), "enforceMaxRun", lease.id);
-    await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", lease.id);
+    await this.scheduler.schedule(this.heartbeatSeconds, "heartbeat", lease.id);
     try {
-      await this.container.start(lifetime, instanceType, lease.id);
+      await this.container.start(lifetime, instanceType, lease.id, source);
     } catch (e) {
       // 止まったと確かめられたときだけ台帳の稼働を閉じる。止められなければ稼働を残し、alarmで止め直す
       // （閉じてしまうと、動いているContainerが同時稼働にも累計にも数えられなくなる）。
-      if (await this.destroyAndConfirm(lease.id)) await this.releaseLease(lease.id);
+      await this.destroyAndConfirm(lease.id);
       return { ok: false, reason: "start_failed", detail: String(e) };
     }
     return { ok: true, alreadyRunning: false, lease };
@@ -132,7 +142,11 @@ export class WarehouseController {
 
   /** 停止。処理中の起動があれば、それが終わってから止める。 */
   stop(): Promise<void> {
-    return this.serialize(() => this.container.destroy());
+    return this.serialize(async () => {
+      const lease = await this.storage.get();
+      await this.container.destroy();
+      if (lease !== undefined) await this.releaseLease(lease.id);
+    });
   }
 
   /** alarm: 連続稼働の上限。 */
@@ -148,7 +162,7 @@ export class WarehouseController {
     const lease = await this.storage.get();
     if (lease === undefined || lease.id !== leaseId) return false;
     if (!this.container.running()) {
-      // 終了の通知（onStop）を取りこぼした。台帳に停止を書く。
+      // アイドル停止・寿命・Containerの異常終了で止まっていた。台帳に停止を書く。
       await this.stopped(leaseId);
       return false;
     }
@@ -164,13 +178,13 @@ export class WarehouseController {
       await this.destroyAndConfirm(leaseId);
       return true;
     }
-    await this.scheduler.schedule(HEARTBEAT_SECONDS, "heartbeat", leaseId);
+    await this.scheduler.schedule(this.heartbeatSeconds, "heartbeat", leaseId);
     return false;
   }
 
   /**
-   * Containerが止まった（onStop）。`leaseId` は止まったContainerの稼働で、終了を待ち始めたときに決めたもの。
-   * 通知が次の起動の後に届いても、新しい稼働を閉じない（台帳はその稼働だけを閉じ、保存した稼働は一致するときだけ消す）。
+   * Containerが止まった。`leaseId` は止まったContainerの稼働。
+   * 次の起動の後に呼ばれても、新しい稼働を閉じない（台帳はその稼働だけを閉じ、保存した稼働は一致するときだけ消す）。
    */
   async stopped(leaseId: string): Promise<void> {
     await this.releaseLease(leaseId);
@@ -188,17 +202,20 @@ export class WarehouseController {
   }
 
   /**
-   * Containerを止め、止まったかを返す。destroy() が失敗しても、もう動いていなければ止まったとみなす。
-   * 止められなければ、少し後にもう一度 enforceMaxRun で止める。
+   * Containerを止め、止まったら台帳の稼働を閉じる。destroy() が失敗しても、もう動いていなければ止まったとみなす。
+   * 止められなければ稼働を残し（閉じると、動いているContainerが同時稼働にも累計にも数えられなくなる）、
+   * 少し後にもう一度 enforceMaxRun で止める。
    */
   private async destroyAndConfirm(leaseId: string): Promise<boolean> {
     try {
       await this.container.destroy();
-      return true;
     } catch {
-      if (!this.container.running()) return true;
-      await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", leaseId);
-      return false;
+      if (this.container.running()) {
+        await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", leaseId);
+        return false;
+      }
     }
+    await this.releaseLease(leaseId);
+    return true;
   }
 }
