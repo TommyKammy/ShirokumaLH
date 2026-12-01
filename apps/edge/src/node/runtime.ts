@@ -17,7 +17,7 @@ import { AccountService, type LogStore } from "../account/service";
 import { type AccountApi, createApp } from "../app";
 import { authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
-import { CoreWasm } from "../core/wasm";
+import { CoreWasm, edgeError } from "../core/wasm";
 import { HttpEngine } from "../engine/http";
 import { DEFAULT_GATE_OPTIONS, type GateOptions, WarehouseGate } from "../warehouse/gate";
 import { capture, errorResponse, gateResponse } from "../wire";
@@ -41,7 +41,11 @@ export interface NodeEdgeConfig {
   accountName: string;
   adminUser: string;
   gate?: Partial<GateOptions>;
+  /** 持つ門（ウェアハウス）の数の上限。 */
+  maxGates?: number;
 }
+
+const MAX_GATES = 64;
 
 /** 記録の保存先（`node:sqlite`）。Account DOの SqlLog と同じ表。 */
 export class SqliteLog implements LogStore {
@@ -100,6 +104,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       setupCredential: config.firstAdmin !== "dev",
     },
   );
+  // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
   const gates = new Map<string, WarehouseGate>();
   const gate = (name: string) => {
     let g = gates.get(name);
@@ -111,7 +116,14 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         engine,
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
       );
-      gates.set(name, g);
+    } else {
+      gates.delete(name);
+    }
+    gates.set(name, g);
+    while (gates.size > (config.maxGates ?? MAX_GATES)) {
+      const oldest = gates.keys().next().value;
+      if (oldest === undefined) break;
+      gates.delete(oldest);
     }
     return g;
   };
@@ -148,6 +160,14 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       options?: { redirected?: boolean; probe?: "with" | "without"; allowed?: import("../core/types").Capability[] },
     ) => {
       try {
+        // 門を作る前に、プロセスの中のAccountでセッションを確かめる（ネイティブ版では往復がない）。知らない
+        // セッションは門を作らずに断り、知らせたウェアハウスがセッションのものでなければ送り直させる。だから門は、
+        // どれかのセッションが今使っているウェアハウスのぶんしか作られない（任意の名前で門と写しを作らせない）。
+        const info = account.sessionInfo(session);
+        if (info.warehouse === null) {
+          return errorResponse(edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session."));
+        }
+        if (info.warehouse !== name) return gateResponse({ kind: "redirect", warehouse: info.warehouse });
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
@@ -167,6 +187,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   });
   return {
     app,
+    /** 持っている門の数（テスト用）。 */
+    gateCount: () => gates.size,
     close() {
       accountDb.close();
       authDb.close();

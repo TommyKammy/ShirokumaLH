@@ -55,3 +55,24 @@ describe("ネイティブ版のエッジ", () => {
     b.close();
   });
 });
+
+describe("ネイティブ版の門", () => {
+  it("知らないセッションや、セッションのものでないウェアハウスの名前では門を作らない", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shirokuma-edge-"));
+    const e = edge(dir);
+    for (let i = 0; i < 20; i++) {
+      const r = await json(e.app, "/v1/sql", { sql: "SELECT 1", warehouse: `forged_${i}` }, { authorization: "Bearer nope" });
+      expect(r.body.code).toBe("OBJECT_NOT_FOUND");
+    }
+    expect(e.gateCount()).toBe(0);
+    const admin = (await json(e.app, "/v1/sessions", { user: "ADMIN" })).body.token as string;
+    await json(e.app, "/v1/sql", { sql: "USE ROLE ACCOUNTADMIN" }, { authorization: `Bearer ${admin}` });
+    await json(e.app, "/v1/sql", { sql: "CREATE WAREHOUSE real_wh" }, { authorization: `Bearer ${admin}` });
+    for (let i = 0; i < 5; i++) {
+      await json(e.app, "/v1/sql", { sql: "SELECT 1", warehouse: `other_${i}` }, { authorization: `Bearer ${admin}` });
+    }
+    // 送り直された先（セッションのウェアハウス）の門だけができる。
+    expect(e.gateCount()).toBe(1);
+    e.close();
+  });
+});
