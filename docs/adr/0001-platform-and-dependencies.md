@@ -61,7 +61,7 @@ JSとwasmの境界ではシリアライズが主なコストになるため、�
 | 層 | 言語 | 理由 |
 |---|---|---|
 | コア、アプリケーション、エンジン、ネイティブサーバー | Rust | DataFusionとiceberg-rustがRustで、プランナーを直接拡張できる。コアをwasmとして共有できる |
-| エッジ（HTTP入口、認証、MCP、Durable Objects） | TypeScript | WorkersのネイティブランタイムでありDurable ObjectsのAPIもTSが一級。Better AuthとFastMCPがTS |
+| エッジ（HTTP入口、認証、MCP、Durable Objects） | TypeScript | WorkersのネイティブランタイムでありDurable ObjectsのAPIもTSが一級。Better Authと公式MCP TypeScript SDKがTS |
 | Web UI | TypeScript | ES Modules、Web Components、esbuild |
 
 エッジアプリはWorkersとNodeの両方で動くように書く。Cloudflare固有のAPI（Durable Objects、Queues、Workflowsなど）はポートの裏に隠す。
@@ -78,7 +78,7 @@ JSとwasmの境界ではシリアライズが主なコストになるため、�
 | ウェアハウス実行基盤 | Cloudflare: Containers（Durable Objectがウェアハウスごとに起動・停止を制御）／ネイティブ: プロセスまたはコンテナ | サイズ定義（Cloudflareでは最大 `standard-4` = 4 vCPU／12 GiB。それを超えるサイズはネイティブ版のみ）、auto-suspend/resume、待機プール、同時実行の上限。ディスク20 GBにイメージも含まれるため、イメージは静的リンクのRustバイナリで100 MB未満に保ち、残りをDataFusion標準の `DiskManager` によるspill領域にする。R2へのspillは実装しない |
 | 制御プレーンの状態 | Cloudflare: Durable ObjectsのSQLite／ネイティブ: SQLiteまたはPostgreSQL | トランザクション境界、状態遷移の整合性、マイグレーション |
 | Identity | Better Auth 1.7系以降（ログイン、セッション、SSO）。MCP向けOAuth 2.1の発行元兼保護リソースは `@better-auth/mcp`。旧 `oidcProvider` は使わない。Cloudflareでの保存先はD1を第一案とし、リフレッシュトークンのローテーション競合で問題が出ればDurable ObjectsのSQLiteに移す | 外部IDと利用者・ロールの対応。トークンの対象（audience）・スコープ、実行者の記録をSQL・Web・MCPの各入口で揃える。DPoPの使用済み記録は、強整合の共有ストア（Durable Objectまたは認証DB）に置く。`createMcpProtectedRequestHandler` の既定のメモリの保存先は使わない（`requireMcpAuth` は既定で認証DBを使う） |
-| MCP | FastMCP（TypeScript版）で通信・ツール登録・入力スキーマ | ツールの意味、SQL実行やプラン取得の権限、結果の行数・列の制限 |
+| MCP | 公式MCP TypeScript SDK v2（`@modelcontextprotocol/server`。MCP 2026-07-28）で通信・ツール登録・入力スキーマ。計画08でFastMCPから切り替えた（`EdgeFastMCP` に組み込みの認証がなく、本人の情報がツールに届かないため） | ツールの意味、SQL実行やプラン取得の権限（トークンのスコープと文の能力。仕様書 §9）、結果の行数・列の制限 |
 | HTTPルーティング | Hono（WorkersとNodeの両方で動く） | APIのバージョン、エラーとHTTPステータスの対応 |
 | クライアント接続 | Cloudflareの標準: HTTPSでのArrow IPCストリーム／ネイティブの標準: Arrow Flight SQL（ADBC）。CloudflareでのFlight SQLは、Pro以上のゾーンでSpectrum → Workerの `connect()` → Durable Object → Containerを使う任意の拡張とする | 認証の受け渡し、結果のページングとキャンセル。Flight SQLの拡張ではWorkerがTCPを素通しするため、認証はContainer内でコアを使って行う |
 | オーケストレーション | Cloudflare: Workflows、Queues、Cron Triggers／ネイティブ: tokioのタスク | ジョブの冪等性、再試行、実行主体、副作用の範囲 |
@@ -120,7 +120,7 @@ crates/
     cloudflare/         Worker向けwasmバインディング、Containerのエントリポイント
   server/               ネイティブ版のエンジンサーバー（HTTP＋Flight SQL）
 apps/
-  edge/                 TypeScript。Hono、Better Auth、FastMCP、Durable Objects、core.wasmの呼び出し
+  edge/                 TypeScript。Hono、Better Auth、MCP（公式SDK v2）、Durable Objects、core.wasmの呼び出し
   web/                  Web Components、CodeMirror 6、ECharts
 deploy/
   cloudflare/           wrangler設定、Deployボタン
@@ -247,7 +247,7 @@ tests/
 | Iceberg RESTの冪等キー | `/v1/config` の `idempotency-key-lifetime` で対応を広告する（なければ未対応）。キーはUUIDv7で、有効期間がある。仕様上は成功と、確定的かつ終端の4xxを再生の対象にし、5xxは保存しない。成功の再送の応答は、元のコミットより新しい状態を含み得る。Lakekeeper v0.15.1は既定で有効（広告値30分）だが、保存するのは成功だけで、競合した再送に `409 RequestInProgress` を返す経路がある。R2 Data Catalogの広告の有無は確認できていない | Lakekeeper（v0.15.1に実装と統合テストがあるとの報告）とR2 Data Catalogでの広告値、iceberg-rustからのキーの受け渡し、応答喪失・再起動・期限切れを通した復旧（03、05、06a）。**計画03の結果**: Lakekeeper v0.15.1は `PT30M` を広告。同じキーの再送は `200`、同じキーで本文の違う要求も `200` で元の結果を返し、後の本文は適用しない。iceberg-rust 0.11には要求ごとにキーを渡す手段がなく、自前のRESTで送る（docs/measurements/03-native-engine.md） |
 | DOの配置 | 配置のヒントはベストエフォート | 計画07の近い配置と遠い配置での測定（07） |
 | OIDCの識別子 | 安定した識別子は `(iss, sub)` の組。pairwise subjectでは、アプリごとに `sub` が違う | 登録待ちからユーザーを作る流れ（段階1の1A-01） |
-| FastMCP（TypeScript版） | Workers向けの `EdgeFastMCP` の組み込みの認証は、上流のREADMEでは将来の対応 | FastMCPを使うか公式MCP TypeScript SDK v2に切り替えるか（08） |
+| FastMCP（TypeScript版） | Workers向けの `EdgeFastMCP` の組み込みの認証は、上流のREADMEでは将来の対応 | 確認済み（計画08、2026-12-01）: FastMCP 4.30.2 のREADMEでも組み込みの認証は将来の対応で、Honoのミドルウェアで入口を守るだけ。`@better-auth/mcp` 1.7.29 は公式SDK v2の `createMcpHandler` と組み合わせる前提で、`requireMcpAuth` の検証済みの情報を `authInfo` としてツールに渡せる。公式MCP TypeScript SDK v2に切り替えた（docs/measurements/08-auth-mcp-local.md） |
 
 ## 段階0で実測する項目
 

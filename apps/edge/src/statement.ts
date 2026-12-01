@@ -1,0 +1,129 @@
+// SQL文を1つ実行する（`POST /v1/sql` とMCPの `run_sql` で同じ経路を使う）。
+//
+// 振り分け（計画11、仕様書 §9）: エッジのcore.wasmでパースし、制御プレーンの文（SHOW・DESCRIBE・USE・管理系の
+// DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
+// 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
+// 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
+import type { ExecuteResult } from "./account/service";
+import type { Capability, SessionInfo } from "./core/types";
+import { type CoreWasm, edgeError } from "./core/wasm";
+import { type Outcome, decodeHeaderName, rowsResponse, unwrap } from "./wire";
+
+/** Account DOに読むだけの問い合わせをするときに待つ時間（ウェアハウスのDOの照合と同じ）。 */
+export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
+
+/** Account DOの入口（RPC）。 */
+export interface AccountApi {
+  openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
+  devCreateUser(
+    session: string,
+    user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
+  ): Promise<Outcome<null>>;
+  sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
+  execute(session: string, sql: string, allowed?: Capability[]): Promise<Outcome<ExecuteResult>>;
+  /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
+  login(
+    session: string,
+    subject: string,
+    displayName: string | null,
+  ): Promise<
+    Outcome<
+      | { kind: "session"; session: SessionInfo }
+      | { kind: "registration"; registration: string }
+      | { kind: "rejected"; reason: string }
+    >
+  >;
+  /** セットアップ用の資格情報を示した人を最初の管理者にする（資格情報の検証はエッジで済ませる）。 */
+  completeSetup(name: string, subject: string): Promise<Outcome<null>>;
+  /** 測定用。何もせずに返す。 */
+  ping(): Promise<Outcome<null>>;
+}
+
+export interface WarehouseOptions {
+  redirected?: boolean;
+  probe?: "with" | "without";
+  allowed?: Capability[];
+}
+
+/** 文を実行するのに要るもの。 */
+export interface StatementDeps {
+  core: CoreWasm;
+  account: AccountApi;
+  /** ウェアハウスのDOに文を送る。応答は wire.ts の gateResponse の形。 */
+  warehouse(name: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
+  /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
+  accountLookupTimeoutMs?: number;
+}
+
+/**
+ * Account DOの応答を値にする。通信に失敗したら AUTHORIZATION_UNAVAILABLE（推測で進めない。仕様書 §4.3の13）。
+ * `timeoutMs` は読むだけの問い合わせにだけ付ける（状態を変える文は、打ち切っても結果が分からなくなるだけなので待つ）。
+ */
+export async function fromAccount<T>(call: () => Promise<Outcome<T>>, timeoutMs?: number): Promise<T> {
+  let outcome: Outcome<T>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const p = call();
+    outcome =
+      timeoutMs === undefined
+        ? await p
+        : await Promise.race([
+            p,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs} ms`)), timeoutMs);
+            }),
+          ]);
+  } catch (e) {
+    throw edgeError(
+      "AUTHORIZATION_UNAVAILABLE",
+      `The authorization source (Account DO) is unavailable: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  return unwrap(outcome);
+}
+
+/**
+ * 文を1つ実行し、HTTPの応答を返す（制御プレーンの結果はJSON、エンジンの結果はArrow IPC）。
+ * `warehouse` は利用者が前の応答で知ったウェアハウス（なければAccount DOに聞く）。
+ */
+export async function runStatement(
+  d: StatementDeps,
+  key: string,
+  sql: string,
+  options: { warehouse?: string | null; allowed?: Capability[] } = {},
+): Promise<Response> {
+  // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
+  const { route } = d.core.call({ op: "classify", sql });
+  if (route === "control") {
+    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed));
+    if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse);
+    return runOnWarehouse(d, key, sql, r.warehouse, options.allowed);
+  }
+  // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
+  let warehouse = options.warehouse ?? null;
+  warehouse ??= (
+    await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
+  ).warehouse;
+  return runOnWarehouse(d, key, sql, warehouse, options.allowed);
+}
+
+async function runOnWarehouse(
+  d: StatementDeps,
+  key: string,
+  sql: string,
+  warehouse: string | null,
+  allowed: Capability[] | undefined,
+): Promise<Response> {
+  if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
+  const base = allowed === undefined ? {} : { allowed };
+  // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
+  let res = await d.warehouse(warehouse, key, sql, base);
+  for (let i = 0; i < 2; i++) {
+    const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
+    if (res.status !== 307 || redirect === null) break;
+    res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
+  }
+  return res;
+}

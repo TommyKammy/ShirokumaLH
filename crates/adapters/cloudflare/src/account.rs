@@ -64,6 +64,28 @@ pub enum Entry {
         issuer: String,
         seed: U128,
         now: i64,
+        /// 真なら、最初の管理者を決めずに、一度だけ使えるセットアップ用の資格情報で作る（仕様書 §4.1）。
+        /// 資格情報の検証はコアの外（エッジ）で行い、通った人を [`Entry::CompleteSetup`] で管理者にする。
+        #[serde(default)]
+        setup_credential: bool,
+    },
+    /// セットアップ用の資格情報を示した人を、最初の管理者（ACCOUNTADMIN）にする。
+    CompleteSetup {
+        name: String,
+        issuer: String,
+        subject: String,
+        seed: U128,
+        now: i64,
+    },
+    /// 認証済みの外部ID `(issuer, subject)` でセッションを開く（仕様書 §4.1）。利用者がいなければ登録待ちにする
+    /// （SQLの権限は何も持たない）。`key` は呼び出し側が作る推測できない値。
+    OpenSessionFor {
+        key: String,
+        issuer: String,
+        subject: String,
+        display_name: Option<String>,
+        seed: U128,
+        now: i64,
     },
     /// 利用者を作る（開発用。計画08のログインと `CREATE USER ... FROM REGISTRATION` が入るまでの代わり）。
     /// 外部IDを登録待ちにしてから、`session` の主体で利用者にする（コアの判定を通る）。
@@ -176,6 +198,7 @@ impl Account {
                 issuer,
                 seed,
                 now,
+                setup_credential,
             } => {
                 if self.catalog.is_some() {
                     return Err(Error::new(
@@ -194,15 +217,20 @@ impl Account {
                     sysadmin: ids.allocate(),
                     public: ids.allocate(),
                 };
-                let admin = Ident::parse(admin_user, false)?;
-                let catalog = Catalog::bootstrap(BootstrapConfig {
-                    account_name: Ident::parse(account, false)?,
-                    system_roles: system,
-                    first_admin: FirstAdmin::ExternalId {
+                let first_admin = if *setup_credential {
+                    FirstAdmin::SetupCredential
+                } else {
+                    let admin = Ident::parse(admin_user, false)?;
+                    FirstAdmin::ExternalId {
                         user_id: ids.allocate(),
                         external_id: ExternalId::new(issuer, admin.as_str()),
                         name: admin,
-                    },
+                    }
+                };
+                let catalog = Catalog::bootstrap(BootstrapConfig {
+                    account_name: Ident::parse(account, false)?,
+                    system_roles: system,
+                    first_admin,
                     registration_limit: 100,
                     now: Timestamp(*now),
                 })?;
@@ -211,6 +239,69 @@ impl Account {
                     changed: true,
                     reply: json!({ "kind": "bootstrapped" }),
                 })
+            }
+            Entry::CompleteSetup {
+                name,
+                issuer,
+                subject,
+                seed,
+                now,
+            } => {
+                let mut working = self.catalog()?.clone();
+                working.complete_setup(
+                    ObjectId(seed.0),
+                    Ident::parse(name, false)?,
+                    ExternalId::new(issuer, subject),
+                    Timestamp(*now),
+                )?;
+                self.catalog = Some(working);
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::OpenSessionFor {
+                key,
+                issuer,
+                subject,
+                display_name,
+                seed,
+                now,
+            } => {
+                if self.sessions.contains_key(key) {
+                    return Err(Error::new(ErrorCode::InvalidState, "duplicate session key"));
+                }
+                let mut working = self.catalog()?.clone();
+                let before = working.version();
+                let outcome = working.resolve_login(
+                    &ExternalId::new(issuer, subject),
+                    display_name.as_deref(),
+                    RegistrationId(seed.0),
+                    Timestamp(*now),
+                );
+                let changed = working.version() != before;
+                match outcome {
+                    LoginOutcome::User(user) => {
+                        let session = working.open_session(user)?;
+                        self.catalog = Some(working);
+                        self.sessions.insert(key.clone(), session);
+                        Ok(Applied {
+                            changed: true,
+                            reply: json!({ "kind": "session", "session": self.session_info(key)? }),
+                        })
+                    }
+                    LoginOutcome::Registration(r) => {
+                        self.catalog = Some(working);
+                        Ok(Applied {
+                            changed,
+                            reply: json!({ "kind": "registration", "registration": format!("{:032x}", r.0) }),
+                        })
+                    }
+                    LoginOutcome::Rejected(r) => Ok(Applied {
+                        changed: false,
+                        reply: json!({ "kind": "rejected", "reason": format!("{r:?}") }),
+                    }),
+                }
             }
             Entry::DevCreateUser {
                 session,
@@ -474,7 +565,14 @@ impl Account {
     }
 
     /// ウェアハウスの文を、この版の状態で束縛する（名前の解決と認可の確定。仕様書 §4.3の13）。
-    pub fn bind(&self, session: &str, sql: &str, operation: U128) -> Result<Json> {
+    /// `allowed` はトークンのスコープ（計画08）。与えたら、文の必要な能力をすべて含まなければ拒否する。
+    pub fn bind(
+        &self,
+        session: &str,
+        sql: &str,
+        operation: U128,
+        allowed: Option<Capabilities>,
+    ) -> Result<Json> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
         let analysis = parse(sql)?;
@@ -482,6 +580,9 @@ impl Account {
             return Err(internal("control-plane statement passed to the binder"));
         }
         let (_, caps) = self.analyze(session, sql)?;
+        if let Some(allowed) = allowed {
+            check_scope(caps, allowed)?;
+        }
         let write = caps.contains(shirokuma_contracts::capability::Capability::Write);
         let op = write.then(|| uuid_string(operation.0));
         let bound = bind(catalog, s, &analysis.statement, op)?;
@@ -489,6 +590,21 @@ impl Account {
             Bound::Request(req) => json!({ "kind": "request", "request": req }),
             Bound::Done(rows) => json!({ "kind": "done", "rows": rows }),
         })
+    }
+}
+
+/// 文の必要な能力が、トークンのスコープにすべて含まれるか（仕様書 §9）。
+pub fn check_scope(required: Capabilities, allowed: Capabilities) -> Result<()> {
+    if required.is_subset_of(allowed) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::InsufficientPrivileges,
+            format!(
+                "The statement requires capabilities ({}) that the token scope does not allow.",
+                required.missing(allowed)
+            ),
+        ))
     }
 }
 

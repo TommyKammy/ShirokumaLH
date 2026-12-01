@@ -43,6 +43,8 @@ pub enum Request {
         session: String,
         sql: String,
         operation: U128,
+        #[serde(default)]
+        allowed: Option<shirokuma_contracts::capability::Capabilities>,
     },
     Classify {
         sql: String,
@@ -76,8 +78,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             session,
             sql,
             operation,
+            allowed,
         } => account
-            .bind(&session, &sql, operation)
+            .bind(&session, &sql, operation, allowed)
             .map(|b| json!({ "version": account.version(), "bound": b })),
         Request::UsableWarehouse { session } => account
             .usable_warehouse(&session)

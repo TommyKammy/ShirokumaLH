@@ -2,7 +2,7 @@
 // Containerの起動・停止と費用の抑制は、apps/warehouse の Warehouse DO（計画06b）に任せる（ENGINE）。
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
-import type { WarehouseRequest } from "../core/types";
+import type { Capability, WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { ACCOUNT_DO_NAME } from "../account/do";
@@ -50,6 +50,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       sql?: unknown;
       probe?: unknown;
       redirected?: unknown;
+      allowed?: unknown;
     } | null;
     if (typeof body?.warehouse !== "string" || typeof body.session !== "string" || typeof body.sql !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
@@ -60,7 +61,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
         // 測定用（計画07の測定方法）。エッジが開発用のときだけ送る。
         return Response.json({ version: await gate.probe(body.session, body.sql, body.probe === "with") });
       }
-      return gateResponse(await gate.submit(body.session, body.sql, body.redirected === true));
+      const allowed = Array.isArray(body.allowed) ? (body.allowed as Capability[]) : undefined;
+      return gateResponse(await gate.submit(body.session, body.sql, body.redirected === true, allowed));
     } catch (e) {
       return errorResponse(e);
     }

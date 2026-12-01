@@ -1,8 +1,12 @@
 // 計画07の契約テストの道具。本物のcore.wasmで、Account DO（AccountService）とウェアハウスのDO（WarehouseGate）を
 // プロセスの中に組み立てる。Containerは偽物（FakeEngine）で、届いた文を記録する。
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tableFromArrays, tableToIPC } from "apache-arrow";
+import { getMigrations } from "better-auth/db/migration";
 import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
+import { type Auth, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type { PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
 import { CoreWasm } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
@@ -20,6 +24,27 @@ export function loadCore(): WebAssembly.Module {
 }
 
 export const coreModule = loadCore();
+
+/** テストの公開のURL（ループバックなのでHTTPでよい）。 */
+export const BASE_URL = "http://localhost:8799";
+export const AUTH_SECRET = "test-secret-test-secret-test-secret-0123";
+
+export function newAuth(database: DatabaseSync, options: { accessTokenExpiresIn?: number } = {}): Auth {
+  return createAuth({
+    database,
+    baseURL: BASE_URL,
+    secret: AUTH_SECRET,
+    allowSignUp: true,
+    ...options,
+  });
+}
+
+/** Better Authの表を作るSQL（apps/edge/migrations/0001_better_auth.sql と同じであること。auth-schema.test.ts）。 */
+export const AUTH_SCHEMA_SQL = await (async () => {
+  const db = new DatabaseSync(":memory:");
+  const { compileMigrations } = await getMigrations(newAuth(db).options);
+  return compileMigrations();
+})();
 
 /** 解決を外から決められるPromise。 */
 export function deferred<T = void>(): { promise: Promise<T>; resolve(v: T): void; reject(e: unknown): void } {
@@ -54,7 +79,7 @@ export class FakeEngine implements EnginePort {
   execute(request: WarehouseRequest): Promise<Response> {
     this.received.push(structuredClone(request));
     return (this.execHold ?? Promise.resolve()).then(
-      () => new Response("arrow", { headers: { "content-type": ARROW_STREAM } }),
+      () => new Response(new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream")), { headers: { "content-type": ARROW_STREAM } }),
     );
   }
 }
@@ -83,6 +108,10 @@ export class AccountLink {
 
 export interface HarnessOptions {
   gate?: Partial<GateOptions>;
+  /** 最初の管理者をセットアップ用の資格情報で作る（既定は偽: 開発用の ADMIN がいる）。 */
+  setupCredential?: boolean;
+  setupToken?: string;
+  accessTokenExpiresIn?: number;
 }
 
 export class Harness {
@@ -99,8 +128,12 @@ export class Harness {
   /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
   warehouseCalls = 0;
   readonly app;
+  readonly db = new DatabaseSync(":memory:");
+  readonly auth: Auth;
 
   constructor(private readonly options: HarnessOptions = {}) {
+    this.db.exec(AUTH_SCHEMA_SQL);
+    this.auth = newAuth(this.db, options.accessTokenExpiresIn === undefined ? {} : { accessTokenExpiresIn: options.accessTokenExpiresIn });
     this.account = this.newAccount();
     this.app = createApp(() => ({
       core: new CoreWasm(coreModule),
@@ -116,7 +149,13 @@ export class Harness {
           if (this.accountFault === "hang") return new Promise(() => {});
           return capture(() => this.account.sessionInfo(s));
         },
-        execute: (s, q) => capture(() => this.account.execute(s, q)),
+        execute: (s, q, allowed) => capture(() => this.account.execute(s, q, allowed)),
+        login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
+        completeSetup: (name, subject) =>
+          capture(() => {
+            this.account.completeSetup(name, subject);
+            return null;
+          }),
         ping: async () => ({ ok: null }),
       },
       warehouse: async (name, session, sql, options) => {
@@ -124,13 +163,16 @@ export class Harness {
         try {
           const probe = options?.probe;
           if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
-          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true));
+          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed));
         } catch (e) {
           return errorResponse(e);
         }
       },
       allowDevSessions: true,
       accountLookupTimeoutMs: 100,
+      auth: this.auth,
+      resource: mcpResource(BASE_URL),
+      ...(options.setupToken === undefined ? {} : { setupToken: options.setupToken }),
     }));
   }
 
@@ -144,7 +186,12 @@ export class Harness {
           this.created.push(pending);
         },
       },
-      { account: "ACME", adminUser: "ADMIN", issuer: "test" },
+      {
+        account: "ACME",
+        adminUser: "ADMIN",
+        issuer: authIssuer(BASE_URL),
+        setupCredential: this.options.setupCredential ?? false,
+      },
     );
   }
 

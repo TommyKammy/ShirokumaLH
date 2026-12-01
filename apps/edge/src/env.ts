@@ -6,9 +6,20 @@ export interface Env {
   WAREHOUSE_GATE: DurableObjectNamespace<WarehouseGateDO>;
   /** apps/warehouse の Warehouse DO（Containerの起動・停止。計画06b）。 */
   ENGINE: DurableObjectNamespace;
-  /** "1" で開発用のセッションと利用者の作成を許す（計画08の認証が入るまで）。 */
+  /** Better Authの保存先（計画08）。 */
+  DB: D1Database;
+  /** Better Authの秘密（`wrangler secret put BETTER_AUTH_SECRET`）。 */
+  BETTER_AUTH_SECRET?: string;
+  /** 公開のURL（発行者とMCPの保護リソースの識別子になる）。 */
+  PUBLIC_URL?: string;
+  /** "1" でメールとパスワードでの新しい登録を許す（段階0の開発用）。 */
+  ALLOW_SIGNUP?: string;
+  /** セットアップ用の資格情報（`wrangler secret put SETUP_TOKEN`。最初の管理者を作るときだけ使う）。 */
+  SETUP_TOKEN?: string;
+  /** "dev" なら ADMIN_USER の管理者を最初から置く（開発用）。既定はセットアップ用の資格情報。 */
+  FIRST_ADMIN?: string;
+  /** "1" で開発用のセッションと利用者の作成を許す。 */
   ALLOW_DEV_SESSIONS?: string;
   ACCOUNT_NAME?: string;
   ADMIN_USER?: string;
-  ADMIN_ISSUER?: string;
 }

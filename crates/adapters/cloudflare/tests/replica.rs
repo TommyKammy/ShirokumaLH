@@ -23,6 +23,7 @@ impl Primary {
             issuer: "test".into(),
             seed: U128(0xabc << 64),
             now: 1,
+            setup_credential: false,
         })
         .unwrap();
         p
@@ -109,7 +110,7 @@ fn replay(log: &[Entry]) -> Account {
 }
 
 fn bind(a: &Account, session: &str, sql: &str) -> Result<Json, String> {
-    a.bind(session, sql, U128(7))
+    a.bind(session, sql, U128(7), None)
         .map(|b| b["request"].clone())
         .map_err(|e| e.code.as_str().to_string())
 }
@@ -301,4 +302,106 @@ fn failed_user_creation_leaves_no_registration_behind() {
     assert_eq!(r.version(), p.account.version());
     assert_eq!(p.account.pending_registrations("admin", 8).unwrap(), 0);
     assert_eq!(r.pending_registrations("admin", 8).unwrap(), 0);
+}
+
+fn setup_mode() -> Primary {
+    let mut p = Primary {
+        account: Account::new(),
+        log: Vec::new(),
+        n: 1,
+    };
+    p.apply(Entry::Bootstrap {
+        account: "ACME".into(),
+        admin_user: "ADMIN".into(),
+        issuer: "auth".into(),
+        seed: U128(0xdef << 64),
+        now: 1,
+        setup_credential: true,
+    })
+    .unwrap();
+    p
+}
+
+fn login(p: &mut Primary, key: &str, subject: &str) -> Result<Json, String> {
+    let seed = p.next();
+    p.apply(Entry::OpenSessionFor {
+        key: key.into(),
+        issuer: "auth".into(),
+        subject: subject.into(),
+        display_name: Some(subject.into()),
+        seed,
+        now: 100,
+    })
+}
+
+#[test]
+fn setup_credential_makes_the_first_admin_and_logins_map_external_ids() {
+    let mut p = setup_mode();
+    // 管理者がいない間は、ログインを受け付けない（先着を管理者にしない）。
+    assert_eq!(login(&mut p, "k0", "u-admin").unwrap()["kind"], "rejected");
+    let seed = p.next();
+    p.apply(Entry::CompleteSetup {
+        name: "ADMIN".into(),
+        issuer: "auth".into(),
+        subject: "u-admin".into(),
+        seed,
+        now: 2,
+    })
+    .unwrap();
+    // 2回目のセットアップはできない。
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::CompleteSetup {
+            name: "OTHER".into(),
+            issuer: "auth".into(),
+            subject: "u-other".into(),
+            seed,
+            now: 3,
+        })
+        .unwrap_err(),
+        "INVALID_STATE"
+    );
+    let r = login(&mut p, "k1", "u-admin").unwrap();
+    assert_eq!(r["kind"], "session");
+    assert_eq!(r["session"]["user"], "ADMIN");
+    // 知らない外部IDは登録待ち（権限なし）。同じ人の2回目は同じ登録待ちで、記録は増えない。
+    let r = login(&mut p, "k2", "u-stranger").unwrap();
+    assert_eq!(r["kind"], "registration");
+    let before = p.log.len();
+    let again = login(&mut p, "k3", "u-stranger").unwrap();
+    assert_eq!(again["registration"], r["registration"]);
+    assert_eq!(p.log.len(), before);
+    assert_eq!(p.account.pending_registrations("k1", 101).unwrap(), 1);
+    // 写しも同じ状態になる。
+    let replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+    assert_eq!(
+        replica.session_info("k1").unwrap(),
+        p.account.session_info("k1").unwrap()
+    );
+}
+
+#[test]
+fn token_scope_limits_warehouse_statements() {
+    use shirokuma_contracts::capability::{Capabilities, Capability};
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE SCHEMA sales.raw; GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst",
+    );
+    let read: Capabilities = [Capability::Read].into_iter().collect();
+    let ok = p
+        .account
+        .bind("analyst", "SELECT id FROM orders", U128(1), Some(read));
+    assert!(ok.is_ok());
+    let err = p
+        .account
+        .bind(
+            "analyst",
+            "INSERT INTO orders (id) VALUES (1)",
+            U128(1),
+            Some(read),
+        )
+        .unwrap_err();
+    assert_eq!(err.code.as_str(), "INSUFFICIENT_PRIVILEGES");
 }

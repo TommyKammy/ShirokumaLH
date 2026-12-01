@@ -14,7 +14,7 @@
 //   - 記録はページで取る。取り終えた時点で、Account DOの版（head）が写しの版より進んでいれば取り直す。
 //   - Account DOと通信できない・時間内に答えない場合は拒否する（AUTHORIZATION_UNAVAILABLE。古い写しで許可しない）。
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/wasm";
-import type { ResultSet, SyncPage, WarehouseRequest } from "../core/types";
+import type { Capability, ResultSet, SyncPage, WarehouseRequest } from "../core/types";
 
 export interface AccountPort {
   sync(after: number, limit: number): Promise<SyncPage>;
@@ -46,6 +46,8 @@ export type GateResult =
 interface Waiting {
   session: string;
   sql: string;
+  /** トークンのスコープが許す能力（なければ制限しない）。 */
+  allowed: Capability[] | undefined;
   /** 測定用: 認可の確定まで行い、エンジンには送らない。 */
   probe: boolean;
   resolve(r: Admitted): void;
@@ -109,7 +111,7 @@ export class WarehouseGate {
    * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
-  async submit(session: string, sql: string, redirected = false): Promise<GateResult> {
+  async submit(session: string, sql: string, redirected = false, allowed?: Capability[]): Promise<GateResult> {
     await this.slots.acquire();
     let released = false;
     const release = () => {
@@ -123,20 +125,20 @@ export class WarehouseGate {
       // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
       // 文で一度起こしてしまうことがあるが、起動の後の照合で拒否する）。通らない・写しがない場合は、照合した
       // 版で確かめてから起こす。知らないセッションや権限のない文では、Containerを起こさない。
-      const local = this.localCheck(session, sql);
+      const local = this.localCheck(session, sql, allowed);
       if (local.kind === "redirect" && !redirected) {
         release();
         return local;
       }
       if (local.kind !== "ok") {
-        const pre = await this.admit(session, sql, true);
+        const pre = await this.admit(session, sql, true, allowed);
         if (pre.kind === "rows" || pre.kind === "redirect") {
           release();
           return pre;
         }
       }
       await this.engine.ensureRunning();
-      const admitted = await this.admit(session, sql, false);
+      const admitted = await this.admit(session, sql, false, allowed);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
         release();
@@ -153,13 +155,13 @@ export class WarehouseGate {
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */
-  private localCheck(session: string, sql: string): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
+  private localCheck(session: string, sql: string, allowed: Capability[] | undefined): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
     if (this.replica === undefined || this.version === 0) return { kind: "unknown" };
     try {
       const w = this.replica.call({ op: "session", session }).warehouse;
       if (w === null) return { kind: "unknown" };
       if (w !== this.warehouse) return { kind: "redirect", warehouse: w };
-      const { bound } = this.replica.call({ op: "bind", session, sql, operation: random128() });
+      const { bound } = this.replica.call({ op: "bind", session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
       return bound.kind === "request" ? { kind: "ok" } : { kind: "unknown" };
     } catch {
       // 写しが壊れていれば、照合（catchUp）が作り直す。
@@ -173,15 +175,15 @@ export class WarehouseGate {
    */
   async probe(session: string, sql: string, check: boolean): Promise<number> {
     if (!check) return this.version;
-    const a = await this.admit(session, sql, true);
+    const a = await this.admit(session, sql, true, undefined);
     if (a.kind === "probe" || a.kind === "rows") return a.version;
     if (a.kind === "redirect") throw edgeError("NO_CURRENT_WAREHOUSE", `the session uses ${a.warehouse}`);
     throw edgeError("INTERNAL_ERROR", "a probe must not start");
   }
 
-  private admit(session: string, sql: string, probe: boolean): Promise<Admitted> {
+  private admit(session: string, sql: string, probe: boolean, allowed: Capability[] | undefined): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -228,7 +230,13 @@ export class WarehouseGate {
       throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
     }
     if (info.warehouse !== this.warehouse) return { kind: "redirect", warehouse: info.warehouse };
-    const { version, bound } = replica.call({ op: "bind", session: w.session, sql: w.sql, operation: random128() });
+    const { version, bound } = replica.call({
+      op: "bind",
+      session: w.session,
+      sql: w.sql,
+      operation: random128(),
+      ...(w.allowed ? { allowed: w.allowed } : {}),
+    });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version };
     if (w.probe) return { kind: "probe", version };
     return { kind: "started", response: this.engine.execute(bound.request), version };

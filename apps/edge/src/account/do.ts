@@ -4,9 +4,11 @@ import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type { Entry, PendingTable, SessionInfo, SyncPage } from "../core/types";
 import { edgeError } from "../core/wasm";
+import { authIssuer } from "../auth/auth";
+import type { Capability } from "../core/types";
 import type { Env } from "../env";
 import { type Outcome, capture, encodeHeaderName } from "../wire";
-import { AccountService, type ExecuteResult, type LogStore } from "./service";
+import { AccountService, type ExecuteResult, type LogStore, type LoginResult } from "./service";
 
 /** Account DOの名前（idFromName）。 */
 export const ACCOUNT_DO_NAME = "account";
@@ -41,7 +43,9 @@ export class AccountDO extends DurableObject<Env> {
       {
         account: env.ACCOUNT_NAME ?? "SHIROKUMA",
         adminUser: env.ADMIN_USER ?? "ADMIN",
-        issuer: env.ADMIN_ISSUER ?? "shirokuma-dev",
+        issuer: authIssuer(env.PUBLIC_URL ?? "http://localhost:8799"),
+        // 本番の既定はセットアップ用の資格情報（仕様書 §4.1）。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
+        setupCredential: env.FIRST_ADMIN !== "dev",
       },
     );
   }
@@ -84,8 +88,19 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.sessionInfo(session));
   }
 
-  async execute(session: string, sql: string): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql));
+  async execute(session: string, sql: string, allowed?: Capability[]): Promise<Outcome<ExecuteResult>> {
+    return capture(() => this.service.execute(session, sql, allowed));
+  }
+
+  async login(session: string, subject: string, displayName: string | null): Promise<Outcome<LoginResult>> {
+    return capture(() => this.service.login(session, subject, displayName));
+  }
+
+  async completeSetup(name: string, subject: string): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.completeSetup(name, subject);
+      return null;
+    });
   }
 
   /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */

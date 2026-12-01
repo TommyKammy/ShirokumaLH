@@ -2,7 +2,25 @@
 
 /** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
 export type Entry =
-  | { type: "bootstrap"; account: string; admin_user: string; issuer: string; seed: string; now: number }
+  | {
+      type: "bootstrap";
+      account: string;
+      admin_user: string;
+      issuer: string;
+      seed: string;
+      now: number;
+      setup_credential?: boolean;
+    }
+  | { type: "complete_setup"; name: string; issuer: string; subject: string; seed: string; now: number }
+  | {
+      type: "open_session_for";
+      key: string;
+      issuer: string;
+      subject: string;
+      display_name: string | null;
+      seed: string;
+      now: number;
+    }
   | {
       type: "dev_create_user";
       session: string;
@@ -51,6 +69,8 @@ export type ApplyReply =
   | { kind: "warehouse"; warehouse: string | null }
   | { kind: "create_table"; pending: PendingTable }
   | { kind: "abandoned"; objects: string[] }
+  | { kind: "registration"; registration: string }
+  | { kind: "rejected"; reason: string }
   | { error: CoreError };
 
 export interface SessionInfo {
@@ -78,7 +98,7 @@ export type CoreRequest =
   | { op: "version" }
   | { op: "session"; session: string }
   | { op: "analyze"; session: string; sql: string }
-  | { op: "bind"; session: string; sql: string; operation: string }
+  | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
   | { op: "classify"; sql: string }
   | { op: "usable_warehouse"; session: string };
 

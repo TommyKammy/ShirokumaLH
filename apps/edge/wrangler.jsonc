@@ -1,21 +1,39 @@
-// 段階0の計画07: エッジのWorker、Account DO（権限の正本）、ウェアハウスのDO（文ごとの版の照合と認可の確定）。
-// Containerの起動・停止は apps/warehouse（shirokumalh-warehouse）の Warehouse DO に任せる。
+// 段階0の計画07・08: エッジのWorker、Account DO（権限の正本）、ウェアハウスのDO（文ごとの版の照合と認可の確定）、
+// Better Auth（D1）とMCP。Containerの起動・停止は apps/warehouse（shirokumalh-warehouse）の Warehouse DO に任せる。
 // core.wasm は scripts/build-core.sh で作る（wasm/ はgitに入れない）。
+//
+// 秘密（wrangler secret put）: BETTER_AUTH_SECRET（32文字以上）、SETUP_TOKEN（最初の管理者を作るときだけ）。
+// ローカルでは apps/edge/.dev.vars に書く（gitに入れない）。
+// D1: `wrangler d1 create shirokumalh-auth` で作り、database_id を書き換え、
+// `wrangler d1 migrations apply shirokumalh-auth --remote` で migrations/ を当てる。
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "shirokumalh-edge",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
   // 費用の備え（docs/ops/cloudflare-cost-guard.md §2）
   "preview_urls": false,
   "limits": { "cpu_ms": 10000 },
   "vars": {
-    // 開発用のセッション（利用者の名前だけで開ける）。本番では "0" のまま（計画08の認証に置き換える）。
+    // 公開のURL（発行者とMCPの保護リソースの識別子）。デプロイ先に合わせて書き換える。
+    "PUBLIC_URL": "https://shirokumalh-edge.example.workers.dev",
+    // 本番は "0"（SSOは段階1）。開発用のセッションも "0" のまま。
+    "ALLOW_SIGNUP": "0",
     "ALLOW_DEV_SESSIONS": "0",
+    // 最初の管理者はセットアップ用の資格情報で作る（仕様書 §4.1）。
+    "FIRST_ADMIN": "setup",
     "ACCOUNT_NAME": "SHIROKUMA",
-    "ADMIN_USER": "ADMIN",
-    "ADMIN_ISSUER": "shirokuma-dev"
+    "ADMIN_USER": "ADMIN"
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shirokumalh-auth",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "ACCOUNT", "class_name": "AccountDO" },
@@ -25,14 +43,24 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "WarehouseGateDO"] }],
   "env": {
-    // wrangler dev --env dev（開発用のセッションを許す）
+    // wrangler dev --env dev（ローカルの開発用。登録と開発用のセッションを許す）
     "dev": {
       "vars": {
+        "PUBLIC_URL": "http://localhost:8799",
+        "ALLOW_SIGNUP": "1",
         "ALLOW_DEV_SESSIONS": "1",
+        "FIRST_ADMIN": "dev",
         "ACCOUNT_NAME": "SHIROKUMA",
-        "ADMIN_USER": "ADMIN",
-        "ADMIN_ISSUER": "shirokuma-dev"
+        "ADMIN_USER": "ADMIN"
       },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "shirokumalh-auth-dev",
+          "database_id": "00000000-0000-0000-0000-000000000001",
+          "migrations_dir": "migrations"
+        }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
