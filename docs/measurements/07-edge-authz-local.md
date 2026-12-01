@@ -27,6 +27,8 @@
 
 `wrangler dev`（workerd）でも、Account DO（DOのSQLiteに記録）、core.wasmのimport、制御プレーンの文の振り分け、構文の誤りの早期の拒否が動くことを確かめた。
 
+**本物のContainerまでの経路**（`wrangler dev` を2つ。`apps/warehouse` は計画06bの手順でColimaのDockerを使う）: 利用者BOB（ロール `R`、ウェアハウス `E2E` の `USAGE`）の `SELECT 1` が、エッジ → ウェアハウスのDO（版18で照合と束縛）→ Warehouse DOがContainerを起動 → エンジンの `POST /v1/statements` に届いた（エンジンは `catalog_not_configured` を返した。06bのイメージはカタログなし・外部への通信なしで起動するため。ここではエンジンに届くことだけを見る）。続けて管理者が `REVOKE USAGE ON WAREHOUSE e2e FROM ROLE r` を実行すると、BOBの次の文はウェアハウスのDOで拒否され（`NO_CURRENT_WAREHOUSE`。使えるウェアハウスがない）、エンジンには届かなかった。最後に `POST /v1/warehouses/E2E/stop` でContainerを止め、残っていないことを確かめた。
+
 ## 作ったもの
 
 - **core.wasm**（`crates/adapters/cloudflare`）: コアとSQL面（パース・振り分け・束縛）を1つのwasmにまとめた（`wasm32-unknown-unknown`、4.4 MB、gzipで約1 MB。importは0個）。計画の「core.wasmとsql.wasm」は、分けると権限の判定と束縛が別々の状態を持つので、1つにした。JSとはJSONの要求と応答だけで受け渡す（`shirokuma_alloc`・`shirokuma_call`・`shirokuma_free`）。wasm-bindgenは使わない（CIに道具を足さず、WorkersとNodeで同じに読み込める）。この crate だけ `unsafe_code` を `deny` にして、wasmの入口（`ffi.rs`）で許す。
