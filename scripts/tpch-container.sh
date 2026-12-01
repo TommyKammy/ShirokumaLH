@@ -54,6 +54,11 @@ if [[ $yes -eq 0 ]]; then
   exit 0
 fi
 
+# 起動の前にテストをビルドしておく。起動の後にビルドが60秒を超えると、要求が届く前にアイドル停止で止まる
+# （止まったContainerへの転送は 409 になり、起動し直さない）。
+echo "== build the replay test"
+cargo test --release -p shirokuma-server --test tpch_replay --no-run
+
 stop() { call POST "/v1/warehouses/$wh/stop" >/dev/null || true; }
 trap stop EXIT
 
