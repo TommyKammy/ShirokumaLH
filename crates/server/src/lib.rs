@@ -12,6 +12,8 @@
 //! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
 //! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned` |
 //! | `POST /v1/sessions` | セッションを作る（計画11。開発用で、利用者の名前だけで作る） |
+//! | `GET /v1/stats` | 実行の資源（メモリと退避の上限・現在の値・最大値。計画06c） |
+//! | `POST /v1/stats/reset` | メモリと退避の最大値を数え直す |
 //! | `POST /v1/sql` | SQL文を振り分けて実行する（計画11）。結果はArrow IPC。振り分け先は `x-shirokuma-route`、必要な能力は `x-shirokuma-capabilities` |
 //!
 //! `/v1/statements` は制御プレーンが束縛を作った後の文を受ける。`/v1/sql` はネイティブ版の制御プレーン
@@ -176,6 +178,15 @@ async fn execute_sql(
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
+async fn runtime_stats() -> Json<shirokuma_engine::runtime::RuntimeStats> {
+    Json(shirokuma_engine::runtime::stats())
+}
+
+async fn reset_runtime_peaks() -> Json<shirokuma_engine::runtime::RuntimeStats> {
+    shirokuma_engine::runtime::reset_peaks();
+    Json(shirokuma_engine::runtime::stats())
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -285,6 +296,8 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/catalog", get(catalog_info))
+        .route("/v1/stats", get(runtime_stats))
+        .route("/v1/stats/reset", post(reset_runtime_peaks))
         .route("/v1/tables", post(create_table))
         .route("/v1/tables/{namespace}/{table}", get(table_version))
         .route(

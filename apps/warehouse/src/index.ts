@@ -21,6 +21,8 @@ export { BudgetDO } from "./budget-do";
 export { Warehouse } from "./warehouse";
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,254}$/;
+/** 転送の前に外すヘッダー。 */
+export const FORWARD_STRIP = ["authorization", "cf-access-token", "cf-access-jwt-assertion", "cookie"] as const;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -63,6 +65,8 @@ export default {
     }
     else target.search = url.search;
     const forwarded = new Request(target, request);
+    // 制御のAPIの秘密とAccessの資格情報は、DOとエンジンに渡さない（エンジンへの要求はそのまま転送する）。
+    for (const h of FORWARD_STRIP) forwarded.headers.delete(h);
     forwarded.headers.set("x-shirokuma-warehouse", encodeURIComponent(name));
     return stub.fetch(forwarded);
   },

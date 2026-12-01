@@ -4445,6 +4445,7 @@ dependencies = [
  "serde_json",
  "shirokuma-core",
  "tokio",
+ "typetag",
  "uuid",
 ]
 

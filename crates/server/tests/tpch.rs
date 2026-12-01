@@ -7,6 +7,13 @@
 //! 時間がかかるので、`SHIROKUMA_TPCH_DIR`（Parquetと answers のあるディレクトリ）と
 //! `SHIROKUMA_CATALOG_URI` の両方が設定されたときだけ実行する。
 //!
+//! 計画06c【本番】のための変数:
+//! - `SHIROKUMA_TPCH_EXPORT=<dir>`: 束縛した要求（`POST /v1/statements` の本文）を `<dir>/{plain,protected}/qNN.json` に
+//!   書き出す。Containersのエンジンで同じ文を流す（`tpch_replay.rs`）。
+//! - `SHIROKUMA_TPCH_RUN=0`: 取り込みと書き出しだけを行い、このプロセスではクエリを流さない。
+//!
+//! クエリごとに、メモリの予約と退避の最大値（`shirokuma_engine::runtime`）も表示する。
+//!
 //! ```bash
 //! tpchgen-cli parquet -s 1 -o target/tpch/sf1
 //! tools/tpch/reference.sh target/tpch/sf1
@@ -14,15 +21,16 @@
 //! SHIROKUMA_TPCH_DIR=target/tpch/sf1 cargo test --release -p shirokuma-server --test tpch -- --nocapture
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::util::display::array_value_to_string;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{Engine, EngineConfig, Evidence};
 use shirokuma_server::control::{ControlConfig, ControlPlane};
+
+mod tpch_support;
+use tpch_support::{queries_dir, read_csv, rows_of, same_rows};
 
 const TABLES: &[(&str, &str)] = &[
     (
@@ -76,81 +84,6 @@ fn data_dir() -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(dir))
-}
-
-fn queries_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/tpch/queries")
-}
-
-/// 結果の行（各セルを文字列にしたもの）。
-fn rows_of(batches: &[RecordBatch]) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    for b in batches {
-        for i in 0..b.num_rows() {
-            out.push(
-                (0..b.num_columns())
-                    .map(|c| {
-                        let a = b.column(c);
-                        if a.is_null(i) {
-                            String::new()
-                        } else {
-                            array_value_to_string(a, i).unwrap()
-                        }
-                    })
-                    .collect(),
-            );
-        }
-    }
-    out
-}
-
-/// 参照のCSV（DuckDBの出力。引用符は値にカンマを含むときだけ）。
-fn read_csv(path: &Path) -> Vec<Vec<String>> {
-    let text = std::fs::read_to_string(path).unwrap();
-    text.lines()
-        .map(|line| {
-            let mut cells = Vec::new();
-            let mut cur = String::new();
-            let mut quoted = false;
-            let mut chars = line.chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '"' if quoted && chars.peek() == Some(&'"') => {
-                        cur.push('"');
-                        chars.next();
-                    }
-                    '"' => quoted = !quoted,
-                    ',' if !quoted => cells.push(std::mem::take(&mut cur)),
-                    _ => cur.push(ch),
-                }
-            }
-            cells.push(cur);
-            cells
-        })
-        .collect()
-}
-
-/// 2つのセルが一致するか。数値は、TPC-Hの答え合わせと同じく、1セント（0.01）または相対1e-9の誤差を許す。
-fn same_cell(got: &str, want: &str) -> bool {
-    if got.trim() == want.trim() {
-        return true;
-    }
-    match (got.trim().parse::<f64>(), want.trim().parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 0.01_f64.max(1e-9 * b.abs()),
-        _ => false,
-    }
-}
-
-fn same_rows(got: &[Vec<String>], want: &[Vec<String>]) -> Result<(), String> {
-    if got.len() != want.len() {
-        return Err(format!("{} rows, expected {}", got.len(), want.len()));
-    }
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        if g.len() != w.len() || !g.iter().zip(w).all(|(a, b)| same_cell(a, b)) {
-            return Err(format!("row {i}: got {g:?}, expected {w:?}"));
-        }
-    }
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -225,6 +158,10 @@ async fn tpch_queries_match_the_reference() {
     let only: Option<Vec<u32>> = std::env::var("SHIROKUMA_TPCH_QUERIES")
         .ok()
         .map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    let export = std::env::var("SHIROKUMA_TPCH_EXPORT")
+        .ok()
+        .map(PathBuf::from);
+    let run_here = std::env::var("SHIROKUMA_TPCH_RUN").map_or(true, |v| v != "0");
     for protected in [false, true] {
         if protected {
             for sql in [
@@ -257,14 +194,39 @@ async fn tpch_queries_match_the_reference() {
         for n in (1..=22).filter(|n| only.as_ref().is_none_or(|o| o.contains(n))) {
             let sql = std::fs::read_to_string(queries_dir().join(format!("q{n:02}.sql"))).unwrap();
             let sql = sql.trim().trim_end_matches(';').to_string();
+            if let Some(export) = &export {
+                let req = control
+                    .bind_query(&session, &sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("bind q{n:02}: {e:?}"));
+                let out = export.join(mode);
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::write(
+                    out.join(format!("q{n:02}.json")),
+                    serde_json::to_vec_pretty(&req).unwrap(),
+                )
+                .unwrap();
+            }
+            if !run_here {
+                continue;
+            }
             let want = read_csv(&dir.join(format!("answers/q{n:02}.csv")));
+            shirokuma_engine::runtime::reset_peaks();
             let started = Instant::now();
             match run(sql).await {
                 Ok(r) => {
                     let got = rows_of(&r.result.batches);
                     let secs = started.elapsed().as_secs_f64();
                     match same_rows(&got, &want) {
-                        Ok(()) => eprintln!("{mode} q{n:02}: ok ({} rows, {secs:.2}s)", got.len()),
+                        Ok(()) => {
+                            let st = shirokuma_engine::runtime::stats();
+                            eprintln!(
+                                "{mode} q{n:02}: ok ({} rows, {secs:.2}s, memory peak {} MiB, spill peak {} MiB)",
+                                got.len(),
+                                st.memory_peak >> 20,
+                                st.spill_peak >> 20
+                            )
+                        }
                         Err(e) => {
                             eprintln!("{mode} q{n:02}: MISMATCH {e}");
                             failures.push(format!("{mode} q{n:02}: {e}"));

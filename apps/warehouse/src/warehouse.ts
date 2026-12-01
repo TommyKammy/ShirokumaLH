@@ -8,15 +8,16 @@ import { DurableObject } from "cloudflare:workers";
 import { isInstanceType, type InstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
 import { WarehouseController, type Callback, type StartSource, type StoredLease } from "./controller";
+import { catalogFromEnv, ENGINE_PORT, engineEnv, maxStatements } from "./engine-env";
 import type { Env } from "./env";
 import { addSchedule, cancelSchedules, runDueSchedules, type ScheduleEntry, type ScheduleStore } from "./schedules";
 
-const ENGINE_PORT = 8080;
 /** wrangler.jsonc の containers[].images のキー。 */
 const ENGINE_IMAGE = "engine";
 /** アイドル停止（段階0の判定条件の既定値、cost-guard §3.2）。変数 SLEEP_AFTER_SECONDS で変えられる（測定用）。 */
 const SLEEP_AFTER_SECONDS = 60;
-const PORT_READY_TIMEOUT_MS = 30_000;
+/** カタログへの接続（計画06c）を含めて、エンジンが待ち受けを始めるまで。 */
+const PORT_READY_TIMEOUT_MS = 60_000;
 
 const LEASE_KEY = "lease";
 const NAME_KEY = "name";
@@ -116,14 +117,15 @@ export class Warehouse extends DurableObject<Env> {
       if (image === undefined) throw new Error(`image "${ENGINE_IMAGE}" is not configured`);
       from = { image };
     }
+    const catalog = catalogFromEnv(this.env);
     c.start({
       ...from,
       instance: instanceType,
       // エンジンは自分の寿命を数えて終了する（cost-guard §3.3）。
       entrypoint: ["/shirokuma-server", "--max-lifetime", String(maxLifetimeSeconds)],
-      env: { SHIROKUMA_LISTEN: `0.0.0.0:${ENGINE_PORT}` },
-      // 06bではエンジンは外に出ない。R2への接続は計画06cで許可する先を絞って開ける。
-      enableInternet: false,
+      env: engineEnv(instanceType, catalog, maxStatements(this.env.ENGINE_MAX_CONCURRENT_STATEMENTS)),
+      // カタログがなければ外に出ない（06b）。カタログ（Basin Catalog と R2）に接続するときだけ開ける（06c）。
+      enableInternet: catalog !== null,
     });
     await c.setInactivityTimeout(this.sleepAfterMs());
     const deadline = Date.now() + PORT_READY_TIMEOUT_MS;
@@ -211,6 +213,8 @@ export class Warehouse extends DurableObject<Env> {
           lease: (await this.ctx.storage.get<StoredLease>(LEASE_KEY)) ?? null,
           schedules: (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [],
           snapshot: (await this.ctx.storage.get<ContainerSnapshot>(SNAPSHOT_KEY)) ?? null,
+          // カタログを渡して起動するか（計画06c）。値は出さない。
+          catalog: catalogFromEnv(this.env) !== null,
         });
     }
     // エンジンへの転送。動いていなければ起動せずに断る。

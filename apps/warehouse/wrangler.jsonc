@@ -17,6 +17,8 @@
     "CONTAINERS_HALT": "0",
     // アイドル停止までの秒。Budget DOへの報告の間隔は、これに30秒を足す（報告のalarmもアイドルの時間を数え直させる）。
     "SLEEP_AFTER_SECONDS": "60",
+    // エンジンが同時に実行する文の数。超えた文は待つ（apps/warehouse/src/engine-env.ts）。
+    "ENGINE_MAX_CONCURRENT_STATEMENTS": "1",
     "MAX_CONCURRENT_CONTAINERS": "1",
     // 1回の連続稼働の上限（15分。06cは5400）。エンジンの --max-lifetime はこれに LIFETIME_MARGIN_SECONDS を足す。
     "MAX_RUN_SECONDS": "900",
