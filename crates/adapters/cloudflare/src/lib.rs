@@ -11,6 +11,7 @@
 //! | `session` | セッションの文脈（名前） |
 //! | `analyze` | 振り分け先と必要な能力 |
 //! | `bind` | ウェアハウスの文の束縛（名前の解決と認可の確定） |
+//! | `usable_warehouse` | セッションのウェアハウスを使えるなら、その名前 |
 //! | `classify` | 状態なしで、パースと振り分け先だけ（エッジの早期の振り分けと拒否） |
 
 pub mod account;
@@ -46,6 +47,9 @@ pub enum Request {
     Classify {
         sql: String,
     },
+    UsableWarehouse {
+        session: String,
+    },
 }
 
 /// 要求を1つ処理する。応答は `{ "ok": ... }` か `{ "error": { code, sqlstate, message, status } }`。
@@ -75,6 +79,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         } => account
             .bind(&session, &sql, operation)
             .map(|b| json!({ "version": account.version(), "bound": b })),
+        Request::UsableWarehouse { session } => account
+            .usable_warehouse(&session)
+            .map(|w| json!({ "warehouse": w })),
         Request::Classify { sql } => {
             shirokuma_sql::parse(&sql).map(|a| json!({ "route": a.route }))
         }

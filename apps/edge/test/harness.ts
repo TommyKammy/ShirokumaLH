@@ -92,6 +92,8 @@ export class Harness {
   readonly links = new Map<string, AccountLink>();
   readonly gates = new Map<string, WarehouseGate>();
   readonly created: PendingTable[] = [];
+  /** Iceberg側のテーブルを作ったウェアハウス。 */
+  readonly createdOn: string[] = [];
   /** エッジから見たAccount DOの読むだけの問い合わせ（sessionInfo）の異常。 */
   accountFault: "down" | "hang" | undefined;
   /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
@@ -137,7 +139,8 @@ export class Harness {
       coreModule,
       this.log,
       {
-        create: async (_session, pending) => {
+        create: async (warehouse, pending) => {
+          this.createdOn.push(warehouse);
           this.created.push(pending);
         },
       },

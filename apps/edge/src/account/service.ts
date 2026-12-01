@@ -20,9 +20,9 @@ export interface LogStore {
   read(after: number, limit: number): Entry[];
 }
 
-/** Iceberg側のテーブルを作る（ウェアハウスのエンジンの POST /v1/tables）。 */
+/** Iceberg側のテーブルを作る（`warehouse` のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
-  create(session: string, pending: PendingTable): Promise<void>;
+  create(warehouse: string, pending: PendingTable): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -193,7 +193,9 @@ export class AccountService {
     let created = false;
     let failure: unknown;
     try {
-      await this.physical.create(session, pending);
+      // Containerを起こす前に、セッションのウェアハウスを使えるか確かめる（ウェアハウスの文と同じ判定）。
+      const { warehouse } = this.state().call({ op: "usable_warehouse", session });
+      await this.physical.create(warehouse, pending);
       created = true;
     } catch (e) {
       failure = e;

@@ -214,6 +214,21 @@ describe("権限の一貫性（計画07）", () => {
     expect(show.rows.map((r) => r[1])).toContain("LATER");
   });
 
+  it("ウェアハウスを使えないセッションの CREATE TABLE では、Containerを起こさず公開もしない", async () => {
+    const h = new Harness();
+    const { admin, alice } = await standardSetup(h);
+    await h.ok(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
+    await h.ok(alice, "CREATE TABLE sales.raw.mine (x INT)");
+    expect(h.createdOn.at(-1)).toBe("WH");
+    await h.ok(admin, "REVOKE USAGE ON WAREHOUSE wh FROM ROLE analyst");
+    const n = h.created.length;
+    const res = await h.sql(alice, "CREATE TABLE sales.raw.denied (x INT)");
+    expect(await errorCode(res)).toBe("NO_CURRENT_WAREHOUSE");
+    expect(h.created).toHaveLength(n);
+    const show = (await (await h.ok(admin, "SHOW TABLES IN SCHEMA sales.raw")).json()) as { rows: unknown[][] };
+    expect(show.rows.map((r) => r[1])).not.toContain("DENIED");
+  });
+
   it("構文の誤りはエッジで断り、DOに送らない", async () => {
     const h = new Harness();
     const admin = await h.open("ADMIN");

@@ -415,6 +415,20 @@ impl Account {
         }
     }
 
+    /// セッションのウェアハウスを使えるなら、その名前（使えなければ `NO_CURRENT_WAREHOUSE`）。
+    /// Account DOがIceberg側のテーブルを作るためにContainerを起こす前に確かめる。
+    pub fn usable_warehouse(&self, session: &str) -> Result<String> {
+        let catalog = self.catalog()?;
+        let s = self.session(session)?;
+        let roles = catalog.role_set(&catalog.principal(s))?;
+        shirokuma_sql::bind::check_warehouse(catalog, s, &roles)?;
+        let w = s
+            .warehouse
+            .and_then(|w| catalog.object(w))
+            .ok_or_else(|| internal("the usable warehouse has no object"))?;
+        Ok(w.name.as_str().to_string())
+    }
+
     /// 期限内の登録待ちの数（`SHOW REGISTRATIONS` と同じ判定。`session` の主体で見る）。
     pub fn pending_registrations(&self, session: &str, now: i64) -> Result<usize> {
         let catalog = self.catalog()?;

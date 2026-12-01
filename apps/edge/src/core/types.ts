@@ -79,7 +79,8 @@ export type CoreRequest =
   | { op: "session"; session: string }
   | { op: "analyze"; session: string; sql: string }
   | { op: "bind"; session: string; sql: string; operation: string }
-  | { op: "classify"; sql: string };
+  | { op: "classify"; sql: string }
+  | { op: "usable_warehouse"; session: string };
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
@@ -93,7 +94,9 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
             ? { route: Route }
-            : never;
+            : R extends { op: "usable_warehouse" }
+              ? { warehouse: string }
+              : never;
 
 /** 写しが追いつくための記録の取得（Account DOの sync）。 */
 export interface SyncPage {

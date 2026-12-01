@@ -37,7 +37,7 @@ export class AccountDO extends DurableObject<Env> {
     this.service = new AccountService(
       coreModule,
       new SqlLog(ctx.storage.sql),
-      { create: (session, pending) => this.createPhysical(session, pending) },
+      { create: (warehouse, pending) => this.createPhysical(warehouse, pending) },
       {
         account: env.ACCOUNT_NAME ?? "SHIROKUMA",
         adminUser: env.ADMIN_USER ?? "ADMIN",
@@ -46,12 +46,8 @@ export class AccountDO extends DurableObject<Env> {
     );
   }
 
-  /** CREATE TABLE のIceberg側の作成。セッションのウェアハウスのエンジンで作る（エンジンが動いていなければ起こす）。 */
-  private async createPhysical(session: string, pending: PendingTable): Promise<void> {
-    const warehouse = this.service.sessionInfo(session).warehouse;
-    if (warehouse === null) {
-      throw edgeError("NO_CURRENT_WAREHOUSE", "CREATE TABLE needs an active warehouse to create the Iceberg table.");
-    }
+  /** CREATE TABLE のIceberg側の作成。使えると確かめたウェアハウスのエンジンで作る（動いていなければ起こす）。 */
+  private async createPhysical(warehouse: string, pending: PendingTable): Promise<void> {
     const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
     const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
     const started = await engine.fetch("http://warehouse/_control/start?size=lite", { method: "POST", headers });
