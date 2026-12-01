@@ -72,6 +72,8 @@ for ((r = 1; r <= rounds; r++)); do
   body="$(call POST "/v1/warehouses/$wh/snapshot")"
   stat
   row snapshot "$r" "${last%% *}" "${last##* }" "$(field "$body" elapsedMs) size=$(field "$body" snapshot.size)"
+  # 作れなかったら、前に作ったスナップショットからの起動を測ってしまうので、ここで止める。
+  [[ "${last%% *}" == "201" ]] || { echo "$body" >&2; exit 1; }
   stop
   body="$(call POST "/v1/warehouses/$wh/start?size=lite&from=snapshot")"
   stat
