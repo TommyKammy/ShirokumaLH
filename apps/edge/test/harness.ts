@@ -34,15 +34,21 @@ export function deferred<T = void>(): { promise: Promise<T>; resolve(v: T): void
 
 export class FakeEngine implements EnginePort {
   readonly received: WarehouseRequest[] = [];
+  /** Containerを起こした回数（動いている間の ensureRunning は数えない）。 */
   starts = 0;
+  /** ensureRunning が呼ばれた回数。 */
+  ensures = 0;
+  running = false;
   /** 設定すると、起動の完了を待たせる。 */
   startHold: Promise<void> | undefined;
   /** 設定すると、実行の完了を待たせる。 */
   execHold: Promise<void> | undefined;
 
   async ensureRunning(): Promise<void> {
-    this.starts++;
+    this.ensures++;
+    if (!this.running) this.starts++;
     await this.startHold;
+    this.running = true;
   }
 
   execute(request: WarehouseRequest): Promise<Response> {
@@ -105,11 +111,12 @@ export class Harness {
         execute: (s, q) => capture(() => this.account.execute(s, q)),
         ping: async () => ({ ok: null }),
       },
-      warehouse: async (name, session, sql, probe) => {
+      warehouse: async (name, session, sql, options) => {
         this.warehouseCalls++;
         try {
+          const probe = options?.probe;
           if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
-          return gateResponse(await this.gate(name).submit(session, sql));
+          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true));
         } catch (e) {
           return errorResponse(e);
         }

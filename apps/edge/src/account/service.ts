@@ -33,7 +33,8 @@ export interface AccountConfig {
 }
 
 export type ExecuteResult =
-  | { kind: "rows"; rows: ResultSet; version: number }
+  /** `warehouse` は文の後のセッションのウェアハウス（利用者が次のウェアハウスの文で知らせる）。 */
+  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null }
   | { kind: "warehouse"; warehouse: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
@@ -178,7 +179,7 @@ export class AccountService {
     if ("error" in reply) throw new CoreFailure(reply.error);
     switch (reply.kind) {
       case "done":
-        return { kind: "rows", rows: reply.rows ?? { columns: [], rows: [] }, version: this.log.head() };
+        return this.rows(session, reply.rows);
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse };
       case "create_table":
@@ -205,7 +206,16 @@ export class AccountService {
     const reply = this.apply({ type: "publish_table", session, operation: pending.operation, now: this.clock() });
     if ("error" in reply) throw new CoreFailure(reply.error);
     if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");
-    return { kind: "rows", rows: reply.rows ?? { columns: [], rows: [] }, version: this.log.head() };
+    return this.rows(session, reply.rows);
+  }
+
+  private rows(session: string, rows: ResultSet | undefined): ExecuteResult {
+    return {
+      kind: "rows",
+      rows: rows ?? { columns: [], rows: [] },
+      version: this.log.head(),
+      warehouse: this.sessionInfo(session).warehouse,
+    };
   }
 }
 

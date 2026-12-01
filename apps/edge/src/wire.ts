@@ -21,11 +21,20 @@ export function unwrap<T>(o: Outcome<T>): T {
 
 export const ARROW_STREAM = "application/vnd.apache.arrow.stream";
 
-export function rowsResponse(route: "control" | "warehouse", rows: ResultSet, version: number): Response {
-  return Response.json(
-    { route, version, columns: rows.columns, rows: rows.rows },
-    { headers: { "x-shirokuma-route": route, "x-shirokuma-authz-version": String(version) } },
-  );
+export function rowsResponse(
+  route: "control" | "warehouse",
+  rows: ResultSet,
+  version: number,
+  warehouse?: string | null,
+): Response {
+  const headers: Record<string, string> = { "x-shirokuma-route": route, "x-shirokuma-authz-version": String(version) };
+  const body: Record<string, unknown> = { route, version, columns: rows.columns, rows: rows.rows };
+  if (warehouse !== undefined) {
+    // 次のウェアハウスの文で `warehouse` として知らせる値（セッションの今のウェアハウス）。
+    body.warehouse = warehouse;
+    if (warehouse !== null) headers["x-shirokuma-warehouse"] = warehouse;
+  }
+  return Response.json(body, { headers });
 }
 
 export function errorResponse(e: unknown): Response {

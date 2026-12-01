@@ -16,11 +16,11 @@ export default createApp<Env>((env) => {
   return {
     core: edgeCore,
     account: env.ACCOUNT.get(env.ACCOUNT.idFromName(ACCOUNT_DO_NAME)) as unknown as AccountApi,
-    warehouse: (name, session, sql, probe) =>
+    warehouse: (name, session, sql, options) =>
       env.WAREHOUSE_GATE.get(env.WAREHOUSE_GATE.idFromName(name)).fetch("http://gate/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(probe === undefined ? { warehouse: name, session, sql } : { warehouse: name, session, sql, probe }),
+        body: JSON.stringify({ warehouse: name, session, sql, ...options }),
       }),
     allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
   };

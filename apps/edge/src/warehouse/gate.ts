@@ -105,8 +105,11 @@ export class WarehouseGate {
     this.slots = new Slots(options.maxConcurrent);
   }
 
-  /** 文を実行する。エンジンが応答するまで枠を使う。 */
-  async submit(session: string, sql: string): Promise<GateResult> {
+  /**
+   * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
+   * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
+   */
+  async submit(session: string, sql: string, redirected = false): Promise<GateResult> {
     await this.slots.acquire();
     let released = false;
     const release = () => {
@@ -116,6 +119,13 @@ export class WarehouseGate {
       }
     };
     try {
+      // 起動の前に、手元の写しでセッションのウェアハウスを見る（照合はしない。awaitもしない）。別のウェアハウスを
+      // 使っているなら、このContainerを起こさずに送り直させる。写しが古くて見誤っても、起動の後の照合で正す。
+      const early = redirected ? undefined : this.earlyRedirect(session);
+      if (early !== undefined) {
+        release();
+        return { kind: "redirect", warehouse: early };
+      }
       await this.engine.ensureRunning();
       const admitted = await this.admit(session, sql, false);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
@@ -130,6 +140,16 @@ export class WarehouseGate {
     } catch (e) {
       release();
       throw e;
+    }
+  }
+
+  private earlyRedirect(session: string): string | undefined {
+    if (this.replica === undefined || this.version === 0) return undefined;
+    try {
+      const w = this.replica.call({ op: "session", session }).warehouse;
+      return w !== null && w !== this.warehouse ? w : undefined;
+    } catch {
+      return undefined;
     }
   }
 

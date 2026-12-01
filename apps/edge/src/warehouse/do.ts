@@ -49,6 +49,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       session?: unknown;
       sql?: unknown;
       probe?: unknown;
+      redirected?: unknown;
     } | null;
     if (typeof body?.warehouse !== "string" || typeof body.session !== "string" || typeof body.sql !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
@@ -59,7 +60,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
         // 測定用（計画07の測定方法）。エッジが開発用のときだけ送る。
         return Response.json({ version: await gate.probe(body.session, body.sql, body.probe === "with") });
       }
-      return gateResponse(await gate.submit(body.session, body.sql));
+      return gateResponse(await gate.submit(body.session, body.sql, body.redirected === true));
     } catch (e) {
       return errorResponse(e);
     }

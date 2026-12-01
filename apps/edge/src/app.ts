@@ -35,8 +35,16 @@ export interface EdgeDeps {
   /** 状態を持たないcore.wasm（パースと振り分けだけに使う）。 */
   core: CoreWasm;
   account: AccountApi;
-  /** ウェアハウスのDOに文を送る。応答は wire.ts の gateResponse の形。`probe` は測定用（gate.ts の probe）。 */
-  warehouse(name: string, session: string, sql: string, probe?: "with" | "without"): Promise<Response>;
+  /**
+   * ウェアハウスのDOに文を送る。応答は wire.ts の gateResponse の形。`redirected` は送り直しの文、
+   * `probe` は測定用（gate.ts の submit・probe）。
+   */
+  warehouse(
+    name: string,
+    session: string,
+    sql: string,
+    options?: { redirected?: boolean; probe?: "with" | "without" },
+  ): Promise<Response>;
   allowDevSessions: boolean;
 }
 
@@ -120,7 +128,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       return c.json({ version: null });
     }
     if (typeof body.warehouse !== "string") return c.json({ error: "warehouse is required for path 2" }, 400);
-    return d.warehouse(body.warehouse.toUpperCase(), key, body.sql, body.check ? "with" : "without");
+    return d.warehouse(body.warehouse, key, body.sql, { probe: body.check ? "with" : "without" });
   });
 
   app.post("/v1/sql", async (c) => {
@@ -133,12 +141,12 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const { route } = d.core.call({ op: "classify", sql });
     if (route === "control") {
       const r = unwrap(await d.account.execute(key, sql));
-      if (r.kind === "rows") return rowsResponse("control", r.rows, r.version);
+      if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse);
       return runOnWarehouse(d, key, sql, r.warehouse);
     }
     // ウェアハウスの名前は、利用者が前の応答で知った値（`warehouse`）を使い、なければAccount DOに聞く。
     // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す（1回だけ従う）。
-    let warehouse = typeof body.warehouse === "string" ? body.warehouse.toUpperCase() : null;
+    let warehouse = typeof body.warehouse === "string" ? body.warehouse : null;
     warehouse ??= unwrap(await d.account.sessionInfo(key)).warehouse;
     return runOnWarehouse(d, key, sql, warehouse);
   });
@@ -148,8 +156,12 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
 async function runOnWarehouse(d: EdgeDeps, key: string, sql: string, warehouse: string | null): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
+  // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
   let res = await d.warehouse(warehouse, key, sql);
-  const redirect = res.headers.get("x-shirokuma-redirect");
-  if (res.status === 307 && redirect !== null) res = await d.warehouse(redirect, key, sql);
+  for (let i = 0; i < 2; i++) {
+    const redirect = res.headers.get("x-shirokuma-redirect");
+    if (res.status !== 307 || redirect === null) break;
+    res = await d.warehouse(redirect, key, sql, { redirected: true });
+  }
   return res;
 }

@@ -44,7 +44,7 @@ describe("権限の一貫性（計画07）", () => {
     const starting = deferred();
     engine.startHold = starting.promise;
     const pending = h.sql(alice, SELECT);
-    await until(() => engine.starts === 1);
+    await until(() => engine.ensures === 1);
     await h.ok(admin, REVOKE_SELECT);
     starting.resolve();
     expect(await errorCode(await pending)).toMatch(/INSUFFICIENT_PRIVILEGES|OBJECT_NOT_FOUND/);
@@ -179,12 +179,12 @@ describe("権限の一貫性（計画07）", () => {
     await h.ok(alice, SELECT);
     const before = h.gate("WH").syncs;
     const engine = h.engine("WH");
-    const starts = engine.starts;
+    const ensures = engine.ensures;
     // 1本目の照合を待たせている間に、残りの5本が門に着く。
     const hold = deferred();
     h.link("WH").hold = hold.promise;
     const pending = Array.from({ length: 6 }, () => h.sql(alice, SELECT));
-    await until(() => engine.starts === starts + 6);
+    await until(() => engine.ensures === ensures + 6);
     h.link("WH").hold = undefined;
     hold.resolve();
     const results = await Promise.all(pending);
@@ -232,7 +232,7 @@ describe("権限の一貫性（計画07）", () => {
       h.app.request("/v1/dev/authz-probe", {
         method: "POST",
         headers: { authorization: `Bearer ${alice}` },
-        body: JSON.stringify({ path: 2, check, sql: SELECT, warehouse: "wh" }),
+        body: JSON.stringify({ path: 2, check, sql: SELECT, warehouse: "WH" }),
       });
     expect(await (await probe(true)).json()).toEqual({ version: h.log.head() });
     expect((await probe(false)).status).toBe(200);
@@ -242,10 +242,24 @@ describe("権限の一貫性（計画07）", () => {
   it("利用者が知らせたウェアハウスが違えば、セッションのウェアハウスへ送り直す", async () => {
     const h = new Harness();
     const { alice } = await standardSetup(h);
-    const res = await h.sql(alice, SELECT, "wh2");
+    const res = await h.sql(alice, SELECT, "WH2");
     expect(res.status).toBe(200);
     expect(h.engine("WH").received).toHaveLength(1);
     expect(h.engines.get("WH2")?.received ?? []).toHaveLength(0);
+    // WH2の写しが「ALICEはWHを使う」と知っていれば、古い知らせでもWH2のContainerを起こさずに送り直す。
+    const { admin } = { admin: await h.open("ADMIN") };
+    await h.all(admin, "USE ROLE ACCOUNTADMIN; USE WAREHOUSE wh2");
+    expect((await h.sql(admin, "SELECT 1")).status).toBe(200);
+    const wh2 = h.engine("WH2");
+    wh2.running = false;
+    const starts = wh2.starts;
+    const before = h.engine("WH").received.length;
+    expect((await h.sql(alice, SELECT, "WH2")).status).toBe(200);
+    expect(wh2.starts).toBe(starts);
+    expect(h.engine("WH").received.length).toBe(before + 1);
+    // 応答は、次の文で知らせるセッションのウェアハウスを返す。
+    const control = await h.ok(alice, "USE SCHEMA sales.raw");
+    expect(((await control.json()) as { warehouse: string }).warehouse).toBe("WH");
   });
 });
 
