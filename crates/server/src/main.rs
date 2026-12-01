@@ -31,6 +31,11 @@ async fn main() {
             std::process::exit(lifecycle::Exit::LifetimeExpired.code());
         });
     }
+    // メモリの上限などの設定の誤りを、最初のクエリではなく起動で見つける（計画06c）。
+    if let Err(e) = shirokuma_engine::runtime::init() {
+        eprintln!("shirokuma-server: {e}");
+        std::process::exit(2);
+    }
     let router = if std::env::var("SHIROKUMA_CATALOG_URI").is_ok_and(|v| !v.is_empty()) {
         let config = match EngineConfig::from_env() {
             Ok(c) => c,

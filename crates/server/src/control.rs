@@ -281,6 +281,50 @@ impl ControlPlane {
         })
     }
 
+    /// 読み取りの文を束縛まで進め、エンジンに送る要求（`POST /v1/statements` の本文）を返す。実行はしない。
+    /// 別の場所のエンジン（Containersなど）で同じ文を流す測定の道具が使う（計画06c）。
+    /// ウェアハウスの読み取りの文でなければ誤りにする（制御プレーンの文と書き込みは、ここでは扱わない）。
+    pub async fn bind_query(
+        &self,
+        session_key: &str,
+        sql: &str,
+    ) -> Result<shirokuma_contracts::scope::WarehouseRequest, EngineError> {
+        let analysis = parse(sql).map_err(core_err)?;
+        if analysis.route != Route::Warehouse {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                "bind_query takes only warehouse statements",
+            ));
+        }
+        let handle = self.session(session_key)?;
+        let guard = handle.lock().await;
+        let catalog = self.catalog();
+        let scope = name_scope(&catalog, &guard);
+        let roles = catalog.role_set(&catalog.principal(&guard)).ok();
+        let capabilities = analysis
+            .capabilities(
+                &CatalogDefinitions {
+                    catalog: &catalog,
+                    invoker: roles.as_ref().map(|r| r.all()),
+                },
+                &scope,
+            )
+            .map_err(core_err)?;
+        if capabilities.contains(shirokuma_contracts::capability::Capability::Write) {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                "bind_query takes only reads",
+            ));
+        }
+        match bind(&catalog, &guard, &analysis.statement, None).map_err(core_err)? {
+            Bound::Request(req) => Ok(req),
+            Bound::Done(_) => Err(EngineError::new(
+                ErrorCode::InternalError,
+                "the statement was answered without the engine",
+            )),
+        }
+    }
+
     /// Iceberg側のテーブルを作ってから公開する。失敗したら公開しない（仕様書 §3.3）。
     async fn create_table(
         &self,

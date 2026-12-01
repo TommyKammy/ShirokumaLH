@@ -13,6 +13,8 @@
 //!
 //! - [`clone`](mod@clone): テーブルのCLONEの3方式と、共有するファイルの回収（計画06a）
 //! - [`load`](mod@load): Parquetファイルの一括の取り込み（計画06c）
+//! - [`runtime`](mod@runtime): メモリの上限、ディスクへの退避、その最大値、文の待ち行列（計画06c）
+//! - [`uniform_parts`](mod@uniform_parts): R2のマルチパートのために、書き込みを同じ大きさのパートに分ける（計画06c）
 
 pub mod barrier;
 pub mod clone;
@@ -28,8 +30,10 @@ pub mod physical;
 pub mod pinned;
 pub mod policy;
 pub mod rest;
+pub mod runtime;
 pub mod snapshot;
 pub mod types;
+pub mod uniform_parts;
 
 pub use context::SecurityContext;
 pub use engine::{

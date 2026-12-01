@@ -220,9 +220,12 @@ impl Engine {
             );
         }
         let catalog = RestCatalogBuilder::default()
-            .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
-                customized_credential_load: None,
-            }))
+            // R2 はマルチパートのパートの大きさがそろっていないと断るので、同じ大きさに区切って書く（uniform_parts.rs）。
+            .with_storage_factory(Arc::new(crate::uniform_parts::UniformPartsFactory::new(
+                Arc::new(OpenDalStorageFactory::S3 {
+                    customized_credential_load: None,
+                }),
+            )))
             .load("shirokuma", props)
             .await?;
         let rest = RawRest::connect(
@@ -373,6 +376,8 @@ impl Engine {
         scope: &StatementScope,
         evidence: Option<Evidence>,
     ) -> Result<Prepared> {
+        // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
+        let _ticket = crate::runtime::admit().await;
         let stmt = parse_one(sql)?;
         let target_name = write_target(&stmt)?;
         let mut tables = Vec::with_capacity(scope.bindings.len());
@@ -580,6 +585,7 @@ impl Engine {
         pinned: &[(String, PinnedTable)],
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
+        let _ticket = crate::runtime::admit().await;
         let stmt = parse_one(sql)?;
         let target_name = write_target(&stmt)?;
         let tables = pinned
@@ -1174,6 +1180,9 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     let mut config = SessionConfig::new()
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(true);
+    if let Some(n) = crate::runtime::target_partitions() {
+        config = config.with_target_partitions(n);
+    }
     let opts = config.options_mut();
     opts.sql_parser.dialect = datafusion::config::Dialect::Snowflake;
     // 識別子の正規化（引用符なしは大文字。仕様書 §3.4）は計画11の crates/sql で入れる。ここでは書いたまま扱う。
@@ -1187,6 +1196,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     rules.insert(at, Arc::new(NumericRules));
     let state = SessionStateBuilder::new()
         .with_config(config)
+        .with_runtime_env(crate::runtime::env())
         .with_default_features()
         .with_analyzer_rules(rules)
         .with_query_planner(Arc::new(ShirokumaQueryPlanner))
