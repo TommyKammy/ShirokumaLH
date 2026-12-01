@@ -16,7 +16,39 @@ import type { CoreWasm } from "./core/wasm";
 import { edgeError } from "./core/wasm";
 import type { SessionInfo } from "./core/types";
 import type { ExecuteResult } from "./account/service";
-import { type Outcome, errorResponse, rowsResponse, unwrap } from "./wire";
+import { type Outcome, decodeHeaderName, errorResponse, rowsResponse, unwrap } from "./wire";
+
+/** Account DOに読むだけの問い合わせをするときに待つ時間（ウェアハウスのDOの照合と同じ）。 */
+const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
+
+/**
+ * Account DOの応答を値にする。通信に失敗したら AUTHORIZATION_UNAVAILABLE（推測で進めない。仕様書 §4.3の13）。
+ * `timeoutMs` は読むだけの問い合わせにだけ付ける（状態を変える文は、打ち切っても結果が分からなくなるだけなので待つ）。
+ */
+async function fromAccount<T>(call: () => Promise<Outcome<T>>, timeoutMs?: number): Promise<T> {
+  let outcome: Outcome<T>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const p = call();
+    outcome =
+      timeoutMs === undefined
+        ? await p
+        : await Promise.race([
+            p,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs} ms`)), timeoutMs);
+            }),
+          ]);
+  } catch (e) {
+    throw edgeError(
+      "AUTHORIZATION_UNAVAILABLE",
+      `The authorization source (Account DO) is unavailable: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  return unwrap(outcome);
+}
 
 /** Account DOの入口（RPC）。 */
 export interface AccountApi {
@@ -46,6 +78,8 @@ export interface EdgeDeps {
     options?: { redirected?: boolean; probe?: "with" | "without" },
   ): Promise<Response>;
   allowDevSessions: boolean;
+  /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
+  accountLookupTimeoutMs?: number;
 }
 
 /** トークンのハッシュをセッションの鍵にする（DOの記録にトークンそのものを残さない）。 */
@@ -78,8 +112,10 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     if (!d.allowDevSessions) return c.json({ error: "development sessions are disabled" }, 403);
     const body = (await c.req.json().catch(() => null)) as { user?: unknown } | null;
     if (typeof body?.user !== "string") return c.json({ error: "user must be a string" }, 400);
+    const user = body.user;
     const token = newToken();
-    const session = unwrap(await d.account.openSession(await sessionKey(token), body.user));
+    const id = await sessionKey(token);
+    const session = await fromAccount(() => d.account.openSession(id, user));
     return c.json({ token, session }, 201);
   });
 
@@ -100,7 +136,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       noSecondaryRoles: body.no_secondary_roles === true,
     };
     if (typeof body.default_role === "string") user.defaultRole = body.default_role;
-    unwrap(await d.account.devCreateUser(key, user));
+    await fromAccount(() => d.account.devCreateUser(key, user));
     return c.json({ created: body.name }, 201);
   });
 
@@ -121,10 +157,11 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     }
     if (body.path === 1) {
       if (body.check) {
-        const r = unwrap(await d.account.execute(key, body.sql));
+        const sql = body.sql;
+        const r = await fromAccount(() => d.account.execute(key, sql));
         return c.json({ version: r.kind === "rows" ? r.version : null });
       }
-      unwrap(await d.account.ping());
+      await fromAccount(() => d.account.ping());
       return c.json({ version: null });
     }
     if (typeof body.warehouse !== "string") return c.json({ error: "warehouse is required for path 2" }, 400);
@@ -140,14 +177,16 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
     const { route } = d.core.call({ op: "classify", sql });
     if (route === "control") {
-      const r = unwrap(await d.account.execute(key, sql));
+      const r = await fromAccount(() => d.account.execute(key, sql));
       if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse);
       return runOnWarehouse(d, key, sql, r.warehouse);
     }
     // ウェアハウスの名前は、利用者が前の応答で知った値（`warehouse`）を使い、なければAccount DOに聞く。
     // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す（1回だけ従う）。
     let warehouse = typeof body.warehouse === "string" ? body.warehouse : null;
-    warehouse ??= unwrap(await d.account.sessionInfo(key)).warehouse;
+    warehouse ??= (
+      await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
+    ).warehouse;
     return runOnWarehouse(d, key, sql, warehouse);
   });
 
@@ -159,7 +198,7 @@ async function runOnWarehouse(d: EdgeDeps, key: string, sql: string, warehouse: 
   // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
   let res = await d.warehouse(warehouse, key, sql);
   for (let i = 0; i < 2; i++) {
-    const redirect = res.headers.get("x-shirokuma-redirect");
+    const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
     if (res.status !== 307 || redirect === null) break;
     res = await d.warehouse(redirect, key, sql, { redirected: true });
   }

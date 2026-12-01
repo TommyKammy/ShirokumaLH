@@ -19,6 +19,23 @@ export function unwrap<T>(o: Outcome<T>): T {
   return o.ok;
 }
 
+/**
+ * ヘッダーに入れる名前（ウェアハウス名など）。引用符付きの識別子は日本語なども使えるが、ヘッダーの値は
+ * ByteStringでなければならないので、パーセント符号化して入れ、読む側で戻す。
+ */
+export function encodeHeaderName(name: string): string {
+  return encodeURIComponent(name);
+}
+
+export function decodeHeaderName(value: string | null): string | null {
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 export const ARROW_STREAM = "application/vnd.apache.arrow.stream";
 
 export function rowsResponse(
@@ -32,7 +49,7 @@ export function rowsResponse(
   if (warehouse !== undefined) {
     // 次のウェアハウスの文で `warehouse` として知らせる値（セッションの今のウェアハウス）。
     body.warehouse = warehouse;
-    if (warehouse !== null) headers["x-shirokuma-warehouse"] = warehouse;
+    if (warehouse !== null) headers["x-shirokuma-warehouse"] = encodeHeaderName(warehouse);
   }
   return Response.json(body, { headers });
 }
@@ -48,7 +65,7 @@ export function gateResponse(r: GateResult): Response {
     case "rows":
       return rowsResponse("warehouse", r.rows, r.version);
     case "redirect":
-      return Response.json({ redirect: r.warehouse }, { status: 307, headers: { "x-shirokuma-redirect": r.warehouse } });
+      return Response.json({ redirect: r.warehouse }, { status: 307, headers: { "x-shirokuma-redirect": encodeHeaderName(r.warehouse) } });
     case "engine": {
       const headers = new Headers(r.response.headers);
       headers.set("x-shirokuma-route", "warehouse");

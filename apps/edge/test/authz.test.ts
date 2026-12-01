@@ -239,6 +239,54 @@ describe("権限の一貫性（計画07）", () => {
     expect(h.engines.get("WH")?.received ?? []).toHaveLength(0);
   });
 
+  it("知らないセッションや、ウェアハウスを使えないセッションの文では、Containerを起こさない", async () => {
+    const h = new Harness();
+    const { admin, alice } = await standardSetup(h);
+    expect((await h.sql(alice, SELECT)).status).toBe(200);
+    const wh = h.engine("WH");
+    wh.running = false;
+    const starts = wh.starts;
+    // 作り話のトークン（知らせたウェアハウスを使う経路）。
+    const forged = await h.sql("not-a-session", SELECT, "WH");
+    expect(await errorCode(forged)).toBe("OBJECT_NOT_FOUND");
+    // 権限のない利用者（ウェアハウスを選べない）。
+    await h.createUser(admin, "BOB");
+    const bob = await h.open("BOB");
+    expect((await h.sql(bob, SELECT, "WH")).status).toBeGreaterThanOrEqual(400);
+    // 冷えた（写しのない）ウェアハウスのDOでも同じ。
+    const cold = await h.sql("not-a-session", SELECT, "WH2");
+    expect(cold.status).toBeGreaterThanOrEqual(400);
+    expect(wh.starts).toBe(starts);
+    expect(h.engines.get("WH2")?.ensures ?? 0).toBe(0);
+  });
+
+  it("エッジがAccount DOにウェアハウスを聞けなければ、時間で打ち切って拒否する", async () => {
+    const h = new Harness();
+    const { alice } = await standardSetup(h);
+    h.accountFault = "hang";
+    const hung = await h.sql(alice, SELECT);
+    expect(hung.status).toBe(503);
+    expect(await errorCode(hung)).toBe("AUTHORIZATION_UNAVAILABLE");
+    h.accountFault = "down";
+    expect(await errorCode(await h.sql(alice, SELECT))).toBe("AUTHORIZATION_UNAVAILABLE");
+    expect(h.warehouseCalls).toBe(0);
+  });
+
+  it("日本語のウェアハウス名もヘッダーで運べる", async () => {
+    const h = new Harness();
+    const { admin, alice } = await standardSetup(h);
+    const created = await h.ok(admin, 'CREATE WAREHOUSE "倉庫"');
+    expect(decodeURIComponent(created.headers.get("x-shirokuma-warehouse") ?? "")).toBe("倉庫");
+    await h.ok(admin, 'GRANT USAGE ON WAREHOUSE "倉庫" TO ROLE analyst');
+    // WHの写しを作ってから、ALICEのセッションを「倉庫」に移す。
+    expect((await h.sql(alice, SELECT)).status).toBe(200);
+    await h.ok(alice, 'USE WAREHOUSE "倉庫"');
+    // 古い知らせ（WH）で送ると、WHのDOが「倉庫」へ送り直させる（送り直し先の名前はヘッダーで運ぶ）。
+    const res = await h.sql(alice, SELECT, "WH");
+    expect(res.status).toBe(200);
+    expect(h.engine("倉庫").received).toHaveLength(1);
+  });
+
   it("利用者が知らせたウェアハウスが違えば、セッションのウェアハウスへ送り直す", async () => {
     const h = new Harness();
     const { alice } = await standardSetup(h);

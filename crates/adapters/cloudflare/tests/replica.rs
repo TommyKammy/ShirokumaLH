@@ -262,3 +262,43 @@ fn table_creation_is_logged_as_intent_then_publication() {
     let r = replay(&p.log);
     assert!(bind(&r, "admin", "SELECT x FROM sales.raw.later").is_ok());
 }
+
+#[test]
+fn failed_user_creation_leaves_no_registration_behind() {
+    let mut p = setup();
+    let before = p.account.version();
+    // 名前が既にある利用者は作れない。登録待ちも残さない（記録されない状態を作らない）。
+    let seed = p.next();
+    let err = p
+        .apply(Entry::DevCreateUser {
+            session: "admin".into(),
+            name: "ALICE".into(),
+            issuer: "test".into(),
+            subject: "someone-else".into(),
+            default_role: None,
+            no_secondary_roles: true,
+            seed,
+            now: 6,
+        })
+        .unwrap_err();
+    assert_eq!(err, "OBJECT_ALREADY_EXISTS");
+    assert_eq!(p.account.version(), before);
+    assert_eq!(p.account.pending_registrations("admin", 6).unwrap(), 0);
+    // 同じ外部IDで、別の名前なら作れる（前の失敗が登録待ちを残していない）。
+    let seed = p.next();
+    p.apply(Entry::DevCreateUser {
+        session: "admin".into(),
+        name: "CAROL".into(),
+        issuer: "test".into(),
+        subject: "someone-else".into(),
+        default_role: None,
+        no_secondary_roles: true,
+        seed,
+        now: 7,
+    })
+    .unwrap();
+    let r = replay(&p.log);
+    assert_eq!(r.version(), p.account.version());
+    assert_eq!(p.account.pending_registrations("admin", 8).unwrap(), 0);
+    assert_eq!(r.pending_registrations("admin", 8).unwrap(), 0);
+}

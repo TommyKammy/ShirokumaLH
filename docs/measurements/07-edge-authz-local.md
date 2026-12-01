@@ -11,7 +11,7 @@
 
 ## 結果
 
-**合格**（ローカルの範囲）。契約テスト19件（`apps/edge/test/authz.test.ts`、`app.test.ts`）と、写しの決定性のテスト5件（`crates/adapters/cloudflare/tests/replica.rs`）が通る。
+**合格**（ローカルの範囲）。契約テスト22件（`apps/edge/test/authz.test.ts`、`app.test.ts`）と、写しの決定性のテスト6件（`crates/adapters/cloudflare/tests/replica.rs`）が通る。
 
 | 受け入れ条件 | 結果 | テスト |
 |---|---|---|
@@ -34,9 +34,10 @@
 - **core.wasm**（`crates/adapters/cloudflare`）: コアとSQL面（パース・振り分け・束縛）を1つのwasmにまとめた（`wasm32-unknown-unknown`、4.4 MB、gzipで約1 MB。importは0個）。計画の「core.wasmとsql.wasm」は、分けると権限の判定と束縛が別々の状態を持つので、1つにした。JSとはJSONの要求と応答だけで受け渡す（`shirokuma_alloc`・`shirokuma_call`・`shirokuma_free`）。wasm-bindgenは使わない（CIに道具を足さず、WorkersとNodeで同じに読み込める）。この crate だけ `unsafe_code` を `deny` にして、wasmの入口（`ffi.rs`）で許す。
 - **記録（Entry）と権限の版**: Account DOは状態を変えた記録だけを順にSQLiteへ書く。記録の数が権限の版。記録はコマンドの再実行で、時刻とIDの種を記録に含めるので、同じ記録を同じ順に適用すれば同じ状態になる（写しの決定性のテスト）。読むだけの文（`SHOW`）は記録しない。
 - **Account DO**（`apps/edge/src/account`）: 制御プレーンの文は、wasmの呼び出しと記録の書き込みをawaitなしで行う。DOは同期的な処理の間に別の要求を進めないので、判定・実行・永続化が1つの単位になり、応答は永続化の後に返る（output gate）。`CREATE TABLE` は「認可と意図の永続化」→ エンジンでIceberg側を作る →「公開（確かめ直し）」に分けた（仕様書 §4.3の13）。
-- **ウェアハウスのDO**（`apps/edge/src/warehouse`）: 文を、(1) 同時実行の枠（キュー）→ (2) Containerの起動 → (3) 認可の確定 → (4) エンジンへの送信、の順に進め、(3)と(4)の間にawaitを挟まない。(3)では写し（core.wasm）をAccount DOの記録で追いつかせてから束縛する。照合の要求は、待っている文がすべて門に着いた後で送るので、`REVOKE` が成功を返した後に着いた文は必ず取り消し後の版で判定される。待っている文はまとめて1回の照合で判定し、写しの更新と判定は1つのループだけが行う（DOが外部I/Oを待つ間に別の要求が割り込んでも、写しと判定がずれない）。Containerの起動・停止と費用の抑制は計画06bの Warehouse DO（`apps/warehouse`）に任せる。
+- **ウェアハウスのDO**（`apps/edge/src/warehouse`）: 文を、(1) 同時実行の枠（キュー）→ (2) Containerの起動 → (3) 認可の確定 → (4) エンジンへの送信、の順に進め、(3)と(4)の間にawaitを挟まない。(3)では写し（core.wasm）をAccount DOの記録で追いつかせてから束縛する。照合の要求は、待っている文がすべて門に着いた後で送るので、`REVOKE` が成功を返した後に着いた文は必ず取り消し後の版で判定される。待っている文はまとめて1回の照合で判定し、写しの更新と判定は1つのループだけが行う（DOが外部I/Oを待つ間に別の要求が割り込んでも、写しと判定がずれない）。Containerを起こす前にも確かめる: 手元の写しで束縛が通れば起こし、通らない・写しがない場合は照合した版で確かめてから起こす。知らないセッションや権限のない文ではContainerを起こさない（写しが古いと、取り消された直後の文で一度起こすことはあるが、起動の後の照合で拒否する）。Containerの起動・停止と費用の抑制は計画06bの Warehouse DO（`apps/warehouse`）に任せる。
 - **振り分け**（`apps/edge/src/app.ts`）: エッジのcore.wasmでパースし、制御プレーンの文はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く断るだけで、許可の判定はしない。ウェアハウスの名前は、利用者が前の応答で知った値を使い（なければAccount DOに聞く）、ウェアハウスのDOが写しのセッションと照らし合わせて違えば送り直させる。
-- **エラーコード**: `AUTHORIZATION_UNAVAILABLE`（SQLSTATE `08006`、HTTP 503）を加えた（仕様書 §10.3）。
+- **エラーコード**: `AUTHORIZATION_UNAVAILABLE`（SQLSTATE `08006`、HTTP 503）を加えた（仕様書 §10.3）。エッジがAccount DOにセッションのウェアハウスを聞く問い合わせも、5秒で打ち切り、通信の失敗と同じくこのコードで拒否する。
+- **ヘッダーの名前**: ウェアハウス名（引用符付きの識別子では日本語なども使える）は、パーセント符号化してヘッダーに入れる（`x-shirokuma-warehouse`・`x-shirokuma-redirect`。apps/warehouse も同じ規則で戻す）。
 - **開発用の入口**: `POST /v1/sessions`（利用者の名前でセッションを開く）と `POST /v1/dev/users`（コアの登録待ちを通して利用者を作る）。`ALLOW_DEV_SESSIONS=1`（`wrangler dev --env dev`）のときだけ使える。計画08の認証に置き換える。セッションの鍵はトークンのSHA-256で、DOの記録にトークンそのものは残さない。
 
 ## 遅延の参考値（wrangler dev）

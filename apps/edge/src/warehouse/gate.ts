@@ -119,12 +119,21 @@ export class WarehouseGate {
       }
     };
     try {
-      // 起動の前に、手元の写しでセッションのウェアハウスを見る（照合はしない。awaitもしない）。別のウェアハウスを
-      // 使っているなら、このContainerを起こさずに送り直させる。写しが古くて見誤っても、起動の後の照合で正す。
-      const early = redirected ? undefined : this.earlyRedirect(session);
-      if (early !== undefined) {
+      // 起動の前の確認（Containerを起こすかどうかだけを決める。最終的な許可は起動の後の照合）。
+      // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
+      // 文で一度起こしてしまうことがあるが、起動の後の照合で拒否する）。通らない・写しがない場合は、照合した
+      // 版で確かめてから起こす。知らないセッションや権限のない文では、Containerを起こさない。
+      const local = this.localCheck(session, sql);
+      if (local.kind === "redirect" && !redirected) {
         release();
-        return { kind: "redirect", warehouse: early };
+        return local;
+      }
+      if (local.kind !== "ok") {
+        const pre = await this.admit(session, sql, true);
+        if (pre.kind === "rows" || pre.kind === "redirect") {
+          release();
+          return pre;
+        }
       }
       await this.engine.ensureRunning();
       const admitted = await this.admit(session, sql, false);
@@ -143,13 +152,18 @@ export class WarehouseGate {
     }
   }
 
-  private earlyRedirect(session: string): string | undefined {
-    if (this.replica === undefined || this.version === 0) return undefined;
+  /** 手元の写しだけでの確認（awaitしない）。 */
+  private localCheck(session: string, sql: string): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
+    if (this.replica === undefined || this.version === 0) return { kind: "unknown" };
     try {
       const w = this.replica.call({ op: "session", session }).warehouse;
-      return w !== null && w !== this.warehouse ? w : undefined;
+      if (w === null) return { kind: "unknown" };
+      if (w !== this.warehouse) return { kind: "redirect", warehouse: w };
+      const { bound } = this.replica.call({ op: "bind", session, sql, operation: random128() });
+      return bound.kind === "request" ? { kind: "ok" } : { kind: "unknown" };
     } catch {
-      return undefined;
+      // 写しが壊れていれば、照合（catchUp）が作り直す。
+      return { kind: "unknown" };
     }
   }
 

@@ -92,6 +92,8 @@ export class Harness {
   readonly links = new Map<string, AccountLink>();
   readonly gates = new Map<string, WarehouseGate>();
   readonly created: PendingTable[] = [];
+  /** エッジから見たAccount DOの読むだけの問い合わせ（sessionInfo）の異常。 */
+  accountFault: "down" | "hang" | undefined;
   /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
   warehouseCalls = 0;
   readonly app;
@@ -107,7 +109,11 @@ export class Harness {
             this.account.devCreateUser(s, u);
             return null;
           }),
-        sessionInfo: (s) => capture(() => this.account.sessionInfo(s)),
+        sessionInfo: (s) => {
+          if (this.accountFault === "down") return Promise.reject(new Error("connection refused"));
+          if (this.accountFault === "hang") return new Promise(() => {});
+          return capture(() => this.account.sessionInfo(s));
+        },
         execute: (s, q) => capture(() => this.account.execute(s, q)),
         ping: async () => ({ ok: null }),
       },
@@ -122,6 +128,7 @@ export class Harness {
         }
       },
       allowDevSessions: true,
+      accountLookupTimeoutMs: 100,
     }));
   }
 

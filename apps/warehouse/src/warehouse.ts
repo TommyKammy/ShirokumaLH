@@ -161,7 +161,16 @@ export class Warehouse extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const warehouse = request.headers.get("x-shirokuma-warehouse");
+    // 名前はパーセント符号化して運ぶ（引用符付きの識別子の日本語などはヘッダーにそのまま入らない。apps/edge の wire.ts）。
+    const raw = request.headers.get("x-shirokuma-warehouse");
+    let warehouse: string | null = null;
+    if (raw !== null) {
+      try {
+        warehouse = decodeURIComponent(raw);
+      } catch {
+        return json({ ok: false, reason: "invalid_warehouse_header" }, 400);
+      }
+    }
     if (warehouse !== null) await this.ctx.storage.put(NAME_KEY, warehouse);
     const c = this.controller(warehouse ?? (await this.name()));
     switch (url.pathname) {

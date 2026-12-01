@@ -6,7 +6,7 @@ import type { WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { ACCOUNT_DO_NAME } from "../account/do";
-import { errorResponse, gateResponse, unwrap } from "../wire";
+import { encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
 import { DEFAULT_GATE_OPTIONS, WarehouseGate } from "./gate";
 
 /** 段階0では、ウェアハウスのサイズにかかわらず最小のインスタンスで起こす（サイズの対応は段階1）。 */
@@ -19,7 +19,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
     if (this.gate !== undefined) return this.gate;
     const env = this.env;
     const engine = () => env.ENGINE.get(env.ENGINE.idFromName(warehouse));
-    const headers = { "x-shirokuma-warehouse": warehouse, "content-type": "application/json" };
+    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
     this.gate = new WarehouseGate(
       coreModule,
       warehouse,

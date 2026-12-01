@@ -5,7 +5,7 @@ import coreModule from "../../wasm/core.wasm";
 import type { Entry, PendingTable, SessionInfo, SyncPage } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
-import { type Outcome, capture } from "../wire";
+import { type Outcome, capture, encodeHeaderName } from "../wire";
 import { AccountService, type ExecuteResult, type LogStore } from "./service";
 
 /** Account DOの名前（idFromName）。 */
@@ -53,7 +53,7 @@ export class AccountDO extends DurableObject<Env> {
       throw edgeError("NO_CURRENT_WAREHOUSE", "CREATE TABLE needs an active warehouse to create the Iceberg table.");
     }
     const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
-    const headers = { "x-shirokuma-warehouse": warehouse, "content-type": "application/json" };
+    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
     const started = await engine.fetch("http://warehouse/_control/start?size=lite", { method: "POST", headers });
     if (!started.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await started.text()}`);
     const res = await engine.fetch("http://warehouse/engine/v1/tables", {

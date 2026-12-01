@@ -226,10 +226,10 @@ impl Account {
                     let catalog = self.catalog()?;
                     catalog.principal(self.session(session)?)
                 };
-                let catalog = self
-                    .catalog
-                    .as_mut()
-                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                // 登録待ちの記録と利用者の作成を1つの単位にする。作業用の複製に適用し、全体が成功したときだけ
+                // 置き換える（途中で失敗した登録待ちを、記録されない状態として残さない）。
+                let mut working = self.catalog()?.clone();
+                let catalog = &mut working;
                 let external = ExternalId::new(issuer, subject);
                 let now = Timestamp(*now);
                 let registration =
@@ -262,6 +262,7 @@ impl Account {
                     detail,
                     now,
                 )?;
+                self.catalog = Some(working);
                 Ok(Applied {
                     changed: true,
                     reply: json!({ "kind": "done" }),
@@ -412,6 +413,13 @@ impl Account {
                 })
             }
         }
+    }
+
+    /// 期限内の登録待ちの数（`SHOW REGISTRATIONS` と同じ判定。`session` の主体で見る）。
+    pub fn pending_registrations(&self, session: &str, now: i64) -> Result<usize> {
+        let catalog = self.catalog()?;
+        let p = catalog.principal(self.session(session)?);
+        Ok(catalog.show_registrations(&p, Timestamp(now))?.len())
     }
 
     /// セッションの文脈（名前）。
