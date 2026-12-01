@@ -7,11 +7,11 @@
 | 版 | ブランチ `feat/stage0-06a-catalog-clone`。DataFusion 54.2.0、iceberg-rust 0.11.0、Lakekeeper v0.15.1、SeaweedFS 4.55 |
 | 環境 | ローカル。Colimaのプロファイル `shirokumalh` 上の `deploy/native/compose.yaml` |
 | 対象 | `crates/engine/src/clone.rs`、`crates/engine/tests/clone.rs` |
-| 条件 | 性能は測っていない（受け入れ条件の確認だけ）。【本番】（Basin Catalog）の測定は行っていない |
+| 条件 | 性能は測っていない（受け入れ条件の確認だけ）。【本番】（Basin Catalog）は 2026-12-01 に確かめた（下記「【本番】Basin Catalog」） |
 
 ## 結果
 
-**計画06aのローカルの受け入れ条件はすべて合格**。テーブル単体のCLONEは3方式ともLakekeeperで合格し、台帳を通したデータベースのCLONEの条件（下記「台帳を通したCLONE」）も合格。【本番】（Basin Catalog）は未測定。
+**計画06aの受け入れ条件はすべて合格**（ローカル・【本番】とも）。テーブル単体のCLONEは3方式ともLakekeeperとBasin Catalogで合格し、台帳を通したデータベースのCLONEの条件（下記「台帳を通したCLONE」）も両方で合格。**採る方式はregisterTable**（下記「【本番】Basin Catalog」）。
 
 複製元は、仕様書 §7.2の条件どおり、次をすべて含む。
 
@@ -58,6 +58,52 @@
 
 ゼロコピーの方式を本番で採るには、Basin Catalogで (1) registerTableか、IDを保つ `add-schema`・`add-spec` が使えること、(2) 削除ファイルを含むマニフェストを受け付けること、(3) 自動の保守を無効のままにできることを確かめる。
 
+## 【本番】Basin Catalog（2026-12-01）
+
+| 項目 | 内容 |
+|---|---|
+| 環境 | Cloudflareのバケット `shirokumalh-stage0`（場所は自動）にBasin Catalogを有効にした。エンジンは開発機（macOS）で動かし、R2のAPIトークン（Admin Read & Write、対象はこのバケットだけ）でカタログにつなぎ、ストレージの資格情報はカタログに払い出させた（`SHIROKUMA_CATALOG_VENDED_CREDENTIALS=true`）。手順は `docs/ops/production-06a-basin.md` |
+| 版 | ブランチ `main`（`40d17cc`）のエンジン。iceberg-rust 0.11.0 |
+
+**結果: すべて合格。** ローカルと同じテストを、環境変数だけを変えて流した。
+
+| テスト | 件数 | 結果 | 時間 |
+|---|---:|---|---:|
+| `crates/engine/tests/clone.rs`（3方式、削除ファイル・スキーマ進化・パーティション仕様の変更、順序番号、過去の時点、消えた元の列） | 6 | 合格 | 197秒 |
+| `crates/engine/tests/clone_ledger.rs`（台帳を通したデータベースのCLONE、結果不明・未公開・`REVOKE` 直後・登録の応答の喪失） | 13 | 合格 | 427秒 |
+| `crates/engine/tests/recovery.rs`（作成・列の変更・DMLの結果不明からの復旧、証跡の掃除） | 19 | 合格 | 224秒 |
+
+`/v1/config` から分かったこと（`scripts/basin-probe.sh`）:
+
+| 項目 | Basin Catalog | Lakekeeper（参考） |
+|---|---|---|
+| `register`（registerTable） | 対応（`POST /v1/{prefix}/namespaces/{namespace}/register`） | 対応 |
+| 資格情報の払い出し | 対応（`GET .../tables/{table}/credentials`） | — |
+| `idempotency-key-lifetime` | **広告しない**（冪等キーに対応しない） | `PT30M` |
+| 広告するエンドポイント | 25個（テーブル・名前空間・ビュー・`transactions/commit`・`tables/rename`・`metrics`） | — |
+
+### 採る方式: registerTable
+
+仕様書 §7.2の順序（registerTable → ファイルの追加 → コピー）で、最初の方式が両方のカタログで使えるので、**registerTableを採る**。理由:
+
+- 元と複製先の結果が一致し、独立に更新でき、元を回収した後も読める（両カタログで合格）。
+- カタログへの書き込みが1回で済む。Basin Catalogは、書き込みが続くと `429 TooManyRequestsException`（「too many write requests for this catalog」）を返す（後片付けで見た）。作成の後に `add-schema`・`add-spec` とファイルの追加を積み重ねる方式より、制限に当たりにくい。
+- ファイルの追加は、registerTableを広告しないカタログのための第2の方式として残す。コピーは、共有できない場合（別のバケット・別の管轄など）の最後の手段。
+
+前提（ゼロコピーで共有したファイルを守るため）:
+
+- **自動の保守を無効のままにする。** Basin Catalogは、カタログを有効にした時点で **compactionが有効**（`interval: 1h`、`target_size_mb: 128`）だった（文書の「任意で有効にする」と違う）。snapshot expirationは無効だった。APIで両方を無効にした（`POST /accounts/{id}/r2-catalog/{bucket}/maintenance-configs`）。snapshot expirationを有効にすると、元のテーブルの古いスナップショットとともに、複製先が共有するファイルが消される。段階1では、起動時にカタログとテーブルの保守の設定を確かめ、有効なら止める（または警告する）。
+- **ファイルの回収はShirokumaLHが参照を数えて行う**（ローカルと同じ。カタログからは `purgeRequested=false` で外す）。
+- **冪等キーがない。** 結果が分からなくなった要求は、証跡（テーブルのプロパティ・スナップショットの `shirokuma.op.*`、物理名・テーブルUUID）で照合する。台帳と復旧のテストはこの方法で両カタログとも通った。計画05bでは、Basin Catalogを「冪等キーで不成立を立証できない」カタログとして扱い、自動で決着できない範囲を結果不明で止める。
+
+### 運用で分かったこと
+
+- **トークンにIPの制限を付けられない。** Basin Catalogのサーバーは、利用者のトークンでR2を操作する（テーブルの作成の時のファイルの一覧など）。トークンに開発機のIPだけを許す制限を付けると、カタログのサーバー（Cloudflareのネットワーク）からのR2の操作が `AccessDenied` になり、カタログが `424 Failed Dependency` を返す。絞り込みは、対象のバケットと有効期限で行う。
+- **Cloudflareは、Pythonの既定の `User-Agent` を断る**（`error code: 1010`）。道具には名前を付ける。
+- **書き込みの頻度に制限がある**（`429`）。待ってやり直す。
+- **`purgeRequested=true` の後もファイルが残った。** テストが作った79個の名前空間と119個のテーブルを消した直後に、バケットには626個（0.9 MB）のオブジェクトが残っていた。消去が後から非同期に行われるのかを、時間を置いて確かめる（ShirokumaLHはゼロコピーのため `purgeRequested=false` を使うので、回収の方式には影響しない）。
+- テストの実行で作ったものは、`scripts/catalog-cleanup.py` で一覧にしてから消した（名前空間は0個になった）。
+
 ## 台帳を通したCLONE（データベースのCLONE）
 
 `Coordinator::clone_tables`（`crates/engine/src/operations/clone_ops.rs`）で、複製するテーブルごとに子要求を持つ1つの操作として行う。すべての子要求が確定したら、公開の時点で再認可して1回で公開する。子要求は送る前にすべて「未送信」で記録し、確定しなかった子要求（不成立・結果不明）が出たら残りを取り消す。registerTableの方式では、登録するメタデータファイルを先に書き、その場所と新しいテーブルUUIDを子要求の本文に記録してから登録する。
@@ -70,7 +116,7 @@
 | 複数のテーブルのCLONEで、最後の子要求の成功の直後に `REVOKE` すると「未公開で終了」 | 合格。3つとも確定した後、公開の時点の再認可が失敗し、3つとも回収の手順に渡る。権限を戻して再送しても公開しない | `revoking_after_the_last_child_ends_unpublished` |
 | registerTableの登録の応答を落としても、複製元の印と取り違えず、物理名・テーブルUUID・子要求IDで照合できる | 合格。複製先には今回の子要求の印だけがあり、UUIDは登録の前に記録したものと一致する。再送で確定し、残りを送って公開する | `a_lost_register_response_is_reconciled_by_name_uuid_and_evidence` |
 | 同じ物理名・同じ証跡でも、記録したUUIDと違うテーブルは自分の登録とみなさない | 合格（結果不明のまま止まる）。UUIDの照合を外すと、このテストが失敗することも確かめた | `a_table_with_another_uuid_is_not_taken_as_the_registration` |
-| カタログの保守の前後で、未照合の証跡（スナップショットと `shirokuma.op.*`）が残る | 合格（保守として、証跡の掃除を結果不明の前後で実行）。Lakekeeperは自動の保守をしない。Basin Catalogの自動の保守（compaction、snapshot expiration）は【本番】で無効にできることを確かめる | `a_mix_of_committed_unknown_and_unsent_is_not_published` |
+| カタログの保守の前後で、未照合の証跡（スナップショットと `shirokuma.op.*`）が残る | 合格（保守として、証跡の掃除を結果不明の前後で実行）。Lakekeeperは自動の保守をしない。Basin Catalogの自動の保守（compaction、snapshot expiration）は、【本番】でAPIから無効にでき、無効のまま台帳のテストが通った（compactionは既定で有効だった） | `a_mix_of_committed_unknown_and_unsent_is_not_published` |
 
 | 空のデータベース・スキーマのCLONE（テーブル0個）も、再認可を通れば公開される | 合格 | `an_empty_clone_is_published` |
 | 存在しない時点の指定は、何も送らずに `TIME_TRAVEL_DATA_NOT_AVAILABLE` で不成立（結果不明にしない） | 合格（3方式） | `a_missing_snapshot_fails_before_anything_is_sent` |

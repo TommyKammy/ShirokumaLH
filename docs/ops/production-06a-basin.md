@@ -10,9 +10,9 @@ CLONEの方式（ゼロコピーかコピーか）を決める。Containersは�
 |---|---|---|
 | R2を有効にする | アカウントでR2を使えるようにする（ダッシュボード、またはコネクタでの `r2_paid` の契約。基本料はない） | 無料枠: 保存 10 GB-月、Class A 100万回、Class B 1,000万回／月 |
 | バケットを作り、Basin Catalogを有効にする | バケット `shirokumalh-stage0`（場所のヒントは開発者が決める） | カタログの操作は無料枠 100万回／月。compaction は有効にしない（有効にしたときだけ課金） |
-| R2のAPIトークンを作る | R2とカタログの権限（Admin Read & Write）、対象はこのバケットだけ | なし |
+| R2のAPIトークンを作る | R2とカタログの権限（Admin Read & Write）、対象はこのバケットだけ。**IPの制限は付けない**（カタログのサーバーがこのトークンでR2を操作するので、付けると `424` になる）。有効期限を短くする | なし |
 
-2026-12-01の時点で、アカウントのR2は有効になっていない（`GET /accounts/{id}/r2/buckets` が 403「Please enable R2 through the Cloudflare Dashboard」）。Basin Catalogのウェアハウスは0個。
+R2の有効化（契約）はコネクタからは送れない（お金が動く操作として断られる）。ダッシュボードでバケットを作ると、そこで有効になった（2026-12-01）。
 
 06aで作るテーブルは数行ずつで、操作は数百回の見込み。費用は無料枠に収まる。予算の通知（5.5ドル、7ドル）は `docs/ops/cloudflare-cost-guard.md` のとおり。
 
@@ -41,7 +41,7 @@ set -a; source ~/.config/shirokumalh/basin.env; set +a
 scripts/basin-probe.sh
 ```
 
-`/v1/config` から、`idempotency-key-lifetime`（計画05bの入力）と、広告されたエンドポイント（`register` の有無）を記録する。自動の保守（compaction・snapshot expiration）が無効のままであることを、`npx wrangler basin catalog` のサブコマンドかダッシュボードで確かめる（既定は無効）。
+`/v1/config` から、`idempotency-key-lifetime`（計画05bの入力）と、広告されたエンドポイント（`register` の有無）を記録する。自動の保守（compaction・snapshot expiration）を確かめ、有効なら無効にする（`GET`／`POST /accounts/{id}/r2-catalog/{bucket}/maintenance-configs`、または `npx wrangler basin catalog` のサブコマンド）。**2026-12-01に有効にしたカタログでは、compactionが既定で有効だった**（文書の記述と違う）。
 
 ## 3. CLONEの3方式と台帳を流す
 
