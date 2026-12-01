@@ -312,6 +312,18 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.pending().filter((p) => p.endsWith(second))).toHaveLength(2);
   });
 
+  it("自分で止まった稼働の後に起動するときは、前の稼働を閉じ、その予定を消す", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const first = h.stored()!.id;
+    await h.advance(60_000);
+    h.crash(); // アイドル停止（報告はまだ来ていない）
+    await h.advance(10_000);
+    await h.controller.start("lite");
+    expect(h.ledger.leases.get(first)?.endedAt).not.toBeNull();
+    expect(h.pending().some((p) => p.endsWith(first))).toBe(false);
+  });
+
   it("古い稼働の alarm は、新しい稼働を止めない", async () => {
     const h = harness();
     await h.controller.start("lite");
@@ -330,11 +342,13 @@ describe("ウェアハウスDOの停止", () => {
     await h.controller.start("lite");
     const resume = h.holdRelease();
     h.crash();
-    const cleanup = h.controller.stopped(h.stored()!.id); // onStop。release で止まっている
+    const cleanup = h.controller.stopped(h.stored()!.id); // 報告が止まったのに気づいた。release で止まっている
     await h.advance(1000);
-    const r = await h.controller.start("lite");
-    expect(r.ok).toBe(true);
+    // 新しい起動は、前の稼働を閉じてから許可を得る（release を待つ）
+    const starting = h.controller.start("lite");
     resume();
+    const r = await starting;
+    expect(r.ok).toBe(true);
     await cleanup;
     expect(h.stored()?.id).toBe(r.ok ? r.lease.id : "");
     // 新しい稼働は、引き続き連続稼働の上限で止まる

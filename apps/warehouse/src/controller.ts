@@ -104,6 +104,11 @@ export class WarehouseController {
       }
       return { ok: true, alreadyRunning: true, lease: current };
     }
+    if (current !== undefined) {
+      // 前の稼働のContainerは自分で止まっていた（アイドル停止など。報告がまだ気づいていない）。新しい稼働の前に
+      // 台帳を閉じ、その予定を消す。残すと古いalarmがDOを動かし、新しい稼働のアイドル停止を遅らせる。
+      await this.stopped(current.id);
+    }
     let grant: Grant | Denial;
     try {
       grant = await this.budget.acquire(this.warehouse, instanceType);
