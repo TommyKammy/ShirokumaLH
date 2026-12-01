@@ -28,9 +28,20 @@ export interface PhysicalTables {
 export interface AccountConfig {
   account: string;
   adminUser: string;
-  /** 最初の管理者の外部IDの発行元（計画08で認証の発行元に揃える）。 */
+  /** 外部IDの発行元（認証の発行者。auth.ts の authIssuer）。 */
   issuer: string;
+  /**
+   * 真なら、最初の管理者をセットアップ用の資格情報で作る（仕様書 §4.1。本番の既定）。偽なら `adminUser` を
+   * 外部IDの `sub` とする管理者を最初から置く（開発用のセッションとテスト）。
+   */
+  setupCredential?: boolean;
 }
+
+/** ログインの結果。利用者でなければ登録待ちか、受け付けない。 */
+export type LoginResult =
+  | { kind: "session"; session: SessionInfo }
+  | { kind: "registration"; registration: string }
+  | { kind: "rejected"; reason: string };
 
 export type ExecuteResult =
   /** `warehouse` は文の後のセッションのウェアハウス（利用者が次のウェアハウスの文で知らせる）。 */
@@ -76,6 +87,7 @@ export class AccountService {
         issuer: this.config.issuer,
         seed: random128(),
         now: this.clock(),
+        setup_credential: this.config.setupCredential ?? false,
       });
     }
     return core;
@@ -121,6 +133,44 @@ export class AccountService {
     const head = this.log.head();
     const n = Math.max(1, Math.min(limit, SYNC_LIMIT_MAX));
     return { head, entries: after >= head ? [] : this.log.read(Math.max(0, after), n) };
+  }
+
+  /** セットアップ用の資格情報を示した人（検証はエッジで済ませる）を、最初の管理者にする。 */
+  completeSetup(name: string, subject: string): void {
+    const r = this.apply({
+      type: "complete_setup",
+      name,
+      issuer: this.config.issuer,
+      subject,
+      seed: random128(),
+      now: this.clock(),
+    });
+    if ("error" in r) throw new CoreFailure(r.error);
+  }
+
+  /**
+   * 認証済みの外部IDでセッションを開く。同じ鍵のセッションがあれば、それを使う（MCPのクライアントごとの
+   * セッション）。利用者がいなければ登録待ちにする（権限は何も持たない）。
+   */
+  login(session: string, subject: string, displayName: string | null): LoginResult {
+    const core = this.state();
+    // 同じ鍵のセッションは、持ち主が今もこの外部IDの利用者のときだけ使い回す（外部IDの付け替えや無効化の後は
+    // 開き直す。同じ鍵の古いセッションは置き換えられる）。
+    if (core.call({ op: "session_owner", session, issuer: this.config.issuer, subject }).owner) {
+      return { kind: "session", session: core.call({ op: "session", session }) };
+    }
+    const r = this.apply({
+      type: "open_session_for",
+      key: session,
+      issuer: this.config.issuer,
+      subject,
+      display_name: displayName,
+      seed: random128(),
+      now: this.clock(),
+    });
+    if ("error" in r) throw new CoreFailure(r.error);
+    if (r.kind === "session" || r.kind === "registration" || r.kind === "rejected") return r;
+    throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
   }
 
   openSession(session: string, user: string): SessionInfo {

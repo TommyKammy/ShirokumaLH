@@ -3,83 +3,37 @@
 // | メソッドとパス | 内容 |
 // |---|---|
 // | `GET /healthz` | 生存確認 |
-// | `POST /v1/sessions`（本文 `{"user"}`） | セッションを開く（開発用。`ALLOW_DEV_SESSIONS=1` のときだけ。計画08で認証に置き換える） |
-// | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用。同上） |
+// | `* /api/auth/*` | Better Authの入口（ログイン、OAuth 2.1の認可・トークン・登録・同意、JWKS） |
+// | `GET /.well-known/oauth-authorization-server/api/auth`、`/.well-known/openid-configuration/api/auth` | 認可サーバーのメタデータ（RFC 8414） |
+// | `GET /.well-known/oauth-protected-resource/mcp` | MCPの保護リソースのメタデータ（RFC 9728） |
+// | `GET /login`、`GET /consent` | ログインと同意の画面（段階0の最小のもの） |
+// | `POST /mcp` | MCP（2026-07-28）。OAuthのアクセストークン（Bearer か DPoP）が要る |
+// | `POST /v1/setup`（本文 `{"token","name"}`、ログイン済み） | セットアップ用の資格情報で最初の管理者になる（仕様書 §4.1） |
+// | `POST /v1/sessions` | SQLのセッションを開く。ログイン済みなら本人のセッション、開発用（`ALLOW_DEV_SESSIONS=1`）なら本文 `{"user"}` の利用者 |
+// | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
 // | `POST /v1/sql`（本文 `{"sql","warehouse"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する |
 // | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
-//
-// 振り分け（計画11、仕様書 §9）: エッジのcore.wasmでパースし、制御プレーンの文（SHOW・DESCRIBE・USE・管理系の
-// DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
-// 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。
+import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
-import type { CoreWasm } from "./core/wasm";
+import { AUTH_BASE_PATH, type Auth, MCP_PATH } from "./auth/auth";
+import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
-import type { SessionInfo } from "./core/types";
-import type { ExecuteResult } from "./account/service";
-import { type Outcome, decodeHeaderName, errorResponse, rowsResponse, unwrap } from "./wire";
+import { createMcpRoute } from "./mcp/server";
+import { type AccountApi, type StatementDeps, fromAccount, runStatement } from "./statement";
+import { errorResponse } from "./wire";
 
-/** Account DOに読むだけの問い合わせをするときに待つ時間（ウェアハウスのDOの照合と同じ）。 */
-const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
+export type { AccountApi } from "./statement";
 
-/**
- * Account DOの応答を値にする。通信に失敗したら AUTHORIZATION_UNAVAILABLE（推測で進めない。仕様書 §4.3の13）。
- * `timeoutMs` は読むだけの問い合わせにだけ付ける（状態を変える文は、打ち切っても結果が分からなくなるだけなので待つ）。
- */
-async function fromAccount<T>(call: () => Promise<Outcome<T>>, timeoutMs?: number): Promise<T> {
-  let outcome: Outcome<T>;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const p = call();
-    outcome =
-      timeoutMs === undefined
-        ? await p
-        : await Promise.race([
-            p,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs} ms`)), timeoutMs);
-            }),
-          ]);
-  } catch (e) {
-    throw edgeError(
-      "AUTHORIZATION_UNAVAILABLE",
-      `The authorization source (Account DO) is unavailable: ${e instanceof Error ? e.message : String(e)}`,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  return unwrap(outcome);
-}
-
-/** Account DOの入口（RPC）。 */
-export interface AccountApi {
-  openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
-  devCreateUser(
-    session: string,
-    user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
-  ): Promise<Outcome<null>>;
-  sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
-  execute(session: string, sql: string): Promise<Outcome<ExecuteResult>>;
-  /** 測定用。何もせずに返す。 */
-  ping(): Promise<Outcome<null>>;
-}
-
-export interface EdgeDeps {
-  /** 状態を持たないcore.wasm（パースと振り分けだけに使う）。 */
-  core: CoreWasm;
+export interface EdgeDeps extends StatementDeps {
   account: AccountApi;
-  /**
-   * ウェアハウスのDOに文を送る。応答は wire.ts の gateResponse の形。`redirected` は送り直しの文、
-   * `probe` は測定用（gate.ts の submit・probe）。
-   */
-  warehouse(
-    name: string,
-    session: string,
-    sql: string,
-    options?: { redirected?: boolean; probe?: "with" | "without" },
-  ): Promise<Response>;
+  /** Better Auth（ログインとOAuth）。 */
+  auth: Auth;
+  /** MCPの保護リソースの識別子。 */
+  resource: string;
+  /** 開発用のセッションと利用者の作成を許すか。 */
   allowDevSessions: boolean;
-  /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
-  accountLookupTimeoutMs?: number;
+  /** セットアップ用の資格情報（最初の管理者を作るための、デプロイ時の秘密）。なければセットアップできない。 */
+  setupToken?: string;
 }
 
 /** トークンのハッシュをセッションの鍵にする（DOの記録にトークンそのものを残さない）。 */
@@ -100,21 +54,93 @@ function bearer(header: string | undefined): string {
   return m[1]!;
 }
 
+/** 長さが違っても時間の差を作らない比較（セットアップ用の資格情報）。 */
+async function sameSecret(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [x, y] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const p = new Uint8Array(x);
+  const q = new Uint8Array(y);
+  let diff = 0;
+  for (let i = 0; i < p.length; i++) diff |= p[i]! ^ q[i]!;
+  return diff === 0;
+}
+
 export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps): Hono<{ Bindings: E }> {
   const app = new Hono<{ Bindings: E }>();
+  // MCPの入口はBetter Authの設定ごとに1つ作る（署名の鍵の覚えを使い回す）。要求ごとの依存は holder で渡す。
+  const mcpRoutes = new WeakMap<Auth, { route: (request: Request) => Promise<Response>; holder: { current: EdgeDeps } }>();
 
   app.get("/healthz", (c) => c.json({ status: "ok", service: "shirokumalh-edge" }));
 
   app.onError((err) => errorResponse(err));
 
+  // ---- 認証（Better Auth） ----
+
+  app.on(["GET", "POST"], `${AUTH_BASE_PATH}/*`, (c) => deps(c.env).auth.handler(c.req.raw));
+  app.get(`/.well-known/oauth-authorization-server${AUTH_BASE_PATH}`, (c) =>
+    oauthProviderAuthServerMetadata(deps(c.env).auth)(c.req.raw),
+  );
+  app.get(`/.well-known/openid-configuration${AUTH_BASE_PATH}`, (c) =>
+    oauthProviderOpenIdConfigMetadata(deps(c.env).auth)(c.req.raw),
+  );
+  // RFC 9728の保護リソースのメタデータは、mcp() のプラグインが答える。
+  app.get("/.well-known/oauth-protected-resource/*", (c) => deps(c.env).auth.handler(c.req.raw));
+  app.get("/.well-known/oauth-protected-resource", (c) => deps(c.env).auth.handler(c.req.raw));
+  app.get("/login", (c) => c.html(LOGIN_PAGE));
+  app.get("/consent", (c) => c.html(CONSENT_PAGE));
+
+  // ---- MCP ----
+
+  app.post(MCP_PATH, (c) => {
+    const d = deps(c.env);
+    let entry = mcpRoutes.get(d.auth);
+    if (entry === undefined) {
+      const holder = { current: d };
+      entry = { holder, route: createMcpRoute(d.auth, d.resource, () => holder.current) };
+      mcpRoutes.set(d.auth, entry);
+    }
+    entry.holder.current = d;
+    return entry.route(c.req.raw);
+  });
+
+  // ---- SQL ----
+
+  app.post("/v1/setup", async (c) => {
+    const d = deps(c.env);
+    const session = await d.auth.api.getSession({ headers: c.req.raw.headers });
+    if (session === null) return c.json({ error: "sign in first" }, 401);
+    const body = (await c.req.json().catch(() => null)) as { token?: unknown; name?: unknown } | null;
+    if (typeof body?.token !== "string" || typeof body.name !== "string") {
+      return c.json({ error: "token and name are required" }, 400);
+    }
+    if (d.setupToken === undefined || d.setupToken === "" || !(await sameSecret(body.token, d.setupToken))) {
+      return c.json({ error: "invalid setup credential" }, 403);
+    }
+    const name = body.name;
+    await fromAccount(() => d.account.completeSetup(name, session.user.id));
+    return c.json({ admin: name }, 201);
+  });
+
   app.post("/v1/sessions", async (c) => {
     const d = deps(c.env);
-    if (!d.allowDevSessions) return c.json({ error: "development sessions are disabled" }, 403);
+    const token = newToken();
+    const id = await sessionKey(token);
+    const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
+    if (signedIn !== null) {
+      const r = await fromAccount(() => d.account.login(id, signedIn.user.id, signedIn.user.name ?? null));
+      if (r.kind === "session") return c.json({ token, session: r.session }, 201);
+      if (r.kind === "registration") {
+        return c.json({ registration: r.registration, message: "Registration is pending. Ask an administrator." }, 202);
+      }
+      return c.json({ error: "login rejected", reason: r.reason }, 403);
+    }
+    if (!d.allowDevSessions) return c.json({ error: "sign in first" }, 401);
     const body = (await c.req.json().catch(() => null)) as { user?: unknown } | null;
     if (typeof body?.user !== "string") return c.json({ error: "user must be a string" }, 400);
     const user = body.user;
-    const token = newToken();
-    const id = await sessionKey(token);
     const session = await fromAccount(() => d.account.openSession(id, user));
     return c.json({ token, session }, 201);
   });
@@ -173,34 +199,8 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const key = await sessionKey(bearer(c.req.header("authorization")));
     const body = (await c.req.json().catch(() => null)) as { sql?: unknown; warehouse?: unknown } | null;
     if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
-    const sql = body.sql;
-    // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-    const { route } = d.core.call({ op: "classify", sql });
-    if (route === "control") {
-      const r = await fromAccount(() => d.account.execute(key, sql));
-      if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse);
-      return runOnWarehouse(d, key, sql, r.warehouse);
-    }
-    // ウェアハウスの名前は、利用者が前の応答で知った値（`warehouse`）を使い、なければAccount DOに聞く。
-    // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す（1回だけ従う）。
-    let warehouse = typeof body.warehouse === "string" ? body.warehouse : null;
-    warehouse ??= (
-      await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
-    ).warehouse;
-    return runOnWarehouse(d, key, sql, warehouse);
+    return runStatement(d, key, body.sql, typeof body.warehouse === "string" ? { warehouse: body.warehouse } : {});
   });
 
   return app;
-}
-
-async function runOnWarehouse(d: EdgeDeps, key: string, sql: string, warehouse: string | null): Promise<Response> {
-  if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
-  // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
-  let res = await d.warehouse(warehouse, key, sql);
-  for (let i = 0; i < 2; i++) {
-    const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
-    if (res.status !== 307 || redirect === null) break;
-    res = await d.warehouse(redirect, key, sql, { redirected: true });
-  }
-  return res;
 }
