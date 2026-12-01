@@ -272,3 +272,22 @@ describe("最初の管理者とログイン（仕様書 §4.1）", () => {
     expect(r.isError).toBe(true);
   });
 });
+
+describe("MCPのセッションの使い回し", () => {
+  it("同じ鍵でも、持ち主が今の外部IDの利用者でなければ使い回さず、開き直す", async () => {
+    const h = new Harness();
+    const { admin } = await standardSetup(h);
+    const bob = await linkedUser(h, admin, "BOB");
+    const first = h.account.login("mcp-key", bob.id, null);
+    expect(first).toMatchObject({ kind: "session", session: { user: "BOB" } });
+    // 同じ鍵で別の外部IDが来た（外部IDの付け替えの後と同じ状況）: BOBのセッションは使わない。
+    const other = h.account.login("mcp-key", "someone-else", null);
+    expect(other.kind).toBe("registration");
+    expect(() => h.account.sessionInfo("mcp-key")).toThrow();
+    // 持ち主が合えば、使い回す（記録は増えない）。
+    h.account.login("mcp-key-2", bob.id, null);
+    const before = h.log.head();
+    expect(h.account.login("mcp-key-2", bob.id, null).kind).toBe("session");
+    expect(h.log.head()).toBe(before);
+  });
+});

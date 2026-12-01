@@ -100,7 +100,8 @@ export type CoreRequest =
   | { op: "analyze"; session: string; sql: string }
   | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
   | { op: "classify"; sql: string }
-  | { op: "usable_warehouse"; session: string };
+  | { op: "usable_warehouse"; session: string }
+  | { op: "session_owner"; session: string; issuer: string; subject: string };
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
@@ -116,7 +117,9 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
             ? { route: Route }
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
-              : never;
+              : R extends { op: "session_owner" }
+                ? { owner: boolean }
+                : never;
 
 /** 写しが追いつくための記録の取得（Account DOの sync）。 */
 export interface SyncPage {

@@ -268,9 +268,9 @@ impl Account {
                 seed,
                 now,
             } => {
-                if self.sessions.contains_key(key) {
-                    return Err(Error::new(ErrorCode::InvalidState, "duplicate session key"));
-                }
+                // 同じ鍵のセッションがあれば置き換える（外部IDの付け替えなどで、鍵の持ち主が別の利用者に
+                // なった場合。呼び出し側は session_owner で持ち主が変わっていないかを先に確かめる）。
+                let replaced = self.sessions.remove(key).is_some();
                 let mut working = self.catalog()?.clone();
                 let before = working.version();
                 let outcome = working.resolve_login(
@@ -279,7 +279,7 @@ impl Account {
                     RegistrationId(seed.0),
                     Timestamp(*now),
                 );
-                let changed = working.version() != before;
+                let changed = working.version() != before || replaced;
                 match outcome {
                     LoginOutcome::User(user) => {
                         let session = working.open_session(user)?;
@@ -298,7 +298,7 @@ impl Account {
                         })
                     }
                     LoginOutcome::Rejected(r) => Ok(Applied {
-                        changed: false,
+                        changed: replaced,
                         reply: json!({ "kind": "rejected", "reason": format!("{r:?}") }),
                     }),
                 }
@@ -525,6 +525,20 @@ impl Account {
         let catalog = self.catalog()?;
         let p = catalog.principal(self.session(session)?);
         Ok(catalog.show_registrations(&p, Timestamp(now))?.len())
+    }
+
+    /// セッションの持ち主が、今も外部ID `(issuer, subject)` の利用者で、使える（無効でない）か。
+    /// 外部IDの付け替えや利用者の無効化の後に、古いセッションを使い続けないために、使い回す前に確かめる。
+    pub fn session_owner(&self, session: &str, issuer: &str, subject: &str) -> Result<bool> {
+        let catalog = self.catalog()?;
+        let Some(s) = self.sessions.get(session) else {
+            return Ok(false);
+        };
+        let expected = ExternalId::new(issuer, subject);
+        Ok(catalog.is_live(s.user)
+            && catalog
+                .user_detail(s.user)
+                .is_some_and(|d| !d.disabled && d.external_id == expected))
     }
 
     /// セッションの文脈（名前）。

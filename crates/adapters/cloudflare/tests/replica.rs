@@ -405,3 +405,28 @@ fn token_scope_limits_warehouse_statements() {
         .unwrap_err();
     assert_eq!(err.code.as_str(), "INSUFFICIENT_PRIVILEGES");
 }
+
+#[test]
+fn reused_sessions_are_checked_against_the_current_external_id() {
+    let mut p = setup_mode();
+    let seed = p.next();
+    p.apply(Entry::CompleteSetup {
+        name: "ADMIN".into(),
+        issuer: "auth".into(),
+        subject: "u-admin".into(),
+        seed,
+        now: 2,
+    })
+    .unwrap();
+    assert_eq!(login(&mut p, "k1", "u-admin").unwrap()["kind"], "session");
+    assert!(p.account.session_owner("k1", "auth", "u-admin").unwrap());
+    // 別の外部IDの人が同じ鍵を使おうとしても、持ち主ではない。
+    assert!(!p.account.session_owner("k1", "auth", "u-other").unwrap());
+    assert!(!p.account.session_owner("nope", "auth", "u-admin").unwrap());
+    // 開き直すと、古いセッションは置き換わる（u-other は利用者でないので登録待ちになり、鍵のセッションは消える）。
+    let r = login(&mut p, "k1", "u-other").unwrap();
+    assert_eq!(r["kind"], "registration");
+    assert!(p.account.session_info("k1").is_err());
+    let replica = replay(&p.log);
+    assert!(replica.session_info("k1").is_err());
+}

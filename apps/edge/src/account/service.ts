@@ -154,10 +154,10 @@ export class AccountService {
    */
   login(session: string, subject: string, displayName: string | null): LoginResult {
     const core = this.state();
-    try {
+    // 同じ鍵のセッションは、持ち主が今もこの外部IDの利用者のときだけ使い回す（外部IDの付け替えや無効化の後は
+    // 開き直す。同じ鍵の古いセッションは置き換えられる）。
+    if (core.call({ op: "session_owner", session, issuer: this.config.issuer, subject }).owner) {
       return { kind: "session", session: core.call({ op: "session", session }) };
-    } catch (e) {
-      if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
     }
     const r = this.apply({
       type: "open_session_for",
