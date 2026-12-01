@@ -1,0 +1,54 @@
+// ネイティブ版のエッジのエントリポイント（段階0の計画09）。`pnpm --filter @shirokumalh/edge build:node` で
+// dist/node-server.mjs にまとめ、`node dist/node-server.mjs` で動かす。設定は環境変数（Workers版の変数と同じ名前）。
+//
+// | 変数 | 既定 | 内容 |
+// |---|---|---|
+// | `SHIROKUMA_EDGE_LISTEN` | `127.0.0.1:8798` | 待ち受け |
+// | `SHIROKUMA_EDGE_DATA` | `./data` | 記録と認証のSQLiteのディレクトリ（`:memory:` も可） |
+// | `ENGINE_URL` | `http://127.0.0.1:8080` | エンジンサーバー（crates/server） |
+// | `PUBLIC_URL` | `http://localhost:<port>` | 公開のURL（発行者とMCPの保護リソース） |
+// | `BETTER_AUTH_SECRET` | （必須） | Better Authの秘密（32文字以上） |
+// | `ALLOW_SIGNUP`・`ALLOW_DEV_SESSIONS` | `0` | 開発用の登録とセッション |
+// | `FIRST_ADMIN` | `setup` | `dev` なら ADMIN を最初から置く |
+// | `SETUP_TOKEN` | なし | セットアップ用の資格情報 |
+import { serve } from "@hono/node-server";
+import { createNodeEdge } from "./runtime";
+
+const env = process.env;
+const listen = env.SHIROKUMA_EDGE_LISTEN ?? "127.0.0.1:8798";
+const [host, portText] = listen.includes(":") ? [listen.slice(0, listen.lastIndexOf(":")), listen.slice(listen.lastIndexOf(":") + 1)] : ["127.0.0.1", listen];
+const port = Number(portText);
+const secret = env.BETTER_AUTH_SECRET ?? "";
+if (secret.length < 32) {
+  console.error("shirokuma-edge: BETTER_AUTH_SECRET must be set (32+ characters)");
+  process.exit(2);
+}
+
+const edge = createNodeEdge({
+  dataDir: env.SHIROKUMA_EDGE_DATA ?? "./data",
+  // dist/node-server.mjs から見た位置（apps/edge/wasm、apps/edge/migrations）。
+  coreWasmPath: new URL("../wasm/core.wasm", import.meta.url).pathname,
+  authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
+  engineUrl: env.ENGINE_URL ?? "http://127.0.0.1:8080",
+  publicUrl: env.PUBLIC_URL ?? `http://localhost:${port}`,
+  secret,
+  allowSignUp: env.ALLOW_SIGNUP === "1",
+  allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
+  firstAdmin: env.FIRST_ADMIN === "dev" ? "dev" : "setup",
+  ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
+  accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
+  adminUser: env.ADMIN_USER ?? "ADMIN",
+});
+
+const server = serve({ fetch: edge.app.fetch, hostname: host, port }, (info) => {
+  console.error(`shirokuma-edge (native) listening on http://${info.address}:${info.port}`);
+});
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    server.close(() => {
+      edge.close();
+      process.exit(0);
+    });
+  });
+}

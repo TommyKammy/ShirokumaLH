@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# 両ターゲットの共通の契約テスト（段階0の計画09）。
+#
+# ネイティブ版のエンジン（crates/server）を1つ立て、Workers版のエッジ（wrangler dev。ENGINE_URL でエンジンへ）と
+# ネイティブ版のエッジ（Node）を並べて、tests/contracts を両方に流す。最後に、手順ごとの結果（行・エラーコード・
+# HTTPステータス）が2つのターゲットで同じかを突き合わせる。
+#
+# 前提: deploy/native/up.sh（Lakekeeper・SeaweedFS・PostgreSQL）が動いていること、pnpm install 済みであること。
+# ポート: エンジン 18080、Workers版 8799、Node版 8798（SHIROKUMA_*_PORT で変えられる）。
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+engine_port="${SHIROKUMA_ENGINE_PORT:-18080}"
+workers_port="${SHIROKUMA_WORKERS_PORT:-8799}"
+node_port="${SHIROKUMA_NODE_PORT:-8798}"
+work="$(mktemp -d)"
+secret="$(openssl rand -hex 32)"
+pids=()
+
+cleanup() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+
+wait_for() {
+  local url="$1" name="$2"
+  for _ in $(seq 1 120); do
+    if curl -fsS "$url" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  echo "NG: $name did not become ready ($url)" >&2
+  for log in "$work"/*.log; do echo "== $log" >&2; tail -50 "$log" >&2; done
+  exit 1
+}
+
+echo "== build"
+apps/edge/scripts/build-core.sh >/dev/null
+pnpm --filter @shirokumalh/edge build:node >/dev/null
+cargo build -p shirokuma-server --quiet
+
+echo "== engine (crates/server) on :$engine_port"
+(
+  # shellcheck source=/dev/null
+  source deploy/native/env.sh
+  SHIROKUMA_LISTEN="127.0.0.1:$engine_port" exec ./target/debug/shirokuma-server
+) >"$work/engine.log" 2>&1 &
+pids+=($!)
+wait_for "http://127.0.0.1:$engine_port/healthz" engine
+
+echo "== native edge (Node) on :$node_port"
+(
+  cd apps/edge
+  ENGINE_URL="http://127.0.0.1:$engine_port" PUBLIC_URL="http://localhost:$node_port" \
+    SHIROKUMA_EDGE_LISTEN="127.0.0.1:$node_port" SHIROKUMA_EDGE_DATA="$work/node-data" \
+    BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev \
+    exec node dist/node-server.mjs
+) >"$work/node.log" 2>&1 &
+pids+=($!)
+wait_for "http://localhost:$node_port/healthz" "native edge"
+
+echo "== Workers edge (wrangler dev) on :$workers_port"
+(
+  cd apps/edge
+  npx wrangler d1 migrations apply shirokumalh-auth-dev --local --env dev --persist-to "$work/wrangler" >/dev/null
+  exec npx wrangler dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
+    --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
+    --var "BETTER_AUTH_SECRET:$secret"
+) >"$work/workers.log" 2>&1 &
+pids+=($!)
+wait_for "http://localhost:$workers_port/healthz" "Workers edge"
+
+status=0
+for target in workers:$workers_port native:$node_port; do
+  name="${target%%:*}"
+  port="${target##*:}"
+  echo "== contracts on $name"
+  if ! SHIROKUMA_CONTRACT_URL="http://localhost:$port" SHIROKUMA_CONTRACT_OUT="$work/$name.json" \
+    pnpm --filter @shirokumalh/contracts test; then
+    status=1
+  fi
+done
+
+if [[ $status -eq 0 ]]; then
+  echo "== compare"
+  if diff -u "$work/workers.json" "$work/native.json"; then
+    echo "OK: both targets gave the same results ($(grep -c '"step"' "$work/native.json") steps)"
+  else
+    echo "NG: the targets differ" >&2
+    status=1
+  fi
+fi
+if [[ $status -ne 0 ]]; then
+  for log in "$work"/*.log; do echo "== $log" >&2; tail -80 "$log" >&2; done
+fi
+exit $status

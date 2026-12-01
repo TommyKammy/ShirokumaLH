@@ -5,6 +5,7 @@ import coreModule from "../../wasm/core.wasm";
 import type { Entry, PendingTable, SessionInfo, SyncPage } from "../core/types";
 import { edgeError } from "../core/wasm";
 import { authIssuer } from "../auth/auth";
+import { HttpEngine } from "../engine/http";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
 import { type Outcome, capture, encodeHeaderName } from "../wire";
@@ -52,6 +53,10 @@ export class AccountDO extends DurableObject<Env> {
 
   /** CREATE TABLE のIceberg側の作成。使えると確かめたウェアハウスのエンジンで作る（動いていなければ起こす）。 */
   private async createPhysical(warehouse: string, pending: PendingTable): Promise<void> {
+    if (this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "") {
+      // 開発用: 手元のネイティブ版のエンジンで作る（計画09の契約テスト）。
+      return new HttpEngine(this.env.ENGINE_URL).createTable(pending);
+    }
     const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
     const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
     const started = await engine.fetch("http://warehouse/_control/start?size=lite", { method: "POST", headers });

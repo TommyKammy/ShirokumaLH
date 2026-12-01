@@ -18,6 +18,11 @@ export interface Env {
   SETUP_TOKEN?: string;
   /** "dev" なら ADMIN_USER の管理者を最初から置く（開発用）。既定はセットアップ用の資格情報。 */
   FIRST_ADMIN?: string;
+  /**
+   * 開発用: ネイティブ版のエンジンサーバー（crates/server）のURL。与えると、ContainerのDOを通らずにこのエンジンへ送る
+   * （計画09の両ターゲットの契約テスト）。本番では空のまま。
+   */
+  ENGINE_URL?: string;
   /** "1" で開発用のセッションと利用者の作成を許す。 */
   ALLOW_DEV_SESSIONS?: string;
   ACCOUNT_NAME?: string;

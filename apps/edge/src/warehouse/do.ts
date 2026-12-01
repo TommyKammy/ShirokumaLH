@@ -7,6 +7,7 @@ import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { ACCOUNT_DO_NAME } from "../account/do";
 import { encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
+import { HttpEngine } from "../engine/http";
 import { DEFAULT_GATE_OPTIONS, WarehouseGate } from "./gate";
 
 /** 段階0では、ウェアハウスのサイズにかかわらず最小のインスタンスで起こす（サイズの対応は段階1）。 */
@@ -26,18 +27,21 @@ export class WarehouseGateDO extends DurableObject<Env> {
       {
         sync: async (after, limit) => unwrap(await env.ACCOUNT.get(env.ACCOUNT.idFromName(ACCOUNT_DO_NAME)).sync(after, limit)),
       },
-      {
-        ensureRunning: async () => {
-          const r = await engine().fetch(`http://warehouse/_control/start?size=${INSTANCE}`, { method: "POST", headers });
-          if (!r.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await r.text()}`);
-        },
-        execute: (request: WarehouseRequest) =>
-          engine().fetch("http://warehouse/engine/v1/statements", {
-            method: "POST",
-            headers,
-            body: JSON.stringify(request),
-          }),
-      },
+      env.ENGINE_URL !== undefined && env.ENGINE_URL !== ""
+        ? // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。
+          new HttpEngine(env.ENGINE_URL)
+        : {
+            ensureRunning: async () => {
+              const r = await engine().fetch(`http://warehouse/_control/start?size=${INSTANCE}`, { method: "POST", headers });
+              if (!r.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await r.text()}`);
+            },
+            execute: (request: WarehouseRequest) =>
+              engine().fetch("http://warehouse/engine/v1/statements", {
+                method: "POST",
+                headers,
+                body: JSON.stringify(request),
+              }),
+          },
       DEFAULT_GATE_OPTIONS,
     );
     return this.gate;

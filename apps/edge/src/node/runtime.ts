@@ -1,0 +1,175 @@
+// ネイティブ版のエッジ（段階0の計画09）。Workers版と同じHonoのアプリ（app.ts）を、Nodeの1つのプロセスで動かす。
+//
+// | Workers版 | ネイティブ版（ここ） |
+// |---|---|
+// | Account DO（記録はDOのSQLite） | プロセスの中の AccountService（記録は `node:sqlite` のファイル） |
+// | ウェアハウスのDO（WarehouseGate） | プロセスの中の WarehouseGate（ウェアハウスごとに1つ） |
+// | Better Auth（D1） | Better Auth（`node:sqlite` のファイル。表は同じマイグレーション） |
+// | ContainerのDO → エンジン | エンジンサーバー（crates/server）にHTTP |
+//
+// 一貫性はWorkers版と同じ形で守る: 記録の適用と書き込みは同期的（`node:sqlite` は同期のAPIで、書き込みは
+// 戻る前に確定する）で、JSの1つのスレッドの中で別の要求が割り込まない。1つのアカウントに1つのプロセスだけを
+// 動かす（複数のプロセスで同じ記録のファイルを書かない。複数台にする方法は段階1）。
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { AccountService, type LogStore } from "../account/service";
+import { type AccountApi, createApp } from "../app";
+import { authIssuer, createAuth, mcpResource } from "../auth/auth";
+import type { Entry } from "../core/types";
+import { CoreWasm } from "../core/wasm";
+import { HttpEngine } from "../engine/http";
+import { DEFAULT_GATE_OPTIONS, type GateOptions, WarehouseGate } from "../warehouse/gate";
+import { capture, errorResponse, gateResponse } from "../wire";
+
+export interface NodeEdgeConfig {
+  /** 記録と認証のSQLiteのファイルを置くディレクトリ（`:memory:` ならメモリ）。 */
+  dataDir: string;
+  /** core.wasm のパス。 */
+  coreWasmPath: string;
+  /** Better AuthのD1のマイグレーション（同じSQLをSQLiteに当てる）。 */
+  authMigrationPath: string;
+  /** エンジンサーバーのURL。 */
+  engineUrl: string;
+  publicUrl: string;
+  secret: string;
+  allowSignUp: boolean;
+  allowDevSessions: boolean;
+  /** "dev" なら ADMIN を最初から置く。既定はセットアップ用の資格情報。 */
+  firstAdmin: "setup" | "dev";
+  setupToken?: string;
+  accountName: string;
+  adminUser: string;
+  gate?: Partial<GateOptions>;
+}
+
+/** 記録の保存先（`node:sqlite`）。Account DOの SqlLog と同じ表。 */
+export class SqliteLog implements LogStore {
+  constructor(private readonly db: DatabaseSync) {
+    db.exec("CREATE TABLE IF NOT EXISTS authz_log (version INTEGER PRIMARY KEY, entry TEXT NOT NULL)");
+  }
+  head(): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").get() as { v: number };
+    return Number(row.v);
+  }
+  append(version: number, entry: Entry): void {
+    this.db.prepare("INSERT INTO authz_log (version, entry) VALUES (?, ?)").run(version, JSON.stringify(entry));
+  }
+  read(after: number, limit: number): Entry[] {
+    return (
+      this.db.prepare("SELECT entry FROM authz_log WHERE version > ? ORDER BY version LIMIT ?").all(after, limit) as {
+        entry: string;
+      }[]
+    ).map((r) => JSON.parse(r.entry) as Entry);
+  }
+}
+
+function open(dataDir: string, name: string): DatabaseSync {
+  if (dataDir === ":memory:") return new DatabaseSync(":memory:");
+  mkdirSync(dataDir, { recursive: true });
+  const db = new DatabaseSync(join(dataDir, name));
+  // 書き込みは戻る前に確定させる（Workers版のoutput gateに当たる）。
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;");
+  return db;
+}
+
+/** Better Authの表がなければ、D1と同じマイグレーションを当てる。 */
+function migrateAuth(db: DatabaseSync, migrationPath: string): void {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user'").get();
+  if (exists === undefined) db.exec(readFileSync(migrationPath, "utf8"));
+}
+
+export function createNodeEdge(config: NodeEdgeConfig) {
+  if (!existsSync(config.coreWasmPath)) {
+    throw new Error(`${config.coreWasmPath} がありません。apps/edge/scripts/build-core.sh を先に実行してください`);
+  }
+  const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(config.coreWasmPath)));
+  const accountDb = open(config.dataDir, "account.sqlite");
+  const authDb = open(config.dataDir, "auth.sqlite");
+  migrateAuth(authDb, config.authMigrationPath);
+
+  const engine = new HttpEngine(config.engineUrl);
+  const account = new AccountService(
+    coreModule,
+    new SqliteLog(accountDb),
+    { create: (_warehouse, pending) => engine.createTable(pending) },
+    {
+      account: config.accountName,
+      adminUser: config.adminUser,
+      issuer: authIssuer(config.publicUrl),
+      setupCredential: config.firstAdmin !== "dev",
+    },
+  );
+  const gates = new Map<string, WarehouseGate>();
+  const gate = (name: string) => {
+    let g = gates.get(name);
+    if (g === undefined) {
+      g = new WarehouseGate(
+        coreModule,
+        name,
+        { sync: async (after, limit) => account.sync(after, limit) },
+        engine,
+        { ...DEFAULT_GATE_OPTIONS, ...config.gate },
+      );
+      gates.set(name, g);
+    }
+    return g;
+  };
+  const auth = createAuth({
+    database: authDb,
+    baseURL: config.publicUrl,
+    secret: config.secret,
+    allowSignUp: config.allowSignUp,
+  });
+  const accountApi: AccountApi = {
+    openSession: (s, u) => capture(() => account.openSession(s, u)),
+    devCreateUser: (s, u) =>
+      capture(() => {
+        account.devCreateUser(s, u);
+        return null;
+      }),
+    sessionInfo: (s) => capture(() => account.sessionInfo(s)),
+    execute: (s, q, allowed) => capture(() => account.execute(s, q, allowed)),
+    login: (s, subject, name) => capture(() => account.login(s, subject, name)),
+    completeSetup: (name, subject) =>
+      capture(() => {
+        account.completeSetup(name, subject);
+        return null;
+      }),
+    ping: async () => ({ ok: null }),
+  };
+  const deps = {
+    core: new CoreWasm(coreModule),
+    account: accountApi,
+    warehouse: async (
+      name: string,
+      session: string,
+      sql: string,
+      options?: { redirected?: boolean; probe?: "with" | "without"; allowed?: import("../core/types").Capability[] },
+    ) => {
+      try {
+        if (options?.probe !== undefined) {
+          return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
+        }
+        return gateResponse(await gate(name).submit(session, sql, options?.redirected === true, options?.allowed));
+      } catch (e) {
+        return errorResponse(e);
+      }
+    },
+    auth,
+    resource: mcpResource(config.publicUrl),
+    allowDevSessions: config.allowDevSessions,
+    ...(config.setupToken === undefined ? {} : { setupToken: config.setupToken }),
+  };
+  const app = createApp(() => {
+    if (deps.core.isBroken) deps.core = new CoreWasm(coreModule);
+    return deps;
+  });
+  return {
+    app,
+    close() {
+      accountDb.close();
+      authDb.close();
+    },
+  };
+}
