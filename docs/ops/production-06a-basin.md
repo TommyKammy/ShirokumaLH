@@ -49,6 +49,7 @@ scripts/basin-probe.sh
 
 ```bash
 set -a; source ~/.config/shirokumalh/basin.env; set +a
+started="$(date -u +%FT%TZ)"   # 後片付けの起点（4.）
 cargo test -p shirokuma-engine --test clone -- --test-threads=1 --nocapture
 cargo test -p shirokuma-engine --test clone_ledger -- --test-threads=1 --nocapture
 cargo test -p shirokuma-engine --test recovery -- --test-threads=1 --nocapture
@@ -66,5 +67,13 @@ cargo test -p shirokuma-engine --test recovery -- --test-threads=1 --nocapture
 ## 4. 記録と後片付け
 
 - 結果は `docs/measurements/06a-catalog-clone.md` の【本番】の節に書き、採る方式を決める（ADR-0001 と仕様書 §7.2・§11 も合わせて更新する）。
-- テストが作ったnamespaceとテーブルは、テストの最後に消える（消えなかったものは名前を記録してから消す）。バケットとカタログは06b・06cでも使うので残す。
+- **後片付けは自分で行う**。テストは成功しても作ったものをすべては消さない（`clone` は複製先や元を残し、`recovery` にはnamespaceの後片付けがない）。namespaceの名前は `d_<UUIDv7>` で、名前から作った時刻が分かるので、3.の開始時刻以降のものを一覧にしてから消す（テーブルは `purgeRequested=true` でR2のファイルも消す）。
+
+  ```bash
+  scripts/catalog-cleanup.py --since "$started"         # 一覧だけ（何も消さない）。名前と数を記録する
+  scripts/catalog-cleanup.py --since "$started" --yes   # 消す
+  scripts/catalog-cleanup.py --since "$started"         # 0件になったことを確かめる
+  ```
+
+  バケットとカタログは06b・06cでも使うので残す。
 - 月末までの請求の見込みを、ダッシュボードの請求の画面で確かめる。
