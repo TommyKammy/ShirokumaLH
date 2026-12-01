@@ -81,6 +81,29 @@ jobs:
       - name: テスト
         run: pnpm test
 
+  contracts:
+    name: 契約テスト（Workers版とネイティブ版のエッジ）
+    # 計画09: 同じ契約テストを wrangler dev（ENGINE_URL でネイティブ版のエンジンへ）と Node のエッジに流し、
+    # 手順ごとの結果（行・エラーコード・HTTPステータス）が同じかを突き合わせる（scripts/contracts.sh）。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: contracts
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ネイティブ版の依存（docker compose）
+        run: deploy/native/up.sh
+      - name: 両ターゲットの契約テスト
+        run: scripts/contracts.sh
+
   container:
     name: Containerのイメージ（静的リンク・100 MB未満）
     runs-on: ubuntu-latest

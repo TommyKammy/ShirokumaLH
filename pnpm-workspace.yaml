@@ -1,6 +1,7 @@
 packages:
   - apps/*
   - tools/*
+  - tests/*
 
 # インストール時のビルドスクリプトを許すパッケージ（wranglerが使う）
 allowBuilds:

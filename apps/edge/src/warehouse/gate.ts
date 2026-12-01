@@ -77,6 +77,10 @@ class Slots {
     if (next !== undefined) next();
     else this.used--;
   }
+  /** 使っている枠も、待っている要求もない。 */
+  get idle(): boolean {
+    return this.used === 0 && this.waiters.length === 0;
+  }
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -278,6 +282,11 @@ export class WarehouseGate {
   private reset(): void {
     this.replica = undefined;
     this.version = 0;
+  }
+
+  /** 実行中・キューで待っている・判定中の文がない（捨ててよい）。 */
+  isIdle(): boolean {
+    return this.slots.idle && this.waiting.length === 0 && !this.admitting;
   }
 
   /** 写しの版（テスト・測定用）。 */
