@@ -42,6 +42,15 @@ SHIROKUMA_TPCH_REPLAY=$PWD/target/tpch/sf10/requests-native SHIROKUMA_TPCH_DIR=$
   cargo test --release -p shirokuma-server --test tpch_replay -- --nocapture
 ```
 
+予行で分かったこと（2026-12-02、開発機）:
+
+- ネイティブ版（上限なし、32コア）で SF10 の44本がすべて一致した。Q18 はメモリの予約が約8 GiBまで伸びる。
+- `standard-4` と同じ上限（8 GiB、並列度4）でも、1本ずつなら44本すべて一致した（Q18 は約0.3 GiBを退避）。
+- **同時に流すと失敗した**: Q18・Q21 を2〜4本同時に流すと `Resources exhausted`（`HashJoinInput`）。DataFusion 54 の
+  ハッシュ結合の構築側は退避できない。エンジンに文の待ち行列を入れ（`SHIROKUMA_MAX_CONCURRENT_STATEMENTS`、Workerの
+  `ENGINE_MAX_CONCURRENT_STATEMENTS` 既定1）、同時の要求は順に待たせた。待ち行列ありでは並行の12通りがすべて一致した。
+- イメージ（`linux/amd64`）を開発機で Basin に向けて動かし、R2 から読めること（TLS、払い出しの資格情報、マスク）を確かめた。
+
 ## 2. SF10 を Basin に取り込み、要求を書き出す
 
 ```bash
@@ -52,6 +61,10 @@ SHIROKUMA_TPCH_DIR=$PWD/target/tpch/sf10 SHIROKUMA_TPCH_EXPORT=$PWD/target/tpch/
 ```
 
 書き出した要求には、テーブルの物理名とポリシーが入る（資格情報は入らない）。
+
+R2 は、マルチパートのアップロードで最後以外のパートの大きさがそろっていないと完了を `InvalidPart` で断る。エンジンは
+書き込みを16 MiBずつのパートに分ける（`crates/engine/src/uniform_parts.rs`）。これがないと、`partsupp`（約545 MB）以上の
+ファイルで取り込みが失敗する（2026-12-02に起きた）。開発機からの取り込みは約7.5分。
 
 ## 3. デプロイして流す
 
