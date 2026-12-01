@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,18 +28,25 @@ NAME = re.compile(r"^d_([0-9a-f]{32})$")
 
 
 def request(method: str, url: str) -> dict:
-    req = urllib.request.Request(url, method=method)
-    token = os.environ.get("SHIROKUMA_CATALOG_TOKEN")
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = resp.read()
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return {}
-        raise SystemExit(f"{method} {url.split('?')[0]}: HTTP {e.code} {e.read()[:300]!r}")
+    # 書き込みが多いとカタログが 429 を返す（Basin Catalog）。Retry-After か、倍々の待ちでやり直す。
+    for attempt in range(8):
+        req = urllib.request.Request(url, method=method, headers={"User-Agent": "shirokumalh-catalog-cleanup/0"})
+        token = os.environ.get("SHIROKUMA_CATALOG_TOKEN")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = resp.read()
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {}
+            if e.code == 429 and attempt < 7:
+                retry_after = e.headers.get("Retry-After")
+                time.sleep(float(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt)
+                continue
+            raise SystemExit(f"{method} {url.split('?')[0]}: HTTP {e.code} {e.read()[:300]!r}")
+    raise SystemExit(f"{method} {url.split('?')[0]}: still rate limited")
 
 
 def paged(url: str, key: str) -> list:
