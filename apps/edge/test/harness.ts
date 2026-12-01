@@ -1,0 +1,237 @@
+// 計画07の契約テストの道具。本物のcore.wasmで、Account DO（AccountService）とウェアハウスのDO（WarehouseGate）を
+// プロセスの中に組み立てる。Containerは偽物（FakeEngine）で、届いた文を記録する。
+import { readFileSync } from "node:fs";
+import { AccountService, MemoryLog } from "../src/account/service";
+import { createApp } from "../src/app";
+import type { PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
+import { CoreWasm } from "../src/core/wasm";
+import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
+import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
+
+export function loadCore(): WebAssembly.Module {
+  const path = new URL("../wasm/core.wasm", import.meta.url);
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = new Uint8Array(readFileSync(path));
+  } catch {
+    throw new Error("apps/edge/wasm/core.wasm がありません。apps/edge/scripts/build-core.sh を先に実行してください");
+  }
+  return new WebAssembly.Module(bytes);
+}
+
+export const coreModule = loadCore();
+
+/** 解決を外から決められるPromise。 */
+export function deferred<T = void>(): { promise: Promise<T>; resolve(v: T): void; reject(e: unknown): void } {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  return { promise, resolve, reject };
+}
+
+export class FakeEngine implements EnginePort {
+  readonly received: WarehouseRequest[] = [];
+  starts = 0;
+  /** 設定すると、起動の完了を待たせる。 */
+  startHold: Promise<void> | undefined;
+  /** 設定すると、実行の完了を待たせる。 */
+  execHold: Promise<void> | undefined;
+
+  async ensureRunning(): Promise<void> {
+    this.starts++;
+    await this.startHold;
+  }
+
+  execute(request: WarehouseRequest): Promise<Response> {
+    this.received.push(structuredClone(request));
+    return (this.execHold ?? Promise.resolve()).then(
+      () => new Response("arrow", { headers: { "content-type": ARROW_STREAM } }),
+    );
+  }
+}
+
+/** ウェアハウスのDOから見たAccount DO。止めたり、応答の前に割り込ませたりできる。 */
+export class AccountLink {
+  down = false;
+  hang = false;
+  /** 各応答の直前に呼ぶ（取得中に版が進む状況を作る）。 */
+  beforeReply: ((page: number) => void) | undefined;
+  pages = 0;
+  /** 設定すると、応答をこのPromiseの解決まで待たせる。 */
+  hold: Promise<void> | undefined;
+  constructor(private readonly account: () => AccountService) {}
+
+  async sync(after: number, limit: number): Promise<SyncPage> {
+    await Promise.resolve();
+    await this.hold;
+    if (this.down) throw new Error("connection refused");
+    if (this.hang) return new Promise<SyncPage>(() => {});
+    this.beforeReply?.(this.pages);
+    this.pages++;
+    return this.account().sync(after, limit);
+  }
+}
+
+export interface HarnessOptions {
+  gate?: Partial<GateOptions>;
+}
+
+export class Harness {
+  readonly log = new MemoryLog();
+  account: AccountService;
+  readonly engines = new Map<string, FakeEngine>();
+  readonly links = new Map<string, AccountLink>();
+  readonly gates = new Map<string, WarehouseGate>();
+  readonly created: PendingTable[] = [];
+  /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
+  warehouseCalls = 0;
+  readonly app;
+
+  constructor(private readonly options: HarnessOptions = {}) {
+    this.account = this.newAccount();
+    this.app = createApp(() => ({
+      core: new CoreWasm(coreModule),
+      account: {
+        openSession: (s, u) => capture(() => this.account.openSession(s, u)),
+        devCreateUser: (s, u) =>
+          capture(() => {
+            this.account.devCreateUser(s, u);
+            return null;
+          }),
+        sessionInfo: (s) => capture(() => this.account.sessionInfo(s)),
+        execute: (s, q) => capture(() => this.account.execute(s, q)),
+        ping: async () => ({ ok: null }),
+      },
+      warehouse: async (name, session, sql, probe) => {
+        this.warehouseCalls++;
+        try {
+          if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
+          return gateResponse(await this.gate(name).submit(session, sql));
+        } catch (e) {
+          return errorResponse(e);
+        }
+      },
+      allowDevSessions: true,
+    }));
+  }
+
+  private newAccount(): AccountService {
+    return new AccountService(
+      coreModule,
+      this.log,
+      {
+        create: async (_session, pending) => {
+          this.created.push(pending);
+        },
+      },
+      { account: "ACME", adminUser: "ADMIN", issuer: "test" },
+    );
+  }
+
+  /** Account DOの再起動（メモリの状態を捨てて、記録から作り直す）。 */
+  restartAccount(): void {
+    this.account = this.newAccount();
+  }
+
+  engine(name: string): FakeEngine {
+    let e = this.engines.get(name);
+    if (e === undefined) {
+      e = new FakeEngine();
+      this.engines.set(name, e);
+    }
+    return e;
+  }
+
+  link(name: string): AccountLink {
+    let l = this.links.get(name);
+    if (l === undefined) {
+      l = new AccountLink(() => this.account);
+      this.links.set(name, l);
+    }
+    return l;
+  }
+
+  gate(name: string): WarehouseGate {
+    let g = this.gates.get(name);
+    if (g === undefined) {
+      g = new WarehouseGate(coreModule, name, this.link(name), this.engine(name), {
+        maxConcurrent: 4,
+        pageSize: 500,
+        syncTimeoutMs: 200,
+        ...this.options.gate,
+      });
+      this.gates.set(name, g);
+    }
+    return g;
+  }
+
+  async open(user: string): Promise<string> {
+    const res = await this.app.request("/v1/sessions", { method: "POST", body: JSON.stringify({ user }) });
+    if (res.status !== 201) throw new Error(`open ${user}: ${res.status} ${await res.text()}`);
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  async createUser(admin: string, name: string): Promise<void> {
+    const res = await this.app.request("/v1/dev/users", {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}` },
+      body: JSON.stringify({ name, no_secondary_roles: true }),
+    });
+    if (res.status !== 201) throw new Error(`create user ${name}: ${res.status} ${await res.text()}`);
+  }
+
+  sql(token: string, sql: string, warehouse?: string): Promise<Response> {
+    return Promise.resolve(
+      this.app.request("/v1/sql", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(warehouse === undefined ? { sql } : { sql, warehouse }),
+      }),
+    );
+  }
+
+  /** 成功しなければ例外。 */
+  async ok(token: string, sql: string): Promise<Response> {
+    const res = await this.sql(token, sql);
+    if (res.status !== 200) throw new Error(`${sql}: ${res.status} ${await res.text()}`);
+    return res;
+  }
+
+  async all(token: string, script: string): Promise<void> {
+    for (const s of script.split(";").map((x) => x.trim()).filter((x) => x !== "")) await this.ok(token, s);
+  }
+}
+
+/** 管理者と、ANALYSTロールだけを持つ利用者ALICE。ALICEはウェアハウスWHで SALES.RAW.ORDERS を読める。 */
+export async function standardSetup(h: Harness): Promise<{ admin: string; alice: string }> {
+  const admin = await h.open("ADMIN");
+  await h.all(
+    admin,
+    `USE ROLE ACCOUNTADMIN;
+     CREATE WAREHOUSE wh;
+     CREATE WAREHOUSE wh2;
+     USE WAREHOUSE wh;
+     CREATE DATABASE sales;
+     CREATE SCHEMA raw;
+     CREATE TABLE orders (id NUMBER, region VARCHAR, email VARCHAR);
+     CREATE TABLE regions (region VARCHAR, role_name VARCHAR);
+     CREATE ROLE analyst;
+     GRANT USAGE ON WAREHOUSE wh TO ROLE analyst;
+     GRANT USAGE ON WAREHOUSE wh2 TO ROLE analyst;
+     GRANT USAGE ON DATABASE sales TO ROLE analyst;
+     GRANT USAGE ON SCHEMA sales.raw TO ROLE analyst;
+     GRANT SELECT ON TABLE sales.raw.orders TO ROLE analyst`,
+  );
+  await h.createUser(admin, "ALICE");
+  await h.ok(admin, "GRANT ROLE analyst TO USER alice");
+  const alice = await h.open("ALICE");
+  await h.all(alice, "USE ROLE analyst; USE WAREHOUSE wh; USE SCHEMA sales.raw");
+  return { admin, alice };
+}
+
+export async function errorCode(res: Response): Promise<string> {
+  return ((await res.json()) as { code: string }).code;
+}

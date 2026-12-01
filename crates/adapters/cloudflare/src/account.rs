@@ -1,0 +1,527 @@
+//! アカウントの状態（カタログ・セッション・公開前のテーブル）と、それを変える記録（[`Entry`]）。
+//!
+//! Account DO（権限の正本）は、状態を変えた記録だけを順に永続化する。記録の数が**権限の版**になる。
+//! ウェアハウスのDOは同じ記録を同じ順に適用して写しを作り、文ごとに版を照合して追いつく（段階0の計画07、
+//! ADR-0001 §3）。記録の適用は決定的にする: 時刻とIDの種は記録に含め、wasmの中で時刻・乱数を使わない。
+//!
+//! 記録はコマンドの再実行なので、正本と写しは同じ版のコアで動かす（版の違うコアでは結果が変わり得る）。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
+use shirokuma_contracts::capability::{Capabilities, Route};
+use shirokuma_contracts::result::ResultSet;
+use shirokuma_core::catalog::{
+    BootstrapConfig, Catalog, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, SystemRoles,
+    UserDetail,
+};
+use shirokuma_core::error::{Error, ErrorCode, Result};
+use shirokuma_core::id::{
+    ExternalId, IdAllocator, ObjectId, OperationId, RegistrationId, Timestamp,
+};
+use shirokuma_core::ident::Ident;
+use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::session::Session;
+use shirokuma_sql::bind::{Bound, bind};
+use shirokuma_sql::classify::NameScope;
+use shirokuma_sql::control::{Control, Outcome, PendingTable};
+use shirokuma_sql::definitions::CatalogDefinitions;
+use shirokuma_sql::{Statement, parse};
+
+/// 128ビットの値（JSONでは32桁の16進の文字列。JSの数値では表せないため）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct U128(pub u128);
+
+impl Serialize for U128 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{:032x}", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for U128 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let hex: String = s.chars().filter(|c| *c != '-').collect();
+        if hex.len() != 32 {
+            return Err(serde::de::Error::custom("expected 32 hex digits"));
+        }
+        u128::from_str_radix(&hex, 16)
+            .map(U128)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// 状態を変える記録。正本はこの形のまま永続化し、写しに渡す。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entry {
+    /// アカウントを作る（最初の記録）。
+    Bootstrap {
+        account: String,
+        admin_user: String,
+        /// 最初の管理者の外部IDの発行元。
+        issuer: String,
+        seed: U128,
+        now: i64,
+    },
+    /// 利用者を作る（開発用。計画08のログインと `CREATE USER ... FROM REGISTRATION` が入るまでの代わり）。
+    /// 外部IDを登録待ちにしてから、`session` の主体で利用者にする（コアの判定を通る）。
+    DevCreateUser {
+        session: String,
+        name: String,
+        issuer: String,
+        subject: String,
+        default_role: Option<String>,
+        /// `DEFAULT_SECONDARY_ROLES` を空にする。
+        no_secondary_roles: bool,
+        seed: U128,
+        now: i64,
+    },
+    /// セッションを開く。`key` は呼び出し側が作る推測できない値。
+    OpenSession { key: String, user: String },
+    /// 制御プレーンの文。
+    Execute {
+        session: String,
+        sql: String,
+        operation: U128,
+        seed: U128,
+        now: i64,
+    },
+    /// Iceberg側のテーブルを作った後の公開。
+    PublishTable {
+        session: String,
+        operation: U128,
+        now: i64,
+    },
+    /// 公開しない（Iceberg側のテーブルは回収に回す）。
+    AbandonTable {
+        session: String,
+        operation: U128,
+        now: i64,
+    },
+}
+
+/// 記録の適用の結果。
+#[derive(Clone, PartialEq, Debug)]
+pub struct Applied {
+    /// 状態が変わったか。変わらなかった記録は永続化しない（版も上げない）。
+    pub changed: bool,
+    pub reply: Json,
+}
+
+/// 記録ごとに渡す種からIDを作る（再適用で同じIDになる）。
+struct SeededIds {
+    seed: u128,
+    next: u128,
+}
+
+impl IdAllocator for SeededIds {
+    fn allocate(&mut self) -> ObjectId {
+        let id = self.seed.wrapping_add(self.next);
+        self.next += 1;
+        ObjectId(id)
+    }
+}
+
+fn internal(msg: impl Into<String>) -> Error {
+    Error::new(ErrorCode::InternalError, msg)
+}
+
+/// アカウントの状態。
+#[derive(Default)]
+pub struct Account {
+    catalog: Option<Catalog>,
+    sessions: BTreeMap<String, Session>,
+    pending: BTreeMap<u128, PendingTable>,
+    version: u64,
+}
+
+impl Account {
+    pub fn new() -> Account {
+        Account::default()
+    }
+
+    /// 権限の版（状態を変えた記録の数）。
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn catalog(&self) -> Result<&Catalog> {
+        self.catalog
+            .as_ref()
+            .ok_or_else(|| internal("the account is not bootstrapped"))
+    }
+
+    fn session(&self, key: &str) -> Result<&Session> {
+        self.sessions
+            .get(key)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Session does not exist."))
+    }
+
+    /// 記録を適用する。エラーのときは状態を変えない。
+    pub fn apply(&mut self, entry: &Entry) -> Result<Applied> {
+        let applied = self.apply_inner(entry)?;
+        if applied.changed {
+            self.version += 1;
+        }
+        Ok(applied)
+    }
+
+    fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
+        match entry {
+            Entry::Bootstrap {
+                account,
+                admin_user,
+                issuer,
+                seed,
+                now,
+            } => {
+                if self.catalog.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "the account is already bootstrapped",
+                    ));
+                }
+                let mut ids = SeededIds {
+                    seed: seed.0,
+                    next: 0,
+                };
+                let system = SystemRoles {
+                    accountadmin: ids.allocate(),
+                    securityadmin: ids.allocate(),
+                    useradmin: ids.allocate(),
+                    sysadmin: ids.allocate(),
+                    public: ids.allocate(),
+                };
+                let admin = Ident::parse(admin_user, false)?;
+                let catalog = Catalog::bootstrap(BootstrapConfig {
+                    account_name: Ident::parse(account, false)?,
+                    system_roles: system,
+                    first_admin: FirstAdmin::ExternalId {
+                        user_id: ids.allocate(),
+                        external_id: ExternalId::new(issuer, admin.as_str()),
+                        name: admin,
+                    },
+                    registration_limit: 100,
+                    now: Timestamp(*now),
+                })?;
+                self.catalog = Some(catalog);
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({ "kind": "bootstrapped" }),
+                })
+            }
+            Entry::DevCreateUser {
+                session,
+                name,
+                issuer,
+                subject,
+                default_role,
+                no_secondary_roles,
+                seed,
+                now,
+            } => {
+                let principal = {
+                    let catalog = self.catalog()?;
+                    catalog.principal(self.session(session)?)
+                };
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let external = ExternalId::new(issuer, subject);
+                let now = Timestamp(*now);
+                let registration =
+                    match catalog.resolve_login(&external, Some(name), RegistrationId(seed.0), now)
+                    {
+                        LoginOutcome::Registration(r) => r,
+                        LoginOutcome::User(_) => {
+                            return Err(Error::new(
+                                ErrorCode::ObjectAlreadyExists,
+                                "The external ID already belongs to a user.",
+                            ));
+                        }
+                        LoginOutcome::Rejected(r) => {
+                            return Err(Error::new(ErrorCode::InvalidState, format!("{r:?}")));
+                        }
+                    };
+                let mut detail = UserDetail::new(name.clone(), external);
+                detail.default_role = default_role
+                    .as_deref()
+                    .map(|r| Ident::parse(r, false))
+                    .transpose()?;
+                if *no_secondary_roles {
+                    detail.default_secondary_roles = DefaultSecondaryRoles::None;
+                }
+                catalog.create_user_from_registration(
+                    &principal,
+                    ObjectId(seed.0.wrapping_add(1)),
+                    registration,
+                    Ident::parse(name, false)?,
+                    detail,
+                    now,
+                )?;
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::OpenSession { key, user } => {
+                if self.sessions.contains_key(key) {
+                    return Err(Error::new(ErrorCode::InvalidState, "duplicate session key"));
+                }
+                let catalog = self.catalog()?;
+                let user = Ident::parse(user, false)?;
+                let id = catalog
+                    .lookup(ObjectKind::User, None, &user)
+                    .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "User does not exist."))?;
+                let session = catalog.open_session(id)?;
+                self.sessions.insert(key.clone(), session);
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({ "kind": "session", "session": self.session_info(key)? }),
+                })
+            }
+            Entry::Execute {
+                session,
+                sql,
+                operation,
+                seed,
+                now,
+            } => {
+                let analysis = parse(sql)?;
+                if analysis.route != Route::Control {
+                    let warehouse = self.session_info(session)?["warehouse"].clone();
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({ "kind": "warehouse", "warehouse": warehouse }),
+                    });
+                }
+                let Statement::Command(cmd) = &analysis.statement else {
+                    return Err(internal("invalid route"));
+                };
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let state = self.sessions.get_mut(session).ok_or_else(|| {
+                    Error::new(ErrorCode::ObjectNotFound, "Session does not exist.")
+                })?;
+                let before_version = catalog.version();
+                let before_session = state.clone();
+                let mut ids = SeededIds {
+                    seed: seed.0,
+                    next: 0,
+                };
+                let outcome = Control {
+                    catalog,
+                    session: state,
+                    now: Timestamp(*now),
+                    ids: &mut ids,
+                }
+                .execute(cmd, OperationId(operation.0));
+                let outcome = match outcome {
+                    Ok(o) => o,
+                    Err(e) => {
+                        // コアのカタログの変更は作業用の複製に対して行う（失敗したら何も変えない）。
+                        // セッションも元に戻す。
+                        *state = before_session;
+                        return Err(e);
+                    }
+                };
+                let changed = catalog.version() != before_version || *state != before_session;
+                match outcome {
+                    Outcome::Done(rows) => Ok(Applied {
+                        changed,
+                        reply: json!({ "kind": "done", "rows": rows }),
+                    }),
+                    Outcome::CreateTable(pending) => {
+                        let reply = json!({
+                            "kind": "create_table",
+                            "pending": pending_json(&pending),
+                        });
+                        self.pending.insert(pending.operation.0, pending);
+                        Ok(Applied {
+                            changed: true,
+                            reply,
+                        })
+                    }
+                }
+            }
+            Entry::PublishTable {
+                session,
+                operation,
+                now,
+            }
+            | Entry::AbandonTable {
+                session,
+                operation,
+                now,
+            } => {
+                let pending = self.pending.get(&operation.0).cloned().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ObjectNotFound,
+                        "the pending table does not exist",
+                    )
+                })?;
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let state = self.sessions.get_mut(session).ok_or_else(|| {
+                    Error::new(ErrorCode::ObjectNotFound, "Session does not exist.")
+                })?;
+                let before_session = state.clone();
+                // 公開・放棄ではIDを作らない（作ったら決定的でなくなるので、種を固定にしておく）。
+                let mut ids = SeededIds {
+                    seed: operation.0,
+                    next: 1 << 64,
+                };
+                let mut c = Control {
+                    catalog,
+                    session: state,
+                    now: Timestamp(*now),
+                    ids: &mut ids,
+                };
+                let reply = if matches!(entry, Entry::PublishTable { .. }) {
+                    match c.publish_table(&pending) {
+                        Ok(rows) => json!({ "kind": "done", "rows": rows }),
+                        Err(e) => {
+                            // 公開できなかった（名前や認可が変わった）。放棄して回収に回す（仕様書 §7.4）。
+                            let _ = c.abandon_table(&pending);
+                            *state = before_session;
+                            self.pending.remove(&operation.0);
+                            return Ok(Applied {
+                                changed: true,
+                                reply: error_json(&e),
+                            });
+                        }
+                    }
+                } else {
+                    let removed = c.abandon_table(&pending)?;
+                    json!({
+                        "kind": "abandoned",
+                        "objects": removed.iter().map(|o| format!("{:032x}", o.0)).collect::<Vec<_>>(),
+                    })
+                };
+                self.pending.remove(&operation.0);
+                Ok(Applied {
+                    changed: true,
+                    reply,
+                })
+            }
+        }
+    }
+
+    /// セッションの文脈（名前）。
+    pub fn session_info(&self, key: &str) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let s = self.session(key)?;
+        let name = |id: Option<ObjectId>| {
+            id.filter(|i| catalog.is_live(*i))
+                .and_then(|i| catalog.object(i))
+                .map(|o| o.name.as_str().to_string())
+        };
+        Ok(json!({
+            "user": name(Some(s.user)),
+            "role": name(Some(s.primary_role)),
+            "warehouse": name(s.warehouse),
+            "database": name(s.database),
+            "schema": name(s.schema),
+        }))
+    }
+
+    /// 文の振り分け先と、必要な能力（ビュー・ポリシーの本体を展開して合成する）。
+    pub fn analyze(&self, session: &str, sql: &str) -> Result<(Route, Capabilities)> {
+        let catalog = self.catalog()?;
+        let s = self.session(session)?;
+        let analysis = parse(sql)?;
+        let scope = name_scope(catalog, s);
+        // 主ロールが取り消された後でも `USE ROLE` で切り替えられるように、ここでは失敗させない
+        // （crates/server の制御プレーンと同じ）。
+        let roles = catalog.role_set(&catalog.principal(s)).ok();
+        let caps = analysis.capabilities(
+            &CatalogDefinitions {
+                catalog,
+                invoker: roles.as_ref().map(|r| r.all()),
+            },
+            &scope,
+        )?;
+        Ok((analysis.route, caps))
+    }
+
+    /// ウェアハウスの文を、この版の状態で束縛する（名前の解決と認可の確定。仕様書 §4.3の13）。
+    pub fn bind(&self, session: &str, sql: &str, operation: U128) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let s = self.session(session)?;
+        let analysis = parse(sql)?;
+        if analysis.route != Route::Warehouse {
+            return Err(internal("control-plane statement passed to the binder"));
+        }
+        let (_, caps) = self.analyze(session, sql)?;
+        let write = caps.contains(shirokuma_contracts::capability::Capability::Write);
+        let op = write.then(|| uuid_string(operation.0));
+        let bound = bind(catalog, s, &analysis.statement, op)?;
+        Ok(match bound {
+            Bound::Request(req) => json!({ "kind": "request", "request": req }),
+            Bound::Done(rows) => json!({ "kind": "done", "rows": rows }),
+        })
+    }
+}
+
+fn name_scope(catalog: &Catalog, session: &Session) -> NameScope {
+    let name = |id: Option<ObjectId>| {
+        id.and_then(|i| catalog.object(i))
+            .map(|o| o.name.as_str().to_string())
+    };
+    NameScope {
+        database: name(session.database),
+        schema: name(session.schema),
+    }
+}
+
+/// UUIDの形の文字列（エンジンの `operation_id`）。
+pub fn uuid_string(v: u128) -> String {
+    let h = format!("{v:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+fn pending_json(p: &PendingTable) -> Json {
+    json!({
+        "operation": uuid_string(p.operation.0),
+        "table": format!("{:032x}", p.table.0),
+        "namespace": p.namespace,
+        "physical": p.physical,
+        "display": p.display,
+        "columns": p.columns.iter().map(|c| json!({
+            "name": c.name,
+            "logical_type": c.logical_type,
+            "nullable": c.nullable,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// エラーの応答（仕様書 §10.3 の `{ code, sqlstate, message }`）。
+pub fn error_json(e: &Error) -> Json {
+    json!({
+        "error": {
+            "code": e.code.as_str(),
+            "sqlstate": e.code.sqlstate(),
+            "message": e.message,
+            "status": shirokuma_contracts::status::http_status(e.code),
+        }
+    })
+}
+
+/// 結果セットの型（テスト用）。
+pub fn rows_of(reply: &Json) -> Option<ResultSet> {
+    serde_json::from_value(reply.get("rows")?.clone()).ok()
+}

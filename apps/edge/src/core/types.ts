@@ -1,0 +1,104 @@
+// core.wasm との受け渡しの型（crates/adapters/cloudflare の lib.rs と account.rs に合わせる）。
+
+/** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
+export type Entry =
+  | { type: "bootstrap"; account: string; admin_user: string; issuer: string; seed: string; now: number }
+  | {
+      type: "dev_create_user";
+      session: string;
+      name: string;
+      issuer: string;
+      subject: string;
+      default_role: string | null;
+      no_secondary_roles: boolean;
+      seed: string;
+      now: number;
+    }
+  | { type: "open_session"; key: string; user: string }
+  | { type: "execute"; session: string; sql: string; operation: string; seed: string; now: number }
+  | { type: "publish_table"; session: string; operation: string; now: number }
+  | { type: "abandon_table"; session: string; operation: string; now: number };
+
+export type Route = "control" | "warehouse";
+export type Capability = "read" | "write" | "admin" | "egress";
+
+export interface CoreError {
+  code: string;
+  sqlstate: string;
+  message: string;
+  status: number;
+}
+
+export type ColumnType = "text" | "int" | "bool" | "timestamp";
+export interface ResultSet {
+  columns: { name: string; type: ColumnType }[];
+  rows: (string | number | boolean | null)[][];
+}
+
+export interface PendingTable {
+  operation: string;
+  table: string;
+  namespace: string;
+  physical: string;
+  display: string;
+  columns: { name: string; logical_type: string; nullable: boolean }[];
+}
+
+export type ApplyReply =
+  | { kind: "bootstrapped" }
+  | { kind: "done"; rows?: ResultSet }
+  | { kind: "session"; session: SessionInfo }
+  | { kind: "warehouse"; warehouse: string | null }
+  | { kind: "create_table"; pending: PendingTable }
+  | { kind: "abandoned"; objects: string[] }
+  | { error: CoreError };
+
+export interface SessionInfo {
+  user: string | null;
+  role: string | null;
+  warehouse: string | null;
+  database: string | null;
+  schema: string | null;
+}
+
+/** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
+export interface WarehouseRequest {
+  sql: string;
+  bindings: unknown[];
+  views: unknown[];
+  security: { user: string; role: string; roles: string[] };
+  operation_id: string | null;
+  child_id: number;
+}
+
+export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet };
+
+export type CoreRequest =
+  | { op: "apply"; entry: Entry }
+  | { op: "version" }
+  | { op: "session"; session: string }
+  | { op: "analyze"; session: string; sql: string }
+  | { op: "bind"; session: string; sql: string; operation: string }
+  | { op: "classify"; sql: string };
+
+export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
+  ? { changed: boolean; version: number; reply: ApplyReply }
+  : R extends { op: "version" }
+    ? { version: number }
+    : R extends { op: "session" }
+      ? SessionInfo
+      : R extends { op: "analyze" }
+        ? { route: Route; capabilities: Capability[] }
+        : R extends { op: "bind" }
+          ? { version: number; bound: Bound }
+          : R extends { op: "classify" }
+            ? { route: Route }
+            : never;
+
+/** 写しが追いつくための記録の取得（Account DOの sync）。 */
+export interface SyncPage {
+  /** 応答の時点のAccount DOの版。 */
+  head: number;
+  /** `after` の次から順に、最大 `limit` 件。 */
+  entries: Entry[];
+}

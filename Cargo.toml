@@ -31,3 +31,12 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# エッジのcore.wasm（計画07。crates/adapters/cloudflare）。Workerの大きさの上限に収めるため、大きさを優先して最適化する。
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

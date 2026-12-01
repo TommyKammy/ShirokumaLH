@@ -29,7 +29,7 @@ pub const fn http_status(code: ErrorCode) -> u16 {
         ErrorCode::PolicyViolation => 422,
         ErrorCode::RegistrationLimitReached => 429,
         ErrorCode::FeatureNotSupported | ErrorCode::WarehouseSizeNotAvailable => 501,
-        ErrorCode::WarehouseSuspended => 503,
+        ErrorCode::WarehouseSuspended | ErrorCode::AuthorizationUnavailable => 503,
         ErrorCode::StatementTimeout | ErrorCode::QueueTimeout => 504,
         ErrorCode::QueryCancelled => 499,
         _ => 500,

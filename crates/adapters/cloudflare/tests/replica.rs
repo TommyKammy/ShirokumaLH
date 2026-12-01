@@ -1,0 +1,264 @@
+//! 正本と写し（段階0の計画07）。正本で状態を変えた記録だけを、写しが同じ順に適用すると、同じ束縛になる。
+//! 写しは追いつくまで古い権限で束縛してしまうので、ウェアハウスのDOは文ごとに版を照合する（apps/edge）。
+
+use serde_json::{Value as Json, json};
+use shirokuma_adapters_cloudflare::account::{Account, Entry, U128};
+
+struct Primary {
+    account: Account,
+    log: Vec<Entry>,
+    n: u128,
+}
+
+impl Primary {
+    fn new() -> Primary {
+        let mut p = Primary {
+            account: Account::new(),
+            log: Vec::new(),
+            n: 1,
+        };
+        p.apply(Entry::Bootstrap {
+            account: "ACME".into(),
+            admin_user: "ADMIN".into(),
+            issuer: "test".into(),
+            seed: U128(0xabc << 64),
+            now: 1,
+        })
+        .unwrap();
+        p
+    }
+
+    fn next(&mut self) -> U128 {
+        self.n += 1;
+        U128((self.n << 96) | self.n)
+    }
+
+    fn apply(&mut self, entry: Entry) -> Result<Json, String> {
+        let a = self
+            .account
+            .apply(&entry)
+            .map_err(|e| e.code.as_str().to_string())?;
+        if let Some(err) = a.reply.get("error") {
+            return Err(err["code"].as_str().unwrap().to_string());
+        }
+        if a.changed {
+            self.log.push(entry);
+        }
+        Ok(a.reply)
+    }
+
+    fn open(&mut self, key: &str, user: &str) {
+        self.apply(Entry::OpenSession {
+            key: key.into(),
+            user: user.into(),
+        })
+        .unwrap();
+    }
+
+    fn create_user(&mut self, name: &str) {
+        let seed = self.next();
+        self.apply(Entry::DevCreateUser {
+            session: "admin".into(),
+            name: name.into(),
+            issuer: "test".into(),
+            subject: name.to_lowercase(),
+            default_role: None,
+            no_secondary_roles: true,
+            seed,
+            now: 5,
+        })
+        .unwrap();
+    }
+
+    fn sql(&mut self, session: &str, sql: &str) -> Result<Json, String> {
+        let (operation, seed) = (self.next(), self.next());
+        let reply = self.apply(Entry::Execute {
+            session: session.into(),
+            sql: sql.into(),
+            operation,
+            seed,
+            now: 10,
+        })?;
+        if reply["kind"] == "create_table" {
+            return self.apply(Entry::PublishTable {
+                session: session.into(),
+                operation,
+                now: 11,
+            });
+        }
+        Ok(reply)
+    }
+
+    fn all(&mut self, session: &str, sql: &str) {
+        for s in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            self.sql(session, s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        }
+    }
+}
+
+fn replay(log: &[Entry]) -> Account {
+    let mut a = Account::new();
+    for e in log {
+        let applied = a.apply(e).unwrap();
+        assert!(
+            applied.changed,
+            "a logged entry must change the replica: {e:?}"
+        );
+    }
+    a
+}
+
+fn bind(a: &Account, session: &str, sql: &str) -> Result<Json, String> {
+    a.bind(session, sql, U128(7))
+        .map(|b| b["request"].clone())
+        .map_err(|e| e.code.as_str().to_string())
+}
+
+fn setup() -> Primary {
+    let mut p = Primary::new();
+    p.open("admin", "ADMIN");
+    p.create_user("ALICE");
+    p.all(
+        "admin",
+        "USE ROLE ACCOUNTADMIN;
+         CREATE WAREHOUSE wh;
+         CREATE WAREHOUSE wh2;
+         CREATE DATABASE sales;
+         CREATE SCHEMA raw;
+         CREATE TABLE orders (id NUMBER, region VARCHAR, email VARCHAR);
+         CREATE TABLE regions (region VARCHAR, role_name VARCHAR);
+         CREATE ROLE analyst;
+         GRANT ROLE analyst TO USER alice;
+         GRANT USAGE ON WAREHOUSE wh TO ROLE analyst;
+         GRANT USAGE ON WAREHOUSE wh2 TO ROLE analyst;
+         GRANT USAGE ON DATABASE sales TO ROLE analyst;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE analyst;
+         GRANT SELECT ON TABLE sales.raw.orders TO ROLE analyst",
+    );
+    p.open("analyst", "ALICE");
+    p.all(
+        "analyst",
+        "USE ROLE analyst; USE WAREHOUSE wh; USE SCHEMA sales.raw",
+    );
+    p
+}
+
+#[test]
+fn replica_binds_the_same_request_as_the_primary() {
+    let p = setup();
+    let r = replay(&p.log);
+    assert_eq!(r.version(), p.account.version());
+    let sql = "SELECT id, region FROM orders";
+    assert_eq!(
+        bind(&r, "analyst", sql).unwrap(),
+        bind(&p.account, "analyst", sql).unwrap()
+    );
+    // 制御プレーンの文で読むだけのもの（SHOW）は記録しない。
+    let mut p = p;
+    let before = p.log.len();
+    p.sql("admin", "SHOW TABLES IN SCHEMA sales.raw").unwrap();
+    assert_eq!(p.log.len(), before);
+}
+
+#[test]
+fn revoke_is_seen_by_the_replica_only_after_it_catches_up() {
+    let mut p = setup();
+    let mut r = replay(&p.log);
+    let sql = "SELECT id FROM orders";
+    assert!(bind(&r, "analyst", sql).is_ok());
+    let from = p.log.len();
+    p.sql(
+        "admin",
+        "REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst",
+    )
+    .unwrap();
+    // 追いつく前の写しは古い権限のまま（だから最終的な許可に使う前に版を照合する）。
+    assert!(bind(&r, "analyst", sql).is_ok());
+    for e in &p.log[from..] {
+        r.apply(e).unwrap();
+    }
+    assert_eq!(r.version(), p.account.version());
+    assert_eq!(
+        bind(&r, "analyst", sql).unwrap_err(),
+        bind(&p.account, "analyst", sql).unwrap_err()
+    );
+}
+
+#[test]
+fn existing_session_loses_a_revoked_primary_role() {
+    let mut p = setup();
+    p.sql("admin", "REVOKE ROLE analyst FROM USER alice")
+        .unwrap();
+    let r = replay(&p.log);
+    // 主ロールが取り消されたセッションの文は OBJECT_NOT_FOUND（仕様書 §4.4「取り消されたロール」）。
+    assert_eq!(
+        bind(&r, "analyst", "SELECT id FROM orders").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+}
+
+#[test]
+fn policy_changes_and_mapping_tables_are_bound_from_one_version() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE SCHEMA sales.raw;
+         CREATE ROW ACCESS POLICY by_region AS (r VARCHAR) RETURNS BOOLEAN ->
+           EXISTS (SELECT 1 FROM sales.raw.regions m WHERE m.region = r AND m.role_name = CURRENT_ROLE());
+         ALTER TABLE orders ADD ROW ACCESS POLICY by_region ON (region)",
+    );
+    let r = replay(&p.log);
+    let req = bind(&r, "analyst", "SELECT id FROM orders").unwrap();
+    let pol = &req["bindings"][0]["policies"];
+    assert_eq!(pol["mapping"][0]["name"], "SALES.RAW.REGIONS");
+    assert!(
+        pol["row_access"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("REGIONS")
+    );
+    // マスキングポリシーを足すと、次の束縛から入る。
+    p.all(
+        "admin",
+        "CREATE MASKING POLICY hide AS (v VARCHAR) RETURNS VARCHAR -> '***';
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY hide",
+    );
+    let r = replay(&p.log);
+    let req = bind(&r, "analyst", "SELECT email FROM orders").unwrap();
+    assert_eq!(
+        req["bindings"][0]["policies"]["masks"][0]["policy"],
+        json!("SALES.RAW.HIDE")
+    );
+}
+
+#[test]
+fn table_creation_is_logged_as_intent_then_publication() {
+    let mut p = setup();
+    let from = p.log.len();
+    let (operation, seed) = (p.next(), p.next());
+    let reply = p
+        .apply(Entry::Execute {
+            session: "admin".into(),
+            sql: "CREATE TABLE sales.raw.later (x INT)".into(),
+            operation,
+            seed,
+            now: 20,
+        })
+        .unwrap();
+    assert_eq!(reply["kind"], "create_table");
+    // 公開前の写しでは、名前が見えない。
+    let r = replay(&p.log);
+    assert_eq!(
+        bind(&r, "admin", "SELECT x FROM sales.raw.later").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.apply(Entry::PublishTable {
+        session: "admin".into(),
+        operation,
+        now: 21,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), from + 2);
+    let r = replay(&p.log);
+    assert!(bind(&r, "admin", "SELECT x FROM sales.raw.later").is_ok());
+}

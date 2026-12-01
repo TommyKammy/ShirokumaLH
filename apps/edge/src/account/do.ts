@@ -1,0 +1,103 @@
+// Account DO（段階0の計画07）。アカウントに1つだけ置く、権限の正本。中身は service.ts の AccountService。
+// 記録はDOのSQLiteに置く。`sql.exec` は同期的で、書いた内容は応答より前に永続化される（output gate）。
+import { DurableObject } from "cloudflare:workers";
+import coreModule from "../../wasm/core.wasm";
+import type { Entry, PendingTable, SessionInfo, SyncPage } from "../core/types";
+import { edgeError } from "../core/wasm";
+import type { Env } from "../env";
+import { type Outcome, capture } from "../wire";
+import { AccountService, type ExecuteResult, type LogStore } from "./service";
+
+/** Account DOの名前（idFromName）。 */
+export const ACCOUNT_DO_NAME = "account";
+
+class SqlLog implements LogStore {
+  constructor(private readonly sql: SqlStorage) {
+    sql.exec("CREATE TABLE IF NOT EXISTS authz_log (version INTEGER PRIMARY KEY, entry TEXT NOT NULL)");
+  }
+  head(): number {
+    return this.sql.exec<{ v: number }>("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").one().v;
+  }
+  append(version: number, entry: Entry): void {
+    this.sql.exec("INSERT INTO authz_log (version, entry) VALUES (?, ?)", version, JSON.stringify(entry));
+  }
+  read(after: number, limit: number): Entry[] {
+    return this.sql
+      .exec<{ entry: string }>("SELECT entry FROM authz_log WHERE version > ? ORDER BY version LIMIT ?", after, limit)
+      .toArray()
+      .map((r) => JSON.parse(r.entry) as Entry);
+  }
+}
+
+export class AccountDO extends DurableObject<Env> {
+  private readonly service: AccountService;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.service = new AccountService(
+      coreModule,
+      new SqlLog(ctx.storage.sql),
+      { create: (session, pending) => this.createPhysical(session, pending) },
+      {
+        account: env.ACCOUNT_NAME ?? "SHIROKUMA",
+        adminUser: env.ADMIN_USER ?? "ADMIN",
+        issuer: env.ADMIN_ISSUER ?? "shirokuma-dev",
+      },
+    );
+  }
+
+  /** CREATE TABLE のIceberg側の作成。セッションのウェアハウスのエンジンで作る（エンジンが動いていなければ起こす）。 */
+  private async createPhysical(session: string, pending: PendingTable): Promise<void> {
+    const warehouse = this.service.sessionInfo(session).warehouse;
+    if (warehouse === null) {
+      throw edgeError("NO_CURRENT_WAREHOUSE", "CREATE TABLE needs an active warehouse to create the Iceberg table.");
+    }
+    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
+    const headers = { "x-shirokuma-warehouse": warehouse, "content-type": "application/json" };
+    const started = await engine.fetch("http://warehouse/_control/start?size=lite", { method: "POST", headers });
+    if (!started.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await started.text()}`);
+    const res = await engine.fetch("http://warehouse/engine/v1/tables", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        namespace: pending.namespace,
+        table: pending.physical,
+        columns: pending.columns,
+        operation_id: pending.operation,
+        child_id: 0,
+      }),
+    });
+    if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not create the table: ${await res.text()}`);
+  }
+
+  async openSession(session: string, user: string): Promise<Outcome<SessionInfo>> {
+    return capture(() => this.service.openSession(session, user));
+  }
+
+  async devCreateUser(
+    session: string,
+    user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
+  ): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.devCreateUser(session, user);
+      return null;
+    });
+  }
+
+  async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
+    return capture(() => this.service.sessionInfo(session));
+  }
+
+  async execute(session: string, sql: string): Promise<Outcome<ExecuteResult>> {
+    return capture(() => this.service.execute(session, sql));
+  }
+
+  /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */
+  async ping(): Promise<Outcome<null>> {
+    return { ok: null };
+  }
+
+  async sync(after: number, limit: number): Promise<Outcome<SyncPage>> {
+    return capture(() => this.service.sync(after, limit));
+  }
+}

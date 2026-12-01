@@ -4396,6 +4396,13 @@ dependencies = [
 [[package]]
 name = "shirokuma-adapters-cloudflare"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shirokuma-contracts",
+ "shirokuma-core",
+ "shirokuma-sql",
+]
 
 [[package]]
 name = "shirokuma-adapters-native"
