@@ -44,8 +44,19 @@ fn encode_segment(s: &str) -> String {
 }
 
 impl RawRest {
-    pub async fn connect(uri: &str, warehouse: &str) -> Result<RawRest> {
-        let http = reqwest::Client::new();
+    /// `token` はカタログの認証のトークン（Bearerで送る）。
+    pub async fn connect(uri: &str, warehouse: &str, token: Option<&str>) -> Result<RawRest> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(t) = token {
+            let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
+                .map_err(|_| EngineError::internal("the catalog token has invalid characters"))?;
+            value.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .map_err(|e| EngineError::internal(format!("http client: {e}")))?;
         let base = uri.trim_end_matches('/').to_string();
         let url = format!("{base}/v1/config?warehouse={}", encode_segment(warehouse));
         let resp = http.get(&url).send().await?;
