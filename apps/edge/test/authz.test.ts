@@ -342,3 +342,23 @@ async function until(cond: () => boolean): Promise<void> {
   }
   throw new Error("timed out");
 }
+
+describe("門の状態", () => {
+  it("実行中・キューで待っている文があれば、門は使用中", async () => {
+    const h = new Harness({ gate: { maxConcurrent: 1 } });
+    const { alice } = await standardSetup(h);
+    const g = h.gate("WH");
+    expect(g.isIdle()).toBe(true);
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(alice, SELECT);
+    await until(() => engine.received.length === 1);
+    const second = h.sql(alice, SELECT);
+    await tick();
+    expect(g.isIdle()).toBe(false);
+    hold.resolve();
+    await Promise.all([first, second]);
+    expect(g.isIdle()).toBe(true);
+  });
+});

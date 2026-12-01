@@ -120,10 +120,11 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       gates.delete(name);
     }
     gates.set(name, g);
-    while (gates.size > (config.maxGates ?? MAX_GATES)) {
-      const oldest = gates.keys().next().value;
-      if (oldest === undefined) break;
-      gates.delete(oldest);
+    // 捨てるのは、使っていない門だけ（動いている門を捨てると、同じウェアハウスに2つ目の門ができて同時実行の
+    // 上限とキューの順番が崩れる）。すべて動いていれば、一時的に上限を超えてよい。
+    for (const [key, candidate] of gates) {
+      if (gates.size <= (config.maxGates ?? MAX_GATES)) break;
+      if (key !== name && candidate.isIdle()) gates.delete(key);
     }
     return g;
   };
