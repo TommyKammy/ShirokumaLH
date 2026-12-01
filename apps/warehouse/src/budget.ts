@@ -13,9 +13,15 @@ export function isInstanceType(v: unknown): v is InstanceType {
   return typeof v === "string" && (INSTANCE_TYPES as readonly string[]).includes(v);
 }
 
-/** インスタンス種別の資源（Containers Limits、2026-11-30）。 */
-export const INSTANCE_SPECS: Record<InstanceType, { vcpu: number; memoryGiB: number; diskGB: number }> = {
+type Spec = { vcpu: number; memoryGiB: number; diskGB: number };
+
+/**
+ * インスタンス種別の資源（Containers Limits、2026-11-30）。起動を許可しなくなった種別（`basic`）も残す。
+ * 台帳には前の版が書いた稼働が残りうるので、累計の計算で引けないと、その月の判定がすべて失敗する。
+ */
+export const INSTANCE_SPECS: Record<InstanceType | "basic", Spec> = {
   lite: { vcpu: 1 / 16, memoryGiB: 0.25, diskGB: 2 },
+  basic: { vcpu: 1 / 4, memoryGiB: 1, diskGB: 4 },
   "standard-1": { vcpu: 1 / 2, memoryGiB: 4, diskGB: 8 },
   "standard-4": { vcpu: 4, memoryGiB: 12, diskGB: 20 },
 };
@@ -124,7 +130,8 @@ export interface Usage {
 
 function addUsage(u: Usage, type: InstanceType, seconds: number): void {
   if (seconds <= 0) return;
-  const s = INSTANCE_SPECS[type];
+  // 知らない種別（台帳の古い行など）は、いちばん大きい種別として多めに数える。
+  const s = (INSTANCE_SPECS as Record<string, Spec | undefined>)[type] ?? INSTANCE_SPECS["standard-4"];
   u.vcpuSeconds += s.vcpu * seconds;
   u.memoryGiBSeconds += s.memoryGiB * seconds;
   u.diskGBSeconds += s.diskGB * seconds;

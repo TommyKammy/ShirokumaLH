@@ -85,10 +85,13 @@ done
 # アイドル停止: 起動して1回だけ要求し、その後はBudget DOの台帳（GET /v1/budget）だけを見る。
 # ウェアハウスDOに要求を送るとDOが動き続け、アイドル停止（DOが動いていない時間で数える）が始まらない。
 # 台帳の稼働が閉じるのは、ウェアハウスDOがContainerの終了を受け取ったとき（取りこぼすと次の報告、最大60秒後）。
-call POST "/v1/warehouses/$wh/start?size=lite" >/dev/null
+body="$(call POST "/v1/warehouses/$wh/start?size=lite")"
 stat
+# 起動できなかったら測らない（台帳に稼働がないと、すぐ「止まった」と記録してしまう）。
+[[ "${last%% *}" == "201" ]] || { row idle 1 "${last%% *}" "" "start failed"; echo "$body" >&2; exit 1; }
 call GET "/v1/warehouses/$wh/engine/healthz" >/dev/null
 stat
+[[ "${last%% *}" == "200" ]] || { row idle 1 "${last%% *}" "" "healthz failed"; exit 1; }
 t0=$(date +%s)
 while :; do
   sleep 5
