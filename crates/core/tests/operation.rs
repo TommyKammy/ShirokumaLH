@@ -443,6 +443,37 @@ fn resend_responses_are_failures_only_when_listed_as_proven() {
 }
 
 #[test]
+fn a_direct_rejection_after_a_resend_began_is_not_a_failure() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let c = in_flight(&mut l, id, now);
+    let epoch = l.operation(id).unwrap().epoch;
+    l.begin_resend(id, c, now).unwrap();
+    // 元の要求が再送との競合で拒まれても、結果不明のまま（回収に渡さない）。
+    assert!(!l.record_rejected(id, epoch, c, now).unwrap());
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
+    assert!(l.reclaim_items().is_empty());
+    // 証跡で確定できる。
+    assert_eq!(
+        l.resolve_with_evidence(id, c, version("t1", 7), now)
+            .unwrap(),
+        OperationState::Committed
+    );
+    // 送り直していない子要求への直接の拒否は、これまでどおり不成立。
+    let id2 = v7(T0_MS, 2);
+    let c2 = in_flight(&mut l, id2, now);
+    let epoch2 = l.operation(id2).unwrap().epoch;
+    assert!(l.record_rejected(id2, epoch2, c2, now).unwrap());
+    assert_eq!(l.settle(id2, now).unwrap(), OperationState::Failed);
+    // 決着した操作では、送り直しを始められない。
+    assert_eq!(
+        l.begin_resend(id2, c2, now).unwrap_err().code,
+        ErrorCode::InvalidState
+    );
+}
+
+#[test]
 fn a_proven_resend_failure_fails_the_operation_and_hands_files_to_reclamation() {
     let mut l = Ledger::new(LedgerConfig::default());
     let now = at_ms(T0_MS);

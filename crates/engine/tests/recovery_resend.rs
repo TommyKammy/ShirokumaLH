@@ -33,7 +33,7 @@ use shirokuma_engine::operations::{
 };
 use shirokuma_engine::physical::{namespace_name, table_name};
 use shirokuma_engine::{Binding, ColumnSpec, Engine, EngineConfig, Evidence, StatementScope};
-use support::catalog_proxy::{Action, CatalogProxy, hold};
+use support::catalog_proxy::{Action, CatalogProxy, forward_then_hold, hold, hold_then_respond};
 
 const CATALOG: &str = "catalog-under-test";
 
@@ -577,7 +577,7 @@ async fn a_resend_that_meets_the_original_in_progress_is_not_a_failure() {
 }
 
 #[tokio::test]
-async fn a_resend_rejected_by_a_conflict_stays_unknown_until_the_original_answers() {
+async fn a_resend_rejected_by_a_conflict_stays_unknown() {
     let Some(env) = Env::with_keys().await else {
         return;
     };
@@ -607,13 +607,61 @@ async fn a_resend_rejected_by_a_conflict_stays_unknown_until_the_original_answer
         seen.last().unwrap().error_type.as_deref(),
         Some("CatalogCommitConflicts")
     );
-    // 元の要求への直接の拒否（要件の不一致）で、はじめて不成立と決まる（計画05a）。
+    // 元の要求への直接の拒否（要件の不一致）も、送り直した後は不成立の証拠にしない（再送が先にコミットして、
+    // 元の要求がその競合で拒まれた場合と区別できない）。結果不明のまま、ファイルを回収に渡さない。
     original.release();
     let e = a.await.unwrap().unwrap_err();
-    assert_eq!(e.code, ErrorCode::CommitConflict, "{e:?}");
-    assert_eq!(env.state(id), Some(OperationState::Failed));
+    assert!(unknown(&e), "{e:?}");
+    assert_eq!(env.state(id), Some(OperationState::Unknown));
+    assert!(env.store.read(|l| l.reclaim_items().is_empty()));
     assert_eq!(env.evidence_snapshots(id).await, 0);
     assert_eq!(env.ids().await, vec![9]);
+}
+
+#[tokio::test]
+async fn an_original_that_loses_the_race_to_the_resend_is_not_a_failure() {
+    let Some(env) = Env::with_keys().await else {
+        return;
+    };
+    let id = op();
+    let req = env.insert(id, "(1)");
+    // 元の要求はカタログで再送に負け、要件の不一致（409）で拒まれる。再送はコミットするが、応答が遅い。
+    let (first, mut original) = hold_then_respond(
+        409,
+        json!({"error": {"code": 409, "type": "CatalogCommitConflicts",
+               "message": "Requirement failed: Branch or tag main's snapshot has changed"}}),
+    );
+    let (second, mut resend) = forward_then_hold();
+    env.proxy.on_key(&key_of(id), first);
+    env.proxy.on_key(&key_of(id), second);
+    let a = {
+        let w = env.worker(Faults::default());
+        let req = req.clone();
+        tokio::spawn(async move { w.execute(&req).await })
+    };
+    original.arrived().await;
+    let b = {
+        let w = env.worker(Faults::default());
+        let req = req.clone();
+        tokio::spawn(async move { w.execute(&req).await })
+    };
+    resend.arrived().await;
+    // 再送はコミット済み（応答は止めてある）。元の要求の拒否が先に届いても、不成立にしない。
+    original.release();
+    let e = a.await.unwrap().unwrap_err();
+    assert!(unknown(&e), "{e:?}");
+    assert_eq!(env.state(id), Some(OperationState::Unknown));
+    assert!(
+        env.store.read(|l| l.reclaim_items().is_empty()),
+        "ファイルを回収に渡さない"
+    );
+    // 再送の応答が届き、証跡で確定する。
+    resend.release();
+    assert_eq!(b.await.unwrap().unwrap().state, OperationState::Committed);
+    assert_eq!(env.state(id), Some(OperationState::Committed));
+    assert_eq!(env.ids().await, vec![1]);
+    assert_eq!(env.evidence_snapshots(id).await, 1);
+    assert!(env.store.read(|l| l.reclaim_items().is_empty()));
 }
 
 #[tokio::test]

@@ -706,9 +706,11 @@ impl Coordinator {
                         "the table changed before the statement was committed",
                     ));
                     self.store.update(|l| {
-                        l.record_rejected(id, epoch, child, now)?;
+                        let rejected = l.record_rejected(id, epoch, child, now)?;
                         let s = l.settle(id, now)?;
-                        set_result(l, id, summary);
+                        if rejected {
+                            set_result(l, id, summary);
+                        }
                         Ok(s)
                     })?
                 }
@@ -913,6 +915,16 @@ impl Coordinator {
             .ok_or_else(|| EngineError::internal("the request body was already removed"))?;
         let recovery = self.store.read(|l| l.catalog_recovery(&catalog));
         let body = CommitBody::from_json(&body)?;
+        // 送り直すことを先に永続化する（その後は、元の要求への直接の拒否を不成立の証拠にしない）。元の担当が
+        // 先に決着させていたら、送り直さない。
+        let now = self.now();
+        if self
+            .store
+            .update(|l| l.begin_resend(id, child, now))
+            .is_err()
+        {
+            return Ok(());
+        }
         self.faults.hit(FaultPoint::BeforeResend)?;
         let sent = self
             .engine

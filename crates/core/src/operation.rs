@@ -263,6 +263,9 @@ pub struct Child {
     pub key_expires_at: Option<Timestamp>,
     pub state: ChildState,
     pub committed: Option<CommittedVersion>,
+    /// 冪等キーで送り直したか（送り直す前に永続化する）。送り直した後は、元の要求への直接の拒否を不成立の
+    /// 証拠にしない（再送が先にコミットし、元の要求がその競合で拒まれ得るため）。
+    pub resent: bool,
     /// 確定した対象のテーブルから、この子要求の証跡を消し終えたか（§3.6.3の掃除。複数のテーブルを作る操作で、
     /// テーブルごとに記録する）。
     pub evidence_cleaned: bool,
@@ -712,6 +715,7 @@ impl Ledger {
             idempotency_key: spec.idempotency_key,
             first_sent_at: None,
             key_expires_at: None,
+            resent: false,
             state: ChildState::Unsent,
             committed: None,
             evidence_cleaned: false,
@@ -818,13 +822,14 @@ impl Ledger {
 
     /// 元の要求への直接の応答で、カタログが要求を拒んだ（要件の不一致など）。同じ世代の担当が、
     /// 自分で送った要求の応答を受けた場合だけ使える。再送の応答や、出所を特定できない応答には使わない。
+    /// 不成立にしたら `true`。冪等キーで送り直した後なら、結果不明にして `false` を返す。
     pub fn record_rejected(
         &mut self,
         id: OperationId,
         epoch: u32,
         child: u32,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let op = self.op_epoch_mut(id, epoch)?;
         if op.state.is_decided() {
             return Err(invalid_state("The operation is already decided."));
@@ -835,7 +840,32 @@ impl Ledger {
         if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
             return Err(invalid_state("The child request is not in flight."));
         }
+        if c.resent {
+            // 冪等キーで送り直した後は、元の要求が再送との競合で拒まれ得る（再送がコミットした）。拒否を不成立の
+            // 証拠にせず、結果不明にする（証跡で決着させる）。
+            if c.state == ChildState::MaybeSent {
+                c.state = ChildState::Unknown;
+            }
+            op.updated_at = now;
+            return Ok(false);
+        }
         c.state = ChildState::Failed;
+        op.updated_at = now;
+        Ok(true)
+    }
+
+    /// 冪等キーで送り直すことを、送る**前に**記録する（§3.6.4の2）。決着していない操作の、送信した可能性あり・
+    /// 結果不明の子要求だけ。記録の後は、元の要求への直接の拒否を不成立の証拠にしない（[`Ledger::record_rejected`]）。
+    pub fn begin_resend(&mut self, id: OperationId, child: u32, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if op.state.is_decided() {
+            return Err(invalid_state("The operation is already decided."));
+        }
+        let c = op.child_mut(child)?;
+        if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
+            return Err(invalid_state("The child request is not in flight."));
+        }
+        c.resent = true;
         op.updated_at = now;
         Ok(())
     }

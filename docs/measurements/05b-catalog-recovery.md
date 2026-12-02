@@ -26,14 +26,15 @@
 | 列の追加で同じ流れ | 合格。列と公開済みの組が一組だけ残る | `adding_a_column_with_a_lost_recovery_response_and_a_late_original_leaves_one_column` |
 | 元は成功し、再送は403 | 合格。再送の403では結果不明のままで、元の要求の成功で確定した | `a_forbidden_resend_is_not_a_failure` |
 | 元と再送が競合して409（処理中） | 合格。`409 RequestInProgress` では結果不明のまま | `a_resend_that_meets_the_original_in_progress_is_not_a_failure` |
-| 元と再送が競合して409（要件の不一致） | 合格（下記）。別の書き手のコミットで、再送が実際に `409 CatalogCommitConflicts` になっても結果不明のまま。元の要求への直接の拒否が届いて、はじめて不成立になる（計画05aの規則） | `a_resend_rejected_by_a_conflict_stays_unknown_until_the_original_answers` |
+| 元と再送が競合して409（要件の不一致） | 合格（下記）。別の書き手のコミットで、再送が実際に `409 CatalogCommitConflicts` になっても結果不明のまま。送り直した後は、元の要求への直接の拒否も不成立の証拠にしない | `a_resend_rejected_by_a_conflict_stays_unknown` |
+| 元の要求が再送に負けて409 | 合格。再送がコミットし（応答は遅れる）、元の要求が要件の不一致で拒まれても、不成立にせずファイルを回収に渡さない。再送の応答の後に証跡で確定する | `an_original_that_loses_the_race_to_the_resend_is_not_a_failure` |
 | 後続のコミットを挟んだ版の決定 | 合格（下記） | `the_committed_version_comes_from_evidence_not_from_a_newer_resend_response` |
 | 冪等キーに対応しないカタログ・期限を過ぎた場合 | 合格。どちらも送り直さず、結果不明のまま止まる。再実行・借用の解放・回収は起きない。期限は、期限の120秒手前から送り直さない | `without_resend_or_after_the_key_expires_the_operation_stays_unknown`（Basin Catalog でも流した） |
 
 補足:
 
 - **別々の担当からの同時の再送**: カタログの応答は、1つが200、ほかが `409 CatalogCommitConflicts` だった。
-- **409（要件の不一致）の場合の最終状態**: 試験の最後は不成立になる。これは元の要求への直接の拒否で決まったもの。
+- **送り直した後の直接の拒否**: 子要求には、送り直す前に「送り直した」印を永続化する（`Ledger::begin_resend`）。印の後は、元の要求への直接の拒否（要件の不一致の409など）を不成立の証拠にせず、結果不明にする（`Ledger::record_rejected` が `false` を返す）。再送が先にコミットし、元の要求がその競合で拒まれる場合と区別できないため。計画05aの「直接の拒否は不成立」は、送り直していない子要求にだけ当てはまる。
 - **版の決定**: 再送を止めている間に、元の要求が確定し、別の書き込みBが進んだ。その後に再送の応答（保存された成功）を受けた。応答の本文はBを含む新しい状態だったが、確定した版は証跡のスナップショット（Bを含まない）のまま。
 
 台帳の単体試験（`crates/core/tests/operation.rs`）では、次を確かめた。
@@ -141,6 +142,7 @@
 - `Ledger::resend_key`: 子要求を送り直してよい場合だけ、キーを返す。条件は、決着していない操作の、送信した可能性あり・結果不明の子要求であること、要求本文とキーがあること、カタログの設定が許すこと、期限まで余裕があること。期限を過ぎた子要求は、新しいキーでも送らない。
 - `classify_resend`: 再送の応答を判定する。2xxは成功、一覧と一致すれば不成立、それ以外と応答なしは結果不明。
 - `Ledger::record_resend_failure`: 立証できた不成立を記録する。
+- `Ledger::begin_resend`: 送り直す前に、子要求に「送り直した」印を永続化する。印のある子要求では、元の要求への直接の拒否を結果不明にする（`record_rejected` が `false`）。
 
 **書き込みの担当**（`crates/engine/src/operations.rs`）
 

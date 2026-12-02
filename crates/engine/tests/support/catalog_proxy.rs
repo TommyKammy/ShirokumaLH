@@ -5,6 +5,8 @@
 //! - `Action::Hold`: 要求を止めておき、`HoldHandle::release` の後にカタログへ送る（元の要求の遅延）。
 //! - `Action::DropResponse`: カタログへ送り、応答を落として 502 を返す（応答の喪失）。
 //! - `Action::Respond`: カタログへ送らずに、決めた応答を返す（再送の403・409など）。
+//! - `Action::HoldThenRespond`: 止めておき、放した後にカタログへ送らずに決めた応答を返す（競合に負けた元の要求）。
+//! - `Action::ForwardThenHold`: カタログへ送ってコミットさせ、応答を止めておく（応答の遅い再送）。
 //!
 //! 扱いを決めていない要求は、そのまま送る。`/v1/config` の `overrides.uri` は代理のURIに書き換える
 //! （書き換えないと、エンジンはカタログへ直接つなぐ）。
@@ -21,6 +23,8 @@ pub enum Action {
     Hold(Held),
     DropResponse,
     Respond(u16, Value),
+    HoldThenRespond(Held, u16, Value),
+    ForwardThenHold(Held),
 }
 
 /// 止めた要求。[`Held::arrived`] で代理に着いたのを待ち、`HoldHandle::release` で送らせる。
@@ -60,6 +64,20 @@ pub fn hold() -> (Action, HoldHandle) {
             release: Some(tx),
         },
     )
+}
+
+pub fn hold_then_respond(status: u16, body: Value) -> (Action, HoldHandle) {
+    let (Action::Hold(held), handle) = hold() else {
+        unreachable!()
+    };
+    (Action::HoldThenRespond(held, status, body), handle)
+}
+
+pub fn forward_then_hold() -> (Action, HoldHandle) {
+    let (Action::Hold(held), handle) = hold() else {
+        unreachable!()
+    };
+    (Action::ForwardThenHold(held), handle)
 }
 
 /// 代理が見た、冪等キーの付いた要求。
@@ -177,7 +195,25 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
     });
 
     let mut drop_response = false;
+    let mut hold_response = None;
     match action {
+        Some(Action::HoldThenRespond(mut held, status, value)) => {
+            held.arrived.notify_one();
+            if let Some(rx) = held.release.take() {
+                let _ = rx.await;
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            if let Some(k) = key {
+                s.seen.lock().unwrap().push(Seen {
+                    key: k,
+                    status,
+                    upstream_status: None,
+                    error_type: error_type(&bytes),
+                });
+            }
+            return response(status, bytes);
+        }
+        Some(Action::ForwardThenHold(held)) => hold_response = Some(held),
         Some(Action::Respond(status, value)) => {
             let bytes = serde_json::to_vec(&value).unwrap();
             if let Some(k) = key {
@@ -225,6 +261,13 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
             o.insert("uri".into(), Value::String(s.proxy_catalog_uri.clone()));
         }
         bytes = serde_json::to_vec(&v).unwrap();
+    }
+
+    if let Some(mut held) = hold_response {
+        held.arrived.notify_one();
+        if let Some(rx) = held.release.take() {
+            let _ = rx.await;
+        }
     }
 
     let returned = if drop_response { 502 } else { status };
