@@ -73,8 +73,8 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 
 export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps): Hono<{ Bindings: E }> {
   const app = new Hono<{ Bindings: E }>();
-  // MCPの入口はBetter Authの設定ごとに1つ作る（署名の鍵の覚えを使い回す）。要求ごとの依存は holder で渡す。
-  const mcpRoutes = new WeakMap<Auth, { route: (request: Request) => Promise<Response>; holder: { current: EdgeDeps } }>();
+  // MCPの入口はBetter Authの設定ごとに1つ作る。要求ごとの依存は呼び出しの引数で渡す（mcp/server.ts）。
+  const mcpRoutes = new WeakMap<Auth, (request: Request, deps: EdgeDeps) => Promise<Response>>();
 
   app.get("/healthz", (c) => c.json({ status: "ok", service: "shirokumalh-edge" }));
 
@@ -99,14 +99,12 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   app.post(MCP_PATH, (c) => {
     const d = deps(c.env);
-    let entry = mcpRoutes.get(d.auth);
-    if (entry === undefined) {
-      const holder = { current: d };
-      entry = { holder, route: createMcpRoute(d.auth, d.resource, () => holder.current) };
-      mcpRoutes.set(d.auth, entry);
+    let route = mcpRoutes.get(d.auth);
+    if (route === undefined) {
+      route = createMcpRoute(d.auth, d.resource);
+      mcpRoutes.set(d.auth, route);
     }
-    entry.holder.current = d;
-    return entry.route(c.req.raw);
+    return route(c.req.raw, d);
   });
 
   // ---- SQL ----

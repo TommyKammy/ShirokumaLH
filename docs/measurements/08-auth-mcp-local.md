@@ -49,6 +49,8 @@
 - D1を作って（`wrangler d1 create shirokumalh-auth`）マイグレーションを当て、`BETTER_AUTH_SECRET` と `SETUP_TOKEN` を秘密に入れ、`PUBLIC_URL` をデプロイ先に合わせる。Cloudflare Accessの後ろでも、MCPのクライアントがOAuthの経路（`/.well-known/*`、`/api/auth/*`、`/mcp`）に届くように、Accessの適用の範囲を決める（Accessの後ろのままでは外部のMCPクライアントは届かない）。
 - `test/live.test.ts` と同じ流れを本番のURLに流し、2種類のクライアントで接続と拒否が通ることと、ログインとトークンの発行のCPU時間を記録する。D1で競合（ロック・再試行）が出たら、Better Authの保存先をDurable ObjectsのSQLiteに移して再測定する（段階0の出口の代替案）。
 
+- 手順は [production-08-auth.md](../ops/production-08-auth.md)。本番の設定での予行（2026-12-02、`wrangler dev`）で、同時のMCPの要求が別の要求のDOの入口を使う不具合を見つけて直した（`apps/edge/src/mcp/server.ts`）。Nodeのプロセスの中のテストでは出ない（Workersだけの制約）。
+
 ## 再現の手順
 
 ```bash

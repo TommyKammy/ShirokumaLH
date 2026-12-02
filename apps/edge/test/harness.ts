@@ -25,8 +25,8 @@ export function loadCore(): WebAssembly.Module {
 
 export const coreModule = loadCore();
 
-/** テストの公開のURL（ループバックなのでHTTPでよい）。 */
-export const BASE_URL = "http://localhost:8799";
+/** テストの公開のURL（ループバックなのでHTTPでよい）。live.test.ts・production.test.ts では SHIROKUMA_EDGE_URL。 */
+export const BASE_URL = process.env.SHIROKUMA_EDGE_URL ?? "http://localhost:8799";
 export const AUTH_SECRET = "test-secret-test-secret-test-secret-0123";
 
 export function newAuth(database: DatabaseSync, options: { accessTokenExpiresIn?: number } = {}): Auth {

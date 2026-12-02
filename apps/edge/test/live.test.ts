@@ -9,7 +9,8 @@ import { describe, expect, it } from "vitest";
 import { BASE_URL } from "./harness";
 import { OAuthClient, dpopKey, mcpClient, signIn, toolJson } from "./oauth";
 
-const live = process.env.SHIROKUMA_EDGE_URL;
+// 本番の設定のエッジ（SHIROKUMA_EDGE_PROD=1）には production.test.ts を流す（開発用の入口がないため）。
+const live = process.env.SHIROKUMA_EDGE_PROD === "1" ? undefined : process.env.SHIROKUMA_EDGE_URL;
 
 describe.skipIf(live === undefined)("wrangler dev での認証とMCP（計画08）", () => {
   it("2種類のクライアントで接続・本人確認・拒否が通る", { timeout: 120_000 }, async () => {

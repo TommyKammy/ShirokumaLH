@@ -132,26 +132,39 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
 }
 
 /**
- * `/mcp` の入口。Better Authの設定ごとに1つ作って使い回す（`requireMcpAuth` は署名の鍵を覚えておく）。
- * `current` は要求ごとの依存（DOへの入口など）を返す。
+ * `/mcp` の入口。Better Authの設定ごとに1つ作って使い回す。要求ごとの依存（DOへの入口など）は、呼び出しの引数で渡す。
+ *
+ * 依存を入口の外の変数で共有してはいけない。Workersでは、DOへの入口（stub）はそれを作った要求の中でしか使えない。
+ * 共有すると、同時に来た別の要求の入口を使い、`Cannot perform I/O on behalf of a different request` で失敗する
+ * （計画08【本番】の予行、2026-12-02）。そこで、検証の後に作る `authInfo` に、その要求の依存を結び付ける。
  */
-export function createMcpRoute(auth: Auth, resource: string, current: () => McpDeps): (request: Request) => Promise<Response> {
-  const handler = createMcpHandler((ctx) => buildServer(current(), ctx.authInfo), { legacy: "reject", responseMode: "json" });
-  return requireMcpAuth(
-    auth,
-    (request, claims) => {
-      const scopes = scopeList(claims.scope);
-      const clientId = typeof claims.client_id === "string" ? claims.client_id : typeof claims.azp === "string" ? claims.azp : "";
-      const authInfo: AuthInfo = {
-        token: "",
-        clientId,
-        scopes,
-        ...(typeof claims.exp === "number" ? { expiresAt: claims.exp } : {}),
-        extra: { subject: claims.sub, name: typeof claims.name === "string" ? claims.name : null },
-      };
-      return handler.fetch(request, { authInfo });
+export function createMcpRoute(auth: Auth, resource: string): (request: Request, deps: McpDeps) => Promise<Response> {
+  const depsOf = new WeakMap<AuthInfo, McpDeps>();
+  const handler = createMcpHandler(
+    (ctx) => {
+      const d = ctx.authInfo === undefined ? undefined : depsOf.get(ctx.authInfo);
+      if (d === undefined) throw new Error("MCP request without its dependencies");
+      return buildServer(d, ctx.authInfo);
     },
-    // MCPを使うには、少なくとも読み取りのスコープが要る（書込・管理・外部送信は、文ごとに能力で判定する）。
-    { resource, requiredScopes: ["sql:read"] },
+    { legacy: "reject", responseMode: "json" },
   );
+  return (request, deps) =>
+    requireMcpAuth(
+      auth,
+      (req, claims) => {
+        const scopes = scopeList(claims.scope);
+        const clientId = typeof claims.client_id === "string" ? claims.client_id : typeof claims.azp === "string" ? claims.azp : "";
+        const authInfo: AuthInfo = {
+          token: "",
+          clientId,
+          scopes,
+          ...(typeof claims.exp === "number" ? { expiresAt: claims.exp } : {}),
+          extra: { subject: claims.sub, name: typeof claims.name === "string" ? claims.name : null },
+        };
+        depsOf.set(authInfo, deps);
+        return handler.fetch(req, { authInfo });
+      },
+      // MCPを使うには、少なくとも読み取りのスコープが要る（書込・管理・外部送信は、文ごとに能力で判定する）。
+      { resource, requiredScopes: ["sql:read"] },
+    )(request);
 }
