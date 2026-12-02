@@ -85,5 +85,5 @@ scripts/tpch-container.sh --yes                         # 流す（了承の後�
 
 - 結果は `docs/measurements/06c-tpch-production.md` に書く。
 - `apps/warehouse/scripts/deploy-measure.sh --close` で workers.dev を閉じ、standard-4 の許可を戻す。
-- 06cを終えたら、`scripts/catalog-cleanup.py --since "$started"` で SF10 のテーブルを消す（一覧 → `--yes` → 0件の確認）。
+- 06cを終えたら、`scripts/catalog-cleanup.py --since "$started"` で SF10 のテーブルとR2のファイルを消す（一覧 → `--yes` → 0件の確認 → `--orphans` で残りがないことの確認）。
 - 請求の画面で、Containers（vCPU・メモリ・ディスク・通信）と R2 の値を確かめる。

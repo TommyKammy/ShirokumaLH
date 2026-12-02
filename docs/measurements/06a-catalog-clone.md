@@ -101,7 +101,7 @@
 - **トークンにIPの制限を付けられない。** Basin Catalogのサーバーは、利用者のトークンでR2を操作する（テーブルの作成の時のファイルの一覧など）。トークンに開発機のIPだけを許す制限を付けると、カタログのサーバー（Cloudflareのネットワーク）からのR2の操作が `AccessDenied` になり、カタログが `424 Failed Dependency` を返す。絞り込みは、対象のバケットと有効期限で行う。
 - **Cloudflareは、Pythonの既定の `User-Agent` を断る**（`error code: 1010`）。道具には名前を付ける。
 - **書き込みの頻度に制限がある**（`429`）。待ってやり直す。
-- **`purgeRequested=true` の後もファイルが残った。** テストが作った79個の名前空間と119個のテーブルを消した直後に、バケットには626個（0.9 MB）のオブジェクトが残っていた。消去が後から非同期に行われるのかを、時間を置いて確かめる（ShirokumaLHはゼロコピーのため `purgeRequested=false` を使うので、回収の方式には影響しない）。
+- **`purgeRequested=true` の後もファイルが残った。** テストが作った79個の名前空間と119個のテーブルを消した直後に、バケットには626個（0.9 MB）のオブジェクトが残っていた。**約17時間後（2026-12-02）も626個とも残っていた**ので、Basin Catalog は Iceberg REST の `purgeRequested=true` でファイルを消さないと判断した（文書は `DROP TABLE ... PURGE` でファイルを消すと書く）。ShirokumaLHはゼロコピーのため `purgeRequested=false` を使い、参照を数えて自分で回収するので、回収の方式には影響しない。`scripts/catalog-cleanup.py` は、残るテーブルのないディレクトリのファイルを Cloudflare の API で消すようにした（`--orphans` で以前の残りも探す）。
 - テストの実行で作ったものは、`scripts/catalog-cleanup.py` で一覧にしてから消した（名前空間は0個になった）。
 
 ## 台帳を通したCLONE（データベースのCLONE）
