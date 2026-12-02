@@ -254,6 +254,18 @@ pub async fn build_commit(
             change.added_data.len().to_string(),
         ),
         ("added-records".to_string(), added_records.to_string()),
+        // 書いたファイルの大きさ（Icebergの標準の項目）。台帳の要求本文に残るので、結果不明の操作が回収を
+        // 止めているバイト数を数えられる（仕様書 §3.6.6）。
+        (
+            "added-files-size".to_string(),
+            change
+                .added_data
+                .iter()
+                .chain(&change.added_deletes)
+                .map(|f| f.file_size_in_bytes())
+                .sum::<u64>()
+                .to_string(),
+        ),
         ("deleted-data-files".to_string(), deleted_files.to_string()),
         ("deleted-records".to_string(), deleted_records.to_string()),
     ]);

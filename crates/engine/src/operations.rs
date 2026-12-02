@@ -12,16 +12,21 @@
 //! 5. **送信の境界**: 「送信した可能性あり」に移してから送る
 //! 6. 応答の記録と決着（確定・不成立・結果不明）、借用の解放
 //!
-//! 再送で決着させる順は、証跡 → （冪等キーの再送は計画05b）→ 結果不明のまま維持。
+//! 再送で決着させる順は、証跡 → 冪等キーの再送（カタログの設定が許し、期限内の場合だけ。計画05b）→
+//! 結果不明のまま維持。再送の成功は、証跡を確かめてから確定にする（版は証跡から決める。仕様書 §3.6.3）。
+//! 不成立にするのは、カタログの設定に書いた「立証できる応答」だけ（仕様書 §3.6.4の3）。
+//!
+//! 同じ担当に同じ操作IDの要求が同時に来たら、1つだけが進み、ほかはその結果を待つ（仕様書 §3.6.1）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shirokuma_core::id::{ObjectId, OperationId, Timestamp};
 use shirokuma_core::operation::{
-    Begun, ChildSpec, ChildState, ChildTarget, CommittedVersion, Ledger, LedgerConfig, Operation,
-    OperationKind, OperationRequest, OperationState, PublishedColumn, PublishedVersion,
-    request_hash,
+    Begun, ChildSpec, ChildState, ChildTarget, CommittedVersion, Endpoint, Ledger, LedgerConfig,
+    Operation, OperationKind, OperationRequest, OperationState, PublishedColumn, PublishedVersion,
+    ResendVerdict, classify_resend, request_hash,
 };
 
 use crate::engine::{
@@ -90,6 +95,10 @@ pub enum FaultPoint {
     BeforePublish,
     /// 公開を永続化した直後（公開のトランザクションの応答の喪失）。
     AfterPublish,
+    /// 冪等キーで送り直す直前（計画05b）。
+    BeforeResend,
+    /// 冪等キーで送り直した直後・応答を記録する前（復旧処理の応答の喪失）。
+    AfterResend,
 }
 
 /// 注入した停止のエラーのメッセージの先頭。
@@ -343,6 +352,26 @@ pub struct Coordinator {
     catalog: String,
     /// 書き込みの借用の期間（秒）。
     lease_seconds: i64,
+    /// 処理中の操作ID（同じ操作IDの同時の要求を1つずつにする）。
+    inflight: Arc<Mutex<HashMap<OperationId, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// 同じ操作IDの処理を1つずつにする印。落とすと、待っている要求が進む。
+struct Flight {
+    id: OperationId,
+    map: Arc<Mutex<HashMap<OperationId, Arc<tokio::sync::Mutex<()>>>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        // ほかに待っている要求がなければ、印を片付ける（表に1つ、ここに1つ）。
+        if map.get(&self.id).is_some_and(|m| Arc::strong_count(m) == 1) {
+            map.remove(&self.id);
+        }
+    }
 }
 
 impl Coordinator {
@@ -361,6 +390,27 @@ impl Coordinator {
             gate,
             catalog: "default".into(),
             lease_seconds: 3600,
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 子要求に記録する送信先のカタログの名前（台帳の、カタログごとの自動の決着の設定を引く名前）。
+    pub fn with_catalog(mut self, catalog: impl Into<String>) -> Coordinator {
+        self.catalog = catalog.into();
+        self
+    }
+
+    /// 同じ操作IDの処理が終わるのを待ってから進む（仕様書 §3.6.1）。
+    async fn single_flight(&self, id: OperationId) -> Flight {
+        let lock = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(map.entry(id).or_default())
+        };
+        let guard = lock.lock_owned().await;
+        Flight {
+            id,
+            map: Arc::clone(&self.inflight),
+            guard: Some(guard),
         }
     }
 
@@ -438,6 +488,7 @@ impl Coordinator {
 
     /// DMLを台帳を通して実行する。同じ操作IDの再送は、最初の実行の結果を返すか、続きを完了させる。
     pub async fn execute(&self, req: &WriteRequest) -> Result<OperationResult> {
+        let _flight = self.single_flight(req.id).await;
         let hash = request_hash(
             format!(
                 "{}\u{0}{}\u{0}{}\u{0}{}",
@@ -812,7 +863,15 @@ impl Coordinator {
                     })?;
                 }
                 None => {
-                    self.store.update(|l| l.mark_unknown(id, child, now))?;
+                    // 証跡が見えない: カタログの設定が許し、期限内なら、同じキーで送り直す（既存のテーブルへの
+                    // コミットだけ。テーブルの作成は物理名と印で照合する）。
+                    let key = self.store.read(|l| l.resend_key(id, child, now));
+                    match (key, &target) {
+                        (Some(key), ChildTarget::Table { .. }) => {
+                            self.resend(id, child, namespace, table, &key).await?;
+                        }
+                        _ => self.store.update(|l| l.mark_unknown(id, child, now))?,
+                    }
                 }
             }
         }
@@ -834,6 +893,103 @@ impl Coordinator {
         Ok(())
     }
 
+    /// 子要求の不変の要求本文を、同じ冪等キーで送り直す（仕様書 §3.6.4の2・3）。成功の応答でも、確定にするのは
+    /// 証跡が見えた場合だけ（再送の応答の本文は、元のコミットより新しい状態を含み得るので、版は証跡から決める）。
+    /// 不成立にするのは、カタログの設定に書いた立証できる応答だけ。それ以外は結果不明のまま。
+    async fn resend(
+        &self,
+        id: OperationId,
+        child: u32,
+        namespace: &str,
+        table: &str,
+        key: &str,
+    ) -> Result<()> {
+        let (body, catalog) = self
+            .store
+            .read(|l| {
+                let c = l.operation(id)?.child(child)?;
+                Some((c.body.clone()?, c.catalog.clone()))
+            })
+            .ok_or_else(|| EngineError::internal("the request body was already removed"))?;
+        let recovery = self.store.read(|l| l.catalog_recovery(&catalog));
+        let body = CommitBody::from_json(&body)?;
+        self.faults.hit(FaultPoint::BeforeResend)?;
+        let sent = self
+            .engine
+            .send_body(namespace, table, &body, Some(key))
+            .await;
+        self.faults.hit(FaultPoint::AfterResend)?;
+        let (status, error_type) = match &sent {
+            Ok(resp) => (
+                Some(resp.status),
+                resp.body
+                    .get("error")
+                    .and_then(|e| e.get("type"))
+                    .and_then(|t| t.as_str())
+                    .map(String::from),
+            ),
+            Err(_) => (None, None),
+        };
+        let verdict = classify_resend(
+            &recovery,
+            Endpoint::CommitTable,
+            status,
+            error_type.as_deref(),
+        );
+        let now = self.now();
+        match verdict {
+            ResendVerdict::Succeeded => {
+                let evidence = Self::evidence(id, child);
+                match self
+                    .engine
+                    .find_evidence(namespace, table, &evidence)
+                    .await?
+                {
+                    Some(v) => {
+                        let version = CommittedVersion {
+                            table_uuid: v.table_uuid,
+                            snapshot_id: v.snapshot_id,
+                            schema_id: v.schema_id,
+                        };
+                        self.store.update(|l| {
+                            let unknown = l
+                                .operation(id)
+                                .is_some_and(|o| o.state == OperationState::Unknown);
+                            if unknown {
+                                l.resolve_with_evidence(id, child, version, now).map(|_| ())
+                            } else {
+                                l.record_committed(id, child, version, now)
+                            }
+                        })?;
+                    }
+                    // 成功の応答なのに証跡が見えない: 確かめられないので結果不明のまま。
+                    None => self.store.update(|l| l.mark_unknown(id, child, now))?,
+                }
+            }
+            ResendVerdict::Failed => {
+                self.store
+                    .update(|l| l.record_resend_failure(id, child, now).map(|_| ()))?;
+            }
+            ResendVerdict::Unknown => self.store.update(|l| l.mark_unknown(id, child, now))?,
+        }
+        Ok(())
+    }
+
+    /// 結果不明・送信した可能性ありの子要求が書いたファイルのバイト数（回収を止めている量。仕様書 §3.6.6）。
+    /// 要求本文のスナップショットの `added-files-size` から数える（メタデータだけのコミットは0）。
+    pub fn quarantined_bytes(&self) -> u64 {
+        self.store.read(|l| {
+            l.operations()
+                .filter(|o| !o.state.is_decided())
+                .flat_map(|o| o.children.iter())
+                .filter(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
+                .filter_map(|c| c.body.as_deref())
+                .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+                .map(|b| added_files_size(&b))
+                .sum()
+        })
+    }
+
     /// 管理者の再照合（仕様書 §3.6.6）: 結果不明の操作の証跡を探し、見えれば確定にする。「不成立」にはしない。
     pub async fn reconcile(
         &self,
@@ -849,6 +1005,7 @@ impl Coordinator {
 
     /// 列の変更（メタデータだけのコミット）を台帳を通して実行し、公開する（仕様書 §3.6.5）。
     pub async fn change_schema(&self, req: &SchemaChangeRequest) -> Result<OperationResult> {
+        let _flight = self.single_flight(req.id).await;
         // 対象のテーブルも要求の内容に含める（同じ操作IDを別のテーブルに使い回させない）。
         let hash = request_hash(
             format!("{}\u{0}{}\u{0}{:?}", req.namespace, req.table, req.change).as_bytes(),
@@ -1043,6 +1200,7 @@ impl Coordinator {
     /// テーブルを作り、公開する。作成の要求のテーブルのプロパティに証跡を含め、応答を失っても物理名と証跡で
     /// 見つけられるようにする（仕様書 §3.6.3）。
     pub async fn create_table(&self, req: &CreateTableRequest) -> Result<OperationResult> {
+        let _flight = self.single_flight(req.id).await;
         let hash = request_hash(
             format!(
                 "{}\u{0}{}\u{0}{}",
@@ -1283,6 +1441,21 @@ impl Coordinator {
         })?;
         Ok(removed.len())
     }
+}
+
+/// コミットの本文のスナップショットの `added-files-size` の合計。
+fn added_files_size(body: &serde_json::Value) -> u64 {
+    body.get("updates")
+        .and_then(|u| u.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.get("snapshot")?.get("summary")?.get("added-files-size"))
+        .filter_map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        })
+        .sum()
 }
 
 fn set_result(l: &mut Ledger, id: OperationId, summary: String) {
