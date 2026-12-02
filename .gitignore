@@ -10,3 +10,4 @@ node_modules/
 .wrangler/
 .dev.vars*
 wrangler.measure.jsonc
+wrangler.auth.jsonc
