@@ -13,6 +13,7 @@
 // | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
 // | `POST /v1/sql`（本文 `{"sql","warehouse"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する |
 // | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
+// | `POST /v1/dev/placement`（本文 `{"warehouse"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { AUTH_BASE_PATH, type Auth, MCP_PATH } from "./auth/auth";
@@ -34,6 +35,8 @@ export interface EdgeDeps extends StatementDeps {
   allowDevSessions: boolean;
   /** セットアップ用の資格情報（最初の管理者を作るための、デプロイ時の秘密）。なければセットアップできない。 */
   setupToken?: string;
+  /** 測定用（計画07【本番】）: エッジ・Account DO・ウェアハウスのDOの実際の場所。Workersでだけ与える。 */
+  placement?: (warehouse?: string) => Promise<unknown>;
 }
 
 /** トークンのハッシュをセッションの鍵にする（DOの記録にトークンそのものを残さない）。 */
@@ -192,6 +195,17 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     }
     if (typeof body.warehouse !== "string") return c.json({ error: "warehouse is required for path 2" }, 400);
     return d.warehouse(body.warehouse, key, body.sql, { probe: body.check ? "with" : "without" });
+  });
+
+  // 計画07【本番】: DOの配置のヒントはベストエフォートなので、実際の場所（colo）を記録する。
+  app.post("/v1/dev/placement", async (c) => {
+    const d = deps(c.env);
+    if (!d.allowDevSessions) return c.json({ error: "development sessions are disabled" }, 403);
+    if (d.placement === undefined) return c.json({ error: "placement is not available here" }, 404);
+    const body = (await c.req.json().catch(() => null)) as { warehouse?: unknown } | null;
+    const warehouse = typeof body?.warehouse === "string" ? body.warehouse : undefined;
+    const cf = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+    return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
   });
 
   app.post("/v1/sql", async (c) => {

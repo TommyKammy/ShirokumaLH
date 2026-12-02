@@ -76,7 +76,7 @@ DOが同じプロセスにあるので、DO間の往復の網の遅延は入っ�
 
 ## 本番（07）に向けて
 
-- `wrangler deploy` した2つのWorker（`shirokumalh-edge`、`shirokumalh-warehouse`）で、`authz-probe.mjs` を使い、DOが近い配置と遠い配置、単独と並行、時間帯を変えて1,000対ずつ測る（「計画07の測定方法」）。DOの実際の配置を記録する。
+- `wrangler deploy` した2つのWorker（`shirokumalh-edge`、`shirokumalh-warehouse`）で、`authz-probe.mjs` を使い、DOが近い配置と遠い配置、単独と並行、時間帯を変えて1,000対ずつ測る（「計画07の測定方法」）。DOの実際の配置を記録する。手順は [production-07-edge.md](../ops/production-07-edge.md)。
 - 測定の間だけ `ALLOW_DEV_SESSIONS=1` でデプロイし、Accessの後ろに置く（`docs/ops/cloudflare-cost-guard.md` §2）。経路(2)の測定はエンジンに送らないので、Containerは起きない。
 - core.wasmは4.4 MB（gzipで約1 MB）。Workers Paidの上限（圧縮後10 MB）に収まる。DOとエッジのisolateがそれぞれwasmをインスタンス化する時間（コールドスタート）も記録する。
 
