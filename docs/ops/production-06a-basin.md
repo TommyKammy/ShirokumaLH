@@ -67,12 +67,13 @@ cargo test -p shirokuma-engine --test recovery -- --test-threads=1 --nocapture
 ## 4. 記録と後片付け
 
 - 結果は `docs/measurements/06a-catalog-clone.md` の【本番】の節に書き、採る方式を決める（ADR-0001 と仕様書 §7.2・§11 も合わせて更新する）。
-- **後片付けは自分で行う**。テストは成功しても作ったものをすべては消さない（`clone` は複製先や元を残し、`recovery` にはnamespaceの後片付けがない）。namespaceの名前は `d_<UUIDv7>` で、名前から作った時刻が分かるので、3.の開始時刻以降のものを一覧にしてから消す（テーブルは `purgeRequested=true` でR2のファイルも消す）。
+- **後片付けは自分で行う**。テストは成功しても作ったものをすべては消さない（`clone` は複製先や元を残し、`recovery` にはnamespaceの後片付けがない）。namespaceの名前は `d_<UUIDv7>` で、名前から作った時刻が分かるので、3.の開始時刻以降のものを一覧にしてから消す。Basin Catalog は `purgeRequested=true` でもR2のファイルを消さないので、スクリプトが、残るテーブルのないディレクトリ（`__r2_data_catalog/<namespaceのUUID>/`）のファイルを Cloudflare の API で消す（CLONE の複製先が共有するファイルは残る）。
 
   ```bash
   scripts/catalog-cleanup.py --since "$started"         # 一覧だけ（何も消さない）。名前と数を記録する
   scripts/catalog-cleanup.py --since "$started" --yes   # 消す
   scripts/catalog-cleanup.py --since "$started"         # 0件になったことを確かめる
+  scripts/catalog-cleanup.py --orphans                  # どのテーブルにも使われていないファイルが残っていないか
   ```
 
   バケットとカタログは06b・06cでも使うので残す。
