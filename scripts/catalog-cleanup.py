@@ -16,8 +16,10 @@ Basin Catalog（`catalog.cloudflarestorage.com`）は、`purgeRequested=true` �
 
 消す単位は、テーブルの場所の親（`__r2_data_catalog/<namespaceのUUID>/`、以下「ディレクトリ」）。CLONE の複製先は
 元のテーブルの隣（同じディレクトリ）に場所を持ち、元のテーブルのデータファイルを共有する（`crates/engine/src/clone.rs`）。
+AddFiles の方式の複製先は、自分の namespace の場所を持ち、マニフェストで元のテーブルのデータファイルを指す。
 テーブルの場所だけを見ると、元のテーブルを消した後に、複製先が使うファイルを消してしまう。そこで、カタログに残る
-どのテーブルの場所も入っていないディレクトリだけを消す。
+テーブルの場所と、そのメタデータ・すべてのスナップショットのマニフェストリスト・マニフェストが指すファイルの
+ディレクトリを「使われている」とし、それ以外のディレクトリだけを消す。読めない参照があれば消さずに止める。
 
 - `--since … --yes`: テーブルとnamespaceを消した後、消したテーブルのディレクトリのうち、残るテーブルがないものを消す。
 - `--orphans`: `__r2_data_catalog/` の下で、残るテーブルがないディレクトリを探す（以前に消したテーブルの残り）。一覧を
@@ -40,12 +42,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 NAME = re.compile(r"^d_([0-9a-f]{32})$")
 BASIN_HOST = "catalog.cloudflarestorage.com"
 CATALOG_PREFIX = "__r2_data_catalog/"
 ORPHAN_MARGIN = dt.timedelta(minutes=10)
+DIR_REF = re.compile(rb"__r2_data_catalog/([0-9A-Za-z._-]+)/")
 
 
 def request(method: str, url: str) -> dict:
@@ -97,6 +101,104 @@ def created_at(namespace: str) -> dt.datetime | None:
         return None
 
 
+def _varint(buf: bytes, i: int) -> tuple[int, int]:
+    n = shift = 0
+    while True:
+        b = buf[i]
+        i += 1
+        n |= (b & 0x7F) << shift
+        shift += 7
+        if b < 0x80:
+            return n, i
+
+
+def _zigzag(buf: bytes, i: int) -> tuple[int, int]:
+    n, i = _varint(buf, i)
+    return (n >> 1) ^ -(n & 1), i
+
+
+def snappy_decompress(buf: bytes) -> bytes:
+    """Snappy の生の形式（フレームなし）を戻す。Avro の `snappy` の各ブロックは、これに CRC32 の4バイトが続く。"""
+    size, i = _varint(buf, 0)
+    out = bytearray()
+    while i < len(buf):
+        tag = buf[i]
+        i += 1
+        kind = tag & 3
+        if kind == 0:
+            n = tag >> 2
+            if n >= 60:
+                extra = n - 59
+                n = int.from_bytes(buf[i:i + extra], "little")
+                i += extra
+            n += 1
+            out += buf[i:i + n]
+            i += n
+            continue
+        if kind == 1:
+            n = 4 + ((tag >> 2) & 7)
+            off = ((tag >> 5) << 8) | buf[i]
+            i += 1
+        elif kind == 2:
+            n = (tag >> 2) + 1
+            off = int.from_bytes(buf[i:i + 2], "little")
+            i += 2
+        else:
+            n = (tag >> 2) + 1
+            off = int.from_bytes(buf[i:i + 4], "little")
+            i += 4
+        if off == 0 or off > len(out):
+            raise ValueError("bad snappy offset")
+        for _ in range(n):  # 重なる複写があるので1バイトずつ
+            out.append(out[-off])
+    if len(out) != size:
+        raise ValueError("bad snappy length")
+    return bytes(out)
+
+
+def avro_blocks(data: bytes) -> bytes:
+    """Avro のオブジェクトコンテナのファイルのデータブロックを、伸長してつなげて返す（中身の文字列を探すため）。"""
+    if data[:4] != b"Obj\x01":
+        raise ValueError("not an Avro file")
+    i = 4
+    meta: dict[str, bytes] = {}
+    while True:
+        count, i = _zigzag(data, i)
+        if count == 0:
+            break
+        if count < 0:
+            _, i = _zigzag(data, i)
+            count = -count
+        for _ in range(count):
+            klen, i = _zigzag(data, i)
+            key = data[i:i + klen].decode()
+            i += klen
+            vlen, i = _zigzag(data, i)
+            meta[key] = data[i:i + vlen]
+            i += vlen
+    codec = meta.get("avro.codec", b"null").decode()
+    sync = data[i:i + 16]
+    i += 16
+    out = bytearray()
+    while i < len(data):
+        _, i = _zigzag(data, i)
+        size, i = _zigzag(data, i)
+        block = data[i:i + size]
+        i += size
+        if data[i:i + 16] != sync:
+            raise ValueError("bad Avro sync marker")
+        i += 16
+        if codec == "null":
+            out += block
+        elif codec == "deflate":
+            out += zlib.decompress(block, -15)
+        elif codec == "snappy":
+            out += snappy_decompress(block[:-4])
+        else:
+            raise ValueError(f"unsupported Avro codec {codec}")
+    return bytes(out)
+
+
 class R2:
     """Basin Catalog のバケットのオブジェクトを、Cloudflare の API で一覧し、消す。"""
 
@@ -133,6 +235,28 @@ class R2:
             if not info.get("is_truncated") or not cursor:
                 return objs
 
+    def get(self, key: str) -> bytes:
+        req = urllib.request.Request(
+            f"{self.base}/{urllib.parse.quote(key, safe='')}",
+            headers={"User-Agent": "shirokumalh-catalog-cleanup/0",
+                     "Authorization": f"Bearer {os.environ.get('SHIROKUMA_CATALOG_TOKEN', '')}"},
+        )
+        for attempt in range(8):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as e:
+                if (e.code == 429 or e.code >= 500) and attempt < 7:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise SystemExit(f"GET {key}: HTTP {e.code}; cannot read a table's references, not deleting files")
+        raise SystemExit(f"GET {key}: still rate limited")
+
+    def keys_in(self, data: bytes, suffix: bytes) -> list[str]:
+        """`data` の中の、このバケットの `s3://<bucket>/…<suffix>` を、キーにして返す。"""
+        pat = re.compile(rb"s3a?://" + re.escape(self.bucket.encode()) + rb"/([!-~]+?" + re.escape(suffix) + rb")")
+        return sorted({m.group(1).decode() for m in pat.finditer(data)})
+
     def delete(self, keys: list[str]) -> None:
         def one(k: str) -> None:
             request("DELETE", f"{self.base}/{urllib.parse.quote(k, safe='')}")
@@ -149,17 +273,53 @@ def table_location(root: str, ns: str, t: str) -> str | None:
     return (request("GET", f"{root}/namespaces/{ns}/tables/{t}").get("metadata") or {}).get("location")
 
 
+def referenced_directories(r2: R2, metadata: dict, seen: set[str]) -> set[str]:
+    """テーブルのメタデータと、すべてのスナップショットのマニフェストリスト・マニフェストが指すディレクトリ。
+    AddFiles の複製先は、元のテーブルのデータファイルをマニフェストで指す。`seen` は読んだマニフェスト（重複を避ける）。"""
+    text = json.dumps(metadata).encode()
+    dirs = {m.group(1).decode() for m in DIR_REF.finditer(text)}
+    for snap in metadata.get("snapshots") or []:
+        ml = snap.get("manifest-list")
+        if not ml:
+            raise SystemExit(f"snapshot {snap.get('snapshot-id')} has no manifest list; not deleting files")
+        lists = r2.keys_in(ml.encode(), b".avro")
+        if len(lists) != 1:
+            raise SystemExit(f"manifest list {ml!r} is outside this bucket; not deleting files")
+        if lists[0] in seen:
+            continue
+        seen.add(lists[0])
+        try:
+            listed = avro_blocks(r2.get(lists[0]))
+        except ValueError as e:
+            raise SystemExit(f"cannot read manifest list {lists[0]}: {e}; not deleting files")
+        dirs |= {m.group(1).decode() for m in DIR_REF.finditer(listed)}
+        for manifest in r2.keys_in(listed, b".avro"):
+            if manifest in seen:
+                continue
+            seen.add(manifest)
+            try:
+                body = avro_blocks(r2.get(manifest))
+            except ValueError as e:
+                raise SystemExit(f"cannot read manifest {manifest}: {e}; not deleting files")
+            dirs |= {m.group(1).decode() for m in DIR_REF.finditer(body)}
+    return {f"{CATALOG_PREFIX}{d}/" for d in dirs}
+
+
 def live_directories(root: str, r2: R2) -> set[str]:
-    """カタログに残るすべてのテーブルのディレクトリ。分からないテーブルがあれば止める（消しすぎないため）。"""
+    """カタログに残るすべてのテーブルが使うディレクトリ（場所と、マニフェストが指すファイル）。
+    分からないテーブルがあれば止める（消しすぎないため）。"""
     live: set[str] = set()
+    seen: set[str] = set()
     for ns in paged(f"{root}/namespaces", "namespaces"):
         name = urllib.parse.quote("\x1f".join(ns), safe="")
         for t in paged(f"{root}/namespaces/{name}/tables", "identifiers"):
-            loc = table_location(root, name, urllib.parse.quote(t["name"], safe=""))
+            metadata = request("GET", f"{root}/namespaces/{name}/tables/{urllib.parse.quote(t['name'], safe='')}").get("metadata") or {}
+            loc = metadata.get("location")
             d = r2.directory(loc) if loc else None
             if d is None:
                 raise SystemExit(f"table {'.'.join(ns)}.{t['name']} has location {loc!r} outside {CATALOG_PREFIX}; not deleting files")
             live.add(d)
+            live |= referenced_directories(r2, metadata, seen)
     return live
 
 
