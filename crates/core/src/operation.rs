@@ -12,7 +12,9 @@
 //!   子要求の追加と送信の取得が世代の比較で失敗するので、引き継いだ後に何も送れない。
 //! - **決着**（§3.6.4）: 証跡が見えれば確定。元の要求への直接の応答で、カタログが要求を拒んだと分かれば不成立。
 //!   それ以外（応答の喪失、タイムアウト、5xx）は結果不明のまま維持する。冪等キーの再送による自動の決着は、
-//!   カタログごとに計画05bで決める（ここでは使わない）。
+//!   カタログごとの設定（[`CatalogRecovery`]。計画05b）が許す場合だけ、期限内に同じキーで送り直す
+//!   （[`Ledger::resend_key`]）。再送の成功は証跡を確かめてから確定にし、不成立は立証できる応答だけ
+//!   （[`classify_resend`]、[`Ledger::record_resend_failure`]）。
 //! - **公開**（§3.6.4、§3.6.5）: 列の変更とテーブルの作成は、物理的な確定の後に、公開済みの版の組を進めて
 //!   公開する。公開と、操作の確定の記録は、同じ変更で行う。
 //! - **保持**（§3.6.7）: 受け付ける最古の時刻を永続化し、過去へ戻さない。
@@ -47,6 +49,103 @@ impl Default for LedgerConfig {
             dedup_days: 30,
             clock_skew_millis: 5 * 60 * 1000,
         }
+    }
+}
+
+/// 子要求を送るカタログのエンドポイント（不成立を立証できる応答の一覧は、エンドポイントごとに持つ。§3.6.4の3）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Endpoint {
+    /// テーブルのコミット（`POST .../namespaces/{ns}/tables/{table}`）。DMLと列の変更。
+    CommitTable,
+}
+
+/// 再送の応答のうち、元のキーに結び付いた終端の失敗だと立証できるもの（§3.6.4の3）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProvenFailure {
+    pub endpoint: Endpoint,
+    pub status: u16,
+    /// Iceberg RESTの `error.type`。
+    pub error_type: String,
+}
+
+/// カタログごとの自動の決着の設定（計画05b。§3.6.2、§3.6.4）。実機の試験で確かめてから書く。
+///
+/// 既定（[`CatalogRecovery::default`]）は、冪等キーで送り直さず、立証できる応答もない（結果不明のまま止める）。
+/// 知らないカタログはこの既定で扱う。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CatalogRecovery {
+    /// 冪等キーの期限内に、台帳の不変の要求本文を同じキーで送り直してよいか。カタログが冪等キーの有効期間を
+    /// 広告し、同じキーの2回目以降を実行しないことを実機で確かめた場合だけ真にする。
+    pub resend_with_key: bool,
+    /// 期限の手前で送り直しをやめる余裕（秒）。期限の直前に送った再送が、カタログに着く前に期限を過ぎると、
+    /// 新しい要求として実行され得るため。
+    pub resend_margin_seconds: i64,
+    /// 不成立を立証できる再送の応答。初期値は空（§3.6.4の3）。
+    pub proven_failures: Vec<ProvenFailure>,
+}
+
+impl Default for CatalogRecovery {
+    fn default() -> Self {
+        CatalogRecovery {
+            resend_with_key: false,
+            resend_margin_seconds: 120,
+            proven_failures: Vec::new(),
+        }
+    }
+}
+
+impl CatalogRecovery {
+    /// Lakekeeper v0.15.1（2026-12-02に `tools/idempotency/probe.py` で採取。`docs/measurements/05b-catalog-recovery.md`）。
+    ///
+    /// - 同じキーの2回目以降は実行せず、最初の成功の応答（その時点の新しい状態）を返す。キーはテーブルや本文に
+    ///   結び付かない（別のテーブル・別の本文でも、使ったキーには200を返し、何もしない）。
+    /// - 処理中は `409 RequestInProgress`。終端の失敗は保存しない（要件の不一致の409の後に要件が満たされると、
+    ///   同じキーの再送が成功する）。そのため、立証できる応答はない。
+    pub fn lakekeeper_v0_15() -> CatalogRecovery {
+        CatalogRecovery {
+            resend_with_key: true,
+            ..CatalogRecovery::default()
+        }
+    }
+
+    /// Basin Catalog（2026-12-02に採取）。冪等キーの有効期間を広告せず、`Idempotency-Key` を無視する
+    /// （同じキーの再送も毎回コミットし、不正なキーも受け付ける）。送り直さない。
+    pub fn basin_catalog() -> CatalogRecovery {
+        CatalogRecovery::default()
+    }
+}
+
+/// 再送の応答の判定（§3.6.4の2・3）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResendVerdict {
+    /// 成功の応答。確定とするのは、証跡を確かめた後（版は証跡から決める。§3.6.3）。
+    Succeeded,
+    /// 元のキーに結び付いた終端の失敗だと立証できた。
+    Failed,
+    /// 立証できない（処理中、認証・認可のエラー、過負荷、出所を特定できない4xx、5xx、タイムアウト）。
+    Unknown,
+}
+
+/// 再送の応答を、カタログの設定で判定する。`status` が `None` なら、応答を受けられなかった（送信の失敗）。
+pub fn classify_resend(
+    recovery: &CatalogRecovery,
+    endpoint: Endpoint,
+    status: Option<u16>,
+    error_type: Option<&str>,
+) -> ResendVerdict {
+    let Some(status) = status else {
+        return ResendVerdict::Unknown;
+    };
+    if (200..300).contains(&status) {
+        return ResendVerdict::Succeeded;
+    }
+    let proven = recovery.proven_failures.iter().any(|p| {
+        p.endpoint == endpoint && p.status == status && Some(p.error_type.as_str()) == error_type
+    });
+    if proven {
+        ResendVerdict::Failed
+    } else {
+        ResendVerdict::Unknown
     }
 }
 
@@ -164,6 +263,9 @@ pub struct Child {
     pub key_expires_at: Option<Timestamp>,
     pub state: ChildState,
     pub committed: Option<CommittedVersion>,
+    /// 冪等キーで送り直したか（送り直す前に永続化する）。送り直した後は、元の要求への直接の拒否を不成立の
+    /// 証拠にしない（再送が先にコミットし、元の要求がその競合で拒まれ得るため）。
+    pub resent: bool,
     /// 確定した対象のテーブルから、この子要求の証跡を消し終えたか（§3.6.3の掃除。複数のテーブルを作る操作で、
     /// テーブルごとに記録する）。
     pub evidence_cleaned: bool,
@@ -306,6 +408,8 @@ pub struct Ledger {
     operations: BTreeMap<OperationId, Operation>,
     published: BTreeMap<String, PublishedVersion>,
     reclaim: Vec<ReclaimItem>,
+    /// カタログの名前ごとの自動の決着の設定（なければ [`CatalogRecovery::default`]）。
+    recovery: BTreeMap<String, CatalogRecovery>,
 }
 
 fn invalid_state(message: impl Into<String>) -> Error {
@@ -324,11 +428,72 @@ impl Ledger {
             operations: BTreeMap::new(),
             published: BTreeMap::new(),
             reclaim: Vec::new(),
+            recovery: BTreeMap::new(),
         }
     }
 
     pub fn config(&self) -> LedgerConfig {
         self.config
+    }
+
+    /// カタログの自動の決着の設定を書く（計画05b。実機の試験で確かめた値）。
+    pub fn set_catalog_recovery(&mut self, catalog: impl Into<String>, recovery: CatalogRecovery) {
+        self.recovery.insert(catalog.into(), recovery);
+    }
+
+    /// カタログの自動の決着の設定。書いていなければ既定（送り直さない）。
+    pub fn catalog_recovery(&self, catalog: &str) -> CatalogRecovery {
+        self.recovery.get(catalog).cloned().unwrap_or_default()
+    }
+
+    /// 子要求を冪等キーで送り直してよければ、そのキーを返す（§3.6.2、§3.6.4の2）。条件: 操作が決着しておらず、
+    /// 子要求が送信した可能性あり・結果不明で、要求本文とキーがあり、カタログの設定が送り直しを許し、
+    /// 期限まで余裕があること。期限を過ぎた子要求は、新しいキーでも送り直さない。
+    pub fn resend_key(&self, id: OperationId, child: u32, now: Timestamp) -> Option<String> {
+        let op = self.operations.get(&id)?;
+        if !matches!(op.state, OperationState::Running | OperationState::Unknown) {
+            return None;
+        }
+        let c = op.child(child)?;
+        if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) || c.body.is_none() {
+            return None;
+        }
+        let recovery = self.catalog_recovery(&c.catalog);
+        if !recovery.resend_with_key {
+            return None;
+        }
+        let expires = c.key_expires_at?;
+        let latest = millis(expires).saturating_sub(recovery.resend_margin_seconds * 1000);
+        if millis(now) >= latest {
+            return None;
+        }
+        c.idempotency_key.clone()
+    }
+
+    /// 再送の応答で、元のキーに結び付いた終端の失敗だと立証できた子要求を不成立にする（§3.6.4の3）。
+    /// 判定は [`classify_resend`] で行い、立証できた場合だけ呼ぶ。
+    pub fn record_resend_failure(
+        &mut self,
+        id: OperationId,
+        child: u32,
+        now: Timestamp,
+    ) -> Result<OperationState> {
+        {
+            let op = self.op_mut(id)?;
+            if op.state.is_decided() {
+                return Err(invalid_state("The operation is already decided."));
+            }
+            let c = op.child_mut(child)?;
+            if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
+                return Err(invalid_state("The child request is not in flight."));
+            }
+            c.state = ChildState::Failed;
+            if op.state == OperationState::Unknown {
+                op.state = OperationState::Running;
+            }
+            op.updated_at = now;
+        }
+        self.settle(id, now)
     }
 
     /// 設定を変える。重複防止の期間を延ばしても、受け付ける最古の時刻は戻さない（§3.6.7）。
@@ -550,6 +715,7 @@ impl Ledger {
             idempotency_key: spec.idempotency_key,
             first_sent_at: None,
             key_expires_at: None,
+            resent: false,
             state: ChildState::Unsent,
             committed: None,
             evidence_cleaned: false,
@@ -656,13 +822,14 @@ impl Ledger {
 
     /// 元の要求への直接の応答で、カタログが要求を拒んだ（要件の不一致など）。同じ世代の担当が、
     /// 自分で送った要求の応答を受けた場合だけ使える。再送の応答や、出所を特定できない応答には使わない。
+    /// 不成立にしたら `true`。冪等キーで送り直した後なら、結果不明にして `false` を返す。
     pub fn record_rejected(
         &mut self,
         id: OperationId,
         epoch: u32,
         child: u32,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let op = self.op_epoch_mut(id, epoch)?;
         if op.state.is_decided() {
             return Err(invalid_state("The operation is already decided."));
@@ -673,7 +840,32 @@ impl Ledger {
         if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
             return Err(invalid_state("The child request is not in flight."));
         }
+        if c.resent {
+            // 冪等キーで送り直した後は、元の要求が再送との競合で拒まれ得る（再送がコミットした）。拒否を不成立の
+            // 証拠にせず、結果不明にする（証跡で決着させる）。
+            if c.state == ChildState::MaybeSent {
+                c.state = ChildState::Unknown;
+            }
+            op.updated_at = now;
+            return Ok(false);
+        }
         c.state = ChildState::Failed;
+        op.updated_at = now;
+        Ok(true)
+    }
+
+    /// 冪等キーで送り直すことを、送る**前に**記録する（§3.6.4の2）。決着していない操作の、送信した可能性あり・
+    /// 結果不明の子要求だけ。記録の後は、元の要求への直接の拒否を不成立の証拠にしない（[`Ledger::record_rejected`]）。
+    pub fn begin_resend(&mut self, id: OperationId, child: u32, now: Timestamp) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if op.state.is_decided() {
+            return Err(invalid_state("The operation is already decided."));
+        }
+        let c = op.child_mut(child)?;
+        if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) {
+            return Err(invalid_state("The child request is not in flight."));
+        }
+        c.resent = true;
         op.updated_at = now;
         Ok(())
     }

@@ -31,3 +31,5 @@ bytes = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+# 計画05bの試験で、カタログとの間に置く代理（要求を止める・応答を落とす・応答を差し替える）。
+axum = "0.8"

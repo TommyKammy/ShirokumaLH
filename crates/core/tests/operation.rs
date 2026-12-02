@@ -10,9 +10,10 @@ use shirokuma_core::error::ErrorCode;
 use shirokuma_core::id::{OperationId, Timestamp};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::operation::{
-    Begun, ChildSpec, ChildState, ChildTarget, CommittedVersion, CreatePublication, Ledger,
-    LedgerConfig, OperationKind, OperationRequest, OperationState, PublishedColumn,
-    PublishedVersion, ReclaimItem, encode_terminal_record, operation_id_millis, request_hash,
+    Begun, CatalogRecovery, ChildSpec, ChildState, ChildTarget, CommittedVersion,
+    CreatePublication, Endpoint, Ledger, LedgerConfig, OperationKind, OperationRequest,
+    OperationState, ProvenFailure, PublishedColumn, PublishedVersion, ReclaimItem, ResendVerdict,
+    classify_resend, encode_terminal_record, operation_id_millis, request_hash,
 };
 use shirokuma_core::privilege::Privilege;
 
@@ -320,6 +321,178 @@ fn the_key_expiry_is_fixed_at_the_first_send() {
     let child = l.operation(id).unwrap().child(c).unwrap().clone();
     assert_eq!(child.first_sent_at, Some(now));
     assert_eq!(child.key_expires_at, Some(now.plus_seconds(1800)));
+}
+
+/// 送信した可能性ありの子要求を1つ持つ操作（冪等キーの有効期間 1800秒）。
+fn in_flight(l: &mut Ledger, id: OperationId, now: Timestamp) -> u32 {
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::Data, Some("t1")), now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let c = l.add_child(id, epoch, spec("t1"), None, None, now).unwrap();
+    l.claim_send(id, epoch, c, Some(1800), now).unwrap();
+    c
+}
+
+#[test]
+fn a_child_is_resent_with_its_key_only_inside_the_lifetime_and_only_when_the_catalog_allows_it() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let c = in_flight(&mut l, id, now);
+    // 設定を書いていないカタログは送り直さない（既定）。
+    assert_eq!(l.resend_key(id, c, now), None);
+    l.set_catalog_recovery("lakekeeper", CatalogRecovery::lakekeeper_v0_15());
+    assert_eq!(l.resend_key(id, c, now).as_deref(), Some("k"));
+    // 結果不明になった後も、期限内なら送り直せる。
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
+    assert_eq!(l.resend_key(id, c, now).as_deref(), Some("k"));
+    // 期限（1800秒）の120秒手前で、送り直しをやめる。期限を過ぎても、新しいキーでは送らない。
+    let edge = now.plus_seconds(1800 - 120);
+    assert_eq!(
+        l.resend_key(id, c, Timestamp(edge.0 - 1000)).as_deref(),
+        Some("k")
+    );
+    assert_eq!(l.resend_key(id, c, edge), None);
+    assert_eq!(l.resend_key(id, c, now.plus_seconds(1801)), None);
+    // Basin Catalog は送り直さない。
+    l.set_catalog_recovery("lakekeeper", CatalogRecovery::basin_catalog());
+    assert_eq!(l.resend_key(id, c, now), None);
+}
+
+#[test]
+fn a_child_without_a_key_or_already_settled_is_not_resent() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    l.set_catalog_recovery("lakekeeper", CatalogRecovery::lakekeeper_v0_15());
+    let now = at_ms(T0_MS);
+    // キーのない子要求（カタログが有効期間を広告していない）。
+    let id = v7(T0_MS, 1);
+    let Begun::New { epoch } = l
+        .begin(req(id, OperationKind::Data, Some("t1")), now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut s = spec("t1");
+    s.idempotency_key = None;
+    let c = l.add_child(id, epoch, s, None, None, now).unwrap();
+    l.claim_send(id, epoch, c, Some(1800), now).unwrap();
+    assert_eq!(l.resend_key(id, c, now), None);
+    // 確定した子要求は送り直さない。
+    let id2 = v7(T0_MS, 2);
+    let c2 = in_flight(&mut l, id2, now);
+    l.record_committed(id2, c2, version("t1", 7), now).unwrap();
+    assert_eq!(l.resend_key(id2, c2, now), None);
+}
+
+#[test]
+fn resend_responses_are_failures_only_when_listed_as_proven() {
+    let lk = CatalogRecovery::lakekeeper_v0_15();
+    let commit = Endpoint::CommitTable;
+    assert_eq!(
+        classify_resend(&lk, commit, Some(200), None),
+        ResendVerdict::Succeeded
+    );
+    assert_eq!(
+        classify_resend(&lk, commit, Some(204), None),
+        ResendVerdict::Succeeded
+    );
+    // 一覧が空なので、どの失敗も立証できない（処理中、要件の不一致、認可、過負荷、5xx、応答なし）。
+    for (status, ty) in [
+        (409, Some("RequestInProgress")),
+        (409, Some("CatalogCommitConflicts")),
+        (409, Some("CommitFailedException")),
+        (403, Some("ForbiddenException")),
+        (401, None),
+        (404, Some("NoSuchTableException")),
+        (429, None),
+        (500, None),
+        (503, None),
+    ] {
+        assert_eq!(
+            classify_resend(&lk, commit, Some(status), ty),
+            ResendVerdict::Unknown,
+            "{status}"
+        );
+    }
+    assert_eq!(
+        classify_resend(&lk, commit, None, None),
+        ResendVerdict::Unknown
+    );
+    // 一覧に書いた応答だけが、状態コードと種類の両方で一致したときに不成立になる。
+    let mut proven = CatalogRecovery::lakekeeper_v0_15();
+    proven.proven_failures.push(ProvenFailure {
+        endpoint: Endpoint::CommitTable,
+        status: 422,
+        error_type: "IdempotencyKeyFailed".into(),
+    });
+    assert_eq!(
+        classify_resend(&proven, commit, Some(422), Some("IdempotencyKeyFailed")),
+        ResendVerdict::Failed
+    );
+    assert_eq!(
+        classify_resend(&proven, commit, Some(422), Some("Other")),
+        ResendVerdict::Unknown
+    );
+    assert_eq!(
+        classify_resend(&proven, commit, Some(409), Some("IdempotencyKeyFailed")),
+        ResendVerdict::Unknown
+    );
+}
+
+#[test]
+fn a_direct_rejection_after_a_resend_began_is_not_a_failure() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let c = in_flight(&mut l, id, now);
+    let epoch = l.operation(id).unwrap().epoch;
+    l.begin_resend(id, c, now).unwrap();
+    // 元の要求が再送との競合で拒まれても、結果不明のまま（回収に渡さない）。
+    assert!(!l.record_rejected(id, epoch, c, now).unwrap());
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
+    assert!(l.reclaim_items().is_empty());
+    // 証跡で確定できる。
+    assert_eq!(
+        l.resolve_with_evidence(id, c, version("t1", 7), now)
+            .unwrap(),
+        OperationState::Committed
+    );
+    // 送り直していない子要求への直接の拒否は、これまでどおり不成立。
+    let id2 = v7(T0_MS, 2);
+    let c2 = in_flight(&mut l, id2, now);
+    let epoch2 = l.operation(id2).unwrap().epoch;
+    assert!(l.record_rejected(id2, epoch2, c2, now).unwrap());
+    assert_eq!(l.settle(id2, now).unwrap(), OperationState::Failed);
+    // 決着した操作では、送り直しを始められない。
+    assert_eq!(
+        l.begin_resend(id2, c2, now).unwrap_err().code,
+        ErrorCode::InvalidState
+    );
+}
+
+#[test]
+fn a_proven_resend_failure_fails_the_operation_and_hands_files_to_reclamation() {
+    let mut l = Ledger::new(LedgerConfig::default());
+    let now = at_ms(T0_MS);
+    let id = v7(T0_MS, 1);
+    let c = in_flight(&mut l, id, now);
+    assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
+    assert_eq!(
+        l.record_resend_failure(id, c, now).unwrap(),
+        OperationState::Failed
+    );
+    assert_eq!(
+        l.operation(id).unwrap().children[0].state,
+        ChildState::Failed
+    );
+    // 決着した後は使えない。
+    assert_eq!(
+        l.record_resend_failure(id, c, now).unwrap_err().code,
+        ErrorCode::InvalidState
+    );
 }
 
 #[test]

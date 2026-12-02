@@ -4433,6 +4433,7 @@ name = "shirokuma-engine"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "datafusion",
  "futures",

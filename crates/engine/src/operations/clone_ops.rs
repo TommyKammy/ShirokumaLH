@@ -277,7 +277,7 @@ impl Coordinator {
                         })?,
                         None => self
                             .store
-                            .update(|l| l.record_rejected(id, epoch, child, now))?,
+                            .update(|l| l.record_rejected(id, epoch, child, now).map(|_| ()))?,
                     }
                 }
                 Err(e) if is_injected_stop(&e) => return Err(e),
