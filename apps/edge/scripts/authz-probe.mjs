@@ -89,14 +89,16 @@ async function timed(body, tok = token) {
   return (await timedPost("/v1/dev/authz-probe", body, tok))[0];
 }
 
-// 配置とコールド: 新しいウェアハウスのDOは、最初の照合でDOの作成・core.wasmのインスタンス化・写しの作成を払う。
+// コールド: 新しいウェアハウスのDOは、最初の照合でDOの作成・core.wasmのインスタンス化・写しの作成を払う。
+// 配置の問い合わせもこのDOに触れるので、その前に測る。
+const gateFirstProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
+const gateSecondProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
+// 配置（実際の場所）。
 const [placementFirstMs, placement] = await timedPost("/v1/dev/placement", { warehouse }, token).catch((e) => [
   null,
   { error: String(e) },
 ]);
 const [placementSecondMs] = await timedPost("/v1/dev/placement", { warehouse }, token).catch(() => [null]);
-const gateFirstProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
-const gateSecondProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
 
 // 並行の負荷: 別のセッションから、制御プレーンの文と経路(2)の照合を流し続ける。
 let stop = false;
