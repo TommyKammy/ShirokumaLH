@@ -28,9 +28,12 @@ where = lambda k: (p.get(k) or {}).get("colo")
 print(f"  placement: request={p.get('request_colo')} edge={where('edge')} account={where('account')} gate={where('gate')}"
       f"  cold: gate_first={r['cold_ms']['gate_first_probe']}ms second={r['cold_ms']['gate_second_probe']}ms")
 for x in r["results"]:
-    a = x["added_ms"]
-    print(f"  path {x['path']}: added p50={a['p50']} p95={a['p95']} p99={a['p99']} ms"
-          f"  (with p50={x['with_ms']['p50']}, without p50={x['without_ms']['p50']}, {x['seconds']}s)")
+    sv = x.get("server") or {}
+    a = sv.get("added_ms") or {}
+    c = x["added_ms"]
+    print(f"  path {x['path']}: server added p50={a.get('p50')} p95={a.get('p95')} p99={a.get('p99')} ms"
+          f" (with p50={(sv.get('with_ms') or {}).get('p50')}, without p50={(sv.get('without_ms') or {}).get('p50')})"
+          f" | client added p50={c['p50']} p95={c['p95']} ({x['seconds']}s)")
 print(f"  load: {r['load']} ({r['load_stats']['requests']} requests, {r['load_stats']['errors']} errors)")
 EOF
 }

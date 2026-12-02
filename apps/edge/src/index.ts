@@ -42,7 +42,12 @@ export default createApp<Env>((env) => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ warehouse: name, session, sql, ...options }),
       }),
-    auth: authOf(env),
+    // 使う要求で初めて作る。Better Authは作った時点で初期化の非同期処理を始めるので、使わない要求（/v1/sql など）で
+    // 作ると、その要求が先に終わった後に別の要求がその処理を待って失敗する（Workersは、要求をまたいだプロミスの
+    // 決着を許さない。2026-12-02、計画07の並行負荷で起きた）。
+    get auth() {
+      return authOf(env);
+    },
     resource: mcpResource(env.PUBLIC_URL ?? "http://localhost:8799"),
     allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
     placement: async (warehouse) => ({
