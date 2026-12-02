@@ -4,12 +4,24 @@
 // 対の中の順番は毎回ランダムにする（先に送る側の有利・不利を打ち消す）。
 //
 //   node scripts/authz-probe.mjs <base-url> [--pairs 1000] [--warmup 100] [--path 1|2|both] [--sql "SELECT 1"]
+//        [--load N] [--label TEXT] [--out FILE]
 //
-// エッジは ALLOW_DEV_SESSIONS=1（wrangler dev --env dev）で動かす。経路(2)の文の対象は `--setup` の文で作る。
+// - エッジは ALLOW_DEV_SESSIONS=1（ローカルは wrangler dev --env dev、本番は scripts/deploy-measure.sh）で動かす。
+// - `--load N`: 測っている間、N本の並行の要求（`SHOW DATABASES` と経路(2)の照合）を別のセッションから流し続ける
+//   （「通常の並行負荷」）。
+// - 測る前に `POST /v1/dev/placement` でエッジ・Account DO・ウェアハウスのDOの実際の場所（colo）を記録し、
+//   新しいウェアハウスのDOの最初の照合（DOの作成とcore.wasmのインスタンス化を含む）の時間を記録する。
+// - Cloudflare Accessの後ろでは、`SHIROKUMA_ACCESS_TOKEN` か `cloudflared access token -app=<base-url>` の
+//   トークンを `cf-access-token` で送る（トークンは表示しない）。
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+
 const args = process.argv.slice(2);
 const base = args[0];
 if (base === undefined || base.startsWith("--")) {
-  console.error("usage: authz-probe.mjs <base-url> [--pairs N] [--warmup N] [--path 1|2|both] [--sql SQL]");
+  console.error(
+    "usage: authz-probe.mjs <base-url> [--pairs N] [--warmup N] [--path 1|2|both] [--sql SQL] [--load N] [--label TEXT] [--out FILE]",
+  );
   process.exit(2);
 }
 const opt = (name, def) => {
@@ -21,17 +33,41 @@ const warmup = Number(opt("warmup", "100"));
 const which = opt("path", "both");
 const path2Sql = opt("sql", "SELECT 1");
 const path1Sql = opt("show", "SHOW DATABASES");
+const load = Number(opt("load", "0"));
+const label = opt("label", "");
+const out = opt("out", undefined);
+
+function accessToken() {
+  if (process.env.SHIROKUMA_ACCESS_TOKEN) return process.env.SHIROKUMA_ACCESS_TOKEN;
+  if (base.startsWith("http://127.0.0.1") || base.startsWith("http://localhost")) return undefined;
+  try {
+    const t = execFileSync("cloudflared", ["access", "token", `-app=${base}`], {
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString()
+      .trim();
+    return t === "" ? undefined : t;
+  } catch {
+    return undefined;
+  }
+}
+const access = accessToken();
 
 async function post(path, body, token) {
   const headers = { "content-type": "application/json" };
   if (token !== undefined) headers.authorization = `Bearer ${token}`;
-  const res = await fetch(new URL(path, base), { method: "POST", headers, body: JSON.stringify(body) });
+  if (access !== undefined) headers["cf-access-token"] = access;
+  const res = await fetch(new URL(path, base), { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" });
   const text = await res.text();
-  if (!res.ok) throw new Error(`${path} ${res.status}: ${text}`);
+  if (!res.ok) throw new Error(`${path} ${res.status}: ${text.slice(0, 300)}`);
   return JSON.parse(text);
 }
 
-const { token } = await post("/v1/sessions", { user: opt("user", "ADMIN") });
+async function session() {
+  return (await post("/v1/sessions", { user: opt("user", "ADMIN") })).token;
+}
+
+const token = await session();
 const warehouse = opt("warehouse", `BENCH_${Date.now()}`);
 for (const sql of ["USE ROLE ACCOUNTADMIN", `CREATE WAREHOUSE IF NOT EXISTS ${warehouse}`, `USE WAREHOUSE ${warehouse}`]) {
   await post("/v1/sql", { sql }, token);
@@ -43,11 +79,43 @@ function percentile(sorted, p) {
   return sorted[i];
 }
 
-async function timed(body) {
+async function timedPost(path, body, tok) {
   const t0 = performance.now();
-  await post("/v1/dev/authz-probe", body, token);
-  return performance.now() - t0;
+  const r = await post(path, body, tok);
+  return [performance.now() - t0, r];
 }
+
+async function timed(body, tok = token) {
+  return (await timedPost("/v1/dev/authz-probe", body, tok))[0];
+}
+
+// 配置とコールド: 新しいウェアハウスのDOは、最初の照合でDOの作成・core.wasmのインスタンス化・写しの作成を払う。
+const [placementFirstMs, placement] = await timedPost("/v1/dev/placement", { warehouse }, token).catch((e) => [
+  null,
+  { error: String(e) },
+]);
+const [placementSecondMs] = await timedPost("/v1/dev/placement", { warehouse }, token).catch(() => [null]);
+const gateFirstProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
+const gateSecondProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
+
+// 並行の負荷: 別のセッションから、制御プレーンの文と経路(2)の照合を流し続ける。
+let stop = false;
+const loadStats = { requests: 0, errors: 0 };
+async function loadLoop(i) {
+  const tok = await session();
+  await post("/v1/sql", { sql: "USE ROLE ACCOUNTADMIN" }, tok);
+  await post("/v1/sql", { sql: `USE WAREHOUSE ${warehouse}` }, tok);
+  for (let n = 0; !stop; n++) {
+    try {
+      if ((n + i) % 2 === 0) await post("/v1/sql", { sql: path1Sql }, tok);
+      else await post("/v1/dev/authz-probe", { path: 2, check: true, sql: path2Sql, warehouse }, tok);
+      loadStats.requests++;
+    } catch {
+      loadStats.errors++;
+    }
+  }
+}
+const loaders = Array.from({ length: load }, (_, i) => loadLoop(i));
 
 async function measure(path) {
   const sql = path === 1 ? path1Sql : path2Sql;
@@ -55,6 +123,7 @@ async function measure(path) {
   const diffs = [];
   const withT = [];
   const withoutT = [];
+  const started = Date.now();
   for (let i = 0; i < warmup + pairs; i++) {
     let a;
     let b;
@@ -72,18 +141,41 @@ async function measure(path) {
   }
   const s = (xs) => [...xs].sort((x, y) => x - y);
   const d = s(diffs);
-  const fmt = (x) => x.toFixed(2);
+  const fmt = (x) => Number(x.toFixed(2));
   return {
     path,
     sql,
     pairs,
+    seconds: Math.round((Date.now() - started) / 1000),
     added_ms: { p50: fmt(percentile(d, 50)), p95: fmt(percentile(d, 95)), p99: fmt(percentile(d, 99)) },
-    with_p50_ms: fmt(percentile(s(withT), 50)),
-    without_p50_ms: fmt(percentile(s(withoutT), 50)),
+    with_ms: { p50: fmt(percentile(s(withT), 50)), p95: fmt(percentile(s(withT), 95)) },
+    without_ms: { p50: fmt(percentile(s(withoutT), 50)), p95: fmt(percentile(s(withoutT), 95)) },
   };
 }
 
 const results = [];
-if (which === "1" || which === "both") results.push(await measure(1));
-if (which === "2" || which === "both") results.push(await measure(2));
-console.log(JSON.stringify({ base, at: new Date().toISOString(), results }, null, 2));
+try {
+  if (which === "1" || which === "both") results.push(await measure(1));
+  if (which === "2" || which === "both") results.push(await measure(2));
+} finally {
+  stop = true;
+  await Promise.allSettled(loaders);
+}
+const report = {
+  base,
+  label,
+  at: new Date().toISOString(),
+  load,
+  load_stats: loadStats,
+  placement,
+  cold_ms: {
+    placement_first: placementFirstMs === null ? null : Number(placementFirstMs.toFixed(1)),
+    placement_second: placementSecondMs === null ? null : Number(placementSecondMs.toFixed(1)),
+    gate_first_probe: Number(gateFirstProbeMs.toFixed(1)),
+    gate_second_probe: Number(gateSecondProbeMs.toFixed(1)),
+  },
+  results,
+};
+const text = JSON.stringify(report, null, 2);
+if (out !== undefined) writeFileSync(out, `${text}\n`);
+console.log(text);

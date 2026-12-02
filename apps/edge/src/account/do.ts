@@ -8,6 +8,7 @@ import { authIssuer } from "../auth/auth";
 import { HttpEngine } from "../engine/http";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
+import { whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName } from "../wire";
 import { AccountService, type ExecuteResult, type LogStore, type LoginResult } from "./service";
 
@@ -111,6 +112,11 @@ export class AccountDO extends DurableObject<Env> {
   /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */
   async ping(): Promise<Outcome<null>> {
     return { ok: null };
+  }
+
+  /** 測定用（計画07【本番】）: このDOの実際の場所。 */
+  async placement(): Promise<{ colo: string | null; loc: string | null }> {
+    return whereAmI();
   }
 
   async sync(after: number, limit: number): Promise<Outcome<SyncPage>> {

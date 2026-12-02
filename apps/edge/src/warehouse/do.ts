@@ -5,7 +5,7 @@ import coreModule from "../../wasm/core.wasm";
 import type { Capability, WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
-import { ACCOUNT_DO_NAME } from "../account/do";
+import { accountStub, whereAmI } from "../placement";
 import { encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
 import { HttpEngine } from "../engine/http";
 import { DEFAULT_GATE_OPTIONS, WarehouseGate } from "./gate";
@@ -25,7 +25,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       coreModule,
       warehouse,
       {
-        sync: async (after, limit) => unwrap(await env.ACCOUNT.get(env.ACCOUNT.idFromName(ACCOUNT_DO_NAME)).sync(after, limit)),
+        sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
       },
       env.ENGINE_URL !== undefined && env.ENGINE_URL !== ""
         ? // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。
@@ -48,6 +48,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    // 測定用（計画07【本番】）: このDOの実際の場所。エッジが開発用のときだけ呼ぶ。
+    if (new URL(request.url).pathname === "/placement") return Response.json(await whereAmI());
     const body = (await request.json().catch(() => null)) as {
       warehouse?: unknown;
       session?: unknown;
