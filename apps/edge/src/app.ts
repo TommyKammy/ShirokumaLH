@@ -184,17 +184,25 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     if ((body?.path !== 1 && body?.path !== 2) || typeof body.check !== "boolean" || typeof body.sql !== "string") {
       return c.json({ error: "path (1|2), check (boolean) and sql are required" }, 400);
     }
+    // エッジの中で、DOへの呼び出しの時間を測って `x-shirokuma-server-ms` で返す（手元とエッジの間の往復を含めない。
+    // docs/measurements/README.md）。Workersの時計はI/Oの後にしか進まないが、DOの呼び出しはI/Oなので測れる。
+    const started = performance.now();
+    const timed = (res: Response) => {
+      const out = new Response(res.body, res);
+      out.headers.set("x-shirokuma-server-ms", (performance.now() - started).toFixed(3));
+      return out;
+    };
     if (body.path === 1) {
       if (body.check) {
         const sql = body.sql;
         const r = await fromAccount(() => d.account.execute(key, sql));
-        return c.json({ version: r.kind === "rows" ? r.version : null });
+        return timed(c.json({ version: r.kind === "rows" ? r.version : null }));
       }
       await fromAccount(() => d.account.ping());
-      return c.json({ version: null });
+      return timed(c.json({ version: null }));
     }
     if (typeof body.warehouse !== "string") return c.json({ error: "warehouse is required for path 2" }, 400);
-    return d.warehouse(body.warehouse, key, body.sql, { probe: body.check ? "with" : "without" });
+    return timed(await d.warehouse(body.warehouse, key, body.sql, { probe: body.check ? "with" : "without" }));
   });
 
   // 計画07【本番】: DOの配置のヒントはベストエフォートなので、実際の場所（colo）を記録する。

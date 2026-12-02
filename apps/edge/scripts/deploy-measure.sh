@@ -3,6 +3,7 @@
 #
 #   apps/edge/scripts/deploy-measure.sh --placement near [--tag T]   # Account DOをapacに置いて開ける
 #   apps/edge/scripts/deploy-measure.sh --placement far  [--tag T]   # Account DOをenam（北米東部）に置いて開ける
+#   apps/edge/scripts/deploy-measure.sh --placement local [--tag T]  # ヒントなし（DOは最初の要求の拠点の近く）
 #   apps/edge/scripts/deploy-measure.sh --close                      # workers.devを閉じ、開発用の入口を止める
 #   （どれも --dry-run で、生成する設定を表示するだけにする。wranglerに何も送らない）
 #
@@ -11,7 +12,8 @@
 #   PUBLIC_URL を実際のURLにし、D1の database_id を実際の値にする（`env` の節は落とす）。
 # - DOの配置は最初に作られたときに決まるので、配置ごとにAccount DOのインスタンスの名前を変える
 #   （`account-<tag>-<地域>`）。ウェアハウスのDOは、どちらでも apac に置く（利用者の近く）。
-# - D1（Better Authの保存先 shirokumalh-auth）がなければ作る（無料）。測定では使わないが、Workerの起動に要る。
+# - D1（Better Authの保存先 shirokumalh-auth）がなければ作り、表（migrations/）を当てる（無料）。測定でも、
+#   セッションを開くときにログインの有無を確かめるので要る。
 # - BETTER_AUTH_SECRET は ~/.config/shirokumalh/edge.env に作る（なければ）。値は表示しない。
 # - デプロイはContainerを起動しない。測定の経路(2)もエンジンに送らない。
 set -euo pipefail
@@ -35,7 +37,8 @@ if ! $close; then
   case "$placement" in
     near) account_hint=apac ;;
     far) account_hint=enam ;;
-    *) echo "pass --placement near|far (or --close)" >&2; exit 2 ;;
+    local) account_hint=none ;;
+    *) echo "pass --placement near|far|local (or --close)" >&2; exit 2 ;;
   esac
 fi
 [[ "$tag" =~ ^[a-z0-9-]+$ ]] || { echo "the tag must be [a-z0-9-]" >&2; exit 2; }
@@ -92,8 +95,13 @@ else:
     v["FIRST_ADMIN"] = "dev"
     hint = os.environ["HINT"]
     v["ACCOUNT_INSTANCE"] = f"account-{os.environ['TAG']}-{hint}"
-    v["ACCOUNT_LOCATION_HINT"] = hint
-    v["GATE_LOCATION_HINT"] = "apac"
+    if hint == "none":
+        # ヒントなし: どちらのDOも、最初の要求を受けた拠点の近くに作られる（同じ拠点に並ぶ見込み）。
+        v.pop("ACCOUNT_LOCATION_HINT", None)
+        v.pop("GATE_LOCATION_HINT", None)
+    else:
+        v["ACCOUNT_LOCATION_HINT"] = hint
+        v["GATE_LOCATION_HINT"] = "apac"
 open("wrangler.measure.jsonc", "w").write(
     "// apps/edge/scripts/deploy-measure.sh が wrangler.jsonc から作る（gitに入れない）。\n"
     + json.dumps(conf, indent=2, ensure_ascii=False) + "\n")
@@ -111,11 +119,17 @@ chmod 600 "$secrets"
 ( set -a; source "$env_file"; set +a
   python3 -c 'import json,os; print(json.dumps({"BETTER_AUTH_SECRET": os.environ["BETTER_AUTH_SECRET"]}))' >"$secrets" )
 
+# Better Auth の表（migrations/）を当てる。当てていないと、セッションを開く要求がスキーマの不一致で失敗し、
+# その失敗を覚えたisolateはデプロイし直すまで直らない（2026-12-02）。当て済みなら何もしない。
+CI=true npx wrangler d1 migrations apply shirokumalh-auth --remote -c wrangler.measure.jsonc >/dev/null
+
 npx wrangler deploy -c wrangler.measure.jsonc --secrets-file "$secrets"
 
 if ! $close; then
   grep -q '^SHIROKUMA_EDGE_URL=' "$env_file" || printf 'SHIROKUMA_EDGE_URL=%s\n' "$public_url" >>"$env_file"
   echo
-  echo "deployed: $public_url (placement $placement: Account DO account-$tag-$account_hint, gate apac)"
+  gate_hint=apac
+  [[ "$placement" == local ]] && gate_hint="no hint"
+  echo "deployed: $public_url (placement $placement: Account DO account-$tag-$account_hint, gate $gate_hint)"
   echo "Next: cloudflared access login $public_url"
 fi

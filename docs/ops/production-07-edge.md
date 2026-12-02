@@ -15,7 +15,7 @@
 
 | 軸 | 値 |
 |---|---|
-| 配置 | **近い**（`--placement near`: Account DO を `apac`、ウェアハウスのDOを `apac`）と、**遠い**（`--placement far`: Account DO を `enam`（北米東部）、ウェアハウスのDOを `apac`） |
+| 配置 | **近い**（`--placement near`: Account DO を `apac`、ウェアハウスのDOを `apac`）、**ヒントなし**（`--placement local`: どちらも最初の要求を受けた拠点の近く）、**遠い**（`--placement far`: Account DO を `enam`（北米東部）、ウェアハウスのDOを `apac`） |
 | 負荷 | 単独と、並行8本（`SHOW DATABASES` と経路(2)の照合を別のセッションから流し続ける） |
 | 時間帯 | 日本時間の朝（9時ごろ）・午後（15時ごろ）・夜（23時ごろ） |
 | 試行 | 各組み合わせで、各経路1,000対（暖機100対） |
@@ -32,13 +32,14 @@
 - **合格**: 近い配置で、経路(1)・(2)とも、加わる時間のp95が10ミリ秒以下。
 - 遠い配置での値は記録し、推奨の配置の条件として利用者向けの文書に書く。
 - 経路(2)で10ミリ秒が現実的でなければ、目標を見直す（正しさの条件は見直さない）。
-- 時間は手元から測る。対にした差では、手元とエッジの間の往復の平均は打ち消されるが、ゆらぎは残る。p95はその分だけ大きめに出る（安全側）。
+- 合否は、エッジのWorkerの中で測ったDOの呼び出しの時間（応答のヘッダー `x-shirokuma-server-ms`。`authz-probe.mjs` の `server`）で見る。Workersの時計は1ミリ秒単位。
+- 手元で測った往復の差（`added_ms`）は参考に残す。手元とエッジの間のゆらぎを含むので、p95が大きめに出る。
 
 ## 0. 了承が要る操作（実行の前に、開発者に確かめる）
 
 | 操作 | 内容 | 費用の見込み |
 |---|---|---|
-| D1 の作成 | Better Auth の保存先 `shirokumalh-auth`（計画08でも使う）。測定では使わないが、Worker の起動に要る | なし（無料枠） |
+| D1 の作成 | Better Auth の保存先 `shirokumalh-auth`（計画08でも使う）。表（`migrations/`）も当てる。セッションを開くときにログインの有無を確かめるので、測定でも要る | なし（無料枠） |
 | **デプロイ（近い・遠い）** | `apps/edge/scripts/deploy-measure.sh --placement near|far`。workers.dev を開ける（Cloudflare Access の後ろ）。測定の間だけ開発用の入口（`ALLOW_DEV_SESSIONS=1`、`FIRST_ADMIN=dev`）を開ける | なし |
 | 測定 | 1回の `measure-authz.sh` で、Worker の要求が数万（並行負荷の分が大半）、DO の要求が同程度 | Workers Paid の含まれる量（Workers 1,000万要求／月、DO 100万要求／月と40万GB秒）の内の見込み。DO の要求が100万を超えると 0.15ドル／100万 |
 | 後片付け | `deploy-measure.sh --close`（workers.dev を閉じ、開発用の入口を止める）。Worker・DO・D1 は計画08・09で使うので残す | なし |
@@ -64,12 +65,16 @@ cloudflared access login "$(sed -n 's/^SHIROKUMA_EDGE_URL=//p' ~/.config/shiroku
 apps/edge/scripts/measure-authz.sh near-morning          # 単独と並行8本
 apps/edge/scripts/deploy-measure.sh --placement far --tag t1
 apps/edge/scripts/measure-authz.sh far-morning
+apps/edge/scripts/deploy-measure.sh --placement local --tag t1   # ヒントなし（任意）
+apps/edge/scripts/measure-authz.sh local-morning
 # 午後・夜に、同じタグで near・far を繰り返す（near-afternoon、far-night など）
 ```
 
 - 結果は `target/edge-authz/<時刻>-<label>-{alone,load}.json`。`placement` の colo が期待と違えば（例えば far の Account DO が北米でない）、そのまま記録する。
 - 遠い配置の経路(1)は、入れた側も外した側も Account DO まで往復するので、1回の測定に数分かかる。
 - 止めたいときは、`deploy-measure.sh --close`。
+- D1 の表を当てた直後の数分は、セッションを開く要求が失敗することがある（2026-12-02）。`/v1/sessions` が 201 を返すのを確かめてから測る。
+- 時間帯の合間は `--close` で閉じておく。開け直しは同じタグで `--placement` を指定する（DOは前の回のものを使う）。
 
 ## 3. 記録と後片付け
 

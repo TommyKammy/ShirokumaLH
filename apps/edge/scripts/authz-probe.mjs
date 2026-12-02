@@ -52,15 +52,29 @@ function accessToken() {
   }
 }
 const access = accessToken();
+let networkRetries = 0;
 
 async function post(path, body, token) {
   const headers = { "content-type": "application/json" };
   if (token !== undefined) headers.authorization = `Bearer ${token}`;
   if (access !== undefined) headers["cf-access-token"] = access;
-  const res = await fetch(new URL(path, base), { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" });
+  // 接続の切断（HTTP/2のGOAWAYなど）は送り直す。HTTPのエラーは送り直さない。送り直した回数は報告に残す。
+  let res;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(new URL(path, base), { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" });
+      break;
+    } catch (e) {
+      if (attempt >= 3) throw e;
+      networkRetries++;
+    }
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`${path} ${res.status}: ${text.slice(0, 300)}`);
-  return JSON.parse(text);
+  const parsed = JSON.parse(text);
+  const server = res.headers.get("x-shirokuma-server-ms");
+  if (server !== null && parsed !== null && typeof parsed === "object") parsed.__server_ms = Number(server);
+  return parsed;
 }
 
 async function session() {
@@ -87,6 +101,12 @@ async function timedPost(path, body, tok) {
 
 async function timed(body, tok = token) {
   return (await timedPost("/v1/dev/authz-probe", body, tok))[0];
+}
+
+/** 手元で測った往復と、エッジの中で測ったDOの呼び出しの時間（なければ NaN）。 */
+async function timedBoth(body, tok = token) {
+  const [client, r] = await timedPost("/v1/dev/authz-probe", body, tok);
+  return [client, typeof r?.__server_ms === "number" ? r.__server_ms : NaN];
 }
 
 // コールド: 新しいウェアハウスのDOは、最初の照合でDOの作成・core.wasmのインスタンス化・写しの作成を払う。
@@ -125,33 +145,47 @@ async function measure(path) {
   const diffs = [];
   const withT = [];
   const withoutT = [];
+  const sDiffs = [];
+  const sWith = [];
+  const sWithout = [];
   const started = Date.now();
   for (let i = 0; i < warmup + pairs; i++) {
     let a;
     let b;
     if (Math.random() < 0.5) {
-      a = await timed(req(true));
-      b = await timed(req(false));
+      a = await timedBoth(req(true));
+      b = await timedBoth(req(false));
     } else {
-      b = await timed(req(false));
-      a = await timed(req(true));
+      b = await timedBoth(req(false));
+      a = await timedBoth(req(true));
     }
     if (i < warmup) continue;
-    diffs.push(a - b);
-    withT.push(a);
-    withoutT.push(b);
+    diffs.push(a[0] - b[0]);
+    withT.push(a[0]);
+    withoutT.push(b[0]);
+    if (!Number.isNaN(a[1]) && !Number.isNaN(b[1])) {
+      sDiffs.push(a[1] - b[1]);
+      sWith.push(a[1]);
+      sWithout.push(b[1]);
+    }
   }
   const s = (xs) => [...xs].sort((x, y) => x - y);
-  const d = s(diffs);
   const fmt = (x) => Number(x.toFixed(2));
+  const pct = (xs) => {
+    const d = s(xs);
+    return { p50: fmt(percentile(d, 50)), p95: fmt(percentile(d, 95)), p99: fmt(percentile(d, 99)) };
+  };
   return {
     path,
     sql,
     pairs,
     seconds: Math.round((Date.now() - started) / 1000),
-    added_ms: { p50: fmt(percentile(d, 50)), p95: fmt(percentile(d, 95)), p99: fmt(percentile(d, 99)) },
-    with_ms: { p50: fmt(percentile(s(withT), 50)), p95: fmt(percentile(s(withT), 95)) },
-    without_ms: { p50: fmt(percentile(s(withoutT), 50)), p95: fmt(percentile(s(withoutT), 95)) },
+    // エッジの中で測った時間（合否はこちらで見る。手元とエッジの間の往復を含まない）。
+    server: sDiffs.length === 0 ? null : { added_ms: pct(sDiffs), with_ms: pct(sWith), without_ms: pct(sWithout) },
+    // 手元で測った往復（参考。インターネットのゆらぎを含む）。
+    added_ms: pct(diffs),
+    with_ms: pct(withT),
+    without_ms: pct(withoutT),
   };
 }
 
@@ -169,6 +203,7 @@ const report = {
   at: new Date().toISOString(),
   load,
   load_stats: loadStats,
+  network_retries: networkRetries,
   placement,
   cold_ms: {
     placement_first: placementFirstMs === null ? null : Number(placementFirstMs.toFixed(1)),
