@@ -48,6 +48,23 @@
 - **Better Authの `origin` の検査**: 公開のURL（`PUBLIC_URL`）と違うホスト名（`127.0.0.1` と `localhost`）で呼ぶと、登録やログインが403になる。契約テストは公開のURLで呼ぶ。
 - **ポートの衝突**: 開発機の8080は別のプログラムが使っていることがあるので、契約テストのエンジンは18080で立てる（`SHIROKUMA_ENGINE_PORT` で変えられる）。
 
+## 【本番】（2026-12-03）
+
+**合格**。Cloudflare上のWorkers版のエッジに同じ契約テストを流し、**29手順の結果がネイティブ版（ローカル）と同じ**だった。
+
+| 項目 | 内容 |
+|---|---|
+| 日時 | 2026-12-03 23:22〜23:24Z（日本時間 12-04 08:22〜08:24） |
+| 版 | ブランチ `feat/stage0-09-prod-prep`（PR #28）。ウェアハウスのイメージは同じ版のエンジン（計画05bの修正を含む）で上げ直した |
+| 経路 | エッジ（Workers、Account DO `account-c20261203-apac`）→ 門のDO → `apps/warehouse` の ContainerのDO（lite）→ エンジン → Basin Catalog・R2。`ENGINE_URL` なし |
+| ログインの段 | 開発用の設定（`ALLOW_DEV_SESSIONS=1`・`ALLOW_SIGNUP=1`、Accessの後ろ）。本番の設定でのログインは計画08【本番】で確かめた |
+| 突き合わせ | `scripts/contracts-prod.sh`。ローカルの `native.json`（`scripts/contracts.sh` の結果）と `diff` で一致 |
+| かかった時間 | 契約テスト全体で18秒（Containerの起動を含む） |
+| 後片付け | エッジは閉じた（404）。Containerの稼働は0。Basin Catalog に、この回の namespace（1つ、テーブル1つ）が残る |
+
+- エンジンの経路を本番で通したのは、この回が初めて。`CREATE TABLE` のIceberg側の作成（Account DO → ContainerのDO）と、`INSERT`・`SELECT`・マスキングポリシー（門のDO → ContainerのDO）が、Basin Catalog と R2 の上でローカルと同じ結果になった。
+- 最初の試み（23:15Z）は、契約テストの前の準備の確認で止まった。確認に使った Python の `urllib` の既定の User-Agent が、Cloudflare に403（error 1010）で止められた。独自の User-Agent を付けて直した（`measure-authz.sh` も同じ）。
+
 ## 本番（09）に向けて
 
 - 同じ契約テストを、本番のWorkers（`ENGINE_URL` なし。Containerのエンジン）に流す。手順は `docs/ops/production-09-contracts.md`（`scripts/contracts-prod.sh`）。
