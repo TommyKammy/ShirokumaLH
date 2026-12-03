@@ -50,7 +50,8 @@
 
 ## 本番（09）に向けて
 
-- 同じ契約テストを、本番のWorkers（`ENGINE_URL` なし。Containerのエンジン）に流す。Containerのエンジンは、R2とBasin Catalogへの接続を計画06c【本番】で開けてから使える。本番では開発用のセッション（`ALLOW_DEV_SESSIONS`）を使わないので、ログインの段はセットアップ用の資格情報と登録待ちの承認（`CREATE USER ... FROM REGISTRATION` は段階1A）で組み直す。
+- 同じ契約テストを、本番のWorkers（`ENGINE_URL` なし。Containerのエンジン）に流す。手順は `docs/ops/production-09-contracts.md`（`scripts/contracts-prod.sh`）。
+- ログインの段は、本番でも開発用の設定（Accessの後ろ）で流す。登録した人をSQLの利用者に結び付ける本番の文（`CREATE USER ... FROM REGISTRATION`）は段階1Aで、まだない。本番の設定でのログインは計画08【本番】で確かめた。
 
 ## 再現の手順
 

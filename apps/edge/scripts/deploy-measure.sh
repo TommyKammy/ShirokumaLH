@@ -5,6 +5,7 @@
 #   apps/edge/scripts/deploy-measure.sh --placement far  [--tag T]   # Account DOをenam（北米東部）に置いて開ける
 #   apps/edge/scripts/deploy-measure.sh --placement local [--tag T]  # ヒントなし（DOは最初の要求の拠点の近く）
 #   apps/edge/scripts/deploy-measure.sh --close                      # workers.devを閉じ、開発用の入口を止める
+#   （開ける形に --signup を足すと、メールとパスワードの登録も開ける。計画09の契約テスト。--close で止まる）
 #   （どれも --dry-run で、生成する設定を表示するだけにする。wranglerに何も送らない）
 #
 # - wrangler.jsonc は変えず、写し（wrangler.measure.jsonc、gitignore）でデプロイする。写しでは:
@@ -24,13 +25,15 @@ placement=""
 tag="$(date -u +%Y%m%d)"
 close=false
 dry=false
+signup=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --placement) placement="$2"; shift 2 ;;
     --tag) tag="$2"; shift 2 ;;
     --close) close=true; shift ;;
     --dry-run) dry=true; shift ;;
-    *) echo "usage: $0 (--placement near|far [--tag T] | --close) [--dry-run]" >&2; exit 2 ;;
+    --signup) signup=true; shift ;;
+    *) echo "usage: $0 (--placement near|far|local [--tag T] [--signup] | --close) [--dry-run]" >&2; exit 2 ;;
   esac
 done
 if ! $close; then
@@ -75,7 +78,7 @@ else
   [[ -n "$database_id" ]] || { echo "could not find or create the D1 database shirokumalh-auth" >&2; exit 1; }
 fi
 
-CLOSE="$close" PLACEMENT="$placement" HINT="${account_hint:-}" TAG="$tag" PUBLIC_URL="$public_url" DATABASE_ID="$database_id" \
+SIGNUP="$signup" CLOSE="$close" PLACEMENT="$placement" HINT="${account_hint:-}" TAG="$tag" PUBLIC_URL="$public_url" DATABASE_ID="$database_id" \
   python3 - <<'EOF'
 import json, os, re
 text = open("wrangler.jsonc").read()
@@ -89,10 +92,12 @@ if os.environ["CLOSE"] == "true":
     conf["workers_dev"] = False
     v["ALLOW_DEV_SESSIONS"] = "0"
     v["FIRST_ADMIN"] = "setup"
+    v["ALLOW_SIGNUP"] = "0"
 else:
     conf["workers_dev"] = True
     v["ALLOW_DEV_SESSIONS"] = "1"
     v["FIRST_ADMIN"] = "dev"
+    v["ALLOW_SIGNUP"] = "1" if os.environ["SIGNUP"] == "true" else "0"
     hint = os.environ["HINT"]
     v["ACCOUNT_INSTANCE"] = f"account-{os.environ['TAG']}-{hint}"
     if hint == "none":
@@ -130,6 +135,6 @@ if ! $close; then
   echo
   gate_hint=apac
   [[ "$placement" == local ]] && gate_hint="no hint"
-  echo "deployed: $public_url (placement $placement: Account DO account-$tag-$account_hint, gate $gate_hint)"
+  echo "deployed: $public_url (placement $placement: Account DO account-$tag-$account_hint, gate $gate_hint$($signup && echo ", sign-up open"))"
   echo "Next: cloudflared access login $public_url"
 fi
