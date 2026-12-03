@@ -8,6 +8,8 @@ namespaceの名前は `d_<UUIDv7の16進>` なので、名前から作った時�
     scripts/catalog-cleanup.py --since 2026-12-01T05:00:00Z          # 一覧だけ（何も消さない）
     scripts/catalog-cleanup.py --since 2026-12-01T05:00:00Z --yes    # テーブルを purge で消し、namespaceも消す
     scripts/catalog-cleanup.py --orphans                             # どのテーブルにも属さないR2のファイルの一覧
+    scripts/catalog-cleanup.py --namespace d_... [--namespace ...] [--yes]   # 名前で指定したnamespaceだけ
+    scripts/catalog-cleanup.py --list-namespaces                     # いまある最上位のnamespaceの名前（1行に1つ）
     scripts/catalog-cleanup.py --orphans --yes                       # それを消す
 
 Basin Catalog（`catalog.cloudflarestorage.com`）は、`purgeRequested=true` で消してもR2のファイルを消さない
@@ -22,6 +24,9 @@ AddFiles の方式の複製先は、自分の namespace の場所を持ち、マ
 ディレクトリを「使われている」とし、それ以外のディレクトリだけを消す。読めない参照があれば消さずに止める。
 
 - `--since … --yes`: テーブルとnamespaceを消した後、消したテーブルのディレクトリのうち、残るテーブルがないものを消す。
+- `--namespace`: 名前で指定する。エッジが作る namespace（`d_<データベースのID>`）は、IDを乱数の種から作るので、
+  名前から作った時刻が分からない（UUIDv7 ではない）。計画09【本番】の `scripts/contracts-prod.sh` は、実行の前後の
+  `--list-namespaces` の差で、その回が作った namespace を記録する。
 - `--orphans`: `__r2_data_catalog/` の下で、残るテーブルがないディレクトリを探す（以前に消したテーブルの残り）。一覧を
   取り始めた時刻の `ORPHAN_MARGIN` 前より新しいオブジェクトがあるディレクトリは、作っている途中のテーブルのものかも
   しれないので消さない。
@@ -354,10 +359,12 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--since", help="この時刻（ISO 8601、UTC）以降に作られたnamespaceを対象にする")
     p.add_argument("--orphans", action="store_true", help="どのテーブルにも属さないR2のファイルを対象にする（Basinだけ）")
+    p.add_argument("--namespace", action="append", default=[], help="名前で指定したnamespaceを対象にする（繰り返せる）")
+    p.add_argument("--list-namespaces", action="store_true", help="最上位のnamespaceの名前を1行に1つ出す（何も消さない）")
     p.add_argument("--yes", action="store_true", help="一覧だけでなく、実際に消す")
     a = p.parse_args()
-    if bool(a.since) == a.orphans:
-        p.error("pass exactly one of --since or --orphans")
+    if [bool(a.since), a.orphans, bool(a.namespace), a.list_namespaces].count(True) != 1:
+        p.error("pass exactly one of --since, --orphans, --namespace or --list-namespaces")
     base = os.environ["SHIROKUMA_CATALOG_URI"].rstrip("/")
     r2 = R2(base) if urllib.parse.urlparse(base).hostname == BASIN_HOST else None
     warehouse = os.environ.get("SHIROKUMA_WAREHOUSE", "")
@@ -373,14 +380,26 @@ def main() -> int:
             print("dry run: nothing was deleted (pass --yes to delete)")
         return 0
 
-    since = dt.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
     namespaces = [ns[0] for ns in paged(f"{root}/namespaces", "namespaces") if len(ns) == 1]
-    targets = [ns for ns in namespaces if created_at(ns) is not None and created_at(ns) >= since]
-    print(f"{len(targets)} namespace(s) created since {since.isoformat()} (of {len(namespaces)}):")
+    if a.list_namespaces:
+        for ns in sorted(namespaces):
+            print(ns)
+        return 0
+    if a.namespace:
+        missing = [ns for ns in a.namespace if ns not in namespaces]
+        for ns in missing:
+            print(f"  {ns}: not in the catalog (already deleted?)")
+        targets = [ns for ns in a.namespace if ns in namespaces]
+        print(f"{len(targets)} namespace(s) named (of {len(namespaces)}):")
+    else:
+        since = dt.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
+        targets = [ns for ns in namespaces if created_at(ns) is not None and created_at(ns) >= since]
+        print(f"{len(targets)} namespace(s) created since {since.isoformat()} (of {len(namespaces)}):")
     dropped: set[str] = set()
     for ns in targets:
         tables = [t["name"] for t in paged(f"{root}/namespaces/{ns}/tables", "identifiers")]
-        print(f"  {ns} (created {created_at(ns).isoformat()}): {len(tables)} table(s)")
+        when = created_at(ns)
+        print(f"  {ns}{f' (created {when.isoformat()})' if when else ''}: {len(tables)} table(s)")
         for t in tables:
             if r2 is not None:
                 loc = table_location(root, ns, t)

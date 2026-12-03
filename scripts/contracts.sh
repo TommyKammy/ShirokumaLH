@@ -7,6 +7,8 @@
 #
 # 前提: deploy/native/up.sh（Lakekeeper・SeaweedFS・PostgreSQL）が動いていること、pnpm install 済みであること。
 # ポート: エンジン 18080、Workers版 8799、Node版 8798（SHIROKUMA_*_PORT で変えられる）。
+# SHIROKUMA_CONTRACT_SAVE=<dir> を与えると、両ターゲットの結果（workers.json・native.json）をそこに残す
+# （計画09【本番】で、本番の結果と突き合わせる。scripts/contracts-prod.sh）。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -90,6 +92,10 @@ if [[ $status -eq 0 ]]; then
     echo "NG: the targets differ" >&2
     status=1
   fi
+fi
+if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
+  mkdir -p "$SHIROKUMA_CONTRACT_SAVE"
+  cp "$work"/workers.json "$work"/native.json "$SHIROKUMA_CONTRACT_SAVE"/ 2>/dev/null || true
 fi
 if [[ $status -ne 0 ]]; then
   for log in "$work"/*.log; do echo "== $log" >&2; tail -80 "$log" >&2; done

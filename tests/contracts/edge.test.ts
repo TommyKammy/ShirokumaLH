@@ -7,6 +7,8 @@
 // （crates/server）につながっていること。Workers版は ENGINE_URL でつなぐ（docs/measurements/09-native-edge-contracts.md）。
 // 名前は実行ごとに変える（エッジの記録とカタログは実行をまたいで残る）。
 // SHIROKUMA_CONTRACT_OUT を与えると、手順ごとの結果をJSONで書く（2つのターゲットの結果を突き合わせる）。
+// 本番（計画09【本番】、scripts/contracts-prod.sh）: Cloudflare Accessの後ろのエッジには、SHIROKUMA_ACCESS_TOKEN を
+// `cf-access-token` で付けて送る。Containerの起動を待つので、SHIROKUMA_CONTRACT_TIMEOUT_MS で全体の時間の上限を延ばす。
 import { writeFileSync } from "node:fs";
 import { tableFromIPC } from "apache-arrow";
 import { describe, expect, it } from "vitest";
@@ -14,6 +16,13 @@ import { describe, expect, it } from "vitest";
 const BASE = process.env.SHIROKUMA_CONTRACT_URL;
 const OUT = process.env.SHIROKUMA_CONTRACT_OUT;
 const RUN = Date.now().toString(36).toUpperCase();
+const ACCESS = process.env.SHIROKUMA_ACCESS_TOKEN;
+const TIMEOUT = Number(process.env.SHIROKUMA_CONTRACT_TIMEOUT_MS ?? "120000");
+
+/** すべての要求の共通の頭（Accessのトークンがあれば付ける）。 */
+function base(headers: Record<string, string> = {}): Record<string, string> {
+  return ACCESS ? { "cf-access-token": ACCESS, ...headers } : headers;
+}
 
 interface Step {
   step: string;
@@ -49,7 +58,7 @@ const transcript: Step[] = [];
 async function post(path: string, body: unknown, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(`${BASE}${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: BASE ?? "", ...headers },
+    headers: base({ "content-type": "application/json", origin: BASE ?? "", ...headers }),
     body: JSON.stringify(body),
   });
 }
@@ -63,8 +72,8 @@ function sqlAs(token: string) {
 }
 
 describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
-  it("ログイン → USE → CREATE・GRANT → SQL → ポリシー → REVOKE → 拒否", { timeout: 120_000 }, async () => {
-    expect((await fetch(`${BASE}/healthz`)).status).toBe(200);
+  it("ログイン → USE → CREATE・GRANT → SQL → ポリシー → REVOKE → 拒否", { timeout: TIMEOUT }, async () => {
+    expect((await fetch(`${BASE}/healthz`, { headers: base() })).status).toBe(200);
 
     // 開発用の管理者のセッション。
     const adminRes = await post("/v1/sessions", { user: "ADMIN" });
@@ -91,7 +100,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const signIn = await post("/api/auth/sign-in/email", { email, password });
     expect(signIn.status).toBe(200);
     const cookie = signIn.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
-    const login = await fetch(`${BASE}/v1/sessions`, { method: "POST", headers: { cookie, origin: BASE ?? "" } });
+    const login = await fetch(`${BASE}/v1/sessions`, { method: "POST", headers: base({ cookie, origin: BASE ?? "" }) });
     expect(login.status).toBe(201);
     const userSession = (await login.json()) as { token: string; session: { user: string; role: string } };
     expect(userSession.session).toMatchObject({ user: name, role: `R_${RUN}` });
