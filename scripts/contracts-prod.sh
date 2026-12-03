@@ -35,6 +35,7 @@ started="$(date -u +%FT%TZ)"
 result="$out/$ts-production.json"
 created="$out/$ts-namespaces.txt"
 before="$(mktemp)"
+baseline=false   # 実行の前の一覧が取れたときだけ、差を「この回が作った」とする
 
 namespaces() { ( set -a; source "$HOME/.config/shirokumalh/basin.env"; set +a; python3 scripts/catalog-cleanup.py --list-namespaces ); }
 
@@ -56,7 +57,9 @@ close() {
   done
   [[ "$live" == 0 ]] || echo "warning: live Container instances are $live after 5 minutes: check the dashboard" >&2
   echo "== namespaces created by this run"
-  if namespaces 2>/dev/null | sort >"$before.after"; then
+  if ! $baseline; then
+    echo "warning: the namespace list before the run is missing; this run's namespaces are not recorded" >&2
+  elif namespaces 2>/dev/null | sort >"$before.after"; then
     comm -13 "$before" "$before.after" >"$created"
     cat "$created"
     if [[ -s "$created" ]]; then
@@ -79,6 +82,7 @@ trap on_exit EXIT
 
 mkdir -p "$out"
 namespaces | sort >"$before" || { echo "could not list the catalog's namespaces (basin.env)" >&2; exit 1; }
+baseline=true
 
 echo "== deploy the edge (tag $tag, started $started)"
 apps/edge/scripts/deploy-measure.sh --placement near --tag "$tag" --signup 2>&1 | grep -E "deployed:|rror"
