@@ -38,6 +38,50 @@ print(f"  load: {r['load']} ({r['load_stats']['requests']} requests, {r['load_st
 EOF
 }
 
+# Accessのトークン。workers.dev を開け直した直後は、Access がまだ Worker を見つけず空を返す（2026-12-03 の朝の回は、
+# 空のトークンですべて302になった）。空でなくなるまで待ち、以後は同じトークンを使う。
+case "$SHIROKUMA_EDGE_URL" in
+  http://localhost*|http://127.0.0.1*) export SHIROKUMA_ACCESS_TOKEN="" ;;
+  *)
+    if [[ -z "${SHIROKUMA_ACCESS_TOKEN:-}" ]]; then
+      for _ in $(seq 1 30); do
+        SHIROKUMA_ACCESS_TOKEN="$(cloudflared access token -app="$SHIROKUMA_EDGE_URL" 2>/dev/null || true)"
+        [[ -n "$SHIROKUMA_ACCESS_TOKEN" ]] && break
+        sleep 10
+      done
+      [[ -n "$SHIROKUMA_ACCESS_TOKEN" ]] || { echo "no Access token (run: cloudflared access login $SHIROKUMA_EDGE_URL)" >&2; exit 1; }
+      export SHIROKUMA_ACCESS_TOKEN
+    fi
+    ;;
+esac
+
+# デプロイし直した直後は、旧版と新版の要求が混ざる。配置を変えると Account DO も変わるので、片方で開いたセッションが
+# もう片方では「Session does not exist」になる（2026-12-03）。「セッション → USE ROLE」が5回続けて通るまで待つ。
+ready=0
+for _ in $(seq 1 60); do
+  code="$(SHIROKUMA_EDGE_URL="$SHIROKUMA_EDGE_URL" python3 - <<'EOF'
+import json, os, urllib.request
+base, access = os.environ["SHIROKUMA_EDGE_URL"], os.environ.get("SHIROKUMA_ACCESS_TOKEN", "")
+def post(path, body, token=None):
+    h = {"content-type": "application/json"}
+    if access: h["cf-access-token"] = access
+    if token: h["authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, json.load(r)
+try:
+    _, s = post("/v1/sessions", {"user": "ADMIN"})
+    print(post("/v1/sql", {"sql": "USE ROLE ACCOUNTADMIN"}, s["token"])[0])
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print("000")
+EOF
+)"
+  if [[ "$code" == 200 ]]; then ready=$((ready + 1)); [[ $ready -ge 5 ]] && break; else ready=0; sleep 5; fi
+done
+[[ $ready -ge 5 ]] || { echo "the edge is not ready (last $code)" >&2; exit 1; }
+
 echo "== $label alone"
 "${probe[@]}" --label "$label-alone" --out "$out/$ts-$label-alone.json" >/dev/null
 summary "$out/$ts-$label-alone.json"
