@@ -63,7 +63,8 @@ for _ in $(seq 1 60); do
 import json, os, urllib.request
 base, access = os.environ["SHIROKUMA_EDGE_URL"], os.environ.get("SHIROKUMA_ACCESS_TOKEN", "")
 def post(path, body, token=None):
-    h = {"content-type": "application/json"}
+    # urllib の既定の User-Agent は Cloudflare に403で止められる（2026-12-04）。
+    h = {"content-type": "application/json", "user-agent": "shirokumalh-measure"}
     if access: h["cf-access-token"] = access
     if token: h["authorization"] = f"Bearer {token}"
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=h, method="POST")

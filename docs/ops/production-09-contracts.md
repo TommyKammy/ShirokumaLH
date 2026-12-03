@@ -31,7 +31,7 @@
 | エッジのデプロイ | `contracts-prod.sh` が `deploy-measure.sh --placement near --tag <T> --signup` で開け、終わったら `--close` で閉じる | なし |
 | Containerの稼働 | 契約テストの間、lite のContainerが1つ動く（数分。最後の文から60秒で止まる）。Budget DO の上限が効く | Workers Paid の含まれる量の内 |
 | カタログへの書き込み | 契約テストが Basin Catalog に namespace とテーブル（2行）を作る | R2・Basin Catalog の操作が数十回。無料枠の内 |
-| 後片付け | `scripts/catalog-cleanup.py --since <時刻> --yes` で、作った namespace・テーブル・R2のファイルを消す（**消すと戻せない**） | なし |
+| 後片付け | `scripts/catalog-cleanup.py --namespace <名前> ... --yes` で、その回が作った namespace・テーブル・R2のファイルを消す（**消すと戻せない**） | なし |
 
 計画07の測定と同じ Worker（`shirokumalh-edge`）をデプロイするので、07の測定の回と重ならない時間に行う。
 
@@ -56,7 +56,9 @@ scripts/contracts-prod.sh                               # デプロイ → 契�
 ```
 
 - Accessのトークンは、エッジを開けた後に `cloudflared` から取る。閉じた workers.dev を開け直した直後はしばらく空なので、空でなくなるまで待つ（計画07・08【本番】で分かった）。
-- 結果は `target/contracts/<時刻>-production.json`。最後に `catalog cleanup (after approval): ...` の行で、後片付けの `--since` を表示する。
+- 結果は `target/contracts/<時刻>-production.json`。その回が作った namespace は `<時刻>-namespaces.txt`（実行の前後の一覧の差）。最後に `catalog cleanup (after approval): ...` の行で、消すコマンドを表示する。
+  - エッジが作る namespace（`d_<データベースのID>`）は、名前から作った時刻が分からないので、`--since` では選ばれない。
+- 閉じるデプロイが失敗したときは `ERROR: closing the edge failed` と表示して0以外で終わる。`deploy-measure.sh --close` をやり直す。
 - `WAREHOUSE_SUSPENDED` で止まったときは、Budget DO の停止スイッチか月の上限を疑う（`docs/ops/production-06b-containers.md`）。
 
 ## 3. 記録と後片付け
@@ -64,5 +66,5 @@ scripts/contracts-prod.sh                               # デプロイ → 契�
 - 結果は `docs/measurements/09-native-edge-contracts.md` に【本番】の節として足す。
   - 突き合わせの合否と、違った手順。
   - かかった時間（Containerの起動を含む）、Containerの稼働の時間。
-- 了承を得てから、`set -a; source ~/.config/shirokumalh/basin.env; set +a` の後に `scripts/catalog-cleanup.py --since <時刻>` で一覧を見て、`--yes` で消す。`--orphans` で残りがないことを確かめる。
+- 了承を得てから、`set -a; source ~/.config/shirokumalh/basin.env; set +a` の後に、表示されたコマンド（`scripts/catalog-cleanup.py --namespace ...`）で一覧を見て、`--yes` を付けて消す。`--orphans` で残りがないことを確かめる。
 - 請求の画面で、Workers・Durable Objects・Containers の要求数と稼働を確かめる。

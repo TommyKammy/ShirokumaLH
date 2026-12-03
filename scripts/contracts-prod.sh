@@ -10,8 +10,10 @@
 #   Account DO は新しいインスタンス（`account-<T>-apac`）。`ENGINE_URL` は与えないので、SQLは apps/warehouse の
 #   ContainerのDO（lite）でエンジンに届き、エンジンは Basin Catalog と R2 を使う（計画06cの secret）。
 # - 終わったら（失敗しても）`deploy-measure.sh --close` で閉じ、Containerの稼働が0になるまで見届ける（最長5分）。
-# - 契約テストが Basin Catalog に作った namespace とテーブルは残る。消すのは scripts/catalog-cleanup.py（--since は
-#   この手順が表示する時刻）。消すのは開発者の了承の後。
+#   閉じるデプロイが失敗したときは、エッジが開いたまま（開発用の入口と登録が開いている）と表示し、0以外で終わる。
+# - 契約テストが Basin Catalog に作った namespace とテーブルは残る。エッジが作る namespace の名前（`d_<ID>`）からは
+#   作った時刻が分からないので、実行の前後の namespace の一覧の差を target/contracts/<時刻>-namespaces.txt に残し、
+#   消すコマンド（scripts/catalog-cleanup.py --namespace ...）を表示する。消すのは開発者の了承の後。
 # - 結果は target/contracts/<UTCの時刻>-production.json。Accessのトークンと秘密の値は表示しない。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,10 +33,20 @@ native="$out/native.json"
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 started="$(date -u +%FT%TZ)"
 result="$out/$ts-production.json"
+created="$out/$ts-namespaces.txt"
+before="$(mktemp)"
+
+namespaces() { ( set -a; source "$HOME/.config/shirokumalh/basin.env"; set +a; python3 scripts/catalog-cleanup.py --list-namespaces ); }
 
 close() {
+  local ok=true
   echo "== close"
-  apps/edge/scripts/deploy-measure.sh --close 2>&1 | grep -E "Version ID|rror" || true
+  apps/edge/scripts/deploy-measure.sh --close >"$out/$ts-close.log" 2>&1 || ok=false
+  grep -E "Version ID|rror" "$out/$ts-close.log" || true
+  if ! $ok; then
+    echo "ERROR: closing the edge failed: workers.dev may still be open with development sessions and sign-up." >&2
+    echo "       run apps/edge/scripts/deploy-measure.sh --close again (log: $out/$ts-close.log)" >&2
+  fi
   echo "== wait for the warehouse Container to stop"
   for _ in $(seq 1 30); do
     live="$(cd apps/warehouse && npx wrangler containers list --json 2>/dev/null |
@@ -43,9 +55,30 @@ close() {
     sleep 10
   done
   [[ "$live" == 0 ]] || echo "warning: live Container instances are $live after 5 minutes: check the dashboard" >&2
-  echo "catalog cleanup (after approval): scripts/catalog-cleanup.py --since $started"
+  echo "== namespaces created by this run"
+  if namespaces 2>/dev/null | sort >"$before.after"; then
+    comm -13 "$before" "$before.after" >"$created"
+    cat "$created"
+    if [[ -s "$created" ]]; then
+      echo "catalog cleanup (after approval): scripts/catalog-cleanup.py$(sed 's/^/ --namespace /' "$created" | tr -d '\n')"
+    else
+      echo "(none)"
+    fi
+  else
+    echo "warning: could not list the namespaces; this run's namespaces are not recorded" >&2
+  fi
+  rm -f "$before" "$before.after"
+  $ok
 }
-trap close EXIT
+on_exit() {
+  local rc=$?
+  close || { [[ $rc -eq 0 ]] && rc=1; }
+  exit "$rc"
+}
+trap on_exit EXIT
+
+mkdir -p "$out"
+namespaces | sort >"$before" || { echo "could not list the catalog's namespaces (basin.env)" >&2; exit 1; }
 
 echo "== deploy the edge (tag $tag, started $started)"
 apps/edge/scripts/deploy-measure.sh --placement near --tag "$tag" --signup 2>&1 | grep -E "deployed:|rror"
@@ -66,10 +99,11 @@ ready=0
 code=000
 for _ in $(seq 1 60); do
   code="$(SHIROKUMA_EDGE_URL="$url" python3 - <<'EOF'
-import json, os, urllib.error, urllib.request
+import json, os, sys, urllib.error, urllib.request
 base, access = os.environ["SHIROKUMA_EDGE_URL"], os.environ["SHIROKUMA_ACCESS_TOKEN"]
 def post(path, body, token=None):
-    h = {"content-type": "application/json", "cf-access-token": access}
+    # urllib の既定の User-Agent は Cloudflare に403で止められる（2026-12-04）。
+    h = {"content-type": "application/json", "cf-access-token": access, "user-agent": "shirokumalh-contracts"}
     if token: h["authorization"] = f"Bearer {token}"
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=h, method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -79,6 +113,7 @@ try:
     print(post("/v1/sql", {"sql": "USE ROLE ACCOUNTADMIN"}, s["token"])[0])
 except urllib.error.HTTPError as e:
     print(e.code)
+    print(f"{e.code}: {e.read()[:200]!r}", file=sys.stderr)
 except Exception:
     print("000")
 EOF
