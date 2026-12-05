@@ -165,6 +165,9 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 
 - `SET DATA TYPE` は拡大だけ（仕様書 §9.6）。
 - `CREATE TABLE ... AS` の `<SELECT>` はウェアハウスで実行する（仕様書 §9.6）。
+- 実装済み（1A-01の1）: `USE SECONDARY ROLES`、`ALTER SESSION`、`ALTER ACCOUNT`、`SHOW PARAMETERS`、`ALTER USER` の既定値（`DEFAULT_ROLE`・`DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータ。`ALTER USER` のほかの属性と `RENAME TO` は `FEATURE_NOT_SUPPORTED`（1A-01の後の段と1A-02）。
+  - `SET` の項目は `,` でも空白でも区切れる（Snowflakeと同じ）。`<値>` は文字列・整数（負の数を含む）・`TRUE`／`FALSE`。型と範囲はコアで検査し、誤りは `INVALID_PARAMETER_VALUE`。1つの文の項目は、すべて適用するか何も変えない。
+  - `UNSET DEFAULT_SECONDARY_ROLES` は既定値（`('ALL')`）に戻す。
 
 ## 段階1B
 

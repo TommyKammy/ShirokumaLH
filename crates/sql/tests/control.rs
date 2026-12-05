@@ -3,10 +3,13 @@
 use shirokuma_contracts::capability::Route;
 use shirokuma_contracts::result::{ResultSet, Value};
 use shirokuma_contracts::scope::WarehouseRequest;
-use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
+use shirokuma_core::catalog::{
+    BootstrapConfig, Catalog, Detail, FirstAdmin, NameContext, NewObject, SystemRoles, UserDetail,
+};
 use shirokuma_core::error::{ErrorCode, Result};
 use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
-use shirokuma_core::ident::Ident;
+use shirokuma_core::ident::{Ident, ObjectName};
+use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::{SecondaryRoles, Session};
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::control::{Control, Outcome};
@@ -54,16 +57,16 @@ impl Fx {
             now,
         })
         .unwrap();
-        let mut session = cat.open_session(ObjectId(10)).unwrap();
-        // 既定のセカンダリロール（ALL）では、主ロールを替えても管理者のロールが有効なまま残る。
-        // `USE SECONDARY ROLES NONE`（段階1A）の代わりに外しておく。
-        session.secondary_roles = SecondaryRoles::None;
-        Fx {
+        let session = cat.open_session(ObjectId(10)).unwrap();
+        let mut fx = Fx {
             cat,
             session,
             ids: Ids(1000),
             ops: 0,
-        }
+        };
+        // 既定のセカンダリロール（ALL）では、主ロールを替えても管理者のロールが有効なまま残る。
+        fx.rows("USE SECONDARY ROLES NONE");
+        fx
     }
 
     fn try_run(&mut self, sql: &str) -> Result<Out> {
@@ -1216,4 +1219,264 @@ fn unresolved_view_columns_are_rejected() {
     );
     // 元のビューは残る。
     fx.request("SELECT id FROM good");
+}
+
+impl Fx {
+    /// 利用者を作る（`CREATE USER` は段階1Aの後の計画。コアで直接作る）。
+    fn add_user(&mut self, name: &str) -> ObjectId {
+        let p = self.cat.principal(&self.session);
+        let id = self.ids.allocate();
+        let detail = UserDetail::new(
+            name,
+            ExternalId::new("https://idp.example.test", name.to_lowercase()),
+        );
+        let new = NewObject::new(
+            ObjectKind::User,
+            ObjectName::simple(Ident::unquoted(name).unwrap()),
+            Detail::User(detail),
+        );
+        self.cat
+            .create(
+                &p,
+                NameContext::default(),
+                id,
+                new,
+                Timestamp(1_800_000_050 * Timestamp::MICROS_PER_SECOND),
+            )
+            .unwrap();
+        id
+    }
+
+    /// `SHOW PARAMETERS ...` の1つのパラメータの（値、場所）。
+    fn param(&mut self, show: &str, key: &str) -> (String, String) {
+        let r = self.rows(show);
+        let keys = texts(&r, "key");
+        let i = keys
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or_else(|| panic!("{show}: no {key} in {keys:?}"));
+        (texts(&r, "value")[i].clone(), texts(&r, "level")[i].clone())
+    }
+}
+
+fn pair(value: &str, level: &str) -> (String, String) {
+    (value.to_string(), level.to_string())
+}
+
+#[test]
+fn secondary_roles_are_set_by_use() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("USE SECONDARY ROLES ALL");
+    assert_eq!(fx.session.secondary_roles, SecondaryRoles::All);
+    fx.rows("USE SECONDARY ROLES analyst");
+    let analyst = fx
+        .cat
+        .lookup(ObjectKind::Role, None, &Ident::unquoted("ANALYST").unwrap())
+        .unwrap();
+    assert_eq!(
+        fx.session.secondary_roles,
+        SecondaryRoles::List(vec![analyst])
+    );
+    // 付与されていないロール・存在しないロールは、同じエラー（存在を漏らさない）。セッションは変わらない。
+    fx.rows("CREATE ROLE other");
+    assert_eq!(
+        fx.err("USE SECONDARY ROLES other"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("USE SECONDARY ROLES analyst, nope"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.session.secondary_roles,
+        SecondaryRoles::List(vec![analyst])
+    );
+    fx.rows("USE SECONDARY ROLES NONE");
+    assert_eq!(fx.session.secondary_roles, SecondaryRoles::None);
+}
+
+#[test]
+fn session_parameters_follow_the_precedence() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let show = "SHOW PARAMETERS LIKE 'TIMEZONE'";
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("UTC", ""));
+    fx.rows("ALTER ACCOUNT SET TIMEZONE = 'Asia/Tokyo'");
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("Asia/Tokyo", "ACCOUNT"));
+    fx.rows("ALTER USER admin SET TIMEZONE = 'Europe/Paris'");
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("Europe/Paris", "USER"));
+    fx.rows("ALTER SESSION SET TIMEZONE = 'America/New_York'");
+    assert_eq!(
+        fx.param(show, "TIMEZONE"),
+        pair("America/New_York", "SESSION")
+    );
+    // 場所ごとの表示。
+    assert_eq!(
+        fx.param("SHOW PARAMETERS IN USER", "TIMEZONE"),
+        pair("Europe/Paris", "USER")
+    );
+    assert_eq!(
+        fx.param("SHOW PARAMETERS IN ACCOUNT", "TIMEZONE"),
+        pair("Asia/Tokyo", "ACCOUNT")
+    );
+    // 外すと次の場所の値に戻る。
+    fx.rows("ALTER SESSION UNSET TIMEZONE");
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("Europe/Paris", "USER"));
+    fx.rows("ALTER USER admin UNSET TIMEZONE");
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("Asia/Tokyo", "ACCOUNT"));
+    fx.rows("ALTER ACCOUNT UNSET TIMEZONE");
+    assert_eq!(fx.param(show, "TIMEZONE"), pair("UTC", ""));
+
+    // 値の表記と、`SHOW PARAMETERS` の列（名前の順）。
+    fx.rows("ALTER SESSION SET ROWS_PER_RESULTSET = 10, QUOTED_IDENTIFIERS_IGNORE_CASE = TRUE");
+    let r = fx.rows("SHOW PARAMETERS");
+    let names: Vec<&str> = r.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["key", "value", "default", "level", "description", "type"]
+    );
+    let keys = texts(&r, "key");
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted);
+    assert!(!keys.contains(&"DATA_RETENTION_TIME_IN_DAYS".to_string()));
+    assert_eq!(
+        fx.param("SHOW PARAMETERS", "ROWS_PER_RESULTSET"),
+        pair("10", "SESSION")
+    );
+    assert_eq!(
+        fx.param("SHOW PARAMETERS", "QUOTED_IDENTIFIERS_IGNORE_CASE"),
+        pair("true", "SESSION")
+    );
+
+    // 誤りは何も変えない（1つの文の中の一部だけを適用しない）。
+    fx.rows("ALTER SESSION SET QUERY_TAG = 'before'");
+    for sql in [
+        "ALTER SESSION SET QUERY_TAG = 'after' ROWS_PER_RESULTSET = -1",
+        "ALTER SESSION SET QUERY_TAG = 'after' NOPE = 1",
+        "ALTER SESSION SET ROWS_PER_RESULTSET = 'ten'",
+        "ALTER SESSION SET DATA_RETENTION_TIME_IN_DAYS = 1",
+        "ALTER SESSION UNSET NOPE",
+    ] {
+        assert_eq!(fx.err(sql), ErrorCode::InvalidParameterValue, "{sql}");
+    }
+    assert_eq!(
+        fx.param("SHOW PARAMETERS", "QUERY_TAG"),
+        pair("before", "SESSION")
+    );
+    assert_eq!(
+        fx.err("ALTER ACCOUNT SET TIMEZONE = 'Asia/Tokyo' ROWS_PER_RESULTSET = -1"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.param("SHOW PARAMETERS IN ACCOUNT", "TIMEZONE"),
+        pair("UTC", "")
+    );
+
+    // ALTER ACCOUNT はACCOUNTADMINだけ。ALTER SESSION は誰でも。
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        fx.err("ALTER ACCOUNT SET TIMEZONE = 'UTC'"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.rows("ALTER SESSION SET TIMEZONE = 'UTC'");
+}
+
+#[test]
+fn object_parameters_are_shown_by_scope() {
+    let mut fx = Fx::new();
+    fx.setup();
+    assert_eq!(
+        fx.param(
+            "SHOW PARAMETERS IN WAREHOUSE wh",
+            "STATEMENT_TIMEOUT_IN_SECONDS"
+        ),
+        pair("172800", "")
+    );
+    fx.rows("ALTER ACCOUNT SET DATA_RETENTION_TIME_IN_DAYS = 3");
+    assert_eq!(
+        fx.param(
+            "SHOW PARAMETERS IN TABLE sales.raw.orders",
+            "DATA_RETENTION_TIME_IN_DAYS"
+        ),
+        pair("3", "ACCOUNT")
+    );
+    assert_eq!(
+        fx.param(
+            "SHOW PARAMETERS IN DATABASE sales",
+            "DATA_RETENTION_TIME_IN_DAYS"
+        ),
+        pair("3", "ACCOUNT")
+    );
+    let r = fx.rows("SHOW PARAMETERS IN SCHEMA sales.raw");
+    assert!(!texts(&r, "key").contains(&"TIMEZONE".to_string()));
+    // 見えないオブジェクトは、存在しない場合と同じエラー。
+    assert_eq!(
+        fx.err("SHOW PARAMETERS IN DATABASE nope"),
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn user_defaults_are_applied_at_login() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let bob = fx.add_user("BOB");
+    fx.rows("GRANT ROLE analyst TO USER bob");
+    fx.rows(
+        "ALTER USER bob SET DEFAULT_ROLE = analyst DEFAULT_WAREHOUSE = wh \
+         DEFAULT_NAMESPACE = sales.raw DEFAULT_SECONDARY_ROLES = ()",
+    );
+    let s = fx.cat.open_session(bob).unwrap();
+    let ctx = fx.cat.session_context(&s).unwrap();
+    assert_eq!(ctx.role.as_str(), "ANALYST");
+    assert_eq!(ctx.warehouse.as_ref().map(Ident::as_str), Some("WH"));
+    assert_eq!(ctx.database.as_ref().map(Ident::as_str), Some("SALES"));
+    assert_eq!(ctx.schema.as_ref().map(Ident::as_str), Some("RAW"));
+    assert_eq!(s.secondary_roles, SecondaryRoles::None);
+
+    // 使えない既定値は空にして、ログインは成功させる（仕様書 §5.1）。
+    fx.rows(
+        "ALTER USER bob SET DEFAULT_ROLE = sysadmin DEFAULT_WAREHOUSE = missing \
+         DEFAULT_NAMESPACE = nope.raw",
+    );
+    let s = fx.cat.open_session(bob).unwrap();
+    let ctx = fx.cat.session_context(&s).unwrap();
+    assert_eq!(ctx.role.as_str(), "PUBLIC");
+    assert_eq!(ctx.warehouse, None);
+    assert_eq!(ctx.database, None);
+    assert_eq!(ctx.schema, None);
+
+    // UNSET DEFAULT_SECONDARY_ROLES は既定値（ALL）に戻す。
+    fx.rows("ALTER USER bob UNSET DEFAULT_SECONDARY_ROLES, DEFAULT_ROLE");
+    assert_eq!(
+        fx.cat.open_session(bob).unwrap().secondary_roles,
+        SecondaryRoles::All
+    );
+
+    // 本人は自分の既定値とパラメータを変えられる。他人のものは変えられない。
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("ALTER USER bob SET DEFAULT_WAREHOUSE = wh TIMEZONE = 'Asia/Tokyo'");
+    assert_eq!(
+        fx.param("SHOW PARAMETERS IN USER bob", "TIMEZONE"),
+        pair("Asia/Tokyo", "USER")
+    );
+    assert_eq!(
+        fx.err("ALTER USER admin SET TIMEZONE = 'UTC'"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("SHOW PARAMETERS IN USER admin"),
+        ErrorCode::ObjectNotFound
+    );
+
+    // IF EXISTS は、ないユーザーへの変更を成功として扱う。
+    fx.session = fx.cat.open_session(ObjectId(10)).unwrap();
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    fx.rows("ALTER USER IF EXISTS nobody SET TIMEZONE = 'UTC'");
+    assert_eq!(
+        fx.err("ALTER USER nobody SET TIMEZONE = 'UTC'"),
+        ErrorCode::ObjectNotFound
+    );
 }

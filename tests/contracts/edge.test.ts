@@ -63,12 +63,40 @@ async function post(path: string, body: unknown, headers: Record<string, string>
   });
 }
 
+/**
+ * 利用者のトークンで文を送る。`keepRows` を付けた手順は、制御プレーンの結果（JSON）の行も記録して突き合わせる
+ * （実行ごとに変わる名前を含まない結果に限る）。
+ */
 function sqlAs(token: string) {
-  return async (step: string, sql: string): Promise<Step> => {
-    const s = await normalize(step, await post("/v1/sql", { sql }, { authorization: `Bearer ${token}` }));
+  return async (step: string, sql: string, keepRows = false): Promise<Step> => {
+    const res = await post("/v1/sql", { sql }, { authorization: `Bearer ${token}` });
+    const type = res.headers.get("content-type") ?? "";
+    if (keepRows && type.startsWith("application/json")) {
+      const body = (await res.json()) as { code?: string; route?: string; rows?: unknown[][] };
+      const s: Step = { step, status: res.status };
+      if (body.code !== undefined) s.code = body.code;
+      if (body.route !== undefined) s.route = body.route;
+      if (body.rows !== undefined) s.rows = body.rows;
+      transcript.push(s);
+      return s;
+    }
+    const s = await normalize(step, res);
     transcript.push(s);
     return s;
   };
+}
+
+/** Better Authのクッキーで、SQLのセッションを開き直す（ログイン時の既定値の適用を見る）。 */
+async function openSession(cookie: string): Promise<{ status: number; token?: string; session?: Record<string, unknown> }> {
+  const res = await fetch(`${BASE}/v1/sessions`, { method: "POST", headers: base({ cookie, origin: BASE ?? "" }) });
+  const body = (await res.json().catch(() => ({}))) as { token?: string; session?: Record<string, unknown> };
+  return { status: res.status, ...body };
+}
+
+/** `SHOW PARAMETERS` の結果から、1つのパラメータの（値、場所）を取り出す。 */
+function param(s: Step, key: string): [unknown, unknown] | undefined {
+  const row = s.rows?.find((r) => r[0] === key);
+  return row === undefined ? undefined : [row[1], row[3]];
 }
 
 describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
@@ -124,6 +152,50 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const insert = await admin("insert", "INSERT INTO people VALUES (1, 'a@example.com'), (2, 'b@example.com')");
     expect(insert).toMatchObject({ status: 200, route: "warehouse", rows: [[2]] });
 
+    // セッションの文脈（段階1Aの1A-01）: ログイン時に利用者の既定値を当てる。
+    expect(
+      (await admin("alter user defaults", `ALTER USER ${name} SET DEFAULT_WAREHOUSE = wh_${RUN} DEFAULT_NAMESPACE = db_${RUN}.s`)).status,
+    ).toBe(200);
+    const withDefaults = await openSession(cookie);
+    expect(withDefaults.status).toBe(201);
+    expect(withDefaults.session).toMatchObject({ role: `R_${RUN}`, warehouse: `WH_${RUN}`, database: `DB_${RUN}`, schema: "S" });
+
+    // セカンダリロール: 付与されたロールだけを有効にできる。付与されていないロールは、ないロールと同じエラー。
+    expect((await user("user use secondary roles", `USE SECONDARY ROLES r_${RUN}`)).status).toBe(200);
+    expect(await user("user use secondary roles not granted", "USE SECONDARY ROLES ACCOUNTADMIN")).toMatchObject({
+      status: 404,
+      code: "OBJECT_NOT_FOUND",
+    });
+    expect((await user("user use secondary roles none", "USE SECONDARY ROLES NONE")).status).toBe(200);
+
+    // パラメータの優先順位: セッション > ユーザー > アカウント > 既定値（仕様書 §5.2）。
+    // アカウントの値は実行をまたいで残るので、失敗しても必ず外す。
+    const showTz = async (step: string) => param(await user(step, "SHOW PARAMETERS LIKE 'TIMEZONE'", true), "TIMEZONE");
+    expect(await showTz("timezone default")).toEqual(["UTC", ""]);
+    try {
+      expect((await admin("alter account timezone", "ALTER ACCOUNT SET TIMEZONE = 'Asia/Tokyo'")).status).toBe(200);
+      expect(await showTz("timezone account")).toEqual(["Asia/Tokyo", "ACCOUNT"]);
+      expect((await admin("alter user timezone", `ALTER USER ${name} SET TIMEZONE = 'Europe/Paris'`)).status).toBe(200);
+      expect(await showTz("timezone user")).toEqual(["Europe/Paris", "USER"]);
+      expect((await user("alter session timezone", "ALTER SESSION SET TIMEZONE = 'America/New_York'")).status).toBe(200);
+      expect(await showTz("timezone session")).toEqual(["America/New_York", "SESSION"]);
+      expect((await user("alter session unset", "ALTER SESSION UNSET TIMEZONE")).status).toBe(200);
+      expect(await showTz("timezone after session unset")).toEqual(["Europe/Paris", "USER"]);
+      // 誤りは何も変えない。ALTER ACCOUNT は管理者だけ。
+      expect(await user("alter session invalid", "ALTER SESSION SET QUERY_TAG = 'x' ROWS_PER_RESULTSET = -1")).toMatchObject({
+        status: 400,
+        code: "INVALID_PARAMETER_VALUE",
+      });
+      expect(param(await user("query tag unchanged", "SHOW PARAMETERS LIKE 'QUERY_TAG'", true), "QUERY_TAG")).toEqual(["", ""]);
+      expect(await user("user alter account", "ALTER ACCOUNT SET TIMEZONE = 'UTC'")).toMatchObject({
+        status: 403,
+        code: "INSUFFICIENT_PRIVILEGES",
+      });
+    } finally {
+      await admin("alter account unset timezone", "ALTER ACCOUNT UNSET TIMEZONE");
+    }
+    expect(await showTz("timezone after account unset")).toEqual(["Europe/Paris", "USER"]);
+
     // SQL（利用者）: USE ROLE／USE WAREHOUSE → 読める。
     expect((await user("user use role", `USE ROLE r_${RUN}`)).status).toBe(200);
     expect((await user("user use warehouse", `USE WAREHOUSE wh_${RUN}`)).status).toBe(200);
@@ -155,6 +227,11 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(denied).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect((await admin("revoke warehouse", `REVOKE USAGE ON WAREHOUSE wh_${RUN} FROM ROLE r_${RUN}`)).status).toBe(200);
     expect(await user("user select without warehouse", "SELECT 1")).toMatchObject({ status: 400, code: "NO_CURRENT_WAREHOUSE" });
+
+    // 使えなくなった既定値（USAGE を取り消したウェアハウス）は空にして、ログインは成功させる（仕様書 §5.1）。
+    const withoutWarehouse = await openSession(cookie);
+    expect(withoutWarehouse.status).toBe(201);
+    expect(withoutWarehouse.session).toMatchObject({ role: `R_${RUN}`, warehouse: null, database: `DB_${RUN}`, schema: "S" });
 
     if (OUT !== undefined) writeFileSync(OUT, `${JSON.stringify(transcript, null, 2)}\n`);
   });

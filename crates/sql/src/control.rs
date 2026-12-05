@@ -9,13 +9,15 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::{
-    AddOrDrop, Command, Container, GrantOn, Name, ObjectType, PolicyType, ShowGrants, ShowIn,
-    ShowKind, WarehouseOptions,
+    AddOrDrop, Command, Container, GrantOn, Name, ObjectType, ParamChange, ParamLiteral,
+    ParamScope, PolicyType, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting,
+    WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
-    Catalog, Column, CreateOutcome, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee,
-    NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome, TargetName,
+    Catalog, Column, CreateOutcome, DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo,
+    GrantTarget, Grantee, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
+    TargetName, UserChange as CoreUserChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{IdAllocator, ObjectId, OperationId, Timestamp};
@@ -23,7 +25,7 @@ use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::param::{Param, ParamValue, Params};
 use shirokuma_core::privilege::Privilege;
-use shirokuma_core::session::Session;
+use shirokuma_core::session::{SecondaryRolesSpec, Session};
 use shirokuma_core::warehouse::{self, Warehouse, WarehouseSize};
 use sqlparser::ast::{ObjectName as SqlObjectName, Query, Visit, Visitor};
 
@@ -75,6 +77,79 @@ pub struct Control<'a> {
     pub session: &'a mut Session,
     pub now: Timestamp,
     pub ids: &'a mut dyn IdAllocator,
+}
+
+/// パラメータの名前。仕様書 §5.3にない名前は `INVALID_PARAMETER_VALUE`。
+fn param(name: &str) -> Result<Param> {
+    Param::from_name(name).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidParameterValue,
+            format!("Invalid parameter '{name}'."),
+        )
+    })
+}
+
+fn param_value(v: &ParamLiteral) -> ParamValue {
+    match v {
+        ParamLiteral::Str(s) => ParamValue::Str(s.clone()),
+        ParamLiteral::Int(n) => ParamValue::Int(*n),
+        ParamLiteral::Bool(b) => ParamValue::Bool(*b),
+    }
+}
+
+/// `SET`／`UNSET` を、パラメータごとの変更（`None` は `UNSET`）にする。
+fn param_changes(change: &ParamChange) -> Result<Vec<(Param, Option<ParamValue>)>> {
+    match change {
+        ParamChange::Set(items) => items
+            .iter()
+            .map(|(n, v)| Ok((param(n)?, Some(param_value(v)))))
+            .collect(),
+        ParamChange::Unset(names) => names.iter().map(|n| Ok((param(n)?, None))).collect(),
+    }
+}
+
+/// `ALTER USER` の変更を、コアの変更にする。`UNSET DEFAULT_SECONDARY_ROLES` は既定値（`('ALL')`）に戻す。
+fn user_changes(change: &UserChange) -> Result<Vec<CoreUserChange>> {
+    match change {
+        UserChange::Set(items) => items
+            .iter()
+            .map(|item| {
+                Ok(match item {
+                    UserSetting::DefaultRole(r) => CoreUserChange::DefaultRole(Some(ident(r)?)),
+                    UserSetting::DefaultSecondaryRoles(all) => {
+                        CoreUserChange::DefaultSecondaryRoles(if *all {
+                            DefaultSecondaryRoles::All
+                        } else {
+                            DefaultSecondaryRoles::None
+                        })
+                    }
+                    UserSetting::DefaultWarehouse(w) => {
+                        CoreUserChange::DefaultWarehouse(Some(ident(w)?))
+                    }
+                    UserSetting::DefaultNamespace(n) => {
+                        CoreUserChange::DefaultNamespace(Some(object_name(n)?))
+                    }
+                    UserSetting::Param(n, v) => {
+                        CoreUserChange::Param(param(n)?, Some(param_value(v)))
+                    }
+                })
+            })
+            .collect(),
+        UserChange::Unset(names) => names
+            .iter()
+            .map(|n| {
+                Ok(match n.as_str() {
+                    "DEFAULT_ROLE" => CoreUserChange::DefaultRole(None),
+                    "DEFAULT_WAREHOUSE" => CoreUserChange::DefaultWarehouse(None),
+                    "DEFAULT_NAMESPACE" => CoreUserChange::DefaultNamespace(None),
+                    "DEFAULT_SECONDARY_ROLES" => {
+                        CoreUserChange::DefaultSecondaryRoles(DefaultSecondaryRoles::All)
+                    }
+                    _ => CoreUserChange::Param(param(n)?, None),
+                })
+            })
+            .collect(),
+    }
 }
 
 fn ok() -> ResultSet {
@@ -753,6 +828,44 @@ impl Control<'_> {
                 }
                 done(ok())
             }
+            Command::UseSecondaryRoles { roles } => {
+                let spec = match roles {
+                    SecondaryRoles::All => SecondaryRolesSpec::All,
+                    SecondaryRoles::None => SecondaryRolesSpec::None,
+                    SecondaryRoles::Roles(names) => SecondaryRolesSpec::Names(
+                        names.iter().map(|n| ident(n)).collect::<Result<_>>()?,
+                    ),
+                };
+                self.catalog.use_secondary_roles(self.session, &spec)?;
+                done(ok())
+            }
+            Command::AlterSession { change } => {
+                self.catalog
+                    .alter_session_all(self.session, param_changes(change)?)?;
+                done(ok())
+            }
+            Command::AlterAccount { change } => {
+                self.catalog
+                    .set_account_params(&p, param_changes(change)?)?;
+                done(ok())
+            }
+            Command::AlterUser {
+                if_exists,
+                name,
+                change,
+            } => {
+                let changes = user_changes(change)?;
+                match self.catalog.alter_user_all(&p, &ident(name)?, changes) {
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                    r => {
+                        r?;
+                        done(ok())
+                    }
+                }
+            }
+            Command::ShowParameters { like, scope } => {
+                done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)
+            }
             Command::ShowGrants { target } => done(self.show_grants(&p, ctx, target)?),
             Command::Show { kind, like, scope } => {
                 done(self.show(&p, *kind, like.as_deref(), scope)?)
@@ -768,6 +881,62 @@ impl Control<'_> {
             )),
             Command::Commit | Command::Rollback => done(ok()),
         }
+    }
+
+    /// `SHOW PARAMETERS [LIKE] [IN ...]`（列はSnowflakeと同じ。名前の順）。
+    fn show_parameters(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        like_pattern: Option<&str>,
+        scope: &ParamScope,
+    ) -> Result<ResultSet> {
+        let object = |kind: ObjectKind, name: ObjectName| {
+            self.catalog.object_param_entries(p, ctx, kind, &name)
+        };
+        let mut entries = match scope {
+            ParamScope::Session => self.catalog.session_param_entries(self.session),
+            ParamScope::Account => self.catalog.account_param_entries(),
+            ParamScope::User(None) => {
+                let me = self
+                    .catalog
+                    .object(self.session.user)
+                    .map(|o| o.name.clone())
+                    .ok_or_else(|| Error::internal("unknown user"))?;
+                self.catalog.user_param_entries(p, &me)?
+            }
+            ParamScope::User(Some(u)) => self.catalog.user_param_entries(p, &ident(u)?)?,
+            ParamScope::Warehouse(w) => {
+                object(ObjectKind::Warehouse, ObjectName::simple(ident(w)?))?
+            }
+            ParamScope::Database(d) => object(ObjectKind::Database, ObjectName::simple(ident(d)?))?,
+            ParamScope::Schema(n) => object(ObjectKind::Schema, object_name(n)?)?,
+            ParamScope::Table(n) => object(ObjectKind::Table, object_name(n)?)?,
+        };
+        entries.sort_by_key(|e| e.param.name());
+        let mut r = ResultSet::new(&[
+            ("key", ColumnType::Text),
+            ("value", ColumnType::Text),
+            ("default", ColumnType::Text),
+            ("level", ColumnType::Text),
+            ("description", ColumnType::Text),
+            ("type", ColumnType::Text),
+        ]);
+        for e in entries {
+            let key = e.param.name();
+            if like_pattern.is_some_and(|pat| !like(pat, key)) {
+                continue;
+            }
+            r.push(vec![
+                Value::from(key),
+                Value::Text(e.value.display()),
+                Value::Text(e.param.default_value().display()),
+                Value::from(e.level.map_or("", |l| l.name())),
+                Value::from(""),
+                Value::from(e.param.default_value().type_name()),
+            ]);
+        }
+        Ok(r)
     }
 
     /// 操作IDなしで作る（テーブル以外）。

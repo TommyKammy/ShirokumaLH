@@ -1160,18 +1160,29 @@ impl Catalog {
         param: Param,
         value: Option<ParamValue>,
     ) -> Result<()> {
+        self.set_account_params(p, alloc::vec![(param, value)])
+    }
+
+    /// 1つの `ALTER ACCOUNT` の文の変更をまとめて適用する（1つでも失敗したら何も変えない）。
+    pub fn set_account_params(
+        &mut self,
+        p: &Principal,
+        changes: Vec<(Param, Option<ParamValue>)>,
+    ) -> Result<()> {
         self.transact(|c| {
             let rs = c.role_set(p)?;
             if !rs.contains(c.system.accountadmin) {
                 return Err(Error::insufficient("alter", "ACCOUNT"));
             }
-            match value {
-                Some(v) => {
-                    param.validate(ParamLevel::Account, &v)?;
-                    c.account_params.insert(param, v);
-                }
-                None => {
-                    c.account_params.remove(&param);
+            for (param, value) in changes {
+                match value {
+                    Some(v) => {
+                        param.validate(ParamLevel::Account, &v)?;
+                        c.account_params.insert(param, v);
+                    }
+                    None => {
+                        c.account_params.remove(&param);
+                    }
                 }
             }
             Ok(())

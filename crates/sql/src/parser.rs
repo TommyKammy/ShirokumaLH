@@ -6,7 +6,8 @@
 
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnDef, Command, Container, CreateMode, CurrentGrants, GrantOn, Grantee, Name,
-    ObjectType, PolicyArg, PolicyType, Privileges, ShowGrants, ShowIn, ShowKind, WarehouseOptions,
+    ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges,
+    SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -390,7 +391,18 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_words(&["SECONDARY", "ROLES"]) {
-            return Err(unsupported("USE SECONDARY ROLES", "1A"));
+            let roles = if self.eat_word("ALL") {
+                SecondaryRoles::All
+            } else if self.eat_word("NONE") {
+                SecondaryRoles::None
+            } else {
+                let mut names = vec![self.simple_name()?];
+                while self.eat_symbol(",") {
+                    names.push(self.simple_name()?);
+                }
+                SecondaryRoles::Roles(names)
+            };
+            return Ok(Command::UseSecondaryRoles { roles });
         }
         if self.eat_word("WAREHOUSE") {
             return Ok(Command::UseWarehouse {
@@ -920,20 +932,21 @@ impl<'a> Parser<'a> {
     }
 
     fn alter(&mut self) -> Result<Command> {
+        if self.eat_word("SESSION") {
+            return Ok(Command::AlterSession {
+                change: self.param_change()?,
+            });
+        }
+        if self.eat_word("ACCOUNT") {
+            return Ok(Command::AlterAccount {
+                change: self.param_change()?,
+            });
+        }
         let Some(kind) = self.kind() else {
-            if self.peek_word("SESSION") || self.peek_word("ACCOUNT") {
-                return Err(unsupported(
-                    &format!(
-                        "ALTER {}",
-                        self.sql[self.tokens[self.pos].start..self.tokens[self.pos].end]
-                            .to_ascii_uppercase()
-                    ),
-                    "1A",
-                ));
-            }
             return Err(self.unexpected("object type"));
         };
         match kind {
+            ObjectType::User => self.alter_user(),
             ObjectType::MaskingPolicy | ObjectType::RowAccessPolicy => {
                 let policy_type = if kind == ObjectType::MaskingPolicy {
                     PolicyType::Masking
@@ -1024,6 +1037,136 @@ impl<'a> Parser<'a> {
             }
             _ => Err(unsupported(&format!("ALTER {}", kind_keyword(kind)), "1A")),
         }
+    }
+
+    /// パラメータの名前（引用符なしの語。大文字にする）。
+    fn param_name(&mut self) -> Result<String> {
+        match self.peek().map(|t| t.kind.clone()) {
+            Some(Kind::Word(w)) => {
+                self.pos += 1;
+                Ok(w.to_ascii_uppercase())
+            }
+            _ => Err(self.unexpected("parameter name")),
+        }
+    }
+
+    /// パラメータの値: 文字列・整数（負の数を含む）・`TRUE`／`FALSE`。
+    fn param_literal(&mut self) -> Result<ParamLiteral> {
+        if self.peek_word("TRUE") || self.peek_word("FALSE") {
+            return Ok(ParamLiteral::Bool(self.boolean()?));
+        }
+        if self.peek().is_some_and(|t| matches!(t.kind, Kind::Str(_))) {
+            return Ok(ParamLiteral::Str(self.string()?));
+        }
+        let negative = self.eat_symbol("-");
+        let n = self.integer()?;
+        Ok(ParamLiteral::Int(if negative { -n } else { n }))
+    }
+
+    /// `SET p = v [,] p = v ...` または `UNSET p [, p ...]`。
+    fn param_change(&mut self) -> Result<ParamChange> {
+        if self.eat_word("SET") {
+            let mut out = Vec::new();
+            loop {
+                let name = self.param_name()?;
+                self.expect_symbol("=")?;
+                out.push((name, self.param_literal()?));
+                self.eat_symbol(",");
+                if self.at_end() {
+                    break;
+                }
+            }
+            return Ok(ParamChange::Set(out));
+        }
+        if self.eat_word("UNSET") {
+            return Ok(ParamChange::Unset(self.unset_names()?));
+        }
+        Err(self.unexpected("SET or UNSET"))
+    }
+
+    fn unset_names(&mut self) -> Result<Vec<String>> {
+        let mut out = vec![self.param_name()?];
+        while self.eat_symbol(",") {
+            out.push(self.param_name()?);
+        }
+        Ok(out)
+    }
+
+    /// `ALTER USER [IF EXISTS] u SET ... | UNSET ...`。段階1Aの最初の範囲は、既定値（`DEFAULT_ROLE`・
+    /// `DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータ。
+    fn alter_user(&mut self) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.simple_name()?;
+        let other = |what: &str| unsupported(&format!("ALTER USER ... {what}"), "1A (plan 1A-02)");
+        if self.peek_word("RENAME") {
+            return Err(other("RENAME TO"));
+        }
+        let change = if self.eat_word("SET") {
+            let mut out = Vec::new();
+            loop {
+                let key = self.param_name()?;
+                self.expect_symbol("=")?;
+                out.push(match key.as_str() {
+                    "DEFAULT_ROLE" => UserSetting::DefaultRole(self.simple_name()?),
+                    "DEFAULT_WAREHOUSE" => UserSetting::DefaultWarehouse(self.simple_name()?),
+                    "DEFAULT_NAMESPACE" => {
+                        let n = self.name()?;
+                        if n.0.len() > 2 {
+                            return Err(syntax("DEFAULT_NAMESPACE has one or two parts"));
+                        }
+                        UserSetting::DefaultNamespace(n)
+                    }
+                    "DEFAULT_SECONDARY_ROLES" => {
+                        self.expect_symbol("(")?;
+                        let all = if self.eat_symbol(")") {
+                            false
+                        } else {
+                            let v = self.string()?;
+                            if !v.eq_ignore_ascii_case("ALL") {
+                                return Err(Error::new(
+                                    ErrorCode::InvalidParameterValue,
+                                    "DEFAULT_SECONDARY_ROLES must be ('ALL') or ().",
+                                ));
+                            }
+                            self.expect_symbol(")")?;
+                            true
+                        };
+                        UserSetting::DefaultSecondaryRoles(all)
+                    }
+                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "EXTERNAL_ID" | "DISABLED"
+                    | "COMMENT" => return Err(other(&key)),
+                    _ => UserSetting::Param(key, self.param_literal()?),
+                });
+                self.eat_symbol(",");
+                if self.at_end() {
+                    break;
+                }
+            }
+            UserChange::Set(out)
+        } else if self.eat_word("UNSET") {
+            let names = self.unset_names()?;
+            if let Some(n) = names.iter().find(|n| {
+                matches!(
+                    n.as_str(),
+                    "LOGIN_NAME"
+                        | "DISPLAY_NAME"
+                        | "EMAIL"
+                        | "EXTERNAL_ID"
+                        | "DISABLED"
+                        | "COMMENT"
+                )
+            }) {
+                return Err(other(n));
+            }
+            UserChange::Unset(names)
+        } else {
+            return Err(self.unexpected("SET or UNSET"));
+        };
+        Ok(Command::AlterUser {
+            if_exists,
+            name,
+            change,
+        })
     }
 
     /// `(a, b, ...)`。
@@ -1276,6 +1419,45 @@ impl<'a> Parser<'a> {
                 ShowGrants::Current
             };
             return Ok(Command::ShowGrants { target });
+        }
+        if self.eat_word("PARAMETERS") {
+            let like = if self.eat_word("LIKE") {
+                Some(self.string()?)
+            } else {
+                None
+            };
+            let scope = if self.eat_word("IN") {
+                if self.eat_word("SESSION") {
+                    ParamScope::Session
+                } else if self.eat_word("ACCOUNT") {
+                    ParamScope::Account
+                } else if self.eat_word("USER") {
+                    ParamScope::User(if self.at_end() {
+                        None
+                    } else {
+                        Some(self.simple_name()?)
+                    })
+                } else if self.eat_word("WAREHOUSE") {
+                    ParamScope::Warehouse(self.simple_name()?)
+                } else if self.eat_word("DATABASE") {
+                    ParamScope::Database(self.simple_name()?)
+                } else if self.eat_word("SCHEMA") {
+                    let n = self.name()?;
+                    if n.0.len() > 2 {
+                        return Err(syntax("a schema name has one or two parts"));
+                    }
+                    ParamScope::Schema(n)
+                } else if self.eat_word("TABLE") {
+                    ParamScope::Table(self.name()?)
+                } else {
+                    return Err(self.unexpected(
+                        "SESSION, ACCOUNT, USER, WAREHOUSE, DATABASE, SCHEMA or TABLE",
+                    ));
+                }
+            } else {
+                ParamScope::Session
+            };
+            return Ok(Command::ShowParameters { like, scope });
         }
         if self.eat_words(&["FUTURE", "GRANTS"]) {
             let container = self.container()?;
