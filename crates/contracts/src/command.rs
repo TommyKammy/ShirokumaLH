@@ -465,6 +465,7 @@ impl Command {
             | Command::UseSecondaryRoles { .. }
             | Command::AlterSession { .. }
             | Command::ShowParameters { .. }
+            | Command::ShowRegistrations
             | Command::ShowGrants { .. }
             | Command::Show { .. }
             | Command::Describe { .. } => Capabilities::READ,

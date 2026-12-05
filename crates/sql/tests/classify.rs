@@ -113,6 +113,11 @@ fn statements_by_parse_result() {
     assert_eq!(caps("DESCRIBE TABLE t"), R);
     assert_eq!(caps("USE ROLE r"), R);
     assert_eq!(caps("SHOW GRANTS TO ROLE r"), R);
+    assert_eq!(caps("SHOW REGISTRATIONS"), R);
+    assert_eq!(caps("SHOW PARAMETERS IN ACCOUNT"), R);
+    assert_eq!(caps("ALTER SESSION SET TIMEZONE = 'UTC'"), R);
+    assert_eq!(caps("CREATE USER u FROM REGISTRATION 'r'"), A);
+    assert_eq!(caps("ALTER ACCOUNT SET TIMEZONE = 'UTC'"), A);
     assert_eq!(caps("CREATE TABLE t (a INT)"), A);
     assert_eq!(caps("GRANT SELECT ON TABLE t TO ROLE r"), A);
     assert_eq!(caps("DROP TABLE t"), A);
