@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type LogStore } from "../account/service";
 import { type AccountApi, createApp } from "../app";
-import { authIssuer, createAuth, mcpResource } from "../auth/auth";
+import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
 import { CoreWasm, edgeError } from "../core/wasm";
 import { HttpEngine } from "../engine/http";
@@ -34,6 +34,8 @@ export interface NodeEdgeConfig {
   publicUrl: string;
   secret: string;
   allowSignUp: boolean;
+  /** 汎用のOIDCのIdP（auth.ts の oidcFromEnv）。 */
+  oidc?: OidcConfig;
   allowDevSessions: boolean;
   /** "dev" なら ADMIN を最初から置く。既定はセットアップ用の資格情報。 */
   firstAdmin: "setup" | "dev";
@@ -133,6 +135,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     baseURL: config.publicUrl,
     secret: config.secret,
     allowSignUp: config.allowSignUp,
+    ...(config.oidc === undefined ? {} : { oidc: config.oidc }),
   });
   const accountApi: AccountApi = {
     openSession: (s, u) => capture(() => account.openSession(s, u)),
@@ -143,10 +146,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       }),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     execute: (s, q, allowed) => capture(() => account.execute(s, q, allowed)),
-    login: (s, subject, name) => capture(() => account.login(s, subject, name)),
-    completeSetup: (name, subject) =>
+    login: (s, id, name) => capture(() => account.login(s, id, name)),
+    completeSetup: (name, id) =>
       capture(() => {
-        account.completeSetup(name, subject);
+        account.completeSetup(name, id);
         return null;
       }),
     ping: async () => ({ ok: null }),

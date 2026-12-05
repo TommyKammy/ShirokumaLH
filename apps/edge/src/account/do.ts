@@ -4,7 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type { Entry, PendingTable, SessionInfo, SyncPage } from "../core/types";
 import { edgeError } from "../core/wasm";
-import { authIssuer } from "../auth/auth";
+import { type ExternalId, authIssuer } from "../auth/auth";
 import { HttpEngine } from "../engine/http";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
@@ -98,13 +98,13 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.execute(session, sql, allowed));
   }
 
-  async login(session: string, subject: string, displayName: string | null): Promise<Outcome<LoginResult>> {
-    return capture(() => this.service.login(session, subject, displayName));
+  async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {
+    return capture(() => this.service.login(session, id, displayName));
   }
 
-  async completeSetup(name: string, subject: string): Promise<Outcome<null>> {
+  async completeSetup(name: string, id: ExternalId): Promise<Outcome<null>> {
     return capture(() => {
-      this.service.completeSetup(name, subject);
+      this.service.completeSetup(name, id);
       return null;
     });
   }

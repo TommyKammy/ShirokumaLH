@@ -14,6 +14,12 @@ export interface Env {
   PUBLIC_URL?: string;
   /** "1" でメールとパスワードでの新しい登録を許す（段階0の開発用）。 */
   ALLOW_SIGNUP?: string;
+  /** 汎用のOIDCのIdPの発行者（`iss`。段階1Aの1A-01）。なければOIDCでのログインはできない。 */
+  OIDC_ISSUER?: string;
+  /** IdPに登録したクライアントのID。 */
+  OIDC_CLIENT_ID?: string;
+  /** クライアントの秘密（`wrangler secret put OIDC_CLIENT_SECRET`。公開クライアントなら与えない）。 */
+  OIDC_CLIENT_SECRET?: string;
   /** セットアップ用の資格情報（`wrangler secret put SETUP_TOKEN`。最初の管理者を作るときだけ使う）。 */
   SETUP_TOKEN?: string;
   /** "dev" なら ADMIN_USER の管理者を最初から置く（開発用）。既定はセットアップ用の資格情報。 */

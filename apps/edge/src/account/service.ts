@@ -7,6 +7,7 @@
 // - カタログを更新するDDL（CREATE TABLE）は、認可と意図の永続化（execute）→ Iceberg側の作成 → 公開
 //   （publish。認可と期待する版を確かめ直す）に分ける。作成を待つ間に別の要求が進んでよい。
 // - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
+import type { ExternalId } from "../auth/auth";
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128, uuid7 } from "../core/wasm";
 import type { ApplyReply, Capability, Entry, PendingTable, ResultSet, SessionInfo, SyncPage } from "../core/types";
 
@@ -144,12 +145,12 @@ export class AccountService {
   }
 
   /** セットアップ用の資格情報を示した人（検証はエッジで済ませる）を、最初の管理者にする。 */
-  completeSetup(name: string, subject: string): void {
+  completeSetup(name: string, id: ExternalId): void {
     const r = this.apply({
       type: "complete_setup",
       name,
-      issuer: this.config.issuer,
-      subject,
+      issuer: id.issuer,
+      subject: id.subject,
       seed: random128(),
       now: this.clock(),
     });
@@ -160,17 +161,18 @@ export class AccountService {
    * 認証済みの外部IDでセッションを開く。同じ鍵のセッションがあれば、それを使う（MCPのクライアントごとの
    * セッション）。利用者がいなければ登録待ちにする（権限は何も持たない）。
    */
-  login(session: string, subject: string, displayName: string | null): LoginResult {
+  login(session: string, id: ExternalId, displayName: string | null): LoginResult {
+    const { issuer, subject } = id;
     const core = this.state();
     // 同じ鍵のセッションは、持ち主が今もこの外部IDの利用者のときだけ使い回す（外部IDの付け替えや無効化の後は
     // 開き直す。同じ鍵の古いセッションは置き換えられる）。
-    if (core.call({ op: "session_owner", session, issuer: this.config.issuer, subject }).owner) {
+    if (core.call({ op: "session_owner", session, issuer, subject }).owner) {
       return { kind: "session", session: core.call({ op: "session", session }) };
     }
     const r = this.apply({
       type: "open_session_for",
       key: session,
-      issuer: this.config.issuer,
+      issuer,
       subject,
       display_name: displayName,
       seed: random128(),

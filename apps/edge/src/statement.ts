@@ -5,6 +5,7 @@
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
 import type { ExecuteResult } from "./account/service";
+import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
 import { type CoreWasm, edgeError } from "./core/wasm";
 import { type Outcome, decodeHeaderName, rowsResponse, unwrap } from "./wire";
@@ -24,7 +25,7 @@ export interface AccountApi {
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
-    subject: string,
+    id: ExternalId,
     displayName: string | null,
   ): Promise<
     Outcome<
@@ -34,7 +35,7 @@ export interface AccountApi {
     >
   >;
   /** セットアップ用の資格情報を示した人を最初の管理者にする（資格情報の検証はエッジで済ませる）。 */
-  completeSetup(name: string, subject: string): Promise<Outcome<null>>;
+  completeSetup(name: string, id: ExternalId): Promise<Outcome<null>>;
   /** 測定用。何もせずに返す。 */
   ping(): Promise<Outcome<null>>;
 }
