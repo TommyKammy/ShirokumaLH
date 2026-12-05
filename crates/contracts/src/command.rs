@@ -211,6 +211,68 @@ pub enum AddOrDrop {
     Drop,
 }
 
+/// `USE SECONDARY ROLES` の指定。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryRoles {
+    All,
+    None,
+    Roles(Vec<String>),
+}
+
+/// パラメータの値のリテラル（文字列・整数・真偽値）。型と範囲はコアで検査する。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamLiteral {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+/// `ALTER SESSION|ACCOUNT SET p = v ... | UNSET p, ...`。名前は大文字。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamChange {
+    Set(Vec<(String, ParamLiteral)>),
+    Unset(Vec<String>),
+}
+
+/// `ALTER USER u SET ...` の1項目（段階1Aの最初の範囲: 既定値とパラメータ）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserSetting {
+    DefaultRole(String),
+    /// `('ALL')` なら `true`、`()` なら `false`。
+    DefaultSecondaryRoles(bool),
+    DefaultWarehouse(String),
+    DefaultNamespace(Name),
+    Param(String, ParamLiteral),
+}
+
+/// `ALTER USER u SET ... | UNSET ...`。`Unset` の名前は大文字（属性かパラメータ）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserChange {
+    Set(Vec<UserSetting>),
+    Unset(Vec<String>),
+}
+
+/// `SHOW PARAMETERS ... IN` の範囲。
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamScope {
+    /// 省略または `IN SESSION`。
+    #[default]
+    Session,
+    Account,
+    /// `IN USER [u]`（省略は本人）。
+    User(Option<String>),
+    Warehouse(String),
+    Database(String),
+    Schema(Name),
+    Table(Name),
+}
+
 /// 管理系の文。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -226,6 +288,24 @@ pub enum Command {
     },
     UseSchema {
         name: Name,
+    },
+    UseSecondaryRoles {
+        roles: SecondaryRoles,
+    },
+    AlterSession {
+        change: ParamChange,
+    },
+    AlterAccount {
+        change: ParamChange,
+    },
+    AlterUser {
+        if_exists: bool,
+        name: String,
+        change: UserChange,
+    },
+    ShowParameters {
+        like: Option<String>,
+        scope: ParamScope,
     },
     CreateRole {
         mode: CreateMode,
@@ -369,6 +449,9 @@ impl Command {
             | Command::UseWarehouse { .. }
             | Command::UseDatabase { .. }
             | Command::UseSchema { .. }
+            | Command::UseSecondaryRoles { .. }
+            | Command::AlterSession { .. }
+            | Command::ShowParameters { .. }
             | Command::ShowGrants { .. }
             | Command::Show { .. }
             | Command::Describe { .. } => Capabilities::READ,

@@ -600,12 +600,12 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `USE ROLE r` | 0 | 制御 | ロールが付与されている | 手書き | 可 |
-| `USE SECONDARY ROLES ALL｜NONE｜r, ...` | 1A | 制御 | 同上 | 手書き | 未確認 |
+| `USE SECONDARY ROLES ALL｜NONE｜r, ...` | 1A | 制御 | 同上 | 手書き | 可 |
 | `USE WAREHOUSE w` | 0 | 制御 | ウェアハウスの `USAGE` | 手書き | 可 |
 | `USE [DATABASE] d`、`USE SCHEMA s` | 0 | 制御 | `USAGE` | 手書き | 可 |
-| `ALTER SESSION SET｜UNSET param` | 1A | 制御 | なし | 手書き | 未確認 |
-| `SHOW PARAMETERS [IN SESSION｜ACCOUNT｜USER｜WAREHOUSE｜DATABASE｜SCHEMA｜TABLE ...]` | 1A | 制御 | 対象を見られること | 手書き | 未確認 |
-| `ALTER ACCOUNT SET｜UNSET param` | 1A | 制御 | ACCOUNTADMIN | 手書き | 未確認 |
+| `ALTER SESSION SET｜UNSET param` | 1A | 制御 | なし | 手書き | 可 |
+| `SHOW PARAMETERS [IN SESSION｜ACCOUNT｜USER｜WAREHOUSE｜DATABASE｜SCHEMA｜TABLE ...]` | 1A | 制御 | 対象を見られること | 手書き | 可 |
+| `ALTER ACCOUNT SET｜UNSET param` | 1A | 制御 | ACCOUNTADMIN | 手書き | 可 |
 | `SHOW OPERATIONS [LIKE] [ID = 'op_id']` | 1A | 制御 | 本人の操作（ほかの人の操作は `MONITOR EXECUTION`）。表示する項目と期間は§3.6.7 | 手書き | 未確認 |
 
 ### 9.2 ユーザーとロール
@@ -613,7 +613,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] USER [IF NOT EXISTS] u [属性]` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
-| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 未確認 |
+| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータ） |
 | `DROP USER [IF EXISTS] u` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 | `DESCRIBE USER u`、`SHOW USERS [LIKE]` | 1A | 制御 | `OWNERSHIP` または `MONITOR` | 手書き | 未確認 |
 | `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |

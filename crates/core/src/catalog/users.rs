@@ -445,6 +445,16 @@ impl Catalog {
 
     /// `ALTER USER u SET|UNSET ...`。`OWNERSHIP` が要る（自分の既定値は本人も変えられる）。
     pub fn alter_user(&mut self, p: &Principal, name: &Ident, change: UserChange) -> Result<()> {
+        self.alter_user_all(p, name, alloc::vec![change])
+    }
+
+    /// 1つの `ALTER USER` の文の変更をまとめて適用する（1つでも失敗したら何も変えない）。
+    pub fn alter_user_all(
+        &mut self,
+        p: &Principal,
+        name: &Ident,
+        changes: Vec<UserChange>,
+    ) -> Result<()> {
         self.transact(|c| {
             let rs = c.role_set(p)?;
             let display = name.to_sql();
@@ -454,66 +464,77 @@ impl Catalog {
                 .ok_or_else(|| Error::not_found(&display))?;
             let is_self = p.user == Some(u);
             let owner = rs.contains(c.objects[&u].owner);
-            if !owner && !(is_self && change.self_service()) {
+            if !owner && !(is_self && changes.iter().all(UserChange::self_service)) {
                 return if is_self || c.is_visible(rs.all(), u) {
                     Err(Error::insufficient("alter", &display))
                 } else {
                     Err(Error::not_found(&display))
                 };
             }
-            if let UserChange::ExternalId(ext) = &change {
-                if c.user_by_external_id(ext).is_some_and(|other| other != u) {
-                    return Err(Error::new(
-                        ErrorCode::ObjectAlreadyExists,
-                        "The external ID is already linked to another user.",
-                    ));
-                }
-                // 付け替えた後もACCOUNTADMINは残るが、ログインできる人が変わるので、最後の1人なら拒否する。
-                let admin = c.available_roles(u).contains(&c.system.accountadmin);
-                if admin && c.loginable_admin_count() == 1 && c.user_detail(u).is_some_and(|d| !d.disabled) {
-                    return Err(Error::new(
-                        ErrorCode::LastAccountadmin,
-                        "The external ID of the last user who can log in with ACCOUNTADMIN cannot be changed.",
-                    ));
-                }
-            }
-            let o = c.object_mut(u)?;
-            if let UserChange::Comment(comment) = change {
-                o.comment = comment;
-            } else if let UserChange::Param(param, value) = change {
-                match value {
-                    Some(v) => {
-                        param.validate(ParamLevel::User, &v)?;
-                        o.params.insert(param, v);
-                    }
-                    None => {
-                        o.params.remove(&param);
-                    }
-                }
-            } else {
-                let Detail::User(d) = &mut o.detail else {
-                    return Err(Error::internal("user without user detail"));
-                };
-                match change {
-                    UserChange::Disabled(v) => d.disabled = v,
-                    UserChange::ExternalId(v) => d.external_id = v,
-                    UserChange::LoginName(v) => d.login_name = v,
-                    UserChange::DisplayName(v) => d.display_name = v,
-                    UserChange::Email(v) => d.email = v,
-                    UserChange::DefaultRole(v) => d.default_role = v,
-                    UserChange::DefaultSecondaryRoles(v) => d.default_secondary_roles = v,
-                    UserChange::DefaultWarehouse(v) => d.default_warehouse = v,
-                    UserChange::DefaultNamespace(v) => d.default_namespace = v,
-                    UserChange::Comment(_) | UserChange::Param(..) => {}
-                }
+            for change in changes {
+                c.apply_user_change(u, change)?;
             }
             c.bump_object_version(u);
             Ok(())
         })
     }
 
+    fn apply_user_change(&mut self, u: ObjectId, change: UserChange) -> Result<()> {
+        let c = self;
+        if let UserChange::ExternalId(ext) = &change {
+            if c.user_by_external_id(ext).is_some_and(|other| other != u) {
+                return Err(Error::new(
+                    ErrorCode::ObjectAlreadyExists,
+                    "The external ID is already linked to another user.",
+                ));
+            }
+            // 付け替えた後もACCOUNTADMINは残るが、ログインできる人が変わるので、最後の1人なら拒否する。
+            let admin = c.available_roles(u).contains(&c.system.accountadmin);
+            if admin
+                && c.loginable_admin_count() == 1
+                && c.user_detail(u).is_some_and(|d| !d.disabled)
+            {
+                return Err(Error::new(
+                    ErrorCode::LastAccountadmin,
+                    "The external ID of the last user who can log in with ACCOUNTADMIN cannot be changed.",
+                ));
+            }
+        }
+        let o = c.object_mut(u)?;
+        if let UserChange::Comment(comment) = change {
+            o.comment = comment;
+        } else if let UserChange::Param(param, value) = change {
+            match value {
+                Some(v) => {
+                    param.validate(ParamLevel::User, &v)?;
+                    o.params.insert(param, v);
+                }
+                None => {
+                    o.params.remove(&param);
+                }
+            }
+        } else {
+            let Detail::User(d) = &mut o.detail else {
+                return Err(Error::internal("user without user detail"));
+            };
+            match change {
+                UserChange::Disabled(v) => d.disabled = v,
+                UserChange::ExternalId(v) => d.external_id = v,
+                UserChange::LoginName(v) => d.login_name = v,
+                UserChange::DisplayName(v) => d.display_name = v,
+                UserChange::Email(v) => d.email = v,
+                UserChange::DefaultRole(v) => d.default_role = v,
+                UserChange::DefaultSecondaryRoles(v) => d.default_secondary_roles = v,
+                UserChange::DefaultWarehouse(v) => d.default_warehouse = v,
+                UserChange::DefaultNamespace(v) => d.default_namespace = v,
+                UserChange::Comment(_) | UserChange::Param(..) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// ユーザーのパラメータ。
-    pub(crate) fn user_params(&self, user: ObjectId) -> Option<&Params> {
+    pub fn user_params(&self, user: ObjectId) -> Option<&Params> {
         self.objects.get(&user).map(|o| &o.params)
     }
 

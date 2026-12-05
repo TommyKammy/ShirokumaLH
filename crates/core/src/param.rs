@@ -215,6 +215,73 @@ pub fn resolve_session(
         .unwrap_or_else(|| param.default_value())
 }
 
+/// [`resolve_session`] と同じ順で値を決め、どこで決まったか（既定値なら `None`）も返す（`SHOW PARAMETERS`）。
+pub fn resolve_session_entry(
+    param: Param,
+    session: &Params,
+    user: &Params,
+    account: &Params,
+) -> (ParamValue, Option<ParamLevel>) {
+    [
+        (session, ParamLevel::Session),
+        (user, ParamLevel::User),
+        (account, ParamLevel::Account),
+    ]
+    .into_iter()
+    .find_map(|(ps, level)| ps.get(&param).map(|v| (v.clone(), Some(level))))
+    .unwrap_or_else(|| (param.default_value(), None))
+}
+
+/// [`resolve_object`] と同じ順で値を決め、どこで決まったか（既定値なら `None`）も返す。
+/// `chain` は近い順（テーブル、スキーマ、データベース）とその場所。
+pub fn resolve_object_entry(
+    param: Param,
+    chain: &[(&Params, ParamLevel)],
+    account: &Params,
+) -> (ParamValue, Option<ParamLevel>) {
+    chain
+        .iter()
+        .copied()
+        .chain(core::iter::once((account, ParamLevel::Account)))
+        .find_map(|(ps, level)| ps.get(&param).map(|v| (v.clone(), Some(level))))
+        .unwrap_or_else(|| (param.default_value(), None))
+}
+
+impl ParamLevel {
+    /// `SHOW PARAMETERS` の `level` 列の値。
+    pub const fn name(self) -> &'static str {
+        match self {
+            ParamLevel::Account => "ACCOUNT",
+            ParamLevel::User => "USER",
+            ParamLevel::Session => "SESSION",
+            ParamLevel::Warehouse => "WAREHOUSE",
+            ParamLevel::Database => "DATABASE",
+            ParamLevel::Schema => "SCHEMA",
+            ParamLevel::Table => "TABLE",
+        }
+    }
+}
+
+impl ParamValue {
+    /// `SHOW PARAMETERS` の `value` 列の表記（Snowflakeと同じく文字列にする）。
+    pub fn display(&self) -> String {
+        match self {
+            ParamValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            ParamValue::Int(n) => n.to_string(),
+            ParamValue::Str(s) => s.clone(),
+        }
+    }
+
+    /// `SHOW PARAMETERS` の `type` 列の値。
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            ParamValue::Bool(_) => "BOOLEAN",
+            ParamValue::Int(_) => "NUMBER",
+            ParamValue::Str(_) => "STRING",
+        }
+    }
+}
+
 /// オブジェクトのパラメータの値を決める。`chain` は近い順（テーブル、スキーマ、データベース）。
 pub fn resolve_object(param: Param, chain: &[&Params], account: &Params) -> ParamValue {
     chain

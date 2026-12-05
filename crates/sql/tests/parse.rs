@@ -55,9 +55,24 @@ fn use_statements() {
         }
     );
     assert_eq!(
-        err("USE SECONDARY ROLES ALL"),
-        ErrorCode::FeatureNotSupported
+        command("USE SECONDARY ROLES ALL"),
+        Command::UseSecondaryRoles {
+            roles: SecondaryRoles::All
+        }
     );
+    assert_eq!(
+        command("use secondary roles none"),
+        Command::UseSecondaryRoles {
+            roles: SecondaryRoles::None
+        }
+    );
+    assert_eq!(
+        command("USE SECONDARY ROLES analyst, \"Mixed\""),
+        Command::UseSecondaryRoles {
+            roles: SecondaryRoles::Roles(vec!["ANALYST".into(), "Mixed".into()])
+        }
+    );
+    assert_eq!(err("USE SECONDARY ROLES"), ErrorCode::SyntaxError);
     for sql in [
         "USE ROLE r",
         "USE WAREHOUSE w",
@@ -308,9 +323,125 @@ fn alter_table_policies() {
         err("ALTER TABLE t RENAME TO u"),
         ErrorCode::FeatureNotSupported
     );
+}
+
+#[test]
+fn session_and_parameter_statements() {
     assert_eq!(
-        err("ALTER SESSION SET TIMEZONE = 'UTC'"),
-        ErrorCode::FeatureNotSupported
+        command(
+            "ALTER SESSION SET timezone = 'Asia/Tokyo', ROWS_PER_RESULTSET = 10 QUOTED_IDENTIFIERS_IGNORE_CASE = TRUE"
+        ),
+        Command::AlterSession {
+            change: ParamChange::Set(vec![
+                ("TIMEZONE".into(), ParamLiteral::Str("Asia/Tokyo".into())),
+                ("ROWS_PER_RESULTSET".into(), ParamLiteral::Int(10)),
+                (
+                    "QUOTED_IDENTIFIERS_IGNORE_CASE".into(),
+                    ParamLiteral::Bool(true)
+                ),
+            ])
+        }
+    );
+    assert_eq!(
+        command("ALTER SESSION SET ROWS_PER_RESULTSET = -1"),
+        Command::AlterSession {
+            change: ParamChange::Set(vec![("ROWS_PER_RESULTSET".into(), ParamLiteral::Int(-1))])
+        }
+    );
+    assert_eq!(
+        command("ALTER SESSION UNSET TIMEZONE, query_tag;"),
+        Command::AlterSession {
+            change: ParamChange::Unset(vec!["TIMEZONE".into(), "QUERY_TAG".into()])
+        }
+    );
+    assert_eq!(
+        command("ALTER ACCOUNT SET TIMEZONE = 'UTC'"),
+        Command::AlterAccount {
+            change: ParamChange::Set(vec![("TIMEZONE".into(), ParamLiteral::Str("UTC".into()))])
+        }
+    );
+    assert_eq!(
+        command(
+            "ALTER USER IF EXISTS bob SET DEFAULT_ROLE = analyst DEFAULT_WAREHOUSE = wh, DEFAULT_NAMESPACE = sales.raw DEFAULT_SECONDARY_ROLES = () TIMEZONE = 'UTC'"
+        ),
+        Command::AlterUser {
+            if_exists: true,
+            name: "BOB".into(),
+            change: UserChange::Set(vec![
+                UserSetting::DefaultRole("ANALYST".into()),
+                UserSetting::DefaultWarehouse("WH".into()),
+                UserSetting::DefaultNamespace(name(&["SALES", "RAW"])),
+                UserSetting::DefaultSecondaryRoles(false),
+                UserSetting::Param("TIMEZONE".into(), ParamLiteral::Str("UTC".into())),
+            ])
+        }
+    );
+    assert_eq!(
+        command("ALTER USER bob SET DEFAULT_SECONDARY_ROLES = ('ALL')"),
+        Command::AlterUser {
+            if_exists: false,
+            name: "BOB".into(),
+            change: UserChange::Set(vec![UserSetting::DefaultSecondaryRoles(true)])
+        }
+    );
+    assert_eq!(
+        command("ALTER USER bob UNSET DEFAULT_ROLE, TIMEZONE"),
+        Command::AlterUser {
+            if_exists: false,
+            name: "BOB".into(),
+            change: UserChange::Unset(vec!["DEFAULT_ROLE".into(), "TIMEZONE".into()])
+        }
+    );
+    assert_eq!(
+        command("SHOW PARAMETERS"),
+        Command::ShowParameters {
+            like: None,
+            scope: ParamScope::Session
+        }
+    );
+    assert_eq!(
+        command("SHOW PARAMETERS LIKE 'TIME%' IN USER"),
+        Command::ShowParameters {
+            like: Some("TIME%".into()),
+            scope: ParamScope::User(None)
+        }
+    );
+    assert_eq!(
+        command("SHOW PARAMETERS IN TABLE sales.raw.orders"),
+        Command::ShowParameters {
+            like: None,
+            scope: ParamScope::Table(name(&["SALES", "RAW", "ORDERS"]))
+        }
+    );
+    for sql in [
+        "ALTER SESSION SET TIMEZONE = 'UTC'",
+        "ALTER ACCOUNT UNSET TIMEZONE",
+        "ALTER USER bob SET TIMEZONE = 'UTC'",
+        "SHOW PARAMETERS IN ACCOUNT",
+        "USE SECONDARY ROLES NONE",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+    // 後の計画のALTER USERの属性は、まだ受け付けない。
+    for sql in [
+        "ALTER USER bob SET DISABLED = TRUE",
+        "ALTER USER bob UNSET COMMENT",
+        "ALTER USER bob RENAME TO carol",
+    ] {
+        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+    }
+    for sql in [
+        "ALTER SESSION SET TIMEZONE 'UTC'",
+        "ALTER SESSION TIMEZONE = 'UTC'",
+        "ALTER SESSION SET",
+        "ALTER USER bob SET DEFAULT_SECONDARY_ROLES = ALL",
+        "SHOW PARAMETERS IN VIEW v",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+    assert_eq!(
+        err("ALTER USER bob SET DEFAULT_SECONDARY_ROLES = ('analyst')"),
+        ErrorCode::InvalidParameterValue
     );
 }
 
