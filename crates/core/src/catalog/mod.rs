@@ -29,7 +29,7 @@ pub use ddl::{CloneSpec, CreateMode, CreateOutcome, DropOutcome, NewObject, Publ
 pub use policy::{PolicyReference, ReferenceReason};
 pub use users::{
     BootstrapConfig, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, LoginRejection, Registration,
-    UserChange, UserDetail,
+    UserChange, UserDetail, UserExtras,
 };
 
 /// ロールの付与先。
@@ -302,6 +302,9 @@ pub struct Catalog {
     setup_pending: bool,
     registrations: BTreeMap<RegistrationId, Registration>,
     registration_limit: u32,
+    /// 直近1時間に受け付けた登録待ちの時刻（受付の頻度の上限。仕様書 §4.1）。
+    pub(crate) recent_registrations: Vec<Timestamp>,
+    pub(crate) registration_rate_per_hour: u32,
     pending_ops: BTreeMap<OperationId, ddl::PendingOp>,
 }
 

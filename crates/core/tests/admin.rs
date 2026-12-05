@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use shirokuma_core::catalog::{
     BootstrapConfig, Catalog, Detail, DropOutcome, FirstAdmin, GranteeName, LoginOutcome,
-    LoginRejection, SystemRoles, UserChange, UserDetail,
+    LoginRejection, SystemRoles, UserChange, UserDetail, UserExtras,
 };
 use shirokuma_core::error::ErrorCode;
 use shirokuma_core::id::{ExternalId, ObjectId, RegistrationId, Timestamp};
@@ -214,6 +214,7 @@ fn registrations_have_a_cap_that_frees_up_on_approval() {
             RegistrationId(1),
             n("ALICE"),
             UserDetail::new("alice", ext("ignored")),
+            UserExtras::default(),
             now,
         )
         .unwrap();
@@ -286,6 +287,7 @@ fn registrations_expire_after_seven_days_without_extension() {
             RegistrationId(1),
             n("LATE"),
             UserDetail::new("late", ext("x")),
+            UserExtras::default(),
             t7,
         )
         .unwrap_err();
@@ -367,4 +369,49 @@ fn dropping_a_user_removes_its_role_grants() {
     );
     assert!(fx.cat.user_direct_roles(dave).is_empty());
     fx.invariants();
+}
+
+#[test]
+fn new_registrations_are_rate_limited_per_hour() {
+    let mut fx = Fx::new();
+    let t0 = fx.now;
+    fx.cat.set_registration_rate(2);
+    let at = |s: i64| Timestamp(t0.0 + s * Timestamp::MICROS_PER_SECOND);
+    assert!(matches!(
+        fx.cat
+            .resolve_login(&ext("a"), None, RegistrationId(1), at(0)),
+        LoginOutcome::Registration(_)
+    ));
+    assert!(matches!(
+        fx.cat
+            .resolve_login(&ext("b"), None, RegistrationId(2), at(10)),
+        LoginOutcome::Registration(_)
+    ));
+    // 直近1時間に2件: 3人目は受け付けない。既存の登録待ちと既存のユーザーのログインは続けられる。
+    assert_eq!(
+        fx.cat
+            .resolve_login(&ext("c"), None, RegistrationId(3), at(20)),
+        LoginOutcome::Rejected(LoginRejection::RegistrationRateLimited)
+    );
+    assert_eq!(
+        fx.cat
+            .resolve_login(&ext("a"), None, RegistrationId(4), at(30)),
+        LoginOutcome::Registration(RegistrationId(1))
+    );
+    assert!(matches!(
+        fx.cat
+            .resolve_login(&ext("admin"), None, RegistrationId(5), at(30)),
+        LoginOutcome::User(_)
+    ));
+    // 1件目から1時間が過ぎると、次の1件を受け付ける（承認しても頻度の枠は戻らない）。
+    assert_eq!(
+        fx.cat
+            .resolve_login(&ext("c"), None, RegistrationId(6), at(3599)),
+        LoginOutcome::Rejected(LoginRejection::RegistrationRateLimited)
+    );
+    assert_eq!(
+        fx.cat
+            .resolve_login(&ext("c"), None, RegistrationId(7), at(3600)),
+        LoginOutcome::Registration(RegistrationId(7))
+    );
 }

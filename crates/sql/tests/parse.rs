@@ -694,3 +694,53 @@ fn one_statement_per_request() {
         }
     );
 }
+
+#[test]
+fn registration_statements() {
+    assert_eq!(command("SHOW REGISTRATIONS"), Command::ShowRegistrations);
+    assert_eq!(
+        command(
+            "CREATE USER kobayashi LOGIN_NAME = 'kobayashi' DEFAULT_ROLE = analyst, \
+             DEFAULT_SECONDARY_ROLES = () TIMEZONE = 'Asia/Tokyo' COMMENT = 'new' \
+             FROM REGISTRATION '0123456789abcdef0123456789abcdef'"
+        ),
+        Command::CreateUserFromRegistration {
+            name: "KOBAYASHI".into(),
+            settings: vec![
+                UserSetting::LoginName("kobayashi".into()),
+                UserSetting::DefaultRole("ANALYST".into()),
+                UserSetting::DefaultSecondaryRoles(false),
+                UserSetting::Param("TIMEZONE".into(), ParamLiteral::Str("Asia/Tokyo".into())),
+                UserSetting::Comment("new".into()),
+            ],
+            registration: "0123456789abcdef0123456789abcdef".into(),
+        }
+    );
+    assert_eq!(
+        command("CREATE USER u FROM REGISTRATION 'r'"),
+        Command::CreateUserFromRegistration {
+            name: "U".into(),
+            settings: vec![],
+            registration: "r".into(),
+        }
+    );
+    for sql in ["SHOW REGISTRATIONS", "CREATE USER u FROM REGISTRATION 'r'"] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+    for sql in [
+        "CREATE USER u",
+        "CREATE USER u EXTERNAL_ID = (ISSUER = 'i' SUBJECT = 's')",
+        "CREATE OR REPLACE USER u FROM REGISTRATION 'r'",
+        "CREATE USER IF NOT EXISTS u FROM REGISTRATION 'r'",
+        "CREATE USER u PASSWORD = 'x' FROM REGISTRATION 'r'",
+        "CREATE USER u EXTERNAL_ID = 'x' FROM REGISTRATION 'r'",
+    ] {
+        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+    }
+    for sql in [
+        "CREATE USER u FROM REGISTRATION",
+        "CREATE USER u FROM REGISTRATION 'r' extra",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+}

@@ -168,6 +168,9 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-01の1）: `USE SECONDARY ROLES`、`ALTER SESSION`、`ALTER ACCOUNT`、`SHOW PARAMETERS`、`ALTER USER` の既定値（`DEFAULT_ROLE`・`DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータ。`ALTER USER` のほかの属性と `RENAME TO` は `FEATURE_NOT_SUPPORTED`（1A-01の後の段と1A-02）。
   - `SET` の項目は `,` でも空白でも区切れる（Snowflakeと同じ）。`<値>` は文字列・整数（負の数を含む）・`TRUE`／`FALSE`。型と範囲はコアで検査し、誤りは `INVALID_PARAMETER_VALUE`。1つの文の項目は、すべて適用するか何も変えない。
   - `UNSET DEFAULT_SECONDARY_ROLES` は既定値（`('ALL')`）に戻す。
+- 実装済み（1A-01の2）: `SHOW REGISTRATIONS`（列は `id`・`display_name`・`issuer`・`subject`・`created_on`・`expires_on`）と `CREATE USER <単純名> [ <ユーザーの属性> ... ] FROM REGISTRATION '<登録ID>'`。
+  - `<登録ID>` はログインの応答（202）と `SHOW REGISTRATIONS` の `id`（32桁の16進数）。形の違うID・期限切れ・使用済みは、どれも `OBJECT_NOT_FOUND`。
+  - 外部IDと表示名は登録待ちの記録から取る（`DISPLAY_NAME` を与えればそれを使う）。`EXTERNAL_ID` を与える作成、`FROM REGISTRATION` のない作成、`OR REPLACE`・`IF NOT EXISTS` は `FEATURE_NOT_SUPPORTED`（1A-02）。`PASSWORD` などの資格情報の属性は受け付けない。
 
 ## 段階1B
 

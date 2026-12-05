@@ -10,6 +10,8 @@ export type Entry =
       seed: string;
       now: number;
       setup_credential?: boolean;
+      /** 記録の形式（crates/adapters/cloudflare の LOG_FORMAT）。省くと形式0（1A-01の前のアカウント）。 */
+      format?: number;
     }
   | { type: "complete_setup"; name: string; issuer: string; subject: string; seed: string; now: number }
   | {

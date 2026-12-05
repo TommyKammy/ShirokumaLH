@@ -50,6 +50,13 @@ export type ExecuteResult =
 
 const SYNC_LIMIT_MAX = 1000;
 
+/**
+ * 新しく作るアカウントの記録の形式（crates/adapters/cloudflare の `LOG_FORMAT` と同じ値）。形式1では、記録の `now`
+ * （この時計のミリ秒）をコアがマイクロ秒に直し、登録待ちの受付の頻度の上限を当てる。既存のアカウントは、作ったときの
+ * 形式のまま適用し直す。
+ */
+export const LOG_FORMAT = 1;
+
 export class AccountService {
   private core: CoreWasm | undefined;
 
@@ -88,6 +95,7 @@ export class AccountService {
         seed: random128(),
         now: this.clock(),
         setup_credential: this.config.setupCredential ?? false,
+        format: LOG_FORMAT,
       });
     }
     return core;

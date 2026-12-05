@@ -510,7 +510,34 @@ impl<'a> Parser<'a> {
             ObjectType::Table => self.create_table(or_replace),
             ObjectType::MaskingPolicy => self.create_policy(PolicyType::Masking, or_replace),
             ObjectType::RowAccessPolicy => self.create_policy(PolicyType::RowAccess, or_replace),
-            ObjectType::User => Err(unsupported("CREATE USER", "1A")),
+            ObjectType::User => {
+                if or_replace || self.peek_words(&["IF", "NOT", "EXISTS"]) {
+                    return Err(unsupported(
+                        "CREATE OR REPLACE USER and CREATE USER IF NOT EXISTS",
+                        "1A (plan 1A-02)",
+                    ));
+                }
+                let name = self.simple_name()?;
+                let mut settings = Vec::new();
+                while !self.at_end() && !self.peek_word("FROM") {
+                    let key = self.param_name()?;
+                    self.expect_symbol("=")?;
+                    settings.push(self.user_setting(&key, true)?);
+                    self.eat_symbol(",");
+                }
+                if !self.eat_words(&["FROM", "REGISTRATION"]) {
+                    return Err(unsupported(
+                        "CREATE USER without FROM REGISTRATION",
+                        "1A (plan 1A-02)",
+                    ));
+                }
+                let registration = self.string()?;
+                Ok(Command::CreateUserFromRegistration {
+                    name,
+                    settings,
+                    registration,
+                })
+            }
             ObjectType::Stage
             | ObjectType::FileFormat
             | ObjectType::Sequence
@@ -1106,37 +1133,18 @@ impl<'a> Parser<'a> {
             loop {
                 let key = self.param_name()?;
                 self.expect_symbol("=")?;
-                out.push(match key.as_str() {
-                    "DEFAULT_ROLE" => UserSetting::DefaultRole(self.simple_name()?),
-                    "DEFAULT_WAREHOUSE" => UserSetting::DefaultWarehouse(self.simple_name()?),
-                    "DEFAULT_NAMESPACE" => {
-                        let n = self.name()?;
-                        if n.0.len() > 2 {
-                            return Err(syntax("DEFAULT_NAMESPACE has one or two parts"));
-                        }
-                        UserSetting::DefaultNamespace(n)
-                    }
-                    "DEFAULT_SECONDARY_ROLES" => {
-                        self.expect_symbol("(")?;
-                        let all = if self.eat_symbol(")") {
-                            false
-                        } else {
-                            let v = self.string()?;
-                            if !v.eq_ignore_ascii_case("ALL") {
-                                return Err(Error::new(
-                                    ErrorCode::InvalidParameterValue,
-                                    "DEFAULT_SECONDARY_ROLES must be ('ALL') or ().",
-                                ));
-                            }
-                            self.expect_symbol(")")?;
-                            true
-                        };
-                        UserSetting::DefaultSecondaryRoles(all)
-                    }
-                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "EXTERNAL_ID" | "DISABLED"
-                    | "COMMENT" => return Err(other(&key)),
-                    _ => UserSetting::Param(key, self.param_literal()?),
-                });
+                if matches!(
+                    key.as_str(),
+                    "LOGIN_NAME"
+                        | "DISPLAY_NAME"
+                        | "EMAIL"
+                        | "EXTERNAL_ID"
+                        | "DISABLED"
+                        | "COMMENT"
+                ) {
+                    return Err(other(&key));
+                }
+                out.push(self.user_setting(&key, false)?);
                 self.eat_symbol(",");
                 if self.at_end() {
                     break;
@@ -1166,6 +1174,59 @@ impl<'a> Parser<'a> {
             if_exists,
             name,
             change,
+        })
+    }
+
+    /// ユーザーの属性の `=` の後の値。`identity` が真なら、名前・表示名・メールアドレス・コメント・無効化も受け付ける
+    /// （`CREATE USER ... FROM REGISTRATION`）。外部IDは登録待ちの記録から取るので、ここでは受け付けない。
+    fn user_setting(&mut self, key: &str, identity: bool) -> Result<UserSetting> {
+        Ok(match key {
+            "DEFAULT_ROLE" => UserSetting::DefaultRole(self.simple_name()?),
+            "DEFAULT_WAREHOUSE" => UserSetting::DefaultWarehouse(self.simple_name()?),
+            "DEFAULT_NAMESPACE" => {
+                let n = self.name()?;
+                if n.0.len() > 2 {
+                    return Err(syntax("DEFAULT_NAMESPACE has one or two parts"));
+                }
+                UserSetting::DefaultNamespace(n)
+            }
+            "DEFAULT_SECONDARY_ROLES" => {
+                self.expect_symbol("(")?;
+                let all = if self.eat_symbol(")") {
+                    false
+                } else {
+                    let v = self.string()?;
+                    if !v.eq_ignore_ascii_case("ALL") {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "DEFAULT_SECONDARY_ROLES must be ('ALL') or ().",
+                        ));
+                    }
+                    self.expect_symbol(")")?;
+                    true
+                };
+                UserSetting::DefaultSecondaryRoles(all)
+            }
+            "LOGIN_NAME" if identity => UserSetting::LoginName(self.string()?),
+            "DISPLAY_NAME" if identity => UserSetting::DisplayName(self.string()?),
+            "EMAIL" if identity => UserSetting::Email(self.string()?),
+            "COMMENT" if identity => UserSetting::Comment(self.string()?),
+            "DISABLED" if identity => UserSetting::Disabled(self.boolean()?),
+            "EXTERNAL_ID" if identity => {
+                // `CREATE USER ... EXTERNAL_ID = (...)`（外部IDを直接入力する作成）は後の計画。
+                // `FROM REGISTRATION` では外部IDを登録待ちの記録から取るので、ここで与えることはない。
+                return Err(unsupported(
+                    "CREATE USER ... EXTERNAL_ID",
+                    "1A (plan 1A-02)",
+                ));
+            }
+            "PASSWORD" | "RSA_PUBLIC_KEY" | "RSA_PUBLIC_KEY_2" => {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    format!("{key} is not supported (sign-in is through the identity provider)."),
+                ));
+            }
+            _ => UserSetting::Param(key.to_string(), self.param_literal()?),
         })
     }
 
@@ -1419,6 +1480,9 @@ impl<'a> Parser<'a> {
                 ShowGrants::Current
             };
             return Ok(Command::ShowGrants { target });
+        }
+        if self.eat_word("REGISTRATIONS") {
+            return Ok(Command::ShowRegistrations);
         }
         if self.eat_word("PARAMETERS") {
             let like = if self.eat_word("LIKE") {

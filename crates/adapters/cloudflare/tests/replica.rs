@@ -2,7 +2,7 @@
 //! 写しは追いつくまで古い権限で束縛してしまうので、ウェアハウスのDOは文ごとに版を照合する（apps/edge）。
 
 use serde_json::{Value as Json, json};
-use shirokuma_adapters_cloudflare::account::{Account, Entry, U128};
+use shirokuma_adapters_cloudflare::account::{Account, Entry, LOG_FORMAT, U128};
 
 struct Primary {
     account: Account,
@@ -24,6 +24,7 @@ impl Primary {
             seed: U128(0xabc << 64),
             now: 1,
             setup_credential: false,
+            format: LOG_FORMAT,
         })
         .unwrap();
         p
@@ -317,6 +318,7 @@ fn setup_mode() -> Primary {
         seed: U128(0xdef << 64),
         now: 1,
         setup_credential: true,
+        format: LOG_FORMAT,
     })
     .unwrap();
     p
@@ -429,4 +431,82 @@ fn reused_sessions_are_checked_against_the_current_external_id() {
     assert!(p.account.session_info("k1").is_err());
     let replica = replay(&p.log);
     assert!(replica.session_info("k1").is_err());
+}
+
+/// 記録の形式の違いだけを持つアカウント（`now` はエッジの時計のミリ秒）。
+fn account_with_format(format: u32) -> Primary {
+    let mut p = Primary {
+        account: Account::new(),
+        log: Vec::new(),
+        n: 1,
+    };
+    p.apply(Entry::Bootstrap {
+        account: "ACME".into(),
+        admin_user: "ADMIN".into(),
+        issuer: "test".into(),
+        seed: U128(0x123 << 64),
+        now: 1_800_000_000_000,
+        setup_credential: false,
+        format,
+    })
+    .unwrap();
+    p
+}
+
+fn sign_in(p: &mut Primary, subject: &str, now_ms: i64) -> Json {
+    let seed = p.next();
+    p.apply(Entry::OpenSessionFor {
+        key: format!("k-{subject}"),
+        issuer: "test".into(),
+        subject: subject.into(),
+        display_name: None,
+        seed,
+        now: now_ms,
+    })
+    .unwrap()
+}
+
+#[test]
+fn bootstrap_entries_without_a_format_are_the_legacy_format() {
+    let e: Entry = serde_json::from_value(json!({
+        "type": "bootstrap", "account": "ACME", "admin_user": "ADMIN", "issuer": "test",
+        "seed": "00000000000000000000000000000001", "now": 1
+    }))
+    .unwrap();
+    assert!(matches!(e, Entry::Bootstrap { format: 0, .. }));
+}
+
+#[test]
+fn new_accounts_limit_registrations_per_hour_in_real_time() {
+    let mut p = account_with_format(LOG_FORMAT);
+    let t0 = 1_800_000_000_000_i64;
+    for i in 0..30 {
+        assert_eq!(
+            sign_in(&mut p, &format!("s{i}"), t0 + i)["kind"],
+            "registration"
+        );
+    }
+    let r = sign_in(&mut p, "late", t0 + 60_000);
+    assert_eq!(r["kind"], "rejected");
+    assert_eq!(r["reason"], "RegistrationRateLimited");
+    // ミリ秒の時計で、1時間後には次の1件を受け付ける。
+    assert_eq!(
+        sign_in(&mut p, "late", t0 + 3_600_000)["kind"],
+        "registration"
+    );
+    // 記録を適用し直すと、同じ状態になる。
+    assert_eq!(replay(&p.log).version(), p.account.version());
+}
+
+#[test]
+fn legacy_accounts_replay_registrations_accepted_before_the_rate_limit() {
+    // 形式0（1A-01の前）のアカウントには頻度の上限がない。記録を適用し直しても、受け付けた記録を拒否しない。
+    let mut p = account_with_format(0);
+    for i in 0..40 {
+        assert_eq!(
+            sign_in(&mut p, &format!("s{i}"), 1_800_000_000_000 + i)["kind"],
+            "registration"
+        );
+    }
+    assert_eq!(replay(&p.log).version(), p.account.version());
 }

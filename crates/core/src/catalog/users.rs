@@ -88,6 +88,8 @@ pub struct Registration {
 impl Registration {
     /// 登録待ちの期限。最初に受け付けた時刻から7日で、再ログインで延ばさない。
     pub const LIFETIME_DAYS: i64 = 7;
+    /// 新しい登録待ちを受け付ける頻度の上限（デプロイ全体、直近1時間の件数）の既定値。
+    pub const DEFAULT_RATE_PER_HOUR: u32 = 30;
 
     pub fn expires_at(&self) -> Timestamp {
         self.first_seen.plus_days(Self::LIFETIME_DAYS)
@@ -109,8 +111,17 @@ pub enum LoginRejection {
     Disabled,
     /// 登録待ちの上限に達した。「管理者に連絡してください」と表示する。
     RegistrationLimitReached,
+    /// 新しい登録待ちの受付の頻度の上限に達した。表示は上限に達した場合と同じ。
+    RegistrationRateLimited,
     /// 管理者がまだいない（セットアップ用の資格情報による初期設定を待っている）。
     SetupRequired,
+}
+
+/// ユーザーを作るときの、属性以外の値（パラメータとコメント）。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct UserExtras {
+    pub params: Params,
+    pub comment: Option<String>,
 }
 
 /// `ALTER USER` の変更。
@@ -169,6 +180,8 @@ impl Catalog {
             setup_pending: false,
             registrations: BTreeMap::new(),
             registration_limit: cfg.registration_limit,
+            recent_registrations: Vec::new(),
+            registration_rate_per_hour: Registration::DEFAULT_RATE_PER_HOUR,
             pending_ops: BTreeMap::new(),
         };
         let roles = [
@@ -370,9 +383,21 @@ impl Catalog {
         if self.pending_registrations(now) >= self.registration_limit as usize {
             return LoginOutcome::Rejected(LoginRejection::RegistrationLimitReached);
         }
+        let window_start = Timestamp(now.0.saturating_sub(3600 * Timestamp::MICROS_PER_SECOND));
+        if self
+            .recent_registrations
+            .iter()
+            .filter(|t| **t > window_start)
+            .count()
+            >= self.registration_rate_per_hour as usize
+        {
+            return LoginOutcome::Rejected(LoginRejection::RegistrationRateLimited);
+        }
         let result = self.transact(|c| {
             c.registrations
                 .retain(|_, r| r.expires_at() > now && &r.external_id != external_id);
+            c.recent_registrations.retain(|t| *t > window_start);
+            c.recent_registrations.push(now);
             if c.registrations.contains_key(&new_registration) {
                 return Err(Error::internal("registration ID is already in use"));
             }
@@ -393,6 +418,11 @@ impl Catalog {
         }
     }
 
+    /// 新しい登録待ちを受け付ける頻度の上限（直近1時間の件数）を設定する（デプロイの設定）。
+    pub fn set_registration_rate(&mut self, per_hour: u32) {
+        self.registration_rate_per_hour = per_hour;
+    }
+
     /// `SHOW REGISTRATIONS`（`CREATE USER` が要る）。
     pub fn show_registrations(&self, p: &Principal, now: Timestamp) -> Result<Vec<Registration>> {
         let rs = self.role_set(p)?;
@@ -408,6 +438,7 @@ impl Catalog {
     }
 
     /// `CREATE USER u [属性] FROM REGISTRATION 'reg_id'`。サーバーが保持する検証済みの組を使う。
+    #[allow(clippy::too_many_arguments)]
     pub fn create_user_from_registration(
         &mut self,
         p: &Principal,
@@ -415,6 +446,7 @@ impl Catalog {
         registration: RegistrationId,
         name: Ident,
         mut detail: UserDetail,
+        extra: UserExtras,
         now: Timestamp,
     ) -> Result<CreateOutcome> {
         let reg = self
@@ -428,19 +460,23 @@ impl Catalog {
                     "Registration does not exist or has expired.",
                 )
             })?;
+        // 外部IDと表示名は、登録待ちの記録（サーバーが保持する検証済みの組）から取る。
         detail.external_id = reg.external_id;
-        self.create(
-            p,
-            NameContext::default(),
-            id,
-            NewObject::new(
-                ObjectKind::User,
-                ObjectName::simple(name),
-                Detail::User(detail),
-            )
-            .mode(CreateMode::Create),
-            now,
+        if detail.display_name.is_none() {
+            detail.display_name = reg.display_name;
+        }
+        for (param, value) in &extra.params {
+            param.validate(ParamLevel::User, value)?;
+        }
+        let mut new = NewObject::new(
+            ObjectKind::User,
+            ObjectName::simple(name),
+            Detail::User(detail),
         )
+        .mode(CreateMode::Create);
+        new.params = extra.params;
+        new.comment = extra.comment;
+        self.create(p, NameContext::default(), id, new, now)
     }
 
     /// `ALTER USER u SET|UNSET ...`。`OWNERSHIP` が要る（自分の既定値は本人も変えられる）。

@@ -14,7 +14,7 @@ use shirokuma_contracts::capability::{Capabilities, Route};
 use shirokuma_contracts::result::ResultSet;
 use shirokuma_core::catalog::{
     BootstrapConfig, Catalog, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, SystemRoles,
-    UserDetail,
+    UserDetail, UserExtras,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -68,6 +68,9 @@ pub enum Entry {
         /// 資格情報の検証はコアの外（エッジ）で行い、通った人を [`Entry::CompleteSetup`] で管理者にする。
         #[serde(default)]
         setup_credential: bool,
+        /// 記録の形式（[`LOG_FORMAT`]）。省いた記録（形式0）は、段階1Aの1A-01の前に作ったアカウント。
+        #[serde(default)]
+        format: u32,
     },
     /// セットアップ用の資格情報を示した人を、最初の管理者（ACCOUNTADMIN）にする。
     CompleteSetup {
@@ -146,9 +149,28 @@ impl IdAllocator for SeededIds {
     }
 }
 
+fn time_in(format: u32, now: i64) -> Timestamp {
+    if format >= 1 {
+        Timestamp(now.saturating_mul(1000))
+    } else {
+        Timestamp(now)
+    }
+}
+
 fn internal(msg: impl Into<String>) -> Error {
     Error::new(ErrorCode::InternalError, msg)
 }
+
+/// 新しく作るアカウントの記録の形式。形式はアカウントを作る記録（[`Entry::Bootstrap`]）に残し、
+/// 記録をすべて適用し直したときに、受け付けたときと同じ判定になるようにする。
+///
+/// - 形式0: 段階1Aの1A-01の前。`now` はエッジの時計のミリ秒のまま（コアはマイクロ秒として扱っていた）。
+///   登録待ちの受付の頻度の上限はない。
+/// - 形式1: `now` はミリ秒で、コアにはマイクロ秒に直して渡す。登録待ちの受付の頻度の上限（1時間）がある。
+///
+/// 形式0のアカウントは、受け付けた記録を後から拒否しないよう、そのままの判定を続ける（移行は1A-10の
+/// バージョンアップの手順で扱う）。
+pub const LOG_FORMAT: u32 = 1;
 
 /// アカウントの状態。
 #[derive(Default)]
@@ -157,6 +179,7 @@ pub struct Account {
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
     version: u64,
+    format: u32,
 }
 
 impl Account {
@@ -173,6 +196,11 @@ impl Account {
         self.catalog
             .as_ref()
             .ok_or_else(|| internal("the account is not bootstrapped"))
+    }
+
+    /// 記録の `now`（エッジの時計のミリ秒）をコアの時刻にする（[`LOG_FORMAT`]）。
+    fn time(&self, now: i64) -> Timestamp {
+        time_in(self.format, now)
     }
 
     fn session(&self, key: &str) -> Result<&Session> {
@@ -199,6 +227,7 @@ impl Account {
                 seed,
                 now,
                 setup_credential,
+                format,
             } => {
                 if self.catalog.is_some() {
                     return Err(Error::new(
@@ -232,8 +261,13 @@ impl Account {
                     system_roles: system,
                     first_admin,
                     registration_limit: 100,
-                    now: Timestamp(*now),
+                    now: time_in(*format, *now),
                 })?;
+                let mut catalog = catalog;
+                if *format < 1 {
+                    catalog.set_registration_rate(u32::MAX);
+                }
+                self.format = *format;
                 self.catalog = Some(catalog);
                 Ok(Applied {
                     changed: true,
@@ -252,7 +286,7 @@ impl Account {
                     ObjectId(seed.0),
                     Ident::parse(name, false)?,
                     ExternalId::new(issuer, subject),
-                    Timestamp(*now),
+                    self.time(*now),
                 )?;
                 self.catalog = Some(working);
                 Ok(Applied {
@@ -277,7 +311,7 @@ impl Account {
                     &ExternalId::new(issuer, subject),
                     display_name.as_deref(),
                     RegistrationId(seed.0),
-                    Timestamp(*now),
+                    self.time(*now),
                 );
                 let changed = working.version() != before || replaced;
                 match outcome {
@@ -322,7 +356,7 @@ impl Account {
                 let mut working = self.catalog()?.clone();
                 let catalog = &mut working;
                 let external = ExternalId::new(issuer, subject);
-                let now = Timestamp(*now);
+                let now = self.time(*now);
                 let registration =
                     match catalog.resolve_login(&external, Some(name), RegistrationId(seed.0), now)
                     {
@@ -351,6 +385,7 @@ impl Account {
                     registration,
                     Ident::parse(name, false)?,
                     detail,
+                    UserExtras::default(),
                     now,
                 )?;
                 self.catalog = Some(working);
@@ -409,7 +444,7 @@ impl Account {
                 let outcome = Control {
                     catalog,
                     session: state,
-                    now: Timestamp(*now),
+                    now: time_in(self.format, *now),
                     ids: &mut ids,
                 }
                 .execute(cmd, OperationId(operation.0));
@@ -473,7 +508,7 @@ impl Account {
                 let mut c = Control {
                     catalog,
                     session: state,
-                    now: Timestamp(*now),
+                    now: time_in(self.format, *now),
                     ids: &mut ids,
                 };
                 let reply = if matches!(entry, Entry::PublishTable { .. }) {
@@ -524,7 +559,7 @@ impl Account {
     pub fn pending_registrations(&self, session: &str, now: i64) -> Result<usize> {
         let catalog = self.catalog()?;
         let p = catalog.principal(self.session(session)?);
-        Ok(catalog.show_registrations(&p, Timestamp(now))?.len())
+        Ok(catalog.show_registrations(&p, self.time(now))?.len())
     }
 
     /// セッションの持ち主が、今も外部ID `(issuer, subject)` の利用者で、使える（無効でない）か。
