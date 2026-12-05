@@ -2,7 +2,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| 状態 | proposed（段階0の判定で `accepted` にするか、修正版を出す） |
+| 状態 | **accepted**（2026-12-05、[段階0の判定](../measurements/10-stage0-judgement.md)。段階0の出口の7項目に合格。権限の照合の経路(2)の性能の目標は、判定で改めた） |
 | 作成 | 2026-11-28 |
 | 関連 | [Snowflake互換仕様](../spec/snowflake-compat.md)、[段階0](../plans/stage-0.md)・[段階1](../plans/stage-1.md)・[段階2](../plans/stage-2.md)の実装計画 |
 
@@ -207,6 +207,11 @@ tests/
 - エンジンのContainerはR2 Data Catalogの管理者権限を持つため、信頼境界になる。利用者のコード（Python UDFなど）を同じContainerで実行しない。
 - DELETE／UPDATE／MERGEのCopy-on-Write実装とIcebergへのコミットは、iceberg-datafusionが追いつくまでShirokumaLH側で持つ。
 - CloudflareのFlight SQLはPro以上のゾーンとSpectrumが必要で、無料で試せる構成にはならない。
+- **段階0の本番の測定で分かったこと**（2026-12-01〜03）:
+  - Containers（`standard-4`）でのSF10の時間の大半は、R2 からの Parquet の読み込みで、ネイティブ版の4〜9倍かかる。CPUとメモリより、R2 の読み込みが律速になる。
+  - エンジンの常駐メモリ（RSS）は、DataFusion のメモリプールの上限を約2.6 GiB 超え、12 GiB の約88%まで伸びた（プールに数えないバッファがある）。メモリの上限の設定に余裕を残す。
+  - 権限の照合の経路(2)（ウェアハウスのDO → Account DO）は、同じ地域でもDO間の呼び出し1回分（p95 10〜17 ms）が加わる。性能の目標は「単独 p95 20 ms・並行8本 50 ms」とした。ウェアハウスのDOは Account DO の地域に置く（段階1A）。
+  - Basin Catalog は冪等キーに対応しないので、結果が分からなくなった書き込みは、証跡と要件の失効（フェンスのコミット。仕様書 §3.6.4）で決着させる。
 - Durable Objects、Workflows、Containersへの依存が生じる。ポートの外に漏らさないことで、ネイティブ版との同等性を保つ。
 - Trinoの方言で書かれたSQLやdbt-trinoはそのまま動かない。
 - ライセンスはApache-2.0とし、リポジトリ（TommyKammy/ShirokumaLH）は最初から公開する。APIトークン・アカウントID・測定時の内部URLはコミットしない。Deployボタン・ドキュメントなどの公開準備は段階3で行う。
@@ -255,7 +260,7 @@ tests/
 |---|---|---|
 | Containers（`standard-4`） | Rustのイメージサイズ、コールド起動とスナップショットからの起動時間、R2 Data Catalog経由でのTPC-H SF10のスキャンと `INSERT`、メモリとディスクの消費 | SF10が完走する。待機プールからの応答開始が1秒以内。イメージがディスクの1割以下 |
 | core.wasmの境界と権限の一貫性 | 権限グラフをキャッシュした状態での1回の判定時間、文ごとのバージョン照合の遅延。`REVOKE` の直後に始めた文が拒否されるか | 段階0の計画の「計画07の測定方法」の上限を満たす（推奨の配置で、加わる時間のp95が経路(1)は10ミリ秒以下、経路(2)は単独で20ミリ秒以下・並行8本で50ミリ秒以下という性能の目標。経路(2)は段階0の判定で10ミリ秒から改めた）。`REVOKE` 直後の文が必ず拒否される |
-| Better Auth＋FastMCP on Workers/D1 | 実際のMCPクライアントからのOAuth 2.1接続（Bearer＋PKCEだけに対応したクライアントと、DPoP対応クライアントの両方）、audienceが合わないトークンの拒否、同時リフレッシュでのトークンのローテーション、DPoP対応クライアントでのリプレイ拒否。FastMCP内部のMCP SDKとBetter Authの認証連携が噛み合うか | すべて通る。D1で競合が出る場合はDurable ObjectsのSQLiteに移して再測定する |
+| Better Auth＋公式MCP TypeScript SDK v2 on Workers/D1（計画08で FastMCP から切り替えた。§5） | 実際のMCPクライアントからのOAuth 2.1接続（Bearer＋PKCEだけに対応したクライアントと、DPoP対応クライアントの両方）、audienceが合わないトークンの拒否、同時リフレッシュでのトークンのローテーション、DPoP対応クライアントでのリプレイ拒否。MCP SDKとBetter Authの認証連携が噛み合うか | すべて通る。D1で競合が出る場合はDurable ObjectsのSQLiteに移して再測定する |
 | Snowflake方言のSQL面 | `docs/spec/snowflake-compat.md` のコマンド一覧のうち段階1Bまでの文が、手書きパーサ（管理系）と `SnowflakeDialect`（クエリ・DML・本体の式）でパースできるか。制御プレーンとウェアハウスへの振り分け | 段階1までの文がパースでき（できない文は回避策を記録）、ネイティブ版で `CREATE WAREHOUSE` からロール・GRANT・`SELECT` までの一連の文が通る |
 | ポリシー強制の契約テスト | ビュー・CTE・サブクエリ・DML経由の迂回、Copy-on-Writeで見えない行が保たれること、書き込み後の検査、マスク列への `WHERE`／`GROUP BY`、ゼロ除算やキャストエラーによる推測が、Optimizer通過後のプランでも遮断されるか | 迂回を狙ったクエリ群がすべて拒否またはマスクされる。押し下げられた条件が生のマスク列を参照しない |
 
