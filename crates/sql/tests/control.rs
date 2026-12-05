@@ -4,10 +4,13 @@ use shirokuma_contracts::capability::Route;
 use shirokuma_contracts::result::{ResultSet, Value};
 use shirokuma_contracts::scope::WarehouseRequest;
 use shirokuma_core::catalog::{
-    BootstrapConfig, Catalog, Detail, FirstAdmin, NameContext, NewObject, SystemRoles, UserDetail,
+    BootstrapConfig, Catalog, Detail, FirstAdmin, LoginOutcome, NameContext, NewObject,
+    SystemRoles, UserDetail,
 };
 use shirokuma_core::error::{ErrorCode, Result};
-use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
+use shirokuma_core::id::{
+    ExternalId, IdAllocator, ObjectId, OperationId, RegistrationId, Timestamp,
+};
 use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::{SecondaryRoles, Session};
@@ -1479,4 +1482,119 @@ fn user_defaults_are_applied_at_login() {
         fx.err("ALTER USER nobody SET TIMEZONE = 'UTC'"),
         ErrorCode::ObjectNotFound
     );
+}
+
+#[test]
+fn users_are_created_from_registrations() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let now = Timestamp(1_800_000_000 * Timestamp::MICROS_PER_SECOND);
+    let carol = ExternalId::new("https://idp.example.test", "pairwise-carol");
+    let reg = match fx
+        .cat
+        .resolve_login(&carol, Some("Carol K"), RegistrationId(0xabc), now)
+    {
+        LoginOutcome::Registration(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let reg_id = format!("{:032x}", reg.0);
+
+    let r = fx.rows("SHOW REGISTRATIONS");
+    let names: Vec<&str> = r.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "id",
+            "display_name",
+            "issuer",
+            "subject",
+            "created_on",
+            "expires_on"
+        ]
+    );
+    assert_eq!(texts(&r, "id"), std::slice::from_ref(&reg_id));
+    assert_eq!(texts(&r, "display_name"), ["Carol K"]);
+    assert_eq!(texts(&r, "subject"), ["pairwise-carol"]);
+
+    // 形の違うID・ないIDは、同じエラー。
+    for bad in ["nope", "00000000000000000000000000000001"] {
+        assert_eq!(
+            fx.err(&format!("CREATE USER carol FROM REGISTRATION '{bad}'")),
+            ErrorCode::ObjectNotFound,
+            "{bad}"
+        );
+    }
+    // 権限のない利用者は登録待ちを見られず、作れない。
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        fx.err("SHOW REGISTRATIONS"),
+        ErrorCode::InsufficientPrivileges
+    );
+    assert_eq!(
+        fx.err(&format!("CREATE USER carol FROM REGISTRATION '{reg_id}'")),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    // 誤ったパラメータは何も作らない。
+    assert_eq!(
+        fx.err(&format!(
+            "CREATE USER carol ROWS_PER_RESULTSET = -1 FROM REGISTRATION '{reg_id}'"
+        )),
+        ErrorCode::InvalidParameterValue
+    );
+
+    fx.rows(&format!(
+        "CREATE USER carol DEFAULT_ROLE = analyst DEFAULT_WAREHOUSE = wh \
+         DEFAULT_SECONDARY_ROLES = () TIMEZONE = 'Asia/Tokyo' COMMENT = 'from the IdP' \
+         FROM REGISTRATION '{reg_id}'"
+    ));
+    // 外部IDと表示名は登録待ちの記録から取り、登録待ちは消える。
+    let user = fx.cat.user_by_external_id(&carol).expect("linked");
+    let d = fx.cat.user_detail(user).unwrap();
+    assert_eq!(d.login_name, "CAROL");
+    assert_eq!(d.display_name.as_deref(), Some("Carol K"));
+    assert_eq!(
+        fx.cat.object(user).unwrap().comment.as_deref(),
+        Some("from the IdP")
+    );
+    assert!(texts(&fx.rows("SHOW REGISTRATIONS"), "id").is_empty());
+    assert_eq!(
+        fx.param("SHOW PARAMETERS IN USER carol", "TIMEZONE"),
+        pair("Asia/Tokyo", "USER")
+    );
+    // 同じ登録待ちは2度使えない。次のログインはユーザーになり、既定値が当たる。
+    assert_eq!(
+        fx.err(&format!("CREATE USER carol2 FROM REGISTRATION '{reg_id}'")),
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("GRANT ROLE analyst TO USER carol");
+    match fx
+        .cat
+        .resolve_login(&carol, None, RegistrationId(0xdef), now)
+    {
+        LoginOutcome::User(u) => assert_eq!(u, user),
+        other => panic!("{other:?}"),
+    }
+    let s = fx.cat.open_session(user).unwrap();
+    let ctx = fx.cat.session_context(&s).unwrap();
+    assert_eq!(ctx.role.as_str(), "ANALYST");
+    assert_eq!(ctx.warehouse.as_ref().map(Ident::as_str), Some("WH"));
+    assert_eq!(s.secondary_roles, SecondaryRoles::None);
+
+    // 名前が衝突する作成は、登録待ちを消さない。
+    let dave = ExternalId::new("https://idp.example.test", "dave");
+    let LoginOutcome::Registration(dreg) =
+        fx.cat
+            .resolve_login(&dave, None, RegistrationId(0x123), now)
+    else {
+        panic!("expected a registration");
+    };
+    assert_eq!(
+        fx.err(&format!(
+            "CREATE USER carol FROM REGISTRATION '{:032x}'",
+            dreg.0
+        )),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(texts(&fx.rows("SHOW REGISTRATIONS"), "id").len(), 1);
 }

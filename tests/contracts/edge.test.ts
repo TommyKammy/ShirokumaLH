@@ -64,21 +64,20 @@ async function post(path: string, body: unknown, headers: Record<string, string>
 }
 
 /**
- * 利用者のトークンで文を送る。`keepRows` を付けた手順は、制御プレーンの結果（JSON）の行も記録して突き合わせる
- * （実行ごとに変わる名前を含まない結果に限る）。
+ * 利用者のトークンで文を送る。返す値には制御プレーンの結果（JSON）の行も入れる。記録（突き合わせ）に行を残すのは
+ * `keepRows` を付けた手順だけ（実行ごとに変わる名前やIDを含まない結果に限る）。
  */
 function sqlAs(token: string) {
   return async (step: string, sql: string, keepRows = false): Promise<Step> => {
     const res = await post("/v1/sql", { sql }, { authorization: `Bearer ${token}` });
     const type = res.headers.get("content-type") ?? "";
-    if (keepRows && type.startsWith("application/json")) {
+    if (type.startsWith("application/json")) {
       const body = (await res.json()) as { code?: string; route?: string; rows?: unknown[][] };
       const s: Step = { step, status: res.status };
       if (body.code !== undefined) s.code = body.code;
       if (body.route !== undefined) s.route = body.route;
-      if (body.rows !== undefined) s.rows = body.rows;
-      transcript.push(s);
-      return s;
+      transcript.push(keepRows && body.rows !== undefined ? { ...s, rows: body.rows } : s);
+      return body.rows === undefined ? s : { ...s, rows: body.rows };
     }
     const s = await normalize(step, res);
     transcript.push(s);
@@ -87,9 +86,16 @@ function sqlAs(token: string) {
 }
 
 /** Better Authのクッキーで、SQLのセッションを開き直す（ログイン時の既定値の適用を見る）。 */
-async function openSession(cookie: string): Promise<{ status: number; token?: string; session?: Record<string, unknown> }> {
+interface Opened {
+  status: number;
+  token?: string;
+  session?: Record<string, unknown>;
+  registration?: string;
+}
+
+async function openSession(cookie: string): Promise<Opened> {
   const res = await fetch(`${BASE}/v1/sessions`, { method: "POST", headers: base({ cookie, origin: BASE ?? "" }) });
-  const body = (await res.json().catch(() => ({}))) as { token?: string; session?: Record<string, unknown> };
+  const body = (await res.json().catch(() => ({}))) as Omit<Opened, "status">;
   return { status: res.status, ...body };
 }
 
@@ -107,32 +113,46 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const adminRes = await post("/v1/sessions", { user: "ADMIN" });
     expect(adminRes.status).toBe(201);
     const admin = sqlAs(((await adminRes.json()) as { token: string }).token);
-    const adminToken = (await (await post("/v1/sessions", { user: "ADMIN" })).json()) as { token: string };
 
-    // ログイン: Better Authで登録した人を、SQLの利用者に結び付けてから、ログインのクッキーでセッションを開く。
+    // ログイン（段階1Aの1A-01）: Better Authで登録した人は、まず「登録待ち」になる（SQLの権限なし）。管理者が
+    // SHOW REGISTRATIONS で確かめ、CREATE USER ... FROM REGISTRATION で結び付けてから、ログインのクッキーでセッションを開く。
     const name = `C${RUN}`;
     const email = `${name.toLowerCase()}@example.com`;
     const password = "contract test password";
     const signUp = await post("/api/auth/sign-up/email", { email, password, name });
     expect(signUp.status).toBe(200);
-    const userId = ((await signUp.json()) as { user: { id: string } }).user.id;
-    expect((await admin("use role", "USE ROLE ACCOUNTADMIN")).status).toBe(200);
-    expect((await admin("create role", `CREATE ROLE r_${RUN}`)).status).toBe(200);
-    const link = await post(
-      "/v1/dev/users",
-      { name, subject: userId, default_role: `R_${RUN}`, no_secondary_roles: true },
-      { authorization: `Bearer ${adminToken.token}` },
-    );
-    expect(link.status).toBe(201);
-    expect((await admin("grant role to user", `GRANT ROLE r_${RUN} TO USER ${name}`)).status).toBe(200);
     const signIn = await post("/api/auth/sign-in/email", { email, password });
     expect(signIn.status).toBe(200);
     const cookie = signIn.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
-    const login = await fetch(`${BASE}/v1/sessions`, { method: "POST", headers: base({ cookie, origin: BASE ?? "" }) });
+    const pending = await openSession(cookie);
+    expect(pending.status).toBe(202);
+    const registration = pending.registration ?? "";
+    expect(registration).toMatch(/^[0-9a-f]{32}$/);
+    // 結び付けるまでは、何度ログインしても同じ登録待ち（1件にまとめる）。
+    expect((await openSession(cookie)).registration).toBe(registration);
+
+    expect((await admin("use role", "USE ROLE ACCOUNTADMIN")).status).toBe(200);
+    const regs = await admin("show registrations", "SHOW REGISTRATIONS");
+    expect(regs.status).toBe(200);
+    expect(regs.rows?.find((r) => r[0] === registration)?.[1]).toBe(name);
+    expect((await admin("create role", `CREATE ROLE r_${RUN}`)).status).toBe(200);
+    expect(await admin("create user from unknown registration", `CREATE USER ${name} FROM REGISTRATION '${"0".repeat(32)}'`)).toMatchObject({
+      status: 404,
+      code: "OBJECT_NOT_FOUND",
+    });
+    expect(
+      (
+        await admin(
+          "create user from registration",
+          `CREATE USER ${name} DEFAULT_ROLE = r_${RUN} DEFAULT_SECONDARY_ROLES = () FROM REGISTRATION '${registration}'`,
+        )
+      ).status,
+    ).toBe(200);
+    expect((await admin("grant role to user", `GRANT ROLE r_${RUN} TO USER ${name}`)).status).toBe(200);
+    const login = await openSession(cookie);
     expect(login.status).toBe(201);
-    const userSession = (await login.json()) as { token: string; session: { user: string; role: string } };
-    expect(userSession.session).toMatchObject({ user: name, role: `R_${RUN}` });
-    const user = sqlAs(userSession.token);
+    expect(login.session).toMatchObject({ user: name, role: `R_${RUN}` });
+    const user = sqlAs(login.token ?? "");
 
     // CREATE・GRANT（管理者）
     const setup = [

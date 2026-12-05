@@ -237,10 +237,16 @@ pub enum ParamChange {
     Unset(Vec<String>),
 }
 
-/// `ALTER USER u SET ...` の1項目（段階1Aの最初の範囲: 既定値とパラメータ）。
+/// ユーザーの属性の1項目。`ALTER USER` は既定値とパラメータだけ（段階1Aの最初の範囲）。
+/// `CREATE USER ... FROM REGISTRATION` は、ほかに名前・表示名・メールアドレス・コメント・無効化を受け付ける。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserSetting {
+    LoginName(String),
+    DisplayName(String),
+    Email(String),
+    Comment(String),
+    Disabled(bool),
     DefaultRole(String),
     /// `('ALL')` なら `true`、`()` なら `false`。
     DefaultSecondaryRoles(bool),
@@ -307,6 +313,13 @@ pub enum Command {
         like: Option<String>,
         scope: ParamScope,
     },
+    /// `CREATE USER u [属性] FROM REGISTRATION 'reg_id'`（外部IDは登録待ちの記録から取る。仕様書 §4.1）。
+    CreateUserFromRegistration {
+        name: String,
+        settings: Vec<UserSetting>,
+        registration: String,
+    },
+    ShowRegistrations,
     CreateRole {
         mode: CreateMode,
         name: String,

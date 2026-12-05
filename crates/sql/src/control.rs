@@ -17,10 +17,12 @@ use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, CreateOutcome, DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo,
     GrantTarget, Grantee, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
-    TargetName, UserChange as CoreUserChange,
+    TargetName, UserChange as CoreUserChange, UserDetail, UserExtras,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
-use shirokuma_core::id::{IdAllocator, ObjectId, OperationId, Timestamp};
+use shirokuma_core::id::{
+    ExternalId, IdAllocator, ObjectId, OperationId, RegistrationId, Timestamp,
+};
 use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::param::{Param, ParamValue, Params};
@@ -89,6 +91,22 @@ fn param(name: &str) -> Result<Param> {
     })
 }
 
+/// 登録待ちのID（32桁の16進数。ログインの応答と `SHOW REGISTRATIONS` の `id`）。形が違うIDは、ない場合と同じエラー。
+fn registration_id(s: &str) -> Result<RegistrationId> {
+    let missing = || {
+        Error::new(
+            ErrorCode::ObjectNotFound,
+            "Registration does not exist or has expired.",
+        )
+    };
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    u128::from_str_radix(s, 16)
+        .map(RegistrationId)
+        .map_err(|_| missing())
+}
+
 fn param_value(v: &ParamLiteral) -> ParamValue {
     match v {
         ParamLiteral::Str(s) => ParamValue::Str(s.clone()),
@@ -115,6 +133,11 @@ fn user_changes(change: &UserChange) -> Result<Vec<CoreUserChange>> {
             .iter()
             .map(|item| {
                 Ok(match item {
+                    UserSetting::LoginName(v) => CoreUserChange::LoginName(v.clone()),
+                    UserSetting::DisplayName(v) => CoreUserChange::DisplayName(Some(v.clone())),
+                    UserSetting::Email(v) => CoreUserChange::Email(Some(v.clone())),
+                    UserSetting::Comment(v) => CoreUserChange::Comment(Some(v.clone())),
+                    UserSetting::Disabled(v) => CoreUserChange::Disabled(*v),
                     UserSetting::DefaultRole(r) => CoreUserChange::DefaultRole(Some(ident(r)?)),
                     UserSetting::DefaultSecondaryRoles(all) => {
                         CoreUserChange::DefaultSecondaryRoles(if *all {
@@ -862,6 +885,74 @@ impl Control<'_> {
                         done(ok())
                     }
                 }
+            }
+            Command::CreateUserFromRegistration {
+                name,
+                settings,
+                registration,
+            } => {
+                let reg = registration_id(registration)?;
+                let mut detail = UserDetail::new(name.clone(), ExternalId::new("", ""));
+                let mut extra = UserExtras::default();
+                for change in user_changes(&UserChange::Set(settings.clone()))? {
+                    match change {
+                        CoreUserChange::LoginName(v) => detail.login_name = v,
+                        CoreUserChange::DisplayName(v) => detail.display_name = v,
+                        CoreUserChange::Email(v) => detail.email = v,
+                        CoreUserChange::Disabled(v) => detail.disabled = v,
+                        CoreUserChange::DefaultRole(v) => detail.default_role = v,
+                        CoreUserChange::DefaultSecondaryRoles(v) => {
+                            detail.default_secondary_roles = v;
+                        }
+                        CoreUserChange::DefaultWarehouse(v) => detail.default_warehouse = v,
+                        CoreUserChange::DefaultNamespace(v) => detail.default_namespace = v,
+                        CoreUserChange::Comment(v) => extra.comment = v,
+                        CoreUserChange::Param(p, Some(v)) => {
+                            extra.params.insert(p, v);
+                        }
+                        CoreUserChange::Param(_, None) | CoreUserChange::ExternalId(_) => {
+                            return Err(Error::internal("unexpected user setting"));
+                        }
+                    }
+                }
+                let id = self.ids.allocate();
+                let display = ident(name)?;
+                self.catalog.create_user_from_registration(
+                    &p,
+                    id,
+                    reg,
+                    display.clone(),
+                    detail,
+                    extra,
+                    self.now,
+                )?;
+                done(ResultSet::status(format!(
+                    "User {} successfully created.",
+                    display.as_str()
+                )))
+            }
+            Command::ShowRegistrations => {
+                let mut regs = self.catalog.show_registrations(&p, self.now)?;
+                regs.sort_by_key(|r| (r.first_seen, r.id.0));
+                let mut r = ResultSet::new(&[
+                    ("id", ColumnType::Text),
+                    ("display_name", ColumnType::Text),
+                    ("issuer", ColumnType::Text),
+                    ("subject", ColumnType::Text),
+                    ("created_on", ColumnType::Timestamp),
+                    ("expires_on", ColumnType::Timestamp),
+                ]);
+                for reg in regs {
+                    r.push(vec![
+                        Value::Text(format!("{:032x}", reg.id.0)),
+                        Value::from(reg.display_name.clone()),
+                        Value::Text(reg.external_id.issuer.clone()),
+                        Value::Text(reg.external_id.subject.clone()),
+                        Value::Int(reg.first_seen.0),
+                        Value::Int(reg.expires_at().0),
+                    ]);
+                }
+                done(r)
             }
             Command::ShowParameters { like, scope } => {
                 done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)

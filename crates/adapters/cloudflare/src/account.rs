@@ -14,7 +14,7 @@ use shirokuma_contracts::capability::{Capabilities, Route};
 use shirokuma_contracts::result::ResultSet;
 use shirokuma_core::catalog::{
     BootstrapConfig, Catalog, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, SystemRoles,
-    UserDetail,
+    UserDetail, UserExtras,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -351,6 +351,7 @@ impl Account {
                     registration,
                     Ident::parse(name, false)?,
                     detail,
+                    UserExtras::default(),
                     now,
                 )?;
                 self.catalog = Some(working);

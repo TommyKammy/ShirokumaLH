@@ -266,7 +266,7 @@ ACCOUNTADMIN
 - **復旧**: それでも管理者を失った場合は、デプロイの所有者がデプロイの資格情報（`wrangler` のシークレットやネイティブ版の設定）でセットアップ用の資格情報を再発行し、管理者を復旧する。この操作は監査ログに残す。
 - **外部ID**: ユーザーと外部IDの対応は、OIDCでは検証済みの `(iss, sub)` の組で持ち、組に一意の制約を掛ける（`sub` だけでは発行者をまたいで一意にならない）。メールアドレスの変更でユーザーが入れ替わらないようにする。
 - **値が分からない人の登録**: IDプロバイダによっては、管理者が事前に `sub` の値を知ることができない（アプリごとに値が変わるpairwise subjectなど）。そこで、外部IDが未登録の人がIDプロバイダで認証すると、**SQLの権限を何も持たない「登録待ち」**として記録する。管理者は `SHOW REGISTRATIONS` で確かめ、`CREATE USER ... EXTERNAL_ID = (...)` で結び付ける（§9.2）。登録待ちは7日で消える。招待メールの仕組みは持たない。
-  - 同じ `(iss, sub)` の登録待ちは1件にまとめる。デプロイ全体で、**未処理の異なる `(iss, sub)` の件数**（既定100件。設定で変えられる）と、受付の頻度に上限を置く。
+  - 同じ `(iss, sub)` の登録待ちは1件にまとめる。デプロイ全体で、**未処理の異なる `(iss, sub)` の件数**（既定100件。設定で変えられる）と、受付の頻度（新しい登録待ちの件数。既定は直近1時間に30件。承認しても枠は戻らない）に上限を置く。
   - 上限に達しても、既存のユーザーのログイン、既存の登録待ちの承認、管理者の復旧は続けられる。新しい登録待ちだけを受け付けず、その人には「管理者に連絡してください」と表示する。
   - 7日の期限は、最初に受け付けた時刻から数え、再ログインで延ばさない。
   - テスト: 残り1枠に2人が同時に登録しようとすると、1人だけが入る。満杯の状態で1人を承認すると、次の1人が入れる。
@@ -616,8 +616,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータ） |
 | `DROP USER [IF EXISTS] u` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 | `DESCRIBE USER u`、`SHOW USERS [LIKE]` | 1A | 制御 | `OWNERSHIP` または `MONITOR` | 手書き | 未確認 |
-| `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
-| `CREATE USER u [属性] FROM REGISTRATION 'reg_id'` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
+| `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 可 |
+| `CREATE USER u [属性] FROM REGISTRATION 'reg_id'` | 1A | 制御 | `CREATE USER` | 手書き | 可 |
 | `CREATE [OR REPLACE] ROLE [IF NOT EXISTS] r` | 0 | 制御 | `CREATE ROLE` | 手書き | 可 |
 | `DROP ROLE [IF EXISTS] r` | 0 | 制御 | `OWNERSHIP`（§4.3の10） | 手書き | 可 |
 | `ALTER ROLE r RENAME TO`、`SHOW ROLES [LIKE]` | 1A | 制御 | `OWNERSHIP`／なし | 手書き | 未確認 |
