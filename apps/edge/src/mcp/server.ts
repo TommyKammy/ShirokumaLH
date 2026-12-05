@@ -15,7 +15,7 @@
 import { requireMcpAuth } from "@better-auth/mcp";
 import { type AuthInfo, McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import type { Auth } from "../auth/auth";
+import { type Auth, OidcIdentityError, externalIdOf } from "../auth/auth";
 import { capabilitiesOf, scopeList } from "../auth/scopes";
 import type { Capability } from "../core/types";
 import { CoreFailure } from "../core/wasm";
@@ -68,7 +68,15 @@ function failure(e: unknown) {
 /** 利用者のセッションを開く（登録待ちなら、その旨を返す）。 */
 async function openFor(d: McpDeps, caller: Caller) {
   const key = await mcpSessionKey(caller.subject, caller.clientId);
-  const r = await fromAccount(() => d.account.login(key, caller.subject, caller.name));
+  // アクセストークンの sub は Better Auth の利用者のID。外部ID（OIDCなら IdP の (iss, sub)）に読み替える。
+  let id;
+  try {
+    id = await externalIdOf(d.auth, caller.subject);
+  } catch (e) {
+    if (!(e instanceof OidcIdentityError)) throw e;
+    return { key, login: { kind: "rejected" as const, reason: "OIDC_ISSUER_MISMATCH" } };
+  }
+  const r = await fromAccount(() => d.account.login(key, id, caller.name));
   return { key, login: r };
 }
 

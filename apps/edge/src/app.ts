@@ -16,7 +16,7 @@
 // | `POST /v1/dev/placement`（本文 `{"warehouse"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
-import { AUTH_BASE_PATH, type Auth, MCP_PATH } from "./auth/auth";
+import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
@@ -55,6 +55,18 @@ function bearer(header: string | undefined): string {
   const m = header?.match(/^Bearer\s+(\S+)$/i);
   if (m === null || m === undefined) throw edgeError("OBJECT_NOT_FOUND", "Session does not exist.");
   return m[1]!;
+}
+
+const OIDC_MISMATCH = "OIDC_ISSUER_MISMATCH";
+
+/** ログインした人の外部ID。OIDCのIdPの設定と合わなければ null（拒む）。 */
+async function identity(d: EdgeDeps, userId: string): Promise<ExternalId | null> {
+  try {
+    return await externalIdOf(d.auth, userId);
+  } catch (e) {
+    if (e instanceof OidcIdentityError) return null;
+    throw e;
+  }
 }
 
 /** 長さが違っても時間の差を作らない比較（セットアップ用の資格情報）。 */
@@ -121,7 +133,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       return c.json({ error: "invalid setup credential" }, 403);
     }
     const name = body.name;
-    await fromAccount(() => d.account.completeSetup(name, session.user.id));
+    const id = await identity(d, session.user.id);
+    if (id === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
+    await fromAccount(() => d.account.completeSetup(name, id));
     return c.json({ admin: name }, 201);
   });
 
@@ -131,7 +145,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const id = await sessionKey(token);
     const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
     if (signedIn !== null) {
-      const r = await fromAccount(() => d.account.login(id, signedIn.user.id, signedIn.user.name ?? null));
+      const who = await identity(d, signedIn.user.id);
+      if (who === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
+      const r = await fromAccount(() => d.account.login(id, who, signedIn.user.name ?? null));
       if (r.kind === "session") return c.json({ token, session: r.session }, 201);
       if (r.kind === "registration") {
         return c.json({ registration: r.registration, message: "Registration is pending. Ask an administrator." }, 202);

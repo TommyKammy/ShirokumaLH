@@ -1,5 +1,6 @@
 // 段階0の計画08のローカルの受け入れ条件（認証とMCP）。
 import { describe, expect, it } from "vitest";
+import { authIssuer } from "../src/auth/auth";
 import { BASE_URL, Harness, standardSetup } from "./harness";
 import { type Fetch, OAuthClient, dpopKey, mcpClient, signIn, toolJson } from "./oauth";
 
@@ -278,16 +279,17 @@ describe("MCPのセッションの使い回し", () => {
     const h = new Harness();
     const { admin } = await standardSetup(h);
     const bob = await linkedUser(h, admin, "BOB");
-    const first = h.account.login("mcp-key", bob.id, null);
+    const as = (subject: string) => ({ issuer: authIssuer(BASE_URL), subject });
+    const first = h.account.login("mcp-key", as(bob.id), null);
     expect(first).toMatchObject({ kind: "session", session: { user: "BOB" } });
     // 同じ鍵で別の外部IDが来た（外部IDの付け替えの後と同じ状況）: BOBのセッションは使わない。
-    const other = h.account.login("mcp-key", "someone-else", null);
+    const other = h.account.login("mcp-key", as("someone-else"), null);
     expect(other.kind).toBe("registration");
     expect(() => h.account.sessionInfo("mcp-key")).toThrow();
     // 持ち主が合えば、使い回す（記録は増えない）。
-    h.account.login("mcp-key-2", bob.id, null);
+    h.account.login("mcp-key-2", as(bob.id), null);
     const before = h.log.head();
-    expect(h.account.login("mcp-key-2", bob.id, null).kind).toBe("session");
+    expect(h.account.login("mcp-key-2", as(bob.id), null).kind).toBe("session");
     expect(h.log.head()).toBe(before);
   });
 });

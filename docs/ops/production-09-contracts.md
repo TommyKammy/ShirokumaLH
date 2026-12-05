@@ -22,6 +22,7 @@
 - 段階0の契約テストは、登録した人をSQLの利用者に結び付けるのに、開発用の入口（`POST /v1/dev/users`）を使った。
 - 段階1Aの1A-01から、契約テストは本番と同じ文（登録待ち → `SHOW REGISTRATIONS` → `CREATE USER ... FROM REGISTRATION`）で結び付ける。開発用のセッション（管理者）は引き続き使う。
 - 本番の設定でのログイン（セットアップ用の資格情報・OAuth・MCP）は、計画08【本番】で確かめた。
+- OIDCでのログイン（1A-01、`tests/contracts/oidc.test.ts`）は、手元の試験用のOIDCの発行者が要るので、ローカルの両ターゲット（`scripts/contracts.sh`）でだけ流す。本番の結果との突き合わせは `native.json`（OIDCを含まない）で行う。実在のIdPでの確認は1A-11。
 
 ## 0. 了承が要る操作（実行の前に、開発者に確かめる）
 

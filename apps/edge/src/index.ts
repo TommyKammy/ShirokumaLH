@@ -1,7 +1,7 @@
 // Workersのエントリポイント。
 import coreModule from "../wasm/core.wasm";
 import { type AccountApi, createApp } from "./app";
-import { type Auth, createAuth, mcpResource } from "./auth/auth";
+import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
 import { CoreWasm } from "./core/wasm";
 import type { Env } from "./env";
 import { accountStub, gateStub, whereAmI } from "./placement";
@@ -14,6 +14,10 @@ let edgeCore: CoreWasm | undefined;
 // Better Authの設定はisolateの中で使い回す（envが同じ間）。
 const auths = new WeakMap<Env, Auth>();
 
+function withOidc<T>(oidc: T | undefined): { oidc?: T } {
+  return oidc === undefined ? {} : { oidc };
+}
+
 function authOf(env: Env): Auth {
   let auth = auths.get(env);
   if (auth === undefined) {
@@ -25,6 +29,7 @@ function authOf(env: Env): Auth {
       baseURL: env.PUBLIC_URL ?? "http://localhost:8799",
       secret: env.BETTER_AUTH_SECRET,
       allowSignUp: env.ALLOW_SIGNUP === "1",
+      ...withOidc(oidcFromEnv(env)),
     });
     auths.set(env, auth);
   }

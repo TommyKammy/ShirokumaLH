@@ -12,6 +12,7 @@
 // | `FIRST_ADMIN` | `setup` | `dev` なら ADMIN を最初から置く |
 // | `SETUP_TOKEN` | なし | セットアップ用の資格情報 |
 import { serve } from "@hono/node-server";
+import { oidcFromEnv } from "../auth/auth";
 import { createNodeEdge } from "./runtime";
 
 const env = process.env;
@@ -24,6 +25,14 @@ if (secret.length < 32) {
   process.exit(2);
 }
 
+let oidc;
+try {
+  oidc = oidcFromEnv(env);
+} catch (e) {
+  console.error(`shirokuma-edge: ${e instanceof Error ? e.message : String(e)}`);
+  process.exit(2);
+}
+
 const edge = createNodeEdge({
   dataDir: env.SHIROKUMA_EDGE_DATA ?? "./data",
   // dist/node-server.mjs から見た位置（apps/edge/wasm、apps/edge/migrations）。
@@ -33,6 +42,7 @@ const edge = createNodeEdge({
   publicUrl: env.PUBLIC_URL ?? `http://localhost:${port}`,
   secret,
   allowSignUp: env.ALLOW_SIGNUP === "1",
+  ...(oidc === undefined ? {} : { oidc }),
   allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
   firstAdmin: env.FIRST_ADMIN === "dev" ? "dev" : "setup",
   ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
