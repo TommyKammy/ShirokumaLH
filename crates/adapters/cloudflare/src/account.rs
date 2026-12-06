@@ -6,7 +6,7 @@
 //!
 //! 記録はコマンドの再実行なので、正本と写しは同じ版のコアで動かす（版の違うコアでは結果が変わり得る）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -71,14 +71,25 @@ pub enum Entry {
         /// 記録の形式（[`LOG_FORMAT`]）。省いた記録（形式0）は、段階1Aの1A-01の前に作ったアカウント。
         #[serde(default)]
         format: u32,
+        /// デプロイ時に設定した最初の管理者の外部IDの `sub`（発行者は `issuer`）。省くと `admin_user` を `sub` に
+        /// する（開発用）。`setup_credential` が真なら使わない。
+        #[serde(default)]
+        admin_subject: Option<String>,
     },
     /// セットアップ用の資格情報を示した人を、最初の管理者（ACCOUNTADMIN）にする。
+    ///
+    /// `credential` は資格情報の要約（SHA-256の16進）。一度使った資格情報は二度と使えない。セットアップが済んだ
+    /// 後に、まだ使っていない資格情報（デプロイの所有者が再発行した）が示されたら、管理者の復旧として扱う
+    /// （再発行と管理者の作成を1つの記録で行う。この記録が復旧の監査の記録になる。仕様書 §4.1）。
+    /// 省いた記録（1A-01のステップ4の前）は、資格情報を数えない。
     CompleteSetup {
         name: String,
         issuer: String,
         subject: String,
         seed: U128,
         now: i64,
+        #[serde(default)]
+        credential: Option<String>,
     },
     /// 認証済みの外部ID `(issuer, subject)` でセッションを開く（仕様書 §4.1）。利用者がいなければ登録待ちにする
     /// （SQLの権限は何も持たない）。`key` は呼び出し側が作る推測できない値。
@@ -180,6 +191,8 @@ pub struct Account {
     pending: BTreeMap<u128, PendingTable>,
     version: u64,
     format: u32,
+    /// 使ったセットアップ用の資格情報の要約。
+    used_credentials: BTreeSet<String>,
 }
 
 impl Account {
@@ -228,6 +241,7 @@ impl Account {
                 now,
                 setup_credential,
                 format,
+                admin_subject,
             } => {
                 if self.catalog.is_some() {
                     return Err(Error::new(
@@ -252,7 +266,10 @@ impl Account {
                     let admin = Ident::parse(admin_user, false)?;
                     FirstAdmin::ExternalId {
                         user_id: ids.allocate(),
-                        external_id: ExternalId::new(issuer, admin.as_str()),
+                        external_id: ExternalId::new(
+                            issuer,
+                            admin_subject.as_deref().unwrap_or(admin.as_str()),
+                        ),
                         name: admin,
                     }
                 };
@@ -280,8 +297,22 @@ impl Account {
                 subject,
                 seed,
                 now,
+                credential,
             } => {
                 let mut working = self.catalog()?.clone();
+                let mut recovered = false;
+                if let Some(c) = credential {
+                    if self.used_credentials.contains(c) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidState,
+                            "This setup credential was already used. Issue a new one to recover an administrator.",
+                        ));
+                    }
+                    if !working.setup_pending() {
+                        working.reissue_setup();
+                        recovered = true;
+                    }
+                }
                 working.complete_setup(
                     ObjectId(seed.0),
                     Ident::parse(name, false)?,
@@ -289,9 +320,12 @@ impl Account {
                     self.time(*now),
                 )?;
                 self.catalog = Some(working);
+                if let Some(c) = credential {
+                    self.used_credentials.insert(c.clone());
+                }
                 Ok(Applied {
                     changed: true,
-                    reply: json!({ "kind": "done" }),
+                    reply: json!({ "kind": "done", "recovered": recovered }),
                 })
             }
             Entry::OpenSessionFor {

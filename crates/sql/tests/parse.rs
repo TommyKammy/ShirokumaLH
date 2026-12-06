@@ -422,9 +422,17 @@ fn session_and_parameter_statements() {
     ] {
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
-    // 後の計画のALTER USERの属性は、まだ受け付けない。
+    // 無効化（1A-01）と DROP USER は受け付ける。
     for sql in [
         "ALTER USER bob SET DISABLED = TRUE",
+        "DROP USER bob",
+        "DROP USER IF EXISTS bob",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+    // 後の計画のALTER USERの属性は、まだ受け付けない。
+    for sql in [
+        "ALTER USER bob SET COMMENT = 'x'",
         "ALTER USER bob UNSET COMMENT",
         "ALTER USER bob RENAME TO carol",
     ] {

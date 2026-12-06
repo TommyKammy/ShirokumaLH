@@ -17,6 +17,7 @@
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
+import { credentialDigest } from "./account/service";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
@@ -135,8 +136,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const name = body.name;
     const id = await identity(d, session.user.id);
     if (id === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
-    await fromAccount(() => d.account.completeSetup(name, id));
-    return c.json({ admin: name }, 201);
+    const credential = await credentialDigest(body.token);
+    const r = await fromAccount(() => d.account.completeSetup(name, id, credential));
+    return c.json({ admin: name, recovered: r.recovered }, 201);
   });
 
   app.post("/v1/sessions", async (c) => {

@@ -25,6 +25,7 @@ impl Primary {
             now: 1,
             setup_credential: false,
             format: LOG_FORMAT,
+            admin_subject: None,
         })
         .unwrap();
         p
@@ -319,6 +320,7 @@ fn setup_mode() -> Primary {
         now: 1,
         setup_credential: true,
         format: LOG_FORMAT,
+        admin_subject: None,
     })
     .unwrap();
     p
@@ -348,6 +350,7 @@ fn setup_credential_makes_the_first_admin_and_logins_map_external_ids() {
         subject: "u-admin".into(),
         seed,
         now: 2,
+        credential: None,
     })
     .unwrap();
     // 2回目のセットアップはできない。
@@ -359,6 +362,7 @@ fn setup_credential_makes_the_first_admin_and_logins_map_external_ids() {
             subject: "u-other".into(),
             seed,
             now: 3,
+            credential: None,
         })
         .unwrap_err(),
         "INVALID_STATE"
@@ -380,6 +384,98 @@ fn setup_credential_makes_the_first_admin_and_logins_map_external_ids() {
     assert_eq!(
         replica.session_info("k1").unwrap(),
         p.account.session_info("k1").unwrap()
+    );
+}
+
+fn complete(p: &mut Primary, name: &str, subject: &str, credential: &str) -> Result<Json, String> {
+    let seed = p.next();
+    p.apply(Entry::CompleteSetup {
+        name: name.into(),
+        issuer: "auth".into(),
+        subject: subject.into(),
+        seed,
+        now: 5,
+        credential: Some(credential.into()),
+    })
+}
+
+#[test]
+fn a_setup_credential_works_once_and_a_new_one_recovers_an_admin() {
+    let mut p = setup_mode();
+    let r = complete(&mut p, "ADMIN", "u-admin", "c1").unwrap();
+    assert_eq!(r["recovered"], false);
+    // 同じ資格情報は、セットアップの後にもう一度使えない（復旧にも使えない）。
+    assert_eq!(
+        complete(&mut p, "OTHER", "u-other", "c1").unwrap_err(),
+        "INVALID_STATE"
+    );
+    // デプロイの所有者が新しい資格情報を与えると、管理者の復旧になる。
+    let r = complete(&mut p, "RESCUE", "u-rescue", "c2").unwrap();
+    assert_eq!(r["recovered"], true);
+    assert_eq!(
+        login(&mut p, "k1", "u-rescue").unwrap()["session"]["role"],
+        "ACCOUNTADMIN"
+    );
+    assert_eq!(
+        complete(&mut p, "THIRD", "u-third", "c2").unwrap_err(),
+        "INVALID_STATE"
+    );
+    // 失敗した復旧（外部IDが別の名前の利用者に結び付いている）は、資格情報を使わない。
+    assert_eq!(
+        complete(&mut p, "NOT_ADMIN", "u-admin", "c3").unwrap_err(),
+        "OBJECT_ALREADY_EXISTS"
+    );
+    assert_eq!(
+        complete(&mut p, "THIRD", "u-third", "c3").unwrap()["recovered"],
+        true
+    );
+    // 写しも同じ状態になる（使った資格情報も記録から作り直す）。
+    let mut replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+    let seed = p.next();
+    let again = Entry::CompleteSetup {
+        name: "FOURTH".into(),
+        issuer: "auth".into(),
+        subject: "u-fourth".into(),
+        seed,
+        now: 6,
+        credential: Some("c3".into()),
+    };
+    assert_eq!(
+        replica.apply(&again).unwrap_err().code.as_str(),
+        "INVALID_STATE"
+    );
+}
+
+#[test]
+fn the_first_admin_can_be_a_configured_external_id() {
+    let mut p = Primary {
+        account: Account::new(),
+        log: Vec::new(),
+        n: 1,
+    };
+    p.apply(Entry::Bootstrap {
+        account: "ACME".into(),
+        admin_user: "OWNER".into(),
+        issuer: "auth".into(),
+        seed: U128(0x123 << 64),
+        now: 1,
+        setup_credential: false,
+        format: LOG_FORMAT,
+        admin_subject: Some("u-owner".into()),
+    })
+    .unwrap();
+    // 設定した外部IDの人だけが管理者。ほかの人は（先に来ても）登録待ち。
+    assert_eq!(
+        login(&mut p, "k0", "u-first-comer").unwrap()["kind"],
+        "registration"
+    );
+    let r = login(&mut p, "k1", "u-owner").unwrap();
+    assert_eq!(r["session"]["user"], "OWNER");
+    assert_eq!(r["session"]["role"], "ACCOUNTADMIN");
+    assert_eq!(
+        login(&mut p, "k2", "OWNER").unwrap()["kind"],
+        "registration"
     );
 }
 
@@ -418,6 +514,7 @@ fn reused_sessions_are_checked_against_the_current_external_id() {
         subject: "u-admin".into(),
         seed,
         now: 2,
+        credential: None,
     })
     .unwrap();
     assert_eq!(login(&mut p, "k1", "u-admin").unwrap()["kind"], "session");
@@ -448,6 +545,7 @@ fn account_with_format(format: u32) -> Primary {
         now: 1_800_000_000_000,
         setup_credential: false,
         format,
+        admin_subject: None,
     })
     .unwrap();
     p

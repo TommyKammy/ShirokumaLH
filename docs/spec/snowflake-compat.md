@@ -262,8 +262,13 @@ ACCOUNTADMIN
 | PUBLIC | すべてのユーザーとロールに自動で付与される |
 
 - **最初の管理者**: デプロイ時に、最初のACCOUNTADMINとなる外部ID（IDプロバイダが発行する不変の識別子。メールアドレスや表示名ではない）を設定するか、一度だけ使えるセットアップ用の資格情報を発行する。先着でログインした人を管理者にはしない。どちらもない状態では、ログインを受け付けない。
+  - 外部IDは `FIRST_ADMIN_SUBJECT` と `FIRST_ADMIN_ISSUER`（なければ `OIDC_ISSUER`）で与え、名前は `ADMIN_USER`。与えなければセットアップ用の資格情報（`SETUP_TOKEN`）で作る。
 - **管理者を0人にしない**: ログインできるACCOUNTADMINのユーザーが0人になる操作は、エラーにする。対象は、最後の1人からの `REVOKE`、`DROP USER`、`ALTER USER ... SET DISABLED = TRUE`、外部IDの付け替え。
+- **セットアップ用の資格情報は一度だけ使える**: エッジは資格情報そのものではなく要約（SHA-256）を Account DO の記録に残し、一度使った資格情報は二度と受け付けない（セットアップの後に同じ値を示しても、復旧にもならない）。
 - **復旧**: それでも管理者を失った場合は、デプロイの所有者がデプロイの資格情報（`wrangler` のシークレットやネイティブ版の設定）でセットアップ用の資格情報を再発行し、管理者を復旧する。この操作は監査ログに残す。
+  - 再発行は、`SETUP_TOKEN` をまだ使っていない値に変えること。新しい値を示した人（`POST /v1/setup`、IDプロバイダかメールとパスワードでログイン済み）は、セットアップの後でも管理者になる（応答の `recovered` が真）。
+  - その人の外部IDが既存の利用者に結び付いていれば、同じ名前を示したときだけ、その利用者を有効にしてACCOUNTADMINを付け直す（無効にされた元の管理者が戻る）。別の名前なら拒否し、資格情報は使わない。
+  - 記録: 復旧は Account DO の記録（`complete_setup`。名前・外部ID・時刻・資格情報の要約）に残り、エッジのログにも1行（`admin_recovered`）書く。監査ログ（`SHIROKUMA.ACCOUNT_USAGE`、§8.6）が入ったら、そこにも載せる。
 - **外部ID**: ユーザーと外部IDの対応は、OIDCでは検証済みの `(iss, sub)` の組で持ち、組に一意の制約を掛ける（`sub` だけでは発行者をまたいで一意にならない）。メールアドレスの変更でユーザーが入れ替わらないようにする。
   - IDプロバイダは、発行者とクライアントIDを設定で与える汎用のOIDCで受ける（Authorization Code + PKCE、IDトークンの署名・発行者・audience・nonceを検証する）。`iss` は検証したIDトークンのもので、設定の発行者と違えばログインを拒む。
   - メールアドレスが同じでも、別の外部IDの人とは結び付けない（OIDCの人と、メールとパスワードの人も別の人）。
@@ -616,8 +621,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] USER [IF NOT EXISTS] u [属性]` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
-| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータ） |
-| `DROP USER [IF EXISTS] u` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータと `SET DISABLED`） |
+| `DROP USER [IF EXISTS] u` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `DESCRIBE USER u`、`SHOW USERS [LIKE]` | 1A | 制御 | `OWNERSHIP` または `MONITOR` | 手書き | 未確認 |
 | `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 可 |
 | `CREATE USER u [属性] FROM REGISTRATION 'reg_id'` | 1A | 制御 | `CREATE USER` | 手書き | 可 |

@@ -7,7 +7,8 @@
 #
 # 前提: deploy/native/up.sh（Lakekeeper・SeaweedFS・PostgreSQL）が動いていること、pnpm install 済みであること。
 # OIDCでのログイン（段階1Aの1A-01）は、手元の試験用のOIDCの発行者（tests/contracts/oidc-issuer.mjs）を立て、
-# 両方のエッジの OIDC_ISSUER に与えて流す（tests/contracts/oidc.test.ts）。
+# 両方のエッジの OIDC_ISSUER に与えて流す（tests/contracts/oidc.test.ts）。管理者の復旧（tests/contracts/admin.test.ts）は、
+# 実行ごとに作るセットアップ用の資格情報（SETUP_TOKEN）で流す。
 # ポート: エンジン 18080、Workers版 8799、Node版 8798、OIDCの発行者 18090（SHIROKUMA_*_PORT で変えられる）。
 # SHIROKUMA_CONTRACT_SAVE=<dir> を与えると、両ターゲットの結果（workers.json・native.json）をそこに残す
 # （計画09【本番】で、本番の結果と突き合わせる。scripts/contracts-prod.sh）。
@@ -24,6 +25,8 @@ oidc_client="contracts"
 work="$(mktemp -d)"
 secret="$(openssl rand -hex 32)"
 oidc_secret="$(openssl rand -hex 24)"
+# 管理者の復旧（1A-01、tests/contracts/admin.test.ts）に使うセットアップ用の資格情報。一度だけ使えるので、実行ごとに作る。
+setup_token="$(openssl rand -hex 32)"
 pids=()
 
 cleanup() {
@@ -69,7 +72,7 @@ echo "== native edge (Node) on :$node_port"
   ENGINE_URL="http://127.0.0.1:$engine_port" PUBLIC_URL="http://localhost:$node_port" \
     SHIROKUMA_EDGE_LISTEN="127.0.0.1:$node_port" SHIROKUMA_EDGE_DATA="$work/node-data" \
     BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev \
-    OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" \
+    OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" SETUP_TOKEN="$setup_token" \
     exec node dist/node-server.mjs
 ) >"$work/node.log" 2>&1 &
 pids+=($!)
@@ -82,7 +85,7 @@ echo "== Workers edge (wrangler dev) on :$workers_port"
   exec npx wrangler dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
-    --var "OIDC_CLIENT_SECRET:$oidc_secret"
+    --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token"
 ) >"$work/workers.log" 2>&1 &
 pids+=($!)
 wait_for "http://localhost:$workers_port/healthz" "Workers edge"
@@ -94,6 +97,7 @@ for target in workers:$workers_port native:$node_port; do
   echo "== contracts on $name"
   if ! SHIROKUMA_CONTRACT_URL="http://localhost:$port" SHIROKUMA_CONTRACT_OUT="$work/$name.json" \
     SHIROKUMA_CONTRACT_OIDC_ISSUER="$oidc_issuer" SHIROKUMA_CONTRACT_OIDC_OUT="$work/$name-oidc.json" \
+    SHIROKUMA_CONTRACT_SETUP_TOKEN="$setup_token" SHIROKUMA_CONTRACT_ADMIN_OUT="$work/$name-admin.json" \
     pnpm --filter @shirokumalh/contracts test; then
     status=1
   fi
@@ -107,16 +111,19 @@ if [[ $status -eq 0 ]]; then
     echo "NG: the targets differ" >&2
     status=1
   fi
-  if diff -u "$work/workers-oidc.json" "$work/native-oidc.json"; then
-    echo "OK: both targets gave the same OIDC results ($(grep -c '"step"' "$work/native-oidc.json") steps)"
-  else
-    echo "NG: the targets differ in the OIDC sign-in" >&2
-    status=1
-  fi
+  for part in oidc admin; do
+    if diff -u "$work/workers-$part.json" "$work/native-$part.json"; then
+      echo "OK: both targets gave the same $part results ($(grep -c '"step"' "$work/native-$part.json") steps)"
+    else
+      echo "NG: the targets differ in the $part contracts" >&2
+      status=1
+    fi
+  done
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"
   cp "$work"/workers.json "$work"/native.json "$work"/workers-oidc.json "$work"/native-oidc.json \
+    "$work"/workers-admin.json "$work"/native-admin.json \
     "$SHIROKUMA_CONTRACT_SAVE"/ 2>/dev/null || true
 fi
 if [[ $status -ne 0 ]]; then

@@ -10,9 +10,12 @@
 // | `BETTER_AUTH_SECRET` | （必須） | Better Authの秘密（32文字以上） |
 // | `ALLOW_SIGNUP`・`ALLOW_DEV_SESSIONS` | `0` | 開発用の登録とセッション |
 // | `FIRST_ADMIN` | `setup` | `dev` なら ADMIN を最初から置く |
-// | `SETUP_TOKEN` | なし | セットアップ用の資格情報 |
+// | `FIRST_ADMIN_SUBJECT`・`FIRST_ADMIN_ISSUER` | なし | 最初の管理者の外部ID（発行者の既定は `OIDC_ISSUER`） |
+// | `SETUP_TOKEN` | なし | セットアップ用の資格情報（一度だけ使える。値を変えると管理者の復旧に使える） |
+// | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
+import { type FirstAdminMode, firstAdminFromEnv } from "../account/service";
 import { createNodeEdge } from "./runtime";
 
 const env = process.env;
@@ -26,8 +29,10 @@ if (secret.length < 32) {
 }
 
 let oidc;
+let firstAdmin: FirstAdminMode;
 try {
   oidc = oidcFromEnv(env);
+  firstAdmin = firstAdminFromEnv(env);
 } catch (e) {
   console.error(`shirokuma-edge: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(2);
@@ -44,7 +49,7 @@ const edge = createNodeEdge({
   allowSignUp: env.ALLOW_SIGNUP === "1",
   ...(oidc === undefined ? {} : { oidc }),
   allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
-  firstAdmin: env.FIRST_ADMIN === "dev" ? "dev" : "setup",
+  firstAdmin,
   ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
   adminUser: env.ADMIN_USER ?? "ADMIN",

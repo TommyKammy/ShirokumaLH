@@ -305,6 +305,9 @@ impl Catalog {
     }
 
     /// セットアップ用の資格情報で最初の管理者（または復旧した管理者）を作る。資格情報の検証はコアの外で済ませる。
+    ///
+    /// 外部IDがすでに利用者 `name` に結び付いていれば（管理者の復旧で、無効にされた・ACCOUNTADMINを外された
+    /// 元の管理者が戻る場合）、その利用者を有効にし、ACCOUNTADMINを付け直す。別の名前の利用者に結び付いていれば拒む。
     pub fn complete_setup(
         &mut self,
         user_id: ObjectId,
@@ -319,9 +322,28 @@ impl Catalog {
             ));
         }
         self.transact(|c| {
-            c.insert_admin_user(user_id, name, external_id, now)?;
+            let id = match c.user_by_external_id(&external_id) {
+                Some(existing) => {
+                    if c.objects[&existing].name != name {
+                        return Err(Error::new(
+                            ErrorCode::ObjectAlreadyExists,
+                            "The external ID is already linked to another user.",
+                        ));
+                    }
+                    if let Detail::User(d) = &mut c.object_mut(existing)?.detail {
+                        d.disabled = false;
+                    }
+                    let aa = c.system.accountadmin;
+                    c.role_edges.insert((Grantee::User(existing), aa), aa);
+                    existing
+                }
+                None => {
+                    c.insert_admin_user(user_id, name, external_id, now)?;
+                    user_id
+                }
+            };
             c.setup_pending = false;
-            Ok(user_id)
+            Ok(id)
         })
     }
 

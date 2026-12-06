@@ -25,6 +25,12 @@ export interface Env {
   /** "dev" なら ADMIN_USER の管理者を最初から置く（開発用）。既定はセットアップ用の資格情報。 */
   FIRST_ADMIN?: string;
   /**
+   * 最初の管理者（名前は ADMIN_USER）の外部IDの `sub`（仕様書 §4.1）。与えると、この外部IDの人だけを最初から
+   * 管理者にする。発行者は FIRST_ADMIN_ISSUER（なければ OIDC_ISSUER）。
+   */
+  FIRST_ADMIN_SUBJECT?: string;
+  FIRST_ADMIN_ISSUER?: string;
+  /**
    * 開発用: ネイティブ版のエンジンサーバー（crates/server）のURL。与えると、ContainerのDOを通らずにこのエンジンへ送る
    * （計画09の両ターゲットの契約テスト）。本番では空のまま。
    */
