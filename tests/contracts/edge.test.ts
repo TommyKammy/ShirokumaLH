@@ -205,6 +205,10 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(withDefaults.status).toBe(201);
     expect(withDefaults.session).toMatchObject({ role: `R_${RUN}`, warehouse: `WH_${RUN}`, database: `DB_${RUN}`, schema: "S" });
 
+    // 主ロール: 付与されていないロールの USE ROLE は、ないロールと同じエラー（セッションの主ロールは変わらない）。
+    expect(await user("user use role not granted", "USE ROLE ACCOUNTADMIN")).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect(await user("user use role missing", `USE ROLE nope_${RUN}`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+
     // セカンダリロール: 付与されたロールだけを有効にできる。付与されていないロールは、ないロールと同じエラー。
     expect((await user("user use secondary roles", `USE SECONDARY ROLES r_${RUN}`)).status).toBe(200);
     expect(await user("user use secondary roles not granted", "USE SECONDARY ROLES ACCOUNTADMIN")).toMatchObject({

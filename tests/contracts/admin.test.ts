@@ -78,6 +78,7 @@ describe.skipIf(BASE === undefined || TOKEN === undefined)("最初の管理者�
       ["revoke the last admin", "REVOKE ROLE ACCOUNTADMIN FROM USER ADMIN"],
       ["disable the last admin", "ALTER USER ADMIN SET DISABLED = TRUE"],
       ["drop the last admin", "DROP USER ADMIN"],
+      ["reassign the last admin", "ALTER USER ADMIN SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'someone-else')"],
     ] as const) {
       expect(await sql(admin, step, text)).toMatchObject({ status: 409, code: "LAST_ACCOUNTADMIN" });
     }
@@ -96,10 +97,16 @@ describe.skipIf(BASE === undefined || TOKEN === undefined)("最初の管理者�
     expect(rescued.status).toBe(201);
     expect(rescued.session).toMatchObject({ user: name, role: "ACCOUNTADMIN" });
 
-    // 管理者が2人なら、片方を無効にし、消せる（後片付けで、ADMIN が唯一の管理者に戻る）。
+    // 管理者が2人なら、片方を無効にし、外部IDを付け替え、消せる（後片付けで、ADMIN が唯一の管理者に戻る）。
     expect((await sql(admin, "disable the second admin", `ALTER USER ${name} SET DISABLED = TRUE`)).status).toBe(200);
     expect((await openSession("disabled admin session", rescuer)).status).toBe(403);
     expect((await sql(admin, "enable the second admin", `ALTER USER ${name} SET DISABLED = FALSE`)).status).toBe(200);
+    // 外部IDを付け替えると、前の外部IDの人の開いていたセッションは終わり、そのログインは登録待ちになる。
+    expect(
+      (await sql(admin, "reassign the second admin", `ALTER USER ${name} SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'rescue-${RUN.toLowerCase()}')`)).status,
+    ).toBe(200);
+    expect(await sql(rescued.token ?? "", "old session after reassignment", "SHOW OPERATIONS")).toMatchObject({ status: 404 });
+    expect((await openSession("old login after reassignment", rescuer)).status).toBe(202);
     expect((await sql(admin, "drop the second admin", `DROP USER ${name}`)).status).toBe(200);
     expect(await sql(admin, "the last admin again", "DROP USER ADMIN")).toMatchObject({ status: 409, code: "LAST_ACCOUNTADMIN" });
 

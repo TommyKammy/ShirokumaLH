@@ -870,3 +870,73 @@ fn control_writes_are_operations_and_resends_return_the_first_result() {
     assert!(!resend.changed);
     assert_eq!(resend.reply, first);
 }
+
+#[test]
+fn changing_a_users_external_id_ends_their_sessions() {
+    let mut p = setup();
+    // 外部IDを変えない ALTER USER では、セッションは続く。
+    p.sql("admin", "ALTER USER alice SET DEFAULT_ROLE = analyst")
+        .unwrap();
+    p.sql("analyst", "SHOW TABLES IN SCHEMA sales.raw").unwrap();
+    // 外部IDを付け替えると、その利用者のセッションを終える（前の外部IDの人が使い続けないため）。
+    // 文を実行した管理者のセッションは続く。
+    p.sql(
+        "admin",
+        "ALTER USER alice SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'alice-2')",
+    )
+    .unwrap();
+    assert_eq!(
+        p.sql("analyst", "SHOW TABLES IN SCHEMA sales.raw")
+            .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.sql("admin", "SHOW TABLES IN SCHEMA sales.raw").unwrap();
+    // レプリカも同じ状態になる。
+    assert_eq!(replay(&p.log).version(), p.account.version());
+}
+
+#[test]
+fn reassigning_your_own_external_id_keeps_your_session_and_abandons_ended_creates() {
+    let mut p = setup();
+    p.sql("admin", "GRANT ROLE ACCOUNTADMIN TO USER alice")
+        .unwrap();
+    // ADMIN の別のセッションで、テーブルの作成を始める（公開の前）。
+    p.open("admin2", "ADMIN");
+    p.sql("admin2", "USE ROLE ACCOUNTADMIN").unwrap();
+    let (operation, seed) = (p.next(), p.next());
+    let reply = p
+        .apply(Entry::Execute {
+            session: "admin2".into(),
+            sql: "CREATE TABLE sales.raw.later2 (x INT)".into(),
+            operation,
+            seed,
+            now: 20,
+            client_operation: false,
+        })
+        .unwrap();
+    assert_eq!(reply["kind"], "create_table");
+    // 管理者がほかにいれば、自分の外部IDも付け替えられる。文を実行したセッションは続き、ほかのセッションは終わる。
+    p.sql(
+        "admin",
+        "ALTER USER admin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'admin-2')",
+    )
+    .unwrap();
+    p.sql("admin", "SHOW TABLES IN SCHEMA sales.raw").unwrap();
+    // 終わったセッションの作成は、公開せずに放棄する（作りかけのテーブルを残さない）。
+    assert_eq!(
+        p.apply(Entry::PublishTable {
+            session: "admin2".into(),
+            operation,
+            now: 21,
+        })
+        .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    assert_eq!(
+        bind(&p.account, "admin", "SELECT x FROM sales.raw.later2").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.sql("admin", "CREATE TABLE sales.raw.later2 (x INT)")
+        .unwrap();
+    assert_eq!(replay(&p.log).version(), p.account.version());
+}

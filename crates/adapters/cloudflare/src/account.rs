@@ -548,6 +548,22 @@ impl Account {
                         Err(_) => {}
                     }
                 }
+                // ALTER USER で外部IDを付け替えたら、その利用者のSQLのセッションを終える（前の外部IDの人が、
+                // 開いていたセッションで使い続けないため。ログインし直せば、新しい外部IDの人がセッションを開く）。
+                let identities: Vec<(ObjectId, Option<ExternalId>)> =
+                    if matches!(cmd, Command::AlterUser { .. }) {
+                        let c = self.catalog()?;
+                        let mut users: Vec<ObjectId> =
+                            self.sessions.values().map(|s| s.user).collect();
+                        users.sort_unstable();
+                        users.dedup();
+                        users
+                            .into_iter()
+                            .map(|u| (u, c.user_detail(u).map(|d| d.external_id.clone())))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let catalog = self
                     .catalog
                     .as_mut()
@@ -598,6 +614,22 @@ impl Account {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
                         let mut changed = changed;
+                        if !identities.is_empty() {
+                            let c = self.catalog()?;
+                            let moved: Vec<ObjectId> = identities
+                                .iter()
+                                .filter(|(u, before)| {
+                                    c.user_detail(*u).map(|d| &d.external_id) != before.as_ref()
+                                })
+                                .map(|(u, _)| *u)
+                                .collect();
+                            if !moved.is_empty() {
+                                // 文を実行したセッションは残す（付け替えたのはその持ち主で、応答もこのセッションで作る）。
+                                self.sessions
+                                    .retain(|k, s| k == session || !moved.contains(&s.user));
+                                changed = true;
+                            }
+                        }
                         if let Some((mut working, epoch)) = ledger {
                             let id = OperationId(operation.0);
                             reply["operation"] = json!(format_operation_id(id));
@@ -646,9 +678,27 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let state = self.sessions.get_mut(session).ok_or_else(|| {
-                    Error::new(ErrorCode::ObjectNotFound, "Session does not exist.")
-                })?;
+                let Some(state) = self.sessions.get_mut(session) else {
+                    // 作成の途中でセッションが終わった（外部IDの付け替え）。公開はせず、カタログだけで放棄して
+                    // 回収に回す（公開できなかったときと同じ扱い）。
+                    let removed = catalog.abandon(pending.operation)?;
+                    self.pending.remove(&operation.0);
+                    let reply = if matches!(entry, Entry::PublishTable { .. }) {
+                        error_json(&Error::new(
+                            ErrorCode::ObjectNotFound,
+                            "Session does not exist.",
+                        ))
+                    } else {
+                        json!({
+                            "kind": "abandoned",
+                            "objects": removed.iter().map(|o| format!("{:032x}", o.0)).collect::<Vec<_>>(),
+                        })
+                    };
+                    return Ok(Applied {
+                        changed: true,
+                        reply,
+                    });
+                };
                 let before_session = state.clone();
                 // 公開・放棄ではIDを作らない（作ったら決定的でなくなるので、種を固定にしておく）。
                 let mut ids = SeededIds {

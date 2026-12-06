@@ -621,7 +621,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] USER [IF NOT EXISTS] u [属性]` | 1A | 制御 | `CREATE USER` | 手書き | 未確認 |
-| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータと `SET DISABLED`） |
+| `ALTER USER u SET｜UNSET 属性・パラメータ`、`ALTER USER u RENAME TO` | 1A | 制御 | `OWNERSHIP`（自分の既定値は本人も可） | 手書き | 一部（既定値とパラメータと `SET DISABLED`・`SET EXTERNAL_ID`） |
 | `DROP USER [IF EXISTS] u` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `DESCRIBE USER u`、`SHOW USERS [LIKE]` | 1A | 制御 | `OWNERSHIP` または `MONITOR` | 手書き | 未確認 |
 | `SHOW REGISTRATIONS` | 1A | 制御 | `CREATE USER` | 手書き | 可 |

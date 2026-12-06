@@ -1120,7 +1120,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALTER USER [IF EXISTS] u SET ... | UNSET ...`。段階1Aの最初の範囲は、既定値（`DEFAULT_ROLE`・
-    /// `DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータと `SET DISABLED`。
+    /// `DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータと `SET DISABLED`・
+    /// `SET EXTERNAL_ID`（外部IDは必須の属性なので `UNSET` はできない）。
     fn alter_user(&mut self) -> Result<Command> {
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.simple_name()?;
@@ -1135,12 +1136,16 @@ impl<'a> Parser<'a> {
                 self.expect_symbol("=")?;
                 if matches!(
                     key.as_str(),
-                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "EXTERNAL_ID" | "COMMENT"
+                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "COMMENT"
                 ) {
                     return Err(other(&key));
                 }
-                // 無効化は1A-01（管理者を0人にしない規則）で入れる。ほかの識別の属性は1A-02。
-                out.push(self.user_setting(&key, key.as_str() == "DISABLED")?);
+                // 無効化と外部IDの付け替えは1A-01（管理者を0人にしない規則）で入れる。ほかの識別の属性は1A-02。
+                if key.as_str() == "EXTERNAL_ID" {
+                    out.push(self.external_id()?);
+                } else {
+                    out.push(self.user_setting(&key, key.as_str() == "DISABLED")?);
+                }
                 self.eat_symbol(",");
                 if self.at_end() {
                     break;
@@ -1149,6 +1154,12 @@ impl<'a> Parser<'a> {
             UserChange::Set(out)
         } else if self.eat_word("UNSET") {
             let names = self.unset_names()?;
+            if names.iter().any(|n| n == "EXTERNAL_ID") {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "EXTERNAL_ID is required and cannot be unset (use SET EXTERNAL_ID to change it).",
+                ));
+            }
             if let Some(n) = names.iter().find(|n| {
                 matches!(
                     n.as_str(),
@@ -1171,6 +1182,39 @@ impl<'a> Parser<'a> {
             name,
             change,
         })
+    }
+
+    /// `EXTERNAL_ID = ` の後の `(ISSUER = '...', SUBJECT = '...')`（順は問わない。どちらも必須で、空にできない）。
+    fn external_id(&mut self) -> Result<UserSetting> {
+        self.expect_symbol("(")?;
+        let (mut issuer, mut subject) = (None, None);
+        loop {
+            let key = self.param_name()?;
+            self.expect_symbol("=")?;
+            let slot = match key.as_str() {
+                "ISSUER" => &mut issuer,
+                "SUBJECT" => &mut subject,
+                _ => return Err(self.unexpected("ISSUER or SUBJECT")),
+            };
+            if slot.is_some() {
+                return Err(syntax(format!("{key} is given twice in EXTERNAL_ID")));
+            }
+            *slot = Some(self.string()?);
+            if self.eat_symbol(",") {
+                continue;
+            }
+            self.expect_symbol(")")?;
+            break;
+        }
+        match (issuer, subject) {
+            (Some(issuer), Some(subject)) if !issuer.is_empty() && !subject.is_empty() => {
+                Ok(UserSetting::ExternalId { issuer, subject })
+            }
+            _ => Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "EXTERNAL_ID needs both ISSUER and SUBJECT, and neither can be empty.",
+            )),
+        }
     }
 
     /// ユーザーの属性の `=` の後の値。`identity` が真なら、名前・表示名・メールアドレス・コメント・無効化も受け付ける
