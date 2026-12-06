@@ -1769,6 +1769,13 @@ fn users_and_roles_through_sql() {
     fx.rows("USE ROLE analysts");
     let mine = texts(&fx.rows("SHOW ROLES"), "name");
     assert_eq!(mine, ["ANALYSTS", "PUBLIC"]);
+    // 今のセッションで有効でなくても、付与されたロールは出す（USE ROLE できる）。
+    fx.rows("USE ROLE public");
+    fx.rows("USE SECONDARY ROLES NONE");
+    let r = fx.rows("SHOW ROLES");
+    assert_eq!(texts(&r, "name"), ["ANALYSTS", "PUBLIC"]);
+    assert_eq!(texts(&r, "is_current"), ["N", "Y"]);
+    fx.rows("USE ROLE analysts");
     assert!(texts(&fx.rows("SHOW USERS"), "name").is_empty());
     assert_eq!(fx.err("DESCRIBE USER sato"), ErrorCode::ObjectNotFound);
     assert_eq!(

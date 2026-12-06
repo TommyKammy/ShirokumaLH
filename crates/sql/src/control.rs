@@ -1626,7 +1626,20 @@ impl Control<'_> {
                     v.sort_by(|a, b| a.name.cmp(&b.name));
                     v
                 } else {
-                    self.visible(p, ObjectKind::Role, None)?
+                    // 今のセッションで有効でなくても、付与されていて USE ROLE できるロールは出す。
+                    let mut ids: BTreeSet<ObjectId> = self
+                        .visible(p, ObjectKind::Role, None)?
+                        .into_iter()
+                        .map(|o| o.id)
+                        .collect();
+                    ids.extend(self.catalog.available_roles(self.session.user));
+                    let mut v: Vec<Object> = ids
+                        .into_iter()
+                        .filter(|id| self.catalog.is_live(*id))
+                        .filter_map(|id| self.catalog.object(id).cloned())
+                        .collect();
+                    v.sort_by(|a, b| a.name.cmp(&b.name));
+                    v
                 };
                 let system = *self.catalog.system_roles();
                 let under = self.catalog.role_closure([system.sysadmin]);
