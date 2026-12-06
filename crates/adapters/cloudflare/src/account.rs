@@ -512,15 +512,15 @@ impl Account {
                 let mut ledger = None;
                 if cmd.capabilities() == Capabilities::ADMIN && !creates_table {
                     let s = self.session(session)?;
+                    // 再送の同一性は、文とロールの文脈で決める。現在のデータベース・スキーマは含めない
+                    // （CREATE DATABASE・CREATE SCHEMA・現在のデータベースの DROP は、文そのものがセッションの
+                    // 文脈を変えるので、同じセッションからの再送が別の要求に見えてしまう）。
                     let request = OperationRequest {
                         id: OperationId(operation.0),
                         principal: principal_key(s.user),
                         request_hash: request_hash(
-                            format!(
-                                "{sql}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}",
-                                s.primary_role, s.secondary_roles, s.database, s.schema
-                            )
-                            .as_bytes(),
+                            format!("{sql}\u{0}{:?}\u{0}{:?}", s.primary_role, s.secondary_roles)
+                                .as_bytes(),
                         ),
                         kind: OperationKind::Control,
                         statement: Some(statement_label(cmd)),

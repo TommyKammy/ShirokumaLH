@@ -684,6 +684,22 @@ fn control_writes_are_operations_and_resends_return_the_first_result() {
         "OBJECT_ALREADY_EXISTS"
     );
     assert_eq!(p.log.len(), before);
+    // 文そのものがセッションの文脈を変えても（CREATE DATABASE・CREATE SCHEMA は作ったものを選び、現在の
+    // データベースの DROP は選択を外す）、同じセッションからの再送は最初の結果を返す。
+    for (n, text) in [
+        (20, "CREATE DATABASE opdb"),
+        (21, "CREATE SCHEMA ops"),
+        (22, "DROP DATABASE opdb"),
+    ] {
+        let first = sql_op(&mut p, "admin", text, op_id(ms, n), true, now).unwrap();
+        let before = p.log.len();
+        assert_eq!(
+            sql_op(&mut p, "admin", text, op_id(ms, n), true, now + 5).unwrap(),
+            first,
+            "{text}"
+        );
+        assert_eq!(p.log.len(), before, "{text}");
+    }
     // クライアントの操作IDの誤り: UUIDv7でない、古すぎる、未来すぎる。ウェアハウスの文とCREATE TABLEは1A-04。
     assert_eq!(
         sql_op(&mut p, "admin", "CREATE ROLE r4", U128(5), true, now).unwrap_err(),
@@ -742,11 +758,34 @@ fn control_writes_are_operations_and_resends_return_the_first_result() {
     let show = sql_op(&mut p, "admin", "SHOW OPERATIONS", op_id(ms, 7), false, now).unwrap();
     let mine = rows(&show);
     let kinds: Vec<&str> = mine.iter().map(|r| r[1].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["CREATE ROLE", "CREATE ROLE", "CREATE ROLE"]);
+    assert_eq!(
+        kinds,
+        [
+            "CREATE ROLE",
+            "CREATE ROLE",
+            "CREATE ROLE",
+            "CREATE DATABASE",
+            "CREATE SCHEMA",
+            "DROP DATABASE"
+        ]
+    );
     let states: Vec<&str> = mine.iter().map(|r| r[2].as_str().unwrap()).collect();
-    assert_eq!(states, ["COMMITTED", "COMMITTED", "FAILED"]);
+    assert_eq!(
+        states,
+        [
+            "COMMITTED",
+            "COMMITTED",
+            "FAILED",
+            "COMMITTED",
+            "COMMITTED",
+            "COMMITTED"
+        ]
+    );
     let next: Vec<&str> = mine.iter().map(|r| r[5].as_str().unwrap()).collect();
-    assert_eq!(next, ["NONE", "NONE", "RETRY_WITH_NEW_ID"]);
+    assert_eq!(
+        next,
+        ["NONE", "NONE", "RETRY_WITH_NEW_ID", "NONE", "NONE", "NONE"]
+    );
     // ALICE は自分の操作がなく、ADMIN の操作をIDで指定しても見えない（ない操作と同じエラー）。
     let alice = sql_op(
         &mut p,
