@@ -1328,7 +1328,12 @@ impl<'a> Parser<'a> {
             let new_name = if kind == ObjectType::Database {
                 Name::simple(self.simple_name()?)
             } else {
-                self.name()?
+                // 新しい名前にデータベースがなければ、元のスキーマのデータベースで解く。
+                let mut n = self.name()?;
+                if n.0.len() == 1 && name.0.len() == 2 {
+                    n.0.insert(0, name.0[0].clone());
+                }
+                n
             };
             return Ok(Command::Rename {
                 object_type: kind,

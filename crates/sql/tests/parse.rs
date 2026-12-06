@@ -1046,6 +1046,15 @@ fn alter_database_and_schema_statements() {
             new_name: name(&["SALES", "LANDING"]),
         }
     );
+    assert_eq!(
+        command("ALTER SCHEMA sales.raw RENAME TO landing"),
+        Command::Rename {
+            object_type: ObjectType::Schema,
+            if_exists: false,
+            name: name(&["SALES", "RAW"]),
+            new_name: name(&["SALES", "LANDING"]),
+        }
+    );
     for sql in [
         "ALTER DATABASE sales SET",
         "ALTER DATABASE sales",

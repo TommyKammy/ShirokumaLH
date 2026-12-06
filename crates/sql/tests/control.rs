@@ -1966,6 +1966,11 @@ fn alter_database_and_schema() {
         fx.err("GRANT INSERT ON TABLE sales.raw.orders TO ROLE reader"),
         ErrorCode::InsufficientPrivileges
     );
+    // 管理アクセスにする前に自分で付与した分も、取り消せなくなる。
+    assert_eq!(
+        fx.err("REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE reader"),
+        ErrorCode::InsufficientPrivileges
+    );
     fx.session = admin.clone();
     fx.rows("ALTER SCHEMA sales.raw DISABLE MANAGED ACCESS");
     assert_eq!(col(&mut fx, schemas, "options"), [""]);
@@ -1977,7 +1982,10 @@ fn alter_database_and_schema() {
     // 改名: 中のオブジェクトは新しい名前で見える。スキーマは別のデータベースへ移せない。
     fx.rows("ALTER DATABASE sales RENAME TO sales2");
     assert_eq!(fx.err("USE DATABASE sales"), ErrorCode::ObjectNotFound);
-    fx.rows("ALTER SCHEMA sales2.raw RENAME TO sales2.landing");
+    // 新しい名前にデータベースがなければ、元のスキーマのデータベースで解く（いまのデータベースによらない）。
+    fx.rows("CREATE DATABASE other0");
+    fx.rows("USE DATABASE other0");
+    fx.rows("ALTER SCHEMA sales2.raw RENAME TO landing");
     // 表は analyst の持ち物なので、ACCOUNTADMIN からは見えない。
     fx.rows("USE SECONDARY ROLES ALL");
     assert_eq!(
@@ -1985,6 +1993,7 @@ fn alter_database_and_schema() {
         ["ORDERS"]
     );
     fx.rows("CREATE DATABASE other");
+    fx.rows("USE DATABASE sales2");
     assert_eq!(
         fx.err("ALTER SCHEMA sales2.landing RENAME TO other.landing"),
         ErrorCode::FeatureNotSupported

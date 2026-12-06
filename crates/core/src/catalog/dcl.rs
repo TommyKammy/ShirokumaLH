@@ -706,6 +706,10 @@ impl Catalog {
             let list = c.expand(privileges, c.valid_privileges(t), &display)?;
             let g = c.resolve_role(grantee)?;
             let any = c.can_revoke_any(&roles, t);
+            // 管理アクセススキーマの中では、自分が付与した分でも取り消せるのはスキーマの所有者と
+            // MANAGE GRANTS だけ（仕様書 §4.3の5。管理アクセスにする前の付与も含む）。
+            let managed =
+                matches!(t, GrantTarget::Object(id) if c.managed_schema_of(id).is_some());
             for privilege in list {
                 // MANAGE GRANTS は任意の対象の付与の根拠になるので、取り消すときはすべての対象の付与を見る。
                 let pairs = c.affected_pairs(t, privilege);
@@ -719,7 +723,7 @@ impl Catalog {
                 let mine: Vec<GrantKey> = rows
                     .iter()
                     .copied()
-                    .filter(|k| any || roles.contains(&k.grantor))
+                    .filter(|k| any || (!managed && roles.contains(&k.grantor)))
                     .collect();
                 if mine.is_empty() {
                     if rows.is_empty() {

@@ -198,8 +198,8 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
   - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。
-  - `{ ENABLE | DISABLE } MANAGED ACCESS` はスキーマだけ。有効にすると、中のオブジェクトの付与と取り消しはスキーマの所有者と `MANAGE GRANTS` のあるロールだけができる（オブジェクトの所有者はできなくなる。仕様書 §4.3の5）。
-  - 改名してもIcebergの名前空間はオブジェクトIDで名付けているので、ストレージは動かない。スキーマを別のデータベースへ移す改名は `FEATURE_NOT_SUPPORTED`。
+  - `{ ENABLE | DISABLE } MANAGED ACCESS` はスキーマだけ。有効にすると、中のオブジェクトの付与と取り消しはスキーマの所有者と `MANAGE GRANTS` のあるロールだけができる（オブジェクトの所有者はできなくなり、管理アクセスにする前に自分で付与した分も取り消せない。仕様書 §4.3の5）。
+  - 改名してもIcebergの名前空間はオブジェクトIDで名付けているので、ストレージは動かない。新しい名前にデータベースがなければ、元のスキーマのデータベースで解く。スキーマを別のデータベースへ移す改名は `FEATURE_NOT_SUPPORTED`。
 
 ## 段階1B
 
