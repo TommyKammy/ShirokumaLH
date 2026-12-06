@@ -99,7 +99,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const account = new AccountService(
     coreModule,
     new SqliteLog(accountDb),
-    { create: (_warehouse, pending) => engine.createTable(pending) },
+    {
+      create: (_warehouse, pending) => engine.createTable(pending),
+      alterColumns: (_warehouse, pending) => engine.alterColumns(pending),
+    },
     {
       account: config.accountName,
       adminUser: config.adminUser,

@@ -18,12 +18,14 @@ use crate::privilege::Privilege;
 use crate::warehouse::Warehouse;
 
 mod authz;
+mod columns;
 mod dcl;
 mod ddl;
 mod policy;
 mod users;
 
 pub use authz::{Principal, RoleSet};
+pub use columns::{ColumnChange, PreparedColumnChange};
 pub use dcl::{CurrentGrants, FutureScope, GrantInfo, GranteeName, PrivilegeSet, TargetName};
 pub use ddl::{
     CloneSpec, ContainerChange, CreateMode, CreateOutcome, DropOutcome, NewObject, PublishOutcome,
@@ -310,6 +312,10 @@ pub struct Catalog {
     pub(crate) recent_registrations: Vec<Timestamp>,
     pub(crate) registration_rate_per_hour: u32,
     pending_ops: BTreeMap<OperationId, ddl::PendingOp>,
+    /// 公開前の列の変更（仕様書 §4.3の13）。
+    pending_columns: BTreeMap<OperationId, columns::PendingColumnChange>,
+    /// テーブルごとの公開済みのIcebergのschema ID（仕様書 §3.6.5）。
+    published_schemas: BTreeMap<ObjectId, i32>,
 }
 
 impl Catalog {

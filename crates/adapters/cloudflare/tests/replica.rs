@@ -89,6 +89,7 @@ impl Primary {
                 session: session.into(),
                 operation,
                 now: 11,
+                schema_id: Some(0),
             });
         }
         Ok(reply)
@@ -262,6 +263,7 @@ fn table_creation_is_logged_as_intent_then_publication() {
         session: "admin".into(),
         operation,
         now: 21,
+        schema_id: Some(0),
     })
     .unwrap();
     assert_eq!(p.log.len(), from + 2);
@@ -928,6 +930,7 @@ fn reassigning_your_own_external_id_keeps_your_session_and_abandons_ended_create
             session: "admin2".into(),
             operation,
             now: 21,
+            schema_id: Some(0),
         })
         .unwrap_err(),
         "OBJECT_NOT_FOUND"

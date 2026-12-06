@@ -27,7 +27,9 @@ use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, 
 use shirokuma_core::session::Session;
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
-use shirokuma_sql::control::{Control, Outcome, PendingTable};
+use shirokuma_sql::control::{
+    Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
+};
 use shirokuma_sql::definitions::CatalogDefinitions;
 use shirokuma_sql::operations::{
     format_operation_id, principal_key, show_operations, statement_label,
@@ -136,14 +138,35 @@ pub enum Entry {
         #[serde(default)]
         client_operation: bool,
     },
-    /// Iceberg側のテーブルを作った後の公開。
+    /// Iceberg側のテーブルを作った後の公開。`schema_id` は作成の応答のIceberg側のschema ID。
     PublishTable {
         session: String,
         operation: U128,
         now: i64,
+        #[serde(default)]
+        schema_id: Option<i32>,
     },
     /// 公開しない（Iceberg側のテーブルは回収に回す）。
     AbandonTable {
+        session: String,
+        operation: U128,
+        now: i64,
+    },
+    /// Icebergに列の変更をコミットした後の公開。`schema_id` はコミット後のschema ID、`added_field` は追加した列のfield ID。
+    PublishColumns {
+        session: String,
+        operation: U128,
+        now: i64,
+        schema_id: i32,
+        #[serde(default)]
+        added_field: Option<u32>,
+        /// 変更を当てる前のIceberg側のschema ID。公開できなかったときに、公開済みのschema IDを
+        /// 持たないテーブルの読み取りをこれで固定する。
+        #[serde(default)]
+        base_schema_id: Option<i32>,
+    },
+    /// 列の変更を公開しない（Iceberg側にコミットしていても、公開済みのschema IDで読むので見えない）。
+    AbandonColumns {
         session: String,
         operation: U128,
         now: i64,
@@ -201,6 +224,7 @@ pub struct Account {
     catalog: Option<Catalog>,
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
+    pending_columns: BTreeMap<u128, PendingColumns>,
     version: u64,
     format: u32,
     /// 使ったセットアップ用の資格情報の要約。
@@ -503,12 +527,14 @@ impl Account {
                 }
                 let creates_table = matches!(
                     cmd,
-                    Command::CreateTable { .. } | Command::CreateTableLike { .. }
+                    Command::CreateTable { .. }
+                        | Command::CreateTableLike { .. }
+                        | Command::AlterColumns { .. }
                 );
                 if creates_table && *client_operation {
                     return Err(Error::new(
                         ErrorCode::FeatureNotSupported,
-                        "Operation IDs for CREATE TABLE are not supported yet (planned for plan 1A-04).",
+                        "Operation IDs for CREATE TABLE and column changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
                 // 状態を変える文は、操作の台帳に記録する（CREATE TABLE はIceberg側の子要求を持つので、1A-04で）。
@@ -659,12 +685,98 @@ impl Account {
                             reply,
                         })
                     }
+                    Outcome::AlterColumns(pending) => {
+                        let reply = json!({
+                            "kind": "alter_columns",
+                            "pending": pending_columns_json(&pending),
+                        });
+                        self.pending_columns.insert(pending.operation.0, pending);
+                        Ok(Applied {
+                            changed: true,
+                            reply,
+                        })
+                    }
                 }
+            }
+            Entry::PublishColumns {
+                session,
+                operation,
+                now,
+                ..
+            }
+            | Entry::AbandonColumns {
+                session,
+                operation,
+                now,
+            } => {
+                let pending = self.pending_columns.remove(&operation.0).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ObjectNotFound,
+                        "the pending column change does not exist",
+                    )
+                })?;
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let (publish, baseline) = match entry {
+                    Entry::PublishColumns {
+                        schema_id,
+                        added_field,
+                        base_schema_id,
+                        ..
+                    } => (Some((*schema_id, *added_field)), *base_schema_id),
+                    _ => (None, None),
+                };
+                let Some(state) = self.sessions.get_mut(session) else {
+                    // 途中でセッションが終わった（外部IDの付け替え）。公開しない。
+                    catalog.abandon_column_change(pending.operation, baseline)?;
+                    let reply = match publish {
+                        Some(_) => error_json(&Error::new(
+                            ErrorCode::ObjectNotFound,
+                            "Session does not exist.",
+                        )),
+                        None => json!({ "kind": "abandoned", "objects": [] }),
+                    };
+                    return Ok(Applied {
+                        changed: true,
+                        reply,
+                    });
+                };
+                let mut ids = SeededIds {
+                    seed: operation.0,
+                    next: 1 << 64,
+                };
+                let mut c = Control {
+                    catalog,
+                    session: state,
+                    now: time_in(self.format, *now),
+                    ids: &mut ids,
+                };
+                let reply = match publish {
+                    Some((schema_id, added)) => match c.publish_columns(&pending, schema_id, added)
+                    {
+                        Ok(rows) => json!({ "kind": "done", "rows": rows }),
+                        Err(e) => {
+                            let _ = c.abandon_columns(&pending, baseline);
+                            error_json(&e)
+                        }
+                    },
+                    None => {
+                        c.abandon_columns(&pending, None)?;
+                        json!({ "kind": "abandoned", "objects": [] })
+                    }
+                };
+                Ok(Applied {
+                    changed: true,
+                    reply,
+                })
             }
             Entry::PublishTable {
                 session,
                 operation,
                 now,
+                ..
             }
             | Entry::AbandonTable {
                 session,
@@ -714,8 +826,8 @@ impl Account {
                     now: time_in(self.format, *now),
                     ids: &mut ids,
                 };
-                let reply = if matches!(entry, Entry::PublishTable { .. }) {
-                    match c.publish_table(&pending) {
+                let reply = if let Entry::PublishTable { schema_id, .. } = entry {
+                    match c.publish_table(&pending, *schema_id) {
                         Ok(rows) => json!({ "kind": "done", "rows": rows }),
                         Err(e) => {
                             // 公開できなかった（名前や認可が変わった）。放棄して回収に回す（仕様書 §7.4）。
@@ -882,6 +994,34 @@ pub fn uuid_string(v: u128) -> String {
         &h[16..20],
         &h[20..32]
     )
+}
+
+fn pending_columns_json(p: &PendingColumns) -> Json {
+    let change = match &p.change {
+        PhysicalColumnChange::Add(c) => json!({
+            "kind": "add",
+            "column": { "name": c.name, "logical_type": c.logical_type, "nullable": c.nullable },
+        }),
+        PhysicalColumnChange::Drop(columns) => json!({ "kind": "drop", "columns": columns }),
+        PhysicalColumnChange::Rename { from, to } => {
+            json!({ "kind": "rename", "from": from, "to": to })
+        }
+        PhysicalColumnChange::SetType {
+            column,
+            logical_type,
+        } => json!({ "kind": "set_type", "column": column, "logical_type": logical_type }),
+        PhysicalColumnChange::DropNotNull(column) => {
+            json!({ "kind": "drop_not_null", "column": column })
+        }
+    };
+    json!({
+        "operation": uuid_string(p.operation.0),
+        "table": format!("{:032x}", p.table.0),
+        "namespace": p.namespace,
+        "physical": p.physical,
+        "expected_schema_id": p.expected_schema,
+        "change": change,
+    })
 }
 
 fn pending_json(p: &PendingTable) -> Json {

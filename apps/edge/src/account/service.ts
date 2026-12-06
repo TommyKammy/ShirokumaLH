@@ -9,7 +9,17 @@
 // - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
 import type { ExternalId } from "../auth/auth";
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128, uuid7 } from "../core/wasm";
-import type { ApplyReply, Capability, Entry, PendingTable, ResultSet, SessionInfo, SyncPage } from "../core/types";
+import type {
+  ApplyReply,
+  Capability,
+  ColumnChangeResult,
+  Entry,
+  PendingColumns,
+  PendingTable,
+  ResultSet,
+  SessionInfo,
+  SyncPage,
+} from "../core/types";
 
 /** 記録の保存先。append は同期的で、DOのSQLiteでは要求の応答より前に永続化される。 */
 export interface LogStore {
@@ -23,7 +33,10 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse` のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
-  create(warehouse: string, pending: PendingTable): Promise<void>;
+  /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
+  create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
+  /** Icebergに列の変更をコミットする（メタデータだけ）。 */
+  alterColumns(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult>;
 }
 
 export interface AccountConfig {
@@ -319,6 +332,8 @@ export class AccountService {
         return { kind: "warehouse", warehouse: reply.warehouse };
       case "create_table":
         return this.createTable(session, reply.pending);
+      case "alter_columns":
+        return this.alterColumns(session, reply.pending);
       default:
         throw edgeError("INTERNAL_ERROR", `unexpected reply ${reply.kind}`);
     }
@@ -326,11 +341,12 @@ export class AccountService {
 
   private async createTable(session: string, pending: PendingTable): Promise<ExecuteResult> {
     let created = false;
+    let schemaId: number | undefined;
     let failure: unknown;
     try {
       // Containerを起こす前に、セッションのウェアハウスを使えるか確かめる（ウェアハウスの文と同じ判定）。
       const { warehouse } = this.state().call({ op: "usable_warehouse", session });
-      await this.physical.create(warehouse, pending);
+      schemaId = await this.physical.create(warehouse, pending);
       created = true;
     } catch (e) {
       failure = e;
@@ -340,7 +356,43 @@ export class AccountService {
       this.apply({ type: "abandon_table", session, operation: pending.operation, now: this.clock() });
       throw failure;
     }
-    const reply = this.apply({ type: "publish_table", session, operation: pending.operation, now: this.clock() });
+    const reply = this.apply({
+      type: "publish_table",
+      session,
+      operation: pending.operation,
+      now: this.clock(),
+      ...(schemaId === undefined ? {} : { schema_id: schemaId }),
+    });
+    if ("error" in reply) throw new CoreFailure(reply.error);
+    if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");
+    return this.rows(session, reply.rows);
+  }
+
+  // 列の変更: Icebergにコミットしてから公開する（仕様書 §4.3の13）。コミットできなければ公開しない。
+  // 公開できなかった場合も、エンジンは公開済みのschema IDで読むので、コミットした変更は見えない。
+  private async alterColumns(session: string, pending: PendingColumns): Promise<ExecuteResult> {
+    let result: ColumnChangeResult | undefined;
+    let failure: unknown;
+    try {
+      const { warehouse } = this.state().call({ op: "usable_warehouse", session });
+      result = await this.physical.alterColumns(warehouse, pending);
+    } catch (e) {
+      failure = e;
+    }
+    if (result === undefined) {
+      this.apply({ type: "abandon_columns", session, operation: pending.operation, now: this.clock() });
+      throw failure;
+    }
+    const reply = this.apply({
+      type: "publish_columns",
+      session,
+      operation: pending.operation,
+      now: this.clock(),
+      schema_id: result.schema_id,
+      ...(result.added_field_id === null ? {} : { added_field: result.added_field_id }),
+      // 公開できなかったとき、公開済みのschema IDを持たないテーブルの読み取りを変更前で固定する。
+      ...(result.base_schema_id === null ? {} : { base_schema_id: result.base_schema_id }),
+    });
     if ("error" in reply) throw new CoreFailure(reply.error);
     if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");
     return this.rows(session, reply.rows);

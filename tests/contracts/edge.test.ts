@@ -321,7 +321,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(await admin("move schema", `ALTER SCHEMA de_${RUN}.b RENAME TO db_${RUN}.b`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
     expect((await admin("drop renamed database", `DROP DATABASE de_${RUN}`)).status).toBe(200);
 
-    // テーブルとビューのカタログだけの変更（段階1Aの1A-02の4a）。列の構造の変更は4bで入れる。
+    // テーブルとビューのカタログだけの変更（段階1Aの1A-02の4a）。
     // 改名用のウェアハウスを作って落としたので、現在のウェアハウスを戻す（テーブルの作成はウェアハウスを使う）。
     expect((await admin("use warehouse again", `USE WAREHOUSE wh_${RUN}`)).status).toBe(200);
     expect((await admin("create table with column comment", `CREATE TABLE db_${RUN}.s.notes (id NUMBER COMMENT 'key', body VARCHAR)`)).status).toBe(200);
@@ -335,7 +335,6 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("describe table like", `DESCRIBE TABLE db_${RUN}.s.notes_like`)).rows).toHaveLength(2);
     expect((await admin("rename table", `ALTER TABLE db_${RUN}.s.notes RENAME TO notes_renamed`)).status).toBe(200);
     expect((await admin("select renamed table", `SELECT COUNT(*) FROM db_${RUN}.s.notes_renamed`)).rows).toEqual([[0]]);
-    expect(await admin("add column", `ALTER TABLE db_${RUN}.s.notes_renamed ADD COLUMN extra NUMBER`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
     expect((await admin("create view with column comment", `CREATE VIEW db_${RUN}.s.notes_v (nid COMMENT 'note id') AS SELECT id FROM db_${RUN}.s.notes_renamed`)).status).toBe(200);
     expect((await admin("set view secure", `ALTER VIEW db_${RUN}.s.notes_v SET SECURE`)).status).toBe(200);
     expect(await user("user alter view", `ALTER VIEW db_${RUN}.s.notes_v UNSET SECURE`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
@@ -343,6 +342,47 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("drop renamed view", `DROP VIEW db_${RUN}.s.notes_v2`)).status).toBe(200);
     expect((await admin("drop renamed table", `DROP TABLE db_${RUN}.s.notes_renamed`)).status).toBe(200);
     expect((await admin("drop table like", `DROP TABLE db_${RUN}.s.notes_like`)).status).toBe(200);
+
+    // 列の構造の変更（段階1Aの1A-02の4b）: Icebergのメタデータにコミットしてから公開し、公開済みのschema IDで読む。
+    const cols = `db_${RUN}.s.cols`;
+    expect((await admin("create table for columns", `CREATE TABLE ${cols} (id INT NOT NULL, name VARCHAR(20), price NUMBER(10,2))`)).status).toBe(200);
+    expect((await admin("insert before column changes", `INSERT INTO ${cols} (id, name, price) VALUES (1, 'a', 2)`)).rows).toEqual([[1]]);
+    expect((await admin("add column", `ALTER TABLE ${cols} ADD COLUMN note VARCHAR COMMENT 'n'`)).status).toBe(200);
+    expect((await admin("select added column", `SELECT id, note FROM ${cols}`)).rows).toEqual([[1, null]]);
+    expect((await admin("insert into added column", `INSERT INTO ${cols} (id, name, price, note) VALUES (2, 'b', 3, 'x')`)).rows).toEqual([[1]]);
+    expect((await admin("rename column", `ALTER TABLE ${cols} RENAME COLUMN name TO title`)).status).toBe(200);
+    expect((await admin("select renamed column", `SELECT id, title FROM ${cols} ORDER BY id`)).rows).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+    expect((await admin("widen column", `ALTER TABLE ${cols} ALTER COLUMN price SET DATA TYPE NUMBER(12,2)`)).status).toBe(200);
+    expect(await admin("narrow column", `ALTER TABLE ${cols} ALTER COLUMN price SET DATA TYPE NUMBER(8,2)`)).toMatchObject({
+      status: 400,
+      code: "INVALID_PARAMETER_VALUE",
+    });
+    expect((await admin("drop not null", `ALTER TABLE ${cols} ALTER COLUMN id DROP NOT NULL`)).status).toBe(200);
+    expect(await admin("set not null", `ALTER TABLE ${cols} ALTER COLUMN id SET NOT NULL`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect((await admin("drop column", `ALTER TABLE ${cols} DROP COLUMN note`)).status).toBe(200);
+    // 数値の値は結果の形式で比べにくいので、件数で読めることを確かめる。
+    expect((await admin("select after drop column", `SELECT COUNT(id), COUNT(title), COUNT(price) FROM ${cols}`)).rows).toEqual([[2, 2, 2]]);
+    const colsDesc = await admin("describe changed table", `DESCRIBE TABLE ${cols}`);
+    expect(colsDesc.rows?.map((r) => [r[0], r[1], r[3]])).toEqual([
+      ["ID", "INT", "Y"],
+      ["TITLE", "VARCHAR(20)", "Y"],
+      ["PRICE", "NUMBER(12,2)", "Y"],
+    ]);
+    expect(await user("user alter columns", `ALTER TABLE ${cols} ADD COLUMN x NUMBER`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect(await sqlWithOperation(adminToken, "column change with operation id", `ALTER TABLE ${cols} ADD COLUMN y NUMBER`, uuid7())).toMatchObject({
+      status: 501,
+      code: "FEATURE_NOT_SUPPORTED",
+    });
+    expect((await admin("drop column table", `DROP TABLE ${cols}`)).status).toBe(200);
+
+    // CREATE TABLE の列のマスキングポリシー: 公開と同時に割り当てる。
+    expect((await admin("create table with masking", `CREATE TABLE db_${RUN}.s.masked (id INT, secret VARCHAR WITH MASKING POLICY db_${RUN}.s.hide)`)).status).toBe(200);
+    expect((await admin("insert masked", `INSERT INTO db_${RUN}.s.masked VALUES (1, 's')`)).rows).toEqual([[1]]);
+    expect((await admin("describe masked", `DESCRIBE TABLE db_${RUN}.s.masked`)).rows?.map((r) => r[8])).toEqual([null, `DB_${RUN.toUpperCase()}.S.HIDE`]);
+    expect((await admin("drop masked", `DROP TABLE db_${RUN}.s.masked`)).status).toBe(200);
 
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。

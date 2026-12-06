@@ -57,8 +57,10 @@ export type Entry =
       /** 操作IDをクライアントが作った（再送に使う。失敗も記録する）。 */
       client_operation?: boolean;
     }
-  | { type: "publish_table"; session: string; operation: string; now: number }
-  | { type: "abandon_table"; session: string; operation: string; now: number };
+  | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
+  | { type: "abandon_table"; session: string; operation: string; now: number }
+  | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
+  | { type: "abandon_columns"; session: string; operation: string; now: number };
 
 export type Route = "control" | "warehouse";
 export type Capability = "read" | "write" | "admin" | "egress";
@@ -85,12 +87,40 @@ export interface PendingTable {
   columns: { name: string; logical_type: string; nullable: boolean }[];
 }
 
+/** Iceberg側に送る列の変更（エンジンの `POST /v1/tables/{ns}/{table}/columns` の `change`）。 */
+export type ColumnChange =
+  | { kind: "add"; column: { name: string; logical_type: string; nullable: boolean } }
+  | { kind: "drop"; columns: string[] }
+  | { kind: "rename"; from: string; to: string }
+  | { kind: "set_type"; column: string; logical_type: string }
+  | { kind: "drop_not_null"; column: string };
+
+/** 公開前の列の変更（仕様書 §4.3の13）。Icebergにコミットしてから公開する。 */
+export interface PendingColumns {
+  operation: string;
+  table: string;
+  namespace: string;
+  physical: string;
+  /** Iceberg側に期待する現在のschema ID（公開済みのもの。記録のない古いテーブルでは null）。 */
+  expected_schema_id: number | null;
+  change: ColumnChange;
+}
+
+/** 列の変更の結果（エンジンの応答）。 */
+export interface ColumnChangeResult {
+  schema_id: number;
+  added_field_id: number | null;
+  /** 変更を当てる前のschema ID（記録した証拠から再生したときは null）。 */
+  base_schema_id: number | null;
+}
+
 export type ApplyReply =
   | { kind: "bootstrapped" }
   | { kind: "done"; rows?: ResultSet; recovered?: boolean; operation?: string }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null }
   | { kind: "create_table"; pending: PendingTable }
+  | { kind: "alter_columns"; pending: PendingColumns }
   | { kind: "abandoned"; objects: string[] }
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string }

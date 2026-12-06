@@ -183,6 +183,8 @@ impl Catalog {
             recent_registrations: Vec::new(),
             registration_rate_per_hour: Registration::DEFAULT_RATE_PER_HOUR,
             pending_ops: BTreeMap::new(),
+            pending_columns: BTreeMap::new(),
+            published_schemas: BTreeMap::new(),
         };
         let roles = [
             (s.accountadmin, "ACCOUNTADMIN", s.accountadmin),
