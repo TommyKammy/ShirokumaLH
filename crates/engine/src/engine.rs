@@ -111,6 +111,9 @@ pub enum ColumnChangeSpec {
 pub struct ColumnChangeResult {
     pub schema_id: i32,
     pub added_field_id: Option<i32>,
+    /// 変更を当てる前の現在のschema ID。記録した証拠から再生したときは分からない（`None`）。
+    #[serde(default)]
+    pub base_schema_id: Option<i32>,
 }
 
 /// 作るテーブルの列。
@@ -1170,9 +1173,11 @@ impl Engine {
             return Ok(ColumnChangeResult {
                 schema_id: version.schema_id,
                 added_field_id: added,
+                base_schema_id: None,
             });
         }
         let schema = metadata.current_schema();
+        let base = Some(schema.schema_id());
         if expected_schema_id.is_some_and(|e| e != schema.schema_id()) {
             return Err(EngineError::new(
                 ErrorCode::CatalogVersionChanged,
@@ -1330,6 +1335,7 @@ impl Engine {
             return Ok(ColumnChangeResult {
                 schema_id: schema.schema_id(),
                 added_field_id: None,
+                base_schema_id: base,
             });
         };
         let prepared = self.schema_change(
@@ -1378,6 +1384,7 @@ impl Engine {
         Ok(ColumnChangeResult {
             schema_id: new_id,
             added_field_id: prepared.added.map(|(id, _)| id),
+            base_schema_id: base,
         })
     }
 

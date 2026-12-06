@@ -35,6 +35,8 @@ struct Fx {
     /// 真なら、列の変更を公開せずに `held` に残す（Icebergにコミットした後、公開の前を作る）。
     hold_columns: bool,
     held: Option<PendingColumns>,
+    /// 公開済みのschema IDを記録しない作成（記録を始める前に作ったテーブルの代わり）。
+    legacy_tables: bool,
 }
 
 enum Out {
@@ -71,6 +73,7 @@ impl Fx {
             ops: 0,
             hold_columns: false,
             held: None,
+            legacy_tables: false,
         };
         // 既定のセカンダリロール（ALL）では、主ロールを替えても管理者のロールが有効なまま残る。
         fx.rows("USE SECONDARY ROLES NONE");
@@ -97,7 +100,8 @@ impl Fx {
                     Outcome::CreateTable(p) => {
                         assert!(p.namespace.starts_with("d_"));
                         assert!(p.physical.starts_with("t_"));
-                        Ok(Out::Rows(c.publish_table(&p, Some(0))?))
+                        let schema = (!self.legacy_tables).then_some(0);
+                        Ok(Out::Rows(c.publish_table(&p, schema)?))
                     }
                     // Icebergに列の変更をコミットしたものとして公開する（schema IDを1つ進める）。
                     Outcome::AlterColumns(p) => {
@@ -137,7 +141,8 @@ impl Fx {
         };
         let r = c.publish_columns(&p, schema, added).map(|_| ());
         if r.is_err() {
-            c.abandon_columns(&p)?;
+            // エンジンは変更を当てる前のschema IDを返す。
+            c.abandon_columns(&p, Some(p.expected_schema.unwrap_or(0)))?;
         }
         r
     }
@@ -2224,6 +2229,18 @@ fn alter_table_column_structure() {
         fx.err("ALTER TABLE items DROP COLUMN name"),
         ErrorCode::InvalidState
     );
+    // 掛かったポリシーの引数名（v）と同じ名前の列は作れない（読み取りで束縛が曖昧になる）。
+    assert_eq!(
+        fx.err("ALTER TABLE items ADD COLUMN v NUMBER"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE items RENAME COLUMN memo TO v"),
+        ErrorCode::InvalidParameterValue
+    );
+    // 拒否した変更は意図を残さない（同じ表をすぐ変えられる）。
+    fx.rows("ALTER TABLE items RENAME COLUMN memo TO memo2");
+    fx.rows("ALTER TABLE items RENAME COLUMN memo2 TO memo");
     assert_eq!(
         fx.err("ALTER TABLE items DROP COLUMN id, name, price, memo"),
         ErrorCode::InvalidState
@@ -2275,6 +2292,27 @@ fn alter_table_column_structure() {
     fx.rows("USE SECONDARY ROLES ALL");
     assert_eq!(col(&mut fx, desc, "name"), ["ID", "NAME", "PRICE"]);
     assert_eq!(schema_of(&mut fx), before);
+
+    // 公開済みのschema IDを持たないテーブル: 最初の変更を公開できなくても、変更前のschema IDで
+    // 読みを固定する（固定しないとIceberg側の現在のschema、つまり捨てた変更で読む）。
+    fx.legacy_tables = true;
+    fx.rows("CREATE TABLE old_items (id NUMBER, name VARCHAR)");
+    fx.legacy_tables = false;
+    let old_schema = |fx: &mut Fx| fx.request("SELECT * FROM old_items").bindings[0].schema_id;
+    assert_eq!(old_schema(&mut fx), None);
+    fx.hold_columns = true;
+    fx.rows("ALTER TABLE old_items RENAME COLUMN name TO label");
+    fx.hold_columns = false;
+    fx.rows("ALTER TABLE old_items ALTER COLUMN id COMMENT 'changed meanwhile'");
+    assert_eq!(
+        fx.publish_held().unwrap_err().code,
+        ErrorCode::CatalogVersionChanged
+    );
+    assert_eq!(old_schema(&mut fx), Some(0));
+    assert_eq!(
+        col(&mut fx, "DESCRIBE TABLE old_items", "name"),
+        ["ID", "NAME"]
+    );
 }
 
 #[test]
@@ -2334,6 +2372,29 @@ fn create_table_with_column_masking() {
     }
     // 名前を使い回せる（放棄した作成が名前を残さない）。
     fx.rows("CREATE TABLE bad1 (email VARCHAR WITH MASKING POLICY mask_email)");
+
+    // ポリシーに権限がなくても、アカウントの APPLY MASKING POLICY があれば付けられる
+    // （ALTER TABLE ... SET MASKING POLICY と同じ規則。仕様書 §4.3の14）。
+    fx.all(
+        "CREATE ROLE masker;
+         GRANT ROLE masker TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE masker;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE masker;
+         GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE masker;
+         USE ROLE masker;
+         USE SECONDARY ROLES NONE",
+    );
+    assert_eq!(
+        fx.err("CREATE TABLE by_masker (email VARCHAR WITH MASKING POLICY mask_email)"),
+        ErrorCode::ObjectNotFound
+    );
+    fx.all("USE ROLE ACCOUNTADMIN; GRANT APPLY MASKING POLICY ON ACCOUNT TO ROLE masker; USE ROLE masker");
+    fx.rows("CREATE TABLE by_masker (email VARCHAR WITH MASKING POLICY mask_email)");
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE TABLE by_masker"), "policy name"),
+        ["SALES.RAW.MASK_EMAIL"]
+    );
+    fx.all("USE ROLE ACCOUNTADMIN; USE SECONDARY ROLES ALL");
     assert_eq!(
         fx.err("ALTER TABLE people ADD COLUMN x VARCHAR WITH MASKING POLICY mask_email"),
         ErrorCode::FeatureNotSupported

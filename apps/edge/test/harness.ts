@@ -192,6 +192,7 @@ export class Harness {
           return {
             schema_id: (pending.expected_schema_id ?? 0) + 1,
             added_field_id: pending.change.kind === "add" ? 1000 + this.altered.length : null,
+            base_schema_id: pending.expected_schema_id ?? 0,
           };
         },
       },

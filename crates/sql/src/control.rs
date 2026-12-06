@@ -1078,6 +1078,18 @@ impl Control<'_> {
                 let prepared =
                     self.catalog
                         .prepare_column_change(&p, ctx, op, &table_name, change)?;
+                let new_name = match &prepared.change {
+                    ColumnChange::Add { name, .. } | ColumnChange::Rename { to: name, .. } => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(name) = new_name
+                    && let Err(e) = self.check_policy_arg_collision(prepared.table, &name)
+                {
+                    self.catalog.abandon_column_change(op, None)?;
+                    return Err(e);
+                }
                 let database = self
                     .catalog
                     .object(prepared.table)
@@ -1433,11 +1445,44 @@ impl Control<'_> {
     }
 
     /// 列の変更を公開しない（Iceberg側にコミットしていても見えない。公開済みのschema IDで読むため）。
-    pub fn abandon_columns(&mut self, pending: &PendingColumns) -> Result<()> {
-        self.catalog.abandon_column_change(pending.operation)
+    /// `baseline` はコミットしたときの変更前のschema ID（[`Catalog::abandon_column_change`]）。
+    pub fn abandon_columns(
+        &mut self,
+        pending: &PendingColumns,
+        baseline: Option<i32>,
+    ) -> Result<()> {
+        self.catalog
+            .abandon_column_change(pending.operation, baseline)
     }
 
     /// 列の定義のマスキングポリシーを確かめ、名前を完全な名前にする。
+    /// 新しい列名が、テーブルに掛かったポリシーの引数名と同じでないか（仕様書 §8.2。
+    /// 同じだと読み取り時に引数の束縛が曖昧になり、エンジンが拒否する）。
+    fn check_policy_arg_collision(&self, table: ObjectId, name: &Ident) -> Result<()> {
+        for a in self.catalog.assignments_on(table) {
+            let Some(detail) = self
+                .catalog
+                .object(a.policy)
+                .and_then(|o| o.detail.policy())
+            else {
+                continue;
+            };
+            for arg in crate::bind::signature_names(&detail.signature)? {
+                if ident(&arg)? == *name {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        format!(
+                            "Column '{}' has the same name as an argument of policy {}.",
+                            name.to_sql(),
+                            self.catalog.qualified_name(a.policy)
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pending_mask(
         &self,
         p: &Principal,
@@ -1456,9 +1501,12 @@ impl Control<'_> {
                 ));
             }
         };
-        let id =
-            self.catalog
-                .resolve(p, ObjectKind::MaskingPolicy, ctx, &object_name(&m.policy)?)?;
+        let id = self.catalog.resolve_policy_for(
+            p,
+            ObjectKind::MaskingPolicy,
+            ctx,
+            &object_name(&m.policy)?,
+        )?;
         Ok(PendingMask {
             column,
             policy: self.full_name(id)?,

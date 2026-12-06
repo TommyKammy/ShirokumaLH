@@ -61,6 +61,19 @@ impl Catalog {
             .ok_or_else(|| Error::not_found(&name.to_sql()))
     }
 
+    /// [`Catalog::resolve`] と同じだが、ポリシーをアカウントの `APPLY ... POLICY` でも特定できる
+    /// （割り当てと同じ規則。`CREATE TABLE ... WITH MASKING POLICY` が使う）。
+    pub fn resolve_policy_for(
+        &self,
+        p: &Principal,
+        kind: ObjectKind,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<ObjectId> {
+        let rs = self.role_set(p)?;
+        self.resolve_policy(rs.all(), kind, ctx, name)
+    }
+
     fn resolve_columns(&self, target: ObjectId, names: &[Ident]) -> Result<Vec<u32>> {
         let columns = self.objects[&target].detail.columns().unwrap_or(&[]);
         names

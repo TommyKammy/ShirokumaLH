@@ -225,12 +225,21 @@ impl Catalog {
     }
 
     /// 準備した列の変更を捨てる（Iceberg側にコミットしていても、公開しない）。
-    pub fn abandon_column_change(&mut self, op: OperationId) -> Result<()> {
+    ///
+    /// `baseline` は変更を当てる前のIceberg側のschema ID（コミットしたときだけ分かる）。公開済みの
+    /// schema IDを持たないテーブル（schema IDを記録する前に作ったもの）では、これを公開済みとして
+    /// 記録する。記録しないと読み取りがIceberg側の現在のschemaを使い、捨てた変更が見えてしまう。
+    pub fn abandon_column_change(&mut self, op: OperationId, baseline: Option<i32>) -> Result<()> {
         self.transact(|c| {
-            c.pending_columns
-                .remove(&op)
-                .map(|_| ())
-                .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))
+            let pending = c.pending_columns.remove(&op).ok_or_else(|| {
+                Error::new(ErrorCode::ObjectNotFound, "Operation does not exist.")
+            })?;
+            if let Some(b) = baseline
+                && c.objects.contains_key(&pending.table)
+            {
+                c.published_schemas.entry(pending.table).or_insert(b);
+            }
+            Ok(())
         })
     }
 }

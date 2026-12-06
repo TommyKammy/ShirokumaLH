@@ -160,6 +160,10 @@ pub enum Entry {
         schema_id: i32,
         #[serde(default)]
         added_field: Option<u32>,
+        /// 変更を当てる前のIceberg側のschema ID。公開できなかったときに、公開済みのschema IDを
+        /// 持たないテーブルの読み取りをこれで固定する。
+        #[serde(default)]
+        base_schema_id: Option<i32>,
     },
     /// 列の変更を公開しない（Iceberg側にコミットしていても、公開済みのschema IDで読むので見えない）。
     AbandonColumns {
@@ -715,17 +719,18 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let publish = match entry {
+                let (publish, baseline) = match entry {
                     Entry::PublishColumns {
                         schema_id,
                         added_field,
+                        base_schema_id,
                         ..
-                    } => Some((*schema_id, *added_field)),
-                    _ => None,
+                    } => (Some((*schema_id, *added_field)), *base_schema_id),
+                    _ => (None, None),
                 };
                 let Some(state) = self.sessions.get_mut(session) else {
                     // 途中でセッションが終わった（外部IDの付け替え）。公開しない。
-                    catalog.abandon_column_change(pending.operation)?;
+                    catalog.abandon_column_change(pending.operation, baseline)?;
                     let reply = match publish {
                         Some(_) => error_json(&Error::new(
                             ErrorCode::ObjectNotFound,
@@ -753,12 +758,12 @@ impl Account {
                     {
                         Ok(rows) => json!({ "kind": "done", "rows": rows }),
                         Err(e) => {
-                            let _ = c.abandon_columns(&pending);
+                            let _ = c.abandon_columns(&pending, baseline);
                             error_json(&e)
                         }
                     },
                     None => {
-                        c.abandon_columns(&pending)?;
+                        c.abandon_columns(&pending, None)?;
                         json!({ "kind": "abandoned", "objects": [] })
                     }
                 };

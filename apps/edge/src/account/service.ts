@@ -390,6 +390,8 @@ export class AccountService {
       now: this.clock(),
       schema_id: result.schema_id,
       ...(result.added_field_id === null ? {} : { added_field: result.added_field_id }),
+      // 公開できなかったとき、公開済みのschema IDを持たないテーブルの読み取りを変更前で固定する。
+      ...(result.base_schema_id === null ? {} : { base_schema_id: result.base_schema_id }),
     });
     if ("error" in reply) throw new CoreFailure(reply.error);
     if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");

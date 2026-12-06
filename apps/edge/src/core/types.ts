@@ -59,7 +59,7 @@ export type Entry =
     }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
   | { type: "abandon_table"; session: string; operation: string; now: number }
-  | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number }
+  | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
   | { type: "abandon_columns"; session: string; operation: string; now: number };
 
 export type Route = "control" | "warehouse";
@@ -110,6 +110,8 @@ export interface PendingColumns {
 export interface ColumnChangeResult {
   schema_id: number;
   added_field_id: number | null;
+  /** 変更を当てる前のschema ID（記録した証拠から再生したときは null）。 */
+  base_schema_id: number | null;
 }
 
 export type ApplyReply =

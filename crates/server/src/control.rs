@@ -414,6 +414,7 @@ impl ControlPlane {
             now: now(),
             ids: &mut ids,
         };
+        let baseline = committed.as_ref().ok().and_then(|r| r.base_schema_id);
         let result = committed.and_then(|r| {
             let added = r
                 .added_field_id
@@ -424,7 +425,7 @@ impl ControlPlane {
         });
         if result.is_err() {
             // 公開しない（Iceberg側にコミットしていても、公開済みのschema IDで読むので見えない）。
-            let _ = c.abandon_columns(pending);
+            let _ = c.abandon_columns(pending, baseline);
         }
         result
     }
