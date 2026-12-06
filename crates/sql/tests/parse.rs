@@ -321,7 +321,7 @@ fn alter_table_policies() {
         }
     );
     assert_eq!(
-        err("ALTER TABLE t ADD COLUMN c INT"),
+        err("ALTER TABLE t ALTER COLUMN c SET NOT NULL"),
         ErrorCode::FeatureNotSupported
     );
 }
@@ -1172,12 +1172,7 @@ fn alter_table_and_view_catalog_statements() {
             comment: None,
         }
     );
-    // 列の構造の変更はIcebergのメタデータのコミットと合わせて入れる。
     for sql in [
-        "ALTER TABLE t DROP COLUMN c",
-        "ALTER TABLE t RENAME COLUMN c TO d",
-        "ALTER TABLE t ALTER COLUMN c SET DATA TYPE NUMBER(20,0)",
-        "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
         "CREATE TABLE t2 LIKE t COPY GRANTS",
         "ALTER VIEW v SET CHANGE_TRACKING = TRUE",
     ] {
@@ -1191,4 +1186,127 @@ fn alter_table_and_view_catalog_statements() {
     ] {
         assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
     }
+}
+
+#[test]
+fn alter_table_column_structure_statements() {
+    let col = |name: &str, data_type: &str, nullable: bool, comment: Option<&str>| ColumnDef {
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable,
+        default: None,
+        comment: comment.map(Into::into),
+        masking: None,
+    };
+    for (sql, change) in [
+        (
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS note VARCHAR(10) COMMENT 'n'",
+            ColumnAlteration::Add {
+                if_not_exists: true,
+                column: col("NOTE", "VARCHAR(10)", true, Some("n")),
+            },
+        ),
+        (
+            "ALTER TABLE t ADD c NUMBER NOT NULL",
+            ColumnAlteration::Add {
+                if_not_exists: false,
+                column: col("C", "NUMBER", false, None),
+            },
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN IF EXISTS a, b",
+            ColumnAlteration::Drop {
+                if_exists: true,
+                columns: vec!["A".into(), "B".into()],
+            },
+        ),
+        (
+            "ALTER TABLE t DROP a",
+            ColumnAlteration::Drop {
+                if_exists: false,
+                columns: vec!["A".into()],
+            },
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            ColumnAlteration::Rename {
+                from: "A".into(),
+                to: "B".into(),
+            },
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN a SET DATA TYPE NUMBER(20,2)",
+            ColumnAlteration::SetType {
+                column: "A".into(),
+                data_type: "NUMBER(20,2)".into(),
+            },
+        ),
+        (
+            "ALTER TABLE t MODIFY a TYPE VARCHAR(50)",
+            ColumnAlteration::SetType {
+                column: "A".into(),
+                data_type: "VARCHAR(50)".into(),
+            },
+        ),
+        (
+            "ALTER TABLE t ALTER a DROP NOT NULL",
+            ColumnAlteration::DropNotNull("A".into()),
+        ),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::AlterColumns {
+                table: name(&["T"]),
+                change,
+            },
+            "{sql}"
+        );
+    }
+    // 行アクセスポリシーの ADD・DROP は従来どおり。
+    assert!(matches!(
+        command("ALTER TABLE t DROP ROW ACCESS POLICY rap"),
+        Command::AlterRowAccess { .. }
+    ));
+    for sql in [
+        "ALTER TABLE t ADD COLUMN",
+        "ALTER TABLE t DROP COLUMN",
+        "ALTER TABLE t RENAME COLUMN a",
+        "ALTER TABLE t ALTER COLUMN a SET DATA TYPE",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+}
+
+#[test]
+fn create_table_column_masking() {
+    let Command::CreateTable { columns, .. } = command(
+        "CREATE TABLE t (email VARCHAR WITH MASKING POLICY m USING (email, region) NOT NULL, \
+         region VARCHAR MASKING POLICY db.s.m2, n NUMBER DEFAULT 1 WITH MASKING POLICY m3)",
+    ) else {
+        panic!("not CREATE TABLE")
+    };
+    assert_eq!(
+        columns[0].masking,
+        Some(ColumnMasking {
+            policy: name(&["M"]),
+            using: vec!["EMAIL".into(), "REGION".into()],
+        })
+    );
+    assert!(!columns[0].nullable);
+    assert_eq!(
+        columns[1].masking,
+        Some(ColumnMasking {
+            policy: name(&["DB", "S", "M2"]),
+            using: vec![],
+        })
+    );
+    assert_eq!(columns[2].default.as_deref(), Some("1"));
+    assert_eq!(
+        columns[2].masking.as_ref().map(|m| m.policy.clone()),
+        Some(name(&["M3"]))
+    );
+    assert_eq!(
+        err("CREATE TABLE t (a VARCHAR WITH MASKING POLICY)"),
+        ErrorCode::SyntaxError
+    );
 }

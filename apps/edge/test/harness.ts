@@ -7,7 +7,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
-import type { PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
+import type { PendingColumns, PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
 import { CoreWasm } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
@@ -123,6 +123,8 @@ export class Harness {
   readonly links = new Map<string, AccountLink>();
   readonly gates = new Map<string, WarehouseGate>();
   readonly created: PendingTable[] = [];
+  /** Icebergにコミットした列の変更（偽のエンジン）。 */
+  readonly altered: PendingColumns[] = [];
   /** Iceberg側のテーブルを作ったウェアハウス。 */
   readonly createdOn: string[] = [];
   /** エッジから見たAccount DOの読むだけの問い合わせ（sessionInfo）の異常。 */
@@ -182,6 +184,15 @@ export class Harness {
         create: async (warehouse, pending) => {
           this.createdOn.push(warehouse);
           this.created.push(pending);
+          return 0;
+        },
+        // 偽のエンジン: schema IDを1つ進め、追加した列には大きなfield IDを付ける。
+        alterColumns: async (_warehouse, pending) => {
+          this.altered.push(pending);
+          return {
+            schema_id: (pending.expected_schema_id ?? 0) + 1,
+            added_field_id: pending.change.kind === "add" ? 1000 + this.altered.length : null,
+          };
         },
       },
       {

@@ -9,16 +9,17 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::{
-    AddOrDrop, Command, Container, ContainerChange, GrantOn, Name, ObjectType, ParamChange,
-    ParamLiteral, ParamScope, PolicyType, RelationChange, SecondaryRoles, ShowGrants, ShowIn,
-    ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
+    AddOrDrop, ColumnAlteration, Command, Container, ContainerChange, GrantOn, Name, ObjectType,
+    ParamChange, ParamLiteral, ParamScope, PolicyType, RelationChange, SecondaryRoles, ShowGrants,
+    ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
-    Catalog, Column, ContainerChange as CoreContainerChange, CreateOutcome, DefaultSecondaryRoles,
-    Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext, NewObject, Object,
-    PolicyDetail, Principal, PublishOutcome, RelationChange as CoreRelationChange, TargetName,
-    UserChange as CoreUserChange, UserDetail, UserExtras, WarehouseChange as CoreWarehouseChange,
+    Catalog, Column, ColumnChange, ContainerChange as CoreContainerChange, CreateOutcome,
+    DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext,
+    NewObject, Object, PolicyDetail, Principal, PublishOutcome,
+    RelationChange as CoreRelationChange, TargetName, UserChange as CoreUserChange, UserDetail,
+    UserExtras, WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -65,6 +66,45 @@ pub struct PendingTable {
     pub columns: Vec<PhysicalColumn>,
     /// 利用者に返す名前。
     pub display: String,
+    /// 列のマスキングポリシー。公開と同じ変更で割り当てる（保護のない時点を作らない）。
+    pub masks: Vec<PendingMask>,
+}
+
+/// `CREATE TABLE` の列のマスキングポリシー（名前は完全な名前に解決済み）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PendingMask {
+    pub column: Ident,
+    pub policy: ObjectName,
+    /// `USING` の追加の列（マスクする列そのものは除く）。
+    pub using: Vec<Ident>,
+}
+
+/// Iceberg側に送る列の変更（列の名前は物理的な名前。カタログの識別子と同じ）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PhysicalColumnChange {
+    Add(PhysicalColumn),
+    Drop(Vec<String>),
+    Rename {
+        from: String,
+        to: String,
+    },
+    SetType {
+        column: String,
+        logical_type: String,
+    },
+    DropNotNull(String),
+}
+
+/// 公開前の列の変更。呼び出し側がIcebergにコミットしてから公開する（仕様書 §4.3の13）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PendingColumns {
+    pub operation: OperationId,
+    pub table: ObjectId,
+    pub namespace: String,
+    pub physical: String,
+    /// Iceberg側に期待する現在のschema ID（公開済みのもの。記録のない古いテーブルでは `None`）。
+    pub expected_schema: Option<i32>,
+    pub change: PhysicalColumnChange,
 }
 
 /// 文の結果。
@@ -72,6 +112,7 @@ pub struct PendingTable {
 pub enum Outcome {
     Done(ResultSet),
     CreateTable(PendingTable),
+    AlterColumns(PendingColumns),
 }
 
 /// 制御プレーンの文の実行。カタログとセッションは呼び出し側が持ち、時刻とIDは外から渡す。
@@ -445,7 +486,11 @@ impl Control<'_> {
                 }
                 let mut seen = BTreeSet::new();
                 let mut cols = Vec::with_capacity(columns.len());
+                let mut masks = Vec::new();
                 for (i, c) in columns.iter().enumerate() {
+                    if let Some(m) = &c.masking {
+                        masks.push(self.pending_mask(&p, ctx, &c.name, m)?);
+                    }
                     if !seen.insert(c.name.clone()) {
                         return Err(Error::new(
                             ErrorCode::ObjectAlreadyExists,
@@ -460,7 +505,7 @@ impl Control<'_> {
                         comment: c.comment.clone(),
                     });
                 }
-                self.prepare_table(&p, ctx, op, name, *mode, cols, comment.clone())
+                self.prepare_table(&p, ctx, op, name, *mode, cols, comment.clone(), masks)
             }
             Command::CreateTableLike { mode, name, source } => {
                 // 列の定義（名前・型・NULLの可否・コメント）だけを写す。データとポリシーは写さない。
@@ -480,7 +525,7 @@ impl Control<'_> {
                         ..c.clone()
                     })
                     .collect();
-                self.prepare_table(&p, ctx, op, name, *mode, cols, None)
+                self.prepare_table(&p, ctx, op, name, *mode, cols, None, Vec::new())
             }
             Command::CreateView {
                 mode,
@@ -964,6 +1009,117 @@ impl Control<'_> {
                     }
                 }
             }
+            Command::AlterColumns { table, change } => {
+                let table_name = object_name(table)?;
+                let skip = || done(ok());
+                let change = match change {
+                    ColumnAlteration::Add {
+                        if_not_exists,
+                        column,
+                    } => {
+                        if column.default.is_some() {
+                            return Err(unsupported(
+                                "Column defaults are not supported yet (planned for stage 1A).",
+                            ));
+                        }
+                        if !column.nullable {
+                            return Err(unsupported(
+                                "Adding a NOT NULL column is not supported yet (existing rows have no value).",
+                            ));
+                        }
+                        if column.masking.is_some() {
+                            return Err(unsupported(
+                                "Masking policies in ADD COLUMN are not supported yet (use ALTER TABLE ... MODIFY COLUMN ... SET MASKING POLICY).",
+                            ));
+                        }
+                        let name = ident(&column.name)?;
+                        if *if_not_exists && self.column_of(&p, ctx, &table_name, &name)?.is_some()
+                        {
+                            return skip();
+                        }
+                        ColumnChange::Add {
+                            name,
+                            logical_type: column.data_type.clone(),
+                            comment: column.comment.clone(),
+                        }
+                    }
+                    ColumnAlteration::Drop { if_exists, columns } => {
+                        let mut names = Vec::with_capacity(columns.len());
+                        for c in columns {
+                            let n = ident(c)?;
+                            if *if_exists && self.column_of(&p, ctx, &table_name, &n)?.is_none() {
+                                continue;
+                            }
+                            names.push(n);
+                        }
+                        if names.is_empty() {
+                            return skip();
+                        }
+                        ColumnChange::Drop(names)
+                    }
+                    ColumnAlteration::Rename { from, to } => ColumnChange::Rename {
+                        from: ident(from)?,
+                        to: ident(to)?,
+                    },
+                    ColumnAlteration::SetType { column, data_type } => {
+                        let column = ident(column)?;
+                        if let Some(current) = self.column_of(&p, ctx, &table_name, &column)? {
+                            check_widening(&current.logical_type, data_type)?;
+                        }
+                        ColumnChange::SetType {
+                            column,
+                            logical_type: data_type.clone(),
+                        }
+                    }
+                    ColumnAlteration::DropNotNull(column) => {
+                        ColumnChange::DropNotNull(ident(column)?)
+                    }
+                };
+                let prepared =
+                    self.catalog
+                        .prepare_column_change(&p, ctx, op, &table_name, change)?;
+                let database = self
+                    .catalog
+                    .object(prepared.table)
+                    .and_then(|t| t.parent)
+                    .and_then(|s| self.catalog.object(s))
+                    .and_then(|s| s.parent)
+                    .ok_or_else(|| Error::internal("table without a database"))?;
+                let physical_change = match prepared.change {
+                    ColumnChange::Add {
+                        name, logical_type, ..
+                    } => PhysicalColumnChange::Add(PhysicalColumn {
+                        name: name.as_str().to_string(),
+                        logical_type,
+                        nullable: true,
+                    }),
+                    ColumnChange::Drop(names) => PhysicalColumnChange::Drop(
+                        names.iter().map(|n| n.as_str().to_string()).collect(),
+                    ),
+                    ColumnChange::Rename { from, to } => PhysicalColumnChange::Rename {
+                        from: from.as_str().to_string(),
+                        to: to.as_str().to_string(),
+                    },
+                    ColumnChange::SetType {
+                        column,
+                        logical_type,
+                    } => PhysicalColumnChange::SetType {
+                        column: column.as_str().to_string(),
+                        logical_type,
+                    },
+                    ColumnChange::DropNotNull(c) => {
+                        PhysicalColumnChange::DropNotNull(c.as_str().to_string())
+                    }
+                };
+                Ok(Outcome::AlterColumns(PendingColumns {
+                    operation: op,
+                    table: prepared.table,
+                    namespace: physical_namespace(database),
+                    physical: physical_table(prepared.table),
+                    expected_schema: prepared.expected_schema,
+                    change: physical_change,
+                }))
+            }
             Command::AlterRelation {
                 object_type,
                 if_exists,
@@ -1139,6 +1295,7 @@ impl Control<'_> {
         mode: shirokuma_contracts::command::CreateMode,
         cols: Vec<Column>,
         comment: Option<String>,
+        masks: Vec<PendingMask>,
     ) -> Result<Outcome> {
         let id = self.ids.allocate();
         let mut new = NewObject::new(
@@ -1159,6 +1316,18 @@ impl Control<'_> {
                     .and_then(|s| self.catalog.object(s))
                     .and_then(|s| s.parent)
                     .ok_or_else(|| Error::internal("table without a database"))?;
+                if !masks.is_empty() {
+                    // 割り当てを先に試す（公開した複製の上で）。誤りはIceberg側のテーブルを作る前に返す。
+                    let mut work = self.catalog.clone();
+                    work.publish(op, self.now)?;
+                    let saved = std::mem::replace(&mut *self.catalog, work);
+                    let tried = self.apply_masks(p, id, &masks);
+                    *self.catalog = saved;
+                    if let Err(e) = tried {
+                        self.catalog.abandon(op)?;
+                        return Err(e);
+                    }
+                }
                 Ok(Outcome::CreateTable(PendingTable {
                     operation: op,
                     table: id,
@@ -1174,6 +1343,7 @@ impl Control<'_> {
                         })
                         .collect(),
                     display: name.last().to_string(),
+                    masks,
                 }))
             }
             CreateOutcome::Existing(_) => Ok(Outcome::Done(ResultSet::status(format!(
@@ -1208,9 +1378,36 @@ impl Control<'_> {
         }))
     }
 
-    /// Iceberg側のテーブルを作った後で公開する。
-    pub fn publish_table(&mut self, pending: &PendingTable) -> Result<ResultSet> {
-        match self.catalog.publish(pending.operation, self.now)? {
+    /// Iceberg側のテーブルを作った後で公開する。`schema_id` はIceberg側のschema ID（作成の応答）。
+    pub fn publish_table(
+        &mut self,
+        pending: &PendingTable,
+        schema_id: Option<i32>,
+    ) -> Result<ResultSet> {
+        // 公開と列のマスキングポリシーの割り当ては、複製の上で行い、両方が成功したときだけ反映する。
+        let work = self.catalog.clone();
+        let saved = std::mem::replace(&mut *self.catalog, work);
+        let published = (|| {
+            let outcome = self.catalog.publish(pending.operation, self.now)?;
+            if let PublishOutcome::Published { root, .. } = outcome {
+                if let Some(s) = schema_id {
+                    self.catalog.record_published_schema(root, s)?;
+                }
+                if !pending.masks.is_empty() {
+                    let p = self.principal();
+                    self.apply_masks(&p, root, &pending.masks)?;
+                }
+            }
+            Ok(outcome)
+        })();
+        let outcome = match published {
+            Ok(o) => o,
+            Err(e) => {
+                *self.catalog = saved;
+                return Err(e);
+            }
+        };
+        match outcome {
             PublishOutcome::Published { .. } => Ok(ResultSet::status(format!(
                 "Table {} successfully created.",
                 pending.display
@@ -1220,6 +1417,107 @@ impl Control<'_> {
                 pending.display
             ))),
         }
+    }
+
+    /// Icebergに列の変更をコミットした後で公開する。`schema_id` はコミット後のschema ID、`added_field` は
+    /// 追加した列のfield ID。
+    pub fn publish_columns(
+        &mut self,
+        pending: &PendingColumns,
+        schema_id: i32,
+        added_field: Option<u32>,
+    ) -> Result<ResultSet> {
+        self.catalog
+            .publish_column_change(pending.operation, schema_id, added_field)?;
+        Ok(ok())
+    }
+
+    /// 列の変更を公開しない（Iceberg側にコミットしていても見えない。公開済みのschema IDで読むため）。
+    pub fn abandon_columns(&mut self, pending: &PendingColumns) -> Result<()> {
+        self.catalog.abandon_column_change(pending.operation)
+    }
+
+    /// 列の定義のマスキングポリシーを確かめ、名前を完全な名前にする。
+    fn pending_mask(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        column: &str,
+        m: &shirokuma_contracts::command::ColumnMasking,
+    ) -> Result<PendingMask> {
+        let column = ident(column)?;
+        let extra = match m.using.split_first() {
+            None => &[][..],
+            Some((first, rest)) if ident(first)? == column => rest,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "The first column in USING must be the masked column.",
+                ));
+            }
+        };
+        let id =
+            self.catalog
+                .resolve(p, ObjectKind::MaskingPolicy, ctx, &object_name(&m.policy)?)?;
+        Ok(PendingMask {
+            column,
+            policy: self.full_name(id)?,
+            using: extra.iter().map(|u| ident(u)).collect::<Result<_>>()?,
+        })
+    }
+
+    /// 列のマスキングポリシーを割り当てる（`ALTER TABLE ... SET MASKING POLICY` と同じ認可と引数の検査）。
+    fn apply_masks(&mut self, p: &Principal, table: ObjectId, masks: &[PendingMask]) -> Result<()> {
+        let tname = self.full_name(table)?;
+        let none = NameContext::default();
+        for m in masks {
+            self.catalog
+                .set_masking_policy(p, none, &tname, &m.column, &m.policy, &m.using)?;
+            self.check_policy_args(
+                p,
+                none,
+                ObjectKind::MaskingPolicy,
+                &m.policy,
+                &std::iter::once(m.column.clone())
+                    .chain(m.using.iter().cloned())
+                    .collect::<Vec<_>>(),
+                (ObjectKind::Table, &tname),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// スキーマの中のオブジェクトの完全な名前（`DB.SCHEMA.NAME`）。
+    fn full_name(&self, id: ObjectId) -> Result<ObjectName> {
+        let mut parts = Vec::new();
+        let mut cur = Some(id);
+        while let Some(i) = cur {
+            let o = self
+                .catalog
+                .object(i)
+                .ok_or_else(|| Error::internal("object is missing"))?;
+            parts.push(o.name.clone());
+            cur = o.parent;
+        }
+        parts.reverse();
+        ObjectName::new(parts)
+    }
+
+    /// 見えるテーブルの列（なければ `None`）。
+    fn column_of(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        table: &ObjectName,
+        column: &Ident,
+    ) -> Result<Option<Column>> {
+        let id = self.catalog.resolve(p, ObjectKind::Table, ctx, table)?;
+        Ok(self
+            .catalog
+            .object(id)
+            .and_then(|o| o.detail.columns())
+            .and_then(|cs| cs.iter().find(|c| &c.name == column))
+            .cloned())
     }
 
     /// 公開しない（Iceberg側のテーブルは回収の手順で消す。仕様書 §7.4）。
@@ -2462,4 +2760,76 @@ fn warehouse_state(w: &Warehouse) -> &'static str {
 /// 権限の名前（テストと表示用）。
 pub fn privilege_name(p: Privilege) -> &'static str {
     p.name()
+}
+
+/// 論理型の分類（型の拡大の判定用。Icebergの型と同じ分け方。仕様書 §10.1）。
+#[derive(PartialEq, Eq)]
+enum TypeClass {
+    Decimal {
+        precision: u32,
+        scale: u32,
+    },
+    Long,
+    Double,
+    /// 長さ（省略は最大）。
+    Text(Option<u32>),
+    Other(String),
+}
+
+fn type_class(logical: &str) -> TypeClass {
+    let upper = logical.trim().to_ascii_uppercase();
+    let (base, args) = match upper.find('(') {
+        Some(i) => (
+            upper[..i].trim().to_string(),
+            upper[i + 1..].trim_end_matches(')').to_string(),
+        ),
+        None => (upper.clone(), String::new()),
+    };
+    let nums: Vec<u32> = args
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .collect();
+    match base.as_str() {
+        "NUMBER" | "DECIMAL" | "NUMERIC" => TypeClass::Decimal {
+            precision: nums.first().copied().unwrap_or(38),
+            scale: nums.get(1).copied().unwrap_or(0),
+        },
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => TypeClass::Long,
+        "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => TypeClass::Double,
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" => {
+            TypeClass::Text(nums.first().copied())
+        }
+        _ => TypeClass::Other(upper),
+    }
+}
+
+/// `SET DATA TYPE` は拡大だけ（仕様書 §9.6: 精度を上げる数値、長さを延ばす文字列。尺度は変えない）。
+fn check_widening(from: &str, to: &str) -> Result<()> {
+    let ok = match (type_class(from), type_class(to)) {
+        (
+            TypeClass::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            TypeClass::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) => s1 == s2 && p2 >= p1,
+        (TypeClass::Long, TypeClass::Long) | (TypeClass::Double, TypeClass::Double) => true,
+        (TypeClass::Text(a), TypeClass::Text(b)) => match (a, b) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => b >= a,
+        },
+        (a, b) => a == b,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            format!("Cannot change column type from {from} to {to}: only widening is supported."),
+        ))
+    }
 }

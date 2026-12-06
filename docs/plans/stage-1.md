@@ -42,6 +42,8 @@
 | 計画07の朝の回。配置のヒントを入れた後に、朝・夜を含めて経路(2)を測り直す | [07](../measurements/07-edge-authz-production.md) | 1A-03【本番】（記入済み） |
 | テーブルの作成と registerTable に冪等キーを付けられない（iceberg-rust 0.11）。物理名と印での照合を続ける | 05b | 制約として残す。iceberg-rust の版を上げるときに見直す |
 | ウェアハウスの門のDOとエンジンのDOは、ウェアハウスの名前で引いている（`idFromName`）。`ALTER WAREHOUSE ... RENAME TO` の後は、新しいDOに切り替わり、古いContainerは自動停止まで残る。オブジェクトIDで引くように変える | 1A-02の2 | 1A-03 |
+| `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL`。既存の行にNULLがないことの検査にウェアハウスが要る | 1A-02の4b | 1A-04 |
+| 列の変更をIcebergにコミットした後で公開できなかったとき（認可や版が変わった）、Iceberg側の変更は残る。公開済みのschema IDで読むので見えないが、そのテーブルの次の列の変更は `CATALOG_VERSION_CHANGED` になる。操作の台帳で照合して、公開するか戻す | 1A-02の4b | 1A-04 |
 | `/v1/sql` の `operation_id` は、1A-01の5では制御プレーンの書き込みだけ。ウェアハウスの書き込みと `CREATE TABLE` の操作ID（`SHOW OPERATIONS` に子要求のある操作を出す）は `FEATURE_NOT_SUPPORTED` を返している | 1A-01の5 | 1A-04 |
 
 段階0の本番の確認では、エッジが作る namespace（`d_<ID>`）を `--since` で選べず、`catalog-cleanup.py --namespace` で消した（[本番の手順書](../ops/production-09-contracts.md)）。1A-11の本番の確認でも、実行の前後の一覧の差で後片付けをする。
@@ -66,7 +68,7 @@
 3. **データベースとスキーマ**: `ALTER DATABASE`・`ALTER SCHEMA` の `RENAME TO｜SET｜UNSET` と管理アクセススキーマ（仕様書 §4.3の5）。
 4. **テーブルとビュー**: `ALTER TABLE` の改名と列の変更、`CREATE TABLE ... LIKE`、`ALTER VIEW`、`CREATE TABLE` の列のマスキングポリシー、ビューの列のコメント。`CREATE TABLE ... AS SELECT` はウェアハウスを使うので、1A-04のSQLの入口と合わせて入れる。Icebergのメタデータを変えるかどうかで2つに分ける。
    - **4a（カタログだけ）**: テーブルとビューの改名、`ALTER VIEW` の `SET｜UNSET SECURE`・コメント、列のコメント（`CREATE TABLE`・`CREATE VIEW`・`ALTER TABLE ... ALTER COLUMN`）、`CREATE TABLE ... LIKE`（作成は `CREATE TABLE` と同じ公開の手順）。
-   - **4b（Icebergのメタデータのコミット）**: `ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`（`SET` は既存の行の検査が要る）。エンジンの列の変更（計画の段階0にある改名・追加の部品）を、公開の手順（仕様書 §4.3の13）と操作の証跡（§3.6.3）につなぐ。`CREATE TABLE` の列のマスキングポリシーも、公開と同時に割り当てる必要があるのでここで入れる。
+   - **4b（Icebergのメタデータのコミット）**: `ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`（拡大だけ）、`DROP NOT NULL`（`SET NOT NULL` は既存の行の検査にウェアハウスが要るので1A-04）。カタログに公開済みのIcebergのschema IDを持ち、エンジンはそれで読む（公開できなかった変更を見せない。照合は1A-04）。エンジンの列の変更（計画の段階0にある改名・追加の部品）を、公開の手順（仕様書 §4.3の13）と操作の証跡（§3.6.3）につなぐ。`CREATE TABLE` の列のマスキングポリシーも、公開と同時に割り当てる必要があるのでここで入れる。
 5. **権限とポリシー**: `REVOKE ... ON ALL`、`SHOW FUTURE GRANTS` の残り、`SHOW POLICY REFERENCES`、`ALTER ... POLICY` の残りの形、`SHOW ... STARTS WITH｜LIMIT`。
 6. **判定の規則と結果の列**: 仕様書 §4.3の規則ごとの契約テストと、`SHOW`／`DESCRIBE` の結果の列をSnowflakeの主要な列にそろえる。仕様書 §9の「確認」欄を「可」にする。
 

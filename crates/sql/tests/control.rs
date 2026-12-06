@@ -15,7 +15,7 @@ use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::{SecondaryRoles, Session};
 use shirokuma_sql::bind::{Bound, bind};
-use shirokuma_sql::control::{Control, Outcome};
+use shirokuma_sql::control::{Control, Outcome, PendingColumns, PhysicalColumnChange};
 use shirokuma_sql::{Statement, parse};
 
 struct Ids(u128);
@@ -32,6 +32,9 @@ struct Fx {
     session: Session,
     ids: Ids,
     ops: u128,
+    /// 真なら、列の変更を公開せずに `held` に残す（Icebergにコミットした後、公開の前を作る）。
+    hold_columns: bool,
+    held: Option<PendingColumns>,
 }
 
 enum Out {
@@ -66,6 +69,8 @@ impl Fx {
             session,
             ids: Ids(1000),
             ops: 0,
+            hold_columns: false,
+            held: None,
         };
         // 既定のセカンダリロール（ALL）では、主ロールを替えても管理者のロールが有効なまま残る。
         fx.rows("USE SECONDARY ROLES NONE");
@@ -92,7 +97,16 @@ impl Fx {
                     Outcome::CreateTable(p) => {
                         assert!(p.namespace.starts_with("d_"));
                         assert!(p.physical.starts_with("t_"));
-                        Ok(Out::Rows(c.publish_table(&p)?))
+                        Ok(Out::Rows(c.publish_table(&p, Some(0))?))
+                    }
+                    // Icebergに列の変更をコミットしたものとして公開する（schema IDを1つ進める）。
+                    Outcome::AlterColumns(p) => {
+                        if self.hold_columns {
+                            self.held = Some(p);
+                            return Ok(Out::Rows(ResultSet::status("held")));
+                        }
+                        let (schema, added) = fake_commit(c.catalog, &p);
+                        Ok(Out::Rows(c.publish_columns(&p, schema, added)?))
                     }
                 }
             }
@@ -109,6 +123,23 @@ impl Fx {
             Ok(Out::Request(r)) => panic!("{sql}: routed to the warehouse: {r:?}"),
             Err(e) => panic!("{sql}: {e:?}"),
         }
+    }
+
+    /// 残した列の変更を公開する（Icebergにコミットした後の公開）。失敗したら放棄する。
+    fn publish_held(&mut self) -> Result<()> {
+        let p = self.held.take().expect("no held column change");
+        let (schema, added) = fake_commit(&self.cat, &p);
+        let mut c = Control {
+            catalog: &mut self.cat,
+            session: &mut self.session,
+            now: Timestamp(1_800_000_200 * Timestamp::MICROS_PER_SECOND),
+            ids: &mut self.ids,
+        };
+        let r = c.publish_columns(&p, schema, added).map(|_| ());
+        if r.is_err() {
+            c.abandon_columns(&p)?;
+        }
+        r
     }
 
     fn request(&mut self, sql: &str) -> WarehouseRequest {
@@ -148,6 +179,18 @@ impl Fx {
              GRANT USAGE ON SCHEMA sales.raw TO ROLE analyst",
         );
     }
+}
+
+/// エンジンのコミットの代わり: 公開済みのschema IDの次と、追加した列のfield ID。
+fn fake_commit(cat: &Catalog, p: &PendingColumns) -> (i32, Option<u32>) {
+    let added = matches!(p.change, PhysicalColumnChange::Add(_)).then(|| {
+        cat.object(p.table)
+            .and_then(|o| o.detail.columns())
+            .and_then(|cs| cs.iter().map(|c| c.field_id).max())
+            .unwrap_or(0)
+            + 1
+    });
+    (p.expected_schema.unwrap_or(0) + 1, added)
 }
 
 fn texts(r: &ResultSet, column: &str) -> Vec<String> {
@@ -2107,4 +2150,192 @@ fn alter_table_and_view_in_the_catalog() {
         ErrorCode::FeatureNotSupported
     );
     fx.rows("ALTER TABLE IF EXISTS sales.raw.nope RENAME TO nope2");
+}
+
+#[test]
+fn alter_table_column_structure() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let col = |fx: &mut Fx, sql: &str, c: &str| texts(&fx.rows(sql), c);
+    let schema_of = |fx: &mut Fx| fx.request("SELECT * FROM items").bindings[0].schema_id;
+    fx.rows("CREATE TABLE items (id NUMBER(10,0) NOT NULL, name VARCHAR(20), price NUMBER(10,2))");
+    assert_eq!(schema_of(&mut fx), Some(0));
+    let desc = "DESCRIBE TABLE items";
+
+    // 追加: NULLを許す列だけ（既存の行に値がない）。公開するとエンジンは新しいschema IDで読む。
+    fx.rows("ALTER TABLE items ADD COLUMN note VARCHAR COMMENT 'n'");
+    assert_eq!(col(&mut fx, desc, "name"), ["ID", "NAME", "PRICE", "NOTE"]);
+    assert_eq!(col(&mut fx, desc, "comment"), ["Null", "Null", "Null", "n"]);
+    assert_eq!(schema_of(&mut fx), Some(1));
+    fx.rows("ALTER TABLE items ADD COLUMN IF NOT EXISTS note NUMBER");
+    assert_eq!(schema_of(&mut fx), Some(1));
+    for (stmt, code) in [
+        (
+            "ALTER TABLE items ADD COLUMN note NUMBER",
+            ErrorCode::ObjectAlreadyExists,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN x NUMBER NOT NULL",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN x NUMBER DEFAULT 1",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE nope ADD COLUMN x NUMBER",
+            ErrorCode::ObjectNotFound,
+        ),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+
+    // 改名と型の拡大（精度を上げる数値、長さを延ばす文字列。尺度は変えない）。
+    fx.rows("ALTER TABLE items RENAME COLUMN note TO memo");
+    assert_eq!(
+        fx.err("ALTER TABLE items RENAME COLUMN memo TO name"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    fx.rows("ALTER TABLE items ALTER COLUMN price SET DATA TYPE NUMBER(12,2)");
+    fx.rows("ALTER TABLE items MODIFY name TYPE VARCHAR");
+    for stmt in [
+        "ALTER TABLE items ALTER COLUMN price SET DATA TYPE NUMBER(8,2)",
+        "ALTER TABLE items ALTER COLUMN price SET DATA TYPE NUMBER(12,3)",
+        "ALTER TABLE items ALTER COLUMN name SET DATA TYPE VARCHAR(10)",
+        "ALTER TABLE items ALTER COLUMN id SET DATA TYPE VARCHAR",
+    ] {
+        assert_eq!(fx.err(stmt), ErrorCode::InvalidParameterValue, "{stmt}");
+    }
+    fx.rows("ALTER TABLE items ALTER COLUMN id DROP NOT NULL");
+    let d = fx.rows(desc);
+    assert_eq!(texts(&d, "name"), ["ID", "NAME", "PRICE", "MEMO"]);
+    assert_eq!(
+        texts(&d, "type"),
+        ["NUMBER(10,0)", "VARCHAR", "NUMBER(12,2)", "VARCHAR"]
+    );
+    assert_eq!(texts(&d, "null?"), ["Y", "Y", "Y", "Y"]);
+
+    // 削除: ポリシーの引数に使っている列と、最後の列は落とせない。
+    fx.all(
+        "CREATE MASKING POLICY mask_name AS (v VARCHAR) RETURNS VARCHAR -> v;
+         ALTER TABLE items MODIFY COLUMN name SET MASKING POLICY mask_name",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE items DROP COLUMN name"),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE items DROP COLUMN id, name, price, memo"),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE items DROP COLUMN nope"),
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("ALTER TABLE items DROP COLUMN IF EXISTS nope, memo");
+    fx.rows("ALTER TABLE items DROP COLUMN IF EXISTS nope");
+    assert_eq!(col(&mut fx, desc, "name"), ["ID", "NAME", "PRICE"]);
+    // マスキングポリシーはfield IDで付いているので、ほかの列を落としても外れない。
+    assert_eq!(
+        col(&mut fx, desc, "policy name"),
+        ["Null", "SALES.RAW.MASK_NAME", "Null"]
+    );
+
+    // どの変更にも OWNERSHIP が要る。
+    let bob = fx.add_user("BOB");
+    fx.all("GRANT ROLE analyst TO USER bob; GRANT SELECT ON TABLE items TO ROLE analyst");
+    let admin = fx.session.clone();
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.all("USE ROLE analyst; USE SCHEMA sales.raw");
+    assert_eq!(
+        fx.err("ALTER TABLE items ADD COLUMN x NUMBER"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.session = admin;
+
+    // 公開の時点で、テーブルの版と認可を確かめ直す（仕様書 §4.3の13）。公開しなければ、
+    // エンジンは前の公開済みのschema IDで読む。
+    let before = schema_of(&mut fx);
+    fx.hold_columns = true;
+    fx.rows("ALTER TABLE items ADD COLUMN y NUMBER");
+    fx.hold_columns = false;
+    fx.rows("ALTER TABLE items ALTER COLUMN id COMMENT 'changed meanwhile'");
+    assert_eq!(
+        fx.publish_held().unwrap_err().code,
+        ErrorCode::CatalogVersionChanged
+    );
+    fx.hold_columns = true;
+    fx.rows("ALTER TABLE items ADD COLUMN z NUMBER");
+    fx.hold_columns = false;
+    fx.rows("GRANT OWNERSHIP ON TABLE items TO ROLE analyst COPY CURRENT GRANTS");
+    assert_eq!(
+        fx.publish_held().unwrap_err().code,
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("USE SECONDARY ROLES ALL");
+    assert_eq!(col(&mut fx, desc, "name"), ["ID", "NAME", "PRICE"]);
+    assert_eq!(schema_of(&mut fx), before);
+}
+
+#[test]
+fn create_table_with_column_masking() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY mask_email AS (v VARCHAR) RETURNS VARCHAR -> '***';
+         CREATE MASKING POLICY mask_by_region AS (v VARCHAR, r VARCHAR) RETURNS VARCHAR -> v",
+    );
+    fx.rows(
+        "CREATE TABLE people (id NUMBER, email VARCHAR WITH MASKING POLICY mask_email, \
+         region VARCHAR, phone VARCHAR MASKING POLICY mask_by_region USING (phone, region))",
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE TABLE people"), "policy name"),
+        [
+            "Null",
+            "SALES.RAW.MASK_EMAIL",
+            "Null",
+            "SALES.RAW.MASK_BY_REGION"
+        ]
+    );
+    // 束縛にもマスクが入る（公開と同時に割り当てたので、保護のない版はない）。
+    let r = fx.request("SELECT email FROM people");
+    let masks = &r.bindings[0].policies.as_ref().expect("policies").masks;
+    assert_eq!(masks.len(), 2);
+
+    // 誤りはIceberg側のテーブルを作る前に返し、テーブルは公開しない。
+    for (stmt, code) in [
+        (
+            "CREATE TABLE bad1 (email VARCHAR WITH MASKING POLICY nope)",
+            ErrorCode::ObjectNotFound,
+        ),
+        (
+            "CREATE TABLE bad2 (email VARCHAR WITH MASKING POLICY mask_by_region)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TABLE bad3 (a VARCHAR, b VARCHAR MASKING POLICY mask_email USING (a))",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TABLE bad4 (a VARCHAR MASKING POLICY mask_by_region USING (a, nope))",
+            ErrorCode::ObjectNotFound,
+        ),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+    for t in ["BAD1", "BAD2", "BAD3", "BAD4"] {
+        assert!(
+            texts(&fx.rows("SHOW TABLES"), "name")
+                .iter()
+                .all(|n| n != t),
+            "{t} was published"
+        );
+    }
+    // 名前を使い回せる（放棄した作成が名前を残さない）。
+    fx.rows("CREATE TABLE bad1 (email VARCHAR WITH MASKING POLICY mask_email)");
+    assert_eq!(
+        fx.err("ALTER TABLE people ADD COLUMN x VARCHAR WITH MASKING POLICY mask_email"),
+        ErrorCode::FeatureNotSupported
+    );
 }

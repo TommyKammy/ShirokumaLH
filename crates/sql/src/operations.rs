@@ -82,6 +82,7 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::CreateDatabase { .. } => "CREATE DATABASE".into(),
         Command::CreateSchema { .. } => "CREATE SCHEMA".into(),
         Command::CreateTable { .. } | Command::CreateTableLike { .. } => "CREATE TABLE".into(),
+        Command::AlterColumns { .. } => "ALTER TABLE".into(),
         Command::AlterRelation { object_type, .. } => {
             format!("ALTER {}", kind_keyword(*object_type))
         }

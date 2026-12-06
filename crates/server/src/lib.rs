@@ -10,6 +10,7 @@
 //! | `POST /v1/tables` | 空のテーブルを作る（作成の要求に証跡を含める） |
 //! | `GET /v1/tables/{namespace}/{table}` | 現在の版 |
 //! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
+//! | `POST /v1/tables/{namespace}/{table}/columns` | 列の構造の変更（追加・削除・改名・型の拡大・`DROP NOT NULL`。メタデータだけのコミット） |
 //! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned` |
 //! | `POST /v1/sessions` | セッションを作る（計画11。開発用で、利用者の名前だけで作る） |
 //! | `GET /v1/stats` | 実行の資源（メモリと退避の上限・現在の値・最大値。計画06c） |
@@ -35,8 +36,8 @@ use serde_json::json;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{
-    Binding, ColumnSpec, Engine, EngineError, Evidence, SecurityContext, StatementResult,
-    StatementScope, ViewBinding,
+    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, SecurityContext,
+    StatementResult, StatementScope, ViewBinding,
 };
 
 pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
@@ -86,6 +87,16 @@ struct CreateTable {
     namespace: String,
     table: String,
     columns: Vec<ColumnSpec>,
+    operation_id: String,
+    #[serde(default)]
+    child_id: u32,
+}
+
+#[derive(Deserialize)]
+struct ChangeColumns {
+    change: ColumnChangeSpec,
+    #[serde(default)]
+    expected_schema_id: Option<i32>,
     operation_id: String,
     #[serde(default)]
     child_id: u32,
@@ -238,6 +249,27 @@ async fn rename_column(
     Ok(Json(version).into_response())
 }
 
+async fn change_columns(
+    State(engine): State<Arc<Engine>>,
+    Path((namespace, table)): Path<(String, String)>,
+    Json(req): Json<ChangeColumns>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation_id)?,
+        child: req.child_id,
+    };
+    let result = engine
+        .change_columns(
+            &namespace,
+            &table,
+            &req.change,
+            req.expected_schema_id,
+            evidence,
+        )
+        .await?;
+    Ok(Json(result).into_response())
+}
+
 /// 結果をArrow IPCのストリームにする。
 pub fn to_ipc(result: &StatementResult) -> Result<Vec<u8>, EngineError> {
     let mut buf = Vec::new();
@@ -303,6 +335,10 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route(
             "/v1/tables/{namespace}/{table}/rename-column",
             post(rename_column),
+        )
+        .route(
+            "/v1/tables/{namespace}/{table}/columns",
+            post(change_columns),
         )
         .route("/v1/statements", post(execute))
         .route("/v1/sessions", post(open_session))

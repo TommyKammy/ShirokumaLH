@@ -104,6 +104,7 @@
                                 | <コメント句> }
 <列の定義>   ::= <識別子> <型> [ <列の制約> ... ]
 <列の制約>   ::= NOT NULL | NULL | DEFAULT <式> | <コメント句> | PRIMARY KEY | UNIQUE
+               | [ WITH ] MASKING POLICY <名前> [ USING ( <識別子> [, ...] ) ]
                | REFERENCES <名前> [ ( <識別子> [, ...] ) ]
 <表の制約>   ::= [ CONSTRAINT <識別子> ] { PRIMARY KEY | UNIQUE | FOREIGN KEY } ( ... ) [ ... ]
 ```
@@ -157,7 +158,7 @@ ALTER TABLE <名前> ADD [ COLUMN ] [ IF NOT EXISTS ] <列の定義>
 ALTER TABLE <名前> DROP [ COLUMN ] [ IF EXISTS ] <識別子> [, ...]
 ALTER TABLE <名前> RENAME COLUMN <識別子> TO <識別子>
 ALTER TABLE <名前> { ALTER | MODIFY } [ COLUMN ] <識別子>
-      { SET DATA TYPE <型> | SET NOT NULL | DROP NOT NULL | COMMENT '<文字列>' | UNSET COMMENT }
+      { SET DATA TYPE <型> | TYPE <型> | SET NOT NULL | DROP NOT NULL | COMMENT '<文字列>' | UNSET COMMENT }
 
 ALTER VIEW [ IF EXISTS ] <名前> { RENAME TO <名前> | SET SECURE | UNSET SECURE | SET <コメント句> | UNSET COMMENT }
 SHOW POLICY REFERENCES FOR POLICY <名前>
@@ -205,7 +206,15 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - `ALTER TABLE <名前> { ALTER | MODIFY } [ COLUMN ] <識別子> { COMMENT '<文字列>' | UNSET COMMENT }`。`CREATE TABLE` の列の `COMMENT` も保持し、`DESCRIBE TABLE`・`SHOW COLUMNS` の `comment` 列に出す。
   - `ALTER VIEW [ IF EXISTS ] <名前> { SET SECURE | UNSET SECURE | SET <コメント句> | UNSET COMMENT }`。`CREATE VIEW` の列の並びに `<識別子> <コメント句>` を書ける。
   - `CREATE [ OR REPLACE ] TABLE [ IF NOT EXISTS ] <名前> LIKE <名前>`。列の名前・型・NULLの可否・コメントだけを写す（データ・ポリシー・権限は写さない）。元のテーブルの `SELECT` が要る。`COPY GRANTS` は段階1B。
-  - どの変更も `OWNERSHIP` が要る。列の構造の変更（`ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`、`SET｜DROP NOT NULL`）と `CREATE TABLE` の列のマスキングポリシーは、Icebergのメタデータのコミットと公開の手順が要るので1A-02の4bで入れる（いまは `FEATURE_NOT_SUPPORTED`）。
+  - どの変更も `OWNERSHIP` が要る。
+- 実装済み（1A-02の4b）: 列の構造の変更と、`CREATE TABLE` の列のマスキングポリシー。
+  - `ALTER TABLE <名前> ADD [ COLUMN ] [ IF NOT EXISTS ] <列の定義>`、`DROP [ COLUMN ] [ IF EXISTS ] <識別子> [, ...]`、`RENAME COLUMN <識別子> TO <識別子>`、`{ ALTER | MODIFY } [ COLUMN ] <識別子> { SET DATA TYPE <型> | TYPE <型> | DROP NOT NULL }`。`OWNERSHIP` が要る。
+  - 手順は `CREATE TABLE` と同じく、認可して意図を残す → エンジンがIcebergのメタデータにコミットする（証跡のプロパティと冪等キー付き。仕様書 §3.6.3）→ 公開する（認可とテーブルの版を確かめ直す。仕様書 §4.3の13）。公開できなければ公開しない。
+  - カタログはテーブルごとに公開済みのIcebergのschema IDを持ち、エンジンはそのschema IDで読む（仕様書 §3.6.5）。公開できなかったIceberg側の変更は見えない。そのテーブルの次の列の変更は、Iceberg側の現在のschema IDが公開済みと違うので `CATALOG_VERSION_CHANGED` になる（照合は1A-04）。
+  - 追加する列はNULLを許すものだけ（既存の行に値がない。`NOT NULL`・`DEFAULT`・マスキングポリシー付きの追加は `FEATURE_NOT_SUPPORTED`）。ポリシーの引数に使っている列と、最後の列は落とせない（`INVALID_STATE`）。
+  - `SET DATA TYPE` は拡大だけ: 数値は精度を上げる（尺度は同じ）、文字列は長さを延ばす（省略は最大）。それ以外は `INVALID_PARAMETER_VALUE`。文字列の長さだけの変更はIceberg側を変えない。
+  - `SET NOT NULL` は既存の行の検査にウェアハウスが要るので、1A-04で入れる（いまは `FEATURE_NOT_SUPPORTED`）。列の変更に操作IDを付けると `FEATURE_NOT_SUPPORTED`（`CREATE TABLE` と同じく1A-04）。
+  - `CREATE TABLE` の `<列の定義>` に `[ WITH ] MASKING POLICY <名前> [ USING ( <識別子> [, ...] ) ]` を書ける。割り当ては公開と同じ変更で行う（保護のない版を作らない）。認可と引数の検査は `ALTER TABLE ... SET MASKING POLICY` と同じで、誤りはIceberg側のテーブルを作る前に返す。
 
 ## 段階1B
 

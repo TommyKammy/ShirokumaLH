@@ -83,6 +83,36 @@ impl EngineConfig {
     }
 }
 
+/// 列の構造の変更（制御プレーンが認可して意図を残した後で、エンジンがIcebergにコミットする。仕様書 §4.3の13）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ColumnChangeSpec {
+    Add {
+        column: ColumnSpec,
+    },
+    Drop {
+        columns: Vec<String>,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    SetType {
+        column: String,
+        logical_type: String,
+    },
+    DropNotNull {
+        column: String,
+    },
+}
+
+/// 列の変更の結果。`schema_id` はコミット後の現在のschema ID（変えるものがなければ元のまま）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColumnChangeResult {
+    pub schema_id: i32,
+    pub added_field_id: Option<i32>,
+}
+
 /// 作るテーブルの列。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColumnSpec {
@@ -1108,6 +1138,247 @@ impl Engine {
             )));
         }
         Ok((resp, version))
+    }
+
+    /// 列の構造を変える（メタデータだけのコミット）。同じコミットで証跡のプロパティを書き、`Idempotency-Key` を付ける。
+    /// `expected_schema_id` を与えれば、Iceberg側の現在のschema IDと違うときに `CATALOG_VERSION_CHANGED`。
+    /// 同じ証跡がすでにあれば（応答を失った再試行）、記録した版を返す。
+    pub async fn change_columns(
+        &self,
+        namespace: &str,
+        table: &str,
+        change: &ColumnChangeSpec,
+        expected_schema_id: Option<i32>,
+        evidence: Evidence,
+    ) -> Result<ColumnChangeResult> {
+        let current = self.load(namespace, table).await?;
+        let metadata = current.metadata();
+        let added_id = |schema: &Schema| match change {
+            ColumnChangeSpec::Add { column } => schema
+                .as_struct()
+                .fields()
+                .iter()
+                .find(|f| f.name == column.name)
+                .map(|f| f.id),
+            _ => None,
+        };
+        if let Some(recorded) = metadata.properties().get(&evidence.key()) {
+            let version = parse_schema_evidence(recorded, metadata.uuid().to_string())?;
+            let added = metadata
+                .schema_by_id(version.schema_id)
+                .and_then(|s| added_id(s));
+            return Ok(ColumnChangeResult {
+                schema_id: version.schema_id,
+                added_field_id: added,
+            });
+        }
+        let schema = metadata.current_schema();
+        if expected_schema_id.is_some_and(|e| e != schema.schema_id()) {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "the table schema changed after the statement started",
+            ));
+        }
+        let fields = schema.as_struct().fields();
+        let find = |name: &str| {
+            fields.iter().find(|f| f.name == name).ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("column {name} does not exist"),
+                )
+            })
+        };
+        let absent = |name: &str| {
+            if fields.iter().any(|f| f.name == name) {
+                Err(EngineError::new(
+                    ErrorCode::ObjectAlreadyExists,
+                    format!("column {name} already exists"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let mut added = None;
+        let (kind, new_fields): (&str, Option<Vec<Arc<NestedField>>>) = match change {
+            ColumnChangeSpec::Add { column } => {
+                if !column.nullable {
+                    return Err(EngineError::unsupported(
+                        "adding a NOT NULL column is not supported yet",
+                    ));
+                }
+                absent(&column.name)?;
+                let field_id = metadata.last_column_id() + 1;
+                added = Some((field_id, column.name.clone()));
+                let mut out = fields.to_vec();
+                out.push(Arc::new(NestedField::optional(
+                    field_id,
+                    &column.name,
+                    iceberg_type(&column.logical_type)?,
+                )));
+                ("add-column", Some(out))
+            }
+            ColumnChangeSpec::Drop { columns } => {
+                let mut ids = Vec::new();
+                for c in columns {
+                    let f = find(c)?;
+                    if schema.identifier_field_ids().any(|id| id == f.id) {
+                        return Err(EngineError::unsupported(
+                            "an identifier column cannot be dropped",
+                        ));
+                    }
+                    ids.push(f.id);
+                }
+                let out: Vec<_> = fields
+                    .iter()
+                    .filter(|f| !ids.contains(&f.id))
+                    .cloned()
+                    .collect();
+                if out.is_empty() {
+                    return Err(EngineError::unsupported(
+                        "the last column cannot be dropped",
+                    ));
+                }
+                ("drop-column", Some(out))
+            }
+            ColumnChangeSpec::Rename { from, to } => {
+                find(from)?;
+                absent(to)?;
+                let out = fields
+                    .iter()
+                    .map(|f| {
+                        if &f.name == from {
+                            let mut g = (**f).clone();
+                            g.name = to.clone();
+                            Arc::new(g)
+                        } else {
+                            Arc::clone(f)
+                        }
+                    })
+                    .collect();
+                ("rename-column", Some(out))
+            }
+            ColumnChangeSpec::SetType {
+                column,
+                logical_type,
+            } => {
+                let f = find(column)?;
+                let new_type = iceberg_type(logical_type)?;
+                if *f.field_type == new_type {
+                    // 論理型だけの変更（文字列の長さなど）。Iceberg側は変えない。
+                    ("set-type", None)
+                } else {
+                    use iceberg::spec::{PrimitiveType, Type};
+                    let promotable = matches!(
+                        (&*f.field_type, &new_type),
+                        (
+                            Type::Primitive(PrimitiveType::Decimal { precision: p1, scale: s1 }),
+                            Type::Primitive(PrimitiveType::Decimal { precision: p2, scale: s2 }),
+                        ) if s1 == s2 && p2 >= p1
+                    ) || matches!(
+                        (&*f.field_type, &new_type),
+                        (
+                            Type::Primitive(PrimitiveType::Int),
+                            Type::Primitive(PrimitiveType::Long)
+                        ) | (
+                            Type::Primitive(PrimitiveType::Float),
+                            Type::Primitive(PrimitiveType::Double)
+                        )
+                    );
+                    if !promotable {
+                        return Err(EngineError::new(
+                            ErrorCode::InvalidParameterValue,
+                            format!("cannot change the type of column {column} to {logical_type}"),
+                        ));
+                    }
+                    let out = fields
+                        .iter()
+                        .map(|g| {
+                            if g.id == f.id {
+                                let mut h = (**g).clone();
+                                h.field_type = Box::new(new_type.clone());
+                                Arc::new(h)
+                            } else {
+                                Arc::clone(g)
+                            }
+                        })
+                        .collect();
+                    ("set-type", Some(out))
+                }
+            }
+            ColumnChangeSpec::DropNotNull { column } => {
+                let f = find(column)?;
+                if !f.required {
+                    ("drop-not-null", None)
+                } else {
+                    let out = fields
+                        .iter()
+                        .map(|g| {
+                            if g.id == f.id {
+                                let mut h = (**g).clone();
+                                h.required = false;
+                                Arc::new(h)
+                            } else {
+                                Arc::clone(g)
+                            }
+                        })
+                        .collect();
+                    ("drop-not-null", Some(out))
+                }
+            }
+        };
+        let Some(new_fields) = new_fields else {
+            return Ok(ColumnChangeResult {
+                schema_id: schema.schema_id(),
+                added_field_id: None,
+            });
+        };
+        let prepared = self.schema_change(
+            namespace, table, &current, new_fields, kind, evidence, added, None,
+        )?;
+        let key = prepared.evidence.idempotency_key();
+        let resp = self
+            .rest
+            .commit(
+                namespace,
+                table,
+                prepared.body.requirements.clone(),
+                prepared.body.updates.clone(),
+                Some(&key),
+            )
+            .await?;
+        match resp.status {
+            200..=299 => {}
+            409 => {
+                return Err(EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    format!(
+                        "the table changed before the column change was committed: {}",
+                        resp.body
+                    ),
+                ));
+            }
+            s => {
+                return Err(EngineError::internal(format!(
+                    "column change commit failed ({s}): {}",
+                    resp.body
+                )));
+            }
+        }
+        let new_id = prepared.version.schema_id;
+        let committed = resp
+            .body
+            .get("metadata")
+            .and_then(|m| m.get("current-schema-id"))
+            .and_then(|v| v.as_i64());
+        if committed != Some(i64::from(new_id)) {
+            return Err(EngineError::internal(format!(
+                "the catalog assigned schema {committed:?} instead of {new_id}"
+            )));
+        }
+        Ok(ColumnChangeResult {
+            schema_id: new_id,
+            added_field_id: prepared.added.map(|(id, _)| id),
+        })
     }
 
     /// 同じ要求を同じ冪等キーでもう一度送る（再送で返る応答の種類を採る。計画03・05b）。

@@ -37,9 +37,9 @@ pub mod uniform_parts;
 
 pub use context::SecurityContext;
 pub use engine::{
-    Binding, BindingPolicies, ColumnSpec, CommitOutcome, Engine, EngineConfig, Prepared,
-    PreparedSchemaChange, PreparedWrite, StatementResult, StatementScope, ViewBinding,
-    commit_outcome,
+    Binding, BindingPolicies, ColumnChangeResult, ColumnChangeSpec, ColumnSpec, CommitOutcome,
+    Engine, EngineConfig, Prepared, PreparedSchemaChange, PreparedWrite, StatementResult,
+    StatementScope, ViewBinding, commit_outcome,
 };
 pub use error::{EngineError, Result};
 pub use physical::Evidence;

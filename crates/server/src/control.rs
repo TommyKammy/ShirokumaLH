@@ -24,11 +24,13 @@ use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::Session;
 use shirokuma_engine::{
-    ColumnSpec, Engine, EngineError, Evidence, StatementResult, StatementScope,
+    ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, StatementResult, StatementScope,
 };
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
-use shirokuma_sql::control::{Control, Outcome, PendingTable};
+use shirokuma_sql::control::{
+    Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
+};
 use shirokuma_sql::definitions::CatalogDefinitions;
 use shirokuma_sql::{Statement, parse};
 
@@ -238,6 +240,9 @@ impl ControlPlane {
                     Outcome::CreateTable(pending) => {
                         self.create_table(engine, session, &pending).await?
                     }
+                    Outcome::AlterColumns(pending) => {
+                        self.alter_columns(engine, session, &pending).await?
+                    }
                 };
                 to_statement_result(&rows)?
             }
@@ -367,7 +372,7 @@ impl ControlPlane {
             ids: &mut ids,
         };
         match created {
-            Ok(_) => match c.publish_table(pending) {
+            Ok(version) => match c.publish_table(pending, Some(version.schema_id)) {
                 Ok(rows) => Ok(rows),
                 Err(e) => {
                     // 公開できなかった（名前や認可が変わった）。Iceberg側のテーブルは回収の手順に任せる（仕様書 §7.4）。
@@ -380,6 +385,48 @@ impl ControlPlane {
                 Err(e)
             }
         }
+    }
+
+    /// 列の変更をIcebergにコミットしてから公開する（仕様書 §4.3の13）。
+    async fn alter_columns(
+        &self,
+        engine: &Engine,
+        session: &mut Session,
+        pending: &PendingColumns,
+    ) -> Result<ResultSet, EngineError> {
+        let committed = engine
+            .change_columns(
+                &pending.namespace,
+                &pending.physical,
+                &column_change_spec(&pending.change),
+                pending.expected_schema,
+                Evidence {
+                    operation: pending.operation,
+                    child: 0,
+                },
+            )
+            .await;
+        let mut catalog = self.catalog();
+        let mut ids = UuidIds;
+        let mut c = Control {
+            catalog: &mut catalog,
+            session,
+            now: now(),
+            ids: &mut ids,
+        };
+        let result = committed.and_then(|r| {
+            let added = r
+                .added_field_id
+                .map(|f| u32::try_from(f).map_err(|_| EngineError::internal("negative field ID")))
+                .transpose()?;
+            c.publish_columns(pending, r.schema_id, added)
+                .map_err(core_err)
+        });
+        if result.is_err() {
+            // 公開しない（Iceberg側にコミットしていても、公開済みのschema IDで読むので見えない）。
+            let _ = c.abandon_columns(pending);
+        }
+        result
     }
 }
 
@@ -476,4 +523,34 @@ pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineEr
         pinned: Vec::new(),
         committed_snapshot: None,
     })
+}
+
+/// 制御プレーンの列の変更を、エンジンの要求の形にする。
+pub fn column_change_spec(change: &PhysicalColumnChange) -> ColumnChangeSpec {
+    match change {
+        PhysicalColumnChange::Add(c) => ColumnChangeSpec::Add {
+            column: ColumnSpec {
+                name: c.name.clone(),
+                logical_type: c.logical_type.clone(),
+                nullable: c.nullable,
+            },
+        },
+        PhysicalColumnChange::Drop(columns) => ColumnChangeSpec::Drop {
+            columns: columns.clone(),
+        },
+        PhysicalColumnChange::Rename { from, to } => ColumnChangeSpec::Rename {
+            from: from.clone(),
+            to: to.clone(),
+        },
+        PhysicalColumnChange::SetType {
+            column,
+            logical_type,
+        } => ColumnChangeSpec::SetType {
+            column: column.clone(),
+            logical_type: logical_type.clone(),
+        },
+        PhysicalColumnChange::DropNotNull(column) => ColumnChangeSpec::DropNotNull {
+            column: column.clone(),
+        },
+    }
 }

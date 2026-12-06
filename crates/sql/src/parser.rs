@@ -5,10 +5,10 @@
 //! `FEATURE_NOT_SUPPORTED` を返す。
 
 use shirokuma_contracts::command::{
-    AddOrDrop, ColumnDef, Command, Container, ContainerChange, CreateMode, CurrentGrants, GrantOn,
-    Grantee, Name, ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType,
-    Privileges, RelationChange, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange,
-    UserSetting, WarehouseChange, WarehouseOptions,
+    AddOrDrop, ColumnAlteration, ColumnDef, ColumnMasking, Command, Container, ContainerChange,
+    CreateMode, CurrentGrants, GrantOn, Grantee, Name, ObjectType, ParamChange, ParamLiteral,
+    ParamScope, PolicyArg, PolicyType, Privileges, RelationChange, SecondaryRoles, ShowGrants,
+    ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -784,6 +784,7 @@ impl<'a> Parser<'a> {
         let mut nullable = true;
         let mut default = None;
         let mut comment = None;
+        let mut masking = None;
         loop {
             if self.eat_words(&["NOT", "NULL"]) {
                 nullable = false;
@@ -807,13 +808,18 @@ impl<'a> Parser<'a> {
                 return Err(unsupported("COLLATE", "2"));
             } else if self.peek_word("AUTOINCREMENT") || self.peek_word("IDENTITY") {
                 return Err(unsupported("AUTOINCREMENT and IDENTITY", "1B"));
-            } else if self.peek_words(&["WITH", "MASKING"])
+            } else if self.peek_words(&["WITH", "MASKING", "POLICY"])
                 || self.peek_words(&["MASKING", "POLICY"])
             {
-                return Err(unsupported(
-                    "column masking policies in CREATE TABLE (use ALTER TABLE)",
-                    "1A",
-                ));
+                self.eat_word("WITH");
+                self.pos += 2;
+                let policy = self.name()?;
+                let using = if self.eat_word("USING") {
+                    self.ident_list()?
+                } else {
+                    Vec::new()
+                };
+                masking = Some(ColumnMasking { policy, using });
             } else {
                 break;
             }
@@ -824,6 +830,7 @@ impl<'a> Parser<'a> {
             nullable,
             default,
             comment,
+            masking,
         })
     }
 
@@ -835,9 +842,18 @@ impl<'a> Parser<'a> {
             if self.pos > start && depth == 0 {
                 let stop = t.is_symbol(",")
                     || t.is_symbol(")")
-                    || ["NOT", "NULL", "COMMENT", "PRIMARY", "UNIQUE", "REFERENCES"]
-                        .iter()
-                        .any(|kw| t.is_word(kw));
+                    || [
+                        "NOT",
+                        "NULL",
+                        "COMMENT",
+                        "PRIMARY",
+                        "UNIQUE",
+                        "REFERENCES",
+                        "WITH",
+                        "MASKING",
+                    ]
+                    .iter()
+                    .any(|kw| t.is_word(kw));
                 if stop {
                     break;
                 }
@@ -1088,7 +1104,39 @@ impl<'a> Parser<'a> {
                     && self.peek_word("ADD")
                     && !self.peek_words(&["ADD", "ROW"])
                 {
-                    return Err(unsupported("ALTER TABLE ... ADD COLUMN", "1A"));
+                    self.pos += 1;
+                    self.eat_word("COLUMN");
+                    let if_not_exists = self.eat_words(&["IF", "NOT", "EXISTS"]);
+                    let column = self.column_def()?;
+                    return Ok(Command::AlterColumns {
+                        table: target,
+                        change: ColumnAlteration::Add {
+                            if_not_exists,
+                            column,
+                        },
+                    });
+                }
+                if kind == ObjectType::Table
+                    && self.peek_word("DROP")
+                    && !self.peek_words(&["DROP", "ROW"])
+                {
+                    self.pos += 1;
+                    self.eat_word("COLUMN");
+                    let if_exists = self.eat_words(&["IF", "EXISTS"]);
+                    let columns = self.ident_list_bare()?;
+                    return Ok(Command::AlterColumns {
+                        table: target,
+                        change: ColumnAlteration::Drop { if_exists, columns },
+                    });
+                }
+                if kind == ObjectType::Table && self.eat_words(&["RENAME", "COLUMN"]) {
+                    let from = self.ident()?;
+                    self.expect_word("TO")?;
+                    let to = self.ident()?;
+                    return Ok(Command::AlterColumns {
+                        table: target,
+                        change: ColumnAlteration::Rename { from, to },
+                    });
                 }
                 if self.eat_word("ADD") {
                     self.expect_words(&["ROW", "ACCESS", "POLICY"])?;
@@ -1157,6 +1205,26 @@ impl<'a> Parser<'a> {
                             name: target,
                             change: RelationChange::ColumnComment { column, comment },
                         });
+                    }
+                    if self.eat_words(&["SET", "DATA", "TYPE"]) || self.eat_word("TYPE") {
+                        let data_type = self.data_type()?;
+                        return Ok(Command::AlterColumns {
+                            table: target,
+                            change: ColumnAlteration::SetType { column, data_type },
+                        });
+                    }
+                    if self.eat_words(&["DROP", "NOT", "NULL"]) {
+                        return Ok(Command::AlterColumns {
+                            table: target,
+                            change: ColumnAlteration::DropNotNull(column),
+                        });
+                    }
+                    if self.peek_words(&["SET", "NOT", "NULL"]) {
+                        // 既存の行にNULLがないことの検査にウェアハウスが要るので、1A-04のSQLの入口と合わせて入れる。
+                        return Err(unsupported(
+                            "ALTER TABLE ... ALTER COLUMN ... SET NOT NULL",
+                            "1A (plan 1A-04)",
+                        ));
                     }
                     return Err(unsupported(
                         "this form of ALTER TABLE ... ALTER COLUMN",
@@ -1504,6 +1572,15 @@ impl<'a> Parser<'a> {
             }
             self.expect_symbol(")")?;
             break;
+        }
+        Ok(out)
+    }
+
+    /// 括弧のない `a, b, ...`。
+    fn ident_list_bare(&mut self) -> Result<Vec<String>> {
+        let mut out = vec![self.ident()?];
+        while self.eat_symbol(",") {
+            out.push(self.ident()?);
         }
         Ok(out)
     }

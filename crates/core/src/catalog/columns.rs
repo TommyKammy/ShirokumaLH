@@ -1,0 +1,279 @@
+//! テーブルの列の構造の変更（`ALTER TABLE ... ADD | DROP | RENAME COLUMN`、型の拡大、`DROP NOT NULL`）。
+//!
+//! Icebergのメタデータのコミットが要るので、`CREATE TABLE` と同じく「認可して意図を残す」と「公開する」を分ける
+//! （仕様書 §4.3の13）。準備では認可と名前を確かめて意図を残し、呼び出し側がIcebergにコミットした後で公開する。
+//! 公開では認可とテーブルの版を確かめ直し、変わっていれば公開しない。
+//!
+//! カタログはテーブルごとに公開済みのIcebergのschema IDを持つ（仕様書 §3.6.5の公開済みの版の組のうちschema ID）。
+//! エンジンはこのschema IDで読むので、公開できなかったIceberg側の変更は見えない。そのテーブルの次の列の変更は、
+//! Iceberg側の現在のschema IDが公開済みと違うので `CATALOG_VERSION_CHANGED` になる（照合は1A-04）。
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{Catalog, Column, Detail, NameContext, Principal};
+use crate::error::{Error, ErrorCode, Result};
+use crate::id::{ObjectId, OperationId};
+use crate::ident::{Ident, ObjectName};
+use crate::kind::ObjectKind;
+use crate::privilege::Privilege;
+
+/// 列の構造の変更。型の拡大が許されるかは呼び出し側（crates/sql）が確かめる。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ColumnChange {
+    /// 追加する列はNULLを許す（既存の行に値がないため）。
+    Add {
+        name: Ident,
+        logical_type: String,
+        comment: Option<String>,
+    },
+    Drop(Vec<Ident>),
+    Rename {
+        from: Ident,
+        to: Ident,
+    },
+    SetType {
+        column: Ident,
+        logical_type: String,
+    },
+    DropNotNull(Ident),
+}
+
+/// 準備した列の変更。呼び出し側はIcebergにコミットしてから [`Catalog::publish_column_change`] を呼ぶ。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PreparedColumnChange {
+    pub table: ObjectId,
+    /// Iceberg側に期待する現在のschema ID（公開済みのもの。記録がない古いテーブルでは `None`）。
+    pub expected_schema: Option<i32>,
+    pub change: ColumnChange,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct PendingColumnChange {
+    principal: Principal,
+    table: ObjectId,
+    version: u64,
+    change: ColumnChange,
+}
+
+fn column_error(code: ErrorCode, message: String) -> Error {
+    Error::new(code, message)
+}
+
+impl Catalog {
+    /// 公開済みのIcebergのschema ID（記録がなければ `None`）。
+    pub fn published_schema(&self, table: ObjectId) -> Option<i32> {
+        self.published_schemas.get(&table).copied()
+    }
+
+    /// テーブルの作成を公開した後で、Iceberg側のschema IDを記録する。
+    pub fn record_published_schema(&mut self, table: ObjectId, schema_id: i32) -> Result<()> {
+        self.transact(|c| {
+            if !c
+                .objects
+                .get(&table)
+                .is_some_and(|o| o.kind == ObjectKind::Table)
+            {
+                return Err(Error::internal("not a table"));
+            }
+            c.published_schemas.insert(table, schema_id);
+            Ok(())
+        })
+    }
+
+    /// 列の変更を準備する（認可と名前を確かめて意図を残す）。`OWNERSHIP` が要る。
+    pub fn prepare_column_change(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: OperationId,
+        name: &ObjectName,
+        change: ColumnChange,
+    ) -> Result<PreparedColumnChange> {
+        self.transact(|c| {
+            if c.pending_ops.contains_key(&op) || c.pending_columns.contains_key(&op) {
+                return Err(Error::new(
+                    ErrorCode::OperationIdConflict,
+                    "The operation ID is already in use.",
+                ));
+            }
+            let rs = c.role_set(p)?;
+            let table = c.resolve_visible(rs.all(), ObjectKind::Table, ctx, name)?;
+            c.check_privilege_with(&rs, table, Privilege::Ownership)?;
+            c.check_column_change(table, &change)?;
+            c.pending_columns.insert(
+                op,
+                PendingColumnChange {
+                    principal: p.clone(),
+                    table,
+                    version: c.objects[&table].version,
+                    change: change.clone(),
+                },
+            );
+            Ok(PreparedColumnChange {
+                table,
+                expected_schema: c.published_schema(table),
+                change,
+            })
+        })
+    }
+
+    fn check_column_change(&self, table: ObjectId, change: &ColumnChange) -> Result<()> {
+        let columns = self.objects[&table].detail.columns().unwrap_or(&[]);
+        let find = |n: &Ident| {
+            columns.iter().find(|c| &c.name == n).ok_or_else(|| {
+                column_error(
+                    ErrorCode::ObjectNotFound,
+                    format!("Column '{}' does not exist.", n.to_sql()),
+                )
+            })
+        };
+        let absent = |n: &Ident| {
+            if columns.iter().any(|c| &c.name == n) {
+                Err(column_error(
+                    ErrorCode::ObjectAlreadyExists,
+                    format!("Column '{}' already exists.", n.to_sql()),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match change {
+            ColumnChange::Add { name, .. } => absent(name),
+            ColumnChange::Drop(names) => {
+                let mut seen = BTreeSet::new();
+                for n in names {
+                    let col = find(n)?;
+                    if !seen.insert(col.field_id) {
+                        return Err(column_error(
+                            ErrorCode::SyntaxError,
+                            format!("Column '{}' is listed twice.", n.to_sql()),
+                        ));
+                    }
+                    // ポリシーの引数に使っている列は落とせない（先に割り当てを外す）。
+                    if let Some(a) = self
+                        .assignments_on(table)
+                        .find(|a| a.columns.contains(&col.field_id))
+                    {
+                        return Err(column_error(
+                            ErrorCode::InvalidState,
+                            format!(
+                                "Column '{}' is used by policy {}.",
+                                n.to_sql(),
+                                self.qualified_name(a.policy)
+                            ),
+                        ));
+                    }
+                }
+                if seen.len() >= columns.len() {
+                    return Err(column_error(
+                        ErrorCode::InvalidState,
+                        "A table must keep at least one column.".into(),
+                    ));
+                }
+                Ok(())
+            }
+            ColumnChange::Rename { from, to } => {
+                find(from)?;
+                absent(to)
+            }
+            ColumnChange::SetType { column, .. } | ColumnChange::DropNotNull(column) => {
+                find(column).map(|_| ())
+            }
+        }
+    }
+
+    /// Icebergにコミットした後で公開する。認可とテーブルの版を確かめ直し、変わっていれば公開しない
+    /// （エラーを返し、意図は残す。呼び出し側は [`Catalog::abandon_column_change`] で捨てる）。
+    /// `added_field` は追加した列にIcebergが付けたfield ID。
+    pub fn publish_column_change(
+        &mut self,
+        op: OperationId,
+        schema_id: i32,
+        added_field: Option<u32>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let pending = c.pending_columns.remove(&op).ok_or_else(|| {
+                Error::new(ErrorCode::ObjectNotFound, "Operation does not exist.")
+            })?;
+            let table = pending.table;
+            let changed = || {
+                Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The table changed while its columns were being altered.",
+                )
+            };
+            let current = c.objects.get(&table).ok_or_else(changed)?;
+            if !current.is_active() || current.version != pending.version {
+                return Err(changed());
+            }
+            let rs = c.role_set(&pending.principal)?;
+            if !c.is_visible(rs.all(), table) {
+                return Err(Error::not_found(&c.qualified_name(table)));
+            }
+            c.check_privilege_with(&rs, table, Privilege::Ownership)?;
+            let Detail::Table { columns } = &mut c.object_mut(table)?.detail else {
+                return Err(Error::internal("not a table"));
+            };
+            apply(columns, pending.change, added_field)?;
+            c.published_schemas.insert(table, schema_id);
+            c.bump_object_version(table);
+            Ok(())
+        })
+    }
+
+    /// 準備した列の変更を捨てる（Iceberg側にコミットしていても、公開しない）。
+    pub fn abandon_column_change(&mut self, op: OperationId) -> Result<()> {
+        self.transact(|c| {
+            c.pending_columns
+                .remove(&op)
+                .map(|_| ())
+                .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))
+        })
+    }
+}
+
+fn apply(columns: &mut Vec<Column>, change: ColumnChange, added_field: Option<u32>) -> Result<()> {
+    let find = |columns: &mut Vec<Column>, n: &Ident| -> Result<usize> {
+        columns
+            .iter()
+            .position(|c| &c.name == n)
+            .ok_or_else(|| Error::internal("column disappeared"))
+    };
+    match change {
+        ColumnChange::Add {
+            name,
+            logical_type,
+            comment,
+        } => {
+            let field_id =
+                added_field.ok_or_else(|| Error::internal("the added column has no field ID"))?;
+            columns.push(Column {
+                field_id,
+                name,
+                logical_type,
+                nullable: true,
+                comment,
+            });
+        }
+        ColumnChange::Drop(names) => columns.retain(|c| !names.contains(&c.name)),
+        ColumnChange::Rename { from, to } => {
+            let i = find(columns, &from)?;
+            columns[i].name = to;
+        }
+        ColumnChange::SetType {
+            column,
+            logical_type,
+        } => {
+            let i = find(columns, &column)?;
+            columns[i].logical_type = logical_type;
+        }
+        ColumnChange::DropNotNull(column) => {
+            let i = find(columns, &column)?;
+            columns[i].nullable = true;
+        }
+    }
+    Ok(())
+}

@@ -453,7 +453,8 @@ impl Binder<'_> {
             namespace: physical_namespace(database),
             table: physical_table(id),
             snapshot_id: None,
-            schema_id: None,
+            // 公開済みのschema IDで読む（公開できなかった列の変更を見せない。仕様書 §3.6.5、§4.3の13）。
+            schema_id: self.catalog.published_schema(id),
             policies: if policies == PolicyBindings::default() {
                 None
             } else {
