@@ -624,7 +624,9 @@ impl Account {
                                 .map(|(u, _)| *u)
                                 .collect();
                             if !moved.is_empty() {
-                                self.sessions.retain(|_, s| !moved.contains(&s.user));
+                                // 文を実行したセッションは残す（付け替えたのはその持ち主で、応答もこのセッションで作る）。
+                                self.sessions
+                                    .retain(|k, s| k == session || !moved.contains(&s.user));
                                 changed = true;
                             }
                         }
@@ -676,9 +678,27 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let state = self.sessions.get_mut(session).ok_or_else(|| {
-                    Error::new(ErrorCode::ObjectNotFound, "Session does not exist.")
-                })?;
+                let Some(state) = self.sessions.get_mut(session) else {
+                    // 作成の途中でセッションが終わった（外部IDの付け替え）。公開はせず、カタログだけで放棄して
+                    // 回収に回す（公開できなかったときと同じ扱い）。
+                    let removed = catalog.abandon(pending.operation)?;
+                    self.pending.remove(&operation.0);
+                    let reply = if matches!(entry, Entry::PublishTable { .. }) {
+                        error_json(&Error::new(
+                            ErrorCode::ObjectNotFound,
+                            "Session does not exist.",
+                        ))
+                    } else {
+                        json!({
+                            "kind": "abandoned",
+                            "objects": removed.iter().map(|o| format!("{:032x}", o.0)).collect::<Vec<_>>(),
+                        })
+                    };
+                    return Ok(Applied {
+                        changed: true,
+                        reply,
+                    });
+                };
                 let before_session = state.clone();
                 // 公開・放棄ではIDを作らない（作ったら決定的でなくなるので、種を固定にしておく）。
                 let mut ids = SeededIds {

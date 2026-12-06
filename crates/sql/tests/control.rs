@@ -1621,6 +1621,8 @@ fn drop_user_and_the_last_accountadmin() {
         "ALTER USER admin SET DISABLED = TRUE",
         "DROP USER admin",
         "ALTER USER admin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'x')",
+        // 同じ文の中で無効にしてから付け替え、有効に戻しても、文の前の状態で判定する。
+        "ALTER USER admin SET DISABLED = TRUE, EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'x'), DISABLED = FALSE",
     ] {
         assert_eq!(fx.err(sql), ErrorCode::LastAccountadmin, "{sql}");
     }

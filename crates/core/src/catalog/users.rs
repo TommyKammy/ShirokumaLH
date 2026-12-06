@@ -529,6 +529,20 @@ impl Catalog {
                     Err(Error::not_found(&display))
                 };
             }
+            // 外部IDの付け替えは、文の前の状態で判定する（同じ文の中で無効にしてから付け替え、有効に戻すと、
+            // 途中の状態ではログインできる管理者が0人に見え、最後の1人の規則をすり抜けるため）。
+            if changes
+                .iter()
+                .any(|ch| matches!(ch, UserChange::ExternalId(e) if c.user_detail(u).is_some_and(|d| &d.external_id != e)))
+                && c.available_roles(u).contains(&c.system.accountadmin)
+                && c.user_detail(u).is_some_and(|d| !d.disabled)
+                && c.loginable_admin_count() == 1
+            {
+                return Err(Error::new(
+                    ErrorCode::LastAccountadmin,
+                    "The external ID of the last user who can log in with ACCOUNTADMIN cannot be changed.",
+                ));
+            }
             for change in changes {
                 c.apply_user_change(u, change)?;
             }
@@ -539,24 +553,14 @@ impl Catalog {
 
     fn apply_user_change(&mut self, u: ObjectId, change: UserChange) -> Result<()> {
         let c = self;
-        if let UserChange::ExternalId(ext) = &change {
-            if c.user_by_external_id(ext).is_some_and(|other| other != u) {
-                return Err(Error::new(
-                    ErrorCode::ObjectAlreadyExists,
-                    "The external ID is already linked to another user.",
-                ));
-            }
-            // 付け替えた後もACCOUNTADMINは残るが、ログインできる人が変わるので、最後の1人なら拒否する。
-            let admin = c.available_roles(u).contains(&c.system.accountadmin);
-            if admin
-                && c.loginable_admin_count() == 1
-                && c.user_detail(u).is_some_and(|d| !d.disabled)
-            {
-                return Err(Error::new(
-                    ErrorCode::LastAccountadmin,
-                    "The external ID of the last user who can log in with ACCOUNTADMIN cannot be changed.",
-                ));
-            }
+        // 最後の管理者の付け替えは、文の前の状態で判定する（alter_user_all）。
+        if let UserChange::ExternalId(ext) = &change
+            && c.user_by_external_id(ext).is_some_and(|other| other != u)
+        {
+            return Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                "The external ID is already linked to another user.",
+            ));
         }
         let o = c.object_mut(u)?;
         if let UserChange::Comment(comment) = change {

@@ -183,7 +183,8 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-01の締めくくり）: `ALTER USER <単純名> SET EXTERNAL_ID = ( ISSUER = '<文字列>', SUBJECT = '<文字列>' )`（順は問わない）。
   - `ISSUER` と `SUBJECT` はどちらも必須で、空にできない（`INVALID_PARAMETER_VALUE`）。外部IDは必須の属性なので、`UNSET EXTERNAL_ID` も `INVALID_PARAMETER_VALUE`。
   - ほかの利用者の外部IDは `OBJECT_ALREADY_EXISTS`。ログインできるACCOUNTADMINが最後の1人なら `LAST_ACCOUNTADMIN`（仕様書 §4.1）。
-  - 付け替えた利用者のSQLのセッションは終える（前の外部IDの人が使い続けないため）。前の外部IDでのログインは登録待ちになる。
+  - 付け替えた利用者のSQLのセッションは終える（前の外部IDの人が使い続けないため）。文を実行したセッションは残す。終えたセッションで作りかけだったテーブルは、公開せずに放棄する。前の外部IDでのログインは登録待ちになる。
+  - 最後の管理者の判定は文の前の状態で行う（同じ文の中で無効にしてから付け替え、有効に戻しても `LAST_ACCOUNTADMIN`）。
 
 ## 段階1B
 
