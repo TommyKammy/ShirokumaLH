@@ -35,7 +35,7 @@ export interface AccountApi {
     >
   >;
   /** セットアップ用の資格情報を示した人を最初の管理者にする（資格情報の検証はエッジで済ませる）。 */
-  completeSetup(name: string, id: ExternalId): Promise<Outcome<null>>;
+  completeSetup(name: string, id: ExternalId, credential: string): Promise<Outcome<{ recovered: boolean }>>;
   /** 測定用。何もせずに返す。 */
   ping(): Promise<Outcome<null>>;
 }

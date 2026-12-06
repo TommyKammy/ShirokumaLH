@@ -3,7 +3,9 @@
 // core.wasm は scripts/build-core.sh で作る（wasm/ はgitに入れない）。
 //
 // 秘密（wrangler secret put）: BETTER_AUTH_SECRET（32文字以上）、SETUP_TOKEN（最初の管理者を作るときだけ）、
-// OIDC_CLIENT_SECRET（OIDCのIdPの秘密クライアントのとき）。
+// OIDC_CLIENT_SECRET（OIDCのIdPの秘密クライアントのとき）。SETUP_TOKEN は一度だけ使える。管理者を失ったら、
+// まだ使っていない値に変えて（wrangler secret put SETUP_TOKEN）POST /v1/setup で復旧する（仕様書 §4.1）。
+// 最初の管理者を外部IDで決めるときは、変数 FIRST_ADMIN_SUBJECT（と FIRST_ADMIN_ISSUER。既定は OIDC_ISSUER）を与える。
 // OIDCでのログイン（段階1Aの1A-01）: 変数 OIDC_ISSUER（IdPの発行者）と OIDC_CLIENT_ID を与える。IdPに登録する
 // リダイレクトURIは `<PUBLIC_URL>/api/auth/callback/oidc`。
 // ローカルでは apps/edge/.dev.vars に書く（gitに入れない）。

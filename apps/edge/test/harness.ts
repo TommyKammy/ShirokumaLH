@@ -6,7 +6,7 @@ import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { getMigrations } from "better-auth/db/migration";
 import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
-import { type Auth, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
+import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type { PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
 import { CoreWasm } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
@@ -112,6 +112,8 @@ export interface HarnessOptions {
   setupCredential?: boolean;
   setupToken?: string;
   accessTokenExpiresIn?: number;
+  /** デプロイ時に設定した最初の管理者の外部ID（与えると、セットアップ用の資格情報より優先）。 */
+  firstAdmin?: ExternalId;
 }
 
 export class Harness {
@@ -151,11 +153,7 @@ export class Harness {
         },
         execute: (s, q, allowed) => capture(() => this.account.execute(s, q, allowed)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
-        completeSetup: (name, subject) =>
-          capture(() => {
-            this.account.completeSetup(name, subject);
-            return null;
-          }),
+        completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
       },
       warehouse: async (name, session, sql, options) => {
@@ -191,8 +189,21 @@ export class Harness {
         adminUser: "ADMIN",
         issuer: authIssuer(BASE_URL),
         setupCredential: this.options.setupCredential ?? false,
+        ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
       },
     );
+  }
+
+  /** 最初の管理者の外部IDを設定する（記録が空のうち。利用者を登録して、そのIDが分かってから）。 */
+  configureFirstAdmin(id: ExternalId): void {
+    if (this.log.head() !== 0) throw new Error("the account is already bootstrapped");
+    this.options.firstAdmin = id;
+    this.restartAccount();
+  }
+
+  /** デプロイの所有者がセットアップ用の資格情報を変えた（wrangler secret put SETUP_TOKEN）。 */
+  rotateSetupToken(token: string): void {
+    this.options.setupToken = token;
   }
 
   /** Account DOの再起動（メモリの状態を捨てて、記録から作り直す）。 */

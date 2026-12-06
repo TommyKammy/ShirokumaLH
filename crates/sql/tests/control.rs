@@ -1598,3 +1598,45 @@ fn users_are_created_from_registrations() {
     );
     assert_eq!(texts(&fx.rows("SHOW REGISTRATIONS"), "id").len(), 1);
 }
+
+#[test]
+fn drop_user_and_the_last_accountadmin() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let now = Timestamp(1_800_000_000 * Timestamp::MICROS_PER_SECOND);
+    let erin = ExternalId::new("https://idp.example.test", "erin");
+    let LoginOutcome::Registration(reg) =
+        fx.cat.resolve_login(&erin, None, RegistrationId(0x77), now)
+    else {
+        panic!("expected a registration");
+    };
+    fx.rows(&format!(
+        "CREATE USER erin FROM REGISTRATION '{:032x}'",
+        reg.0
+    ));
+
+    // ADMIN はログインできる唯一のACCOUNTADMIN。外す・無効にする・消す文は、すべて拒否する。
+    for sql in [
+        "REVOKE ROLE ACCOUNTADMIN FROM USER admin",
+        "ALTER USER admin SET DISABLED = TRUE",
+        "DROP USER admin",
+    ] {
+        assert_eq!(fx.err(sql), ErrorCode::LastAccountadmin, "{sql}");
+    }
+    assert_eq!(fx.err("DROP USER a.b"), ErrorCode::SyntaxError);
+    assert_eq!(fx.err("DROP USER nobody"), ErrorCode::ObjectNotFound);
+    fx.rows("DROP USER IF EXISTS nobody");
+
+    // 管理者が2人なら、片方を無効にし、外し、消せる。消した利用者の外部IDは、次のログインで登録待ちになる。
+    fx.rows("GRANT ROLE ACCOUNTADMIN TO USER erin");
+    fx.rows("ALTER USER erin SET DISABLED = TRUE");
+    fx.rows("ALTER USER erin SET DISABLED = FALSE");
+    fx.rows("REVOKE ROLE ACCOUNTADMIN FROM USER erin");
+    fx.rows("GRANT ROLE ACCOUNTADMIN TO USER erin");
+    fx.rows("DROP USER erin");
+    assert!(fx.cat.user_by_external_id(&erin).is_none());
+    assert!(matches!(
+        fx.cat.resolve_login(&erin, None, RegistrationId(0x78), now),
+        LoginOutcome::Registration(_)
+    ));
+}

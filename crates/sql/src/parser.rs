@@ -1120,7 +1120,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALTER USER [IF EXISTS] u SET ... | UNSET ...`。段階1Aの最初の範囲は、既定値（`DEFAULT_ROLE`・
-    /// `DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータ。
+    /// `DEFAULT_SECONDARY_ROLES`・`DEFAULT_WAREHOUSE`・`DEFAULT_NAMESPACE`）とパラメータと `SET DISABLED`。
     fn alter_user(&mut self) -> Result<Command> {
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.simple_name()?;
@@ -1135,16 +1135,12 @@ impl<'a> Parser<'a> {
                 self.expect_symbol("=")?;
                 if matches!(
                     key.as_str(),
-                    "LOGIN_NAME"
-                        | "DISPLAY_NAME"
-                        | "EMAIL"
-                        | "EXTERNAL_ID"
-                        | "DISABLED"
-                        | "COMMENT"
+                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "EXTERNAL_ID" | "COMMENT"
                 ) {
                     return Err(other(&key));
                 }
-                out.push(self.user_setting(&key, false)?);
+                // 無効化は1A-01（管理者を0人にしない規則）で入れる。ほかの識別の属性は1A-02。
+                out.push(self.user_setting(&key, key.as_str() == "DISABLED")?);
                 self.eat_symbol(",");
                 if self.at_end() {
                     break;
@@ -1257,8 +1253,8 @@ impl<'a> Parser<'a> {
             | ObjectType::Table
             | ObjectType::View
             | ObjectType::MaskingPolicy
-            | ObjectType::RowAccessPolicy => {}
-            ObjectType::User => return Err(unsupported("DROP USER", "1A")),
+            | ObjectType::RowAccessPolicy
+            | ObjectType::User => {}
             other => {
                 return Err(unsupported(&format!("DROP {}", kind_keyword(other)), "1B"));
             }

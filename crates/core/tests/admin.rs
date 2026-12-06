@@ -90,6 +90,47 @@ fn setup_credential_mode_rejects_logins_until_setup_completes() {
 }
 
 #[test]
+fn recovery_brings_back_a_linked_user_or_rejects_another_name() {
+    let mut fx = Fx::new();
+    let admin2 = fx.user_new("ADMIN2", &["ACCOUNTADMIN"]);
+    let aa = fx.admin("ACCOUNTADMIN");
+    // ADMIN2 は ACCOUNTADMIN を外され、無効にされた（ADMIN が残るので、規則には触れない）。
+    fx.cat
+        .revoke_role(&aa, &n("ACCOUNTADMIN"), &GranteeName::User(n("ADMIN2")))
+        .unwrap();
+    fx.cat
+        .alter_user(&aa, &n("ADMIN2"), UserChange::Disabled(true))
+        .unwrap();
+    assert_eq!(fx.cat.loginable_admin_count(), 1);
+
+    // デプロイの所有者が再発行した。結び付いた外部IDを、別の名前で管理者にすることはできない。
+    fx.cat.reissue_setup();
+    let now = fx.now;
+    assert_eq!(
+        code(
+            fx.cat
+                .complete_setup(ObjectId(900), n("OTHER"), ext("admin2"), now)
+        ),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert!(fx.cat.setup_pending(), "失敗した復旧は資格情報を使わない");
+    // 同じ名前なら、その利用者を有効にし、ACCOUNTADMINを付け直す（新しい利用者は作らない）。
+    let back = fx
+        .cat
+        .complete_setup(ObjectId(900), n("ADMIN2"), ext("admin2"), now)
+        .unwrap();
+    assert_eq!(back, admin2);
+    assert!(!fx.cat.setup_pending());
+    assert_eq!(fx.cat.loginable_admin_count(), 2);
+    assert_eq!(
+        fx.cat
+            .resolve_login(&ext("admin2"), None, RegistrationId(1), now),
+        LoginOutcome::User(admin2)
+    );
+    fx.invariants();
+}
+
+#[test]
 fn the_last_loginable_accountadmin_cannot_be_removed() {
     let mut fx = Fx::new();
     let aa = fx.admin("ACCOUNTADMIN");

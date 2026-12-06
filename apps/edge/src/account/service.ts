@@ -36,6 +36,44 @@ export interface AccountConfig {
    * 外部IDの `sub` とする管理者を最初から置く（開発用のセッションとテスト）。
    */
   setupCredential?: boolean;
+  /** デプロイ時に設定した最初の管理者の外部ID（与えると `setupCredential` より優先する）。 */
+  firstAdmin?: ExternalId;
+}
+
+/** 最初の管理者の決め方（仕様書 §4.1）。 */
+export type FirstAdminMode = "setup" | "dev" | ExternalId;
+
+/**
+ * 環境変数から最初の管理者の決め方を読む。`FIRST_ADMIN_SUBJECT` があれば、その外部IDの人（発行者は
+ * `FIRST_ADMIN_ISSUER`、なければ `OIDC_ISSUER`）。`FIRST_ADMIN=dev` は開発用。既定はセットアップ用の資格情報。
+ */
+export function firstAdminFromEnv(env: {
+  FIRST_ADMIN?: string | undefined;
+  FIRST_ADMIN_SUBJECT?: string | undefined;
+  FIRST_ADMIN_ISSUER?: string | undefined;
+  OIDC_ISSUER?: string | undefined;
+}): FirstAdminMode {
+  const subject = env.FIRST_ADMIN_SUBJECT ?? "";
+  if (subject !== "") {
+    if (env.FIRST_ADMIN === "dev") throw new Error("FIRST_ADMIN=dev cannot be combined with FIRST_ADMIN_SUBJECT");
+    const issuer = env.FIRST_ADMIN_ISSUER || env.OIDC_ISSUER || "";
+    if (issuer === "") throw new Error("FIRST_ADMIN_SUBJECT needs FIRST_ADMIN_ISSUER (or OIDC_ISSUER)");
+    return { issuer, subject };
+  }
+  return env.FIRST_ADMIN === "dev" ? "dev" : "setup";
+}
+
+/** 最初の管理者の決め方を、Account DO の設定にする。 */
+export function firstAdminConfig(mode: FirstAdminMode): Pick<AccountConfig, "setupCredential" | "firstAdmin"> {
+  if (mode === "setup") return { setupCredential: true };
+  if (mode === "dev") return { setupCredential: false };
+  return { setupCredential: false, firstAdmin: mode };
+}
+
+/** セットアップ用の資格情報の要約（記録には資格情報そのものを残さない）。 */
+export async function credentialDigest(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** ログインの結果。利用者でなければ登録待ちか、受け付けない。 */
@@ -92,11 +130,12 @@ export class AccountService {
         type: "bootstrap",
         account: this.config.account,
         admin_user: this.config.adminUser,
-        issuer: this.config.issuer,
+        issuer: this.config.firstAdmin?.issuer ?? this.config.issuer,
         seed: random128(),
         now: this.clock(),
-        setup_credential: this.config.setupCredential ?? false,
+        setup_credential: this.config.firstAdmin === undefined && (this.config.setupCredential ?? false),
         format: LOG_FORMAT,
+        ...(this.config.firstAdmin === undefined ? {} : { admin_subject: this.config.firstAdmin.subject }),
       });
     }
     return core;
@@ -144,17 +183,28 @@ export class AccountService {
     return { head, entries: after >= head ? [] : this.log.read(Math.max(0, after), n) };
   }
 
-  /** セットアップ用の資格情報を示した人（検証はエッジで済ませる）を、最初の管理者にする。 */
-  completeSetup(name: string, id: ExternalId): void {
+  /**
+   * セットアップ用の資格情報を示した人（検証はエッジで済ませる）を、最初の管理者にする。`credential` は資格情報の
+   * 要約。セットアップの後に、まだ使っていない資格情報が示されたら、管理者の復旧になる（`recovered`）。
+   * 復旧は Account DO の記録に残り（監査の記録）、ここでもログに1行書く。
+   */
+  completeSetup(name: string, id: ExternalId, credential: string): { recovered: boolean } {
+    const now = this.clock();
     const r = this.apply({
       type: "complete_setup",
       name,
       issuer: id.issuer,
       subject: id.subject,
       seed: random128(),
-      now: this.clock(),
+      now,
+      credential,
     });
     if ("error" in r) throw new CoreFailure(r.error);
+    const recovered = r.kind === "done" && r.recovered === true;
+    if (recovered) {
+      console.warn(JSON.stringify({ event: "admin_recovered", admin: name, issuer: id.issuer, subject: id.subject, at: new Date(now).toISOString() }));
+    }
+    return { recovered };
   }
 
   /**

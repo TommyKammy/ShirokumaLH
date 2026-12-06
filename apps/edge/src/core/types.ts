@@ -12,8 +12,19 @@ export type Entry =
       setup_credential?: boolean;
       /** 記録の形式（crates/adapters/cloudflare の LOG_FORMAT）。省くと形式0（1A-01の前のアカウント）。 */
       format?: number;
+      /** デプロイ時に設定した最初の管理者の外部IDの `sub`（発行者は `issuer`）。 */
+      admin_subject?: string;
     }
-  | { type: "complete_setup"; name: string; issuer: string; subject: string; seed: string; now: number }
+  | {
+      type: "complete_setup";
+      name: string;
+      issuer: string;
+      subject: string;
+      seed: string;
+      now: number;
+      /** セットアップ用の資格情報の要約（SHA-256の16進）。一度使ったものは使えない。 */
+      credential?: string;
+    }
   | {
       type: "open_session_for";
       key: string;
@@ -66,7 +77,7 @@ export interface PendingTable {
 
 export type ApplyReply =
   | { kind: "bootstrapped" }
-  | { kind: "done"; rows?: ResultSet }
+  | { kind: "done"; rows?: ResultSet; recovered?: boolean }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null }
   | { kind: "create_table"; pending: PendingTable }

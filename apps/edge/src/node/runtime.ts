@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AccountService, type LogStore } from "../account/service";
+import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
@@ -38,7 +38,8 @@ export interface NodeEdgeConfig {
   oidc?: OidcConfig;
   allowDevSessions: boolean;
   /** "dev" なら ADMIN を最初から置く。既定はセットアップ用の資格情報。 */
-  firstAdmin: "setup" | "dev";
+  /** 最初の管理者（service.ts の firstAdminFromEnv）。 */
+  firstAdmin: FirstAdminMode;
   setupToken?: string;
   accountName: string;
   adminUser: string;
@@ -103,7 +104,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       account: config.accountName,
       adminUser: config.adminUser,
       issuer: authIssuer(config.publicUrl),
-      setupCredential: config.firstAdmin !== "dev",
+      ...firstAdminConfig(config.firstAdmin),
     },
   );
   // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
@@ -147,11 +148,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     execute: (s, q, allowed) => capture(() => account.execute(s, q, allowed)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
-    completeSetup: (name, id) =>
-      capture(() => {
-        account.completeSetup(name, id);
-        return null;
-      }),
+    completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),
   };
   const deps = {

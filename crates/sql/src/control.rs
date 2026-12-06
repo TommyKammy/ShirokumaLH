@@ -679,6 +679,9 @@ impl Control<'_> {
                     };
                     self.catalog.drop_role(&p, &role, *if_exists)?
                 } else {
+                    if *object_type == ObjectType::User && name.0.len() != 1 {
+                        return Err(Error::new(ErrorCode::SyntaxError, "invalid user name"));
+                    }
                     self.catalog.drop(
                         &p,
                         ctx,

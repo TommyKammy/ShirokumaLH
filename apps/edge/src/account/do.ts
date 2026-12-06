@@ -10,7 +10,14 @@ import type { Capability } from "../core/types";
 import type { Env } from "../env";
 import { whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName } from "../wire";
-import { AccountService, type ExecuteResult, type LogStore, type LoginResult } from "./service";
+import {
+  AccountService,
+  type ExecuteResult,
+  type LogStore,
+  type LoginResult,
+  firstAdminConfig,
+  firstAdminFromEnv,
+} from "./service";
 
 /** Account DOの名前（idFromName）。 */
 export const ACCOUNT_DO_NAME = "account";
@@ -46,8 +53,9 @@ export class AccountDO extends DurableObject<Env> {
         account: env.ACCOUNT_NAME ?? "SHIROKUMA",
         adminUser: env.ADMIN_USER ?? "ADMIN",
         issuer: authIssuer(env.PUBLIC_URL ?? "http://localhost:8799"),
-        // 本番の既定はセットアップ用の資格情報（仕様書 §4.1）。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
-        setupCredential: env.FIRST_ADMIN !== "dev",
+        // 本番の既定はセットアップ用の資格情報（仕様書 §4.1）。FIRST_ADMIN_SUBJECT を与えると、その外部IDの人だけを
+        // 最初から管理者にする。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
+        ...firstAdminConfig(firstAdminFromEnv(env)),
       },
     );
   }
@@ -102,11 +110,8 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.login(session, id, displayName));
   }
 
-  async completeSetup(name: string, id: ExternalId): Promise<Outcome<null>> {
-    return capture(() => {
-      this.service.completeSetup(name, id);
-      return null;
-    });
+  async completeSetup(name: string, id: ExternalId, credential: string): Promise<Outcome<{ recovered: boolean }>> {
+    return capture(() => this.service.completeSetup(name, id, credential));
   }
 
   /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */
