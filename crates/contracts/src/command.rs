@@ -148,6 +148,8 @@ pub enum ShowGrants {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShowKind {
+    Users,
+    Roles,
     Warehouses,
     Databases,
     Schemas,
@@ -323,6 +325,19 @@ pub enum Command {
         name: String,
         settings: Vec<UserSetting>,
         registration: String,
+    },
+    /// `CREATE [OR REPLACE] USER [IF NOT EXISTS] u [属性]`（`EXTERNAL_ID` は必須）。
+    CreateUser {
+        mode: CreateMode,
+        name: String,
+        settings: Vec<UserSetting>,
+    },
+    /// `ALTER <種類> [IF EXISTS] name RENAME TO new_name`。
+    Rename {
+        object_type: ObjectType,
+        if_exists: bool,
+        name: Name,
+        new_name: Name,
     },
     ShowRegistrations,
     /// `SHOW OPERATIONS [LIKE '...'] [ID = 'op_id']`（本人の操作の状態。仕様書 §3.6.7）。

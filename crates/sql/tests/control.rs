@@ -1666,3 +1666,117 @@ fn drop_user_and_the_last_accountadmin() {
         LoginOutcome::Registration(_)
     ));
 }
+
+#[test]
+fn users_and_roles_through_sql() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let now = Timestamp(1_800_000_000 * Timestamp::MICROS_PER_SECOND);
+    // 外部IDを直接与えて作る。同じ外部IDの2人目は作れない。IF NOT EXISTS は既存なら何もしない。
+    fx.rows(
+        "CREATE USER kato EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'kato') \
+         DISPLAY_NAME = 'Kato' DEFAULT_ROLE = analyst",
+    );
+    let kato = ExternalId::new("https://idp.example.test", "kato");
+    let kato_id = fx.cat.user_by_external_id(&kato).expect("kato");
+    assert!(matches!(
+        fx.cat.resolve_login(&kato, None, RegistrationId(0x91), now),
+        LoginOutcome::User(u) if u == kato_id
+    ));
+    assert_eq!(
+        fx.err(
+            "CREATE USER kato2 EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'kato')"
+        ),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(
+        fx.err(
+            "CREATE USER kato EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'x')"
+        ),
+        ErrorCode::ObjectAlreadyExists
+    );
+    fx.rows("CREATE USER IF NOT EXISTS kato EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'x')");
+    // 最後の管理者を置き換えると、管理者がいなくなるので拒否する。
+    assert_eq!(
+        fx.err("CREATE OR REPLACE USER admin EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'admin')"),
+        ErrorCode::LastAccountadmin
+    );
+
+    // SHOW USERS と DESCRIBE USER（外部IDは DESCRIBE USER だけに出す）。
+    let r = fx.rows("SHOW USERS LIKE 'K%'");
+    assert_eq!(texts(&r, "name"), ["KATO"]);
+    assert_eq!(texts(&r, "display_name"), ["Kato"]);
+    assert_eq!(texts(&r, "default_role"), ["ANALYST"]);
+    assert_eq!(texts(&r, "default_secondary_roles"), ["[\"ALL\"]"]);
+    assert!(r.column("subject").is_none());
+    let d = fx.rows("DESCRIBE USER kato");
+    let prop = |d: &ResultSet, key: &str| {
+        let i = texts(d, "property").iter().position(|p| p == key).unwrap();
+        texts(d, "value")[i].clone()
+    };
+    assert_eq!(prop(&d, "EXTERNAL_ID_SUBJECT"), "kato");
+    assert_eq!(prop(&d, "LOGIN_NAME"), "KATO");
+
+    // 識別の属性の変更と、UNSET（LOGIN_NAME は名前に戻る）。
+    fx.rows("ALTER USER kato SET LOGIN_NAME = 'k.kato' EMAIL = 'kato@example.com' COMMENT = 'c'");
+    assert_eq!(prop(&fx.rows("DESCRIBE USER kato"), "LOGIN_NAME"), "k.kato");
+    fx.rows("ALTER USER kato UNSET LOGIN_NAME, EMAIL, COMMENT, DISPLAY_NAME");
+    let d = fx.rows("DESCRIBE USER kato");
+    assert_eq!(prop(&d, "LOGIN_NAME"), "KATO");
+    assert_eq!(prop(&d, "EMAIL"), "Null");
+    assert_eq!(prop(&d, "DISPLAY_NAME"), "Null");
+
+    // 改名: 古い名前はなくなり、外部IDでのログインは同じ利用者のまま。
+    fx.rows("ALTER USER kato RENAME TO sato");
+    assert_eq!(fx.err("DESCRIBE USER kato"), ErrorCode::ObjectNotFound);
+    assert_eq!(texts(&fx.rows("SHOW USERS LIKE 'SATO'"), "name"), ["SATO"]);
+    assert_eq!(fx.cat.user_by_external_id(&kato), Some(kato_id));
+    assert_eq!(
+        fx.err("ALTER USER sato RENAME TO admin"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    fx.rows("ALTER USER IF EXISTS nobody RENAME TO someone");
+
+    // ロールの改名と SHOW ROLES。システムロールは改名できない。
+    fx.rows("ALTER ROLE analyst RENAME TO analysts");
+    assert_eq!(fx.err("USE ROLE analyst"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("ALTER ROLE sysadmin RENAME TO s"),
+        ErrorCode::SystemObjectProtected
+    );
+    fx.rows("CREATE ROLE loose");
+    let r = fx.rows("SHOW ROLES");
+    let names = texts(&r, "name");
+    let flag = |n: &str| {
+        texts(&r, "in_sysadmin_hierarchy")[names.iter().position(|x| x == n).unwrap()].clone()
+    };
+    assert!(names.contains(&"ANALYSTS".to_string()) && names.contains(&"LOOSE".to_string()));
+    assert_eq!(flag("LOOSE"), "N");
+    assert_eq!(flag("ACCOUNTADMIN"), "Null");
+    assert_eq!(
+        texts(&r, "is_current")[names.iter().position(|x| x == "ACCOUNTADMIN").unwrap()],
+        "Y"
+    );
+    fx.rows("GRANT ROLE loose TO ROLE sysadmin");
+    let r = fx.rows("SHOW ROLES LIKE 'LOOSE'");
+    assert_eq!(texts(&r, "in_sysadmin_hierarchy"), ["Y"]);
+    assert_eq!(texts(&r, "granted_to_roles"), ["Int(1)"]);
+
+    // 利用者（管理の権限なし）: 自分の使えるロールだけが見え、ほかの利用者は見えない（ない利用者と同じエラー）。
+    let bob = fx.add_user("BOB");
+    fx.rows("GRANT ROLE analysts TO USER bob");
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analysts");
+    let mine = texts(&fx.rows("SHOW ROLES"), "name");
+    assert_eq!(mine, ["ANALYSTS", "PUBLIC"]);
+    assert!(texts(&fx.rows("SHOW USERS"), "name").is_empty());
+    assert_eq!(fx.err("DESCRIBE USER sato"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("ALTER USER sato RENAME TO x"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("CREATE USER x EXTERNAL_ID = (ISSUER = 'https://idp.example.test' SUBJECT = 'x')"),
+        ErrorCode::InsufficientPrivileges
+    );
+}

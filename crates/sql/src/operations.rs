@@ -67,7 +67,10 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::AlterAccount { .. } => "ALTER ACCOUNT".into(),
         Command::AlterUser { .. } => "ALTER USER".into(),
         Command::ShowParameters { .. } => "SHOW PARAMETERS".into(),
-        Command::CreateUserFromRegistration { .. } => "CREATE USER".into(),
+        Command::CreateUserFromRegistration { .. } | Command::CreateUser { .. } => {
+            "CREATE USER".into()
+        }
+        Command::Rename { object_type, .. } => format!("ALTER {}", kind_keyword(*object_type)),
         Command::ShowRegistrations => "SHOW REGISTRATIONS".into(),
         Command::ShowOperations { .. } => "SHOW OPERATIONS".into(),
         Command::CreateRole { .. } => "CREATE ROLE".into(),

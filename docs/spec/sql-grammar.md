@@ -180,11 +180,16 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - 列は `id`・`kind`（文の種類。例: `CREATE ROLE`）・`state`（`RUNNING`・`PUBLISH_PENDING`・`CHANGED_UNPUBLISHED`・`COMMITTED`・`FAILED`・`ENDED_UNPUBLISHED`・`UNKNOWN`）・`accepted_on`・`updated_on`・`next_action`（`RESEND`・`WAIT`・`ASK_ADMIN`・`RETRY_WITH_NEW_ID`・`NONE`）。`LIKE` は `kind` に当てる。
   - 本人の操作だけ。ほかの人の操作は `MONITOR EXECUTION`。見えない操作IDと、ない操作IDは、どちらも `OBJECT_NOT_FOUND`。
   - 操作IDは `/v1/sql` の `operation_id`（MCPの `run_sql` も同じ）で渡す。UUIDv7に限り、形が違えば `INVALID_PARAMETER_VALUE`。同じIDの再送は最初の結果（失敗も含む）を返し、同じIDで別の文は `OPERATION_ID_CONFLICT`。再送の同一性は文と主ロール・セカンダリロールで決め、現在のデータベース・スキーマは含めない（`CREATE DATABASE` などは文そのものがセッションの文脈を変えるため）。渡さなければサーバーが作り、成功した書き込みだけを残す。ウェアハウスの文と `CREATE TABLE` に操作IDを付けると `FEATURE_NOT_SUPPORTED`（1A-04）。
-- 実装済み（1A-01の締めくくり）: `ALTER USER <単純名> SET EXTERNAL_ID = ( ISSUER = '<文字列>', SUBJECT = '<文字列>' )`（順は問わない）。
+- 実装済み（1A-01の締めくくり）: `ALTER USER <単純名> SET EXTERNAL_ID = ( ISSUER = '<文字列>' SUBJECT = '<文字列>' )`（間の `,` は省ける。順は問わない）。
   - `ISSUER` と `SUBJECT` はどちらも必須で、空にできない（`INVALID_PARAMETER_VALUE`）。外部IDは必須の属性なので、`UNSET EXTERNAL_ID` も `INVALID_PARAMETER_VALUE`。
   - ほかの利用者の外部IDは `OBJECT_ALREADY_EXISTS`。ログインできるACCOUNTADMINが最後の1人なら `LAST_ACCOUNTADMIN`（仕様書 §4.1）。
   - 付け替えた利用者のSQLのセッションは終える（前の外部IDの人が使い続けないため）。文を実行したセッションは残す。終えたセッションで作りかけだったテーブルは、公開せずに放棄する。前の外部IDでのログインは登録待ちになる。
   - 最後の管理者の判定は文の前の状態で行う（同じ文の中で無効にしてから付け替え、有効に戻しても `LAST_ACCOUNTADMIN`）。
+- 実装済み（1A-02の1）: 利用者とロールの残りの文。
+  - `CREATE [ OR REPLACE ] USER [ IF NOT EXISTS ] <単純名> EXTERNAL_ID = (...) [ <ユーザーの属性> ... ]`。`FROM REGISTRATION` のない作成では `EXTERNAL_ID` が必須（なければ `INVALID_PARAMETER_VALUE`）。`FROM REGISTRATION` とは一緒に使えない。最後の管理者を `OR REPLACE` で置き換えると `LAST_ACCOUNTADMIN`。
+  - `ALTER USER` の `SET｜UNSET LOGIN_NAME・DISPLAY_NAME・EMAIL・COMMENT`、`UNSET DISABLED`、`RENAME TO`。`UNSET LOGIN_NAME` は利用者の名前に戻す。
+  - `DESCRIBE USER`（列は `property`・`value`・`default`・`description`。外部IDの `EXTERNAL_ID_ISSUER`・`EXTERNAL_ID_SUBJECT` はここだけに出す）と `SHOW USERS`（`OWNERSHIP` か `MONITOR` のある利用者だけ）。
+  - `ALTER ROLE [ IF EXISTS ] <単純名> RENAME TO <単純名>`（システムロールは `SYSTEM_OBJECT_PROTECTED`）と `SHOW ROLES`。`SHOW ROLES` は使えるロールと権限のあるロールを返し、`MANAGE GRANTS` があればすべてのロールを返す。最後の列 `in_sysadmin_hierarchy` は、SYSADMINの下に付いていないロールが `N`（システムロールは空。仕様書 §4.1）。
 
 ## 段階1B
 

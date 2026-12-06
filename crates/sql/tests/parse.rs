@@ -149,7 +149,7 @@ fn create_statements() {
         err("CREATE DATABASE d CLONE e"),
         ErrorCode::FeatureNotSupported
     );
-    assert_eq!(err("CREATE USER u"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("CREATE USER u"), ErrorCode::InvalidParameterValue);
     assert_eq!(err("CREATE STAGE st"), ErrorCode::FeatureNotSupported);
     assert_eq!(
         err("CREATE TRANSIENT TABLE t (a INT)"),
@@ -456,14 +456,6 @@ fn session_and_parameter_statements() {
     ] {
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
-    // 後の計画のALTER USERの属性は、まだ受け付けない。
-    for sql in [
-        "ALTER USER bob SET COMMENT = 'x'",
-        "ALTER USER bob UNSET COMMENT",
-        "ALTER USER bob RENAME TO carol",
-    ] {
-        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
-    }
     for sql in [
         "ALTER SESSION SET TIMEZONE 'UTC'",
         "ALTER SESSION TIMEZONE = 'UTC'",
@@ -656,7 +648,7 @@ fn show_describe_drop() {
             name: name(&["R"]),
         }
     );
-    assert_eq!(err("SHOW USERS"), ErrorCode::FeatureNotSupported);
+    assert_eq!(err("SHOW USERS IN ACCOUNT"), ErrorCode::SyntaxError);
     assert_eq!(err("SHOW TABLES HISTORY"), ErrorCode::FeatureNotSupported);
     assert_eq!(err("UNDROP TABLE t"), ErrorCode::FeatureNotSupported);
     assert_eq!(route("SHOW WAREHOUSES"), Route::Control);
@@ -787,20 +779,145 @@ fn registration_statements() {
     for sql in ["SHOW REGISTRATIONS", "CREATE USER u FROM REGISTRATION 'r'"] {
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
+    assert_eq!(
+        err("CREATE USER u PASSWORD = 'x' FROM REGISTRATION 'r'"),
+        ErrorCode::FeatureNotSupported
+    );
     for sql in [
         "CREATE USER u",
-        "CREATE USER u EXTERNAL_ID = (ISSUER = 'i' SUBJECT = 's')",
+        "CREATE USER u LOGIN_NAME = 'x'",
+        "CREATE USER u EXTERNAL_ID = (ISSUER = 'i' SUBJECT = 's') FROM REGISTRATION 'r'",
+    ] {
+        assert_eq!(err(sql), ErrorCode::InvalidParameterValue, "{sql}");
+    }
+    for sql in [
         "CREATE OR REPLACE USER u FROM REGISTRATION 'r'",
         "CREATE USER IF NOT EXISTS u FROM REGISTRATION 'r'",
-        "CREATE USER u PASSWORD = 'x' FROM REGISTRATION 'r'",
         "CREATE USER u EXTERNAL_ID = 'x' FROM REGISTRATION 'r'",
     ] {
-        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
     }
     for sql in [
         "CREATE USER u FROM REGISTRATION",
         "CREATE USER u FROM REGISTRATION 'r' extra",
     ] {
         assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+}
+
+#[test]
+fn user_and_role_statements() {
+    // 外部IDを直接与える作成（1A-02の1）。`,` は省ける。
+    assert_eq!(
+        command(
+            "CREATE OR REPLACE USER kato EXTERNAL_ID = (ISSUER = 'https://i' SUBJECT = 's') \
+             DISPLAY_NAME = 'Kato' EMAIL = 'kato@example.com' DEFAULT_ROLE = analyst"
+        ),
+        Command::CreateUser {
+            mode: CreateMode::OrReplace,
+            name: "KATO".into(),
+            settings: vec![
+                UserSetting::ExternalId {
+                    issuer: "https://i".into(),
+                    subject: "s".into(),
+                },
+                UserSetting::DisplayName("Kato".into()),
+                UserSetting::Email("kato@example.com".into()),
+                UserSetting::DefaultRole("ANALYST".into()),
+            ],
+        }
+    );
+    assert!(matches!(
+        command("CREATE USER IF NOT EXISTS kato EXTERNAL_ID = (SUBJECT = 's', ISSUER = 'i')"),
+        Command::CreateUser {
+            mode: CreateMode::IfNotExists,
+            ..
+        }
+    ));
+    // ALTER USER の識別の属性と改名。
+    assert_eq!(
+        command(
+            "ALTER USER bob SET LOGIN_NAME = 'b' DISPLAY_NAME = 'Bob', EMAIL = 'b@example.com' COMMENT = 'x'"
+        ),
+        Command::AlterUser {
+            if_exists: false,
+            name: "BOB".into(),
+            change: UserChange::Set(vec![
+                UserSetting::LoginName("b".into()),
+                UserSetting::DisplayName("Bob".into()),
+                UserSetting::Email("b@example.com".into()),
+                UserSetting::Comment("x".into()),
+            ]),
+        }
+    );
+    assert_eq!(
+        command("ALTER USER bob UNSET LOGIN_NAME, DISPLAY_NAME, EMAIL, COMMENT, DISABLED"),
+        Command::AlterUser {
+            if_exists: false,
+            name: "BOB".into(),
+            change: UserChange::Unset(vec![
+                "LOGIN_NAME".into(),
+                "DISPLAY_NAME".into(),
+                "EMAIL".into(),
+                "COMMENT".into(),
+                "DISABLED".into(),
+            ]),
+        }
+    );
+    for (sql, object_type, if_exists) in [
+        ("ALTER USER bob RENAME TO carol", ObjectType::User, false),
+        (
+            "ALTER ROLE IF EXISTS bob RENAME TO carol",
+            ObjectType::Role,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::Rename {
+                object_type,
+                if_exists,
+                name: name(&["BOB"]),
+                new_name: name(&["CAROL"]),
+            },
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        err("ALTER ROLE r SET COMMENT = 'x'"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(err("ALTER USER bob RENAME TO a.b"), ErrorCode::SyntaxError);
+    // SHOW USERS・SHOW ROLES・DESCRIBE USER。
+    for (sql, kind) in [
+        ("SHOW USERS LIKE 'k%'", ShowKind::Users),
+        ("SHOW ROLES LIKE 'k%'", ShowKind::Roles),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::Show {
+                kind,
+                like: Some("k%".into()),
+                scope: ShowIn::Current,
+            },
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        command("DESCRIBE USER bob"),
+        Command::Describe {
+            object_type: ObjectType::User,
+            name: name(&["BOB"]),
+        }
+    );
+    for sql in [
+        "CREATE USER u EXTERNAL_ID = (ISSUER = 'i' SUBJECT = 's')",
+        "ALTER USER u RENAME TO v",
+        "ALTER ROLE r RENAME TO s",
+        "SHOW USERS",
+        "SHOW ROLES",
+        "DESCRIBE USER u",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
     }
 }

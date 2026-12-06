@@ -511,24 +511,48 @@ impl<'a> Parser<'a> {
             ObjectType::MaskingPolicy => self.create_policy(PolicyType::Masking, or_replace),
             ObjectType::RowAccessPolicy => self.create_policy(PolicyType::RowAccess, or_replace),
             ObjectType::User => {
-                if or_replace || self.peek_words(&["IF", "NOT", "EXISTS"]) {
-                    return Err(unsupported(
-                        "CREATE OR REPLACE USER and CREATE USER IF NOT EXISTS",
-                        "1A (plan 1A-02)",
-                    ));
-                }
+                let mode = self.create_mode(or_replace)?;
                 let name = self.simple_name()?;
                 let mut settings = Vec::new();
                 while !self.at_end() && !self.peek_word("FROM") {
                     let key = self.param_name()?;
                     self.expect_symbol("=")?;
-                    settings.push(self.user_setting(&key, true)?);
+                    if key.as_str() == "EXTERNAL_ID" {
+                        settings.push(self.external_id()?);
+                    } else {
+                        settings.push(self.user_setting(&key, true)?);
+                    }
                     self.eat_symbol(",");
                 }
                 if !self.eat_words(&["FROM", "REGISTRATION"]) {
-                    return Err(unsupported(
-                        "CREATE USER without FROM REGISTRATION",
-                        "1A (plan 1A-02)",
+                    // 外部IDを直接与える作成（値の分かっている人。仕様書 §4.1）。外部IDは必須。
+                    if !settings
+                        .iter()
+                        .any(|s| matches!(s, UserSetting::ExternalId { .. }))
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "CREATE USER needs EXTERNAL_ID = (ISSUER = '...' SUBJECT = '...') or FROM REGISTRATION '<registration ID>'.",
+                        ));
+                    }
+                    return Ok(Command::CreateUser {
+                        mode,
+                        name,
+                        settings,
+                    });
+                }
+                if mode != CreateMode::Create {
+                    return Err(syntax(
+                        "OR REPLACE and IF NOT EXISTS cannot be used with FROM REGISTRATION",
+                    ));
+                }
+                if settings
+                    .iter()
+                    .any(|s| matches!(s, UserSetting::ExternalId { .. }))
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "FROM REGISTRATION takes the external ID from the registration; do not give EXTERNAL_ID.",
                     ));
                 }
                 let registration = self.string()?;
@@ -974,6 +998,20 @@ impl<'a> Parser<'a> {
         };
         match kind {
             ObjectType::User => self.alter_user(),
+            ObjectType::Role => {
+                let if_exists = self.eat_words(&["IF", "EXISTS"]);
+                let name = self.simple_name()?;
+                if !self.eat_words(&["RENAME", "TO"]) {
+                    return Err(self.unexpected("RENAME TO"));
+                }
+                let new_name = self.simple_name()?;
+                Ok(Command::Rename {
+                    object_type: ObjectType::Role,
+                    if_exists,
+                    name: Name::simple(name),
+                    new_name: Name::simple(new_name),
+                })
+            }
             ObjectType::MaskingPolicy | ObjectType::RowAccessPolicy => {
                 let policy_type = if kind == ObjectType::MaskingPolicy {
                     PolicyType::Masking
@@ -1125,26 +1163,24 @@ impl<'a> Parser<'a> {
     fn alter_user(&mut self) -> Result<Command> {
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.simple_name()?;
-        let other = |what: &str| unsupported(&format!("ALTER USER ... {what}"), "1A (plan 1A-02)");
-        if self.peek_word("RENAME") {
-            return Err(other("RENAME TO"));
+        if self.eat_words(&["RENAME", "TO"]) {
+            let new_name = self.simple_name()?;
+            return Ok(Command::Rename {
+                object_type: ObjectType::User,
+                if_exists,
+                name: Name::simple(name),
+                new_name: Name::simple(new_name),
+            });
         }
         let change = if self.eat_word("SET") {
             let mut out = Vec::new();
             loop {
                 let key = self.param_name()?;
                 self.expect_symbol("=")?;
-                if matches!(
-                    key.as_str(),
-                    "LOGIN_NAME" | "DISPLAY_NAME" | "EMAIL" | "COMMENT"
-                ) {
-                    return Err(other(&key));
-                }
-                // 無効化と外部IDの付け替えは1A-01（管理者を0人にしない規則）で入れる。ほかの識別の属性は1A-02。
                 if key.as_str() == "EXTERNAL_ID" {
                     out.push(self.external_id()?);
                 } else {
-                    out.push(self.user_setting(&key, key.as_str() == "DISABLED")?);
+                    out.push(self.user_setting(&key, true)?);
                 }
                 self.eat_symbol(",");
                 if self.at_end() {
@@ -1160,19 +1196,6 @@ impl<'a> Parser<'a> {
                     "EXTERNAL_ID is required and cannot be unset (use SET EXTERNAL_ID to change it).",
                 ));
             }
-            if let Some(n) = names.iter().find(|n| {
-                matches!(
-                    n.as_str(),
-                    "LOGIN_NAME"
-                        | "DISPLAY_NAME"
-                        | "EMAIL"
-                        | "EXTERNAL_ID"
-                        | "DISABLED"
-                        | "COMMENT"
-                )
-            }) {
-                return Err(other(n));
-            }
             UserChange::Unset(names)
         } else {
             return Err(self.unexpected("SET or UNSET"));
@@ -1184,7 +1207,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `EXTERNAL_ID = ` の後の `(ISSUER = '...', SUBJECT = '...')`（順は問わない。どちらも必須で、空にできない）。
+    /// `EXTERNAL_ID = ` の後の `(ISSUER = '...' SUBJECT = '...')`（間の `,` は省ける。順は問わない。
+    /// どちらも必須で、空にできない）。
     fn external_id(&mut self) -> Result<UserSetting> {
         self.expect_symbol("(")?;
         let (mut issuer, mut subject) = (None, None);
@@ -1200,11 +1224,10 @@ impl<'a> Parser<'a> {
                 return Err(syntax(format!("{key} is given twice in EXTERNAL_ID")));
             }
             *slot = Some(self.string()?);
-            if self.eat_symbol(",") {
-                continue;
+            self.eat_symbol(",");
+            if self.eat_symbol(")") {
+                break;
             }
-            self.expect_symbol(")")?;
-            break;
         }
         match (issuer, subject) {
             (Some(issuer), Some(subject)) if !issuer.is_empty() && !subject.is_empty() => {
@@ -1217,8 +1240,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// ユーザーの属性の `=` の後の値。`identity` が真なら、名前・表示名・メールアドレス・コメント・無効化も受け付ける
-    /// （`CREATE USER ... FROM REGISTRATION`）。外部IDは登録待ちの記録から取るので、ここでは受け付けない。
+    /// ユーザーの属性の `=` の後の値。`identity` が真なら、名前・表示名・メールアドレス・コメント・無効化も受け付ける。
+    /// 外部IDは [`Parser::external_id`] で読む。
     fn user_setting(&mut self, key: &str, identity: bool) -> Result<UserSetting> {
         Ok(match key {
             "DEFAULT_ROLE" => UserSetting::DefaultRole(self.simple_name()?),
@@ -1252,14 +1275,6 @@ impl<'a> Parser<'a> {
             "EMAIL" if identity => UserSetting::Email(self.string()?),
             "COMMENT" if identity => UserSetting::Comment(self.string()?),
             "DISABLED" if identity => UserSetting::Disabled(self.boolean()?),
-            "EXTERNAL_ID" if identity => {
-                // `CREATE USER ... EXTERNAL_ID = (...)`（外部IDを直接入力する作成）は後の計画。
-                // `FROM REGISTRATION` では外部IDを登録待ちの記録から取るので、ここで与えることはない。
-                return Err(unsupported(
-                    "CREATE USER ... EXTERNAL_ID",
-                    "1A (plan 1A-02)",
-                ));
-            }
             "PASSWORD" | "RSA_PUBLIC_KEY" | "RSA_PUBLIC_KEY_2" => {
                 return Err(Error::new(
                     ErrorCode::FeatureNotSupported,
@@ -1583,7 +1598,11 @@ impl<'a> Parser<'a> {
                 target: ShowGrants::Future(container),
             });
         }
-        let kind = if self.eat_word("WAREHOUSES") {
+        let kind = if self.eat_word("USERS") {
+            ShowKind::Users
+        } else if self.eat_word("ROLES") {
+            ShowKind::Roles
+        } else if self.eat_word("WAREHOUSES") {
             ShowKind::Warehouses
         } else if self.eat_word("DATABASES") {
             ShowKind::Databases
@@ -1615,6 +1634,9 @@ impl<'a> Parser<'a> {
             None
         };
         let scope = if self.eat_word("IN") {
+            if matches!(kind, ShowKind::Users | ShowKind::Roles) {
+                return Err(self.unexpected("end of statement"));
+            }
             self.show_in(kind)?
         } else {
             ShowIn::Current
@@ -1670,8 +1692,8 @@ impl<'a> Parser<'a> {
             | ObjectType::Table
             | ObjectType::View
             | ObjectType::MaskingPolicy
-            | ObjectType::RowAccessPolicy => {}
-            ObjectType::User => return Err(unsupported("DESCRIBE USER", "1A")),
+            | ObjectType::RowAccessPolicy
+            | ObjectType::User => {}
             other => {
                 return Err(unsupported(
                     &format!("DESCRIBE {}", kind_keyword(other)),

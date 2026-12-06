@@ -270,6 +270,25 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     transcript.push(noSession);
     expect(noSession).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
 
+    // 利用者とロール（段階1Aの1A-02の1）: 外部IDを直接与える作成、SHOW USERS・DESCRIBE USER、改名、SHOW ROLES。
+    // 管理の権限のない利用者には、ほかの利用者は見えない（ない利用者と同じエラー）。
+    const ext = (subject: string) => `EXTERNAL_ID = (ISSUER = 'https://contract.example.test' SUBJECT = '${subject}-${RUN.toLowerCase()}')`;
+    expect((await admin("create user with external id", `CREATE USER u_${RUN} ${ext("u")} DISPLAY_NAME = 'U'`)).status).toBe(200);
+    expect(await admin("create user with a linked external id", `CREATE USER u2_${RUN} ${ext("u")}`)).toMatchObject({ code: "OBJECT_ALREADY_EXISTS" });
+    expect((await admin("show users", `SHOW USERS LIKE 'U_${RUN}'`)).rows).toHaveLength(1);
+    expect((await admin("describe user", `DESCRIBE USER u_${RUN}`)).status).toBe(200);
+    expect((await admin("rename user", `ALTER USER u_${RUN} RENAME TO v_${RUN}`)).status).toBe(200);
+    expect(await admin("describe renamed user", `DESCRIBE USER u_${RUN}`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect(await user("user describe other user", `DESCRIBE USER v_${RUN}`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect((await user("user show users", "SHOW USERS")).rows).toHaveLength(0);
+    expect((await user("user show roles", `SHOW ROLES LIKE 'R_${RUN}'`)).rows).toHaveLength(1);
+    expect((await admin("create role to rename", `CREATE ROLE rr_${RUN}`)).status).toBe(200);
+    expect((await admin("rename role", `ALTER ROLE rr_${RUN} RENAME TO rs_${RUN}`)).status).toBe(200);
+    expect((await admin("show renamed role", `SHOW ROLES LIKE 'RS_${RUN}'`)).rows).toHaveLength(1);
+    expect(await admin("rename system role", "ALTER ROLE SYSADMIN RENAME TO S")).toMatchObject({ code: "SYSTEM_OBJECT_PROTECTED" });
+    expect((await admin("drop renamed role", `DROP ROLE rs_${RUN}`)).status).toBe(200);
+    expect((await admin("drop renamed user", `DROP USER v_${RUN}`)).status).toBe(200);
+
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
     const op = uuid7();
