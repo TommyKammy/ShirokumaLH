@@ -56,6 +56,17 @@
 5. **`SHOW OPERATIONS`**: 本人の操作の状態（仕様書 §3.6.7）。
 6. **締めくくり**: 出口の条件を、マージ済みのテストと突き合わせて残りを埋める。最後の管理者の外部IDの付け替え（`ALTER USER ... SET EXTERNAL_ID`）の拒否と、付け替えた利用者のセッションの終了、付与されていないロールの `USE ROLE` の契約テスト。管理者の復旧は、いまは Account DO の記録とエッジのログ（`admin_recovered`）に残し、`ACCOUNT_USAGE` の監査ログには1A-06で載せる。
 
+### 1A-02の進め方
+
+1A-02も大きいので、次の順に分けてマージする。どれも両ターゲットの契約テストを足してからマージする。
+
+1. **利用者とロール**: `CREATE USER ... EXTERNAL_ID = (...)`（`OR REPLACE`・`IF NOT EXISTS`）、`ALTER USER` の残りの属性と `RENAME TO`、`DESCRIBE USER`・`SHOW USERS`、`ALTER ROLE ... RENAME TO`・`SHOW ROLES`。
+2. **ウェアハウス**: `ALTER WAREHOUSE` の `SET｜UNSET`・`SUSPEND｜RESUME`・`ABORT ALL QUERIES`・`RENAME TO`。
+3. **データベースとスキーマ**: `ALTER DATABASE`・`ALTER SCHEMA` の `RENAME TO｜SET｜UNSET` と管理アクセススキーマ（仕様書 §4.3の5）。
+4. **テーブルとビュー**: `ALTER TABLE` の改名と列の変更、`CREATE TABLE ... LIKE`、`ALTER VIEW`、`CREATE TABLE` の列のマスキングポリシー、ビューの列のコメント。`CREATE TABLE ... AS SELECT` はウェアハウスを使うので、1A-04のSQLの入口と合わせて入れる。
+5. **権限とポリシー**: `REVOKE ... ON ALL`、`SHOW FUTURE GRANTS` の残り、`SHOW POLICY REFERENCES`、`ALTER ... POLICY` の残りの形、`SHOW ... STARTS WITH｜LIMIT`。
+6. **判定の規則と結果の列**: 仕様書 §4.3の規則ごとの契約テストと、`SHOW`／`DESCRIBE` の結果の列をSnowflakeの主要な列にそろえる。仕様書 §9の「確認」欄を「可」にする。
+
 ## 共通のマージ条件（段階0に加えるもの）
 
 - **仕様書が先**: 文を実装したら、仕様書 §9の「確認」欄を「可」にする。仕様書にない文やパラメータは実装しない。

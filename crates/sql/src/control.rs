@@ -126,8 +126,36 @@ fn param_changes(change: &ParamChange) -> Result<Vec<(Param, Option<ParamValue>)
     }
 }
 
-/// `ALTER USER` の変更を、コアの変更にする。`UNSET DEFAULT_SECONDARY_ROLES` は既定値（`('ALL')`）に戻す。
-fn user_changes(change: &UserChange) -> Result<Vec<CoreUserChange>> {
+/// 作成の属性から、利用者の属性と、パラメータ・コメントを作る（外部IDを与えなければ空のまま）。
+fn new_user(name: &Ident, settings: &[UserSetting]) -> Result<(UserDetail, UserExtras)> {
+    let mut detail = UserDetail::new(name.as_str(), ExternalId::new("", ""));
+    let mut extra = UserExtras::default();
+    for change in user_changes(&UserChange::Set(settings.to_vec()), name.as_str())? {
+        match change {
+            CoreUserChange::LoginName(v) => detail.login_name = v,
+            CoreUserChange::DisplayName(v) => detail.display_name = v,
+            CoreUserChange::Email(v) => detail.email = v,
+            CoreUserChange::Disabled(v) => detail.disabled = v,
+            CoreUserChange::ExternalId(v) => detail.external_id = v,
+            CoreUserChange::DefaultRole(v) => detail.default_role = v,
+            CoreUserChange::DefaultSecondaryRoles(v) => detail.default_secondary_roles = v,
+            CoreUserChange::DefaultWarehouse(v) => detail.default_warehouse = v,
+            CoreUserChange::DefaultNamespace(v) => detail.default_namespace = v,
+            CoreUserChange::Comment(v) => extra.comment = v,
+            CoreUserChange::Param(p, Some(v)) => {
+                extra.params.insert(p, v);
+            }
+            CoreUserChange::Param(_, None) => {
+                return Err(Error::internal("unexpected user setting"));
+            }
+        }
+    }
+    Ok((detail, extra))
+}
+
+/// `ALTER USER` の変更を、コアの変更にする。`UNSET DEFAULT_SECONDARY_ROLES` は既定値（`('ALL')`）に、
+/// `UNSET LOGIN_NAME` は利用者の名前に、`UNSET DISABLED` は `FALSE` に戻す。
+fn user_changes(change: &UserChange, user: &str) -> Result<Vec<CoreUserChange>> {
     match change {
         UserChange::Set(items) => items
             .iter()
@@ -171,6 +199,11 @@ fn user_changes(change: &UserChange) -> Result<Vec<CoreUserChange>> {
                     "DEFAULT_SECONDARY_ROLES" => {
                         CoreUserChange::DefaultSecondaryRoles(DefaultSecondaryRoles::All)
                     }
+                    "LOGIN_NAME" => CoreUserChange::LoginName(user.to_string()),
+                    "DISPLAY_NAME" => CoreUserChange::DisplayName(None),
+                    "EMAIL" => CoreUserChange::Email(None),
+                    "COMMENT" => CoreUserChange::Comment(None),
+                    "DISABLED" => CoreUserChange::Disabled(false),
                     _ => CoreUserChange::Param(param(n)?, None),
                 })
             })
@@ -883,8 +916,9 @@ impl Control<'_> {
                 name,
                 change,
             } => {
-                let changes = user_changes(change)?;
-                match self.catalog.alter_user_all(&p, &ident(name)?, changes) {
+                let user = ident(name)?;
+                let changes = user_changes(change, user.as_str())?;
+                match self.catalog.alter_user_all(&p, &user, changes) {
                     Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
                     r => {
                         r?;
@@ -898,31 +932,9 @@ impl Control<'_> {
                 registration,
             } => {
                 let reg = registration_id(registration)?;
-                let mut detail = UserDetail::new(name.clone(), ExternalId::new("", ""));
-                let mut extra = UserExtras::default();
-                for change in user_changes(&UserChange::Set(settings.clone()))? {
-                    match change {
-                        CoreUserChange::LoginName(v) => detail.login_name = v,
-                        CoreUserChange::DisplayName(v) => detail.display_name = v,
-                        CoreUserChange::Email(v) => detail.email = v,
-                        CoreUserChange::Disabled(v) => detail.disabled = v,
-                        CoreUserChange::DefaultRole(v) => detail.default_role = v,
-                        CoreUserChange::DefaultSecondaryRoles(v) => {
-                            detail.default_secondary_roles = v;
-                        }
-                        CoreUserChange::DefaultWarehouse(v) => detail.default_warehouse = v,
-                        CoreUserChange::DefaultNamespace(v) => detail.default_namespace = v,
-                        CoreUserChange::Comment(v) => extra.comment = v,
-                        CoreUserChange::Param(p, Some(v)) => {
-                            extra.params.insert(p, v);
-                        }
-                        CoreUserChange::Param(_, None) | CoreUserChange::ExternalId(_) => {
-                            return Err(Error::internal("unexpected user setting"));
-                        }
-                    }
-                }
-                let id = self.ids.allocate();
                 let display = ident(name)?;
+                let (detail, extra) = new_user(&display, settings)?;
+                let id = self.ids.allocate();
                 self.catalog.create_user_from_registration(
                     &p,
                     id,
@@ -936,6 +948,46 @@ impl Control<'_> {
                     "User {} successfully created.",
                     display.as_str()
                 )))
+            }
+            Command::CreateUser {
+                mode,
+                name,
+                settings,
+            } => {
+                let display = ident(name)?;
+                let (detail, extra) = new_user(&display, settings)?;
+                if detail.external_id.issuer.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "CREATE USER needs EXTERNAL_ID.",
+                    ));
+                }
+                let mut new = NewObject::new(
+                    ObjectKind::User,
+                    ObjectName::simple(display),
+                    Detail::User(detail),
+                )
+                .mode(names::create_mode(*mode));
+                new.params = extra.params;
+                new.comment = extra.comment;
+                self.create_simple(&p, ctx, new)
+            }
+            Command::Rename {
+                object_type,
+                if_exists,
+                name,
+                new_name,
+            } => {
+                let kind = object_kind(*object_type);
+                let old = object_name(name)?;
+                let new = object_name(new_name)?;
+                match self.catalog.rename(&p, ctx, kind, &old, &new, *if_exists)? {
+                    None => done(ResultSet::status(format!(
+                        "{} does not exist, statement succeeded.",
+                        old.name().as_str()
+                    ))),
+                    Some(_) => done(ResultSet::status("Statement executed successfully.")),
+                }
             }
             Command::ShowRegistrations => {
                 let mut regs = self.catalog.show_registrations(&p, self.now)?;
@@ -1510,6 +1562,137 @@ impl Control<'_> {
     ) -> Result<ResultSet> {
         let keep = |o: &Object| pattern.is_none_or(|pat| like(pat, o.name.as_str()));
         match kind {
+            ShowKind::Users => {
+                // `OWNERSHIP` または `MONITOR` のある利用者だけ（仕様書 §9.2）。外部IDは DESCRIBE USER で見る。
+                let mut r = ResultSet::new(&[
+                    ("name", ColumnType::Text),
+                    ("created_on", ColumnType::Timestamp),
+                    ("login_name", ColumnType::Text),
+                    ("display_name", ColumnType::Text),
+                    ("email", ColumnType::Text),
+                    ("comment", ColumnType::Text),
+                    ("disabled", ColumnType::Bool),
+                    ("default_warehouse", ColumnType::Text),
+                    ("default_namespace", ColumnType::Text),
+                    ("default_role", ColumnType::Text),
+                    ("default_secondary_roles", ColumnType::Text),
+                    ("owner", ColumnType::Text),
+                ]);
+                for o in self.visible(p, ObjectKind::User, None)? {
+                    let Detail::User(d) = &o.detail else {
+                        continue;
+                    };
+                    if !keep(&o) {
+                        continue;
+                    }
+                    r.push(vec![
+                        Value::Text(o.name.as_str().into()),
+                        ts(o.created_at),
+                        Value::Text(d.login_name.clone()),
+                        d.display_name.clone().into(),
+                        d.email.clone().into(),
+                        o.comment.clone().into(),
+                        Value::Bool(d.disabled),
+                        d.default_warehouse
+                            .as_ref()
+                            .map(|w| w.as_str().to_string())
+                            .into(),
+                        d.default_namespace.as_ref().map(|n| n.to_sql()).into(),
+                        d.default_role
+                            .as_ref()
+                            .map(|n| n.as_str().to_string())
+                            .into(),
+                        Value::Text(secondary_roles_text(&d.default_secondary_roles)),
+                        self.owner_name(&o),
+                    ]);
+                }
+                Ok(r)
+            }
+            ShowKind::Roles => {
+                // 使えるロールと、権限のあるロール。`MANAGE GRANTS` を持てば、すべてのロール（付与の対象として
+                // 名前を特定できる範囲と同じ。仕様書 §4.1）。SYSADMINの下に付いていないロールは
+                // `in_sysadmin_hierarchy` が `N`（システムロールは空）。
+                let rs = self.catalog.role_set(p)?;
+                let roles: Vec<Object> = if self
+                    .catalog
+                    .has_account_privilege(&rs, Privilege::ManageGrants)
+                {
+                    let mut v: Vec<Object> = self
+                        .catalog
+                        .objects()
+                        .filter(|o| o.kind == ObjectKind::Role && self.catalog.is_live(o.id))
+                        .cloned()
+                        .collect();
+                    v.sort_by(|a, b| a.name.cmp(&b.name));
+                    v
+                } else {
+                    // 今のセッションで有効でなくても、付与されていて USE ROLE できるロールは出す。
+                    let mut ids: BTreeSet<ObjectId> = self
+                        .visible(p, ObjectKind::Role, None)?
+                        .into_iter()
+                        .map(|o| o.id)
+                        .collect();
+                    ids.extend(self.catalog.available_roles(self.session.user));
+                    let mut v: Vec<Object> = ids
+                        .into_iter()
+                        .filter(|id| self.catalog.is_live(*id))
+                        .filter_map(|id| self.catalog.object(id).cloned())
+                        .collect();
+                    v.sort_by(|a, b| a.name.cmp(&b.name));
+                    v
+                };
+                let system = *self.catalog.system_roles();
+                let under = self.catalog.role_closure([system.sysadmin]);
+                let edges: Vec<_> = self.catalog.role_grants().collect();
+                let default_role = self
+                    .catalog
+                    .user_detail(self.session.user)
+                    .and_then(|d| d.default_role.clone());
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("name", ColumnType::Text),
+                    ("is_default", ColumnType::Text),
+                    ("is_current", ColumnType::Text),
+                    ("is_inherited", ColumnType::Text),
+                    ("assigned_to_users", ColumnType::Int),
+                    ("granted_to_roles", ColumnType::Int),
+                    ("granted_roles", ColumnType::Int),
+                    ("owner", ColumnType::Text),
+                    ("comment", ColumnType::Text),
+                    ("in_sysadmin_hierarchy", ColumnType::Text),
+                ]);
+                for o in roles {
+                    if !keep(&o) {
+                        continue;
+                    }
+                    let count = |f: &dyn Fn(&(Grantee, ObjectId, ObjectId)) -> bool| {
+                        edges.iter().filter(|e| f(e)).count() as i64
+                    };
+                    let users =
+                        count(&|(g, role, _)| *role == o.id && matches!(g, Grantee::User(_)));
+                    let to_roles =
+                        count(&|(g, role, _)| *role == o.id && matches!(g, Grantee::Role(_)));
+                    let granted = count(&|(g, _, _)| *g == Grantee::Role(o.id));
+                    r.push(vec![
+                        ts(o.created_at),
+                        Value::Text(o.name.as_str().into()),
+                        yn(default_role.as_ref() == Some(&o.name)),
+                        yn(self.session.primary_role == o.id),
+                        yn(rs.contains(o.id) && self.session.primary_role != o.id),
+                        Value::Int(users),
+                        Value::Int(to_roles),
+                        Value::Int(granted),
+                        self.owner_name(&o),
+                        o.comment.clone().into(),
+                        if system.all().contains(&o.id) {
+                            Value::Null
+                        } else {
+                            yn(under.contains(&o.id))
+                        },
+                    ]);
+                }
+                Ok(r)
+            }
             ShowKind::Warehouses => {
                 let mut r = ResultSet::new(&[
                     ("name", ColumnType::Text),
@@ -1832,6 +2015,104 @@ impl Control<'_> {
                 ]);
                 Ok(r)
             }
+            Detail::User(d) => {
+                let mut r = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("value", ColumnType::Text),
+                    ("default", ColumnType::Text),
+                    ("description", ColumnType::Text),
+                ]);
+                let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+                let rows: Vec<(&str, Value, Value, &str)> = vec![
+                    (
+                        "NAME",
+                        Value::Text(o.name.as_str().into()),
+                        Value::Null,
+                        "Name",
+                    ),
+                    (
+                        "LOGIN_NAME",
+                        Value::Text(d.login_name.clone()),
+                        Value::Text(o.name.as_str().into()),
+                        "Login name of the user",
+                    ),
+                    (
+                        "DISPLAY_NAME",
+                        text(d.display_name.clone()),
+                        Value::Null,
+                        "Display name of the user",
+                    ),
+                    (
+                        "EMAIL",
+                        text(d.email.clone()),
+                        Value::Null,
+                        "Email address of the user",
+                    ),
+                    (
+                        "COMMENT",
+                        text(o.comment.clone()),
+                        Value::Null,
+                        "User comment",
+                    ),
+                    (
+                        "DISABLED",
+                        Value::Text(if d.disabled { "true" } else { "false" }.into()),
+                        Value::Text("false".into()),
+                        "Whether the user is disabled",
+                    ),
+                    (
+                        "EXTERNAL_ID_ISSUER",
+                        Value::Text(d.external_id.issuer.clone()),
+                        Value::Null,
+                        "Issuer (iss) of the linked external ID",
+                    ),
+                    (
+                        "EXTERNAL_ID_SUBJECT",
+                        Value::Text(d.external_id.subject.clone()),
+                        Value::Null,
+                        "Subject (sub) of the linked external ID",
+                    ),
+                    (
+                        "DEFAULT_WAREHOUSE",
+                        text(d.default_warehouse.as_ref().map(|w| w.as_str().to_string())),
+                        Value::Null,
+                        "Default warehouse for the user",
+                    ),
+                    (
+                        "DEFAULT_NAMESPACE",
+                        text(d.default_namespace.as_ref().map(|n| n.to_sql())),
+                        Value::Null,
+                        "Default database and schema for the user",
+                    ),
+                    (
+                        "DEFAULT_ROLE",
+                        text(d.default_role.as_ref().map(|r| r.as_str().to_string())),
+                        Value::Null,
+                        "Primary default role for the user",
+                    ),
+                    (
+                        "DEFAULT_SECONDARY_ROLES",
+                        Value::Text(secondary_roles_text(&d.default_secondary_roles)),
+                        Value::Text("[\"ALL\"]".into()),
+                        "Secondary default roles for the user",
+                    ),
+                    (
+                        "OWNER",
+                        self.owner_name(&o),
+                        Value::Null,
+                        "Role that owns the user",
+                    ),
+                ];
+                for (property, value, default, description) in rows {
+                    r.push(vec![
+                        Value::Text(property.into()),
+                        value,
+                        default,
+                        Value::Text(description.into()),
+                    ]);
+                }
+                Ok(r)
+            }
             _ => {
                 let mut r = ResultSet::new(&[
                     ("created_on", ColumnType::Timestamp),
@@ -1935,6 +2216,14 @@ fn no_schema() -> Error {
         ErrorCode::NoCurrentSchema,
         "Cannot perform operation. This session does not have a current schema.",
     )
+}
+
+/// `DEFAULT_SECONDARY_ROLES` の表示（Snowflakeと同じく `["ALL"]` か `[]`）。
+fn secondary_roles_text(v: &DefaultSecondaryRoles) -> String {
+    match v {
+        DefaultSecondaryRoles::All => "[\"ALL\"]".into(),
+        DefaultSecondaryRoles::None => "[]".into(),
+    }
 }
 
 fn yn(b: bool) -> Value {
