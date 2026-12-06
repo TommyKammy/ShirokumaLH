@@ -25,7 +25,9 @@ mod users;
 
 pub use authz::{Principal, RoleSet};
 pub use dcl::{CurrentGrants, FutureScope, GrantInfo, GranteeName, PrivilegeSet, TargetName};
-pub use ddl::{CloneSpec, CreateMode, CreateOutcome, DropOutcome, NewObject, PublishOutcome};
+pub use ddl::{
+    CloneSpec, CreateMode, CreateOutcome, DropOutcome, NewObject, PublishOutcome, WarehouseChange,
+};
 pub use policy::{PolicyReference, ReferenceReason};
 pub use users::{
     BootstrapConfig, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, LoginRejection, Registration,

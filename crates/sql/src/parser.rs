@@ -7,7 +7,8 @@
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnDef, Command, Container, CreateMode, CurrentGrants, GrantOn, Grantee, Name,
     ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges,
-    SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting, WarehouseOptions,
+    SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange,
+    WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -1035,6 +1036,7 @@ impl<'a> Parser<'a> {
                     body,
                 })
             }
+            ObjectType::Warehouse => self.alter_warehouse(),
             ObjectType::Table | ObjectType::View => {
                 let target = self.name()?;
                 if self.eat_word("ADD") {
@@ -1238,6 +1240,79 @@ impl<'a> Parser<'a> {
                 "EXTERNAL_ID needs both ISSUER and SUBJECT, and neither can be empty.",
             )),
         }
+    }
+
+    /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ... | RENAME TO ... | SUSPEND | RESUME [IF SUSPENDED]
+    /// | ABORT ALL QUERIES`。起動・停止・中断は実体の状態遷移と合わせて計画1A-03で入れる。
+    fn alter_warehouse(&mut self) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.simple_name()?;
+        let later =
+            |what: &str| unsupported(&format!("ALTER WAREHOUSE ... {what}"), "1A (plan 1A-03)");
+        if self.eat_words(&["RENAME", "TO"]) {
+            let new_name = self.simple_name()?;
+            return Ok(Command::Rename {
+                object_type: ObjectType::Warehouse,
+                if_exists,
+                name: Name::simple(name),
+                new_name: Name::simple(new_name),
+            });
+        }
+        if self.eat_word("SUSPEND") {
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Err(later("SUSPEND"));
+        }
+        if self.eat_word("RESUME") {
+            self.eat_words(&["IF", "SUSPENDED"]);
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Err(later("RESUME"));
+        }
+        if self.eat_words(&["ABORT", "ALL", "QUERIES"]) {
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Err(later("ABORT ALL QUERIES"));
+        }
+        let change = if self.eat_word("SET") {
+            let mut options = WarehouseOptions::default();
+            let mut params = Vec::new();
+            loop {
+                let o = self.warehouse_options()?;
+                options.size = o.size.or(options.size);
+                options.auto_suspend = o.auto_suspend.or(options.auto_suspend);
+                options.auto_resume = o.auto_resume.or(options.auto_resume);
+                options.initially_suspended = o.initially_suspended.or(options.initially_suspended);
+                options.max_concurrency_level =
+                    o.max_concurrency_level.or(options.max_concurrency_level);
+                options.comment = o.comment.or(options.comment);
+                self.eat_symbol(",");
+                if self.at_end() {
+                    break;
+                }
+                let key = self.param_name()?;
+                self.expect_symbol("=")?;
+                params.push((key, self.param_literal()?));
+            }
+            if options == WarehouseOptions::default() && params.is_empty() {
+                return Err(self.unexpected("warehouse property"));
+            }
+            WarehouseChange::Set { options, params }
+        } else if self.eat_word("UNSET") {
+            WarehouseChange::Unset(self.unset_names()?)
+        } else {
+            return Err(
+                self.unexpected("SET, UNSET, RENAME TO, SUSPEND, RESUME or ABORT ALL QUERIES")
+            );
+        };
+        Ok(Command::AlterWarehouse {
+            if_exists,
+            name,
+            change,
+        })
     }
 
     /// ユーザーの属性の `=` の後の値。`identity` が真なら、名前・表示名・メールアドレス・コメント・無効化も受け付ける。

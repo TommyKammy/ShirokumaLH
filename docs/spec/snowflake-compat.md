@@ -654,10 +654,10 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] WAREHOUSE [IF NOT EXISTS] w [WITH 属性]` | 0 | 制御 | `CREATE WAREHOUSE` | 手書き | 可 |
-| `ALTER WAREHOUSE w SET｜UNSET 属性` | 1A | 制御 | `MODIFY` | 手書き | 未確認 |
-| `ALTER WAREHOUSE w SUSPEND｜RESUME [IF SUSPENDED]` | 1A | 制御 | `OPERATE` | 手書き | 未確認 |
-| `ALTER WAREHOUSE w ABORT ALL QUERIES` | 1A | 制御 | `OPERATE` | 手書き | 未確認 |
-| `ALTER WAREHOUSE w RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER WAREHOUSE w SET｜UNSET 属性` | 1A | 制御 | `MODIFY` | 手書き | 可 |
+| `ALTER WAREHOUSE w SUSPEND｜RESUME [IF SUSPENDED]` | 1A | 制御 | `OPERATE` | 手書き | 可（パースのみ。実行は1A-03まで `FEATURE_NOT_SUPPORTED`） |
+| `ALTER WAREHOUSE w ABORT ALL QUERIES` | 1A | 制御 | `OPERATE` | 手書き | 可（パースのみ。実行は1A-03まで `FEATURE_NOT_SUPPORTED`） |
+| `ALTER WAREHOUSE w RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `DROP WAREHOUSE [IF EXISTS] w` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `SHOW WAREHOUSES [LIKE]`、`DESCRIBE WAREHOUSE w` | 0 | 制御 | いずれかの権限 | 手書き | 可 |
 

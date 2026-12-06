@@ -289,6 +289,21 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("drop renamed role", `DROP ROLE rs_${RUN}`)).status).toBe(200);
     expect((await admin("drop renamed user", `DROP USER v_${RUN}`)).status).toBe(200);
 
+    // ウェアハウスの属性と改名（段階1Aの1A-02の2）。属性の変更は MODIFY、改名は OWNERSHIP。起動・停止・中断は1A-03。
+    expect((await admin("alter warehouse set", `ALTER WAREHOUSE wh_${RUN} SET AUTO_SUSPEND = 120 COMMENT = 'contract'`)).status).toBe(200);
+    const warehouses = await admin("show altered warehouse", `SHOW WAREHOUSES LIKE 'WH_${RUN}'`);
+    expect(warehouses.rows?.map((r) => [r[4], r[10]])).toEqual([[120, "contract"]]);
+    expect(await admin("alter warehouse size not available", `ALTER WAREHOUSE wh_${RUN} SET WAREHOUSE_SIZE = LARGE`)).toMatchObject({
+      code: "WAREHOUSE_SIZE_NOT_AVAILABLE",
+    });
+    expect(await user("user alter warehouse", `ALTER WAREHOUSE wh_${RUN} SET COMMENT = 'x'`)).toMatchObject({ status: 403, code: "INSUFFICIENT_PRIVILEGES" });
+    expect(await admin("suspend warehouse", `ALTER WAREHOUSE wh_${RUN} SUSPEND`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect((await admin("alter warehouse unset", `ALTER WAREHOUSE wh_${RUN} UNSET AUTO_SUSPEND, COMMENT`)).status).toBe(200);
+    expect((await admin("create warehouse to rename", `CREATE WAREHOUSE ww_${RUN} INITIALLY_SUSPENDED = TRUE`)).status).toBe(200);
+    expect((await admin("rename warehouse", `ALTER WAREHOUSE ww_${RUN} RENAME TO wx_${RUN}`)).status).toBe(200);
+    expect((await admin("show renamed warehouse", `SHOW WAREHOUSES LIKE 'WX_${RUN}'`)).rows).toHaveLength(1);
+    expect((await admin("drop renamed warehouse", `DROP WAREHOUSE wx_${RUN}`)).status).toBe(200);
+
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
     const op = uuid7();

@@ -921,3 +921,68 @@ fn user_and_role_statements() {
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
 }
+
+#[test]
+fn alter_warehouse_statements() {
+    assert_eq!(
+        command(
+            "ALTER WAREHOUSE IF EXISTS wh SET WAREHOUSE_SIZE = SMALL AUTO_SUSPEND = 120, \
+             STATEMENT_TIMEOUT_IN_SECONDS = 30 COMMENT = 'c' MAX_CONCURRENCY_LEVEL = 4"
+        ),
+        Command::AlterWarehouse {
+            if_exists: true,
+            name: "WH".into(),
+            change: WarehouseChange::Set {
+                options: WarehouseOptions {
+                    size: Some("SMALL".into()),
+                    auto_suspend: Some(Some(120)),
+                    max_concurrency_level: Some(4),
+                    comment: Some("c".into()),
+                    ..WarehouseOptions::default()
+                },
+                params: vec![("STATEMENT_TIMEOUT_IN_SECONDS".into(), ParamLiteral::Int(30))],
+            },
+        }
+    );
+    assert_eq!(
+        command("ALTER WAREHOUSE wh UNSET AUTO_SUSPEND, COMMENT, STATEMENT_TIMEOUT_IN_SECONDS"),
+        Command::AlterWarehouse {
+            if_exists: false,
+            name: "WH".into(),
+            change: WarehouseChange::Unset(vec![
+                "AUTO_SUSPEND".into(),
+                "COMMENT".into(),
+                "STATEMENT_TIMEOUT_IN_SECONDS".into(),
+            ]),
+        }
+    );
+    assert_eq!(
+        command("ALTER WAREHOUSE wh RENAME TO wh2"),
+        Command::Rename {
+            object_type: ObjectType::Warehouse,
+            if_exists: false,
+            name: name(&["WH"]),
+            new_name: name(&["WH2"]),
+        }
+    );
+    // 起動・停止・中断は、実体の状態遷移と合わせて計画1A-03で入れる。
+    for sql in [
+        "ALTER WAREHOUSE wh SUSPEND",
+        "ALTER WAREHOUSE wh RESUME",
+        "ALTER WAREHOUSE wh RESUME IF SUSPENDED",
+        "ALTER WAREHOUSE wh ABORT ALL QUERIES",
+    ] {
+        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+    }
+    for sql in [
+        "ALTER WAREHOUSE wh SET",
+        "ALTER WAREHOUSE wh SUSPEND NOW",
+        "ALTER WAREHOUSE wh",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+    assert_eq!(
+        route("ALTER WAREHOUSE wh SET AUTO_RESUME = FALSE"),
+        Route::Control
+    );
+}

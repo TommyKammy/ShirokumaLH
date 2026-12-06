@@ -29,6 +29,18 @@ pub enum CreateMode {
     IfNotExists,
 }
 
+/// `ALTER WAREHOUSE ... SET | UNSET` の1つの変更（`UNSET` は既定値を入れる）。
+#[derive(Clone, PartialEq, Debug)]
+pub enum WarehouseChange {
+    Size(crate::warehouse::WarehouseSize),
+    AutoSuspend(Option<u32>),
+    AutoResume(bool),
+    InitiallySuspended(bool),
+    MaxConcurrencyLevel(u32),
+    Comment(Option<String>),
+    Param(Param, Option<ParamValue>),
+}
+
 /// 作るオブジェクト。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NewObject {
@@ -1294,6 +1306,58 @@ impl Catalog {
             Detail::Warehouse(w) => Ok(w),
             _ => Err(Error::internal("not a warehouse")),
         }
+    }
+
+    /// `ALTER WAREHOUSE w SET | UNSET ...`（仕様書 §6.1、§9.4）。`MODIFY` が要る。1つでも失敗したら何も変えない。
+    /// サイズの変更は状態機械（[`crate::warehouse::WarehouseEvent::Resize`]）を通す。
+    pub fn alter_warehouse(
+        &mut self,
+        p: &Principal,
+        name: &Ident,
+        changes: Vec<WarehouseChange>,
+    ) -> Result<()> {
+        use crate::warehouse::WarehouseEvent;
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let id = c.resolve_visible(
+                rs.all(),
+                ObjectKind::Warehouse,
+                NameContext::default(),
+                &ObjectName::simple(name.clone()),
+            )?;
+            c.check_privilege_with(&rs, id, Privilege::Modify)?;
+            for change in changes {
+                match change {
+                    WarehouseChange::Size(size) => {
+                        c.warehouse_mut(id)?.apply(WarehouseEvent::Resize(size))?;
+                    }
+                    WarehouseChange::AutoSuspend(v) => c.warehouse_mut(id)?.set_auto_suspend(v)?,
+                    WarehouseChange::AutoResume(v) => c.warehouse_mut(id)?.auto_resume = v,
+                    WarehouseChange::InitiallySuspended(v) => {
+                        c.warehouse_mut(id)?.initially_suspended = v;
+                    }
+                    WarehouseChange::MaxConcurrencyLevel(n) => {
+                        if n == 0 {
+                            return Err(Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "MAX_CONCURRENCY_LEVEL must be at least 1.",
+                            ));
+                        }
+                        c.warehouse_mut(id)?.max_concurrency_level = n;
+                    }
+                    WarehouseChange::Comment(v) => c.object_mut(id)?.comment = v,
+                    WarehouseChange::Param(param, Some(v)) => {
+                        param.validate(ParamLevel::Warehouse, &v)?;
+                        c.object_mut(id)?.params.insert(param, v);
+                    }
+                    WarehouseChange::Param(param, None) => {
+                        c.object_mut(id)?.params.remove(&param);
+                    }
+                }
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
     }
 
     /// `ALTER WAREHOUSE w SUSPEND | RESUME [IF SUSPENDED] | SET WAREHOUSE_SIZE = ...`（仕様書 §6.3、§9.4）。
