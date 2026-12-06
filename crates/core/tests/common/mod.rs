@@ -59,6 +59,7 @@ pub fn cols(names: &[&str]) -> Vec<Column> {
             name: n(c),
             logical_type: "VARCHAR".into(),
             nullable: true,
+            comment: None,
         })
         .collect()
 }

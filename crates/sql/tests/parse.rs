@@ -220,6 +220,7 @@ fn create_view_and_policies() {
             secure: true,
             name: name(&["V"]),
             columns: vec!["A".into(), "B".into()],
+            column_comments: vec![None, None],
             query: "SELECT id, amount FROM t WHERE id > 1".into(),
             comment: Some("x".into()),
         }
@@ -320,7 +321,7 @@ fn alter_table_policies() {
         }
     );
     assert_eq!(
-        err("ALTER TABLE t RENAME TO u"),
+        err("ALTER TABLE t ADD COLUMN c INT"),
         ErrorCode::FeatureNotSupported
     );
 }
@@ -1069,4 +1070,125 @@ fn alter_database_and_schema_statements() {
         route("ALTER SCHEMA raw ENABLE MANAGED ACCESS"),
         Route::Control
     );
+}
+
+#[test]
+fn alter_table_and_view_catalog_statements() {
+    assert_eq!(
+        command("ALTER TABLE IF EXISTS sales.raw.orders RENAME TO orders2"),
+        Command::Rename {
+            object_type: ObjectType::Table,
+            if_exists: true,
+            name: name(&["SALES", "RAW", "ORDERS"]),
+            new_name: name(&["SALES", "RAW", "ORDERS2"]),
+        }
+    );
+    // 新しい名前のスキーマは使い、データベースだけを元の名前から補う。
+    assert_eq!(
+        command("ALTER TABLE sales.raw.orders RENAME TO mart.orders"),
+        Command::Rename {
+            object_type: ObjectType::Table,
+            if_exists: false,
+            name: name(&["SALES", "RAW", "ORDERS"]),
+            new_name: name(&["SALES", "MART", "ORDERS"]),
+        }
+    );
+    assert_eq!(
+        command("ALTER VIEW v RENAME TO w"),
+        Command::Rename {
+            object_type: ObjectType::View,
+            if_exists: false,
+            name: name(&["V"]),
+            new_name: name(&["W"]),
+        }
+    );
+    for (sql, change) in [
+        (
+            "ALTER VIEW IF EXISTS v SET SECURE",
+            RelationChange::Secure(true),
+        ),
+        (
+            "ALTER VIEW IF EXISTS v UNSET SECURE",
+            RelationChange::Secure(false),
+        ),
+        (
+            "ALTER VIEW IF EXISTS v SET COMMENT = 'c'",
+            RelationChange::Comment(Some("c".into())),
+        ),
+        (
+            "ALTER VIEW IF EXISTS v UNSET COMMENT",
+            RelationChange::Comment(None),
+        ),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::AlterRelation {
+                object_type: ObjectType::View,
+                if_exists: true,
+                name: name(&["V"]),
+                change,
+            },
+            "{sql}"
+        );
+    }
+    for (sql, comment) in [
+        (
+            "ALTER TABLE t ALTER COLUMN c COMMENT 'x'",
+            Some("x".to_string()),
+        ),
+        ("ALTER TABLE t MODIFY c UNSET COMMENT", None),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::AlterRelation {
+                object_type: ObjectType::Table,
+                if_exists: false,
+                name: name(&["T"]),
+                change: RelationChange::ColumnComment {
+                    column: "C".into(),
+                    comment,
+                },
+            },
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        command("CREATE OR REPLACE TABLE t2 LIKE sales.raw.orders"),
+        Command::CreateTableLike {
+            mode: CreateMode::OrReplace,
+            name: name(&["T2"]),
+            source: name(&["SALES", "RAW", "ORDERS"]),
+        }
+    );
+    assert_eq!(
+        command("CREATE VIEW v (a COMMENT 'first', b) AS SELECT 1, 2"),
+        Command::CreateView {
+            mode: CreateMode::Create,
+            secure: false,
+            name: name(&["V"]),
+            columns: vec!["A".into(), "B".into()],
+            column_comments: vec![Some("first".into()), None],
+            query: "SELECT 1, 2".into(),
+            comment: None,
+        }
+    );
+    // 列の構造の変更はIcebergのメタデータのコミットと合わせて入れる。
+    for sql in [
+        "ALTER TABLE t DROP COLUMN c",
+        "ALTER TABLE t RENAME COLUMN c TO d",
+        "ALTER TABLE t ALTER COLUMN c SET DATA TYPE NUMBER(20,0)",
+        "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
+        "CREATE TABLE t2 LIKE t COPY GRANTS",
+        "ALTER VIEW v SET CHANGE_TRACKING = TRUE",
+    ] {
+        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+    }
+    for sql in [
+        "ALTER TABLE IF EXISTS t SET SECURE",
+        "ALTER TABLE IF EXISTS t ALTER COLUMN c COMMENT 'x'",
+        "ALTER VIEW v RENAME TO",
+        "CREATE TABLE t2 LIKE",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
 }

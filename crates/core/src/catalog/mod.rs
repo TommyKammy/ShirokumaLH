@@ -27,7 +27,7 @@ pub use authz::{Principal, RoleSet};
 pub use dcl::{CurrentGrants, FutureScope, GrantInfo, GranteeName, PrivilegeSet, TargetName};
 pub use ddl::{
     CloneSpec, ContainerChange, CreateMode, CreateOutcome, DropOutcome, NewObject, PublishOutcome,
-    WarehouseChange,
+    RelationChange, WarehouseChange,
 };
 pub use policy::{PolicyReference, ReferenceReason};
 pub use users::{
@@ -121,6 +121,7 @@ pub struct Column {
     /// 論理型（仕様書 §10.1）。型の解釈は計画03・11で入れる。
     pub logical_type: String,
     pub nullable: bool,
+    pub comment: Option<String>,
 }
 
 /// ポリシーの定義。本体の式はコアでは解釈しない（段階0の計画02）。

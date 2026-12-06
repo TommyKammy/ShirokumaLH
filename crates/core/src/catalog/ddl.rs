@@ -38,6 +38,15 @@ pub enum ContainerChange {
     ManagedAccess(bool),
 }
 
+/// `ALTER TABLE | VIEW` のカタログだけの変更（Icebergのメタデータを変えない）の1つ。
+#[derive(Clone, PartialEq, Debug)]
+pub enum RelationChange {
+    Comment(Option<String>),
+    /// ビューだけ。
+    Secure(bool),
+    ColumnComment(Ident, Option<String>),
+}
+
 /// `ALTER WAREHOUSE ... SET | UNSET` の1つの変更（`UNSET` は既定値を入れる）。
 #[derive(Clone, PartialEq, Debug)]
 pub enum WarehouseChange {
@@ -1100,6 +1109,14 @@ impl Catalog {
                     ));
                 }
                 let target = new_parent.ok_or_else(|| Error::internal("missing parent"))?;
+                // テーブルのIcebergの名前空間はデータベースごとなので、別のデータベースへは移せない。
+                let database_of = |s: Option<ObjectId>| s.and_then(|s| c.objects.get(&s)?.parent);
+                if kind == ObjectKind::Table && database_of(old_parent) != database_of(new_parent) {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "A table cannot be moved to another database.",
+                    ));
+                }
                 if !c.is_visible(roles, target)
                     || !c.parents_usable(roles, target)
                     || !c.holds(roles, GrantTarget::Object(target), Privilege::Usage)
@@ -1315,6 +1332,55 @@ impl Catalog {
             Detail::Warehouse(w) => Ok(w),
             _ => Err(Error::internal("not a warehouse")),
         }
+    }
+
+    /// `ALTER TABLE | VIEW` のカタログだけの変更（仕様書 §9.6）。`OWNERSHIP` が要る。1つでも失敗したら何も変えない。
+    pub fn alter_relation(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        changes: Vec<RelationChange>,
+    ) -> Result<()> {
+        if !matches!(kind, ObjectKind::Table | ObjectKind::View) {
+            return Err(Error::internal("not a table or view"));
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let id = c.resolve_visible(rs.all(), kind, ctx, name)?;
+            c.check_privilege_with(&rs, id, Privilege::Ownership)?;
+            for change in changes {
+                let o = c.object_mut(id)?;
+                match (change, &mut o.detail) {
+                    (RelationChange::Comment(v), _) => o.comment = v,
+                    (RelationChange::Secure(on), Detail::View { secure, .. }) => *secure = on,
+                    (RelationChange::Secure(_), _) => {
+                        return Err(Error::new(
+                            ErrorCode::SyntaxError,
+                            "SECURE applies only to views.",
+                        ));
+                    }
+                    (RelationChange::ColumnComment(column, v), detail) => {
+                        let col = match detail {
+                            Detail::Table { columns } | Detail::View { columns, .. } => {
+                                columns.iter_mut().find(|c| c.name == column)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::ObjectNotFound,
+                                format!("Column '{}' does not exist.", column.to_sql()),
+                            )
+                        })?;
+                        col.comment = v;
+                    }
+                }
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
     }
 
     /// `ALTER DATABASE | SCHEMA ... SET | UNSET | { ENABLE | DISABLE } MANAGED ACCESS`（仕様書 §9.5）。

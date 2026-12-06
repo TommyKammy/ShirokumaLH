@@ -2001,3 +2001,110 @@ fn alter_database_and_schema() {
     fx.rows("ALTER DATABASE IF EXISTS sales RENAME TO sales3");
     fx.rows("ALTER SCHEMA IF EXISTS sales2.raw RENAME TO sales2.raw2");
 }
+
+#[test]
+fn alter_table_and_view_in_the_catalog() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let col = |fx: &mut Fx, sql: &str, c: &str| texts(&fx.rows(sql), c);
+
+    // 列のコメント: CREATE TABLE で付け、ALTER TABLE ... ALTER COLUMN で変える。
+    fx.rows("CREATE TABLE notes (id NUMBER COMMENT 'key', body VARCHAR NOT NULL)");
+    let desc = "DESCRIBE TABLE notes";
+    assert_eq!(col(&mut fx, desc, "comment"), ["key", "Null"]);
+    fx.rows("ALTER TABLE notes ALTER COLUMN body COMMENT 'text'");
+    fx.rows("ALTER TABLE notes MODIFY COLUMN id UNSET COMMENT");
+    assert_eq!(col(&mut fx, desc, "comment"), ["Null", "text"]);
+    assert_eq!(
+        col(&mut fx, "SHOW COLUMNS IN TABLE notes", "comment"),
+        ["Null", "text"]
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE notes ALTER COLUMN nope COMMENT 'x'"),
+        ErrorCode::ObjectNotFound
+    );
+
+    // CREATE TABLE ... LIKE は列の定義（型・NULLの可否・コメント）だけを写す。
+    fx.rows("CREATE TABLE notes2 LIKE notes");
+    let d = fx.rows("DESCRIBE TABLE notes2");
+    assert_eq!(texts(&d, "name"), ["ID", "BODY"]);
+    assert_eq!(texts(&d, "null?"), ["Y", "N"]);
+    assert_eq!(texts(&d, "comment"), ["Null", "text"]);
+    assert_eq!(
+        fx.err("CREATE TABLE notes3 LIKE nope"),
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("CREATE TABLE IF NOT EXISTS notes2 LIKE orders");
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE TABLE notes2"), "name"),
+        ["ID", "BODY"]
+    );
+
+    // ビューの列のコメントと、SECURE・コメントの変更。
+    fx.rows("CREATE VIEW v1 (oid COMMENT 'order id', region) AS SELECT id, region FROM orders");
+    assert_eq!(
+        col(&mut fx, "DESCRIBE VIEW v1", "comment"),
+        ["order id", "Null"]
+    );
+    let views = "SHOW VIEWS LIKE 'V1'";
+    fx.rows("ALTER VIEW v1 SET SECURE");
+    assert_eq!(col(&mut fx, views, "is_secure"), ["Bool(true)"]);
+    fx.rows("ALTER VIEW v1 UNSET SECURE");
+    assert_eq!(col(&mut fx, views, "is_secure"), ["Bool(false)"]);
+    fx.rows("ALTER VIEW v1 SET COMMENT = 'east'");
+    assert_eq!(col(&mut fx, views, "comment"), ["east"]);
+    fx.rows("ALTER VIEW v1 UNSET COMMENT");
+    assert_eq!(col(&mut fx, views, "comment"), ["Null"]);
+    fx.rows("ALTER VIEW IF EXISTS nope SET SECURE");
+    assert_eq!(
+        fx.err("ALTER VIEW nope SET SECURE"),
+        ErrorCode::ObjectNotFound
+    );
+
+    // どの変更にも OWNERSHIP が要る。LIKE は元の SELECT が要る。
+    let bob = fx.add_user("BOB");
+    fx.all(
+        "GRANT ROLE analyst TO USER bob;
+         GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst;
+         GRANT SELECT ON VIEW v1 TO ROLE analyst;
+         GRANT SELECT ON TABLE notes TO ROLE analyst;
+         GRANT INSERT ON TABLE orders TO ROLE analyst",
+    );
+    let admin = fx.session.clone();
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.all("USE ROLE analyst; USE SCHEMA sales.raw");
+    for stmt in [
+        "ALTER VIEW v1 SET COMMENT = 'x'",
+        "ALTER VIEW v1 RENAME TO v9",
+        "ALTER TABLE notes ALTER COLUMN id COMMENT 'x'",
+        "ALTER TABLE notes RENAME TO notes9",
+        "CREATE TABLE copy LIKE orders",
+    ] {
+        assert_eq!(fx.err(stmt), ErrorCode::InsufficientPrivileges, "{stmt}");
+    }
+    fx.rows("CREATE TABLE copy LIKE notes");
+    fx.session = admin;
+
+    // 改名: 同じデータベースの中なら別のスキーマへ移せる。別のデータベースへは移せない
+    // （Icebergの名前空間がデータベースごとなので）。
+    fx.rows("ALTER TABLE notes RENAME TO notes_renamed");
+    assert_eq!(fx.err("DESCRIBE TABLE notes"), ErrorCode::ObjectNotFound);
+    fx.rows("CREATE SCHEMA sales.mart");
+    fx.rows("ALTER TABLE sales.raw.notes_renamed RENAME TO mart.notes");
+    assert_eq!(
+        col(&mut fx, "SHOW TABLES IN SCHEMA sales.mart", "name"),
+        ["NOTES"]
+    );
+    fx.rows("ALTER VIEW sales.raw.v1 RENAME TO v2");
+    assert_eq!(
+        col(&mut fx, "SHOW VIEWS IN SCHEMA sales.raw", "name"),
+        ["V2"]
+    );
+    fx.rows("CREATE DATABASE other");
+    fx.rows("CREATE SCHEMA other.s");
+    assert_eq!(
+        fx.err("ALTER TABLE sales.mart.notes RENAME TO other.s.notes"),
+        ErrorCode::FeatureNotSupported
+    );
+    fx.rows("ALTER TABLE IF EXISTS sales.raw.nope RENAME TO nope2");
+}

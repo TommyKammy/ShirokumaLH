@@ -211,6 +211,21 @@ pub enum ContainerChange {
     ManagedAccess(bool),
 }
 
+/// `ALTER TABLE | VIEW` のカタログだけの変更。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationChange {
+    /// `SET COMMENT = '...'`（`None` は `UNSET COMMENT`）。ビューだけ。
+    Comment(Option<String>),
+    /// `SET SECURE`・`UNSET SECURE`。ビューだけ。
+    Secure(bool),
+    /// `ALTER COLUMN c COMMENT '...'`・`UNSET COMMENT`。テーブルだけ。
+    ColumnComment {
+        column: String,
+        comment: Option<String>,
+    },
+}
+
 /// 列の定義。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -370,6 +385,13 @@ pub enum Command {
         name: Name,
         change: ContainerChange,
     },
+    /// `ALTER { TABLE | VIEW } [IF EXISTS] name ...` のカタログだけの変更。
+    AlterRelation {
+        object_type: ObjectType,
+        if_exists: bool,
+        name: Name,
+        change: RelationChange,
+    },
     /// `ALTER <種類> [IF EXISTS] name RENAME TO new_name`。
     Rename {
         object_type: ObjectType,
@@ -412,11 +434,19 @@ pub enum Command {
         columns: Vec<ColumnDef>,
         comment: Option<String>,
     },
+    /// `CREATE TABLE t LIKE src`。列の定義だけを写す。
+    CreateTableLike {
+        mode: CreateMode,
+        name: Name,
+        source: Name,
+    },
     CreateView {
         mode: CreateMode,
         secure: bool,
         name: Name,
         columns: Vec<String>,
+        /// `columns` と同じ並びの列のコメント（列の並びがなければ空）。
+        column_comments: Vec<Option<String>>,
         /// `AS` の後のSELECTの原文（sqlparserで検査済み）。
         query: String,
         comment: Option<String>,
