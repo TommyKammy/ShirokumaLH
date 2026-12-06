@@ -185,6 +185,21 @@ pub enum OperationKind {
     SchemaChange,
     /// テーブルの作成。物理的な確定の後に、制御プレーンで公開する。
     CreateTable,
+    /// 制御プレーンだけで完結する変更（`GRANT`、`CREATE USER` など。子要求を持たない）。変更と操作の終端の
+    /// 記録を、Account DOの同じ記録で確定する（§3.6.2）。結果不明にはならない。
+    Control,
+}
+
+impl OperationKind {
+    /// `SHOW OPERATIONS` の種類の列に出す名前（文の種類が分からない操作に使う）。
+    pub fn name(self) -> &'static str {
+        match self {
+            OperationKind::Data => "DATA",
+            OperationKind::SchemaChange => "SCHEMA_CHANGE",
+            OperationKind::CreateTable => "CREATE_TABLE",
+            OperationKind::Control => "CONTROL",
+        }
+    }
 }
 
 /// 操作（親）の状態（§3.6.4）。
@@ -206,6 +221,35 @@ pub enum OperationState {
 }
 
 impl OperationState {
+    /// `SHOW OPERATIONS` の状態の列に出す名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            OperationState::Running => "RUNNING",
+            OperationState::PublishPending => "PUBLISH_PENDING",
+            OperationState::PhysicallyChangedUnpublished => "CHANGED_UNPUBLISHED",
+            OperationState::Committed => "COMMITTED",
+            OperationState::Failed => "FAILED",
+            OperationState::EndedUnpublished => "ENDED_UNPUBLISHED",
+            OperationState::Unknown => "UNKNOWN",
+        }
+    }
+
+    /// 本人が次に取れる操作（§3.6.7）。
+    /// - `RESEND`: 同じ操作IDで送り直す（続きを完了させる）。
+    /// - `WAIT`: 結果不明。照合を待つ（同じ操作IDの再送は、照合の結果を返す）。決着は管理者が行う。
+    /// - `ASK_ADMIN`: 物理的に変更したが公開できなかった。管理者の決着を待つ（§3.6.5）。
+    /// - `RETRY_WITH_NEW_ID`: 何も変えずに終わった。やり直すなら新しい操作IDで送る。
+    /// - `NONE`: 確定した。
+    pub fn next_action(self) -> &'static str {
+        match self {
+            OperationState::Running | OperationState::PublishPending => "RESEND",
+            OperationState::Unknown => "WAIT",
+            OperationState::PhysicallyChangedUnpublished => "ASK_ADMIN",
+            OperationState::Failed | OperationState::EndedUnpublished => "RETRY_WITH_NEW_ID",
+            OperationState::Committed => "NONE",
+        }
+    }
+
     /// 決着した（終端の）状態か。
     pub fn is_decided(self) -> bool {
         matches!(
@@ -296,6 +340,8 @@ pub struct Operation {
     pub principal: String,
     pub request_hash: u128,
     pub kind: OperationKind,
+    /// 文の種類（`GRANT ROLE`、`CREATE USER` など。`SHOW OPERATIONS` の種類の列）。
+    pub statement: Option<String>,
     /// 対象のテーブル（IcebergのテーブルUUID）。作成ではUUIDを照合の後に入れる。
     pub target_table: Option<String>,
     /// 期待する版（列の変更とDMLではschema ID、作成では0）。
@@ -395,6 +441,8 @@ pub struct OperationRequest {
     pub principal: String,
     pub request_hash: u128,
     pub kind: OperationKind,
+    /// 文の種類（[`Operation::statement`]）。
+    pub statement: Option<String>,
     pub target_table: Option<String>,
     pub expected_version: i64,
 }
@@ -418,6 +466,12 @@ fn invalid_state(message: impl Into<String>) -> Error {
 
 fn outcome_unknown(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::OperationOutcomeUnknown, message)
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Ledger::new(LedgerConfig::default())
+    }
 }
 
 impl Ledger {
@@ -606,6 +660,7 @@ impl Ledger {
                 principal: req.principal,
                 request_hash: req.request_hash,
                 kind: req.kind,
+                statement: req.statement,
                 target_table: req.target_table,
                 expected_version: req.expected_version,
                 state: OperationState::Running,
@@ -963,7 +1018,7 @@ impl Ledger {
             OperationState::Failed
         } else if committed == op.children.len() {
             match op.kind {
-                OperationKind::Data => OperationState::Committed,
+                OperationKind::Data | OperationKind::Control => OperationState::Committed,
                 OperationKind::SchemaChange | OperationKind::CreateTable => {
                     OperationState::PublishPending
                 }

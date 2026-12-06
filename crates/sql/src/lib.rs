@@ -21,6 +21,7 @@ pub mod definitions;
 pub mod functions;
 pub mod lexer;
 pub mod names;
+pub mod operations;
 pub mod parser;
 pub mod query;
 pub mod viewcols;

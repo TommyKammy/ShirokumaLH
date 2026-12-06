@@ -146,7 +146,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         return null;
       }),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
-    execute: (s, q, allowed) => capture(() => account.execute(s, q, allowed)),
+    execute: (s, q, allowed, op) => capture(() => account.execute(s, q, allowed, op)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),

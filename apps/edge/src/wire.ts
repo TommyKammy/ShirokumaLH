@@ -43,9 +43,12 @@ export function rowsResponse(
   rows: ResultSet,
   version: number,
   warehouse?: string | null,
+  operation?: string,
 ): Response {
   const headers: Record<string, string> = { "x-shirokuma-route": route, "x-shirokuma-authz-version": String(version) };
   const body: Record<string, unknown> = { route, version, columns: rows.columns, rows: rows.rows };
+  // 状態を変えた制御プレーンの文の操作ID（SHOW OPERATIONS で状態を照会できる。仕様書 §3.6）。
+  if (operation !== undefined) body.operation = operation;
   if (warehouse !== undefined) {
     // 次のウェアハウスの文で `warehouse` として知らせる値（セッションの今のウェアハウス）。
     body.warehouse = warehouse;

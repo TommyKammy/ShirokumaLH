@@ -41,11 +41,12 @@ impl Primary {
             .account
             .apply(&entry)
             .map_err(|e| e.code.as_str().to_string())?;
-        if let Some(err) = a.reply.get("error") {
-            return Err(err["code"].as_str().unwrap().to_string());
-        }
+        // 状態を変えたエラーの応答（失敗を記録した操作など）も、記録に残す。
         if a.changed {
             self.log.push(entry);
+        }
+        if let Some(err) = a.reply.get("error") {
+            return Err(err["code"].as_str().unwrap().to_string());
         }
         Ok(a.reply)
     }
@@ -81,6 +82,7 @@ impl Primary {
             operation,
             seed,
             now: 10,
+            client_operation: false,
         })?;
         if reply["kind"] == "create_table" {
             return self.apply(Entry::PublishTable {
@@ -246,6 +248,7 @@ fn table_creation_is_logged_as_intent_then_publication() {
             operation,
             seed,
             now: 20,
+            client_operation: false,
         })
         .unwrap();
     assert_eq!(reply["kind"], "create_table");
@@ -607,4 +610,263 @@ fn legacy_accounts_replay_registrations_accepted_before_the_rate_limit() {
         );
     }
     assert_eq!(replay(&p.log).version(), p.account.version());
+}
+
+/// UUIDv7 の操作ID（`ms` はUNIXエポックからのミリ秒）。
+fn op_id(ms: u128, n: u128) -> U128 {
+    U128((ms << 80) | (7 << 76) | (0b10 << 62) | n)
+}
+
+/// 操作IDを付けて文を送る（`now` はミリ秒）。
+fn sql_op(
+    p: &mut Primary,
+    session: &str,
+    sql: &str,
+    op: U128,
+    client: bool,
+    now: i64,
+) -> Result<Json, String> {
+    let seed = p.next();
+    p.apply(Entry::Execute {
+        session: session.into(),
+        sql: sql.into(),
+        operation: op,
+        seed,
+        now,
+        client_operation: client,
+    })
+}
+
+fn rows(reply: &Json) -> Vec<Vec<Json>> {
+    reply["rows"]["rows"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|row| row.as_array().unwrap().clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn control_writes_are_operations_and_resends_return_the_first_result() {
+    let mut p = setup();
+    let now = 1_800_000_000_000_i64;
+    let ms = now as u128;
+    // エッジが作った操作ID: 記録し、応答に操作IDを返す。
+    let r = sql_op(&mut p, "admin", "CREATE ROLE r1", op_id(ms, 1), false, now).unwrap();
+    assert_eq!(r["operation"].as_str().unwrap().len(), 36);
+    // クライアントの操作ID: 再送は文を実行し直さずに、最初の結果を返す（記録は増えない）。
+    let first = sql_op(&mut p, "admin", "CREATE ROLE r2", op_id(ms, 2), true, now).unwrap();
+    let before = p.log.len();
+    let again = sql_op(
+        &mut p,
+        "admin",
+        "CREATE ROLE r2",
+        op_id(ms, 2),
+        true,
+        now + 5,
+    )
+    .unwrap();
+    assert_eq!(again, first);
+    assert_eq!(p.log.len(), before);
+    // 同じ操作IDで違う文は OPERATION_ID_CONFLICT。
+    assert_eq!(
+        sql_op(&mut p, "admin", "CREATE ROLE r3", op_id(ms, 2), true, now).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    // 失敗も記録し（不成立）、再送には同じエラーを返す。
+    let err = sql_op(&mut p, "admin", "CREATE ROLE r2", op_id(ms, 3), true, now).unwrap_err();
+    assert_eq!(err, "OBJECT_ALREADY_EXISTS");
+    let before = p.log.len();
+    assert_eq!(
+        sql_op(&mut p, "admin", "CREATE ROLE r2", op_id(ms, 3), true, now).unwrap_err(),
+        "OBJECT_ALREADY_EXISTS"
+    );
+    assert_eq!(p.log.len(), before);
+    // 文そのものがセッションの文脈を変えても（CREATE DATABASE・CREATE SCHEMA は作ったものを選び、現在の
+    // データベースの DROP は選択を外す）、同じセッションからの再送は最初の結果を返す。
+    for (n, text) in [
+        (20, "CREATE DATABASE opdb"),
+        (21, "CREATE SCHEMA ops"),
+        (22, "DROP DATABASE opdb"),
+    ] {
+        let first = sql_op(&mut p, "admin", text, op_id(ms, n), true, now).unwrap();
+        let before = p.log.len();
+        assert_eq!(
+            sql_op(&mut p, "admin", text, op_id(ms, n), true, now + 5).unwrap(),
+            first,
+            "{text}"
+        );
+        assert_eq!(p.log.len(), before, "{text}");
+    }
+    // クライアントの操作IDの誤り: UUIDv7でない、古すぎる、未来すぎる。ウェアハウスの文とCREATE TABLEは1A-04。
+    assert_eq!(
+        sql_op(&mut p, "admin", "CREATE ROLE r4", U128(5), true, now).unwrap_err(),
+        "INVALID_PARAMETER_VALUE"
+    );
+    assert_eq!(
+        sql_op(
+            &mut p,
+            "admin",
+            "CREATE ROLE r4",
+            op_id(ms - 31 * 86_400_000, 4),
+            true,
+            now
+        )
+        .unwrap_err(),
+        "OPERATION_ID_EXPIRED"
+    );
+    assert_eq!(
+        sql_op(
+            &mut p,
+            "admin",
+            "CREATE ROLE r4",
+            op_id(ms + 10 * 60_000, 4),
+            true,
+            now
+        )
+        .unwrap_err(),
+        "OPERATION_ID_CLOCK_SKEW"
+    );
+    assert_eq!(
+        sql_op(
+            &mut p,
+            "analyst",
+            "SELECT id FROM orders",
+            op_id(ms, 5),
+            true,
+            now
+        )
+        .unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+    assert_eq!(
+        sql_op(
+            &mut p,
+            "admin",
+            "CREATE TABLE sales.raw.t9 (x INT)",
+            op_id(ms, 6),
+            true,
+            now
+        )
+        .unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+
+    // SHOW OPERATIONS: 本人の操作だけ。ACCOUNTADMIN（MONITOR EXECUTION）はほかの人の操作も見える。
+    let show = sql_op(&mut p, "admin", "SHOW OPERATIONS", op_id(ms, 7), false, now).unwrap();
+    let mine = rows(&show);
+    let kinds: Vec<&str> = mine.iter().map(|r| r[1].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "CREATE ROLE",
+            "CREATE ROLE",
+            "CREATE ROLE",
+            "CREATE DATABASE",
+            "CREATE SCHEMA",
+            "DROP DATABASE"
+        ]
+    );
+    let states: Vec<&str> = mine.iter().map(|r| r[2].as_str().unwrap()).collect();
+    assert_eq!(
+        states,
+        [
+            "COMMITTED",
+            "COMMITTED",
+            "FAILED",
+            "COMMITTED",
+            "COMMITTED",
+            "COMMITTED"
+        ]
+    );
+    let next: Vec<&str> = mine.iter().map(|r| r[5].as_str().unwrap()).collect();
+    assert_eq!(
+        next,
+        ["NONE", "NONE", "RETRY_WITH_NEW_ID", "NONE", "NONE", "NONE"]
+    );
+    // ALICE は自分の操作がなく、ADMIN の操作をIDで指定しても見えない（ない操作と同じエラー）。
+    let alice = sql_op(
+        &mut p,
+        "analyst",
+        "SHOW OPERATIONS",
+        op_id(ms, 8),
+        false,
+        now,
+    )
+    .unwrap();
+    assert!(rows(&alice).is_empty());
+    let id = mine[1][0].as_str().unwrap().to_string();
+    assert_eq!(
+        sql_op(
+            &mut p,
+            "analyst",
+            &format!("SHOW OPERATIONS ID = '{id}'"),
+            op_id(ms, 9),
+            false,
+            now
+        )
+        .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let by_id = sql_op(
+        &mut p,
+        "admin",
+        &format!("SHOW OPERATIONS ID = '{id}'"),
+        op_id(ms, 10),
+        false,
+        now,
+    )
+    .unwrap();
+    assert_eq!(rows(&by_id).len(), 1);
+    let none = sql_op(
+        &mut p,
+        "admin",
+        "SHOW OPERATIONS LIKE 'GRANT%'",
+        op_id(ms, 11),
+        false,
+        now,
+    )
+    .unwrap();
+    assert!(rows(&none).is_empty());
+    // 一覧の表示期間（7日）を過ぎた操作は一覧に出ないが、IDでは最終的な状態を取得できる。
+    let later = now + 8 * 86_400_000;
+    let list = sql_op(
+        &mut p,
+        "admin",
+        "SHOW OPERATIONS",
+        op_id(ms, 12),
+        false,
+        later,
+    )
+    .unwrap();
+    assert!(rows(&list).is_empty());
+    let by_id = sql_op(
+        &mut p,
+        "admin",
+        &format!("SHOW OPERATIONS ID = '{id}'"),
+        op_id(ms, 13),
+        false,
+        later,
+    )
+    .unwrap();
+    assert_eq!(rows(&by_id)[0][2], "COMMITTED");
+
+    // 写しも同じ台帳を作る（再送が同じ結果になる）。
+    let mut replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+    let seed = p.next();
+    let resend = replica
+        .apply(&Entry::Execute {
+            session: "admin".into(),
+            sql: "CREATE ROLE r2".into(),
+            operation: op_id(ms, 2),
+            seed,
+            now,
+            client_operation: true,
+        })
+        .unwrap();
+    assert!(!resend.changed);
+    assert_eq!(resend.reply, first);
 }

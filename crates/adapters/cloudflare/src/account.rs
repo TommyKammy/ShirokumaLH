@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use shirokuma_contracts::capability::{Capabilities, Route};
+use shirokuma_contracts::command::Command;
 use shirokuma_contracts::result::ResultSet;
 use shirokuma_core::catalog::{
     BootstrapConfig, Catalog, DefaultSecondaryRoles, FirstAdmin, LoginOutcome, SystemRoles,
@@ -22,11 +23,15 @@ use shirokuma_core::id::{
 };
 use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, request_hash};
 use shirokuma_core::session::Session;
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{Control, Outcome, PendingTable};
 use shirokuma_sql::definitions::CatalogDefinitions;
+use shirokuma_sql::operations::{
+    format_operation_id, principal_key, show_operations, statement_label,
+};
 use shirokuma_sql::{Statement, parse};
 
 /// 128ビットの値（JSONでは32桁の16進の文字列。JSの数値では表せないため）。
@@ -117,12 +122,19 @@ pub enum Entry {
     /// セッションを開く。`key` は呼び出し側が作る推測できない値。
     OpenSession { key: String, user: String },
     /// 制御プレーンの文。
+    ///
+    /// `operation` は操作ID（UUIDv7）。状態を変える文（能力が ADMIN の文）は、操作の台帳に子要求のない操作
+    /// として、変更と同じ記録で確定する（仕様書 §3.6.2）。同じ操作IDの再送は、文を実行し直さずに最初の結果を返す。
+    /// `client_operation` が真なら、操作IDはクライアントが作ったもの（再送に使う）で、失敗も「不成立」として
+    /// 記録する（再送には同じエラーを返す）。偽ならエッジが作ったもので、失敗は記録しない。
     Execute {
         session: String,
         sql: String,
         operation: U128,
         seed: U128,
         now: i64,
+        #[serde(default)]
+        client_operation: bool,
     },
     /// Iceberg側のテーブルを作った後の公開。
     PublishTable {
@@ -193,6 +205,8 @@ pub struct Account {
     format: u32,
     /// 使ったセットアップ用の資格情報の要約。
     used_credentials: BTreeSet<String>,
+    /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
+    ledger: Ledger,
 }
 
 impl Account {
@@ -450,8 +464,15 @@ impl Account {
                 operation,
                 seed,
                 now,
+                client_operation,
             } => {
                 let analysis = parse(sql)?;
+                if analysis.route != Route::Control && *client_operation {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Operation IDs for warehouse statements are not supported yet (planned for plan 1A-04).",
+                    ));
+                }
                 if analysis.route != Route::Control {
                     let warehouse = self.session_info(session)?["warehouse"].clone();
                     return Ok(Applied {
@@ -462,6 +483,71 @@ impl Account {
                 let Statement::Command(cmd) = &analysis.statement else {
                     return Err(internal("invalid route"));
                 };
+                // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
+                let ledger_now = Timestamp(now.saturating_mul(1000));
+                if let Command::ShowOperations { like, id } = cmd {
+                    let catalog = self.catalog()?;
+                    let p = catalog.principal(self.session(session)?);
+                    let rows = show_operations(
+                        catalog,
+                        &p,
+                        &self.ledger,
+                        like.as_deref(),
+                        id.as_deref(),
+                        ledger_now,
+                    )?;
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({ "kind": "done", "rows": rows }),
+                    });
+                }
+                let creates_table = matches!(cmd, Command::CreateTable { .. });
+                if creates_table && *client_operation {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Operation IDs for CREATE TABLE are not supported yet (planned for plan 1A-04).",
+                    ));
+                }
+                // 状態を変える文は、操作の台帳に記録する（CREATE TABLE はIceberg側の子要求を持つので、1A-04で）。
+                let mut ledger = None;
+                if cmd.capabilities() == Capabilities::ADMIN && !creates_table {
+                    let s = self.session(session)?;
+                    // 再送の同一性は、文とロールの文脈で決める。現在のデータベース・スキーマは含めない
+                    // （CREATE DATABASE・CREATE SCHEMA・現在のデータベースの DROP は、文そのものがセッションの
+                    // 文脈を変えるので、同じセッションからの再送が別の要求に見えてしまう）。
+                    let request = OperationRequest {
+                        id: OperationId(operation.0),
+                        principal: principal_key(s.user),
+                        request_hash: request_hash(
+                            format!("{sql}\u{0}{:?}\u{0}{:?}", s.primary_role, s.secondary_roles)
+                                .as_bytes(),
+                        ),
+                        kind: OperationKind::Control,
+                        statement: Some(statement_label(cmd)),
+                        target_table: None,
+                        expected_version: 0,
+                    };
+                    let mut working = self.ledger.clone();
+                    match working.begin(request, ledger_now) {
+                        Ok(Begun::Existing(op)) => {
+                            // 再送: 文を実行し直さずに、最初の結果を返す。
+                            let reply = op
+                                .result
+                                .as_deref()
+                                .and_then(|r| serde_json::from_str::<Json>(r).ok())
+                                .ok_or_else(|| internal("the operation has no recorded result"))?;
+                            return Ok(Applied {
+                                changed: false,
+                                reply,
+                            });
+                        }
+                        Ok(Begun::New { epoch }) => ledger = Some((working, epoch)),
+                        // クライアントの操作IDの誤り（形・期限・時計・別の内容）は、文を実行せずに返す。
+                        Err(e) if *client_operation => return Err(e),
+                        // エッジが作った操作IDで受け付けられなければ、記録せずに実行する（古い記録の再生を壊さない）。
+                        Err(_) => {}
+                    }
+                }
                 let catalog = self
                     .catalog
                     .as_mut()
@@ -488,15 +574,45 @@ impl Account {
                         // コアのカタログの変更は作業用の複製に対して行う（失敗したら何も変えない）。
                         // セッションも元に戻す。
                         *state = before_session;
+                        if let (Some((mut working, epoch)), true) = (ledger, *client_operation) {
+                            // クライアントの操作IDの失敗は「不成立」として記録し、再送には同じエラーを返す。
+                            let reply = error_json(&e);
+                            working.fail_before_send(
+                                OperationId(operation.0),
+                                epoch,
+                                Some(reply.to_string()),
+                                ledger_now,
+                            )?;
+                            working.purge(ledger_now);
+                            self.ledger = working;
+                            return Ok(Applied {
+                                changed: true,
+                                reply,
+                            });
+                        }
                         return Err(e);
                     }
                 };
                 let changed = catalog.version() != before_version || *state != before_session;
                 match outcome {
-                    Outcome::Done(rows) => Ok(Applied {
-                        changed,
-                        reply: json!({ "kind": "done", "rows": rows }),
-                    }),
+                    Outcome::Done(rows) => {
+                        let mut reply = json!({ "kind": "done", "rows": rows });
+                        let mut changed = changed;
+                        if let Some((mut working, epoch)) = ledger {
+                            let id = OperationId(operation.0);
+                            reply["operation"] = json!(format_operation_id(id));
+                            working.finish_without_changes(
+                                id,
+                                epoch,
+                                Some(reply.to_string()),
+                                ledger_now,
+                            )?;
+                            working.purge(ledger_now);
+                            self.ledger = working;
+                            changed = true;
+                        }
+                        Ok(Applied { changed, reply })
+                    }
                     Outcome::CreateTable(pending) => {
                         let reply = json!({
                             "kind": "create_table",

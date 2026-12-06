@@ -88,6 +88,7 @@ impl Coordinator {
         let begun = self.store.update(|l| {
             l.begin(
                 OperationRequest {
+                    statement: None,
                     id: req.id,
                     principal: req.principal.clone(),
                     request_hash: hash,

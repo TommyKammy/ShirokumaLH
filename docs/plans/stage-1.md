@@ -41,6 +41,7 @@
 | Containerが0以外で終わったときの再起動、アイドル停止の正確な時刻と、Containerが動いた拠点 | [06b](../measurements/06b-containers-production.md) | 1A-03【本番】（1A-11で確かめる） |
 | 計画07の朝の回。配置のヒントを入れた後に、朝・夜を含めて経路(2)を測り直す | [07](../measurements/07-edge-authz-production.md) | 1A-03【本番】（記入済み） |
 | テーブルの作成と registerTable に冪等キーを付けられない（iceberg-rust 0.11）。物理名と印での照合を続ける | 05b | 制約として残す。iceberg-rust の版を上げるときに見直す |
+| `/v1/sql` の `operation_id` は、1A-01の5では制御プレーンの書き込みだけ。ウェアハウスの書き込みと `CREATE TABLE` の操作ID（`SHOW OPERATIONS` に子要求のある操作を出す）は `FEATURE_NOT_SUPPORTED` を返している | 1A-01の5 | 1A-04 |
 
 段階0の本番の確認では、エッジが作る namespace（`d_<ID>`）を `--since` で選べず、`catalog-cleanup.py --namespace` で消した（[本番の手順書](../ops/production-09-contracts.md)）。1A-11の本番の確認でも、実行の前後の一覧の差で後片付けをする。
 

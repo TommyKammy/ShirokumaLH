@@ -957,6 +957,10 @@ impl Control<'_> {
                 }
                 done(r)
             }
+            // 操作の台帳は Account DO が持つ（crates/sql/src/operations.rs の show_operations で答える）。
+            Command::ShowOperations { .. } => Err(Error::internal(
+                "SHOW OPERATIONS is answered by the account with its operation ledger",
+            )),
             Command::ShowParameters { like, scope } => {
                 done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)
             }

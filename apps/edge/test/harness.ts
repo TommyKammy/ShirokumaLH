@@ -151,7 +151,7 @@ export class Harness {
           if (this.accountFault === "hang") return new Promise(() => {});
           return capture(() => this.account.sessionInfo(s));
         },
-        execute: (s, q, allowed) => capture(() => this.account.execute(s, q, allowed)),
+        execute: (s, q, allowed, op) => capture(() => this.account.execute(s, q, allowed, op)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
