@@ -1011,7 +1011,12 @@ impl Control<'_> {
             }
             Command::AlterColumns { table, change } => {
                 let table_name = object_name(table)?;
-                let skip = || done(ok());
+                // 何も変えない場合（IF [NOT] EXISTS）でも OWNERSHIP を要る（認可を変更の有無に依らせない）。
+                let skip = |c: &Self| {
+                    let id = c.catalog.resolve(&p, ObjectKind::Table, ctx, &table_name)?;
+                    c.catalog.check_privilege(&p, id, Privilege::Ownership)?;
+                    done(ok())
+                };
                 let change = match change {
                     ColumnAlteration::Add {
                         if_not_exists,
@@ -1035,7 +1040,7 @@ impl Control<'_> {
                         let name = ident(&column.name)?;
                         if *if_not_exists && self.column_of(&p, ctx, &table_name, &name)?.is_some()
                         {
-                            return skip();
+                            return skip(self);
                         }
                         ColumnChange::Add {
                             name,
@@ -1053,7 +1058,7 @@ impl Control<'_> {
                             names.push(n);
                         }
                         if names.is_empty() {
-                            return skip();
+                            return skip(self);
                         }
                         ColumnChange::Drop(names)
                     }

@@ -2264,10 +2264,14 @@ fn alter_table_column_structure() {
     let admin = fx.session.clone();
     fx.session = fx.cat.open_session(bob).unwrap();
     fx.all("USE ROLE analyst; USE SCHEMA sales.raw");
-    assert_eq!(
-        fx.err("ALTER TABLE items ADD COLUMN x NUMBER"),
-        ErrorCode::InsufficientPrivileges
-    );
+    // 何も変えない IF [NOT] EXISTS でも同じ（認可は変更の有無に依らない）。
+    for stmt in [
+        "ALTER TABLE items ADD COLUMN x NUMBER",
+        "ALTER TABLE items ADD COLUMN IF NOT EXISTS name VARCHAR",
+        "ALTER TABLE items DROP COLUMN IF EXISTS nope",
+    ] {
+        assert_eq!(fx.err(stmt), ErrorCode::InsufficientPrivileges, "{stmt}");
+    }
     fx.session = admin;
 
     // 公開の時点で、テーブルの版と認可を確かめ直す（仕様書 §4.3の13）。公開しなければ、
