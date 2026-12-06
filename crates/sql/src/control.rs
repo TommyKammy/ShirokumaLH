@@ -10,15 +10,15 @@ use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::{
     AddOrDrop, Command, Container, ContainerChange, GrantOn, Name, ObjectType, ParamChange,
-    ParamLiteral, ParamScope, PolicyType, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange,
-    UserSetting, WarehouseChange, WarehouseOptions,
+    ParamLiteral, ParamScope, PolicyType, RelationChange, SecondaryRoles, ShowGrants, ShowIn,
+    ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, ContainerChange as CoreContainerChange, CreateOutcome, DefaultSecondaryRoles,
     Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext, NewObject, Object,
-    PolicyDetail, Principal, PublishOutcome, TargetName, UserChange as CoreUserChange, UserDetail,
-    UserExtras, WarehouseChange as CoreWarehouseChange,
+    PolicyDetail, Principal, PublishOutcome, RelationChange as CoreRelationChange, TargetName,
+    UserChange as CoreUserChange, UserDetail, UserExtras, WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -457,61 +457,37 @@ impl Control<'_> {
                         name: ident(&c.name)?,
                         logical_type: c.data_type.clone(),
                         nullable: c.nullable,
+                        comment: c.comment.clone(),
                     });
                 }
-                let id = self.ids.allocate();
-                let mut new = NewObject::new(
-                    ObjectKind::Table,
-                    object_name(name)?,
-                    Detail::Table {
-                        columns: cols.clone(),
-                    },
-                )
-                .mode(names::create_mode(*mode));
-                new.comment = comment.clone();
-                match self
+                self.prepare_table(&p, ctx, op, name, *mode, cols, comment.clone())
+            }
+            Command::CreateTableLike { mode, name, source } => {
+                // 列の定義（名前・型・NULLの可否・コメント）だけを写す。データとポリシーは写さない。
+                let src =
+                    self.catalog
+                        .resolve(&p, ObjectKind::Table, ctx, &object_name(source)?)?;
+                self.catalog.check_privilege(&p, src, Privilege::Select)?;
+                let cols = self
                     .catalog
-                    .prepare_create(&p, ctx, op, id, new, self.now)?
-                {
-                    CreateOutcome::Pending(id) => {
-                        let database = self
-                            .catalog
-                            .object(id)
-                            .and_then(|t| t.parent)
-                            .and_then(|s| self.catalog.object(s))
-                            .and_then(|s| s.parent)
-                            .ok_or_else(|| Error::internal("table without a database"))?;
-                        Ok(Outcome::CreateTable(PendingTable {
-                            operation: op,
-                            table: id,
-                            database,
-                            namespace: physical_namespace(database),
-                            physical: physical_table(id),
-                            columns: cols
-                                .iter()
-                                .map(|c| PhysicalColumn {
-                                    name: c.name.as_str().to_string(),
-                                    logical_type: c.logical_type.clone(),
-                                    nullable: c.nullable,
-                                })
-                                .collect(),
-                            display: name.last().to_string(),
-                        }))
-                    }
-                    CreateOutcome::Existing(_) => done(ResultSet::status(format!(
-                        "{} already exists, statement succeeded.",
-                        name.last()
-                    ))),
-                    other => Err(Error::internal(format!(
-                        "unexpected outcome of prepare_create: {other:?}"
-                    ))),
-                }
+                    .object(src)
+                    .and_then(|o| o.detail.columns())
+                    .ok_or_else(|| Error::internal("table without columns"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| Column {
+                        field_id: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                        ..c.clone()
+                    })
+                    .collect();
+                self.prepare_table(&p, ctx, op, name, *mode, cols, None)
             }
             Command::CreateView {
                 mode,
                 secure,
                 name,
                 columns,
+                column_comments,
                 query: text,
                 comment,
             } => {
@@ -546,6 +522,7 @@ impl Control<'_> {
                             name: ident(&c.name)?,
                             logical_type: c.logical_type.clone(),
                             nullable: c.nullable,
+                            comment: column_comments.get(i).cloned().flatten(),
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -987,6 +964,31 @@ impl Control<'_> {
                     }
                 }
             }
+            Command::AlterRelation {
+                object_type,
+                if_exists,
+                name,
+                change,
+            } => {
+                let change = match change {
+                    RelationChange::Comment(v) => CoreRelationChange::Comment(v.clone()),
+                    RelationChange::Secure(on) => CoreRelationChange::Secure(*on),
+                    RelationChange::ColumnComment { column, comment } => {
+                        CoreRelationChange::ColumnComment(ident(column)?, comment.clone())
+                    }
+                };
+                let kind = object_kind(*object_type);
+                match self
+                    .catalog
+                    .alter_relation(&p, ctx, kind, &object_name(name)?, vec![change])
+                {
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                    r => {
+                        r?;
+                        done(ok())
+                    }
+                }
+            }
             Command::AlterContainer {
                 object_type,
                 if_exists,
@@ -1124,6 +1126,64 @@ impl Control<'_> {
             ]);
         }
         Ok(r)
+    }
+
+    /// テーブルを公開前の状態で作り、Iceberg側の作成を呼び出し側に頼む（仕様書 §3.3、§4.3の13）。
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_table(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        op: OperationId,
+        name: &Name,
+        mode: shirokuma_contracts::command::CreateMode,
+        cols: Vec<Column>,
+        comment: Option<String>,
+    ) -> Result<Outcome> {
+        let id = self.ids.allocate();
+        let mut new = NewObject::new(
+            ObjectKind::Table,
+            object_name(name)?,
+            Detail::Table {
+                columns: cols.clone(),
+            },
+        )
+        .mode(names::create_mode(mode));
+        new.comment = comment;
+        match self.catalog.prepare_create(p, ctx, op, id, new, self.now)? {
+            CreateOutcome::Pending(id) => {
+                let database = self
+                    .catalog
+                    .object(id)
+                    .and_then(|t| t.parent)
+                    .and_then(|s| self.catalog.object(s))
+                    .and_then(|s| s.parent)
+                    .ok_or_else(|| Error::internal("table without a database"))?;
+                Ok(Outcome::CreateTable(PendingTable {
+                    operation: op,
+                    table: id,
+                    database,
+                    namespace: physical_namespace(database),
+                    physical: physical_table(id),
+                    columns: cols
+                        .iter()
+                        .map(|c| PhysicalColumn {
+                            name: c.name.as_str().to_string(),
+                            logical_type: c.logical_type.clone(),
+                            nullable: c.nullable,
+                        })
+                        .collect(),
+                    display: name.last().to_string(),
+                }))
+            }
+            CreateOutcome::Existing(_) => Ok(Outcome::Done(ResultSet::status(format!(
+                "{} already exists, statement succeeded.",
+                name.last()
+            )))),
+            other => Err(Error::internal(format!(
+                "unexpected outcome of prepare_create: {other:?}"
+            ))),
+        }
     }
 
     /// 操作IDなしで作る（テーブル以外）。
@@ -1953,7 +2013,7 @@ impl Control<'_> {
                             Value::Text(if c.nullable { "true" } else { "false" }.into()),
                             Value::Null,
                             Value::Text("COLUMN".into()),
-                            Value::Null,
+                            c.comment.clone().into(),
                             Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default()),
                         ]);
                     }
@@ -2022,7 +2082,7 @@ impl Control<'_> {
                         Value::Null,
                         Value::Text("N".into()),
                         Value::Text("N".into()),
-                        Value::Null,
+                        c.comment.clone().into(),
                         policy.into(),
                     ]);
                 }

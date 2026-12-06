@@ -64,7 +64,9 @@
 1. **利用者とロール**: `CREATE USER ... EXTERNAL_ID = (...)`（`OR REPLACE`・`IF NOT EXISTS`）、`ALTER USER` の残りの属性と `RENAME TO`、`DESCRIBE USER`・`SHOW USERS`、`ALTER ROLE ... RENAME TO`・`SHOW ROLES`。
 2. **ウェアハウス**: `ALTER WAREHOUSE` の `SET｜UNSET`（属性とウェアハウスの段階のパラメータ）と `RENAME TO`。`SUSPEND｜RESUME`・`ABORT ALL QUERIES` はパースだけ入れ、実行は実体の状態遷移と合わせて1A-03で入れる（いまのカタログの状態は実体から更新されず、カタログだけで遷移させると `SUSPENDING`・`RESUMING` のまま止まる）。
 3. **データベースとスキーマ**: `ALTER DATABASE`・`ALTER SCHEMA` の `RENAME TO｜SET｜UNSET` と管理アクセススキーマ（仕様書 §4.3の5）。
-4. **テーブルとビュー**: `ALTER TABLE` の改名と列の変更、`CREATE TABLE ... LIKE`、`ALTER VIEW`、`CREATE TABLE` の列のマスキングポリシー、ビューの列のコメント。`CREATE TABLE ... AS SELECT` はウェアハウスを使うので、1A-04のSQLの入口と合わせて入れる。
+4. **テーブルとビュー**: `ALTER TABLE` の改名と列の変更、`CREATE TABLE ... LIKE`、`ALTER VIEW`、`CREATE TABLE` の列のマスキングポリシー、ビューの列のコメント。`CREATE TABLE ... AS SELECT` はウェアハウスを使うので、1A-04のSQLの入口と合わせて入れる。Icebergのメタデータを変えるかどうかで2つに分ける。
+   - **4a（カタログだけ）**: テーブルとビューの改名、`ALTER VIEW` の `SET｜UNSET SECURE`・コメント、列のコメント（`CREATE TABLE`・`CREATE VIEW`・`ALTER TABLE ... ALTER COLUMN`）、`CREATE TABLE ... LIKE`（作成は `CREATE TABLE` と同じ公開の手順）。
+   - **4b（Icebergのメタデータのコミット）**: `ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`（`SET` は既存の行の検査が要る）。エンジンの列の変更（計画の段階0にある改名・追加の部品）を、公開の手順（仕様書 §4.3の13）と操作の証跡（§3.6.3）につなぐ。`CREATE TABLE` の列のマスキングポリシーも、公開と同時に割り当てる必要があるのでここで入れる。
 5. **権限とポリシー**: `REVOKE ... ON ALL`、`SHOW FUTURE GRANTS` の残り、`SHOW POLICY REFERENCES`、`ALTER ... POLICY` の残りの形、`SHOW ... STARTS WITH｜LIMIT`。
 6. **判定の規則と結果の列**: 仕様書 §4.3の規則ごとの契約テストと、`SHOW`／`DESCRIBE` の結果の列をSnowflakeの主要な列にそろえる。仕様書 §9の「確認」欄を「可」にする。
 

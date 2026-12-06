@@ -501,7 +501,10 @@ impl Account {
                         reply: json!({ "kind": "done", "rows": rows }),
                     });
                 }
-                let creates_table = matches!(cmd, Command::CreateTable { .. });
+                let creates_table = matches!(
+                    cmd,
+                    Command::CreateTable { .. } | Command::CreateTableLike { .. }
+                );
                 if creates_table && *client_operation {
                     return Err(Error::new(
                         ErrorCode::FeatureNotSupported,

@@ -7,8 +7,8 @@
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnDef, Command, Container, ContainerChange, CreateMode, CurrentGrants, GrantOn,
     Grantee, Name, ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType,
-    Privileges, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting,
-    WarehouseChange, WarehouseOptions,
+    Privileges, RelationChange, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange,
+    UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -654,8 +654,12 @@ impl<'a> Parser<'a> {
         if self.peek_word("AS") {
             return Err(unsupported("CREATE TABLE ... AS SELECT", "1A"));
         }
-        if self.peek_word("LIKE") {
-            return Err(unsupported("CREATE TABLE ... LIKE", "1A"));
+        if self.eat_word("LIKE") {
+            let source = self.name()?;
+            if self.peek_words(&["COPY", "GRANTS"]) {
+                return Err(unsupported("COPY GRANTS", "1B"));
+            }
+            return Ok(Command::CreateTableLike { mode, name, source });
         }
         if self.peek_word("CLONE") {
             return Err(unsupported("CREATE TABLE ... CLONE", "1B"));
@@ -860,12 +864,15 @@ impl<'a> Parser<'a> {
         let mode = self.create_mode(or_replace)?;
         let name = self.name()?;
         let mut columns = Vec::new();
+        let mut column_comments = Vec::new();
         if self.eat_symbol("(") {
             loop {
                 columns.push(self.ident()?);
-                if self.peek_word("COMMENT") {
-                    return Err(unsupported("column comments on views", "1A"));
-                }
+                column_comments.push(if self.peek_word("COMMENT") {
+                    self.comment_clause()?
+                } else {
+                    None
+                });
                 if self.eat_symbol(",") {
                     continue;
                 }
@@ -892,6 +899,7 @@ impl<'a> Parser<'a> {
             secure,
             name,
             columns,
+            column_comments,
             query: text,
             comment,
         })
@@ -1039,7 +1047,49 @@ impl<'a> Parser<'a> {
             ObjectType::Warehouse => self.alter_warehouse(),
             ObjectType::Database | ObjectType::Schema => self.alter_container(kind),
             ObjectType::Table | ObjectType::View => {
+                let if_exists = self.eat_words(&["IF", "EXISTS"]);
                 let target = self.name()?;
+                if self.eat_words(&["RENAME", "TO"]) {
+                    let new_name = qualify_like(self.name()?, &target);
+                    return Ok(Command::Rename {
+                        object_type: kind,
+                        if_exists,
+                        name: target,
+                        new_name,
+                    });
+                }
+                if kind == ObjectType::View {
+                    let change = if self.eat_words(&["SET", "SECURE"]) {
+                        Some(RelationChange::Secure(true))
+                    } else if self.eat_words(&["UNSET", "SECURE"]) {
+                        Some(RelationChange::Secure(false))
+                    } else if self.eat_words(&["UNSET", "COMMENT"]) {
+                        Some(RelationChange::Comment(None))
+                    } else if self.peek_words(&["SET", "COMMENT"]) {
+                        self.pos += 1;
+                        Some(RelationChange::Comment(self.comment_clause()?))
+                    } else {
+                        None
+                    };
+                    if let Some(change) = change {
+                        return Ok(Command::AlterRelation {
+                            object_type: kind,
+                            if_exists,
+                            name: target,
+                            change,
+                        });
+                    }
+                }
+                if if_exists {
+                    // テーブルの IF EXISTS は改名だけ（文法書）。
+                    return Err(self.unexpected("RENAME TO"));
+                }
+                if kind == ObjectType::Table
+                    && self.peek_word("ADD")
+                    && !self.peek_words(&["ADD", "ROW"])
+                {
+                    return Err(unsupported("ALTER TABLE ... ADD COLUMN", "1A"));
+                }
                 if self.eat_word("ADD") {
                     self.expect_words(&["ROW", "ACCESS", "POLICY"])?;
                     let policy = self.name()?;
@@ -1091,6 +1141,21 @@ impl<'a> Parser<'a> {
                             policy: None,
                             using: Vec::new(),
                             force: false,
+                        });
+                    }
+                    let comment = if self.eat_words(&["UNSET", "COMMENT"]) {
+                        Some(None)
+                    } else if self.peek_word("COMMENT") {
+                        Some(self.comment_clause()?)
+                    } else {
+                        None
+                    };
+                    if let Some(comment) = comment {
+                        return Ok(Command::AlterRelation {
+                            object_type: kind,
+                            if_exists: false,
+                            name: target,
+                            change: RelationChange::ColumnComment { column, comment },
                         });
                     }
                     return Err(unsupported(
@@ -1329,11 +1394,7 @@ impl<'a> Parser<'a> {
                 Name::simple(self.simple_name()?)
             } else {
                 // 新しい名前にデータベースがなければ、元のスキーマのデータベースで解く。
-                let mut n = self.name()?;
-                if n.0.len() == 1 && name.0.len() == 2 {
-                    n.0.insert(0, name.0[0].clone());
-                }
-                n
+                qualify_like(self.name()?, &name)
             };
             return Ok(Command::Rename {
                 object_type: kind,
@@ -1869,4 +1930,16 @@ impl<'a> Parser<'a> {
 /// 種類のSQLの語。
 pub fn kind_keyword(kind: ObjectType) -> &'static str {
     crate::names::object_kind(kind).keyword()
+}
+
+/// 改名の新しい名前に足りない前の部分を、元の名前から補う（`ALTER TABLE d.s.t RENAME TO u` は `d.s.u`）。
+/// 元の名前も短ければ、そのまま（セッションの文脈で解く）。
+fn qualify_like(new_name: Name, source: &Name) -> Name {
+    let missing = source.0.len().saturating_sub(new_name.0.len());
+    if missing == 0 {
+        return new_name;
+    }
+    let mut parts = source.0[..missing].to_vec();
+    parts.extend(new_name.0);
+    Name(parts)
 }

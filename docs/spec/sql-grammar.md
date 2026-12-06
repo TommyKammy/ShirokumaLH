@@ -200,6 +200,12 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。
   - `{ ENABLE | DISABLE } MANAGED ACCESS` はスキーマだけ。有効にすると、中のオブジェクトの付与と取り消しはスキーマの所有者と `MANAGE GRANTS` のあるロールだけができる（オブジェクトの所有者はできなくなり、管理アクセスにする前に自分で付与した分も取り消せない。仕様書 §4.3の5）。
   - 改名してもIcebergの名前空間はオブジェクトIDで名付けているので、ストレージは動かない。新しい名前にデータベースがなければ、元のスキーマのデータベースで解く。スキーマを別のデータベースへ移す改名は `FEATURE_NOT_SUPPORTED`。
+- 実装済み（1A-02の4a）: テーブルとビューのカタログだけの変更。
+  - `ALTER TABLE [ IF EXISTS ] <名前> RENAME TO <名前>` と `ALTER VIEW [ IF EXISTS ] <名前> RENAME TO <名前>`。新しい名前に足りない前の部分（データベース・スキーマ）は元の名前から補う。同じデータベースの別のスキーマへは移せる。テーブルを別のデータベースへ移す改名は `FEATURE_NOT_SUPPORTED`（Icebergの名前空間がデータベースごとなので）。テーブルの物理名はオブジェクトIDなので、改名してもストレージは動かない。
+  - `ALTER TABLE <名前> { ALTER | MODIFY } [ COLUMN ] <識別子> { COMMENT '<文字列>' | UNSET COMMENT }`。`CREATE TABLE` の列の `COMMENT` も保持し、`DESCRIBE TABLE`・`SHOW COLUMNS` の `comment` 列に出す。
+  - `ALTER VIEW [ IF EXISTS ] <名前> { SET SECURE | UNSET SECURE | SET <コメント句> | UNSET COMMENT }`。`CREATE VIEW` の列の並びに `<識別子> <コメント句>` を書ける。
+  - `CREATE [ OR REPLACE ] TABLE [ IF NOT EXISTS ] <名前> LIKE <名前>`。列の名前・型・NULLの可否・コメントだけを写す（データ・ポリシー・権限は写さない）。元のテーブルの `SELECT` が要る。`COPY GRANTS` は段階1B。
+  - どの変更も `OWNERSHIP` が要る。列の構造の変更（`ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`、`SET｜DROP NOT NULL`）と `CREATE TABLE` の列のマスキングポリシーは、Icebergのメタデータのコミットと公開の手順が要るので1A-02の4bで入れる（いまは `FEATURE_NOT_SUPPORTED`）。
 
 ## 段階1B
 

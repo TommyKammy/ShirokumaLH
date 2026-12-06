@@ -690,12 +690,12 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 可 |
 | `CREATE TABLE t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT` | 手書き＋sqlparser | 未確認 |
-| `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
+| `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 可 |
 | `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
-| `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t SWAP WITH t2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
 | `ALTER TABLE t ADD｜DROP｜RENAME COLUMN` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
-| `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認（`COMMENT`・`UNSET COMMENT` は可） |
 | `ALTER TABLE t MODIFY COLUMN c SET｜UNSET MASKING POLICY` | 0 | 制御 | §8.1 | 手書き | 可 |
 | `ALTER TABLE t ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
 | `ALTER TABLE t SET｜UNSET DATA_RETENTION_TIME_IN_DAYS ...` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
@@ -715,7 +715,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] [SECURE] VIEW [IF NOT EXISTS] v [(列)] AS SELECT ...` | 0 | 制御 | `CREATE VIEW`、参照先の `SELECT`（作成時に検査） | 手書き＋sqlparser | 可 |
-| `ALTER VIEW v RENAME TO｜SET SECURE｜UNSET SECURE｜SET COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER VIEW v RENAME TO｜SET SECURE｜UNSET SECURE｜SET COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER VIEW v ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
 | `DROP VIEW [IF EXISTS] v` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `SHOW VIEWS`、`DESCRIBE VIEW v` | 0 | 制御 | いずれかの権限のあるものだけ表示（定義は所有者だけ。§8.3） | 手書き | 可 |

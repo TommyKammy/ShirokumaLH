@@ -81,7 +81,10 @@ pub fn statement_label(cmd: &Command) -> String {
         }
         Command::CreateDatabase { .. } => "CREATE DATABASE".into(),
         Command::CreateSchema { .. } => "CREATE SCHEMA".into(),
-        Command::CreateTable { .. } => "CREATE TABLE".into(),
+        Command::CreateTable { .. } | Command::CreateTableLike { .. } => "CREATE TABLE".into(),
+        Command::AlterRelation { object_type, .. } => {
+            format!("ALTER {}", kind_keyword(*object_type))
+        }
         Command::CreateView { .. } => "CREATE VIEW".into(),
         Command::CreatePolicy { policy_type, .. } => format!("CREATE {}", policy(policy_type)),
         Command::AlterPolicyBody { policy_type, .. } => format!("ALTER {}", policy(policy_type)),
