@@ -76,6 +76,9 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::CreateRole { .. } => "CREATE ROLE".into(),
         Command::CreateWarehouse { .. } => "CREATE WAREHOUSE".into(),
         Command::AlterWarehouse { .. } => "ALTER WAREHOUSE".into(),
+        Command::AlterContainer { object_type, .. } => {
+            format!("ALTER {}", kind_keyword(*object_type))
+        }
         Command::CreateDatabase { .. } => "CREATE DATABASE".into(),
         Command::CreateSchema { .. } => "CREATE SCHEMA".into(),
         Command::CreateTable { .. } => "CREATE TABLE".into(),

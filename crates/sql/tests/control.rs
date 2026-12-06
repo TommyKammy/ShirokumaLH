@@ -1891,3 +1891,113 @@ fn alter_warehouse_set_unset_and_rename() {
     );
     fx.rows("ALTER WAREHOUSE IF EXISTS wh RENAME TO wh3");
 }
+
+#[test]
+fn alter_database_and_schema() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let col = |fx: &mut Fx, sql: &str, c: &str| texts(&fx.rows(sql), c);
+    fx.rows("ALTER DATABASE sales SET DATA_RETENTION_TIME_IN_DAYS = 3 COMMENT = 'mart'");
+    assert_eq!(col(&mut fx, "SHOW DATABASES", "comment"), ["mart"]);
+    assert_eq!(col(&mut fx, "SHOW DATABASES", "retention_time"), ["Int(3)"]);
+    fx.rows("ALTER SCHEMA sales.raw SET COMMENT = 'landing', DATA_RETENTION_TIME_IN_DAYS = 5");
+    let schemas = "SHOW SCHEMAS LIKE 'RAW' IN DATABASE sales";
+    assert_eq!(col(&mut fx, schemas, "comment"), ["landing"]);
+    assert_eq!(col(&mut fx, schemas, "retention_time"), ["Int(5)"]);
+    // 値の誤りと存在しない名前は、何も変えずに拒否する。
+    for (stmt, code) in [
+        (
+            "ALTER DATABASE sales SET COMMENT = 'x' DATA_RETENTION_TIME_IN_DAYS = -1",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER DATABASE sales SET COMMENT = 'x' WAREHOUSE_TYPE = 1",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER DATABASE nope SET COMMENT = 'x'",
+            ErrorCode::ObjectNotFound,
+        ),
+        (
+            "ALTER SCHEMA sales.nope SET COMMENT = 'x'",
+            ErrorCode::ObjectNotFound,
+        ),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+    assert_eq!(col(&mut fx, "SHOW DATABASES", "comment"), ["mart"]);
+    fx.rows("ALTER DATABASE IF EXISTS nope SET COMMENT = 'x'");
+    fx.rows("ALTER SCHEMA IF EXISTS sales.nope ENABLE MANAGED ACCESS");
+    fx.rows("ALTER DATABASE sales UNSET COMMENT, DATA_RETENTION_TIME_IN_DAYS");
+    assert_eq!(col(&mut fx, "SHOW DATABASES", "comment"), ["Null"]);
+    assert_eq!(col(&mut fx, "SHOW DATABASES", "retention_time"), ["Int(1)"]);
+    fx.rows("ALTER SCHEMA sales.raw UNSET COMMENT");
+    assert_eq!(col(&mut fx, schemas, "comment"), ["Null"]);
+
+    // データベースの SET は MODIFY で足りるが、改名には OWNERSHIP が要る。
+    // スキーマはどの変更にも OWNERSHIP が要る（仕様書 §9.5）。
+    let bob = fx.add_user("BOB");
+    fx.all(
+        "GRANT ROLE analyst TO USER bob;
+         GRANT MODIFY ON DATABASE sales TO ROLE analyst;
+         GRANT MODIFY ON SCHEMA sales.raw TO ROLE analyst;
+         GRANT OWNERSHIP ON TABLE sales.raw.orders TO ROLE analyst;
+         CREATE ROLE reader",
+    );
+    let admin = fx.session.clone();
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analyst");
+    fx.rows("ALTER DATABASE sales SET COMMENT = 'by analyst'");
+    for stmt in [
+        "ALTER DATABASE sales RENAME TO sales2",
+        "ALTER SCHEMA sales.raw SET COMMENT = 'x'",
+        "ALTER SCHEMA sales.raw ENABLE MANAGED ACCESS",
+    ] {
+        assert_eq!(fx.err(stmt), ErrorCode::InsufficientPrivileges, "{stmt}");
+    }
+    // 管理アクセスにすると、表の所有者でも付与できなくなる（仕様書 §4.3の5）。
+    fx.rows("GRANT SELECT ON TABLE sales.raw.orders TO ROLE reader");
+    fx.session = admin.clone();
+    fx.rows("ALTER SCHEMA sales.raw ENABLE MANAGED ACCESS");
+    assert_eq!(col(&mut fx, schemas, "options"), ["MANAGED ACCESS"]);
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        fx.err("GRANT INSERT ON TABLE sales.raw.orders TO ROLE reader"),
+        ErrorCode::InsufficientPrivileges
+    );
+    // 管理アクセスにする前に自分で付与した分も、取り消せなくなる。
+    assert_eq!(
+        fx.err("REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE reader"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.session = admin.clone();
+    fx.rows("ALTER SCHEMA sales.raw DISABLE MANAGED ACCESS");
+    assert_eq!(col(&mut fx, schemas, "options"), [""]);
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analyst");
+    fx.rows("GRANT INSERT ON TABLE sales.raw.orders TO ROLE reader");
+    fx.session = admin;
+
+    // 改名: 中のオブジェクトは新しい名前で見える。スキーマは別のデータベースへ移せない。
+    fx.rows("ALTER DATABASE sales RENAME TO sales2");
+    assert_eq!(fx.err("USE DATABASE sales"), ErrorCode::ObjectNotFound);
+    // 新しい名前にデータベースがなければ、元のスキーマのデータベースで解く（いまのデータベースによらない）。
+    fx.rows("CREATE DATABASE other0");
+    fx.rows("USE DATABASE other0");
+    fx.rows("ALTER SCHEMA sales2.raw RENAME TO landing");
+    // 表は analyst の持ち物なので、ACCOUNTADMIN からは見えない。
+    fx.rows("USE SECONDARY ROLES ALL");
+    assert_eq!(
+        col(&mut fx, "SHOW TABLES IN SCHEMA sales2.landing", "name"),
+        ["ORDERS"]
+    );
+    fx.rows("CREATE DATABASE other");
+    fx.rows("USE DATABASE sales2");
+    assert_eq!(
+        fx.err("ALTER SCHEMA sales2.landing RENAME TO other.landing"),
+        ErrorCode::FeatureNotSupported
+    );
+    fx.rows("ALTER DATABASE IF EXISTS sales RENAME TO sales3");
+    fx.rows("ALTER SCHEMA IF EXISTS sales2.raw RENAME TO sales2.raw2");
+}
