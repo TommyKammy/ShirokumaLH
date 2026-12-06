@@ -548,6 +548,22 @@ impl Account {
                         Err(_) => {}
                     }
                 }
+                // ALTER USER で外部IDを付け替えたら、その利用者のSQLのセッションを終える（前の外部IDの人が、
+                // 開いていたセッションで使い続けないため。ログインし直せば、新しい外部IDの人がセッションを開く）。
+                let identities: Vec<(ObjectId, Option<ExternalId>)> =
+                    if matches!(cmd, Command::AlterUser { .. }) {
+                        let c = self.catalog()?;
+                        let mut users: Vec<ObjectId> =
+                            self.sessions.values().map(|s| s.user).collect();
+                        users.sort_unstable();
+                        users.dedup();
+                        users
+                            .into_iter()
+                            .map(|u| (u, c.user_detail(u).map(|d| d.external_id.clone())))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let catalog = self
                     .catalog
                     .as_mut()
@@ -598,6 +614,20 @@ impl Account {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
                         let mut changed = changed;
+                        if !identities.is_empty() {
+                            let c = self.catalog()?;
+                            let moved: Vec<ObjectId> = identities
+                                .iter()
+                                .filter(|(u, before)| {
+                                    c.user_detail(*u).map(|d| &d.external_id) != before.as_ref()
+                                })
+                                .map(|(u, _)| *u)
+                                .collect();
+                            if !moved.is_empty() {
+                                self.sessions.retain(|_, s| !moved.contains(&s.user));
+                                changed = true;
+                            }
+                        }
                         if let Some((mut working, epoch)) = ledger {
                             let id = OperationId(operation.0);
                             reply["operation"] = json!(format_operation_id(id));

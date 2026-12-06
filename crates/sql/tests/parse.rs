@@ -422,6 +422,32 @@ fn session_and_parameter_statements() {
     ] {
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
+    // 外部IDの付け替え（1A-01）。ISSUER と SUBJECT は順を問わず、どちらも必須で、空にできない。
+    assert_eq!(
+        command("ALTER USER bob SET EXTERNAL_ID = (SUBJECT = 's', ISSUER = 'https://i')"),
+        Command::AlterUser {
+            if_exists: false,
+            name: "BOB".into(),
+            change: UserChange::Set(vec![UserSetting::ExternalId {
+                issuer: "https://i".into(),
+                subject: "s".into(),
+            }]),
+        }
+    );
+    for sql in [
+        "ALTER USER bob SET EXTERNAL_ID = (ISSUER = 'https://i')",
+        "ALTER USER bob SET EXTERNAL_ID = (ISSUER = '', SUBJECT = 's')",
+        "ALTER USER bob UNSET EXTERNAL_ID",
+    ] {
+        assert_eq!(err(sql), ErrorCode::InvalidParameterValue, "{sql}");
+    }
+    for sql in [
+        "ALTER USER bob SET EXTERNAL_ID = 'x'",
+        "ALTER USER bob SET EXTERNAL_ID = (ISSUER = 'a', ISSUER = 'b', SUBJECT = 's')",
+        "ALTER USER bob SET EXTERNAL_ID = (TENANT = 'a')",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
     // 無効化（1A-01）と DROP USER は受け付ける。
     for sql in [
         "ALTER USER bob SET DISABLED = TRUE",

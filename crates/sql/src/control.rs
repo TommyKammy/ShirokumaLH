@@ -138,6 +138,9 @@ fn user_changes(change: &UserChange) -> Result<Vec<CoreUserChange>> {
                     UserSetting::Email(v) => CoreUserChange::Email(Some(v.clone())),
                     UserSetting::Comment(v) => CoreUserChange::Comment(Some(v.clone())),
                     UserSetting::Disabled(v) => CoreUserChange::Disabled(*v),
+                    UserSetting::ExternalId { issuer, subject } => {
+                        CoreUserChange::ExternalId(ExternalId::new(issuer.clone(), subject.clone()))
+                    }
                     UserSetting::DefaultRole(r) => CoreUserChange::DefaultRole(Some(ident(r)?)),
                     UserSetting::DefaultSecondaryRoles(all) => {
                         CoreUserChange::DefaultSecondaryRoles(if *all {

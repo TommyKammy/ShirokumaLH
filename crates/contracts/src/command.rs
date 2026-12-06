@@ -247,6 +247,11 @@ pub enum UserSetting {
     Email(String),
     Comment(String),
     Disabled(bool),
+    /// `EXTERNAL_ID = (ISSUER = '...', SUBJECT = '...')`（`ALTER USER ... SET` だけ）。
+    ExternalId {
+        issuer: String,
+        subject: String,
+    },
     DefaultRole(String),
     /// `('ALL')` なら `true`、`()` なら `false`。
     DefaultSecondaryRoles(bool),

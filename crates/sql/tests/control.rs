@@ -1620,9 +1620,33 @@ fn drop_user_and_the_last_accountadmin() {
         "REVOKE ROLE ACCOUNTADMIN FROM USER admin",
         "ALTER USER admin SET DISABLED = TRUE",
         "DROP USER admin",
+        "ALTER USER admin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'x')",
     ] {
         assert_eq!(fx.err(sql), ErrorCode::LastAccountadmin, "{sql}");
     }
+    // 外部IDの付け替え: 新しい外部IDでログインすると同じ利用者、前の外部IDは登録待ちになる。
+    // ほかの利用者の外部IDは使えない。
+    fx.rows(
+        "ALTER USER erin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'erin-2')",
+    );
+    let erin2 = ExternalId::new("https://idp.example.test", "erin-2");
+    let erin_id = fx
+        .cat
+        .user_by_external_id(&erin2)
+        .expect("erin by the new ID");
+    assert!(matches!(
+        fx.cat.resolve_login(&erin2, None, RegistrationId(0x79), now),
+        LoginOutcome::User(u) if u == erin_id
+    ));
+    assert!(fx.cat.user_by_external_id(&erin).is_none());
+    // 管理者の外部IDは、ほかの利用者に付けられない。
+    assert_eq!(
+        fx.err("ALTER USER erin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'admin')"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    fx.rows(
+        "ALTER USER erin SET EXTERNAL_ID = (ISSUER = 'https://idp.example.test', SUBJECT = 'erin')",
+    );
     assert_eq!(fx.err("DROP USER a.b"), ErrorCode::SyntaxError);
     assert_eq!(fx.err("DROP USER nobody"), ErrorCode::ObjectNotFound);
     fx.rows("DROP USER IF EXISTS nobody");
