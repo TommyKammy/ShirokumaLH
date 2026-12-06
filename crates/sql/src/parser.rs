@@ -1480,6 +1480,20 @@ impl<'a> Parser<'a> {
         if self.eat_word("REGISTRATIONS") {
             return Ok(Command::ShowRegistrations);
         }
+        if self.eat_word("OPERATIONS") {
+            let like = if self.eat_word("LIKE") {
+                Some(self.string()?)
+            } else {
+                None
+            };
+            let id = if self.eat_word("ID") {
+                self.expect_symbol("=")?;
+                Some(self.string()?)
+            } else {
+                None
+            };
+            return Ok(Command::ShowOperations { like, id });
+        }
         if self.eat_word("PARAMETERS") {
             let like = if self.eat_word("LIKE") {
                 Some(self.string()?)

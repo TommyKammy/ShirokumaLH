@@ -105,6 +105,29 @@ function param(s: Step, key: string): [unknown, unknown] | undefined {
   return row === undefined ? undefined : [row[1], row[3]];
 }
 
+/** 新しい操作ID（UUIDv7。先頭48ビットがミリ秒の時刻）。 */
+function uuid7(): string {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  let ms = Date.now();
+  for (let i = 5; i >= 0; i--) {
+    b[i] = ms % 256;
+    ms = Math.floor(ms / 256);
+  }
+  b[6] = ((b[6] ?? 0) & 0x0f) | 0x70;
+  b[8] = ((b[8] ?? 0) & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** 操作IDを付けて文を送る（記録には状態とエラーコードだけを残す。IDと時刻は実行ごとに変わる）。 */
+async function sqlWithOperation(token: string, step: string, sql: string, operationId: string) {
+  const res = await post("/v1/sql", { sql, operation_id: operationId }, { authorization: `Bearer ${token}` });
+  const body = (await res.json().catch(() => ({}))) as { code?: string; operation?: string; rows?: unknown[][] };
+  const s: Step = body.code === undefined ? { step, status: res.status } : { step, status: res.status, code: body.code };
+  transcript.push(s);
+  return { ...s, operation: body.operation, rows: body.rows };
+}
+
 describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
   it("ログイン → USE → CREATE・GRANT → SQL → ポリシー → REVOKE → 拒否", { timeout: TIMEOUT }, async () => {
     expect((await fetch(`${BASE}/healthz`, { headers: base() })).status).toBe(200);
@@ -112,7 +135,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // 開発用の管理者のセッション。
     const adminRes = await post("/v1/sessions", { user: "ADMIN" });
     expect(adminRes.status).toBe(201);
-    const admin = sqlAs(((await adminRes.json()) as { token: string }).token);
+    const adminToken = ((await adminRes.json()) as { token: string }).token;
+    const admin = sqlAs(adminToken);
 
     // ログイン（段階1Aの1A-01）: Better Authで登録した人は、まず「登録待ち」になる（SQLの権限なし）。管理者が
     // SHOW REGISTRATIONS で確かめ、CREATE USER ... FROM REGISTRATION で結び付けてから、ログインのクッキーでセッションを開く。
@@ -152,7 +176,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const login = await openSession(cookie);
     expect(login.status).toBe(201);
     expect(login.session).toMatchObject({ user: name, role: `R_${RUN}` });
-    const user = sqlAs(login.token ?? "");
+    const userToken = login.token ?? "";
+    const user = sqlAs(userToken);
 
     // CREATE・GRANT（管理者）
     const setup = [
@@ -240,6 +265,19 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const noSession = await normalize("no session", await post("/v1/sql", { sql: "SELECT 1" }, { authorization: "Bearer nope" }));
     transcript.push(noSession);
     expect(noSession).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+
+    // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
+    // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
+    const op = uuid7();
+    const created = await sqlWithOperation(adminToken, "create role with operation id", `CREATE ROLE op_${RUN}`, op);
+    expect(created).toMatchObject({ status: 200, operation: op });
+    expect(await sqlWithOperation(adminToken, "resend the same operation", `CREATE ROLE op_${RUN}`, op)).toMatchObject({ status: 200, operation: op });
+    expect(await sqlWithOperation(adminToken, "reuse the operation id", `CREATE ROLE op2_${RUN}`, op)).toMatchObject({ status: 409, code: "OPERATION_ID_CONFLICT" });
+    const shown = await admin("show own operation", `SHOW OPERATIONS ID = '${op}'`);
+    expect(shown.status).toBe(200);
+    expect(shown.rows?.map((r) => [r[0], r[1], r[2], r[5]])).toEqual([[op, "CREATE ROLE", "COMMITTED", "NONE"]]);
+    expect(await user("show another user's operation", `SHOW OPERATIONS ID = '${op}'`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect(await sqlWithOperation(userToken, "warehouse statement with operation id", "SELECT 1", uuid7())).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
 
     // REVOKE → 拒否（REVOKE が成功を返した後の文は、エンジンに届く前に拒否される）。
     expect((await admin("revoke", `REVOKE SELECT ON TABLE db_${RUN}.s.people FROM ROLE r_${RUN}`)).status).toBe(200);

@@ -235,9 +235,19 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
   app.post("/v1/sql", async (c) => {
     const d = deps(c.env);
     const key = await sessionKey(bearer(c.req.header("authorization")));
-    const body = (await c.req.json().catch(() => null)) as { sql?: unknown; warehouse?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as {
+      sql?: unknown;
+      warehouse?: unknown;
+      operation_id?: unknown;
+    } | null;
     if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
-    return runStatement(d, key, body.sql, typeof body.warehouse === "string" ? { warehouse: body.warehouse } : {});
+    if (body.operation_id !== undefined && typeof body.operation_id !== "string") {
+      return c.json({ error: "operation_id must be a string" }, 400);
+    }
+    return runStatement(d, key, body.sql, {
+      ...(typeof body.warehouse === "string" ? { warehouse: body.warehouse } : {}),
+      ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
+    });
   });
 
   return app;

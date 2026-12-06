@@ -101,6 +101,8 @@ const EDGE_ERRORS = {
   NO_CURRENT_WAREHOUSE: { sqlstate: "57P03", status: 400 },
   WAREHOUSE_SUSPENDED: { sqlstate: "57P03", status: 503 },
   SYNTAX_ERROR: { sqlstate: "42000", status: 400 },
+  INVALID_PARAMETER_VALUE: { sqlstate: "22023", status: 400 },
+  FEATURE_NOT_SUPPORTED: { sqlstate: "0A000", status: 501 },
   OBJECT_NOT_FOUND: { sqlstate: "42S02", status: 404 },
   INTERNAL_ERROR: { sqlstate: "XX000", status: 500 },
 } as const;

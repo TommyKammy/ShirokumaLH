@@ -175,6 +175,11 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - ログインできるACCOUNTADMINが0人になる `REVOKE ROLE ACCOUNTADMIN FROM USER`・`SET DISABLED = TRUE`・`DROP USER` は `LAST_ACCOUNTADMIN`（仕様書 §4.1）。
   - 無効にした・消した利用者のセッションの文は拒否する。消した利用者の外部IDは、次のログインで登録待ちになる。
   - `ALTER USER` のほかの識別の属性（`LOGIN_NAME`・`DISPLAY_NAME`・`EMAIL`・`COMMENT`・`EXTERNAL_ID`）と `RENAME TO` は、引き続き `FEATURE_NOT_SUPPORTED`（1A-02）。
+- 実装済み（1A-01の5）: `SHOW OPERATIONS [ LIKE '<型紙>' ] [ ID = '<操作ID>' ]`（仕様書 §3.6.7）。
+  - 対象は制御プレーンの書き込み（ADMINの能力の文。`CREATE TABLE` を除く）。Account DOが同じログの記録で操作を残す。ウェアハウスの書き込みの操作は1A-04。
+  - 列は `id`・`kind`（文の種類。例: `CREATE ROLE`）・`state`（`RUNNING`・`PUBLISH_PENDING`・`CHANGED_UNPUBLISHED`・`COMMITTED`・`FAILED`・`ENDED_UNPUBLISHED`・`UNKNOWN`）・`accepted_on`・`updated_on`・`next_action`（`RESEND`・`WAIT`・`ASK_ADMIN`・`RETRY_WITH_NEW_ID`・`NONE`）。`LIKE` は `kind` に当てる。
+  - 本人の操作だけ。ほかの人の操作は `MONITOR EXECUTION`。見えない操作IDと、ない操作IDは、どちらも `OBJECT_NOT_FOUND`。
+  - 操作IDは `/v1/sql` の `operation_id`（MCPの `run_sql` も同じ）で渡す。UUIDv7に限り、形が違えば `INVALID_PARAMETER_VALUE`。同じIDの再送は最初の結果（失敗も含む）を返し、同じIDで別の文は `OPERATION_ID_CONFLICT`。渡さなければサーバーが作り、成功した書き込みだけを残す。ウェアハウスの文と `CREATE TABLE` に操作IDを付けると `FEATURE_NOT_SUPPORTED`（1A-04）。
 
 ## 段階1B
 

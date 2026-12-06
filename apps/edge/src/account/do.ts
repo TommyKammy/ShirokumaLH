@@ -102,8 +102,13 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.sessionInfo(session));
   }
 
-  async execute(session: string, sql: string, allowed?: Capability[]): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed));
+  async execute(
+    session: string,
+    sql: string,
+    allowed?: Capability[],
+    operationId?: string,
+  ): Promise<Outcome<ExecuteResult>> {
+    return capture(() => this.service.execute(session, sql, allowed, operationId));
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {

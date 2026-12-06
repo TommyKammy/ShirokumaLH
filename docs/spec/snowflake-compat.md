@@ -614,7 +614,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ALTER SESSION SET｜UNSET param` | 1A | 制御 | なし | 手書き | 可 |
 | `SHOW PARAMETERS [IN SESSION｜ACCOUNT｜USER｜WAREHOUSE｜DATABASE｜SCHEMA｜TABLE ...]` | 1A | 制御 | 対象を見られること | 手書き | 可 |
 | `ALTER ACCOUNT SET｜UNSET param` | 1A | 制御 | ACCOUNTADMIN | 手書き | 可 |
-| `SHOW OPERATIONS [LIKE] [ID = 'op_id']` | 1A | 制御 | 本人の操作（ほかの人の操作は `MONITOR EXECUTION`）。表示する項目と期間は§3.6.7 | 手書き | 未確認 |
+| `SHOW OPERATIONS [LIKE] [ID = 'op_id']` | 1A | 制御 | 本人の操作（ほかの人の操作は `MONITOR EXECUTION`）。表示する項目と期間は§3.6.7。1A-01では制御プレーンの書き込みだけ（ウェアハウスの書き込みは1A-04） | 手書き | 可 |
 
 ### 9.2 ユーザーとロール
 

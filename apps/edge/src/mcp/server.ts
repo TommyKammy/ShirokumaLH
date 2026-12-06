@@ -111,13 +111,16 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
     {
       title: "Run SQL",
       description:
-        "Run one SQL statement. Statements that need more than the token scope allows (read/write/admin/egress) are rejected.",
+        "Run one SQL statement. Statements that need more than the token scope allows (read/write/admin/egress) are rejected. " +
+        "For control-plane writes (GRANT, CREATE USER, DROP, ...), pass a UUIDv7 operation_id you keep: calling again with the same " +
+        "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state.",
       inputSchema: z.object({
         sql: z.string().min(1).max(100_000),
         warehouse: z.string().min(1).max(255).optional(),
+        operation_id: z.string().uuid().optional(),
       }),
     },
-    async ({ sql, warehouse }) => {
+    async ({ sql, warehouse, operation_id }) => {
       try {
         const caller = callerOf(authInfo);
         const { key, login } = await openFor(d, caller);
@@ -127,6 +130,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         const res = await runStatement(d, key, sql, {
           allowed: caller.allowed,
           ...(warehouse === undefined ? {} : { warehouse }),
+          ...(operation_id === undefined ? {} : { operationId: operation_id }),
         });
         const result = await decodeResult(res);
         return text(result, !res.ok);

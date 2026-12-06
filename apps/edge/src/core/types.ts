@@ -46,7 +46,17 @@ export type Entry =
       now: number;
     }
   | { type: "open_session"; key: string; user: string }
-  | { type: "execute"; session: string; sql: string; operation: string; seed: string; now: number }
+  | {
+      type: "execute";
+      session: string;
+      sql: string;
+      /** 操作ID（UUIDv7）。 */
+      operation: string;
+      seed: string;
+      now: number;
+      /** 操作IDをクライアントが作った（再送に使う。失敗も記録する）。 */
+      client_operation?: boolean;
+    }
   | { type: "publish_table"; session: string; operation: string; now: number }
   | { type: "abandon_table"; session: string; operation: string; now: number };
 
@@ -77,7 +87,7 @@ export interface PendingTable {
 
 export type ApplyReply =
   | { kind: "bootstrapped" }
-  | { kind: "done"; rows?: ResultSet; recovered?: boolean }
+  | { kind: "done"; rows?: ResultSet; recovered?: boolean; operation?: string }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null }
   | { kind: "create_table"; pending: PendingTable }

@@ -70,6 +70,19 @@ export function firstAdminConfig(mode: FirstAdminMode): Pick<AccountConfig, "set
   return { setupCredential: false, firstAdmin: mode };
 }
 
+/** ウェアハウスの文の操作IDは段階1Aの1A-04で受け付ける（同じ文を二重に実行しないよう、黙って無視しない）。 */
+export function operationIdsForWarehouse(): CoreFailure {
+  return edgeError(
+    "FEATURE_NOT_SUPPORTED",
+    "Operation IDs for warehouse statements are not supported yet (planned for plan 1A-04).",
+  );
+}
+
+/** クライアントの操作IDの形（UUID）。版（UUIDv7）と時刻は Account DO の台帳で確かめる。 */
+export function isOperationId(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
 /** セットアップ用の資格情報の要約（記録には資格情報そのものを残さない）。 */
 export async function credentialDigest(token: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -84,7 +97,7 @@ export type LoginResult =
 
 export type ExecuteResult =
   /** `warehouse` は文の後のセッションのウェアハウス（利用者が次のウェアハウスの文で知らせる）。 */
-  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null }
+  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; operation?: string }
   | { kind: "warehouse"; warehouse: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
@@ -267,7 +280,7 @@ export class AccountService {
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
-  async execute(session: string, sql: string, allowed?: Capability[]): Promise<ExecuteResult> {
+  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     const core = this.state();
     const analysis = core.call({ op: "analyze", session, sql });
     if (allowed !== undefined) {
@@ -282,14 +295,26 @@ export class AccountService {
       }
     }
     if (analysis.route === "warehouse") {
+      if (operationId !== undefined) throw operationIdsForWarehouse();
       return { kind: "warehouse", warehouse: core.call({ op: "session", session }).warehouse };
     }
-    const operation = uuid7(this.clock());
-    const reply = this.apply({ type: "execute", session, sql, operation, seed: random128(), now: this.clock() });
+    // 操作ID: クライアントが作ったもの（再送に使う）か、エッジが作るもの。状態を変える文は台帳に記録される。
+    const operation = operationId ?? uuid7(this.clock());
+    const reply = this.apply({
+      type: "execute",
+      session,
+      sql,
+      operation,
+      seed: random128(),
+      now: this.clock(),
+      ...(operationId === undefined ? {} : { client_operation: true }),
+    });
     if ("error" in reply) throw new CoreFailure(reply.error);
     switch (reply.kind) {
-      case "done":
-        return this.rows(session, reply.rows);
+      case "done": {
+        const r = this.rows(session, reply.rows);
+        return reply.operation === undefined ? r : { ...r, operation: reply.operation };
+      }
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse };
       case "create_table":
@@ -321,7 +346,7 @@ export class AccountService {
     return this.rows(session, reply.rows);
   }
 
-  private rows(session: string, rows: ResultSet | undefined): ExecuteResult {
+  private rows(session: string, rows: ResultSet | undefined): Extract<ExecuteResult, { kind: "rows" }> {
     return {
       kind: "rows",
       rows: rows ?? { columns: [], rows: [] },

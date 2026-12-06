@@ -320,6 +320,11 @@ pub enum Command {
         registration: String,
     },
     ShowRegistrations,
+    /// `SHOW OPERATIONS [LIKE '...'] [ID = 'op_id']`（本人の操作の状態。仕様書 §3.6.7）。
+    ShowOperations {
+        like: Option<String>,
+        id: Option<String>,
+    },
     CreateRole {
         mode: CreateMode,
         name: String,
@@ -466,6 +471,7 @@ impl Command {
             | Command::AlterSession { .. }
             | Command::ShowParameters { .. }
             | Command::ShowRegistrations
+            | Command::ShowOperations { .. }
             | Command::ShowGrants { .. }
             | Command::Show { .. }
             | Command::Describe { .. } => Capabilities::READ,

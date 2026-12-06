@@ -704,6 +704,32 @@ fn one_statement_per_request() {
 }
 
 #[test]
+fn show_operations() {
+    assert_eq!(
+        command("SHOW OPERATIONS"),
+        Command::ShowOperations {
+            like: None,
+            id: None
+        }
+    );
+    assert_eq!(
+        command("show operations like 'GRANT%' id = '0190c3a2-0000-7000-8000-000000000001'"),
+        Command::ShowOperations {
+            like: Some("GRANT%".into()),
+            id: Some("0190c3a2-0000-7000-8000-000000000001".into()),
+        }
+    );
+    assert_eq!(route("SHOW OPERATIONS"), Route::Control);
+    for sql in [
+        "SHOW OPERATIONS ID 'x'",
+        "SHOW OPERATIONS LIKE x",
+        "SHOW OPERATIONS ID = 'x' LIKE 'y'",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+}
+
+#[test]
 fn registration_statements() {
     assert_eq!(command("SHOW REGISTRATIONS"), Command::ShowRegistrations);
     assert_eq!(

@@ -114,6 +114,7 @@ fn statements_by_parse_result() {
     assert_eq!(caps("USE ROLE r"), R);
     assert_eq!(caps("SHOW GRANTS TO ROLE r"), R);
     assert_eq!(caps("SHOW REGISTRATIONS"), R);
+    assert_eq!(caps("SHOW OPERATIONS"), R);
     assert_eq!(caps("SHOW PARAMETERS IN ACCOUNT"), R);
     assert_eq!(caps("ALTER SESSION SET TIMEZONE = 'UTC'"), R);
     assert_eq!(caps("CREATE USER u FROM REGISTRATION 'r'"), A);

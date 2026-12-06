@@ -35,6 +35,7 @@ fn v7(ms: i64, counter: u64) -> OperationId {
 
 fn req(id: OperationId, kind: OperationKind, table: Option<&str>) -> OperationRequest {
     OperationRequest {
+        statement: None,
         id,
         principal: "ANALYST_U".into(),
         request_hash: request_hash(b"DELETE FROM t WHERE a = 1"),

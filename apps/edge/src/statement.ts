@@ -4,7 +4,7 @@
 // DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
-import type { ExecuteResult } from "./account/service";
+import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
 import { type CoreWasm, edgeError } from "./core/wasm";
@@ -21,7 +21,7 @@ export interface AccountApi {
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
-  execute(session: string, sql: string, allowed?: Capability[]): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -93,15 +93,21 @@ export async function runStatement(
   d: StatementDeps,
   key: string,
   sql: string,
-  options: { warehouse?: string | null; allowed?: Capability[] } = {},
+  options: { warehouse?: string | null; allowed?: Capability[]; operationId?: string } = {},
 ): Promise<Response> {
+  const { operationId } = options;
+  if (operationId !== undefined && !isOperationId(operationId)) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
+  }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const { route } = d.core.call({ op: "classify", sql });
   if (route === "control") {
-    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed));
-    if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse);
+    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
+    if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse, r.operation);
+    if (operationId !== undefined) throw operationIdsForWarehouse();
     return runOnWarehouse(d, key, sql, r.warehouse, options.allowed);
   }
+  if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
   let warehouse = options.warehouse ?? null;
   warehouse ??= (
