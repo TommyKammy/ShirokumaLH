@@ -9,16 +9,16 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::{
-    AddOrDrop, Command, Container, GrantOn, Name, ObjectType, ParamChange, ParamLiteral,
-    ParamScope, PolicyType, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting,
-    WarehouseChange, WarehouseOptions,
+    AddOrDrop, Command, Container, ContainerChange, GrantOn, Name, ObjectType, ParamChange,
+    ParamLiteral, ParamScope, PolicyType, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange,
+    UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
-    Catalog, Column, CreateOutcome, DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo,
-    GrantTarget, Grantee, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
-    TargetName, UserChange as CoreUserChange, UserDetail, UserExtras,
-    WarehouseChange as CoreWarehouseChange,
+    Catalog, Column, ContainerChange as CoreContainerChange, CreateOutcome, DefaultSecondaryRoles,
+    Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext, NewObject, Object,
+    PolicyDetail, Principal, PublishOutcome, TargetName, UserChange as CoreUserChange, UserDetail,
+    UserExtras, WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -980,6 +980,25 @@ impl Control<'_> {
             } => {
                 let changes = warehouse_changes(change)?;
                 match self.catalog.alter_warehouse(&p, &ident(name)?, changes) {
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                    r => {
+                        r?;
+                        done(ok())
+                    }
+                }
+            }
+            Command::AlterContainer {
+                object_type,
+                if_exists,
+                name,
+                change,
+            } => {
+                let changes = container_changes(change)?;
+                let kind = object_kind(*object_type);
+                match self
+                    .catalog
+                    .alter_container(&p, ctx, kind, &object_name(name)?, changes)
+                {
                     Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
                     r => {
                         r?;
@@ -2344,6 +2363,32 @@ fn warehouse_changes(change: &WarehouseChange) -> Result<Vec<CoreWarehouseChange
             })
             .collect(),
     }
+}
+
+fn container_changes(change: &ContainerChange) -> Result<Vec<CoreContainerChange>> {
+    use CoreContainerChange as C;
+    Ok(match change {
+        ContainerChange::Set { comment, params } => {
+            let mut out = Vec::new();
+            if let Some(v) = comment {
+                out.push(C::Comment(Some(v.clone())));
+            }
+            for (n, v) in params {
+                out.push(C::Param(param(n)?, Some(param_value(v))));
+            }
+            out
+        }
+        ContainerChange::Unset(names) => names
+            .iter()
+            .map(|n| {
+                Ok(match n.as_str() {
+                    "COMMENT" => C::Comment(None),
+                    _ => C::Param(param(n)?, None),
+                })
+            })
+            .collect::<Result<_>>()?,
+        ContainerChange::ManagedAccess(on) => vec![C::ManagedAccess(*on)],
+    })
 }
 
 fn warehouse_size_name(size: WarehouseSize) -> &'static str {

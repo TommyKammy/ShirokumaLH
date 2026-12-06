@@ -195,6 +195,11 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - `UNSET` は作成時の既定値に戻す（`WAREHOUSE_SIZE` は `XSMALL`、`AUTO_SUSPEND` は60、`AUTO_RESUME` は `TRUE`、`MAX_CONCURRENCY_LEVEL` は8）。
   - サイズの変更は、いまはカタログの値だけを変える（作成時のサイズと同じ）。実体の切り替えは1A-03。
   - `RENAME TO` は `OWNERSHIP`。`SUSPEND`・`RESUME [ IF SUSPENDED ]`・`ABORT ALL QUERIES` はパースして `FEATURE_NOT_SUPPORTED` を返す（実体の状態遷移と合わせて1A-03で入れる）。
+- 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
+  - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
+  - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。
+  - `{ ENABLE | DISABLE } MANAGED ACCESS` はスキーマだけ。有効にすると、中のオブジェクトの付与と取り消しはスキーマの所有者と `MANAGE GRANTS` のあるロールだけができる（オブジェクトの所有者はできなくなる。仕様書 §4.3の5）。
+  - 改名してもIcebergの名前空間はオブジェクトIDで名付けているので、ストレージは動かない。スキーマを別のデータベースへ移す改名は `FEATURE_NOT_SUPPORTED`。
 
 ## 段階1B
 

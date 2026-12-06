@@ -29,6 +29,15 @@ pub enum CreateMode {
     IfNotExists,
 }
 
+/// `ALTER DATABASE | SCHEMA ... SET | UNSET | { ENABLE | DISABLE } MANAGED ACCESS` の1つの変更。
+#[derive(Clone, PartialEq, Debug)]
+pub enum ContainerChange {
+    Comment(Option<String>),
+    Param(Param, Option<ParamValue>),
+    /// スキーマだけ（仕様書 §4.3の5）。
+    ManagedAccess(bool),
+}
+
 /// `ALTER WAREHOUSE ... SET | UNSET` の1つの変更（`UNSET` は既定値を入れる）。
 #[derive(Clone, PartialEq, Debug)]
 pub enum WarehouseChange {
@@ -1306,6 +1315,55 @@ impl Catalog {
             Detail::Warehouse(w) => Ok(w),
             _ => Err(Error::internal("not a warehouse")),
         }
+    }
+
+    /// `ALTER DATABASE | SCHEMA ... SET | UNSET | { ENABLE | DISABLE } MANAGED ACCESS`（仕様書 §9.5）。
+    /// データベースの `SET｜UNSET` は `MODIFY`、スキーマの変更は `OWNERSHIP` が要る。1つでも失敗したら何も変えない。
+    pub fn alter_container(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        name: &ObjectName,
+        changes: Vec<ContainerChange>,
+    ) -> Result<()> {
+        if !matches!(kind, ObjectKind::Database | ObjectKind::Schema) {
+            return Err(Error::internal("not a database or schema"));
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let id = c.resolve_visible(rs.all(), kind, ctx, name)?;
+            let need = if kind == ObjectKind::Database {
+                Privilege::Modify
+            } else {
+                Privilege::Ownership
+            };
+            c.check_privilege_with(&rs, id, need)?;
+            let level = param_level(kind).ok_or_else(|| Error::internal("no parameter level"))?;
+            for change in changes {
+                match change {
+                    ContainerChange::Comment(v) => c.object_mut(id)?.comment = v,
+                    ContainerChange::Param(param, Some(v)) => {
+                        param.validate(level, &v)?;
+                        c.object_mut(id)?.params.insert(param, v);
+                    }
+                    ContainerChange::Param(param, None) => {
+                        c.object_mut(id)?.params.remove(&param);
+                    }
+                    ContainerChange::ManagedAccess(on) => match &mut c.object_mut(id)?.detail {
+                        Detail::Schema { managed_access, .. } => *managed_access = on,
+                        _ => {
+                            return Err(Error::new(
+                                ErrorCode::SyntaxError,
+                                "MANAGED ACCESS applies only to schemas.",
+                            ));
+                        }
+                    },
+                }
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
     }
 
     /// `ALTER WAREHOUSE w SET | UNSET ...`（仕様書 §6.1、§9.4）。`MODIFY` が要る。1つでも失敗したら何も変えない。

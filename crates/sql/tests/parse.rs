@@ -986,3 +986,78 @@ fn alter_warehouse_statements() {
         Route::Control
     );
 }
+
+#[test]
+fn alter_database_and_schema_statements() {
+    assert_eq!(
+        command("ALTER DATABASE IF EXISTS sales SET DATA_RETENTION_TIME_IN_DAYS = 3 COMMENT = 'c'"),
+        Command::AlterContainer {
+            object_type: ObjectType::Database,
+            if_exists: true,
+            name: name(&["SALES"]),
+            change: ContainerChange::Set {
+                comment: Some("c".into()),
+                params: vec![("DATA_RETENTION_TIME_IN_DAYS".into(), ParamLiteral::Int(3))],
+            },
+        }
+    );
+    assert_eq!(
+        command("ALTER SCHEMA sales.raw UNSET COMMENT, DATA_RETENTION_TIME_IN_DAYS"),
+        Command::AlterContainer {
+            object_type: ObjectType::Schema,
+            if_exists: false,
+            name: name(&["SALES", "RAW"]),
+            change: ContainerChange::Unset(vec![
+                "COMMENT".into(),
+                "DATA_RETENTION_TIME_IN_DAYS".into(),
+            ]),
+        }
+    );
+    for (sql, on) in [
+        ("ALTER SCHEMA raw ENABLE MANAGED ACCESS", true),
+        ("ALTER SCHEMA raw DISABLE MANAGED ACCESS", false),
+    ] {
+        assert_eq!(
+            command(sql),
+            Command::AlterContainer {
+                object_type: ObjectType::Schema,
+                if_exists: false,
+                name: name(&["RAW"]),
+                change: ContainerChange::ManagedAccess(on),
+            },
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        command("ALTER DATABASE sales RENAME TO sales2"),
+        Command::Rename {
+            object_type: ObjectType::Database,
+            if_exists: false,
+            name: name(&["SALES"]),
+            new_name: name(&["SALES2"]),
+        }
+    );
+    assert_eq!(
+        command("ALTER SCHEMA IF EXISTS sales.raw RENAME TO sales.landing"),
+        Command::Rename {
+            object_type: ObjectType::Schema,
+            if_exists: true,
+            name: name(&["SALES", "RAW"]),
+            new_name: name(&["SALES", "LANDING"]),
+        }
+    );
+    for sql in [
+        "ALTER DATABASE sales SET",
+        "ALTER DATABASE sales",
+        "ALTER DATABASE sales ENABLE MANAGED ACCESS",
+        "ALTER DATABASE sales.x SET COMMENT = 'c'",
+        "ALTER SCHEMA raw ENABLE MANAGED",
+        "ALTER SCHEMA raw ENABLE MANAGED ACCESS NOW",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+    assert_eq!(
+        route("ALTER SCHEMA raw ENABLE MANAGED ACCESS"),
+        Route::Control
+    );
+}

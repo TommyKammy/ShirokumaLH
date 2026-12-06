@@ -304,6 +304,23 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("show renamed warehouse", `SHOW WAREHOUSES LIKE 'WX_${RUN}'`)).rows).toHaveLength(1);
     expect((await admin("drop renamed warehouse", `DROP WAREHOUSE wx_${RUN}`)).status).toBe(200);
 
+    // データベースとスキーマの属性・管理アクセス・改名（段階1Aの1A-02の3）。データベースの SET は MODIFY、ほかは OWNERSHIP。
+    expect((await admin("alter database set", `ALTER DATABASE db_${RUN} SET COMMENT = 'contract' DATA_RETENTION_TIME_IN_DAYS = 2`)).status).toBe(200);
+    expect(await admin("alter database bad retention", `ALTER DATABASE db_${RUN} SET DATA_RETENTION_TIME_IN_DAYS = -1`)).toMatchObject({
+      code: "INVALID_PARAMETER_VALUE",
+    });
+    expect((await admin("alter database unset", `ALTER DATABASE db_${RUN} UNSET COMMENT, DATA_RETENTION_TIME_IN_DAYS`)).status).toBe(200);
+    expect((await admin("enable managed access", `ALTER SCHEMA db_${RUN}.s ENABLE MANAGED ACCESS`)).status).toBe(200);
+    expect(await user("user alter schema", `ALTER SCHEMA db_${RUN}.s DISABLE MANAGED ACCESS`)).toMatchObject({ status: 403, code: "INSUFFICIENT_PRIVILEGES" });
+    expect((await admin("disable managed access", `ALTER SCHEMA db_${RUN}.s DISABLE MANAGED ACCESS`)).status).toBe(200);
+    expect((await admin("create database to rename", `CREATE DATABASE dd_${RUN}`)).status).toBe(200);
+    expect((await admin("create schema to rename", `CREATE SCHEMA dd_${RUN}.a`)).status).toBe(200);
+    expect((await admin("rename database", `ALTER DATABASE dd_${RUN} RENAME TO de_${RUN}`)).status).toBe(200);
+    expect((await admin("rename schema", `ALTER SCHEMA de_${RUN}.a RENAME TO de_${RUN}.b`)).status).toBe(200);
+    expect((await admin("show renamed schema", `SHOW SCHEMAS LIKE 'B' IN DATABASE de_${RUN}`)).rows).toHaveLength(1);
+    expect(await admin("move schema", `ALTER SCHEMA de_${RUN}.b RENAME TO db_${RUN}.b`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect((await admin("drop renamed database", `DROP DATABASE de_${RUN}`)).status).toBe(200);
+
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
     const op = uuid7();

@@ -5,10 +5,10 @@
 //! `FEATURE_NOT_SUPPORTED` を返す。
 
 use shirokuma_contracts::command::{
-    AddOrDrop, ColumnDef, Command, Container, CreateMode, CurrentGrants, GrantOn, Grantee, Name,
-    ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges,
-    SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange,
-    WarehouseOptions,
+    AddOrDrop, ColumnDef, Command, Container, ContainerChange, CreateMode, CurrentGrants, GrantOn,
+    Grantee, Name, ObjectType, ParamChange, ParamLiteral, ParamScope, PolicyArg, PolicyType,
+    Privileges, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting,
+    WarehouseChange, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -1037,6 +1037,7 @@ impl<'a> Parser<'a> {
                 })
             }
             ObjectType::Warehouse => self.alter_warehouse(),
+            ObjectType::Database | ObjectType::Schema => self.alter_container(kind),
             ObjectType::Table | ObjectType::View => {
                 let target = self.name()?;
                 if self.eat_word("ADD") {
@@ -1309,6 +1310,72 @@ impl<'a> Parser<'a> {
             );
         };
         Ok(Command::AlterWarehouse {
+            if_exists,
+            name,
+            change,
+        })
+    }
+
+    /// `ALTER DATABASE | SCHEMA`（`ALTER` と種類の後）。
+    fn alter_container(&mut self, kind: ObjectType) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = if kind == ObjectType::Database {
+            Name::simple(self.simple_name()?)
+        } else {
+            self.name()?
+        };
+        if self.eat_words(&["RENAME", "TO"]) {
+            let new_name = if kind == ObjectType::Database {
+                Name::simple(self.simple_name()?)
+            } else {
+                self.name()?
+            };
+            return Ok(Command::Rename {
+                object_type: kind,
+                if_exists,
+                name,
+                new_name,
+            });
+        }
+        let change = if self.eat_word("SET") {
+            let mut comment = None;
+            let mut params = Vec::new();
+            loop {
+                self.eat_symbol(",");
+                if self.at_end() {
+                    break;
+                }
+                if self.peek_word("COMMENT") {
+                    comment = self.comment_clause()?;
+                    continue;
+                }
+                let key = self.param_name()?;
+                self.expect_symbol("=")?;
+                params.push((key, self.param_literal()?));
+            }
+            if comment.is_none() && params.is_empty() {
+                return Err(self.unexpected("property"));
+            }
+            ContainerChange::Set { comment, params }
+        } else if self.eat_word("UNSET") {
+            ContainerChange::Unset(self.unset_names()?)
+        } else if kind == ObjectType::Schema
+            && (self.peek_words(&["ENABLE", "MANAGED", "ACCESS"])
+                || self.peek_words(&["DISABLE", "MANAGED", "ACCESS"]))
+        {
+            let on = self.eat_word("ENABLE");
+            if !on {
+                self.eat_word("DISABLE");
+            }
+            self.pos += 2;
+            ContainerChange::ManagedAccess(on)
+        } else if kind == ObjectType::Schema {
+            return Err(self.unexpected("SET, UNSET, RENAME TO, ENABLE or DISABLE MANAGED ACCESS"));
+        } else {
+            return Err(self.unexpected("SET, UNSET or RENAME TO"));
+        };
+        Ok(Command::AlterContainer {
+            object_type: kind,
             if_exists,
             name,
             change,

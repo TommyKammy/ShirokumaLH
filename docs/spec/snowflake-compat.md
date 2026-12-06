@@ -668,7 +668,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] d [DATA_RETENTION_TIME_IN_DAYS = n]` | 0 | 制御 | `CREATE DATABASE` | 手書き | 可 |
 | `CREATE DATABASE d CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE DATABASE`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
 | `CREATE DATABASE｜SCHEMA ... CLONE src AT｜BEFORE (...)` | 未定 | 制御 | ― | 手書き | 未確認 |
-| `ALTER DATABASE d RENAME TO｜SET｜UNSET` | 1A | 制御 | `OWNERSHIP`（`SET` は `MODIFY`） | 手書き | 未確認 |
+| `ALTER DATABASE d RENAME TO｜SET｜UNSET` | 1A | 制御 | `OWNERSHIP`（`SET` は `MODIFY`） | 手書き | 可 |
 | `ALTER DATABASE d SWAP WITH d2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
 | `DROP DATABASE [IF EXISTS] d` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `UNDROP DATABASE d` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
@@ -676,7 +676,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `SHOW DATABASES HISTORY` | 1B | 制御 | 同上 | 手書き | 未確認 |
 | `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] s [WITH MANAGED ACCESS]` | 0 | 制御 | `CREATE SCHEMA` | 手書き | 可 |
 | `CREATE SCHEMA s CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE SCHEMA`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
-| `ALTER SCHEMA s RENAME TO｜SET｜UNSET｜ENABLE｜DISABLE MANAGED ACCESS` | 1A | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER SCHEMA s RENAME TO｜SET｜UNSET｜ENABLE｜DISABLE MANAGED ACCESS` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER SCHEMA s SWAP WITH s2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
 | `DROP SCHEMA [IF EXISTS] s` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `UNDROP SCHEMA s`、`SHOW SCHEMAS HISTORY` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
