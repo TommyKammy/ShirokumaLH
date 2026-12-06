@@ -11,13 +11,14 @@ use std::ops::ControlFlow;
 use shirokuma_contracts::command::{
     AddOrDrop, Command, Container, GrantOn, Name, ObjectType, ParamChange, ParamLiteral,
     ParamScope, PolicyType, SecondaryRoles, ShowGrants, ShowIn, ShowKind, UserChange, UserSetting,
-    WarehouseOptions,
+    WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, CreateOutcome, DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo,
     GrantTarget, Grantee, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
     TargetName, UserChange as CoreUserChange, UserDetail, UserExtras,
+    WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -971,6 +972,20 @@ impl Control<'_> {
                 new.params = extra.params;
                 new.comment = extra.comment;
                 self.create_simple(&p, ctx, new)
+            }
+            Command::AlterWarehouse {
+                if_exists,
+                name,
+                change,
+            } => {
+                let changes = warehouse_changes(change)?;
+                match self.catalog.alter_warehouse(&p, &ident(name)?, changes) {
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                    r => {
+                        r?;
+                        done(ok())
+                    }
+                }
             }
             Command::Rename {
                 object_type,
@@ -2280,6 +2295,55 @@ fn warehouse_options(o: &WarehouseOptions) -> Result<warehouse::WarehouseOptions
         initially_suspended: o.initially_suspended,
         max_concurrency_level: o.max_concurrency_level,
     })
+}
+
+/// `ALTER WAREHOUSE ... SET | UNSET` を、コアの変更にする。`UNSET` は作成時の既定値に戻す（仕様書 §6.1）。
+fn warehouse_changes(change: &WarehouseChange) -> Result<Vec<CoreWarehouseChange>> {
+    use CoreWarehouseChange as C;
+    match change {
+        WarehouseChange::Set { options, params } => {
+            let o = warehouse_options(options)?;
+            let mut out = Vec::new();
+            if let Some(size) = o.size {
+                out.push(C::Size(size));
+            }
+            if let Some(v) = o.auto_suspend {
+                out.push(C::AutoSuspend(v));
+            }
+            if let Some(v) = o.auto_resume {
+                out.push(C::AutoResume(v));
+            }
+            if let Some(v) = o.initially_suspended {
+                out.push(C::InitiallySuspended(v));
+            }
+            if let Some(v) = o.max_concurrency_level {
+                out.push(C::MaxConcurrencyLevel(v));
+            }
+            if let Some(v) = &options.comment {
+                out.push(C::Comment(Some(v.clone())));
+            }
+            for (n, v) in params {
+                out.push(C::Param(param(n)?, Some(param_value(v))));
+            }
+            Ok(out)
+        }
+        WarehouseChange::Unset(names) => names
+            .iter()
+            .map(|n| {
+                Ok(match n.as_str() {
+                    "WAREHOUSE_SIZE" => C::Size(WarehouseSize::XSmall),
+                    "AUTO_SUSPEND" => C::AutoSuspend(Some(Warehouse::DEFAULT_AUTO_SUSPEND)),
+                    "AUTO_RESUME" => C::AutoResume(true),
+                    "INITIALLY_SUSPENDED" => C::InitiallySuspended(false),
+                    "MAX_CONCURRENCY_LEVEL" => {
+                        C::MaxConcurrencyLevel(Warehouse::DEFAULT_MAX_CONCURRENCY_LEVEL)
+                    }
+                    "COMMENT" => C::Comment(None),
+                    _ => C::Param(param(n)?, None),
+                })
+            })
+            .collect(),
+    }
 }
 
 fn warehouse_size_name(size: WarehouseSize) -> &'static str {

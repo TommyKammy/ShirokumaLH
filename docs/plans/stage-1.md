@@ -41,6 +41,7 @@
 | Containerが0以外で終わったときの再起動、アイドル停止の正確な時刻と、Containerが動いた拠点 | [06b](../measurements/06b-containers-production.md) | 1A-03【本番】（1A-11で確かめる） |
 | 計画07の朝の回。配置のヒントを入れた後に、朝・夜を含めて経路(2)を測り直す | [07](../measurements/07-edge-authz-production.md) | 1A-03【本番】（記入済み） |
 | テーブルの作成と registerTable に冪等キーを付けられない（iceberg-rust 0.11）。物理名と印での照合を続ける | 05b | 制約として残す。iceberg-rust の版を上げるときに見直す |
+| ウェアハウスの門のDOとエンジンのDOは、ウェアハウスの名前で引いている（`idFromName`）。`ALTER WAREHOUSE ... RENAME TO` の後は、新しいDOに切り替わり、古いContainerは自動停止まで残る。オブジェクトIDで引くように変える | 1A-02の2 | 1A-03 |
 | `/v1/sql` の `operation_id` は、1A-01の5では制御プレーンの書き込みだけ。ウェアハウスの書き込みと `CREATE TABLE` の操作ID（`SHOW OPERATIONS` に子要求のある操作を出す）は `FEATURE_NOT_SUPPORTED` を返している | 1A-01の5 | 1A-04 |
 
 段階0の本番の確認では、エッジが作る namespace（`d_<ID>`）を `--since` で選べず、`catalog-cleanup.py --namespace` で消した（[本番の手順書](../ops/production-09-contracts.md)）。1A-11の本番の確認でも、実行の前後の一覧の差で後片付けをする。
@@ -61,7 +62,7 @@
 1A-02も大きいので、次の順に分けてマージする。どれも両ターゲットの契約テストを足してからマージする。
 
 1. **利用者とロール**: `CREATE USER ... EXTERNAL_ID = (...)`（`OR REPLACE`・`IF NOT EXISTS`）、`ALTER USER` の残りの属性と `RENAME TO`、`DESCRIBE USER`・`SHOW USERS`、`ALTER ROLE ... RENAME TO`・`SHOW ROLES`。
-2. **ウェアハウス**: `ALTER WAREHOUSE` の `SET｜UNSET`・`SUSPEND｜RESUME`・`ABORT ALL QUERIES`・`RENAME TO`。
+2. **ウェアハウス**: `ALTER WAREHOUSE` の `SET｜UNSET`（属性とウェアハウスの段階のパラメータ）と `RENAME TO`。`SUSPEND｜RESUME`・`ABORT ALL QUERIES` はパースだけ入れ、実行は実体の状態遷移と合わせて1A-03で入れる（いまのカタログの状態は実体から更新されず、カタログだけで遷移させると `SUSPENDING`・`RESUMING` のまま止まる）。
 3. **データベースとスキーマ**: `ALTER DATABASE`・`ALTER SCHEMA` の `RENAME TO｜SET｜UNSET` と管理アクセススキーマ（仕様書 §4.3の5）。
 4. **テーブルとビュー**: `ALTER TABLE` の改名と列の変更、`CREATE TABLE ... LIKE`、`ALTER VIEW`、`CREATE TABLE` の列のマスキングポリシー、ビューの列のコメント。`CREATE TABLE ... AS SELECT` はウェアハウスを使うので、1A-04のSQLの入口と合わせて入れる。
 5. **権限とポリシー**: `REVOKE ... ON ALL`、`SHOW FUTURE GRANTS` の残り、`SHOW POLICY REFERENCES`、`ALTER ... POLICY` の残りの形、`SHOW ... STARTS WITH｜LIMIT`。

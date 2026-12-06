@@ -142,7 +142,7 @@ SHOW REGISTRATIONS
 ALTER ROLE [ IF EXISTS ] <単純名> RENAME TO <単純名>
 SHOW ROLES [ LIKE '<型紙>' ]
 
-ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET <ウェアハウスの属性> ... | UNSET <属性名> [, ...]
+ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET { <ウェアハウスの属性> | <パラメータ> = <値> } ... | UNSET <属性名> [, ...]
                                       | SUSPEND | RESUME [ IF SUSPENDED ] | ABORT ALL QUERIES
                                       | RENAME TO <単純名> }
 
@@ -190,6 +190,11 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - `ALTER USER` の `SET｜UNSET LOGIN_NAME・DISPLAY_NAME・EMAIL・COMMENT`、`UNSET DISABLED`、`RENAME TO`。`UNSET LOGIN_NAME` は利用者の名前に戻す。
   - `DESCRIBE USER`（列は `property`・`value`・`default`・`description`。外部IDの `EXTERNAL_ID_ISSUER`・`EXTERNAL_ID_SUBJECT` はここだけに出す）と `SHOW USERS`（`OWNERSHIP` か `MONITOR` のある利用者だけ）。
   - `ALTER ROLE [ IF EXISTS ] <単純名> RENAME TO <単純名>`（システムロールは `SYSTEM_OBJECT_PROTECTED`）と `SHOW ROLES`。`SHOW ROLES` は使えるロールと権限のあるロールを返し、`MANAGE GRANTS` があればすべてのロールを返す。最後の列 `in_sysadmin_hierarchy` は、SYSADMINの下に付いていないロールが `N`（システムロールは空。仕様書 §4.1）。
+- 実装済み（1A-02の2）: `ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET ... | UNSET ... | RENAME TO <単純名> }`。
+  - `SET` はウェアハウスの属性と、ウェアハウスの段階のパラメータ（`STATEMENT_TIMEOUT_IN_SECONDS` など。仕様書 §6.1）。`MODIFY` が要る。値の誤りは何も変えずに拒否する（`AUTO_SUSPEND` の最小60秒、`MAX_CONCURRENCY_LEVEL` の最小1、`LARGE` 以上は `WAREHOUSE_SIZE_NOT_AVAILABLE`）。
+  - `UNSET` は作成時の既定値に戻す（`WAREHOUSE_SIZE` は `XSMALL`、`AUTO_SUSPEND` は60、`AUTO_RESUME` は `TRUE`、`MAX_CONCURRENCY_LEVEL` は8）。
+  - サイズの変更は、いまはカタログの値だけを変える（作成時のサイズと同じ）。実体の切り替えは1A-03。
+  - `RENAME TO` は `OWNERSHIP`。`SUSPEND`・`RESUME [ IF SUSPENDED ]`・`ABORT ALL QUERIES` はパースして `FEATURE_NOT_SUPPORTED` を返す（実体の状態遷移と合わせて1A-03で入れる）。
 
 ## 段階1B
 

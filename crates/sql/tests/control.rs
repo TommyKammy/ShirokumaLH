@@ -1787,3 +1787,107 @@ fn users_and_roles_through_sql() {
         ErrorCode::InsufficientPrivileges
     );
 }
+
+#[test]
+fn alter_warehouse_set_unset_and_rename() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let col = |fx: &mut Fx, sql: &str, c: &str| texts(&fx.rows(sql), c);
+    fx.rows(
+        "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL AUTO_SUSPEND = 120 AUTO_RESUME = FALSE \
+         MAX_CONCURRENCY_LEVEL = 4 COMMENT = 'etl' STATEMENT_TIMEOUT_IN_SECONDS = 30",
+    );
+    let sql = "SHOW WAREHOUSES LIKE 'WH'";
+    assert_eq!(col(&mut fx, sql, "size"), ["SMALL"]);
+    assert_eq!(col(&mut fx, sql, "auto_suspend"), ["Int(120)"]);
+    assert_eq!(col(&mut fx, sql, "auto_resume"), ["Bool(false)"]);
+    assert_eq!(col(&mut fx, sql, "max_concurrency_level"), ["Int(4)"]);
+    assert_eq!(col(&mut fx, sql, "comment"), ["etl"]);
+    assert_eq!(
+        fx.param(
+            "SHOW PARAMETERS IN WAREHOUSE wh",
+            "STATEMENT_TIMEOUT_IN_SECONDS"
+        ),
+        pair("30", "WAREHOUSE")
+    );
+    // 値の誤りは、何も変えずに拒否する。
+    for (stmt, code) in [
+        (
+            "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 10",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 0",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = LARGE",
+            ErrorCode::WarehouseSizeNotAvailable,
+        ),
+        (
+            "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = HUGE",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER WAREHOUSE wh SET COMMENT = 'x' TIMEZONE = 'UTC'",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "ALTER WAREHOUSE nope SET COMMENT = 'x'",
+            ErrorCode::ObjectNotFound,
+        ),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+    assert_eq!(col(&mut fx, sql, "comment"), ["etl"]);
+    fx.rows("ALTER WAREHOUSE IF EXISTS nope SET COMMENT = 'x'");
+    // UNSET は作成時の既定値に戻す。
+    fx.rows(
+        "ALTER WAREHOUSE wh UNSET WAREHOUSE_SIZE, AUTO_SUSPEND, AUTO_RESUME, MAX_CONCURRENCY_LEVEL, \
+         COMMENT, STATEMENT_TIMEOUT_IN_SECONDS",
+    );
+    assert_eq!(col(&mut fx, sql, "size"), ["XSMALL"]);
+    assert_eq!(col(&mut fx, sql, "auto_suspend"), ["Int(60)"]);
+    assert_eq!(col(&mut fx, sql, "auto_resume"), ["Bool(true)"]);
+    assert_eq!(col(&mut fx, sql, "max_concurrency_level"), ["Int(8)"]);
+    assert_eq!(col(&mut fx, sql, "comment"), ["Null"]);
+    assert_eq!(
+        fx.param(
+            "SHOW PARAMETERS IN WAREHOUSE wh",
+            "STATEMENT_TIMEOUT_IN_SECONDS"
+        ),
+        pair("172800", "")
+    );
+
+    // USAGE だけのロールは属性を変えられず、改名もできない（見えるので INSUFFICIENT_PRIVILEGES）。
+    // MODIFY があれば属性を変えられるが、改名には OWNERSHIP が要る。
+    let bob = fx.add_user("BOB");
+    fx.rows("GRANT ROLE analyst TO USER bob");
+    let admin = fx.session.clone();
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        fx.err("ALTER WAREHOUSE wh SET COMMENT = 'x'"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.session = admin.clone();
+    fx.rows("GRANT MODIFY ON WAREHOUSE wh TO ROLE analyst");
+    fx.session = fx.cat.open_session(bob).unwrap();
+    fx.rows("USE ROLE analyst");
+    fx.rows("ALTER WAREHOUSE wh SET COMMENT = 'by analyst'");
+    assert_eq!(
+        fx.err("ALTER WAREHOUSE wh RENAME TO wh2"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.session = admin;
+
+    // 改名: 古い名前は使えなくなり、新しい名前で USE できる。
+    fx.rows("ALTER WAREHOUSE wh RENAME TO wh2");
+    assert_eq!(fx.err("USE WAREHOUSE wh"), ErrorCode::ObjectNotFound);
+    fx.rows("USE WAREHOUSE wh2");
+    assert_eq!(
+        col(&mut fx, "SHOW WAREHOUSES LIKE 'WH2'", "comment"),
+        ["by analyst"]
+    );
+    fx.rows("ALTER WAREHOUSE IF EXISTS wh RENAME TO wh3");
+}

@@ -186,6 +186,17 @@ pub struct WarehouseOptions {
     pub comment: Option<String>,
 }
 
+/// `ALTER WAREHOUSE w SET ... | UNSET ...`。`Unset` の名前は大文字（属性かパラメータ）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarehouseChange {
+    Set {
+        options: WarehouseOptions,
+        params: Vec<(String, ParamLiteral)>,
+    },
+    Unset(Vec<String>),
+}
+
 /// 列の定義。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -331,6 +342,12 @@ pub enum Command {
         mode: CreateMode,
         name: String,
         settings: Vec<UserSetting>,
+    },
+    /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ...`。
+    AlterWarehouse {
+        if_exists: bool,
+        name: String,
+        change: WarehouseChange,
     },
     /// `ALTER <種類> [IF EXISTS] name RENAME TO new_name`。
     Rename {
