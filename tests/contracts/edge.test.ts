@@ -311,7 +311,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       code: "WAREHOUSE_SIZE_NOT_AVAILABLE",
     });
     expect(await user("user alter warehouse", `ALTER WAREHOUSE wh_${RUN} SET COMMENT = 'x'`)).toMatchObject({ status: 403, code: "INSUFFICIENT_PRIVILEGES" });
-    expect(await admin("abort all queries", `ALTER WAREHOUSE wh_${RUN} ABORT ALL QUERIES`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect(await admin("abort all queries", `ALTER WAREHOUSE wh_${RUN} ABORT ALL QUERIES`)).toMatchObject({ status: 200 });
     expect((await admin("alter warehouse unset", `ALTER WAREHOUSE wh_${RUN} UNSET AUTO_SUSPEND, COMMENT`)).status).toBe(200);
     expect((await admin("create warehouse to rename", `CREATE WAREHOUSE ww_${RUN} INITIALLY_SUSPENDED = TRUE`)).status).toBe(200);
     expect((await admin("rename warehouse", `ALTER WAREHOUSE ww_${RUN} RENAME TO wx_${RUN}`)).status).toBe(200);
@@ -741,6 +741,52 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(await state(hot)).toBe("STARTED");
 
     await ok(admin, [`DROP USER lu_${X}`, `DROP ROLE lr_${X}`, `DROP WAREHOUSE ${cold}`, `DROP WAREHOUSE ${hot}`]);
+  });
+
+  it("仕様書 §5.3・§6.3 の同時実行・キュー・時間の上限・中断", { timeout: TIMEOUT }, async () => {
+    const open = async (user: string) => {
+      const res = await post("/v1/sessions", { user });
+      expect(res.status, user).toBe(201);
+      const token = ((await res.json()) as { token: string }).token;
+      return { as: sqlAs(token), token };
+    };
+    type As = ReturnType<typeof sqlAs>;
+    const X = RUN;
+    const label = (sql: string) => `§6.3 queue ${sql.replaceAll(X, "<run>").replaceAll(X.toLowerCase(), "<run>")}`;
+    const ok = async (as: As, script: string[]) => {
+      for (const q of script) expect((await as(label(q), q)).status, q).toBe(200);
+    };
+    const { as: admin, token: adminToken } = await open("ADMIN");
+    const { as: other } = await open("ADMIN");
+    const wh = `QW_${X}`;
+    // 中断しなければ終わらない重い問い合わせ（100行の5つの直積）。
+    const values = `(VALUES ${Array.from({ length: 100 }, (_, i) => `(${i})`).join(", ")})`;
+    const heavy = `SELECT SUM(a.x + b.x + c.x + d.x + e.x) FROM ${values} AS a (x), ${values} AS b (x), ${values} AS c (x), ${values} AS d (x), ${values} AS e (x)`;
+    const heavyLabel = "§6.3 queue <heavy cross join>";
+    await ok(admin, ["USE ROLE ACCOUNTADMIN", `CREATE WAREHOUSE ${wh} MAX_CONCURRENCY_LEVEL = 1`, `USE WAREHOUSE ${wh}`]);
+    await ok(other, ["USE ROLE ACCOUNTADMIN", `USE WAREHOUSE ${wh}`]);
+
+    // 時間の上限（契約テストでは1秒を20ミリ秒に縮めてある）。
+    await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1"]);
+    expect(await admin(heavyLabel, heavy)).toMatchObject({ code: "STATEMENT_TIMEOUT" });
+    // 中断できなかった場合の安全網（30秒相当）。
+    await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1500"]);
+
+    // MAX_CONCURRENCY_LEVEL = 1 で重い問い合わせが枠を持つ間、ほかの文はキューで待ち、上限を超えたら QUEUE_TIMEOUT。
+    const running = post("/v1/sql", { sql: heavy }, { authorization: `Bearer ${adminToken}` });
+    await new Promise((r) => setTimeout(r, 1_000));
+    await ok(other, ["ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 1"]);
+    expect(await other(label("SELECT 1"), "SELECT 1")).toMatchObject({ code: "QUEUE_TIMEOUT" });
+
+    // ABORT ALL QUERIES は実行中の文を QUERY_CANCELLED にする。
+    await ok(other, [`ALTER WAREHOUSE ${wh} ABORT ALL QUERIES`]);
+    const aborted = await running;
+    const body = (await aborted.json()) as { code?: string };
+    transcript.push({ step: heavyLabel, status: aborted.status, ...(body.code === undefined ? {} : { code: body.code }) });
+    expect(body.code).toBe("QUERY_CANCELLED");
+    await ok(other, ["ALTER SESSION UNSET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS", "SELECT 1"]);
+
+    await ok(admin, [`DROP WAREHOUSE ${wh}`]);
   });
 
   afterAll(() => {

@@ -46,6 +46,8 @@ pub fn render_physical(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
 }
 
 fn walk_physical(plan: &Arc<dyn ExecutionPlan>, depth: usize, out: &mut Vec<String>) {
+    // 中断の包み（crate::cancel）は表示しない。
+    let plan = crate::cancel::unwrap(plan);
     let indent = "  ".repeat(depth);
     if let Some(b) = plan.downcast_ref::<BarrierExec>() {
         out.push(format!("{indent}{}", b.describe()));

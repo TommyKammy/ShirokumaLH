@@ -1075,6 +1075,10 @@ fn alter_warehouse_statements() {
             "ALTER WAREHOUSE IF EXISTS wh RESUME IF SUSPENDED",
             WarehouseChange::Resume { if_suspended: true },
         ),
+        (
+            "ALTER WAREHOUSE wh ABORT ALL QUERIES",
+            WarehouseChange::AbortAllQueries,
+        ),
     ] {
         let Command::AlterWarehouse { change: got, .. } = command(sql) else {
             panic!("{sql}")
@@ -1082,11 +1086,9 @@ fn alter_warehouse_statements() {
         assert_eq!(got, change, "{sql}");
         assert_eq!(route(sql), Route::Control, "{sql}");
     }
-    assert_eq!(
-        err("ALTER WAREHOUSE wh ABORT ALL QUERIES"),
-        ErrorCode::FeatureNotSupported
-    );
     for sql in [
+        "ALTER WAREHOUSE wh ABORT ALL",
+        "ALTER WAREHOUSE wh ABORT ALL QUERIES NOW",
         "ALTER WAREHOUSE wh SET",
         "ALTER WAREHOUSE wh SUSPEND NOW",
         "ALTER WAREHOUSE wh RESUME IF",

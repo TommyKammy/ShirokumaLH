@@ -20,8 +20,9 @@ describe("権限の一貫性（計画07）", () => {
   });
 
   it("同時実行の枠を待っている文は、キューを出た後の版で判定される", async () => {
-    const h = new Harness({ gate: { maxConcurrent: 1 } });
+    const h = new Harness();
     const { admin, alice } = await standardSetup(h);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 1");
     const engine = h.engine("WH");
     const hold = deferred();
     engine.execHold = hold.promise;

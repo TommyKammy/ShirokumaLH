@@ -145,6 +145,8 @@ export type ApplyReply =
       reconcile?: string[];
       /** `ALTER WAREHOUSE ... RESUME`（起動できなければ文をエラーにする）。 */
       resume?: boolean;
+      /** `ALTER WAREHOUSE ... ABORT ALL QUERIES` で、実行中とキューの文を中断するウェアハウスのDOの名前。 */
+      abort?: string[];
     }
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
@@ -162,6 +164,10 @@ export interface SessionInfo {
   warehouse: string | null;
   database: string | null;
   schema: string | null;
+  /** 文の実行の時間の上限（秒。0は無制限）。セッションとウェアハウスの小さい方（仕様書 §5.2）。 */
+  statement_timeout_in_seconds: number;
+  /** キューで待つ時間の上限（秒。0は無制限）。 */
+  statement_queued_timeout_in_seconds: number;
 }
 
 /** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
@@ -172,6 +178,10 @@ export interface WarehouseRequest {
   security: { user: string; role: string; roles: string[] };
   operation_id: string | null;
   child_id: number;
+  /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
+  query_id?: string;
+  /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。 */
+  timeout_ms?: number;
 }
 
 export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet };

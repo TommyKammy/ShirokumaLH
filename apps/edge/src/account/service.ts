@@ -47,6 +47,8 @@ export interface PhysicalTables {
  */
 export interface WarehouseInstances {
   reconcile(warehouse: string): Promise<void>;
+  /** 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。 */
+  abort(warehouse: string): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -358,6 +360,8 @@ export class AccountService {
     switch (reply.kind) {
       case "done": {
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
+        // 中断できなければ文をエラーにする（中断したと答えない）。
+        for (const name of reply.abort ?? []) await this.instances?.abort(name);
         const r = this.rows(session, reply.rows);
         return reply.operation === undefined ? r : { ...r, operation: reply.operation };
       }

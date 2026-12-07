@@ -1050,6 +1050,20 @@ impl Control<'_> {
                     }
                     _ => None,
                 };
+                if matches!(change, WarehouseChange::AbortAllQueries) {
+                    // 中断はウェアハウスのDO（門）とエンジンが行う。ここでは OPERATE を確かめるだけ。
+                    return match self.catalog.authorize_warehouse(
+                        &p,
+                        &ident(name)?,
+                        Privilege::Operate,
+                    ) {
+                        Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                        r => {
+                            r?;
+                            done(ok())
+                        }
+                    };
+                }
                 if let Some((event, if_suspended)) = state_event {
                     return match self.catalog.alter_warehouse_state(
                         &p,
@@ -3098,9 +3112,9 @@ fn warehouse_changes(change: &WarehouseChange) -> Result<Vec<CoreWarehouseChange
                 })
             })
             .collect(),
-        WarehouseChange::Suspend | WarehouseChange::Resume { .. } => {
-            Err(Error::internal("not an attribute change"))
-        }
+        WarehouseChange::Suspend
+        | WarehouseChange::Resume { .. }
+        | WarehouseChange::AbortAllQueries => Err(Error::internal("not an attribute change")),
     }
 }
 

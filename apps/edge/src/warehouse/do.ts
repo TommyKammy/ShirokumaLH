@@ -47,6 +47,16 @@ export class WarehouseGateDO extends DurableObject<Env> {
               const r = await engine().fetch("http://warehouse/_control/stop", { method: "POST", headers });
               if (!r.ok) throw edgeError("INTERNAL_ERROR", `the warehouse could not stop: ${await r.text()}`);
             },
+            cancel: async (queryId: string) => {
+              const r = await engine().fetch(
+                `http://warehouse/engine/v1/statements/${encodeURIComponent(queryId)}/cancel`,
+                { method: "POST", headers },
+              );
+              // 409はContainerが動いていない（実行中の文はない）。
+              if (!r.ok && r.status !== 409) {
+                throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await r.text()}`);
+              }
+            },
             execute: (request: WarehouseRequest) =>
               engine().fetch("http://warehouse/engine/v1/statements", {
                 method: "POST",
@@ -74,6 +84,14 @@ export class WarehouseGateDO extends DurableObject<Env> {
   async reconcile(warehouse: string): Promise<Outcome<null>> {
     return capture(async () => {
       await (await this.open(warehouse)).reconcile();
+      return null;
+    });
+  }
+
+  /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文を中断する（Account DO が呼ぶ）。 */
+  async abort(warehouse: string): Promise<Outcome<null>> {
+    return capture(async () => {
+      await (await this.open(warehouse)).abortAll();
       return null;
     });
   }

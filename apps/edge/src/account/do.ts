@@ -73,6 +73,9 @@ export class AccountDO extends DurableObject<Env> {
         reconcile: async (warehouse) => {
           unwrap(await gateStub(env, warehouse).reconcile(warehouse));
         },
+        abort: async (warehouse) => {
+          unwrap(await gateStub(env, warehouse).abort(warehouse));
+        },
       },
     );
   }

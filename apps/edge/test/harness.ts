@@ -57,6 +57,10 @@ export function deferred<T = void>(): { promise: Promise<T>; resolve(v: T): void
   return { promise, resolve, reject };
 }
 
+function engineError(code: string, status: number): Response {
+  return Response.json({ code, sqlstate: "57014", message: code, query_id: null }, { status });
+}
+
 export class FakeEngine implements EnginePort {
   readonly received: WarehouseRequest[] = [];
   /** Containerを起こした回数（動いている間の ensureRunning は数えない）。 */
@@ -89,11 +93,31 @@ export class FakeEngine implements EnginePort {
     this.running = false;
   }
 
+  /** 中断を頼まれた問い合わせID。 */
+  readonly cancelled: string[] = [];
+  private readonly inFlight = new Map<string, () => void>();
+
   execute(request: WarehouseRequest): Promise<Response> {
     this.received.push(structuredClone(request));
-    return (this.execHold ?? Promise.resolve()).then(
+    const id = request.query_id;
+    // エンジンと同じく、中断の要求か時間の上限（timeout_ms）で QUERY_CANCELLED・STATEMENT_TIMEOUT を返す。
+    const stopped = new Promise<Response>((resolve) => {
+      if (id !== undefined && this.cancelled.includes(id)) resolve(engineError("QUERY_CANCELLED", 499));
+      if (id !== undefined) this.inFlight.set(id, () => resolve(engineError("QUERY_CANCELLED", 499)));
+      const ms = request.timeout_ms ?? 0;
+      if (ms > 0) setTimeout(() => resolve(engineError("STATEMENT_TIMEOUT", 504)), ms);
+    });
+    const done = (this.execHold ?? Promise.resolve()).then(
       () => new Response(new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream")), { headers: { "content-type": ARROW_STREAM } }),
     );
+    return Promise.race([done, stopped]).finally(() => {
+      if (id !== undefined) this.inFlight.delete(id);
+    });
+  }
+
+  async cancel(queryId: string): Promise<void> {
+    this.cancelled.push(queryId);
+    this.inFlight.get(queryId)?.();
   }
 }
 
@@ -241,7 +265,9 @@ export class Harness {
         ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
       },
       Date.now,
-      this.options.reconcile === true ? { reconcile: (name) => this.gate(name).reconcile() } : undefined,
+      this.options.reconcile === true
+        ? { reconcile: (name) => this.gate(name).reconcile(), abort: (name) => this.gate(name).abortAll() }
+        : undefined,
     );
   }
 

@@ -1024,3 +1024,50 @@ fn resume_is_not_recorded_as_a_finished_operation() {
     assert_eq!(resumed.get("operation"), None);
     assert_eq!(resumed["resume"], json!(true));
 }
+
+#[test]
+fn abort_all_queries_names_the_warehouse_and_is_not_recorded() {
+    let mut p = setup();
+    let (operation, seed) = (p.next(), p.next());
+    let err = p
+        .apply(Entry::Execute {
+            session: "admin".into(),
+            sql: "ALTER WAREHOUSE wh ABORT ALL QUERIES".into(),
+            operation,
+            seed,
+            now: 10,
+            client_operation: true,
+        })
+        .unwrap_err();
+    assert_eq!(err, "FEATURE_NOT_SUPPORTED");
+    let aborted = p
+        .sql("admin", "ALTER WAREHOUSE wh ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(aborted.get("operation"), None);
+    assert_eq!(aborted["abort"], json!(["WH"]));
+    assert_eq!(aborted.get("reconcile"), None);
+}
+
+#[test]
+fn session_info_carries_the_effective_timeouts() {
+    let mut p = setup();
+    p.sql(
+        "admin",
+        "ALTER WAREHOUSE wh SET STATEMENT_TIMEOUT_IN_SECONDS = 30",
+    )
+    .unwrap();
+    p.sql(
+        "admin",
+        "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 60",
+    )
+    .unwrap();
+    p.sql(
+        "admin",
+        "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 5",
+    )
+    .unwrap();
+    p.sql("admin", "USE WAREHOUSE wh").unwrap();
+    let info = p.account.session_info("admin").unwrap();
+    assert_eq!(info["statement_timeout_in_seconds"], json!(30));
+    assert_eq!(info["statement_queued_timeout_in_seconds"], json!(5));
+}

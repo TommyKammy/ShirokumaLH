@@ -23,6 +23,15 @@
 //   - 最後の文が終わってから `AUTO_SUSPEND` 秒で自動停止する（タイマーはDOのalarm・Nodeの setTimeout）。
 //   - 制御プレーンの文（SHOW・USE・DESCRIBE など）はここを通らないので、ウェアハウスを起動しない。
 //   - サイズの変更は、ステップ3で新しいインスタンスへの切り替えを入れるまで、すぐに準備完了とする。
+//
+// (1) 同時実行・キュー・時間の上限・中断（計画1A-03のステップ2。仕様書 §5.3、§6.1、§6.3）:
+//   - 同時に実行する文の数は、ウェアハウスの `MAX_CONCURRENCY_LEVEL`（カタログから読み直すたびに合わせる）。
+//   - キューで `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` を超えて待った文は QUEUE_TIMEOUT。値は写しのセッションと
+//     ウェアハウスの小さい方（キューに入る前に、写しを照合してから読む）。
+//   - 文には問い合わせIDと `STATEMENT_TIMEOUT_IN_SECONDS` を付けて送り、エンジンが時間の上限で中断する
+//     （STATEMENT_TIMEOUT）。時間は認可を確定した版で決める。
+//   - `ABORT ALL QUERIES` は、キューの文と、認可の確定を待つ文を QUERY_CANCELLED にし、エンジンに送った文は
+//     エンジンに中断を頼む。エンジンを使う処理（`use`。CREATE TABLE のIceberg側の作成など）は中断しない。
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/wasm";
 import type { Capability, ResultSet, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../core/types";
 
@@ -41,6 +50,8 @@ export interface EnginePort {
   stop(): Promise<void>;
   /** 束縛した文を送る。呼んだ時点で送り始める（実行の開始）。 */
   execute(request: WarehouseRequest): Promise<Response>;
+  /** 送った文（`request.query_id`）を中断する。文より先に着いても、後から着いた文を中断する。 */
+  cancel(queryId: string): Promise<void>;
 }
 
 /** 自動停止のタイマー（DOのalarm、Nodeの setTimeout）。時刻はミリ秒。 */
@@ -50,17 +61,20 @@ export interface GateTimer {
 }
 
 export interface GateOptions {
-  /** 同時に実行する文の数。超えた文はキューで待つ。 */
+  /** 同時に実行する文の数の初めの値。ウェアハウスの `MAX_CONCURRENCY_LEVEL` を読んだら、その値にする。 */
   maxConcurrent: number;
   /** 1回の sync で取る記録の数。 */
   pageSize: number;
   /** Account DOの応答を待つ時間。 */
   syncTimeoutMs: number;
-  /** `AUTO_SUSPEND` の1秒の長さ（ミリ秒）。開発用に縮める（契約テスト）。 */
+  /**
+   * ウェアハウスの時間のパラメータ（`AUTO_SUSPEND`・`STATEMENT_TIMEOUT_IN_SECONDS`・
+   * `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`）の1秒の長さ（ミリ秒）。開発用に縮める（契約テスト）。
+   */
   autoSuspendUnitMs?: number;
 }
 
-export const DEFAULT_GATE_OPTIONS: GateOptions = { maxConcurrent: 4, pageSize: 500, syncTimeoutMs: 5_000 };
+export const DEFAULT_GATE_OPTIONS: GateOptions = { maxConcurrent: 8, pageSize: 500, syncTimeoutMs: 5_000 };
 
 /** 変数 `DEV_WAREHOUSE_SECOND_MS`（`AUTO_SUSPEND` の1秒の長さ。開発用に契約テストで縮める）。 */
 export function autoSuspendUnitMs(value: string | undefined): number | undefined {
@@ -100,9 +114,21 @@ export type GateResult =
   | { kind: "rows"; rows: ResultSet; version: number }
   | { kind: "redirect"; warehouse: string };
 
+/** 門に着いた文（中断の対象）。 */
+interface Run {
+  /** 問い合わせID（エンジンでの中断に使う）。 */
+  id: string;
+  /** `ABORT ALL QUERIES` で中断する。 */
+  abort: AbortController;
+  /** エンジンに送った。 */
+  sent: boolean;
+}
+
 interface Waiting {
   session: string;
   sql: string;
+  /** 中断できる文（エンジンに送る文）。 */
+  run: Run | undefined;
   /** トークンのスコープが許す能力（なければ制限しない）。 */
   allowed: Capability[] | undefined;
   /** 測定用: 認可の確定まで行い、エンジンには送らない。 */
@@ -117,23 +143,68 @@ type Admitted =
   | { kind: "redirect"; warehouse: string }
   | { kind: "probe"; version: number };
 
-/** 数を数えるだけのセマフォ（先着順）。 */
+/** 数を数えるだけのセマフォ（先着順）。上限は変えられ、待つ時間の上限と中断がある。 */
 class Slots {
   private used = 0;
   private readonly waiters: (() => void)[] = [];
-  constructor(private readonly max: number) {}
-  async acquire(): Promise<void> {
-    if (this.used < this.max) {
+  constructor(private max: number) {}
+
+  /** 上限を変える。増えたら、待っている要求に枠を渡す。減ったら、使っている枠が返るのを待って減らす。 */
+  setMax(max: number): void {
+    this.max = Math.max(1, max);
+    while (this.used < this.max && this.waiters.length > 0) {
       this.used++;
-      return;
+      this.waiters.shift()?.();
     }
-    await new Promise<void>((r) => this.waiters.push(r));
   }
+
+  /** 枠を取る。`timeoutMs`（0は無制限）を過ぎたら `timeoutError`、`signal` で中断したらその理由で失敗する。 */
+  acquire(options: { timeoutMs?: number; timeoutError?: () => unknown; signal?: AbortSignal } = {}): Promise<void> {
+    const { timeoutMs = 0, timeoutError, signal } = options;
+    if (signal?.aborted === true) return Promise.reject(signal.reason);
+    if (this.used < this.max && this.waiters.length === 0) {
+      this.used++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const grant = () => {
+        cleanup();
+        resolve();
+      };
+      const drop = (e: unknown) => {
+        const i = this.waiters.indexOf(grant);
+        if (i < 0) return;
+        this.waiters.splice(i, 1);
+        cleanup();
+        reject(e);
+      };
+      const onAbort = () => drop(signal?.reason);
+      this.waiters.push(grant);
+      if (timeoutMs > 0) timer = setTimeout(() => drop(timeoutError?.() ?? new Error("queue timeout")), timeoutMs);
+      signal?.addEventListener("abort", onAbort);
+    });
+  }
+
   release(): void {
-    const next = this.waiters.shift();
-    if (next !== undefined) next();
-    else this.used--;
+    if (this.used <= this.max) {
+      const next = this.waiters.shift();
+      if (next !== undefined) {
+        next();
+        return;
+      }
+    }
+    this.used--;
   }
+  /** 待たずに枠を取れる。 */
+  get free(): boolean {
+    return this.used < this.max && this.waiters.length === 0;
+  }
+
   /** 使っている枠も、待っている要求もない。 */
   get idle(): boolean {
     return this.used === 0 && this.waiters.length === 0;
@@ -169,6 +240,8 @@ export class WarehouseGate {
   private drainBefore = 0;
   /** 失敗した判断をもう一度行う時刻（retryAlarm）。自動停止の予定で消さない。 */
   private retryAt: number | null = null;
+  /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
+  private readonly runs = new Set<Run>();
   private autoSuspendSec: number | null = null;
   private lastActivity: number;
   private life: Promise<unknown> = Promise.resolve();
@@ -199,7 +272,43 @@ export class WarehouseGate {
    */
   async submit(session: string, sql: string, redirected = false, allowed?: Capability[]): Promise<GateResult> {
     const ticket = ++this.arrivals;
-    await this.slots.acquire();
+    const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
+    this.runs.add(run);
+    try {
+      return await this.runStatement(session, sql, redirected, allowed, ticket, run);
+    } finally {
+      this.runs.delete(run);
+    }
+  }
+
+  private async runStatement(
+    session: string,
+    sql: string,
+    redirected: boolean,
+    allowed: Capability[] | undefined,
+    ticket: number,
+    run: Run,
+  ): Promise<GateResult> {
+    // 起動の前の確認（Containerを起こすかどうかだけを決める。最終的な許可は、キューを出て起動した後の照合）。
+    // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
+    // 文で一度起こしてしまうことがあるが、起動の後の照合で拒否する）。通らない・写しがない場合は、照合した
+    // 版で確かめてから起こす。知らないセッションや権限のない文では、Containerを起こさない。キューで待つなら、
+    // 待つ時間の上限（ALTER SESSION で変わる）を照合した写しで読むので、手元の写しで通っても照合する。
+    const local = this.localCheck(session, sql, allowed);
+    if (local.kind === "redirect" && !redirected) return local;
+    if (local.kind !== "ok" || !this.slots.free) {
+      const pre = await this.admit(session, sql, true, allowed);
+      if (pre.kind === "rows" || pre.kind === "redirect") return pre;
+    }
+    await this.slots.acquire({
+      timeoutMs: this.queuedTimeoutMs(session),
+      timeoutError: () =>
+        edgeError(
+          "QUEUE_TIMEOUT",
+          "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.",
+        ),
+      signal: run.abort.signal,
+    });
     let released = false;
     const release = () => {
       if (!released) {
@@ -209,22 +318,6 @@ export class WarehouseGate {
       }
     };
     try {
-      // 起動の前の確認（Containerを起こすかどうかだけを決める。最終的な許可は起動の後の照合）。
-      // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
-      // 文で一度起こしてしまうことがあるが、起動の後の照合で拒否する）。通らない・写しがない場合は、照合した
-      // 版で確かめてから起こす。知らないセッションや権限のない文では、Containerを起こさない。
-      const local = this.localCheck(session, sql, allowed);
-      if (local.kind === "redirect" && !redirected) {
-        release();
-        return local;
-      }
-      if (local.kind !== "ok") {
-        const pre = await this.admit(session, sql, true, allowed);
-        if (pre.kind === "rows" || pre.kind === "redirect") {
-          release();
-          return pre;
-        }
-      }
       try {
         await this.ensureStarted(ticket);
       } catch (e) {
@@ -238,7 +331,8 @@ export class WarehouseGate {
         }
         throw e;
       }
-      const admitted = await this.admit(session, sql, false, allowed);
+      if (run.abort.signal.aborted) throw run.abort.signal.reason;
+      const admitted = await this.admit(session, sql, false, allowed, run);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
         release();
@@ -251,6 +345,32 @@ export class WarehouseGate {
     } catch (e) {
       release();
       throw e;
+    }
+  }
+
+  /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。 */
+  async abortAll(): Promise<void> {
+    const sent: string[] = [];
+    for (const run of this.runs) {
+      // キューと認可の確定を待つ文は、ここで QUERY_CANCELLED になる。エンジンに送った文は、エンジンが中断する。
+      run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."));
+      if (run.sent) sent.push(run.id);
+    }
+    await Promise.all(sent.map((id) => this.engine.cancel(id)));
+  }
+
+  /** ウェアハウスの時間のパラメータの1秒の長さ（ミリ秒）。 */
+  private get secondMs(): number {
+    return this.options.autoSuspendUnitMs ?? 1000;
+  }
+
+  /** キューで待つ時間の上限（ミリ秒。0は無制限）。写しのセッションの値（キューに入る前に照合してある）。 */
+  private queuedTimeoutMs(session: string): number {
+    try {
+      const s = this.replica?.call({ op: "session", session });
+      return (s?.statement_queued_timeout_in_seconds ?? 0) * this.secondMs;
+    } catch {
+      return 0;
     }
   }
 
@@ -332,7 +452,7 @@ export class WarehouseGate {
     if (this.disposed) return;
     const due =
       typeof this.instance === "string" && this.autoSuspendSec !== null
-        ? this.lastActivity + this.autoSuspendSec * (this.options.autoSuspendUnitMs ?? 1000)
+        ? this.lastActivity + this.autoSuspendSec * this.secondMs
         : null;
     const at = due === null ? this.retryAt : this.retryAt === null ? due : Math.min(due, this.retryAt);
     if (at === null) {
@@ -346,7 +466,7 @@ export class WarehouseGate {
   /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
   private retryAlarm(): void {
     if (this.disposed) return;
-    this.retryAt = this.now() + ALARM_RETRY_SECONDS * (this.options.autoSuspendUnitMs ?? 1000);
+    this.retryAt = this.now() + ALARM_RETRY_SECONDS * this.secondMs;
     this.timer.set(this.retryAt);
     this.timerArmed = true;
   }
@@ -373,9 +493,10 @@ export class WarehouseGate {
       return;
     }
     this.autoSuspendSec = info.auto_suspend;
+    this.slots.setMax(info.max_concurrency_level);
     if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
       if (!this.statementsIdle() || info.auto_suspend === null) return;
-      const due = this.lastActivity + info.auto_suspend * (this.options.autoSuspendUnitMs ?? 1000);
+      const due = this.lastActivity + info.auto_suspend * this.secondMs;
       // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
       if (this.instance !== undefined && this.now() < due) {
         this.scheduleAutoSuspend();
@@ -486,9 +607,15 @@ export class WarehouseGate {
     throw edgeError("INTERNAL_ERROR", "a probe must not start");
   }
 
-  private admit(session: string, sql: string, probe: boolean, allowed: Capability[] | undefined): Promise<Admitted> {
+  private admit(
+    session: string,
+    sql: string,
+    probe: boolean,
+    allowed: Capability[] | undefined,
+    run?: Run,
+  ): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, allowed, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, run, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -544,7 +671,14 @@ export class WarehouseGate {
     });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version };
     if (w.probe) return { kind: "probe", version };
-    return { kind: "started", response: this.engine.execute(bound.request), version };
+    // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
+    if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
+    if (w.run !== undefined) w.run.sent = true;
+    const request =
+      w.run === undefined
+        ? bound.request
+        : { ...bound.request, query_id: w.run.id, timeout_ms: info.statement_timeout_in_seconds * this.secondMs };
+    return { kind: "started", response: this.engine.execute(request), version };
   }
 
   /** 写しをAccount DOの今の版まで進める。 */

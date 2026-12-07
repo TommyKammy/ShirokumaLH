@@ -17,6 +17,7 @@
 //! - [`uniform_parts`](mod@uniform_parts): R2のマルチパートのために、書き込みを同じ大きさのパートに分ける（計画06c）
 
 pub mod barrier;
+pub mod cancel;
 pub mod clone;
 pub mod context;
 pub mod dml;
