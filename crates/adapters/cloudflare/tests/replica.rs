@@ -1105,6 +1105,12 @@ fn resume_is_not_recorded_as_a_finished_operation() {
         .unwrap();
     assert_eq!(resized.get("operation"), None);
     assert_eq!(resized["resume"], json!(true));
+    let unset = p
+        .sql("admin", "ALTER WAREHOUSE wh UNSET WAREHOUSE_SIZE")
+        .unwrap();
+    assert_eq!(unset["resume"], json!(true));
+    let unset_comment = p.sql("admin", "ALTER WAREHOUSE wh UNSET COMMENT").unwrap();
+    assert_eq!(unset_comment.get("resume"), None);
     // サイズを変えない属性の変更は、これまでどおり台帳に記録する。
     let now = 1_800_000_000_000_i64;
     let commented = sql_op(

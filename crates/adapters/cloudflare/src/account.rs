@@ -1259,6 +1259,8 @@ fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
             match change {
                 WarehouseChange::Resume { .. } => true,
                 WarehouseChange::Set { options, .. } => options.size.is_some(),
+                // UNSET WAREHOUSE_SIZE は XSMALL へのサイズの変更。
+                WarehouseChange::Unset(names) => names.iter().any(|n| n == "WAREHOUSE_SIZE"),
                 _ => false,
             },
         ),

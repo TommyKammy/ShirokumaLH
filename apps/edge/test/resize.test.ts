@@ -21,6 +21,13 @@ async function eventually(cond: () => boolean | Promise<boolean>, ms = 2_000): P
   }
 }
 
+/** クライアントと同じく、応答の本文を読み終える（読み終えるまで、文はそのサイズのインスタンスを使う）。 */
+async function drain(p: Promise<Response>): Promise<Response> {
+  const res = await p;
+  await res.arrayBuffer();
+  return res;
+}
+
 async function setup() {
   const h = new Harness({ reconcile: true });
   const admin = await h.open("ADMIN");
@@ -49,7 +56,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
     // 前のサイズの文が終わったら、前のインスタンスを止めて、同時に動いた時間を記録する。
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     await eventually(() => !engine.runningSizes.has("XSMALL"));
     await eventually(async () => (await row(h, admin, "WH")).resize_overlap_since === null);
     r = await row(h, admin, "WH");
@@ -84,7 +91,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(engine.received.length).toBe(1);
     engine.execHold = undefined;
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     expect((await next).status).toBe(200);
     expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
     expect(engine.stoppedSizes).toEqual(["XSMALL"]);
@@ -128,7 +135,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
     expect((await row(h, admin, "WH")).state).toBe("SUSPENDING");
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     await eventually(async () => (await row(h, admin, "WH")).state === "SUSPENDED");
     expect(engine.running).toBe(false);
     const r = await row(h, admin, "WH");
@@ -146,7 +153,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
     expect(engine.runningSizes.has("XSMALL")).toBe(true);
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     expect(engine.receivedSizes).toEqual(["XSMALL"]);
     await eventually(() => !engine.runningSizes.has("XSMALL"));
   });
@@ -165,7 +172,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(engine.received.length).toBe(1);
     engine.execHold = undefined;
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     expect((await next).status).toBe(200);
     expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
     expect((await row(h, admin, "WH")).state).toBe("STARTED");
@@ -180,7 +187,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
     h.link("WH").down = true;
     hold.resolve();
-    expect((await old).status).toBe(200);
+    expect((await drain(old)).status).toBe(200);
     await eventually(() => !engine.runningSizes.has("XSMALL"));
     expect((await row(h, admin, "WH")).resize_overlap_since).not.toBeNull();
     h.link("WH").down = false;
@@ -253,6 +260,31 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(engine.runningSizes.has("SMALL")).toBe(true);
     h.link("WH").failEvent = undefined;
     await h.gate("WH").alarm();
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size]).toEqual(["STARTED", "SMALL"]);
+  });
+
+  it("前のサイズは、実行中の文の結果の本文を送り終えるまで止めない", async () => {
+    const { h, admin, engine } = await setup();
+    const body = deferred();
+    engine.bodyHold = body.promise;
+    const res = await h.sql(admin, SELECT);
+    expect(res.status).toBe(200);
+    engine.bodyHold = undefined;
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.runningSizes.has("XSMALL")).toBe(true);
+    body.resolve();
+    expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+    expect((await row(h, admin, "WH")).resize_overlap_since).toBeNull();
+  });
+
+  it("UNSET WAREHOUSE_SIZE も、XSMALL を起動できなければエラーにして元のサイズで動き続ける", async () => {
+    const { h, admin, engine } = await setup();
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    engine.unavailable.add("XSMALL");
+    expect(await errorCode(await h.sql(admin, "ALTER WAREHOUSE wh UNSET WAREHOUSE_SIZE"))).toBe("WAREHOUSE_SIZE_NOT_AVAILABLE");
     const r = await row(h, admin, "WH");
     expect([r.state, r.size]).toEqual(["STARTED", "SMALL"]);
   });

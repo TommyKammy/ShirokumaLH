@@ -89,6 +89,8 @@ export class FakeEngine implements EnginePort {
   startHold: Promise<void> | undefined;
   /** 設定すると、実行の完了を待たせる。 */
   execHold: Promise<void> | undefined;
+  /** 設定すると、応答の本文の残りを、これが解決するまで送らない（本文が後から流れてくる応答）。 */
+  bodyHold: Promise<void> | undefined;
   /** 設定すると、動いているサイズの確認（ensureRunning）を待たせる。 */
   checkHold: Promise<void> | undefined;
 
@@ -131,6 +133,7 @@ export class FakeEngine implements EnginePort {
   private readonly inFlight = new Map<string, () => void>();
 
   execute(size: string, request: WarehouseRequest): Promise<Response> {
+    const this_ = this;
     // 止まっているインスタンスには届かない（ContainerのDOは409を返す）。
     if (!this.runningSizes.has(size)) return Promise.resolve(engineError("NOT_RUNNING", 409));
     this.received.push(structuredClone(request));
@@ -143,9 +146,26 @@ export class FakeEngine implements EnginePort {
       const ms = request.timeout_ms ?? 0;
       if (ms > 0) setTimeout(() => resolve(engineError("STATEMENT_TIMEOUT", 504)), ms);
     });
-    const done = (this.execHold ?? Promise.resolve()).then(
-      () => new Response(new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream")), { headers: { "content-type": ARROW_STREAM } }),
-    );
+    const bodyHold = this.bodyHold;
+    const done = (this.execHold ?? Promise.resolve()).then(() => {
+      const bytes = new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream"));
+      if (bodyHold === undefined) return new Response(bytes, { headers: { "content-type": ARROW_STREAM } });
+      const half = Math.floor(bytes.length / 2);
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(bytes.slice(0, half));
+          await bodyHold;
+          // 止まったインスタンスからは、本文の残りが届かない。
+          if (!this_.runningSizes.has(size)) {
+            controller.error(new Error("terminated"));
+            return;
+          }
+          controller.enqueue(bytes.slice(half));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": ARROW_STREAM } });
+    });
     return Promise.race([done, stopped]).finally(() => {
       if (id !== undefined) this.inFlight.delete(id);
     });

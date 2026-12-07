@@ -256,6 +256,44 @@ class Slots {
   }
 }
 
+/** 本文を読み終えた・取り消した・失敗したときに一度だけ `done` を呼ぶ応答にする。 */
+function untilBodyDone(response: Response, done: () => void): Response {
+  let finished = false;
+  const finish = () => {
+    if (!finished) {
+      finished = true;
+      done();
+    }
+  };
+  const body = response.body;
+  if (body === null) {
+    finish();
+    return response;
+  }
+  const reader = body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done: end, value } = await reader.read();
+        if (end) {
+          controller.close();
+          finish();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (e) {
+        finish();
+        controller.error(e);
+      }
+    },
+    async cancel(reason) {
+      finish();
+      await reader.cancel(reason);
+    },
+  });
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 /** キューで待てる時間の上限を超えた。 */
 function queueTimeout(): CoreFailure {
   return edgeError(
@@ -422,9 +460,17 @@ export class WarehouseGate {
         return admitted;
       }
       // エンジンは結果を作り終えてから応答する（crates/server の POST /v1/statements）ので、応答が来たら枠を返す。
+      // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
+      // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
+      const held = size;
+      size = undefined;
       release();
-      return { kind: "engine", response, version: admitted.version };
+      return {
+        kind: "engine",
+        response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
+        version: admitted.version,
+      };
     } catch (e) {
       release();
       throw e;
