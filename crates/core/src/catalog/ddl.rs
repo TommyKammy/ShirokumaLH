@@ -1548,6 +1548,7 @@ impl Catalog {
         &mut self,
         id: ObjectId,
         event: crate::warehouse::WarehouseEvent,
+        now: crate::id::Timestamp,
     ) -> Result<bool> {
         self.transact(|c| {
             if !c.is_live(id) {
@@ -1556,7 +1557,7 @@ impl Catalog {
                     "Warehouse does not exist.",
                 ));
             }
-            c.warehouse_mut(id)?.apply(event)
+            c.warehouse_mut(id)?.apply_at(event, now)
         })
     }
 }

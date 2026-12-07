@@ -802,7 +802,9 @@ impl Account {
                 }
             }
             Entry::WarehouseEvent {
-                warehouse, event, ..
+                warehouse,
+                event,
+                now,
             } => {
                 let event = WarehouseEvent::from_report(event)
                     .ok_or_else(|| internal(format!("unknown warehouse event: {event}")))?;
@@ -810,7 +812,11 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let changed = catalog.warehouse_event(ObjectId(warehouse.0), event)?;
+                let changed = catalog.warehouse_event(
+                    ObjectId(warehouse.0),
+                    event,
+                    Timestamp(now.saturating_mul(1000)),
+                )?;
                 let state = self.warehouse_state(ObjectId(warehouse.0))?;
                 Ok(Applied {
                     changed,
@@ -992,6 +998,8 @@ impl Account {
             "name": o.name.as_str(),
             "state": w.state.name(),
             "size": w.size.name(),
+            // サイズの変更中（RESIZING）の新しいサイズ。ウェアハウスのDOがこのサイズのインスタンスを起動する。
+            "target_size": w.target_size.map(|t| t.name()),
             "auto_suspend": w.auto_suspend,
             "auto_resume": w.auto_resume,
             "max_concurrency_level": w.max_concurrency_level,
@@ -1239,7 +1247,7 @@ fn aborted_warehouse(cmd: &Command) -> Option<String> {
     }
 }
 
-/// 実体の起動・停止を合わせるウェアハウスのDOの名前と、`RESUME` か（起動できなければ文をエラーにする）。
+/// 実体の起動・停止を合わせるウェアハウスのDOの名前と、起動かサイズの変更か（新しいインスタンスを起動できなければ文をエラーにする）。
 /// 作成・変更・改名（前後の名前）・削除のあと、そのウェアハウスのDOがカタログの状態を読み直して合わせる。
 fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
     use shirokuma_contracts::command::{ObjectType, WarehouseChange};
@@ -1249,9 +1257,15 @@ fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
             change: WarehouseChange::AbortAllQueries,
             ..
         } => (Vec::new(), false),
+        // 起動とサイズの変更は、新しいインスタンスを起動できなければ文をエラーにする（費用の上限で許されないサイズ
+        // なら WAREHOUSE_SIZE_NOT_AVAILABLE。カタログは元の状態・サイズに戻っている）。
         Command::AlterWarehouse { name, change, .. } => (
             vec![name.clone()],
-            matches!(change, WarehouseChange::Resume { .. }),
+            match change {
+                WarehouseChange::Resume { .. } => true,
+                WarehouseChange::Set { options, .. } => options.size.is_some(),
+                _ => false,
+            },
         ),
         Command::Rename {
             object_type: ObjectType::Warehouse,

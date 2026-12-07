@@ -740,6 +740,16 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await ok(admin, ["SELECT 1"]);
     expect(await state(hot)).toBe("STARTED");
 
+    // サイズの変更（仕様書 §6.2。1A-03のステップ3）: 新しいサイズのインスタンスを起動して切り替え、前のサイズを止める。
+    // 2つのインスタンスが同時に動いた時間を SHOW WAREHOUSES に出す（値は実行ごとに違うので、数であることだけを見る）。
+    await ok(admin, [`ALTER WAREHOUSE ${hot} SET WAREHOUSE_SIZE = SMALL`, "SELECT 1"]);
+    const resized = await admin(label(show(hot)), show(hot));
+    expect(pick(resized, "state", "size", "resize_overlap_since")).toEqual([["STARTED", "SMALL", null]]);
+    expect(typeof pick(resized, "last_resize_overlap_ms")?.[0]?.[0]).toBe("number");
+    // 停止中のサイズの変更は、次の起動から使う。
+    await ok(admin, [`ALTER WAREHOUSE ${hot} SUSPEND`, `ALTER WAREHOUSE ${hot} SET WAREHOUSE_SIZE = XSMALL`, "SELECT 1"]);
+    expect(pick(await admin(label(show(hot)), show(hot)), "state", "size")).toEqual([["STARTED", "XSMALL"]]);
+
     await ok(admin, [`DROP USER lu_${X}`, `DROP ROLE lr_${X}`, `DROP WAREHOUSE ${cold}`, `DROP WAREHOUSE ${hot}`]);
   });
 

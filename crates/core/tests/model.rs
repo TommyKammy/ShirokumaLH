@@ -4,6 +4,7 @@ mod common;
 use common::*;
 use shirokuma_core::catalog::Detail;
 use shirokuma_core::error::{Error, ErrorCode};
+use shirokuma_core::id::Timestamp;
 use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::{ObjectKind, Scope, StageLevel};
 use shirokuma_core::param::Param;
@@ -404,7 +405,15 @@ fn warehouse_state_machine_follows_spec_section_6_3() {
     assert!(w.apply(E::StartFailed).unwrap());
     assert_eq!(w.state, S::Suspended);
     // 実体が知らせる事実は遅れて届くことがある。当てはまらない状態では何もしない。
-    for event in [E::Ready, E::ResizeReady, E::Drained, E::StartFailed] {
+    for event in [
+        E::Ready,
+        E::ResizeReady,
+        E::ResizeSwitched,
+        E::PreviousStopped,
+        E::ResizeFailed,
+        E::Drained,
+        E::StartFailed,
+    ] {
         assert!(!w.apply(event).unwrap(), "{event:?}");
         assert_eq!(w.state, S::Suspended);
     }
@@ -422,6 +431,59 @@ fn warehouse_state_machine_follows_spec_section_6_3() {
     w.auto_resume = true;
     w.apply(E::QueryArrived).unwrap();
     assert_eq!(w.state, S::Resuming);
+}
+
+#[test]
+fn resize_counts_the_time_two_instances_run() {
+    let mut w = Warehouse::new(&WarehouseOptions::default()).unwrap();
+    w.apply(E::Ready).unwrap();
+    w.apply(E::Resize(WarehouseSize::Small)).unwrap();
+    // 新しいサイズに切り替え、前のサイズのインスタンスは実行中のクエリのために動き続ける。
+    assert!(w.apply_at(E::ResizeSwitched, Timestamp(1_000_000)).unwrap());
+    assert_eq!(
+        (w.state, w.size, w.overlap_since),
+        (S::Started, WarehouseSize::Small, Some(Timestamp(1_000_000)))
+    );
+    // 続けてサイズを変えても、最初に重なり始めた時刻から数える。
+    w.apply(E::Resize(WarehouseSize::Medium)).unwrap();
+    w.apply_at(E::ResizeSwitched, Timestamp(2_000_000)).unwrap();
+    assert_eq!(w.overlap_since, Some(Timestamp(1_000_000)));
+    assert!(
+        w.apply_at(E::PreviousStopped, Timestamp(3_500_000))
+            .unwrap()
+    );
+    assert_eq!(
+        (w.overlap_since, w.last_overlap_micros),
+        (None, Some(2_500_000))
+    );
+    // 遅れて届いた停止の知らせは何もしない。
+    assert!(
+        !w.apply_at(E::PreviousStopped, Timestamp(9_000_000))
+            .unwrap()
+    );
+    // 止めてから起動した変更（重ならない）は、前の時間を残す。
+    w.apply(E::Resize(WarehouseSize::XSmall)).unwrap();
+    assert!(w.apply_at(E::ResizeReady, Timestamp(4_000_000)).unwrap());
+    assert_eq!((w.size, w.overlap_since), (WarehouseSize::XSmall, None));
+    // 新しいサイズを起動できなければ、元のサイズのまま動く。
+    w.apply(E::Resize(WarehouseSize::Medium)).unwrap();
+    assert!(w.apply_at(E::ResizeFailed, Timestamp(5_000_000)).unwrap());
+    assert_eq!(
+        (w.state, w.size, w.target_size),
+        (S::Started, WarehouseSize::XSmall, None)
+    );
+    // 重なっている間に止めたら、止まった時刻で数え終える。
+    w.apply(E::Resize(WarehouseSize::Small)).unwrap();
+    w.apply_at(E::ResizeSwitched, Timestamp(6_000_000)).unwrap();
+    w.apply(E::Suspend).unwrap();
+    w.apply_at(E::Drained, Timestamp(6_250_000)).unwrap();
+    assert_eq!(
+        (w.state, w.last_overlap_micros),
+        (S::Suspended, Some(250_000))
+    );
+    assert_eq!(E::from_report("resize_switched"), Some(E::ResizeSwitched));
+    assert_eq!(E::from_report("previous_stopped"), Some(E::PreviousStopped));
+    assert_eq!(E::from_report("resize_failed"), Some(E::ResizeFailed));
 }
 
 #[test]
@@ -447,11 +509,13 @@ fn alter_warehouse_needs_operate_or_modify() {
             .code,
         ErrorCode::InsufficientPrivileges
     );
-    fx.cat.warehouse_event(wh, E::Ready).unwrap();
+    fx.cat.warehouse_event(wh, E::Ready, Timestamp(0)).unwrap();
     fx.cat
         .alter_warehouse_state(&sysadmin, &n("WH"), E::Suspend, false)
         .unwrap();
-    fx.cat.warehouse_event(wh, E::Drained).unwrap();
+    fx.cat
+        .warehouse_event(wh, E::Drained, Timestamp(0))
+        .unwrap();
     assert!(
         fx.cat
             .alter_warehouse_state(&sysadmin, &n("WH"), E::Resume, true)

@@ -5,6 +5,7 @@
 use alloc::format;
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::id::Timestamp;
 
 /// ウェアハウスのサイズ（仕様書 §6.2）。パースはすべて受け付け、使えるかは別に判定する。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -137,8 +138,15 @@ pub enum WarehouseEvent {
     Drained,
     /// `ALTER WAREHOUSE ... SET WAREHOUSE_SIZE`。
     Resize(WarehouseSize),
-    /// 新しいサイズのインスタンスの準備ができた。
+    /// 新しいサイズのインスタンスの準備ができた（前のサイズのインスタンスは止めてある）。
     ResizeReady,
+    /// 新しいサイズのインスタンスの準備ができ、新しいクエリをそちらへ送り始めた。前のサイズのインスタンスは、実行中の
+    /// クエリが終わるまで動き続ける（2つのインスタンスが同時に動く。仕様書 §6.2）。
+    ResizeSwitched,
+    /// 前のサイズのインスタンスがすべて止まった（同時に動く時間の終わり）。
+    PreviousStopped,
+    /// 新しいサイズのインスタンスを起動できなかった（費用の上限で許されないサイズなど）。元のサイズのまま動く。
+    ResizeFailed,
     /// インスタンスを起動できなかった（費用の上限、Containerの失敗など）。
     StartFailed,
 }
@@ -152,6 +160,9 @@ impl WarehouseEvent {
             "auto_suspend" => WarehouseEvent::AutoSuspend,
             "drained" => WarehouseEvent::Drained,
             "resize_ready" => WarehouseEvent::ResizeReady,
+            "resize_switched" => WarehouseEvent::ResizeSwitched,
+            "previous_stopped" => WarehouseEvent::PreviousStopped,
+            "resize_failed" => WarehouseEvent::ResizeFailed,
             "start_failed" => WarehouseEvent::StartFailed,
             _ => return None,
         })
@@ -181,6 +192,11 @@ pub struct Warehouse {
     pub auto_resume: bool,
     pub initially_suspended: bool,
     pub max_concurrency_level: u32,
+    /// サイズの変更で、前のサイズのインスタンスと新しいサイズのインスタンスが同時に動き始めた時刻。前のサイズの
+    /// インスタンスがすべて止まるまで（`SHOW WAREHOUSES` の独自の列。仕様書 §6.2）。
+    pub overlap_since: Option<Timestamp>,
+    /// 最後のサイズの変更で、2つのインスタンスが同時に動いた時間（マイクロ秒）。
+    pub last_overlap_micros: Option<i64>,
 }
 
 impl Warehouse {
@@ -218,7 +234,39 @@ impl Warehouse {
             auto_resume: options.auto_resume.unwrap_or(true),
             initially_suspended,
             max_concurrency_level,
+            overlap_since: None,
+            last_overlap_micros: None,
         })
+    }
+
+    /// 実体が知らせる出来事を、知らせた時刻とともに適用する（同時に動く時間を数える）。状態が変わったら `true`。
+    pub fn apply_at(&mut self, event: WarehouseEvent, now: Timestamp) -> Result<bool> {
+        use WarehouseEvent as E;
+        let before = self.clone();
+        match event {
+            E::ResizeSwitched => {
+                if self.state == WarehouseState::Resizing {
+                    self.apply(E::ResizeReady)?;
+                    // 続けてサイズを変えたときは、最初に重なり始めた時刻から数える。
+                    self.overlap_since.get_or_insert(now);
+                }
+            }
+            E::PreviousStopped => self.end_overlap(now),
+            _ => {
+                self.apply(event)?;
+                // 止まったら、前のサイズのインスタンスも止まっている。
+                if self.state == WarehouseState::Suspended {
+                    self.end_overlap(now);
+                }
+            }
+        }
+        Ok(*self != before)
+    }
+
+    fn end_overlap(&mut self, now: Timestamp) {
+        if let Some(since) = self.overlap_since.take() {
+            self.last_overlap_micros = Some(now.0.saturating_sub(since.0).max(0));
+        }
     }
 
     /// 出来事を適用する。状態が変わったら `true`。
@@ -281,6 +329,10 @@ impl Warehouse {
                 }
                 self.state = S::Started;
             }
+            (S::Resizing, E::ResizeFailed) => {
+                self.target_size = None;
+                self.state = S::Started;
+            }
             (S::Resizing, E::Resize(size)) => {
                 size.ensure_available()?;
                 if size == self.size {
@@ -323,7 +375,16 @@ impl Warehouse {
             }
             // 実体が知らせる事実は、遅れて届くことがある（停止の後に届いた準備完了など）。いまの状態に当てはまら
             // なければ何もしない（実体の側は、知らせた後にカタログの状態を読み直して合わせる）。
-            (_, E::Ready | E::ResizeReady | E::Drained | E::StartFailed) => {}
+            (
+                _,
+                E::Ready
+                | E::ResizeReady
+                | E::ResizeSwitched
+                | E::PreviousStopped
+                | E::ResizeFailed
+                | E::Drained
+                | E::StartFailed,
+            ) => {}
         }
         Ok(*self != before)
     }

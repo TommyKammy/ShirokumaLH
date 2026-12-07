@@ -1,0 +1,149 @@
+// サイズとサイズの変更（計画1A-03のステップ3。仕様書 §6.2・§6.3）。新しいサイズのインスタンスを起動して新しい文を
+// そちらへ送り、実行中の文は元のサイズで完了する。2つのインスタンスが同時に動いた時間を `SHOW WAREHOUSES` に出す。
+// 費用の上限で2つ目を起動できなければ、前のサイズの文が終わってから止めて起動する。
+import { describe, expect, it } from "vitest";
+import { Harness, deferred, errorCode } from "./harness";
+
+const SELECT = "SELECT 1";
+
+async function row(h: Harness, token: string, name: string): Promise<Record<string, unknown>> {
+  const res = await h.ok(token, `SHOW WAREHOUSES LIKE '${name}'`);
+  const body = (await res.json()) as { columns: { name: string }[]; rows: unknown[][] };
+  if (body.rows.length !== 1) throw new Error(`no warehouse ${name}`);
+  return Object.fromEntries(body.columns.map((c, i) => [c.name, body.rows[0]?.[i]]));
+}
+
+async function eventually(cond: () => boolean | Promise<boolean>, ms = 2_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > until) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+async function setup() {
+  const h = new Harness({ reconcile: true });
+  const admin = await h.open("ADMIN");
+  await h.ok(admin, "USE ROLE ACCOUNTADMIN");
+  await h.ok(admin, "CREATE WAREHOUSE wh");
+  return { h, admin, engine: h.engine("WH") };
+}
+
+describe("サイズの変更（仕様書 §6.2）", () => {
+  it("新しいサイズを起動して切り替え、実行中の文は元のサイズで完了する。同時に動いた時間を出す", async () => {
+    const { h, admin, engine } = await setup();
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    // 2つのインスタンスが同時に動いている。
+    expect([...engine.runningSizes].sort()).toEqual(["SMALL", "XSMALL"]);
+    let r = await row(h, admin, "WH");
+    expect([r.state, r.size]).toEqual(["STARTED", "SMALL"]);
+    expect(r.resize_overlap_since).not.toBeNull();
+    expect(r.last_resize_overlap_ms).toBeNull();
+    // 新しい文は新しいサイズへ。
+    engine.execHold = undefined;
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
+    // 前のサイズの文が終わったら、前のインスタンスを止めて、同時に動いた時間を記録する。
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+    await eventually(async () => (await row(h, admin, "WH")).resize_overlap_since === null);
+    r = await row(h, admin, "WH");
+    expect(typeof r.last_resize_overlap_ms).toBe("number");
+    expect(r.last_resize_overlap_ms as number).toBeGreaterThanOrEqual(0);
+    expect([...engine.runningSizes]).toEqual(["SMALL"]);
+  });
+
+  it("実行中の文がなければ、前のサイズはすぐに止める", async () => {
+    const { h, admin, engine } = await setup();
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM");
+    expect(engine.startedSizes).toEqual(["XSMALL", "MEDIUM"]);
+    expect(engine.stoppedSizes).toEqual(["XSMALL"]);
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size, r.resize_overlap_since]).toEqual(["STARTED", "MEDIUM", null]);
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["MEDIUM"]);
+  });
+
+  it("費用の上限で2つ目を起動できなければ、前のサイズの文が終わってから止めて起動する（重ならない）", async () => {
+    const { h, admin, engine } = await setup();
+    engine.maxInstances = 1;
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    expect((await row(h, admin, "WH")).state).toBe("RESIZING");
+    // 新しい文は、前のサイズに送らずに切り替えを待つ。
+    const next = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.received.length).toBe(1);
+    engine.execHold = undefined;
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    expect((await next).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
+    expect(engine.stoppedSizes).toEqual(["XSMALL"]);
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size, r.resize_overlap_since, r.last_resize_overlap_ms]).toEqual(["STARTED", "SMALL", null, null]);
+  });
+
+  it("費用の上限で許されないサイズへの変更は WAREHOUSE_SIZE_NOT_AVAILABLE で、元のサイズで動き続ける", async () => {
+    const { h, admin, engine } = await setup();
+    engine.unavailable.add("MEDIUM");
+    const res = await h.sql(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM");
+    expect(await errorCode(res)).toBe("WAREHOUSE_SIZE_NOT_AVAILABLE");
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size]).toEqual(["STARTED", "XSMALL"]);
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["XSMALL"]);
+  });
+
+  it("許されないサイズのウェアハウスは、起動のときに WAREHOUSE_SIZE_NOT_AVAILABLE", async () => {
+    const h = new Harness({ reconcile: true });
+    const admin = await h.open("ADMIN");
+    await h.ok(admin, "USE ROLE ACCOUNTADMIN");
+    h.engine("BIG").unavailable.add("MEDIUM");
+    await h.ok(admin, "CREATE WAREHOUSE big WAREHOUSE_SIZE = MEDIUM");
+    expect((await row(h, admin, "BIG")).state).toBe("SUSPENDED");
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("WAREHOUSE_SIZE_NOT_AVAILABLE");
+    expect(await errorCode(await h.sql(admin, "ALTER WAREHOUSE big RESUME"))).toBe("WAREHOUSE_SIZE_NOT_AVAILABLE");
+    // 停止中のサイズの変更は、次の起動から使う。
+    await h.ok(admin, "ALTER WAREHOUSE big SET WAREHOUSE_SIZE = SMALL");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(h.engine("BIG").receivedSizes).toEqual(["SMALL"]);
+  });
+
+  it("同時に動いている間に止めたら、両方のインスタンスを止める", async () => {
+    const { h, admin, engine } = await setup();
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect((await row(h, admin, "WH")).state).toBe("SUSPENDING");
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    await eventually(async () => (await row(h, admin, "WH")).state === "SUSPENDED");
+    expect(engine.running).toBe(false);
+    const r = await row(h, admin, "WH");
+    expect([r.size, r.resize_overlap_since]).toEqual(["SMALL", null]);
+    expect(typeof r.last_resize_overlap_ms).toBe("number");
+  });
+
+  it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
+    const { h, admin, engine } = await setup();
+    engine.execHold = new Promise(() => undefined);
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await h.ok(admin, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    expect(await errorCode(await old)).toBe("QUERY_CANCELLED");
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+  });
+});

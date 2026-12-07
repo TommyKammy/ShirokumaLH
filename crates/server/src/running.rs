@@ -21,11 +21,16 @@ use tokio::sync::oneshot;
 const REMEMBERED: usize = 4096;
 
 /// 文を実行するランタイム。HTTPのランタイムと分ける（重い計画がワーカーを埋めても、中断の要求・時間の上限・
-/// ほかの応答が止まらない）。
+/// ほかの応答が止まらない）。スレッドの数は並列度（`SHIROKUMA_TARGET_PARTITIONS`）にそろえ、ウェアハウスのサイズの
+/// CPUの上限にする（ネイティブ版はサイズごとにプロセスを起動する。計画1A-03のステップ3）。なければCPUの数。
 pub fn statements() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if let Some(n) = shirokuma_engine::runtime::target_partitions() {
+            builder.worker_threads(n);
+        }
+        builder
             .thread_name("statements")
             .enable_all()
             .build()

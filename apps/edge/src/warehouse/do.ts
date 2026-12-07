@@ -9,10 +9,76 @@ import type { Env } from "../env";
 import { accountStub, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
-import { DEFAULT_GATE_OPTIONS, WarehouseGate, autoSuspendUnitMs } from "./gate";
+import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
 
-/** 段階0では、ウェアハウスのサイズにかかわらず最小のインスタンスで起こす（サイズの対応は計画1A-03のステップ3）。 */
-const INSTANCE = "lite";
+/**
+ * ウェアハウスのサイズとContainerのインスタンス種別（仕様書 §6.2。計画1A-03のステップ3）。Budget DO の許可リストの中から
+ * 選ぶ（新しい費用を増やさない。最終的な対応は計画1A-03のステップ4で見直す）。`standard-4` は Budget DO が
+ * `ALLOW_LARGE_INSTANCE=1` のときだけ許すので、それ以外では MEDIUM の起動が WAREHOUSE_SIZE_NOT_AVAILABLE になる。
+ */
+export const INSTANCE_TYPES: Readonly<Record<string, string>> = {
+  XSMALL: "lite",
+  SMALL: "standard-1",
+  MEDIUM: "standard-4",
+};
+
+/**
+ * サイズごとのContainerのDOの名前。1つのDOが持てるContainerは1つなので、サイズごとに別のDOにする（仕様書 §6.2）。
+ * Budget DO もこの名前で稼働を数えるので、サイズの変更中の2つのインスタンスは別の稼働になる。
+ */
+export function instanceName(warehouse: string, size: string): string {
+  return `${warehouse}@${size}`;
+}
+
+/** ContainerのDOで、ウェアハウスのサイズごとのインスタンスを動かす。 */
+export function containerEngine(env: Env, warehouse: string): EnginePort {
+  const stub = (size: string) => env.ENGINE.get(env.ENGINE.idFromName(instanceName(warehouse, size)));
+  const headers = (size: string) => ({
+    "x-shirokuma-warehouse": encodeHeaderName(instanceName(warehouse, size)),
+    "content-type": "application/json",
+  });
+  return {
+    ensureRunning: async (size) => {
+      const type = INSTANCE_TYPES[size];
+      if (type === undefined) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
+      const r = await stub(size).fetch(`http://warehouse/_control/start?size=${type}`, { method: "POST", headers: headers(size) });
+      if (r.ok) return;
+      const text = await r.text();
+      let reason: unknown;
+      try {
+        reason = (JSON.parse(text) as { reason?: unknown }).reason;
+      } catch {
+        reason = undefined;
+      }
+      // Budget DO の判断（apps/warehouse の budget.ts）。許されないインスタンス種別は、このサイズが使えない。
+      if (reason === "instance_type_not_allowed") {
+        throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
+      }
+      if (reason === "concurrency_limit") throw new InstanceLimit(text);
+      throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${text}`);
+    },
+    stop: async (size) => {
+      const r = await stub(size).fetch("http://warehouse/_control/stop", { method: "POST", headers: headers(size) });
+      if (!r.ok) throw edgeError("INTERNAL_ERROR", `the warehouse could not stop: ${await r.text()}`);
+    },
+    cancel: async (size, queryId) => {
+      const r = await stub(size).fetch(`http://warehouse/engine/v1/statements/${encodeURIComponent(queryId)}/cancel`, {
+        method: "POST",
+        headers: headers(size),
+      });
+      // 409はContainerが動いていない（実行中の文はない）。
+      if (!r.ok && r.status !== 409) {
+        throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await r.text()}`);
+      }
+    },
+    execute: (size, request: WarehouseRequest) =>
+      stub(size).fetch("http://warehouse/engine/v1/statements", {
+        method: "POST",
+        headers: headers(size),
+        body: JSON.stringify(request),
+      }),
+  };
+}
 /** alarmで門を作り直すための、このDOのウェアハウスの名前。 */
 const NAME_KEY = "warehouse";
 
@@ -23,8 +89,6 @@ export class WarehouseGateDO extends DurableObject<Env> {
     if (this.gate !== undefined) return this.gate;
     await this.ctx.storage.put(NAME_KEY, warehouse);
     const env = this.env;
-    const engine = () => env.ENGINE.get(env.ENGINE.idFromName(warehouse));
-    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
     const storage = this.ctx.storage;
     const unit = autoSuspendUnitMs(env.DEV_WAREHOUSE_SECOND_MS);
     this.gate = new WarehouseGate(
@@ -38,32 +102,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       env.ENGINE_URL !== undefined && env.ENGINE_URL !== ""
         ? // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。
           new HttpEngine(env.ENGINE_URL)
-        : {
-            ensureRunning: async () => {
-              const r = await engine().fetch(`http://warehouse/_control/start?size=${INSTANCE}`, { method: "POST", headers });
-              if (!r.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await r.text()}`);
-            },
-            stop: async () => {
-              const r = await engine().fetch("http://warehouse/_control/stop", { method: "POST", headers });
-              if (!r.ok) throw edgeError("INTERNAL_ERROR", `the warehouse could not stop: ${await r.text()}`);
-            },
-            cancel: async (queryId: string) => {
-              const r = await engine().fetch(
-                `http://warehouse/engine/v1/statements/${encodeURIComponent(queryId)}/cancel`,
-                { method: "POST", headers },
-              );
-              // 409はContainerが動いていない（実行中の文はない）。
-              if (!r.ok && r.status !== 409) {
-                throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await r.text()}`);
-              }
-            },
-            execute: (request: WarehouseRequest) =>
-              engine().fetch("http://warehouse/engine/v1/statements", {
-                method: "POST",
-                headers,
-                body: JSON.stringify(request),
-              }),
-          },
+        : containerEngine(env, warehouse),
       { ...DEFAULT_GATE_OPTIONS, ...(unit === undefined ? {} : { autoSuspendUnitMs: unit }) },
       {
         set: (at) => void storage.setAlarm(at),
@@ -99,10 +138,10 @@ export class WarehouseGateDO extends DurableObject<Env> {
   /** CREATE TABLE のIceberg側の作成。文と同じく、自動起動し、終わるまで枠を持つ（Account DO から呼ぶ）。 */
   async createTable(warehouse: string, pending: PendingTable): Promise<Outcome<number | undefined>> {
     return capture(async () =>
-      (await this.open(warehouse)).use(async () => {
+      (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
         if (dev !== undefined) return dev.createTable(pending);
-        const res = await this.engineFetch(warehouse, "v1/tables", {
+        const res = await this.engineFetch(warehouse, size, "v1/tables", {
           namespace: pending.namespace,
           table: pending.physical,
           columns: pending.columns,
@@ -118,10 +157,10 @@ export class WarehouseGateDO extends DurableObject<Env> {
   /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、枠を持って行う。 */
   async alterColumns(warehouse: string, pending: PendingColumns): Promise<Outcome<ColumnChangeResult>> {
     return capture(async () =>
-      (await this.open(warehouse)).use(async () => {
+      (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
         if (dev !== undefined) return dev.alterColumns(pending);
-        return columnsResult(await this.engineFetch(warehouse, columnsPath(pending), JSON.parse(columnsBody(pending))));
+        return columnsResult(await this.engineFetch(warehouse, size, columnsPath(pending), JSON.parse(columnsBody(pending))));
       }),
     );
   }
@@ -131,10 +170,11 @@ export class WarehouseGateDO extends DurableObject<Env> {
     return this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "" ? new HttpEngine(this.env.ENGINE_URL) : undefined;
   }
 
-  /** ContainerのDOのエンジンのAPIに送る（起動は門の use で済ませてある）。 */
-  private engineFetch(warehouse: string, path: string, body: unknown): Promise<Response> {
-    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
-    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
+  /** そのサイズのContainerのDOのエンジンのAPIに送る（起動は門の use で済ませてある）。 */
+  private engineFetch(warehouse: string, size: string, path: string, body: unknown): Promise<Response> {
+    const name = instanceName(warehouse, size);
+    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(name));
+    const headers = { "x-shirokuma-warehouse": encodeHeaderName(name), "content-type": "application/json" };
     return engine.fetch(`http://warehouse/engine/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
   }
 

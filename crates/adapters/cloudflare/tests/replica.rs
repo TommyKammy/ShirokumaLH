@@ -1002,6 +1002,70 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
     );
 }
 
+/// サイズの変更（計画1A-03のステップ3）。ウェアハウスのDOに新しいサイズを知らせ、起動の失敗を文のエラーにし、
+/// 2つのインスタンスが同時に動いた時間を記録の時刻で数えて `SHOW WAREHOUSES` に出す。
+#[test]
+fn resize_reports_the_target_size_and_the_overlap() {
+    let mut p = setup();
+    let info = p.account.warehouse_info("WH").unwrap();
+    let id = U128(u128::from_str_radix(info["id"].as_str().unwrap(), 16).unwrap());
+    let event = |event: &str, now: i64| Entry::WarehouseEvent {
+        warehouse: id,
+        event: event.into(),
+        now,
+    };
+    p.apply(event("ready", 10)).unwrap();
+    assert_eq!(info["target_size"], Json::Null);
+    let resized = p
+        .sql("admin", "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL")
+        .unwrap();
+    assert_eq!(resized["reconcile"], json!(["WH"]));
+    assert_eq!(resized["resume"], json!(true));
+    let info = p.account.warehouse_info("WH").unwrap();
+    assert_eq!(
+        (&info["state"], &info["size"], &info["target_size"]),
+        (&json!("RESIZING"), &json!("XSMALL"), &json!("SMALL"))
+    );
+    p.apply(event("resize_switched", 1_000)).unwrap();
+    p.apply(event("previous_stopped", 3_500)).unwrap();
+    let show = |p: &mut Primary| {
+        let r = p.sql("admin", "SHOW WAREHOUSES LIKE 'WH'").unwrap();
+        let names: Vec<String> = r["rows"]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect();
+        let row = rows(&r).remove(0);
+        let at = |n: &str| row[names.iter().position(|c| c == n).unwrap()].clone();
+        (
+            at("state"),
+            at("size"),
+            at("resize_overlap_since"),
+            at("last_resize_overlap_ms"),
+        )
+    };
+    assert_eq!(
+        show(&mut p),
+        (json!("STARTED"), json!("SMALL"), Json::Null, json!(2_500))
+    );
+    // 起動できなかったサイズの変更は元のサイズに戻す。
+    p.sql("admin", "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM")
+        .unwrap();
+    p.apply(event("resize_failed", 4_000)).unwrap();
+    let info = p.account.warehouse_info("WH").unwrap();
+    assert_eq!(
+        (&info["state"], &info["size"], &info["target_size"]),
+        (&json!("STARTED"), &json!("SMALL"), &Json::Null)
+    );
+    // 記録を適用し直した写しも、同じ時間を数える。
+    let replica = replay(&p.log);
+    assert_eq!(
+        replica.warehouse_info("WH").unwrap(),
+        p.account.warehouse_info("WH").unwrap()
+    );
+}
+
 /// RESUME の結果は実体の起動で決まるので、クライアントの操作IDはまだ受け付けない（1A-04）。台帳にも成功を確定しない。
 #[test]
 fn resume_is_not_recorded_as_a_finished_operation() {

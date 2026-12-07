@@ -194,7 +194,7 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-02の2）: `ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET ... | UNSET ... | RENAME TO <単純名> }`。
   - `SET` はウェアハウスの属性と、ウェアハウスの段階のパラメータ（`STATEMENT_TIMEOUT_IN_SECONDS` など。仕様書 §6.1）。`MODIFY` が要る。値の誤りは何も変えずに拒否する（`AUTO_SUSPEND` の最小60秒、`MAX_CONCURRENCY_LEVEL` の最小1、`LARGE` 以上は `WAREHOUSE_SIZE_NOT_AVAILABLE`）。
   - `UNSET` は作成時の既定値に戻す（`WAREHOUSE_SIZE` は `XSMALL`、`AUTO_SUSPEND` は60、`AUTO_RESUME` は `TRUE`、`MAX_CONCURRENCY_LEVEL` は8）。
-  - サイズの変更は、いまはカタログの値だけを変える（作成時のサイズと同じ）。起動中なら `RESIZING` を経てすぐに `STARTED` に戻る。新しいサイズのインスタンスへの切り替えは1A-03のステップ3。
+  - サイズの変更は、停止中ならカタログの値だけを変え、次の起動から使う。起動中なら `RESIZING` にし、新しいサイズのインスタンスへ切り替える（1A-03の3）。
   - `RENAME TO` は `OWNERSHIP`。
 - 実装済み（1A-03の1）: `ALTER WAREHOUSE w SUSPEND | RESUME [ IF SUSPENDED ]`（`OPERATE` が要る）と、仕様書 §6.3の状態遷移。
   - 状態の正本はカタログ（Account DO）。ウェアハウスのDOが実体を起動・停止し、起きた事実（準備完了・停止完了・自動停止・クエリの到着・起動の失敗）を Account DO に記録として知らせるので、`SHOW WAREHOUSES` の `state` が実体を映す。
@@ -208,7 +208,13 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - 書き込みの文は、データファイルを書き終えてカタログへのコミットを送り始めた後は中断しない（送った書き込みの結果を不明にしない）。CREATE TABLE のIceberg側の作成と列の変更のコミットも中断しない。
   - 自動停止: 最後の文の終了から `AUTO_SUSPEND` 秒で止める（`NULL`・0は止めない）。自動起動: 停止中（`SUSPENDING` を含む）にクエリ・DMLが来たら起動する。`AUTO_RESUME = FALSE` なら `WAREHOUSE_SUSPENDED`。
   - 制御プレーンの文（`SHOW`・`DESCRIBE`・`USE` など）では起動しない。`CREATE TABLE` と列の変更（Iceberg側のコミットにエンジンを使う）は、クエリと同じく自動起動の規則に従う。
-  - ネイティブ版と、開発用に `ENGINE_URL` で共有のエンジンにつないだWorkers版は、実体の起動・停止をカタログの状態遷移だけで行う（同じ遷移になる）。ネイティブ版のプロセスの起動・停止は1A-03のステップ3。
+  - 開発用に `ENGINE_URL` で共有のエンジンにつないだ場合（Workers版と、`ENGINE_COMMAND` を与えないネイティブ版）は、実体の起動・停止をカタログの状態遷移だけで行う（同じ遷移になる）。
+- 実装済み（1A-03の3）: サイズとサイズの変更（仕様書 §6.2）。
+  - 実体はサイズごとに別（WorkersはサイズごとのContainerのDO、ネイティブ版は `ENGINE_COMMAND` を与えるとウェアハウスとサイズの組ごとのプロセス）。サイズとインスタンス種別・CPUとメモリの対応は仕様書 §6.2。
+  - 起動中の `ALTER WAREHOUSE w SET WAREHOUSE_SIZE = ...` は、新しいサイズのインスタンスを起動して新しい文をそちらへ送り、実行中の文は元のサイズで完了させる。前のサイズのインスタンスは、その文が終わったら止める。文は新しいサイズの準備ができるまで待って返す。
+  - 2つのインスタンスが同時に動く時間を `SHOW WAREHOUSES` の独自の列 `resize_overlap_since`・`last_resize_overlap_ms` に出す。
+  - 費用の上限（Budget DO の同時稼働の数）で2つ目を起動できなければ、前のサイズの文が終わるのを待ち（状態は `RESIZING`。新しい文は待つ）、止めてから起動する（重ならない）。
+  - 費用の上限で許されないサイズ（`ALLOW_LARGE_INSTANCE` のない `MEDIUM`）は、起動のときに `WAREHOUSE_SIZE_NOT_AVAILABLE`。サイズの変更なら文がエラーになり、元のサイズで動き続ける。
 - 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
   - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。

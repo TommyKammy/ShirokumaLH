@@ -6,6 +6,7 @@
 // | `SHIROKUMA_EDGE_LISTEN` | `127.0.0.1:8798` | 待ち受け |
 // | `SHIROKUMA_EDGE_DATA` | `./data` | 記録と認証のSQLiteのディレクトリ（`:memory:` も可） |
 // | `ENGINE_URL` | `http://127.0.0.1:8080` | エンジンサーバー（crates/server） |
+// | `ENGINE_COMMAND` | なし | エンジンサーバーの実行ファイル。与えたら `ENGINE_URL` を使わず、ウェアハウスとサイズの組ごとにプロセスを起動・停止する（`SHIROKUMA_` の環境変数を渡し、サイズのCPUとメモリの上限と待ち受けを上書きする。エッジの秘密は渡さない） |
 // | `PUBLIC_URL` | `http://localhost:<port>` | 公開のURL（発行者とMCPの保護リソース） |
 // | `BETTER_AUTH_SECRET` | （必須） | Better Authの秘密（32文字以上） |
 // | `ALLOW_SIGNUP`・`ALLOW_DEV_SESSIONS` | `0` | 開発用の登録とセッション |
@@ -47,6 +48,7 @@ const edge = createNodeEdge({
   coreWasmPath: new URL("../wasm/core.wasm", import.meta.url).pathname,
   authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
   engineUrl: env.ENGINE_URL ?? "http://127.0.0.1:8080",
+  ...(env.ENGINE_COMMAND === undefined || env.ENGINE_COMMAND === "" ? {} : { engineCommand: env.ENGINE_COMMAND }),
   publicUrl: env.PUBLIC_URL ?? `http://localhost:${port}`,
   secret,
   allowSignUp: env.ALLOW_SIGNUP === "1",

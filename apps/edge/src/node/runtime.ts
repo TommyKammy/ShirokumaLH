@@ -5,7 +5,7 @@
 // | Account DO（記録はDOのSQLite） | プロセスの中の AccountService（記録は `node:sqlite` のファイル） |
 // | ウェアハウスのDO（WarehouseGate） | プロセスの中の WarehouseGate（ウェアハウスごとに1つ） |
 // | Better Auth（D1） | Better Auth（`node:sqlite` のファイル。表は同じマイグレーション） |
-// | ContainerのDO → エンジン | エンジンサーバー（crates/server）にHTTP |
+// | ContainerのDO → エンジン | エンジンサーバー（crates/server）にHTTP。`engineCommand` を与えたら、ウェアハウスとサイズの組ごとにプロセスを起動・停止する（processes.ts） |
 //
 // 一貫性はWorkers版と同じ形で守る: 記録の適用と書き込みは同期的（`node:sqlite` は同期のAPIで、書き込みは
 // 戻る前に確定する）で、JSの1つのスレッドの中で別の要求が割り込まない。1つのアカウントに1つのプロセスだけを
@@ -19,7 +19,8 @@ import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/au
 import type { Entry } from "../core/types";
 import { CoreWasm, edgeError } from "../core/wasm";
 import { HttpEngine } from "../engine/http";
-import { DEFAULT_GATE_OPTIONS, type GateOptions, WarehouseGate } from "../warehouse/gate";
+import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate } from "../warehouse/gate";
+import { EngineProcesses, engineEnvFrom } from "./processes";
 import { capture, errorResponse, gateResponse } from "../wire";
 
 export interface NodeEdgeConfig {
@@ -29,8 +30,15 @@ export interface NodeEdgeConfig {
   coreWasmPath: string;
   /** Better AuthのD1のマイグレーション（同じSQLをSQLiteに当てる）。 */
   authMigrationPath: string;
-  /** エンジンサーバーのURL。 */
+  /** エンジンサーバーのURL（すべてのウェアハウス・サイズで共有する、動き続けるエンジン）。 */
   engineUrl: string;
+  /**
+   * エンジンサーバーの実行ファイル。与えたら `engineUrl` を使わずに、ウェアハウスとサイズの組ごとにプロセスを起動・停止する
+   * （サイズごとのCPUとメモリの上限。計画1A-03のステップ3）。
+   */
+  engineCommand?: string;
+  /** エンジンのプロセスに渡す環境変数（カタログの接続など）。既定はこのプロセスの `SHIROKUMA_` の変数（processes.ts）。 */
+  engineEnv?: NodeJS.ProcessEnv;
   publicUrl: string;
   secret: string;
   allowSignUp: boolean;
@@ -95,14 +103,27 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const authDb = open(config.dataDir, "auth.sqlite");
   migrateAuth(authDb, config.authMigrationPath);
 
-  const engine = new HttpEngine(config.engineUrl);
+  const shared = Object.assign(new HttpEngine(config.engineUrl), { engine: (_size: string) => shared });
+  // ウェアハウスごとのプロセス。門を捨てても残す（作り直した門が同じプロセスを引き継ぐ）。
+  const processes = new Map<string, EngineProcesses>();
+  const command = config.engineCommand;
+  function engineFor(warehouse: string): EnginePort & { engine(size: string): HttpEngine } {
+    if (command === undefined) return shared;
+    let p = processes.get(warehouse);
+    if (p === undefined) {
+      p = new EngineProcesses(warehouse, { command, env: config.engineEnv ?? engineEnvFrom(process.env) });
+      processes.set(warehouse, p);
+    }
+    return p;
+  }
   const account: AccountService = new AccountService(
     coreModule,
     new SqliteLog(accountDb),
     {
-      // ウェアハウスの門を通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
-      create: (warehouse, pending) => gate(warehouse).use(() => engine.createTable(pending)),
-      alterColumns: (warehouse, pending) => gate(warehouse).use(() => engine.alterColumns(pending)),
+      // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(pending)),
+      alterColumns: (warehouse, pending) =>
+        gate(warehouse).use((size) => engineFor(warehouse).engine(size).alterColumns(pending)),
     },
     {
       account: config.accountName,
@@ -126,7 +147,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           warehouse: async (n) => account.warehouse(n),
           warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
         },
-        engine,
+        engineFor(name),
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
       );
     } else {
@@ -209,6 +230,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     gateCount: () => gates.size,
     close() {
       for (const g of gates.values()) g.dispose();
+      for (const p of processes.values()) p.kill();
       accountDb.close();
       authDb.close();
     },
