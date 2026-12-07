@@ -1087,6 +1087,36 @@ fn resume_is_not_recorded_as_a_finished_operation() {
         .unwrap();
     assert_eq!(resumed.get("operation"), None);
     assert_eq!(resumed["resume"], json!(true));
+    // サイズの変更も、結果が実体の起動で決まるので同じ（計画1A-03のステップ3）。
+    let (operation, seed) = (p.next(), p.next());
+    let err = p
+        .apply(Entry::Execute {
+            session: "admin".into(),
+            sql: "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL".into(),
+            operation,
+            seed,
+            now: 20,
+            client_operation: true,
+        })
+        .unwrap_err();
+    assert_eq!(err, "FEATURE_NOT_SUPPORTED");
+    let resized = p
+        .sql("admin", "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL")
+        .unwrap();
+    assert_eq!(resized.get("operation"), None);
+    assert_eq!(resized["resume"], json!(true));
+    // サイズを変えない属性の変更は、これまでどおり台帳に記録する。
+    let now = 1_800_000_000_000_i64;
+    let commented = sql_op(
+        &mut p,
+        "admin",
+        "ALTER WAREHOUSE wh SET COMMENT = 'x'",
+        op_id(now as u128, 1),
+        true,
+        now,
+    )
+    .unwrap();
+    assert!(commented.get("operation").is_some());
 }
 
 #[test]

@@ -136,6 +136,60 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(typeof r.last_resize_overlap_ms).toBe("number");
   });
 
+  it("動いているサイズの確認を待つ間に切り替わっても、その文のために前のサイズを止めない", async () => {
+    const { h, admin, engine } = await setup();
+    const hold = deferred();
+    engine.checkHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.ensures >= 2);
+    engine.checkHold = undefined;
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    expect(engine.runningSizes.has("XSMALL")).toBe(true);
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["XSMALL"]);
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+  });
+
+  it("切り替えを待つ間に自動停止の判断が来ても、新しい文は前のサイズに送らない", async () => {
+    const { h, admin, engine } = await setup();
+    engine.maxInstances = 1;
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await h.gate("WH").alarm();
+    const next = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.received.length).toBe(1);
+    engine.execHold = undefined;
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    expect((await next).status).toBe(200);
+    expect(engine.receivedSizes).toEqual(["XSMALL", "SMALL"]);
+    expect((await row(h, admin, "WH")).state).toBe("STARTED");
+  });
+
+  it("同時に動いた時間の終わりを知らせられなければ、後で知らせ直す", async () => {
+    const { h, admin, engine } = await setup();
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    h.link("WH").down = true;
+    hold.resolve();
+    expect((await old).status).toBe(200);
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+    expect((await row(h, admin, "WH")).resize_overlap_since).not.toBeNull();
+    h.link("WH").down = false;
+    await h.gate("WH").alarm();
+    const r = await row(h, admin, "WH");
+    expect(r.resize_overlap_since).toBeNull();
+    expect(typeof r.last_resize_overlap_ms).toBe("number");
+  });
+
   it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
     const { h, admin, engine } = await setup();
     engine.execHold = new Promise(() => undefined);

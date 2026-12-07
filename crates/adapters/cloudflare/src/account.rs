@@ -553,19 +553,14 @@ impl Account {
                         "Operation IDs for CREATE TABLE and column changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
-                // RESUME の結果は実体の起動で決まる（起動できなければ文はエラー）。ここで成功を台帳に確定すると、
-                // 再送が起動の失敗を成功として返してしまうので、外の子要求を持つ操作として1A-04で台帳に入れる。
-                let resumes = matches!(
-                    cmd,
-                    Command::AlterWarehouse {
-                        change: shirokuma_contracts::command::WarehouseChange::Resume { .. },
-                        ..
-                    }
-                );
+                // RESUME とサイズの変更の結果は実体の起動で決まる（起動できなければ文はエラーで、サイズは元に戻る）。
+                // ここで成功を台帳に確定すると、再送が起動の失敗を成功として返してしまうので、外の子要求を持つ操作として
+                // 1A-04で台帳に入れる。
+                let resumes = warehouse_gates(cmd).1;
                 if resumes && *client_operation {
                     return Err(Error::new(
                         ErrorCode::FeatureNotSupported,
-                        "Operation IDs for ALTER WAREHOUSE ... RESUME are not supported yet (planned for plan 1A-04).",
+                        "Operation IDs for ALTER WAREHOUSE ... RESUME and WAREHOUSE_SIZE changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
                 // ABORT ALL QUERIES はカタログを変えず、中断はウェアハウスのDOが行う。結果を台帳に確定しない。

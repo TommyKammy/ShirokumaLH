@@ -89,6 +89,8 @@ export class FakeEngine implements EnginePort {
   startHold: Promise<void> | undefined;
   /** 設定すると、実行の完了を待たせる。 */
   execHold: Promise<void> | undefined;
+  /** 設定すると、動いているサイズの確認（ensureRunning）を待たせる。 */
+  checkHold: Promise<void> | undefined;
 
   /** いずれかのサイズのインスタンスが動いている。false を入れると、すべて止まったことにする。 */
   get running(): boolean {
@@ -102,7 +104,11 @@ export class FakeEngine implements EnginePort {
     this.ensures++;
     if (this.failStart !== undefined) throw this.failStart;
     if (this.unavailable.has(size)) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
-    if (!this.runningSizes.has(size)) {
+    if (this.runningSizes.has(size)) {
+      await this.checkHold;
+      return;
+    }
+    {
       if (this.runningSizes.size >= this.maxInstances) throw new InstanceLimit("concurrency_limit");
       this.starts++;
       this.startedSizes.push(size);
@@ -124,6 +130,8 @@ export class FakeEngine implements EnginePort {
   private readonly inFlight = new Map<string, () => void>();
 
   execute(size: string, request: WarehouseRequest): Promise<Response> {
+    // 止まっているインスタンスには届かない（ContainerのDOは409を返す）。
+    if (!this.runningSizes.has(size)) return Promise.resolve(engineError("NOT_RUNNING", 409));
     this.received.push(structuredClone(request));
     this.receivedSizes.push(size);
     const id = request.query_id;
