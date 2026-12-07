@@ -73,6 +73,7 @@
 | `SHOW FUTURE GRANTS { <範囲> \| TO ROLE <単純名> }` | 済（段階1Aの文。`TO ROLE` は1A-02の5） |
 | `CREATE [ OR REPLACE ] WAREHOUSE [ IF NOT EXISTS ] <単純名> [ WITH ] [ <ウェアハウスの属性> ... ]` | 済 |
 | `SHOW WAREHOUSES [ LIKE '<型紙>' ]`、`DESCRIBE WAREHOUSE <単純名>` | 済 |
+| `SHOW LIMITS` | 済（独自。1A-03の4） |
 | `CREATE [ OR REPLACE ] DATABASE [ IF NOT EXISTS ] <単純名> [ DATA_RETENTION_TIME_IN_DAYS = <整数> ] [ <コメント句> ]` | 済 |
 | `SHOW DATABASES [ LIKE '<型紙>' ]`、`DESCRIBE DATABASE <単純名>` | 済 |
 | `CREATE [ OR REPLACE ] SCHEMA [ IF NOT EXISTS ] <スキーマ名> [ WITH MANAGED ACCESS ] [ DATA_RETENTION_TIME_IN_DAYS = <整数> ] [ <コメント句> ]` | 済 |
@@ -146,6 +147,7 @@ SHOW ROLES [ LIKE '<型紙>' ]
 ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET { <ウェアハウスの属性> | <パラメータ> = <値> } ... | UNSET <属性名> [, ...]
                                       | SUSPEND | RESUME [ IF SUSPENDED ] | ABORT ALL QUERIES
                                       | RENAME TO <単純名> }
+SHOW LIMITS
 
 ALTER DATABASE [ IF EXISTS ] <単純名> { RENAME TO <単純名> | SET <属性> ... | UNSET <属性名> [, ...] }
 ALTER SCHEMA [ IF EXISTS ] <スキーマ名> { RENAME TO <スキーマ名> | SET <属性> ... | UNSET <属性名> [, ...]
@@ -215,6 +217,10 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - 2つのインスタンスが同時に動く時間を `SHOW WAREHOUSES` の独自の列 `resize_overlap_since`・`last_resize_overlap_ms` に出す。
   - 費用の上限（Budget DO の同時稼働の数）で2つ目を起動できなければ、前のサイズの文が終わるのを待ち（状態は `RESIZING`。新しい文は待つ）、止めてから起動する（重ならない）。
   - 費用の上限で許されないサイズ（`ALLOW_LARGE_INSTANCE` のない `MEDIUM`）は、起動のときに `WAREHOUSE_SIZE_NOT_AVAILABLE`。サイズの変更なら文がエラーになり、元のサイズで動き続ける。
+- 実装済み（1A-03の4）: 費用の上限（仕様書 §6.4）と `SHOW LIMITS`。
+  - 同時に動くインスタンスの数・1日の実行時間・保存量の上限を、デプロイの設定（`MAX_RUNNING_INSTANCES`・`DAILY_RUN_SECONDS`・`STORAGE_LIMIT_BYTES`）からアカウントに記録する。起動を断ったとき・保存量の上限で書き込みを止めたときは `RESOURCE_LIMIT_EXCEEDED`。Budget DO の同時稼働の上限で断られたときも同じ（これまでは `WAREHOUSE_SUSPENDED`）。
+  - `SHOW LIMITS` は ACCOUNTADMIN だけ（ほかは `INSUFFICIENT_PRIVILEGES`）。列は `name`・`limit`・`used`・`unit`。
+  - 待機プール（`WARM_POOL_SIZE`）は設定と表示だけで、インスタンスを先に起動する仕組みは1A-03の4の後半で入れる。
 - 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
   - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。

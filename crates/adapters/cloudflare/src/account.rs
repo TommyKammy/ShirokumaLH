@@ -26,6 +26,7 @@ use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, request_hash};
 use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
+use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
 use shirokuma_core::warehouse::WarehouseEvent;
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
@@ -180,7 +181,44 @@ pub enum Entry {
         warehouse: U128,
         event: String,
         now: i64,
+        /// 知らせた門の名前。停止中になったら、この門の稼働だけを閉じる（費用の上限。仕様書 §6.4）。
+        #[serde(default)]
+        gate: Option<String>,
     },
+    /// 費用の上限（デプロイの設定。仕様書 §6.4）。ホストが起動のたびに設定と比べ、違えば記録する。
+    SetLimits {
+        #[serde(default)]
+        max_instances: Option<u32>,
+        #[serde(default)]
+        daily_run_seconds: Option<u64>,
+        #[serde(default)]
+        storage_bytes: Option<u64>,
+        #[serde(default)]
+        warm_pool: u32,
+    },
+    /// インスタンスの起動の許可を求め、許されたら稼働を記録する（費用の上限。仕様書 §6.4）。`instance` は
+    /// インスタンスの名前（ウェアハウスのDOが決める）。許されなければ記録しない（応答の `granted` が偽）。
+    ///
+    /// `replaces` があれば、その名前で動いている稼働を `instance` に付け替える（`CREATE OR REPLACE` で動いている実体を
+    /// 使い続ける。枠を空けないので断らない）。`replaces` が動いていなければ、ふつうの起動として許可を求める。
+    InstanceStart {
+        instance: String,
+        size: String,
+        now: i64,
+        #[serde(default)]
+        replaces: Option<String>,
+    },
+    /// インスタンスの停止。動いていなければ記録しない。
+    InstanceStop { instance: String, now: i64 },
+    /// 門 `gate` のサイズ `size` の実体を止めた（どのオブジェクトIDで記録したか門が分からない）。その門とサイズの
+    /// 稼働を、オブジェクトIDによらず閉じる。
+    GateInstanceStop {
+        gate: String,
+        size: String,
+        now: i64,
+    },
+    /// コミットが書いたファイルのバイト数（保存量。仕様書 §6.4）。
+    StorageAdded { bytes: u64 },
 }
 
 /// 記録の適用の結果。
@@ -244,6 +282,23 @@ pub struct Account {
     /// ウェアハウスの前の名前（新しい順。改名の前に始まった文は、前の名前のウェアハウスのDOで終わるのを待つので、
     /// `ABORT ALL QUERIES` はそこにも送る）。記録の再生で作り直す。
     former_names: BTreeMap<u128, Vec<String>>,
+    /// 費用の上限と使用量（仕様書 §6.4）。
+    usage: Usage,
+}
+
+/// 許可の応答（`renew_at` はミリ秒）。
+fn grant_json(g: Grant) -> Json {
+    json!({ "granted": true, "renew_at": g.renew_at.map(|t| t.0.div_euclid(1000)) })
+}
+
+/// 拒否の応答。
+fn denial_json(l: Limit) -> Json {
+    json!({ "granted": false, "limit": l.as_str(), "message": l.message() })
+}
+
+/// 費用の上限の拒否（エラー）。
+pub fn limit_error(l: Limit) -> Error {
+    Error::new(ErrorCode::ResourceLimitExceeded, l.message())
 }
 
 /// ウェアハウスごとに覚えておく前の名前の数。
@@ -525,6 +580,13 @@ impl Account {
                 };
                 // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
                 let ledger_now = Timestamp(now.saturating_mul(1000));
+                if let Command::ShowLimits = cmd {
+                    let rows = self.show_limits(session, ledger_now)?;
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({ "kind": "done", "rows": rows }),
+                    });
+                }
                 if let Command::ShowOperations { like, id } = cmd {
                     let catalog = self.catalog()?;
                     let p = catalog.principal(self.session(session)?);
@@ -800,6 +862,7 @@ impl Account {
                 warehouse,
                 event,
                 now,
+                gate,
             } => {
                 let event = WarehouseEvent::from_report(event)
                     .ok_or_else(|| internal(format!("unknown warehouse event: {event}")))?;
@@ -807,17 +870,91 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let changed = catalog.warehouse_event(
-                    ObjectId(warehouse.0),
-                    event,
-                    Timestamp(now.saturating_mul(1000)),
-                )?;
+                let at = Timestamp(now.saturating_mul(1000));
+                let mut changed = catalog.warehouse_event(ObjectId(warehouse.0), event, at)?;
+                // 門が実体を止めて知らせた（drained）ら、その門の稼働は、止めた知らせが届いていなくても閉じる（費用の
+                // 上限。仕様書 §6.4）。改名の直後のほかの名前の門の稼働は閉じない。起動の失敗（start_failed）では
+                // 閉じない（止まったと確かめていない実体が動き続けていることがある。門が止め直してから知らせる）。
+                let drained = matches!(event, WarehouseEvent::Drained);
+                let suspended = drained
+                    && matches!(
+                        catalog.object(ObjectId(warehouse.0)).map(|o| &o.detail),
+                        Some(shirokuma_core::catalog::Detail::Warehouse(w))
+                            if w.state == shirokuma_core::warehouse::WarehouseState::Suspended
+                    );
+                if suspended {
+                    changed |= self.usage.stop_warehouse(
+                        &format!("{:032x}", warehouse.0),
+                        gate.as_deref(),
+                        at,
+                    );
+                }
                 let state = self.warehouse_state(ObjectId(warehouse.0))?;
                 Ok(Applied {
                     changed,
                     reply: json!({ "kind": "warehouse_state", "warehouse": state }),
                 })
             }
+            Entry::SetLimits {
+                max_instances,
+                daily_run_seconds,
+                storage_bytes,
+                warm_pool,
+            } => {
+                let changed = self.usage.set_limits(Limits {
+                    max_instances: *max_instances,
+                    daily_run_seconds: *daily_run_seconds,
+                    storage_bytes: *storage_bytes,
+                    warm_pool: *warm_pool,
+                });
+                Ok(Applied {
+                    changed,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::InstanceStart {
+                instance,
+                size,
+                now,
+                replaces,
+            } => {
+                let now = Timestamp(now.saturating_mul(1000));
+                let transferred = replaces
+                    .as_deref()
+                    .and_then(|from| self.usage.transfer(from, instance, now));
+                let (reply, changed) = match transferred {
+                    Some((grant, changed)) => (grant_json(grant), changed),
+                    None => match self.usage.start(instance, size, now) {
+                        Ok((grant, changed)) => (grant_json(grant), changed),
+                        Err(l) => (denial_json(l), false),
+                    },
+                };
+                let mut reply = reply;
+                reply["kind"] = json!("instance");
+                Ok(Applied { changed, reply })
+            }
+            Entry::InstanceStop { instance, now } => {
+                let changed = self
+                    .usage
+                    .stop(instance, Timestamp(now.saturating_mul(1000)));
+                Ok(Applied {
+                    changed,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::GateInstanceStop { gate, size, now } => {
+                let changed = self
+                    .usage
+                    .stop_gate(gate, size, Timestamp(now.saturating_mul(1000)));
+                Ok(Applied {
+                    changed,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::StorageAdded { bytes } => Ok(Applied {
+                changed: self.usage.add_storage(*bytes),
+                reply: json!({ "kind": "done" }),
+            }),
             Entry::PublishColumns {
                 session,
                 operation,
@@ -1001,6 +1138,90 @@ impl Account {
         }))
     }
 
+    /// 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか（`now` はミリ秒）。
+    pub fn instance_renew(&self, now: i64) -> Json {
+        match self.usage.renew(Timestamp(now.saturating_mul(1000))) {
+            Ok(g) => grant_json(g),
+            Err(l) => denial_json(l),
+        }
+    }
+
+    /// 費用の上限（デプロイの設定）。ホストが設定と比べて、違えば [`Entry::SetLimits`] を記録する。
+    pub fn limits(&self) -> Json {
+        let l = self.usage.limits();
+        json!({
+            "max_instances": l.max_instances,
+            "daily_run_seconds": l.daily_run_seconds,
+            "storage_bytes": l.storage_bytes,
+            "warm_pool": l.warm_pool,
+        })
+    }
+
+    /// `SHOW LIMITS`: 費用の上限と使用量（仕様書 §6.4）。ACCOUNTADMINだけ（結果不明の操作が回収を止めている
+    /// バイト数は管理者向けの表示。§3.6.6）。
+    fn show_limits(&self, session: &str, now: Timestamp) -> Result<ResultSet> {
+        use shirokuma_contracts::result::{ColumnType, Value};
+        let catalog = self.catalog()?;
+        let p = catalog.principal(self.session(session)?);
+        let roles = catalog.role_set(&p)?;
+        if !roles.contains(catalog.system_roles().accountadmin) {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "SHOW LIMITS requires the ACCOUNTADMIN role.",
+            ));
+        }
+        let u = &self.usage;
+        let l = u.limits();
+        let int = |v: Option<u64>| {
+            v.map_or(Value::Null, |n| {
+                Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+            })
+        };
+        let mut r = ResultSet::new(&[
+            ("name", ColumnType::Text),
+            ("limit", ColumnType::Int),
+            ("used", ColumnType::Int),
+            ("unit", ColumnType::Text),
+        ]);
+        let running = u64::try_from(u.running().count()).unwrap_or(u64::MAX);
+        let today = u64::try_from(u.run_micros_today(now).max(0) / 1_000_000).unwrap_or(0);
+        for (name, limit, used, unit) in [
+            (
+                "running_instances",
+                l.max_instances.map(u64::from),
+                Some(running),
+                "instances",
+            ),
+            (
+                "daily_run_time",
+                l.daily_run_seconds,
+                Some(today),
+                "seconds",
+            ),
+            (
+                "storage",
+                l.storage_bytes,
+                Some(u.counted_storage()),
+                "bytes",
+            ),
+            (
+                "quarantined_storage",
+                None,
+                Some(u.quarantined_bytes()),
+                "bytes",
+            ),
+            ("warm_pool", Some(u64::from(l.warm_pool)), None, "instances"),
+        ] {
+            r.push(vec![
+                Value::from(name),
+                int(limit),
+                int(used),
+                Value::from(unit),
+            ]);
+        }
+        Ok(r)
+    }
+
     /// 名前（正規化済み）のウェアハウスの状態。なければ `null`（削除・改名の後のウェアハウスのDO）。
     /// 権限は見ない（ウェアハウスのDOが、自分の実体を合わせるためだけに使う）。
     pub fn warehouse_info(&self, name: &str) -> Result<Json> {
@@ -1122,6 +1343,10 @@ impl Account {
             check_scope(caps, allowed)?;
         }
         let write = caps.contains(shirokuma_contracts::capability::Capability::Write);
+        // 保存量の上限に達したら、新しい書き込みを止める（仕様書 §6.4、§3.6.6）。
+        if write {
+            self.usage.check_write().map_err(limit_error)?;
+        }
         let op = write.then(|| uuid_string(operation.0));
         let bound = bind(catalog, s, &analysis.statement, op)?;
         Ok(match bound {

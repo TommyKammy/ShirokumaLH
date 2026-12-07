@@ -17,7 +17,8 @@
 // | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
-import { type FirstAdminMode, firstAdminFromEnv } from "../account/service";
+import { type FirstAdminMode, firstAdminFromEnv, limitsFromEnv } from "../account/service";
+import type { Limits } from "../core/types";
 import { autoSuspendUnitMs } from "../warehouse/gate";
 import { createNodeEdge } from "./runtime";
 
@@ -33,9 +34,11 @@ if (secret.length < 32) {
 
 let oidc;
 let firstAdmin: FirstAdminMode;
+let limits: Limits;
 try {
   oidc = oidcFromEnv(env);
   firstAdmin = firstAdminFromEnv(env);
+  limits = limitsFromEnv(env);
 } catch (e) {
   console.error(`shirokuma-edge: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(2);
@@ -58,6 +61,7 @@ const edge = createNodeEdge({
   ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
   adminUser: env.ADMIN_USER ?? "ADMIN",
+  limits,
   ...(unit === undefined ? {} : { gate: { autoSuspendUnitMs: unit } }),
 });
 

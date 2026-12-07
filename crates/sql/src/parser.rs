@@ -1862,6 +1862,9 @@ impl<'a> Parser<'a> {
         if self.eat_word("REGISTRATIONS") {
             return Ok(Command::ShowRegistrations);
         }
+        if self.eat_word("LIMITS") {
+            return Ok(Command::ShowLimits);
+        }
         if self.eat_word("OPERATIONS") {
             let like = if self.eat_word("LIKE") {
                 Some(self.string()?)

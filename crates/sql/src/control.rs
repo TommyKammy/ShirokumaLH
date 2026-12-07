@@ -1303,6 +1303,10 @@ impl Control<'_> {
             Command::ShowOperations { .. } => Err(Error::internal(
                 "SHOW OPERATIONS is answered by the account with its operation ledger",
             )),
+            // 費用の上限と使用量は Account DO が持つ（crates/adapters/cloudflare の account.rs）。
+            Command::ShowLimits => Err(Error::internal(
+                "SHOW LIMITS is answered by the account with its usage",
+            )),
             Command::ShowParameters { like, scope } => {
                 done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)
             }

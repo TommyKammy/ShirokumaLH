@@ -199,9 +199,11 @@ export class EngineProcesses implements EnginePort {
     if (r !== undefined) await r.engine.cancel(size, queryId);
   }
 
-  /** すべてのプロセスに終了を送る（エッジの終了。待たない）。 */
-  kill(): void {
+  /** すべてのプロセスに終了を送る（エッジの終了。待たない）。終了を送ったサイズを返す。 */
+  kill(): string[] {
+    const sizes = [...this.running.keys()];
     for (const r of this.running.values()) r.child.kill("SIGTERM");
     this.running.clear();
+    return sizes;
   }
 }

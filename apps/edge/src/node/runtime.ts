@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
+import type { Limits } from "../core/types";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
@@ -51,6 +52,8 @@ export interface NodeEdgeConfig {
   setupToken?: string;
   accountName: string;
   adminUser: string;
+  /** 費用の上限（仕様書 §6.4。service.ts の limitsFromEnv）。 */
+  limits?: Limits;
   gate?: Partial<GateOptions>;
   /** 持つ門（ウェアハウス）の数の上限。 */
   maxGates?: number;
@@ -130,6 +133,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       adminUser: config.adminUser,
       issuer: authIssuer(config.publicUrl),
       ...firstAdminConfig(config.firstAdmin),
+      ...(config.limits === undefined ? {} : { limits: config.limits }),
     },
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, id, current) => gate(warehouse).abortAll(id, current) },
@@ -145,7 +149,12 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         {
           sync: async (after, limit) => account.sync(after, limit),
           warehouse: async (n) => account.warehouse(n),
-          warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
+          warehouseEvent: async (id, event, gate) => account.warehouseEvent(id, event, gate),
+          instanceStart: async (instance, size, replaces) => account.instanceStart(instance, size, replaces),
+          instanceStop: async (instance) => account.instanceStop(instance),
+          gateInstanceStop: async (gate, size) => account.gateInstanceStop(gate, size),
+          instanceRenew: async () => account.instanceRenew(),
+          storageAdded: async (bytes) => account.storageAdded(bytes),
         },
         engineFor(name),
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
@@ -230,7 +239,17 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     gateCount: () => gates.size,
     close() {
       for (const g of gates.values()) g.dispose();
-      for (const p of processes.values()) p.kill();
+      // 止めたプロセスの稼働を、アカウントの記録を閉じる前に閉じる（費用の上限。再起動の後に、止まっていた時間を
+      // 1日の実行時間に数えない）。門とサイズで閉じる（どの名前で記録したかは門が持っていた）。
+      for (const [warehouse, p] of processes) {
+        for (const size of p.kill()) {
+          try {
+            account.gateInstanceStop(warehouse, size);
+          } catch (e) {
+            console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: `${warehouse}/${size}`, error: String(e) }));
+          }
+        }
+      }
       accountDb.close();
       authDb.close();
     },

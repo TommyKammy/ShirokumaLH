@@ -97,7 +97,19 @@ export class WarehouseGateDO extends DurableObject<Env> {
       {
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
         warehouse: async (name) => unwrap(await accountStub(env).warehouse(name)),
-        warehouseEvent: async (id, event) => unwrap(await accountStub(env).warehouseEvent(id, event)),
+        warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),
+        instanceStart: async (instance, size, replaces) =>
+          unwrap(await accountStub(env).instanceStart(instance, size, replaces)),
+        instanceStop: async (instance) => {
+          unwrap(await accountStub(env).instanceStop(instance));
+        },
+        gateInstanceStop: async (gate, size) => {
+          unwrap(await accountStub(env).gateInstanceStop(gate, size));
+        },
+        instanceRenew: async () => unwrap(await accountStub(env).instanceRenew()),
+        storageAdded: async (bytes) => {
+          unwrap(await accountStub(env).storageAdded(bytes));
+        },
       },
       env.ENGINE_URL !== undefined && env.ENGINE_URL !== ""
         ? // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。

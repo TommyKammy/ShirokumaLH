@@ -33,6 +33,11 @@
 //     待たせる）、止めてから新しいサイズを起動する（`resize_ready`）。
 //   - 新しいサイズを起動できなければ（費用の上限で許されないサイズなど）、`resize_failed` を知らせて元のサイズに戻る。
 //
+// 費用の上限（計画1A-03のステップ4。仕様書 §6.4。metered.ts）:
+//   - 起動の前にアカウントに許可を求め、止めたら知らせる（同時に動く数・1日の実行時間）。書き込みが書いたバイト数を
+//     保存量に足し、上限に達したら写しが書き込みの文を束縛しない（RESOURCE_LIMIT_EXCEEDED）。
+//   - 1日の実行時間は、許可の `renew_at` にalarmで確かめ直し、使い切っていたら実行中の文を終えてから止める。
+//
 // (1) 同時実行・キュー・時間の上限・中断（計画1A-03のステップ2。仕様書 §5.3、§6.1、§6.3）:
 //   - 同時に実行する文の数は、ウェアハウスの `MAX_CONCURRENCY_LEVEL`（カタログから読み直すたびに合わせる）。
 //   - キューで `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` を超えて待った文は QUEUE_TIMEOUT。値は写しのセッションと
@@ -42,14 +47,26 @@
 //   - `ABORT ALL QUERIES` は、キューの文と、認可の確定を待つ文を QUERY_CANCELLED にし、エンジンに送った文は
 //     エンジンに中断を頼む。エンジンを使う処理（`use`。CREATE TABLE のIceberg側の作成など）は中断しない。
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/wasm";
-import type { Capability, ResultSet, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../core/types";
+import type {
+  Capability,
+  InstanceGrant,
+  ResultSet,
+  SyncPage,
+  WarehouseInfo,
+  WarehouseReport,
+  WarehouseRequest,
+} from "../core/types";
+import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
 
-export interface AccountPort {
+export interface AccountPort extends UsagePort {
   sync(after: number, limit: number): Promise<SyncPage>;
   /** 名前のウェアハウスの今の状態（なければ null。削除・改名の後）。 */
   warehouse(name: string): Promise<WarehouseInfo | null>;
   /** 実体の出来事を記録し、記録の後の状態を返す。 */
-  warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo>;
+  /** `gate` は知らせる門の名前。 */
+  warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<WarehouseInfo>;
+  /** 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか（費用の上限）。 */
+  instanceRenew(): Promise<InstanceGrant>;
 }
 
 /**
@@ -73,12 +90,12 @@ export interface EnginePort {
 export const WAREHOUSE_SIZES = ["XSMALL", "SMALL", "MEDIUM"] as const;
 
 /**
- * 費用の上限（同時に起動できるインスタンスの数）で、もう1つのインスタンスを起動できない。門の外へ出たら、これまでと
- * 同じ WAREHOUSE_SUSPENDED として返る。
+ * 費用の上限（同時に起動できるインスタンスの数。アカウントの上限と Budget DO）で、もう1つのインスタンスを起動できない。
+ * 門の外へ出たら RESOURCE_LIMIT_EXCEEDED として返る（仕様書 §6.4）。
  */
 export class InstanceLimit extends CoreFailure {
   constructor(detail: string) {
-    super({ code: "WAREHOUSE_SUSPENDED", sqlstate: "57P03", status: 503, message: `the warehouse could not start: ${detail}` });
+    super({ code: "RESOURCE_LIMIT_EXCEEDED", sqlstate: "53000", status: 429, message: `the warehouse could not start: ${detail}` });
   }
 }
 
@@ -368,17 +385,38 @@ export class WarehouseGate {
   private timerArmed = false;
   private disposed = false;
   private readonly timer: GateTimer;
+  /** 1日の実行時間を確かめ直す時刻（費用の上限。動いている間だけ）。 */
+  private renewAt: number | null = null;
+  /** 実体（費用の上限を掛けたもの。metered.ts）。 */
+  private readonly engine: MeteredEngine;
+  /** 1日の実行時間を使い切って止めた（止める途中）。新しいクエリで起動し直さない（日が変われば戻る）。 */
+  private exhausted = false;
 
   constructor(
     private readonly module: WebAssembly.Module,
     /** このウェアハウスの名前（大文字の識別子）。 */
     readonly warehouse: string,
     private readonly account: AccountPort,
-    private readonly engine: EnginePort,
+    engine: EnginePort,
     private readonly options: GateOptions = DEFAULT_GATE_OPTIONS,
     timer?: GateTimer,
     private readonly now: () => number = Date.now,
   ) {
+    // 費用の上限の知らせも、ほかの問い合わせと同じ時間で打ち切る（答えない Account DO で起動・停止・文の応答を止めない）。
+    const usage: UsagePort = {
+      instanceStart: (instance, size, replaces) => this.ask(() => account.instanceStart(instance, size, replaces)),
+      instanceStop: (instance) => this.ask(() => account.instanceStop(instance)),
+      gateInstanceStop: (gate, size) => this.ask(() => account.gateInstanceStop(gate, size)),
+      storageAdded: (bytes) => this.ask(() => account.storageAdded(bytes)),
+    };
+    this.engine = meteredEngine(
+      engine,
+      usage,
+      warehouse,
+      () => this.currentId,
+      (at) => this.noteRenew(at),
+      () => this.retryAlarm(),
+    );
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
     this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
@@ -679,14 +717,30 @@ export class WarehouseGate {
     return this.slots.idle && this.waiting.length === 0 && !this.admitting;
   }
 
-  /** 自動停止を予定する。失敗した判断のやり直し（retryAt）が先なら、そちらを残す。 */
+  /** 許可の `renew_at`（1日の実行時間を確かめ直す時刻）を予定に入れる。 */
+  private noteRenew(at: number | null): void {
+    if (at === null) return;
+    this.renewAt = this.renewAt === null ? at : Math.min(this.renewAt, at);
+    // 文を実行している間も確かめ直す（自動停止の予定と早い方でalarmを鳴らす）。
+    this.scheduleAutoSuspend();
+  }
+
+  /** 自動停止を予定する。失敗した判断のやり直し（retryAt）と、1日の実行時間の確かめ直し（renewAt）が先なら、そちらを。 */
   private scheduleAutoSuspend(): void {
     if (this.disposed) return;
     const due =
-      typeof this.instance === "string" && this.autoSuspendSec !== null
+      typeof this.instance === "string" && this.autoSuspendSec !== null && this.statementsIdle()
         ? this.lastActivity + this.autoSuspendSec * this.secondMs
         : null;
-    const at = due === null ? this.retryAt : this.retryAt === null ? due : Math.min(due, this.retryAt);
+    // やり直しを待つ間は、もう過ぎた予定（失敗した判断の時刻）でやり直しを早めない（答えない Account DO を
+    // 続けて呼ばない）。まだ先の予定は、やり直しより先でもそのまま守る。
+    const now = this.now();
+    const retryAt = this.retryAt;
+    const notOverdue = (t: number | null): number | null => (t !== null && retryAt !== null && t <= now ? retryAt : t);
+    const at = [notOverdue(due), retryAt, notOverdue(this.renewAt)].reduce<number | null>(
+      (a, b) => (a === null ? b : b === null ? a : Math.min(a, b)),
+      null,
+    );
     if (at === null) {
       this.clearTimer();
       return;
@@ -695,12 +749,16 @@ export class WarehouseGate {
     this.timerArmed = true;
   }
 
-  /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
+  /**
+   * 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。
+   * それより先の予定があれば、そちらで判断する。
+   */
   private retryAlarm(): void {
     if (this.disposed) return;
-    this.retryAt = this.now() + ALARM_RETRY_SECONDS * this.secondMs;
-    this.timer.set(this.retryAt);
-    this.timerArmed = true;
+    // 先の予定（1日の実行時間の確かめ直し・自動停止・前のやり直し）を遅らせない。
+    const at = this.now() + ALARM_RETRY_SECONDS * this.secondMs;
+    this.retryAt = this.retryAt === null ? at : Math.min(this.retryAt, at);
+    this.scheduleAutoSuspend();
   }
 
   private clearTimer(): void {
@@ -722,6 +780,8 @@ export class WarehouseGate {
   /** 今の状態に実体を合わせる。費用の上限でサイズの切り替えを待つことにしたら `true`。 */
   private async decide(cause: Cause): Promise<boolean> {
     let info = await this.ask(() => this.account.warehouse(this.warehouse));
+    // 知らせられなかった停止を知らせ直す（ウェアハウスが削除された後も。残れば少し後にもう一度）。
+    await this.engine.flush();
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
       // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを
       // 使う処理があれば、それが終わってから止める（finished が呼び直す）。置き換えで新しいウェアハウスが同じ実体を
@@ -738,12 +798,39 @@ export class WarehouseGate {
     this.autoSuspendSec = info.auto_suspend;
     this.currentId = info.id;
     this.setLimit(info.max_concurrency_level);
-    // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。
-    await this.stopOrphans();
-    await this.retireIdle();
+    // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。止められなくても、この判断
+    // （SUSPEND で新しいクエリを受けなくするなど）は続け、少し後にもう一度止める。
+    try {
+      await this.stopOrphans();
+      await this.retireIdle();
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "warehouse_leftover_stop_failed", warehouse: this.warehouse, error: String(e) }));
+      this.retryAlarm();
+    }
     // 自動停止をしない判断で返るときは、待っている切り替えをそのまま残す（切り替えたわけではない）。
     const pending = this.switchWait !== undefined;
-    if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
+    // 1日の実行時間（費用の上限）を確かめ直す時刻なら、続けてよいか聞く。使い切っていたら止める（実行中の文は
+    // SUSPENDING で終えてから止める）。
+    // 確かめ直す時刻はメモリにしかないので、分からなければ（DOが作り直された後など）、動いているかもしれない間は聞く。
+    let exhausted = false;
+    // 門が作り直された後（実体も許可も分からない）は、alarm を待たずに、クエリの判断でも確かめる（使い切った後に
+    // 作り直された門が、動き続ける実体を止めないままにしない）。
+    const unknownGrant = this.renewAt === null && this.instance === undefined;
+    const recheck = this.renewAt === null ? this.instance !== null : this.now() >= this.renewAt;
+    if ((cause === "alarm" ? recheck : unknownGrant) && (info.state === "STARTED" || info.state === "RESIZING")) {
+      const g = await this.ask(() => this.account.instanceRenew());
+      this.renewAt = g.granted ? g.renew_at : null;
+      this.scheduleAutoSuspend();
+      exhausted = !g.granted && (info.state === "STARTED" || info.state === "RESIZING");
+      if (exhausted) console.warn(JSON.stringify({ event: "warehouse_daily_run_time_exhausted", warehouse: this.warehouse }));
+    }
+    if (exhausted) {
+      // 止める途中に来たクエリで起動し直させない（許可を聞き直させ、クエリの到着でも先に確かめる）。
+      this.exhausted = true;
+      this.engine.forget();
+      info = await this.report(info.id, "auto_suspend");
+    }
+    else if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
       let suspend = this.statementsIdle() && info.auto_suspend !== null;
       if (suspend && info.auto_suspend !== null) {
         const due = this.lastActivity + info.auto_suspend * this.secondMs;
@@ -758,8 +845,36 @@ export class WarehouseGate {
       else if (info.state === "STARTED") return pending;
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
+      // 1日の実行時間を使い切って止めた後は、起動し直してよいか先に聞く（断られたら、止める途中のまま断る）。
+      // 門が作り直された後（使い切ったことも実体も分からない）も、起動し直す前に聞く（止め損ねた実体が残る
+      // SUSPENDING のウェアハウスを、断られる起動で RESUMING にしない）。
+      if (this.exhausted || unknownGrant) {
+        const g = await this.ask(() => this.account.instanceRenew());
+        if (!g.granted) {
+          this.exhausted = true;
+          // 断る前に、止める途中の実体を止める（実行中の文があれば、終わってから finished が止める）。停止中でも、
+          // 門が作り直された後は残っているかもしれない実体を止める。
+          if (info.state === "SUSPENDED" && this.instance === undefined) {
+            // 文の枠を持っていれば、それを返してから止める（finished が判断し直し、停止中のウェアハウスの実体を止める）。
+            if (this.statementsIdle()) await this.stopInstance();
+            else this.draining = true;
+          } else if (info.state === "SUSPENDING") {
+            if (this.statementsIdle()) {
+              await this.stopInstance();
+              await this.report(info.id, "drained");
+            } else {
+              if (!this.draining) this.drainBefore = this.arrivals;
+              this.draining = true;
+            }
+          }
+          throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+        }
+        this.exhausted = false;
+      }
       info = await this.report(info.id, "query_arrived");
     }
+    // 停止中からの起動は、許可を聞き直す（止めた知らせの後にカタログが閉じた稼働を、手元の許可で使い続けない）。
+    if (info.state === "RESUMING") this.engine.forget();
     switch (info.state) {
       case "RESUMING":
       case "STARTED":
@@ -769,8 +884,22 @@ export class WarehouseGate {
         try {
           started = await this.startSize(want);
         } catch (e) {
+          // 起動に失敗し、止まったと確かめられなかった実体は、残っているものとして止め直す（稼働は閉じずに残る）。
+          if (this.engine.holds(want) && want !== this.size) this.orphans.add(want);
           if (info.state === "RESUMING") {
+            // 門が作り直された後（実体が分からない）は、前から動いている実体があるかもしれない。断る前に止める
+            // （止められなければ、少し後にもう一度止める。稼働はそれまで閉じない）。
+            const unknown = this.instance === undefined;
             await this.report(info.id, "start_failed").catch(() => undefined);
+            if (unknown && this.statementsIdle()) {
+              await this.stopInstance().catch((stopError: unknown) => {
+                console.warn(JSON.stringify({ event: "warehouse_stop_failed", warehouse: this.warehouse, error: String(stopError) }));
+                this.retryAlarm();
+              });
+            } else if (unknown) {
+              // 待っている文があれば、それが終わってから止める（finished が判断し直し、停止中のウェアハウスの実体を止める）。
+              this.draining = true;
+            }
             throw e;
           }
           if (info.state !== "RESIZING") throw e;
@@ -909,7 +1038,7 @@ export class WarehouseGate {
   }
 
   private report(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
-    return this.ask(() => this.account.warehouseEvent(id, event));
+    return this.ask(() => this.account.warehouseEvent(id, event, this.warehouse));
   }
 
   /**
@@ -931,7 +1060,10 @@ export class WarehouseGate {
   private async stopInstance(): Promise<void> {
     this.clearTimer();
     this.draining = false;
-    if (this.instance === null && this.previous.size === 0) return;
+    if (this.instance === null && this.previous.size === 0 && this.orphans.size === 0) {
+      await this.engine.flush();
+      return;
+    }
     // 動いているサイズと前のサイズを止める。分からなければ（DOが作り直された後・止められなかった後）、すべてのサイズを。
     const sizes =
       this.instance === undefined || this.size === undefined
@@ -942,11 +1074,13 @@ export class WarehouseGate {
     this.instance = undefined;
     this.size = undefined;
     await Promise.all(sizes.map((s) => this.engine.stop(s)));
+    this.renewAt = null;
     this.previous.clear();
     this.orphans.clear();
     // 止めた後の停止の知らせ（drained）で、カタログが同時に動いた時間を数え終える。
     this.overlapUnreported = false;
     this.instance = null;
+    await this.engine.flush();
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */

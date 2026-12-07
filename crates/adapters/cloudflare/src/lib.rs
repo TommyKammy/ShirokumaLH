@@ -16,6 +16,8 @@
 //! | `warehouse` | 名前のウェアハウスの状態と属性（なければ `null`。ウェアハウスのDOが実体を合わせるのに使う） |
 //! | `active_warehouses` | 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門を作り直す） |
 //! | `classify` | 状態なしで、パースと振り分け先だけ（エッジの早期の振り分けと拒否） |
+//! | `instance_renew` | 動いているインスタンスが1日の実行時間の上限の中で続けてよいか（費用の上限） |
+//! | `limits` | 記録してある費用の上限（ホストがデプロイの設定と比べる） |
 
 pub mod account;
 #[cfg(target_arch = "wasm32")]
@@ -59,6 +61,10 @@ pub enum Request {
         name: String,
     },
     ActiveWarehouses,
+    InstanceRenew {
+        now: i64,
+    },
+    Limits,
     SessionOwner {
         session: String,
         issuer: String,
@@ -108,6 +114,8 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::ActiveWarehouses => account
             .active_warehouses()
             .map(|names| json!({ "names": names })),
+        Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
+        Request::Limits => Ok(account.limits()),
         Request::Classify { sql } => {
             shirokuma_sql::parse(&sql).map(|a| json!({ "route": a.route }))
         }

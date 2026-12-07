@@ -5,6 +5,7 @@ import coreModule from "../../wasm/core.wasm";
 import type {
   ColumnChangeResult,
   Entry,
+  InstanceGrant,
   PendingColumns,
   PendingTable,
   SessionInfo,
@@ -24,6 +25,7 @@ import {
   type LoginResult,
   firstAdminConfig,
   firstAdminFromEnv,
+  limitsFromEnv,
 } from "./service";
 
 /** Account DOの名前（idFromName）。 */
@@ -66,6 +68,8 @@ export class AccountDO extends DurableObject<Env> {
         // 本番の既定はセットアップ用の資格情報（仕様書 §4.1）。FIRST_ADMIN_SUBJECT を与えると、その外部IDの人だけを
         // 最初から管理者にする。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
         ...firstAdminConfig(firstAdminFromEnv(env)),
+        // 費用の上限（仕様書 §6.4）。読めない値ならDOの作成が失敗する（黙って上限なしにしない）。
+        limits: limitsFromEnv(env),
       },
       Date.now,
       // 実体の起動・停止はウェアハウスのDO（門）が行う（計画1A-03）。
@@ -145,7 +149,37 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。 */
-  async warehouseEvent(id: string, event: WarehouseReport): Promise<Outcome<WarehouseInfo>> {
-    return capture(() => this.service.warehouseEvent(id, event));
+  async warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<Outcome<WarehouseInfo>> {
+    return capture(() => this.service.warehouseEvent(id, event, gate));
+  }
+
+  /** インスタンスの起動の許可（費用の上限。計画1A-03のステップ4）。 */
+  async instanceStart(instance: string, size: string, replaces?: string): Promise<Outcome<InstanceGrant>> {
+    return capture(() => this.service.instanceStart(instance, size, replaces));
+  }
+
+  async gateInstanceStop(gate: string, size: string): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.gateInstanceStop(gate, size);
+      return null;
+    });
+  }
+
+  async instanceStop(instance: string): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.instanceStop(instance);
+      return null;
+    });
+  }
+
+  async instanceRenew(): Promise<Outcome<InstanceGrant>> {
+    return capture(() => this.service.instanceRenew());
+  }
+
+  async storageAdded(bytes: number): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.storageAdded(bytes);
+      return null;
+    });
   }
 }

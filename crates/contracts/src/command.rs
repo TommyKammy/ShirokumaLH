@@ -459,6 +459,8 @@ pub enum Command {
         new_name: Name,
     },
     ShowRegistrations,
+    /// `SHOW LIMITS`（費用の上限と使用量。ACCOUNTADMINだけ。仕様書 §6.4）。
+    ShowLimits,
     /// `SHOW OPERATIONS [LIKE '...'] [ID = 'op_id']`（本人の操作の状態。仕様書 §3.6.7）。
     ShowOperations {
         like: Option<String>,
@@ -634,6 +636,7 @@ impl Command {
             | Command::AlterSession { .. }
             | Command::ShowParameters { .. }
             | Command::ShowRegistrations
+            | Command::ShowLimits
             | Command::ShowOperations { .. }
             | Command::ShowGrants { .. }
             | Command::Show { .. }

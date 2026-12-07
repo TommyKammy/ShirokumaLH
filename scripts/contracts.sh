@@ -30,6 +30,10 @@ oidc_secret="$(openssl rand -hex 24)"
 setup_token="$(openssl rand -hex 32)"
 # ウェアハウスの AUTO_SUSPEND の1秒の長さ（ミリ秒）。自動停止の契約テスト（仕様書 §6.3）で 60秒を 1.2秒に縮める。
 second_ms="${SHIROKUMA_WAREHOUSE_SECOND_MS:-20}"
+# 費用の上限（仕様書 §6.4）。両ターゲットに同じ値を渡す（ほかの手順を止めない大きさ）。
+max_instances=16
+daily_run_seconds=86400
+storage_limit=10737418240
 pids=()
 
 cleanup() {
@@ -82,6 +86,7 @@ echo "== native edge (Node) on :$node_port"
     SHIROKUMA_EDGE_LISTEN="127.0.0.1:$node_port" SHIROKUMA_EDGE_DATA="$work/node-data" \
     BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev DEV_WAREHOUSE_SECOND_MS="$second_ms" \
     OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" SETUP_TOKEN="$setup_token" \
+    MAX_RUNNING_INSTANCES="$max_instances" DAILY_RUN_SECONDS="$daily_run_seconds" STORAGE_LIMIT_BYTES="$storage_limit" \
     exec node dist/node-server.mjs
 ) >"$work/node.log" 2>&1 &
 pids+=($!)
@@ -94,7 +99,9 @@ echo "== Workers edge (wrangler dev) on :$workers_port"
   exec npx wrangler dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
-    --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms"
+    --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms" \
+    --var "MAX_RUNNING_INSTANCES:$max_instances" --var "DAILY_RUN_SECONDS:$daily_run_seconds" \
+    --var "STORAGE_LIMIT_BYTES:$storage_limit"
 ) >"$work/workers.log" 2>&1 &
 pids+=($!)
 wait_for "http://localhost:$workers_port/healthz" "Workers edge"

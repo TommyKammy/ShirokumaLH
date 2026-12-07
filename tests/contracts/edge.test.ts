@@ -750,6 +750,22 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await ok(admin, [`ALTER WAREHOUSE ${hot} SUSPEND`, `ALTER WAREHOUSE ${hot} SET WAREHOUSE_SIZE = XSMALL`, "SELECT 1"]);
     expect(pick(await admin(label(show(hot)), show(hot)), "state", "size")).toEqual([["STARTED", "XSMALL"]]);
 
+    // 費用の上限（仕様書 §6.4。1A-03のステップ4）: どちらのターゲットも同じ上限（scripts/contracts.sh）を記録し、
+    // ACCOUNTADMIN だけが SHOW LIMITS で見られる。保存量は、前の手順の INSERT でエンジンが書いたバイト数を数えている
+    // （使用量は実行ごとに違うので、記録には残さず、形だけを見る）。
+    await fails(operator, "SHOW LIMITS", "INSUFFICIENT_PRIVILEGES");
+    const limits = await admin(label("SHOW LIMITS"), "SHOW LIMITS");
+    expect(pick(limits, "name", "limit", "unit")).toEqual([
+      ["running_instances", 16, "instances"],
+      ["daily_run_time", 86_400, "seconds"],
+      ["storage", 10_737_418_240, "bytes"],
+      ["quarantined_storage", null, "bytes"],
+      ["warm_pool", 0, "instances"],
+    ]);
+    const used = Object.fromEntries((pick(limits, "name", "used") ?? []).map(([n, u]) => [String(n), Number(u)]));
+    expect(used.running_instances).toBeGreaterThanOrEqual(1);
+    expect(used.storage).toBeGreaterThan(0);
+
     await ok(admin, [`DROP USER lu_${X}`, `DROP ROLE lr_${X}`, `DROP WAREHOUSE ${cold}`, `DROP WAREHOUSE ${hot}`]);
   });
 
