@@ -279,6 +279,21 @@ describe("知らせ直しの予定", () => {
     hold.resolve();
     expect(await drain(running)).toBe(200);
   });
+
+  it("確かめ直す時刻にアカウントが答えなくても、すぐに呼び直し続けない", async () => {
+    // 1日の実行時間が1秒なら、1秒後に確かめ直す。その時刻にアカウントが答えなければ、30秒（の単位）後にやり直す。
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+    const link = h.link("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    link.down = true;
+    const before = link.warehouseCalls;
+    await new Promise((r) => setTimeout(r, 1_500));
+    expect(link.warehouseCalls - before).toBeGreaterThanOrEqual(1);
+    expect(link.warehouseCalls - before).toBeLessThanOrEqual(2);
+    link.down = false;
+    h.gates.get("WH")?.dispose();
+  });
 });
 
 describe("保存量", () => {

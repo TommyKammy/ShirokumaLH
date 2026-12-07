@@ -222,7 +222,11 @@ export class AccountLink {
   /** この回数だけ、ウェアハウスの状態の問い合わせに失敗する。 */
   warehouseFailures = 0;
 
+  /** ウェアハウスの状態の問い合わせの回数（失敗したものを含む）。 */
+  warehouseCalls = 0;
+
   async warehouse(name: string): Promise<WarehouseInfo | null> {
+    this.warehouseCalls++;
     await Promise.resolve();
     if (this.warehouseHang) return new Promise<WarehouseInfo | null>(() => {});
     if (this.warehouseFailures > 0) {

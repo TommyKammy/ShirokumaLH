@@ -732,7 +732,12 @@ export class WarehouseGate {
       typeof this.instance === "string" && this.autoSuspendSec !== null && this.statementsIdle()
         ? this.lastActivity + this.autoSuspendSec * this.secondMs
         : null;
-    const at = [due, this.retryAt, this.renewAt].reduce<number | null>(
+    // やり直しを待つ間は、もう過ぎた予定（失敗した判断の時刻）でやり直しを早めない（答えない Account DO を
+    // 続けて呼ばない）。まだ先の予定は、やり直しより先でもそのまま守る。
+    const now = this.now();
+    const retryAt = this.retryAt;
+    const notOverdue = (t: number | null): number | null => (t !== null && retryAt !== null && t <= now ? retryAt : t);
+    const at = [notOverdue(due), retryAt, notOverdue(this.renewAt)].reduce<number | null>(
       (a, b) => (a === null ? b : b === null ? a : Math.min(a, b)),
       null,
     );
