@@ -744,12 +744,16 @@ export class WarehouseGate {
     this.timerArmed = true;
   }
 
-  /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
+  /**
+   * 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。
+   * それより先の予定があれば、そちらで判断する。
+   */
   private retryAlarm(): void {
     if (this.disposed) return;
-    this.retryAt = this.now() + ALARM_RETRY_SECONDS * this.secondMs;
-    this.timer.set(this.retryAt);
-    this.timerArmed = true;
+    // 先の予定（1日の実行時間の確かめ直し・自動停止・前のやり直し）を遅らせない。
+    const at = this.now() + ALARM_RETRY_SECONDS * this.secondMs;
+    this.retryAt = this.retryAt === null ? at : Math.min(this.retryAt, at);
+    this.scheduleAutoSuspend();
   }
 
   private clearTimer(): void {

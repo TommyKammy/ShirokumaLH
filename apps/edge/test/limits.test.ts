@@ -255,6 +255,32 @@ describe("1日の実行時間", () => {
   });
 });
 
+describe("知らせ直しの予定", () => {
+  it("保存量を知らせられなくても、1日の実行時間を確かめ直す時刻を遅らせない", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 2 });
+    await h.ok(admin, "CREATE DATABASE sales");
+    await h.ok(admin, "CREATE SCHEMA sales.raw");
+    await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
+    const engine = h.engine("WH");
+    // 実行中の文を残す（自動停止の予定はなく、確かめ直しの予定だけがある）。
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    engine.execHold = undefined;
+    // 保存量の知らせが届かない（少し後に知らせ直す予定を入れる）。
+    engine.addedBytes = 10;
+    h.link("WH").usageHang = true;
+    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    h.link("WH").usageHang = false;
+    engine.addedBytes = 0;
+    await new Promise((r) => setTimeout(r, 2_300));
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    hold.resolve();
+    expect(await drain(running)).toBe(200);
+  });
+});
+
 describe("保存量", () => {
   it("コミットが書いたバイト数を足し、上限に達したら書き込みを止める（読み取りは続ける）", async () => {
     const { h, admin } = await setup({ storage_bytes: 100 });
