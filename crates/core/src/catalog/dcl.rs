@@ -702,89 +702,141 @@ impl Catalog {
             let rs = c.role_set(p)?;
             let roles = rs.all().clone();
             let t = c.resolve_target(&roles, ctx, target)?;
-            let display = c.target_display(t);
-            let list = c.expand(privileges, c.valid_privileges(t), &display)?;
             let g = c.resolve_role(grantee)?;
-            let any = c.can_revoke_any(&roles, t);
-            // 管理アクセススキーマの中では、自分が付与した分でも取り消せるのはスキーマの所有者と
-            // MANAGE GRANTS だけ（仕様書 §4.3の5。管理アクセスにする前の付与も含む）。
-            let managed =
-                matches!(t, GrantTarget::Object(id) if c.managed_schema_of(id).is_some());
-            for privilege in list {
-                // MANAGE GRANTS は任意の対象の付与の根拠になるので、取り消すときはすべての対象の付与を見る。
-                let pairs = c.affected_pairs(t, privilege);
-                let before = c.orphaned_in(&pairs);
-                let rows: Vec<GrantKey> = c
-                    .grants
-                    .keys()
-                    .filter(|k| k.target == t && k.privilege == privilege && k.grantee == g)
-                    .copied()
-                    .collect();
-                let mine: Vec<GrantKey> = rows
-                    .iter()
-                    .copied()
-                    .filter(|k| any || (!managed && roles.contains(&k.grantor)))
-                    .collect();
-                if mine.is_empty() {
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    return Err(Error::insufficient(&format!("revoke {}", privilege.name()), &display));
+            c.revoke_on(&roles, t, privileges, g, grant_option_only, cascade)?;
+            // CASCADE は別の対象（ステージ）の付与も消しうるので、すべての内部ステージを確かめる。
+            c.check_stage_read_prerequisite(None)?;
+            Ok(())
+        })
+    }
+
+    /// `REVOKE [GRANT OPTION FOR] priv ON ALL <種類>S IN SCHEMA|DATABASE name FROM ROLE r [RESTRICT | CASCADE]`。
+    /// いまあるオブジェクトのうち、そのロールが権限を受け取っているものから取り消す（将来の付与は
+    /// 変えない。`REVOKE ... ON FUTURE` を使う）。1つでも取り消せなければ何も変えない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_on_all(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        privileges: &PrivilegeSet,
+        kind: ObjectKind,
+        scope: &FutureScope,
+        grantee: &Ident,
+        grant_option_only: bool,
+        cascade: bool,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all().clone();
+            let (_, ids) = c.objects_in_scope(&roles, ctx, kind, scope)?;
+            let g = c.resolve_role(grantee)?;
+            for id in ids {
+                c.revoke_on(
+                    &roles,
+                    GrantTarget::Object(id),
+                    privileges,
+                    g,
+                    grant_option_only,
+                    cascade,
+                )?;
+            }
+            c.check_stage_read_prerequisite(None)?;
+            Ok(())
+        })
+    }
+
+    /// 1つの対象からの取り消し（[`Catalog::revoke`] と [`Catalog::revoke_on_all`] の本体）。
+    fn revoke_on(
+        &mut self,
+        roles: &BTreeSet<ObjectId>,
+        t: GrantTarget,
+        privileges: &PrivilegeSet,
+        g: ObjectId,
+        grant_option_only: bool,
+        cascade: bool,
+    ) -> Result<()> {
+        let c = self;
+        let display = c.target_display(t);
+        let list = c.expand(privileges, c.valid_privileges(t), &display)?;
+        let any = c.can_revoke_any(roles, t);
+        // 管理アクセススキーマの中では、自分が付与した分でも取り消せるのはスキーマの所有者と
+        // MANAGE GRANTS だけ（仕様書 §4.3の5。管理アクセスにする前の付与も含む）。
+        let managed = matches!(t, GrantTarget::Object(id) if c.managed_schema_of(id).is_some());
+        for privilege in list {
+            // MANAGE GRANTS は任意の対象の付与の根拠になるので、取り消すときはすべての対象の付与を見る。
+            let pairs = c.affected_pairs(t, privilege);
+            let before = c.orphaned_in(&pairs);
+            let rows: Vec<GrantKey> = c
+                .grants
+                .keys()
+                .filter(|k| k.target == t && k.privilege == privilege && k.grantee == g)
+                .copied()
+                .collect();
+            let mine: Vec<GrantKey> = rows
+                .iter()
+                .copied()
+                .filter(|k| any || (!managed && roles.contains(&k.grantor)))
+                .collect();
+            if mine.is_empty() {
+                if rows.is_empty() {
+                    continue;
                 }
-                if mine.iter().any(|k| c.system_grants.contains(k)) {
+                return Err(Error::insufficient(
+                    &format!("revoke {}", privilege.name()),
+                    &display,
+                ));
+            }
+            if mine.iter().any(|k| c.system_grants.contains(k)) {
+                return Err(Error::new(
+                    ErrorCode::SystemObjectProtected,
+                    "Privileges that system roles hold from deployment cannot be revoked.",
+                ));
+            }
+            for k in &mine {
+                if grant_option_only {
+                    c.grants.insert(*k, false);
+                } else {
+                    c.grants.remove(k);
+                }
+            }
+            // 再付与分: 取り消しで新たに根拠を失った付与と、取り消したロールから受け継いだ根拠のない付与。
+            // 後者を含めるので、所有者の変わる操作で取り消しの前から根拠なしに見えていた付与も取りこぼさない。
+            let mut lost: BTreeSet<ObjectId> = BTreeSet::new();
+            lost.insert(g);
+            loop {
+                let dependents: Vec<GrantKey> = c
+                    .orphaned_in(&pairs)
+                    .into_iter()
+                    .filter(|k| {
+                        !before.contains(k)
+                            || c.role_closure([k.grantor]).iter().any(|r| lost.contains(r))
+                    })
+                    .collect();
+                if dependents.is_empty() {
+                    break;
+                }
+                if !cascade {
+                    return Err(Error::new(
+                        ErrorCode::DependentGrantsExist,
+                        format!(
+                            "{} on {display} has been granted onward with WITH GRANT OPTION. Use CASCADE to revoke those grants too.",
+                            privilege.name()
+                        ),
+                    ));
+                }
+                if dependents.iter().any(|k| c.system_grants.contains(k)) {
                     return Err(Error::new(
                         ErrorCode::SystemObjectProtected,
                         "Privileges that system roles hold from deployment cannot be revoked.",
                     ));
                 }
-                for k in &mine {
-                    if grant_option_only {
-                        c.grants.insert(*k, false);
-                    } else {
-                        c.grants.remove(k);
-                    }
-                }
-                // 再付与分: 取り消しで新たに根拠を失った付与と、取り消したロールから受け継いだ根拠のない付与。
-                // 後者を含めるので、所有者の変わる操作で取り消しの前から根拠なしに見えていた付与も取りこぼさない。
-                let mut lost: BTreeSet<ObjectId> = BTreeSet::new();
-                lost.insert(g);
-                loop {
-                    let dependents: Vec<GrantKey> = c
-                        .orphaned_in(&pairs)
-                        .into_iter()
-                        .filter(|k| {
-                            !before.contains(k)
-                                || c.role_closure([k.grantor]).iter().any(|r| lost.contains(r))
-                        })
-                        .collect();
-                    if dependents.is_empty() {
-                        break;
-                    }
-                    if !cascade {
-                        return Err(Error::new(
-                            ErrorCode::DependentGrantsExist,
-                            format!(
-                                "{} on {display} has been granted onward with WITH GRANT OPTION. Use CASCADE to revoke those grants too.",
-                                privilege.name()
-                            ),
-                        ));
-                    }
-                    if dependents.iter().any(|k| c.system_grants.contains(k)) {
-                        return Err(Error::new(
-                            ErrorCode::SystemObjectProtected,
-                            "Privileges that system roles hold from deployment cannot be revoked.",
-                        ));
-                    }
-                    for k in dependents {
-                        c.grants.remove(&k);
-                        lost.insert(k.grantee);
-                    }
+                for k in dependents {
+                    c.grants.remove(&k);
+                    lost.insert(k.grantee);
                 }
             }
-            // CASCADE は別の対象（ステージ）の付与も消しうるので、すべての内部ステージを確かめる。
-            c.check_stage_read_prerequisite(None)?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     // ---- 将来の付与 ----
@@ -1196,6 +1248,29 @@ impl Catalog {
                 grantor: Some(*by),
                 grant_option: false,
             })
+            .collect())
+    }
+
+    /// `SHOW FUTURE GRANTS TO ROLE r`。`SHOW GRANTS TO ROLE` と同じく、そのロールを使えるか、
+    /// 所有しているか、`MANAGE GRANTS` が要る。見えないスキーマ・データベースの将来の付与は返さない
+    /// （`MANAGE GRANTS` ならすべて）。
+    pub fn show_future_grants_to_role(
+        &self,
+        p: &Principal,
+        role: &Ident,
+    ) -> Result<Vec<(FutureKey, FutureGrant)>> {
+        let rs = self.role_set(p)?;
+        let r = self.resolve_role(role)?;
+        if !self.can_inspect_role(&rs, r) {
+            return Err(Error::not_found(&role.to_sql()));
+        }
+        let all = self.has_manage_grants(rs.all());
+        Ok(self
+            .future_grants
+            .iter()
+            .filter(|(k, _)| k.grantee == r && self.is_live(k.scope))
+            .filter(|(k, _)| all || self.is_visible(rs.all(), k.scope))
+            .map(|(k, v)| (*k, *v))
             .collect())
     }
 

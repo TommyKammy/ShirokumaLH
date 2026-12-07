@@ -88,7 +88,10 @@ pub fn statement_label(cmd: &Command) -> String {
         }
         Command::CreateView { .. } => "CREATE VIEW".into(),
         Command::CreatePolicy { policy_type, .. } => format!("CREATE {}", policy(policy_type)),
-        Command::AlterPolicyBody { policy_type, .. } => format!("ALTER {}", policy(policy_type)),
+        Command::AlterPolicyBody { policy_type, .. }
+        | Command::AlterPolicyComment { policy_type, .. } => {
+            format!("ALTER {}", policy(policy_type))
+        }
         Command::AlterColumnMasking { .. } | Command::AlterRowAccess { .. } => "ALTER TABLE".into(),
         Command::Drop { object_type, .. } => format!("DROP {}", kind_keyword(*object_type)),
         Command::GrantRole { .. } => "GRANT ROLE".into(),
@@ -98,6 +101,7 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::GrantOwnership { .. } => "GRANT OWNERSHIP".into(),
         Command::ShowGrants { .. } => "SHOW GRANTS".into(),
         Command::Show { .. } => "SHOW".into(),
+        Command::ShowPolicyReferences { .. } => "SHOW POLICY REFERENCES".into(),
         Command::Describe { .. } => "DESCRIBE".into(),
         Command::Truncate { .. } => "TRUNCATE".into(),
         Command::Begin => "BEGIN".into(),

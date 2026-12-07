@@ -142,6 +142,19 @@ pub enum ShowGrants {
     OfRole(String),
     /// `SHOW FUTURE GRANTS IN ...`（段階1A）。
     Future(Container),
+    /// `SHOW FUTURE GRANTS TO ROLE r`（段階1A）。
+    FutureToRole(String),
+}
+
+/// `SHOW ... STARTS WITH '...' LIMIT n FROM '...'`。どれも名前（`name` の列）に当てる。
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ShowPage {
+    /// 名前の先頭（大文字小文字を区別する）。
+    pub starts_with: Option<String>,
+    /// 返す行の上限（1〜10000）。
+    pub limit: Option<u32>,
+    /// この文字列より名前が辞書順で後ろの行から返す（`LIMIT` の中だけ）。
+    pub from: Option<String>,
 }
 
 /// `SHOW` の対象。
@@ -500,11 +513,20 @@ pub enum Command {
         body: String,
         comment: Option<String>,
     },
-    /// `ALTER MASKING|ROW ACCESS POLICY p SET BODY -> expr`。
+    /// `ALTER MASKING|ROW ACCESS POLICY [IF EXISTS] p SET BODY -> expr`。
     AlterPolicyBody {
         policy_type: PolicyType,
+        #[serde(default)]
+        if_exists: bool,
         name: Name,
         body: String,
+    },
+    /// `ALTER MASKING|ROW ACCESS POLICY [IF EXISTS] p SET COMMENT = '...' | UNSET COMMENT`（`None` は `UNSET`）。
+    AlterPolicyComment {
+        policy_type: PolicyType,
+        if_exists: bool,
+        name: Name,
+        comment: Option<String>,
     },
     /// `ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p [USING (...)] [FORCE]`（`policy` が `None` なら `UNSET`）。
     /// `force` は、列に割り当て済みのポリシーを同じ文の中で置き換える。
@@ -562,6 +584,13 @@ pub enum Command {
         kind: ShowKind,
         like: Option<String>,
         scope: ShowIn,
+        /// `STARTS WITH '...'`・`LIMIT n [FROM '...']`（段階1A）。
+        #[serde(default)]
+        page: ShowPage,
+    },
+    /// `SHOW POLICY REFERENCES FOR POLICY p`（仕様書 §9.10。段階1A）。
+    ShowPolicyReferences {
+        policy: Name,
     },
     Describe {
         object_type: ObjectType,
@@ -601,6 +630,7 @@ impl Command {
             | Command::ShowOperations { .. }
             | Command::ShowGrants { .. }
             | Command::Show { .. }
+            | Command::ShowPolicyReferences { .. }
             | Command::Describe { .. } => Capabilities::READ,
             Command::Truncate { .. } => Capabilities::WRITE,
             Command::Begin | Command::Commit | Command::Rollback => Capabilities::NONE,

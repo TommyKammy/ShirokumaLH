@@ -2404,3 +2404,196 @@ fn create_table_with_column_masking() {
         ErrorCode::FeatureNotSupported
     );
 }
+
+#[test]
+fn revoke_on_all_future_grants_to_role_and_policy_forms() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let col = |fx: &mut Fx, sql: &str, c: &str| texts(&fx.rows(sql), c);
+
+    // REVOKE ... ON ALL: いまあるオブジェクトから取り消す（受け取っていないものは飛ばす）。
+    fx.all(
+        "CREATE TABLE items (id NUMBER);
+         CREATE TABLE notes (id NUMBER);
+         GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA sales.raw TO ROLE analyst;
+         REVOKE INSERT ON TABLE notes FROM ROLE analyst",
+    );
+    let grants = "SHOW GRANTS TO ROLE analyst";
+    let on_tables = |fx: &mut Fx| {
+        let r = fx.rows(grants);
+        let mut v: Vec<String> = texts(&r, "granted_on")
+            .into_iter()
+            .zip(texts(&r, "privilege"))
+            .zip(texts(&r, "name"))
+            .filter(|((on, _), _)| on == "TABLE")
+            .map(|((_, p), n)| format!("{p} {n}"))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(on_tables(&mut fx).len(), 5);
+    fx.rows("REVOKE INSERT ON ALL TABLES IN SCHEMA sales.raw FROM ROLE analyst");
+    assert_eq!(
+        on_tables(&mut fx),
+        [
+            "SELECT SALES.RAW.ITEMS",
+            "SELECT SALES.RAW.NOTES",
+            "SELECT SALES.RAW.ORDERS"
+        ]
+    );
+    fx.rows("REVOKE GRANT OPTION FOR SELECT ON ALL TABLES IN DATABASE sales FROM ROLE analyst");
+    assert_eq!(on_tables(&mut fx).len(), 3);
+    fx.rows("REVOKE ALL PRIVILEGES ON ALL TABLES IN DATABASE sales FROM ROLE analyst");
+    assert!(on_tables(&mut fx).is_empty());
+    // 将来の付与は変えない。
+    fx.rows("GRANT SELECT ON FUTURE TABLES IN SCHEMA sales.raw TO ROLE analyst");
+    fx.rows("REVOKE SELECT ON ALL TABLES IN SCHEMA sales.raw FROM ROLE analyst");
+    assert_eq!(
+        col(
+            &mut fx,
+            "SHOW FUTURE GRANTS IN SCHEMA sales.raw",
+            "privilege"
+        ),
+        ["SELECT"]
+    );
+    // 付与を先へ渡していれば CASCADE が要り、1つでも取り消せなければ何も変えない。
+    fx.all(
+        "CREATE ROLE helper;
+         GRANT ROLE helper TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE helper;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE helper;
+         GRANT SELECT ON ALL TABLES IN SCHEMA sales.raw TO ROLE analyst WITH GRANT OPTION;
+         USE ROLE analyst;
+         GRANT SELECT ON TABLE items TO ROLE helper;
+         USE ROLE ACCOUNTADMIN",
+    );
+    assert_eq!(
+        fx.err("REVOKE SELECT ON ALL TABLES IN SCHEMA sales.raw FROM ROLE analyst"),
+        ErrorCode::DependentGrantsExist
+    );
+    assert_eq!(on_tables(&mut fx).len(), 3);
+    fx.rows("REVOKE SELECT ON ALL TABLES IN SCHEMA sales.raw FROM ROLE analyst CASCADE");
+    assert!(on_tables(&mut fx).is_empty());
+    assert_eq!(
+        fx.err("REVOKE SELECT ON ALL TABLES IN SCHEMA nope.raw FROM ROLE analyst"),
+        ErrorCode::ObjectNotFound
+    );
+
+    // SHOW FUTURE GRANTS TO ROLE: 将来の付与をロールから引く。
+    fx.rows("GRANT SELECT ON FUTURE VIEWS IN DATABASE sales TO ROLE analyst");
+    let r = fx.rows("SHOW FUTURE GRANTS TO ROLE analyst");
+    assert_eq!(texts(&r, "name"), ["SALES.<VIEW>", "SALES.RAW.<TABLE>"]);
+    assert_eq!(texts(&r, "grant_on"), ["VIEW", "TABLE"]);
+    assert_eq!(texts(&r, "grantee_name"), ["ANALYST", "ANALYST"]);
+    assert!(fx.rows("SHOW FUTURE GRANTS TO ROLE helper").rows.is_empty());
+    assert_eq!(
+        fx.err("SHOW FUTURE GRANTS TO ROLE nope"),
+        ErrorCode::ObjectNotFound
+    );
+
+    // ALTER ... POLICY の残りの形。
+    fx.all(
+        "CREATE MASKING POLICY m AS (v VARCHAR, r VARCHAR) RETURNS VARCHAR -> v;
+         CREATE ROW ACCESS POLICY m AS (v NUMBER) RETURNS BOOLEAN -> TRUE;
+         ALTER MASKING POLICY m SET COMMENT = 'hides'",
+    );
+    let comment = |fx: &mut Fx| col(fx, "SHOW MASKING POLICIES", "comment");
+    assert_eq!(comment(&mut fx), ["hides"]);
+    fx.rows("ALTER MASKING POLICY m UNSET COMMENT");
+    assert_eq!(comment(&mut fx), ["Null"]);
+    fx.rows("ALTER MASKING POLICY m RENAME TO m2");
+    assert_eq!(col(&mut fx, "SHOW MASKING POLICIES", "name"), ["M2"]);
+    assert_eq!(col(&mut fx, "SHOW ROW ACCESS POLICIES", "name"), ["M"]);
+    fx.all(
+        "ALTER MASKING POLICY IF EXISTS nope SET COMMENT = 'x';
+         ALTER MASKING POLICY IF EXISTS nope SET BODY -> v;
+         ALTER MASKING POLICY IF EXISTS nope RENAME TO nope2",
+    );
+    fx.all("CREATE SCHEMA sales.other; USE SCHEMA sales.raw");
+    for (stmt, code) in [
+        (
+            "ALTER MASKING POLICY nope SET COMMENT = 'x'",
+            ErrorCode::ObjectNotFound,
+        ),
+        (
+            "ALTER MASKING POLICY sales.raw.m2 RENAME TO sales.other.m2",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER MASKING POLICY m2 SET TAG t = 'x'",
+            ErrorCode::FeatureNotSupported,
+        ),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+    fx.rows("ALTER ROW ACCESS POLICY m RENAME TO m2");
+
+    // SHOW POLICY REFERENCES: 名前が同じなら両方の種類の依存を返す。
+    fx.all(
+        "ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m2 USING (email, region);
+         ALTER TABLE items ADD ROW ACCESS POLICY m2 ON (id)",
+    );
+    let r = fx.rows("SHOW POLICY REFERENCES FOR POLICY m2");
+    assert_eq!(
+        texts(&r, "policy_kind"),
+        ["MASKING POLICY", "ROW ACCESS POLICY"]
+    );
+    assert_eq!(
+        texts(&r, "ref_entity_name"),
+        ["SALES.RAW.ORDERS", "SALES.RAW.ITEMS"]
+    );
+    assert_eq!(texts(&r, "ref_entity_domain"), ["TABLE", "TABLE"]);
+    assert_eq!(texts(&r, "ref_column_name"), ["EMAIL", "Null"]);
+    assert_eq!(texts(&r, "ref_arg_column_names"), ["REGION", "ID"]);
+    assert_eq!(texts(&r, "reason"), ["ASSIGNED", "ASSIGNED"]);
+    assert_eq!(
+        fx.err("SHOW POLICY REFERENCES FOR POLICY nope"),
+        ErrorCode::ObjectNotFound
+    );
+    // ポリシーの OWNERSHIP が要る。
+    fx.all("GRANT APPLY ON MASKING POLICY m2 TO ROLE analyst; USE ROLE analyst");
+    assert_eq!(
+        fx.err("SHOW POLICY REFERENCES FOR POLICY m2"),
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.rows("USE ROLE ACCOUNTADMIN");
+}
+
+#[test]
+fn show_starts_with_and_limit() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE a1 (id NUMBER);
+         CREATE TABLE a2 (id NUMBER);
+         CREATE TABLE b1 (id NUMBER)",
+    );
+    let names = |fx: &mut Fx, sql: &str| texts(&fx.rows(sql), "name");
+    assert_eq!(names(&mut fx, "SHOW TABLES"), ["A1", "A2", "B1", "ORDERS"]);
+    assert_eq!(names(&mut fx, "SHOW TABLES STARTS WITH 'A'"), ["A1", "A2"]);
+    // 大文字小文字を区別する（Snowflakeと同じ）。
+    assert!(names(&mut fx, "SHOW TABLES STARTS WITH 'a'").is_empty());
+    assert_eq!(names(&mut fx, "SHOW TABLES LIMIT 2"), ["A1", "A2"]);
+    assert_eq!(
+        names(&mut fx, "SHOW TABLES LIMIT 2 FROM 'A1'"),
+        ["A2", "B1"]
+    );
+    assert_eq!(
+        names(
+            &mut fx,
+            "SHOW TABLES LIKE '%1' IN SCHEMA sales.raw STARTS WITH 'B' LIMIT 5"
+        ),
+        ["B1"]
+    );
+    assert!(names(&mut fx, "SHOW TABLES STARTS WITH 'A' LIMIT 5 FROM 'B'").is_empty());
+    assert_eq!(names(&mut fx, "SHOW ROLES STARTS WITH 'ANA'"), ["ANALYST"]);
+    assert_eq!(names(&mut fx, "SHOW DATABASES LIMIT 1"), ["SALES"]);
+    for (stmt, code) in [
+        ("SHOW TABLES LIMIT 0", ErrorCode::InvalidParameterValue),
+        ("SHOW TABLES LIMIT 10001", ErrorCode::InvalidParameterValue),
+        ("SHOW TABLES FROM 'A'", ErrorCode::SyntaxError),
+        ("SHOW COLUMNS STARTS WITH 'A'", ErrorCode::SyntaxError),
+    ] {
+        assert_eq!(fx.err(stmt), code, "{stmt}");
+    }
+}

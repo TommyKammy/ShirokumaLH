@@ -8,7 +8,7 @@ use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, ColumnDef, ColumnMasking, Command, Container, ContainerChange,
     CreateMode, CurrentGrants, GrantOn, Grantee, Name, ObjectType, ParamChange, ParamLiteral,
     ParamScope, PolicyArg, PolicyType, Privileges, RelationChange, SecondaryRoles, ShowGrants,
-    ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
+    ShowIn, ShowKind, ShowPage, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -250,6 +250,18 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.unexpected("integer")),
         }
+    }
+
+    /// `LIMIT n` の行数（1〜10000。Snowflakeの `SHOW` の上限）。
+    fn show_limit(&mut self) -> Result<u32> {
+        let n = self.integer()?;
+        if !(1..=10_000).contains(&n) {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                format!("LIMIT must be between 1 and 10000, but was {n}."),
+            ));
+        }
+        Ok(n as u32)
     }
 
     fn boolean(&mut self) -> Result<bool> {
@@ -1043,12 +1055,40 @@ impl<'a> Parser<'a> {
                 } else {
                     PolicyType::RowAccess
                 };
+                let if_exists = self.eat_words(&["IF", "EXISTS"]);
                 let name = self.name()?;
+                if self.eat_words(&["RENAME", "TO"]) {
+                    let new_name = qualify_like(self.name()?, &name);
+                    return Ok(Command::Rename {
+                        object_type: kind,
+                        if_exists,
+                        name,
+                        new_name,
+                    });
+                }
+                let comment = if self.eat_words(&["UNSET", "COMMENT"]) {
+                    Some(None)
+                } else if self.peek_words(&["SET", "COMMENT"]) {
+                    self.pos += 1;
+                    Some(self.comment_clause()?)
+                } else {
+                    None
+                };
+                if let Some(comment) = comment {
+                    return Ok(Command::AlterPolicyComment {
+                        policy_type,
+                        if_exists,
+                        name,
+                        comment,
+                    });
+                }
+                if self.peek_words(&["SET", "TAG"]) || self.peek_words(&["UNSET", "TAG"]) {
+                    return Err(unsupported("tags", "2"));
+                }
                 if !self.eat_words(&["SET", "BODY"]) {
-                    return Err(unsupported(
-                        &format!("this form of ALTER {}", kind_keyword(kind)),
-                        "1A",
-                    ));
+                    return Err(
+                        self.unexpected("RENAME TO, SET BODY, SET COMMENT or UNSET COMMENT")
+                    );
                 }
                 self.expect_symbol("->")?;
                 let start = self.pos;
@@ -1056,6 +1096,7 @@ impl<'a> Parser<'a> {
                 query::check_expr(&body)?;
                 Ok(Command::AlterPolicyBody {
                     policy_type,
+                    if_exists,
                     name,
                     body,
                 })
@@ -1778,9 +1819,6 @@ impl<'a> Parser<'a> {
         let privileges = self.privileges()?;
         self.expect_word("ON")?;
         let on = self.grant_on(true)?;
-        if matches!(on, GrantOn::All { .. }) {
-            return Err(unsupported("REVOKE ... ON ALL", "1A"));
-        }
         self.expect_word("FROM")?;
         let from = self.role_grantee()?;
         let cascade = if self.eat_word("CASCADE") {
@@ -1877,7 +1915,26 @@ impl<'a> Parser<'a> {
             };
             return Ok(Command::ShowParameters { like, scope });
         }
+        if self.eat_words(&["POLICY", "REFERENCES"]) {
+            self.expect_word("FOR")?;
+            self.expect_word("POLICY")?;
+            let policy = self.name()?;
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Ok(Command::ShowPolicyReferences { policy });
+        }
         if self.eat_words(&["FUTURE", "GRANTS"]) {
+            if self.eat_word("TO") {
+                if self.peek_words(&["DATABASE", "ROLE"]) {
+                    return Err(unsupported("database roles", "2"));
+                }
+                self.expect_word("ROLE")?;
+                let role = self.simple_name()?;
+                return Ok(Command::ShowGrants {
+                    target: ShowGrants::FutureToRole(role),
+                });
+            }
             let container = self.container()?;
             return Ok(Command::ShowGrants {
                 target: ShowGrants::Future(container),
@@ -1926,13 +1983,28 @@ impl<'a> Parser<'a> {
         } else {
             ShowIn::Current
         };
-        if !self.at_end() {
-            if self.peek_word("STARTS") || self.peek_word("LIMIT") {
-                return Err(unsupported("SHOW ... STARTS WITH and LIMIT", "1A"));
+        let mut page = ShowPage::default();
+        // SHOW COLUMNS には名前の列（`name`）がないので、Snowflakeと同じく受け付けない。
+        if kind != ShowKind::Columns {
+            if self.eat_words(&["STARTS", "WITH"]) {
+                page.starts_with = Some(self.string()?);
             }
+            if self.eat_word("LIMIT") {
+                page.limit = Some(self.show_limit()?);
+                if self.eat_word("FROM") {
+                    page.from = Some(self.string()?);
+                }
+            }
+        }
+        if !self.at_end() {
             return Err(self.unexpected("end of statement"));
         }
-        Ok(Command::Show { kind, like, scope })
+        Ok(Command::Show {
+            kind,
+            like,
+            scope,
+            page,
+        })
     }
 
     /// `IN ACCOUNT | DATABASE [d] | SCHEMA [s] | TABLE t | VIEW v`。名前を省いた場合は現在のものを使う

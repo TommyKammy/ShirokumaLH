@@ -384,6 +384,35 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("describe masked", `DESCRIBE TABLE db_${RUN}.s.masked`)).rows?.map((r) => r[8])).toEqual([null, `DB_${RUN.toUpperCase()}.S.HIDE`]);
     expect((await admin("drop masked", `DROP TABLE db_${RUN}.s.masked`)).status).toBe(200);
 
+    // 権限とポリシーの残りの文（段階1Aの1A-02の5）。
+    const s5 = `db_${RUN}.s`;
+    expect((await admin("create role for revoke on all", `CREATE ROLE rv_${RUN}`)).status).toBe(200);
+    expect((await admin("grant on all", `GRANT SELECT ON ALL TABLES IN SCHEMA ${s5} TO ROLE rv_${RUN}`)).status).toBe(200);
+    expect((await admin("show grants after grant on all", `SHOW GRANTS TO ROLE rv_${RUN}`)).rows?.length).toBeGreaterThan(0);
+    expect((await admin("revoke on all", `REVOKE SELECT ON ALL TABLES IN SCHEMA ${s5} FROM ROLE rv_${RUN}`)).status).toBe(200);
+    expect((await admin("show grants after revoke on all", `SHOW GRANTS TO ROLE rv_${RUN}`)).rows).toEqual([]);
+    expect((await admin("grant on future", `GRANT SELECT ON FUTURE TABLES IN SCHEMA ${s5} TO ROLE rv_${RUN}`)).status).toBe(200);
+    const futureToRole = await admin("show future grants to role", `SHOW FUTURE GRANTS TO ROLE rv_${RUN}`);
+    expect(futureToRole.rows?.map((r) => [r[1], r[2], r[3]])).toEqual([["SELECT", "TABLE", `DB_${RUN.toUpperCase()}.S.<TABLE>`]]);
+    expect(await user("user show future grants to role", `SHOW FUTURE GRANTS TO ROLE rv_${RUN}`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect((await admin("drop role for revoke on all", `DROP ROLE rv_${RUN}`)).status).toBe(200);
+    expect((await admin("comment policy", `ALTER MASKING POLICY ${s5}.hide SET COMMENT = 'masks email'`)).status).toBe(200);
+    expect((await admin("show commented policy", `SHOW MASKING POLICIES LIKE 'HIDE' IN SCHEMA ${s5}`)).rows?.map((r) => r[6])).toEqual(["masks email"]);
+    expect((await admin("unset policy comment", `ALTER MASKING POLICY ${s5}.hide UNSET COMMENT`)).status).toBe(200);
+    expect((await admin("create policy to rename", `CREATE ROW ACCESS POLICY ${s5}.gate AS (v INT) RETURNS BOOLEAN -> TRUE`)).status).toBe(200);
+    expect((await admin("rename policy", `ALTER ROW ACCESS POLICY ${s5}.gate RENAME TO gate2`)).status).toBe(200);
+    expect((await admin("show renamed policy", `SHOW ROW ACCESS POLICIES LIKE 'GATE2' IN SCHEMA ${s5}`)).rows).toHaveLength(1);
+    expect((await admin("drop renamed policy", `DROP ROW ACCESS POLICY ${s5}.gate2`)).status).toBe(200);
+    const refs = await admin("show policy references", `SHOW POLICY REFERENCES FOR POLICY ${s5}.hide`);
+    // 削除したテーブル（masked）の割り当ては保持期間中は残り、解除できる時期を返す（仕様書 §7.2）。
+    expect(refs.rows?.map((r) => [r[1], r[3], r[5], r[7], r[8] !== null])).toEqual([
+      ["MASKING POLICY", `DB_${RUN.toUpperCase()}.S.MASKED`, "SECRET", "ASSIGNED", true],
+      ["MASKING POLICY", `DB_${RUN.toUpperCase()}.S.PEOPLE`, "EMAIL", "ASSIGNED", false],
+    ]);
+    expect(await user("user show policy references", `SHOW POLICY REFERENCES FOR POLICY ${s5}.hide`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+    expect((await admin("show starts with and limit", `SHOW TABLES IN SCHEMA ${s5} STARTS WITH 'PEO' LIMIT 1`)).rows?.map((r) => r[1])).toEqual(["PEOPLE"]);
+    expect(await admin("show limit out of range", `SHOW TABLES IN SCHEMA ${s5} LIMIT 0`)).toMatchObject({ status: 400, code: "INVALID_PARAMETER_VALUE" });
+
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
     const op = uuid7();

@@ -11,13 +11,13 @@ use std::ops::ControlFlow;
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, Command, Container, ContainerChange, GrantOn, Name, ObjectType,
     ParamChange, ParamLiteral, ParamScope, PolicyType, RelationChange, SecondaryRoles, ShowGrants,
-    ShowIn, ShowKind, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
+    ShowIn, ShowKind, ShowPage, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, ColumnChange, ContainerChange as CoreContainerChange, CreateOutcome,
     DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext,
-    NewObject, Object, PolicyDetail, Principal, PublishOutcome,
+    NewObject, Object, PolicyDetail, Principal, PublishOutcome, ReferenceReason,
     RelationChange as CoreRelationChange, TargetName, UserChange as CoreUserChange, UserDetail,
     UserExtras, WarehouseChange as CoreWarehouseChange,
 };
@@ -625,14 +625,48 @@ impl Control<'_> {
                 new.comment = comment.clone();
                 self.create_simple(&p, ctx, new)
             }
+            Command::AlterPolicyComment {
+                policy_type,
+                if_exists,
+                name,
+                comment,
+            } => {
+                let kind = object_kind(policy_type.object_type());
+                let target = object_name(name)?;
+                if self.catalog.set_policy_comment(
+                    &p,
+                    ctx,
+                    kind,
+                    &target,
+                    comment.clone(),
+                    *if_exists,
+                )? {
+                    done(ok())
+                } else {
+                    done(ResultSet::status(format!(
+                        "{} does not exist, statement succeeded.",
+                        target.name().as_str()
+                    )))
+                }
+            }
             Command::AlterPolicyBody {
                 policy_type,
+                if_exists,
                 name,
                 body,
             } => {
                 let kind = object_kind(policy_type.object_type());
                 let target = object_name(name)?;
-                let id = self.catalog.resolve(&p, kind, ctx, &target)?;
+                let id = match self.catalog.resolve(&p, kind, ctx, &target) {
+                    Ok(id) => id,
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => {
+                        return done(ResultSet::status(format!(
+                            "{} does not exist, statement succeeded.",
+                            target.name().as_str()
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pctx = self.context_of(id);
                 let expr = query::parse_expr(body)?;
                 let referenced = self.resolve_policy_tables(&p, pctx, &expr)?;
@@ -862,11 +896,19 @@ impl Control<'_> {
                             &from,
                         )?
                     }
-                    GrantOn::All { .. } => {
-                        return Err(unsupported(
-                            "REVOKE ... ON ALL is not supported yet (planned for stage 1A).",
-                        ));
-                    }
+                    GrantOn::All {
+                        object_type,
+                        container,
+                    } => self.catalog.revoke_on_all(
+                        &p,
+                        ctx,
+                        &privs,
+                        object_kind(*object_type),
+                        &names::future_scope(container)?,
+                        &from,
+                        *grant_option_for,
+                        *cascade,
+                    )?,
                 }
                 done(ok())
             }
@@ -1229,8 +1271,17 @@ impl Control<'_> {
                 done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)
             }
             Command::ShowGrants { target } => done(self.show_grants(&p, ctx, target)?),
-            Command::Show { kind, like, scope } => {
-                done(self.show(&p, *kind, like.as_deref(), scope)?)
+            Command::Show {
+                kind,
+                like,
+                scope,
+                page,
+            } => {
+                let r = self.show(&p, *kind, like.as_deref(), scope)?;
+                done(paginate(r, page)?)
+            }
+            Command::ShowPolicyReferences { policy } => {
+                done(self.show_policy_references(&p, ctx, &object_name(policy)?)?)
             }
             Command::Describe { object_type, name } => {
                 done(self.describe(&p, ctx, *object_type, name)?)
@@ -1243,6 +1294,99 @@ impl Control<'_> {
             )),
             Command::Commit | Command::Rollback => done(ok()),
         }
+    }
+
+    /// `SHOW POLICY REFERENCES FOR POLICY p`（仕様書 §7.2、§9.10）。名前が同じマスキングポリシーと
+    /// 行アクセスポリシーがあれば、両方の依存を返す。どちらもポリシーの `OWNERSHIP` が要る。
+    /// 見えない対象は、IDと理由と解除できる時期だけを返す（名前・種類・列は返さない）。
+    fn show_policy_references(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        policy: &ObjectName,
+    ) -> Result<ResultSet> {
+        let mut r = ResultSet::new(&[
+            ("policy_name", ColumnType::Text),
+            ("policy_kind", ColumnType::Text),
+            ("ref_entity_id", ColumnType::Text),
+            ("ref_entity_name", ColumnType::Text),
+            ("ref_entity_domain", ColumnType::Text),
+            ("ref_column_name", ColumnType::Text),
+            ("ref_arg_column_names", ColumnType::Text),
+            ("reason", ColumnType::Text),
+            ("releasable_after", ColumnType::Timestamp),
+        ]);
+        let mut found = false;
+        for kind in [ObjectKind::MaskingPolicy, ObjectKind::RowAccessPolicy] {
+            let refs = match self.catalog.policy_references(p, ctx, kind, policy) {
+                Ok(refs) => refs,
+                Err(e) if e.code == ErrorCode::ObjectNotFound => continue,
+                Err(e) => return Err(e),
+            };
+            found = true;
+            let pol = self.catalog.resolve(p, kind, ctx, policy)?;
+            let policy_name = self.catalog.qualified_name(pol);
+            let mut refs = refs;
+            refs.sort_by(|a, b| {
+                (a.target_name.is_none(), &a.target_name, a.target.0).cmp(&(
+                    b.target_name.is_none(),
+                    &b.target_name,
+                    b.target.0,
+                ))
+            });
+            for rf in refs {
+                let target = self.catalog.object(rf.target);
+                let visible = rf.target_name.is_some();
+                let column = |field: &u32| {
+                    target
+                        .and_then(|o| o.detail.columns())
+                        .and_then(|cs| cs.iter().find(|c| c.field_id == *field))
+                        .map(|c| c.name.as_str().to_string())
+                        .unwrap_or_default()
+                };
+                let (masked, args): (Option<&u32>, &[u32]) = match kind {
+                    ObjectKind::MaskingPolicy => match rf.columns.split_first() {
+                        Some((first, rest)) => (Some(first), rest),
+                        None => (None, &[]),
+                    },
+                    _ => (None, &rf.columns[..]),
+                };
+                let hide = |v: Value| if visible { v } else { Value::Null };
+                r.push(vec![
+                    Value::Text(policy_name.clone()),
+                    Value::Text(kind.keyword().into()),
+                    Value::Text(format!("{:032x}", rf.target.0)),
+                    Value::from(rf.target_name.clone()),
+                    hide(
+                        target
+                            .map(|o| Value::Text(o.kind.keyword().into()))
+                            .unwrap_or(Value::Null),
+                    ),
+                    hide(
+                        masked
+                            .map(|f| Value::Text(column(f)))
+                            .unwrap_or(Value::Null),
+                    ),
+                    hide(if args.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Text(args.iter().map(column).collect::<Vec<_>>().join(", "))
+                    }),
+                    Value::Text(
+                        match rf.reason {
+                            ReferenceReason::Assigned => "ASSIGNED",
+                            ReferenceReason::InheritedByClone => "INHERITED_BY_CLONE",
+                        }
+                        .into(),
+                    ),
+                    rf.releasable_after.map(ts).unwrap_or(Value::Null),
+                ]);
+            }
+        }
+        if !found {
+            return Err(Error::not_found(&policy.to_sql()));
+        }
+        Ok(r)
     }
 
     /// `SHOW PARAMETERS [LIKE] [IN ...]`（列はSnowflakeと同じ。名前の順）。
@@ -1903,6 +2047,45 @@ impl Control<'_> {
                         Value::Text(k.privilege.name().into()),
                         Value::Text(k.kind.keyword().into()),
                         Value::Text(format!("{scope_name}.<{}>", k.kind.keyword())),
+                        Value::Text("ROLE".into()),
+                        Value::Text(self.name_of(k.grantee)),
+                        Value::Bool(g.grant_option),
+                    ]);
+                }
+                return Ok(r);
+            }
+            ShowGrants::FutureToRole(role) => {
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("privilege", ColumnType::Text),
+                    ("grant_on", ColumnType::Text),
+                    ("name", ColumnType::Text),
+                    ("grant_to", ColumnType::Text),
+                    ("grantee_name", ColumnType::Text),
+                    ("grant_option", ColumnType::Bool),
+                ]);
+                let mut rows = self
+                    .catalog
+                    .show_future_grants_to_role(p, &ident(role)?)?
+                    .into_iter()
+                    .map(|(k, g)| {
+                        let name = format!(
+                            "{}.<{}>",
+                            self.catalog.qualified_name(k.scope),
+                            k.kind.keyword()
+                        );
+                        (name, k, g)
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_by(|a, b| {
+                    (&a.0, a.1.privilege.name()).cmp(&(&b.0, b.1.privilege.name()))
+                });
+                for (name, k, g) in rows {
+                    r.push(vec![
+                        Value::Null,
+                        Value::Text(k.privilege.name().into()),
+                        Value::Text(k.kind.keyword().into()),
+                        Value::Text(name),
                         Value::Text("ROLE".into()),
                         Value::Text(self.name_of(k.grantee)),
                         Value::Bool(g.grant_option),
@@ -2857,6 +3040,37 @@ fn type_class(logical: &str) -> TypeClass {
 }
 
 /// `SET DATA TYPE` は拡大だけ（仕様書 §9.6: 精度を上げる数値、長さを延ばす文字列。尺度は変えない）。
+/// `SHOW ... STARTS WITH '...' LIMIT n FROM '...'` を名前（`name` の列）に当てる。行の順は変えない
+/// （Snowflakeと同じく、`FROM` は名前が辞書順でその文字列より後ろの行だけを返す）。
+fn paginate(mut r: ResultSet, page: &ShowPage) -> Result<ResultSet> {
+    if page == &ShowPage::default() {
+        return Ok(r);
+    }
+    let i = r
+        .columns
+        .iter()
+        .position(|c| c.name == "name")
+        .ok_or_else(|| Error::internal("SHOW result without a name column"))?;
+    let name_of = |row: &Vec<Value>| match &row[i] {
+        Value::Text(s) => s.clone(),
+        _ => String::new(),
+    };
+    r.rows.retain(|row| {
+        let name = name_of(row);
+        page.starts_with
+            .as_ref()
+            .is_none_or(|prefix| name.starts_with(prefix.as_str()))
+            && page
+                .from
+                .as_ref()
+                .is_none_or(|from| name.as_str() > from.as_str())
+    });
+    if let Some(limit) = page.limit {
+        r.rows.truncate(limit as usize);
+    }
+    Ok(r)
+}
+
 fn check_widening(from: &str, to: &str) -> Result<()> {
     let ok = match (type_class(from), type_class(to)) {
         (
