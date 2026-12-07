@@ -270,9 +270,100 @@ fn create_view_and_policies() {
         command("ALTER MASKING POLICY p SET BODY -> 'x'"),
         Command::AlterPolicyBody {
             policy_type: PolicyType::Masking,
+            if_exists: false,
             name: name(&["P"]),
             body: "'x'".into(),
         }
+    );
+}
+
+#[test]
+fn step5_grants_policies_and_show_paging() {
+    assert_eq!(
+        command("REVOKE GRANT OPTION FOR SELECT ON ALL TABLES IN SCHEMA d.s FROM ROLE r CASCADE"),
+        Command::Revoke {
+            grant_option_for: true,
+            privileges: Privileges::List(vec!["SELECT".into()]),
+            on: GrantOn::All {
+                object_type: ObjectType::Table,
+                container: Container::Schema(name(&["D", "S"])),
+            },
+            from: "R".into(),
+            cascade: true,
+        }
+    );
+    assert_eq!(
+        command("SHOW FUTURE GRANTS TO ROLE r"),
+        Command::ShowGrants {
+            target: ShowGrants::FutureToRole("R".into()),
+        }
+    );
+    assert_eq!(
+        err("SHOW FUTURE GRANTS TO DATABASE ROLE r"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        command("ALTER ROW ACCESS POLICY IF EXISTS d.s.p RENAME TO q"),
+        Command::Rename {
+            object_type: ObjectType::RowAccessPolicy,
+            if_exists: true,
+            name: name(&["D", "S", "P"]),
+            new_name: name(&["D", "S", "Q"]),
+        }
+    );
+    assert_eq!(
+        command("ALTER MASKING POLICY p SET COMMENT = 'c'"),
+        Command::AlterPolicyComment {
+            policy_type: PolicyType::Masking,
+            if_exists: false,
+            name: name(&["P"]),
+            comment: Some("c".into()),
+        }
+    );
+    assert_eq!(
+        command("ALTER MASKING POLICY IF EXISTS p UNSET COMMENT"),
+        Command::AlterPolicyComment {
+            policy_type: PolicyType::Masking,
+            if_exists: true,
+            name: name(&["P"]),
+            comment: None,
+        }
+    );
+    assert_eq!(
+        err("ALTER MASKING POLICY p SET TAG t = 'x'"),
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        err("ALTER MASKING POLICY p SET OWNER = r"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        command("SHOW POLICY REFERENCES FOR POLICY d.s.p"),
+        Command::ShowPolicyReferences {
+            policy: name(&["D", "S", "P"]),
+        }
+    );
+    assert_eq!(
+        err("SHOW POLICY REFERENCES FOR TABLE t"),
+        ErrorCode::SyntaxError
+    );
+    assert_eq!(
+        command("SHOW USERS LIKE 'a%' STARTS WITH 'A' LIMIT 10 FROM 'AB'"),
+        Command::Show {
+            kind: ShowKind::Users,
+            like: Some("a%".into()),
+            scope: ShowIn::Current,
+            page: ShowPage {
+                starts_with: Some("A".into()),
+                limit: Some(10),
+                from: Some("AB".into()),
+            },
+        }
+    );
+    assert_eq!(err("SHOW TABLES LIMIT 0"), ErrorCode::InvalidParameterValue);
+    assert_eq!(
+        err("SHOW TABLES LIMIT 5 STARTS WITH 'A'"),
+        ErrorCode::SyntaxError
     );
 }
 
@@ -601,6 +692,7 @@ fn show_describe_drop() {
             kind: ShowKind::Tables,
             like: Some("ord%".into()),
             scope: ShowIn::Schema(name(&["D", "S"])),
+            page: ShowPage::default(),
         }
     );
     assert_eq!(
@@ -609,6 +701,7 @@ fn show_describe_drop() {
             kind: ShowKind::Schemas,
             like: None,
             scope: ShowIn::Database(Name(vec![])),
+            page: ShowPage::default(),
         }
     );
     assert_eq!(
@@ -617,6 +710,7 @@ fn show_describe_drop() {
             kind: ShowKind::Columns,
             like: None,
             scope: ShowIn::Table(name(&["T"])),
+            page: ShowPage::default(),
         }
     );
     assert_eq!(
@@ -625,6 +719,7 @@ fn show_describe_drop() {
             kind: ShowKind::RowAccessPolicies,
             like: None,
             scope: ShowIn::Current,
+            page: ShowPage::default(),
         }
     );
     assert_eq!(
@@ -900,6 +995,7 @@ fn user_and_role_statements() {
                 kind,
                 like: Some("k%".into()),
                 scope: ShowIn::Current,
+                page: ShowPage::default(),
             },
             "{sql}"
         );

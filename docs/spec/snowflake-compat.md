@@ -766,7 +766,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 |---|---|---|---|---|
 | `CREATE [OR REPLACE] MASKING POLICY ...`、`ALTER｜DROP MASKING POLICY`、`SHOW MASKING POLICIES`、`DESCRIBE MASKING POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 可 |
 | `CREATE [OR REPLACE] ROW ACCESS POLICY ...`、`ALTER｜DROP ROW ACCESS POLICY`、`SHOW ROW ACCESS POLICIES`、`DESCRIBE ROW ACCESS POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 可 |
-| `SHOW POLICY REFERENCES FOR POLICY p` | 1A | 制御 | 手書き | 未確認 |
+| `SHOW POLICY REFERENCES FOR POLICY p` | 1A | 制御 | 手書き | 可 |
 | `POLICY_REFERENCES(...)`（表関数） | 1B | WH | sqlparser | 可 |
 | `CREATE TAG`、`ALTER <種類> name SET｜UNSET TAG`、`ALTER TAG t SET MASKING POLICY`、`TAG_REFERENCES(...)` | 2 | 制御／WH | 手書き／sqlparser | 未確認 |
 

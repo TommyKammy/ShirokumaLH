@@ -67,10 +67,10 @@
 | `GRANT ROLE <単純名> TO { ROLE \| USER } <単純名>` | 済 |
 | `REVOKE ROLE <単純名> FROM { ROLE \| USER } <単純名>` | 済 |
 | `GRANT <権限の並び> ON <付与の対象> TO <ロール> [ WITH GRANT OPTION ]` | 済（`ON ALL` は段階1Aの文） |
-| `REVOKE [ GRANT OPTION FOR ] <権限の並び> ON <付与の対象> FROM <ロール> [ RESTRICT \| CASCADE ]` | 済（`ON ALL` は段階1A） |
+| `REVOKE [ GRANT OPTION FOR ] <権限の並び> ON <付与の対象> FROM <ロール> [ RESTRICT \| CASCADE ]` | 済（`ON ALL` は段階1Aの文。1A-02の5） |
 | `GRANT OWNERSHIP ON { <種類> <名前> \| ALL <種類の複数形> <範囲> } TO <ロール> [ { COPY \| REVOKE } CURRENT GRANTS ]` | 済 |
 | `SHOW GRANTS [ ON <付与の対象> \| TO ROLE <単純名> \| TO USER <単純名> \| OF ROLE <単純名> ]` | 済（省略は現在のユーザーへの付与） |
-| `SHOW FUTURE GRANTS <範囲>` | 済（段階1Aの文） |
+| `SHOW FUTURE GRANTS { <範囲> \| TO ROLE <単純名> }` | 済（段階1Aの文。`TO ROLE` は1A-02の5） |
 | `CREATE [ OR REPLACE ] WAREHOUSE [ IF NOT EXISTS ] <単純名> [ WITH ] [ <ウェアハウスの属性> ... ]` | 済 |
 | `SHOW WAREHOUSES [ LIKE '<型紙>' ]`、`DESCRIBE WAREHOUSE <単純名>` | 済 |
 | `CREATE [ OR REPLACE ] DATABASE [ IF NOT EXISTS ] <単純名> [ DATA_RETENTION_TIME_IN_DAYS = <整数> ] [ <コメント句> ]` | 済 |
@@ -89,7 +89,7 @@
 | `SHOW VIEWS [ LIKE ] [ IN ... ]`、`DESCRIBE VIEW <名前>` | 済 |
 | `CREATE [ OR REPLACE ] MASKING POLICY [ IF NOT EXISTS ] <名前> AS ( <識別子> <型> [, ...] ) RETURNS <型> -> <式> [ <コメント句> ]` | 済 |
 | `CREATE [ OR REPLACE ] ROW ACCESS POLICY [ IF NOT EXISTS ] <名前> AS ( <識別子> <型> [, ...] ) RETURNS BOOLEAN -> <式> [ <コメント句> ]` | 済 |
-| `ALTER { MASKING \| ROW ACCESS } POLICY <名前> SET BODY -> <式>` | 済 |
+| `ALTER { MASKING \| ROW ACCESS } POLICY [ IF EXISTS ] <名前> { SET BODY -> <式> \| RENAME TO <名前> \| SET <コメント句> \| UNSET COMMENT }` | 済（`SET BODY` 以外は1A-02の5） |
 | `DROP { MASKING \| ROW ACCESS } POLICY [ IF EXISTS ] <名前>` | 済 |
 | `SHOW { MASKING \| ROW ACCESS } POLICIES [ LIKE ] [ IN ... ]`、`DESCRIBE { MASKING \| ROW ACCESS } POLICY <名前>` | 済 |
 | `BEGIN [ TRANSACTION \| WORK ] [ NAME <識別子> ]`、`START TRANSACTION [ NAME <識別子> ]` | 済（`FEATURE_NOT_SUPPORTED`。仕様書 §9.11） |
@@ -215,6 +215,12 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - `SET DATA TYPE` は拡大だけ: 数値は精度を上げる（尺度は同じ）、文字列は長さを延ばす（省略は最大）。それ以外は `INVALID_PARAMETER_VALUE`。文字列の長さだけの変更はIceberg側を変えない。
   - `SET NOT NULL` は既存の行の検査にウェアハウスが要るので、1A-04で入れる（いまは `FEATURE_NOT_SUPPORTED`）。列の変更に操作IDを付けると `FEATURE_NOT_SUPPORTED`（`CREATE TABLE` と同じく1A-04）。
   - `CREATE TABLE` の `<列の定義>` に `[ WITH ] MASKING POLICY <名前> [ USING ( <識別子> [, ...] ) ]` を書ける。割り当ては公開と同じ変更で行う（保護のない版を作らない）。認可と引数の検査は `ALTER TABLE ... SET MASKING POLICY` と同じで、誤りはIceberg側のテーブルを作る前に返す。
+- 実装済み（1A-02の5）: 権限とポリシーの残りの文と、`SHOW` の絞り込み。
+  - `REVOKE [ GRANT OPTION FOR ] <権限の並び> ON ALL <種類の複数形> IN { SCHEMA | DATABASE } <名前> FROM <ロール> [ RESTRICT | CASCADE ]`。いまあるオブジェクトのうち、そのロールが受け取っているものから取り消す（受け取っていないものは飛ばす。将来の付与は変えない）。取り消しの権限と `RESTRICT`・`CASCADE` の判定はオブジェクトごとに `REVOKE ... ON <種類> <名前>` と同じで、1つでも取り消せなければ何も変えない。
+  - `SHOW FUTURE GRANTS TO ROLE <単純名>`。列は `SHOW FUTURE GRANTS IN ...` と同じで、`name` は `<データベース>[.<スキーマ>].<種類>`。`SHOW GRANTS TO ROLE` と同じく、そのロールを使えるか、所有しているか、`MANAGE GRANTS` が要る（なければ `OBJECT_NOT_FOUND`）。見えないスキーマ・データベースの将来の付与は返さない（`MANAGE GRANTS` ならすべて）。
+  - `ALTER { MASKING | ROW ACCESS } POLICY [ IF EXISTS ] <名前> { RENAME TO <名前> | SET <コメント句> | UNSET COMMENT }`。どれも `OWNERSHIP` が要る。改名で別のスキーマへは移せない（本体の名前をポリシーのスキーマで補うため。`FEATURE_NOT_SUPPORTED`）。割り当てはオブジェクトIDで持つので、改名しても外れない。`SET TAG`・`UNSET TAG` は段階2。`IF EXISTS` は `SET BODY` にも使える。
+  - `SHOW POLICY REFERENCES FOR POLICY <名前>`（仕様書 §7.2、§9.10）。列は `policy_name`・`policy_kind`・`ref_entity_id`（32桁の16進数）・`ref_entity_name`・`ref_entity_domain`・`ref_column_name`（マスクする列。行アクセスでは空）・`ref_arg_column_names`（`USING` の残りの列か、行アクセスの引数の列。`, ` 区切り）・`reason`（`ASSIGNED`・`INHERITED_BY_CLONE`）・`releasable_after`（対象が削除済みなら保持期限）。ポリシーの `OWNERSHIP` が要る。見えない対象はIDと理由と時期だけを返す（名前・種類・列は空）。名前が同じマスキングポリシーと行アクセスポリシーがあれば、両方の依存を返す。
+  - `SHOW <種類の複数形> [ LIKE '<型紙>' ] [ IN ... ] [ STARTS WITH '<文字列>' ] [ LIMIT <整数> [ FROM '<文字列>' ] ]`（`SHOW COLUMNS` を除く）。どれも `name` の列に当てる。`STARTS WITH` は大文字小文字を区別する先頭の一致。`FROM` は名前が辞書順でその文字列より後ろの行だけを返す。`LIMIT` は1〜10000（範囲外は `INVALID_PARAMETER_VALUE`）。行の順は変えない（Snowflakeと同じく、`IN ACCOUNT` などでは名前の順にならないので、ページ送りは1つのスキーマの中で使う）。
 
 ## 段階1B
 

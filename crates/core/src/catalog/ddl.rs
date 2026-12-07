@@ -1108,6 +1108,13 @@ impl Catalog {
                         "A schema cannot be moved to another database.",
                     ));
                 }
+                // ポリシーの本体の名前はポリシーのスキーマで補うので、移すと参照先が変わる。
+                if kind.is_policy() {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "A policy cannot be moved to another schema.",
+                    ));
+                }
                 let target = new_parent.ok_or_else(|| Error::internal("missing parent"))?;
                 // テーブルのIcebergの名前空間はデータベースごとなので、別のデータベースへは移せない。
                 let database_of = |s: Option<ObjectId>| s.and_then(|s| c.objects.get(&s)?.parent);

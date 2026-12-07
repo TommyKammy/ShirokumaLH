@@ -400,6 +400,34 @@ impl Catalog {
         })
     }
 
+    /// `ALTER MASKING|ROW ACCESS POLICY [IF EXISTS] p SET COMMENT = '...' | UNSET COMMENT`。
+    /// `OWNERSHIP` が要る。`if_exists` で見つからなければ `Ok(false)`。
+    pub fn set_policy_comment(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        kind: ObjectKind,
+        policy: &ObjectName,
+        comment: Option<String>,
+        if_exists: bool,
+    ) -> Result<bool> {
+        if !kind.is_policy() {
+            return Err(Error::internal("not a policy kind"));
+        }
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let pol = match c.resolve_visible(rs.all(), kind, ctx, policy) {
+                Ok(id) => id,
+                Err(e) if if_exists && e.code == ErrorCode::ObjectNotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            c.check_privilege_with(&rs, pol, Privilege::Ownership)?;
+            c.object_mut(pol)?.comment = comment;
+            c.bump_object_version(pol);
+            Ok(true)
+        })
+    }
+
     /// `SHOW POLICY REFERENCES FOR POLICY p`（仕様書 §7.2、§9.10）。ポリシーの `OWNERSHIP` が要る。
     pub fn policy_references(
         &self,
