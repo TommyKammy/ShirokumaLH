@@ -194,7 +194,9 @@ export class WarmPool implements PoolPort {
     await this.save();
     console.log(JSON.stringify({ event: "warm_pool_yielded", slot }));
     const stopped = await this.retire(slot);
-    this.schedule(this.now() + (stopped ? this.options.yieldHoldMs : this.options.retryMs));
+    // 残った待機中の実体の確かめ（1日の実行時間・動いているか）の予定を遅らせない。判断し直して、補充だけを
+    // holdUntil まで止める（decide が確かめる時刻・やり直し・holdUntil の早い方を予定する）。
+    this.kick();
     return stopped;
   }
 
@@ -359,7 +361,10 @@ export class WarmPool implements PoolPort {
       } catch (e) {
         // 答えが届かなかった。記録されたかもしれないので閉じておく（起動はしていない）。
         console.warn(JSON.stringify({ event: "warm_pool_start_unanswered", slot, error: String(e) }));
-        await done();
+        // 起動の途中から外すのと同時に stale に残す（閉じる前に作り直されても閉じ直す）。
+        state.starting = state.starting.filter((s) => s !== slot);
+        if (!state.stale.includes(key)) state.stale.push(key);
+        await this.save();
         await this.close(key);
         return false;
       }

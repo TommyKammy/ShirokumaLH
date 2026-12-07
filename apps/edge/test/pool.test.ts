@@ -425,6 +425,39 @@ describe("待機プールの判断", () => {
     expect(f.records.has(poolKey("pool-1"))).toBe(false);
   });
 
+  it("起動の答えが届かず、閉じる前に作り直されても、その稼働を閉じる", async () => {
+    const f = poolFixture(1);
+    f.usage.startLost = true;
+    const stop = f.usage.instanceStop.bind(f.usage);
+    f.usage.instanceStop = () => new Promise<void>(() => {});
+    void f.pool.tick();
+    await eventually(() => f.state()?.stale.includes(poolKey("pool-1")) === true);
+    expect(f.state()?.starting).toEqual([]);
+    f.usage.instanceStop = stop;
+    f.usage.startLost = false;
+    f.usage.max = 1;
+    await f.make().tick();
+    expect(f.records.has(poolKey("pool-1"))).toBe(false);
+    expect([...f.running]).toEqual(["pool-2"]);
+  });
+
+  it("枠を空けても、残った待機中の実体を確かめる予定を遅らせない", async () => {
+    let now = 1_000;
+    const f = poolFixture(2, { now: () => now });
+    f.usage.renewAt = 2_000;
+    await f.pool.tick();
+    expect(f.timer.at).toBe(2_000);
+    expect(await f.pool.yield()).toBe(true);
+    // 判断し直す（補充はしない）。確かめ直しの時刻は holdUntil より早い。
+    expect(f.timer.at).toBe(now);
+    await f.pool.tick();
+    expect(f.timer.at).toBe(2_000);
+    expect([...f.running]).toEqual(["pool-1"]);
+    now = 2_000;
+    await f.pool.tick();
+    expect(f.calls.filter((c) => c === "renew").length).toBeGreaterThan(0);
+  });
+
   it("WARM_POOL_SIZE を減らしたら、多い分を止める", async () => {
     const f = poolFixture(2);
     await f.pool.tick();
