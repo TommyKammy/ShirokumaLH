@@ -122,8 +122,10 @@ interface Run {
   abort: AbortController;
   /** エンジンに送った。 */
   sent: boolean;
-  /** エンジンの待ち行列で待てる時間（ミリ秒。0は無制限）。 */
-  queueTimeoutMs?: number;
+  /** キューに入った時刻（エンジンの待ち行列で待てる残りの時間に使う）。 */
+  queuedSince?: number;
+  /** 文が使うウェアハウスのオブジェクトID（エンジンに送ったとき。改名の後の中断に使う）。 */
+  warehouseId?: string | undefined;
 }
 
 interface Waiting {
@@ -253,6 +255,8 @@ export class WarehouseGate {
   private retryAt: number | null = null;
   /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
   private readonly runs = new Set<Run>();
+  /** この名前のウェアハウスとして最後に知ったオブジェクトID（改名・削除の後も残す）。 */
+  private currentId: string | undefined;
   /** カタログの `MAX_CONCURRENCY_LEVEL` を読んだ（読むまでは枠を渡さない）。 */
   private limitKnown = false;
   private limitLoading: Promise<void> | undefined;
@@ -316,10 +320,9 @@ export class WarehouseGate {
     }
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
     if (!this.limitKnown) await this.loadLimit();
-    const queuedSince = this.now();
-    const queuedTimeoutMs = this.queuedTimeoutMs(session);
+    run.queuedSince = this.now();
     await this.slots.acquire({
-      timeoutMs: queuedTimeoutMs,
+      timeoutMs: this.queuedTimeoutMs(session),
       timeoutError: () =>
         edgeError(
           "QUEUE_TIMEOUT",
@@ -350,8 +353,6 @@ export class WarehouseGate {
         throw e;
       }
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
-      // エンジンの待ち行列で待つ時間には、門のキューで使った残りを渡す（実行の時間の上限には数えない）。
-      run.queueTimeoutMs = queuedTimeoutMs > 0 ? Math.max(1, queuedTimeoutMs - (this.now() - queuedSince)) : 0;
       const admitted = await this.admit(session, sql, false, allowed, run);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
@@ -368,10 +369,16 @@ export class WarehouseGate {
     }
   }
 
-  /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。 */
-  async abortAll(): Promise<void> {
+  /**
+   * `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。`id` を与えたら、その
+   * ウェアハウスの文だけ。エンジンに送った文は送ったときのIDで、まだ送っていない文は、この名前が今の名前なら
+   * そのウェアハウスの文、前の名前（改名の後）なら、この門が最後に知ったIDで判断する。
+   */
+  async abortAll(id?: string, current = true): Promise<void> {
     const sent: string[] = [];
     for (const run of this.runs) {
+      const owner = run.warehouseId ?? (current ? id : this.currentId);
+      if (id !== undefined && owner !== id) continue;
       // キューと認可の確定を待つ文は、ここで QUERY_CANCELLED になる。エンジンに送った文は、エンジンが中断する。
       run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."));
       if (run.sent) sent.push(run.id);
@@ -383,7 +390,10 @@ export class WarehouseGate {
   private loadLimit(): Promise<void> {
     this.limitLoading ??= this.ask(() => this.account.warehouse(this.warehouse))
       .then((info) => {
-        if (info !== null) this.setLimit(info.max_concurrency_level);
+        if (info !== null) {
+          this.currentId = info.id;
+          this.setLimit(info.max_concurrency_level);
+        }
       })
       .finally(() => {
         this.limitLoading = undefined;
@@ -531,6 +541,7 @@ export class WarehouseGate {
       return;
     }
     this.autoSuspendSec = info.auto_suspend;
+    this.currentId = info.id;
     this.setLimit(info.max_concurrency_level);
     if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
       if (!this.statementsIdle() || info.auto_suspend === null) return;
@@ -711,7 +722,13 @@ export class WarehouseGate {
     if (w.probe) return { kind: "probe", version };
     // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
     if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
-    if (w.run !== undefined) w.run.sent = true;
+    if (w.run !== undefined) {
+      w.run.sent = true;
+      w.run.warehouseId = this.currentId;
+    }
+    // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り
+    // （実行の時間の上限には数えない）。
+    const queued = info.statement_queued_timeout_in_seconds * this.secondMs;
     const request =
       w.run === undefined
         ? bound.request
@@ -719,7 +736,7 @@ export class WarehouseGate {
             ...bound.request,
             query_id: w.run.id,
             timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
-            queue_timeout_ms: w.run.queueTimeoutMs ?? 0,
+            queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
           };
     return { kind: "started", response: this.engine.execute(request), version };
   }

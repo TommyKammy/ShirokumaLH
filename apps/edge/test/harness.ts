@@ -266,7 +266,7 @@ export class Harness {
       },
       Date.now,
       this.options.reconcile === true
-        ? { reconcile: (name) => this.gate(name).reconcile(), abort: (name) => this.gate(name).abortAll() }
+        ? { reconcile: (name) => this.gate(name).reconcile(), abort: (name, id, current) => this.gate(name).abortAll(id, current) }
         : undefined,
     );
   }

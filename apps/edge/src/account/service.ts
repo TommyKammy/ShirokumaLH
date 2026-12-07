@@ -47,8 +47,11 @@ export interface PhysicalTables {
  */
 export interface WarehouseInstances {
   reconcile(warehouse: string): Promise<void>;
-  /** 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。 */
-  abort(warehouse: string): Promise<void>;
+  /**
+   * 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。`id` のウェアハウスの文だけを
+   * 中断する。`current` は、その名前が今の名前（前の名前のDOでは、送っていない文はそのDOが最後に知ったIDで判断する）。
+   */
+  abort(warehouse: string, id: string | undefined, current: boolean): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -361,7 +364,8 @@ export class AccountService {
       case "done": {
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
-        for (const name of reply.abort ?? []) await this.instances?.abort(name);
+        const aborts = reply.abort ?? [];
+        for (const [i, name] of aborts.entries()) await this.instances?.abort(name, reply.abort_id, i === 0);
         const r = this.rows(session, reply.rows);
         return reply.operation === undefined ? r : { ...r, operation: reply.operation };
       }

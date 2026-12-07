@@ -1097,3 +1097,29 @@ fn abort_if_exists_on_an_invisible_warehouse_aborts_nothing() {
         .unwrap();
     assert_eq!(r["abort"], json!(["HIDDEN"]));
 }
+
+#[test]
+fn abort_after_a_rename_also_names_the_former_warehouse() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "CREATE WAREHOUSE w1; ALTER WAREHOUSE w1 RENAME TO w2",
+    );
+    let r = p
+        .sql("admin", "ALTER WAREHOUSE w2 ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(r["abort"], json!(["W2", "W1"]));
+    let id = r["abort_id"].as_str().unwrap().to_string();
+    // 記録から作り直しても同じ。
+    let replica = replay(&p.log);
+    let info = replica.warehouse_info("W2").unwrap();
+    assert_eq!(info["id"], json!(id));
+    p.all(
+        "admin",
+        "ALTER WAREHOUSE w2 RENAME TO w3; ALTER WAREHOUSE w3 RENAME TO w1",
+    );
+    let r = p
+        .sql("admin", "ALTER WAREHOUSE w1 ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(r["abort"], json!(["W1", "W3", "W2"]));
+}

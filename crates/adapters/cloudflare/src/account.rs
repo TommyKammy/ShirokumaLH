@@ -241,7 +241,13 @@ pub struct Account {
     used_credentials: BTreeSet<String>,
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
+    /// ウェアハウスの前の名前（新しい順。改名の前に始まった文は、前の名前のウェアハウスのDOで終わるのを待つので、
+    /// `ABORT ALL QUERIES` はそこにも送る）。記録の再生で作り直す。
+    former_names: BTreeMap<u128, Vec<String>>,
 }
+
+/// ウェアハウスごとに覚えておく前の名前の数。
+const FORMER_NAMES: usize = 8;
 
 impl Account {
     pub fn new() -> Account {
@@ -690,18 +696,45 @@ impl Account {
                             // 文は何もしないで成功するので、OPERATE を確かめ直し、通ったときだけ中断する（見えない
                             // ウェアハウスの文を、名前を知るだけで中断させない）。
                             let p = catalog.principal(state);
-                            let authorized = shirokuma_sql::names::ident(&name).is_ok_and(|n| {
-                                catalog
-                                    .authorize_warehouse(
-                                        &p,
-                                        &n,
-                                        shirokuma_core::privilege::Privilege::Operate,
-                                    )
-                                    .is_ok()
-                            });
-                            if authorized {
-                                let id = shirokuma_sql::names::ident(&name)?;
-                                reply["abort"] = json!([id.as_str()]);
+                            let authorized =
+                                shirokuma_sql::names::ident(&name).ok().and_then(|n| {
+                                    catalog
+                                        .authorize_warehouse(
+                                            &p,
+                                            &n,
+                                            shirokuma_core::privilege::Privilege::Operate,
+                                        )
+                                        .ok()
+                                        .map(|id| (n, id))
+                                });
+                            if let Some((n, id)) = authorized {
+                                // 今の名前を先に、前の名前を続ける。各DOはこのIDのウェアハウスの文だけを中断する。
+                                let mut names = vec![n.as_str().to_string()];
+                                names.extend(
+                                    self.former_names.get(&id.0).cloned().unwrap_or_default(),
+                                );
+                                reply["abort"] = json!(names);
+                                reply["abort_id"] = json!(format!("{:032x}", id.0));
+                            }
+                        }
+                        if let Command::Rename {
+                            object_type: shirokuma_contracts::command::ObjectType::Warehouse,
+                            name,
+                            new_name,
+                            ..
+                        } = cmd
+                        {
+                            let (old, new) = (name.last().to_string(), new_name.last().to_string());
+                            let renamed = Ident::quoted(&new, false)
+                                .ok()
+                                .and_then(|i| catalog.lookup(ObjectKind::Warehouse, None, &i));
+                            if let Some(id) = renamed
+                                && old != new
+                            {
+                                let names = self.former_names.entry(id.0).or_default();
+                                names.retain(|n| n != &old && n != &new);
+                                names.insert(0, old);
+                                names.truncate(FORMER_NAMES);
                             }
                         }
                         let (gates, resume) = warehouse_gates(cmd);

@@ -111,7 +111,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...firstAdminConfig(config.firstAdmin),
     },
     Date.now,
-    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse) => gate(warehouse).abortAll() },
+    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, id, current) => gate(warehouse).abortAll(id, current) },
   );
   // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
   const gates = new Map<string, WarehouseGate>();

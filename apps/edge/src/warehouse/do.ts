@@ -89,9 +89,9 @@ export class WarehouseGateDO extends DurableObject<Env> {
   }
 
   /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文を中断する（Account DO が呼ぶ）。 */
-  async abort(warehouse: string): Promise<Outcome<null>> {
+  async abort(warehouse: string, id?: string, current = true): Promise<Outcome<null>> {
     return capture(async () => {
-      await (await this.open(warehouse)).abortAll();
+      await (await this.open(warehouse)).abortAll(id, current);
       return null;
     });
   }

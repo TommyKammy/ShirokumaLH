@@ -429,6 +429,38 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(await state(h, admin, "WH")).toBe("STARTED");
   });
 
+  it("エンジンの待ち行列で待てる時間は、照合した版のキューの上限から決める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.received.at(-1)?.queue_timeout_ms).toBe(0);
+    // 枠が空いていて、門の写しが古くても、照合した版の値を渡す。
+    await h.ok(admin, "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 30");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    const ms = engine.received.at(-1)?.queue_timeout_ms ?? 0;
+    expect(ms).toBeGreaterThan(29_000);
+    expect(ms).toBeLessThanOrEqual(30_000);
+  });
+
+  it("改名の前に始まった文も、新しい名前の ABORT ALL QUERIES で中断する。同じ名前の別のウェアハウスの文は中断しない", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const before = h.engine("WH");
+    before.execHold = new Promise(() => {});
+    const running = h.sql(admin, SELECT);
+    await eventually(() => before.received.length === 1);
+    await h.all(admin, "ALTER WAREHOUSE wh RENAME TO wh2; CREATE WAREHOUSE wh; USE WAREHOUSE wh");
+    // 前の名前の門（WH）は、前の文を待ちながら、新しい WH の文も受ける。
+    const other = h.sql(admin, SELECT);
+    await eventually(() => before.received.length === 2);
+    await h.ok(admin, "ALTER WAREHOUSE wh2 ABORT ALL QUERIES");
+    expect(await errorCode(await running)).toBe("QUERY_CANCELLED");
+    expect(before.cancelled).toEqual([before.received[0]?.query_id]);
+    await h.ok(admin, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    expect(await errorCode(await other)).toBe("QUERY_CANCELLED");
+  });
+
   it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {
     const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
     await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");

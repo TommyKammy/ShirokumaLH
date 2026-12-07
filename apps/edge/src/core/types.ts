@@ -145,8 +145,13 @@ export type ApplyReply =
       reconcile?: string[];
       /** `ALTER WAREHOUSE ... RESUME`（起動できなければ文をエラーにする）。 */
       resume?: boolean;
-      /** `ALTER WAREHOUSE ... ABORT ALL QUERIES` で、実行中とキューの文を中断するウェアハウスのDOの名前。 */
+      /**
+       * `ALTER WAREHOUSE ... ABORT ALL QUERIES` で、実行中とキューの文を中断するウェアハウスのDOの名前。今の名前が先で、
+       * 前の名前（改名の前に始まった文が残るDO）が続く。
+       */
       abort?: string[];
+      /** 中断するウェアハウスのオブジェクトID。各DOはこのウェアハウスの文だけを中断する。 */
+      abort_id?: string;
     }
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
