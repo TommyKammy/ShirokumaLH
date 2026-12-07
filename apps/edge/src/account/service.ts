@@ -19,6 +19,8 @@ import type {
   ResultSet,
   SessionInfo,
   SyncPage,
+  WarehouseInfo,
+  WarehouseReport,
 } from "../core/types";
 
 /** 記録の保存先。append は同期的で、DOのSQLiteでは要求の応答より前に永続化される。 */
@@ -37,6 +39,14 @@ export interface PhysicalTables {
   create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
   /** Icebergに列の変更をコミットする（メタデータだけ）。 */
   alterColumns(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult>;
+}
+
+/**
+ * ウェアハウスの実体（仕様書 §6.3）。状態の正本はカタログで、実体の起動・停止はウェアハウスのDO（門）が行う。
+ * 作成・変更・改名・削除の文の後に、そのウェアハウスのDOにカタログの状態を読み直させて合わせる。
+ */
+export interface WarehouseInstances {
+  reconcile(warehouse: string): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -131,6 +141,7 @@ export class AccountService {
     private readonly physical: PhysicalTables,
     private readonly config: AccountConfig,
     private readonly clock: () => number = Date.now,
+    private readonly instances?: WarehouseInstances,
   ) {}
 
   /** 記録をすべて適用した状態。初回は作る（Bootstrapを記録する）。 */
@@ -289,6 +300,27 @@ export class AccountService {
     return this.state().call({ op: "session", session });
   }
 
+  /** 名前のウェアハウスの状態（ウェアハウスのDOが実体を合わせるのに使う。なければ null）。 */
+  warehouse(name: string): WarehouseInfo | null {
+    return this.state().call({ op: "warehouse", name });
+  }
+
+  /** 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門と自動停止のタイマーを作り直す）。 */
+  activeWarehouses(): string[] {
+    return this.state().call({ op: "active_warehouses" }).names;
+  }
+
+  /**
+   * ウェアハウスのDOが知らせる実体の出来事を記録し、記録の後の状態を返す。停止中のクエリの到着で
+   * `AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED。
+   */
+  warehouseEvent(id: string, event: WarehouseReport): WarehouseInfo {
+    const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock() });
+    if ("error" in r) throw new CoreFailure(r.error);
+    if (r.kind !== "warehouse_state") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
+    return r.warehouse;
+  }
+
   /**
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
@@ -325,6 +357,7 @@ export class AccountService {
     if ("error" in reply) throw new CoreFailure(reply.error);
     switch (reply.kind) {
       case "done": {
+        await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         const r = this.rows(session, reply.rows);
         return reply.operation === undefined ? r : { ...r, operation: reply.operation };
       }
@@ -336,6 +369,22 @@ export class AccountService {
         return this.alterColumns(session, reply.pending);
       default:
         throw edgeError("INTERNAL_ERROR", `unexpected reply ${reply.kind}`);
+    }
+  }
+
+  /**
+   * ウェアハウスのDOに実体を合わせさせる。`RESUME` で起動できなければ、文をエラーにする（カタログは起動の失敗を
+   * 受けて SUSPENDED に戻っている）。それ以外の文は、文の結果を変えない（作成・変更・改名・削除は済んでいる）。
+   */
+  private async reconcile(names: string[], resume: boolean): Promise<void> {
+    if (this.instances === undefined) return;
+    for (const name of names) {
+      try {
+        await this.instances.reconcile(name);
+      } catch (e) {
+        if (resume) throw e;
+        console.warn(JSON.stringify({ event: "warehouse_reconcile_failed", warehouse: name, error: String(e) }));
+      }
     }
   }
 

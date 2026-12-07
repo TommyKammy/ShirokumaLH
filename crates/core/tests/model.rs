@@ -400,6 +400,28 @@ fn warehouse_state_machine_follows_spec_section_6_3() {
     );
     w.apply(E::Resume).unwrap();
     assert_eq!(w.state, S::Resuming);
+    // 起動に失敗したら停止に戻る。
+    assert!(w.apply(E::StartFailed).unwrap());
+    assert_eq!(w.state, S::Suspended);
+    // 実体が知らせる事実は遅れて届くことがある。当てはまらない状態では何もしない。
+    for event in [E::Ready, E::ResizeReady, E::Drained, E::StartFailed] {
+        assert!(!w.apply(event).unwrap(), "{event:?}");
+        assert_eq!(w.state, S::Suspended);
+    }
+    assert_eq!(E::from_report("query_arrived"), Some(E::QueryArrived));
+    assert_eq!(E::from_report("resume"), None);
+    // 止める途中も、AUTO_RESUME = FALSE なら到着したクエリで止めるのを取り消さない。
+    w.apply(E::Resume).unwrap();
+    w.apply(E::Ready).unwrap();
+    w.apply(E::Suspend).unwrap();
+    assert_eq!(
+        w.apply(E::QueryArrived).unwrap_err().code,
+        ErrorCode::WarehouseSuspended
+    );
+    assert_eq!(w.state, S::Suspending);
+    w.auto_resume = true;
+    w.apply(E::QueryArrived).unwrap();
+    assert_eq!(w.state, S::Resuming);
 }
 
 #[test]

@@ -41,7 +41,7 @@
 | Containerが0以外で終わったときの再起動、アイドル停止の正確な時刻と、Containerが動いた拠点 | [06b](../measurements/06b-containers-production.md) | 1A-03【本番】（1A-11で確かめる） |
 | 計画07の朝の回。配置のヒントを入れた後に、朝・夜を含めて経路(2)を測り直す | [07](../measurements/07-edge-authz-production.md) | 1A-03【本番】（記入済み） |
 | テーブルの作成と registerTable に冪等キーを付けられない（iceberg-rust 0.11）。物理名と印での照合を続ける | 05b | 制約として残す。iceberg-rust の版を上げるときに見直す |
-| ウェアハウスの門のDOとエンジンのDOは、ウェアハウスの名前で引いている（`idFromName`）。`ALTER WAREHOUSE ... RENAME TO` の後は、新しいDOに切り替わり、古いContainerは自動停止まで残る。オブジェクトIDで引くように変える | 1A-02の2 | 1A-03 |
+| ウェアハウスの門のDOとエンジンのDOは、ウェアハウスの名前で引いている（`idFromName`）。`ALTER WAREHOUSE ... RENAME TO` の後は、新しいDOに切り替わる（1A-03のステップ1で、古いDOは改名の後に実体を止め、新しいDOが起動し直すようにした）。オブジェクトIDで引くように変える | 1A-02の2 | 1A-03のステップ5 |
 | `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL`。既存の行にNULLがないことの検査にウェアハウスが要る | 1A-02の4b | 1A-04 |
 | 列の変更をIcebergにコミットした後で公開できなかったとき（認可や版が変わった）、Iceberg側の変更は残る。公開済みのschema IDで読むので見えないが、そのテーブルの次の列の変更は `CATALOG_VERSION_CHANGED` になる。操作の台帳で照合して、公開するか戻す | 1A-02の4b | 1A-04 |
 | 仕様書 §4.3の規則のうち、CLONEに関わるもの（8の複製先の将来の付与、14の子を含む複製の読み取りとCLONEで継承した割り当ての解除）と、Time Travelでのマッピングテーブルの時点（13）の契約テスト。文がまだない | 1A-02の6 | 1B-01・1B-03 |
@@ -72,6 +72,18 @@
    - **4b（Icebergのメタデータのコミット）**: `ADD`・`DROP`・`RENAME COLUMN`、`SET DATA TYPE`（拡大だけ）、`DROP NOT NULL`（`SET NOT NULL` は既存の行の検査にウェアハウスが要るので1A-04）。カタログに公開済みのIcebergのschema IDを持ち、エンジンはそれで読む（公開できなかった変更を見せない。照合は1A-04）。エンジンの列の変更（計画の段階0にある改名・追加の部品）を、公開の手順（仕様書 §4.3の13）と操作の証跡（§3.6.3）につなぐ。`CREATE TABLE` の列のマスキングポリシーも、公開と同時に割り当てる必要があるのでここで入れる。
 5. **権限とポリシー**: `REVOKE ... ON ALL`、`SHOW FUTURE GRANTS` の残り、`SHOW POLICY REFERENCES`、`ALTER ... POLICY` の残りの形、`SHOW ... STARTS WITH｜LIMIT`。
 6. **判定の規則と結果の列**: 仕様書 §4.3の規則ごとの契約テストと、`SHOW`／`DESCRIBE` の結果の列をSnowflakeの主要な列にそろえる。仕様書 §9の「確認」欄を「可」にする。
+
+### 1A-03の進め方
+
+1A-03も大きいので、次の順に分けてマージする。どれも両ターゲットの契約テストを足してからマージする。
+
+1. **状態の反映と起動・停止**: 状態の正本はカタログ（Account DO）とし、ウェアハウスのDOが実体を起動・停止して、起きた事実（準備完了・停止完了・自動停止・クエリの到着・起動の失敗）を Account DO に記録として知らせる。`ALTER WAREHOUSE ... SUSPEND｜RESUME [IF SUSPENDED]` の実行、自動停止（最後の文の終了から `AUTO_SUSPEND` 秒）と自動起動（`AUTO_RESUME = FALSE` なら `WAREHOUSE_SUSPENDED`）、作成・削除・改名での起動・停止。制御プレーンの文で起動しないことを契約テストで確かめる。ネイティブ版と開発用の共有のエンジンでは、実体の起動・停止をカタログの状態遷移だけで行う。
+2. **同時実行・キュー・タイムアウト・中断**: `MAX_CONCURRENCY_LEVEL` を門の枠にし、`STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`（`QUEUE_TIMEOUT`）・`STATEMENT_TIMEOUT_IN_SECONDS`（`STATEMENT_TIMEOUT`）、`ABORT ALL QUERIES`（`QUERY_CANCELLED`）。エンジンに文の中断を入れる。
+3. **サイズとサイズ変更**: サイズごとのインスタンス種別（仕様書 §6.2）、`RESIZING` で新しいインスタンスを起動して切り替え、実行中の文は元のサイズで完了する。2つのインスタンスが同時に動く時間を表示する。ネイティブ版はエンジンのプロセスをサイズごとのCPUとメモリの上限で起動・停止する。
+4. **費用の上限と待機プール**: 同時に起動できるインスタンス数・1日の実行時間・保存量（結果不明の操作のために回収を止めているバイト数を含む）の上限。上限に達したら新しい書き込みを止める。待機プール（既定0）。
+5. **DOの引き方と配置**: 門とContainerのDOをオブジェクトIDで引く（改名の後も同じDO）。Account DO の地域を配置のヒントとして渡す。【本番】の測定は1A-11でまとめて行う。
+
+ステップ1の時点で残ること: Containerを持つDO（apps/warehouse）のアイドル停止（既定60秒）は、費用の安全網として残る。`AUTO_SUSPEND` が60秒より長いウェアハウスでも、その時間でContainerが止まる（カタログは `STARTED` のままで、次の文で起動し直す）。`AUTO_SUSPEND` をContainerのDOに渡すのはステップ4（費用の上限）で合わせて決める。
 
 ## 共通のマージ条件（段階0に加えるもの）
 

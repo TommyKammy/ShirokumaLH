@@ -27,6 +27,8 @@ secret="$(openssl rand -hex 32)"
 oidc_secret="$(openssl rand -hex 24)"
 # 管理者の復旧（1A-01、tests/contracts/admin.test.ts）に使うセットアップ用の資格情報。一度だけ使えるので、実行ごとに作る。
 setup_token="$(openssl rand -hex 32)"
+# ウェアハウスの AUTO_SUSPEND の1秒の長さ（ミリ秒）。自動停止の契約テスト（仕様書 §6.3）で 60秒を 1.2秒に縮める。
+second_ms="${SHIROKUMA_WAREHOUSE_SECOND_MS:-20}"
 pids=()
 
 cleanup() {
@@ -71,7 +73,7 @@ echo "== native edge (Node) on :$node_port"
   cd apps/edge
   ENGINE_URL="http://127.0.0.1:$engine_port" PUBLIC_URL="http://localhost:$node_port" \
     SHIROKUMA_EDGE_LISTEN="127.0.0.1:$node_port" SHIROKUMA_EDGE_DATA="$work/node-data" \
-    BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev \
+    BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev DEV_WAREHOUSE_SECOND_MS="$second_ms" \
     OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" SETUP_TOKEN="$setup_token" \
     exec node dist/node-server.mjs
 ) >"$work/node.log" 2>&1 &
@@ -85,7 +87,7 @@ echo "== Workers edge (wrangler dev) on :$workers_port"
   exec npx wrangler dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
-    --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token"
+    --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms"
 ) >"$work/workers.log" 2>&1 &
 pids+=($!)
 wait_for "http://localhost:$workers_port/healthz" "Workers edge"

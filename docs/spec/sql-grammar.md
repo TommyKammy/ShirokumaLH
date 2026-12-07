@@ -194,8 +194,16 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-02の2）: `ALTER WAREHOUSE [ IF EXISTS ] <単純名> { SET ... | UNSET ... | RENAME TO <単純名> }`。
   - `SET` はウェアハウスの属性と、ウェアハウスの段階のパラメータ（`STATEMENT_TIMEOUT_IN_SECONDS` など。仕様書 §6.1）。`MODIFY` が要る。値の誤りは何も変えずに拒否する（`AUTO_SUSPEND` の最小60秒、`MAX_CONCURRENCY_LEVEL` の最小1、`LARGE` 以上は `WAREHOUSE_SIZE_NOT_AVAILABLE`）。
   - `UNSET` は作成時の既定値に戻す（`WAREHOUSE_SIZE` は `XSMALL`、`AUTO_SUSPEND` は60、`AUTO_RESUME` は `TRUE`、`MAX_CONCURRENCY_LEVEL` は8）。
-  - サイズの変更は、いまはカタログの値だけを変える（作成時のサイズと同じ）。実体の切り替えは1A-03。
-  - `RENAME TO` は `OWNERSHIP`。`SUSPEND`・`RESUME [ IF SUSPENDED ]`・`ABORT ALL QUERIES` はパースして `FEATURE_NOT_SUPPORTED` を返す（実体の状態遷移と合わせて1A-03で入れる）。
+  - サイズの変更は、いまはカタログの値だけを変える（作成時のサイズと同じ）。起動中なら `RESIZING` を経てすぐに `STARTED` に戻る。新しいサイズのインスタンスへの切り替えは1A-03のステップ3。
+  - `RENAME TO` は `OWNERSHIP`。`ABORT ALL QUERIES` はパースして `FEATURE_NOT_SUPPORTED` を返す（文の中断と合わせて1A-03のステップ2で入れる）。
+- 実装済み（1A-03の1）: `ALTER WAREHOUSE w SUSPEND | RESUME [ IF SUSPENDED ]`（`OPERATE` が要る）と、仕様書 §6.3の状態遷移。
+  - 状態の正本はカタログ（Account DO）。ウェアハウスのDOが実体を起動・停止し、起きた事実（準備完了・停止完了・自動停止・クエリの到着・起動の失敗）を Account DO に記録として知らせるので、`SHOW WAREHOUSES` の `state` が実体を映す。
+  - `SUSPEND` は `SUSPENDING` にし、実行中・キューの文が終わってから止めて `SUSPENDED` にする。止まっているウェアハウスの `SUSPEND`、動いているウェアハウスの `RESUME` は `INVALID_STATE`。`RESUME IF SUSPENDED` は動いていれば何もしない。
+  - `RESUME` は実体の準備ができるまで待って返す。起動できなければ（費用の上限など）文はエラーになり、状態は `SUSPENDED` に戻る。結果が実体の起動で決まるので、`RESUME` は操作の台帳に記録せず、クライアントの操作IDも受け付けない（`FEATURE_NOT_SUPPORTED`。外の子要求を持つ操作として1A-04で入れる）。
+  - `CREATE WAREHOUSE` は起動する（`INITIALLY_SUSPENDED = TRUE` なら起動しない）。`DROP` と改名は前の実体を止める。
+  - 自動停止: 最後の文の終了から `AUTO_SUSPEND` 秒で止める（`NULL`・0は止めない）。自動起動: 停止中（`SUSPENDING` を含む）にクエリ・DMLが来たら起動する。`AUTO_RESUME = FALSE` なら `WAREHOUSE_SUSPENDED`。
+  - 制御プレーンの文（`SHOW`・`DESCRIBE`・`USE` など）では起動しない。`CREATE TABLE` と列の変更（Iceberg側のコミットにエンジンを使う）は、クエリと同じく自動起動の規則に従う。
+  - ネイティブ版と、開発用に `ENGINE_URL` で共有のエンジンにつないだWorkers版は、実体の起動・停止をカタログの状態遷移だけで行う（同じ遷移になる）。ネイティブ版のプロセスの起動・停止は1A-03のステップ3。
 - 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
   - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。

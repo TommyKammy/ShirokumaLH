@@ -96,12 +96,13 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   migrateAuth(authDb, config.authMigrationPath);
 
   const engine = new HttpEngine(config.engineUrl);
-  const account = new AccountService(
+  const account: AccountService = new AccountService(
     coreModule,
     new SqliteLog(accountDb),
     {
-      create: (_warehouse, pending) => engine.createTable(pending),
-      alterColumns: (_warehouse, pending) => engine.alterColumns(pending),
+      // ウェアハウスの門を通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      create: (warehouse, pending) => gate(warehouse).use(() => engine.createTable(pending)),
+      alterColumns: (warehouse, pending) => gate(warehouse).use(() => engine.alterColumns(pending)),
     },
     {
       account: config.accountName,
@@ -109,16 +110,22 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       issuer: authIssuer(config.publicUrl),
       ...firstAdminConfig(config.firstAdmin),
     },
+    Date.now,
+    { reconcile: (warehouse) => gate(warehouse).reconcile() },
   );
   // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
   const gates = new Map<string, WarehouseGate>();
-  const gate = (name: string) => {
+  function gate(name: string): WarehouseGate {
     let g = gates.get(name);
     if (g === undefined) {
       g = new WarehouseGate(
         coreModule,
         name,
-        { sync: async (after, limit) => account.sync(after, limit) },
+        {
+          sync: async (after, limit) => account.sync(after, limit),
+          warehouse: async (n) => account.warehouse(n),
+          warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
+        },
         engine,
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
       );
@@ -133,7 +140,14 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       if (key !== name && candidate.isIdle()) gates.delete(key);
     }
     return g;
-  };
+  }
+  // 再起動の後: 記録から戻した状態で動いている（停止中でない）ウェアハウスの門を作り直し、実体を合わせて自動停止の
+  // タイマーを入れ直す（setTimeout はプロセスとともに消える。Workers版はDOのalarmが残る）。自動停止は再起動の時刻から数える。
+  for (const name of account.activeWarehouses()) {
+    void gate(name)
+      .reconcile()
+      .catch((e: unknown) => console.warn(JSON.stringify({ event: "warehouse_recover_failed", warehouse: name, error: String(e) })));
+  }
   const auth = createAuth({
     database: authDb,
     baseURL: config.publicUrl,
@@ -194,6 +208,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     /** 持っている門の数（テスト用）。 */
     gateCount: () => gates.size,
     close() {
+      for (const g of gates.values()) g.dispose();
       accountDb.close();
       authDb.close();
     },

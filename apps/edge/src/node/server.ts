@@ -13,9 +13,11 @@
 // | `FIRST_ADMIN_SUBJECT`・`FIRST_ADMIN_ISSUER` | なし | 最初の管理者の外部ID（発行者の既定は `OIDC_ISSUER`） |
 // | `SETUP_TOKEN` | なし | セットアップ用の資格情報（一度だけ使える。値を変えると管理者の復旧に使える） |
 // | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
+// | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
 import { type FirstAdminMode, firstAdminFromEnv } from "../account/service";
+import { autoSuspendUnitMs } from "../warehouse/gate";
 import { createNodeEdge } from "./runtime";
 
 const env = process.env;
@@ -38,6 +40,7 @@ try {
   process.exit(2);
 }
 
+const unit = autoSuspendUnitMs(env.DEV_WAREHOUSE_SECOND_MS);
 const edge = createNodeEdge({
   dataDir: env.SHIROKUMA_EDGE_DATA ?? "./data",
   // dist/node-server.mjs から見た位置（apps/edge/wasm、apps/edge/migrations）。
@@ -53,6 +56,7 @@ const edge = createNodeEdge({
   ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
   adminUser: env.ADMIN_USER ?? "ADMIN",
+  ...(unit === undefined ? {} : { gate: { autoSuspendUnitMs: unit } }),
 });
 
 const server = serve({ fetch: edge.app.fetch, hostname: host, port }, (info) => {

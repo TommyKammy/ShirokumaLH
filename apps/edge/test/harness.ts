@@ -7,7 +7,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
-import type { PendingColumns, PendingTable, SyncPage, WarehouseRequest } from "../src/core/types";
+import type { PendingColumns, PendingTable, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../src/core/types";
 import { CoreWasm } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
@@ -61,6 +61,12 @@ export class FakeEngine implements EnginePort {
   readonly received: WarehouseRequest[] = [];
   /** Containerを起こした回数（動いている間の ensureRunning は数えない）。 */
   starts = 0;
+  /** 止めた回数（止まっている間の stop は数えない）。 */
+  stops = 0;
+  /** 設定すると、起動に失敗する。 */
+  failStart: Error | undefined;
+  /** 設定すると、停止に失敗する（止まらない）。 */
+  failStop: Error | undefined;
   /** ensureRunning が呼ばれた回数。 */
   ensures = 0;
   running = false;
@@ -71,9 +77,16 @@ export class FakeEngine implements EnginePort {
 
   async ensureRunning(): Promise<void> {
     this.ensures++;
+    if (this.failStart !== undefined) throw this.failStart;
     if (!this.running) this.starts++;
     await this.startHold;
     this.running = true;
+  }
+
+  async stop(): Promise<void> {
+    if (this.failStop !== undefined) throw this.failStop;
+    if (this.running) this.stops++;
+    this.running = false;
   }
 
   execute(request: WarehouseRequest): Promise<Response> {
@@ -104,10 +117,34 @@ export class AccountLink {
     this.pages++;
     return this.account().sync(after, limit);
   }
+
+  /** 真なら、ウェアハウスの状態の問い合わせに答えない。 */
+  warehouseHang = false;
+  /** この回数だけ、ウェアハウスの状態の問い合わせに失敗する。 */
+  warehouseFailures = 0;
+
+  async warehouse(name: string): Promise<WarehouseInfo | null> {
+    await Promise.resolve();
+    if (this.warehouseHang) return new Promise<WarehouseInfo | null>(() => {});
+    if (this.warehouseFailures > 0) {
+      this.warehouseFailures--;
+      throw new Error("connection reset");
+    }
+    if (this.down) throw new Error("connection refused");
+    return this.account().warehouse(name);
+  }
+
+  async warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
+    await Promise.resolve();
+    if (this.down) throw new Error("connection refused");
+    return this.account().warehouseEvent(id, event);
+  }
 }
 
 export interface HarnessOptions {
   gate?: Partial<GateOptions>;
+  /** Account DO から門に実体を合わせさせる（計画1A-03。既定は偽: 文の到着でだけ合わせる）。 */
+  reconcile?: boolean;
   /** 最初の管理者をセットアップ用の資格情報で作る（既定は偽: 開発用の ADMIN がいる）。 */
   setupCredential?: boolean;
   setupToken?: string;
@@ -203,6 +240,8 @@ export class Harness {
         setupCredential: this.options.setupCredential ?? false,
         ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
       },
+      Date.now,
+      this.options.reconcile === true ? { reconcile: (name) => this.gate(name).reconcile() } : undefined,
     );
   }
 

@@ -199,7 +199,8 @@ pub struct WarehouseOptions {
     pub comment: Option<String>,
 }
 
-/// `ALTER WAREHOUSE w SET ... | UNSET ...`。`Unset` の名前は大文字（属性かパラメータ）。
+/// `ALTER WAREHOUSE w SET ... | UNSET ... | SUSPEND | RESUME [IF SUSPENDED]`。`Unset` の名前は大文字
+/// （属性かパラメータ）。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarehouseChange {
@@ -208,6 +209,10 @@ pub enum WarehouseChange {
         params: Vec<(String, ParamLiteral)>,
     },
     Unset(Vec<String>),
+    Suspend,
+    Resume {
+        if_suspended: bool,
+    },
 }
 
 /// `ALTER DATABASE | SCHEMA ... SET ... | UNSET ... | { ENABLE | DISABLE } MANAGED ACCESS`。
@@ -419,7 +424,7 @@ pub enum Command {
         name: String,
         settings: Vec<UserSetting>,
     },
-    /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ...`。
+    /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ... | SUSPEND | RESUME [IF SUSPENDED]`。
     AlterWarehouse {
         if_exists: bool,
         name: String,

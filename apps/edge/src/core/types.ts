@@ -60,7 +60,27 @@ export type Entry =
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
-  | { type: "abandon_columns"; session: string; operation: string; now: number };
+  | { type: "abandon_columns"; session: string; operation: string; now: number }
+  /** ウェアハウスの実体（ウェアハウスのDO）が知らせる出来事（仕様書 §6.3）。`warehouse` はオブジェクトID。 */
+  | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number };
+
+/** ウェアハウスのDOが Account DO に知らせる出来事（crates/core の WarehouseEvent::from_report）。 */
+export type WarehouseReport = "query_arrived" | "ready" | "auto_suspend" | "drained" | "resize_ready" | "start_failed";
+
+export type WarehouseStateName = "SUSPENDED" | "RESUMING" | "STARTED" | "SUSPENDING" | "RESIZING";
+
+/** ウェアハウスの状態と、実体の起動・停止に使う属性（core.wasm の `warehouse`）。 */
+export interface WarehouseInfo {
+  /** オブジェクトID（32桁の16進）。 */
+  id: string;
+  name: string;
+  state: WarehouseStateName;
+  size: string;
+  /** 自動停止までの秒数。null は自動停止しない。 */
+  auto_suspend: number | null;
+  auto_resume: boolean;
+  max_concurrency_level: number;
+}
 
 export type Route = "control" | "warehouse";
 export type Capability = "read" | "write" | "admin" | "egress";
@@ -116,7 +136,17 @@ export interface ColumnChangeResult {
 
 export type ApplyReply =
   | { kind: "bootstrapped" }
-  | { kind: "done"; rows?: ResultSet; recovered?: boolean; operation?: string }
+  | {
+      kind: "done";
+      rows?: ResultSet;
+      recovered?: boolean;
+      operation?: string;
+      /** 実体の起動・停止を合わせるウェアハウスのDOの名前（作成・変更・改名・削除の後）。 */
+      reconcile?: string[];
+      /** `ALTER WAREHOUSE ... RESUME`（起動できなければ文をエラーにする）。 */
+      resume?: boolean;
+    }
+  | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null }
   | { kind: "create_table"; pending: PendingTable }
@@ -154,6 +184,8 @@ export type CoreRequest =
   | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
   | { op: "classify"; sql: string }
   | { op: "usable_warehouse"; session: string }
+  | { op: "warehouse"; name: string }
+  | { op: "active_warehouses" }
   | { op: "session_owner"; session: string; issuer: string; subject: string };
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
@@ -170,6 +202,10 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
             ? { route: Route }
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
+              : R extends { op: "warehouse" }
+                ? WarehouseInfo | null
+                : R extends { op: "active_warehouses" }
+                  ? { names: string[] }
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
                 : never;

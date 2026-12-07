@@ -1418,12 +1418,16 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ... | RENAME TO ... | SUSPEND | RESUME [IF SUSPENDED]
-    /// | ABORT ALL QUERIES`。起動・停止・中断は実体の状態遷移と合わせて計画1A-03で入れる。
+    /// | ABORT ALL QUERIES`。中断は文の実行の中断と合わせて計画1A-03のステップ2で入れる。
     fn alter_warehouse(&mut self) -> Result<Command> {
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.simple_name()?;
-        let later =
-            |what: &str| unsupported(&format!("ALTER WAREHOUSE ... {what}"), "1A (plan 1A-03)");
+        let later = |what: &str| {
+            unsupported(
+                &format!("ALTER WAREHOUSE ... {what}"),
+                "1A (plan 1A-03, step 2)",
+            )
+        };
         if self.eat_words(&["RENAME", "TO"]) {
             let new_name = self.simple_name()?;
             return Ok(Command::Rename {
@@ -1433,18 +1437,24 @@ impl<'a> Parser<'a> {
                 new_name: Name::simple(new_name),
             });
         }
-        if self.eat_word("SUSPEND") {
+        let state_change = if self.eat_word("SUSPEND") {
+            Some(WarehouseChange::Suspend)
+        } else if self.eat_word("RESUME") {
+            Some(WarehouseChange::Resume {
+                if_suspended: self.eat_words(&["IF", "SUSPENDED"]),
+            })
+        } else {
+            None
+        };
+        if let Some(change) = state_change {
             if !self.at_end() {
                 return Err(self.unexpected("end of statement"));
             }
-            return Err(later("SUSPEND"));
-        }
-        if self.eat_word("RESUME") {
-            self.eat_words(&["IF", "SUSPENDED"]);
-            if !self.at_end() {
-                return Err(self.unexpected("end of statement"));
-            }
-            return Err(later("RESUME"));
+            return Ok(Command::AlterWarehouse {
+                if_exists,
+                name,
+                change,
+            });
         }
         if self.eat_words(&["ABORT", "ALL", "QUERIES"]) {
             if !self.at_end() {

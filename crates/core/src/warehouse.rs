@@ -139,6 +139,23 @@ pub enum WarehouseEvent {
     Resize(WarehouseSize),
     /// 新しいサイズのインスタンスの準備ができた。
     ResizeReady,
+    /// インスタンスを起動できなかった（費用の上限、Containerの失敗など）。
+    StartFailed,
+}
+
+impl WarehouseEvent {
+    /// 実体（ウェアハウスのDO）が知らせる出来事の名前（記録の `event`）。文の出来事（`Resume` など）は `None`。
+    pub fn from_report(name: &str) -> Option<WarehouseEvent> {
+        Some(match name {
+            "query_arrived" => WarehouseEvent::QueryArrived,
+            "ready" => WarehouseEvent::Ready,
+            "auto_suspend" => WarehouseEvent::AutoSuspend,
+            "drained" => WarehouseEvent::Drained,
+            "resize_ready" => WarehouseEvent::ResizeReady,
+            "start_failed" => WarehouseEvent::StartFailed,
+            _ => return None,
+        })
+    }
 }
 
 /// 作成時の属性（仕様書 §6.1）。`None` は既定値。
@@ -284,14 +301,29 @@ impl Warehouse {
             (S::Resuming | S::Started | S::Resizing, E::Resume) => {
                 return invalid(self.state, "be resumed");
             }
-            (S::Suspending, E::QueryArrived) => self.state = S::Resuming,
+            (S::Suspending, E::QueryArrived) => {
+                // 止める途中も停止中と同じく、自動起動しないなら止めるのを取り消さない。
+                if !self.auto_resume {
+                    return Err(Error::new(
+                        ErrorCode::WarehouseSuspended,
+                        "Warehouse is suspending and AUTO_RESUME is FALSE.",
+                    ));
+                }
+                self.state = S::Resuming;
+            }
             (S::Suspending, E::Resume) => return invalid(self.state, "be resumed"),
             (S::Suspending, E::Suspend) => return invalid(self.state, "be suspended"),
             (S::Suspending, E::Resize(size)) => {
                 size.ensure_available()?;
                 self.size = size;
             }
-            (state, _) => return invalid(state, "handle this event"),
+            (S::Resuming, E::StartFailed) => {
+                self.target_size = None;
+                self.state = S::Suspended;
+            }
+            // 実体が知らせる事実は、遅れて届くことがある（停止の後に届いた準備完了など）。いまの状態に当てはまら
+            // なければ何もしない（実体の側は、知らせた後にカタログの状態を読み直して合わせる）。
+            (_, E::Ready | E::ResizeReady | E::Drained | E::StartFailed) => {}
         }
         Ok(*self != before)
     }

@@ -1837,6 +1837,43 @@ fn users_and_roles_through_sql() {
 }
 
 #[test]
+fn alter_warehouse_suspend_and_resume_follow_the_state_machine() {
+    use shirokuma_core::warehouse::WarehouseEvent;
+    let mut fx = Fx::new();
+    fx.rows("CREATE WAREHOUSE wh");
+    let state = |fx: &mut Fx| {
+        let r = fx.rows("SHOW WAREHOUSES LIKE 'WH'");
+        let i = r.columns.iter().position(|c| c.name == "state").unwrap();
+        r.rows[0][i].clone()
+    };
+    assert_eq!(state(&mut fx), Value::Text("RESUMING".into()));
+    // 実体の準備完了は、ウェアハウスのDOが知らせる（Account DO の記録）。
+    let id = fx
+        .cat
+        .lookup(ObjectKind::Warehouse, None, &Ident::unquoted("WH").unwrap())
+        .unwrap();
+    fx.cat.warehouse_event(id, WarehouseEvent::Ready).unwrap();
+    assert_eq!(state(&mut fx), Value::Text("STARTED".into()));
+    assert_eq!(fx.err("ALTER WAREHOUSE wh RESUME"), ErrorCode::InvalidState);
+    fx.rows("ALTER WAREHOUSE wh RESUME IF SUSPENDED");
+    fx.rows("ALTER WAREHOUSE wh SUSPEND");
+    assert_eq!(state(&mut fx), Value::Text("SUSPENDING".into()));
+    fx.cat.warehouse_event(id, WarehouseEvent::Drained).unwrap();
+    assert_eq!(state(&mut fx), Value::Text("SUSPENDED".into()));
+    assert_eq!(
+        fx.err("ALTER WAREHOUSE wh SUSPEND"),
+        ErrorCode::InvalidState
+    );
+    fx.rows("ALTER WAREHOUSE wh RESUME IF SUSPENDED");
+    assert_eq!(state(&mut fx), Value::Text("RESUMING".into()));
+    assert_eq!(
+        fx.err("ALTER WAREHOUSE nope SUSPEND"),
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("ALTER WAREHOUSE IF EXISTS nope RESUME");
+}
+
+#[test]
 fn alter_warehouse_set_unset_and_rename() {
     let mut fx = Fx::new();
     fx.setup();
