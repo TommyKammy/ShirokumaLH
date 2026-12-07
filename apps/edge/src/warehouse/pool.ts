@@ -217,6 +217,25 @@ export class WarmPool implements PoolPort {
   }
 
   /**
+   * 待機中・起動の途中のスロットを外して、まとめて dying に移してから（1回の保存）、1つずつ止めて閉じる（止める途中で
+   * 作り直されても、残りのスロットも止め直して閉じる）。すべて止めたら真。
+   */
+  private async retireAll(slots: string[]): Promise<boolean> {
+    if (slots.length === 0) return true;
+    const state = await this.load();
+    state.ready = state.ready.filter((s) => !slots.includes(s));
+    state.starting = state.starting.filter((s) => !slots.includes(s));
+    for (const slot of slots) {
+      delete state.since[slot];
+      if (!state.dying.includes(slot)) state.dying.push(slot);
+    }
+    await this.save();
+    let all = true;
+    for (const slot of slots) all = (await this.retire(slot)) && all;
+    return all;
+  }
+
+  /**
    * スロットを止めて稼働を閉じる。止める前に dying に、止めた後は閉じるまで stale に残す（途中で作り直されても、
    * 止め直して閉じる）。止められなければ dying に残す（稼働は閉じない）。止めたら真。
    */
@@ -286,23 +305,17 @@ export class WarmPool implements PoolPort {
       await this.close(poolKey(c.slot));
     }
     // 多すぎる分（WARM_POOL_SIZE を減らした）を止める。
-    while (state.ready.length > this.target) {
-      const slot = state.ready.pop();
-      if (slot !== undefined) retry = !(await this.retire(slot)) || retry;
+    if (state.ready.length > this.target) {
+      retry = !(await this.retireAll(state.ready.slice(this.target))) || retry;
     }
     // 待機できる時間を過ぎたスロットを止めて入れ替える（引き取ったウェアハウスに連続稼働の時間を残す）。
-    for (const slot of [...state.ready]) {
-      if (!this.expired(state, slot)) continue;
-      state.ready = state.ready.filter((s) => s !== slot);
-      retry = !(await this.retire(slot)) || retry;
-    }
+    retry = !(await this.retireAll(state.ready.filter((slot) => this.expired(state, slot)))) || retry;
     // 待機中の実体が動いているか確かめる（連続稼働の上限・異常終了で止まっていたら閉じる）。
     for (const slot of [...state.ready]) {
       const alive = await this.engine.alive(slot).catch(() => false);
       if (alive || !state.ready.includes(slot)) continue;
-      state.ready = state.ready.filter((s) => s !== slot);
       console.warn(JSON.stringify({ event: "warm_pool_slot_lost", slot }));
-      retry = !(await this.retire(slot)) || retry;
+      retry = !(await this.retireAll([slot])) || retry;
     }
     // 1日の実行時間を確かめ直す。使い切っていたら待機中の実体をすべて止める（日が変われば補充する）。
     let exhausted = false;
@@ -313,8 +326,7 @@ export class WarmPool implements PoolPort {
         else {
           exhausted = true;
           this.renewAt = null;
-          for (const slot of state.ready.splice(0)) retry = !(await this.retire(slot)) || retry;
-          await this.save();
+          retry = !(await this.retireAll([...state.ready])) || retry;
         }
       } catch (e) {
         console.warn(JSON.stringify({ event: "warm_pool_renew_failed", error: String(e) }));
@@ -377,8 +389,8 @@ export class WarmPool implements PoolPort {
         await this.engine.start(slot);
       } catch (e) {
         console.warn(JSON.stringify({ event: "warm_pool_start_failed", slot, error: String(e) }));
-        await done();
-        await this.retire(slot);
+        // 起動の途中から外すのと同時に dying に移す（止める前に作り直されても止め直して閉じる）。
+        await this.retireAll([slot]);
         return false;
       }
       state.starting = state.starting.filter((s) => s !== slot);
