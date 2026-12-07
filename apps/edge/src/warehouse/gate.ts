@@ -56,7 +56,7 @@ import type {
   WarehouseReport,
   WarehouseRequest,
 } from "../core/types";
-import { type UsagePort, meteredEngine } from "./metered";
+import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
 
 export interface AccountPort extends UsagePort {
   sync(after: number, limit: number): Promise<SyncPage>;
@@ -387,7 +387,9 @@ export class WarehouseGate {
   /** 1日の実行時間を確かめ直す時刻（費用の上限。動いている間だけ）。 */
   private renewAt: number | null = null;
   /** 実体（費用の上限を掛けたもの。metered.ts）。 */
-  private readonly engine: EnginePort;
+  private readonly engine: MeteredEngine;
+  /** 1日の実行時間を使い切って止めた（止める途中）。新しいクエリで起動し直さない（日が変われば戻る）。 */
+  private exhausted = false;
 
   constructor(
     private readonly module: WebAssembly.Module,
@@ -399,7 +401,7 @@ export class WarehouseGate {
     timer?: GateTimer,
     private readonly now: () => number = Date.now,
   ) {
-    this.engine = meteredEngine(engine, account, () => this.currentId, (at) => this.noteRenew(at));
+    this.engine = meteredEngine(engine, account, warehouse, () => this.currentId, (at) => this.noteRenew(at));
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
     this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
@@ -787,7 +789,12 @@ export class WarehouseGate {
       exhausted = !g.granted && (info.state === "STARTED" || info.state === "RESIZING");
       if (exhausted) console.warn(JSON.stringify({ event: "warehouse_daily_run_time_exhausted", warehouse: this.warehouse }));
     }
-    if (exhausted) info = await this.report(info.id, "auto_suspend");
+    if (exhausted) {
+      // 止める途中に来たクエリで起動し直させない（許可を聞き直させ、クエリの到着でも先に確かめる）。
+      this.exhausted = true;
+      this.engine.forget();
+      info = await this.report(info.id, "auto_suspend");
+    }
     else if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
       let suspend = this.statementsIdle() && info.auto_suspend !== null;
       if (suspend && info.auto_suspend !== null) {
@@ -803,8 +810,16 @@ export class WarehouseGate {
       else if (info.state === "STARTED") return pending;
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
+      // 1日の実行時間を使い切って止めた後は、起動し直してよいか先に聞く（断られたら、止める途中のまま断る）。
+      if (this.exhausted) {
+        const g = await this.ask(() => this.account.instanceRenew());
+        if (!g.granted) throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+        this.exhausted = false;
+      }
       info = await this.report(info.id, "query_arrived");
     }
+    // 停止中からの起動は、許可を聞き直す（止めた知らせの後にカタログが閉じた稼働を、手元の許可で使い続けない）。
+    if (info.state === "RESUMING") this.engine.forget();
     switch (info.state) {
       case "RESUMING":
       case "STARTED":

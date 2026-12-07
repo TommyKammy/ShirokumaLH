@@ -85,6 +85,24 @@ describe("同時に動くインスタンスの数", () => {
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
   });
 
+  it("改名の直後に前の名前の実体が残っていれば、新しい名前の実体は別に数える", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const old = h.engine("WH");
+    const hold = deferred();
+    old.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => old.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
+    // 前の名前の実体が文のために動いているので、2つ目は起動できない。
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(h.engine("WH2").starts).toBe(0);
+    hold.resolve();
+    expect(await drain(running)).toBe(200);
+    await eventually(() => !old.running);
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+  });
+
   it("止めた知らせが届かなくても、ウェアハウスが停止中になれば稼働を閉じる", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
@@ -102,9 +120,11 @@ describe("1日の実行時間", () => {
     engine.execHold = hold.promise;
     const running = h.sql(admin, SELECT);
     await eventually(() => engine.received.length === 1);
-    // 実行中の文が終わるのを待ってから止める（SUSPENDING）。
+    // 実行中の文が終わるのを待ってから止める（SUSPENDING）。止める途中に来たクエリで起動し直さない。
     await new Promise((r) => setTimeout(r, 1_100));
     expect(engine.running).toBe(true);
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(engine.received.length).toBe(1);
     hold.resolve();
     expect((await running).status).toBe(200);
     await eventually(() => !engine.running);

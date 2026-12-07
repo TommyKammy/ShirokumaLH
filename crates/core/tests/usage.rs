@@ -52,24 +52,43 @@ fn the_daily_run_time_adds_up_running_and_finished_instances() {
         daily_run_seconds: Some(100),
         ..Limits::default()
     });
+    // 同時に動く数の上限がなければ、残りを動いている数で割り、60秒より先にはしない。
     let (g, _) = u.start("A@XSMALL", "XSMALL", at(0)).unwrap();
-    // 1つだけ動いているなら、残りの100秒の後に確かめ直す。
-    assert_eq!(g.renew_at, Some(at(100)));
+    assert_eq!(g.renew_at, Some(at(60)));
     let (g, _) = u.start("B@XSMALL", "XSMALL", at(20)).unwrap();
-    // 残り80秒を2つで分ける。
     assert_eq!(g.renew_at, Some(at(60)));
     assert_eq!(u.run_micros_today(at(20)), 20 * S);
     u.stop("A@XSMALL", at(30));
     assert_eq!(u.run_micros_today(at(40)), 30 * S + 20 * S);
     assert_eq!(u.renew(at(40)).unwrap().renew_at, Some(at(90)));
-    // 上限に達したら、続けることも、新しく起動することもできない。
+    // 上限に達したら、続けることも、新しく起動することも、動いているものの起動し直しもできない。
     assert_eq!(u.renew(at(90)), Err(Limit::DailyRunTime));
     assert_eq!(
         u.start("C@XSMALL", "XSMALL", at(90)),
         Err(Limit::DailyRunTime)
     );
-    // 動いているものの起動し直しは許す（止めるのは確かめ直しで行う）。
-    assert!(u.start("B@XSMALL", "XSMALL", at(91)).is_ok());
+    assert_eq!(
+        u.start("B@XSMALL", "XSMALL", at(91)),
+        Err(Limit::DailyRunTime)
+    );
+}
+
+#[test]
+fn later_starts_cannot_overrun_earlier_grants() {
+    // 同時に動く数の上限があれば、残りをその数で割る。後から起動したものがあっても、どれも使い切る前に確かめ直す。
+    let mut u = usage(Limits {
+        max_instances: Some(2),
+        daily_run_seconds: Some(100),
+        ..Limits::default()
+    });
+    let (a, _) = u.start("A@XSMALL", "XSMALL", at(0)).unwrap();
+    assert_eq!(a.renew_at, Some(at(50)));
+    let (b, _) = u.start("B@XSMALL", "XSMALL", at(10)).unwrap();
+    assert_eq!(b.renew_at, Some(at(55)));
+    // A が確かめ直す（50秒の時点で使ったのは 50 + 40 秒）。
+    assert_eq!(u.renew(at(50)).unwrap().renew_at, Some(at(55)));
+    assert_eq!(u.run_micros_today(at(55)), 100 * S);
+    assert_eq!(u.renew(at(55)), Err(Limit::DailyRunTime));
 }
 
 #[test]

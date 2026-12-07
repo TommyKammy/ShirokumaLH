@@ -19,9 +19,19 @@ export interface UsagePort {
   storageAdded(bytes: number): Promise<void>;
 }
 
-/** 稼働を数えるインスタンスの名前（ウェアハウスのオブジェクトIDとサイズ。改名しても変わらない）。 */
-export function usageKey(warehouseId: string, size: string): string {
-  return `${warehouseId}@${size}`;
+/**
+ * 稼働を数えるインスタンスの名前。ウェアハウスのオブジェクトIDとサイズに、門の名前（実体を名前で引く。ContainerのDOと
+ * ネイティブ版のプロセス）を付ける。改名の直後は、前の名前の門が実行中の文のために前の実体を残し、新しい名前の門が
+ * 別の実体を起動するので、別の稼働として数える。どれも `<オブジェクトID>@` で始まる（停止中になったら閉じる）。
+ */
+export function usageKey(warehouseId: string, size: string, gate: string): string {
+  return `${warehouseId}@${size}@${gate}`;
+}
+
+/** 費用の上限を掛けた実体。 */
+export interface MeteredEngine extends EnginePort {
+  /** 得た許可を忘れる（次の起動でアカウントに聞き直す）。 */
+  forget(): void;
 }
 
 /** 応答の、コミットが書いたバイト数。 */
@@ -33,19 +43,22 @@ export function addedBytes(response: Response): number {
 export function meteredEngine(
   inner: EnginePort,
   usage: UsagePort,
+  /** 門の名前（実体を引く名前）。 */
+  gate: string,
   /** 今のウェアハウスのオブジェクトID（分からなければ undefined）。 */
   warehouseId: () => string | undefined,
   /** 許可を得た（`renew_at` に1日の実行時間を確かめ直す）。 */
   onGrant: (renewAt: number | null) => void,
-): EnginePort {
+): MeteredEngine {
   // この門が許可を得て、まだ止めていないサイズ（文ごとにアカウントに聞かない）。
   const granted = new Map<string, string>();
   const key = (size: string): string => {
     const id = warehouseId();
     if (id === undefined) throw edgeError("INTERNAL_ERROR", "the warehouse has no object ID to count its instances");
-    return usageKey(id, size);
+    return usageKey(id, size, gate);
   };
   return {
+    forget: () => granted.clear(),
     async ensureRunning(size) {
       const k = key(size);
       if (granted.get(size) !== k) {

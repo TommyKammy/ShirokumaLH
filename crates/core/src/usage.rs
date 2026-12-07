@@ -22,6 +22,10 @@ const DAY_MICROS: i64 = 86_400 * 1_000_000;
 /// 確かめ直すまでの最短の時間（マイクロ秒）。残りが少ないときに、確かめ直しが続かないようにする。
 const MIN_RENEW_MICROS: i64 = 1_000_000;
 
+/// 同時に動く数の上限がないときに、確かめ直すまでの最長の時間（マイクロ秒）。後から起動したインスタンスで残りの
+/// 減り方が速くなっても、前からのインスタンスはこの時間のうちに確かめ直す。
+const MAX_RENEW_MICROS: i64 = 60 * 1_000_000;
+
 /// 費用の上限。`None` は上限なし。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Limits {
@@ -164,16 +168,35 @@ impl Usage {
     }
 
     /// 確かめ直す時刻: 残りの時間を、動いている数で割った後。日が変わる時刻より後にはしない（日が変わると残りが戻る）。
+    ///
+    /// 同時に動く数の上限があれば、残りをその数で割る（後からほかが起動しても、上限の数が同時に動いて使い切る時刻より
+    /// 前に、どのインスタンスも確かめ直す）。上限がなければ、動いている数で割り、[`MAX_RENEW_MICROS`] より先にしない。
     fn renew_at(&self, now: Timestamp) -> Option<Timestamp> {
         let remaining = self.remaining_micros(now)?;
-        let n = i64::try_from(self.running.len().max(1)).unwrap_or(i64::MAX);
+        let running = self.running.len().max(1);
+        let (n, cap) = match self.limits.max_instances {
+            Some(max) => (
+                running.max(usize::try_from(max).unwrap_or(usize::MAX)),
+                i64::MAX,
+            ),
+            None => (running, MAX_RENEW_MICROS),
+        };
+        let n = i64::try_from(n).unwrap_or(i64::MAX);
         let next_day = self.day_start(now) + DAY_MICROS;
-        let at = now.0 + (remaining / n).max(MIN_RENEW_MICROS);
+        let at = now.0 + (remaining / n).min(cap).max(MIN_RENEW_MICROS);
         Some(Timestamp(at.min(next_day.max(now.0 + MIN_RENEW_MICROS))))
     }
 
     /// 起動してよいか（状態は変えない）。
+    ///
+    /// 1日の実行時間を使い切っていたら、動いているもの（止める途中のもの）の起動し直しも断る（使い切って止める途中の
+    /// ウェアハウスを、新しいクエリで起動し直させない）。
     pub fn check_start(&self, instance: &str, now: Timestamp) -> Result<(), Limit> {
+        if let Some(remaining) = self.remaining_micros(now)
+            && remaining <= 0
+        {
+            return Err(Limit::DailyRunTime);
+        }
         if self.running.contains_key(instance) {
             return Ok(());
         }
@@ -181,11 +204,6 @@ impl Usage {
             && self.running.len() >= usize::try_from(max).unwrap_or(usize::MAX)
         {
             return Err(Limit::Instances);
-        }
-        if let Some(remaining) = self.remaining_micros(now)
-            && remaining <= 0
-        {
-            return Err(Limit::DailyRunTime);
         }
         Ok(())
     }
