@@ -374,6 +374,11 @@ export class WarehouseGate {
         await this.report(info.id, "drained");
         return;
       case "SUSPENDED":
+        // 置き換えで停止中のウェアハウスになった場合など。実行中の文やエンジンを使う処理が終わってから止める。
+        if (!this.statementsIdle()) {
+          this.draining = true;
+          return;
+        }
         await this.stopInstance();
         return;
     }

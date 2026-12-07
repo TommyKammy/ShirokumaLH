@@ -231,6 +231,20 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     await eventually(() => !h.engine("WH").running);
   });
 
+  it("停止中のウェアハウスへの置き換えも、前の処理が終わってから実体を止める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const hold = deferred();
+    const physical = h.gate("WH").use(() => hold.promise);
+    await new Promise((r) => setTimeout(r, 5));
+    await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh INITIALLY_SUSPENDED = TRUE");
+    expect(h.engine("WH").running).toBe(true);
+    hold.resolve();
+    await physical;
+    await eventually(() => !h.engine("WH").running);
+    expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+  });
+
   it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {
     const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
     await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
