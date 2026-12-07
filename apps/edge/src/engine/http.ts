@@ -43,6 +43,12 @@ export class HttpEngine implements EnginePort {
     });
   }
 
+  /** 送った文の中断（POST /v1/statements/{query_id}/cancel）。 */
+  async cancel(queryId: string): Promise<void> {
+    const res = await this.fetchImpl(this.url(`v1/statements/${encodeURIComponent(queryId)}/cancel`), { method: "POST" });
+    if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await res.text()}`);
+  }
+
   /** CREATE TABLE のIceberg側の作成（POST /v1/tables）。作ったテーブルのschema IDを返す。 */
   async createTable(pending: PendingTable): Promise<number | undefined> {
     const res = await this.fetchImpl(this.url("v1/tables"), {

@@ -181,15 +181,15 @@ impl Queue {
         let slot = match &self.slots {
             None => None,
             Some(slots) => {
-                let started = std::time::Instant::now();
                 let now = self.waiting.fetch_add(1, Ordering::Relaxed) + 1;
                 self.waiting_peak.fetch_max(now, Ordering::Relaxed);
+                // 待つ間に文が中断・時間切れで捨てられても（計画1A-03のステップ2）、数を戻す。
+                let _waiting = Waiting {
+                    queue: self,
+                    started: std::time::Instant::now(),
+                };
                 // 閉じないセマフォなので、失敗しない。
-                let permit = Arc::clone(slots).acquire_owned().await.ok();
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
-                self.waited_ms
-                    .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                permit
+                Arc::clone(slots).acquire_owned().await.ok()
             }
         };
         self.running.fetch_add(1, Ordering::Relaxed);
@@ -198,6 +198,21 @@ impl Queue {
             queue: Arc::clone(self),
             _slot: slot,
         }
+    }
+}
+
+/// 待っている文の数を、待ち終えたとき（捨てられたときも）に戻す。
+struct Waiting<'a> {
+    queue: &'a Queue,
+    started: std::time::Instant,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.queue.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.queue
+            .waited_ms
+            .fetch_add(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 }
 
@@ -420,6 +435,27 @@ mod tests {
         drop(second);
         assert_eq!(q.running.load(Ordering::Relaxed), 0);
         assert_eq!(q.admitted.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_dropped_before_admission_is_no_longer_counted() {
+        let q = Arc::new(Queue {
+            slots: Some(Arc::new(Semaphore::new(1))),
+            ..Default::default()
+        });
+        let first = q.admit().await;
+        let q2 = Arc::clone(&q);
+        let waiter = tokio::spawn(async move { q2.admit().await });
+        while q.waiting.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        // 中断・時間切れで、待っている文のタスクを捨てる。
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(q.waiting.load(Ordering::Relaxed), 0);
+        drop(first);
+        assert_eq!(q.running.load(Ordering::Relaxed), 0);
+        assert_eq!(q.admitted.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

@@ -1418,16 +1418,10 @@ impl<'a> Parser<'a> {
     }
 
     /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ... | RENAME TO ... | SUSPEND | RESUME [IF SUSPENDED]
-    /// | ABORT ALL QUERIES`。中断は文の実行の中断と合わせて計画1A-03のステップ2で入れる。
+    /// | ABORT ALL QUERIES`。
     fn alter_warehouse(&mut self) -> Result<Command> {
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.simple_name()?;
-        let later = |what: &str| {
-            unsupported(
-                &format!("ALTER WAREHOUSE ... {what}"),
-                "1A (plan 1A-03, step 2)",
-            )
-        };
         if self.eat_words(&["RENAME", "TO"]) {
             let new_name = self.simple_name()?;
             return Ok(Command::Rename {
@@ -1439,6 +1433,8 @@ impl<'a> Parser<'a> {
         }
         let state_change = if self.eat_word("SUSPEND") {
             Some(WarehouseChange::Suspend)
+        } else if self.eat_words(&["ABORT", "ALL", "QUERIES"]) {
+            Some(WarehouseChange::AbortAllQueries)
         } else if self.eat_word("RESUME") {
             Some(WarehouseChange::Resume {
                 if_suspended: self.eat_words(&["IF", "SUSPENDED"]),
@@ -1455,12 +1451,6 @@ impl<'a> Parser<'a> {
                 name,
                 change,
             });
-        }
-        if self.eat_words(&["ABORT", "ALL", "QUERIES"]) {
-            if !self.at_end() {
-                return Err(self.unexpected("end of statement"));
-            }
-            return Err(later("ABORT ALL QUERIES"));
         }
         let change = if self.eat_word("SET") {
             let mut options = WarehouseOptions::default();

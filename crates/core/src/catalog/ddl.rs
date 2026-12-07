@@ -1525,6 +1525,24 @@ impl Catalog {
         })
     }
 
+    /// ウェアハウスへの権限を確かめる（何も変えない。`ABORT ALL QUERIES` の `OPERATE`）。
+    pub fn authorize_warehouse(
+        &self,
+        p: &Principal,
+        name: &Ident,
+        need: Privilege,
+    ) -> Result<ObjectId> {
+        let rs = self.role_set(p)?;
+        let id = self.resolve_visible(
+            rs.all(),
+            ObjectKind::Warehouse,
+            NameContext::default(),
+            &ObjectName::simple(name.clone()),
+        )?;
+        self.check_privilege_with(&rs, id, need)?;
+        Ok(id)
+    }
+
     /// 実体（ComputeLauncher）や実行の側から届く出来事（準備完了、実行の終了、自動停止、クエリの到着）。
     pub fn warehouse_event(
         &mut self,

@@ -1871,6 +1871,16 @@ fn alter_warehouse_suspend_and_resume_follow_the_state_machine() {
         ErrorCode::ObjectNotFound
     );
     fx.rows("ALTER WAREHOUSE IF EXISTS nope RESUME");
+    // ABORT ALL QUERIES はカタログを変えない（中断はウェアハウスのDOとエンジンが行う）。
+    let before = fx.cat.version();
+    fx.rows("ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    assert_eq!(fx.cat.version(), before);
+    assert_eq!(state(&mut fx), Value::Text("RESUMING".into()));
+    assert_eq!(
+        fx.err("ALTER WAREHOUSE nope ABORT ALL QUERIES"),
+        ErrorCode::ObjectNotFound
+    );
+    fx.rows("ALTER WAREHOUSE IF EXISTS nope ABORT ALL QUERIES");
 }
 
 #[test]

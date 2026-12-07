@@ -11,7 +11,8 @@
 //! | `GET /v1/tables/{namespace}/{table}` | 現在の版 |
 //! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
 //! | `POST /v1/tables/{namespace}/{table}/columns` | 列の構造の変更（追加・削除・改名・型の拡大・`DROP NOT NULL`。メタデータだけのコミット） |
-//! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned` |
+//! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned`。`query_id` を付けると中断でき、`timeout_ms` を過ぎたら中断する |
+//! | `POST /v1/statements/{query_id}/cancel` | 文の中断（`ABORT ALL QUERIES`。計画1A-03のステップ2） |
 //! | `POST /v1/sessions` | セッションを作る（計画11。開発用で、利用者の名前だけで作る） |
 //! | `GET /v1/stats` | 実行の資源（メモリと退避の上限・現在の値・最大値。計画06c） |
 //! | `POST /v1/stats/reset` | メモリと退避の最大値を数え直す |
@@ -22,6 +23,7 @@
 
 pub mod control;
 pub mod lifecycle;
+pub mod running;
 
 use std::sync::Arc;
 
@@ -36,8 +38,8 @@ use serde_json::json;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{
-    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, SecurityContext,
-    StatementResult, StatementScope, ViewBinding,
+    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, Prepared,
+    SecurityContext, StatementResult, StatementScope, ViewBinding,
 };
 
 pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
@@ -128,6 +130,15 @@ struct ExecuteStatement {
     operation_id: Option<String>,
     #[serde(default)]
     child_id: u32,
+    /// 中断に使う問い合わせID（ウェアハウスのDOが付ける）。
+    #[serde(default)]
+    query_id: Option<String>,
+    /// 実行の時間の上限（ミリ秒。`STATEMENT_TIMEOUT_IN_SECONDS`。0か省略で無制限）。エンジンの待ち行列を出てから数える。
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// エンジンの待ち行列で待てる時間（ミリ秒。`STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` の残り。0か省略で無制限）。
+    #[serde(default)]
+    queue_timeout_ms: Option<u64>,
 }
 
 /// サーバーの状態。
@@ -135,6 +146,7 @@ struct ExecuteStatement {
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub control: Arc<control::ControlPlane>,
+    pub running: Arc<running::Running>,
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -283,10 +295,38 @@ pub fn to_ipc(result: &StatementResult) -> Result<Vec<u8>, EngineError> {
     Ok(buf)
 }
 
+/// 中断の要求（`ABORT ALL QUERIES`）。
+async fn cancel_statement(
+    State(state): State<AppState>,
+    Path(query_id): Path<String>,
+) -> Json<serde_json::Value> {
+    Json(json!({ "cancelled": state.running.cancel(&query_id) }))
+}
+
+/// 中断した文のエラー。
+fn cancelled() -> EngineError {
+    EngineError::new(
+        ErrorCode::QueryCancelled,
+        "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).".to_string(),
+    )
+}
+
+/// 登録した文を、応答の後に中断の対象から外す。
+struct Finish<'a>(&'a running::Running, Option<String>);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.1 {
+            self.0.finish(id);
+        }
+    }
+}
+
 async fn execute(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
     Json(req): Json<ExecuteStatement>,
 ) -> ApiResult<Response> {
+    let engine = Arc::clone(&state.engine);
     let evidence = match &req.operation_id {
         Some(op) => Some(Evidence {
             operation: parse_operation(op)?,
@@ -299,7 +339,54 @@ async fn execute(
         views: req.views,
         security: req.security,
     };
-    let result = engine.execute_scoped(&req.sql, &scope, evidence).await?;
+    let cancel = match &req.query_id {
+        Some(id) => Some(state.running.register(id).ok_or_else(cancelled)?),
+        None => None,
+    };
+    let _finish = Finish(&state.running, req.query_id.clone());
+    // 計画と実行（書き込みはデータファイルの書き出しまで）を文のランタイムで行い、時間の上限か中断の要求で止める
+    // （計画のノードが中断の印を確かめる。shirokuma_engine::cancel）。コミット（カタログへの送信）は中断しない
+    // （送った書き込みの結果を不明にしないため）。
+    let stop = Arc::new(shirokuma_engine::cancel::Cancel::default());
+    let task = {
+        let engine = Arc::clone(&engine);
+        let sql = req.sql.clone();
+        let stop = Arc::clone(&stop);
+        running::statements().spawn(shirokuma_engine::cancel::scope(stop, async move {
+            engine.prepare_scoped(&sql, &scope, evidence).await
+        }))
+    };
+    let abort = task.abort_handle();
+    let halt = || {
+        stop.cancel();
+        abort.abort();
+    };
+    // 時間の上限。エンジンの待ち行列で待つ間はキューの上限（QUEUE_TIMEOUT）で、出てから実行の上限
+    // （STATEMENT_TIMEOUT）で数える（待ち行列で待った時間を実行の時間に数えない）。
+    let limits = running::limits(Arc::clone(&stop), req.queue_timeout_ms, req.timeout_ms);
+    let cancelled_by_request = async {
+        match cancel {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let prepared = tokio::select! {
+        r = task => r.map_err(|e| EngineError::new(ErrorCode::InternalError, format!("the statement task failed: {e}")))??,
+        e = limits => {
+            halt();
+            return Err(ApiError(e));
+        }
+        () = cancelled_by_request => {
+            halt();
+            return Err(ApiError(cancelled()));
+        }
+    };
+    let result = match prepared {
+        Prepared::Done(r) => r,
+        Prepared::Write(w) => engine.commit_prepared(&w, None).await?,
+    };
     let body = to_ipc(&result)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
@@ -341,7 +428,12 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
             post(change_columns),
         )
         .route("/v1/statements", post(execute))
+        .route("/v1/statements/{query_id}/cancel", post(cancel_statement))
         .route("/v1/sessions", post(open_session))
         .route("/v1/sql", post(execute_sql))
-        .with_state(AppState { engine, control })
+        .with_state(AppState {
+            engine,
+            control,
+            running: Arc::new(running::Running::default()),
+        })
 }

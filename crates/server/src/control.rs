@@ -223,6 +223,20 @@ impl ControlPlane {
                 let Statement::Command(cmd) = &analysis.statement else {
                     return Err(EngineError::new(ErrorCode::InternalError, "invalid route"));
                 };
+                // この開発用の制御プレーンでは、文はウェアハウスのDO（門）を通らず、中断の対象を持たない。
+                // 中断はエッジ（Workers版・ネイティブ版）で行う（計画1A-03のステップ2）。
+                if matches!(
+                    cmd,
+                    shirokuma_contracts::command::Command::AlterWarehouse {
+                        change: shirokuma_contracts::command::WarehouseChange::AbortAllQueries,
+                        ..
+                    }
+                ) {
+                    return Err(EngineError::new(
+                        ErrorCode::FeatureNotSupported,
+                        "ALTER WAREHOUSE ... ABORT ALL QUERIES is available through the edge, not the engine's development SQL endpoint.",
+                    ));
+                }
                 let op = OperationId(uuid::Uuid::now_v7().as_u128());
                 let outcome = {
                     let mut catalog = self.catalog();

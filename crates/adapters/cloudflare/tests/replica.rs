@@ -1024,3 +1024,102 @@ fn resume_is_not_recorded_as_a_finished_operation() {
     assert_eq!(resumed.get("operation"), None);
     assert_eq!(resumed["resume"], json!(true));
 }
+
+#[test]
+fn abort_all_queries_names_the_warehouse_and_is_not_recorded() {
+    let mut p = setup();
+    let (operation, seed) = (p.next(), p.next());
+    let err = p
+        .apply(Entry::Execute {
+            session: "admin".into(),
+            sql: "ALTER WAREHOUSE wh ABORT ALL QUERIES".into(),
+            operation,
+            seed,
+            now: 10,
+            client_operation: true,
+        })
+        .unwrap_err();
+    assert_eq!(err, "FEATURE_NOT_SUPPORTED");
+    let aborted = p
+        .sql("admin", "ALTER WAREHOUSE wh ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(aborted.get("operation"), None);
+    assert_eq!(aborted["abort"], json!(["WH"]));
+    assert_eq!(aborted.get("reconcile"), None);
+}
+
+#[test]
+fn session_info_carries_the_effective_timeouts() {
+    let mut p = setup();
+    p.sql(
+        "admin",
+        "ALTER WAREHOUSE wh SET STATEMENT_TIMEOUT_IN_SECONDS = 30",
+    )
+    .unwrap();
+    p.sql(
+        "admin",
+        "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 60",
+    )
+    .unwrap();
+    p.sql(
+        "admin",
+        "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 5",
+    )
+    .unwrap();
+    p.sql("admin", "USE WAREHOUSE wh").unwrap();
+    let info = p.account.session_info("admin").unwrap();
+    assert_eq!(info["statement_timeout_in_seconds"], json!(30));
+    assert_eq!(info["statement_queued_timeout_in_seconds"], json!(5));
+}
+
+#[test]
+fn abort_if_exists_on_an_invisible_warehouse_aborts_nothing() {
+    let mut p = setup();
+    p.all("admin", "CREATE WAREHOUSE hidden");
+    p.open("alice", "ALICE");
+    let r = p
+        .sql(
+            "alice",
+            "ALTER WAREHOUSE IF EXISTS hidden ABORT ALL QUERIES",
+        )
+        .unwrap();
+    assert_eq!(r.get("abort"), None);
+    assert_eq!(
+        p.sql("alice", "ALTER WAREHOUSE hidden ABORT ALL QUERIES")
+            .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let r = p
+        .sql(
+            "admin",
+            "ALTER WAREHOUSE IF EXISTS hidden ABORT ALL QUERIES",
+        )
+        .unwrap();
+    assert_eq!(r["abort"], json!(["HIDDEN"]));
+}
+
+#[test]
+fn abort_after_a_rename_also_names_the_former_warehouse() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "CREATE WAREHOUSE w1; ALTER WAREHOUSE w1 RENAME TO w2",
+    );
+    let r = p
+        .sql("admin", "ALTER WAREHOUSE w2 ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(r["abort"], json!(["W2", "W1"]));
+    let id = r["abort_id"].as_str().unwrap().to_string();
+    // 記録から作り直しても同じ。
+    let replica = replay(&p.log);
+    let info = replica.warehouse_info("W2").unwrap();
+    assert_eq!(info["id"], json!(id));
+    p.all(
+        "admin",
+        "ALTER WAREHOUSE w2 RENAME TO w3; ALTER WAREHOUSE w3 RENAME TO w1",
+    );
+    let r = p
+        .sql("admin", "ALTER WAREHOUSE w1 ABORT ALL QUERIES")
+        .unwrap();
+    assert_eq!(r["abort"], json!(["W1", "W3", "W2"]));
+}

@@ -145,6 +145,13 @@ export type ApplyReply =
       reconcile?: string[];
       /** `ALTER WAREHOUSE ... RESUME`（起動できなければ文をエラーにする）。 */
       resume?: boolean;
+      /**
+       * `ALTER WAREHOUSE ... ABORT ALL QUERIES` で、実行中とキューの文を中断するウェアハウスのDOの名前。今の名前が先で、
+       * 前の名前（改名の前に始まった文が残るDO）が続く。
+       */
+      abort?: string[];
+      /** 中断するウェアハウスのオブジェクトID。各DOはこのウェアハウスの文だけを中断する。 */
+      abort_id?: string;
     }
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
@@ -162,6 +169,10 @@ export interface SessionInfo {
   warehouse: string | null;
   database: string | null;
   schema: string | null;
+  /** 文の実行の時間の上限（秒。0は無制限）。セッションとウェアハウスの小さい方（仕様書 §5.2）。 */
+  statement_timeout_in_seconds: number;
+  /** キューで待つ時間の上限（秒。0は無制限）。 */
+  statement_queued_timeout_in_seconds: number;
 }
 
 /** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
@@ -172,6 +183,12 @@ export interface WarehouseRequest {
   security: { user: string; role: string; roles: string[] };
   operation_id: string | null;
   child_id: number;
+  /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
+  query_id?: string;
+  /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。エンジンの待ち行列を出てから数える。 */
+  timeout_ms?: number;
+  /** エンジンの待ち行列で待てる時間（ミリ秒。門のキューで使った残りの `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`。0は無制限）。 */
+  queue_timeout_ms?: number;
 }
 
 export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet };

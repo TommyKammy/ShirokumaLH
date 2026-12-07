@@ -199,7 +199,7 @@ pub struct WarehouseOptions {
     pub comment: Option<String>,
 }
 
-/// `ALTER WAREHOUSE w SET ... | UNSET ... | SUSPEND | RESUME [IF SUSPENDED]`。`Unset` の名前は大文字
+/// `ALTER WAREHOUSE w SET ... | UNSET ... | SUSPEND | RESUME [IF SUSPENDED] | ABORT ALL QUERIES`。`Unset` の名前は大文字
 /// （属性かパラメータ）。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,6 +213,8 @@ pub enum WarehouseChange {
     Resume {
         if_suspended: bool,
     },
+    /// 実行中とキューの文をすべて中断する（仕様書 §6.3）。カタログは変えない。
+    AbortAllQueries,
 }
 
 /// `ALTER DATABASE | SCHEMA ... SET ... | UNSET ... | { ENABLE | DISABLE } MANAGED ACCESS`。

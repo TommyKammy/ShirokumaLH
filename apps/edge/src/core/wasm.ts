@@ -105,6 +105,8 @@ const EDGE_ERRORS = {
   FEATURE_NOT_SUPPORTED: { sqlstate: "0A000", status: 501 },
   OBJECT_NOT_FOUND: { sqlstate: "42S02", status: 404 },
   INTERNAL_ERROR: { sqlstate: "XX000", status: 500 },
+  QUEUE_TIMEOUT: { sqlstate: "57014", status: 504 },
+  QUERY_CANCELLED: { sqlstate: "57014", status: 499 },
 } as const;
 
 export function edgeError(code: keyof typeof EDGE_ERRORS, message: string): CoreFailure {

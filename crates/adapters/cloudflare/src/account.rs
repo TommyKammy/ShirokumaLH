@@ -24,6 +24,7 @@ use shirokuma_core::id::{
 use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, request_hash};
+use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
 use shirokuma_core::warehouse::WarehouseEvent;
 use shirokuma_sql::bind::{Bound, bind};
@@ -240,7 +241,13 @@ pub struct Account {
     used_credentials: BTreeSet<String>,
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
+    /// ウェアハウスの前の名前（新しい順。改名の前に始まった文は、前の名前のウェアハウスのDOで終わるのを待つので、
+    /// `ABORT ALL QUERIES` はそこにも送る）。記録の再生で作り直す。
+    former_names: BTreeMap<u128, Vec<String>>,
 }
+
+/// ウェアハウスごとに覚えておく前の名前の数。
+const FORMER_NAMES: usize = 8;
 
 impl Account {
     pub fn new() -> Account {
@@ -561,9 +568,27 @@ impl Account {
                         "Operation IDs for ALTER WAREHOUSE ... RESUME are not supported yet (planned for plan 1A-04).",
                     ));
                 }
+                // ABORT ALL QUERIES はカタログを変えず、中断はウェアハウスのDOが行う。結果を台帳に確定しない。
+                let aborts = matches!(
+                    cmd,
+                    Command::AlterWarehouse {
+                        change: shirokuma_contracts::command::WarehouseChange::AbortAllQueries,
+                        ..
+                    }
+                );
+                if aborts && *client_operation {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Operation IDs for ALTER WAREHOUSE ... ABORT ALL QUERIES are not supported.",
+                    ));
+                }
                 // 状態を変える文は、操作の台帳に記録する（CREATE TABLE はIceberg側の子要求を持つので、1A-04で）。
                 let mut ledger = None;
-                if cmd.capabilities() == Capabilities::ADMIN && !creates_table && !resumes {
+                if cmd.capabilities() == Capabilities::ADMIN
+                    && !creates_table
+                    && !resumes
+                    && !aborts
+                {
                     let s = self.session(session)?;
                     // 再送の同一性は、文とロールの文脈で決める。現在のデータベース・スキーマは含めない
                     // （CREATE DATABASE・CREATE SCHEMA・現在のデータベースの DROP は、文そのものがセッションの
@@ -666,6 +691,52 @@ impl Account {
                 match outcome {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
+                        if let Some(name) = aborted_warehouse(cmd) {
+                            // 中断するウェアハウスのDO（名前で引く）。`IF EXISTS` で見えない・ないウェアハウスの
+                            // 文は何もしないで成功するので、OPERATE を確かめ直し、通ったときだけ中断する（見えない
+                            // ウェアハウスの文を、名前を知るだけで中断させない）。
+                            let p = catalog.principal(state);
+                            let authorized =
+                                shirokuma_sql::names::ident(&name).ok().and_then(|n| {
+                                    catalog
+                                        .authorize_warehouse(
+                                            &p,
+                                            &n,
+                                            shirokuma_core::privilege::Privilege::Operate,
+                                        )
+                                        .ok()
+                                        .map(|id| (n, id))
+                                });
+                            if let Some((n, id)) = authorized {
+                                // 今の名前を先に、前の名前を続ける。各DOはこのIDのウェアハウスの文だけを中断する。
+                                let mut names = vec![n.as_str().to_string()];
+                                names.extend(
+                                    self.former_names.get(&id.0).cloned().unwrap_or_default(),
+                                );
+                                reply["abort"] = json!(names);
+                                reply["abort_id"] = json!(format!("{:032x}", id.0));
+                            }
+                        }
+                        if let Command::Rename {
+                            object_type: shirokuma_contracts::command::ObjectType::Warehouse,
+                            name,
+                            new_name,
+                            ..
+                        } = cmd
+                        {
+                            let (old, new) = (name.last().to_string(), new_name.last().to_string());
+                            let renamed = Ident::quoted(&new, false)
+                                .ok()
+                                .and_then(|i| catalog.lookup(ObjectKind::Warehouse, None, &i));
+                            if let Some(id) = renamed
+                                && old != new
+                            {
+                                let names = self.former_names.entry(id.0).or_default();
+                                names.retain(|n| n != &old && n != &new);
+                                names.insert(0, old);
+                                names.truncate(FORMER_NAMES);
+                            }
+                        }
                         let (gates, resume) = warehouse_gates(cmd);
                         if !gates.is_empty() {
                             // 実体の起動・停止を合わせるウェアハウスのDO（名前で引く）。
@@ -1002,6 +1073,10 @@ impl Account {
             "warehouse": name(s.warehouse),
             "database": name(s.database),
             "schema": name(s.schema),
+            // 文の時間の上限（秒。0は無制限）。セッションとウェアハウスの小さい方（仕様書 §5.2）。
+            "statement_timeout_in_seconds": catalog.effective_timeout(s, Param::StatementTimeoutInSeconds),
+            "statement_queued_timeout_in_seconds":
+                catalog.effective_timeout(s, Param::StatementQueuedTimeoutInSeconds),
         }))
     }
 
@@ -1152,12 +1227,28 @@ pub fn rows_of(reply: &Json) -> Option<ResultSet> {
     serde_json::from_value(reply.get("rows")?.clone()).ok()
 }
 
+/// `ALTER WAREHOUSE w ABORT ALL QUERIES` のウェアハウスの名前。
+fn aborted_warehouse(cmd: &Command) -> Option<String> {
+    match cmd {
+        Command::AlterWarehouse {
+            name,
+            change: shirokuma_contracts::command::WarehouseChange::AbortAllQueries,
+            ..
+        } => Some(name.clone()),
+        _ => None,
+    }
+}
+
 /// 実体の起動・停止を合わせるウェアハウスのDOの名前と、`RESUME` か（起動できなければ文をエラーにする）。
 /// 作成・変更・改名（前後の名前）・削除のあと、そのウェアハウスのDOがカタログの状態を読み直して合わせる。
 fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
     use shirokuma_contracts::command::{ObjectType, WarehouseChange};
     match cmd {
         Command::CreateWarehouse { name, .. } => (vec![name.clone()], false),
+        Command::AlterWarehouse {
+            change: WarehouseChange::AbortAllQueries,
+            ..
+        } => (Vec::new(), false),
         Command::AlterWarehouse { name, change, .. } => (
             vec![name.clone()],
             matches!(change, WarehouseChange::Resume { .. }),

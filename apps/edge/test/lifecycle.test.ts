@@ -269,8 +269,8 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
   });
 
   it("SUSPEND の前からキューで待っていたクエリは、AUTO_RESUME = FALSE でも流し切る", async () => {
-    const { h, admin } = await setup({ gate: { maxConcurrent: 1 } });
-    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_RESUME = FALSE");
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_RESUME = FALSE MAX_CONCURRENCY_LEVEL = 1");
     const engine = h.engine("WH");
     const hold = deferred();
     engine.execHold = hold.promise;
@@ -301,6 +301,164 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect((await h.sql(admin, SELECT, "WH")).status).toBe(200);
     expect(h.engine("WH2").received.length).toBe(1);
     expect(h.engine("WH").running).toBe(false);
+  });
+
+  it("MAX_CONCURRENCY_LEVEL を超えた文はキューで待ち、上限を上げれば流れる", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 2");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const runs = [h.sql(admin, SELECT), h.sql(admin, SELECT), h.sql(admin, SELECT)];
+    await eventually(() => engine.received.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.received.length).toBe(2);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 3");
+    await eventually(() => engine.received.length === 3);
+    hold.resolve();
+    for (const r of runs) expect((await r).status).toBe(200);
+  });
+
+  it("作り直した門も、カタログの MAX_CONCURRENCY_LEVEL を読んでから枠を渡す", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1");
+    // DOの追い出し・Nodeの門の捨て直しの後（初めの上限は8）。
+    h.gates.delete("WH");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const runs = [h.sql(admin, SELECT), h.sql(admin, SELECT)];
+    await eventually(() => engine.received.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.received.length).toBe(1);
+    hold.resolve();
+    for (const r of runs) expect((await r).status).toBe(200);
+  });
+
+  it("setTimeout の上限より長いキューの上限でも、すぐには QUEUE_TIMEOUT にしない", async () => {
+    const { h, admin } = await setup();
+    await h.all(
+      admin,
+      `CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1;
+       ALTER WAREHOUSE wh SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 2592000`,
+    );
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    const queued = h.sql(admin, SELECT);
+    let settled = false;
+    void queued.then(() => {
+      settled = true;
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+    hold.resolve();
+    expect((await first).status).toBe(200);
+    expect((await queued).status).toBe(200);
+  });
+
+  it("キューで STATEMENT_QUEUED_TIMEOUT_IN_SECONDS を超えて待った文は QUEUE_TIMEOUT", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    // 門の写しがセッションを知った後の ALTER SESSION も効く（待つ前に照合する）。
+    await h.ok(admin, "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 30");
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("QUEUE_TIMEOUT");
+    hold.resolve();
+    expect((await first).status).toBe(200);
+    expect(engine.received.length).toBe(1);
+  });
+
+  it("文には問い合わせIDと時間の上限を付けて送り、上限を超えたら STATEMENT_TIMEOUT", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+    await h.all(
+      admin,
+      `CREATE WAREHOUSE wh AUTO_SUSPEND = 0;
+       ALTER WAREHOUSE wh SET STATEMENT_TIMEOUT_IN_SECONDS = 40;
+       ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 20`,
+    );
+    const engine = h.engine("WH");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    // セッションとウェアハウスの小さい方（仕様書 §5.2）。1秒は1ミリ秒に縮めてある。
+    expect(engine.received[0]?.timeout_ms).toBe(20);
+    expect(engine.received[0]?.query_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(engine.received[0]?.queue_timeout_ms).toBe(0);
+    engine.execHold = new Promise(() => {});
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("STATEMENT_TIMEOUT");
+    await h.ok(admin, "ALTER SESSION UNSET STATEMENT_TIMEOUT_IN_SECONDS");
+    engine.execHold = undefined;
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.received.at(-1)?.timeout_ms).toBe(40);
+  });
+
+  it("ABORT ALL QUERIES は実行中とキューの文を QUERY_CANCELLED にする。OPERATE が要る", async () => {
+    const { h, admin } = await setup();
+    await h.all(
+      admin,
+      `CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1;
+       CREATE ROLE user_role;
+       GRANT USAGE ON WAREHOUSE wh TO ROLE user_role`,
+    );
+    const engine = h.engine("WH");
+    engine.execHold = new Promise(() => {});
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    const queued = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    await h.createUser(admin, "U");
+    await h.ok(admin, "GRANT ROLE user_role TO USER u");
+    const u = await h.open("U");
+    await h.ok(u, "USE ROLE user_role");
+    expect(await errorCode(await h.sql(u, "ALTER WAREHOUSE wh ABORT ALL QUERIES"))).toBe("INSUFFICIENT_PRIVILEGES");
+    await h.ok(admin, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    expect(await errorCode(await running)).toBe("QUERY_CANCELLED");
+    expect(await errorCode(await queued)).toBe("QUERY_CANCELLED");
+    expect(engine.received.length).toBe(1);
+    expect(engine.cancelled).toEqual([engine.received[0]?.query_id]);
+    // 中断の後の文は動く。何もないときの ABORT ALL QUERIES は何もしない。
+    engine.execHold = undefined;
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    await h.ok(admin, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    await h.ok(admin, "ALTER WAREHOUSE IF EXISTS none ABORT ALL QUERIES");
+    expect(await state(h, admin, "WH")).toBe("STARTED");
+  });
+
+  it("エンジンの待ち行列で待てる時間は、照合した版のキューの上限から決める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(engine.received.at(-1)?.queue_timeout_ms).toBe(0);
+    // 枠が空いていて、門の写しが古くても、照合した版の値を渡す。
+    await h.ok(admin, "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 30");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    const ms = engine.received.at(-1)?.queue_timeout_ms ?? 0;
+    expect(ms).toBeGreaterThan(29_000);
+    expect(ms).toBeLessThanOrEqual(30_000);
+  });
+
+  it("改名の前に始まった文も、新しい名前の ABORT ALL QUERIES で中断する。同じ名前の別のウェアハウスの文は中断しない", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const before = h.engine("WH");
+    before.execHold = new Promise(() => {});
+    const running = h.sql(admin, SELECT);
+    await eventually(() => before.received.length === 1);
+    await h.all(admin, "ALTER WAREHOUSE wh RENAME TO wh2; CREATE WAREHOUSE wh; USE WAREHOUSE wh");
+    // 前の名前の門（WH）は、前の文を待ちながら、新しい WH の文も受ける。
+    const other = h.sql(admin, SELECT);
+    await eventually(() => before.received.length === 2);
+    await h.ok(admin, "ALTER WAREHOUSE wh2 ABORT ALL QUERIES");
+    expect(await errorCode(await running)).toBe("QUERY_CANCELLED");
+    expect(before.cancelled).toEqual([before.received[0]?.query_id]);
+    await h.ok(admin, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    expect(await errorCode(await other)).toBe("QUERY_CANCELLED");
   });
 
   it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {

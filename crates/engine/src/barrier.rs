@@ -275,8 +275,10 @@ impl QueryPlanner for ShirokumaQueryPlanner {
         logical_plan: &LogicalPlan,
         session_state: &SessionState,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(BarrierPlanner)])
+        let plan = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(BarrierPlanner)])
             .create_physical_plan(logical_plan, session_state)
-            .await
+            .await?;
+        // 文の中断（計画1A-03のステップ2）。crate::cancel::scope の中で実行する文だけを包む。
+        crate::cancel::wrap(plan)
     }
 }
