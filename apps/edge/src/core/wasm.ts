@@ -100,6 +100,7 @@ const EDGE_ERRORS = {
   AUTHORIZATION_UNAVAILABLE: { sqlstate: "08006", status: 503 },
   NO_CURRENT_WAREHOUSE: { sqlstate: "57P03", status: 400 },
   WAREHOUSE_SUSPENDED: { sqlstate: "57P03", status: 503 },
+  WAREHOUSE_SIZE_NOT_AVAILABLE: { sqlstate: "0A000", status: 501 },
   SYNTAX_ERROR: { sqlstate: "42000", status: 400 },
   INVALID_PARAMETER_VALUE: { sqlstate: "22023", status: 400 },
   FEATURE_NOT_SUPPORTED: { sqlstate: "0A000", status: 501 },

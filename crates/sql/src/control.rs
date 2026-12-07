@@ -2426,6 +2426,10 @@ impl Control<'_> {
                     ("comment", ColumnType::Text),
                     // Snowflakeでは SHOW PARAMETERS IN WAREHOUSE の値。ここでは末尾に足す（独自の列）。
                     ("max_concurrency_level", ColumnType::Int),
+                    // サイズの変更で2つのインスタンスが同時に動いている間の、動き始めた時刻と、最後のサイズの変更で
+                    // 同時に動いた時間（ミリ秒）。費用を利用者に示す（仕様書 §6.2。独自の列）。
+                    ("resize_overlap_since", ColumnType::Timestamp),
+                    ("last_resize_overlap_ms", ColumnType::Int),
                 ]);
                 for o in self.visible(p, ObjectKind::Warehouse, None)? {
                     let Detail::Warehouse(w) = &o.detail else {
@@ -2447,6 +2451,9 @@ impl Control<'_> {
                         self.owner_name(&o),
                         o.comment.clone().into(),
                         Value::Int(i64::from(w.max_concurrency_level)),
+                        w.overlap_since.map_or(Value::Null, ts),
+                        w.last_overlap_micros
+                            .map_or(Value::Null, |us| Value::Int(us / 1000)),
                     ]);
                 }
                 Ok(r)

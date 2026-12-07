@@ -9,6 +9,7 @@
 # OIDCでのログイン（段階1Aの1A-01）は、手元の試験用のOIDCの発行者（tests/contracts/oidc-issuer.mjs）を立て、
 # 両方のエッジの OIDC_ISSUER に与えて流す（tests/contracts/oidc.test.ts）。管理者の復旧（tests/contracts/admin.test.ts）は、
 # 実行ごとに作るセットアップ用の資格情報（SETUP_TOKEN）で流す。
+# ネイティブ版のエッジは、ウェアハウスとサイズの組ごとにエンジンのプロセスを起動する（共有のエンジンは Workers版が使う）。
 # ポート: エンジン 18080、Workers版 8799、Node版 8798、OIDCの発行者 18090（SHIROKUMA_*_PORT で変えられる）。
 # SHIROKUMA_CONTRACT_SAVE=<dir> を与えると、両ターゲットの結果（workers.json・native.json）をそこに残す
 # （計画09【本番】で、本番の結果と突き合わせる。scripts/contracts-prod.sh）。
@@ -70,8 +71,14 @@ wait_for "$oidc_issuer/healthz" "test OIDC issuer"
 
 echo "== native edge (Node) on :$node_port"
 (
+  # ネイティブ版のエッジは、ウェアハウスとサイズの組ごとにエンジンのプロセスを起動・停止する（ENGINE_COMMAND。1A-03の
+  # ステップ3）。プロセスにはカタログの変数を渡す。SHIROKUMA_NATIVE_SHARED_ENGINE=1 なら、共有のエンジン（ENGINE_URL）を使う。
+  # shellcheck source=/dev/null
+  source deploy/native/env.sh
+  engine_command="$root/target/debug/shirokuma-server"
+  if [ "${SHIROKUMA_NATIVE_SHARED_ENGINE:-0}" = "1" ]; then engine_command=""; fi
   cd apps/edge
-  ENGINE_URL="http://127.0.0.1:$engine_port" PUBLIC_URL="http://localhost:$node_port" \
+  ENGINE_COMMAND="$engine_command" ENGINE_URL="http://127.0.0.1:$engine_port" PUBLIC_URL="http://localhost:$node_port" \
     SHIROKUMA_EDGE_LISTEN="127.0.0.1:$node_port" SHIROKUMA_EDGE_DATA="$work/node-data" \
     BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev DEV_WAREHOUSE_SECOND_MS="$second_ms" \
     OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" SETUP_TOKEN="$setup_token" \

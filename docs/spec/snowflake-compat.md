@@ -440,7 +440,9 @@ Cloudflareのインスタンスタイプへの対応は計画06の測定で確�
 
 Cloudflare Containersでのサイズの指定方法は、計画06bで**1つのクラスで起動時にインスタンスタイプを指定する方式**に決めた（[06bの記録](../measurements/06b-local-containers.md)）。scheduling policyを `durable_object` にすると、wranglerの設定に `instance_type` を書けず（wrangler 4.168.0が拒否する）、インスタンスタイプとイメージは `ctx.container.start({ image, instance })` で起動のたびに渡すしかないため。サイズごとのクラスは不要になり、サイズの許可はBudget DO（[費用の上限](../ops/cloudflare-cost-guard.md) §3）が起動の前に判定する。
 
-1つのDurable Objectが持てるContainerは1つなので、サイズの変更は、同じウェアハウスの別のDurable Object（例: 名前にサイズの世代を付ける）で新しいサイズのインスタンスを起動して新しいクエリをそちらへ送り、古いインスタンスは実行中のクエリが終わったら止める。変更中は2つのインスタンスが同時に動くので、その費用を利用者に示す。段階0ではBudget DOが同時稼働を1に制限するので、サイズの変更は停止してから起動する。
+1つのDurable Objectが持てるContainerは1つなので、サイズの変更は、同じウェアハウスの別のDurable Object（名前にサイズを付ける: `<ウェアハウス>@<サイズ>`）で新しいサイズのインスタンスを起動して新しいクエリをそちらへ送り、古いインスタンスは実行中のクエリが終わったら止める。変更中は2つのインスタンスが同時に動くので、その費用を利用者に示す: `SHOW WAREHOUSES` の独自の列 `resize_overlap_since`（同時に動き始めた時刻。前のサイズが止まるまで）と `last_resize_overlap_ms`（最後のサイズの変更で同時に動いた時間）。Budget DOが2つ目の起動を許さなければ（段階0では同時稼働を1に制限する）、前のサイズの実行中のクエリが終わるのを待ち（新しいクエリは待たせる）、止めてから新しいサイズを起動する。
+
+段階1A（1A-03のステップ3）のCloudflareの対応は、Budget DOの許可リストから選ぶ（新しい費用を増やさない。上の表の案への切り替えは1A-03のステップ4で見直す）: `XSMALL` は `lite`、`SMALL` は `standard-1`、`MEDIUM` は `standard-4`。`standard-4` はBudget DOが `ALLOW_LARGE_INSTANCE=1` のときだけ許すので、それ以外では `MEDIUM` のウェアハウスの起動（作成・`RESUME`・自動起動・サイズの変更）が `WAREHOUSE_SIZE_NOT_AVAILABLE` になる。サイズの変更で起動できなければ、元のサイズに戻って動き続ける。ネイティブ版は、ウェアハウスとサイズの組ごとにエンジンのプロセスを起動・停止し、CPU（文を実行するスレッドの数と並列度）とメモリ（クエリのメモリの上限。超えた分はディスクへ退避）をサイズで決める: `XSMALL` は1 CPU・2 GiB、`SMALL` は2 CPU・4 GiB、`MEDIUM` は4 CPU・8 GiB（メモリの上限はその2/3）。
 
 ### 6.3 状態
 

@@ -8,8 +8,8 @@ import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type { PendingColumns, PendingTable, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../src/core/types";
-import { CoreWasm } from "../src/core/wasm";
-import { type EnginePort, type GateOptions, WarehouseGate } from "../src/warehouse/gate";
+import { CoreWasm, edgeError } from "../src/core/wasm";
+import { type EnginePort, type GateOptions, InstanceLimit, WarehouseGate } from "../src/warehouse/gate";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
 
 export function loadCore(): WebAssembly.Module {
@@ -63,42 +63,87 @@ function engineError(code: string, status: number): Response {
 
 export class FakeEngine implements EnginePort {
   readonly received: WarehouseRequest[] = [];
+  /** 文を送ったインスタンスのサイズ（received と同じ順）。 */
+  readonly receivedSizes: string[] = [];
   /** Containerを起こした回数（動いている間の ensureRunning は数えない）。 */
   starts = 0;
+  /** 起こしたサイズ（順に）。 */
+  readonly startedSizes: string[] = [];
   /** 止めた回数（止まっている間の stop は数えない）。 */
   stops = 0;
+  /** 止めたサイズ（順に）。 */
+  readonly stoppedSizes: string[] = [];
   /** 設定すると、起動に失敗する。 */
   failStart: Error | undefined;
   /** 設定すると、停止に失敗する（止まらない）。 */
   failStop: Error | undefined;
+  /** この回数だけ、停止に失敗する。 */
+  failStops = 0;
   /** ensureRunning が呼ばれた回数。 */
   ensures = 0;
-  running = false;
+  /** 動いているサイズ。 */
+  readonly runningSizes = new Set<string>();
+  /** 同時に動かせるインスタンスの数（Budget DO の上限）。超える起動は InstanceLimit。 */
+  maxInstances = Number.POSITIVE_INFINITY;
+  /** 起動を許さないサイズ（費用の上限で許されないインスタンス種別）。 */
+  readonly unavailable = new Set<string>();
   /** 設定すると、起動の完了を待たせる。 */
   startHold: Promise<void> | undefined;
   /** 設定すると、実行の完了を待たせる。 */
   execHold: Promise<void> | undefined;
+  /** 設定すると、応答の本文の残りを、これが解決するまで送らない（本文が後から流れてくる応答）。 */
+  bodyHold: Promise<void> | undefined;
+  /** 設定すると、動いているサイズの確認（ensureRunning）を待たせる。 */
+  checkHold: Promise<void> | undefined;
 
-  async ensureRunning(): Promise<void> {
-    this.ensures++;
-    if (this.failStart !== undefined) throw this.failStart;
-    if (!this.running) this.starts++;
-    await this.startHold;
-    this.running = true;
+  /** いずれかのサイズのインスタンスが動いている。false を入れると、すべて止まったことにする。 */
+  get running(): boolean {
+    return this.runningSizes.size > 0;
+  }
+  set running(v: boolean) {
+    if (!v) this.runningSizes.clear();
   }
 
-  async stop(): Promise<void> {
+  async ensureRunning(size = "XSMALL"): Promise<void> {
+    this.ensures++;
+    if (this.failStart !== undefined) throw this.failStart;
+    if (this.runningSizes.has(size)) {
+      await this.checkHold;
+      return;
+    }
+    {
+      if (this.runningSizes.size >= this.maxInstances) throw new InstanceLimit("concurrency_limit");
+      this.starts++;
+      this.startedSizes.push(size);
+    }
+    await this.startHold;
+    // 費用の上限の判断は起動の要求の後で分かる（Budget DO の応答）。
+    if (this.unavailable.has(size)) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
+    this.runningSizes.add(size);
+  }
+
+  async stop(size = "XSMALL"): Promise<void> {
     if (this.failStop !== undefined) throw this.failStop;
-    if (this.running) this.stops++;
-    this.running = false;
+    if (this.failStops > 0) {
+      this.failStops--;
+      throw new Error("stop failed");
+    }
+    if (this.runningSizes.delete(size)) {
+      this.stops++;
+      this.stoppedSizes.push(size);
+    }
   }
 
   /** 中断を頼まれた問い合わせID。 */
   readonly cancelled: string[] = [];
   private readonly inFlight = new Map<string, () => void>();
 
-  execute(request: WarehouseRequest): Promise<Response> {
+  execute(size: string, request: WarehouseRequest): Promise<Response> {
+    const this_ = this;
+    // 止まっているインスタンスには届かない（ContainerのDOは409を返す）。
+    if (!this.runningSizes.has(size)) return Promise.resolve(engineError("NOT_RUNNING", 409));
     this.received.push(structuredClone(request));
+    this.receivedSizes.push(size);
     const id = request.query_id;
     // エンジンと同じく、中断の要求か時間の上限（timeout_ms）で QUERY_CANCELLED・STATEMENT_TIMEOUT を返す。
     const stopped = new Promise<Response>((resolve) => {
@@ -107,15 +152,32 @@ export class FakeEngine implements EnginePort {
       const ms = request.timeout_ms ?? 0;
       if (ms > 0) setTimeout(() => resolve(engineError("STATEMENT_TIMEOUT", 504)), ms);
     });
-    const done = (this.execHold ?? Promise.resolve()).then(
-      () => new Response(new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream")), { headers: { "content-type": ARROW_STREAM } }),
-    );
+    const bodyHold = this.bodyHold;
+    const done = (this.execHold ?? Promise.resolve()).then(() => {
+      const bytes = new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream"));
+      if (bodyHold === undefined) return new Response(bytes, { headers: { "content-type": ARROW_STREAM } });
+      const half = Math.floor(bytes.length / 2);
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(bytes.slice(0, half));
+          await bodyHold;
+          // 止まったインスタンスからは、本文の残りが届かない。
+          if (!this_.runningSizes.has(size)) {
+            controller.error(new Error("terminated"));
+            return;
+          }
+          controller.enqueue(bytes.slice(half));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": ARROW_STREAM } });
+    });
     return Promise.race([done, stopped]).finally(() => {
       if (id !== undefined) this.inFlight.delete(id);
     });
   }
 
-  async cancel(queryId: string): Promise<void> {
+  async cancel(_size: string, queryId: string): Promise<void> {
     this.cancelled.push(queryId);
     this.inFlight.get(queryId)?.();
   }
@@ -158,7 +220,11 @@ export class AccountLink {
     return this.account().warehouse(name);
   }
 
+  /** 設定すると、この名前で始まる出来事の知らせだけを断る。 */
+  failEvent: string | undefined;
+
   async warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
+    if (this.failEvent !== undefined && event.startsWith(this.failEvent)) throw new Error("connection refused");
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
     return this.account().warehouseEvent(id, event);

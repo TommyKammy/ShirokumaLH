@@ -1852,13 +1852,17 @@ fn alter_warehouse_suspend_and_resume_follow_the_state_machine() {
         .cat
         .lookup(ObjectKind::Warehouse, None, &Ident::unquoted("WH").unwrap())
         .unwrap();
-    fx.cat.warehouse_event(id, WarehouseEvent::Ready).unwrap();
+    fx.cat
+        .warehouse_event(id, WarehouseEvent::Ready, Timestamp(0))
+        .unwrap();
     assert_eq!(state(&mut fx), Value::Text("STARTED".into()));
     assert_eq!(fx.err("ALTER WAREHOUSE wh RESUME"), ErrorCode::InvalidState);
     fx.rows("ALTER WAREHOUSE wh RESUME IF SUSPENDED");
     fx.rows("ALTER WAREHOUSE wh SUSPEND");
     assert_eq!(state(&mut fx), Value::Text("SUSPENDING".into()));
-    fx.cat.warehouse_event(id, WarehouseEvent::Drained).unwrap();
+    fx.cat
+        .warehouse_event(id, WarehouseEvent::Drained, Timestamp(0))
+        .unwrap();
     assert_eq!(state(&mut fx), Value::Text("SUSPENDED".into()));
     assert_eq!(
         fx.err("ALTER WAREHOUSE wh SUSPEND"),
@@ -2740,7 +2744,11 @@ fn show_and_describe_columns_follow_snowflake() {
                 "owner",
                 "comment",
             ],
-            vec!["max_concurrency_level"],
+            vec![
+                "max_concurrency_level",
+                "resize_overlap_since",
+                "last_resize_overlap_ms",
+            ],
         ),
         (
             "SHOW DATABASES",

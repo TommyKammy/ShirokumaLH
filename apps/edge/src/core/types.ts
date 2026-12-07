@@ -65,7 +65,17 @@ export type Entry =
   | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number };
 
 /** ウェアハウスのDOが Account DO に知らせる出来事（crates/core の WarehouseEvent::from_report）。 */
-export type WarehouseReport = "query_arrived" | "ready" | "auto_suspend" | "drained" | "resize_ready" | "start_failed";
+export type WarehouseReport =
+  | "query_arrived"
+  | "ready"
+  | "auto_suspend"
+  | "drained"
+  | "previous_stopped"
+  | "start_failed"
+  // サイズの出来事は、実体が起動したサイズを付ける（古い知らせで新しい変更を消さない。crates/core の warehouse.rs）。
+  | `resize_ready:${string}`
+  | `resize_switched:${string}`
+  | `resize_failed:${string}`;
 
 export type WarehouseStateName = "SUSPENDED" | "RESUMING" | "STARTED" | "SUSPENDING" | "RESIZING";
 
@@ -76,6 +86,8 @@ export interface WarehouseInfo {
   name: string;
   state: WarehouseStateName;
   size: string;
+  /** サイズの変更中（RESIZING）の新しいサイズ。 */
+  target_size: string | null;
   /** 自動停止までの秒数。null は自動停止しない。 */
   auto_suspend: number | null;
   auto_resume: boolean;

@@ -553,19 +553,14 @@ impl Account {
                         "Operation IDs for CREATE TABLE and column changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
-                // RESUME の結果は実体の起動で決まる（起動できなければ文はエラー）。ここで成功を台帳に確定すると、
-                // 再送が起動の失敗を成功として返してしまうので、外の子要求を持つ操作として1A-04で台帳に入れる。
-                let resumes = matches!(
-                    cmd,
-                    Command::AlterWarehouse {
-                        change: shirokuma_contracts::command::WarehouseChange::Resume { .. },
-                        ..
-                    }
-                );
+                // RESUME とサイズの変更の結果は実体の起動で決まる（起動できなければ文はエラーで、サイズは元に戻る）。
+                // ここで成功を台帳に確定すると、再送が起動の失敗を成功として返してしまうので、外の子要求を持つ操作として
+                // 1A-04で台帳に入れる。
+                let resumes = warehouse_gates(cmd).1;
                 if resumes && *client_operation {
                     return Err(Error::new(
                         ErrorCode::FeatureNotSupported,
-                        "Operation IDs for ALTER WAREHOUSE ... RESUME are not supported yet (planned for plan 1A-04).",
+                        "Operation IDs for ALTER WAREHOUSE ... RESUME and WAREHOUSE_SIZE changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
                 // ABORT ALL QUERIES はカタログを変えず、中断はウェアハウスのDOが行う。結果を台帳に確定しない。
@@ -802,7 +797,9 @@ impl Account {
                 }
             }
             Entry::WarehouseEvent {
-                warehouse, event, ..
+                warehouse,
+                event,
+                now,
             } => {
                 let event = WarehouseEvent::from_report(event)
                     .ok_or_else(|| internal(format!("unknown warehouse event: {event}")))?;
@@ -810,7 +807,11 @@ impl Account {
                     .catalog
                     .as_mut()
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
-                let changed = catalog.warehouse_event(ObjectId(warehouse.0), event)?;
+                let changed = catalog.warehouse_event(
+                    ObjectId(warehouse.0),
+                    event,
+                    Timestamp(now.saturating_mul(1000)),
+                )?;
                 let state = self.warehouse_state(ObjectId(warehouse.0))?;
                 Ok(Applied {
                     changed,
@@ -992,6 +993,8 @@ impl Account {
             "name": o.name.as_str(),
             "state": w.state.name(),
             "size": w.size.name(),
+            // サイズの変更中（RESIZING）の新しいサイズ。ウェアハウスのDOがこのサイズのインスタンスを起動する。
+            "target_size": w.target_size.map(|t| t.name()),
             "auto_suspend": w.auto_suspend,
             "auto_resume": w.auto_resume,
             "max_concurrency_level": w.max_concurrency_level,
@@ -1239,7 +1242,7 @@ fn aborted_warehouse(cmd: &Command) -> Option<String> {
     }
 }
 
-/// 実体の起動・停止を合わせるウェアハウスのDOの名前と、`RESUME` か（起動できなければ文をエラーにする）。
+/// 実体の起動・停止を合わせるウェアハウスのDOの名前と、起動かサイズの変更か（新しいインスタンスを起動できなければ文をエラーにする）。
 /// 作成・変更・改名（前後の名前）・削除のあと、そのウェアハウスのDOがカタログの状態を読み直して合わせる。
 fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
     use shirokuma_contracts::command::{ObjectType, WarehouseChange};
@@ -1249,9 +1252,17 @@ fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
             change: WarehouseChange::AbortAllQueries,
             ..
         } => (Vec::new(), false),
+        // 起動とサイズの変更は、新しいインスタンスを起動できなければ文をエラーにする（費用の上限で許されないサイズ
+        // なら WAREHOUSE_SIZE_NOT_AVAILABLE。カタログは元の状態・サイズに戻っている）。
         Command::AlterWarehouse { name, change, .. } => (
             vec![name.clone()],
-            matches!(change, WarehouseChange::Resume { .. }),
+            match change {
+                WarehouseChange::Resume { .. } => true,
+                WarehouseChange::Set { options, .. } => options.size.is_some(),
+                // UNSET WAREHOUSE_SIZE は XSMALL へのサイズの変更。
+                WarehouseChange::Unset(names) => names.iter().any(|n| n == "WAREHOUSE_SIZE"),
+                _ => false,
+            },
         ),
         Command::Rename {
             object_type: ObjectType::Warehouse,

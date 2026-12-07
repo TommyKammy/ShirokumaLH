@@ -2,7 +2,8 @@
 //
 // ネイティブ版のエッジ（Node）は、いつもこれを使う。Workers版のエッジは、開発用に `ENGINE_URL` を与えたときだけ
 // これを使う（ContainerのDOを通らずに、手元のネイティブ版のエンジンにつなぐ。両ターゲットに同じ契約テストを流すため）。
-// エンジンは常に動いているプロセスなので、起動の代わりに生存確認だけをする。
+// エンジンは常に動いているプロセスなので、起動の代わりに生存確認だけをする。サイズは区別しない（すべてのサイズを
+// 同じエンジンで動かす。サイズごとにプロセスを起動するのは node/processes.ts）。
 import type { ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
 import { CoreFailure, edgeError } from "../core/wasm";
 import type { EnginePort } from "../warehouse/gate";
@@ -18,7 +19,7 @@ export class HttpEngine implements EnginePort {
     return new URL(path, this.baseUrl.endsWith("/") ? this.baseUrl : `${this.baseUrl}/`).toString();
   }
 
-  async ensureRunning(): Promise<void> {
+  async ensureRunning(_size?: string): Promise<void> {
     let ok = false;
     try {
       ok = (await this.fetchImpl(this.url("healthz"))).ok;
@@ -29,13 +30,12 @@ export class HttpEngine implements EnginePort {
   }
 
   /**
-   * エンジンは常に動いているプロセス（ネイティブ版・開発用の共有のエンジン）なので、止めない。起動・停止は
-   * カタログの状態遷移だけになる（Workers版とネイティブ版で同じ遷移。実体のプロセスの起動・停止は計画1A-03の
-   * ステップ3）。
+   * エンジンは常に動いているプロセス（開発用の共有のエンジン・ENGINE_URL）なので、止めない。起動・停止は
+   * カタログの状態遷移だけになる（Workers版とネイティブ版で同じ遷移）。
    */
-  async stop(): Promise<void> {}
+  async stop(_size?: string): Promise<void> {}
 
-  execute(request: WarehouseRequest): Promise<Response> {
+  execute(_size: string, request: WarehouseRequest): Promise<Response> {
     return this.fetchImpl(this.url("v1/statements"), {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -44,7 +44,7 @@ export class HttpEngine implements EnginePort {
   }
 
   /** 送った文の中断（POST /v1/statements/{query_id}/cancel）。 */
-  async cancel(queryId: string): Promise<void> {
+  async cancel(_size: string, queryId: string): Promise<void> {
     const res = await this.fetchImpl(this.url(`v1/statements/${encodeURIComponent(queryId)}/cancel`), { method: "POST" });
     if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await res.text()}`);
   }

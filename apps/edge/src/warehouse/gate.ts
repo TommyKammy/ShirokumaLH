@@ -22,7 +22,16 @@
 //     起動し直す）。停止中なら、クエリの到着を知らせて自動起動する（`AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED）。
 //   - 最後の文が終わってから `AUTO_SUSPEND` 秒で自動停止する（タイマーはDOのalarm・Nodeの setTimeout）。
 //   - 制御プレーンの文（SHOW・USE・DESCRIBE など）はここを通らないので、ウェアハウスを起動しない。
-//   - サイズの変更は、ステップ3で新しいインスタンスへの切り替えを入れるまで、すぐに準備完了とする。
+//
+// サイズとサイズの変更（計画1A-03のステップ3。仕様書 §6.2）:
+//   - 実体はサイズごとに別（WorkersはサイズごとのContainerのDO、ネイティブ版はサイズごとのプロセス）。EnginePort は
+//     サイズを受け取る。文は門を通った時点のサイズに結び付け、そのサイズのインスタンスで最後まで実行する。
+//   - `RESIZING` では新しいサイズのインスタンスを起動し、新しい文をそちらへ送る（`resize_switched`）。前のサイズの
+//     インスタンスは、実行中の文が終わったら止める（`previous_stopped`）。その間は2つのインスタンスが同時に動くので、
+//     カタログがその時間を数えて `SHOW WAREHOUSES` に出す。
+//   - 費用の上限（Budget DO の同時に起動できる数）で2つ目を起動できなければ、前のサイズの文が終わるのを待ち（新しい文は
+//     待たせる）、止めてから新しいサイズを起動する（`resize_ready`）。
+//   - 新しいサイズを起動できなければ（費用の上限で許されないサイズなど）、`resize_failed` を知らせて元のサイズに戻る。
 //
 // (1) 同時実行・キュー・時間の上限・中断（計画1A-03のステップ2。仕様書 §5.3、§6.1、§6.3）:
 //   - 同時に実行する文の数は、ウェアハウスの `MAX_CONCURRENCY_LEVEL`（カタログから読み直すたびに合わせる）。
@@ -43,15 +52,34 @@ export interface AccountPort {
   warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo>;
 }
 
+/**
+ * ウェアハウスの実体（サイズごとのインスタンス）。`size` はウェアハウスのサイズの名前（`XSMALL` など）。
+ */
 export interface EnginePort {
-  /** Containerを動いている状態にする（起動を待つ）。動いていれば何もしない。 */
-  ensureRunning(): Promise<void>;
-  /** 実体を止める。止まっていれば何もしない。 */
-  stop(): Promise<void>;
-  /** 束縛した文を送る。呼んだ時点で送り始める（実行の開始）。 */
-  execute(request: WarehouseRequest): Promise<Response>;
+  /**
+   * そのサイズのインスタンスを動いている状態にする（起動を待つ）。動いていれば何もしない。費用の上限で、もう1つの
+   * インスタンスを起動できなければ InstanceLimit を投げる。
+   */
+  ensureRunning(size: string): Promise<void>;
+  /** そのサイズのインスタンスを止める。止まっていれば何もしない。 */
+  stop(size: string): Promise<void>;
+  /** 束縛した文を、そのサイズのインスタンスに送る。呼んだ時点で送り始める（実行の開始）。 */
+  execute(size: string, request: WarehouseRequest): Promise<Response>;
   /** 送った文（`request.query_id`）を中断する。文より先に着いても、後から着いた文を中断する。 */
-  cancel(queryId: string): Promise<void>;
+  cancel(size: string, queryId: string): Promise<void>;
+}
+
+/** 使えるウェアハウスのサイズ（crates/core の WarehouseSize::available）。実体が分からないときに、すべて止める。 */
+export const WAREHOUSE_SIZES = ["XSMALL", "SMALL", "MEDIUM"] as const;
+
+/**
+ * 費用の上限（同時に起動できるインスタンスの数）で、もう1つのインスタンスを起動できない。門の外へ出たら、これまでと
+ * 同じ WAREHOUSE_SUSPENDED として返る。
+ */
+export class InstanceLimit extends CoreFailure {
+  constructor(detail: string) {
+    super({ code: "WAREHOUSE_SUSPENDED", sqlstate: "57P03", status: 503, message: `the warehouse could not start: ${detail}` });
+  }
 }
 
 /** 自動停止のタイマー（DOのalarm、Nodeの setTimeout）。時刻はミリ秒。 */
@@ -106,8 +134,8 @@ export function timeoutTimer(fire: () => void, now: () => number = Date.now): Ga
   };
 }
 
-/** 起動・停止の判断のきっかけ。 */
-type Cause = "query" | "reconcile" | "alarm";
+/** 起動・停止の判断のきっかけ。`switch` は、待っていたサイズの切り替えを門が自分で進める。 */
+type Cause = "query" | "reconcile" | "alarm" | "switch";
 
 export type GateResult =
   | { kind: "engine"; response: Response; version: number }
@@ -126,11 +154,15 @@ interface Run {
   queuedSince?: number;
   /** 文が使うウェアハウスのオブジェクトID（エンジンに送ったとき。改名の後の中断に使う）。 */
   warehouseId?: string | undefined;
+  /** 文を送ったインスタンスのサイズ。 */
+  size?: string | undefined;
 }
 
 interface Waiting {
   session: string;
   sql: string;
+  /** 送るインスタンスのサイズ（門を通った時点のサイズ）。 */
+  size: string | undefined;
   /** 中断できる文（エンジンに送る文）。 */
   run: Run | undefined;
   /** トークンのスコープが許す能力（なければ制限しない）。 */
@@ -224,6 +256,60 @@ class Slots {
   }
 }
 
+/** 本文を読み終えた・取り消した・失敗したときに一度だけ `done` を呼ぶ応答にする。 */
+function untilBodyDone(response: Response, done: () => void): Response {
+  let finished = false;
+  const finish = () => {
+    if (!finished) {
+      finished = true;
+      done();
+    }
+  };
+  const body = response.body;
+  if (body === null) {
+    finish();
+    return response;
+  }
+  const reader = body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done: end, value } = await reader.read();
+        if (end) {
+          controller.close();
+          finish();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (e) {
+        finish();
+        controller.error(e);
+      }
+    },
+    async cancel(reason) {
+      finish();
+      await reader.cancel(reason);
+    },
+  });
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+/** キューで待てる時間の上限を超えた。 */
+function queueTimeout(): CoreFailure {
+  return edgeError(
+    "QUEUE_TIMEOUT",
+    "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.",
+  );
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -251,6 +337,21 @@ export class WarehouseGate {
   private arrivals = 0;
   /** SUSPENDING で止める前に流し切る、キューで待っていた文・処理の番号の上限（仕様書 §6.3）。 */
   private drainBefore = 0;
+  /** 新しい文を送るインスタンスのサイズ（`instance` が動いている間）。 */
+  private size: string | undefined;
+  /** サイズの変更の前のサイズで、まだ止めていないインスタンス（実行中の文が終わったら止める）。 */
+  private readonly previous = new Set<string>();
+  /**
+   * 門を作り直した後（動いているサイズが分からない）に起動したとき、ほかのサイズで残っているかもしれないインスタンス
+   * （ネイティブ版は門を捨ててもプロセスを残す。WorkersはDOが作り直される）。文を待たせずに、後で止める。
+   */
+  private readonly orphans = new Set<string>();
+  /** 前のサイズをすべて止めたが、まだ Account DO に知らせていない（同時に動いた時間の終わり）。 */
+  private overlapUnreported = false;
+  /** サイズごとの、門を通ってまだ終わっていない文・処理の数。 */
+  private readonly inflight = new Map<string, number>();
+  /** 費用の上限で2つ目を起動できず、前のサイズの文が終わるのを待っている。新しい文はこれを待つ。 */
+  private switchWait: { promise: Promise<void>; resolve: () => void } | undefined;
   /** 失敗した判断をもう一度行う時刻（retryAlarm）。自動停止の予定で消さない。 */
   private retryAt: number | null = null;
   /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
@@ -321,26 +422,25 @@ export class WarehouseGate {
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
     if (!this.limitKnown) await this.loadLimit();
     run.queuedSince = this.now();
-    await this.slots.acquire({
-      timeoutMs: this.queuedTimeoutMs(session),
-      timeoutError: () =>
-        edgeError(
-          "QUEUE_TIMEOUT",
-          "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.",
-        ),
-      signal: run.abort.signal,
-    });
+    const queuedMs = this.queuedTimeoutMs(session);
+    await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
     let released = false;
+    let size: string | undefined;
     const release = () => {
       if (!released) {
         released = true;
+        if (size !== undefined) this.leave(size);
         this.slots.release();
         this.finished();
       }
     };
     try {
       try {
-        await this.ensureStarted(ticket);
+        // サイズの切り替えを待つ間も、キューで待てる時間の上限と中断を守る。
+        size = await this.ensureStarted(ticket, {
+          ...(queuedMs > 0 ? { deadline: run.queuedSince + queuedMs } : {}),
+          signal: run.abort.signal,
+        });
       } catch (e) {
         // このウェアハウスがもうない（改名・削除）。手元の写しが改名の前のものだと、セッションの新しい名前に送り直せ
         // ないので、照合した版で確かめてから拒否する。
@@ -353,16 +453,24 @@ export class WarehouseGate {
         throw e;
       }
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
-      const admitted = await this.admit(session, sql, false, allowed, run);
+      const admitted = await this.admit(session, sql, false, allowed, run, size);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
         release();
         return admitted;
       }
       // エンジンは結果を作り終えてから応答する（crates/server の POST /v1/statements）ので、応答が来たら枠を返す。
+      // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
+      // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
+      const held = size;
+      size = undefined;
       release();
-      return { kind: "engine", response, version: admitted.version };
+      return {
+        kind: "engine",
+        response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
+        version: admitted.version,
+      };
     } catch (e) {
       release();
       throw e;
@@ -375,15 +483,15 @@ export class WarehouseGate {
    * そのウェアハウスの文、前の名前（改名の後）なら、この門が最後に知ったIDで判断する。
    */
   async abortAll(id?: string, current = true): Promise<void> {
-    const sent: string[] = [];
+    const sent: [string, string][] = [];
     for (const run of this.runs) {
       const owner = run.warehouseId ?? (current ? id : this.currentId);
       if (id !== undefined && owner !== id) continue;
       // キューと認可の確定を待つ文は、ここで QUERY_CANCELLED になる。エンジンに送った文は、エンジンが中断する。
       run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."));
-      if (run.sent) sent.push(run.id);
+      if (run.sent && run.size !== undefined) sent.push([run.size, run.id]);
     }
-    await Promise.all(sent.map((id) => this.engine.cancel(id)));
+    await Promise.all(sent.map(([size, id]) => this.engine.cancel(size, id)));
   }
 
   /** カタログの `MAX_CONCURRENCY_LEVEL` を読む（同時に着いた文は1回の問い合わせを待つ）。 */
@@ -425,29 +533,105 @@ export class WarehouseGate {
 
   /**
    * 実体を動かす（文の実行の前）。停止中なら自動起動する。`ticket` が SUSPEND の前からキューで待っていた文・処理なら、
-   * 止める前に流し切る（新しく着いたものとして扱わない）。
+   * 止める前に流し切る（新しく着いたものとして扱わない）。文を送るインスタンスのサイズを返す。そのサイズは、awaitの前に
+   * 使用中として数える（起動の確認を待つ間に切り替えが起きても、前のサイズを止めさせない）。呼んだ側は終わったら leave する。
    */
-  async ensureStarted(ticket?: number): Promise<void> {
-    const queuedBeforeSuspend = this.draining && ticket !== undefined && ticket <= this.drainBefore;
-    if (typeof this.instance === "string" && (!this.draining || queuedBeforeSuspend)) {
-      await this.engine.ensureRunning();
+  async ensureStarted(ticket?: number, wait: { deadline?: number; signal?: AbortSignal } = {}): Promise<string> {
+    for (;;) {
+      // 費用の上限でサイズの切り替えを待っている間は、新しい文を前のサイズに送らない。
+      if (this.switchWait !== undefined) {
+        await this.waitForSwitch(this.switchWait.promise, wait);
+        continue;
+      }
+      const queuedBeforeSuspend = this.draining && ticket !== undefined && ticket <= this.drainBefore;
+      const size = this.size;
+      if (typeof this.instance === "string" && size !== undefined && (!this.draining || queuedBeforeSuspend)) {
+        this.enter(size);
+        try {
+          await this.engine.ensureRunning(size);
+        } catch (e) {
+          this.leave(size);
+          throw e;
+        }
+        return size;
+      }
+      await this.lifecycle(() => this.sync("query"));
+      if (this.switchWait !== undefined) continue;
+      const started = this.size;
+      if (typeof this.instance === "string" && started !== undefined) {
+        this.enter(started);
+        return started;
+      }
+      throw edgeError("WAREHOUSE_SUSPENDED", `Warehouse '${this.warehouse}' is not running.`);
+    }
+  }
+
+  /**
+   * サイズの切り替えを待つ。キューで待てる時間の上限（`deadline`）を過ぎたら QUEUE_TIMEOUT、中断されたらその理由で
+   * 失敗する。setTimeout の上限より遠い期限は、上限で起きて呼んだ側がもう一度待つ。
+   */
+  private async waitForSwitch(done: Promise<void>, wait: { deadline?: number; signal?: AbortSignal }): Promise<void> {
+    const { deadline, signal } = wait;
+    if (signal?.aborted === true) throw signal.reason;
+    if (deadline !== undefined && this.now() >= deadline) throw queueTimeout();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        done,
+        new Promise<void>((resolve, reject) => {
+          if (deadline !== undefined) {
+            const left = deadline - this.now();
+            timer = setTimeout(() => (this.now() >= deadline ? reject(queueTimeout()) : resolve()), Math.min(MAX_TIMEOUT_MS, left));
+          }
+          if (signal !== undefined) {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener("abort", onAbort);
+          }
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** 文・処理がそのサイズのインスタンスを使い始めた。 */
+  private enter(size: string): void {
+    this.inflight.set(size, (this.inflight.get(size) ?? 0) + 1);
+  }
+
+  /** 文・処理が終わった。前のサイズのインスタンスが空いたら止め、切り替えを待っていたら進める。 */
+  private leave(size: string): void {
+    const n = (this.inflight.get(size) ?? 1) - 1;
+    if (n > 0) {
+      this.inflight.set(size, n);
       return;
     }
-    await this.lifecycle(() => this.sync("query"));
+    this.inflight.delete(size);
+    if (this.orphans.has(size)) {
+      void this.lifecycle(() => this.stopOrphans()).catch(() => this.retryAlarm());
+    } else if (this.previous.has(size)) {
+      void this.lifecycle(() => this.retireIdle()).catch(() => this.retryAlarm());
+    } else if (this.switchWait !== undefined && size === this.size) {
+      void this.lifecycle(() => this.sync("switch")).catch(() => this.retryAlarm());
+    }
   }
 
   /**
    * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う。文と同じく、終わるまで枠を
    * 持ち（その間は SUSPEND も自動停止も実体を止めない）、自動起動し、終わった時刻から自動停止を数える。
    */
-  async use<T>(f: () => Promise<T>): Promise<T> {
+  async use<T>(f: (size: string) => Promise<T>): Promise<T> {
     const ticket = ++this.arrivals;
     if (!this.limitKnown) await this.loadLimit();
     await this.slots.acquire();
+    let size: string | undefined;
     try {
-      await this.ensureStarted(ticket);
-      return await f();
+      size = await this.ensureStarted(ticket);
+      return await f(size);
     } finally {
+      if (size !== undefined) this.leave(size);
       this.slots.release();
       this.finished();
     }
@@ -526,6 +710,17 @@ export class WarehouseGate {
   }
 
   private async sync(cause: Cause): Promise<void> {
+    let waiting = false;
+    try {
+      waiting = await this.decide(cause);
+    } finally {
+      // 切り替えを待つ必要がなくなったら（切り替えた・止めた・失敗した）、待っていた文を進める。
+      if (!waiting) this.endSwitchWait();
+    }
+  }
+
+  /** 今の状態に実体を合わせる。費用の上限でサイズの切り替えを待つことにしたら `true`。 */
+  private async decide(cause: Cause): Promise<boolean> {
     let info = await this.ask(() => this.account.warehouse(this.warehouse));
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
       // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを
@@ -538,20 +733,29 @@ export class WarehouseGate {
       if (cause === "query") {
         throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.warehouse}' does not exist or not authorized.`);
       }
-      return;
+      return false;
     }
     this.autoSuspendSec = info.auto_suspend;
     this.currentId = info.id;
     this.setLimit(info.max_concurrency_level);
+    // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。
+    await this.stopOrphans();
+    await this.retireIdle();
+    // 自動停止をしない判断で返るときは、待っている切り替えをそのまま残す（切り替えたわけではない）。
+    const pending = this.switchWait !== undefined;
     if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
-      if (!this.statementsIdle() || info.auto_suspend === null) return;
-      const due = this.lastActivity + info.auto_suspend * this.secondMs;
-      // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
-      if (this.instance !== undefined && this.now() < due) {
-        this.scheduleAutoSuspend();
-        return;
+      let suspend = this.statementsIdle() && info.auto_suspend !== null;
+      if (suspend && info.auto_suspend !== null) {
+        const due = this.lastActivity + info.auto_suspend * this.secondMs;
+        // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
+        if (this.instance !== undefined && this.now() < due) {
+          this.scheduleAutoSuspend();
+          suspend = false;
+        }
       }
-      info = await this.report(info.id, "auto_suspend");
+      if (suspend) info = await this.report(info.id, "auto_suspend");
+      // RESIZING のままなら、切り替えの知らせ（失敗したもののやり直しを含む）を下の起動の判断で出す。
+      else if (info.state === "STARTED") return pending;
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
       info = await this.report(info.id, "query_arrived");
@@ -560,21 +764,39 @@ export class WarehouseGate {
       case "RESUMING":
       case "STARTED":
       case "RESIZING": {
+        const want = info.state === "RESIZING" ? (info.target_size ?? info.size) : info.size;
+        let started: "ok" | "wait";
         try {
-          await this.engine.ensureRunning();
+          started = await this.startSize(want);
         } catch (e) {
-          if (info.state === "RESUMING") await this.report(info.id, "start_failed").catch(() => undefined);
-          throw e;
+          if (info.state === "RESUMING") {
+            await this.report(info.id, "start_failed").catch(() => undefined);
+            throw e;
+          }
+          if (info.state !== "RESIZING") throw e;
+          // 新しいサイズを起動できない（費用の上限で許されないサイズなど）。カタログを元のサイズに戻し、判断し直して
+          // 元のサイズで動かす。変更の文（reconcile）には失敗を返し、文の実行の途中なら元のサイズで続ける。
+          console.warn(JSON.stringify({ event: "warehouse_resize_failed", warehouse: this.warehouse, size: want, error: String(e) }));
+          await this.report(info.id, `resize_failed:${want}`);
+          const waiting = await this.decide(cause === "reconcile" ? "switch" : cause);
+          if (cause === "reconcile") throw e;
+          return waiting;
         }
+        if (started === "wait") return true;
         if (info.state === "RESUMING") info = await this.report(info.id, "ready");
-        else if (info.state === "RESIZING") info = await this.report(info.id, "resize_ready");
+        else if (info.state === "RESIZING") {
+          // 前のサイズのインスタンスが残っていれば、2つが同時に動き始めた（カタログがその時間を数える）。
+          info = await this.report(info.id, `${this.previous.size > 0 ? "resize_switched" : "resize_ready"}:${want}`);
+        }
         // 止まっていた実体が動き始めたら、自動停止はここから数える（停止の前の最後の文からではない）。
         if (this.instance !== info.id) this.lastActivity = this.now();
         this.instance = info.id;
         this.draining = false;
         this.autoSuspendSec = info.auto_suspend;
+        await this.retireIdle();
+        if (this.orphans.size > 0) void this.lifecycle(() => this.stopOrphans()).catch(() => this.retryAlarm());
         if (this.statementsIdle()) this.scheduleAutoSuspend();
-        return;
+        return false;
       }
       case "SUSPENDING":
         if (!this.statementsIdle()) {
@@ -582,20 +804,108 @@ export class WarehouseGate {
           // かかわらず流し切る。これより後に着いたものは、新しいクエリの到着として扱う。
           if (!this.draining) this.drainBefore = this.arrivals;
           this.draining = true;
-          return;
+          return false;
         }
         await this.stopInstance();
         await this.report(info.id, "drained");
-        return;
+        return false;
       case "SUSPENDED":
         // 置き換えで停止中のウェアハウスになった場合など。実行中の文やエンジンを使う処理が終わってから止める。
         if (!this.statementsIdle()) {
           this.draining = true;
-          return;
+          return false;
         }
         await this.stopInstance();
-        return;
+        return false;
     }
+  }
+
+  /**
+   * `want` のサイズのインスタンスを動かし、新しい文の送り先にする。動いているインスタンスが別のサイズなら、新しいサイズを
+   * 起動して切り替え、前のサイズは `previous` に残す（実行中の文が終わったら止める）。費用の上限で2つ目を起動できず、
+   * 前のサイズで文が実行中なら `wait`（文が終わったら leave が呼び直す）。起動できなければエラーを投げる。
+   */
+  private async startSize(want: string): Promise<"ok" | "wait"> {
+    let current = typeof this.instance === "string" ? this.size : undefined;
+    const unknown = this.instance === undefined;
+    try {
+      await this.engine.ensureRunning(want);
+    } catch (e) {
+      if (!(e instanceof InstanceLimit)) throw e;
+      if (current !== undefined && current !== want) {
+        // 費用の上限で2つ目を起動できない。前のサイズの文が終わるのを待ち、止めてから起動する（重ならない）。
+        if ((this.inflight.get(current) ?? 0) > 0) {
+          this.switchWait ??= deferred();
+          return "wait";
+        }
+        this.instance = undefined;
+        this.size = undefined;
+        await this.engine.stop(current);
+        this.instance = null;
+        current = undefined;
+      } else if (this.instance === undefined) {
+        // DOが作り直された後で、別のサイズのインスタンスが残っているかもしれない（門を通った文はない）。止めてから起動する。
+        await Promise.all(WAREHOUSE_SIZES.filter((s) => s !== want).map((s) => this.engine.stop(s)));
+      } else {
+        throw e;
+      }
+      await this.engine.ensureRunning(want);
+    }
+    if (current !== undefined && current !== want) {
+      this.previous.add(current);
+      this.overlapUnreported = true;
+    }
+    if (unknown) {
+      // ほかのサイズが残っていれば止める（止まっていれば何もしない）。前の門が数えていた同時に動く時間も、ここで終える。
+      for (const s of WAREHOUSE_SIZES) if (s !== want) this.orphans.add(s);
+    }
+    this.orphans.delete(want);
+    this.previous.delete(want);
+    this.size = want;
+    return "ok";
+  }
+
+  /** 前のサイズのインスタンスで、文が終わったものを止める。すべて止めたら知らせる（同時に動く時間の終わり）。 */
+  private async retireIdle(): Promise<void> {
+    for (const size of [...this.previous]) {
+      if ((this.inflight.get(size) ?? 0) > 0) continue;
+      await this.engine.stop(size);
+      this.previous.delete(size);
+    }
+    if (this.previous.size > 0 || !this.overlapUnreported || this.currentId === undefined) return;
+    try {
+      await this.report(this.currentId, "previous_stopped");
+      this.overlapUnreported = false;
+    } catch (e) {
+      // 知らせられなければ、少し後にもう一度知らせる（遅れると、同時に動いた時間が少し長く数えられるだけ）。
+      console.warn(JSON.stringify({ event: "warehouse_previous_stopped_unreported", warehouse: this.warehouse, error: String(e) }));
+      this.retryAlarm();
+    }
+  }
+
+  /** 門を作り直した後に残っているかもしれない、ほかのサイズのインスタンスを止める。 */
+  private async stopOrphans(): Promise<void> {
+    if (this.orphans.size === 0) return;
+    for (const size of [...this.orphans]) {
+      if (size === this.size) {
+        this.orphans.delete(size);
+        continue;
+      }
+      // 門を通った文がまだ使っているサイズは止めない（止められなかった後の立て直しで、動いている実体を残っているものと
+      // 取り違えた場合など）。その文が終わったら leave が呼び直す。
+      if ((this.inflight.get(size) ?? 0) > 0) continue;
+      await this.engine.stop(size);
+      this.orphans.delete(size);
+    }
+    if (this.orphans.size > 0) return;
+    this.overlapUnreported = true;
+    await this.retireIdle();
+  }
+
+  private endSwitchWait(): void {
+    const w = this.switchWait;
+    this.switchWait = undefined;
+    w?.resolve();
   }
 
   private report(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
@@ -621,11 +931,21 @@ export class WarehouseGate {
   private async stopInstance(): Promise<void> {
     this.clearTimer();
     this.draining = false;
-    if (this.instance === null) return;
+    if (this.instance === null && this.previous.size === 0) return;
+    // 動いているサイズと前のサイズを止める。分からなければ（DOが作り直された後・止められなかった後）、すべてのサイズを。
+    const sizes =
+      this.instance === undefined || this.size === undefined
+        ? [...WAREHOUSE_SIZES]
+        : [...new Set([this.size, ...this.previous, ...this.orphans])];
     // 止め終わる前に来た文は、起動・停止の順番を待つ（動いていると思って送らない）。止められなければ「分からない」の
     // まま残し、次の判断で止め直す（止まったと記録しない）。
     this.instance = undefined;
-    await this.engine.stop();
+    this.size = undefined;
+    await Promise.all(sizes.map((s) => this.engine.stop(s)));
+    this.previous.clear();
+    this.orphans.clear();
+    // 止めた後の停止の知らせ（drained）で、カタログが同時に動いた時間を数え終える。
+    this.overlapUnreported = false;
     this.instance = null;
   }
 
@@ -662,9 +982,10 @@ export class WarehouseGate {
     probe: boolean,
     allowed: Capability[] | undefined,
     run?: Run,
+    size?: string,
   ): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, allowed, run, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, run, size, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -722,9 +1043,13 @@ export class WarehouseGate {
     if (w.probe) return { kind: "probe", version };
     // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
     if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
+    // 門を通った時点のサイズのインスタンスに送る（サイズの変更の後も、前のサイズで最後まで実行する）。
+    const size = w.size;
+    if (size === undefined) throw edgeError("INTERNAL_ERROR", "the statement has no instance to run on");
     if (w.run !== undefined) {
       w.run.sent = true;
       w.run.warehouseId = this.currentId;
+      w.run.size = size;
     }
     // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り
     // （実行の時間の上限には数えない）。
@@ -738,7 +1063,7 @@ export class WarehouseGate {
             timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
             queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
           };
-    return { kind: "started", response: this.engine.execute(request), version };
+    return { kind: "started", response: this.engine.execute(size, request), version };
   }
 
   /** 写しをAccount DOの今の版まで進める。 */
@@ -787,7 +1112,18 @@ export class WarehouseGate {
 
   /** 実行中・キューで待っている・判定中の文も、起動・停止の処理や自動停止の予定もない（捨ててよい）。 */
   isIdle(): boolean {
-    return this.statementsIdle() && this.lifeBusy === 0 && !this.timerArmed && !this.draining;
+    return (
+      this.statementsIdle() &&
+      this.lifeBusy === 0 &&
+      !this.timerArmed &&
+      !this.draining &&
+      this.previous.size === 0 &&
+      this.orphans.size === 0 &&
+      // 応答の本文を送っている文も、そのインスタンスを使っている（捨てた門の後の門が止めてしまわないように）。
+      this.inflight.size === 0 &&
+      !this.overlapUnreported &&
+      this.switchWait === undefined
+    );
   }
 
   /** 写しの版（テスト・測定用）。 */

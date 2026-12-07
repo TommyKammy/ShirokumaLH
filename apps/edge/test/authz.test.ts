@@ -367,7 +367,10 @@ describe("門の状態", () => {
     // 自動停止の時刻が来て止めたら、捨ててよい。
     const h2 = new Harness({ gate: { maxConcurrent: 1, autoSuspendUnitMs: 1 } });
     const s2 = await standardSetup(h2);
-    expect((await h2.sql(s2.alice, SELECT)).status).toBe(200);
+    const res = await h2.sql(s2.alice, SELECT);
+    expect(res.status).toBe(200);
+    // 応答の本文を読み終えるまでは、文がインスタンスを使っている。
+    await res.arrayBuffer();
     await until(() => h2.engine("WH").stops === 1);
     await until(() => h2.gate("WH").isIdle());
   });
