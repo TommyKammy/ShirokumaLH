@@ -305,6 +305,11 @@ export class AccountService {
     return this.state().call({ op: "warehouse", name });
   }
 
+  /** 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門と自動停止のタイマーを作り直す）。 */
+  activeWarehouses(): string[] {
+    return this.state().call({ op: "active_warehouses" }).names;
+  }
+
   /**
    * ウェアハウスのDOが知らせる実体の出来事を記録し、記録の後の状態を返す。停止中のクエリの到着で
    * `AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED。

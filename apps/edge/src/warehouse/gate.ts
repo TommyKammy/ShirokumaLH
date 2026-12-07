@@ -168,6 +168,7 @@ export class WarehouseGate {
   private life: Promise<unknown> = Promise.resolve();
   private lifeBusy = 0;
   private timerArmed = false;
+  private disposed = false;
   private readonly timer: GateTimer;
 
   constructor(
@@ -260,9 +261,15 @@ export class WarehouseGate {
     }
   }
 
-  /** カタログの状態を読み直して、実体を合わせる（作成・変更・改名・削除の文の後に Account DO が呼ぶ）。 */
+  /**
+   * カタログの状態を読み直して、実体を合わせる（作成・変更・改名・削除の文の後に Account DO が呼ぶ）。失敗したら
+   * （止められなかった、Account DO が答えなかった）、少し後にもう一度判断する（SUSPENDING のまま残さない）。
+   */
   reconcile(): Promise<void> {
-    return this.lifecycle(() => this.sync("reconcile"));
+    return this.lifecycle(() => this.sync("reconcile")).catch((e: unknown) => {
+      this.retryAlarm();
+      throw e;
+    });
   }
 
   /** 自動停止のタイマー。 */
@@ -296,6 +303,7 @@ export class WarehouseGate {
   }
 
   private scheduleAutoSuspend(): void {
+    if (this.disposed) return;
     if (typeof this.instance !== "string" || this.autoSuspendSec === null) {
       this.clearTimer();
       return;
@@ -306,6 +314,7 @@ export class WarehouseGate {
 
   /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
   private retryAlarm(): void {
+    if (this.disposed) return;
     this.timer.set(this.now() + ALARM_RETRY_SECONDS * (this.options.autoSuspendUnitMs ?? 1000));
     this.timerArmed = true;
   }
@@ -539,6 +548,12 @@ export class WarehouseGate {
   private reset(): void {
     this.replica = undefined;
     this.version = 0;
+  }
+
+  /** 門を捨てる（プロセスの終了）。自動停止のタイマーを止め、もう予定しない。 */
+  dispose(): void {
+    this.disposed = true;
+    this.clearTimer();
   }
 
   /** 実行中・キューで待っている・判定中の文も、起動・停止の処理や自動停止の予定もない（捨ててよい）。 */

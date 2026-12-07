@@ -940,6 +940,20 @@ impl Account {
         self.warehouse_state(id)
     }
 
+    /// 停止中でないウェアハウスの名前（ネイティブ版のエッジが再起動の後に、門と自動停止のタイマーを作り直す）。
+    pub fn active_warehouses(&self) -> Result<Vec<String>> {
+        let catalog = self.catalog()?;
+        Ok(catalog
+            .objects()
+            .filter(|o| o.kind == ObjectKind::Warehouse && catalog.is_live(o.id))
+            .filter(|o| {
+                matches!(&o.detail, shirokuma_core::catalog::Detail::Warehouse(w)
+                    if w.state != shirokuma_core::warehouse::WarehouseState::Suspended)
+            })
+            .map(|o| o.name.as_str().to_string())
+            .collect())
+    }
+
     pub fn usable_warehouse(&self, session: &str) -> Result<String> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;

@@ -141,6 +141,13 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     }
     return g;
   }
+  // 再起動の後: 記録から戻した状態で動いている（停止中でない）ウェアハウスの門を作り直し、実体を合わせて自動停止の
+  // タイマーを入れ直す（setTimeout はプロセスとともに消える。Workers版はDOのalarmが残る）。自動停止は再起動の時刻から数える。
+  for (const name of account.activeWarehouses()) {
+    void gate(name)
+      .reconcile()
+      .catch((e: unknown) => console.warn(JSON.stringify({ event: "warehouse_recover_failed", warehouse: name, error: String(e) })));
+  }
   const auth = createAuth({
     database: authDb,
     baseURL: config.publicUrl,
@@ -201,6 +208,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     /** 持っている門の数（テスト用）。 */
     gateCount: () => gates.size,
     close() {
+      for (const g of gates.values()) g.dispose();
       accountDb.close();
       authDb.close();
     },

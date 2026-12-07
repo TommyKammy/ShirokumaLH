@@ -1,17 +1,20 @@
 // ネイティブ版のエッジ（計画09）。記録と認証はSQLiteのファイルに残り、プロセスを作り直しても同じ状態に戻る。
 import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createNodeEdge } from "../src/node/runtime";
 
-function edge(dataDir: string) {
+function edge(dataDir: string, extra: { engineUrl?: string; secondMs?: number } = {}) {
   return createNodeEdge({
+    ...(extra.secondMs === undefined ? {} : { gate: { autoSuspendUnitMs: extra.secondMs } }),
     dataDir,
     coreWasmPath: new URL("../wasm/core.wasm", import.meta.url).pathname,
     authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
     // 制御プレーンの文だけを流すので、エンジンには届かない。
-    engineUrl: "http://127.0.0.1:9",
+    engineUrl: extra.engineUrl ?? "http://127.0.0.1:9",
     publicUrl: "http://localhost:8798",
     secret: "node-test-secret-node-test-secret-0123",
     allowSignUp: true,
@@ -53,6 +56,39 @@ describe("ネイティブ版のエッジ", () => {
     const res = await json(b.app, "/v1/sql", { sql: "SELECT 1" }, { authorization: `Bearer ${admin}` });
     expect(res.body.code).toBe("WAREHOUSE_SUSPENDED");
     b.close();
+  });
+});
+
+describe("ネイティブ版のウェアハウスの再起動", () => {
+  it("再起動の後も、動いていたウェアハウスは自動停止する（計画1A-03）", async () => {
+    const server = createServer((_, res) => res.writeHead(200).end("ok"));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const engineUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const dir = mkdtempSync(join(tmpdir(), "shirokuma-edge-"));
+      const a = edge(dir, { engineUrl });
+      const admin = (await json(a.app, "/v1/sessions", { user: "ADMIN" })).body.token as string;
+      const sql = async (e: ReturnType<typeof edge>, q: string) => json(e.app, "/v1/sql", { sql: q }, { authorization: `Bearer ${admin}` });
+      expect((await sql(a, "USE ROLE ACCOUNTADMIN")).status).toBe(200);
+      expect((await sql(a, "CREATE WAREHOUSE w AUTO_SUSPEND = 60")).status).toBe(200);
+      const state = async (e: ReturnType<typeof edge>) => {
+        const r = await sql(e, "SHOW WAREHOUSES LIKE 'W'");
+        const i = (r.body.columns as { name: string }[]).findIndex((c) => c.name === "state");
+        return (r.body.rows as unknown[][])[0]?.[i];
+      };
+      expect(await state(a)).toBe("STARTED");
+      a.close();
+      // 再起動（AUTO_SUSPEND の1秒を1ミリ秒に縮める）。記録から STARTED に戻り、タイマーを入れ直して止める。
+      const b = edge(dir, { engineUrl, secondMs: 1 });
+      const until = Date.now() + 2_000;
+      while ((await state(b)) !== "SUSPENDED") {
+        if (Date.now() > until) throw new Error("the warehouse did not auto-suspend after the restart");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      b.close();
+    } finally {
+      server.close();
+    }
   });
 });
 

@@ -185,6 +185,7 @@ export type CoreRequest =
   | { op: "classify"; sql: string }
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; name: string }
+  | { op: "active_warehouses" }
   | { op: "session_owner"; session: string; issuer: string; subject: string };
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
@@ -203,6 +204,8 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
               ? { warehouse: string }
               : R extends { op: "warehouse" }
                 ? WarehouseInfo | null
+                : R extends { op: "active_warehouses" }
+                  ? { names: string[] }
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
                 : never;

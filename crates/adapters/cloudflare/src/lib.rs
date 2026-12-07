@@ -14,6 +14,7 @@
 //! | `session_owner` | セッションの持ち主が今も外部ID `(issuer, subject)` の利用者か |
 //! | `usable_warehouse` | セッションのウェアハウスを使えるなら、その名前 |
 //! | `warehouse` | 名前のウェアハウスの状態と属性（なければ `null`。ウェアハウスのDOが実体を合わせるのに使う） |
+//! | `active_warehouses` | 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門を作り直す） |
 //! | `classify` | 状態なしで、パースと振り分け先だけ（エッジの早期の振り分けと拒否） |
 
 pub mod account;
@@ -57,6 +58,7 @@ pub enum Request {
     Warehouse {
         name: String,
     },
+    ActiveWarehouses,
     SessionOwner {
         session: String,
         issuer: String,
@@ -103,6 +105,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .usable_warehouse(&session)
             .map(|w| json!({ "warehouse": w })),
         Request::Warehouse { name } => account.warehouse_info(&name),
+        Request::ActiveWarehouses => account
+            .active_warehouses()
+            .map(|names| json!({ "names": names })),
         Request::Classify { sql } => {
             shirokuma_sql::parse(&sql).map(|a| json!({ "route": a.route }))
         }

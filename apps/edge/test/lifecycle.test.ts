@@ -245,6 +245,17 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(await state(h, admin, "WH")).toBe("SUSPENDED");
   });
 
+  it("SUSPEND で止められなくても、少し後にもう一度止める", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 0");
+    h.engine("WH").failStop = new Error("destroy failed");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    h.engine("WH").failStop = undefined;
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+  });
+
   it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {
     const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
     await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
