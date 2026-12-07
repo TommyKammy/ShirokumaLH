@@ -122,6 +122,8 @@ interface Run {
   abort: AbortController;
   /** エンジンに送った。 */
   sent: boolean;
+  /** エンジンの待ち行列で待てる時間（ミリ秒。0は無制限）。 */
+  queueTimeoutMs?: number;
 }
 
 interface Waiting {
@@ -185,7 +187,16 @@ class Slots {
       };
       const onAbort = () => drop(signal?.reason);
       this.waiters.push(grant);
-      if (timeoutMs > 0) timer = setTimeout(() => drop(timeoutError?.() ?? new Error("queue timeout")), timeoutMs);
+      if (timeoutMs > 0) {
+        // setTimeout は2^31-1ミリ秒（約24.8日）より長い時間を1ミリ秒にしてしまう。上限ごとに起きて、期限を確かめる。
+        const deadline = Date.now() + timeoutMs;
+        const arm = () => {
+          const left = deadline - Date.now();
+          if (left <= 0) drop(timeoutError?.() ?? new Error("queue timeout"));
+          else timer = setTimeout(arm, Math.min(MAX_TIMEOUT_MS, left));
+        };
+        arm();
+      }
       signal?.addEventListener("abort", onAbort);
     });
   }
@@ -242,6 +253,9 @@ export class WarehouseGate {
   private retryAt: number | null = null;
   /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
   private readonly runs = new Set<Run>();
+  /** カタログの `MAX_CONCURRENCY_LEVEL` を読んだ（読むまでは枠を渡さない）。 */
+  private limitKnown = false;
+  private limitLoading: Promise<void> | undefined;
   private autoSuspendSec: number | null = null;
   private lastActivity: number;
   private life: Promise<unknown> = Promise.resolve();
@@ -300,8 +314,12 @@ export class WarehouseGate {
       const pre = await this.admit(session, sql, true, allowed);
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
     }
+    // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
+    if (!this.limitKnown) await this.loadLimit();
+    const queuedSince = this.now();
+    const queuedTimeoutMs = this.queuedTimeoutMs(session);
     await this.slots.acquire({
-      timeoutMs: this.queuedTimeoutMs(session),
+      timeoutMs: queuedTimeoutMs,
       timeoutError: () =>
         edgeError(
           "QUEUE_TIMEOUT",
@@ -332,6 +350,8 @@ export class WarehouseGate {
         throw e;
       }
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
+      // エンジンの待ち行列で待つ時間には、門のキューで使った残りを渡す（実行の時間の上限には数えない）。
+      run.queueTimeoutMs = queuedTimeoutMs > 0 ? Math.max(1, queuedTimeoutMs - (this.now() - queuedSince)) : 0;
       const admitted = await this.admit(session, sql, false, allowed, run);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
@@ -357,6 +377,23 @@ export class WarehouseGate {
       if (run.sent) sent.push(run.id);
     }
     await Promise.all(sent.map((id) => this.engine.cancel(id)));
+  }
+
+  /** カタログの `MAX_CONCURRENCY_LEVEL` を読む（同時に着いた文は1回の問い合わせを待つ）。 */
+  private loadLimit(): Promise<void> {
+    this.limitLoading ??= this.ask(() => this.account.warehouse(this.warehouse))
+      .then((info) => {
+        if (info !== null) this.setLimit(info.max_concurrency_level);
+      })
+      .finally(() => {
+        this.limitLoading = undefined;
+      });
+    return this.limitLoading;
+  }
+
+  private setLimit(max: number): void {
+    this.slots.setMax(max);
+    this.limitKnown = true;
   }
 
   /** ウェアハウスの時間のパラメータの1秒の長さ（ミリ秒）。 */
@@ -395,6 +432,7 @@ export class WarehouseGate {
    */
   async use<T>(f: () => Promise<T>): Promise<T> {
     const ticket = ++this.arrivals;
+    if (!this.limitKnown) await this.loadLimit();
     await this.slots.acquire();
     try {
       await this.ensureStarted(ticket);
@@ -493,7 +531,7 @@ export class WarehouseGate {
       return;
     }
     this.autoSuspendSec = info.auto_suspend;
-    this.slots.setMax(info.max_concurrency_level);
+    this.setLimit(info.max_concurrency_level);
     if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
       if (!this.statementsIdle() || info.auto_suspend === null) return;
       const due = this.lastActivity + info.auto_suspend * this.secondMs;
@@ -677,7 +715,12 @@ export class WarehouseGate {
     const request =
       w.run === undefined
         ? bound.request
-        : { ...bound.request, query_id: w.run.id, timeout_ms: info.statement_timeout_in_seconds * this.secondMs };
+        : {
+            ...bound.request,
+            query_id: w.run.id,
+            timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
+            queue_timeout_ms: w.run.queueTimeoutMs ?? 0,
+          };
     return { kind: "started", response: this.engine.execute(request), version };
   }
 

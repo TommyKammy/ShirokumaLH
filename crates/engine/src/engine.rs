@@ -411,6 +411,7 @@ impl Engine {
     ) -> Result<Prepared> {
         // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
         let _ticket = crate::runtime::admit().await;
+        crate::cancel::admitted();
         let stmt = parse_one(sql)?;
         let target_name = write_target(&stmt)?;
         let mut tables = Vec::with_capacity(scope.bindings.len());

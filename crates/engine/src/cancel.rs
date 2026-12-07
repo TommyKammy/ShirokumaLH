@@ -18,18 +18,31 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::StreamExt;
 
-/// 1つの文の中断の印。
+/// 1つの文の中断の印と、エンジンの待ち行列を出たことの知らせ。
 #[derive(Debug, Default)]
-pub struct Cancel(AtomicBool);
+pub struct Cancel {
+    cancelled: AtomicBool,
+    admitted: tokio::sync::Notify,
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed)
     }
+
+    /// 文がエンジンの待ち行列（[`crate::runtime::admit`]）を出るまで待つ。待つのは1か所だけ（サーバーの時間の上限）。
+    pub async fn admitted(&self) {
+        self.admitted.notified().await;
+    }
+}
+
+/// [`scope`] の中の文が、エンジンの待ち行列を出た（実行の時間の上限は、ここから数える）。
+pub fn admitted() {
+    let _ = CURRENT.try_with(|c| c.admitted.notify_one());
 }
 
 tokio::task_local! {

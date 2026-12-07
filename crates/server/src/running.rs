@@ -9,6 +9,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use shirokuma_core::ErrorCode;
+use shirokuma_engine::EngineError;
+use shirokuma_engine::cancel::Cancel;
 use tokio::sync::oneshot;
 
 /// 覚えておく、中断したIDの数。
@@ -25,6 +31,35 @@ pub fn statements() -> &'static tokio::runtime::Runtime {
             .build()
             .unwrap_or_else(|e| panic!("cannot start the statement runtime: {e}"))
     })
+}
+
+/// 文の時間の上限。エンジンの待ち行列で待つ間はキューの上限（`queue_ms`。QUEUE_TIMEOUT）で、出てから実行の上限
+/// （`run_ms`。STATEMENT_TIMEOUT）で数える（待ち行列で待った時間を実行の時間に数えない）。0か `None` は無制限。
+/// 上限に達したら、そのエラーを返す（達しなければ終わらない）。
+pub async fn limits(stop: Arc<Cancel>, queue_ms: Option<u64>, run_ms: Option<u64>) -> EngineError {
+    let admitted = stop.admitted();
+    match queue_ms {
+        Some(ms) if ms > 0 => {
+            if tokio::time::timeout(Duration::from_millis(ms), admitted)
+                .await
+                .is_err()
+            {
+                return EngineError::new(
+                    ErrorCode::QueueTimeout,
+                    "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.".to_string(),
+                );
+            }
+        }
+        _ => admitted.await,
+    }
+    match run_ms {
+        Some(ms) if ms > 0 => tokio::time::sleep(Duration::from_millis(ms)).await,
+        _ => std::future::pending().await,
+    }
+    EngineError::new(
+        ErrorCode::StatementTimeout,
+        "The statement reached STATEMENT_TIMEOUT_IN_SECONDS and was cancelled.".to_string(),
+    )
 }
 
 #[derive(Default)]
@@ -100,6 +135,26 @@ mod tests {
         let _rx = r.register("c").unwrap();
         r.finish("c");
         assert!(!r.cancel("c"));
+    }
+
+    #[tokio::test]
+    async fn the_queue_limit_applies_until_admission_and_the_run_limit_after() {
+        // 待ち行列を出なければ QUEUE_TIMEOUT。
+        let stop = Arc::new(Cancel::default());
+        let e = limits(Arc::clone(&stop), Some(20), Some(10)).await;
+        assert_eq!(e.code, ErrorCode::QueueTimeout);
+        // 出た後は、出た時点から実行の上限を数える（待ち行列の時間は数えない）。
+        let stop = Arc::new(Cancel::default());
+        let started = std::time::Instant::now();
+        let waiting = tokio::spawn(limits(Arc::clone(&stop), Some(1_000), Some(30)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shirokuma_engine::cancel::scope(Arc::clone(&stop), async {
+            shirokuma_engine::cancel::admitted();
+        })
+        .await;
+        let e = waiting.await.unwrap();
+        assert_eq!(e.code, ErrorCode::StatementTimeout);
+        assert!(started.elapsed() >= Duration::from_millis(80));
     }
 
     #[test]

@@ -319,6 +319,46 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     for (const r of runs) expect((await r).status).toBe(200);
   });
 
+  it("作り直した門も、カタログの MAX_CONCURRENCY_LEVEL を読んでから枠を渡す", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1");
+    // DOの追い出し・Nodeの門の捨て直しの後（初めの上限は8）。
+    h.gates.delete("WH");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const runs = [h.sql(admin, SELECT), h.sql(admin, SELECT)];
+    await eventually(() => engine.received.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.received.length).toBe(1);
+    hold.resolve();
+    for (const r of runs) expect((await r).status).toBe(200);
+  });
+
+  it("setTimeout の上限より長いキューの上限でも、すぐには QUEUE_TIMEOUT にしない", async () => {
+    const { h, admin } = await setup();
+    await h.all(
+      admin,
+      `CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1;
+       ALTER WAREHOUSE wh SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 2592000`,
+    );
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    const queued = h.sql(admin, SELECT);
+    let settled = false;
+    void queued.then(() => {
+      settled = true;
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+    hold.resolve();
+    expect((await first).status).toBe(200);
+    expect((await queued).status).toBe(200);
+  });
+
   it("キューで STATEMENT_QUEUED_TIMEOUT_IN_SECONDS を超えて待った文は QUEUE_TIMEOUT", async () => {
     const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
     await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1");
@@ -348,6 +388,7 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     // セッションとウェアハウスの小さい方（仕様書 §5.2）。1秒は1ミリ秒に縮めてある。
     expect(engine.received[0]?.timeout_ms).toBe(20);
     expect(engine.received[0]?.query_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(engine.received[0]?.queue_timeout_ms).toBe(0);
     engine.execHold = new Promise(() => {});
     expect(await errorCode(await h.sql(admin, SELECT))).toBe("STATEMENT_TIMEOUT");
     await h.ok(admin, "ALTER SESSION UNSET STATEMENT_TIMEOUT_IN_SECONDS");

@@ -133,9 +133,12 @@ struct ExecuteStatement {
     /// 中断に使う問い合わせID（ウェアハウスのDOが付ける）。
     #[serde(default)]
     query_id: Option<String>,
-    /// 実行の時間の上限（ミリ秒。`STATEMENT_TIMEOUT_IN_SECONDS`。0か省略で無制限）。
+    /// 実行の時間の上限（ミリ秒。`STATEMENT_TIMEOUT_IN_SECONDS`。0か省略で無制限）。エンジンの待ち行列を出てから数える。
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// エンジンの待ち行列で待てる時間（ミリ秒。`STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` の残り。0か省略で無制限）。
+    #[serde(default)]
+    queue_timeout_ms: Option<u64>,
 }
 
 /// サーバーの状態。
@@ -358,12 +361,9 @@ async fn execute(
         stop.cancel();
         abort.abort();
     };
-    let timeout = async {
-        match req.timeout_ms {
-            Some(ms) if ms > 0 => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
-            _ => std::future::pending().await,
-        }
-    };
+    // 時間の上限。エンジンの待ち行列で待つ間はキューの上限（QUEUE_TIMEOUT）で、出てから実行の上限
+    // （STATEMENT_TIMEOUT）で数える（待ち行列で待った時間を実行の時間に数えない）。
+    let limits = running::limits(Arc::clone(&stop), req.queue_timeout_ms, req.timeout_ms);
     let cancelled_by_request = async {
         match cancel {
             Some(rx) => {
@@ -374,12 +374,9 @@ async fn execute(
     };
     let prepared = tokio::select! {
         r = task => r.map_err(|e| EngineError::new(ErrorCode::InternalError, format!("the statement task failed: {e}")))??,
-        () = timeout => {
+        e = limits => {
             halt();
-            return Err(ApiError(EngineError::new(
-                ErrorCode::StatementTimeout,
-                "The statement reached STATEMENT_TIMEOUT_IN_SECONDS and was cancelled.".to_string(),
-            )));
+            return Err(ApiError(e));
         }
         () = cancelled_by_request => {
             halt();

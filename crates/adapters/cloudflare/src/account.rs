@@ -686,8 +686,23 @@ impl Account {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
                         if let Some(name) = aborted_warehouse(cmd) {
-                            // 中断するウェアハウスのDO（名前で引く）。
-                            reply["abort"] = json!([name]);
+                            // 中断するウェアハウスのDO（名前で引く）。`IF EXISTS` で見えない・ないウェアハウスの
+                            // 文は何もしないで成功するので、OPERATE を確かめ直し、通ったときだけ中断する（見えない
+                            // ウェアハウスの文を、名前を知るだけで中断させない）。
+                            let p = catalog.principal(state);
+                            let authorized = shirokuma_sql::names::ident(&name).is_ok_and(|n| {
+                                catalog
+                                    .authorize_warehouse(
+                                        &p,
+                                        &n,
+                                        shirokuma_core::privilege::Privilege::Operate,
+                                    )
+                                    .is_ok()
+                            });
+                            if authorized {
+                                let id = shirokuma_sql::names::ident(&name)?;
+                                reply["abort"] = json!([id.as_str()]);
+                            }
                         }
                         let (gates, resume) = warehouse_gates(cmd);
                         if !gates.is_empty() {

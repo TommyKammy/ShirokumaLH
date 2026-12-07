@@ -180,8 +180,10 @@ export interface WarehouseRequest {
   child_id: number;
   /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
   query_id?: string;
-  /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。 */
+  /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。エンジンの待ち行列を出てから数える。 */
   timeout_ms?: number;
+  /** エンジンの待ち行列で待てる時間（ミリ秒。門のキューで使った残りの `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`。0は無制限）。 */
+  queue_timeout_ms?: number;
 }
 
 export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet };

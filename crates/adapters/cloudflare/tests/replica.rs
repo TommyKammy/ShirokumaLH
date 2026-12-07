@@ -1071,3 +1071,29 @@ fn session_info_carries_the_effective_timeouts() {
     assert_eq!(info["statement_timeout_in_seconds"], json!(30));
     assert_eq!(info["statement_queued_timeout_in_seconds"], json!(5));
 }
+
+#[test]
+fn abort_if_exists_on_an_invisible_warehouse_aborts_nothing() {
+    let mut p = setup();
+    p.all("admin", "CREATE WAREHOUSE hidden");
+    p.open("alice", "ALICE");
+    let r = p
+        .sql(
+            "alice",
+            "ALTER WAREHOUSE IF EXISTS hidden ABORT ALL QUERIES",
+        )
+        .unwrap();
+    assert_eq!(r.get("abort"), None);
+    assert_eq!(
+        p.sql("alice", "ALTER WAREHOUSE hidden ABORT ALL QUERIES")
+            .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let r = p
+        .sql(
+            "admin",
+            "ALTER WAREHOUSE IF EXISTS hidden ABORT ALL QUERIES",
+        )
+        .unwrap();
+    assert_eq!(r["abort"], json!(["HIDDEN"]));
+}
