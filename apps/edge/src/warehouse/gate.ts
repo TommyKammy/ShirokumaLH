@@ -854,8 +854,10 @@ export class WarehouseGate {
           this.exhausted = true;
           // 断る前に、止める途中の実体を止める（実行中の文があれば、終わってから finished が止める）。停止中でも、
           // 門が作り直された後は残っているかもしれない実体を止める。
-          if (info.state === "SUSPENDED" && this.instance === undefined && this.statementsIdle()) {
-            await this.stopInstance();
+          if (info.state === "SUSPENDED" && this.instance === undefined) {
+            // 文の枠を持っていれば、それを返してから止める（finished が判断し直し、停止中のウェアハウスの実体を止める）。
+            if (this.statementsIdle()) await this.stopInstance();
+            else this.draining = true;
           } else if (info.state === "SUSPENDING") {
             if (this.statementsIdle()) {
               await this.stopInstance();

@@ -242,6 +242,25 @@ describe("1日の実行時間", () => {
     await eventually(() => !engine.running);
   });
 
+  it("起動に失敗して止め損ねた（SUSPENDED の）まま門が作り直され、使い切っていたら、枠を返してから実体を止める", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "USE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    // 起動に失敗し、止めることにも失敗した（Containerは動き続けている）。
+    engine.failStart = new Error("container failed to start");
+    engine.failStop = new Error("destroy failed");
+    expect((await h.sql(admin, SELECT)).status).not.toBe(200);
+    engine.runningSizes.add("XSMALL");
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    engine.failStart = undefined;
+    engine.failStop = undefined;
+    await new Promise((r) => setTimeout(r, 1_100));
+    // 文の枠を持ったまま判断する経路（エンジンを文ではない処理に使う）。
+    await expect(h.gate("WH").use(async () => undefined)).rejects.toThrow();
+    await eventually(() => !engine.running);
+  });
+
   it("起動した後 ready を知らせられず（RESUMING のまま）門が作り直され、使い切っていたら実体を止める", async () => {
     const { h, admin } = await setup({ daily_run_seconds: 1 });
     await h.ok(admin, "USE WAREHOUSE wh");
