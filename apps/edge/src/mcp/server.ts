@@ -116,11 +116,15 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state.",
       inputSchema: z.object({
         sql: z.string().min(1).max(100_000),
-        warehouse: z.string().min(1).max(255).optional(),
+        warehouse_id: z
+          .string()
+          .regex(/^[0-9a-f]{32}$/)
+          .optional()
+          .describe("The warehouse_id from a previous result (optional; the session's warehouse is used otherwise)."),
         operation_id: z.string().uuid().optional(),
       }),
     },
-    async ({ sql, warehouse, operation_id }) => {
+    async ({ sql, warehouse_id, operation_id }) => {
       try {
         const caller = callerOf(authInfo);
         const { key, login } = await openFor(d, caller);
@@ -129,7 +133,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         }
         const res = await runStatement(d, key, sql, {
           allowed: caller.allowed,
-          ...(warehouse === undefined ? {} : { warehouse }),
+          ...(warehouse_id === undefined ? {} : { warehouseId: warehouse_id }),
           ...(operation_id === undefined ? {} : { operationId: operation_id }),
         });
         const result = await decodeResult(res);

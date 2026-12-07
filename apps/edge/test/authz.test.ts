@@ -220,7 +220,7 @@ describe("権限の一貫性（計画07）", () => {
     const { admin, alice } = await standardSetup(h);
     await h.ok(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
     await h.ok(alice, "CREATE TABLE sales.raw.mine (x INT)");
-    expect(h.createdOn.at(-1)).toBe("WH");
+    expect(h.createdOn.at(-1)).toBe(h.id("WH"));
     await h.ok(admin, "REVOKE USAGE ON WAREHOUSE wh FROM ROLE analyst");
     const n = h.created.length;
     const res = await h.sql(alice, "CREATE TABLE sales.raw.denied (x INT)");
@@ -248,11 +248,11 @@ describe("権限の一貫性（計画07）", () => {
       h.app.request("/v1/dev/authz-probe", {
         method: "POST",
         headers: { authorization: `Bearer ${alice}` },
-        body: JSON.stringify({ path: 2, check, sql: SELECT, warehouse: "WH" }),
+        body: JSON.stringify({ path: 2, check, sql: SELECT, warehouse_id: h.id("WH") }),
       });
     expect(await (await probe(true)).json()).toEqual({ version: h.log.head() });
     expect((await probe(false)).status).toBe(200);
-    expect(h.engines.get("WH")?.received ?? []).toHaveLength(0);
+    expect(h.engines.get(h.id("WH"))?.received ?? []).toHaveLength(0);
   });
 
   it("知らないセッションや、ウェアハウスを使えないセッションの文では、Containerを起こさない", async () => {
@@ -273,7 +273,7 @@ describe("権限の一貫性（計画07）", () => {
     const cold = await h.sql("not-a-session", SELECT, "WH2");
     expect(cold.status).toBeGreaterThanOrEqual(400);
     expect(wh.starts).toBe(starts);
-    expect(h.engines.get("WH2")?.ensures ?? 0).toBe(0);
+    expect(h.engines.get(h.id("WH2"))?.ensures ?? 0).toBe(0);
   });
 
   it("エッジがAccount DOにウェアハウスを聞けなければ、時間で打ち切って拒否する", async () => {
@@ -293,6 +293,10 @@ describe("権限の一貫性（計画07）", () => {
     const { admin, alice } = await standardSetup(h);
     const created = await h.ok(admin, 'CREATE WAREHOUSE "倉庫"');
     expect(decodeURIComponent(created.headers.get("x-shirokuma-warehouse") ?? "")).toBe("倉庫");
+    // ウェアハウスのDOを引くオブジェクトIDも、本文とヘッダーで知らせる。
+    const id = h.id("倉庫");
+    expect(created.headers.get("x-shirokuma-warehouse-id")).toBe(id);
+    expect(((await created.json()) as { warehouse_id: string }).warehouse_id).toBe(id);
     await h.ok(admin, 'GRANT USAGE ON WAREHOUSE "倉庫" TO ROLE analyst');
     // WHの写しを作ってから、ALICEのセッションを「倉庫」に移す。
     expect((await h.sql(alice, SELECT)).status).toBe(200);
@@ -309,7 +313,7 @@ describe("権限の一貫性（計画07）", () => {
     const res = await h.sql(alice, SELECT, "WH2");
     expect(res.status).toBe(200);
     expect(h.engine("WH").received).toHaveLength(1);
-    expect(h.engines.get("WH2")?.received ?? []).toHaveLength(0);
+    expect(h.engines.get(h.id("WH2"))?.received ?? []).toHaveLength(0);
     // WH2の写しが「ALICEはWHを使う」と知っていれば、古い知らせでもWH2のContainerを起こさずに送り直す。
     const { admin } = { admin: await h.open("ADMIN") };
     await h.all(admin, "USE ROLE ACCOUNTADMIN; USE WAREHOUSE wh2");

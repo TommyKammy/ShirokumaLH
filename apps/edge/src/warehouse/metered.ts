@@ -10,7 +10,7 @@
 // - 1日の実行時間は、許可の `renew_at` に門が確かめ直す（onGrant で知らせる）。
 // - 書き込みの文の応答（`x-shirokuma-added-bytes`）から、コミットが書いたバイト数を保存量に足す。
 // - 待機プール（pool.ts）があれば、停止中からの起動で待機中の実体を引き取り（fromPool）、その稼働を枠を空けずにこの門の
-//   名前へ付け替える。同時に動く数の上限で起動を断られたら、待機中の実体を1つ止めさせて（yield）もう一度起動する。
+//   門へ付け替える。同時に動く数の上限で起動を断られたら、待機中の実体を1つ止めさせて（yield）もう一度起動する。
 import type { InstanceGrant } from "../core/types";
 import { edgeError } from "../core/wasm";
 import { type EnginePort, InstanceLimit } from "./gate";
@@ -18,7 +18,7 @@ import type { PoolPort, PoolSlot } from "./pool";
 
 /** 費用の上限のためのアカウントの操作。 */
 export interface UsagePort {
-  /** `replaces` があれば、その名前で動いている稼働を付け替える（枠を空けない）。 */
+  /** `replaces` があれば、その名前で動いている稼働（待機プール）を付け替える（枠を空けない）。 */
   instanceStart(instance: string, size: string, replaces?: string): Promise<InstanceGrant>;
   instanceStop(instance: string): Promise<void>;
   /** 門 `gate` のサイズ `size` の実体を止めた（どの名前で記録したか分からない）。その門とサイズの稼働を閉じる。 */
@@ -27,9 +27,9 @@ export interface UsagePort {
 }
 
 /**
- * 稼働を数えるインスタンスの名前。ウェアハウスのオブジェクトIDとサイズに、門の名前（実体を名前で引く。ContainerのDOと
- * ネイティブ版のプロセス）を付ける。改名の直後は、前の名前の門が実行中の文のために前の実体を残し、新しい名前の門が
- * 別の実体を起動するので、別の稼働として数える。停止中になったら、そう知らせた門の分を閉じる。
+ * 稼働を数えるインスタンスの名前。ウェアハウスのオブジェクトIDとサイズに、門（実体を引くキー。ContainerのDOと
+ * ネイティブ版のプロセス）を付ける。門もオブジェクトIDで引くので、改名の後も同じ稼働のまま。待機プールの稼働は門が
+ * 空（`<slot>@XSMALL@`）。停止中になったら、そう知らせた門の分を閉じる。
  */
 export function usageKey(warehouseId: string, size: string, gate: string): string {
   return `${warehouseId}@${size}@${gate}`;
@@ -59,9 +59,9 @@ export function addedBytes(response: Response): number {
 export function meteredEngine(
   inner: EnginePort,
   usage: UsagePort,
-  /** 門の名前（実体を引く名前）。 */
+  /** 門（実体を引くキー。ウェアハウスのオブジェクトID）。 */
   gate: string,
-  /** 今のウェアハウスのオブジェクトID（分からなければ undefined）。 */
+  /** ウェアハウスのオブジェクトID（分からなければ undefined）。 */
   warehouseId: () => string | undefined,
   /** 許可を得た（`renew_at` に1日の実行時間を確かめ直す）。 */
   onGrant: (renewAt: number | null) => void,
@@ -97,7 +97,7 @@ export function meteredEngine(
       onPending();
     }
   };
-  // 付け替え（CREATE OR REPLACE・待機プールの引き取り）の答えが届かず、記録されたかもしれない名前（止めたら held と
+  // 付け替え（待機プールの引き取り）の答えが届かず、記録されたかもしれない名前（止めたら held と
   // 合わせて閉じる）。
   const uncertain = new Map<string, string>();
   // 待機プールから引き取って、まだ稼働を付け替えていないサイズと、プールの稼働の名前。
@@ -126,15 +126,13 @@ export function meteredEngine(
     const k = key(size);
     const old = held.get(size);
     if (!fresh.has(size) || old !== k) {
-      // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのウェアハウスが使い続ける。前のIDの稼働を、枠を
-      // 空けずに新しいIDへ付け替える（同じ実体を2つと数えず、その間にほかのウェアハウスに枠を取られない）。
-      // 待機プールから引き取った実体なら、プールの稼働をこの名前へ付け替える。
+      // 待機プールから引き取った実体なら、プールの稼働を枠を空けずにこの門へ付け替える（CREATE OR REPLACE は別の
+      // オブジェクトIDの、別の門と実体。前の実体は前のIDの門が止める）。
       const fromPool = old === undefined ? claimed.get(size) : undefined;
       claimed.delete(size);
-      const replaces = old !== undefined && old !== k ? old : fromPool;
       let g: InstanceGrant;
       try {
-        g = await usage.instanceStart(k, size, replaces);
+        g = await usage.instanceStart(k, size, fromPool);
       } catch (e) {
         // 答えが届かなかった（打ち切り）。アカウントは記録したかもしれない。
         if (old === undefined) {
@@ -144,21 +142,15 @@ export function meteredEngine(
           // 付け替えたかどうか分からない。止めたらプールの名前でも閉じる。
           if (fromPool !== undefined) uncertain.set(size, fromPool);
           onPending();
-        } else if (replaces !== undefined) {
-          // 付け替えたかどうか分からない。実体は動いているので、止めたら両方の名前で閉じる。
-          uncertain.set(size, k);
         }
         throw e;
       }
       if (!g.granted) {
-        // 前のIDの稼働はアカウントで閉じられていた（付け替えるものがなかった）。
-        if (replaces !== undefined && replaces === old) held.delete(size);
         fresh.delete(size);
         if (g.limit === "instances") throw new InstanceLimit(g.message);
         throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
       }
       held.set(size, k);
-      if (uncertain.get(size) === k) uncertain.delete(size);
       fresh.add(size);
       onGrant(g.renew_at);
     }

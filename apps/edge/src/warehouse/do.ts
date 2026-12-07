@@ -1,4 +1,5 @@
-// ウェアハウスのDO（計画07の門）。ウェアハウスごとに1つ。文のキュー・認可の確定・エンジンへの送信と、実体の起動・
+// ウェアハウスのDO（計画07の門）。ウェアハウスごとに1つで、オブジェクトIDで引く（改名の後も同じDO。計画1A-03の
+// ステップ5）。文のキュー・認可の確定・エンジンへの送信と、実体の起動・
 // 停止（計画1A-03。gate.ts の冒頭）を行う。Containerの起動・停止と費用の抑制は、apps/warehouse の Warehouse DO
 // （計画06b）に任せる（ENGINE）。自動停止のタイマーはDOのalarmで、DOが作り直されても残る。
 import { DurableObject } from "cloudflare:workers";
@@ -6,7 +7,7 @@ import coreModule from "../../wasm/core.wasm";
 import type { Capability, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
-import { accountStub, whereAmI } from "../placement";
+import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
@@ -28,8 +29,9 @@ export const INSTANCE_TYPES: Readonly<Record<string, string>> = {
 };
 
 /**
- * サイズごとのContainerのDOの名前。1つのDOが持てるContainerは1つなので、サイズごとに別のDOにする（仕様書 §6.2）。
- * Budget DO もこの名前で稼働を数えるので、サイズの変更中の2つのインスタンスは別の稼働になる。
+ * サイズごとのContainerのDOの名前（`<オブジェクトID>@<サイズ>`）。1つのDOが持てるContainerは1つなので、サイズごとに
+ * 別のDOにする（仕様書 §6.2）。Budget DO もこの名前で稼働を数えるので、サイズの変更中の2つのインスタンスは別の稼働に
+ * なる。改名の後も同じDO、置き換えたウェアハウスは別のDO。
  */
 export function instanceName(warehouse: string, size: string): string {
   return `${warehouse}@${size}`;
@@ -45,7 +47,13 @@ export type ContainerEngine = EnginePort & { target(size: string): Promise<strin
  * ContainerのDOで、ウェアハウスのサイズごとのインスタンスを動かす。待機プールから引き取ったサイズ（adopt）は、止めるまで
  * プールのContainerのDOへ送る（その対応は `storage` に残す）。
  */
-export function containerEngine(env: Env, warehouse: string, storage?: DurableObjectStorage): ContainerEngine {
+export function containerEngine(
+  env: Env,
+  warehouse: string,
+  storage?: DurableObjectStorage,
+  /** ContainerのDOの配置のヒント（門と同じ地域。placement.ts）。 */
+  locationHint: () => Promise<DurableObjectLocationHint | undefined> = async () => undefined,
+): ContainerEngine {
   const routes = new Map<string, string>();
   let loaded: Promise<void> | undefined;
   const load = (): Promise<void> =>
@@ -63,7 +71,7 @@ export function containerEngine(env: Env, warehouse: string, storage?: DurableOb
   };
   const call = async (size: string, path: string, body?: string): Promise<Response> => {
     const name = await target(size);
-    return env.ENGINE.get(env.ENGINE.idFromName(name)).fetch(`http://warehouse${path}`, {
+    return stubOf(env.ENGINE, name, await locationHint()).fetch(`http://warehouse${path}`, {
       method: "POST",
       headers: { "x-shirokuma-warehouse": encodeHeaderName(name), "content-type": "application/json" },
       ...(body === undefined ? {} : { body }),
@@ -118,9 +126,12 @@ export function containerEngine(env: Env, warehouse: string, storage?: DurableOb
 }
 
 /** 待機プールの実体（プールのスロットの名前のContainerのDO。名前に `@` がないので、ウェアハウスのDOと重ならない）。 */
-export function containerPoolEngine(env: Env): PoolEngine {
-  const call = (slot: string, path: string, method = "POST") =>
-    env.ENGINE.get(env.ENGINE.idFromName(slot)).fetch(`http://warehouse${path}`, {
+export function containerPoolEngine(
+  env: Env,
+  locationHint: () => Promise<DurableObjectLocationHint | undefined> = async () => undefined,
+): PoolEngine {
+  const call = async (slot: string, path: string, method = "POST") =>
+    stubOf(env.ENGINE, slot, await locationHint()).fetch(`http://warehouse${path}`, {
       method,
       headers: { "x-shirokuma-warehouse": encodeHeaderName(slot) },
     });
@@ -162,16 +173,17 @@ function timeout<T>(p: Promise<T>, ms: number): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
-function poolStub(env: Env): DurableObjectStub<WarmPoolDO> {
-  return env.WARM_POOL.get(env.WARM_POOL.idFromName(POOL_DO_NAME));
+/** 待機プールのDO（門と同じ地域に置く。placement.ts）。 */
+async function poolStub(env: Env): Promise<DurableObjectStub<WarmPoolDO>> {
+  return stubOf(env.WARM_POOL, POOL_DO_NAME, await placementHint(env));
 }
 
 /** 門から見た待機プール（`WARM_POOL_SIZE` が0なら持たない）。 */
 function poolPort(env: Env): PoolPort | undefined {
   if (warmPoolSize(env) === 0) return undefined;
   return {
-    claim: (size) => timeout(poolStub(env).claim(size), POOL_TIMEOUT_MS),
-    yield: () => timeout(poolStub(env).yield(), POOL_TIMEOUT_MS),
+    claim: (size) => timeout(poolStub(env).then((p) => p.claim(size)), POOL_TIMEOUT_MS),
+    yield: () => timeout(poolStub(env).then((p) => p.yield()), POOL_TIMEOUT_MS),
   };
 }
 
@@ -196,7 +208,7 @@ export class WarmPoolDO extends DurableObject<Env> {
         },
         instanceRenew: () => ask(() => accountStub(env).instanceRenew()),
       },
-      containerPoolEngine(env),
+      containerPoolEngine(env, () => placementHint(env)),
       {
         load: () => storage.get<PoolState>(POOL_STATE_KEY),
         save: (state) => storage.put(POOL_STATE_KEY, state),
@@ -227,7 +239,10 @@ export class WarmPoolDO extends DurableObject<Env> {
   }
 }
 
-/** alarmで門を作り直すための、このDOのウェアハウスの名前。 */
+/**
+ * alarmで門を作り直すための、このDOのウェアハウスのオブジェクトID（計画1A-03のステップ5より前に名前で引いていた門では
+ * 名前。その門は Account DO に知らないウェアハウスと答えられ、自分の実体を止める）。
+ */
 const NAME_KEY = "warehouse";
 
 export class WarehouseGateDO extends DurableObject<Env> {
@@ -241,17 +256,17 @@ export class WarehouseGateDO extends DurableObject<Env> {
     const storage = this.ctx.storage;
     const unit = autoSuspendUnitMs(env.DEV_WAREHOUSE_SECOND_MS);
     const dev = env.ENGINE_URL !== undefined && env.ENGINE_URL !== "";
-    if (!dev) this.container = containerEngine(env, warehouse, storage);
+    if (!dev) this.container = containerEngine(env, warehouse, storage, () => placementHint(env));
     // 待機プールは、Containerを動かすときだけ使う（開発用の共有のエンジンには実体がない）。
     const pool = dev ? undefined : poolPort(env);
     // 補充を始めさせる（待機プールは、それからは自分のalarmで保つ）。
-    if (pool !== undefined) void poolStub(env).fill().catch(() => undefined);
+    if (pool !== undefined) void poolStub(env).then((p) => p.fill()).catch(() => undefined);
     this.gate = new WarehouseGate(
       coreModule,
       warehouse,
       {
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
-        warehouse: async (name) => unwrap(await accountStub(env).warehouse(name)),
+        warehouse: async (id) => unwrap(await accountStub(env).warehouse(id)),
         warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),
         instanceStart: async (instance, size, replaces) =>
           unwrap(await accountStub(env).instanceStart(instance, size, replaces)),
@@ -280,7 +295,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
     return this.gate;
   }
 
-  /** 自動停止（gate.ts）。DOが作り直された後は、保存した名前で門を作り直す。 */
+  /** 自動停止（gate.ts）。DOが作り直された後は、保存したオブジェクトIDで門を作り直す。 */
   override async alarm(): Promise<void> {
     const name = await this.ctx.storage.get<string>(NAME_KEY);
     if (name === undefined) return;
@@ -296,9 +311,9 @@ export class WarehouseGateDO extends DurableObject<Env> {
   }
 
   /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文を中断する（Account DO が呼ぶ）。 */
-  async abort(warehouse: string, id?: string, current = true): Promise<Outcome<null>> {
+  async abort(warehouse: string): Promise<Outcome<null>> {
     return capture(async () => {
-      await (await this.open(warehouse)).abortAll(id, current);
+      await (await this.open(warehouse)).abortAll();
       return null;
     });
   }
@@ -342,7 +357,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
   private async engineFetch(size: string, path: string, body: unknown): Promise<Response> {
     if (this.container === undefined) throw edgeError("INTERNAL_ERROR", "the warehouse has no container engine");
     const name = await this.container.target(size);
-    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(name));
+    const engine = stubOf(this.env.ENGINE, name, await placementHint(this.env));
     const headers = { "x-shirokuma-warehouse": encodeHeaderName(name), "content-type": "application/json" };
     return engine.fetch(`http://warehouse/engine/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
   }

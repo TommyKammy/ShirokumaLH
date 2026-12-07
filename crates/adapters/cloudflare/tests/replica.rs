@@ -945,10 +945,19 @@ fn reassigning_your_own_external_id_keeps_your_session_and_abandons_ended_create
 }
 
 /// ウェアハウスの実体の出来事（計画1A-03のステップ1）。状態が変わったときだけ記録し、写しも同じ状態になる。
+/// 名前（正規化済み）のウェアハウスのオブジェクトID（ウェアハウスのDOを引く）。
+fn wid(account: &Account, name: &str) -> String {
+    account
+        .warehouse_ids(&[name.to_string()])
+        .unwrap()
+        .remove(0)
+}
+
 #[test]
 fn warehouse_events_are_logged_only_when_the_state_changes() {
     let mut p = setup();
-    let info = p.account.warehouse_info("WH").unwrap();
+    let wh = wid(&p.account, "WH");
+    let info = p.account.warehouse_info(&wh).unwrap();
     assert_eq!(info["state"], "RESUMING");
     let id = U128(u128::from_str_radix(info["id"].as_str().unwrap(), 16).unwrap());
     let event = |event: &str| Entry::WarehouseEvent {
@@ -968,16 +977,18 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
     assert_eq!(p.log.len(), before + 1);
     // 文の結果は、合わせるウェアハウスのDOを知らせる。RESUME だけは起動の失敗を文のエラーにする。
     let suspended = p.sql("admin", "ALTER WAREHOUSE wh SUSPEND").unwrap();
-    assert_eq!(suspended["reconcile"], json!(["WH"]));
+    assert_eq!(suspended["reconcile"], json!([wh]));
     assert_eq!(suspended.get("resume"), None);
     assert_eq!(
-        p.account.warehouse_info("WH").unwrap()["state"],
+        p.account.warehouse_info(&wh).unwrap()["state"],
         "SUSPENDING"
     );
     p.apply(event("drained")).unwrap();
     let renamed = p.sql("admin", "ALTER WAREHOUSE wh RENAME TO wh9").unwrap();
-    assert_eq!(renamed["reconcile"], json!(["WH", "WH9"]));
-    assert_eq!(p.account.warehouse_info("WH").unwrap(), Json::Null);
+    // 改名の後も同じDO（オブジェクトIDで引く）。
+    assert_eq!(renamed["reconcile"], json!([wh]));
+    assert_eq!(wid(&p.account, "WH9"), wh);
+    assert_eq!(p.account.warehouse_info(&wh).unwrap()["name"], "WH9");
     p.sql("admin", "ALTER WAREHOUSE wh9 SET AUTO_RESUME = FALSE")
         .unwrap();
     assert_eq!(
@@ -987,10 +998,7 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
     let resumed = p.sql("admin", "ALTER WAREHOUSE wh9 RESUME").unwrap();
     assert_eq!(resumed["resume"], json!(true));
     p.apply(event("start_failed")).unwrap();
-    assert_eq!(
-        p.account.warehouse_info("WH9").unwrap()["state"],
-        "SUSPENDED"
-    );
+    assert_eq!(p.account.warehouse_info(&wh).unwrap()["state"], "SUSPENDED");
     assert_eq!(
         p.sql("admin", "SHOW WAREHOUSES").unwrap().get("reconcile"),
         None
@@ -998,8 +1006,8 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
     // 記録を適用し直した写しも、同じ状態になる。
     let replica = replay(&p.log);
     assert_eq!(
-        replica.warehouse_info("WH9").unwrap(),
-        p.account.warehouse_info("WH9").unwrap()
+        replica.warehouse_info(&wh).unwrap(),
+        p.account.warehouse_info(&wh).unwrap()
     );
 }
 
@@ -1008,7 +1016,8 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
 #[test]
 fn resize_reports_the_target_size_and_the_overlap() {
     let mut p = setup();
-    let info = p.account.warehouse_info("WH").unwrap();
+    let wh = wid(&p.account, "WH");
+    let info = p.account.warehouse_info(&wh).unwrap();
     let id = U128(u128::from_str_radix(info["id"].as_str().unwrap(), 16).unwrap());
     let event = |event: &str, now: i64| Entry::WarehouseEvent {
         warehouse: id,
@@ -1021,9 +1030,9 @@ fn resize_reports_the_target_size_and_the_overlap() {
     let resized = p
         .sql("admin", "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL")
         .unwrap();
-    assert_eq!(resized["reconcile"], json!(["WH"]));
+    assert_eq!(resized["reconcile"], json!([wh]));
     assert_eq!(resized["resume"], json!(true));
-    let info = p.account.warehouse_info("WH").unwrap();
+    let info = p.account.warehouse_info(&wh).unwrap();
     assert_eq!(
         (&info["state"], &info["size"], &info["target_size"]),
         (&json!("RESIZING"), &json!("XSMALL"), &json!("SMALL"))
@@ -1055,7 +1064,7 @@ fn resize_reports_the_target_size_and_the_overlap() {
     p.sql("admin", "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM")
         .unwrap();
     p.apply(event("resize_failed", 4_000)).unwrap();
-    let info = p.account.warehouse_info("WH").unwrap();
+    let info = p.account.warehouse_info(&wh).unwrap();
     assert_eq!(
         (&info["state"], &info["size"], &info["target_size"]),
         (&json!("STARTED"), &json!("SMALL"), &Json::Null)
@@ -1063,8 +1072,8 @@ fn resize_reports_the_target_size_and_the_overlap() {
     // 記録を適用し直した写しも、同じ時間を数える。
     let replica = replay(&p.log);
     assert_eq!(
-        replica.warehouse_info("WH").unwrap(),
-        p.account.warehouse_info("WH").unwrap()
+        replica.warehouse_info(&wh).unwrap(),
+        p.account.warehouse_info(&wh).unwrap()
     );
 }
 
@@ -1146,7 +1155,7 @@ fn abort_all_queries_names_the_warehouse_and_is_not_recorded() {
         .sql("admin", "ALTER WAREHOUSE wh ABORT ALL QUERIES")
         .unwrap();
     assert_eq!(aborted.get("operation"), None);
-    assert_eq!(aborted["abort"], json!(["WH"]));
+    assert_eq!(aborted["abort"], json!([wid(&p.account, "WH")]));
     assert_eq!(aborted.get("reconcile"), None);
 }
 
@@ -1197,33 +1206,31 @@ fn abort_if_exists_on_an_invisible_warehouse_aborts_nothing() {
             "ALTER WAREHOUSE IF EXISTS hidden ABORT ALL QUERIES",
         )
         .unwrap();
-    assert_eq!(r["abort"], json!(["HIDDEN"]));
+    assert_eq!(r["abort"], json!([wid(&p.account, "HIDDEN")]));
 }
 
+/// 改名の後も、同じウェアハウスのDO（オブジェクトID）の文を中断する。置き換えたウェアハウスは別のDO。
 #[test]
-fn abort_after_a_rename_also_names_the_former_warehouse() {
+fn abort_after_a_rename_names_the_same_warehouse_id() {
     let mut p = setup();
-    p.all(
-        "admin",
-        "CREATE WAREHOUSE w1; ALTER WAREHOUSE w1 RENAME TO w2",
-    );
+    p.all("admin", "CREATE WAREHOUSE w1");
+    let id = wid(&p.account, "W1");
+    p.all("admin", "ALTER WAREHOUSE w1 RENAME TO w2");
     let r = p
         .sql("admin", "ALTER WAREHOUSE w2 ABORT ALL QUERIES")
         .unwrap();
-    assert_eq!(r["abort"], json!(["W2", "W1"]));
-    let id = r["abort_id"].as_str().unwrap().to_string();
+    assert_eq!(r["abort"], json!([id]));
+    assert_eq!(r["abort_id"], json!(id));
     // 記録から作り直しても同じ。
     let replica = replay(&p.log);
-    let info = replica.warehouse_info("W2").unwrap();
-    assert_eq!(info["id"], json!(id));
-    p.all(
-        "admin",
-        "ALTER WAREHOUSE w2 RENAME TO w3; ALTER WAREHOUSE w3 RENAME TO w1",
-    );
-    let r = p
-        .sql("admin", "ALTER WAREHOUSE w1 ABORT ALL QUERIES")
-        .unwrap();
-    assert_eq!(r["abort"], json!(["W1", "W3", "W2"]));
+    assert_eq!(replica.warehouse_info(&id).unwrap()["name"], "W2");
+    // 置き換えは別の実体: 前のIDの実体を止め、新しいIDの実体を起動する。
+    let replaced = p.sql("admin", "CREATE OR REPLACE WAREHOUSE w2").unwrap();
+    let new_id = wid(&p.account, "W2");
+    assert_ne!(new_id, id);
+    assert_eq!(replaced["reconcile"], json!([id, new_id]));
+    assert_eq!(p.account.warehouse_info(&id).unwrap(), Json::Null);
+    assert_eq!(p.account.warehouse_info("not-hex").unwrap(), Json::Null);
 }
 
 #[test]

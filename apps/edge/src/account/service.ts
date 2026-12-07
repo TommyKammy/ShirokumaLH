@@ -35,7 +35,7 @@ export interface LogStore {
   read(after: number, limit: number): Entry[];
 }
 
-/** Iceberg側のテーブルを作る（`warehouse` のエンジンの POST /v1/tables）。 */
+/** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
   /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
   create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
@@ -45,15 +45,13 @@ export interface PhysicalTables {
 
 /**
  * ウェアハウスの実体（仕様書 §6.3）。状態の正本はカタログで、実体の起動・停止はウェアハウスのDO（門）が行う。
- * 作成・変更・改名・削除の文の後に、そのウェアハウスのDOにカタログの状態を読み直させて合わせる。
+ * 門はオブジェクトIDで引く（改名の後も同じ門。置き換えたウェアハウスは別の門）。作成・変更・改名・削除の文の後に、
+ * そのウェアハウスのDOにカタログの状態を読み直させて合わせる。
  */
 export interface WarehouseInstances {
   reconcile(warehouse: string): Promise<void>;
-  /**
-   * 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。`id` のウェアハウスの文だけを
-   * 中断する。`current` は、その名前が今の名前（前の名前のDOでは、送っていない文はそのDOが最後に知ったIDで判断する）。
-   */
-  abort(warehouse: string, id: string | undefined, current: boolean): Promise<void>;
+  /** 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。 */
+  abort(warehouse: string): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -173,9 +171,12 @@ export type LoginResult =
   | { kind: "rejected"; reason: string };
 
 export type ExecuteResult =
-  /** `warehouse` は文の後のセッションのウェアハウス（利用者が次のウェアハウスの文で知らせる）。 */
-  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; operation?: string }
-  | { kind: "warehouse"; warehouse: string | null };
+  /**
+   * `warehouse` は文の後のセッションのウェアハウスの名前、`warehouse_id` はそのオブジェクトID（利用者が次のウェアハウスの
+   * 文で知らせる。ウェアハウスのDOを引く）。
+   */
+  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
+  | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
 
@@ -359,14 +360,19 @@ export class AccountService {
     return this.state().call({ op: "session", session });
   }
 
-  /** 名前のウェアハウスの状態（ウェアハウスのDOが実体を合わせるのに使う。なければ null）。 */
-  warehouse(name: string): WarehouseInfo | null {
-    return this.state().call({ op: "warehouse", name });
+  /** オブジェクトIDのウェアハウスの状態（ウェアハウスのDOが実体を合わせるのに使う。なければ null）。 */
+  warehouse(id: string): WarehouseInfo | null {
+    return this.state().call({ op: "warehouse", id });
   }
 
-  /** 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門と自動停止のタイマーを作り直す）。 */
+  /** 名前（正規化済み）のウェアハウスのオブジェクトID（なければ null。運用とテストで門を引く）。 */
+  warehouseId(name: string): string | null {
+    return this.state().call({ op: "warehouse_id", name }).id;
+  }
+
+  /** 停止中でないウェアハウスのオブジェクトID（ネイティブ版のエッジの再起動の後に、門と自動停止のタイマーを作り直す）。 */
   activeWarehouses(): string[] {
-    return this.state().call({ op: "active_warehouses" }).names;
+    return this.state().call({ op: "active_warehouses" }).ids;
   }
 
   /**
@@ -438,7 +444,8 @@ export class AccountService {
     }
     if (analysis.route === "warehouse") {
       if (operationId !== undefined) throw operationIdsForWarehouse();
-      return { kind: "warehouse", warehouse: core.call({ op: "session", session }).warehouse };
+      const info = core.call({ op: "session", session });
+      return { kind: "warehouse", warehouse: info.warehouse, warehouse_id: info.warehouse_id };
     }
     // 操作ID: クライアントが作ったもの（再送に使う）か、エッジが作るもの。状態を変える文は台帳に記録される。
     const operation = operationId ?? uuid7(this.clock());
@@ -456,13 +463,12 @@ export class AccountService {
       case "done": {
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
-        const aborts = reply.abort ?? [];
-        for (const [i, name] of aborts.entries()) await this.instances?.abort(name, reply.abort_id, i === 0);
+        for (const id of reply.abort ?? []) await this.instances?.abort(id);
         const r = this.rows(session, reply.rows);
         return reply.operation === undefined ? r : { ...r, operation: reply.operation };
       }
       case "warehouse":
-        return { kind: "warehouse", warehouse: reply.warehouse };
+        return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
       case "create_table":
         return this.createTable(session, reply.pending);
       case "alter_columns":
@@ -476,14 +482,14 @@ export class AccountService {
    * ウェアハウスのDOに実体を合わせさせる。`RESUME` で起動できなければ、文をエラーにする（カタログは起動の失敗を
    * 受けて SUSPENDED に戻っている）。それ以外の文は、文の結果を変えない（作成・変更・改名・削除は済んでいる）。
    */
-  private async reconcile(names: string[], resume: boolean): Promise<void> {
+  private async reconcile(ids: string[], resume: boolean): Promise<void> {
     if (this.instances === undefined) return;
-    for (const name of names) {
+    for (const id of ids) {
       try {
-        await this.instances.reconcile(name);
+        await this.instances.reconcile(id);
       } catch (e) {
         if (resume) throw e;
-        console.warn(JSON.stringify({ event: "warehouse_reconcile_failed", warehouse: name, error: String(e) }));
+        console.warn(JSON.stringify({ event: "warehouse_reconcile_failed", warehouse: id, error: String(e) }));
       }
     }
   }
@@ -548,11 +554,13 @@ export class AccountService {
   }
 
   private rows(session: string, rows: ResultSet | undefined): Extract<ExecuteResult, { kind: "rows" }> {
+    const info = this.sessionInfo(session);
     return {
       kind: "rows",
       rows: rows ?? { columns: [], rows: [] },
       version: this.log.head(),
-      warehouse: this.sessionInfo(session).warehouse,
+      warehouse: info.warehouse,
+      warehouse_id: info.warehouse_id,
     };
   }
 }

@@ -46,6 +46,8 @@ apps/edge/scripts/deploy-measure.sh --placement near --tag c<日付> --signup --
 
 ## 2. デプロイして流す
 
+**計画1A-03のステップ5より前のエッジが動いていたら**、デプロイの前にウェアハウスをすべて止める（`SHOW WAREHOUSES` で `STARTED`・`RESUMING`・`RESIZING` のものに `ALTER WAREHOUSE <名前> SUSPEND`）。ステップ5から、門とContainerのDOをウェアハウスの名前ではなくオブジェクトIDで引くので、前の名前の門とContainerのDOは移行しない（前の門は alarm で自分の実体を止め、ContainerのDOはアイドル停止で止まるが、止めておけばその間の二重の稼働がない）。
+
 ```bash
 wrangler whoami                                         # ログインしていなければ wrangler login
 apps/edge/scripts/build-core.sh

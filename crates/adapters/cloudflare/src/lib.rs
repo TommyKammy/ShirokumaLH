@@ -12,9 +12,10 @@
 //! | `analyze` | 振り分け先と必要な能力 |
 //! | `bind` | ウェアハウスの文の束縛（名前の解決と認可の確定） |
 //! | `session_owner` | セッションの持ち主が今も外部ID `(issuer, subject)` の利用者か |
-//! | `usable_warehouse` | セッションのウェアハウスを使えるなら、その名前 |
-//! | `warehouse` | 名前のウェアハウスの状態と属性（なければ `null`。ウェアハウスのDOが実体を合わせるのに使う） |
-//! | `active_warehouses` | 停止中でないウェアハウスの名前（ネイティブ版のエッジの再起動の後に、門を作り直す） |
+//! | `usable_warehouse` | セッションのウェアハウスを使えるなら、そのオブジェクトID（ウェアハウスのDOを引く） |
+//! | `warehouse` | オブジェクトIDのウェアハウスの状態と属性（なければ `null`。ウェアハウスのDOが実体を合わせるのに使う） |
+//! | `active_warehouses` | 停止中でないウェアハウスのオブジェクトID（ネイティブ版のエッジの再起動の後に、門を作り直す） |
+//! | `warehouse_id` | 名前（正規化済み）のウェアハウスのオブジェクトID（なければ `null`。運用とテストで門を引く） |
 //! | `classify` | 状態なしで、パースと振り分け先だけ（エッジの早期の振り分けと拒否） |
 //! | `instance_renew` | 動いているインスタンスが1日の実行時間の上限の中で続けてよいか（費用の上限） |
 //! | `limits` | 記録してある費用の上限（ホストがデプロイの設定と比べる） |
@@ -58,9 +59,12 @@ pub enum Request {
         session: String,
     },
     Warehouse {
-        name: String,
+        id: String,
     },
     ActiveWarehouses,
+    WarehouseId {
+        name: String,
+    },
     InstanceRenew {
         now: i64,
     },
@@ -110,10 +114,11 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::UsableWarehouse { session } => account
             .usable_warehouse(&session)
             .map(|w| json!({ "warehouse": w })),
-        Request::Warehouse { name } => account.warehouse_info(&name),
-        Request::ActiveWarehouses => account
-            .active_warehouses()
-            .map(|names| json!({ "names": names })),
+        Request::Warehouse { id } => account.warehouse_info(&id),
+        Request::ActiveWarehouses => account.active_warehouses().map(|ids| json!({ "ids": ids })),
+        Request::WarehouseId { name } => account
+            .warehouse_ids(&[name])
+            .map(|ids| json!({ "id": ids.into_iter().next() })),
         Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
         Request::Limits => Ok(account.limits()),
         Request::Classify { sql } => {

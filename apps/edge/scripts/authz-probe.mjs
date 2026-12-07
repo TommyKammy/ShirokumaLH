@@ -83,8 +83,10 @@ async function session() {
 
 const token = await session();
 const warehouse = opt("warehouse", `BENCH_${Date.now()}`);
+let warehouse_id = null;
 for (const sql of ["USE ROLE ACCOUNTADMIN", `CREATE WAREHOUSE IF NOT EXISTS ${warehouse}`, `USE WAREHOUSE ${warehouse}`]) {
-  await post("/v1/sql", { sql }, token);
+  // ウェアハウスのDOはオブジェクトIDで引く（応答の warehouse_id。計画1A-03のステップ5）。
+  warehouse_id = (await post("/v1/sql", { sql }, token))?.warehouse_id ?? warehouse_id;
 }
 
 function percentile(sorted, p) {
@@ -111,14 +113,14 @@ async function timedBoth(body, tok = token) {
 
 // コールド: 新しいウェアハウスのDOは、最初の照合でDOの作成・core.wasmのインスタンス化・写しの作成を払う。
 // 配置の問い合わせもこのDOに触れるので、その前に測る。
-const gateFirstProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
-const gateSecondProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse });
+const gateFirstProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse_id });
+const gateSecondProbeMs = await timed({ path: 2, check: true, sql: path2Sql, warehouse_id });
 // 配置（実際の場所）。
-const [placementFirstMs, placement] = await timedPost("/v1/dev/placement", { warehouse }, token).catch((e) => [
+const [placementFirstMs, placement] = await timedPost("/v1/dev/placement", { warehouse_id }, token).catch((e) => [
   null,
   { error: String(e) },
 ]);
-const [placementSecondMs] = await timedPost("/v1/dev/placement", { warehouse }, token).catch(() => [null]);
+const [placementSecondMs] = await timedPost("/v1/dev/placement", { warehouse_id }, token).catch(() => [null]);
 
 // 並行の負荷: 別のセッションから、制御プレーンの文と経路(2)の照合を流し続ける。
 let stop = false;
@@ -130,7 +132,7 @@ async function loadLoop(i) {
   for (let n = 0; !stop; n++) {
     try {
       if ((n + i) % 2 === 0) await post("/v1/sql", { sql: path1Sql }, tok);
-      else await post("/v1/dev/authz-probe", { path: 2, check: true, sql: path2Sql, warehouse }, tok);
+      else await post("/v1/dev/authz-probe", { path: 2, check: true, sql: path2Sql, warehouse_id }, tok);
       loadStats.requests++;
     } catch {
       loadStats.errors++;
@@ -141,7 +143,7 @@ const loaders = Array.from({ length: load }, (_, i) => loadLoop(i));
 
 async function measure(path) {
   const sql = path === 1 ? path1Sql : path2Sql;
-  const req = (check) => ({ path, check, sql, warehouse });
+  const req = (check) => ({ path, check, sql, warehouse_id });
   const diffs = [];
   const withT = [];
   const withoutT = [];

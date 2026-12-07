@@ -38,11 +38,17 @@ export function decodeHeaderName(value: string | null): string | null {
 
 export const ARROW_STREAM = "application/vnd.apache.arrow.stream";
 
+/** 文の後のセッションのウェアハウス（名前と、ウェアハウスのDOを引くオブジェクトID）。 */
+export interface SessionWarehouse {
+  name: string | null;
+  id: string | null;
+}
+
 export function rowsResponse(
   route: "control" | "warehouse",
   rows: ResultSet,
   version: number,
-  warehouse?: string | null,
+  warehouse?: SessionWarehouse,
   operation?: string,
 ): Response {
   const headers: Record<string, string> = { "x-shirokuma-route": route, "x-shirokuma-authz-version": String(version) };
@@ -50,9 +56,12 @@ export function rowsResponse(
   // 状態を変えた制御プレーンの文の操作ID（SHOW OPERATIONS で状態を照会できる。仕様書 §3.6）。
   if (operation !== undefined) body.operation = operation;
   if (warehouse !== undefined) {
-    // 次のウェアハウスの文で `warehouse` として知らせる値（セッションの今のウェアハウス）。
-    body.warehouse = warehouse;
-    if (warehouse !== null) headers["x-shirokuma-warehouse"] = encodeHeaderName(warehouse);
+    // セッションの今のウェアハウスの名前と、次のウェアハウスの文で `warehouse_id` として知らせる値（オブジェクトID。
+    // 改名の後も同じ）。
+    body.warehouse = warehouse.name;
+    body.warehouse_id = warehouse.id;
+    if (warehouse.name !== null) headers["x-shirokuma-warehouse"] = encodeHeaderName(warehouse.name);
+    if (warehouse.id !== null) headers["x-shirokuma-warehouse-id"] = warehouse.id;
   }
   return Response.json(body, { headers });
 }

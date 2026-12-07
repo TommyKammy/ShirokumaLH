@@ -130,15 +130,30 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(await state(h, admin, "COLD")).toBe("STARTED");
   });
 
-  it("削除・改名で前の実体を止める", async () => {
+  it("改名の後も同じ門と実体を使い続け、削除で止める", async () => {
     const { h, admin } = await setup();
     await h.ok(admin, "CREATE WAREHOUSE wh");
+    const id = h.id("WH");
+    const engine = h.engine(id);
     await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
-    expect(h.engine("WH").running).toBe(false);
+    expect(h.id("WH2")).toBe(id);
     expect(await state(h, admin, "WH2")).toBe("STARTED");
-    expect(h.engine("WH2").running).toBe(true);
+    expect(engine.running).toBe(true);
+    expect(engine.starts).toBe(1);
     await h.ok(admin, "DROP WAREHOUSE wh2");
-    expect(h.engine("WH2").running).toBe(false);
+    expect(engine.running).toBe(false);
+  });
+
+  it("置き換えたウェアハウスは別の門と実体。前の実体を止め、新しい実体を起動する", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const old = h.id("WH");
+    await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh");
+    const id = h.id("WH");
+    expect(id).not.toBe(old);
+    expect(h.engine(old).running).toBe(false);
+    expect(h.engine(id).running).toBe(true);
+    expect(await state(h, admin, "WH")).toBe("STARTED");
   });
 
   it("エンジンを文ではない処理に使う間も枠を持ち、SUSPEND は終わるまで待つ", async () => {
@@ -222,27 +237,30 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     const { h, admin } = await setup();
     await h.ok(admin, "CREATE WAREHOUSE wh");
     const hold = deferred();
+    const engine = h.engine("WH");
     const physical = h.gate("WH").use(() => hold.promise);
     await new Promise((r) => setTimeout(r, 5));
     await h.ok(admin, "DROP WAREHOUSE wh");
-    expect(h.engine("WH").running).toBe(true);
+    expect(engine.running).toBe(true);
     hold.resolve();
     await physical;
-    await eventually(() => !h.engine("WH").running);
+    await eventually(() => !engine.running);
   });
 
   it("停止中のウェアハウスへの置き換えも、前の処理が終わってから実体を止める", async () => {
     const { h, admin } = await setup();
     await h.ok(admin, "CREATE WAREHOUSE wh");
     const hold = deferred();
+    const before = h.engine("WH");
     const physical = h.gate("WH").use(() => hold.promise);
     await new Promise((r) => setTimeout(r, 5));
     await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh INITIALLY_SUSPENDED = TRUE");
-    expect(h.engine("WH").running).toBe(true);
+    expect(before.running).toBe(true);
     hold.resolve();
     await physical;
-    await eventually(() => !h.engine("WH").running);
+    await eventually(() => !before.running);
     expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
   });
 
   it("SUSPEND で止められなくても、少し後にもう一度止める", async () => {
@@ -292,15 +310,22 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(engine.running).toBe(false);
   });
 
-  it("改名の前の名前で送られた文は、新しい名前に送り直す", async () => {
+  it("前の応答の warehouse_id は改名の後も同じ門に届き、置き換えの後は新しい門に送り直す", async () => {
     const { h, admin } = await setup();
     await h.ok(admin, "CREATE WAREHOUSE wh");
-    await h.ok(admin, "USE WAREHOUSE wh");
-    expect((await h.sql(admin, SELECT, "WH")).status).toBe(200);
+    const used = (await (await h.ok(admin, "USE WAREHOUSE wh")).json()) as { warehouse: string; warehouse_id: string };
+    const id = used.warehouse_id;
+    expect(used.warehouse).toBe("WH");
+    expect(id).toBe(h.id("WH"));
+    expect((await h.sql(admin, SELECT, id)).status).toBe(200);
     await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
-    expect((await h.sql(admin, SELECT, "WH")).status).toBe(200);
+    expect((await h.sql(admin, SELECT, id)).status).toBe(200);
+    expect(h.engine(id).received.length).toBe(2);
+    expect(h.engine(id).starts).toBe(1);
+    await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh2");
+    expect((await h.sql(admin, SELECT, id)).status).toBe(200);
     expect(h.engine("WH2").received.length).toBe(1);
-    expect(h.engine("WH").running).toBe(false);
+    expect(h.engine(id).running).toBe(false);
   });
 
   it("MAX_CONCURRENCY_LEVEL を超えた文はキューで待ち、上限を上げれば流れる", async () => {
@@ -323,7 +348,7 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     const { h, admin } = await setup();
     await h.ok(admin, "CREATE WAREHOUSE wh MAX_CONCURRENCY_LEVEL = 1");
     // DOの追い出し・Nodeの門の捨て直しの後（初めの上限は8）。
-    h.gates.delete("WH");
+    h.gates.delete(h.id("WH"));
     const engine = h.engine("WH");
     const hold = deferred();
     engine.execHold = hold.promise;
@@ -451,9 +476,12 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     const running = h.sql(admin, SELECT);
     await eventually(() => before.received.length === 1);
     await h.all(admin, "ALTER WAREHOUSE wh RENAME TO wh2; CREATE WAREHOUSE wh; USE WAREHOUSE wh");
-    // 前の名前の門（WH）は、前の文を待ちながら、新しい WH の文も受ける。
+    // 新しい WH は別の門と実体。
+    const after = h.engine("WH");
+    expect(after).not.toBe(before);
+    after.execHold = new Promise(() => {});
     const other = h.sql(admin, SELECT);
-    await eventually(() => before.received.length === 2);
+    await eventually(() => after.received.length === 1);
     await h.ok(admin, "ALTER WAREHOUSE wh2 ABORT ALL QUERIES");
     expect(await errorCode(await running)).toBe("QUERY_CANCELLED");
     expect(before.cancelled).toEqual([before.received[0]?.query_id]);

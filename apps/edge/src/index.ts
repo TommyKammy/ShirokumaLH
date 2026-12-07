@@ -4,7 +4,7 @@ import { type AccountApi, createApp } from "./app";
 import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
 import { CoreWasm } from "./core/wasm";
 import type { Env } from "./env";
-import { accountStub, gateStub, whereAmI } from "./placement";
+import { accountStub, gateStub, placementHint, whereAmI } from "./placement";
 
 export { AccountDO } from "./account/do";
 export { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
@@ -41,11 +41,11 @@ export default createApp<Env>((env) => {
   return {
     core: edgeCore,
     account: accountStub(env) as unknown as AccountApi,
-    warehouse: (name, session, sql, options) =>
-      gateStub(env, name).fetch("http://gate/submit", {
+    warehouse: async (id, session, sql, options) =>
+      gateStub(env, id, await placementHint(env)).fetch("http://gate/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ warehouse: name, session, sql, ...options }),
+        body: JSON.stringify({ warehouse: id, session, sql, ...options }),
       }),
     // 使う要求で初めて作る。Better Authは作った時点で初期化の非同期処理を始めるので、使わない要求（/v1/sql など）で
     // 作ると、その要求が先に終わった後に別の要求がその処理を待って失敗する（Workersは、要求をまたいだプロミスの
@@ -55,14 +55,25 @@ export default createApp<Env>((env) => {
     },
     resource: mcpResource(env.PUBLIC_URL ?? "http://localhost:8799"),
     allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
-    placement: async (warehouse) => ({
-      edge: await whereAmI(),
-      account: { instance: env.ACCOUNT_INSTANCE || "account", hint: env.ACCOUNT_LOCATION_HINT ?? null, ...(await accountStub(env).placement()) },
-      gate:
-        warehouse === undefined
-          ? null
-          : { hint: env.GATE_LOCATION_HINT ?? null, ...((await (await gateStub(env, warehouse).fetch("http://gate/placement", { method: "POST" })).json()) as object) },
-    }),
+    placement: async (warehouse) => {
+      const hint = (await placementHint(env)) ?? null;
+      return {
+        edge: await whereAmI(),
+        account: {
+          instance: env.ACCOUNT_INSTANCE || "account",
+          hint: env.ACCOUNT_LOCATION_HINT ?? null,
+          region: await accountStub(env).region(),
+          ...(await accountStub(env).placement()),
+        },
+        gate:
+          warehouse === undefined
+            ? null
+            : {
+                hint,
+                ...((await (await gateStub(env, warehouse, hint ?? undefined).fetch("http://gate/placement", { method: "POST" })).json()) as object),
+              },
+      };
+    },
     ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   };
 });

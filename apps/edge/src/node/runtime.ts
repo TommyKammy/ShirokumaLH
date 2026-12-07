@@ -147,7 +147,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...(config.limits === undefined ? {} : { limits: config.limits }),
     },
     Date.now,
-    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, id, current) => gate(warehouse).abortAll(id, current) },
+    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse) => gate(warehouse).abortAll() },
   );
   // 待機プール（`WARM_POOL_SIZE`）。プロセスを起動・停止するとき（engineCommand）だけ。共有のエンジンには実体がない。
   const poolEngine: PoolEngine = {
@@ -203,7 +203,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         name,
         {
           sync: async (after, limit) => account.sync(after, limit),
-          warehouse: async (n) => account.warehouse(n),
+          warehouse: async (id) => account.warehouse(id),
           warehouseEvent: async (id, event, gate) => account.warehouseEvent(id, event, gate),
           instanceStart: async (instance, size, replaces) => account.instanceStart(instance, size, replaces),
           instanceStop: async (instance) => account.instanceStop(instance),
@@ -268,12 +268,13 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       try {
         // 門を作る前に、プロセスの中のAccountでセッションを確かめる（ネイティブ版では往復がない）。知らない
         // セッションは門を作らずに断り、知らせたウェアハウスがセッションのものでなければ送り直させる。だから門は、
-        // どれかのセッションが今使っているウェアハウスのぶんしか作られない（任意の名前で門と写しを作らせない）。
+        // どれかのセッションが今使っているウェアハウスのぶんしか作られない（任意の値で門と写しを作らせない）。門・プロセスは
+        // ウェアハウスのオブジェクトIDで引く（改名の後も同じ門。計画1A-03のステップ5）。
         const info = account.sessionInfo(session);
-        if (info.warehouse === null) {
+        if (info.warehouse_id === null) {
           return errorResponse(edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session."));
         }
-        if (info.warehouse !== name) return gateResponse({ kind: "redirect", warehouse: info.warehouse });
+        if (info.warehouse_id !== name) return gateResponse({ kind: "redirect", warehouse: info.warehouse_id });
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }

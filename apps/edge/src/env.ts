@@ -51,8 +51,9 @@ export interface Env {
   ACCOUNT_NAME?: string;
   ADMIN_USER?: string;
   /**
-   * 計画07【本番】の測定用: Account DOのインスタンスの名前（既定 "account"）と配置のヒント、ウェアハウスのDOの
-   * 配置のヒント（`apac`・`enam` など）。DOの配置は最初に作られたときに決まるので、配置を変えるときは名前も変える。
+   * Account DOのインスタンスの名前（既定 "account"）と配置のヒント、ウェアハウスのDO・ContainerのDO・待機プールのDOの
+   * 配置のヒント（`apac`・`enam` など）。ウェアハウスのDOなどのヒントがなければ `ACCOUNT_LOCATION_HINT`、それもなければ
+   * Account DO が調べた地域を使う（placement.ts）。DOの配置は最初に作られたときに決まるので、配置を変えるときは名前も変える。
    */
   ACCOUNT_INSTANCE?: string;
   ACCOUNT_LOCATION_HINT?: string;
