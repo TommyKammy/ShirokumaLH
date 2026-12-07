@@ -191,6 +191,33 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     timer.clear();
   });
 
+  it("止める途中に来たクエリも、AUTO_RESUME = FALSE なら WAREHOUSE_SUSPENDED", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_RESUME = FALSE");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    engine.execHold = undefined;
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("WAREHOUSE_SUSPENDED");
+    hold.resolve();
+    expect((await running).status).toBe(200);
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+  });
+
+  it("Account DO が答えなければ打ち切り、起動・停止の順番を止めない", async () => {
+    const { h, admin } = await setup({ gate: { syncTimeoutMs: 20 } });
+    await h.ok(admin, "CREATE WAREHOUSE cold INITIALLY_SUSPENDED = TRUE");
+    const gate = h.gate("COLD");
+    h.link("COLD").warehouseHang = true;
+    await expect(gate.ensureStarted()).rejects.toMatchObject({ code: "AUTHORIZATION_UNAVAILABLE" });
+    h.link("COLD").warehouseHang = false;
+    await gate.ensureStarted();
+    expect(await state(h, admin, "COLD")).toBe("STARTED");
+  });
+
   it("起動・停止には OPERATE が要る", async () => {
     const { h, admin } = await setup();
     await h.all(

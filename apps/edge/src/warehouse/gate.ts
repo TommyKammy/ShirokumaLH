@@ -306,7 +306,7 @@ export class WarehouseGate {
   }
 
   private async sync(cause: Cause): Promise<void> {
-    let info = await this.account.warehouse(this.warehouse);
+    let info = await this.ask(() => this.account.warehouse(this.warehouse));
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
       // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。
       await this.stopInstance();
@@ -326,10 +326,10 @@ export class WarehouseGate {
         this.scheduleAutoSuspend();
         return;
       }
-      info = await this.account.warehouseEvent(info.id, "auto_suspend");
+      info = await this.report(info.id, "auto_suspend");
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
-      info = await this.account.warehouseEvent(info.id, "query_arrived");
+      info = await this.report(info.id, "query_arrived");
     }
     switch (info.state) {
       case "RESUMING":
@@ -338,11 +338,11 @@ export class WarehouseGate {
         try {
           await this.engine.ensureRunning();
         } catch (e) {
-          if (info.state === "RESUMING") await this.account.warehouseEvent(info.id, "start_failed").catch(() => undefined);
+          if (info.state === "RESUMING") await this.report(info.id, "start_failed").catch(() => undefined);
           throw e;
         }
-        if (info.state === "RESUMING") info = await this.account.warehouseEvent(info.id, "ready");
-        else if (info.state === "RESIZING") info = await this.account.warehouseEvent(info.id, "resize_ready");
+        if (info.state === "RESUMING") info = await this.report(info.id, "ready");
+        else if (info.state === "RESIZING") info = await this.report(info.id, "resize_ready");
         // 止まっていた実体が動き始めたら、自動停止はここから数える（停止の前の最後の文からではない）。
         if (this.instance !== info.id) this.lastActivity = this.now();
         this.instance = info.id;
@@ -358,11 +358,31 @@ export class WarehouseGate {
           return;
         }
         await this.stopInstance();
-        await this.account.warehouseEvent(info.id, "drained");
+        await this.report(info.id, "drained");
         return;
       case "SUSPENDED":
         await this.stopInstance();
         return;
+    }
+  }
+
+  private report(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
+    return this.ask(() => this.account.warehouseEvent(id, event));
+  }
+
+  /**
+   * Account DO への問い合わせを、照合と同じ時間で打ち切る（答えない Account DO で起動・停止の順番を止めない）。
+   * 打ち切ったら AUTHORIZATION_UNAVAILABLE（推測で起動・停止しない）。
+   */
+  private async ask<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await withTimeout(call(), this.options.syncTimeoutMs);
+    } catch (e) {
+      if (e instanceof CoreFailure) throw e;
+      throw edgeError(
+        "AUTHORIZATION_UNAVAILABLE",
+        `The authorization source (Account DO) is unavailable: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 

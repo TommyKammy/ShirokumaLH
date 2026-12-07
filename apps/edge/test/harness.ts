@@ -118,8 +118,12 @@ export class AccountLink {
     return this.account().sync(after, limit);
   }
 
+  /** 真なら、ウェアハウスの状態の問い合わせに答えない。 */
+  warehouseHang = false;
+
   async warehouse(name: string): Promise<WarehouseInfo | null> {
     await Promise.resolve();
+    if (this.warehouseHang) return new Promise<WarehouseInfo | null>(() => {});
     if (this.down) throw new Error("connection refused");
     return this.account().warehouse(name);
   }

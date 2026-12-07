@@ -301,7 +301,16 @@ impl Warehouse {
             (S::Resuming | S::Started | S::Resizing, E::Resume) => {
                 return invalid(self.state, "be resumed");
             }
-            (S::Suspending, E::QueryArrived) => self.state = S::Resuming,
+            (S::Suspending, E::QueryArrived) => {
+                // 止める途中も停止中と同じく、自動起動しないなら止めるのを取り消さない。
+                if !self.auto_resume {
+                    return Err(Error::new(
+                        ErrorCode::WarehouseSuspended,
+                        "Warehouse is suspending and AUTO_RESUME is FALSE.",
+                    ));
+                }
+                self.state = S::Resuming;
+            }
             (S::Suspending, E::Resume) => return invalid(self.state, "be resumed"),
             (S::Suspending, E::Suspend) => return invalid(self.state, "be suspended"),
             (S::Suspending, E::Resize(size)) => {
