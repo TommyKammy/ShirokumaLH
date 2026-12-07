@@ -149,8 +149,8 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。 */
-  async warehouseEvent(id: string, event: WarehouseReport): Promise<Outcome<WarehouseInfo>> {
-    return capture(() => this.service.warehouseEvent(id, event));
+  async warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<Outcome<WarehouseInfo>> {
+    return capture(() => this.service.warehouseEvent(id, event, gate));
   }
 
   /** インスタンスの起動の許可（費用の上限。計画1A-03のステップ4）。 */

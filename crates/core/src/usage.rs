@@ -260,13 +260,25 @@ impl Usage {
         true
     }
 
-    /// 名前が `prefix` で始まるインスタンスの停止をすべて記録する（ウェアハウスが止まったのに、止めた知らせが
-    /// 届かなかった稼働を閉じる）。1つでも閉じたら真。
-    pub fn stop_prefix(&mut self, prefix: &str, now: Timestamp) -> bool {
+    /// ウェアハウス `warehouse`（名前の `<ウェアハウス>@` の部分）の、門 `gate` のインスタンス
+    /// （`<ウェアハウス>@<サイズ>@<門>`）の停止をすべて記録する（ウェアハウスが止まったのに、止めた知らせが届かなかった
+    /// 稼働を閉じる）。`gate` が `None` なら、そのウェアハウスのすべて。1つでも閉じたら真。
+    ///
+    /// 改名の直後は前の名前の門と新しい名前の門が別の実体を動かすので、止まったと知らせた門の分だけ閉じる。
+    pub fn stop_warehouse(&mut self, warehouse: &str, gate: Option<&str>, now: Timestamp) -> bool {
         let names: alloc::vec::Vec<String> = self
             .running
             .keys()
-            .filter(|k| k.starts_with(prefix))
+            .filter(|k| {
+                let Some(rest) = k.strip_prefix(warehouse).and_then(|r| r.strip_prefix('@')) else {
+                    return false;
+                };
+                match gate {
+                    None => true,
+                    // サイズに `@` は入らない。門の名前（引用符付きの識別子）には入りうる。
+                    Some(g) => rest.split_once('@').is_some_and(|(_, k_gate)| k_gate == g),
+                }
+            })
             .cloned()
             .collect();
         let mut changed = false;

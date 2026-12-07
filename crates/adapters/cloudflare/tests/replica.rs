@@ -955,6 +955,7 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
         warehouse: id,
         event: event.into(),
         now: 20,
+        gate: Some("WH".into()),
     };
     let before = p.log.len();
     assert_eq!(
@@ -1013,6 +1014,7 @@ fn resize_reports_the_target_size_and_the_overlap() {
         warehouse: id,
         event: event.into(),
         now,
+        gate: Some("WH".into()),
     };
     p.apply(event("ready", 10)).unwrap();
     assert_eq!(info["target_size"], Json::Null);

@@ -63,7 +63,8 @@ export interface AccountPort extends UsagePort {
   /** 名前のウェアハウスの今の状態（なければ null。削除・改名の後）。 */
   warehouse(name: string): Promise<WarehouseInfo | null>;
   /** 実体の出来事を記録し、記録の後の状態を返す。 */
-  warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo>;
+  /** `gate` は知らせる門の名前。 */
+  warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<WarehouseInfo>;
   /** 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか（費用の上限）。 */
   instanceRenew(): Promise<InstanceGrant>;
 }
@@ -401,7 +402,13 @@ export class WarehouseGate {
     timer?: GateTimer,
     private readonly now: () => number = Date.now,
   ) {
-    this.engine = meteredEngine(engine, account, warehouse, () => this.currentId, (at) => this.noteRenew(at));
+    // 費用の上限の知らせも、ほかの問い合わせと同じ時間で打ち切る（答えない Account DO で起動・停止・文の応答を止めない）。
+    const usage: UsagePort = {
+      instanceStart: (instance, size) => this.ask(() => account.instanceStart(instance, size)),
+      instanceStop: (instance) => this.ask(() => account.instanceStop(instance)),
+      storageAdded: (bytes) => this.ask(() => account.storageAdded(bytes)),
+    };
+    this.engine = meteredEngine(engine, usage, warehouse, () => this.currentId, (at) => this.noteRenew(at));
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
     this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
@@ -772,9 +779,15 @@ export class WarehouseGate {
     this.autoSuspendSec = info.auto_suspend;
     this.currentId = info.id;
     this.setLimit(info.max_concurrency_level);
-    // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。
-    await this.stopOrphans();
-    await this.retireIdle();
+    // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。止められなくても、この判断
+    // （SUSPEND で新しいクエリを受けなくするなど）は続け、少し後にもう一度止める。
+    try {
+      await this.stopOrphans();
+      await this.retireIdle();
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "warehouse_leftover_stop_failed", warehouse: this.warehouse, error: String(e) }));
+      this.retryAlarm();
+    }
     // 自動停止をしない判断で返るときは、待っている切り替えをそのまま残す（切り替えたわけではない）。
     const pending = this.switchWait !== undefined;
     // 1日の実行時間（費用の上限）を確かめ直す時刻なら、続けてよいか聞く。使い切っていたら止める（実行中の文は
@@ -969,7 +982,7 @@ export class WarehouseGate {
   }
 
   private report(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
-    return this.ask(() => this.account.warehouseEvent(id, event));
+    return this.ask(() => this.account.warehouseEvent(id, event, this.warehouse));
   }
 
   /**

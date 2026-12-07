@@ -371,10 +371,11 @@ export class AccountService {
 
   /**
    * ウェアハウスのDOが知らせる実体の出来事を記録し、記録の後の状態を返す。停止中のクエリの到着で
-   * `AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED。
+   * `AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED。`gate` は知らせた門の名前（停止中になったら、その門の稼働を
+   * 閉じる。仕様書 §6.4）。
    */
-  warehouseEvent(id: string, event: WarehouseReport): WarehouseInfo {
-    const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock() });
+  warehouseEvent(id: string, event: WarehouseReport, gate: string): WarehouseInfo {
+    const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock(), gate });
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "warehouse_state") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
     return r.warehouse;

@@ -103,6 +103,32 @@ describe("同時に動くインスタンスの数", () => {
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
   });
 
+  it("CREATE OR REPLACE で動いている実体を使い続けたら、前のオブジェクトIDの稼働を閉じて数え直す", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    // 実行中の文のために、置き換えた後も同じ実体が動き続ける。
+    await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh");
+    await h.ok(admin, "USE WAREHOUSE wh");
+    hold.resolve();
+    expect(await drain(running)).toBe(200);
+    engine.execHold = undefined;
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+  });
+
+  it("アカウントが費用の上限の知らせに答えなければ、待ち続けずに AUTHORIZATION_UNAVAILABLE を返す", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    h.link("WH").usageHang = true;
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("AUTHORIZATION_UNAVAILABLE");
+    expect(h.engine("WH").starts).toBe(0);
+  });
+
   it("止めた知らせが届かなくても、ウェアハウスが停止中になれば稼働を閉じる", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
@@ -164,5 +190,16 @@ describe("保存量", () => {
     expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (3)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
     expect(engine.received.length).toBe(sent);
     expect((await h.sql(admin, "SELECT x FROM sales.raw.t")).status).toBe(200);
+  });
+
+  it("保存量の知らせに答えなくても、待ち続けずにコミット済みの文の結果を返す", async () => {
+    const { h, admin } = await setup({ storage_bytes: 100 });
+    await h.ok(admin, "CREATE DATABASE sales");
+    await h.ok(admin, "CREATE SCHEMA sales.raw");
+    await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    h.engine("WH").addedBytes = 10;
+    h.link("WH").usageHang = true;
+    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
   });
 });

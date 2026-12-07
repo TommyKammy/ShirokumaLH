@@ -133,3 +133,24 @@ fn the_storage_limit_counts_quarantined_bytes_and_stops_new_writes() {
     }));
     assert!(u.check_write().is_ok());
 }
+
+#[test]
+fn a_suspended_warehouse_closes_only_the_reporting_gates_runs() {
+    let mut u = Usage::default();
+    u.start("W@XSMALL@OLD", "XSMALL", at(0)).unwrap();
+    u.start("W@XSMALL@NEW", "XSMALL", at(0)).unwrap();
+    u.start("W@SMALL@A@B", "SMALL", at(0)).unwrap();
+    u.start("WX@XSMALL@OLD", "XSMALL", at(0)).unwrap();
+    // 改名の直後: 前の名前の門が止まったと知らせても、新しい名前の門の稼働は閉じない。
+    assert!(u.stop_warehouse("W", Some("OLD"), at(10)));
+    assert!(!u.is_running("W@XSMALL@OLD"));
+    assert!(u.is_running("W@XSMALL@NEW"));
+    assert!(u.is_running("WX@XSMALL@OLD"));
+    // 門の名前に `@` が入っていても取り違えない。
+    assert!(!u.stop_warehouse("W", Some("B"), at(10)));
+    assert!(u.stop_warehouse("W", Some("A@B"), at(10)));
+    // 門が分からなければ、そのウェアハウスのすべて。
+    assert!(u.stop_warehouse("W", None, at(10)));
+    assert!(!u.is_running("W@XSMALL@NEW"));
+    assert!(u.is_running("WX@XSMALL@OLD"));
+}

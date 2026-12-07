@@ -236,21 +236,24 @@ export class AccountLink {
   /** 設定すると、この名前で始まる出来事の知らせだけを断る。 */
   failEvent: string | undefined;
 
-  async warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
+  async warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<WarehouseInfo> {
     if (this.failEvent !== undefined && event.startsWith(this.failEvent)) throw new Error("connection refused");
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
-    return this.account().warehouseEvent(id, event);
+    return this.account().warehouseEvent(id, event, gate);
   }
 
   /** 費用の上限の知らせ（起動・停止・確かめ直し・保存量）の記録。 */
   readonly usageCalls: string[] = [];
   /** 真なら、停止の知らせに失敗する。 */
   failInstanceStop = false;
+  /** 真なら、費用の上限の知らせ（起動・停止・保存量）に答えない。 */
+  usageHang = false;
 
   async instanceStart(instance: string, size: string): Promise<InstanceGrant> {
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
+    if (this.usageHang) return new Promise<InstanceGrant>(() => {});
     this.usageCalls.push(`start ${instance}`);
     return this.account().instanceStart(instance, size);
   }
@@ -258,6 +261,7 @@ export class AccountLink {
   async instanceStop(instance: string): Promise<void> {
     await Promise.resolve();
     if (this.down || this.failInstanceStop) throw new Error("connection refused");
+    if (this.usageHang) return new Promise<void>(() => {});
     this.usageCalls.push(`stop ${instance}`);
     this.account().instanceStop(instance);
   }
@@ -272,6 +276,7 @@ export class AccountLink {
   async storageAdded(bytes: number): Promise<void> {
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
+    if (this.usageHang) return new Promise<void>(() => {});
     this.usageCalls.push(`storage ${bytes}`);
     this.account().storageAdded(bytes);
   }

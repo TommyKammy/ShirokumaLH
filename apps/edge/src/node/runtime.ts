@@ -149,7 +149,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         {
           sync: async (after, limit) => account.sync(after, limit),
           warehouse: async (n) => account.warehouse(n),
-          warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
+          warehouseEvent: async (id, event, gate) => account.warehouseEvent(id, event, gate),
           instanceStart: async (instance, size) => account.instanceStart(instance, size),
           instanceStop: async (instance) => account.instanceStop(instance),
           instanceRenew: async () => account.instanceRenew(),

@@ -62,7 +62,7 @@ export type Entry =
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
   | { type: "abandon_columns"; session: string; operation: string; now: number }
   /** ウェアハウスの実体（ウェアハウスのDO）が知らせる出来事（仕様書 §6.3）。`warehouse` はオブジェクトID。 */
-  | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number }
+  | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number; gate: string }
   | ({ type: "set_limits" } & Limits)
   | { type: "instance_start"; instance: string; size: string; now: number }
   | { type: "instance_stop"; instance: string; now: number }

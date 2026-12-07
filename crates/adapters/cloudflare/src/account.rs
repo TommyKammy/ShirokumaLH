@@ -181,6 +181,9 @@ pub enum Entry {
         warehouse: U128,
         event: String,
         now: i64,
+        /// 知らせた門の名前。停止中になったら、この門の稼働だけを閉じる（費用の上限。仕様書 §6.4）。
+        #[serde(default)]
+        gate: Option<String>,
     },
     /// 費用の上限（デプロイの設定。仕様書 §6.4）。ホストが起動のたびに設定と比べ、違えば記録する。
     SetLimits {
@@ -847,6 +850,7 @@ impl Account {
                 warehouse,
                 event,
                 now,
+                gate,
             } => {
                 let event = WarehouseEvent::from_report(event)
                     .ok_or_else(|| internal(format!("unknown warehouse event: {event}")))?;
@@ -856,16 +860,19 @@ impl Account {
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
                 let at = Timestamp(now.saturating_mul(1000));
                 let mut changed = catalog.warehouse_event(ObjectId(warehouse.0), event, at)?;
-                // 止まったウェアハウスの稼働は、止めた知らせが届いていなくても閉じる（費用の上限。仕様書 §6.4）。
+                // 止まったウェアハウスの、知らせた門の稼働は、止めた知らせが届いていなくても閉じる（費用の上限。
+                // 仕様書 §6.4）。改名の直後のほかの名前の門の稼働は閉じない。
                 let suspended = matches!(
                     catalog.object(ObjectId(warehouse.0)).map(|o| &o.detail),
                     Some(shirokuma_core::catalog::Detail::Warehouse(w))
                         if w.state == shirokuma_core::warehouse::WarehouseState::Suspended
                 );
                 if suspended {
-                    changed |= self
-                        .usage
-                        .stop_prefix(&format!("{:032x}@", warehouse.0), at);
+                    changed |= self.usage.stop_warehouse(
+                        &format!("{:032x}", warehouse.0),
+                        gate.as_deref(),
+                        at,
+                    );
                 }
                 let state = self.warehouse_state(ObjectId(warehouse.0))?;
                 Ok(Applied {

@@ -97,7 +97,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       {
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
         warehouse: async (name) => unwrap(await accountStub(env).warehouse(name)),
-        warehouseEvent: async (id, event) => unwrap(await accountStub(env).warehouseEvent(id, event)),
+        warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),
         instanceStart: async (instance, size) => unwrap(await accountStub(env).instanceStart(instance, size)),
         instanceStop: async (instance) => {
           unwrap(await accountStub(env).instanceStop(instance));
