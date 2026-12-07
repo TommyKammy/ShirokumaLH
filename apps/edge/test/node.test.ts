@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NO_LIMITS } from "../src/account/service";
 import type { Limits } from "../src/core/types";
 import { createNodeEdge } from "../src/node/runtime";
@@ -126,6 +126,48 @@ describe.skipIf(!existsSync(engineServer))("ネイティブ版の終了と費用
     expect(await daily(b)).toBe(0);
     b.close();
   }, 30_000);
+});
+
+describe.skipIf(!existsSync(engineServer))("ネイティブ版の待機プール", () => {
+  it("待機中のプロセスを先に起動し、ウェアハウスの起動で引き取って補充する。終了で止めて稼働を閉じる", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shirokuma-edge-"));
+    const limits = { ...NO_LIMITS, max_instances: 3, warm_pool: 1 };
+    const a = edge(dir, { engineCommand: engineServer, limits });
+    const admin = (await json(a.app, "/v1/sessions", { user: "ADMIN" })).body.token as string;
+    const sql = async (e: ReturnType<typeof edge>, q: string) => json(e.app, "/v1/sql", { sql: q }, { authorization: `Bearer ${admin}` });
+    const used = async (e: ReturnType<typeof edge>, name: string) => {
+      const r = await sql(e, "SHOW LIMITS");
+      return (r.body.rows as unknown[][]).find((row) => row[0] === name)?.[2];
+    };
+    const until = async (cond: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 20_000;
+      while (!(await cond())) {
+        if (Date.now() > deadline) throw new Error("timed out");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((line: unknown) => {
+      logged.push(String(line));
+    });
+    try {
+      expect((await sql(a, "USE ROLE ACCOUNTADMIN")).status).toBe(200);
+      await until(() => a.pool?.readyCount() === 1);
+      expect(await used(a, "warm_pool")).toBe(1);
+      expect(await used(a, "running_instances")).toBe(1);
+      // 起動するウェアハウスが待機中のプロセスを引き取る（稼働は付け替えるので2つにならない）。
+      expect((await sql(a, "CREATE WAREHOUSE w")).status).toBe(200);
+      await until(() => logged.some((line) => line.includes('"event":"engine_process_adopted"') && line.includes('"slot":"pool-1"')));
+      // 補充する。
+      await until(async () => (await used(a, "warm_pool")) === 1 && (await used(a, "running_instances")) === 2);
+    } finally {
+      a.close();
+      spy.mockRestore();
+    }
+    const b = edge(dir, { limits: { ...limits, warm_pool: 0 } });
+    expect(await used(b, "running_instances")).toBe(0);
+    b.close();
+  }, 60_000);
 });
 
 describe("ネイティブ版の門", () => {

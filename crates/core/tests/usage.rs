@@ -182,3 +182,31 @@ fn a_transfer_keeps_the_slot_and_stop_gate_closes_any_object_id() {
     assert!(u.stop_gate("WH", "XSMALL", at(30)));
     assert!(u.start("B@XSMALL@B", "XSMALL", at(30)).is_ok());
 }
+
+#[test]
+fn warm_pool_instances_count_toward_the_limit_and_move_to_a_warehouse() {
+    let mut u = usage(Limits {
+        max_instances: Some(2),
+        warm_pool: 1,
+        ..Limits::default()
+    });
+    // 待機プールの実体は、門の名前を空にして数える。同時に動く数の上限に含める。
+    u.start("pool-1@XSMALL@", "XSMALL", at(0)).unwrap();
+    u.start("W@SMALL@W", "SMALL", at(0)).unwrap();
+    assert_eq!(u.pool_instances(), 1);
+    assert_eq!(
+        u.start("V@XSMALL@V", "XSMALL", at(1)),
+        Err(Limit::Instances)
+    );
+    // ウェアハウスが引き取ると、枠を空けずにそのウェアハウスの稼働になる。
+    assert!(u.transfer("pool-1@XSMALL@", "V@XSMALL@V", at(2)).is_some());
+    assert_eq!(u.pool_instances(), 0);
+    assert!(u.is_running("V@XSMALL@V"));
+    // プールの実体をまとめて閉じる（ネイティブ版の再起動の後。門の名前が空）。
+    u.start("pool-2@XSMALL@", "XSMALL", at(3)).unwrap_err();
+    u.stop("W@SMALL@W", at(3));
+    u.start("pool-2@XSMALL@", "XSMALL", at(3)).unwrap();
+    assert!(u.stop_gate("", "XSMALL", at(4)));
+    assert_eq!(u.pool_instances(), 0);
+    assert!(u.is_running("V@XSMALL@V"));
+}

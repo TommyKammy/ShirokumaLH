@@ -43,10 +43,15 @@
     "bindings": [
       { "name": "ACCOUNT", "class_name": "AccountDO" },
       { "name": "WAREHOUSE_GATE", "class_name": "WarehouseGateDO" },
+      { "name": "WARM_POOL", "class_name": "WarmPoolDO" },
       { "name": "ENGINE", "class_name": "Warehouse", "script_name": "shirokumalh-warehouse" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "WarehouseGateDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AccountDO", "WarehouseGateDO"] },
+    // 待機プール（計画1A-03のステップ4の後半）。
+    { "tag": "v2", "new_sqlite_classes": ["WarmPoolDO"] }
+  ],
   "env": {
     // wrangler dev --env dev（ローカルの開発用。登録と開発用のセッションを許す）
     "dev": {
@@ -70,6 +75,7 @@
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
           { "name": "WAREHOUSE_GATE", "class_name": "WarehouseGateDO" },
+          { "name": "WARM_POOL", "class_name": "WarmPoolDO" },
           { "name": "ENGINE", "class_name": "Warehouse", "script_name": "shirokumalh-warehouse" }
         ]
       }

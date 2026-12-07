@@ -9,9 +9,12 @@
 //   （ContainerのDOのアイドル停止など）は、門が止めて知らせた（drained）ときに、その門の分をカタログが閉じる。
 // - 1日の実行時間は、許可の `renew_at` に門が確かめ直す（onGrant で知らせる）。
 // - 書き込みの文の応答（`x-shirokuma-added-bytes`）から、コミットが書いたバイト数を保存量に足す。
+// - 待機プール（pool.ts）があれば、停止中からの起動で待機中の実体を引き取り（fromPool）、その稼働を枠を空けずにこの門の
+//   名前へ付け替える。同時に動く数の上限で起動を断られたら、待機中の実体を1つ止めさせて（yield）もう一度起動する。
 import type { InstanceGrant } from "../core/types";
 import { edgeError } from "../core/wasm";
 import { type EnginePort, InstanceLimit } from "./gate";
+import type { PoolPort, PoolSlot } from "./pool";
 
 /** 費用の上限のためのアカウントの操作。 */
 export interface UsagePort {
@@ -40,6 +43,11 @@ export interface MeteredEngine extends EnginePort {
   holds(size: string): boolean;
   /** 知らせられなかった停止を知らせ直す。残りがなければ真。 */
   flush(): Promise<boolean>;
+  /**
+   * 待機プールの実体を引き取って、このサイズの実体にする（このサイズが動いていないと門が分かっているときだけ呼ぶ）。
+   * 引き取れなければ偽（呼んだ側が ensureRunning で起動する）。
+   */
+  fromPool(size: string, known: boolean): Promise<boolean>;
 }
 
 /** 応答の、コミットが書いたバイト数。 */
@@ -59,6 +67,8 @@ export function meteredEngine(
   onGrant: (renewAt: number | null) => void,
   /** 知らせ直す停止や、止まったと確かめていない実体が残った（門が少し後にもう一度判断する）。 */
   onPending: () => void = () => undefined,
+  /** 待機プール（なければ使わない）。 */
+  pool?: PoolPort,
 ): MeteredEngine {
   // この門が稼働を記録させて、まだ止めたと知らせていないサイズと、その稼働の名前。
   const held = new Map<string, string>();
@@ -87,8 +97,11 @@ export function meteredEngine(
       onPending();
     }
   };
-  // 付け替え（CREATE OR REPLACE）の答えが届かず、記録されたかもしれない名前（止めたら held と合わせて閉じる）。
+  // 付け替え（CREATE OR REPLACE・待機プールの引き取り）の答えが届かず、記録されたかもしれない名前（止めたら held と
+  // 合わせて閉じる）。
   const uncertain = new Map<string, string>();
+  // 待機プールから引き取って、まだ稼働を付け替えていないサイズと、プールの稼働の名前。
+  const claimed = new Map<string, string>();
   const tell = async (size: string, k: string | undefined): Promise<void> => {
     if (k !== undefined) await usage.instanceStop(k);
     else await usage.gateInstanceStop(gate, size);
@@ -104,6 +117,69 @@ export function meteredEngine(
       onPending();
     }
   };
+  const start = async (size: string): Promise<void> => {
+    // 前に止めたこのサイズの停止を知らせ終えてから起動する（知らせ直しで、新しい稼働を閉じない）。
+    if (pending.has(size)) {
+      await tell(size, pending.get(size));
+      pending.delete(size);
+    }
+    const k = key(size);
+    const old = held.get(size);
+    if (!fresh.has(size) || old !== k) {
+      // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのウェアハウスが使い続ける。前のIDの稼働を、枠を
+      // 空けずに新しいIDへ付け替える（同じ実体を2つと数えず、その間にほかのウェアハウスに枠を取られない）。
+      // 待機プールから引き取った実体なら、プールの稼働をこの名前へ付け替える。
+      const fromPool = old === undefined ? claimed.get(size) : undefined;
+      claimed.delete(size);
+      const replaces = old !== undefined && old !== k ? old : fromPool;
+      let g: InstanceGrant;
+      try {
+        g = await usage.instanceStart(k, size, replaces);
+      } catch (e) {
+        // 答えが届かなかった（打ち切り）。アカウントは記録したかもしれない。
+        if (old === undefined) {
+          // 記録されたかもしれない。動いているものとして持ち（holds）、門がこのサイズの実体を止めて確かめてから
+          // 停止を知らせる（門が作り直された後は、このサイズの実体が前から動いていることがある）。
+          held.set(size, k);
+          // 付け替えたかどうか分からない。止めたらプールの名前でも閉じる。
+          if (fromPool !== undefined) uncertain.set(size, fromPool);
+          onPending();
+        } else if (replaces !== undefined) {
+          // 付け替えたかどうか分からない。実体は動いているので、止めたら両方の名前で閉じる。
+          uncertain.set(size, k);
+        }
+        throw e;
+      }
+      if (!g.granted) {
+        // 前のIDの稼働はアカウントで閉じられていた（付け替えるものがなかった）。
+        if (replaces !== undefined && replaces === old) held.delete(size);
+        fresh.delete(size);
+        if (g.limit === "instances") throw new InstanceLimit(g.message);
+        throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+      }
+      held.set(size, k);
+      if (uncertain.get(size) === k) uncertain.delete(size);
+      fresh.add(size);
+      onGrant(g.renew_at);
+    }
+    try {
+      await inner.ensureRunning(size);
+    } catch (e) {
+      // 起動できなかった。止まったと確かめてから稼働を閉じる（Containerは、起動に失敗しても止め損ねて動き続けることが
+      // ある）。止められなければ稼働を残し（holds）、門が止め直す。
+      fresh.delete(size);
+      try {
+        await inner.stop(size);
+      } catch (stopError) {
+        console.warn(JSON.stringify({ event: "failed_start_stop_failed", instance: k, error: String(stopError) }));
+        onPending();
+        throw e;
+      }
+      held.delete(size);
+      await stopped(size, k);
+      throw e;
+    }
+  };
   return {
     forget: () => fresh.clear(),
     holds: (size) => held.has(size),
@@ -113,62 +189,50 @@ export function meteredEngine(
       return pending.size === 0 && owed === 0;
     },
     async ensureRunning(size) {
-      // 前に止めたこのサイズの停止を知らせ終えてから起動する（知らせ直しで、新しい稼働を閉じない）。
-      if (pending.has(size)) {
-        await tell(size, pending.get(size));
-        pending.delete(size);
-      }
-      const k = key(size);
-      const old = held.get(size);
-      if (!fresh.has(size) || old !== k) {
-        // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのウェアハウスが使い続ける。前のIDの稼働を、枠を
-        // 空けずに新しいIDへ付け替える（同じ実体を2つと数えず、その間にほかのウェアハウスに枠を取られない）。
-        const replaces = old !== undefined && old !== k ? old : undefined;
-        let g: InstanceGrant;
-        try {
-          g = await usage.instanceStart(k, size, replaces);
-        } catch (e) {
-          // 答えが届かなかった（打ち切り）。アカウントは記録したかもしれない。
-          if (old === undefined) {
-            // 記録されたかもしれない。動いているものとして持ち（holds）、門がこのサイズの実体を止めて確かめてから
-            // 停止を知らせる（門が作り直された後は、このサイズの実体が前から動いていることがある）。
-            held.set(size, k);
-            onPending();
-          } else if (replaces !== undefined) {
-            // 付け替えたかどうか分からない。実体は動いているので、止めたら両方の名前で閉じる。
-            uncertain.set(size, k);
-          }
-          throw e;
-        }
-        if (!g.granted) {
-          // 前のIDの稼働はアカウントで閉じられていた（付け替えるものがなかった）。
-          if (replaces !== undefined) held.delete(size);
-          fresh.delete(size);
-          if (g.limit === "instances") throw new InstanceLimit(g.message);
-          throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
-        }
-        held.set(size, k);
-        if (uncertain.get(size) === k) uncertain.delete(size);
-        fresh.add(size);
-        onGrant(g.renew_at);
-      }
       try {
-        await inner.ensureRunning(size);
+        await start(size);
       } catch (e) {
-        // 起動できなかった。止まったと確かめてから稼働を閉じる（Containerは、起動に失敗しても止め損ねて動き続けることが
-        // ある）。止められなければ稼働を残し（holds）、門が止め直す。
-        fresh.delete(size);
-        try {
-          await inner.stop(size);
-        } catch (stopError) {
-          console.warn(JSON.stringify({ event: "failed_start_stop_failed", instance: k, error: String(stopError) }));
-          onPending();
-          throw e;
+        // 同時に動く数の上限（アカウント・Budget DO）で断られた。待機中の実体を止めて枠を空けられたら、もう一度起動する。
+        if (!(e instanceof InstanceLimit) || pool === undefined) throw e;
+        const freed = await pool.yield().catch((yieldError: unknown) => {
+          console.warn(JSON.stringify({ event: "warm_pool_yield_failed", error: String(yieldError) }));
+          return false;
+        });
+        if (!freed) throw e;
+        await start(size);
+      }
+    },
+    async fromPool(size, known) {
+      if (pool === undefined || inner.adopt === undefined || held.has(size) || pending.has(size)) return false;
+      // 止まっていると門が知らなければ（作り直された後）、実体に確かめる（動いていれば、それを使う）。
+      if (!known) {
+        const running = inner.isRunning === undefined ? true : await inner.isRunning(size).catch(() => true);
+        if (running) return false;
+      }
+      let slot: PoolSlot | null;
+      try {
+        slot = await pool.claim(size);
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "warm_pool_claim_failed", error: String(e) }));
+        return false;
+      }
+      if (slot === null) return false;
+      // 以後このサイズの要求は引き取った実体へ送る（止めたら元に戻る）。
+      await inner.adopt(size, slot.name);
+      claimed.set(size, slot.key);
+      try {
+        await start(size);
+      } catch (e) {
+        claimed.delete(size);
+        // 稼働を付け替えられず、許可も得られなかった（プールの稼働はもう閉じられていた）。引き取った実体を止める。
+        if (!held.has(size)) {
+          await inner.stop(size).catch((stopError: unknown) => {
+            console.warn(JSON.stringify({ event: "warm_pool_adopted_stop_failed", slot: slot.name, error: String(stopError) }));
+          });
         }
-        held.delete(size);
-        await stopped(size, k);
         throw e;
       }
+      return true;
     },
     async stop(size) {
       await inner.stop(size);

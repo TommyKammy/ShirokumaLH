@@ -1,9 +1,11 @@
 import type { AccountDO } from "./account/do";
-import type { WarehouseGateDO } from "./warehouse/do";
+import type { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
 
 export interface Env {
   ACCOUNT: DurableObjectNamespace<AccountDO>;
   WAREHOUSE_GATE: DurableObjectNamespace<WarehouseGateDO>;
+  /** 待機プール（仕様書 §6.3。warehouse/pool.ts）。アカウントで1つ。 */
+  WARM_POOL: DurableObjectNamespace<WarmPoolDO>;
   /** apps/warehouse の Warehouse DO（Containerの起動・停止。計画06b）。 */
   ENGINE: DurableObjectNamespace;
   /** Better Authの保存先（計画08）。 */

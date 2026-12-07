@@ -10,6 +10,9 @@
 //! 実体の起動の前に [`Usage::start`] で許可を得て、止めたら [`Usage::stop`] を呼ぶ。1日の実行時間は、動いている
 //! 実体が [`Grant::renew_at`] に [`Usage::renew`] で確かめ直す（残りの時間を動いている数で割った時刻なので、
 //! 確かめ直す前に上限を超えない）。時刻は外から渡す（コアは時計を読まない）。
+//!
+//! 待機プールのインスタンスは、門の名前を空にした名前（`<スロット>@<サイズ>@`）で数える（識別子は空にならないので、
+//! ウェアハウスの門と取り違えない）。ウェアハウスが引き取るときは [`Usage::transfer`] で枠を空けずに付け替える。
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -318,6 +321,14 @@ impl Usage {
     /// 後や、ウェアハウスが削除された後）。門とサイズが同じ稼働は同じ実体なので、オブジェクトIDによらず閉じる。
     pub fn stop_gate(&mut self, gate: &str, size: &str, now: Timestamp) -> bool {
         self.stop_where(now, |_, s, g| s == size && g == gate)
+    }
+
+    /// 待機プールのインスタンス（門の名前が空）のうち、動いているものの数。
+    pub fn pool_instances(&self) -> usize {
+        self.running
+            .keys()
+            .filter(|k| Self::parts(k).is_some_and(|(_, _, g)| g.is_empty()))
+            .count()
     }
 
     /// コミットが書いたバイト数を足す。

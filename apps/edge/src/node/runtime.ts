@@ -20,7 +20,8 @@ import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/au
 import type { Entry } from "../core/types";
 import { CoreWasm, edgeError } from "../core/wasm";
 import { HttpEngine } from "../engine/http";
-import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate } from "../warehouse/gate";
+import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
+import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
 import { EngineProcesses, engineEnvFrom } from "./processes";
 import { capture, errorResponse, gateResponse } from "../wire";
 
@@ -55,6 +56,8 @@ export interface NodeEdgeConfig {
   /** 費用の上限（仕様書 §6.4。service.ts の limitsFromEnv）。 */
   limits?: Limits;
   gate?: Partial<GateOptions>;
+  /** 待機プールの間隔（テスト用）。 */
+  pool?: Partial<PoolOptions>;
   /** 持つ門（ウェアハウス）の数の上限。 */
   maxGates?: number;
 }
@@ -110,11 +113,19 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   // ウェアハウスごとのプロセス。門を捨てても残す（作り直した門が同じプロセスを引き継ぐ）。
   const processes = new Map<string, EngineProcesses>();
   const command = config.engineCommand;
+  const engineEnv = config.engineEnv ?? engineEnvFrom(process.env);
+  // 待機プールのスロットのプロセス（仕様書 §6.3。門が引き取ったら、そのウェアハウスのプロセスになる）。
+  const poolProcesses = new Map<string, EngineProcesses>();
+  const takeSlot = (slot: string): EngineProcesses | undefined => {
+    const p = poolProcesses.get(slot);
+    poolProcesses.delete(slot);
+    return p;
+  };
   function engineFor(warehouse: string): EnginePort & { engine(size: string): HttpEngine } {
     if (command === undefined) return shared;
     let p = processes.get(warehouse);
     if (p === undefined) {
-      p = new EngineProcesses(warehouse, { command, env: config.engineEnv ?? engineEnvFrom(process.env) });
+      p = new EngineProcesses(warehouse, { command, env: engineEnv, pool: takeSlot });
       processes.set(warehouse, p);
     }
     return p;
@@ -138,6 +149,49 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, id, current) => gate(warehouse).abortAll(id, current) },
   );
+  // 待機プール（`WARM_POOL_SIZE`）。プロセスを起動・停止するとき（engineCommand）だけ。共有のエンジンには実体がない。
+  const poolEngine: PoolEngine = {
+    start: async (slot) => {
+      if (command === undefined) throw new Error("the warm pool needs an engine command");
+      const p = new EngineProcesses(slot, { command, env: engineEnv });
+      poolProcesses.set(slot, p);
+      await p.ensureRunning(POOL_SIZE);
+    },
+    stop: async (slot) => {
+      const p = poolProcesses.get(slot);
+      if (p === undefined) return;
+      await p.stop(POOL_SIZE);
+      poolProcesses.delete(slot);
+    },
+    alive: async (slot) => poolProcesses.get(slot)?.sizes().includes(POOL_SIZE) ?? false,
+  };
+  let poolState: PoolState | undefined;
+  const pool =
+    command === undefined
+      ? undefined
+      : new WarmPool(
+          config.limits?.warm_pool ?? 0,
+          {
+            instanceStart: async (instance, size) => account.instanceStart(instance, size),
+            instanceStop: async (instance) => account.instanceStop(instance),
+            instanceRenew: async () => account.instanceRenew(),
+          },
+          poolEngine,
+          {
+            load: async () => poolState,
+            save: async (s) => {
+              poolState = s;
+            },
+          },
+          timeoutTimer(() => void pool?.tick().catch((e: unknown) => console.warn(JSON.stringify({ event: "warm_pool_tick_failed", error: String(e) })))),
+          Date.now,
+          { ...DEFAULT_POOL_OPTIONS, ...config.pool },
+        );
+  if (pool !== undefined) {
+    // 前のプロセスの待機中の実体は、このプロセスの子ではないので動いていない（エッジとともに終わった）。その稼働を閉じる。
+    account.gateInstanceStop("", POOL_SIZE);
+    pool.kick();
+  }
   // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
   const gates = new Map<string, WarehouseGate>();
   function gate(name: string): WarehouseGate {
@@ -158,6 +212,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         },
         engineFor(name),
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
+        undefined,
+        Date.now,
+        pool,
       );
     } else {
       gates.delete(name);
@@ -237,8 +294,21 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     app,
     /** 持っている門の数（テスト用）。 */
     gateCount: () => gates.size,
+    /** 待機プール（テスト用）。 */
+    pool,
     close() {
       for (const g of gates.values()) g.dispose();
+      pool?.dispose();
+      // 待機中のプロセスを止め、その稼働を閉じる。
+      for (const [slot, p] of poolProcesses) {
+        p.kill();
+        try {
+          account.instanceStop(poolKey(slot));
+        } catch (e) {
+          console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: poolKey(slot), error: String(e) }));
+        }
+      }
+      poolProcesses.clear();
       // 止めたプロセスの稼働を、アカウントの記録を閉じる前に閉じる（費用の上限。再起動の後に、止まっていた時間を
       // 1日の実行時間に数えない）。門とサイズで閉じる（どの名前で記録したかは門が持っていた）。
       for (const [warehouse, p] of processes) {

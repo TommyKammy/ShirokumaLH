@@ -19,6 +19,7 @@ import type {
 } from "../src/core/types";
 import { CoreWasm, edgeError } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, InstanceLimit, WarehouseGate } from "../src/warehouse/gate";
+import { type PoolState, WarmPool } from "../src/warehouse/pool";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
 
 export function loadCore(): WebAssembly.Module {
@@ -106,6 +107,24 @@ export class FakeEngine implements EnginePort {
   checkHold: Promise<void> | undefined;
   /** 0より大きければ、文の応答にコミットが書いたバイト数（`x-shirokuma-added-bytes`）を付ける。 */
   addedBytes = 0;
+  /** 待機プールから引き取ったスロット（順に）。 */
+  readonly adopted: string[] = [];
+
+  constructor(
+    /** 待機プールの動いているスロット（Harness の poolSlots）。 */
+    private readonly poolSlots?: Set<string>,
+  ) {}
+
+  async isRunning(size: string): Promise<boolean> {
+    return this.runningSizes.has(size);
+  }
+
+  /** 待機プールのスロットの実体を、このサイズの実体にする（止まっていれば何もしない）。 */
+  async adopt(size: string, slot: string): Promise<void> {
+    if (this.poolSlots?.delete(slot) !== true) return;
+    this.adopted.push(slot);
+    this.runningSizes.add(size);
+  }
 
   /** いずれかのサイズのインスタンスが動いている。false を入れると、すべて止まったことにする。 */
   get running(): boolean {
@@ -317,6 +336,8 @@ export interface HarnessOptions {
   limits?: Limits;
   /** Account の時計（ミリ秒。1日の実行時間のテスト）。既定は Date.now。 */
   clock?: () => number;
+  /** 待機プールの実体の数（仕様書 §6.3）。与えると門が待機プールを使う。判断はテストが tick で進める。 */
+  warmPool?: number;
 }
 
 export class Harness {
@@ -334,6 +355,14 @@ export class Harness {
   accountFault: "down" | "hang" | undefined;
   /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
   warehouseCalls = 0;
+  /** 待機プール（options.warmPool を与えたとき）。 */
+  readonly pool: WarmPool | undefined;
+  /** 待機プールの、動いているスロット。 */
+  readonly poolSlots = new Set<string>();
+  /** 待機プールが起動したスロット（順に）。 */
+  readonly poolStarted: string[] = [];
+  /** 待機プールの次の判断の時刻（null は予定なし）。 */
+  poolAlarm: number | null = null;
   readonly app;
   readonly db = new DatabaseSync(":memory:");
   readonly auth: Auth;
@@ -342,6 +371,42 @@ export class Harness {
     this.db.exec(AUTH_SCHEMA_SQL);
     this.auth = newAuth(this.db, options.accessTokenExpiresIn === undefined ? {} : { accessTokenExpiresIn: options.accessTokenExpiresIn });
     this.account = this.newAccount();
+    if (options.warmPool !== undefined) {
+      let state: PoolState | undefined;
+      this.pool = new WarmPool(
+        options.warmPool,
+        {
+          instanceStart: async (instance, size) => this.account.instanceStart(instance, size),
+          instanceStop: async (instance) => this.account.instanceStop(instance),
+          instanceRenew: async () => this.account.instanceRenew(),
+        },
+        {
+          start: async (slot) => {
+            this.poolStarted.push(slot);
+            this.poolSlots.add(slot);
+          },
+          stop: async (slot) => {
+            this.poolSlots.delete(slot);
+          },
+          alive: async (slot) => this.poolSlots.has(slot),
+        },
+        {
+          load: async () => state,
+          save: async (s) => {
+            state = structuredClone(s);
+          },
+        },
+        {
+          set: (at) => {
+            this.poolAlarm = at;
+          },
+          clear: () => {
+            this.poolAlarm = null;
+          },
+        },
+        () => (options.clock ?? Date.now)(),
+      );
+    }
     this.app = createApp(() => ({
       core: new CoreWasm(coreModule),
       account: {
@@ -434,7 +499,7 @@ export class Harness {
   engine(name: string): FakeEngine {
     let e = this.engines.get(name);
     if (e === undefined) {
-      e = new FakeEngine();
+      e = new FakeEngine(this.poolSlots);
       this.engines.set(name, e);
     }
     return e;
@@ -457,7 +522,7 @@ export class Harness {
         pageSize: 500,
         syncTimeoutMs: 200,
         ...this.options.gate,
-      });
+      }, undefined, Date.now, this.pool);
       this.gates.set(name, g);
     }
     return g;
