@@ -295,6 +295,11 @@ export class WarehouseGate {
   private size: string | undefined;
   /** サイズの変更の前のサイズで、まだ止めていないインスタンス（実行中の文が終わったら止める）。 */
   private readonly previous = new Set<string>();
+  /**
+   * 門を作り直した後（動いているサイズが分からない）に起動したとき、ほかのサイズで残っているかもしれないインスタンス
+   * （ネイティブ版は門を捨ててもプロセスを残す。WorkersはDOが作り直される）。文を待たせずに、後で止める。
+   */
+  private readonly orphans = new Set<string>();
   /** 前のサイズをすべて止めたが、まだ Account DO に知らせていない（同時に動いた時間の終わり）。 */
   private overlapUnreported = false;
   /** サイズごとの、門を通ってまだ終わっていない文・処理の数。 */
@@ -651,6 +656,7 @@ export class WarehouseGate {
     this.currentId = info.id;
     this.setLimit(info.max_concurrency_level);
     // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。
+    await this.stopOrphans();
     await this.retireIdle();
     // 自動停止をしない判断で返るときは、待っている切り替えをそのまま残す（切り替えたわけではない）。
     const pending = this.switchWait !== undefined;
@@ -701,6 +707,7 @@ export class WarehouseGate {
         this.draining = false;
         this.autoSuspendSec = info.auto_suspend;
         await this.retireIdle();
+        if (this.orphans.size > 0) void this.lifecycle(() => this.stopOrphans()).catch(() => this.retryAlarm());
         if (this.statementsIdle()) this.scheduleAutoSuspend();
         return false;
       }
@@ -733,6 +740,7 @@ export class WarehouseGate {
    */
   private async startSize(want: string): Promise<"ok" | "wait"> {
     let current = typeof this.instance === "string" ? this.size : undefined;
+    const unknown = this.instance === undefined;
     try {
       await this.engine.ensureRunning(want);
     } catch (e) {
@@ -760,6 +768,11 @@ export class WarehouseGate {
       this.previous.add(current);
       this.overlapUnreported = true;
     }
+    if (unknown) {
+      // ほかのサイズが残っていれば止める（止まっていれば何もしない）。前の門が数えていた同時に動く時間も、ここで終える。
+      for (const s of WAREHOUSE_SIZES) if (s !== want) this.orphans.add(s);
+    }
+    this.orphans.delete(want);
     this.previous.delete(want);
     this.size = want;
     return "ok";
@@ -781,6 +794,21 @@ export class WarehouseGate {
       console.warn(JSON.stringify({ event: "warehouse_previous_stopped_unreported", warehouse: this.warehouse, error: String(e) }));
       this.retryAlarm();
     }
+  }
+
+  /** 門を作り直した後に残っているかもしれない、ほかのサイズのインスタンスを止める。 */
+  private async stopOrphans(): Promise<void> {
+    if (this.orphans.size === 0) return;
+    for (const size of [...this.orphans]) {
+      if (size === this.size) {
+        this.orphans.delete(size);
+        continue;
+      }
+      await this.engine.stop(size);
+      this.orphans.delete(size);
+    }
+    this.overlapUnreported = true;
+    await this.retireIdle();
   }
 
   private endSwitchWait(): void {
@@ -815,13 +843,16 @@ export class WarehouseGate {
     if (this.instance === null && this.previous.size === 0) return;
     // 動いているサイズと前のサイズを止める。分からなければ（DOが作り直された後・止められなかった後）、すべてのサイズを。
     const sizes =
-      this.instance === undefined || this.size === undefined ? [...WAREHOUSE_SIZES] : [this.size, ...this.previous];
+      this.instance === undefined || this.size === undefined
+        ? [...WAREHOUSE_SIZES]
+        : [...new Set([this.size, ...this.previous, ...this.orphans])];
     // 止め終わる前に来た文は、起動・停止の順番を待つ（動いていると思って送らない）。止められなければ「分からない」の
     // まま残し、次の判断で止め直す（止まったと記録しない）。
     this.instance = undefined;
     this.size = undefined;
     await Promise.all(sizes.map((s) => this.engine.stop(s)));
     this.previous.clear();
+    this.orphans.clear();
     // 止めた後の停止の知らせ（drained）で、カタログが同時に動いた時間を数え終える。
     this.overlapUnreported = false;
     this.instance = null;
@@ -996,6 +1027,7 @@ export class WarehouseGate {
       !this.timerArmed &&
       !this.draining &&
       this.previous.size === 0 &&
+      this.orphans.size === 0 &&
       !this.overlapUnreported &&
       this.switchWait === undefined
     );

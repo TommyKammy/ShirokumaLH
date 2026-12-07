@@ -190,6 +190,19 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(typeof r.last_resize_overlap_ms).toBe("number");
   });
 
+  it("作り直した門は、残っているほかのサイズのインスタンスを止める", async () => {
+    const { h, admin, engine } = await setup();
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = NULL");
+    // 門を捨てても実体は残る（ネイティブ版のプロセス）。作り直した門は、動いているサイズを知らない。
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+    expect([...engine.runningSizes]).toEqual(["SMALL"]);
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(engine.running).toBe(false);
+  });
+
   it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
     const { h, admin, engine } = await setup();
     engine.execHold = new Promise(() => undefined);
