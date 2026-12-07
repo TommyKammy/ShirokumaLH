@@ -11,9 +11,9 @@
 // | `POST /v1/setup`（本文 `{"token","name"}`、ログイン済み） | セットアップ用の資格情報で最初の管理者になる（仕様書 §4.1） |
 // | `POST /v1/sessions` | SQLのセッションを開く。ログイン済みなら本人のセッション、開発用（`ALLOW_DEV_SESSIONS=1`）なら本文 `{"user"}` の利用者 |
 // | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
-// | `POST /v1/sql`（本文 `{"sql","warehouse"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する |
-// | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
-// | `POST /v1/dev/placement`（本文 `{"warehouse"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
+// | `POST /v1/sql`（本文 `{"sql","warehouse_id"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する（`warehouse_id` は前の応答のもの） |
+// | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse_id"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
+// | `POST /v1/dev/placement`（本文 `{"warehouse_id"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
@@ -21,7 +21,7 @@ import { credentialDigest } from "./account/service";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
-import { type AccountApi, type StatementDeps, fromAccount, runStatement } from "./statement";
+import { type AccountApi, type StatementDeps, fromAccount, isWarehouseId, runStatement } from "./statement";
 import { errorResponse } from "./wire";
 
 export type { AccountApi } from "./statement";
@@ -37,7 +37,7 @@ export interface EdgeDeps extends StatementDeps {
   /** セットアップ用の資格情報（最初の管理者を作るための、デプロイ時の秘密）。なければセットアップできない。 */
   setupToken?: string;
   /** 測定用（計画07【本番】）: エッジ・Account DO・ウェアハウスのDOの実際の場所。Workersでだけ与える。 */
-  placement?: (warehouse?: string) => Promise<unknown>;
+  placement?: (warehouseId?: string) => Promise<unknown>;
 }
 
 /** トークンのハッシュをセッションの鍵にする（DOの記録にトークンそのものを残さない）。 */
@@ -195,7 +195,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       path?: unknown;
       check?: unknown;
       sql?: unknown;
-      warehouse?: unknown;
+      warehouse_id?: unknown;
     } | null;
     if ((body?.path !== 1 && body?.path !== 2) || typeof body.check !== "boolean" || typeof body.sql !== "string") {
       return c.json({ error: "path (1|2), check (boolean) and sql are required" }, 400);
@@ -217,8 +217,8 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       await fromAccount(() => d.account.ping());
       return timed(c.json({ version: null }));
     }
-    if (typeof body.warehouse !== "string") return c.json({ error: "warehouse is required for path 2" }, 400);
-    return timed(await d.warehouse(body.warehouse, key, body.sql, { probe: body.check ? "with" : "without" }));
+    if (!isWarehouseId(body.warehouse_id)) return c.json({ error: "warehouse_id is required for path 2" }, 400);
+    return timed(await d.warehouse(body.warehouse_id, key, body.sql, { probe: body.check ? "with" : "without" }));
   });
 
   // 計画07【本番】: DOの配置のヒントはベストエフォートなので、実際の場所（colo）を記録する。
@@ -226,8 +226,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const d = deps(c.env);
     if (!d.allowDevSessions) return c.json({ error: "development sessions are disabled" }, 403);
     if (d.placement === undefined) return c.json({ error: "placement is not available here" }, 404);
-    const body = (await c.req.json().catch(() => null)) as { warehouse?: unknown } | null;
-    const warehouse = typeof body?.warehouse === "string" ? body.warehouse : undefined;
+    const body = (await c.req.json().catch(() => null)) as { warehouse_id?: unknown } | null;
+    const id = body?.warehouse_id;
+    const warehouse = isWarehouseId(id) ? id : undefined;
     const cf = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
     return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
   });
@@ -237,7 +238,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const key = await sessionKey(bearer(c.req.header("authorization")));
     const body = (await c.req.json().catch(() => null)) as {
       sql?: unknown;
-      warehouse?: unknown;
+      warehouse_id?: unknown;
       operation_id?: unknown;
     } | null;
     if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
@@ -245,7 +246,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       return c.json({ error: "operation_id must be a string" }, 400);
     }
     return runStatement(d, key, body.sql, {
-      ...(typeof body.warehouse === "string" ? { warehouse: body.warehouse } : {}),
+      ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
     });
   });

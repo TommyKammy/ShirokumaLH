@@ -85,16 +85,14 @@ describe("待機プールからの割り当て（仕様書 §6.3）", () => {
     expect(engine.adopted).toEqual(["pool-1"]);
     await pool.tick();
     // 動いている間に門が作り直された。動いている実体をそのまま使い、待機中の実体は引き取らない。
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     expect(engine.adopted).toEqual(["pool-1"]);
     expect([...h.poolSlots]).toEqual(["pool-2"]);
     // 止めた後に門が作り直された。止まっていると確かめて引き取る。
     await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
     await eventually(() => !engine.running);
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     expect(engine.adopted).toEqual(["pool-1", "pool-2"]);
     expect(engine.starts).toBe(0);

@@ -16,7 +16,7 @@ import type {
 import { type ExternalId, authIssuer } from "../auth/auth";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
-import { gateStub, whereAmI } from "../placement";
+import { fixedHint, gateStub, hint, regionOf, whereAmI } from "../placement";
 import { type Outcome, capture, unwrap } from "../wire";
 import {
   AccountService,
@@ -30,6 +30,9 @@ import {
 
 /** Account DOの名前（idFromName）。 */
 export const ACCOUNT_DO_NAME = "account";
+
+/** 調べたこのDOの地域（placement.ts）。"" は分からなかった。 */
+const REGION_KEY = "region";
 
 class SqlLog implements LogStore {
   constructor(private readonly sql: SqlStorage) {
@@ -51,6 +54,8 @@ class SqlLog implements LogStore {
 
 export class AccountDO extends DurableObject<Env> {
   private readonly service: AccountService;
+  /** このインスタンスで知った地域（region()。undefined はまだ調べていない）。 */
+  private regionSeen: string | null | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -75,23 +80,48 @@ export class AccountDO extends DurableObject<Env> {
       // 実体の起動・停止はウェアハウスのDO（門）が行う（計画1A-03）。
       {
         reconcile: async (warehouse) => {
-          unwrap(await gateStub(env, warehouse).reconcile(warehouse));
+          unwrap(await (await this.gate(warehouse)).reconcile(warehouse));
         },
-        abort: async (warehouse, id, current) => {
-          unwrap(await gateStub(env, warehouse).abort(warehouse, id, current));
+        abort: async (warehouse) => {
+          unwrap(await (await this.gate(warehouse)).abort(warehouse));
         },
       },
     );
   }
 
+  /** ウェアハウスのDO（オブジェクトIDで引く）。このDOと同じ地域に置く（placement.ts）。 */
+  private async gate(warehouse: string) {
+    return gateStub(this.env, warehouse, fixedHint(this.env) ?? hint(await this.region()));
+  }
+
   /** CREATE TABLE のIceberg側の作成。ウェアハウスのDOが自動起動し、終わるまで枠を持って行う（計画1A-03）。 */
   private async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
-    return unwrap(await gateStub(this.env, warehouse).createTable(warehouse, pending));
+    return unwrap(await (await this.gate(warehouse)).createTable(warehouse, pending));
   }
 
   /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、ウェアハウスのDOで行う。 */
   private async alterPhysical(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult> {
-    return unwrap(await gateStub(this.env, warehouse).alterColumns(warehouse, pending));
+    return unwrap(await (await this.gate(warehouse)).alterColumns(warehouse, pending));
+  }
+
+  /**
+   * このDOの地域（門・ContainerのDO・待機プールのDOの配置のヒント。placement.ts）。`ACCOUNT_LOCATION_HINT` があれば
+   * それ。なければ自分の場所（`/cdn-cgi/trace`）から一度だけ調べて覚える（調べられなければ覚えずに null）。
+   */
+  async region(): Promise<string | null> {
+    const fixed = hint(this.env.ACCOUNT_LOCATION_HINT);
+    if (fixed !== undefined) return fixed;
+    if (this.regionSeen !== undefined) return this.regionSeen;
+    const stored = await this.ctx.storage.get<string>(REGION_KEY);
+    if (stored !== undefined) return (this.regionSeen = stored === "" ? null : stored);
+    const { loc, colo } = await whereAmI();
+    // 調べられなければ覚えない（次に作り直されたDOが調べ直す）。このインスタンスでは繰り返し調べない。
+    if (loc === null) return (this.regionSeen = null);
+    const region = regionOf(loc, colo) ?? null;
+    // 分からない国は "" として覚える（毎回調べない）。
+    await this.ctx.storage.put(REGION_KEY, region ?? "");
+    console.log(JSON.stringify({ event: "account_region_detected", loc, colo, region }));
+    return (this.regionSeen = region);
   }
 
   async openSession(session: string, user: string): Promise<Outcome<SessionInfo>> {
@@ -143,9 +173,9 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.sync(after, limit));
   }
 
-  /** ウェアハウスのDOが実体を合わせるための、今の状態（計画1A-03）。 */
-  async warehouse(name: string): Promise<Outcome<WarehouseInfo | null>> {
-    return capture(() => this.service.warehouse(name));
+  /** ウェアハウスのDOが実体を合わせるための、今の状態（計画1A-03。`id` はオブジェクトID）。 */
+  async warehouse(id: string): Promise<Outcome<WarehouseInfo | null>> {
+    return capture(() => this.service.warehouse(id));
   }
 
   /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。 */

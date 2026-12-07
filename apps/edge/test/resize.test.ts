@@ -201,8 +201,7 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     const { h, admin, engine } = await setup();
     await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = NULL");
     // 門を捨てても実体は残る（ネイティブ版のプロセス）。作り直した門は、動いているサイズを知らない。
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
     await eventually(() => !engine.runningSizes.has("XSMALL"));
     expect([...engine.runningSizes]).toEqual(["SMALL"]);

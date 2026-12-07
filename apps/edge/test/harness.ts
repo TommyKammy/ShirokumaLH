@@ -474,7 +474,7 @@ export class Harness {
       },
       () => (this.options.clock ?? Date.now)(),
       this.options.reconcile === true
-        ? { reconcile: (name) => this.gate(name).reconcile(), abort: (name, id, current) => this.gate(name).abortAll(id, current) }
+        ? { reconcile: (id) => this.gate(id).reconcile(), abort: (id) => this.gate(id).abortAll() }
         : undefined,
     );
   }
@@ -496,36 +496,70 @@ export class Harness {
     this.account = this.newAccount();
   }
 
-  engine(name: string): FakeEngine {
-    let e = this.engines.get(name);
+  /**
+   * 門・実体・Account DO への窓口はウェアハウスのオブジェクトIDで引く（計画1A-03のステップ5）。テストは今の名前でも
+   * 引ける（その名前の今のウェアハウスのID）。
+   */
+  id(warehouse: string): string {
+    if (/^[0-9a-f]{32}$/.test(warehouse)) return warehouse;
+    const id = this.account.warehouseId(warehouse);
+    if (id === null) throw new Error(`no warehouse named ${warehouse}`);
+    return id;
+  }
+
+  /** まだないウェアハウスの名前で用意した実体（作られたら、そのIDの実体にする）。 */
+  private readonly planned = new Map<string, FakeEngine>();
+
+  engine(warehouse: string): FakeEngine {
+    if (!/^[0-9a-f]{32}$/.test(warehouse) && this.account.warehouseId(warehouse) === null) {
+      let e = this.planned.get(warehouse);
+      if (e === undefined) {
+        e = new FakeEngine(this.poolSlots);
+        this.planned.set(warehouse, e);
+      }
+      return e;
+    }
+    const id = this.id(warehouse);
+    let e = this.engines.get(id);
     if (e === undefined) {
-      e = new FakeEngine(this.poolSlots);
-      this.engines.set(name, e);
+      const name = this.account.warehouse(id)?.name;
+      e = (name === undefined ? undefined : this.planned.get(name)) ?? new FakeEngine(this.poolSlots);
+      if (name !== undefined) this.planned.delete(name);
+      this.engines.set(id, e);
     }
     return e;
   }
 
-  link(name: string): AccountLink {
-    let l = this.links.get(name);
+  link(warehouse: string): AccountLink {
+    const id = this.id(warehouse);
+    let l = this.links.get(id);
     if (l === undefined) {
       l = new AccountLink(() => this.account);
-      this.links.set(name, l);
+      this.links.set(id, l);
     }
     return l;
   }
 
-  gate(name: string): WarehouseGate {
-    let g = this.gates.get(name);
+  gate(warehouse: string): WarehouseGate {
+    const id = this.id(warehouse);
+    let g = this.gates.get(id);
     if (g === undefined) {
-      g = new WarehouseGate(coreModule, name, this.link(name), this.engine(name), {
+      g = new WarehouseGate(coreModule, id, this.link(id), this.engine(id), {
         maxConcurrent: 4,
         pageSize: 500,
         syncTimeoutMs: 200,
         ...this.options.gate,
       }, undefined, Date.now, this.pool);
-      this.gates.set(name, g);
+      this.gates.set(id, g);
     }
     return g;
+  }
+
+  /** DOの追い出し（門のメモリの状態を捨てる。次の h.gate で作り直す）。 */
+  evict(warehouse: string): void {
+    const id = this.id(warehouse);
+    this.gates.get(id)?.dispose();
+    this.gates.delete(id);
   }
 
   async open(user: string): Promise<string> {
@@ -543,12 +577,13 @@ export class Harness {
     if (res.status !== 201) throw new Error(`create user ${name}: ${res.status} ${await res.text()}`);
   }
 
-  sql(token: string, sql: string, warehouse?: string): Promise<Response> {
+  /** `warehouseId` は前の応答の `warehouse_id`（ウェアハウスのDOを引くオブジェクトID）。 */
+  sql(token: string, sql: string, warehouseId?: string): Promise<Response> {
     return Promise.resolve(
       this.app.request("/v1/sql", {
         method: "POST",
         headers: { authorization: `Bearer ${token}` },
-        body: JSON.stringify(warehouse === undefined ? { sql } : { sql, warehouse }),
+        body: JSON.stringify(warehouseId === undefined ? { sql } : { sql, warehouse_id: warehouseId }),
       }),
     );
   }

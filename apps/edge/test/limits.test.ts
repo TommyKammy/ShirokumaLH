@@ -85,63 +85,62 @@ describe("同時に動くインスタンスの数", () => {
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
   });
 
-  it("改名の直後に前の名前の実体が残っていれば、新しい名前の実体は別に数える", async () => {
-    const { h, admin } = await setup({ max_instances: 1 });
-    const old = h.engine("WH");
-    const hold = deferred();
-    old.execHold = hold.promise;
-    const running = h.sql(admin, SELECT);
-    await eventually(() => old.received.length === 1);
-    await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
-    // 前の名前の実体が文のために動いているので、2つ目は起動できない。
-    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
-    expect(h.engine("WH2").starts).toBe(0);
-    hold.resolve();
-    expect(await drain(running)).toBe(200);
-    await eventually(() => !old.running);
-    expect(await drain(h.sql(admin, SELECT))).toBe(200);
-    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
-  });
-
-  it("CREATE OR REPLACE で動いている実体を使い続けたら、前のオブジェクトIDの稼働を閉じて数え直す", async () => {
+  it("改名の後も同じ門と実体のまま数える（2つ目を起動しない）", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
     const engine = h.engine("WH");
     const hold = deferred();
     engine.execHold = hold.promise;
     const running = h.sql(admin, SELECT);
     await eventually(() => engine.received.length === 1);
-    // 実行中の文のために、置き換えた後も同じ実体が動き続ける。
+    await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
+    engine.execHold = undefined;
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    expect(h.engine("WH2")).toBe(engine);
+    expect(engine.starts).toBe(1);
+    hold.resolve();
+    expect(await drain(running)).toBe(200);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+  });
+
+  it("CREATE OR REPLACE は別の実体。前の実体が文のために動いている間は、新しい実体を数に入れて断る", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const old = h.engine("WH");
+    const hold = deferred();
+    old.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => old.received.length === 1);
     const before = h.link("WH").usageCalls.length;
     await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh");
     await h.ok(admin, "USE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    expect(engine).not.toBe(old);
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(engine.starts).toBe(0);
     hold.resolve();
     expect(await drain(running)).toBe(200);
-    engine.execHold = undefined;
+    // 前の実体は、文が終わってから前のIDの門が止める。
+    await eventually(() => !old.running);
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
-    // 止めてから起動し直すのではなく、枠を空けずに付け替える（その間にほかのウェアハウスに枠を取られない）。
-    const calls = h.link("WH").usageCalls.slice(before);
-    expect(calls.filter((c) => c.includes(" replaces "))).toHaveLength(1);
-    expect(calls.filter((c) => c.startsWith("stop "))).toEqual([]);
-    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
-    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+    // 付け替え（replaces）はしない。
+    expect(h.link("WH").usageCalls.slice(before).filter((c) => c.includes(" replaces "))).toEqual([]);
   });
 
   it("削除したウェアハウスを止め直す門が作り直されても（記録の名前を忘れても）、門とサイズで稼働を閉じる", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
-    const engine = h.engine("WH");
+    const id = h.id("WH");
+    const engine = h.engine(id);
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     engine.failStop = new Error("destroy failed");
     await h.ok(admin, "DROP WAREHOUSE wh");
     expect(engine.running).toBe(true);
-    // DOの追い出し（記録の名前もオブジェクトIDも忘れる）。止め直しは、作り直された門のalarmで。
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    // DOの追い出し（記録した稼働の名前を忘れる）。止め直しは、作り直された門のalarmで。
+    h.evict(id);
     engine.failStop = undefined;
-    await h.gate("WH").alarm();
+    await h.gate(id).alarm();
     await eventually(() => !engine.running);
     await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
-    expect(h.link("WH").usageCalls).toContain("stop gate WH XSMALL");
+    expect(h.link(id).usageCalls).toContain(`stop gate ${id} XSMALL`);
   });
 
   it("アカウントが費用の上限の知らせに答えなければ、待ち続けずに AUTHORIZATION_UNAVAILABLE を返す", async () => {
@@ -168,14 +167,15 @@ describe("同時に動くインスタンスの数", () => {
 
   it("削除で止めた後に停止を知らせられなくても、alarmで知らせ直す", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
-    const engine = h.engine("WH");
+    const id = h.id("WH");
+    const engine = h.engine(id);
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
-    h.link("WH").failInstanceStop = true;
+    h.link(id).failInstanceStop = true;
     await h.ok(admin, "DROP WAREHOUSE wh");
     await eventually(() => !engine.running);
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
-    h.link("WH").failInstanceStop = false;
-    await h.gate("WH").alarm();
+    h.link(id).failInstanceStop = false;
+    await h.gate(id).alarm();
     await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
   });
 
@@ -235,8 +235,7 @@ describe("1日の実行時間", () => {
     const engine = h.engine("WH");
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     // DOの追い出し（メモリの予定は消え、DOのalarmだけが残る）。
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     await new Promise((r) => setTimeout(r, 1_100));
     await h.gate("WH").alarm();
     await eventually(() => !engine.running);
@@ -251,8 +250,7 @@ describe("1日の実行時間", () => {
     engine.failStop = new Error("destroy failed");
     expect((await h.sql(admin, SELECT)).status).not.toBe(200);
     engine.runningSizes.add("XSMALL");
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     engine.failStart = undefined;
     engine.failStop = undefined;
     await new Promise((r) => setTimeout(r, 1_100));
@@ -274,8 +272,7 @@ describe("1日の実行時間", () => {
       return body.rows[0]?.[body.columns.findIndex((c) => c.name === "state")];
     };
     expect(await state()).toBe("RESUMING");
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     h.link("WH").failEvent = undefined;
     await new Promise((r) => setTimeout(r, 1_100));
     expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
@@ -298,8 +295,7 @@ describe("1日の実行時間", () => {
     };
     expect(await state()).toBe("SUSPENDING");
     expect(engine.running).toBe(true);
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     engine.failStop = undefined;
     expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
     await eventually(() => !engine.running);
@@ -311,8 +307,7 @@ describe("1日の実行時間", () => {
     await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
     const engine = h.engine("WH");
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
-    h.gates.get("WH")?.dispose();
-    h.gates.delete("WH");
+    h.evict("WH");
     await new Promise((r) => setTimeout(r, 1_100));
     expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
     await eventually(() => !engine.running);
@@ -356,7 +351,7 @@ describe("知らせ直しの予定", () => {
     expect(link.warehouseCalls - before).toBeGreaterThanOrEqual(1);
     expect(link.warehouseCalls - before).toBeLessThanOrEqual(2);
     link.down = false;
-    h.gates.get("WH")?.dispose();
+    h.evict("WH");
   });
 });
 

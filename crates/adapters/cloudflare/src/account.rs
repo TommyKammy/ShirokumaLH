@@ -279,9 +279,6 @@ pub struct Account {
     used_credentials: BTreeSet<String>,
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
-    /// ウェアハウスの前の名前（新しい順。改名の前に始まった文は、前の名前のウェアハウスのDOで終わるのを待つので、
-    /// `ABORT ALL QUERIES` はそこにも送る）。記録の再生で作り直す。
-    former_names: BTreeMap<u128, Vec<String>>,
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
 }
@@ -300,9 +297,6 @@ fn denial_json(l: Limit) -> Json {
 pub fn limit_error(l: Limit) -> Error {
     Error::new(ErrorCode::ResourceLimitExceeded, l.message())
 }
-
-/// ウェアハウスごとに覚えておく前の名前の数。
-const FORMER_NAMES: usize = 8;
 
 impl Account {
     pub fn new() -> Account {
@@ -569,10 +563,14 @@ impl Account {
                     ));
                 }
                 if analysis.route != Route::Control {
-                    let warehouse = self.session_info(session)?["warehouse"].clone();
+                    let info = self.session_info(session)?;
                     return Ok(Applied {
                         changed: false,
-                        reply: json!({ "kind": "warehouse", "warehouse": warehouse }),
+                        reply: json!({
+                            "kind": "warehouse",
+                            "warehouse": info["warehouse"].clone(),
+                            "warehouse_id": info["warehouse_id"].clone(),
+                        }),
                     });
                 }
                 let Statement::Command(cmd) = &analysis.statement else {
@@ -699,6 +697,7 @@ impl Account {
                     } else {
                         Vec::new()
                     };
+                let gates_before = self.warehouse_ids(&warehouse_gates(cmd).0)?;
                 let catalog = self
                     .catalog
                     .as_mut()
@@ -764,39 +763,24 @@ impl Account {
                                         .ok()
                                         .map(|id| (n, id))
                                 });
-                            if let Some((n, id)) = authorized {
-                                // 今の名前を先に、前の名前を続ける。各DOはこのIDのウェアハウスの文だけを中断する。
-                                let mut names = vec![n.as_str().to_string()];
-                                names.extend(
-                                    self.former_names.get(&id.0).cloned().unwrap_or_default(),
-                                );
-                                reply["abort"] = json!(names);
-                                reply["abort_id"] = json!(format!("{:032x}", id.0));
+                            if let Some((_, id)) = authorized {
+                                // ウェアハウスのDOはオブジェクトIDで引く（改名の後も同じDO）。
+                                let id = format!("{:032x}", id.0);
+                                reply["abort"] = json!([id.clone()]);
+                                reply["abort_id"] = json!(id);
                             }
                         }
-                        if let Command::Rename {
-                            object_type: shirokuma_contracts::command::ObjectType::Warehouse,
-                            name,
-                            new_name,
-                            ..
-                        } = cmd
-                        {
-                            let (old, new) = (name.last().to_string(), new_name.last().to_string());
-                            let renamed = Ident::quoted(&new, false)
-                                .ok()
-                                .and_then(|i| catalog.lookup(ObjectKind::Warehouse, None, &i));
-                            if let Some(id) = renamed
-                                && old != new
-                            {
-                                let names = self.former_names.entry(id.0).or_default();
-                                names.retain(|n| n != &old && n != &new);
-                                names.insert(0, old);
-                                names.truncate(FORMER_NAMES);
+                        let resume = warehouse_gates(cmd).1;
+                        // 文の前と後に、その名前だったウェアハウス（削除・置き換えで前のIDの実体を止め、作成で新しいIDの
+                        // 実体を起動する）。
+                        let mut gates = gates_before;
+                        for id in self.warehouse_ids(&warehouse_gates(cmd).0)? {
+                            if !gates.contains(&id) {
+                                gates.push(id);
                             }
                         }
-                        let (gates, resume) = warehouse_gates(cmd);
                         if !gates.is_empty() {
-                            // 実体の起動・停止を合わせるウェアハウスのDO（名前で引く）。
+                            // 実体の起動・停止を合わせるウェアハウスのDO（オブジェクトIDで引く）。
                             reply["reconcile"] = json!(gates);
                             if resume {
                                 reply["resume"] = json!(true);
@@ -1228,20 +1212,47 @@ impl Account {
         Ok(r)
     }
 
-    /// 名前（正規化済み）のウェアハウスの状態。なければ `null`（削除・改名の後のウェアハウスのDO）。
+    /// 名前（正規化済み）の、今あるウェアハウスのオブジェクトID（32桁の16進）。
+    pub fn warehouse_ids(&self, names: &[String]) -> Result<Vec<String>> {
+        let Some(catalog) = self.catalog.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        for name in names {
+            let Ok(ident) = Ident::quoted(name, false) else {
+                continue;
+            };
+            if let Some(id) = catalog
+                .lookup(ObjectKind::Warehouse, None, &ident)
+                .filter(|id| catalog.is_live(*id))
+            {
+                let id = format!("{:032x}", id.0);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// オブジェクトID（32桁の16進）のウェアハウスの状態。なければ `null`（削除・置き換えの後のウェアハウスのDO）。
     /// 権限は見ない（ウェアハウスのDOが、自分の実体を合わせるためだけに使う）。
-    pub fn warehouse_info(&self, name: &str) -> Result<Json> {
+    pub fn warehouse_info(&self, id: &str) -> Result<Json> {
         let catalog = self.catalog()?;
-        let Some(id) = catalog
-            .lookup(ObjectKind::Warehouse, None, &Ident::quoted(name, false)?)
-            .filter(|id| catalog.is_live(*id))
-        else {
+        let Ok(raw) = u128::from_str_radix(id, 16) else {
             return Ok(Json::Null);
         };
+        let id = ObjectId(raw);
+        let is_warehouse = catalog
+            .object(id)
+            .is_some_and(|o| o.kind == ObjectKind::Warehouse);
+        if !is_warehouse || !catalog.is_live(id) {
+            return Ok(Json::Null);
+        }
         self.warehouse_state(id)
     }
 
-    /// 停止中でないウェアハウスの名前（ネイティブ版のエッジが再起動の後に、門と自動停止のタイマーを作り直す）。
+    /// 停止中でないウェアハウスのオブジェクトID（ネイティブ版のエッジが再起動の後に、門と自動停止のタイマーを作り直す）。
     pub fn active_warehouses(&self) -> Result<Vec<String>> {
         let catalog = self.catalog()?;
         Ok(catalog
@@ -1251,7 +1262,7 @@ impl Account {
                 matches!(&o.detail, shirokuma_core::catalog::Detail::Warehouse(w)
                     if w.state != shirokuma_core::warehouse::WarehouseState::Suspended)
             })
-            .map(|o| o.name.as_str().to_string())
+            .map(|o| format!("{:032x}", o.id.0))
             .collect())
     }
 
@@ -1264,7 +1275,7 @@ impl Account {
             .warehouse
             .and_then(|w| catalog.object(w))
             .ok_or_else(|| internal("the usable warehouse has no object"))?;
-        Ok(w.name.as_str().to_string())
+        Ok(format!("{:032x}", w.id.0))
     }
 
     /// 期限内の登録待ちの数（`SHOW REGISTRATIONS` と同じ判定。`session` の主体で見る）。
@@ -1301,6 +1312,8 @@ impl Account {
             "user": name(Some(s.user)),
             "role": name(Some(s.primary_role)),
             "warehouse": name(s.warehouse),
+            // ウェアハウスのDOを引くオブジェクトID（改名の後も同じDO）。
+            "warehouse_id": s.warehouse.filter(|i| catalog.is_live(*i)).map(|i| format!("{:032x}", i.0)),
             "database": name(s.database),
             "schema": name(s.schema),
             // 文の時間の上限（秒。0は無制限）。セッションとウェアハウスの小さい方（仕様書 §5.2）。

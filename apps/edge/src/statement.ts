@@ -50,8 +50,8 @@ export interface WarehouseOptions {
 export interface StatementDeps {
   core: CoreWasm;
   account: AccountApi;
-  /** ウェアハウスのDOに文を送る。応答は wire.ts の gateResponse の形。 */
-  warehouse(name: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
+  /** ウェアハウスのDO（オブジェクトIDで引く）に文を送る。応答は wire.ts の gateResponse の形。 */
+  warehouse(id: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
   /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
   accountLookupTimeoutMs?: number;
 }
@@ -85,15 +85,20 @@ export async function fromAccount<T>(call: () => Promise<Outcome<T>>, timeoutMs?
   return unwrap(outcome);
 }
 
+/** ウェアハウスのオブジェクトID（32桁の16進）。ほかの値でウェアハウスのDOを作らない。 */
+export function isWarehouseId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
 /**
  * 文を1つ実行し、HTTPの応答を返す（制御プレーンの結果はJSON、エンジンの結果はArrow IPC）。
- * `warehouse` は利用者が前の応答で知ったウェアハウス（なければAccount DOに聞く）。
+ * `warehouseId` は利用者が前の応答で知ったウェアハウスのオブジェクトID（なければAccount DOに聞く）。
  */
 export async function runStatement(
   d: StatementDeps,
   key: string,
   sql: string,
-  options: { warehouse?: string | null; allowed?: Capability[]; operationId?: string } = {},
+  options: { warehouseId?: string | null; allowed?: Capability[]; operationId?: string } = {},
 ): Promise<Response> {
   const { operationId } = options;
   if (operationId !== undefined && !isOperationId(operationId)) {
@@ -103,16 +108,18 @@ export async function runStatement(
   const { route } = d.core.call({ op: "classify", sql });
   if (route === "control") {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
-    if (r.kind === "rows") return rowsResponse("control", r.rows, r.version, r.warehouse, r.operation);
+    if (r.kind === "rows") {
+      return rowsResponse("control", r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
+    }
     if (operationId !== undefined) throw operationIdsForWarehouse();
-    return runOnWarehouse(d, key, sql, r.warehouse, options.allowed);
+    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed);
   }
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
-  let warehouse = options.warehouse ?? null;
+  let warehouse = isWarehouseId(options.warehouseId) ? options.warehouseId : null;
   warehouse ??= (
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
-  ).warehouse;
+  ).warehouse_id;
   return runOnWarehouse(d, key, sql, warehouse, options.allowed);
 }
 
@@ -129,7 +136,7 @@ async function runOnWarehouse(
   let res = await d.warehouse(warehouse, key, sql, base);
   for (let i = 0; i < 2; i++) {
     const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
-    if (res.status !== 307 || redirect === null) break;
+    if (res.status !== 307 || !isWarehouseId(redirect)) break;
     res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
   }
   return res;

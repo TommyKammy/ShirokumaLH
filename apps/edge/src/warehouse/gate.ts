@@ -61,10 +61,9 @@ import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
   sync(after: number, limit: number): Promise<SyncPage>;
-  /** 名前のウェアハウスの今の状態（なければ null。削除・改名の後）。 */
-  warehouse(name: string): Promise<WarehouseInfo | null>;
-  /** 実体の出来事を記録し、記録の後の状態を返す。 */
-  /** `gate` は知らせる門の名前。 */
+  /** オブジェクトIDのウェアハウスの今の状態（なければ null。削除・置き換えの後）。 */
+  warehouse(id: string): Promise<WarehouseInfo | null>;
+  /** 実体の出来事を記録し、記録の後の状態を返す。`gate` は知らせる門（オブジェクトID）。 */
   warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<WarehouseInfo>;
   /** 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか（費用の上限）。 */
   instanceRenew(): Promise<InstanceGrant>;
@@ -177,8 +176,6 @@ interface Run {
   sent: boolean;
   /** キューに入った時刻（エンジンの待ち行列で待てる残りの時間に使う）。 */
   queuedSince?: number;
-  /** 文が使うウェアハウスのオブジェクトID（エンジンに送ったとき。改名の後の中断に使う）。 */
-  warehouseId?: string | undefined;
   /** 文を送ったインスタンスのサイズ。 */
   size?: string | undefined;
 }
@@ -381,8 +378,8 @@ export class WarehouseGate {
   private retryAt: number | null = null;
   /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
   private readonly runs = new Set<Run>();
-  /** この名前のウェアハウスとして最後に知ったオブジェクトID（改名・削除の後も残す）。 */
-  private currentId: string | undefined;
+  /** メッセージに出すウェアハウスの名前（最後に知った名前。知るまではオブジェクトID）。 */
+  private label: string;
   /** カタログの `MAX_CONCURRENCY_LEVEL` を読んだ（読むまでは枠を渡さない）。 */
   private limitKnown = false;
   private limitLoading: Promise<void> | undefined;
@@ -402,7 +399,7 @@ export class WarehouseGate {
 
   constructor(
     private readonly module: WebAssembly.Module,
-    /** このウェアハウスの名前（大文字の識別子）。 */
+    /** このウェアハウスのオブジェクトID（32桁の16進。改名の後も同じ門。置き換えたウェアハウスは別の門）。 */
     readonly warehouse: string,
     private readonly account: AccountPort,
     engine: EnginePort,
@@ -423,11 +420,12 @@ export class WarehouseGate {
       engine,
       usage,
       warehouse,
-      () => this.currentId,
+      () => warehouse,
       (at) => this.noteRenew(at),
       () => this.retryAlarm(),
       pool,
     );
+    this.label = warehouse;
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
     this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
@@ -491,7 +489,7 @@ export class WarehouseGate {
           signal: run.abort.signal,
         });
       } catch (e) {
-        // このウェアハウスがもうない（改名・削除）。手元の写しが改名の前のものだと、セッションの新しい名前に送り直せ
+        // このウェアハウスがもうない（削除・置き換え）。手元の写しが古いと、セッションの新しいウェアハウスに送り直せ
         // ないので、照合した版で確かめてから拒否する。
         if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
         const fresh = await this.admit(session, sql, true, allowed);
@@ -527,15 +525,13 @@ export class WarehouseGate {
   }
 
   /**
-   * `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。`id` を与えたら、その
-   * ウェアハウスの文だけ。エンジンに送った文は送ったときのIDで、まだ送っていない文は、この名前が今の名前なら
-   * そのウェアハウスの文、前の名前（改名の後）なら、この門が最後に知ったIDで判断する。
+   * `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。門はオブジェクトIDで
+   * 引くので、この門の文はすべてこのウェアハウスの文。`id` を与えたら、それがこの門のときだけ。
    */
-  async abortAll(id?: string, current = true): Promise<void> {
+  async abortAll(id?: string): Promise<void> {
+    if (id !== undefined && id !== this.warehouse) return;
     const sent: [string, string][] = [];
     for (const run of this.runs) {
-      const owner = run.warehouseId ?? (current ? id : this.currentId);
-      if (id !== undefined && owner !== id) continue;
       // キューと認可の確定を待つ文は、ここで QUERY_CANCELLED になる。エンジンに送った文は、エンジンが中断する。
       run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."));
       if (run.sent && run.size !== undefined) sent.push([run.size, run.id]);
@@ -548,7 +544,7 @@ export class WarehouseGate {
     this.limitLoading ??= this.ask(() => this.account.warehouse(this.warehouse))
       .then((info) => {
         if (info !== null) {
-          this.currentId = info.id;
+          this.label = info.name;
           this.setLimit(info.max_concurrency_level);
         }
       })
@@ -611,7 +607,7 @@ export class WarehouseGate {
         this.enter(started);
         return started;
       }
-      throw edgeError("WAREHOUSE_SUSPENDED", `Warehouse '${this.warehouse}' is not running.`);
+      throw edgeError("WAREHOUSE_SUSPENDED", `Warehouse '${this.label}' is not running.`);
     }
   }
 
@@ -794,20 +790,19 @@ export class WarehouseGate {
     // 知らせられなかった停止を知らせ直す（ウェアハウスが削除された後も。残れば少し後にもう一度）。
     await this.engine.flush();
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
-      // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを
-      // 使う処理があれば、それが終わってから止める（finished が呼び直す）。置き換えで新しいウェアハウスが同じ実体を
-      // 使い続ける場合は、止めずに引き継ぐ。
+      // 削除・置き換えの後。このウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを使う
+      // 処理があれば、それが終わってから止める（finished が呼び直す）。置き換えたウェアハウスは別の門が新しく起動する。
       if (this.statementsIdle()) await this.stopInstance();
       else if (info === null) this.draining = true;
     }
     if (info === null) {
       if (cause === "query") {
-        throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.warehouse}' does not exist or not authorized.`);
+        throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.label}' does not exist or not authorized.`);
       }
       return false;
     }
     this.autoSuspendSec = info.auto_suspend;
-    this.currentId = info.id;
+    this.label = info.name;
     this.setLimit(info.max_concurrency_level);
     // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。止められなくても、この判断
     // （SUSPEND で新しいクエリを受けなくするなど）は続け、少し後にもう一度止める。
@@ -1015,9 +1010,9 @@ export class WarehouseGate {
       await this.engine.stop(size);
       this.previous.delete(size);
     }
-    if (this.previous.size > 0 || !this.overlapUnreported || this.currentId === undefined) return;
+    if (this.previous.size > 0 || !this.overlapUnreported) return;
     try {
-      await this.report(this.currentId, "previous_stopped");
+      await this.report(this.warehouse, "previous_stopped");
       this.overlapUnreported = false;
     } catch (e) {
       // 知らせられなければ、少し後にもう一度知らせる（遅れると、同時に動いた時間が少し長く数えられるだけ）。
@@ -1101,7 +1096,7 @@ export class WarehouseGate {
   private localCheck(session: string, sql: string, allowed: Capability[] | undefined): { kind: "ok" } | { kind: "redirect"; warehouse: string } | { kind: "unknown" } {
     if (this.replica === undefined || this.version === 0) return { kind: "unknown" };
     try {
-      const w = this.replica.call({ op: "session", session }).warehouse;
+      const w = this.replica.call({ op: "session", session }).warehouse_id;
       if (w === null) return { kind: "unknown" };
       if (w !== this.warehouse) return { kind: "redirect", warehouse: w };
       const { bound } = this.replica.call({ op: "bind", session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
@@ -1176,10 +1171,10 @@ export class WarehouseGate {
 
   private bindAndStart(replica: CoreWasm, w: Waiting): Admitted {
     const info = replica.call({ op: "session", session: w.session });
-    if (info.warehouse === null) {
+    if (info.warehouse_id === null) {
       throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
     }
-    if (info.warehouse !== this.warehouse) return { kind: "redirect", warehouse: info.warehouse };
+    if (info.warehouse_id !== this.warehouse) return { kind: "redirect", warehouse: info.warehouse_id };
     const { version, bound } = replica.call({
       op: "bind",
       session: w.session,
@@ -1196,7 +1191,6 @@ export class WarehouseGate {
     if (size === undefined) throw edgeError("INTERNAL_ERROR", "the statement has no instance to run on");
     if (w.run !== undefined) {
       w.run.sent = true;
-      w.run.warehouseId = this.currentId;
       w.run.size = size;
     }
     // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り

@@ -185,7 +185,7 @@ export type ApplyReply =
     }
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
-  | { kind: "warehouse"; warehouse: string | null }
+  | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
   | { kind: "create_table"; pending: PendingTable }
   | { kind: "alter_columns"; pending: PendingColumns }
   | { kind: "abandoned"; objects: string[] }
@@ -198,6 +198,8 @@ export interface SessionInfo {
   user: string | null;
   role: string | null;
   warehouse: string | null;
+  /** 今のウェアハウスのオブジェクトID（ウェアハウスのDOを引く。改名の後も同じDO）。 */
+  warehouse_id: string | null;
   database: string | null;
   schema: string | null;
   /** 文の実行の時間の上限（秒。0は無制限）。セッションとウェアハウスの小さい方（仕様書 §5.2）。 */
@@ -232,8 +234,9 @@ export type CoreRequest =
   | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
   | { op: "classify"; sql: string }
   | { op: "usable_warehouse"; session: string }
-  | { op: "warehouse"; name: string }
+  | { op: "warehouse"; id: string }
   | { op: "active_warehouses" }
+  | { op: "warehouse_id"; name: string }
   | { op: "instance_renew"; now: number }
   | { op: "limits" }
   | { op: "session_owner"; session: string; issuer: string; subject: string };
@@ -255,7 +258,9 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
               : R extends { op: "warehouse" }
                 ? WarehouseInfo | null
                 : R extends { op: "active_warehouses" }
-                  ? { names: string[] }
+                  ? { ids: string[] }
+                  : R extends { op: "warehouse_id" }
+                    ? { id: string | null }
                   : R extends { op: "instance_renew" }
                     ? InstanceGrant
                     : R extends { op: "limits" }
