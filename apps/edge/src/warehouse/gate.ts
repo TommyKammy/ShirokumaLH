@@ -68,13 +68,18 @@ export function autoSuspendUnitMs(value: string | undefined): number | undefined
   return Number.isFinite(v) && v > 0 ? v : undefined;
 }
 
+/** setTimeout に渡せる最長の時間（ミリ秒）。 */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /** setTimeout によるタイマー（Nodeとテスト）。 */
 export function timeoutTimer(fire: () => void, now: () => number = Date.now): GateTimer {
   let handle: ReturnType<typeof setTimeout> | undefined;
   return {
     set(at) {
       clearTimeout(handle);
-      handle = setTimeout(fire, Math.max(0, at - now()));
+      // setTimeout は2^31-1ミリ秒（約24.8日）より長い時間を1ミリ秒にしてしまう。上限で起こし、残りは
+      // 自動停止の判断（期限の前なら予定し直す）に任せる。
+      handle = setTimeout(fire, Math.min(MAX_TIMEOUT_MS, Math.max(0, at - now())));
       (handle as { unref?: () => void }).unref?.();
     },
     clear() {
@@ -237,13 +242,14 @@ export class WarehouseGate {
   }
 
   /**
-   * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う前に呼ぶ。文と同じく枠を
-   * 使い、自動起動し、使った時刻から自動停止を数える。
+   * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う。文と同じく、終わるまで枠を
+   * 持ち（その間は SUSPEND も自動停止も実体を止めない）、自動起動し、終わった時刻から自動停止を数える。
    */
-  async prepare(): Promise<void> {
+  async use<T>(f: () => Promise<T>): Promise<T> {
     await this.slots.acquire();
     try {
       await this.ensureStarted();
+      return await f();
     } finally {
       this.slots.release();
       this.finished();
@@ -337,6 +343,8 @@ export class WarehouseGate {
         }
         if (info.state === "RESUMING") info = await this.account.warehouseEvent(info.id, "ready");
         else if (info.state === "RESIZING") info = await this.account.warehouseEvent(info.id, "resize_ready");
+        // 止まっていた実体が動き始めたら、自動停止はここから数える（停止の前の最後の文からではない）。
+        if (this.instance !== info.id) this.lastActivity = this.now();
         this.instance = info.id;
         this.draining = false;
         this.autoSuspendSec = info.auto_suspend;
@@ -361,11 +369,12 @@ export class WarehouseGate {
   private async stopInstance(): Promise<void> {
     this.clearTimer();
     this.draining = false;
-    const was = this.instance;
-    // 止め終わる前に来た文は、起動・停止の順番を待つ（動いていると思って送らない）。
-    this.instance = null;
-    if (was === null) return;
+    if (this.instance === null) return;
+    // 止め終わる前に来た文は、起動・停止の順番を待つ（動いていると思って送らない）。止められなければ「分からない」の
+    // まま残し、次の判断で止め直す（止まったと記録しない）。
+    this.instance = undefined;
     await this.engine.stop();
+    this.instance = null;
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */

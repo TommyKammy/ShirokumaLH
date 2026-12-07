@@ -65,6 +65,8 @@ export class FakeEngine implements EnginePort {
   stops = 0;
   /** 設定すると、起動に失敗する。 */
   failStart: Error | undefined;
+  /** 設定すると、停止に失敗する（止まらない）。 */
+  failStop: Error | undefined;
   /** ensureRunning が呼ばれた回数。 */
   ensures = 0;
   running = false;
@@ -82,6 +84,7 @@ export class FakeEngine implements EnginePort {
   }
 
   async stop(): Promise<void> {
+    if (this.failStop !== undefined) throw this.failStop;
     if (this.running) this.stops++;
     this.running = false;
   }

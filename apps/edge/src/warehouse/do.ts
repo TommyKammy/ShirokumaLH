@@ -3,12 +3,12 @@
 // （計画06b）に任せる（ENGINE）。自動停止のタイマーはDOのalarmで、DOが作り直されても残る。
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
-import type { Capability, WarehouseRequest } from "../core/types";
+import type { Capability, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
-import { HttpEngine } from "../engine/http";
+import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
 import { DEFAULT_GATE_OPTIONS, WarehouseGate, autoSuspendUnitMs } from "./gate";
 
 /** 段階0では、ウェアハウスのサイズにかかわらず最小のインスタンスで起こす（サイズの対応は計画1A-03のステップ3）。 */
@@ -78,12 +78,46 @@ export class WarehouseGateDO extends DurableObject<Env> {
     });
   }
 
-  /** エンジンを文ではない処理（CREATE TABLE のIceberg側の作成など）に使う前に、自動起動する。 */
-  async prepare(warehouse: string): Promise<Outcome<null>> {
-    return capture(async () => {
-      await (await this.open(warehouse)).prepare();
-      return null;
-    });
+  /** CREATE TABLE のIceberg側の作成。文と同じく、自動起動し、終わるまで枠を持つ（Account DO から呼ぶ）。 */
+  async createTable(warehouse: string, pending: PendingTable): Promise<Outcome<number | undefined>> {
+    return capture(async () =>
+      (await this.open(warehouse)).use(async () => {
+        const dev = this.devEngine();
+        if (dev !== undefined) return dev.createTable(pending);
+        const res = await this.engineFetch(warehouse, "v1/tables", {
+          namespace: pending.namespace,
+          table: pending.physical,
+          columns: pending.columns,
+          operation_id: pending.operation,
+          child_id: 0,
+        });
+        if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not create the table: ${await res.text()}`);
+        return createdSchemaId(await res.json());
+      }),
+    );
+  }
+
+  /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、枠を持って行う。 */
+  async alterColumns(warehouse: string, pending: PendingColumns): Promise<Outcome<ColumnChangeResult>> {
+    return capture(async () =>
+      (await this.open(warehouse)).use(async () => {
+        const dev = this.devEngine();
+        if (dev !== undefined) return dev.alterColumns(pending);
+        return columnsResult(await this.engineFetch(warehouse, columnsPath(pending), JSON.parse(columnsBody(pending))));
+      }),
+    );
+  }
+
+  /** 開発用の共有のエンジン（ENGINE_URL）。 */
+  private devEngine(): HttpEngine | undefined {
+    return this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "" ? new HttpEngine(this.env.ENGINE_URL) : undefined;
+  }
+
+  /** ContainerのDOのエンジンのAPIに送る（起動は門の use で済ませてある）。 */
+  private engineFetch(warehouse: string, path: string, body: unknown): Promise<Response> {
+    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
+    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
+    return engine.fetch(`http://warehouse/engine/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
   }
 
   override async fetch(request: Request): Promise<Response> {

@@ -2,6 +2,7 @@
 // 起きた事実を Account DO に知らせる。`SHOW WAREHOUSES` の `state` が実体を映すことと、制御プレーンの文で
 // ウェアハウスが起動しないことを確かめる。
 import { describe, expect, it } from "vitest";
+import { timeoutTimer } from "../src/warehouse/gate";
 import { Harness, deferred, errorCode } from "./harness";
 
 const SELECT = "SELECT 1";
@@ -138,6 +139,56 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(h.engine("WH2").running).toBe(true);
     await h.ok(admin, "DROP WAREHOUSE wh2");
     expect(h.engine("WH2").running).toBe(false);
+  });
+
+  it("エンジンを文ではない処理に使う間も枠を持ち、SUSPEND は終わるまで待つ", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const hold = deferred();
+    const physical = h.gate("WH").use(() => hold.promise);
+    await new Promise((r) => setTimeout(r, 5));
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    expect(h.engine("WH").running).toBe(true);
+    hold.resolve();
+    await physical;
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+  });
+
+  it("止められなければ止まったと記録せず、次の判断で止め直す", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    h.engine("WH").failStop = new Error("destroy failed");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    expect(h.engine("WH").running).toBe(true);
+    await expect(h.gate("WH").alarm()).rejects.toThrow("destroy failed");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    h.engine("WH").failStop = undefined;
+    await h.gate("WH").alarm();
+    expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+  });
+
+  it("長く止まっていた後の RESUME は、すぐには自動停止しない", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 2 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    await new Promise((r) => setTimeout(r, 200));
+    await h.ok(admin, "ALTER WAREHOUSE wh RESUME");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await state(h, admin, "WH")).toBe("STARTED");
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+  });
+
+  it("setTimeout の上限より遠い自動停止は、上限で起こして数え直す", async () => {
+    let fired = 0;
+    const timer = timeoutTimer(() => fired++);
+    timer.set(Date.now() + 30 * 24 * 3600 * 1000);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fired).toBe(0);
+    timer.clear();
   });
 
   it("起動・停止には OPERATE が要る", async () => {

@@ -101,14 +101,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     new SqliteLog(accountDb),
     {
       // ウェアハウスの門を通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
-      create: async (warehouse, pending) => {
-        await gate(warehouse).prepare();
-        return engine.createTable(pending);
-      },
-      alterColumns: async (warehouse, pending) => {
-        await gate(warehouse).prepare();
-        return engine.alterColumns(pending);
-      },
+      create: (warehouse, pending) => gate(warehouse).use(() => engine.createTable(pending)),
+      alterColumns: (warehouse, pending) => gate(warehouse).use(() => engine.alterColumns(pending)),
     },
     {
       account: config.accountName,

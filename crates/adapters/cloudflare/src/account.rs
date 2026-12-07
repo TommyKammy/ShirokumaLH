@@ -546,9 +546,24 @@ impl Account {
                         "Operation IDs for CREATE TABLE and column changes are not supported yet (planned for plan 1A-04).",
                     ));
                 }
+                // RESUME の結果は実体の起動で決まる（起動できなければ文はエラー）。ここで成功を台帳に確定すると、
+                // 再送が起動の失敗を成功として返してしまうので、外の子要求を持つ操作として1A-04で台帳に入れる。
+                let resumes = matches!(
+                    cmd,
+                    Command::AlterWarehouse {
+                        change: shirokuma_contracts::command::WarehouseChange::Resume { .. },
+                        ..
+                    }
+                );
+                if resumes && *client_operation {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Operation IDs for ALTER WAREHOUSE ... RESUME are not supported yet (planned for plan 1A-04).",
+                    ));
+                }
                 // 状態を変える文は、操作の台帳に記録する（CREATE TABLE はIceberg側の子要求を持つので、1A-04で）。
                 let mut ledger = None;
-                if cmd.capabilities() == Capabilities::ADMIN && !creates_table {
+                if cmd.capabilities() == Capabilities::ADMIN && !creates_table && !resumes {
                     let s = self.session(session)?;
                     // 再送の同一性は、文とロールの文脈で決める。現在のデータベース・スキーマは含めない
                     // （CREATE DATABASE・CREATE SCHEMA・現在のデータベースの DROP は、文そのものがセッションの

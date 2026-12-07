@@ -12,13 +12,11 @@ import type {
   WarehouseInfo,
   WarehouseReport,
 } from "../core/types";
-import { edgeError } from "../core/wasm";
 import { type ExternalId, authIssuer } from "../auth/auth";
-import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
 import { gateStub, whereAmI } from "../placement";
-import { type Outcome, capture, encodeHeaderName, unwrap } from "../wire";
+import { type Outcome, capture, unwrap } from "../wire";
 import {
   AccountService,
   type ExecuteResult,
@@ -79,45 +77,14 @@ export class AccountDO extends DurableObject<Env> {
     );
   }
 
-  /** ウェアハウスのDOを通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す）。 */
-  private async prepareWarehouse(warehouse: string): Promise<void> {
-    unwrap(await gateStub(this.env, warehouse).prepare(warehouse));
-  }
-
-  /** CREATE TABLE のIceberg側の作成。使えると確かめたウェアハウスのエンジンで作る（動いていなければ起こす）。 */
+  /** CREATE TABLE のIceberg側の作成。ウェアハウスのDOが自動起動し、終わるまで枠を持って行う（計画1A-03）。 */
   private async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
-    await this.prepareWarehouse(warehouse);
-    if (this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "") {
-      // 開発用: 手元のネイティブ版のエンジンで作る（計画09の契約テスト）。
-      return new HttpEngine(this.env.ENGINE_URL).createTable(pending);
-    }
-    const res = await this.engineFetch(warehouse, "v1/tables", {
-      namespace: pending.namespace,
-      table: pending.physical,
-      columns: pending.columns,
-      operation_id: pending.operation,
-      child_id: 0,
-    });
-    if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not create the table: ${await res.text()}`);
-    return createdSchemaId(await res.json());
+    return unwrap(await gateStub(this.env, warehouse).createTable(warehouse, pending));
   }
 
-  /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、ウェアハウスのエンジンで行う。 */
+  /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、ウェアハウスのDOで行う。 */
   private async alterPhysical(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult> {
-    await this.prepareWarehouse(warehouse);
-    if (this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "") {
-      return new HttpEngine(this.env.ENGINE_URL).alterColumns(pending);
-    }
-    return columnsResult(await this.engineFetch(warehouse, columnsPath(pending), JSON.parse(columnsBody(pending))));
-  }
-
-  /** ウェアハウスのエンジン（Container）に送る（起動は prepareWarehouse で済ませ、ここでは動いていることを確かめる）。 */
-  private async engineFetch(warehouse: string, path: string, body: unknown): Promise<Response> {
-    const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
-    const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
-    const started = await engine.fetch("http://warehouse/_control/start?size=lite", { method: "POST", headers });
-    if (!started.ok) throw edgeError("WAREHOUSE_SUSPENDED", `the warehouse could not start: ${await started.text()}`);
-    return engine.fetch(`http://warehouse/engine/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+    return unwrap(await gateStub(this.env, warehouse).alterColumns(warehouse, pending));
   }
 
   async openSession(session: string, user: string): Promise<Outcome<SessionInfo>> {

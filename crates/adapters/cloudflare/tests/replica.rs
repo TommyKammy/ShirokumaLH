@@ -1001,3 +1001,26 @@ fn warehouse_events_are_logged_only_when_the_state_changes() {
         p.account.warehouse_info("WH9").unwrap()
     );
 }
+
+/// RESUME の結果は実体の起動で決まるので、クライアントの操作IDはまだ受け付けない（1A-04）。台帳にも成功を確定しない。
+#[test]
+fn resume_is_not_recorded_as_a_finished_operation() {
+    let mut p = setup();
+    let (operation, seed) = (p.next(), p.next());
+    let err = p
+        .apply(Entry::Execute {
+            session: "admin".into(),
+            sql: "ALTER WAREHOUSE wh RESUME IF SUSPENDED".into(),
+            operation,
+            seed,
+            now: 10,
+            client_operation: true,
+        })
+        .unwrap_err();
+    assert_eq!(err, "FEATURE_NOT_SUPPORTED");
+    let resumed = p
+        .sql("admin", "ALTER WAREHOUSE wh RESUME IF SUSPENDED")
+        .unwrap();
+    assert_eq!(resumed.get("operation"), None);
+    assert_eq!(resumed["resume"], json!(true));
+}
