@@ -1981,7 +1981,7 @@ impl Control<'_> {
         }))
     }
 
-    fn grant_row(&self, r: &mut ResultSet, g: &GrantInfo) {
+    fn grant_row(&self, r: &mut ResultSet, g: &GrantInfo, role_type: bool) {
         let (granted_on, name) = match g.target {
             GrantTarget::Account => ("ACCOUNT".to_string(), self.catalog.account_name().to_sql()),
             GrantTarget::Object(id) => (
@@ -1996,7 +1996,7 @@ impl Control<'_> {
             Grantee::Role(id) => ("ROLE", self.name_of(id)),
             Grantee::User(id) => ("USER", self.name_of(id)),
         };
-        r.push(vec![
+        let mut row = vec![
             Value::Null,
             Value::Text(g.privilege.name().to_string()),
             Value::Text(granted_on),
@@ -2004,8 +2004,18 @@ impl Control<'_> {
             Value::Text(granted_to.into()),
             Value::Text(grantee_name),
             Value::Bool(g.grant_option),
-            Value::Text(g.grantor.map(|id| self.name_of(id)).unwrap_or_default()),
-        ]);
+        ];
+        if role_type {
+            row.push(if g.grantor.is_some() {
+                Value::Text("ROLE".into())
+            } else {
+                Value::Null
+            });
+        }
+        row.push(Value::Text(
+            g.grantor.map(|id| self.name_of(id)).unwrap_or_default(),
+        ));
+        r.push(row);
     }
 
     fn show_grants(
@@ -2094,7 +2104,38 @@ impl Control<'_> {
                 return Ok(r);
             }
         };
-        let mut r = ResultSet::new(&[
+        // ロールの付与（SHOW GRANTS・TO USER・OF ROLE）は、Snowflakeと同じく権限の列を持たない形にする。
+        if matches!(
+            target,
+            ShowGrants::Current | ShowGrants::ToUser(_) | ShowGrants::OfRole(_)
+        ) {
+            let mut r = ResultSet::new(&[
+                ("created_on", ColumnType::Timestamp),
+                ("role", ColumnType::Text),
+                ("granted_to", ColumnType::Text),
+                ("grantee_name", ColumnType::Text),
+                ("granted_by", ColumnType::Text),
+            ]);
+            for g in &grants {
+                let GrantTarget::Object(role) = g.target else {
+                    continue;
+                };
+                let (granted_to, grantee_name) = match g.grantee {
+                    Grantee::Role(id) => ("ROLE", self.name_of(id)),
+                    Grantee::User(id) => ("USER", self.name_of(id)),
+                };
+                r.push(vec![
+                    Value::Null,
+                    Value::Text(self.name_of(role)),
+                    Value::Text(granted_to.into()),
+                    Value::Text(grantee_name),
+                    Value::Text(g.grantor.map(|id| self.name_of(id)).unwrap_or_default()),
+                ]);
+            }
+            return Ok(r);
+        }
+        let on = matches!(target, ShowGrants::On(_));
+        let mut cols = vec![
             ("created_on", ColumnType::Timestamp),
             ("privilege", ColumnType::Text),
             ("granted_on", ColumnType::Text),
@@ -2102,12 +2143,26 @@ impl Control<'_> {
             ("granted_to", ColumnType::Text),
             ("grantee_name", ColumnType::Text),
             ("grant_option", ColumnType::Bool),
-            ("granted_by", ColumnType::Text),
-        ]);
+        ];
+        // SHOW GRANTS ON だけ、付与者の種類の列がある（Snowflakeと同じ）。
+        if on {
+            cols.push(("granted_by_role_type", ColumnType::Text));
+        }
+        cols.push(("granted_by", ColumnType::Text));
+        let mut r = ResultSet::new(&cols);
         for g in &grants {
-            self.grant_row(&mut r, g);
+            self.grant_row(&mut r, g, on);
         }
         Ok(r)
+    }
+
+    /// 現在の利用者の既定の名前空間（`DEFAULT_NAMESPACE`）。なければ空。
+    fn default_namespace(&self) -> Vec<Ident> {
+        self.catalog
+            .user_detail(self.session.user)
+            .and_then(|d| d.default_namespace.as_ref())
+            .map(|n| n.parts().to_vec())
+            .unwrap_or_default()
     }
 
     /// `SHOW ... IN` の範囲にあるスキーマ（見えるもの）。
@@ -2327,13 +2382,14 @@ impl Control<'_> {
                     ("state", ColumnType::Text),
                     ("type", ColumnType::Text),
                     ("size", ColumnType::Text),
+                    ("is_current", ColumnType::Text),
                     ("auto_suspend", ColumnType::Int),
                     ("auto_resume", ColumnType::Bool),
-                    ("max_concurrency_level", ColumnType::Int),
-                    ("is_current", ColumnType::Text),
                     ("created_on", ColumnType::Timestamp),
                     ("owner", ColumnType::Text),
                     ("comment", ColumnType::Text),
+                    // Snowflakeでは SHOW PARAMETERS IN WAREHOUSE の値。ここでは末尾に足す（独自の列）。
+                    ("max_concurrency_level", ColumnType::Int),
                 ]);
                 for o in self.visible(p, ObjectKind::Warehouse, None)? {
                     let Detail::Warehouse(w) = &o.detail else {
@@ -2347,14 +2403,14 @@ impl Control<'_> {
                         Value::Text(warehouse_state(w).into()),
                         Value::Text("STANDARD".into()),
                         Value::Text(warehouse_size_name(w.size).into()),
+                        yn(self.session.warehouse == Some(o.id)),
                         w.auto_suspend
                             .map_or(Value::Null, |s| Value::Int(i64::from(s))),
                         Value::Bool(w.auto_resume),
-                        Value::Int(i64::from(w.max_concurrency_level)),
-                        yn(self.session.warehouse == Some(o.id)),
                         ts(o.created_at),
                         self.owner_name(&o),
                         o.comment.clone().into(),
+                        Value::Int(i64::from(w.max_concurrency_level)),
                     ]);
                 }
                 Ok(r)
@@ -2363,11 +2419,15 @@ impl Control<'_> {
                 let mut r = ResultSet::new(&[
                     ("created_on", ColumnType::Timestamp),
                     ("name", ColumnType::Text),
+                    ("is_default", ColumnType::Text),
                     ("is_current", ColumnType::Text),
                     ("owner", ColumnType::Text),
                     ("comment", ColumnType::Text),
+                    ("options", ColumnType::Text),
                     ("retention_time", ColumnType::Int),
+                    ("kind", ColumnType::Text),
                 ]);
+                let namespace = self.default_namespace();
                 for o in self.visible(p, ObjectKind::Database, None)? {
                     if !keep(&o) {
                         continue;
@@ -2375,10 +2435,13 @@ impl Control<'_> {
                     r.push(vec![
                         ts(o.created_at),
                         Value::Text(o.name.as_str().into()),
+                        yn(namespace.first() == Some(&o.name)),
                         yn(self.session.database == Some(o.id)),
                         self.owner_name(&o),
                         o.comment.clone().into(),
+                        Value::Text(String::new()),
                         self.retention(o.id),
+                        Value::Text("STANDARD".into()),
                     ]);
                 }
                 Ok(r)
@@ -2387,6 +2450,7 @@ impl Control<'_> {
                 let mut r = ResultSet::new(&[
                     ("created_on", ColumnType::Timestamp),
                     ("name", ColumnType::Text),
+                    ("is_default", ColumnType::Text),
                     ("is_current", ColumnType::Text),
                     ("database_name", ColumnType::Text),
                     ("owner", ColumnType::Text),
@@ -2403,7 +2467,9 @@ impl Control<'_> {
                     ShowIn::Account => self.visible_ids(p, ObjectKind::Database, None)?,
                     _ => return Err(Error::new(ErrorCode::SyntaxError, "invalid IN clause")),
                 };
+                let namespace = self.default_namespace();
                 for d in databases {
+                    let db_name = self.catalog.object(d).map(|o| o.name.clone());
                     for o in self.visible(p, ObjectKind::Schema, Some(d))? {
                         if !keep(&o) {
                             continue;
@@ -2417,6 +2483,9 @@ impl Control<'_> {
                         r.push(vec![
                             ts(o.created_at),
                             Value::Text(o.name.as_str().into()),
+                            yn(namespace.len() == 2
+                                && namespace.first() == db_name.as_ref()
+                                && namespace.get(1) == Some(&o.name)),
                             yn(self.session.schema == Some(o.id)),
                             Value::Text(self.name_of(d)),
                             self.owner_name(&o),
@@ -2438,56 +2507,99 @@ impl Control<'_> {
                     ShowKind::MaskingPolicies => (ObjectKind::MaskingPolicy, "MASKING_POLICY"),
                     _ => (ObjectKind::RowAccessPolicy, "ROW_ACCESS_POLICY"),
                 };
-                let mut cols = vec![
-                    ("created_on", ColumnType::Timestamp),
-                    ("name", ColumnType::Text),
-                    ("database_name", ColumnType::Text),
-                    ("schema_name", ColumnType::Text),
-                    ("kind", ColumnType::Text),
-                    ("owner", ColumnType::Text),
-                    ("comment", ColumnType::Text),
-                ];
-                match kind {
-                    ShowKind::Tables => cols.push(("retention_time", ColumnType::Int)),
-                    ShowKind::Views => {
-                        cols.push(("text", ColumnType::Text));
-                        cols.push(("is_secure", ColumnType::Bool));
-                    }
-                    _ => {}
-                }
-                let mut r = ResultSet::new(&cols);
+                // 列の順はSnowflakeにそろえる（種類ごとに違う。sql-grammar.md の「結果の列」）。
+                let cols: &[(&str, ColumnType)] = match kind {
+                    ShowKind::Tables => &[
+                        ("created_on", ColumnType::Timestamp),
+                        ("name", ColumnType::Text),
+                        ("database_name", ColumnType::Text),
+                        ("schema_name", ColumnType::Text),
+                        ("kind", ColumnType::Text),
+                        ("comment", ColumnType::Text),
+                        ("owner", ColumnType::Text),
+                        ("retention_time", ColumnType::Int),
+                    ],
+                    ShowKind::Views => &[
+                        ("created_on", ColumnType::Timestamp),
+                        ("name", ColumnType::Text),
+                        ("kind", ColumnType::Text),
+                        ("database_name", ColumnType::Text),
+                        ("schema_name", ColumnType::Text),
+                        ("owner", ColumnType::Text),
+                        ("comment", ColumnType::Text),
+                        ("text", ColumnType::Text),
+                        ("is_secure", ColumnType::Bool),
+                        ("is_materialized", ColumnType::Bool),
+                    ],
+                    _ => &[
+                        ("created_on", ColumnType::Timestamp),
+                        ("name", ColumnType::Text),
+                        ("database_name", ColumnType::Text),
+                        ("schema_name", ColumnType::Text),
+                        ("kind", ColumnType::Text),
+                        ("owner", ColumnType::Text),
+                        ("comment", ColumnType::Text),
+                        ("options", ColumnType::Text),
+                    ],
+                };
+                let mut r = ResultSet::new(cols);
                 for s in self.schemas_in(p, scope)? {
                     let db = self.catalog.object(s).and_then(|o| o.parent);
                     for o in self.visible(p, okind, Some(s))? {
                         if !keep(&o) {
                             continue;
                         }
-                        let mut row = vec![
-                            ts(o.created_at),
-                            Value::Text(o.name.as_str().into()),
-                            Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default()),
-                            Value::Text(self.name_of(s)),
-                            Value::Text(label.into()),
-                            self.owner_name(&o),
-                            o.comment.clone().into(),
-                        ];
-                        match (&o.detail, kind) {
-                            (_, ShowKind::Tables) => row.push(self.retention(o.id)),
+                        let created = ts(o.created_at);
+                        let name = Value::Text(o.name.as_str().into());
+                        let database = Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default());
+                        let schema = Value::Text(self.name_of(s));
+                        let label = Value::Text(label.into());
+                        let owner = self.owner_name(&o);
+                        let comment: Value = o.comment.clone().into();
+                        let row = match (&o.detail, kind) {
+                            (_, ShowKind::Tables) => vec![
+                                created,
+                                name,
+                                database,
+                                schema,
+                                label,
+                                comment,
+                                owner,
+                                self.retention(o.id),
+                            ],
                             (
                                 Detail::View {
                                     secure, definition, ..
                                 },
                                 ShowKind::Views,
-                            ) => {
-                                row.push(if definition.is_empty() {
+                            ) => vec![
+                                created,
+                                name,
+                                label,
+                                database,
+                                schema,
+                                owner,
+                                comment,
+                                if definition.is_empty() {
                                     Value::Null
                                 } else {
                                     Value::Text(definition.clone())
-                                });
-                                row.push(Value::Bool(*secure));
-                            }
-                            _ => {}
-                        }
+                                },
+                                Value::Bool(*secure),
+                                Value::Bool(false),
+                            ],
+                            (_, ShowKind::Views) => continue,
+                            _ => vec![
+                                created,
+                                name,
+                                database,
+                                schema,
+                                label,
+                                owner,
+                                comment,
+                                Value::Text(String::new()),
+                            ],
+                        };
                         r.push(row);
                     }
                 }
@@ -2502,6 +2614,7 @@ impl Control<'_> {
                     ("null?", ColumnType::Text),
                     ("default", ColumnType::Text),
                     ("kind", ColumnType::Text),
+                    ("expression", ColumnType::Text),
                     ("comment", ColumnType::Text),
                     ("database_name", ColumnType::Text),
                 ]);
@@ -2547,6 +2660,7 @@ impl Control<'_> {
                             Value::Text(if c.nullable { "true" } else { "false" }.into()),
                             Value::Null,
                             Value::Text("COLUMN".into()),
+                            Value::Null,
                             c.comment.clone().into(),
                             Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default()),
                         ]);
@@ -2593,8 +2707,11 @@ impl Control<'_> {
                     ("default", ColumnType::Text),
                     ("primary key", ColumnType::Text),
                     ("unique key", ColumnType::Text),
+                    ("check", ColumnType::Text),
+                    ("expression", ColumnType::Text),
                     ("comment", ColumnType::Text),
                     ("policy name", ColumnType::Text),
+                    ("privacy domain", ColumnType::Text),
                 ]);
                 let masks: Vec<_> = self.catalog.assignments_on(id).collect();
                 for c in columns {
@@ -2616,8 +2733,11 @@ impl Control<'_> {
                         Value::Null,
                         Value::Text("N".into()),
                         Value::Text("N".into()),
+                        Value::Null,
+                        Value::Null,
                         c.comment.clone().into(),
                         policy.into(),
+                        Value::Null,
                     ]);
                 }
                 Ok(r)

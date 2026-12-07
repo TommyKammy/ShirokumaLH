@@ -11,7 +11,7 @@
 // `cf-access-token` で付けて送る。Containerの起動を待つので、SHIROKUMA_CONTRACT_TIMEOUT_MS で全体の時間の上限を延ばす。
 import { writeFileSync } from "node:fs";
 import { tableFromIPC } from "apache-arrow";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 const BASE = process.env.SHIROKUMA_CONTRACT_URL;
 const OUT = process.env.SHIROKUMA_CONTRACT_OUT;
@@ -30,6 +30,18 @@ interface Step {
   code?: string;
   route?: string | null;
   rows?: unknown[][];
+  /** 制御プレーンの結果（JSON）の列の名前。記録（突き合わせ）には残さない。 */
+  columns?: string[];
+}
+
+/** 結果の行を、列の名前で選んだ値の並びにする（列の位置に頼らない）。 */
+function pick(s: Step, ...names: string[]): unknown[][] | undefined {
+  const at = names.map((n) => {
+    const i = s.columns?.indexOf(n) ?? -1;
+    if (i < 0) throw new Error(`${s.step}: no column ${n} in ${JSON.stringify(s.columns)}`);
+    return i;
+  });
+  return s.rows?.map((r) => at.map((i) => r[i]));
 }
 
 /** 結果を、ターゲットによらない形にする（版の数や時刻は比べない）。 */
@@ -72,12 +84,13 @@ function sqlAs(token: string) {
     const res = await post("/v1/sql", { sql }, { authorization: `Bearer ${token}` });
     const type = res.headers.get("content-type") ?? "";
     if (type.startsWith("application/json")) {
-      const body = (await res.json()) as { code?: string; route?: string; rows?: unknown[][] };
+      const body = (await res.json()) as { code?: string; route?: string; rows?: unknown[][]; columns?: { name: string }[] };
       const s: Step = { step, status: res.status };
       if (body.code !== undefined) s.code = body.code;
       if (body.route !== undefined) s.route = body.route;
       transcript.push(keepRows && body.rows !== undefined ? { ...s, rows: body.rows } : s);
-      return body.rows === undefined ? s : { ...s, rows: body.rows };
+      if (body.rows === undefined) return s;
+      return { ...s, rows: body.rows, columns: body.columns?.map((c) => c.name) ?? [] };
     }
     const s = await normalize(step, res);
     transcript.push(s);
@@ -292,7 +305,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // ウェアハウスの属性と改名（段階1Aの1A-02の2）。属性の変更は MODIFY、改名は OWNERSHIP。起動・停止・中断は1A-03。
     expect((await admin("alter warehouse set", `ALTER WAREHOUSE wh_${RUN} SET AUTO_SUSPEND = 120 COMMENT = 'contract'`)).status).toBe(200);
     const warehouses = await admin("show altered warehouse", `SHOW WAREHOUSES LIKE 'WH_${RUN}'`);
-    expect(warehouses.rows?.map((r) => [r[4], r[10]])).toEqual([[120, "contract"]]);
+    expect(pick(warehouses, "auto_suspend", "comment")).toEqual([[120, "contract"]]);
     expect(await admin("alter warehouse size not available", `ALTER WAREHOUSE wh_${RUN} SET WAREHOUSE_SIZE = LARGE`)).toMatchObject({
       code: "WAREHOUSE_SIZE_NOT_AVAILABLE",
     });
@@ -327,7 +340,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("create table with column comment", `CREATE TABLE db_${RUN}.s.notes (id NUMBER COMMENT 'key', body VARCHAR)`)).status).toBe(200);
     expect((await admin("column comment", `ALTER TABLE db_${RUN}.s.notes ALTER COLUMN body COMMENT 'text'`)).status).toBe(200);
     const notesDesc = await admin("describe commented table", `DESCRIBE TABLE db_${RUN}.s.notes`);
-    expect(notesDesc.rows?.map((r) => [r[0], r[7]])).toEqual([
+    expect(pick(notesDesc, "name", "comment")).toEqual([
       ["ID", "key"],
       ["BODY", "text"],
     ]);
@@ -381,7 +394,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // CREATE TABLE の列のマスキングポリシー: 公開と同時に割り当てる。
     expect((await admin("create table with masking", `CREATE TABLE db_${RUN}.s.masked (id INT, secret VARCHAR WITH MASKING POLICY db_${RUN}.s.hide)`)).status).toBe(200);
     expect((await admin("insert masked", `INSERT INTO db_${RUN}.s.masked VALUES (1, 's')`)).rows).toEqual([[1]]);
-    expect((await admin("describe masked", `DESCRIBE TABLE db_${RUN}.s.masked`)).rows?.map((r) => r[8])).toEqual([null, `DB_${RUN.toUpperCase()}.S.HIDE`]);
+    expect((await admin("describe masked", `DESCRIBE TABLE db_${RUN}.s.masked`)).rows?.map((r) => r[10])).toEqual([null, `DB_${RUN.toUpperCase()}.S.HIDE`]);
     expect((await admin("drop masked", `DROP TABLE db_${RUN}.s.masked`)).status).toBe(200);
 
     // 権限とポリシーの残りの文（段階1Aの1A-02の5）。
@@ -438,6 +451,219 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(withoutWarehouse.status).toBe(201);
     expect(withoutWarehouse.session).toMatchObject({ role: `R_${RUN}`, warehouse: null, database: `DB_${RUN}`, schema: "S" });
 
+  });
+
+  // 仕様書 §4.3 の判定の規則（段階1Aの1A-02の6）。規則ごとに、規則が効く場面と効かない場面を両ターゲットで確かめる。
+  // CLONE（§4.3の8・14の複製）は段階1B、Time Travel（13）は1Bで足す。
+  it("仕様書 §4.3 の判定の規則", { timeout: TIMEOUT }, async () => {
+    const open = async (user: string) => {
+      const res = await post("/v1/sessions", { user });
+      expect(res.status, user).toBe(201);
+      return sqlAs(((await res.json()) as { token: string }).token);
+    };
+    type As = ReturnType<typeof sqlAs>;
+    const label = (sql: string) => `§4.3 ${sql.replaceAll(RUN, "<run>").replaceAll(RUN.toLowerCase(), "<run>")}`;
+    /** どれも成功する文。 */
+    const ok = async (as: As, script: string[]) => {
+      for (const q of script) expect((await as(label(q), q)).status, q).toBe(200);
+    };
+    const fails = async (as: As, q: string, code: string) => expect(await as(label(q), q), q).toMatchObject({ code });
+    const rows = async (as: As, q: string) => {
+      const r = await as(label(q), q);
+      expect(r.status, q).toBe(200);
+      return r;
+    };
+    const X = RUN;
+    const db = `qd_${X}`;
+    const ext = (subject: string) => `EXTERNAL_ID = (ISSUER = 'https://contract.example.test' SUBJECT = '${subject}-${X.toLowerCase()}')`;
+
+    const admin = await open("ADMIN");
+    await ok(admin, [
+      "USE ROLE ACCOUNTADMIN",
+      "USE SECONDARY ROLES NONE",
+      `CREATE WAREHOUSE qw_${X}`,
+      `USE WAREHOUSE qw_${X}`,
+      `CREATE DATABASE ${db}`,
+      `CREATE SCHEMA ${db}.s`,
+      `USE SCHEMA ${db}.s`,
+      "CREATE TABLE t (id INT, region VARCHAR)",
+      "INSERT INTO t VALUES (1, 'east'), (2, 'west')",
+      `CREATE ROLE qa_${X}`,
+      `CREATE ROLE qb_${X}`,
+      `CREATE ROLE qc_${X}`,
+      `CREATE USER qa_u_${X} ${ext("qa")} DEFAULT_ROLE = qa_${X} DEFAULT_SECONDARY_ROLES = ()`,
+      `CREATE USER qb_u_${X} ${ext("qb")} DEFAULT_ROLE = qb_${X} DEFAULT_SECONDARY_ROLES = ()`,
+      `GRANT ROLE qa_${X} TO USER qa_u_${X}`,
+      `GRANT ROLE qb_${X} TO USER qb_u_${X}`,
+      `GRANT USAGE ON WAREHOUSE qw_${X} TO ROLE qa_${X}`,
+      `GRANT USAGE ON WAREHOUSE qw_${X} TO ROLE qb_${X}`,
+    ]);
+    const alice = await open(`QA_U_${X}`);
+    const bob = await open(`QB_U_${X}`);
+    await ok(alice, [`USE WAREHOUSE qw_${X}`]);
+    await ok(bob, [`USE WAREHOUSE qw_${X}`]);
+    const count = `SELECT COUNT(*) FROM ${db}.s.t`;
+
+    // 1. アクセスの前提: データベースとスキーマの USAGE がなければ、テーブルの権限があっても見えない。
+    await ok(admin, [`GRANT SELECT ON TABLE t TO ROLE qa_${X}`]);
+    await fails(alice, count, "OBJECT_NOT_FOUND");
+    await ok(admin, [`GRANT USAGE ON DATABASE ${db} TO ROLE qa_${X}`]);
+    await fails(alice, count, "OBJECT_NOT_FOUND");
+    await ok(admin, [`GRANT USAGE ON SCHEMA ${db}.s TO ROLE qa_${X}`]);
+    expect((await rows(alice, count)).rows).toEqual([[2]]);
+
+    // 2. 継承: 付与されたロールの権限を使える。循環する付与はエラー。
+    await ok(admin, [
+      `GRANT USAGE ON DATABASE ${db} TO ROLE qb_${X}`,
+      `GRANT USAGE ON SCHEMA ${db}.s TO ROLE qb_${X}`,
+      `GRANT SELECT ON TABLE t TO ROLE qc_${X}`,
+      `GRANT ROLE qc_${X} TO ROLE qb_${X}`,
+    ]);
+    expect((await rows(bob, count)).rows).toEqual([[2]]);
+    await fails(admin, `GRANT ROLE qb_${X} TO ROLE qc_${X}`, "ROLE_GRANT_CYCLE");
+    await ok(admin, [`REVOKE ROLE qc_${X} FROM ROLE qb_${X}`, `REVOKE SELECT ON TABLE t FROM ROLE qc_${X}`]);
+    await fails(bob, count, "OBJECT_NOT_FOUND");
+
+    // 3. 所有権: 所有ロールはすべての権限を持ち、付与できる。
+    await ok(admin, ["CREATE TABLE t2 (id INT)", `GRANT OWNERSHIP ON TABLE t2 TO ROLE qa_${X}`]);
+    expect((await rows(alice, `SELECT COUNT(*) FROM ${db}.s.t2`)).rows).toEqual([[0]]);
+    await ok(alice, [`GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qb_${X}`]);
+
+    // 4. 権限の付与: WITH GRANT OPTION がなければ再付与できない。
+    await fails(bob, `GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qc_${X}`, "INSUFFICIENT_PRIVILEGES");
+    await ok(alice, [`GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qb_${X} WITH GRANT OPTION`]);
+    await ok(bob, [`GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qc_${X}`]);
+
+    // 5. 管理アクセススキーマ: オブジェクトの所有者でも付与できず、スキーマの所有者と MANAGE GRANTS だけが付与できる。
+    await ok(admin, [`ALTER SCHEMA ${db}.s ENABLE MANAGED ACCESS`]);
+    await fails(alice, `GRANT INSERT ON TABLE ${db}.s.t2 TO ROLE qc_${X}`, "INSUFFICIENT_PRIVILEGES");
+    await ok(admin, [`GRANT INSERT ON TABLE t2 TO ROLE qc_${X}`, `REVOKE INSERT ON TABLE t2 FROM ROLE qc_${X}`]);
+    await ok(admin, [`ALTER SCHEMA ${db}.s DISABLE MANAGED ACCESS`]);
+
+    // 6. 取り消し: 付与者でないロールは取り消せない。再付与分があれば RESTRICT はエラー、CASCADE は再付与分も取り消す。
+    await fails(bob, `REVOKE SELECT ON TABLE ${db}.s.t2 FROM ROLE qb_${X}`, "INSUFFICIENT_PRIVILEGES");
+    await fails(alice, `REVOKE SELECT ON TABLE ${db}.s.t2 FROM ROLE qb_${X}`, "DEPENDENT_GRANTS_EXIST");
+    await fails(alice, `REVOKE GRANT OPTION FOR SELECT ON TABLE ${db}.s.t2 FROM ROLE qb_${X}`, "DEPENDENT_GRANTS_EXIST");
+    await ok(alice, [`REVOKE SELECT ON TABLE ${db}.s.t2 FROM ROLE qb_${X} CASCADE`]);
+    const t2Grants = async () =>
+      pick(await rows(admin, `SHOW GRANTS ON TABLE t2`), "privilege", "grantee_name", "granted_by")?.sort((a, b) =>
+        JSON.stringify(a).localeCompare(JSON.stringify(b)),
+      );
+    // 所有権の行は付与者を持たない（granted_by は空）。
+    expect(await t2Grants()).toEqual([["OWNERSHIP", `QA_${X}`, ""]]);
+
+    // 7. 所有権の移転: 既存の付与があれば COPY か REVOKE CURRENT GRANTS が要る。COPY では付与者を新しい所有ロールに
+    // 付け替え、新しい所有ロールは旧所有者の付与も取り消せる（6）。
+    await ok(alice, [`GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qc_${X}`]);
+    await fails(alice, `GRANT OWNERSHIP ON TABLE ${db}.s.t2 TO ROLE qb_${X}`, "CURRENT_GRANTS_EXIST");
+    await ok(alice, [`GRANT OWNERSHIP ON TABLE ${db}.s.t2 TO ROLE qb_${X} COPY CURRENT GRANTS`]);
+    expect(await t2Grants()).toEqual([
+      ["OWNERSHIP", `QB_${X}`, ""],
+      ["SELECT", `QC_${X}`, `QB_${X}`],
+    ]);
+    await ok(bob, [`REVOKE SELECT ON TABLE ${db}.s.t2 FROM ROLE qc_${X}`]);
+
+    // 8. 将来の付与: 同じ種類にスキーマとデータベースの両方があれば、スキーマの指定だけを当てる。既存のものには及ばない。
+    await ok(admin, [
+      `GRANT SELECT ON FUTURE TABLES IN DATABASE ${db} TO ROLE qc_${X}`,
+      `GRANT INSERT ON FUTURE TABLES IN SCHEMA ${db}.s TO ROLE qc_${X}`,
+      "CREATE TABLE t3 (id INT)",
+    ]);
+    const toQc = async (table: string) =>
+      pick(await rows(admin, `SHOW GRANTS ON TABLE ${table}`), "privilege", "grantee_name")?.filter((r) => r[1] === `QC_${X}`);
+    expect(await toQc("t3")).toEqual([["INSERT", `QC_${X}`]]);
+    expect(await toQc("t")).toEqual([]);
+    await ok(admin, [
+      `REVOKE SELECT ON FUTURE TABLES IN DATABASE ${db} FROM ROLE qc_${X}`,
+      `REVOKE INSERT ON FUTURE TABLES IN SCHEMA ${db}.s FROM ROLE qc_${X}`,
+    ]);
+
+    // 9. セカンダリロール: 作成は主ロールだけで判定し、ほかの文は有効なロールの集合で判定する。GRANT の付与者は、
+    // 根拠になったロール（主ロールが根拠にならなければセカンダリロール）。
+    await ok(admin, [
+      `GRANT ROLE qc_${X} TO USER qb_u_${X}`,
+      `GRANT SELECT ON TABLE t TO ROLE qc_${X} WITH GRANT OPTION`,
+      `GRANT CREATE TABLE ON SCHEMA ${db}.s TO ROLE qc_${X}`,
+    ]);
+    await fails(bob, count, "OBJECT_NOT_FOUND");
+    await ok(bob, ["USE SECONDARY ROLES ALL"]);
+    expect((await rows(bob, count)).rows).toEqual([[2]]);
+    await fails(bob, `CREATE TABLE ${db}.s.bt (id INT)`, "INSUFFICIENT_PRIVILEGES");
+    await ok(bob, [`GRANT SELECT ON TABLE ${db}.s.t TO ROLE qa_${X}`]);
+    const tGrants = pick(await rows(admin, "SHOW GRANTS ON TABLE t"), "privilege", "grantee_name", "granted_by");
+    expect(tGrants?.filter((r) => r[1] === `QA_${X}`).map((r) => r[2]).sort()).toEqual(["ACCOUNTADMIN", `QC_${X}`]);
+    await ok(bob, ["USE SECONDARY ROLES NONE"]);
+
+    // 10. ロールの削除: 所有していたオブジェクトは実行者の主ロールに移り、付与者だった付与は付与者を付け替えて残す。
+    await ok(admin, [
+      `CREATE ROLE qo_${X}`,
+      `GRANT ROLE qo_${X} TO USER qa_u_${X}`,
+      `GRANT USAGE ON DATABASE ${db} TO ROLE qo_${X}`,
+      `GRANT USAGE ON SCHEMA ${db}.s TO ROLE qo_${X}`,
+      "CREATE TABLE t4 (id INT)",
+      `GRANT OWNERSHIP ON TABLE t4 TO ROLE qo_${X}`,
+    ]);
+    await ok(alice, [`USE ROLE qo_${X}`, `GRANT SELECT ON TABLE ${db}.s.t4 TO ROLE qa_${X}`, `USE ROLE qa_${X}`]);
+    await ok(admin, [`DROP ROLE qo_${X}`]);
+    expect(pick(await rows(admin, "SHOW GRANTS ON TABLE t4"), "privilege", "grantee_name", "granted_by")).toEqual([
+      ["OWNERSHIP", "ACCOUNTADMIN", ""],
+      ["SELECT", `QA_${X}`, "ACCOUNTADMIN"],
+    ]);
+    expect(pick(await rows(admin, `SHOW GRANTS TO USER qa_u_${X}`), "role")).toEqual([[`QA_${X}`]]);
+
+    // 11・12. ビューは所有ロールの権限で参照先を読み（definer）、ポリシーは実行者のセッションで評価する（invoker）。
+    // ポリシーの本体が読むマッピングテーブルは、ポリシーの所有ロールの権限で読む。
+    await ok(admin, [
+      "CREATE TABLE map (role_name VARCHAR, region VARCHAR)",
+      `INSERT INTO map VALUES ('QB_${X}', 'east')`,
+      `CREATE ROW ACCESS POLICY rap AS (r VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM ${db}.s.map m WHERE m.role_name = CURRENT_ROLE() AND m.region = r)`,
+      "CREATE VIEW vw AS SELECT id, region FROM t",
+      `GRANT SELECT ON VIEW vw TO ROLE qb_${X}`,
+    ]);
+    const viaView = `SELECT id FROM ${db}.s.vw ORDER BY id`;
+    expect((await rows(bob, viaView)).rows).toEqual([[1], [2]]);
+    await fails(bob, count, "OBJECT_NOT_FOUND");
+    await ok(admin, ["ALTER TABLE t ADD ROW ACCESS POLICY rap ON (region)"]);
+    expect((await rows(bob, viaView)).rows).toEqual([[1]]);
+    expect((await rows(admin, "SELECT id FROM vw ORDER BY id")).rows).toEqual([]);
+    await fails(bob, `SELECT * FROM ${db}.s.map`, "OBJECT_NOT_FOUND");
+    await ok(admin, ["ALTER TABLE t DROP ROW ACCESS POLICY rap"]);
+
+    // 14. 作成と置き換えの区別: 置き換えには既存のものの OWNERSHIP が要る。システムロールは置き換えられない。
+    // ポリシーの割り当てには、ポリシーの APPLY と対象の OWNERSHIP が要る。
+    await ok(admin, [`GRANT CREATE VIEW ON SCHEMA ${db}.s TO ROLE qb_${X}`, "CREATE VIEW av AS SELECT 1 AS x", `GRANT SELECT ON VIEW av TO ROLE qb_${X}`]);
+    await ok(bob, [`CREATE VIEW ${db}.s.bv AS SELECT 1 AS x`, `CREATE OR REPLACE VIEW ${db}.s.bv AS SELECT 2 AS x`]);
+    await fails(bob, `CREATE OR REPLACE VIEW ${db}.s.av AS SELECT 2 AS x`, "INSUFFICIENT_PRIVILEGES");
+    await fails(admin, "CREATE OR REPLACE ROLE SYSADMIN", "SYSTEM_OBJECT_PROTECTED");
+    await ok(admin, ["CREATE MASKING POLICY mp AS (v NUMBER) RETURNS NUMBER -> v"]);
+    const setMask = `ALTER TABLE ${db}.s.t2 MODIFY COLUMN id SET MASKING POLICY ${db}.s.mp`;
+    await fails(bob, setMask, "OBJECT_NOT_FOUND");
+    await ok(admin, [`GRANT APPLY ON MASKING POLICY mp TO ROLE qa_${X}`, `GRANT APPLY ON MASKING POLICY mp TO ROLE qb_${X}`]);
+    await ok(bob, [`GRANT SELECT ON TABLE ${db}.s.t2 TO ROLE qa_${X}`]);
+    await fails(alice, setMask, "INSUFFICIENT_PRIVILEGES");
+    await ok(bob, [setMask, `ALTER TABLE ${db}.s.t2 MODIFY COLUMN id UNSET MASKING POLICY`]);
+
+    // 15. 名前の衝突: 見えないものと同じ名前の作成は OBJECT_ALREADY_EXISTS（IF NOT EXISTS でも）。DROP・ALTER の
+    // IF EXISTS は見えないものをないものとして扱い、何もせずに成功する。
+    await ok(admin, ["CREATE VIEW hidden AS SELECT 1 AS x"]);
+    await fails(bob, `CREATE VIEW ${db}.s.hidden AS SELECT 1 AS x`, "OBJECT_ALREADY_EXISTS");
+    await fails(bob, `CREATE VIEW IF NOT EXISTS ${db}.s.hidden AS SELECT 1 AS x`, "OBJECT_ALREADY_EXISTS");
+    await ok(bob, [`DROP VIEW IF EXISTS ${db}.s.hidden`, `ALTER VIEW IF EXISTS ${db}.s.hidden SET COMMENT = 'x'`]);
+    await fails(bob, `DROP VIEW ${db}.s.hidden`, "OBJECT_NOT_FOUND");
+    expect(pick(await rows(admin, `SHOW VIEWS LIKE 'HIDDEN' IN SCHEMA ${db}.s`), "name", "comment")).toEqual([["HIDDEN", null]]);
+
+    // 13. 文の開始時に固定するもの: 取り消したロールは次の文から使えない。主ロールが取り消されていれば文を拒否する。
+    await ok(bob, ["USE SECONDARY ROLES ALL"]);
+    expect((await rows(bob, count)).rows).toEqual([[2]]);
+    await ok(admin, [`REVOKE ROLE qc_${X} FROM USER qb_u_${X}`]);
+    await fails(bob, count, "OBJECT_NOT_FOUND");
+    await ok(admin, [`REVOKE ROLE qb_${X} FROM USER qb_u_${X}`]);
+    await fails(bob, "SHOW ROLES", "OBJECT_NOT_FOUND");
+
+    await ok(admin, [`DROP DATABASE ${db}`, `DROP WAREHOUSE qw_${X}`]);
+  });
+
+  afterAll(() => {
     if (OUT !== undefined) writeFileSync(OUT, `${JSON.stringify(transcript, null, 2)}\n`);
   });
 });
