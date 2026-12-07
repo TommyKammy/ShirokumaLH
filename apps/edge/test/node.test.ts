@@ -1,15 +1,24 @@
 // ネイティブ版のエッジ（計画09）。記録と認証はSQLiteのファイルに残り、プロセスを作り直しても同じ状態に戻る。
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { NO_LIMITS } from "../src/account/service";
+import type { Limits } from "../src/core/types";
 import { createNodeEdge } from "../src/node/runtime";
 
-function edge(dataDir: string, extra: { engineUrl?: string; secondMs?: number } = {}) {
+const engineServer = new URL("../../../target/debug/shirokuma-server", import.meta.url).pathname;
+
+function edge(
+  dataDir: string,
+  extra: { engineUrl?: string; secondMs?: number; engineCommand?: string; limits?: Limits } = {},
+) {
   return createNodeEdge({
     ...(extra.secondMs === undefined ? {} : { gate: { autoSuspendUnitMs: extra.secondMs } }),
+    ...(extra.engineCommand === undefined ? {} : { engineCommand: extra.engineCommand }),
+    ...(extra.limits === undefined ? {} : { limits: extra.limits }),
     dataDir,
     coreWasmPath: new URL("../wasm/core.wasm", import.meta.url).pathname,
     authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
@@ -90,6 +99,33 @@ describe("ネイティブ版のウェアハウスの再起動", () => {
       server.close();
     }
   });
+});
+
+describe.skipIf(!existsSync(engineServer))("ネイティブ版の終了と費用の上限", () => {
+  it("終了で止めたエンジンのプロセスの稼働を閉じ、止まっていた時間を1日の実行時間に数えない", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shirokuma-edge-"));
+    const limits = { ...NO_LIMITS, daily_run_seconds: 1 };
+    const a = edge(dir, { engineCommand: engineServer, limits });
+    const admin = (await json(a.app, "/v1/sessions", { user: "ADMIN" })).body.token as string;
+    const sql = async (e: ReturnType<typeof edge>, q: string) => json(e.app, "/v1/sql", { sql: q }, { authorization: `Bearer ${admin}` });
+    expect((await sql(a, "USE ROLE ACCOUNTADMIN")).status).toBe(200);
+    expect((await sql(a, "CREATE WAREHOUSE w AUTO_SUSPEND = 60")).status).toBe(200);
+    const daily = async (e: ReturnType<typeof edge>) => {
+      const r = await sql(e, "SHOW LIMITS");
+      return (r.body.rows as unknown[][]).find((row) => row[0] === "daily_run_time")?.[2];
+    };
+    const running = async (e: ReturnType<typeof edge>) => {
+      const r = await sql(e, "SHOW LIMITS");
+      return (r.body.rows as unknown[][]).find((row) => row[0] === "running_instances")?.[2];
+    };
+    expect(await running(a)).toBe(1);
+    a.close();
+    // 止まっている間（1日の上限より長い）は数えない。
+    await new Promise((r) => setTimeout(r, 1_500));
+    const b = edge(dir, { limits });
+    expect(await daily(b)).toBe(0);
+    b.close();
+  }, 30_000);
 });
 
 describe("ネイティブ版の門", () => {

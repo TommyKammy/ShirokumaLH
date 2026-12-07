@@ -239,7 +239,17 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     gateCount: () => gates.size,
     close() {
       for (const g of gates.values()) g.dispose();
-      for (const p of processes.values()) p.kill();
+      // 止めたプロセスの稼働を、アカウントの記録を閉じる前に閉じる（費用の上限。再起動の後に、止まっていた時間を
+      // 1日の実行時間に数えない）。門とサイズで閉じる（どの名前で記録したかは門が持っていた）。
+      for (const [warehouse, p] of processes) {
+        for (const size of p.kill()) {
+          try {
+            account.gateInstanceStop(warehouse, size);
+          } catch (e) {
+            console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: `${warehouse}/${size}`, error: String(e) }));
+          }
+        }
+      }
       accountDb.close();
       authDb.close();
     },
