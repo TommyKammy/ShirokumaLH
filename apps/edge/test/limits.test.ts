@@ -187,6 +187,11 @@ describe("同時に動くインスタンスの数", () => {
     expect(h.engine("WH").starts).toBe(0);
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
     h.link("WH").startReplyLost = false;
+    // 実体を止めて確かめるまでは閉じない（門が作り直された後なら、前からの実体が動いているかもしれない）。
+    h.engine("WH").failStop = new Error("destroy failed");
+    await h.gate("WH").alarm().catch(() => undefined);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    h.engine("WH").failStop = undefined;
     await h.gate("WH").alarm();
     await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
     // 知らせ終えた後は、ふつうに起動できる。
@@ -254,6 +259,24 @@ describe("保存量", () => {
     expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (3)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
     expect(engine.received.length).toBe(sent);
     expect((await h.sql(admin, "SELECT x FROM sales.raw.t")).status).toBe(200);
+  });
+
+  it("足せなかった保存量は覚えておき、alarmで足し直す", async () => {
+    const { h, admin } = await setup({ storage_bytes: 100 });
+    await h.ok(admin, "CREATE DATABASE sales");
+    await h.ok(admin, "CREATE SCHEMA sales.raw");
+    await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    const engine = h.engine("WH");
+    engine.addedBytes = 120;
+    h.link("WH").usageHang = true;
+    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    h.link("WH").usageHang = false;
+    engine.addedBytes = 0;
+    expect((await limitsRows(h, admin)).storage).toEqual([100, 0]);
+    await h.gate("WH").alarm();
+    expect((await limitsRows(h, admin)).storage).toEqual([100, 120]);
+    expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
   });
 
   it("保存量の知らせに答えなくても、待ち続けずにコミット済みの文の結果を返す", async () => {

@@ -71,6 +71,19 @@ export function meteredEngine(
   };
   // 止めたのに知らせられなかった停止（サイズごと。名前が分からなければ undefined で、門とサイズで閉じる）。
   const pending = new Map<string, string | undefined>();
+  // 足せなかった保存量（バイト）。答えが届かずに足されていた場合は多めに数える側に倒す。
+  let owed = 0;
+  const reportStorage = async (): Promise<void> => {
+    const bytes = owed;
+    if (bytes === 0) return;
+    try {
+      await usage.storageAdded(bytes);
+      owed -= bytes;
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "storage_report_failed", bytes, error: String(e) }));
+      onPending();
+    }
+  };
   // 付け替え（CREATE OR REPLACE）の答えが届かず、記録されたかもしれない名前（止めたら held と合わせて閉じる）。
   const uncertain = new Map<string, string>();
   const tell = async (size: string, k: string | undefined): Promise<void> => {
@@ -93,7 +106,8 @@ export function meteredEngine(
     holds: (size) => held.has(size),
     async flush() {
       for (const [size, k] of [...pending]) await stopped(size, k);
-      return pending.size === 0;
+      await reportStorage();
+      return pending.size === 0 && owed === 0;
     },
     async ensureRunning(size) {
       // 前に止めたこのサイズの停止を知らせ終えてから起動する（知らせ直しで、新しい稼働を閉じない）。
@@ -113,8 +127,9 @@ export function meteredEngine(
         } catch (e) {
           // 答えが届かなかった（打ち切り）。アカウントは記録したかもしれない。
           if (old === undefined) {
-            // 起動していない実体の稼働が残らないよう、停止を知らせる（記録がなければ何もしない）。届くまで知らせ直す。
-            pending.set(size, k);
+            // 記録されたかもしれない。動いているものとして持ち（holds）、門がこのサイズの実体を止めて確かめてから
+            // 停止を知らせる（門が作り直された後は、このサイズの実体が前から動いていることがある）。
+            held.set(size, k);
             onPending();
           } else if (replaces !== undefined) {
             // 付け替えたかどうか分からない。実体は動いているので、止めたら両方の名前で閉じる。
@@ -175,9 +190,9 @@ export function meteredEngine(
       const bytes = addedBytes(response);
       if (bytes > 0) {
         // 次の書き込みの判定に間に合うように、応答を返す前に足す。足せなくても文の結果は変えない（コミットは済んだ）。
-        await usage.storageAdded(bytes).catch((e: unknown) => {
-          console.warn(JSON.stringify({ event: "storage_report_failed", bytes, error: String(e) }));
-        });
+        // 足せなかったバイト数は覚えておき、次の知らせと門の alarm で足し直す（保存量の上限を素通りさせない）。
+        owed += bytes;
+        await reportStorage();
       }
       return response;
     },
