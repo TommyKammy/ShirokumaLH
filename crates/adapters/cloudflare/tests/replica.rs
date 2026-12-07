@@ -1240,13 +1240,14 @@ fn cost_limits_are_logged_and_checked_by_the_replica() {
         instance: instance.into(),
         size: "XSMALL".into(),
         now,
+        replaces: None,
     };
-    let r = p.apply(start("A@XSMALL", 0)).unwrap();
+    let r = p.apply(start("A@XSMALL@A", 0)).unwrap();
     assert_eq!(r["granted"], json!(true));
     assert_eq!(r["renew_at"], json!(60_000));
     // 2つ目は数の上限で断られ、記録しない。
     let before = p.log.len();
-    let r = p.apply(start("B@XSMALL", 1_000)).unwrap();
+    let r = p.apply(start("B@XSMALL@B", 1_000)).unwrap();
     assert_eq!(
         (&r["granted"], &r["limit"]),
         (&json!(false), &json!("instances"))
@@ -1257,12 +1258,24 @@ fn cost_limits_are_logged_and_checked_by_the_replica() {
         p.account.instance_renew(60_000)["limit"],
         json!("daily_run_time")
     );
-    p.apply(Entry::InstanceStop {
-        instance: "A@XSMALL".into(),
+    // 動いている実体の付け替えは、枠が埋まっていても断らない。門とサイズで閉じられる。
+    let r = p
+        .apply(Entry::InstanceStart {
+            instance: "A2@XSMALL@A".into(),
+            size: "XSMALL".into(),
+            now: 30_000,
+            replaces: Some("A@XSMALL@A".into()),
+        })
+        .unwrap();
+    assert_eq!(r["granted"], json!(true));
+    p.apply(Entry::GateInstanceStop {
+        gate: "A".into(),
+        size: "XSMALL".into(),
         now: 60_000,
     })
     .unwrap();
-    let r = p.apply(start("B@XSMALL", 61_000)).unwrap();
+    // 付け替えた稼働は 0 秒から数え続け、閉じたら 60 秒（下の SHOW LIMITS）。
+    let r = p.apply(start("B@XSMALL@B", 61_000)).unwrap();
     assert_eq!(r["limit"], json!("daily_run_time"));
 
     // 保存量の上限に達したら、写しは書き込みの文を束縛しない（読み取りは通す）。

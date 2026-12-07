@@ -404,8 +404,9 @@ export class WarehouseGate {
   ) {
     // 費用の上限の知らせも、ほかの問い合わせと同じ時間で打ち切る（答えない Account DO で起動・停止・文の応答を止めない）。
     const usage: UsagePort = {
-      instanceStart: (instance, size) => this.ask(() => account.instanceStart(instance, size)),
+      instanceStart: (instance, size, replaces) => this.ask(() => account.instanceStart(instance, size, replaces)),
       instanceStop: (instance) => this.ask(() => account.instanceStop(instance)),
+      gateInstanceStop: (gate, size) => this.ask(() => account.gateInstanceStop(gate, size)),
       storageAdded: (bytes) => this.ask(() => account.storageAdded(bytes)),
     };
     this.engine = meteredEngine(engine, usage, warehouse, () => this.currentId, (at) => this.noteRenew(at));

@@ -154,8 +154,15 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** インスタンスの起動の許可（費用の上限。計画1A-03のステップ4）。 */
-  async instanceStart(instance: string, size: string): Promise<Outcome<InstanceGrant>> {
-    return capture(() => this.service.instanceStart(instance, size));
+  async instanceStart(instance: string, size: string, replaces?: string): Promise<Outcome<InstanceGrant>> {
+    return capture(() => this.service.instanceStart(instance, size, replaces));
+  }
+
+  async gateInstanceStop(gate: string, size: string): Promise<Outcome<null>> {
+    return capture(() => {
+      this.service.gateInstanceStop(gate, size);
+      return null;
+    });
   }
 
   async instanceStop(instance: string): Promise<Outcome<null>> {

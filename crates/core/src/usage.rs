@@ -260,25 +260,40 @@ impl Usage {
         true
     }
 
-    /// ウェアハウス `warehouse`（名前の `<ウェアハウス>@` の部分）の、門 `gate` のインスタンス
-    /// （`<ウェアハウス>@<サイズ>@<門>`）の停止をすべて記録する（ウェアハウスが止まったのに、止めた知らせが届かなかった
-    /// 稼働を閉じる）。`gate` が `None` なら、そのウェアハウスのすべて。1つでも閉じたら真。
-    ///
-    /// 改名の直後は前の名前の門と新しい名前の門が別の実体を動かすので、止まったと知らせた門の分だけ閉じる。
-    pub fn stop_warehouse(&mut self, warehouse: &str, gate: Option<&str>, now: Timestamp) -> bool {
+    /// 稼働の名前を、同じ実体のまま付け替える（`CREATE OR REPLACE` で、動いている実体を新しいオブジェクトIDの
+    /// ウェアハウスが使い続ける）。枠を空けずに移すので、ほかのウェアハウスに取られない。`from` が動いていなければ
+    /// 何もしない（`None`。呼び出し側は [`Usage::start`] で許可を求める）。`to` がすでに動いていれば `from` を閉じる。
+    /// 戻り値は許可（同じ実体なので断らない。1日の実行時間は `renew_at` に確かめ直す）と、状態が変わったか。
+    pub fn transfer(&mut self, from: &str, to: &str, now: Timestamp) -> Option<(Grant, bool)> {
+        if from == to || !self.running.contains_key(from) {
+            return None;
+        }
+        if self.running.contains_key(to) {
+            self.stop(from, now);
+        } else if let Some(run) = self.running.remove(from) {
+            self.running.insert(String::from(to), run);
+        }
+        Some((
+            Grant {
+                renew_at: self.renew_at(now),
+            },
+            true,
+        ))
+    }
+
+    /// 名前（`<ウェアハウス>@<サイズ>@<門>`）を分ける。サイズとオブジェクトIDに `@` は入らない。門の名前（引用符付きの
+    /// 識別子）には入りうる。
+    fn parts(name: &str) -> Option<(&str, &str, &str)> {
+        let (warehouse, rest) = name.split_once('@')?;
+        let (size, gate) = rest.split_once('@')?;
+        Some((warehouse, size, gate))
+    }
+
+    fn stop_where(&mut self, now: Timestamp, keep: impl Fn(&str, &str, &str) -> bool) -> bool {
         let names: alloc::vec::Vec<String> = self
             .running
             .keys()
-            .filter(|k| {
-                let Some(rest) = k.strip_prefix(warehouse).and_then(|r| r.strip_prefix('@')) else {
-                    return false;
-                };
-                match gate {
-                    None => true,
-                    // サイズに `@` は入らない。門の名前（引用符付きの識別子）には入りうる。
-                    Some(g) => rest.split_once('@').is_some_and(|(_, k_gate)| k_gate == g),
-                }
-            })
+            .filter(|k| Self::parts(k).is_some_and(|(w, s, g)| keep(w, s, g)))
             .cloned()
             .collect();
         let mut changed = false;
@@ -286,6 +301,23 @@ impl Usage {
             changed |= self.stop(&name, now);
         }
         changed
+    }
+
+    /// ウェアハウス `warehouse`（オブジェクトID）の、門 `gate` のインスタンスの停止をすべて記録する（ウェアハウスが
+    /// 止まったのに、止めた知らせが届かなかった稼働を閉じる）。`gate` が `None` なら、そのウェアハウスのすべて。
+    /// 1つでも閉じたら真。
+    ///
+    /// 改名の直後は前の名前の門と新しい名前の門が別の実体を動かすので、止まったと知らせた門の分だけ閉じる。
+    pub fn stop_warehouse(&mut self, warehouse: &str, gate: Option<&str>, now: Timestamp) -> bool {
+        self.stop_where(now, |w, _, g| {
+            w == warehouse && gate.is_none_or(|gate| gate == g)
+        })
+    }
+
+    /// 門 `gate` の、サイズ `size` の実体を止めた（どのオブジェクトIDで記録したか門が覚えていない。門が作り直された
+    /// 後や、ウェアハウスが削除された後）。門とサイズが同じ稼働は同じ実体なので、オブジェクトIDによらず閉じる。
+    pub fn stop_gate(&mut self, gate: &str, size: &str, now: Timestamp) -> bool {
+        self.stop_where(now, |_, s, g| s == size && g == gate)
     }
 
     /// コミットが書いたバイト数を足す。

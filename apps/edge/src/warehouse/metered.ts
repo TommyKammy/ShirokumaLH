@@ -14,8 +14,11 @@ import { type EnginePort, InstanceLimit } from "./gate";
 
 /** 費用の上限のためのアカウントの操作。 */
 export interface UsagePort {
-  instanceStart(instance: string, size: string): Promise<InstanceGrant>;
+  /** `replaces` があれば、その名前で動いている稼働を付け替える（枠を空けない）。 */
+  instanceStart(instance: string, size: string, replaces?: string): Promise<InstanceGrant>;
   instanceStop(instance: string): Promise<void>;
+  /** 門 `gate` のサイズ `size` の実体を止めた（どの名前で記録したか分からない）。その門とサイズの稼働を閉じる。 */
+  gateInstanceStop(gate: string, size: string): Promise<void>;
   storageAdded(bytes: number): Promise<void>;
 }
 
@@ -59,11 +62,9 @@ export function meteredEngine(
     if (id === undefined) throw edgeError("INTERNAL_ERROR", "the warehouse has no object ID to count its instances");
     return usageKey(id, size, gate);
   };
-  const report = async (k: string): Promise<void> => {
+  const warn = (instance: string) => (e: unknown) => {
     // 止めたことは変わらない。知らせられなければ、ウェアハウスが停止中になったときにカタログが稼働を閉じる。
-    await usage.instanceStop(k).catch((e: unknown) => {
-      console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: k, error: String(e) }));
-    });
+    console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance, error: String(e) }));
   };
   return {
     forget: () => fresh.clear(),
@@ -71,14 +72,13 @@ export function meteredEngine(
       const k = key(size);
       const old = held.get(size);
       if (!fresh.has(size) || old !== k) {
-        // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのまま使い続ける。前のIDの稼働を閉じてから、
-        // 新しいIDで許可を求める（同じ実体を2つと数えない）。
-        if (old !== undefined && old !== k) {
-          held.delete(size);
-          await report(old);
-        }
-        const g = await usage.instanceStart(k, size);
+        // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのウェアハウスが使い続ける。前のIDの稼働を、枠を
+        // 空けずに新しいIDへ付け替える（同じ実体を2つと数えず、その間にほかのウェアハウスに枠を取られない）。
+        const replaces = old !== undefined && old !== k ? old : undefined;
+        const g = await usage.instanceStart(k, size, replaces);
         if (!g.granted) {
+          // 前のIDの稼働はアカウントで閉じられていた（付け替えるものがなかった）。
+          if (replaces !== undefined) held.delete(size);
           fresh.delete(size);
           if (g.limit === "instances") throw new InstanceLimit(g.message);
           throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
@@ -99,10 +99,16 @@ export function meteredEngine(
     },
     async stop(size) {
       await inner.stop(size);
-      const k = held.get(size) ?? (warehouseId() === undefined ? undefined : key(size));
+      const k = held.get(size);
       held.delete(size);
       fresh.delete(size);
-      if (k !== undefined) await report(k);
+      if (k !== undefined) {
+        await usage.instanceStop(k).catch(warn(k));
+        return;
+      }
+      // どの名前で記録したか覚えていない（門が作り直された後。ウェアハウスが削除されていればオブジェクトIDも分からない）。
+      // 門とサイズが同じ稼働は同じ実体なので、それを閉じる。
+      await usage.gateInstanceStop(gate, size).catch(warn(`${gate}/${size}`));
     },
     async execute(size, request) {
       const response = await inner.execute(size, request);

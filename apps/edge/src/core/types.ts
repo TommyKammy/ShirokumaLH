@@ -64,8 +64,9 @@ export type Entry =
   /** ウェアハウスの実体（ウェアハウスのDO）が知らせる出来事（仕様書 §6.3）。`warehouse` はオブジェクトID。 */
   | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number; gate: string }
   | ({ type: "set_limits" } & Limits)
-  | { type: "instance_start"; instance: string; size: string; now: number }
+  | { type: "instance_start"; instance: string; size: string; now: number; replaces?: string }
   | { type: "instance_stop"; instance: string; now: number }
+  | { type: "gate_instance_stop"; gate: string; size: string; now: number }
   | { type: "storage_added"; bytes: number };
 
 /** 費用の上限（仕様書 §6.4）。`null` は上限なし。デプロイの設定（limitsFromEnv）から記録する。 */

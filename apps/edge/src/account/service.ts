@@ -383,10 +383,11 @@ export class AccountService {
 
   /**
    * インスタンスの起動の許可を求める（費用の上限。仕様書 §6.4）。許されたら稼働を記録する。`instance` は
-   * ウェアハウスのDOが決めるインスタンスの名前。
+   * ウェアハウスのDOが決めるインスタンスの名前。`replaces` があれば、その名前で動いている稼働を付け替える
+   * （`CREATE OR REPLACE` で動いている実体を使い続ける。枠を空けない）。
    */
-  instanceStart(instance: string, size: string): InstanceGrant {
-    const r = this.apply({ type: "instance_start", instance, size, now: this.clock() });
+  instanceStart(instance: string, size: string, replaces?: string): InstanceGrant {
+    const r = this.apply({ type: "instance_start", instance, size, now: this.clock(), ...(replaces === undefined ? {} : { replaces }) });
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "instance") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
     const { kind: _kind, ...grant } = r;
@@ -396,6 +397,12 @@ export class AccountService {
   /** インスタンスの停止を記録する（動いていなければ何もしない）。 */
   instanceStop(instance: string): void {
     const r = this.apply({ type: "instance_stop", instance, now: this.clock() });
+    if ("error" in r) throw new CoreFailure(r.error);
+  }
+
+  /** 門 `gate` のサイズ `size` の実体を止めた（どの名前で記録したか門が分からない）。その門とサイズの稼働を閉じる。 */
+  gateInstanceStop(gate: string, size: string): void {
+    const r = this.apply({ type: "gate_instance_stop", gate, size, now: this.clock() });
     if ("error" in r) throw new CoreFailure(r.error);
   }
 

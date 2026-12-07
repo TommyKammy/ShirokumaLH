@@ -154,3 +154,31 @@ fn a_suspended_warehouse_closes_only_the_reporting_gates_runs() {
     assert!(!u.is_running("W@XSMALL@NEW"));
     assert!(u.is_running("WX@XSMALL@OLD"));
 }
+
+#[test]
+fn a_transfer_keeps_the_slot_and_stop_gate_closes_any_object_id() {
+    let mut u = usage(Limits {
+        max_instances: Some(1),
+        ..Limits::default()
+    });
+    u.start("OLD@XSMALL@WH", "XSMALL", at(0)).unwrap();
+    // 枠を空けずに移す（ほかのウェアハウスはその間も起動できない）。
+    let (_, changed) = u
+        .transfer("OLD@XSMALL@WH", "NEW@XSMALL@WH", at(10))
+        .unwrap();
+    assert!(changed);
+    assert!(u.is_running("NEW@XSMALL@WH"));
+    assert!(!u.is_running("OLD@XSMALL@WH"));
+    assert_eq!(u.run_micros_today(at(20)), 20 * S);
+    assert_eq!(
+        u.start("B@XSMALL@B", "XSMALL", at(20)),
+        Err(Limit::Instances)
+    );
+    // 移すものがなければ None（呼び出し側が許可を求める）。
+    assert_eq!(u.transfer("OLD@XSMALL@WH", "X@XSMALL@WH", at(20)), None);
+    // 門とサイズで閉じる（オブジェクトIDが分からなくても）。
+    assert!(!u.stop_gate("WH", "SMALL", at(30)));
+    assert!(!u.stop_gate("W", "XSMALL", at(30)));
+    assert!(u.stop_gate("WH", "XSMALL", at(30)));
+    assert!(u.start("B@XSMALL@B", "XSMALL", at(30)).is_ok());
+}

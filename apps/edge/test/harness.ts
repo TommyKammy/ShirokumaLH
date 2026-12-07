@@ -250,12 +250,12 @@ export class AccountLink {
   /** 真なら、費用の上限の知らせ（起動・停止・保存量）に答えない。 */
   usageHang = false;
 
-  async instanceStart(instance: string, size: string): Promise<InstanceGrant> {
+  async instanceStart(instance: string, size: string, replaces?: string): Promise<InstanceGrant> {
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
     if (this.usageHang) return new Promise<InstanceGrant>(() => {});
-    this.usageCalls.push(`start ${instance}`);
-    return this.account().instanceStart(instance, size);
+    this.usageCalls.push(replaces === undefined ? `start ${instance}` : `start ${instance} replaces ${replaces}`);
+    return this.account().instanceStart(instance, size, replaces);
   }
 
   async instanceStop(instance: string): Promise<void> {
@@ -264,6 +264,14 @@ export class AccountLink {
     if (this.usageHang) return new Promise<void>(() => {});
     this.usageCalls.push(`stop ${instance}`);
     this.account().instanceStop(instance);
+  }
+
+  async gateInstanceStop(gate: string, size: string): Promise<void> {
+    await Promise.resolve();
+    if (this.down || this.failInstanceStop) throw new Error("connection refused");
+    if (this.usageHang) return new Promise<void>(() => {});
+    this.usageCalls.push(`stop gate ${gate} ${size}`);
+    this.account().gateInstanceStop(gate, size);
   }
 
   async instanceRenew(): Promise<InstanceGrant> {

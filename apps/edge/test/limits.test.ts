@@ -111,6 +111,7 @@ describe("同時に動くインスタンスの数", () => {
     const running = h.sql(admin, SELECT);
     await eventually(() => engine.received.length === 1);
     // 実行中の文のために、置き換えた後も同じ実体が動き続ける。
+    const before = h.link("WH").usageCalls.length;
     await h.ok(admin, "CREATE OR REPLACE WAREHOUSE wh");
     await h.ok(admin, "USE WAREHOUSE wh");
     hold.resolve();
@@ -118,8 +119,29 @@ describe("同時に動くインスタンスの数", () => {
     engine.execHold = undefined;
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    // 止めてから起動し直すのではなく、枠を空けずに付け替える（その間にほかのウェアハウスに枠を取られない）。
+    const calls = h.link("WH").usageCalls.slice(before);
+    expect(calls.filter((c) => c.includes(" replaces "))).toHaveLength(1);
+    expect(calls.filter((c) => c.startsWith("stop "))).toEqual([]);
     await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
     await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+  });
+
+  it("削除したウェアハウスを止め直す門が作り直されても（記録の名前を忘れても）、門とサイズで稼働を閉じる", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    engine.failStop = new Error("destroy failed");
+    await h.ok(admin, "DROP WAREHOUSE wh");
+    expect(engine.running).toBe(true);
+    // DOの追い出し（記録の名前もオブジェクトIDも忘れる）。止め直しは、作り直された門のalarmで。
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    engine.failStop = undefined;
+    await h.gate("WH").alarm();
+    await eventually(() => !engine.running);
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+    expect(h.link("WH").usageCalls).toContain("stop gate WH XSMALL");
   });
 
   it("アカウントが費用の上限の知らせに答えなければ、待ち続けずに AUTHORIZATION_UNAVAILABLE を返す", async () => {

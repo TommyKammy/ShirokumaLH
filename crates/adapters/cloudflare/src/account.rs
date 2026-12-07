@@ -198,13 +198,25 @@ pub enum Entry {
     },
     /// インスタンスの起動の許可を求め、許されたら稼働を記録する（費用の上限。仕様書 §6.4）。`instance` は
     /// インスタンスの名前（ウェアハウスのDOが決める）。許されなければ記録しない（応答の `granted` が偽）。
+    ///
+    /// `replaces` があれば、その名前で動いている稼働を `instance` に付け替える（`CREATE OR REPLACE` で動いている実体を
+    /// 使い続ける。枠を空けないので断らない）。`replaces` が動いていなければ、ふつうの起動として許可を求める。
     InstanceStart {
         instance: String,
         size: String,
         now: i64,
+        #[serde(default)]
+        replaces: Option<String>,
     },
     /// インスタンスの停止。動いていなければ記録しない。
     InstanceStop { instance: String, now: i64 },
+    /// 門 `gate` のサイズ `size` の実体を止めた（どのオブジェクトIDで記録したか門が分からない）。その門とサイズの
+    /// 稼働を、オブジェクトIDによらず閉じる。
+    GateInstanceStop {
+        gate: String,
+        size: String,
+        now: i64,
+    },
     /// コミットが書いたファイルのバイト数（保存量。仕様書 §6.4）。
     StorageAdded { bytes: u64 },
 }
@@ -901,11 +913,18 @@ impl Account {
                 instance,
                 size,
                 now,
+                replaces,
             } => {
                 let now = Timestamp(now.saturating_mul(1000));
-                let (reply, changed) = match self.usage.start(instance, size, now) {
-                    Ok((grant, changed)) => (grant_json(grant), changed),
-                    Err(l) => (denial_json(l), false),
+                let transferred = replaces
+                    .as_deref()
+                    .and_then(|from| self.usage.transfer(from, instance, now));
+                let (reply, changed) = match transferred {
+                    Some((grant, changed)) => (grant_json(grant), changed),
+                    None => match self.usage.start(instance, size, now) {
+                        Ok((grant, changed)) => (grant_json(grant), changed),
+                        Err(l) => (denial_json(l), false),
+                    },
                 };
                 let mut reply = reply;
                 reply["kind"] = json!("instance");
@@ -915,6 +934,15 @@ impl Account {
                 let changed = self
                     .usage
                     .stop(instance, Timestamp(now.saturating_mul(1000)));
+                Ok(Applied {
+                    changed,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::GateInstanceStop { gate, size, now } => {
+                let changed = self
+                    .usage
+                    .stop_gate(gate, size, Timestamp(now.saturating_mul(1000)));
                 Ok(Applied {
                     changed,
                     reply: json!({ "kind": "done" }),
