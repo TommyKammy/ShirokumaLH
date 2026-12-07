@@ -256,6 +256,53 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(h.engine("WH").running).toBe(false);
   });
 
+  it("止め直しを待つ間に拒否したクエリがあっても、止め直しの予定は消えない", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 5 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 0 AUTO_RESUME = FALSE");
+    h.engine("WH").failStop = new Error("destroy failed");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("WAREHOUSE_SUSPENDED");
+    h.engine("WH").failStop = undefined;
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+  });
+
+  it("SUSPEND の前からキューで待っていたクエリは、AUTO_RESUME = FALSE でも流し切る", async () => {
+    const { h, admin } = await setup({ gate: { maxConcurrent: 1 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_RESUME = FALSE");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    const queued = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    // SUSPEND の後に着いたクエリは、新しい到着として拒否する（これもキューで待つ）。
+    const late = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    engine.execHold = undefined;
+    hold.resolve();
+    expect((await first).status).toBe(200);
+    expect((await queued).status).toBe(200);
+    expect(await errorCode(await late)).toBe("WAREHOUSE_SUSPENDED");
+    expect(engine.received.length).toBe(2);
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(engine.running).toBe(false);
+  });
+
+  it("改名の前の名前で送られた文は、新しい名前に送り直す", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    await h.ok(admin, "USE WAREHOUSE wh");
+    expect((await h.sql(admin, SELECT, "WH")).status).toBe(200);
+    await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
+    expect((await h.sql(admin, SELECT, "WH")).status).toBe(200);
+    expect(h.engine("WH2").received.length).toBe(1);
+    expect(h.engine("WH").running).toBe(false);
+  });
+
   it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {
     const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
     await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");

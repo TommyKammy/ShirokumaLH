@@ -163,6 +163,12 @@ export class WarehouseGate {
   private instance: string | null | undefined = undefined;
   /** SUSPENDING で文が残っている。最後の文が終わったら止める。 */
   private draining = false;
+  /** 門に着いた文・処理の通し番号。 */
+  private arrivals = 0;
+  /** SUSPENDING で止める前に流し切る、キューで待っていた文・処理の番号の上限（仕様書 §6.3）。 */
+  private drainBefore = 0;
+  /** 失敗した判断をもう一度行う時刻（retryAlarm）。自動停止の予定で消さない。 */
+  private retryAt: number | null = null;
   private autoSuspendSec: number | null = null;
   private lastActivity: number;
   private life: Promise<unknown> = Promise.resolve();
@@ -192,6 +198,7 @@ export class WarehouseGate {
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
   async submit(session: string, sql: string, redirected = false, allowed?: Capability[]): Promise<GateResult> {
+    const ticket = ++this.arrivals;
     await this.slots.acquire();
     let released = false;
     const release = () => {
@@ -218,7 +225,19 @@ export class WarehouseGate {
           return pre;
         }
       }
-      await this.ensureStarted();
+      try {
+        await this.ensureStarted(ticket);
+      } catch (e) {
+        // このウェアハウスがもうない（改名・削除）。手元の写しが改名の前のものだと、セッションの新しい名前に送り直せ
+        // ないので、照合した版で確かめてから拒否する。
+        if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
+        const fresh = await this.admit(session, sql, true, allowed);
+        if (fresh.kind === "rows" || fresh.kind === "redirect") {
+          release();
+          return fresh;
+        }
+        throw e;
+      }
       const admitted = await this.admit(session, sql, false, allowed);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
@@ -237,9 +256,13 @@ export class WarehouseGate {
 
   // ---- 実体の起動・停止（仕様書 §6.3） ----
 
-  /** 実体を動かす（文の実行の前）。停止中なら自動起動する。 */
-  async ensureStarted(): Promise<void> {
-    if (typeof this.instance === "string" && !this.draining) {
+  /**
+   * 実体を動かす（文の実行の前）。停止中なら自動起動する。`ticket` が SUSPEND の前からキューで待っていた文・処理なら、
+   * 止める前に流し切る（新しく着いたものとして扱わない）。
+   */
+  async ensureStarted(ticket?: number): Promise<void> {
+    const queuedBeforeSuspend = this.draining && ticket !== undefined && ticket <= this.drainBefore;
+    if (typeof this.instance === "string" && (!this.draining || queuedBeforeSuspend)) {
       await this.engine.ensureRunning();
       return;
     }
@@ -251,9 +274,10 @@ export class WarehouseGate {
    * 持ち（その間は SUSPEND も自動停止も実体を止めない）、自動起動し、終わった時刻から自動停止を数える。
    */
   async use<T>(f: () => Promise<T>): Promise<T> {
+    const ticket = ++this.arrivals;
     await this.slots.acquire();
     try {
-      await this.ensureStarted();
+      await this.ensureStarted(ticket);
       return await f();
     } finally {
       this.slots.release();
@@ -275,6 +299,7 @@ export class WarehouseGate {
   /** 自動停止のタイマー。 */
   alarm(): Promise<void> {
     this.timerArmed = false;
+    this.retryAt = null;
     return this.lifecycle(() => this.sync("alarm"));
   }
 
@@ -302,26 +327,34 @@ export class WarehouseGate {
     return this.slots.idle && this.waiting.length === 0 && !this.admitting;
   }
 
+  /** 自動停止を予定する。失敗した判断のやり直し（retryAt）が先なら、そちらを残す。 */
   private scheduleAutoSuspend(): void {
     if (this.disposed) return;
-    if (typeof this.instance !== "string" || this.autoSuspendSec === null) {
+    const due =
+      typeof this.instance === "string" && this.autoSuspendSec !== null
+        ? this.lastActivity + this.autoSuspendSec * (this.options.autoSuspendUnitMs ?? 1000)
+        : null;
+    const at = due === null ? this.retryAt : this.retryAt === null ? due : Math.min(due, this.retryAt);
+    if (at === null) {
       this.clearTimer();
       return;
     }
-    this.timer.set(this.lastActivity + this.autoSuspendSec * (this.options.autoSuspendUnitMs ?? 1000));
+    this.timer.set(at);
     this.timerArmed = true;
   }
 
   /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
   private retryAlarm(): void {
     if (this.disposed) return;
-    this.timer.set(this.now() + ALARM_RETRY_SECONDS * (this.options.autoSuspendUnitMs ?? 1000));
+    this.retryAt = this.now() + ALARM_RETRY_SECONDS * (this.options.autoSuspendUnitMs ?? 1000);
+    this.timer.set(this.retryAt);
     this.timerArmed = true;
   }
 
   private clearTimer(): void {
     this.timer.clear();
     this.timerArmed = false;
+    this.retryAt = null;
   }
 
   private async sync(cause: Cause): Promise<void> {
@@ -375,7 +408,9 @@ export class WarehouseGate {
       }
       case "SUSPENDING":
         if (!this.statementsIdle()) {
-          // 実行中・キューの文が終わるのを待つ（finished が呼び直す）。
+          // 実行中・キューの文が終わるのを待つ（finished が呼び直す）。今キューで待っているものは、AUTO_RESUME に
+          // かかわらず流し切る。これより後に着いたものは、新しいクエリの到着として扱う。
+          if (!this.draining) this.drainBefore = this.arrivals;
           this.draining = true;
           return;
         }
