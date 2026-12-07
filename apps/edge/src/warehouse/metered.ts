@@ -1,0 +1,93 @@
+// 費用の上限（仕様書 §6.4。計画1A-03のステップ4）を、実体（EnginePort）の起動・停止と文の送信に掛ける。
+//
+// - 起動の前に、アカウント（Account DO・ネイティブ版の制御プレーン）に許可を求め、稼働を記録する。両ターゲットで
+//   同じ判定になる（Cloudflareでは、加えて Budget DO が月の金額と連続稼働の上限で止める。cost-guard §3）。
+//   同時に動く数の上限なら InstanceLimit（サイズの変更は、前のサイズを止めてから起動する）。1日の実行時間なら
+//   RESOURCE_LIMIT_EXCEEDED。
+// - 止めたら停止を記録する。止めずに残った稼働（ContainerのDOのアイドル停止など）は、ウェアハウスが SUSPENDED に
+//   なったときにカタログが閉じる（多めに数える側に倒す）。
+// - 1日の実行時間は、許可の `renew_at` に門が確かめ直す（onGrant で知らせる）。
+// - 書き込みの文の応答（`x-shirokuma-added-bytes`）から、コミットが書いたバイト数を保存量に足す。
+import type { InstanceGrant } from "../core/types";
+import { edgeError } from "../core/wasm";
+import { type EnginePort, InstanceLimit } from "./gate";
+
+/** 費用の上限のためのアカウントの操作。 */
+export interface UsagePort {
+  instanceStart(instance: string, size: string): Promise<InstanceGrant>;
+  instanceStop(instance: string): Promise<void>;
+  storageAdded(bytes: number): Promise<void>;
+}
+
+/** 稼働を数えるインスタンスの名前（ウェアハウスのオブジェクトIDとサイズ。改名しても変わらない）。 */
+export function usageKey(warehouseId: string, size: string): string {
+  return `${warehouseId}@${size}`;
+}
+
+/** 応答の、コミットが書いたバイト数。 */
+export function addedBytes(response: Response): number {
+  const n = Number(response.headers.get("x-shirokuma-added-bytes") ?? "");
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+export function meteredEngine(
+  inner: EnginePort,
+  usage: UsagePort,
+  /** 今のウェアハウスのオブジェクトID（分からなければ undefined）。 */
+  warehouseId: () => string | undefined,
+  /** 許可を得た（`renew_at` に1日の実行時間を確かめ直す）。 */
+  onGrant: (renewAt: number | null) => void,
+): EnginePort {
+  // この門が許可を得て、まだ止めていないサイズ（文ごとにアカウントに聞かない）。
+  const granted = new Map<string, string>();
+  const key = (size: string): string => {
+    const id = warehouseId();
+    if (id === undefined) throw edgeError("INTERNAL_ERROR", "the warehouse has no object ID to count its instances");
+    return usageKey(id, size);
+  };
+  return {
+    async ensureRunning(size) {
+      const k = key(size);
+      if (granted.get(size) !== k) {
+        const g = await usage.instanceStart(k, size);
+        if (!g.granted) {
+          if (g.limit === "instances") throw new InstanceLimit(g.message);
+          throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+        }
+        granted.set(size, k);
+        onGrant(g.renew_at);
+      }
+      try {
+        await inner.ensureRunning(size);
+      } catch (e) {
+        // 起動できなかった。稼働を閉じる（閉じられなければ、SUSPENDED になったときにカタログが閉じる）。
+        granted.delete(size);
+        await usage.instanceStop(k).catch(() => undefined);
+        throw e;
+      }
+    },
+    async stop(size) {
+      await inner.stop(size);
+      const k = granted.get(size) ?? (warehouseId() === undefined ? undefined : key(size));
+      granted.delete(size);
+      // 止めたことは変わらない。知らせられなければ、ウェアハウスが停止中になったときにカタログが稼働を閉じる。
+      if (k !== undefined) {
+        await usage.instanceStop(k).catch((e: unknown) => {
+          console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: k, error: String(e) }));
+        });
+      }
+    },
+    async execute(size, request) {
+      const response = await inner.execute(size, request);
+      const bytes = addedBytes(response);
+      if (bytes > 0) {
+        // 次の書き込みの判定に間に合うように、応答を返す前に足す。足せなくても文の結果は変えない（コミットは済んだ）。
+        await usage.storageAdded(bytes).catch((e: unknown) => {
+          console.warn(JSON.stringify({ event: "storage_report_failed", bytes, error: String(e) }));
+        });
+      }
+      return response;
+    },
+    cancel: (size, queryId) => inner.cancel(size, queryId),
+  };
+}

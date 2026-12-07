@@ -42,6 +42,22 @@ impl CommitBody {
     pub fn from_json(s: &str) -> Result<CommitBody> {
         Ok(serde_json::from_str(s)?)
     }
+
+    /// 新しいスナップショットが書いたファイルのバイト数（要約の `added-files-size` の合計。保存量の上限で数える。
+    /// 仕様書 §6.4）。
+    pub fn added_files_size(&self) -> u64 {
+        self.updates
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|u| u.get("snapshot")?.get("summary")?.get("added-files-size"))
+            .filter_map(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .sum()
+    }
 }
 
 /// スナップショットで行う変更。

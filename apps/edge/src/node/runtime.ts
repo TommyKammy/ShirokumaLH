@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
+import type { Limits } from "../core/types";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
@@ -51,6 +52,8 @@ export interface NodeEdgeConfig {
   setupToken?: string;
   accountName: string;
   adminUser: string;
+  /** 費用の上限（仕様書 §6.4。service.ts の limitsFromEnv）。 */
+  limits?: Limits;
   gate?: Partial<GateOptions>;
   /** 持つ門（ウェアハウス）の数の上限。 */
   maxGates?: number;
@@ -130,6 +133,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       adminUser: config.adminUser,
       issuer: authIssuer(config.publicUrl),
       ...firstAdminConfig(config.firstAdmin),
+      ...(config.limits === undefined ? {} : { limits: config.limits }),
     },
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, id, current) => gate(warehouse).abortAll(id, current) },
@@ -146,6 +150,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           sync: async (after, limit) => account.sync(after, limit),
           warehouse: async (n) => account.warehouse(n),
           warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
+          instanceStart: async (instance, size) => account.instanceStart(instance, size),
+          instanceStop: async (instance) => account.instanceStop(instance),
+          instanceRenew: async () => account.instanceRenew(),
+          storageAdded: async (bytes) => account.storageAdded(bytes),
         },
         engineFor(name),
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },

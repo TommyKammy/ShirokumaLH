@@ -1223,3 +1223,90 @@ fn abort_after_a_rename_also_names_the_former_warehouse() {
         .unwrap();
     assert_eq!(r["abort"], json!(["W1", "W3", "W2"]));
 }
+
+#[test]
+fn cost_limits_are_logged_and_checked_by_the_replica() {
+    let mut p = setup();
+    p.apply(Entry::SetLimits {
+        max_instances: Some(1),
+        daily_run_seconds: Some(60),
+        storage_bytes: Some(1_000),
+        warm_pool: 0,
+    })
+    .unwrap();
+    let start = |instance: &str, now: i64| Entry::InstanceStart {
+        instance: instance.into(),
+        size: "XSMALL".into(),
+        now,
+    };
+    let r = p.apply(start("A@XSMALL", 0)).unwrap();
+    assert_eq!(r["granted"], json!(true));
+    assert_eq!(r["renew_at"], json!(60_000));
+    // 2つ目は数の上限で断られ、記録しない。
+    let before = p.log.len();
+    let r = p.apply(start("B@XSMALL", 1_000)).unwrap();
+    assert_eq!(
+        (&r["granted"], &r["limit"]),
+        (&json!(false), &json!("instances"))
+    );
+    assert_eq!(p.log.len(), before);
+    assert_eq!(p.account.instance_renew(30_000)["granted"], json!(true));
+    assert_eq!(
+        p.account.instance_renew(60_000)["limit"],
+        json!("daily_run_time")
+    );
+    p.apply(Entry::InstanceStop {
+        instance: "A@XSMALL".into(),
+        now: 60_000,
+    })
+    .unwrap();
+    let r = p.apply(start("B@XSMALL", 61_000)).unwrap();
+    assert_eq!(r["limit"], json!("daily_run_time"));
+
+    // 保存量の上限に達したら、写しは書き込みの文を束縛しない（読み取りは通す）。
+    p.all(
+        "admin",
+        "GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst",
+    );
+    assert!(bind(&p.account, "analyst", "INSERT INTO orders (id) VALUES (1)").is_ok());
+    p.apply(Entry::StorageAdded { bytes: 1_000 }).unwrap();
+    let replica = replay(&p.log);
+    assert_eq!(
+        bind(&replica, "analyst", "INSERT INTO orders (id) VALUES (1)").unwrap_err(),
+        "RESOURCE_LIMIT_EXCEEDED"
+    );
+    assert!(bind(&replica, "analyst", "SELECT id FROM orders").is_ok());
+    assert_eq!(replica.limits(), p.account.limits());
+
+    // SHOW LIMITS は ACCOUNTADMIN だけ。
+    assert_eq!(
+        p.sql("analyst", "SHOW LIMITS").unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    let r = p.sql("admin", "SHOW LIMITS").unwrap();
+    assert_eq!(
+        rows(&r),
+        vec![
+            vec![
+                json!("running_instances"),
+                json!(1),
+                json!(0),
+                json!("instances")
+            ],
+            vec![
+                json!("daily_run_time"),
+                json!(60),
+                json!(60),
+                json!("seconds")
+            ],
+            vec![json!("storage"), json!(1_000), json!(1_000), json!("bytes")],
+            vec![
+                json!("quarantined_storage"),
+                Json::Null,
+                json!(0),
+                json!("bytes")
+            ],
+            vec![json!("warm_pool"), json!(0), Json::Null, json!("instances")],
+        ]
+    );
+}

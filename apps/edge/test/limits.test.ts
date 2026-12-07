@@ -1,0 +1,148 @@
+// 費用の上限（計画1A-03のステップ4。仕様書 §6.4）。同時に動くインスタンスの数・1日の実行時間・保存量。上限は
+// デプロイの設定（limitsFromEnv）からアカウントに記録し、門が起動の前に許可を求める。
+import { describe, expect, it } from "vitest";
+import { limitsFromEnv, NO_LIMITS } from "../src/account/service";
+import type { Limits } from "../src/core/types";
+import { Harness, deferred, errorCode } from "./harness";
+
+const SELECT = "SELECT 1";
+
+async function eventually(cond: () => boolean | Promise<boolean>, ms = 3_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > until) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+async function setup(limits: Partial<Limits>) {
+  const h = new Harness({ reconcile: true, limits: { ...NO_LIMITS, ...limits } });
+  const admin = await h.open("ADMIN");
+  await h.ok(admin, "USE ROLE ACCOUNTADMIN");
+  await h.ok(admin, "CREATE WAREHOUSE wh INITIALLY_SUSPENDED = TRUE");
+  return { h, admin };
+}
+
+/** クライアントと同じく、応答の本文を読み終える（読み終えるまで、文はそのインスタンスを使う）。 */
+async function drain(p: Promise<Response>): Promise<number> {
+  const res = await p;
+  await res.arrayBuffer();
+  return res.status;
+}
+
+async function limitsRows(h: Harness, token: string): Promise<Record<string, [unknown, unknown]>> {
+  const res = await h.ok(token, "SHOW LIMITS");
+  const body = (await res.json()) as { rows: [string, unknown, unknown, string][] };
+  return Object.fromEntries(body.rows.map(([name, limit, used]) => [name, [limit, used]]));
+}
+
+describe("費用の上限の設定（仕様書 §6.4）", () => {
+  it("環境変数から読み、読めない値は起動を失敗させる", () => {
+    expect(limitsFromEnv({})).toEqual(NO_LIMITS);
+    expect(
+      limitsFromEnv({ MAX_RUNNING_INSTANCES: "2", DAILY_RUN_SECONDS: "3600", STORAGE_LIMIT_BYTES: "1000", WARM_POOL_SIZE: "" }),
+    ).toEqual({ max_instances: 2, daily_run_seconds: 3600, storage_bytes: 1000, warm_pool: 0 });
+    expect(() => limitsFromEnv({ MAX_RUNNING_INSTANCES: "-1" })).toThrow(/MAX_RUNNING_INSTANCES/);
+    expect(() => limitsFromEnv({ STORAGE_LIMIT_BYTES: "1e9" })).toThrow(/STORAGE_LIMIT_BYTES/);
+  });
+
+  it("SHOW LIMITS は ACCOUNTADMIN だけが見られる", async () => {
+    const { h, admin } = await setup({ max_instances: 3, storage_bytes: 500 });
+    const rows = await limitsRows(h, admin);
+    expect(rows.running_instances).toEqual([3, 0]);
+    expect(rows.storage).toEqual([500, 0]);
+    expect(rows.daily_run_time).toEqual([null, 0]);
+    await h.createUser(admin, "ALICE");
+    const alice = await h.open("ALICE");
+    expect(await errorCode(await h.sql(alice, "SHOW LIMITS"))).toBe("INSUFFICIENT_PRIVILEGES");
+  });
+});
+
+describe("同時に動くインスタンスの数", () => {
+  it("上限に達したら、ほかのウェアハウスは起動せずに RESOURCE_LIMIT_EXCEEDED を返す。止めたら起動できる", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    await h.ok(admin, "CREATE WAREHOUSE wh2 INITIALLY_SUSPENDED = TRUE");
+    await h.ok(admin, "USE WAREHOUSE wh");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    await h.ok(admin, "USE WAREHOUSE wh2");
+    const res = await h.sql(admin, SELECT);
+    expect(await errorCode(res)).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(h.engine("WH2").starts).toBe(0);
+    // 起動できなかったウェアハウスは停止中に戻る。
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    await eventually(() => !h.engine("WH").running);
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+  });
+
+  it("サイズの変更で2つ目を許されなければ、前のサイズを止めてから起動する", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    expect([...engine.runningSizes]).toEqual(["SMALL"]);
+    expect(engine.stoppedSizes).toEqual(["XSMALL"]);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+  });
+
+  it("止めた知らせが届かなくても、ウェアハウスが停止中になれば稼働を閉じる", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    h.link("WH").failInstanceStop = true;
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+  });
+});
+
+describe("1日の実行時間", () => {
+  it("使い切ったら、動いているウェアハウスを止め、新しい起動を断る", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    // 実行中の文が終わるのを待ってから止める（SUSPENDING）。
+    await new Promise((r) => setTimeout(r, 1_100));
+    expect(engine.running).toBe(true);
+    hold.resolve();
+    expect((await running).status).toBe(200);
+    await eventually(() => !engine.running);
+    expect(h.link("WH").usageCalls).toContain("renew");
+    const res = await h.sql(admin, SELECT);
+    expect(await errorCode(res)).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(engine.starts).toBe(1);
+  });
+
+  it("門が作り直された後（確かめ直す時刻を忘れた）も、alarmで確かめ直して止める", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    // DOの追い出し（メモリの予定は消え、DOのalarmだけが残る）。
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    await new Promise((r) => setTimeout(r, 1_100));
+    await h.gate("WH").alarm();
+    await eventually(() => !engine.running);
+  });
+});
+
+describe("保存量", () => {
+  it("コミットが書いたバイト数を足し、上限に達したら書き込みを止める（読み取りは続ける）", async () => {
+    const { h, admin } = await setup({ storage_bytes: 100 });
+    await h.ok(admin, "CREATE DATABASE sales");
+    await h.ok(admin, "CREATE SCHEMA sales.raw");
+    await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
+    const engine = h.engine("WH");
+    engine.addedBytes = 60;
+    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)")).status).toBe(200);
+    expect((await limitsRows(h, admin)).storage).toEqual([100, 120]);
+    engine.addedBytes = 0;
+    const sent = engine.received.length;
+    expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (3)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    expect(engine.received.length).toBe(sent);
+    expect((await h.sql(admin, "SELECT x FROM sales.raw.t")).status).toBe(200);
+  });
+});

@@ -14,6 +14,8 @@ import type {
   Capability,
   ColumnChangeResult,
   Entry,
+  InstanceGrant,
+  Limits,
   PendingColumns,
   PendingTable,
   ResultSet,
@@ -66,6 +68,53 @@ export interface AccountConfig {
   setupCredential?: boolean;
   /** デプロイ時に設定した最初の管理者の外部ID（与えると `setupCredential` より優先する）。 */
   firstAdmin?: ExternalId;
+  /** 費用の上限（デプロイの設定。仕様書 §6.4）。省くと記録してある上限を変えない。 */
+  limits?: Limits;
+}
+
+/** 上限なし（既定）。 */
+export const NO_LIMITS: Limits = { max_instances: null, daily_run_seconds: null, storage_bytes: null, warm_pool: 0 };
+
+/**
+ * 環境変数から費用の上限を読む（仕様書 §6.4）。どれも0以上の整数で、空なら上限なし（待機プールは0）。
+ * 読めない値はデプロイの誤りなので、起動を失敗させる（黙って上限なしにしない）。
+ *
+ * | 変数 | 上限 |
+ * |---|---|
+ * | `MAX_RUNNING_INSTANCES` | 同時に動くインスタンスの数（サイズの変更中の2つ目と待機プールを含む） |
+ * | `DAILY_RUN_SECONDS` | 1日（UTC）にインスタンスが動く時間の合計（秒） |
+ * | `STORAGE_LIMIT_BYTES` | 保存量（コミットが書いたバイト数と、結果不明の操作が回収を止めているバイト数） |
+ * | `WARM_POOL_SIZE` | 待機プールのインスタンスの数（既定0） |
+ */
+export function limitsFromEnv(env: {
+  MAX_RUNNING_INSTANCES?: string | undefined;
+  DAILY_RUN_SECONDS?: string | undefined;
+  STORAGE_LIMIT_BYTES?: string | undefined;
+  WARM_POOL_SIZE?: string | undefined;
+}): Limits {
+  const read = (name: keyof typeof env, max: number): number | null => {
+    const v = (env[name] ?? "").trim();
+    if (v === "") return null;
+    if (!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v)) || Number(v) > max) {
+      throw new Error(`${name} must be an integer from 0 to ${max} (got ${JSON.stringify(v)})`);
+    }
+    return Number(v);
+  };
+  return {
+    max_instances: read("MAX_RUNNING_INSTANCES", 0xffff_ffff),
+    daily_run_seconds: read("DAILY_RUN_SECONDS", Number.MAX_SAFE_INTEGER),
+    storage_bytes: read("STORAGE_LIMIT_BYTES", Number.MAX_SAFE_INTEGER),
+    warm_pool: read("WARM_POOL_SIZE", 0xffff_ffff) ?? 0,
+  };
+}
+
+function sameLimits(a: Limits, b: Limits): boolean {
+  return (
+    a.max_instances === b.max_instances &&
+    a.daily_run_seconds === b.daily_run_seconds &&
+    a.storage_bytes === b.storage_bytes &&
+    a.warm_pool === b.warm_pool
+  );
 }
 
 /** 最初の管理者の決め方（仕様書 §4.1）。 */
@@ -179,6 +228,11 @@ export class AccountService {
         format: LOG_FORMAT,
         ...(this.config.firstAdmin === undefined ? {} : { admin_subject: this.config.firstAdmin.subject }),
       });
+    }
+    // デプロイの設定の上限が記録と違えば、記録する（写しも同じ上限で判定する）。
+    const limits = this.config.limits;
+    if (limits !== undefined && !sameLimits(core.call({ op: "limits" }), limits)) {
+      this.apply({ type: "set_limits", ...limits });
     }
     return core;
   }
@@ -324,6 +378,36 @@ export class AccountService {
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "warehouse_state") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
     return r.warehouse;
+  }
+
+  /**
+   * インスタンスの起動の許可を求める（費用の上限。仕様書 §6.4）。許されたら稼働を記録する。`instance` は
+   * ウェアハウスのDOが決めるインスタンスの名前。
+   */
+  instanceStart(instance: string, size: string): InstanceGrant {
+    const r = this.apply({ type: "instance_start", instance, size, now: this.clock() });
+    if ("error" in r) throw new CoreFailure(r.error);
+    if (r.kind !== "instance") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
+    const { kind: _kind, ...grant } = r;
+    return grant;
+  }
+
+  /** インスタンスの停止を記録する（動いていなければ何もしない）。 */
+  instanceStop(instance: string): void {
+    const r = this.apply({ type: "instance_stop", instance, now: this.clock() });
+    if ("error" in r) throw new CoreFailure(r.error);
+  }
+
+  /** 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか。 */
+  instanceRenew(): InstanceGrant {
+    return this.state().call({ op: "instance_renew", now: this.clock() });
+  }
+
+  /** コミットが書いたバイト数を、保存量に足す。 */
+  storageAdded(bytes: number): void {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) return;
+    const r = this.apply({ type: "storage_added", bytes });
+    if ("error" in r) throw new CoreFailure(r.error);
   }
 
   /**

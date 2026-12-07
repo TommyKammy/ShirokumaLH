@@ -98,6 +98,13 @@ async fn create_insert_select_over_http_and_after_a_server_restart() {
     .await;
     assert_eq!(ins.status(), 200, "{}", ins.text().await.unwrap());
     assert!(ins.headers().contains_key("x-shirokuma-committed-snapshot"));
+    // 書いたファイルのバイト数（保存量の上限。仕様書 §6.4）。
+    let added: u64 = ins.headers()["x-shirokuma-added-bytes"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(added > 0);
 
     let sel = statement(
         &http,

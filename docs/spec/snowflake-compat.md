@@ -458,6 +458,23 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 - `ALTER WAREHOUSE ... ABORT ALL QUERIES` は実行中とキューのクエリをすべて中断する。
 - 停止したウェアハウスにクエリが来て、`AUTO_RESUME = FALSE` の場合は `WAREHOUSE_SUSPENDED` のエラー。
 
+### 6.4 費用の上限
+
+アカウントに、次の3つの上限を初版から置く（計画1A-03のステップ4）。値はデプロイの設定（環境変数）で決め、SQLのパラメータにはしない（Snowflakeの Resource Monitor（§9.13）は段階2）。どの値も空なら上限なし。
+
+| 上限 | 変数 | 数えるもの | 達したとき |
+|---|---|---|---|
+| 同時に動くインスタンスの数 | `MAX_RUNNING_INSTANCES` | ウェアハウスとサイズの組ごとの実体（サイズの変更中の2つ目と、待機プールを含む） | 新しい起動を断る（`RESOURCE_LIMIT_EXCEEDED`）。サイズの変更なら、前のサイズの実行中のクエリが終わるのを待ち、止めてから起動する（§6.2） |
+| 1日の実行時間 | `DAILY_RUN_SECONDS` | その日（UTC）にインスタンスが動いた時間の合計。日をまたぐ稼働は、その日の分だけ数える | 新しい起動を断る（`RESOURCE_LIMIT_EXCEEDED`）。動いているウェアハウスは `SUSPENDING` にし、実行中のクエリが終わってから止める。0時（UTC）に戻る |
+| 保存量 | `STORAGE_LIMIT_BYTES` | コミットが書いたファイルのバイト数の合計と、結果不明の操作のために回収を止めているバイト数（§3.6.6） | 新しい書き込み（必要な能力に `WRITE` を含む文）を `RESOURCE_LIMIT_EXCEEDED` で止める。読み取りは続ける。回収を再開する理由にはしない |
+
+- 待機プールのインスタンスの数は `WARM_POOL_SIZE`（既定0）。
+- 判定は両ターゲットで同じ（アカウントの記録。Account DO とネイティブ版の制御プレーン）。ウェアハウスのDOが起動の前に許可を求め、止めたら知らせる。止めた知らせが届かなくても、ウェアハウスが `SUSPENDED` になったら、そのウェアハウスの稼働を閉じる（多めに数える側に倒す）。
+- 動いているインスタンスは、1日の実行時間の残りを動いている数で割った時間ごとに確かめ直すので、確かめ直す前に上限を超えない（実行中のクエリが終わるまでの分は超えうる）。
+- 保存量は、まだ表やスナップショットの削除で減らない（スナップショットの期限切れと回収は1B）。結果不明の操作の分は、操作の台帳が Account DO に入る1A-04で数える。
+- Cloudflareでは、これとは別に Budget DO が、月の金額・連続稼働・インスタンス種別でContainerを止める（[費用の上限](../ops/cloudflare-cost-guard.md) §3）。
+- `SHOW LIMITS`（ACCOUNTADMINだけ）が、上限と今の使用量を返す。列は `name`・`limit`・`used`・`unit`。行は `running_instances`・`daily_run_time`（秒）・`storage`（回収を止めている分を含むバイト数）・`quarantined_storage`・`warm_pool`。
+
 ## 7. Time Travel・CLONE・DROPとUNDROP
 
 ### 7.1 Time Travel
@@ -662,6 +679,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ALTER WAREHOUSE w RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `DROP WAREHOUSE [IF EXISTS] w` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `SHOW WAREHOUSES [LIKE]`、`DESCRIBE WAREHOUSE w` | 0 | 制御 | いずれかの権限 | 手書き | 可 |
+| `SHOW LIMITS`（独自。§6.4） | 1A | 制御 | ACCOUNTADMIN | 手書き | 可 |
 
 ### 9.5 データベースとスキーマ
 
@@ -877,7 +895,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
   ```
 
 - 主なエラーコード: `SYNTAX_ERROR`、`OBJECT_NOT_FOUND`、`OBJECT_ALREADY_EXISTS`、`INSUFFICIENT_PRIVILEGES`（存在を知っているオブジェクトへの操作が足りない場合だけ）、`NO_CURRENT_DATABASE`、`NO_CURRENT_SCHEMA`、`NO_CURRENT_WAREHOUSE`、`WAREHOUSE_SUSPENDED`、`WAREHOUSE_SIZE_NOT_AVAILABLE`、`STATEMENT_TIMEOUT`、`QUEUE_TIMEOUT`、`QUERY_CANCELLED`、`TIME_TRAVEL_DATA_NOT_AVAILABLE`、`NUMERIC_VALUE_OUT_OF_RANGE`、`POLICY_VIOLATION`（書き込み後の検査）、`COMMIT_CONFLICT`、`OPERATION_ID_CONFLICT`、`OPERATION_OUTCOME_UNKNOWN`（結果不明の操作に依存する処理を止めている）、`OPERATION_ID_EXPIRED`（重複防止の期間を過ぎた操作ID）、`OPERATION_ID_CLOCK_SKEW`（端末の時計が進みすぎた操作ID）、`FEATURE_NOT_SUPPORTED`、`CATALOG_VERSION_CHANGED`（再試行可能）。
-- 計画02で加えたエラーコード: `INVALID_PRIVILEGE`（対象に付けられない権限、`OWNERSHIP` の通常の付与、`READ` のない `WRITE` など）、`ROLE_GRANT_CYCLE`、`DEPENDENT_GRANTS_EXIST`、`CURRENT_GRANTS_EXIST`、`LAST_ACCOUNTADMIN`、`SYSTEM_OBJECT_PROTECTED`、`OBJECT_HAS_DEPENDENTS`、`INVALID_STATE`（ウェアハウスの状態の遷移、1つの列に2つ目のマスキングポリシーなど）、`INVALID_PARAMETER_VALUE`、`REGISTRATION_LIMIT_REACHED`、`INTERNAL_ERROR`。計画03で `INVALID_VALUE_FOR_TYPE`（列の型に変換できない値。`INSERT` の `'abc'` → `BIGINT` など）を加えた。計画07で `AUTHORIZATION_UNAVAILABLE`（権限の正本（Account DO）と通信できず、文の認可を確定できない。§4.3の13により推測で許可せず拒否する。SQLSTATE `08006`、HTTP 503）を加えた。SQLSTATEとの対応はコア（`crates/core/src/error.rs`）が持つ。
+- 計画02で加えたエラーコード: `INVALID_PRIVILEGE`（対象に付けられない権限、`OWNERSHIP` の通常の付与、`READ` のない `WRITE` など）、`ROLE_GRANT_CYCLE`、`DEPENDENT_GRANTS_EXIST`、`CURRENT_GRANTS_EXIST`、`LAST_ACCOUNTADMIN`、`SYSTEM_OBJECT_PROTECTED`、`OBJECT_HAS_DEPENDENTS`、`INVALID_STATE`（ウェアハウスの状態の遷移、1つの列に2つ目のマスキングポリシーなど）、`INVALID_PARAMETER_VALUE`、`REGISTRATION_LIMIT_REACHED`、`INTERNAL_ERROR`。計画03で `INVALID_VALUE_FOR_TYPE`（列の型に変換できない値。`INSERT` の `'abc'` → `BIGINT` など）を加えた。計画07で `AUTHORIZATION_UNAVAILABLE`（権限の正本（Account DO）と通信できず、文の認可を確定できない。§4.3の13により推測で許可せず拒否する。SQLSTATE `08006`、HTTP 503）を加えた。計画1A-03で `RESOURCE_LIMIT_EXCEEDED`（費用の上限に達した。§6.4。SQLSTATE `53000`、HTTP 429）を加えた。SQLSTATEとの対応はコア（`crates/core/src/error.rs`）が持つ。
 
 ## 11. Snowflakeとの差異
 

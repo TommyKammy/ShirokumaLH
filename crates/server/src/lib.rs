@@ -383,9 +383,17 @@ async fn execute(
             return Err(ApiError(cancelled()));
         }
     };
+    let mut added_bytes = None;
     let result = match prepared {
         Prepared::Done(r) => r,
-        Prepared::Write(w) => engine.commit_prepared(&w, None).await?,
+        Prepared::Write(w) => {
+            let r = engine.commit_prepared(&w, None).await?;
+            // コミットしたら、書いたファイルのバイト数をエッジに返す（保存量の上限。仕様書 §6.4）。
+            if r.committed_snapshot.is_some() {
+                added_bytes = w.body.as_ref().map(|b| b.added_files_size());
+            }
+            r
+        }
     };
     let body = to_ipc(&result)?;
     let mut headers = HeaderMap::new();
@@ -400,6 +408,9 @@ async fn execute(
     }
     if let Some(s) = result.committed_snapshot {
         headers.insert("x-shirokuma-committed-snapshot", HeaderValue::from(s));
+    }
+    if let Some(n) = added_bytes {
+        headers.insert("x-shirokuma-added-bytes", HeaderValue::from(n));
     }
     Ok((StatusCode::OK, headers, body).into_response())
 }

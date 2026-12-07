@@ -30,6 +30,11 @@ export interface Env {
    */
   FIRST_ADMIN_SUBJECT?: string;
   FIRST_ADMIN_ISSUER?: string;
+  /** 費用の上限（仕様書 §6.4。account/service.ts の limitsFromEnv）。空なら上限なし。 */
+  MAX_RUNNING_INSTANCES?: string;
+  DAILY_RUN_SECONDS?: string;
+  STORAGE_LIMIT_BYTES?: string;
+  WARM_POOL_SIZE?: string;
   /**
    * 開発用: ネイティブ版のエンジンサーバー（crates/server）のURL。与えると、ContainerのDOを通らずにこのエンジンへ送る
    * （計画09の両ターゲットの契約テスト）。本番では空のまま。

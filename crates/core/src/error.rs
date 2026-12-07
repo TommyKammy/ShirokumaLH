@@ -46,6 +46,8 @@ pub enum ErrorCode {
     InvalidValueForType,
     // 計画07で加えたもの
     AuthorizationUnavailable,
+    // 計画1A-03で加えたもの
+    ResourceLimitExceeded,
     InternalError,
 }
 
@@ -86,6 +88,7 @@ impl ErrorCode {
         ErrorCode::RegistrationLimitReached,
         ErrorCode::InvalidValueForType,
         ErrorCode::AuthorizationUnavailable,
+        ErrorCode::ResourceLimitExceeded,
         ErrorCode::InternalError,
     ];
 
@@ -126,6 +129,7 @@ impl ErrorCode {
             ErrorCode::RegistrationLimitReached => "REGISTRATION_LIMIT_REACHED",
             ErrorCode::InvalidValueForType => "INVALID_VALUE_FOR_TYPE",
             ErrorCode::AuthorizationUnavailable => "AUTHORIZATION_UNAVAILABLE",
+            ErrorCode::ResourceLimitExceeded => "RESOURCE_LIMIT_EXCEEDED",
             ErrorCode::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -162,6 +166,8 @@ impl ErrorCode {
             ErrorCode::InvalidValueForType => "22018",
             // 接続の失敗（権限の正本と通信できない。推測で許可しない。仕様書 §4.3の13）
             ErrorCode::AuthorizationUnavailable => "08006",
+            // 資源の不足（費用の上限。仕様書 §6.4）
+            ErrorCode::ResourceLimitExceeded => "53000",
             ErrorCode::InternalError => "XX000",
         }
     }

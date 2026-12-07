@@ -62,7 +62,24 @@ export type Entry =
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
   | { type: "abandon_columns"; session: string; operation: string; now: number }
   /** ウェアハウスの実体（ウェアハウスのDO）が知らせる出来事（仕様書 §6.3）。`warehouse` はオブジェクトID。 */
-  | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number };
+  | { type: "warehouse_event"; warehouse: string; event: WarehouseReport; now: number }
+  | ({ type: "set_limits" } & Limits)
+  | { type: "instance_start"; instance: string; size: string; now: number }
+  | { type: "instance_stop"; instance: string; now: number }
+  | { type: "storage_added"; bytes: number };
+
+/** 費用の上限（仕様書 §6.4）。`null` は上限なし。デプロイの設定（limitsFromEnv）から記録する。 */
+export interface Limits {
+  max_instances: number | null;
+  daily_run_seconds: number | null;
+  storage_bytes: number | null;
+  warm_pool: number;
+}
+
+/** インスタンスの起動・続行の許可（費用の上限）。`renew_at` は1日の実行時間を確かめ直す時刻（ミリ秒）。 */
+export type InstanceGrant =
+  | { granted: true; renew_at: number | null }
+  | { granted: false; limit: "instances" | "daily_run_time" | "storage"; message: string };
 
 /** ウェアハウスのDOが Account DO に知らせる出来事（crates/core の WarehouseEvent::from_report）。 */
 export type WarehouseReport =
@@ -173,6 +190,7 @@ export type ApplyReply =
   | { kind: "abandoned"; objects: string[] }
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string }
+  | ({ kind: "instance" } & InstanceGrant)
   | { error: CoreError };
 
 export interface SessionInfo {
@@ -215,6 +233,8 @@ export type CoreRequest =
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; name: string }
   | { op: "active_warehouses" }
+  | { op: "instance_renew"; now: number }
+  | { op: "limits" }
   | { op: "session_owner"; session: string; issuer: string; subject: string };
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
@@ -235,6 +255,10 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                 ? WarehouseInfo | null
                 : R extends { op: "active_warehouses" }
                   ? { names: string[] }
+                  : R extends { op: "instance_renew" }
+                    ? InstanceGrant
+                    : R extends { op: "limits" }
+                      ? Limits
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
                 : never;

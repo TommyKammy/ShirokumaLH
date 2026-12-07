@@ -54,7 +54,7 @@
 
 ## 3. ContainersのCost Guard（計画06bで実装する）
 
-ADR-0001の構成では、ウェアハウスのDurable ObjectがContainerの起動と停止を制御する。この経路に、アカウントで一つの**Budget DO**を挟む。`durable_object` のscheduling policyは `max_instances` に対応しない（`default` は非推奨）ため、同時実行数もここで制限する。
+ADR-0001の構成では、ウェアハウスのDurable ObjectがContainerの起動と停止を制御する。この経路に、アカウントで一つの**Budget DO**を挟む。製品としての費用の上限（同時に動くインスタンスの数・1日の実行時間・保存量。両ターゲットで同じ判定）は、別にアカウントの記録で持つ（仕様書 §6.4。計画1A-03のステップ4）。門はまずそちらの許可を求め、Budget DO はその後ろで、月の金額・連続稼働・インスタンス種別の安全網として残る。`durable_object` のscheduling policyは `max_instances` に対応しない（`default` は非推奨）ため、同時実行数もここで制限する。
 
 ### 3.1 構成
 

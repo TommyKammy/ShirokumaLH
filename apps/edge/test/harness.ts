@@ -7,7 +7,16 @@ import { getMigrations } from "better-auth/db/migration";
 import { AccountService, MemoryLog } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
-import type { PendingColumns, PendingTable, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../src/core/types";
+import type {
+  InstanceGrant,
+  Limits,
+  PendingColumns,
+  PendingTable,
+  SyncPage,
+  WarehouseInfo,
+  WarehouseReport,
+  WarehouseRequest,
+} from "../src/core/types";
 import { CoreWasm, edgeError } from "../src/core/wasm";
 import { type EnginePort, type GateOptions, InstanceLimit, WarehouseGate } from "../src/warehouse/gate";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
@@ -95,6 +104,8 @@ export class FakeEngine implements EnginePort {
   bodyHold: Promise<void> | undefined;
   /** 設定すると、動いているサイズの確認（ensureRunning）を待たせる。 */
   checkHold: Promise<void> | undefined;
+  /** 0より大きければ、文の応答にコミットが書いたバイト数（`x-shirokuma-added-bytes`）を付ける。 */
+  addedBytes = 0;
 
   /** いずれかのサイズのインスタンスが動いている。false を入れると、すべて止まったことにする。 */
   get running(): boolean {
@@ -153,9 +164,11 @@ export class FakeEngine implements EnginePort {
       if (ms > 0) setTimeout(() => resolve(engineError("STATEMENT_TIMEOUT", 504)), ms);
     });
     const bodyHold = this.bodyHold;
+    const headers: Record<string, string> = { "content-type": ARROW_STREAM };
+    if (this.addedBytes > 0) headers["x-shirokuma-added-bytes"] = String(this.addedBytes);
     const done = (this.execHold ?? Promise.resolve()).then(() => {
       const bytes = new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream"));
-      if (bodyHold === undefined) return new Response(bytes, { headers: { "content-type": ARROW_STREAM } });
+      if (bodyHold === undefined) return new Response(bytes, { headers });
       const half = Math.floor(bytes.length / 2);
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
@@ -170,7 +183,7 @@ export class FakeEngine implements EnginePort {
           controller.close();
         },
       });
-      return new Response(stream, { headers: { "content-type": ARROW_STREAM } });
+      return new Response(stream, { headers });
     });
     return Promise.race([done, stopped]).finally(() => {
       if (id !== undefined) this.inFlight.delete(id);
@@ -229,6 +242,39 @@ export class AccountLink {
     if (this.down) throw new Error("connection refused");
     return this.account().warehouseEvent(id, event);
   }
+
+  /** 費用の上限の知らせ（起動・停止・確かめ直し・保存量）の記録。 */
+  readonly usageCalls: string[] = [];
+  /** 真なら、停止の知らせに失敗する。 */
+  failInstanceStop = false;
+
+  async instanceStart(instance: string, size: string): Promise<InstanceGrant> {
+    await Promise.resolve();
+    if (this.down) throw new Error("connection refused");
+    this.usageCalls.push(`start ${instance}`);
+    return this.account().instanceStart(instance, size);
+  }
+
+  async instanceStop(instance: string): Promise<void> {
+    await Promise.resolve();
+    if (this.down || this.failInstanceStop) throw new Error("connection refused");
+    this.usageCalls.push(`stop ${instance}`);
+    this.account().instanceStop(instance);
+  }
+
+  async instanceRenew(): Promise<InstanceGrant> {
+    await Promise.resolve();
+    if (this.down) throw new Error("connection refused");
+    this.usageCalls.push("renew");
+    return this.account().instanceRenew();
+  }
+
+  async storageAdded(bytes: number): Promise<void> {
+    await Promise.resolve();
+    if (this.down) throw new Error("connection refused");
+    this.usageCalls.push(`storage ${bytes}`);
+    this.account().storageAdded(bytes);
+  }
 }
 
 export interface HarnessOptions {
@@ -241,6 +287,10 @@ export interface HarnessOptions {
   accessTokenExpiresIn?: number;
   /** デプロイ時に設定した最初の管理者の外部ID（与えると、セットアップ用の資格情報より優先）。 */
   firstAdmin?: ExternalId;
+  /** 費用の上限（仕様書 §6.4）。 */
+  limits?: Limits;
+  /** Account の時計（ミリ秒。1日の実行時間のテスト）。既定は Date.now。 */
+  clock?: () => number;
 }
 
 export class Harness {
@@ -329,8 +379,9 @@ export class Harness {
         issuer: authIssuer(BASE_URL),
         setupCredential: this.options.setupCredential ?? false,
         ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
+        ...(this.options.limits === undefined ? {} : { limits: this.options.limits }),
       },
-      Date.now,
+      () => (this.options.clock ?? Date.now)(),
       this.options.reconcile === true
         ? { reconcile: (name) => this.gate(name).reconcile(), abort: (name, id, current) => this.gate(name).abortAll(id, current) }
         : undefined,
