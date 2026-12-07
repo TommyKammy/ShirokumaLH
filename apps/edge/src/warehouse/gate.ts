@@ -804,8 +804,11 @@ export class WarehouseGate {
     // SUSPENDING で終えてから止める）。
     // 確かめ直す時刻はメモリにしかないので、分からなければ（DOが作り直された後など）、動いているかもしれない間は聞く。
     let exhausted = false;
+    // 門が作り直された後（実体も許可も分からない）は、alarm を待たずに、クエリの判断でも確かめる（使い切った後に
+    // 作り直された門が、動き続ける実体を止めないままにしない）。
+    const unknownGrant = this.renewAt === null && this.instance === undefined;
     const recheck = this.renewAt === null ? this.instance !== null : this.now() >= this.renewAt;
-    if (cause === "alarm" && recheck && (info.state === "STARTED" || info.state === "RESIZING")) {
+    if ((cause === "alarm" ? recheck : unknownGrant) && (info.state === "STARTED" || info.state === "RESIZING")) {
       const g = await this.ask(() => this.account.instanceRenew());
       this.renewAt = g.granted ? g.renew_at : null;
       this.scheduleAutoSuspend();
@@ -836,7 +839,19 @@ export class WarehouseGate {
       // 1日の実行時間を使い切って止めた後は、起動し直してよいか先に聞く（断られたら、止める途中のまま断る）。
       if (this.exhausted) {
         const g = await this.ask(() => this.account.instanceRenew());
-        if (!g.granted) throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+        if (!g.granted) {
+          // 断る前に、止める途中の実体を止める（実行中の文があれば、終わってから finished が止める）。
+          if (info.state === "SUSPENDING") {
+            if (this.statementsIdle()) {
+              await this.stopInstance();
+              await this.report(info.id, "drained");
+            } else {
+              if (!this.draining) this.drainBefore = this.arrivals;
+              this.draining = true;
+            }
+          }
+          throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
+        }
         this.exhausted = false;
       }
       info = await this.report(info.id, "query_arrived");

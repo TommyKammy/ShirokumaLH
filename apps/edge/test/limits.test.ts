@@ -241,6 +241,18 @@ describe("1日の実行時間", () => {
     await h.gate("WH").alarm();
     await eventually(() => !engine.running);
   });
+
+  it("使い切った後に門が作り直され、alarmより先にクエリが来ても、確かめ直して実体を止める", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    await new Promise((r) => setTimeout(r, 1_100));
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    await eventually(() => !engine.running);
+  });
 });
 
 describe("保存量", () => {
