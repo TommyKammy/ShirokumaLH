@@ -291,6 +291,25 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect([r.state, r.size]).toEqual(["STARTED", "SMALL"]);
   });
 
+  it("止められなかった後の立て直しでも、文が実行中のインスタンスは止めない", async () => {
+    const { h, admin, engine } = await setup();
+    engine.maxInstances = 2;
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    // MEDIUM は2つ目までしか起動できず、空いている SMALL を止めようとして一度失敗する。
+    engine.failStops = 1;
+    await h.sql(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.runningSizes.has("XSMALL")).toBe(true);
+    hold.resolve();
+    expect((await drain(old)).status).toBe(200);
+    expect(engine.receivedSizes[0]).toBe("XSMALL");
+    await eventually(() => !engine.runningSizes.has("XSMALL"));
+  });
+
   it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
     const { h, admin, engine } = await setup();
     engine.execHold = new Promise(() => undefined);

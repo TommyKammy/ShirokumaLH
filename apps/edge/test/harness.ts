@@ -77,6 +77,8 @@ export class FakeEngine implements EnginePort {
   failStart: Error | undefined;
   /** 設定すると、停止に失敗する（止まらない）。 */
   failStop: Error | undefined;
+  /** この回数だけ、停止に失敗する。 */
+  failStops = 0;
   /** ensureRunning が呼ばれた回数。 */
   ensures = 0;
   /** 動いているサイズ。 */
@@ -122,6 +124,10 @@ export class FakeEngine implements EnginePort {
 
   async stop(size = "XSMALL"): Promise<void> {
     if (this.failStop !== undefined) throw this.failStop;
+    if (this.failStops > 0) {
+      this.failStops--;
+      throw new Error("stop failed");
+    }
     if (this.runningSizes.delete(size)) {
       this.stops++;
       this.stoppedSizes.push(size);

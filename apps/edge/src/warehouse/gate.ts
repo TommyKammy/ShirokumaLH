@@ -609,7 +609,9 @@ export class WarehouseGate {
       return;
     }
     this.inflight.delete(size);
-    if (this.previous.has(size)) {
+    if (this.orphans.has(size)) {
+      void this.lifecycle(() => this.stopOrphans()).catch(() => this.retryAlarm());
+    } else if (this.previous.has(size)) {
       void this.lifecycle(() => this.retireIdle()).catch(() => this.retryAlarm());
     } else if (this.switchWait !== undefined && size === this.size) {
       void this.lifecycle(() => this.sync("switch")).catch(() => this.retryAlarm());
@@ -889,9 +891,13 @@ export class WarehouseGate {
         this.orphans.delete(size);
         continue;
       }
+      // 門を通った文がまだ使っているサイズは止めない（止められなかった後の立て直しで、動いている実体を残っているものと
+      // 取り違えた場合など）。その文が終わったら leave が呼び直す。
+      if ((this.inflight.get(size) ?? 0) > 0) continue;
       await this.engine.stop(size);
       this.orphans.delete(size);
     }
+    if (this.orphans.size > 0) return;
     this.overlapUnreported = true;
     await this.retireIdle();
   }
