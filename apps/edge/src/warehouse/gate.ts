@@ -409,7 +409,14 @@ export class WarehouseGate {
       gateInstanceStop: (gate, size) => this.ask(() => account.gateInstanceStop(gate, size)),
       storageAdded: (bytes) => this.ask(() => account.storageAdded(bytes)),
     };
-    this.engine = meteredEngine(engine, usage, warehouse, () => this.currentId, (at) => this.noteRenew(at));
+    this.engine = meteredEngine(
+      engine,
+      usage,
+      warehouse,
+      () => this.currentId,
+      (at) => this.noteRenew(at),
+      () => this.retryAlarm(),
+    );
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
     this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
@@ -764,6 +771,8 @@ export class WarehouseGate {
   /** 今の状態に実体を合わせる。費用の上限でサイズの切り替えを待つことにしたら `true`。 */
   private async decide(cause: Cause): Promise<boolean> {
     let info = await this.ask(() => this.account.warehouse(this.warehouse));
+    // 知らせられなかった停止を知らせ直す（ウェアハウスが削除された後も。残れば少し後にもう一度）。
+    await this.engine.flush();
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
       // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを
       // 使う処理があれば、それが終わってから止める（finished が呼び直す）。置き換えで新しいウェアハウスが同じ実体を
@@ -843,6 +852,8 @@ export class WarehouseGate {
         try {
           started = await this.startSize(want);
         } catch (e) {
+          // 起動に失敗し、止まったと確かめられなかった実体は、残っているものとして止め直す（稼働は閉じずに残る）。
+          if (this.engine.holds(want) && want !== this.size) this.orphans.add(want);
           if (info.state === "RESUMING") {
             await this.report(info.id, "start_failed").catch(() => undefined);
             throw e;
@@ -1005,7 +1016,10 @@ export class WarehouseGate {
   private async stopInstance(): Promise<void> {
     this.clearTimer();
     this.draining = false;
-    if (this.instance === null && this.previous.size === 0) return;
+    if (this.instance === null && this.previous.size === 0 && this.orphans.size === 0) {
+      await this.engine.flush();
+      return;
+    }
     // 動いているサイズと前のサイズを止める。分からなければ（DOが作り直された後・止められなかった後）、すべてのサイズを。
     const sizes =
       this.instance === undefined || this.size === undefined
@@ -1022,6 +1036,7 @@ export class WarehouseGate {
     // 止めた後の停止の知らせ（drained）で、カタログが同時に動いた時間を数え終える。
     this.overlapUnreported = false;
     this.instance = null;
+    await this.engine.flush();
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */

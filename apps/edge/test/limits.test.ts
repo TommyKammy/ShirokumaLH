@@ -151,6 +151,34 @@ describe("同時に動くインスタンスの数", () => {
     expect(h.engine("WH").starts).toBe(0);
   });
 
+  it("起動に失敗して止められなかった実体の稼働は、止め直して確かめるまで閉じない", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    await h.ok(admin, "USE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    engine.failStart = new Error("container failed to start");
+    engine.failStop = new Error("destroy failed");
+    expect((await h.sql(admin, SELECT)).status).not.toBe(200);
+    // 起動の失敗（start_failed）でも閉じない（Containerが動き続けているかもしれない）。
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    engine.failStart = undefined;
+    engine.failStop = undefined;
+    await h.gate("WH").alarm();
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+  });
+
+  it("削除で止めた後に停止を知らせられなくても、alarmで知らせ直す", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    h.link("WH").failInstanceStop = true;
+    await h.ok(admin, "DROP WAREHOUSE wh");
+    await eventually(() => !engine.running);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    h.link("WH").failInstanceStop = false;
+    await h.gate("WH").alarm();
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+  });
+
   it("止めた知らせが届かなくても、ウェアハウスが停止中になれば稼働を閉じる", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
     expect(await drain(h.sql(admin, SELECT))).toBe(200);

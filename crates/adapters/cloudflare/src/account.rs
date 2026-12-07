@@ -872,13 +872,16 @@ impl Account {
                     .ok_or_else(|| internal("the account is not bootstrapped"))?;
                 let at = Timestamp(now.saturating_mul(1000));
                 let mut changed = catalog.warehouse_event(ObjectId(warehouse.0), event, at)?;
-                // 止まったウェアハウスの、知らせた門の稼働は、止めた知らせが届いていなくても閉じる（費用の上限。
-                // 仕様書 §6.4）。改名の直後のほかの名前の門の稼働は閉じない。
-                let suspended = matches!(
-                    catalog.object(ObjectId(warehouse.0)).map(|o| &o.detail),
-                    Some(shirokuma_core::catalog::Detail::Warehouse(w))
-                        if w.state == shirokuma_core::warehouse::WarehouseState::Suspended
-                );
+                // 門が実体を止めて知らせた（drained）ら、その門の稼働は、止めた知らせが届いていなくても閉じる（費用の
+                // 上限。仕様書 §6.4）。改名の直後のほかの名前の門の稼働は閉じない。起動の失敗（start_failed）では
+                // 閉じない（止まったと確かめていない実体が動き続けていることがある。門が止め直してから知らせる）。
+                let drained = matches!(event, WarehouseEvent::Drained);
+                let suspended = drained
+                    && matches!(
+                        catalog.object(ObjectId(warehouse.0)).map(|o| &o.detail),
+                        Some(shirokuma_core::catalog::Detail::Warehouse(w))
+                            if w.state == shirokuma_core::warehouse::WarehouseState::Suspended
+                    );
                 if suspended {
                     changed |= self.usage.stop_warehouse(
                         &format!("{:032x}", warehouse.0),

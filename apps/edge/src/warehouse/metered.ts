@@ -4,8 +4,9 @@
 //   同じ判定になる（Cloudflareでは、加えて Budget DO が月の金額と連続稼働の上限で止める。cost-guard §3）。
 //   同時に動く数の上限なら InstanceLimit（サイズの変更は、前のサイズを止めてから起動する）。1日の実行時間なら
 //   RESOURCE_LIMIT_EXCEEDED。
-// - 止めたら停止を記録する。止めずに残った稼働（ContainerのDOのアイドル停止など）は、ウェアハウスが SUSPENDED に
-//   なったときに、そう知らせた門の分をカタログが閉じる（多めに数える側に倒す）。
+// - 止めたら停止を記録する。止まったと確かめるまで（起動に失敗しても、止められなければ）稼働は閉じない。知らせられ
+//   なかった停止は覚えておき、門の alarm で知らせ直す（ウェアハウスが削除された後も）。止めずに残った稼働
+//   （ContainerのDOのアイドル停止など）は、門が止めて知らせた（drained）ときに、その門の分をカタログが閉じる。
 // - 1日の実行時間は、許可の `renew_at` に門が確かめ直す（onGrant で知らせる）。
 // - 書き込みの文の応答（`x-shirokuma-added-bytes`）から、コミットが書いたバイト数を保存量に足す。
 import type { InstanceGrant } from "../core/types";
@@ -35,6 +36,10 @@ export function usageKey(warehouseId: string, size: string, gate: string): strin
 export interface MeteredEngine extends EnginePort {
   /** 得た許可を忘れる（次の起動でアカウントに聞き直す）。記録させた稼働の名前は覚えておく（止めたら閉じる）。 */
   forget(): void;
+  /** このサイズの稼働を記録させたまま、まだ止まったと確かめていない（起動に失敗して止められなかったものを含む）。 */
+  holds(size: string): boolean;
+  /** 知らせられなかった停止を知らせ直す。残りがなければ真。 */
+  flush(): Promise<boolean>;
 }
 
 /** 応答の、コミットが書いたバイト数。 */
@@ -52,6 +57,8 @@ export function meteredEngine(
   warehouseId: () => string | undefined,
   /** 許可を得た（`renew_at` に1日の実行時間を確かめ直す）。 */
   onGrant: (renewAt: number | null) => void,
+  /** 知らせ直す停止や、止まったと確かめていない実体が残った（門が少し後にもう一度判断する）。 */
+  onPending: () => void = () => undefined,
 ): MeteredEngine {
   // この門が稼働を記録させて、まだ止めたと知らせていないサイズと、その稼働の名前。
   const held = new Map<string, string>();
@@ -62,13 +69,36 @@ export function meteredEngine(
     if (id === undefined) throw edgeError("INTERNAL_ERROR", "the warehouse has no object ID to count its instances");
     return usageKey(id, size, gate);
   };
-  const warn = (instance: string) => (e: unknown) => {
-    // 止めたことは変わらない。知らせられなければ、ウェアハウスが停止中になったときにカタログが稼働を閉じる。
-    console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance, error: String(e) }));
+  // 止めたのに知らせられなかった停止（サイズごと。名前が分からなければ undefined で、門とサイズで閉じる）。
+  const pending = new Map<string, string | undefined>();
+  const tell = async (size: string, k: string | undefined): Promise<void> => {
+    if (k !== undefined) await usage.instanceStop(k);
+    else await usage.gateInstanceStop(gate, size);
+  };
+  /** 止めた後の停止の知らせ。知らせられなければ覚えておき、門に知らせ直しを頼む（稼働を閉じ損ねない）。 */
+  const stopped = async (size: string, k: string | undefined): Promise<void> => {
+    try {
+      await tell(size, k);
+      pending.delete(size);
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: k ?? `${gate}/${size}`, error: String(e) }));
+      pending.set(size, k);
+      onPending();
+    }
   };
   return {
     forget: () => fresh.clear(),
+    holds: (size) => held.has(size),
+    async flush() {
+      for (const [size, k] of [...pending]) await stopped(size, k);
+      return pending.size === 0;
+    },
     async ensureRunning(size) {
+      // 前に止めたこのサイズの停止を知らせ終えてから起動する（知らせ直しで、新しい稼働を閉じない）。
+      if (pending.has(size)) {
+        await tell(size, pending.get(size));
+        pending.delete(size);
+      }
       const k = key(size);
       const old = held.get(size);
       if (!fresh.has(size) || old !== k) {
@@ -90,25 +120,29 @@ export function meteredEngine(
       try {
         await inner.ensureRunning(size);
       } catch (e) {
-        // 起動できなかった。稼働を閉じる（閉じられなければ、SUSPENDED になったときにカタログが閉じる）。
-        held.delete(size);
+        // 起動できなかった。止まったと確かめてから稼働を閉じる（Containerは、起動に失敗しても止め損ねて動き続けることが
+        // ある）。止められなければ稼働を残し（holds）、門が止め直す。
         fresh.delete(size);
-        await usage.instanceStop(k).catch(() => undefined);
+        try {
+          await inner.stop(size);
+        } catch (stopError) {
+          console.warn(JSON.stringify({ event: "failed_start_stop_failed", instance: k, error: String(stopError) }));
+          onPending();
+          throw e;
+        }
+        held.delete(size);
+        await stopped(size, k);
         throw e;
       }
     },
     async stop(size) {
       await inner.stop(size);
+      // どの名前で記録したか覚えていなければ（門が作り直された後。ウェアハウスが削除されていればオブジェクトIDも分からない）、
+      // 門とサイズで閉じる（門とサイズが同じ稼働は同じ実体）。
       const k = held.get(size);
       held.delete(size);
       fresh.delete(size);
-      if (k !== undefined) {
-        await usage.instanceStop(k).catch(warn(k));
-        return;
-      }
-      // どの名前で記録したか覚えていない（門が作り直された後。ウェアハウスが削除されていればオブジェクトIDも分からない）。
-      // 門とサイズが同じ稼働は同じ実体なので、それを閉じる。
-      await usage.gateInstanceStop(gate, size).catch(warn(`${gate}/${size}`));
+      await stopped(size, k);
     },
     async execute(size, request) {
       const response = await inner.execute(size, request);
