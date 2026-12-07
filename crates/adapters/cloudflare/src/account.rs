@@ -1184,6 +1184,7 @@ impl Account {
             ("unit", ColumnType::Text),
         ]);
         let running = u64::try_from(u.running().count()).unwrap_or(u64::MAX);
+        let pool = u64::try_from(u.pool_instances()).unwrap_or(u64::MAX);
         let today = u64::try_from(u.run_micros_today(now).max(0) / 1_000_000).unwrap_or(0);
         for (name, limit, used, unit) in [
             (
@@ -1210,7 +1211,12 @@ impl Account {
                 Some(u.quarantined_bytes()),
                 "bytes",
             ),
-            ("warm_pool", Some(u64::from(l.warm_pool)), None, "instances"),
+            (
+                "warm_pool",
+                Some(u64::from(l.warm_pool)),
+                Some(pool),
+                "instances",
+            ),
         ] {
             r.push(vec![
                 Value::from(name),

@@ -57,6 +57,7 @@ import type {
   WarehouseRequest,
 } from "../core/types";
 import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
+import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
   sync(after: number, limit: number): Promise<SyncPage>;
@@ -84,6 +85,13 @@ export interface EnginePort {
   execute(size: string, request: WarehouseRequest): Promise<Response>;
   /** 送った文（`request.query_id`）を中断する。文より先に着いても、後から着いた文を中断する。 */
   cancel(size: string, queryId: string): Promise<void>;
+  /**
+   * 待機プールの実体 `slot`（pool.ts）を、このサイズの実体にする。以後そのサイズの要求はその実体へ送り、止めたら元に
+   * 戻す。待機プールを使わない実体は持たない。
+   */
+  adopt?(size: string, slot: string): Promise<void>;
+  /** そのサイズのインスタンスが動いているか（門が作り直された後に、待機プールから引き取ってよいか確かめる）。 */
+  isRunning?(size: string): Promise<boolean>;
 }
 
 /** 使えるウェアハウスのサイズ（crates/core の WarehouseSize::available）。実体が分からないときに、すべて止める。 */
@@ -401,6 +409,8 @@ export class WarehouseGate {
     private readonly options: GateOptions = DEFAULT_GATE_OPTIONS,
     timer?: GateTimer,
     private readonly now: () => number = Date.now,
+    /** 待機プール（仕様書 §6.3。なければ使わない）。 */
+    pool?: PoolPort,
   ) {
     // 費用の上限の知らせも、ほかの問い合わせと同じ時間で打ち切る（答えない Account DO で起動・停止・文の応答を止めない）。
     const usage: UsagePort = {
@@ -416,6 +426,7 @@ export class WarehouseGate {
       () => this.currentId,
       (at) => this.noteRenew(at),
       () => this.retryAlarm(),
+      pool,
     );
     this.slots = new Slots(options.maxConcurrent);
     // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
@@ -958,7 +969,10 @@ export class WarehouseGate {
     let current = typeof this.instance === "string" ? this.size : undefined;
     const unknown = this.instance === undefined;
     try {
-      await this.engine.ensureRunning(want);
+      // 動いていないサイズを起動するなら、待機プールの実体を引き取る（仕様書 §6.3）。前のサイズ・残ったインスタンスとして
+      // 動いているサイズでは引き取らない。門が作り直された後（動いているかもしれない）は、実体に確かめてから引き取る。
+      const stopped = want !== current && !this.previous.has(want) && !this.orphans.has(want) && !this.engine.holds(want);
+      if (!(stopped && (await this.engine.fromPool(want, !unknown)))) await this.engine.ensureRunning(want);
     } catch (e) {
       if (!(e instanceof InstanceLimit)) throw e;
       if (current !== undefined && current !== want) {

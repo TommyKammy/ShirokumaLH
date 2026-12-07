@@ -7,7 +7,7 @@ import type { Env } from "./env";
 import { accountStub, gateStub, whereAmI } from "./placement";
 
 export { AccountDO } from "./account/do";
-export { WarehouseGateDO } from "./warehouse/do";
+export { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
 
 // isolateごとに1つ。状態を持たない呼び出し（classify）だけに使う。
 let edgeCore: CoreWasm | undefined;

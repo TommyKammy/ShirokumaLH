@@ -220,7 +220,10 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 - 実装済み（1A-03の4）: 費用の上限（仕様書 §6.4）と `SHOW LIMITS`。
   - 同時に動くインスタンスの数・1日の実行時間・保存量の上限を、デプロイの設定（`MAX_RUNNING_INSTANCES`・`DAILY_RUN_SECONDS`・`STORAGE_LIMIT_BYTES`）からアカウントに記録する。起動を断ったとき・保存量の上限で書き込みを止めたときは `RESOURCE_LIMIT_EXCEEDED`。Budget DO の同時稼働の上限で断られたときも同じ（これまでは `WAREHOUSE_SUSPENDED`）。
   - `SHOW LIMITS` は ACCOUNTADMIN だけ（ほかは `INSUFFICIENT_PRIVILEGES`）。列は `name`・`limit`・`used`・`unit`。
-  - 待機プール（`WARM_POOL_SIZE`）は設定と表示だけで、インスタンスを先に起動する仕組みは1A-03の4の後半で入れる。
+- 実装済み（1A-03の4の後半）: 待機プール（仕様書 §6.3・§6.4）。
+  - `WARM_POOL_SIZE`（既定0）個の `XSMALL` の実体を先に起動し、停止中のウェアハウスの起動で引き取る（引き取ったら補充する）。`SHOW LIMITS` の `warm_pool` の `used` は待機中の数。
+  - 待機中の実体も同時に動く数と1日の実行時間に数える。ほかの起動が同時に動く数の上限で断られたら、待機中の実体を止めて枠を空ける。
+  - 門が作り直された後は、実体が止まっていると確かめてから引き取る。Workersは待機プールの Durable Object（`WarmPoolDO`。デプロイでマイグレーション `v2` が当たる）、ネイティブ版は `ENGINE_COMMAND` を与えたときだけ。
 - 実装済み（1A-02の3）: `ALTER DATABASE` と `ALTER SCHEMA`。
   - `SET` は `COMMENT` と、その段階のパラメータ（`DATA_RETENTION_TIME_IN_DAYS` など。仕様書 §6.1）。`UNSET` は値を外して上の段階の値に戻す。値の誤りは何も変えずに拒否する。
   - データベースの `SET｜UNSET` は `MODIFY`（`OWNERSHIP` でもよい）、改名は `OWNERSHIP`。スキーマはどの変更にも `OWNERSHIP` が要る（仕様書 §9.5）。

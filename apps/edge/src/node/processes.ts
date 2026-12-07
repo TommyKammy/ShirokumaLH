@@ -57,12 +57,14 @@ export interface ProcessConfig {
   env: NodeJS.ProcessEnv;
   /** 待ち受けを始めるまで待つ時間（ミリ秒）。 */
   readyTimeoutMs?: number;
+  /** 待機プールのスロットのプロセス（adopt で引き取る。引き取ったらプールから外す）。 */
+  pool?: (slot: string) => EngineProcesses | undefined;
 }
 
 const READY_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 10_000;
 
-interface Running {
+export interface Running {
   child: ChildProcess;
   engine: HttpEngine;
   /** 待ち受けを始めた（失敗したら拒否）。 */
@@ -197,6 +199,39 @@ export class EngineProcesses implements EnginePort {
     // 動いていなければ、実行中の文はない。
     const r = this.running.get(size);
     if (r !== undefined) await r.engine.cancel(size, queryId);
+  }
+
+  /** そのサイズのプロセスが動いているか。 */
+  async isRunning(size: string): Promise<boolean> {
+    const r = this.running.get(size);
+    return r !== undefined && r.child.exitCode === null && r.child.signalCode === null;
+  }
+
+  /** 動いているそのサイズのプロセスを渡す（待機プールから門へ）。渡したプロセスは、ここでは止めない。 */
+  take(size: string): Running | undefined {
+    const r = this.running.get(size);
+    if (r === undefined || r.child.exitCode !== null || r.child.signalCode !== null) return undefined;
+    this.running.delete(size);
+    return r;
+  }
+
+  /**
+   * 待機プールのスロット `slot` のプロセスを、このウェアハウスのそのサイズのプロセスにする（仕様書 §6.3）。もう止まって
+   * いれば何もしない（次の ensureRunning で起動する）。
+   */
+  async adopt(size: string, slot: string): Promise<void> {
+    await this.serial(size, async () => {
+      const r = this.config.pool?.(slot)?.take(size);
+      if (r === undefined || this.running.has(size)) {
+        r?.child.kill("SIGTERM");
+        return;
+      }
+      this.running.set(size, r);
+      void r.exited.then(() => {
+        if (this.running.get(size) === r) this.running.delete(size);
+      });
+      console.error(JSON.stringify({ event: "engine_process_adopted", warehouse: this.warehouse, size, slot, pid: r.child.pid }));
+    });
   }
 
   /** すべてのプロセスに終了を送る（エッジの終了。待たない）。終了を送ったサイズを返す。 */
