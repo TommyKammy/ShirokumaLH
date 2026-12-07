@@ -242,6 +242,29 @@ describe("1日の実行時間", () => {
     await eventually(() => !engine.running);
   });
 
+  it("使い切って止め損ねた（SUSPENDING の）まま門が作り直されても、クエリで起動し直さずに止める", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+    const engine = h.engine("WH");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    engine.failStop = new Error("destroy failed");
+    await new Promise((r) => setTimeout(r, 1_100));
+    await h.gate("WH").alarm().catch(() => undefined);
+    const state = async () => {
+      const r = await h.ok(admin, "SHOW WAREHOUSES LIKE 'WH'");
+      const body = (await r.json()) as { columns: { name: string }[]; rows: unknown[][] };
+      return body.rows[0]?.[body.columns.findIndex((c) => c.name === "state")];
+    };
+    expect(await state()).toBe("SUSPENDING");
+    expect(engine.running).toBe(true);
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    engine.failStop = undefined;
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    await eventually(() => !engine.running);
+    expect(await state()).toBe("SUSPENDED");
+  });
+
   it("使い切った後に門が作り直され、alarmより先にクエリが来ても、確かめ直して実体を止める", async () => {
     const { h, admin } = await setup({ daily_run_seconds: 1 });
     await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");

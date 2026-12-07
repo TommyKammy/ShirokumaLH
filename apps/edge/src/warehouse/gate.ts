@@ -846,11 +846,17 @@ export class WarehouseGate {
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
       // 1日の実行時間を使い切って止めた後は、起動し直してよいか先に聞く（断られたら、止める途中のまま断る）。
-      if (this.exhausted) {
+      // 門が作り直された後（使い切ったことも実体も分からない）も、起動し直す前に聞く（止め損ねた実体が残る
+      // SUSPENDING のウェアハウスを、断られる起動で RESUMING にしない）。
+      if (this.exhausted || unknownGrant) {
         const g = await this.ask(() => this.account.instanceRenew());
         if (!g.granted) {
-          // 断る前に、止める途中の実体を止める（実行中の文があれば、終わってから finished が止める）。
-          if (info.state === "SUSPENDING") {
+          this.exhausted = true;
+          // 断る前に、止める途中の実体を止める（実行中の文があれば、終わってから finished が止める）。停止中でも、
+          // 門が作り直された後は残っているかもしれない実体を止める。
+          if (info.state === "SUSPENDED" && this.instance === undefined && this.statementsIdle()) {
+            await this.stopInstance();
+          } else if (info.state === "SUSPENDING") {
             if (this.statementsIdle()) {
               await this.stopInstance();
               await this.report(info.id, "drained");
