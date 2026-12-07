@@ -696,14 +696,18 @@ export class WarehouseGate {
     // 自動停止をしない判断で返るときは、待っている切り替えをそのまま残す（切り替えたわけではない）。
     const pending = this.switchWait !== undefined;
     if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
-      if (!this.statementsIdle() || info.auto_suspend === null) return pending;
-      const due = this.lastActivity + info.auto_suspend * this.secondMs;
-      // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
-      if (this.instance !== undefined && this.now() < due) {
-        this.scheduleAutoSuspend();
-        return pending;
+      let suspend = this.statementsIdle() && info.auto_suspend !== null;
+      if (suspend && info.auto_suspend !== null) {
+        const due = this.lastActivity + info.auto_suspend * this.secondMs;
+        // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
+        if (this.instance !== undefined && this.now() < due) {
+          this.scheduleAutoSuspend();
+          suspend = false;
+        }
       }
-      info = await this.report(info.id, "auto_suspend");
+      if (suspend) info = await this.report(info.id, "auto_suspend");
+      // RESIZING のままなら、切り替えの知らせ（失敗したもののやり直しを含む）を下の起動の判断で出す。
+      else if (info.state === "STARTED") return pending;
     }
     if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
       info = await this.report(info.id, "query_arrived");

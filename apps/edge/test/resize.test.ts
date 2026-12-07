@@ -244,6 +244,19 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect([r.state, r.size]).toEqual(["STARTED", "MEDIUM"]);
   });
 
+  it("切り替えの知らせに失敗したら、自動停止しないウェアハウスでも後で知らせ直す", async () => {
+    const { h, admin, engine } = await setup();
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = NULL");
+    h.link("WH").failEvent = "resize_";
+    expect((await h.sql(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL")).status).not.toBe(200);
+    expect((await row(h, admin, "WH")).state).toBe("RESIZING");
+    expect(engine.runningSizes.has("SMALL")).toBe(true);
+    h.link("WH").failEvent = undefined;
+    await h.gate("WH").alarm();
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size]).toEqual(["STARTED", "SMALL"]);
+  });
+
   it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
     const { h, admin, engine } = await setup();
     engine.execHold = new Promise(() => undefined);

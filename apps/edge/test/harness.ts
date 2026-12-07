@@ -194,7 +194,11 @@ export class AccountLink {
     return this.account().warehouse(name);
   }
 
+  /** 設定すると、この名前で始まる出来事の知らせだけを断る。 */
+  failEvent: string | undefined;
+
   async warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo> {
+    if (this.failEvent !== undefined && event.startsWith(this.failEvent)) throw new Error("connection refused");
     await Promise.resolve();
     if (this.down) throw new Error("connection refused");
     return this.account().warehouseEvent(id, event);
