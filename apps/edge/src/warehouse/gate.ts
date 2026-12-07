@@ -256,6 +256,14 @@ class Slots {
   }
 }
 
+/** キューで待てる時間の上限を超えた。 */
+function queueTimeout(): CoreFailure {
+  return edgeError(
+    "QUEUE_TIMEOUT",
+    "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.",
+  );
+}
+
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => {
@@ -376,15 +384,8 @@ export class WarehouseGate {
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
     if (!this.limitKnown) await this.loadLimit();
     run.queuedSince = this.now();
-    await this.slots.acquire({
-      timeoutMs: this.queuedTimeoutMs(session),
-      timeoutError: () =>
-        edgeError(
-          "QUEUE_TIMEOUT",
-          "The statement waited in the warehouse queue longer than STATEMENT_QUEUED_TIMEOUT_IN_SECONDS and was cancelled.",
-        ),
-      signal: run.abort.signal,
-    });
+    const queuedMs = this.queuedTimeoutMs(session);
+    await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
     let released = false;
     let size: string | undefined;
     const release = () => {
@@ -397,7 +398,11 @@ export class WarehouseGate {
     };
     try {
       try {
-        size = await this.ensureStarted(ticket);
+        // サイズの切り替えを待つ間も、キューで待てる時間の上限と中断を守る。
+        size = await this.ensureStarted(ticket, {
+          ...(queuedMs > 0 ? { deadline: run.queuedSince + queuedMs } : {}),
+          signal: run.abort.signal,
+        });
       } catch (e) {
         // このウェアハウスがもうない（改名・削除）。手元の写しが改名の前のものだと、セッションの新しい名前に送り直せ
         // ないので、照合した版で確かめてから拒否する。
@@ -485,11 +490,11 @@ export class WarehouseGate {
    * 止める前に流し切る（新しく着いたものとして扱わない）。文を送るインスタンスのサイズを返す。そのサイズは、awaitの前に
    * 使用中として数える（起動の確認を待つ間に切り替えが起きても、前のサイズを止めさせない）。呼んだ側は終わったら leave する。
    */
-  async ensureStarted(ticket?: number): Promise<string> {
+  async ensureStarted(ticket?: number, wait: { deadline?: number; signal?: AbortSignal } = {}): Promise<string> {
     for (;;) {
       // 費用の上限でサイズの切り替えを待っている間は、新しい文を前のサイズに送らない。
       if (this.switchWait !== undefined) {
-        await this.switchWait.promise;
+        await this.waitForSwitch(this.switchWait.promise, wait);
         continue;
       }
       const queuedBeforeSuspend = this.draining && ticket !== undefined && ticket <= this.drainBefore;
@@ -512,6 +517,36 @@ export class WarehouseGate {
         return started;
       }
       throw edgeError("WAREHOUSE_SUSPENDED", `Warehouse '${this.warehouse}' is not running.`);
+    }
+  }
+
+  /**
+   * サイズの切り替えを待つ。キューで待てる時間の上限（`deadline`）を過ぎたら QUEUE_TIMEOUT、中断されたらその理由で
+   * 失敗する。setTimeout の上限より遠い期限は、上限で起きて呼んだ側がもう一度待つ。
+   */
+  private async waitForSwitch(done: Promise<void>, wait: { deadline?: number; signal?: AbortSignal }): Promise<void> {
+    const { deadline, signal } = wait;
+    if (signal?.aborted === true) throw signal.reason;
+    if (deadline !== undefined && this.now() >= deadline) throw queueTimeout();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        done,
+        new Promise<void>((resolve, reject) => {
+          if (deadline !== undefined) {
+            const left = deadline - this.now();
+            timer = setTimeout(() => (this.now() >= deadline ? reject(queueTimeout()) : resolve()), Math.min(MAX_TIMEOUT_MS, left));
+          }
+          if (signal !== undefined) {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener("abort", onAbort);
+          }
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -690,7 +725,7 @@ export class WarehouseGate {
           // 新しいサイズを起動できない（費用の上限で許されないサイズなど）。カタログを元のサイズに戻し、判断し直して
           // 元のサイズで動かす。変更の文（reconcile）には失敗を返し、文の実行の途中なら元のサイズで続ける。
           console.warn(JSON.stringify({ event: "warehouse_resize_failed", warehouse: this.warehouse, size: want, error: String(e) }));
-          await this.report(info.id, "resize_failed");
+          await this.report(info.id, `resize_failed:${want}`);
           const waiting = await this.decide(cause === "reconcile" ? "switch" : cause);
           if (cause === "reconcile") throw e;
           return waiting;
@@ -699,7 +734,7 @@ export class WarehouseGate {
         if (info.state === "RESUMING") info = await this.report(info.id, "ready");
         else if (info.state === "RESIZING") {
           // 前のサイズのインスタンスが残っていれば、2つが同時に動き始めた（カタログがその時間を数える）。
-          info = await this.report(info.id, this.previous.size > 0 ? "resize_switched" : "resize_ready");
+          info = await this.report(info.id, `${this.previous.size > 0 ? "resize_switched" : "resize_ready"}:${want}`);
         }
         // 止まっていた実体が動き始めたら、自動停止はここから数える（停止の前の最後の文からではない）。
         if (this.instance !== info.id) this.lastActivity = this.now();

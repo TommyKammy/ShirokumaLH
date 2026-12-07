@@ -1026,7 +1026,7 @@ fn resize_reports_the_target_size_and_the_overlap() {
         (&info["state"], &info["size"], &info["target_size"]),
         (&json!("RESIZING"), &json!("XSMALL"), &json!("SMALL"))
     );
-    p.apply(event("resize_switched", 1_000)).unwrap();
+    p.apply(event("resize_switched:SMALL", 1_000)).unwrap();
     p.apply(event("previous_stopped", 3_500)).unwrap();
     let show = |p: &mut Primary| {
         let r = p.sql("admin", "SHOW WAREHOUSES LIKE 'WH'").unwrap();

@@ -70,11 +70,12 @@ export type WarehouseReport =
   | "ready"
   | "auto_suspend"
   | "drained"
-  | "resize_ready"
-  | "resize_switched"
   | "previous_stopped"
-  | "resize_failed"
-  | "start_failed";
+  | "start_failed"
+  // サイズの出来事は、実体が起動したサイズを付ける（古い知らせで新しい変更を消さない。crates/core の warehouse.rs）。
+  | `resize_ready:${string}`
+  | `resize_switched:${string}`
+  | `resize_failed:${string}`;
 
 export type WarehouseStateName = "SUSPENDED" | "RESUMING" | "STARTED" | "SUSPENDING" | "RESIZING";
 

@@ -139,14 +139,17 @@ pub enum WarehouseEvent {
     /// `ALTER WAREHOUSE ... SET WAREHOUSE_SIZE`。
     Resize(WarehouseSize),
     /// 新しいサイズのインスタンスの準備ができた（前のサイズのインスタンスは止めてある）。
-    ResizeReady,
+    ///
+    /// サイズの出来事は、実体が起動したサイズを持つ（`resize_ready:SMALL`）。今の変更先と違えば、その後に別のサイズへの
+    /// 変更が来たので何もしない（古い知らせで新しい変更を消さない）。`None` はサイズを持たない古い記録で、今の変更先に当てる。
+    ResizeReady(Option<WarehouseSize>),
     /// 新しいサイズのインスタンスの準備ができ、新しいクエリをそちらへ送り始めた。前のサイズのインスタンスは、実行中の
     /// クエリが終わるまで動き続ける（2つのインスタンスが同時に動く。仕様書 §6.2）。
-    ResizeSwitched,
+    ResizeSwitched(Option<WarehouseSize>),
     /// 前のサイズのインスタンスがすべて止まった（同時に動く時間の終わり）。
     PreviousStopped,
     /// 新しいサイズのインスタンスを起動できなかった（費用の上限で許されないサイズなど）。元のサイズのまま動く。
-    ResizeFailed,
+    ResizeFailed(Option<WarehouseSize>),
     /// インスタンスを起動できなかった（費用の上限、Containerの失敗など）。
     StartFailed,
 }
@@ -154,15 +157,24 @@ pub enum WarehouseEvent {
 impl WarehouseEvent {
     /// 実体（ウェアハウスのDO）が知らせる出来事の名前（記録の `event`）。文の出来事（`Resume` など）は `None`。
     pub fn from_report(name: &str) -> Option<WarehouseEvent> {
+        if let Some((event, size)) = name.split_once(':') {
+            let size = Some(WarehouseSize::from_name(size)?);
+            return Some(match event {
+                "resize_ready" => WarehouseEvent::ResizeReady(size),
+                "resize_switched" => WarehouseEvent::ResizeSwitched(size),
+                "resize_failed" => WarehouseEvent::ResizeFailed(size),
+                _ => return None,
+            });
+        }
         Some(match name {
             "query_arrived" => WarehouseEvent::QueryArrived,
             "ready" => WarehouseEvent::Ready,
             "auto_suspend" => WarehouseEvent::AutoSuspend,
             "drained" => WarehouseEvent::Drained,
-            "resize_ready" => WarehouseEvent::ResizeReady,
-            "resize_switched" => WarehouseEvent::ResizeSwitched,
+            "resize_ready" => WarehouseEvent::ResizeReady(None),
+            "resize_switched" => WarehouseEvent::ResizeSwitched(None),
             "previous_stopped" => WarehouseEvent::PreviousStopped,
-            "resize_failed" => WarehouseEvent::ResizeFailed,
+            "resize_failed" => WarehouseEvent::ResizeFailed(None),
             "start_failed" => WarehouseEvent::StartFailed,
             _ => return None,
         })
@@ -244,9 +256,9 @@ impl Warehouse {
         use WarehouseEvent as E;
         let before = self.clone();
         match event {
-            E::ResizeSwitched => {
-                if self.state == WarehouseState::Resizing {
-                    self.apply(E::ResizeReady)?;
+            E::ResizeSwitched(size) => {
+                if self.state == WarehouseState::Resizing && self.targets(size) {
+                    self.apply(E::ResizeReady(size))?;
                     // 続けてサイズを変えたときは、最初に重なり始めた時刻から数える。
                     self.overlap_since.get_or_insert(now);
                 }
@@ -261,6 +273,11 @@ impl Warehouse {
             }
         }
         Ok(*self != before)
+    }
+
+    /// 実体が知らせたサイズが、今の変更先か（`None` はサイズを持たない古い記録）。
+    fn targets(&self, size: Option<WarehouseSize>) -> bool {
+        size.is_none() || size == self.target_size
     }
 
     fn end_overlap(&mut self, now: Timestamp) {
@@ -323,13 +340,13 @@ impl Warehouse {
                 }
             }
 
-            (S::Resizing, E::ResizeReady) => {
+            (S::Resizing, E::ResizeReady(size)) if self.targets(size) => {
                 if let Some(size) = self.target_size.take() {
                     self.size = size;
                 }
                 self.state = S::Started;
             }
-            (S::Resizing, E::ResizeFailed) => {
+            (S::Resizing, E::ResizeFailed(size)) if self.targets(size) => {
                 self.target_size = None;
                 self.state = S::Started;
             }
@@ -378,10 +395,10 @@ impl Warehouse {
             (
                 _,
                 E::Ready
-                | E::ResizeReady
-                | E::ResizeSwitched
+                | E::ResizeReady(_)
+                | E::ResizeSwitched(_)
                 | E::PreviousStopped
-                | E::ResizeFailed
+                | E::ResizeFailed(_)
                 | E::Drained
                 | E::StartFailed,
             ) => {}

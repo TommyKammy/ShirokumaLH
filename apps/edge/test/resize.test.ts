@@ -203,6 +203,47 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     expect(engine.running).toBe(false);
   });
 
+  it("切り替えを待つ文も、キューの上限で QUEUE_TIMEOUT になり、ABORT ALL QUERIES で中断する", async () => {
+    const { h, admin, engine } = await setup();
+    engine.maxInstances = 1;
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const old = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    const other = await h.open("ADMIN");
+    await h.ok(other, "USE ROLE ACCOUNTADMIN");
+    await h.ok(other, "USE WAREHOUSE wh");
+    await h.ok(other, "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 1");
+    expect(await errorCode(await h.sql(other, SELECT))).toBe("QUEUE_TIMEOUT");
+    const waiting = h.sql(admin, SELECT);
+    await new Promise((r) => setTimeout(r, 20));
+    await h.ok(other, "ALTER WAREHOUSE wh ABORT ALL QUERIES");
+    expect(await errorCode(await waiting)).toBe("QUERY_CANCELLED");
+    expect(await errorCode(await old)).toBe("QUERY_CANCELLED");
+    hold.resolve();
+    expect(engine.received.length).toBe(1);
+  });
+
+  it("前の変更の起動に失敗しても、その後の別のサイズへの変更は消えない", async () => {
+    const { h, admin, engine } = await setup();
+    const start = deferred();
+    engine.startHold = start.promise;
+    engine.unavailable.add("SMALL");
+    // SMALL の起動の失敗が分かる前に、MEDIUM への変更を出す。
+    const toSmall = h.sql(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+    await eventually(() => engine.startedSizes.includes("SMALL"));
+    const toMedium = h.sql(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = MEDIUM");
+    await new Promise((r) => setTimeout(r, 20));
+    engine.startHold = undefined;
+    start.resolve();
+    expect(await errorCode(await toSmall)).toBe("WAREHOUSE_SIZE_NOT_AVAILABLE");
+    expect((await toMedium).status).toBe(200);
+    expect(engine.runningSizes.has("MEDIUM")).toBe(true);
+    const r = await row(h, admin, "WH");
+    expect([r.state, r.size]).toEqual(["STARTED", "MEDIUM"]);
+  });
+
   it("ABORT ALL QUERIES は、前のサイズで実行中の文もそのインスタンスで中断する", async () => {
     const { h, admin, engine } = await setup();
     engine.execHold = new Promise(() => undefined);

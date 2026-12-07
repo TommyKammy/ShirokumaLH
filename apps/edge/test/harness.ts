@@ -103,7 +103,6 @@ export class FakeEngine implements EnginePort {
   async ensureRunning(size = "XSMALL"): Promise<void> {
     this.ensures++;
     if (this.failStart !== undefined) throw this.failStart;
-    if (this.unavailable.has(size)) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
     if (this.runningSizes.has(size)) {
       await this.checkHold;
       return;
@@ -114,6 +113,8 @@ export class FakeEngine implements EnginePort {
       this.startedSizes.push(size);
     }
     await this.startHold;
+    // 費用の上限の判断は起動の要求の後で分かる（Budget DO の応答）。
+    if (this.unavailable.has(size)) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
     this.runningSizes.add(size);
   }
 
