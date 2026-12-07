@@ -44,6 +44,7 @@
 | ウェアハウスの門のDOとエンジンのDOは、ウェアハウスの名前で引いている（`idFromName`）。`ALTER WAREHOUSE ... RENAME TO` の後は、新しいDOに切り替わり、古いContainerは自動停止まで残る。オブジェクトIDで引くように変える | 1A-02の2 | 1A-03 |
 | `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL`。既存の行にNULLがないことの検査にウェアハウスが要る | 1A-02の4b | 1A-04 |
 | 列の変更をIcebergにコミットした後で公開できなかったとき（認可や版が変わった）、Iceberg側の変更は残る。公開済みのschema IDで読むので見えないが、そのテーブルの次の列の変更は `CATALOG_VERSION_CHANGED` になる。操作の台帳で照合して、公開するか戻す | 1A-02の4b | 1A-04 |
+| 仕様書 §4.3の規則のうち、CLONEに関わるもの（8の複製先の将来の付与、14の子を含む複製の読み取りとCLONEで継承した割り当ての解除）と、Time Travelでのマッピングテーブルの時点（13）の契約テスト。文がまだない | 1A-02の6 | 1B-01・1B-03 |
 | `/v1/sql` の `operation_id` は、1A-01の5では制御プレーンの書き込みだけ。ウェアハウスの書き込みと `CREATE TABLE` の操作ID（`SHOW OPERATIONS` に子要求のある操作を出す）は `FEATURE_NOT_SUPPORTED` を返している | 1A-01の5 | 1A-04 |
 
 段階0の本番の確認では、エッジが作る namespace（`d_<ID>`）を `--since` で選べず、`catalog-cleanup.py --namespace` で消した（[本番の手順書](../ops/production-09-contracts.md)）。1A-11の本番の確認でも、実行の前後の一覧の差で後片付けをする。

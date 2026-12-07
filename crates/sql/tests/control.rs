@@ -2597,3 +2597,318 @@ fn show_starts_with_and_limit() {
         assert_eq!(fx.err(stmt), code, "{stmt}");
     }
 }
+
+/// `SHOW`・`DESCRIBE` の結果の列（1A-02の6）: Snowflakeの列の一部を、Snowflakeと同じ順で返し、Snowflakeにない独自の列は
+/// 末尾にだけ置く。`snowflake` はSnowflakeの文書の出力の列（主要な列だけを返すので、全部はそろわない）。
+#[test]
+fn show_and_describe_columns_follow_snowflake() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "ALTER USER admin SET DEFAULT_NAMESPACE = sales.raw;
+         CREATE VIEW v AS SELECT id FROM orders;
+         CREATE MASKING POLICY m AS (v VARCHAR) RETURNS VARCHAR -> v;
+         CREATE ROW ACCESS POLICY g AS (v VARCHAR) RETURNS BOOLEAN -> TRUE;
+         GRANT SELECT ON TABLE orders TO ROLE analyst;
+         GRANT SELECT ON FUTURE TABLES IN SCHEMA sales.raw TO ROLE analyst",
+    );
+    let grants_privileges = [
+        "created_on",
+        "privilege",
+        "granted_on",
+        "name",
+        "granted_to",
+        "grantee_name",
+        "grant_option",
+        "granted_by_role_type",
+        "granted_by",
+    ];
+    let grants_of_roles = [
+        "created_on",
+        "role",
+        "granted_to",
+        "grantee_name",
+        "granted_by",
+        "expires_on",
+    ];
+    let future = [
+        "created_on",
+        "privilege",
+        "grant_on",
+        "name",
+        "grant_to",
+        "grantee_name",
+        "grant_option",
+    ];
+    let policies = [
+        "created_on",
+        "name",
+        "database_name",
+        "schema_name",
+        "kind",
+        "owner",
+        "comment",
+        "options",
+        "owner_role_type",
+    ];
+    let describe_columns = [
+        "name",
+        "type",
+        "kind",
+        "null?",
+        "default",
+        "primary key",
+        "unique key",
+        "check",
+        "expression",
+        "comment",
+        "policy name",
+        "privacy domain",
+        "schema_evolution_record",
+    ];
+    let cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "SHOW WAREHOUSES",
+            vec![
+                "name",
+                "state",
+                "type",
+                "size",
+                "min_cluster_count",
+                "max_cluster_count",
+                "started_clusters",
+                "running",
+                "queued",
+                "is_default",
+                "is_current",
+                "auto_suspend",
+                "auto_resume",
+                "available",
+                "provisioning",
+                "quiescing",
+                "other",
+                "created_on",
+                "resumed_on",
+                "updated_on",
+                "owner",
+                "comment",
+            ],
+            vec!["max_concurrency_level"],
+        ),
+        (
+            "SHOW DATABASES",
+            vec![
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "origin",
+                "owner",
+                "comment",
+                "options",
+                "retention_time",
+                "kind",
+                "owner_role_type",
+            ],
+            vec![],
+        ),
+        (
+            "SHOW SCHEMAS",
+            vec![
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "database_name",
+                "owner",
+                "comment",
+                "options",
+                "retention_time",
+                "owner_role_type",
+            ],
+            vec![],
+        ),
+        (
+            "SHOW TABLES",
+            vec![
+                "created_on",
+                "name",
+                "database_name",
+                "schema_name",
+                "kind",
+                "comment",
+                "cluster_by",
+                "rows",
+                "bytes",
+                "owner",
+                "retention_time",
+            ],
+            vec![],
+        ),
+        (
+            "SHOW VIEWS",
+            vec![
+                "created_on",
+                "name",
+                "reserved",
+                "kind",
+                "database_name",
+                "schema_name",
+                "owner",
+                "comment",
+                "text",
+                "is_secure",
+                "is_materialized",
+                "owner_role_type",
+            ],
+            vec![],
+        ),
+        ("SHOW MASKING POLICIES", policies.to_vec(), vec![]),
+        ("SHOW ROW ACCESS POLICIES", policies.to_vec(), vec![]),
+        (
+            "SHOW COLUMNS IN TABLE orders",
+            vec![
+                "table_name",
+                "schema_name",
+                "column_name",
+                "data_type",
+                "null?",
+                "default",
+                "kind",
+                "expression",
+                "comment",
+                "database_name",
+                "autoincrement",
+            ],
+            vec![],
+        ),
+        (
+            "SHOW ROLES",
+            vec![
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "is_inherited",
+                "assigned_to_users",
+                "granted_to_roles",
+                "granted_roles",
+                "owner",
+                "comment",
+            ],
+            vec!["in_sysadmin_hierarchy"],
+        ),
+        (
+            "SHOW USERS",
+            vec![
+                "name",
+                "created_on",
+                "login_name",
+                "display_name",
+                "first_name",
+                "last_name",
+                "email",
+                "mins_to_unlock",
+                "days_to_expiry",
+                "comment",
+                "disabled",
+                "must_change_password",
+                "snowflake_lock",
+                "default_warehouse",
+                "default_namespace",
+                "default_role",
+                "default_secondary_roles",
+                "ext_authn_duo",
+                "ext_authn_uid",
+                "mins_to_bypass_mfa",
+                "owner",
+            ],
+            vec![],
+        ),
+        (
+            "SHOW GRANTS ON TABLE orders",
+            grants_privileges.to_vec(),
+            vec![],
+        ),
+        (
+            "SHOW GRANTS TO ROLE analyst",
+            grants_privileges.to_vec(),
+            vec![],
+        ),
+        ("SHOW GRANTS", grants_of_roles.to_vec(), vec![]),
+        (
+            "SHOW GRANTS TO USER admin",
+            grants_of_roles.to_vec(),
+            vec![],
+        ),
+        (
+            "SHOW GRANTS OF ROLE analyst",
+            grants_of_roles.to_vec(),
+            vec![],
+        ),
+        (
+            "SHOW FUTURE GRANTS IN SCHEMA sales.raw",
+            future.to_vec(),
+            vec![],
+        ),
+        (
+            "SHOW FUTURE GRANTS TO ROLE analyst",
+            future.to_vec(),
+            vec![],
+        ),
+        (
+            "SHOW PARAMETERS",
+            vec!["key", "value", "default", "level", "description", "type"],
+            vec![],
+        ),
+        ("DESCRIBE TABLE orders", describe_columns.to_vec(), vec![]),
+        ("DESCRIBE VIEW v", describe_columns.to_vec(), vec![]),
+        (
+            "DESCRIBE MASKING POLICY m",
+            vec!["name", "signature", "return_type", "body"],
+            vec![],
+        ),
+        (
+            "DESCRIBE USER admin",
+            vec!["property", "value", "default", "description"],
+            vec![],
+        ),
+        (
+            "DESCRIBE WAREHOUSE wh",
+            vec!["created_on", "name", "kind"],
+            vec!["owner", "comment"],
+        ),
+        (
+            "DESCRIBE DATABASE sales",
+            vec!["created_on", "name", "kind"],
+            vec!["owner", "comment"],
+        ),
+    ];
+    for (sql, snowflake, extra) in cases {
+        let r = fx.rows(sql);
+        let names: Vec<&str> = r.columns.iter().map(|c| c.name.as_str()).collect();
+        let (ours, rest) = names.split_at(names.len() - extra.len());
+        assert_eq!(rest, extra.as_slice(), "{sql}: columns of our own go last");
+        let mut at = 0;
+        for n in ours {
+            let i = snowflake[at..]
+                .iter()
+                .position(|s| s == n)
+                .unwrap_or_else(|| {
+                    panic!("{sql}: {n} is not a Snowflake column after {at}: {names:?}")
+                });
+            at += i + 1;
+        }
+    }
+    // 既定の名前空間は is_default に出る。
+    let d = fx.rows("SHOW DATABASES");
+    assert_eq!(texts(&d, "is_default"), ["Y"]);
+    let s = fx.rows("SHOW SCHEMAS IN DATABASE sales");
+    let raw = texts(&s, "name").iter().position(|n| n == "RAW").unwrap();
+    assert_eq!(texts(&s, "is_default")[raw], "Y");
+    // ロールの付与は、ロールの名前を role の列に出す。
+    assert_eq!(
+        texts(&fx.rows("SHOW GRANTS OF ROLE analyst"), "role"),
+        ["ANALYST"]
+    );
+}

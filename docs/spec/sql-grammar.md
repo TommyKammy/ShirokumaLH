@@ -222,6 +222,21 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - `SHOW POLICY REFERENCES FOR POLICY <名前>`（仕様書 §7.2、§9.10）。列は `policy_name`・`policy_kind`・`ref_entity_id`（32桁の16進数）・`ref_entity_name`・`ref_entity_domain`・`ref_column_name`（マスクする列。行アクセスでは空）・`ref_arg_column_names`（`USING` の残りの列か、行アクセスの引数の列。`, ` 区切り）・`reason`（`ASSIGNED`・`INHERITED_BY_CLONE`）・`releasable_after`（対象が削除済みなら保持期限）。ポリシーの `OWNERSHIP` が要る。見えない対象はIDと理由と時期だけを返す（名前・種類・列は空）。名前が同じマスキングポリシーと行アクセスポリシーがあれば、両方の依存を返す。
   - `SHOW <種類の複数形> [ LIKE '<型紙>' ] [ IN ... ] [ STARTS WITH '<文字列>' ] [ LIMIT <整数> [ FROM '<文字列>' ] ]`（`SHOW COLUMNS` を除く）。どれも `name` の列に当てる。`STARTS WITH` は大文字小文字を区別する先頭の一致。`FROM` は名前が辞書順でその文字列より後ろの行だけを返す。`LIMIT` は1〜10000（範囲外は `INVALID_PARAMETER_VALUE`）。行の順は変えない（Snowflakeと同じく、`IN ACCOUNT` などでは名前の順にならないので、ページ送りは1つのスキーマの中で使う）。
 
+- 実装済み（1A-02の6）: `SHOW`・`DESCRIBE` の結果の列をSnowflakeにそろえた。仕様書 §4.3の規則ごとの契約テスト（`tests/contracts/edge.test.ts` の「仕様書 §4.3 の判定の規則」）を両ターゲットで流す。
+  - **結果の列の決まり**: Snowflakeの出力の列のうち主要なものを、Snowflakeと同じ順で返す（全部はそろえないので、列は名前で読む）。Snowflakeにない独自の列は末尾にだけ置く。`crates/sql/tests/control.rs` の `show_and_describe_columns_follow_snowflake` で確かめる。
+  - `SHOW DATABASES`: `created_on`・`name`・`is_default`・`is_current`・`owner`・`comment`・`options`・`retention_time`・`kind`（`STANDARD`）。`is_default` は利用者の `DEFAULT_NAMESPACE` のデータベース。
+  - `SHOW SCHEMAS`: `created_on`・`name`・`is_default`・`is_current`・`database_name`・`owner`・`comment`・`options`・`retention_time`。
+  - `SHOW WAREHOUSES`: `name`・`state`・`type`・`size`・`is_current`・`auto_suspend`・`auto_resume`・`created_on`・`owner`・`comment`、独自の列 `max_concurrency_level`。
+  - `SHOW TABLES`: `created_on`・`name`・`database_name`・`schema_name`・`kind`・`comment`・`owner`・`retention_time`。
+  - `SHOW VIEWS`: `created_on`・`name`・`kind`・`database_name`・`schema_name`・`owner`・`comment`・`text`・`is_secure`・`is_materialized`（常に偽）。
+  - `SHOW MASKING POLICIES`・`SHOW ROW ACCESS POLICIES`: `created_on`・`name`・`database_name`・`schema_name`・`kind`・`owner`・`comment`・`options`。
+  - `SHOW COLUMNS`: `table_name`・`schema_name`・`column_name`・`data_type`・`null?`・`default`・`kind`・`expression`・`comment`・`database_name`。
+  - `SHOW ROLES`: Snowflakeの10列と、独自の列 `in_sysadmin_hierarchy`。
+  - `SHOW GRANTS ON ...`: `created_on`・`privilege`・`granted_on`・`name`・`granted_to`・`grantee_name`・`grant_option`・`granted_by_role_type`・`granted_by`。`SHOW GRANTS TO ROLE` は `granted_by_role_type` を除いた同じ列。所有権の行の `granted_by` は空。
+  - `SHOW GRANTS`・`SHOW GRANTS TO USER`・`SHOW GRANTS OF ROLE`（ロールの付与）: `created_on`・`role`・`granted_to`・`grantee_name`・`granted_by`。
+  - `DESCRIBE TABLE`・`DESCRIBE VIEW`: `name`・`type`・`kind`・`null?`・`default`・`primary key`・`unique key`・`check`・`expression`・`comment`・`policy name`・`privacy domain`（Snowflakeと同じ位置。`check`・`expression`・`privacy domain` は段階1Aでは空）。
+  - `DESCRIBE` のデータベース・スキーマ・ウェアハウス: `created_on`・`name`・`kind`、独自の列 `owner`・`comment`。
+
 ## 段階1B
 
 ```text
