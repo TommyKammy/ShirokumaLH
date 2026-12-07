@@ -185,7 +185,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           },
           timeoutTimer(() => void pool?.tick().catch((e: unknown) => console.warn(JSON.stringify({ event: "warm_pool_tick_failed", error: String(e) })))),
           Date.now,
-          { ...DEFAULT_POOL_OPTIONS, ...config.pool },
+          // プロセスには連続稼働の上限がないので、待機できる時間で入れ替えない。
+          { ...DEFAULT_POOL_OPTIONS, maxReadyMs: Number.POSITIVE_INFINITY, ...config.pool },
         );
   if (pool !== undefined) {
     // 前のプロセスの待機中の実体は、このプロセスの子ではないので動いていない（エッジとともに終わった）。その稼働を閉じる。

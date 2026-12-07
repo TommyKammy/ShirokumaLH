@@ -197,8 +197,10 @@ function poolFixture(target: number, options: { now?: () => number } = {}) {
       }
       records.delete(instance);
     },
+    renewFails: false,
     async instanceRenew(): Promise<InstanceGrant> {
       calls.push("renew");
+      if (this.renewFails) throw new Error("timed out");
       return this.exhausted
         ? { granted: false, limit: "daily_run_time", message: "used up" }
         : { granted: true, renew_at: this.renewAt };
@@ -207,13 +209,17 @@ function poolFixture(target: number, options: { now?: () => number } = {}) {
   const engine = {
     failStart: false,
     failStop: false,
+    startHold: undefined as Promise<void> | undefined,
+    stopHold: undefined as Promise<void> | undefined,
     async start(slot: string) {
       if (this.failStart) throw new Error("start failed");
+      await this.startHold;
       running.add(slot);
     },
     async stop(slot: string) {
       if (this.failStop) throw new Error("stop failed");
       running.delete(slot);
+      await this.stopHold;
     },
     async alive(slot: string) {
       return running.has(slot);
@@ -241,7 +247,7 @@ function poolFixture(target: number, options: { now?: () => number } = {}) {
         },
       },
       options.now ?? Date.now,
-      { keepAliveMs: 30_000, claimGraceMs: 120_000, yieldHoldMs: 60_000, retryMs: 30_000 },
+      { keepAliveMs: 30_000, claimGraceMs: 120_000, yieldHoldMs: 60_000, retryMs: 30_000, maxReadyMs: 600_000 },
     );
   return { pool: make(), make, running, records, calls, usage, engine, timer, state: () => saved };
 }
@@ -360,6 +366,63 @@ describe("待機プールの判断", () => {
     expect([...f.running]).toEqual(["pool-2"]);
     hold.resolve();
     await first;
+  });
+
+  it("確かめ直しに失敗したら、やり直しの間隔を置く（過ぎた時刻ですぐに呼び直さない）", async () => {
+    let now = 1_000;
+    const f = poolFixture(1, { now: () => now });
+    f.usage.renewAt = now + 1_000;
+    await f.pool.tick();
+    f.usage.renewFails = true;
+    now += 1_000;
+    await f.pool.tick();
+    expect(f.timer.at).toBe(now + 30_000);
+  });
+
+  it("待機できる時間を過ぎたスロットは引き取らせず、止めて入れ替える", async () => {
+    let now = 1_000;
+    const f = poolFixture(1, { now: () => now });
+    await f.pool.tick();
+    now += 600_000;
+    expect(await f.pool.claim("XSMALL")).toBeNull();
+    await f.pool.tick();
+    expect(f.records.has(poolKey("pool-1"))).toBe(false);
+    expect([...f.running]).toEqual(["pool-2"]);
+    expect(await f.pool.claim("XSMALL")).toEqual({ name: "pool-2", key: poolKey("pool-2") });
+  });
+
+  it("起動を待つ間に枠を空けたら、その枠で補充しない", async () => {
+    const now = 1_000;
+    const f = poolFixture(2, { now: () => now });
+    f.usage.max = 2;
+    const hold = deferred();
+    const start = f.engine.start.bind(f.engine);
+    f.engine.start = async (slot) => {
+      if (slot === "pool-2") await hold.promise;
+      return start(slot);
+    };
+    const filling = f.pool.tick();
+    await eventually(() => f.state()?.starting.includes("pool-2") === true && f.records.size === 2);
+    expect(await f.pool.yield()).toBe(true);
+    hold.resolve();
+    await filling;
+    expect(f.calls.filter((c) => c.startsWith("start "))).toEqual([`start ${poolKey("pool-1")}`, `start ${poolKey("pool-2")}`]);
+    expect(f.records.size).toBe(1);
+  });
+
+  it("枠を空ける途中で作り直されても、止め直して稼働を閉じる", async () => {
+    const f = poolFixture(1);
+    await f.pool.tick();
+    // 止めた後、稼働を閉じる前に作り直された。
+    f.engine.stopHold = new Promise(() => {});
+    void f.pool.yield();
+    await eventually(() => !f.running.has("pool-1"));
+    expect(f.state()?.dying).toEqual(["pool-1"]);
+    f.engine.stopHold = undefined;
+    f.usage.max = 1;
+    const again = f.make();
+    await again.tick();
+    expect(f.records.has(poolKey("pool-1"))).toBe(false);
   });
 
   it("WARM_POOL_SIZE を減らしたら、多い分を止める", async () => {
