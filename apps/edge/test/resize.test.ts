@@ -274,6 +274,8 @@ describe("サイズの変更（仕様書 §6.2）", () => {
     await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
     await new Promise((r) => setTimeout(r, 20));
     expect(engine.runningSizes.has("XSMALL")).toBe(true);
+    // 本文を送っている間は、門を捨ててよい状態にしない（ネイティブ版の門の上限）。
+    expect(h.gate("WH").isIdle()).toBe(false);
     body.resolve();
     expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
     await eventually(() => !engine.runningSizes.has("XSMALL"));

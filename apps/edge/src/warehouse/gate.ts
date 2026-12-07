@@ -1113,6 +1113,8 @@ export class WarehouseGate {
       !this.draining &&
       this.previous.size === 0 &&
       this.orphans.size === 0 &&
+      // 応答の本文を送っている文も、そのインスタンスを使っている（捨てた門の後の門が止めてしまわないように）。
+      this.inflight.size === 0 &&
       !this.overlapUnreported &&
       this.switchWait === undefined
     );
