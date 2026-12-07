@@ -261,6 +261,26 @@ describe("保存量", () => {
     expect((await h.sql(admin, "SELECT x FROM sales.raw.t")).status).toBe(200);
   });
 
+  it("同時に終わった書き込みの保存量を二度足さない", async () => {
+    const { h, admin } = await setup({});
+    await h.ok(admin, "CREATE DATABASE sales");
+    await h.ok(admin, "CREATE SCHEMA sales.raw");
+    await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+    h.engine("WH").addedBytes = 10;
+    const hold = deferred();
+    h.link("WH").storageHold = hold.promise;
+    const writes = [
+      h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)"),
+      h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)"),
+    ];
+    await eventually(() => h.engine("WH").received.length >= 3);
+    await new Promise((r) => setTimeout(r, 10));
+    hold.resolve();
+    expect(await Promise.all(writes.map((w) => drain(w)))).toEqual([200, 200]);
+    expect((await limitsRows(h, admin)).storage).toEqual([null, 20]);
+  });
+
   it("足せなかった保存量は覚えておき、alarmで足し直す", async () => {
     const { h, admin } = await setup({ storage_bytes: 100 });
     await h.ok(admin, "CREATE DATABASE sales");

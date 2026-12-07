@@ -74,12 +74,15 @@ export function meteredEngine(
   // 足せなかった保存量（バイト）。答えが届かずに足されていた場合は多めに数える側に倒す。
   let owed = 0;
   const reportStorage = async (): Promise<void> => {
+    // 知らせる分を先に取り分ける（同時に終わった書き込みや alarm の知らせ直しが、同じバイト数を二度足さない）。
+    // 知らせられなければ戻す。
     const bytes = owed;
     if (bytes === 0) return;
+    owed -= bytes;
     try {
       await usage.storageAdded(bytes);
-      owed -= bytes;
     } catch (e) {
+      owed += bytes;
       console.warn(JSON.stringify({ event: "storage_report_failed", bytes, error: String(e) }));
       onPending();
     }

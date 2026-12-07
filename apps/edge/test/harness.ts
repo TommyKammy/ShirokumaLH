@@ -286,8 +286,12 @@ export class AccountLink {
     return this.account().instanceRenew();
   }
 
+  /** 設定すると、保存量の知らせを、これが解決するまで待たせる（知らせが重なる状況を作る）。 */
+  storageHold: Promise<void> | undefined;
+
   async storageAdded(bytes: number): Promise<void> {
     await Promise.resolve();
+    await this.storageHold;
     if (this.down) throw new Error("connection refused");
     if (this.usageHang) return new Promise<void>(() => {});
     this.usageCalls.push(`storage ${bytes}`);
