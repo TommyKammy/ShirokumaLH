@@ -218,6 +218,29 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
     expect(await state(h, admin, "COLD")).toBe("STARTED");
   });
 
+  it("削除の前に始まった処理は、終わってから実体を止める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const hold = deferred();
+    const physical = h.gate("WH").use(() => hold.promise);
+    await new Promise((r) => setTimeout(r, 5));
+    await h.ok(admin, "DROP WAREHOUSE wh");
+    expect(h.engine("WH").running).toBe(true);
+    hold.resolve();
+    await physical;
+    await eventually(() => !h.engine("WH").running);
+  });
+
+  it("自動停止の判断に一度失敗しても、もう一度判断して止める", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
+    h.link("WH").warehouseFailures = 1;
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(h.link("WH").warehouseFailures).toBe(0);
+    expect(h.engine("WH").running).toBe(false);
+  });
+
   it("起動・停止には OPERATE が要る", async () => {
     const { h, admin } = await setup();
     await h.all(

@@ -68,6 +68,9 @@ export function autoSuspendUnitMs(value: string | undefined): number | undefined
   return Number.isFinite(v) && v > 0 ? v : undefined;
 }
 
+/** 自動停止の判断に失敗したときに、もう一度判断するまでの秒数。 */
+const ALARM_RETRY_SECONDS = 30;
+
 /** setTimeout に渡せる最長の時間（ミリ秒）。 */
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
@@ -178,7 +181,8 @@ export class WarehouseGate {
     private readonly now: () => number = Date.now,
   ) {
     this.slots = new Slots(options.maxConcurrent);
-    this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => undefined), now);
+    // DOのalarmは失敗すると Workers が再試行する。setTimeout は再試行しないので、少し後にもう一度判断する。
+    this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => this.retryAlarm()), now);
     this.lastActivity = now();
   }
 
@@ -300,6 +304,12 @@ export class WarehouseGate {
     this.timerArmed = true;
   }
 
+  /** 自動停止の判断に失敗した（Account DO が一時的に答えないなど）。30秒（の長さの単位）後にもう一度判断する。 */
+  private retryAlarm(): void {
+    this.timer.set(this.now() + ALARM_RETRY_SECONDS * (this.options.autoSuspendUnitMs ?? 1000));
+    this.timerArmed = true;
+  }
+
   private clearTimer(): void {
     this.timer.clear();
     this.timerArmed = false;
@@ -308,8 +318,11 @@ export class WarehouseGate {
   private async sync(cause: Cause): Promise<void> {
     let info = await this.ask(() => this.account.warehouse(this.warehouse));
     if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
-      // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。
-      await this.stopInstance();
+      // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。実行中の文やエンジンを
+      // 使う処理があれば、それが終わってから止める（finished が呼び直す）。置き換えで新しいウェアハウスが同じ実体を
+      // 使い続ける場合は、止めずに引き継ぐ。
+      if (this.statementsIdle()) await this.stopInstance();
+      else if (info === null) this.draining = true;
     }
     if (info === null) {
       if (cause === "query") {

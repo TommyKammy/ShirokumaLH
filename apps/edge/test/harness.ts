@@ -120,10 +120,16 @@ export class AccountLink {
 
   /** 真なら、ウェアハウスの状態の問い合わせに答えない。 */
   warehouseHang = false;
+  /** この回数だけ、ウェアハウスの状態の問い合わせに失敗する。 */
+  warehouseFailures = 0;
 
   async warehouse(name: string): Promise<WarehouseInfo | null> {
     await Promise.resolve();
     if (this.warehouseHang) return new Promise<WarehouseInfo | null>(() => {});
+    if (this.warehouseFailures > 0) {
+      this.warehouseFailures--;
+      throw new Error("connection reset");
+    }
     if (this.down) throw new Error("connection refused");
     return this.account().warehouse(name);
   }
