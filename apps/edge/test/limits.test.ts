@@ -179,6 +179,20 @@ describe("同時に動くインスタンスの数", () => {
     await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
   });
 
+  it("起動の許可の答えが届かなくても、記録されたかもしれない稼働をalarmで閉じる", async () => {
+    const { h, admin } = await setup({ max_instances: 1 });
+    await h.ok(admin, "USE WAREHOUSE wh");
+    h.link("WH").startReplyLost = true;
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("AUTHORIZATION_UNAVAILABLE");
+    expect(h.engine("WH").starts).toBe(0);
+    expect((await limitsRows(h, admin)).running_instances).toEqual([1, 1]);
+    h.link("WH").startReplyLost = false;
+    await h.gate("WH").alarm();
+    await eventually(async () => (await limitsRows(h, admin)).running_instances?.[1] === 0);
+    // 知らせ終えた後は、ふつうに起動できる。
+    expect(await drain(h.sql(admin, SELECT))).toBe(200);
+  });
+
   it("止めた知らせが届かなくても、ウェアハウスが停止中になれば稼働を閉じる", async () => {
     const { h, admin } = await setup({ max_instances: 1 });
     expect(await drain(h.sql(admin, SELECT))).toBe(200);

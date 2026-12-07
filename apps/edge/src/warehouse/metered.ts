@@ -71,6 +71,8 @@ export function meteredEngine(
   };
   // 止めたのに知らせられなかった停止（サイズごと。名前が分からなければ undefined で、門とサイズで閉じる）。
   const pending = new Map<string, string | undefined>();
+  // 付け替え（CREATE OR REPLACE）の答えが届かず、記録されたかもしれない名前（止めたら held と合わせて閉じる）。
+  const uncertain = new Map<string, string>();
   const tell = async (size: string, k: string | undefined): Promise<void> => {
     if (k !== undefined) await usage.instanceStop(k);
     else await usage.gateInstanceStop(gate, size);
@@ -105,7 +107,21 @@ export function meteredEngine(
         // CREATE OR REPLACE で、動いている実体を新しいオブジェクトIDのウェアハウスが使い続ける。前のIDの稼働を、枠を
         // 空けずに新しいIDへ付け替える（同じ実体を2つと数えず、その間にほかのウェアハウスに枠を取られない）。
         const replaces = old !== undefined && old !== k ? old : undefined;
-        const g = await usage.instanceStart(k, size, replaces);
+        let g: InstanceGrant;
+        try {
+          g = await usage.instanceStart(k, size, replaces);
+        } catch (e) {
+          // 答えが届かなかった（打ち切り）。アカウントは記録したかもしれない。
+          if (old === undefined) {
+            // 起動していない実体の稼働が残らないよう、停止を知らせる（記録がなければ何もしない）。届くまで知らせ直す。
+            pending.set(size, k);
+            onPending();
+          } else if (replaces !== undefined) {
+            // 付け替えたかどうか分からない。実体は動いているので、止めたら両方の名前で閉じる。
+            uncertain.set(size, k);
+          }
+          throw e;
+        }
         if (!g.granted) {
           // 前のIDの稼働はアカウントで閉じられていた（付け替えるものがなかった）。
           if (replaces !== undefined) held.delete(size);
@@ -114,6 +130,7 @@ export function meteredEngine(
           throw edgeError("RESOURCE_LIMIT_EXCEEDED", g.message);
         }
         held.set(size, k);
+        if (uncertain.get(size) === k) uncertain.delete(size);
         fresh.add(size);
         onGrant(g.renew_at);
       }
@@ -140,9 +157,18 @@ export function meteredEngine(
       // どの名前で記録したか覚えていなければ（門が作り直された後。ウェアハウスが削除されていればオブジェクトIDも分からない）、
       // 門とサイズで閉じる（門とサイズが同じ稼働は同じ実体）。
       const k = held.get(size);
+      const maybe = uncertain.get(size);
       held.delete(size);
+      uncertain.delete(size);
       fresh.delete(size);
       await stopped(size, k);
+      // 付け替えたかもしれない名前も閉じる（知らせられなければ、門とサイズで閉じ直す）。
+      if (maybe !== undefined && maybe !== k) {
+        await usage.instanceStop(maybe).catch(() => {
+          pending.set(size, undefined);
+          onPending();
+        });
+      }
     },
     async execute(size, request) {
       const response = await inner.execute(size, request);

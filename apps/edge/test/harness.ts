@@ -247,6 +247,8 @@ export class AccountLink {
   readonly usageCalls: string[] = [];
   /** 真なら、停止の知らせに失敗する。 */
   failInstanceStop = false;
+  /** 真なら、起動の許可を記録した後で答えない（答えが届かない）。 */
+  startReplyLost = false;
   /** 真なら、費用の上限の知らせ（起動・停止・保存量）に答えない。 */
   usageHang = false;
 
@@ -255,7 +257,10 @@ export class AccountLink {
     if (this.down) throw new Error("connection refused");
     if (this.usageHang) return new Promise<InstanceGrant>(() => {});
     this.usageCalls.push(replaces === undefined ? `start ${instance}` : `start ${instance} replaces ${replaces}`);
-    return this.account().instanceStart(instance, size, replaces);
+    const grant = this.account().instanceStart(instance, size, replaces);
+    // 記録した後で答えを落とす（応答が届かない）。
+    if (this.startReplyLost) return new Promise<InstanceGrant>(() => {});
+    return grant;
   }
 
   async instanceStop(instance: string): Promise<void> {
