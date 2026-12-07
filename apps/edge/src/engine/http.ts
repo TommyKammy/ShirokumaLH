@@ -28,6 +28,13 @@ export class HttpEngine implements EnginePort {
     if (!ok) throw edgeError("WAREHOUSE_SUSPENDED", `the engine at ${this.baseUrl} is not reachable`);
   }
 
+  /**
+   * エンジンは常に動いているプロセス（ネイティブ版・開発用の共有のエンジン）なので、止めない。起動・停止は
+   * カタログの状態遷移だけになる（Workers版とネイティブ版で同じ遷移。実体のプロセスの起動・停止は計画1A-03の
+   * ステップ3）。
+   */
+  async stop(): Promise<void> {}
+
   execute(request: WarehouseRequest): Promise<Response> {
     return this.fetchImpl(this.url("v1/statements"), {
       method: "POST",

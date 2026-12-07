@@ -1062,18 +1062,34 @@ fn alter_warehouse_statements() {
             new_name: name(&["WH2"]),
         }
     );
-    // 起動・停止・中断は、実体の状態遷移と合わせて計画1A-03で入れる。
-    for sql in [
-        "ALTER WAREHOUSE wh SUSPEND",
-        "ALTER WAREHOUSE wh RESUME",
-        "ALTER WAREHOUSE wh RESUME IF SUSPENDED",
-        "ALTER WAREHOUSE wh ABORT ALL QUERIES",
+    // 起動・停止（計画1A-03のステップ1）。中断はステップ2で入れる。
+    for (sql, change) in [
+        ("ALTER WAREHOUSE wh SUSPEND", WarehouseChange::Suspend),
+        (
+            "ALTER WAREHOUSE wh RESUME",
+            WarehouseChange::Resume {
+                if_suspended: false,
+            },
+        ),
+        (
+            "ALTER WAREHOUSE IF EXISTS wh RESUME IF SUSPENDED",
+            WarehouseChange::Resume { if_suspended: true },
+        ),
     ] {
-        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+        let Command::AlterWarehouse { change: got, .. } = command(sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(got, change, "{sql}");
+        assert_eq!(route(sql), Route::Control, "{sql}");
     }
+    assert_eq!(
+        err("ALTER WAREHOUSE wh ABORT ALL QUERIES"),
+        ErrorCode::FeatureNotSupported
+    );
     for sql in [
         "ALTER WAREHOUSE wh SET",
         "ALTER WAREHOUSE wh SUSPEND NOW",
+        "ALTER WAREHOUSE wh RESUME IF",
         "ALTER WAREHOUSE wh",
     ] {
         assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");

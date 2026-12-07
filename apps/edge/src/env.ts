@@ -35,6 +35,10 @@ export interface Env {
    * （計画09の両ターゲットの契約テスト）。本番では空のまま。
    */
   ENGINE_URL?: string;
+  /**
+   * 開発用: ウェアハウスの `AUTO_SUSPEND` の1秒の長さ（ミリ秒）。契約テストで自動停止を待つ時間を縮める。本番では空のまま。
+   */
+  DEV_WAREHOUSE_SECOND_MS?: string;
   /** "1" で開発用のセッションと利用者の作成を許す。 */
   ALLOW_DEV_SESSIONS?: string;
   ACCOUNT_NAME?: string;

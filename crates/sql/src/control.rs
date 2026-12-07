@@ -30,7 +30,7 @@ use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::param::{Param, ParamValue, Params};
 use shirokuma_core::privilege::Privilege;
 use shirokuma_core::session::{SecondaryRolesSpec, Session};
-use shirokuma_core::warehouse::{self, Warehouse, WarehouseSize};
+use shirokuma_core::warehouse::{self, Warehouse, WarehouseEvent, WarehouseSize};
 use sqlparser::ast::{ObjectName as SqlObjectName, Query, Visit, Visitor};
 
 use crate::classify::normalize_name;
@@ -1042,6 +1042,28 @@ impl Control<'_> {
                 name,
                 change,
             } => {
+                // 起動・停止（仕様書 §6.3）。カタログの状態を変え、実体の起動・停止はウェアハウスのDOが合わせる。
+                let state_event = match change {
+                    WarehouseChange::Suspend => Some((WarehouseEvent::Suspend, false)),
+                    WarehouseChange::Resume { if_suspended } => {
+                        Some((WarehouseEvent::Resume, *if_suspended))
+                    }
+                    _ => None,
+                };
+                if let Some((event, if_suspended)) = state_event {
+                    return match self.catalog.alter_warehouse_state(
+                        &p,
+                        &ident(name)?,
+                        event,
+                        if_suspended,
+                    ) {
+                        Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
+                        r => {
+                            r?;
+                            done(ok())
+                        }
+                    };
+                }
                 let changes = warehouse_changes(change)?;
                 match self.catalog.alter_warehouse(&p, &ident(name)?, changes) {
                     Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => done(ok()),
@@ -3076,6 +3098,9 @@ fn warehouse_changes(change: &WarehouseChange) -> Result<Vec<CoreWarehouseChange
                 })
             })
             .collect(),
+        WarehouseChange::Suspend | WarehouseChange::Resume { .. } => {
+            Err(Error::internal("not an attribute change"))
+        }
     }
 }
 

@@ -2,14 +2,23 @@
 // 記録はDOのSQLiteに置く。`sql.exec` は同期的で、書いた内容は応答より前に永続化される（output gate）。
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
-import type { ColumnChangeResult, Entry, PendingColumns, PendingTable, SessionInfo, SyncPage } from "../core/types";
+import type {
+  ColumnChangeResult,
+  Entry,
+  PendingColumns,
+  PendingTable,
+  SessionInfo,
+  SyncPage,
+  WarehouseInfo,
+  WarehouseReport,
+} from "../core/types";
 import { edgeError } from "../core/wasm";
 import { type ExternalId, authIssuer } from "../auth/auth";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
 import type { Capability } from "../core/types";
 import type { Env } from "../env";
-import { whereAmI } from "../placement";
-import { type Outcome, capture, encodeHeaderName } from "../wire";
+import { gateStub, whereAmI } from "../placement";
+import { type Outcome, capture, encodeHeaderName, unwrap } from "../wire";
 import {
   AccountService,
   type ExecuteResult,
@@ -60,11 +69,24 @@ export class AccountDO extends DurableObject<Env> {
         // 最初から管理者にする。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
         ...firstAdminConfig(firstAdminFromEnv(env)),
       },
+      Date.now,
+      // 実体の起動・停止はウェアハウスのDO（門）が行う（計画1A-03）。
+      {
+        reconcile: async (warehouse) => {
+          unwrap(await gateStub(env, warehouse).reconcile(warehouse));
+        },
+      },
     );
+  }
+
+  /** ウェアハウスのDOを通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す）。 */
+  private async prepareWarehouse(warehouse: string): Promise<void> {
+    unwrap(await gateStub(this.env, warehouse).prepare(warehouse));
   }
 
   /** CREATE TABLE のIceberg側の作成。使えると確かめたウェアハウスのエンジンで作る（動いていなければ起こす）。 */
   private async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
+    await this.prepareWarehouse(warehouse);
     if (this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "") {
       // 開発用: 手元のネイティブ版のエンジンで作る（計画09の契約テスト）。
       return new HttpEngine(this.env.ENGINE_URL).createTable(pending);
@@ -82,13 +104,14 @@ export class AccountDO extends DurableObject<Env> {
 
   /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、ウェアハウスのエンジンで行う。 */
   private async alterPhysical(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult> {
+    await this.prepareWarehouse(warehouse);
     if (this.env.ENGINE_URL !== undefined && this.env.ENGINE_URL !== "") {
       return new HttpEngine(this.env.ENGINE_URL).alterColumns(pending);
     }
     return columnsResult(await this.engineFetch(warehouse, columnsPath(pending), JSON.parse(columnsBody(pending))));
   }
 
-  /** ウェアハウスのエンジン（Container）を起こして、エンジンのAPIに送る。 */
+  /** ウェアハウスのエンジン（Container）に送る（起動は prepareWarehouse で済ませ、ここでは動いていることを確かめる）。 */
   private async engineFetch(warehouse: string, path: string, body: unknown): Promise<Response> {
     const engine = this.env.ENGINE.get(this.env.ENGINE.idFromName(warehouse));
     const headers = { "x-shirokuma-warehouse": encodeHeaderName(warehouse), "content-type": "application/json" };
@@ -144,5 +167,15 @@ export class AccountDO extends DurableObject<Env> {
 
   async sync(after: number, limit: number): Promise<Outcome<SyncPage>> {
     return capture(() => this.service.sync(after, limit));
+  }
+
+  /** ウェアハウスのDOが実体を合わせるための、今の状態（計画1A-03）。 */
+  async warehouse(name: string): Promise<Outcome<WarehouseInfo | null>> {
+    return capture(() => this.service.warehouse(name));
+  }
+
+  /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。 */
+  async warehouseEvent(id: string, event: WarehouseReport): Promise<Outcome<WarehouseInfo>> {
+    return capture(() => this.service.warehouseEvent(id, event));
   }
 }

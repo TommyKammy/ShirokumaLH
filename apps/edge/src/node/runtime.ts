@@ -96,12 +96,19 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   migrateAuth(authDb, config.authMigrationPath);
 
   const engine = new HttpEngine(config.engineUrl);
-  const account = new AccountService(
+  const account: AccountService = new AccountService(
     coreModule,
     new SqliteLog(accountDb),
     {
-      create: (_warehouse, pending) => engine.createTable(pending),
-      alterColumns: (_warehouse, pending) => engine.alterColumns(pending),
+      // ウェアハウスの門を通して自動起動してから、エンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      create: async (warehouse, pending) => {
+        await gate(warehouse).prepare();
+        return engine.createTable(pending);
+      },
+      alterColumns: async (warehouse, pending) => {
+        await gate(warehouse).prepare();
+        return engine.alterColumns(pending);
+      },
     },
     {
       account: config.accountName,
@@ -109,16 +116,22 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       issuer: authIssuer(config.publicUrl),
       ...firstAdminConfig(config.firstAdmin),
     },
+    Date.now,
+    { reconcile: (warehouse) => gate(warehouse).reconcile() },
   );
   // ウェアハウスごとの門。持つ数に上限を置き、使っていない順に捨てる（写しはアカウントの大きさのメモリを使う）。
   const gates = new Map<string, WarehouseGate>();
-  const gate = (name: string) => {
+  function gate(name: string): WarehouseGate {
     let g = gates.get(name);
     if (g === undefined) {
       g = new WarehouseGate(
         coreModule,
         name,
-        { sync: async (after, limit) => account.sync(after, limit) },
+        {
+          sync: async (after, limit) => account.sync(after, limit),
+          warehouse: async (n) => account.warehouse(n),
+          warehouseEvent: async (id, event) => account.warehouseEvent(id, event),
+        },
         engine,
         { ...DEFAULT_GATE_OPTIONS, ...config.gate },
       );
@@ -133,7 +146,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       if (key !== name && candidate.isIdle()) gates.delete(key);
     }
     return g;
-  };
+  }
   const auth = createAuth({
     database: authDb,
     baseURL: config.publicUrl,

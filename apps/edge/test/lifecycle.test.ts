@@ -1,0 +1,160 @@
+// ウェアハウスのライフサイクル（計画1A-03のステップ1。仕様書 §6.3）。状態の正本はカタログで、門が実体を起動・停止し、
+// 起きた事実を Account DO に知らせる。`SHOW WAREHOUSES` の `state` が実体を映すことと、制御プレーンの文で
+// ウェアハウスが起動しないことを確かめる。
+import { describe, expect, it } from "vitest";
+import { Harness, deferred, errorCode } from "./harness";
+
+const SELECT = "SELECT 1";
+
+async function state(h: Harness, token: string, name: string): Promise<string> {
+  const res = await h.ok(token, `SHOW WAREHOUSES LIKE '${name}'`);
+  const body = (await res.json()) as { columns: { name: string }[]; rows: unknown[][] };
+  const i = body.columns.findIndex((c) => c.name === "state");
+  if (body.rows.length !== 1) throw new Error(`no warehouse ${name}`);
+  return String(body.rows[0]?.[i]);
+}
+
+async function eventually(cond: () => boolean | Promise<boolean>, ms = 2_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > until) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+async function setup(options: ConstructorParameters<typeof Harness>[0] = {}) {
+  const h = new Harness({ reconcile: true, ...options });
+  const admin = await h.open("ADMIN");
+  await h.ok(admin, "USE ROLE ACCOUNTADMIN");
+  return { h, admin };
+}
+
+describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () => {
+  it("作成で起動し、INITIALLY_SUSPENDED なら起動しない", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    expect(await state(h, admin, "WH")).toBe("STARTED");
+    expect(h.engine("WH").starts).toBe(1);
+    await h.ok(admin, "CREATE WAREHOUSE cold INITIALLY_SUSPENDED = TRUE");
+    expect(await state(h, admin, "COLD")).toBe("SUSPENDED");
+    expect(h.engine("COLD").starts).toBe(0);
+  });
+
+  it("制御プレーンの文では起動せず、クエリで自動起動する", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE cold INITIALLY_SUSPENDED = TRUE");
+    const calls = h.warehouseCalls;
+    for (const sql of ["USE WAREHOUSE cold", "SHOW WAREHOUSES", "DESCRIBE WAREHOUSE cold", "SHOW GRANTS ON WAREHOUSE cold"]) {
+      await h.ok(admin, sql);
+    }
+    expect(h.warehouseCalls).toBe(calls);
+    expect(h.engine("COLD").starts).toBe(0);
+    expect(await state(h, admin, "COLD")).toBe("SUSPENDED");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(await state(h, admin, "COLD")).toBe("STARTED");
+    expect(h.engine("COLD").starts).toBe(1);
+  });
+
+  it("AUTO_RESUME = FALSE なら、停止中のクエリは WAREHOUSE_SUSPENDED", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE cold INITIALLY_SUSPENDED = TRUE AUTO_RESUME = FALSE");
+    const res = await h.sql(admin, SELECT);
+    expect(await errorCode(res)).toBe("WAREHOUSE_SUSPENDED");
+    expect(await state(h, admin, "COLD")).toBe("SUSPENDED");
+    expect(h.engine("COLD").starts).toBe(0);
+    await h.ok(admin, "ALTER WAREHOUSE cold RESUME");
+    expect(await state(h, admin, "COLD")).toBe("STARTED");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+  });
+
+  it("SUSPEND と RESUME で実体を止めて起こす。状態に合わない操作は INVALID_STATE", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+    expect(await errorCode(await h.sql(admin, "ALTER WAREHOUSE wh SUSPEND"))).toBe("INVALID_STATE");
+    await h.ok(admin, "ALTER WAREHOUSE wh RESUME");
+    expect(await state(h, admin, "WH")).toBe("STARTED");
+    expect(h.engine("WH").running).toBe(true);
+    expect(await errorCode(await h.sql(admin, "ALTER WAREHOUSE wh RESUME"))).toBe("INVALID_STATE");
+    await h.ok(admin, "ALTER WAREHOUSE wh RESUME IF SUSPENDED");
+    await h.ok(admin, "ALTER WAREHOUSE IF EXISTS nothing SUSPEND");
+    expect(h.engine("WH").starts).toBe(2);
+  });
+
+  it("実行中の文があれば SUSPENDING で待ち、終わってから止める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const running = h.sql(admin, SELECT);
+    await eventually(() => engine.received.length === 1);
+    await h.ok(admin, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDING");
+    expect(engine.running).toBe(true);
+    hold.resolve();
+    expect((await running).status).toBe(200);
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(engine.running).toBe(false);
+  });
+
+  it("最後の文の終了から AUTO_SUSPEND 秒で止まる。0 なら止まらない", async () => {
+    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
+    expect(h.engine("WH").running).toBe(false);
+    // 次のクエリで自動起動する。
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(h.engine("WH").starts).toBe(2);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(await state(h, admin, "WH")).toBe("STARTED");
+    expect(h.engine("WH").running).toBe(true);
+  });
+
+  it("RESUME で起動できなければ文はエラーになり、SUSPENDED に戻る", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE cold INITIALLY_SUSPENDED = TRUE");
+    h.engine("COLD").failStart = Object.assign(new Error("budget denied"));
+    expect((await h.sql(admin, "ALTER WAREHOUSE cold RESUME")).status).toBeGreaterThanOrEqual(400);
+    expect(await state(h, admin, "COLD")).toBe("SUSPENDED");
+    expect((await h.sql(admin, SELECT)).status).toBeGreaterThanOrEqual(400);
+    expect(await state(h, admin, "COLD")).toBe("SUSPENDED");
+    h.engine("COLD").failStart = undefined;
+    expect((await h.sql(admin, SELECT)).status).toBe(200);
+    expect(await state(h, admin, "COLD")).toBe("STARTED");
+  });
+
+  it("削除・改名で前の実体を止める", async () => {
+    const { h, admin } = await setup();
+    await h.ok(admin, "CREATE WAREHOUSE wh");
+    await h.ok(admin, "ALTER WAREHOUSE wh RENAME TO wh2");
+    expect(h.engine("WH").running).toBe(false);
+    expect(await state(h, admin, "WH2")).toBe("STARTED");
+    expect(h.engine("WH2").running).toBe(true);
+    await h.ok(admin, "DROP WAREHOUSE wh2");
+    expect(h.engine("WH2").running).toBe(false);
+  });
+
+  it("起動・停止には OPERATE が要る", async () => {
+    const { h, admin } = await setup();
+    await h.all(
+      admin,
+      `CREATE WAREHOUSE wh;
+       CREATE ROLE user_role;
+       GRANT USAGE ON WAREHOUSE wh TO ROLE user_role`,
+    );
+    await h.createUser(admin, "U");
+    await h.ok(admin, "GRANT ROLE user_role TO USER u");
+    const u = await h.open("U");
+    await h.ok(u, "USE ROLE user_role");
+    expect(await errorCode(await h.sql(u, "ALTER WAREHOUSE wh SUSPEND"))).toBe("INSUFFICIENT_PRIVILEGES");
+    await h.ok(admin, "GRANT OPERATE ON WAREHOUSE wh TO ROLE user_role");
+    await h.ok(u, "ALTER WAREHOUSE wh SUSPEND");
+    expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+  });
+});

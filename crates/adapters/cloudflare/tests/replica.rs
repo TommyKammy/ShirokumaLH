@@ -943,3 +943,61 @@ fn reassigning_your_own_external_id_keeps_your_session_and_abandons_ended_create
         .unwrap();
     assert_eq!(replay(&p.log).version(), p.account.version());
 }
+
+/// ウェアハウスの実体の出来事（計画1A-03のステップ1）。状態が変わったときだけ記録し、写しも同じ状態になる。
+#[test]
+fn warehouse_events_are_logged_only_when_the_state_changes() {
+    let mut p = setup();
+    let info = p.account.warehouse_info("WH").unwrap();
+    assert_eq!(info["state"], "RESUMING");
+    let id = U128(u128::from_str_radix(info["id"].as_str().unwrap(), 16).unwrap());
+    let event = |event: &str| Entry::WarehouseEvent {
+        warehouse: id,
+        event: event.into(),
+        now: 20,
+    };
+    let before = p.log.len();
+    assert_eq!(
+        p.apply(event("ready")).unwrap()["warehouse"]["state"],
+        "STARTED"
+    );
+    // もう一度届いても、記録しない。
+    p.apply(event("ready")).unwrap();
+    p.apply(event("query_arrived")).unwrap();
+    assert_eq!(p.log.len(), before + 1);
+    // 文の結果は、合わせるウェアハウスのDOを知らせる。RESUME だけは起動の失敗を文のエラーにする。
+    let suspended = p.sql("admin", "ALTER WAREHOUSE wh SUSPEND").unwrap();
+    assert_eq!(suspended["reconcile"], json!(["WH"]));
+    assert_eq!(suspended.get("resume"), None);
+    assert_eq!(
+        p.account.warehouse_info("WH").unwrap()["state"],
+        "SUSPENDING"
+    );
+    p.apply(event("drained")).unwrap();
+    let renamed = p.sql("admin", "ALTER WAREHOUSE wh RENAME TO wh9").unwrap();
+    assert_eq!(renamed["reconcile"], json!(["WH", "WH9"]));
+    assert_eq!(p.account.warehouse_info("WH").unwrap(), Json::Null);
+    p.sql("admin", "ALTER WAREHOUSE wh9 SET AUTO_RESUME = FALSE")
+        .unwrap();
+    assert_eq!(
+        p.apply(event("query_arrived")).unwrap_err(),
+        "WAREHOUSE_SUSPENDED"
+    );
+    let resumed = p.sql("admin", "ALTER WAREHOUSE wh9 RESUME").unwrap();
+    assert_eq!(resumed["resume"], json!(true));
+    p.apply(event("start_failed")).unwrap();
+    assert_eq!(
+        p.account.warehouse_info("WH9").unwrap()["state"],
+        "SUSPENDED"
+    );
+    assert_eq!(
+        p.sql("admin", "SHOW WAREHOUSES").unwrap().get("reconcile"),
+        None
+    );
+    // 記録を適用し直した写しも、同じ状態になる。
+    let replica = replay(&p.log);
+    assert_eq!(
+        replica.warehouse_info("WH9").unwrap(),
+        p.account.warehouse_info("WH9").unwrap()
+    );
+}

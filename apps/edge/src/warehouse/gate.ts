@@ -13,18 +13,40 @@
 //     間に別の要求が割り込まないようにする）。
 //   - 記録はページで取る。取り終えた時点で、Account DOの版（head）が写しの版より進んでいれば取り直す。
 //   - Account DOと通信できない・時間内に答えない場合は拒否する（AUTHORIZATION_UNAVAILABLE。古い写しで許可しない）。
+//
+// (2) 実体の起動・停止（計画1A-03のステップ1。仕様書 §6.3）:
+//   - 状態の正本はカタログ（Account DO）。門は実体（Container・プロセス）を起動・停止し、起きた事実（準備完了・
+//     停止完了・自動停止・クエリの到着）を Account DO に記録として知らせる。だから `SHOW WAREHOUSES` が実体を映す。
+//   - 判断はいつも、Account DO から読み直した今の状態で行う（`sync`）。起動・停止は1つずつ行う。
+//   - 実体が動いていると分かっている間は、文ごとに Account DO に聞かない（`ensureRunning` だけ。止まっていれば
+//     起動し直す）。停止中なら、クエリの到着を知らせて自動起動する（`AUTO_RESUME = FALSE` なら WAREHOUSE_SUSPENDED）。
+//   - 最後の文が終わってから `AUTO_SUSPEND` 秒で自動停止する（タイマーはDOのalarm・Nodeの setTimeout）。
+//   - 制御プレーンの文（SHOW・USE・DESCRIBE など）はここを通らないので、ウェアハウスを起動しない。
+//   - サイズの変更は、ステップ3で新しいインスタンスへの切り替えを入れるまで、すぐに準備完了とする。
 import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/wasm";
-import type { Capability, ResultSet, SyncPage, WarehouseRequest } from "../core/types";
+import type { Capability, ResultSet, SyncPage, WarehouseInfo, WarehouseReport, WarehouseRequest } from "../core/types";
 
 export interface AccountPort {
   sync(after: number, limit: number): Promise<SyncPage>;
+  /** 名前のウェアハウスの今の状態（なければ null。削除・改名の後）。 */
+  warehouse(name: string): Promise<WarehouseInfo | null>;
+  /** 実体の出来事を記録し、記録の後の状態を返す。 */
+  warehouseEvent(id: string, event: WarehouseReport): Promise<WarehouseInfo>;
 }
 
 export interface EnginePort {
-  /** Containerを動いている状態にする（起動を待つ）。 */
+  /** Containerを動いている状態にする（起動を待つ）。動いていれば何もしない。 */
   ensureRunning(): Promise<void>;
+  /** 実体を止める。止まっていれば何もしない。 */
+  stop(): Promise<void>;
   /** 束縛した文を送る。呼んだ時点で送り始める（実行の開始）。 */
   execute(request: WarehouseRequest): Promise<Response>;
+}
+
+/** 自動停止のタイマー（DOのalarm、Nodeの setTimeout）。時刻はミリ秒。 */
+export interface GateTimer {
+  set(at: number): void;
+  clear(): void;
 }
 
 export interface GateOptions {
@@ -34,9 +56,36 @@ export interface GateOptions {
   pageSize: number;
   /** Account DOの応答を待つ時間。 */
   syncTimeoutMs: number;
+  /** `AUTO_SUSPEND` の1秒の長さ（ミリ秒）。開発用に縮める（契約テスト）。 */
+  autoSuspendUnitMs?: number;
 }
 
 export const DEFAULT_GATE_OPTIONS: GateOptions = { maxConcurrent: 4, pageSize: 500, syncTimeoutMs: 5_000 };
+
+/** 変数 `DEV_WAREHOUSE_SECOND_MS`（`AUTO_SUSPEND` の1秒の長さ。開発用に契約テストで縮める）。 */
+export function autoSuspendUnitMs(value: string | undefined): number | undefined {
+  const v = Number(value ?? "");
+  return Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/** setTimeout によるタイマー（Nodeとテスト）。 */
+export function timeoutTimer(fire: () => void, now: () => number = Date.now): GateTimer {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  return {
+    set(at) {
+      clearTimeout(handle);
+      handle = setTimeout(fire, Math.max(0, at - now()));
+      (handle as { unref?: () => void }).unref?.();
+    },
+    clear() {
+      clearTimeout(handle);
+      handle = undefined;
+    },
+  };
+}
+
+/** 起動・停止の判断のきっかけ。 */
+type Cause = "query" | "reconcile" | "alarm";
 
 export type GateResult =
   | { kind: "engine"; response: Response; version: number }
@@ -99,6 +148,19 @@ export class WarehouseGate {
   private admitting = false;
   /** 測定用: 照合の回数。 */
   syncs = 0;
+  /**
+   * 実体。オブジェクトIDを持てば、そのウェアハウスのために動いている。null は止めた。undefined は分からない
+   * （DOが作り直された後。動いているかもしれない）。
+   */
+  private instance: string | null | undefined = undefined;
+  /** SUSPENDING で文が残っている。最後の文が終わったら止める。 */
+  private draining = false;
+  private autoSuspendSec: number | null = null;
+  private lastActivity: number;
+  private life: Promise<unknown> = Promise.resolve();
+  private lifeBusy = 0;
+  private timerArmed = false;
+  private readonly timer: GateTimer;
 
   constructor(
     private readonly module: WebAssembly.Module,
@@ -107,8 +169,12 @@ export class WarehouseGate {
     private readonly account: AccountPort,
     private readonly engine: EnginePort,
     private readonly options: GateOptions = DEFAULT_GATE_OPTIONS,
+    timer?: GateTimer,
+    private readonly now: () => number = Date.now,
   ) {
     this.slots = new Slots(options.maxConcurrent);
+    this.timer = timer ?? timeoutTimer(() => void this.alarm().catch(() => undefined), now);
+    this.lastActivity = now();
   }
 
   /**
@@ -122,6 +188,7 @@ export class WarehouseGate {
       if (!released) {
         released = true;
         this.slots.release();
+        this.finished();
       }
     };
     try {
@@ -141,7 +208,7 @@ export class WarehouseGate {
           return pre;
         }
       }
-      await this.engine.ensureRunning();
+      await this.ensureStarted();
       const admitted = await this.admit(session, sql, false, allowed);
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
@@ -156,6 +223,149 @@ export class WarehouseGate {
       release();
       throw e;
     }
+  }
+
+  // ---- 実体の起動・停止（仕様書 §6.3） ----
+
+  /** 実体を動かす（文の実行の前）。停止中なら自動起動する。 */
+  async ensureStarted(): Promise<void> {
+    if (typeof this.instance === "string" && !this.draining) {
+      await this.engine.ensureRunning();
+      return;
+    }
+    await this.lifecycle(() => this.sync("query"));
+  }
+
+  /**
+   * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う前に呼ぶ。文と同じく枠を
+   * 使い、自動起動し、使った時刻から自動停止を数える。
+   */
+  async prepare(): Promise<void> {
+    await this.slots.acquire();
+    try {
+      await this.ensureStarted();
+    } finally {
+      this.slots.release();
+      this.finished();
+    }
+  }
+
+  /** カタログの状態を読み直して、実体を合わせる（作成・変更・改名・削除の文の後に Account DO が呼ぶ）。 */
+  reconcile(): Promise<void> {
+    return this.lifecycle(() => this.sync("reconcile"));
+  }
+
+  /** 自動停止のタイマー。 */
+  alarm(): Promise<void> {
+    this.timerArmed = false;
+    return this.lifecycle(() => this.sync("alarm"));
+  }
+
+  private lifecycle(f: () => Promise<void>): Promise<void> {
+    this.lifeBusy++;
+    const run = this.life.then(f).finally(() => {
+      this.lifeBusy--;
+    });
+    this.life = run.catch(() => undefined);
+    return run;
+  }
+
+  /** 文が終わった。何も実行していなければ、止める途中なら止め、そうでなければ自動停止を数え始める。 */
+  private finished(): void {
+    this.lastActivity = this.now();
+    if (!this.statementsIdle()) return;
+    if (this.draining) {
+      void this.reconcile().catch(() => undefined);
+      return;
+    }
+    this.scheduleAutoSuspend();
+  }
+
+  private statementsIdle(): boolean {
+    return this.slots.idle && this.waiting.length === 0 && !this.admitting;
+  }
+
+  private scheduleAutoSuspend(): void {
+    if (typeof this.instance !== "string" || this.autoSuspendSec === null) {
+      this.clearTimer();
+      return;
+    }
+    this.timer.set(this.lastActivity + this.autoSuspendSec * (this.options.autoSuspendUnitMs ?? 1000));
+    this.timerArmed = true;
+  }
+
+  private clearTimer(): void {
+    this.timer.clear();
+    this.timerArmed = false;
+  }
+
+  private async sync(cause: Cause): Promise<void> {
+    let info = await this.account.warehouse(this.warehouse);
+    if (info === null || (typeof this.instance === "string" && this.instance !== info.id)) {
+      // 削除・改名・置き換えの後。前のウェアハウスの実体を止める（知らせる相手はもういない）。
+      await this.stopInstance();
+    }
+    if (info === null) {
+      if (cause === "query") {
+        throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.warehouse}' does not exist or not authorized.`);
+      }
+      return;
+    }
+    this.autoSuspendSec = info.auto_suspend;
+    if (cause === "alarm" && (info.state === "STARTED" || info.state === "RESIZING")) {
+      if (!this.statementsIdle() || info.auto_suspend === null) return;
+      const due = this.lastActivity + info.auto_suspend * (this.options.autoSuspendUnitMs ?? 1000);
+      // DOが作り直された後（実体が分からない）のalarmは、最後の文から十分に経っている。
+      if (this.instance !== undefined && this.now() < due) {
+        this.scheduleAutoSuspend();
+        return;
+      }
+      info = await this.account.warehouseEvent(info.id, "auto_suspend");
+    }
+    if (cause === "query" && (info.state === "SUSPENDED" || info.state === "SUSPENDING")) {
+      info = await this.account.warehouseEvent(info.id, "query_arrived");
+    }
+    switch (info.state) {
+      case "RESUMING":
+      case "STARTED":
+      case "RESIZING": {
+        try {
+          await this.engine.ensureRunning();
+        } catch (e) {
+          if (info.state === "RESUMING") await this.account.warehouseEvent(info.id, "start_failed").catch(() => undefined);
+          throw e;
+        }
+        if (info.state === "RESUMING") info = await this.account.warehouseEvent(info.id, "ready");
+        else if (info.state === "RESIZING") info = await this.account.warehouseEvent(info.id, "resize_ready");
+        this.instance = info.id;
+        this.draining = false;
+        this.autoSuspendSec = info.auto_suspend;
+        if (this.statementsIdle()) this.scheduleAutoSuspend();
+        return;
+      }
+      case "SUSPENDING":
+        if (!this.statementsIdle()) {
+          // 実行中・キューの文が終わるのを待つ（finished が呼び直す）。
+          this.draining = true;
+          return;
+        }
+        await this.stopInstance();
+        await this.account.warehouseEvent(info.id, "drained");
+        return;
+      case "SUSPENDED":
+        await this.stopInstance();
+        return;
+    }
+  }
+
+  private async stopInstance(): Promise<void> {
+    this.clearTimer();
+    this.draining = false;
+    const was = this.instance;
+    // 止め終わる前に来た文は、起動・停止の順番を待つ（動いていると思って送らない）。
+    this.instance = null;
+    if (was === null) return;
+    await this.engine.stop();
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */
@@ -284,9 +494,9 @@ export class WarehouseGate {
     this.version = 0;
   }
 
-  /** 実行中・キューで待っている・判定中の文がない（捨ててよい）。 */
+  /** 実行中・キューで待っている・判定中の文も、起動・停止の処理や自動停止の予定もない（捨ててよい）。 */
   isIdle(): boolean {
-    return this.slots.idle && this.waiting.length === 0 && !this.admitting;
+    return this.statementsIdle() && this.lifeBusy === 0 && !this.timerArmed && !this.draining;
   }
 
   /** 写しの版（テスト・測定用）。 */

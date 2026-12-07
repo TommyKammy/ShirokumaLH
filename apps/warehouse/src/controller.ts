@@ -147,11 +147,11 @@ export class WarehouseController {
     return { ok: true, alreadyRunning: false, lease };
   }
 
-  /** 停止。処理中の起動があれば、それが終わってから止める。 */
+  /** 停止。処理中の起動があれば、それが終わってから止める。止まっていれば止めない（ウェアハウスのDOは何度でも呼ぶ）。 */
   stop(): Promise<void> {
     return this.serialize(async () => {
       const lease = await this.storage.get();
-      await this.container.destroy();
+      if (this.container.running()) await this.container.destroy();
       if (lease !== undefined) await this.releaseLease(lease.id);
     });
   }

@@ -359,6 +359,15 @@ describe("門の状態", () => {
     expect(g.isIdle()).toBe(false);
     hold.resolve();
     await Promise.all([first, second]);
-    expect(g.isIdle()).toBe(true);
+    // 文が終わっても、自動停止の予定がある間は使用中（捨てると、残ったタイマーが2つ目の門と食い違う）。
+    expect(g.isIdle()).toBe(false);
+    await g.alarm();
+    expect(g.isIdle()).toBe(false);
+    // 自動停止の時刻が来て止めたら、捨ててよい。
+    const h2 = new Harness({ gate: { maxConcurrent: 1, autoSuspendUnitMs: 1 } });
+    const s2 = await standardSetup(h2);
+    expect((await h2.sql(s2.alice, SELECT)).status).toBe(200);
+    await until(() => h2.engine("WH").stops === 1);
+    await until(() => h2.gate("WH").isIdle());
   });
 });

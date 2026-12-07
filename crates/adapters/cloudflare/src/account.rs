@@ -25,6 +25,7 @@ use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, request_hash};
 use shirokuma_core::session::Session;
+use shirokuma_core::warehouse::WarehouseEvent;
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{
@@ -169,6 +170,14 @@ pub enum Entry {
     AbandonColumns {
         session: String,
         operation: U128,
+        now: i64,
+    },
+    /// ウェアハウスの実体（ウェアハウスのDO）が知らせる出来事（仕様書 §6.3）。`warehouse` はオブジェクトID、
+    /// `event` は [`WarehouseEvent::from_report`] の名前。状態が変わったときだけ記録する。停止中のクエリの到着で
+    /// `AUTO_RESUME = FALSE` なら `WAREHOUSE_SUSPENDED`（記録しない）。
+    WarehouseEvent {
+        warehouse: U128,
+        event: String,
         now: i64,
     },
 }
@@ -642,6 +651,14 @@ impl Account {
                 match outcome {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
+                        let (gates, resume) = warehouse_gates(cmd);
+                        if !gates.is_empty() {
+                            // 実体の起動・停止を合わせるウェアハウスのDO（名前で引く）。
+                            reply["reconcile"] = json!(gates);
+                            if resume {
+                                reply["resume"] = json!(true);
+                            }
+                        }
                         let mut changed = changed;
                         if !identities.is_empty() {
                             let c = self.catalog()?;
@@ -697,6 +714,22 @@ impl Account {
                         })
                     }
                 }
+            }
+            Entry::WarehouseEvent {
+                warehouse, event, ..
+            } => {
+                let event = WarehouseEvent::from_report(event)
+                    .ok_or_else(|| internal(format!("unknown warehouse event: {event}")))?;
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let changed = catalog.warehouse_event(ObjectId(warehouse.0), event)?;
+                let state = self.warehouse_state(ObjectId(warehouse.0))?;
+                Ok(Applied {
+                    changed,
+                    reply: json!({ "kind": "warehouse_state", "warehouse": state }),
+                })
             }
             Entry::PublishColumns {
                 session,
@@ -858,6 +891,40 @@ impl Account {
 
     /// セッションのウェアハウスを使えるなら、その名前（使えなければ `NO_CURRENT_WAREHOUSE`）。
     /// Account DOがIceberg側のテーブルを作るためにContainerを起こす前に確かめる。
+    /// ウェアハウスの状態と、実体が使う属性（ウェアハウスのDOの起動・停止の判断）。
+    fn warehouse_state(&self, id: ObjectId) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let o = catalog
+            .object(id)
+            .filter(|_| catalog.is_live(id))
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Warehouse does not exist."))?;
+        let shirokuma_core::catalog::Detail::Warehouse(w) = &o.detail else {
+            return Err(internal("not a warehouse"));
+        };
+        Ok(json!({
+            "id": format!("{:032x}", id.0),
+            "name": o.name.as_str(),
+            "state": w.state.name(),
+            "size": w.size.name(),
+            "auto_suspend": w.auto_suspend,
+            "auto_resume": w.auto_resume,
+            "max_concurrency_level": w.max_concurrency_level,
+        }))
+    }
+
+    /// 名前（正規化済み）のウェアハウスの状態。なければ `null`（削除・改名の後のウェアハウスのDO）。
+    /// 権限は見ない（ウェアハウスのDOが、自分の実体を合わせるためだけに使う）。
+    pub fn warehouse_info(&self, name: &str) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let Some(id) = catalog
+            .lookup(ObjectKind::Warehouse, None, &Ident::quoted(name, false)?)
+            .filter(|id| catalog.is_live(*id))
+        else {
+            return Ok(Json::Null);
+        };
+        self.warehouse_state(id)
+    }
+
     pub fn usable_warehouse(&self, session: &str) -> Result<String> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
@@ -1054,4 +1121,32 @@ pub fn error_json(e: &Error) -> Json {
 /// 結果セットの型（テスト用）。
 pub fn rows_of(reply: &Json) -> Option<ResultSet> {
     serde_json::from_value(reply.get("rows")?.clone()).ok()
+}
+
+/// 実体の起動・停止を合わせるウェアハウスのDOの名前と、`RESUME` か（起動できなければ文をエラーにする）。
+/// 作成・変更・改名（前後の名前）・削除のあと、そのウェアハウスのDOがカタログの状態を読み直して合わせる。
+fn warehouse_gates(cmd: &Command) -> (Vec<String>, bool) {
+    use shirokuma_contracts::command::{ObjectType, WarehouseChange};
+    match cmd {
+        Command::CreateWarehouse { name, .. } => (vec![name.clone()], false),
+        Command::AlterWarehouse { name, change, .. } => (
+            vec![name.clone()],
+            matches!(change, WarehouseChange::Resume { .. }),
+        ),
+        Command::Rename {
+            object_type: ObjectType::Warehouse,
+            name,
+            new_name,
+            ..
+        } => (
+            vec![name.last().to_string(), new_name.last().to_string()],
+            false,
+        ),
+        Command::Drop {
+            object_type: ObjectType::Warehouse,
+            name,
+            ..
+        } => (vec![name.last().to_string()], false),
+        _ => (Vec::new(), false),
+    }
 }

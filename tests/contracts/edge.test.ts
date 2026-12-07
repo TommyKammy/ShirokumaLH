@@ -302,7 +302,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await admin("drop renamed role", `DROP ROLE rs_${RUN}`)).status).toBe(200);
     expect((await admin("drop renamed user", `DROP USER v_${RUN}`)).status).toBe(200);
 
-    // ウェアハウスの属性と改名（段階1Aの1A-02の2）。属性の変更は MODIFY、改名は OWNERSHIP。起動・停止・中断は1A-03。
+    // ウェアハウスの属性と改名（段階1Aの1A-02の2）。属性の変更は MODIFY、改名は OWNERSHIP。起動・停止は下の
+    // 「仕様書 §6.3」、中断は1A-03のステップ2。
     expect((await admin("alter warehouse set", `ALTER WAREHOUSE wh_${RUN} SET AUTO_SUSPEND = 120 COMMENT = 'contract'`)).status).toBe(200);
     const warehouses = await admin("show altered warehouse", `SHOW WAREHOUSES LIKE 'WH_${RUN}'`);
     expect(pick(warehouses, "auto_suspend", "comment")).toEqual([[120, "contract"]]);
@@ -310,7 +311,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       code: "WAREHOUSE_SIZE_NOT_AVAILABLE",
     });
     expect(await user("user alter warehouse", `ALTER WAREHOUSE wh_${RUN} SET COMMENT = 'x'`)).toMatchObject({ status: 403, code: "INSUFFICIENT_PRIVILEGES" });
-    expect(await admin("suspend warehouse", `ALTER WAREHOUSE wh_${RUN} SUSPEND`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect(await admin("abort all queries", `ALTER WAREHOUSE wh_${RUN} ABORT ALL QUERIES`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
     expect((await admin("alter warehouse unset", `ALTER WAREHOUSE wh_${RUN} UNSET AUTO_SUSPEND, COMMENT`)).status).toBe(200);
     expect((await admin("create warehouse to rename", `CREATE WAREHOUSE ww_${RUN} INITIALLY_SUSPENDED = TRUE`)).status).toBe(200);
     expect((await admin("rename warehouse", `ALTER WAREHOUSE ww_${RUN} RENAME TO wx_${RUN}`)).status).toBe(200);
@@ -661,6 +662,85 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await fails(bob, "SHOW ROLES", "OBJECT_NOT_FOUND");
 
     await ok(admin, [`DROP DATABASE ${db}`, `DROP WAREHOUSE qw_${X}`]);
+  });
+
+  it("仕様書 §6.3 のウェアハウスの状態", { timeout: TIMEOUT }, async () => {
+    const open = async (user: string) => {
+      const res = await post("/v1/sessions", { user });
+      expect(res.status, user).toBe(201);
+      const token = ((await res.json()) as { token: string }).token;
+      return { as: sqlAs(token), token };
+    };
+    type As = ReturnType<typeof sqlAs>;
+    const X = RUN;
+    const label = (sql: string) => `§6.3 ${sql.replaceAll(X, "<run>").replaceAll(X.toLowerCase(), "<run>")}`;
+    const ok = async (as: As, script: string[]) => {
+      for (const q of script) expect((await as(label(q), q)).status, q).toBe(200);
+    };
+    const fails = async (as: As, q: string, code: string) => expect(await as(label(q), q), q).toMatchObject({ code });
+    const { as: admin, token: adminToken } = await open("ADMIN");
+    const show = (name: string) => `SHOW WAREHOUSES LIKE '${name}'`;
+    const state = async (name: string) => pick(await admin(label(show(name)), show(name)), "state")?.[0]?.[0];
+    /** 状態が変わるまで待つ（待つ間の問い合わせは記録しない。回数がターゲットで違うので）。 */
+    const waitFor = async (name: string, expected: string, ms = 90_000) => {
+      const until = Date.now() + ms;
+      for (;;) {
+        const res = await post("/v1/sql", { sql: show(name) }, { authorization: `Bearer ${adminToken}` });
+        const body = (await res.json()) as { columns: { name: string }[]; rows: unknown[][] };
+        const i = body.columns.findIndex((c) => c.name === "state");
+        if (body.rows[0]?.[i] === expected) return;
+        if (Date.now() > until) throw new Error(`${name} did not become ${expected}`);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    };
+    const hot = `LW_${X}`;
+    const cold = `LC_${X}`;
+
+    // 作成で起動する。INITIALLY_SUSPENDED なら起動しない。
+    await ok(admin, ["USE ROLE ACCOUNTADMIN", `CREATE WAREHOUSE ${hot} AUTO_SUSPEND = 60`]);
+    expect(await state(hot)).toBe("STARTED");
+    await ok(admin, [`CREATE WAREHOUSE ${cold} INITIALLY_SUSPENDED = TRUE AUTO_RESUME = FALSE`]);
+    expect(await state(cold)).toBe("SUSPENDED");
+
+    // 制御プレーンの文では起動しない。AUTO_RESUME = FALSE なら、停止中のクエリは WAREHOUSE_SUSPENDED。
+    await ok(admin, [`USE WAREHOUSE ${cold}`, `DESCRIBE WAREHOUSE ${cold}`, `SHOW GRANTS ON WAREHOUSE ${cold}`]);
+    expect(await state(cold)).toBe("SUSPENDED");
+    await fails(admin, "SELECT 1", "WAREHOUSE_SUSPENDED");
+    expect(await state(cold)).toBe("SUSPENDED");
+    // AUTO_RESUME = TRUE なら、クエリで自動起動する。
+    await ok(admin, [`ALTER WAREHOUSE ${cold} SET AUTO_RESUME = TRUE`, "SELECT 1"]);
+    expect(await state(cold)).toBe("STARTED");
+
+    // SUSPEND と RESUME。状態に合わない操作は INVALID_STATE。
+    await ok(admin, [`ALTER WAREHOUSE ${cold} SUSPEND`]);
+    expect(await state(cold)).toBe("SUSPENDED");
+    await fails(admin, `ALTER WAREHOUSE ${cold} SUSPEND`, "INVALID_STATE");
+    await ok(admin, [`ALTER WAREHOUSE ${cold} RESUME`]);
+    expect(await state(cold)).toBe("STARTED");
+    await fails(admin, `ALTER WAREHOUSE ${cold} RESUME`, "INVALID_STATE");
+    await ok(admin, [`ALTER WAREHOUSE ${cold} RESUME IF SUSPENDED`, `ALTER WAREHOUSE IF EXISTS NONE_${X} SUSPEND`]);
+
+    // 起動・停止には OPERATE が要る（USAGE だけでは INSUFFICIENT_PRIVILEGES）。
+    await ok(admin, [
+      `CREATE ROLE lr_${X}`,
+      `GRANT USAGE ON WAREHOUSE ${cold} TO ROLE lr_${X}`,
+      `CREATE USER lu_${X} EXTERNAL_ID = (ISSUER = 'https://contract.example.test' SUBJECT = 'lu-${X.toLowerCase()}') DEFAULT_ROLE = lr_${X}`,
+      `GRANT ROLE lr_${X} TO USER lu_${X}`,
+    ]);
+    const { as: operator } = await open(`LU_${X}`);
+    await fails(operator, `ALTER WAREHOUSE ${cold} SUSPEND`, "INSUFFICIENT_PRIVILEGES");
+    await ok(admin, [`GRANT OPERATE ON WAREHOUSE ${cold} TO ROLE lr_${X}`]);
+    await ok(operator, [`ALTER WAREHOUSE ${cold} SUSPEND`]);
+    expect(await state(cold)).toBe("SUSPENDED");
+
+    // 最後の文の終了から AUTO_SUSPEND 秒で止まり、次のクエリで自動起動する。
+    await ok(admin, [`USE WAREHOUSE ${hot}`, "SELECT 1"]);
+    await waitFor(hot, "SUSPENDED");
+    expect(await state(hot)).toBe("SUSPENDED");
+    await ok(admin, ["SELECT 1"]);
+    expect(await state(hot)).toBe("STARTED");
+
+    await ok(admin, [`DROP USER lu_${X}`, `DROP ROLE lr_${X}`, `DROP WAREHOUSE ${cold}`, `DROP WAREHOUSE ${hot}`]);
   });
 
   afterAll(() => {
