@@ -242,6 +242,28 @@ describe("1日の実行時間", () => {
     await eventually(() => !engine.running);
   });
 
+  it("起動した後 ready を知らせられず（RESUMING のまま）門が作り直され、使い切っていたら実体を止める", async () => {
+    const { h, admin } = await setup({ daily_run_seconds: 1 });
+    await h.ok(admin, "USE WAREHOUSE wh");
+    const engine = h.engine("WH");
+    h.link("WH").failEvent = "ready";
+    expect((await h.sql(admin, SELECT)).status).not.toBe(200);
+    expect(engine.running).toBe(true);
+    const state = async () => {
+      const r = await h.ok(admin, "SHOW WAREHOUSES LIKE 'WH'");
+      const body = (await r.json()) as { columns: { name: string }[]; rows: unknown[][] };
+      return body.rows[0]?.[body.columns.findIndex((c) => c.name === "state")];
+    };
+    expect(await state()).toBe("RESUMING");
+    h.gates.get("WH")?.dispose();
+    h.gates.delete("WH");
+    h.link("WH").failEvent = undefined;
+    await new Promise((r) => setTimeout(r, 1_100));
+    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    await eventually(() => !engine.running);
+    expect(await state()).toBe("SUSPENDED");
+  });
+
   it("使い切って止め損ねた（SUSPENDING の）まま門が作り直されても、クエリで起動し直さずに止める", async () => {
     const { h, admin } = await setup({ daily_run_seconds: 1 });
     await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");

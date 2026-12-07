@@ -885,7 +885,19 @@ export class WarehouseGate {
           // 起動に失敗し、止まったと確かめられなかった実体は、残っているものとして止め直す（稼働は閉じずに残る）。
           if (this.engine.holds(want) && want !== this.size) this.orphans.add(want);
           if (info.state === "RESUMING") {
+            // 門が作り直された後（実体が分からない）は、前から動いている実体があるかもしれない。断る前に止める
+            // （止められなければ、少し後にもう一度止める。稼働はそれまで閉じない）。
+            const unknown = this.instance === undefined;
             await this.report(info.id, "start_failed").catch(() => undefined);
+            if (unknown && this.statementsIdle()) {
+              await this.stopInstance().catch((stopError: unknown) => {
+                console.warn(JSON.stringify({ event: "warehouse_stop_failed", warehouse: this.warehouse, error: String(stopError) }));
+                this.retryAlarm();
+              });
+            } else if (unknown) {
+              // 待っている文があれば、それが終わってから止める（finished が判断し直し、停止中のウェアハウスの実体を止める）。
+              this.draining = true;
+            }
             throw e;
           }
           if (info.state !== "RESIZING") throw e;
