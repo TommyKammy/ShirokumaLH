@@ -578,8 +578,7 @@ async fn row_identity_candidates() {
             Some(evidence()),
         )
         .await
-        .err()
-        .expect("v3 write support changed: repeat the comparison");
+        .expect_err("v3 write support changed: repeat the comparison");
     assert_eq!(err.code, ErrorCode::FeatureNotSupported);
     assert!(err.message.contains("only Iceberg format version 2"));
     eprintln!("v3 insert: {err}");
