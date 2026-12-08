@@ -95,6 +95,14 @@ impl Default for CatalogRecovery {
 }
 
 impl CatalogRecovery {
+    /// Enable same-key replay only for the catalog release measured in plan 05b.
+    pub fn for_catalog(kind: Option<&str>, version: Option<&str>) -> Self {
+        match (kind, version) {
+            (Some("lakekeeper"), Some("0.15.1" | "v0.15.1")) => Self::lakekeeper_v0_15(),
+            _ => Self::default(),
+        }
+    }
+
     /// Lakekeeper v0.15.1（2026-12-02に `tools/idempotency/probe.py` で採取。`docs/measurements/05b-catalog-recovery.md`）。
     ///
     /// - 同じキーの2回目以降は実行せず、最初の成功の応答（その時点の新しい状態）を返す。キーはテーブルや本文に
@@ -504,6 +512,17 @@ impl Ledger {
     /// 子要求が送信した可能性あり・結果不明で、要求本文とキーがあり、カタログの設定が送り直しを許し、
     /// 期限まで余裕があること。期限を過ぎた子要求は、新しいキーでも送り直さない。
     pub fn resend_key(&self, id: OperationId, child: u32, now: Timestamp) -> Option<String> {
+        let c = self.operations.get(&id)?.child(child)?;
+        self.resend_key_with_profile(id, child, now, &self.catalog_recovery(&c.catalog))
+    }
+
+    pub fn resend_key_with_profile(
+        &self,
+        id: OperationId,
+        child: u32,
+        now: Timestamp,
+        recovery: &CatalogRecovery,
+    ) -> Option<String> {
         let op = self.operations.get(&id)?;
         if !matches!(op.state, OperationState::Running | OperationState::Unknown) {
             return None;
@@ -512,7 +531,6 @@ impl Ledger {
         if !matches!(c.state, ChildState::MaybeSent | ChildState::Unknown) || c.body.is_none() {
             return None;
         }
-        let recovery = self.catalog_recovery(&c.catalog);
         if !recovery.resend_with_key {
             return None;
         }

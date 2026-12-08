@@ -26,7 +26,9 @@ fn config() -> Option<EngineConfig> {
         eprintln!("SHIROKUMA_CATALOG_URI is not set; skipping recovery tests");
         return None;
     }
-    Some(EngineConfig::from_env().unwrap())
+    let mut cfg = EngineConfig::from_env().unwrap();
+    cfg.catalog_version = None;
+    Some(cfg)
 }
 
 fn fresh_id() -> u128 {

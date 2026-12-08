@@ -69,6 +69,7 @@ fn method_name(m: CloneMethod) -> &'static str {
 impl Coordinator {
     /// テーブルの組をCLONEし、すべて確定したら1回で公開する。同じ操作IDの再送は、最初の実行の続きを行う。
     pub async fn clone_tables(&self, req: &CloneTablesRequest) -> Result<OperationResult> {
+        let _flight = self.single_flight(req.id).await;
         let hash = request_hash(
             format!(
                 "clone\u{0}{}\u{0}{}\u{0}{}\u{0}{:?}\u{0}{}",

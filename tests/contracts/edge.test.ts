@@ -451,8 +451,9 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // 操作ID（段階1Aの1A-01、仕様書 §3.6.7）: 制御プレーンの書き込みは操作として記録し、同じIDの再送は最初の結果を返す。
     // 同じIDで別の文は断る。SHOW OPERATIONS は本人の操作を返し、ほかの人には見えない。ウェアハウスの文の操作IDは1A-04。
     const op = uuid7();
-    const created = await sqlWithOperation(adminToken, "create role with operation id", `CREATE ROLE op_${RUN}`, op);
-    expect(created).toMatchObject({ status: 200, operation: op });
+    const concurrent = await Promise.all(Array.from({ length: 4 }, (_, i) =>
+      sqlWithOperation(adminToken, "concurrent create role", `CREATE ROLE op_${RUN}`, i % 2 ? op.toUpperCase() : op)));
+    for (const reply of concurrent) expect(reply).toMatchObject({ status: 200, operation: op });
     expect(await sqlWithOperation(adminToken, "resend the same operation", `CREATE ROLE op_${RUN}`, op)).toMatchObject({ status: 200, operation: op });
     expect(await sqlWithOperation(adminToken, "reuse the operation id", `CREATE ROLE op2_${RUN}`, op)).toMatchObject({ status: 409, code: "OPERATION_ID_CONFLICT" });
     const shown = await admin("show own operation", `SHOW OPERATIONS ID = '${op}'`);

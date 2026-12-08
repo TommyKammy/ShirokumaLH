@@ -188,6 +188,7 @@ const SYNC_LIMIT_MAX = 1000;
 export const LOG_FORMAT = 1;
 
 export class AccountService {
+  private readonly operations = new Map<string, Promise<void>>();
   private core: CoreWasm | undefined;
 
   constructor(
@@ -433,6 +434,22 @@ export class AccountService {
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
+    if (operationId === undefined) return this.executeStatement(session, sql, allowed);
+    const key = operationId.toLowerCase();
+    const previous = this.operations.get(key);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this.operations.set(key, current);
+    try {
+      if (previous) await previous;
+      return await this.executeStatement(session, sql, allowed, key);
+    } finally {
+      release();
+      if (this.operations.get(key) === current) this.operations.delete(key);
+    }
+  }
+
+  private async executeStatement(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     const core = this.state();
     const analysis = core.call({ op: "analyze", session, sql });
     if (allowed !== undefined) {

@@ -17,13 +17,20 @@ export interface Catalog {
   uri: string;
   warehouse: string;
   token: string;
+  kind?: string;
+  version?: string;
 }
 
-export function catalogFromEnv(env: Pick<Env, "SHIROKUMA_CATALOG_URI" | "SHIROKUMA_WAREHOUSE" | "SHIROKUMA_CATALOG_TOKEN">): Catalog | null {
+export function catalogFromEnv(env: Pick<Env, "SHIROKUMA_CATALOG_URI" | "SHIROKUMA_WAREHOUSE" | "SHIROKUMA_CATALOG_TOKEN" | "SHIROKUMA_CATALOG_TYPE" | "SHIROKUMA_CATALOG_VERSION">): Catalog | null {
   const uri = env.SHIROKUMA_CATALOG_URI?.trim();
   const warehouse = env.SHIROKUMA_WAREHOUSE?.trim();
   const token = env.SHIROKUMA_CATALOG_TOKEN?.trim();
-  return uri && warehouse && token ? { uri, warehouse, token } : null;
+  if (!uri || !warehouse || !token) return null;
+  return {
+    uri, warehouse, token,
+    ...(env.SHIROKUMA_CATALOG_TYPE && { kind: env.SHIROKUMA_CATALOG_TYPE }),
+    ...(env.SHIROKUMA_CATALOG_VERSION && { version: env.SHIROKUMA_CATALOG_VERSION }),
+  };
 }
 
 /**
@@ -57,6 +64,8 @@ export function engineEnv(type: InstanceType, catalog: Catalog | null, statement
   if (catalog !== null) {
     Object.assign(env, {
       SHIROKUMA_CATALOG_URI: catalog.uri,
+      ...(catalog.kind && { SHIROKUMA_CATALOG_TYPE: catalog.kind }),
+      ...(catalog.version && { SHIROKUMA_CATALOG_VERSION: catalog.version }),
       SHIROKUMA_WAREHOUSE: catalog.warehouse,
       SHIROKUMA_CATALOG_TOKEN: catalog.token,
       // Basin Catalog は、ストレージの資格情報をカタログが払い出す（docs/ops/production-06a-basin.md）。
