@@ -264,6 +264,23 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const read = await user("user select", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`);
     expect(read).toMatchObject({ status: 200, route: "warehouse", rows: [[1, "a@example.com"], [2, "b@example.com"]] });
 
+    // 同じSELECTでも実行ごとに別のIDを受け取り、どちらの応答もArrowの末尾まで読める。
+    const queryIds = new Set<string>();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await post("/v1/sql", {
+        sql: `SELECT CAST(id AS BIGINT) AS "person_id" FROM db_${RUN}.s.people ORDER BY id`,
+      }, { authorization: `Bearer ${userToken}` });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("application/vnd.apache.arrow.stream");
+      const queryId = res.headers.get("x-shirokuma-query-id");
+      expect(queryId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      queryIds.add(queryId!);
+      const result = tableFromIPC(new Uint8Array(await res.arrayBuffer()));
+      expect(result.schema.fields.map((field) => [field.name, String(field.type)])).toEqual([["person_id", "Int64"]]);
+      expect(Array.from(result.getChildAt(0)!)).toEqual([1n, 2n]);
+    }
+    expect(queryIds.size).toBe(2);
+
     // ポリシーの適用: マスキングポリシーを付けると、利用者には伏せた値、管理者には元の値。
     expect((await admin("set masking policy", "ALTER TABLE people MODIFY COLUMN email SET MASKING POLICY hide")).status).toBe(200);
     expect(await user("user select masked", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`)).toMatchObject({

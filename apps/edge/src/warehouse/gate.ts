@@ -162,7 +162,7 @@ export function timeoutTimer(fire: () => void, now: () => number = Date.now): Ga
 type Cause = "query" | "reconcile" | "alarm" | "switch";
 
 export type GateResult =
-  | { kind: "engine"; response: Response; version: number }
+  | { kind: "engine"; queryId: string; response: Response; version: number }
   | { kind: "rows"; rows: ResultSet; version: number }
   | { kind: "redirect"; warehouse: string };
 
@@ -515,6 +515,7 @@ export class WarehouseGate {
       release();
       return {
         kind: "engine",
+        queryId: run.id,
         response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
         version: admitted.version,
       };

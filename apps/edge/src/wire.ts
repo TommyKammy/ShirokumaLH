@@ -81,6 +81,7 @@ export function gateResponse(r: GateResult): Response {
     case "engine": {
       const headers = new Headers(r.response.headers);
       headers.set("x-shirokuma-route", "warehouse");
+      headers.set("x-shirokuma-query-id", r.queryId);
       headers.set("x-shirokuma-authz-version", String(r.version));
       return new Response(r.response.body, { status: r.response.status, headers });
     }

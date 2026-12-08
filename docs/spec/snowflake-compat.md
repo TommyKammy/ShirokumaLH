@@ -834,6 +834,8 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 `INFORMATION_SCHEMA` への問い合わせはウェアハウスを起こす（Snowflakeと同じ）。ワークベンチの閲覧は `SHOW`／`DESCRIBE` を使う（§1の6）。
 
+`POST /v1/sql` でウェアハウスのSELECTを実行すると、応答の `x-shirokuma-query-id` に実行ごとのUUID、本文にArrow IPCストリームを返す。
+
 **保存した結果の再利用**（ページの再取得、`RESULT_SCAN`、段階2の結果キャッシュ）:
 
 - 保存した結果を読めるのは、クエリを実行した本人だけ。
