@@ -866,6 +866,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // 費用の上限（仕様書 §6.4。1A-03のステップ4）: どちらのターゲットも同じ上限（scripts/contracts.sh）を記録し、
     // ACCOUNTADMIN だけが SHOW LIMITS で見られる。保存量は、前の手順の INSERT でエンジンが書いたバイト数を数えている
     // （使用量は実行ごとに違うので、記録には残さず、形だけを見る）。
+    await fails(operator, "ALTER OPERATION '00000000-0000-7000-8000-000000000000' RECONCILE", "INSUFFICIENT_PRIVILEGES");
+    await fails(admin, "ALTER OPERATION '00000000-0000-7000-8000-000000000000' RECONCILE", "OBJECT_NOT_FOUND");
     await fails(operator, "SHOW LIMITS", "INSUFFICIENT_PRIVILEGES");
     const limits = await admin(label("SHOW LIMITS"), "SHOW LIMITS");
     expect(pick(limits, "name", "limit", "unit")).toEqual([
@@ -873,6 +875,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       ["daily_run_time", 86_400, "seconds"],
       ["storage", 10_737_418_240, "bytes"],
       ["quarantined_storage", null, "bytes"],
+      ["oldest_unsettled_operation", null, "seconds"],
       ["warm_pool", 0, "instances"],
     ]);
     const used = Object.fromEntries((pick(limits, "name", "used") ?? []).map(([n, u]) => [String(n), Number(u)]));

@@ -13,7 +13,7 @@
 //! 6. 応答の記録と決着（確定・不成立・結果不明）、借用の解放
 //!
 //! 再送で決着させる順は、証跡 → 冪等キーの再送（カタログの設定が許し、期限内の場合だけ。計画05b）→
-//! 結果不明のまま維持。再送の成功は、証跡を確かめてから確定にする（版は証跡から決める。仕様書 §3.6.3）。
+//! DMLの要件失効の立証（必要ならフェンス）→ 結果不明のまま維持。再送の成功は、証跡を確かめてから確定にする（版は証跡から決める。仕様書 §3.6.3）。
 //! 不成立にするのは、カタログの設定に書いた「立証できる応答」だけ（仕様書 §3.6.4の3）。
 //!
 //! 同じ担当に同じ操作IDの要求が同時に来たら、1つだけが進み、ほかはその結果を待つ（仕様書 §3.6.1）。
@@ -818,18 +818,25 @@ impl Coordinator {
         namespace: &str,
         table: &str,
     ) -> Result<()> {
-        let pending: Vec<(u32, ChildTarget)> = self.store.read(|l| {
+        let pending: Vec<_> = self.store.read(|l| {
             l.operation(id)
                 .map(|o| {
                     o.children
                         .iter()
                         .filter(|c| matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
-                        .map(|c| (c.id, c.target.clone()))
+                        .map(|c| (c.clone(), o.kind))
                         .collect()
                 })
                 .unwrap_or_default()
         });
-        for (child, target) in pending {
+        for (record, kind) in pending {
+            let child = record.id;
+            let target = record.target;
+            if record.catalog != self.catalog {
+                self.store
+                    .update(|l| l.mark_unknown(id, child, self.now()))?;
+                continue;
+            }
             let evidence = Self::evidence(id, child);
             // 子要求の対象で探し方を分ける: 作るテーブルは物理名と作成の印、既存のテーブルはスナップショットか
             // プロパティの証跡。
@@ -843,11 +850,11 @@ impl Coordinator {
                         .find_created(ns, physical_name, evidence)
                         .await?
                 }
-                ChildTarget::Table { .. } => {
-                    self.engine
-                        .find_evidence(namespace, table, &evidence)
-                        .await?
-                }
+                ChildTarget::Table { table_uuid } => self
+                    .engine
+                    .find_evidence(namespace, table, &evidence)
+                    .await?
+                    .filter(|v| &v.table_uuid == table_uuid),
             };
             let now = self.now();
             match found {
@@ -871,19 +878,62 @@ impl Coordinator {
                 None => {
                     // 証跡が見えない: カタログの設定が許し、期限内なら、同じキーで送り直す（既存のテーブルへの
                     // コミットだけ。テーブルの作成は物理名と印で照合する）。
-                    let key = self.store.read(|l| {
-                        let recorded = l.operation(id)?.child(child)?;
-                        if recorded.catalog != self.catalog {
-                            return None;
-                        }
-                        l.resend_key_with_profile(id, child, now, &self.engine.recovery)
-                    });
-                    match (key, &target) {
-                        (Some(key), ChildTarget::Table { .. }) => {
-                            self.resend(id, child, namespace, table, &key).await?;
-                        }
-                        _ => self.store.update(|l| l.mark_unknown(id, child, now))?,
+                    let key = self
+                        .store
+                        .read(|l| l.resend_key_with_profile(id, child, now, &self.engine.recovery));
+                    if let (Some(key), ChildTarget::Table { .. }) = (&key, &target) {
+                        self.resend(id, child, namespace, table, key).await?;
                     }
+                    let pending = self.store.read(|l| {
+                        l.operation(id)
+                            .and_then(|o| o.child(child))
+                            .is_some_and(|c| {
+                                matches!(c.state, ChildState::MaybeSent | ChildState::Unknown)
+                            })
+                    });
+                    if !pending {
+                        continue;
+                    }
+                    let proof = match (&target, kind, record.body) {
+                        (ChildTarget::Table { table_uuid }, OperationKind::Data, Some(body)) => {
+                            self.engine
+                                .reconcile_data(
+                                    namespace,
+                                    table,
+                                    table_uuid,
+                                    &CommitBody::from_json(&body)?,
+                                    &evidence,
+                                    key.is_none(),
+                                )
+                                .await?
+                        }
+                        _ => crate::recovery::Proof::Unknown,
+                    };
+                    let now = self.now();
+                    self.store.update(|l| {
+                        let Some(current) = l.operation(id).and_then(|o| o.child(child)) else {
+                            return Err(shirokuma_core::Error::internal("missing child"));
+                        };
+                        if !matches!(current.state, ChildState::MaybeSent | ChildState::Unknown) {
+                            return Ok(());
+                        }
+                        match proof {
+                            crate::recovery::Proof::Invalidated { .. } => {
+                                l.record_proven_failure(id, child, now).map(|_| ())
+                            }
+                            crate::recovery::Proof::Committed { version } => l.record_committed(
+                                id,
+                                child,
+                                CommittedVersion {
+                                    table_uuid: version.table_uuid,
+                                    schema_id: version.schema_id,
+                                    snapshot_id: version.snapshot_id,
+                                },
+                                now,
+                            ),
+                            crate::recovery::Proof::Unknown => l.mark_unknown(id, child, now),
+                        }
+                    })?;
                 }
             }
         }
@@ -901,6 +951,11 @@ impl Coordinator {
             if state.is_decided() {
                 self.store.update(|l| l.release_lease(id, now))?;
             }
+        } else if self.store.read(|l| {
+            l.operation(id)
+                .is_some_and(|o| o.state.is_decided() && o.lease.is_some())
+        }) {
+            self.store.update(|l| l.release_lease(id, self.now()))?;
         }
         Ok(())
     }
@@ -990,7 +1045,7 @@ impl Coordinator {
             }
             ResendVerdict::Failed => {
                 self.store
-                    .update(|l| l.record_resend_failure(id, child, now).map(|_| ()))?;
+                    .update(|l| l.record_proven_failure(id, child, now).map(|_| ()))?;
             }
             ResendVerdict::Unknown => self.store.update(|l| l.mark_unknown(id, child, now))?,
         }
@@ -1012,7 +1067,7 @@ impl Coordinator {
         })
     }
 
-    /// 管理者の再照合（仕様書 §3.6.6）: 結果不明の操作の証跡を探し、見えれば確定にする。「不成立」にはしない。
+    /// 管理者の再照合（仕様書 §3.6.6）: 証跡・要件の失効を調べ、立証できた結果を反映する。
     pub async fn reconcile(
         &self,
         id: OperationId,

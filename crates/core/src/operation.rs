@@ -14,7 +14,7 @@
 //!   それ以外（応答の喪失、タイムアウト、5xx）は結果不明のまま維持する。冪等キーの再送による自動の決着は、
 //!   カタログごとの設定（[`CatalogRecovery`]。計画05b）が許す場合だけ、期限内に同じキーで送り直す
 //!   （[`Ledger::resend_key`]）。再送の成功は証跡を確かめてから確定にし、不成立は立証できる応答だけ
-//!   （[`classify_resend`]、[`Ledger::record_resend_failure`]）。
+//!   （[`classify_resend`]、[`Ledger::record_proven_failure`]）。
 //! - **公開**（§3.6.4、§3.6.5）: 列の変更とテーブルの作成は、物理的な確定の後に、公開済みの版の組を進めて
 //!   公開する。公開と、操作の確定の記録は、同じ変更で行う。
 //! - **保持**（§3.6.7）: 受け付ける最古の時刻を永続化し、過去へ戻さない。
@@ -550,6 +550,16 @@ impl Ledger {
         child: u32,
         now: Timestamp,
     ) -> Result<OperationState> {
+        self.record_proven_failure(id, child, now)
+    }
+
+    /// A terminal same-key reply or a complete ancestry proof has ruled out the original commit.
+    pub fn record_proven_failure(
+        &mut self,
+        id: OperationId,
+        child: u32,
+        now: Timestamp,
+    ) -> Result<OperationState> {
         {
             let op = self.op_mut(id)?;
             if op.state.is_decided() {
@@ -905,6 +915,12 @@ impl Ledger {
     ) -> Result<bool> {
         let op = self.op_epoch_mut(id, epoch)?;
         if op.state.is_decided() {
+            if op
+                .child(child)
+                .is_some_and(|c| matches!(c.state, ChildState::Failed | ChildState::Committed))
+            {
+                return Ok(false);
+            }
             return Err(invalid_state("The operation is already decided."));
         }
         let c = op.child_mut(child)?;

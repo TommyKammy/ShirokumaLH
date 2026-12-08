@@ -31,6 +31,7 @@ pub mod operations;
 pub mod physical;
 pub mod pinned;
 pub mod policy;
+pub mod recovery;
 pub mod rest;
 pub mod runtime;
 pub mod snapshot;

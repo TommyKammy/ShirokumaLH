@@ -1,7 +1,21 @@
 // core.wasm との受け渡しの型（crates/adapters/cloudflare の lib.rs と account.rs に合わせる）。
 
 /** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
+export interface DataIntent {
+  operation: string;
+  namespace: string;
+  table: string;
+  table_uuid: string;
+  warehouse: string;
+  body: string;
+  prefixes: string[];
+  bytes: number;
+  statement: string;
+}
+
 export type Entry =
+  | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
+  | { type: "data_proof"; session: string; actor: string; operation: string; proof: string; now: number }
   | {
       type: "bootstrap";
       account: string;
@@ -165,6 +179,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
+  | { kind: "reconcile_data"; intent: DataIntent; actor: string }
   | { kind: "bootstrapped" }
   | {
       kind: "done";

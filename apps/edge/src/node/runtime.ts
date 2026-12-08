@@ -148,6 +148,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     new SqliteLog(accountDb),
     {
       // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      reconcileData: (intent) => gate(intent.warehouse).use((size) => engineFor(intent.warehouse).engine(size).reconcileData(intent)),
       create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(pending)),
       alterColumns: (warehouse, pending) =>
         gate(warehouse).use((size) => engineFor(warehouse).engine(size).alterColumns(pending)),

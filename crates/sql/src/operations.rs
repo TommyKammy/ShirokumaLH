@@ -72,6 +72,7 @@ pub fn statement_label(cmd: &Command) -> String {
         }
         Command::Rename { object_type, .. } => format!("ALTER {}", kind_keyword(*object_type)),
         Command::ShowRegistrations => "SHOW REGISTRATIONS".into(),
+        Command::ReconcileOperation { .. } => "ALTER OPERATION".into(),
         Command::ShowLimits => "SHOW LIMITS".into(),
         Command::ShowOperations { .. } => "SHOW OPERATIONS".into(),
         Command::CreateRole { .. } => "CREATE ROLE".into(),

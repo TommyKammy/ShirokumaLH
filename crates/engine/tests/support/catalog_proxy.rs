@@ -186,7 +186,17 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
     let key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            let value: Value = serde_json::from_slice(&body).ok()?;
+            value["updates"].as_array()?.iter().find_map(|u| {
+                u["snapshot"]["summary"]
+                    .as_object()?
+                    .keys()
+                    .find(|k| k.starts_with("shirokuma.fence."))
+                    .cloned()
+            })
+        });
 
     let action = key.as_ref().and_then(|k| {
         let mut rules = s.rules.lock().unwrap();

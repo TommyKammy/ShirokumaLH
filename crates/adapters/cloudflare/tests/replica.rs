@@ -1328,6 +1328,12 @@ fn cost_limits_are_logged_and_checked_by_the_replica() {
                 json!(0),
                 json!("bytes")
             ],
+            vec![
+                json!("oldest_unsettled_operation"),
+                Json::Null,
+                Json::Null,
+                json!("seconds")
+            ],
             vec![json!("warm_pool"), json!(0), json!(0), json!("instances")],
         ]
     );

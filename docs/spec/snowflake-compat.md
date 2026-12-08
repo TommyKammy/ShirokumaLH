@@ -188,6 +188,7 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
 - 次は続ける。確定済みの版の読み取り、無関係なテーブルの操作。
 - 論理的な `DROP` は許してよいが、隔離と借用は物理的なテーブルUUIDに残し、そのテーブルを孤児の回収に回さない。
 - **管理者に許すのは、再照合、立証済みの結果の反映、隔離の継続だけ**。管理者にも証跡が見えず、元の要求がまだ届き得る状況では、人の判断も不成立の証明にはならないので、管理者が「不成立」と宣言する操作は設けない。決着の操作はACCOUNTADMINだけに許し、根拠・実行者・時刻を監査ログに残す。
+- 管理者は `ALTER OPERATION '<操作ID>' RECONCILE` で台帳に記録した対象を再照合する。SQLの引数は操作IDだけで、照合結果の根拠と実行者はアカウントの記録に残る。`SHOW LIMITS` の `quarantined_storage` は保護中のバイト数、`oldest_unsettled_operation` は最古の対象の受付からの秒数（該当する操作がないときはNULL）。
 - 結果不明のために回収を止めているバイト数と、最も古い結果不明の操作の経過時間を、管理者に表示する。保存量の上限（段階1の計画1A-03）に達したら、新しい書き込みを止める。**期限切れや容量不足を、回収を再開する理由にしない**。
 - **DDLの公開**: 制御プレーンでの公開は、対象のオブジェクトIDと期待する版が一致する場合だけ行う（楽観的並行制御。§4.3の13）。
 
@@ -479,7 +480,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 - 稼働は、ウェアハウスのオブジェクトID・サイズ・実体を引くDOの組で数える（DOもオブジェクトIDで引くので、改名の後も同じ稼働）。
 - 保存量は、まだ表やスナップショットの削除で減らない（スナップショットの期限切れと回収は1B）。結果不明の操作の分は、操作の台帳が Account DO に入る1A-04で数える。
 - Cloudflareでは、これとは別に Budget DO が、月の金額・連続稼働・インスタンス種別でContainerを止める（[費用の上限](../ops/cloudflare-cost-guard.md) §3）。
-- `SHOW LIMITS`（ACCOUNTADMINだけ）が、上限と今の使用量を返す。列は `name`・`limit`・`used`・`unit`。行は `running_instances`・`daily_run_time`（秒）・`storage`（回収を止めている分を含むバイト数）・`quarantined_storage`・`warm_pool`。
+- `SHOW LIMITS`（ACCOUNTADMINだけ）が、上限と今の使用量を返す。列は `name`・`limit`・`used`・`unit`。行は `running_instances`・`daily_run_time`（秒）・`storage`（回収を止めている分を含むバイト数）・`quarantined_storage`・`oldest_unsettled_operation`（秒）・`warm_pool`。
 
 ## 7. Time Travel・CLONE・DROPとUNDROP
 
@@ -639,6 +640,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ALTER SESSION SET｜UNSET param` | 1A | 制御 | なし | 手書き | 可 |
 | `SHOW PARAMETERS [IN SESSION｜ACCOUNT｜USER｜WAREHOUSE｜DATABASE｜SCHEMA｜TABLE ...]` | 1A | 制御 | 対象を見られること | 手書き | 可 |
 | `ALTER ACCOUNT SET｜UNSET param` | 1A | 制御 | ACCOUNTADMIN | 手書き | 可 |
+| `ALTER OPERATION 'op_id' RECONCILE`（独自。§3.6.6） | 1A | 制御 | ACCOUNTADMIN | 手書き | 可 |
 | `SHOW OPERATIONS [LIKE] [ID = 'op_id']` | 1A | 制御 | 本人の操作（ほかの人の操作は `MONITOR EXECUTION`）。表示する項目と期間は§3.6.7。1A-01では制御プレーンの書き込みだけ（ウェアハウスの書き込みは1A-04） | 手書き | 可 |
 
 ### 9.2 ユーザーとロール

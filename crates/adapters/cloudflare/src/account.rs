@@ -28,7 +28,7 @@ use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
 use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
 use shirokuma_core::warehouse::WarehouseEvent;
-use shirokuma_sql::bind::{Bound, bind};
+use shirokuma_sql::bind::{Bound, bind_guarded};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{
     Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
@@ -66,6 +66,20 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    /// Internal durable boundary preceding the first catalog send (step 5 supplies the writer).
+    ClaimDataIntent {
+        session: String,
+        intent: DataIntent,
+        now: i64,
+    },
+    /// Persist the catalog evidence and the administrator who requested the inspection.
+    DataProof {
+        session: String,
+        actor: U128,
+        operation: U128,
+        proof: String,
+        now: i64,
+    },
     /// アカウントを作る（最初の記録）。
     Bootstrap {
         account: String,
@@ -266,6 +280,9 @@ fn internal(msg: impl Into<String>) -> Error {
 /// バージョンアップの手順で扱う）。
 pub const LOG_FORMAT: u32 = 1;
 
+mod recovery;
+pub use recovery::DataIntent;
+
 /// アカウントの状態。
 #[derive(Default)]
 pub struct Account {
@@ -279,6 +296,7 @@ pub struct Account {
     used_credentials: BTreeSet<String>,
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
+    data_intents: BTreeMap<OperationId, DataIntent>,
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
 }
@@ -336,6 +354,18 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::ClaimDataIntent {
+                session,
+                intent,
+                now,
+            } => self.claim_data(session, intent, *now),
+            Entry::DataProof {
+                session,
+                actor,
+                operation,
+                proof,
+                now,
+            } => self.apply_data_proof(session, *actor, OperationId(operation.0), proof, *now),
             Entry::Bootstrap {
                 account,
                 admin_user,
@@ -578,6 +608,9 @@ impl Account {
                 };
                 // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
                 let ledger_now = Timestamp(now.saturating_mul(1000));
+                if let Command::ReconcileOperation { id } = cmd {
+                    return self.reconcile_operation(session, id);
+                }
                 if let Command::ShowLimits = cmd {
                     let rows = self.show_limits(session, ledger_now)?;
                     return Ok(Applied {
@@ -600,6 +633,25 @@ impl Account {
                         changed: false,
                         reply: json!({ "kind": "done", "rows": rows }),
                     });
+                }
+                if !self.data_intents.is_empty()
+                    && let Command::AlterColumns { table: name, .. } = cmd
+                {
+                    let c = self.catalog()?;
+                    let s = self.session(session)?;
+                    let principal = c.principal(s);
+                    let table = c.resolve(
+                        &principal,
+                        shirokuma_core::kind::ObjectKind::Table,
+                        s.name_context(),
+                        &shirokuma_sql::names::object_name(name)?,
+                    )?;
+                    c.check_privilege(
+                        &principal,
+                        table,
+                        shirokuma_core::privilege::Privilege::Ownership,
+                    )?;
+                    self.check_physical_write(&shirokuma_sql::control::physical_table(table))?;
                 }
                 let creates_table = matches!(
                     cmd,
@@ -1196,6 +1248,16 @@ impl Account {
                 "bytes",
             ),
             (
+                "oldest_unsettled_operation",
+                None,
+                self.data_intents
+                    .keys()
+                    .filter_map(|id| self.ledger.operation(*id))
+                    .map(|op| now.0.saturating_sub(op.accepted_at.0).max(0) as u64 / 1_000_000)
+                    .max(),
+                "seconds",
+            ),
+            (
                 "warm_pool",
                 Some(u64::from(l.warm_pool)),
                 Some(pool),
@@ -1393,7 +1455,13 @@ impl Account {
             self.usage.check_write().map_err(limit_error)?;
         }
         let op = write.then(|| uuid_string(operation.0));
-        let bound = bind(catalog, s, &analysis.statement, op)?;
+        let bound = bind_guarded(catalog, s, &analysis.statement, op, &|id| {
+            if write {
+                self.check_physical_write(&shirokuma_sql::control::physical_table(id))
+            } else {
+                Ok(())
+            }
+        })?;
         Ok(match bound {
             Bound::Request(req) => json!({ "kind": "request", "request": req }),
             Bound::Done(rows) => json!({ "kind": "done", "rows": rows }),

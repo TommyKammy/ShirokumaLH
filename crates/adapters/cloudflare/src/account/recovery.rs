@@ -1,0 +1,233 @@
+use super::*;
+use shirokuma_core::operation::{ChildSpec, ChildTarget, CommittedVersion, OperationState};
+use shirokuma_sql::operations::parse_operation_id;
+
+/// Internal input to the account log. Keep Iceberg JSON opaque across JS (i64 snapshot IDs).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DataIntent {
+    pub operation: U128,
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: String,
+    pub warehouse: String,
+    pub body: String,
+    pub prefixes: Vec<String>,
+    pub bytes: u64,
+    pub statement: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CatalogProof {
+    Invalidated { main: i64 },
+    Committed { version: Version },
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct Version {
+    table_uuid: String,
+    snapshot_id: i64,
+    schema_id: i32,
+}
+
+impl Account {
+    pub(super) fn claim_data(
+        &mut self,
+        session: &str,
+        intent: &DataIntent,
+        ms: i64,
+    ) -> Result<Applied> {
+        let body: Json =
+            serde_json::from_str(&intent.body).map_err(|_| internal("invalid DML intent body"))?;
+        let summary = body["updates"]
+            .as_array()
+            .and_then(|updates| updates.iter().find(|u| u["action"] == "add-snapshot"))
+            .and_then(|u| u["snapshot"]["summary"].as_object())
+            .ok_or_else(|| internal("missing DML snapshot summary"))?;
+        let bytes = summary
+            .get("added-files-size")
+            .and_then(|v| v.as_str()?.parse::<u64>().ok());
+        if bytes != Some(intent.bytes) {
+            return Err(internal("DML intent size does not match the snapshot"));
+        }
+        let now = Timestamp(ms.saturating_mul(1000));
+        let id = OperationId(intent.operation.0);
+        let principal = principal_key(self.session(session)?.user);
+        let mut ledger = self.ledger.clone();
+        let req = OperationRequest {
+            id,
+            principal,
+            request_hash: request_hash(
+                &serde_json::to_vec(intent).map_err(|_| internal("invalid intent"))?,
+            ),
+            kind: OperationKind::Data,
+            statement: Some(intent.statement.clone()),
+            target_table: Some(intent.table_uuid.clone()),
+            expected_version: 0,
+        };
+        let Begun::New { epoch } = ledger.begin(req, now)? else {
+            return Ok(Applied {
+                changed: false,
+                reply: json!({"kind":"done","claimed":false}),
+            });
+        };
+        self.usage.check_write().map_err(limit_error)?;
+        self.check_physical_write(&intent.table)?;
+        ledger.register_lease(
+            id,
+            epoch,
+            intent.prefixes.clone(),
+            now.plus_seconds(3600),
+            now,
+        )?;
+        let child = ledger.add_child(
+            id,
+            epoch,
+            ChildSpec {
+                target: ChildTarget::Table {
+                    table_uuid: intent.table_uuid.clone(),
+                },
+                catalog: "default".into(),
+                body: intent.body.clone(),
+                idempotency_key: None,
+            },
+            None,
+            None,
+            now,
+        )?;
+        ledger.claim_send(id, epoch, child, None, now)?;
+        self.ledger = ledger;
+        self.data_intents.insert(id, intent.clone());
+        self.refresh_quarantine();
+        Ok(Applied {
+            changed: true,
+            reply: json!({"kind":"done","claimed":true}),
+        })
+    }
+
+    pub(super) fn check_physical_write(&self, physical: &str) -> Result<()> {
+        if self.data_intents.values().any(|i| i.table == physical) {
+            return Err(Error::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "A pending commit on this table requires reconciliation.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn refresh_quarantine(&mut self) {
+        self.usage.set_quarantined(
+            self.data_intents
+                .values()
+                .fold(0u64, |sum, i| sum.saturating_add(i.bytes)),
+        );
+    }
+
+    fn admin_actor(&self, session: &str) -> Result<U128> {
+        let catalog = self.catalog()?;
+        let session = self.session(session)?;
+        if !catalog
+            .role_set(&catalog.principal(session))?
+            .contains(catalog.system_roles().accountadmin)
+        {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "ALTER OPERATION requires ACCOUNTADMIN.",
+            ));
+        }
+        Ok(U128(session.user.0))
+    }
+
+    fn operation_rows(&self, session: &str, id: OperationId) -> Result<Applied> {
+        use shirokuma_contracts::result::{ColumnType, Value};
+        let _ = self.admin_actor(session)?;
+        let op = self
+            .ledger
+            .operation(id)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        let mut rows = ResultSet::new(&[
+            ("operation_id", ColumnType::Text),
+            ("state", ColumnType::Text),
+        ]);
+        rows.push(vec![
+            Value::from(format_operation_id(id)),
+            Value::from(op.state.name()),
+        ]);
+        Ok(Applied {
+            changed: false,
+            reply: json!({"kind":"done","rows":rows}),
+        })
+    }
+
+    pub(super) fn reconcile_operation(&self, session: &str, text: &str) -> Result<Applied> {
+        let actor = self.admin_actor(session)?;
+        let id = parse_operation_id(text)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        if let Some(intent) = self.data_intents.get(&id) {
+            Ok(Applied {
+                changed: true,
+                reply: json!({"kind":"reconcile_data","actor":actor,"intent":intent}),
+            })
+        } else {
+            self.operation_rows(session, id)
+        }
+    }
+
+    pub(super) fn apply_data_proof(
+        &mut self,
+        session: &str,
+        actor: U128,
+        id: OperationId,
+        proof: &str,
+        ms: i64,
+    ) -> Result<Applied> {
+        if self.admin_actor(session)? != actor {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "Administrator changed.",
+            ));
+        }
+        let now = Timestamp(ms.saturating_mul(1000));
+        let Some(intent) = self.data_intents.get(&id) else {
+            return self.operation_rows(session, id);
+        };
+        let mut ledger = self.ledger.clone();
+        match serde_json::from_str(proof).map_err(|_| internal("invalid recovery proof"))? {
+            CatalogProof::Invalidated { main } if main > 0 => {
+                ledger.record_proven_failure(id, 0, now)?;
+            }
+            CatalogProof::Committed { version } if version.table_uuid == intent.table_uuid => {
+                ledger.record_committed(
+                    id,
+                    0,
+                    CommittedVersion {
+                        table_uuid: version.table_uuid,
+                        snapshot_id: Some(version.snapshot_id),
+                        schema_id: version.schema_id,
+                    },
+                    now,
+                )?;
+            }
+            CatalogProof::Unknown => ledger.mark_unknown(id, 0, now)?,
+            _ => {
+                return Err(internal(
+                    "recovery proof does not match the pending operation",
+                ));
+            }
+        }
+        let state = ledger.settle(id, now)?;
+        if state != OperationState::Unknown {
+            ledger.release_lease(id, now)?;
+            if state == OperationState::Committed {
+                self.usage.add_storage(intent.bytes);
+            }
+            self.data_intents.remove(&id);
+        }
+        self.ledger = ledger;
+        self.refresh_quarantine();
+        let mut r = self.operation_rows(session, id)?;
+        r.changed = true;
+        Ok(r)
+    }
+}

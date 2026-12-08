@@ -336,6 +336,66 @@ pub async fn build_commit(
     })
 }
 
+/// Append a snapshot with unchanged data. The manifest for an empty table lives
+/// outside the failed writer's lease so reclaiming that lease cannot delete it.
+pub(crate) async fn fence_body(table: &Table, evidence: &Evidence) -> Result<CommitBody> {
+    let metadata = table.metadata();
+    let id = new_snapshot_id();
+    let parent = metadata.current_snapshot();
+    let parent_id = parent.map(|s| s.snapshot_id());
+    let sequence = metadata.last_sequence_number() + 1;
+    let list = if let Some(parent) = parent {
+        parent.manifest_list().to_owned()
+    } else {
+        let path = format!(
+            "{}/metadata/fence-{id}.avro",
+            metadata.location().trim_end_matches('/')
+        );
+        let out = table.file_io().new_output(&path)?;
+        ManifestListWriter::v2(out.writer().await?, id, None, sequence)
+            .close()
+            .await?;
+        path
+    };
+    let marker = format!(
+        "shirokuma.fence.{:032x}.{}",
+        evidence.operation.0, evidence.child
+    );
+    let snapshot = Snapshot::builder()
+        .with_snapshot_id(id)
+        .with_parent_snapshot_id(parent_id)
+        .with_sequence_number(sequence)
+        .with_timestamp_ms(now_millis())
+        .with_manifest_list(list)
+        .with_schema_id(metadata.current_schema_id())
+        .with_summary(Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(marker, "true".into())]),
+        })
+        .build();
+    Ok(CommitBody {
+        requirements: serde_json::to_value([
+            TableRequirement::UuidMatch {
+                uuid: metadata.uuid(),
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: "main".into(),
+                snapshot_id: parent_id,
+            },
+        ])?,
+        updates: serde_json::to_value([
+            TableUpdate::AddSnapshot { snapshot },
+            TableUpdate::SetSnapshotRef {
+                ref_name: "main".into(),
+                reference: SnapshotReference {
+                    snapshot_id: id,
+                    retention: SnapshotRetention::branch(None, None, None),
+                },
+            },
+        ])?,
+    })
+}
+
 /// 現在のスナップショットの生きているデータファイル（パス → 行数）。
 pub async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
     let Some(snapshot) = table.metadata().current_snapshot().cloned() else {
