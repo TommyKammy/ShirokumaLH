@@ -216,7 +216,8 @@ describe("1日の実行時間", () => {
     const running = h.sql(admin, SELECT);
     await eventually(() => engine.received.length === 1);
     // 実行中の文が終わるのを待ってから止める（SUSPENDING）。止める途中に来たクエリで起動し直さない。
-    await new Promise((r) => setTimeout(r, 1_100));
+    const id = h.account.warehouseId("WH")!;
+    await eventually(() => h.account.warehouse(id)?.state === "SUSPENDING");
     expect(engine.running).toBe(true);
     expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
     expect(engine.received.length).toBe(1);
