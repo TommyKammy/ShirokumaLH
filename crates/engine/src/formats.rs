@@ -118,12 +118,20 @@ impl Conversion {
             .map_err(|_| invalid("Invalid session TIMEZONE"))
     }
     fn timestamp(&self, text: &str, model: &str) -> Result<i64> {
+        let ntz = matches!(self.name, "to_timestamp" | "to_timestamp_ntz");
+        let micros = |dt: DateTime<chrono::FixedOffset>| {
+            if ntz {
+                dt.naive_local().and_utc().timestamp_micros()
+            } else {
+                dt.timestamp_micros()
+            }
+        };
         let naive = if model.eq_ignore_ascii_case("AUTO") {
             if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-                return Ok(dt.timestamp_micros());
+                return Ok(micros(dt));
             }
             if let Ok(dt) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z") {
-                return Ok(dt.timestamp_micros());
+                return Ok(micros(dt));
             }
             ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
                 .iter()
@@ -136,7 +144,7 @@ impl Conversion {
         } else {
             let fmt = pattern(model)?;
             if let Ok(dt) = DateTime::parse_from_str(text, &fmt) {
-                return Ok(dt.timestamp_micros());
+                return Ok(micros(dt));
             }
             NaiveDateTime::parse_from_str(text, &fmt).ok().or_else(|| {
                 NaiveDate::parse_from_str(text, &fmt)
@@ -145,7 +153,7 @@ impl Conversion {
             })
         }
         .ok_or_else(|| invalid("Timestamp does not match input format"))?;
-        if matches!(self.name, "to_timestamp" | "to_timestamp_ntz") {
+        if ntz {
             return Ok(naive.and_utc().timestamp_micros());
         }
         self.zone()?
