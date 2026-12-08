@@ -31,6 +31,7 @@
     "ACCOUNT_NAME": "SHIROKUMA",
     "ADMIN_USER": "ADMIN"
   },
+  "r2_buckets": [{ "binding": "RESULTS", "bucket_name": "shirokumalh-results" }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -63,6 +64,7 @@
         "ACCOUNT_NAME": "SHIROKUMA",
         "ADMIN_USER": "ADMIN"
       },
+      "r2_buckets": [{ "binding": "RESULTS", "bucket_name": "shirokumalh-results-dev" }],
       "d1_databases": [
         {
           "binding": "DB",

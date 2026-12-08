@@ -9,7 +9,8 @@
 //! - ビューの中は所有ロールの権限で解決する（definer）。ポリシーの本体の中のマッピングテーブルは、
 //!   ポリシーの所有ロールの権限で解決する。ポリシーは常に実行者のロールで評価する（エンジンが行う）。
 
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::Command;
@@ -69,7 +70,9 @@ pub fn bind(
     let binder = Binder {
         catalog,
         invoker: &roles,
-        budget: std::cell::Cell::new(MAX_BINDINGS),
+        budget: Cell::new(MAX_BINDINGS),
+        object_versions: RefCell::default(),
+        time_dependent_policy: Cell::new(false),
         // 文の開始時のセッションの文脈。ビュー・ポリシーの中でも実行者のセッションの値を使う（Snowflakeと同じ）。
         context: vec![
             ("CURRENT_DATABASE", name_of(session.database)),
@@ -125,6 +128,34 @@ pub fn bind(
         security: security_context(catalog, session, &roles),
         operation_id,
         child_id: 0,
+        result_authorization: if matches!(statement, analyze::Statement::Query(stmt) if matches!(stmt.as_ref(), Statement::Query(_)))
+        {
+            Some(Box::new(shirokuma_contracts::scope::ResultAuthorization {
+                user_id: format!("{:032x}", session.user.0),
+                primary_role_id: format!("{:032x}", roles.primary().0),
+                effective_role_ids: roles
+                    .all()
+                    .iter()
+                    .map(|id| format!("{:032x}", id.0))
+                    .collect(),
+                grants_version: catalog.grants_version(),
+                object_versions: binder
+                    .object_versions
+                    .into_inner()
+                    .into_iter()
+                    .map(|(id, v)| (format!("{:032x}", id.0), v))
+                    .collect(),
+                time_dependent_policy: binder.time_dependent_policy.get(),
+            }))
+        } else {
+            None
+        },
+        rows_per_resultset: match catalog
+            .session_param(session, shirokuma_core::param::Param::RowsPerResultset)
+        {
+            shirokuma_core::param::ParamValue::Int(n) => n as u64,
+            _ => return Err(Error::internal("ROWS_PER_RESULTSET must be an integer")),
+        },
     }))
 }
 
@@ -252,7 +283,9 @@ struct Binder<'a> {
     /// エンジンが持たないコンテキスト関数の値（束縛のときに文字列に置き換える）。
     context: Vec<(&'static str, Option<String>)>,
     /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
-    budget: std::cell::Cell<usize>,
+    budget: Cell<usize>,
+    object_versions: RefCell<BTreeMap<ObjectId, u64>>,
+    time_dependent_policy: Cell<bool>,
 }
 
 fn quoted_ident(v: &str) -> SqlIdent {
@@ -447,6 +480,7 @@ impl Binder<'_> {
             .context_of(id)
             .database
             .ok_or_else(|| Error::internal("table without a database"))?;
+        self.object_versions.borrow_mut().insert(id, o.version);
         let policies = self.policies(id, o.detail.columns().unwrap_or(&[]), depth)?;
         Ok(TableBinding {
             name,
@@ -494,6 +528,9 @@ impl Binder<'_> {
                 .detail
                 .policy()
                 .ok_or_else(|| Error::internal("not a policy"))?;
+            self.object_versions
+                .borrow_mut()
+                .insert(policy.id, policy.version);
             let arg_names = signature_names(&detail.signature)?;
             if arg_names.len() != a.columns.len() {
                 return Err(Error::internal("policy arguments do not match the columns"));
@@ -566,6 +603,7 @@ impl Binder<'_> {
             .catalog
             .object(id)
             .ok_or_else(|| Error::internal("view is missing"))?;
+        self.object_versions.borrow_mut().insert(id, o.version);
         let Detail::View {
             secure,
             definition,
@@ -833,6 +871,24 @@ impl VisitorMut for Rewriter<'_, '_> {
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
         if let Expr::Function(f) = e {
+            if self.policy_body
+                && normalize_name(&f.name).is_some_and(|parts| {
+                    matches!(
+                        parts.last().map(String::as_str),
+                        Some(
+                            "CURRENT_TIMESTAMP"
+                                | "CURRENT_DATE"
+                                | "CURRENT_TIME"
+                                | "LOCALTIMESTAMP"
+                                | "LOCALTIME"
+                                | "SYSDATE"
+                                | "NOW"
+                        )
+                    )
+                })
+            {
+                self.binder.time_dependent_policy.set(true);
+            }
             // `CURRENT_DATABASE()` などは、文の開始時のセッションの値に置き換える。
             if let Some(parts) = normalize_name(&f.name)
                 && let [name] = parts.as_slice()

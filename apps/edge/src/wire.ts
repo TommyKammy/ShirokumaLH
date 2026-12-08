@@ -80,6 +80,7 @@ export function gateResponse(r: GateResult): Response {
       return Response.json({ redirect: r.warehouse }, { status: 307, headers: { "x-shirokuma-redirect": encodeHeaderName(r.warehouse) } });
     case "engine": {
       const headers = new Headers(r.response.headers);
+      headers.delete("x-shirokuma-internal-mapping-pins");
       headers.set("x-shirokuma-route", "warehouse");
       headers.set("x-shirokuma-query-id", r.queryId);
       headers.set("x-shirokuma-authz-version", String(r.version));

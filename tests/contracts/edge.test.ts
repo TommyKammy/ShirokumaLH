@@ -281,6 +281,10 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     }
     expect(queryIds.size).toBe(2);
 
+    expect((await user("limit result rows", "ALTER SESSION SET ROWS_PER_RESULTSET = 1")).status).toBe(200);
+    expect((await user("limited ordered result", `SELECT id FROM db_${RUN}.s.people ORDER BY id`)).rows).toEqual([[1]]);
+    expect((await user("unset result row limit", "ALTER SESSION UNSET ROWS_PER_RESULTSET")).status).toBe(200);
+
     // ポリシーの適用: マスキングポリシーを付けると、利用者には伏せた値、管理者には元の値。
     expect((await admin("set masking policy", "ALTER TABLE people MODIFY COLUMN email SET MASKING POLICY hide")).status).toBe(200);
     expect(await user("user select masked", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`)).toMatchObject({
@@ -457,8 +461,75 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(await user("show another user's operation", `SHOW OPERATIONS ID = '${op}'`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect(await sqlWithOperation(userToken, "warehouse statement with operation id", "SELECT 1", uuid7())).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
 
+    const paged = async (sql: string, size: number, token = userToken) =>
+      post("/v1/sql", { sql, page_size: size }, { authorization: `Bearer ${token}` });
+    const getPage = (link: string, token = userToken) =>
+      fetch(new URL(link, BASE), { headers: base({ authorization: `Bearer ${token}` }) });
+    const ordered = `SELECT id FROM db_${RUN}.s.people ORDER BY id`;
+    const readIds = async (res: Response) => {
+      if (!res.ok) throw new Error(await res.text());
+      const t = tableFromIPC(new Uint8Array(await res.arrayBuffer()));
+      return Array.from(t.getChildAt(0)!, Number);
+    };
+    // 100万行。実際のHTTPの次ページリンクをたどり、各行を順に照合する。
+    const digitTable = `${s5}.digits`;
+    expect(await admin("create page fixture", `CREATE TABLE ${digitTable} (d INT)`)).toMatchObject({ status: 200 });
+    const values = Array.from({length: 1000}, (_, i) => `(${i})`).join(",");
+    expect(await admin("seed page fixture", `INSERT INTO ${digitTable} VALUES ${values}`)).toMatchObject({ status: 200 });
+    const pairs = `${digitTable} AS a CROSS JOIN ${digitTable} AS b`;
+    let page = await paged(`SELECT a.d * 1000 + b.d AS n FROM ${pairs} ORDER BY n`, 32768, adminToken);
+    const resultLink = page.headers.get("x-shirokuma-next-page")!;
+    let seen = 0;
+    for (;;) {
+      const ids = await readIds(page);
+      expect(ids.length).toBe(Math.min(32768, 1_000_000 - seen));
+      for (const id of ids) if (id !== seen++) throw new Error("out of order page");
+      const next = page.headers.get("x-shirokuma-next-page");
+      if (!next) break;
+      page = await getPage(next, adminToken);
+    }
+    expect(seen).toBe(1_000_000);
+    const smallQuery = `SELECT d FROM ${digitTable} ORDER BY d`;
+    expect((await admin("set paged result cap", "ALTER SESSION SET ROWS_PER_RESULTSET = 3")).status).toBe(200);
+    const capped = await paged(smallQuery, 2, adminToken);
+    expect(await readIds(capped)).toEqual([0, 1]);
+    const last = await getPage(capped.headers.get("x-shirokuma-next-page")!, adminToken);
+    expect(await readIds(last)).toEqual([2]);
+    expect(last.headers.get("x-shirokuma-next-page")).toBeNull();
+    expect((await admin("unset paged result cap", "ALTER SESSION UNSET ROWS_PER_RESULTSET")).status).toBe(200);
+
+    const deadline = Date.now() + 6500;
+    const literal = new Date(deadline).toISOString();
+    expect(await admin("create timed page policy", `CREATE ROW ACCESS POLICY ${s5}.timed AS (v INT) RETURNS BOOLEAN -> CURRENT_TIMESTAMP() < CAST('${literal}' AS TIMESTAMP)`)).toMatchObject({status: 200});
+    expect(await admin("attach timed page policy", `ALTER TABLE ${digitTable} ADD ROW ACCESS POLICY ${s5}.timed ON (d)`)).toMatchObject({status: 200});
+    const protectedQuery = `SELECT a.d FROM ${pairs} WHERE b.d < 10`;
+    const protectedStream = await paged(protectedQuery, 1, adminToken);
+    if (!protectedStream.ok) throw new Error(await protectedStream.text());
+    expect(protectedStream.headers.get("x-shirokuma-next-page")).toBeNull();
+    const batches = tableFromIPC(new Uint8Array(await protectedStream.arrayBuffer()));
+    expect(batches.numRows).toBe(10000);
+    expect(batches.batches.length).toBeGreaterThan(1);
+    const protectedPage = (r: Response) => resultLink.replace(/[^/]+\/pages\/1$/, `${r.headers.get("x-shirokuma-query-id")}/pages/0`);
+    const interrupted = await paged(protectedQuery, 1, adminToken);
+    const reader = interrupted.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    expect((await getPage(protectedPage(interrupted), adminToken)).status).toBe(404);
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now() + 50)));
+    expect((await getPage(protectedPage(protectedStream), adminToken)).status).toBe(404);
+    expect(await readIds(await paged(smallQuery, 1, adminToken))).toEqual([]);
+    expect((await admin("drop page digits", `DROP TABLE ${s5}.digits`)).status).toBe(200);
+    const first = await paged(ordered, 1);
+    expect(await readIds(first)).toEqual([1]);
+    const next = first.headers.get("x-shirokuma-next-page")!;
+    expect(await readIds(await getPage(next))).toEqual([2]);
+    expect((await getPage(next, adminToken)).status).toBe(404);
+    const plain = await post("/v1/sql", { sql: ordered }, { authorization: `Bearer ${userToken}` });
+    expect(await readIds(plain)).toEqual([1, 2]);
+    expect((await getPage(next.replace(first.headers.get("x-shirokuma-query-id")!, plain.headers.get("x-shirokuma-query-id")!))).status).toBe(404);
     // REVOKE → 拒否（REVOKE が成功を返した後の文は、エンジンに届く前に拒否される）。
     expect((await admin("revoke", `REVOKE SELECT ON TABLE db_${RUN}.s.people FROM ROLE r_${RUN}`)).status).toBe(200);
+    expect(await (await getPage(next)).json()).toMatchObject({ code: "OBJECT_NOT_FOUND" });
     const denied = await user("user select after revoke", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`);
     expect(denied).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect((await admin("revoke warehouse", `REVOKE USAGE ON WAREHOUSE wh_${RUN} FROM ROLE r_${RUN}`)).status).toBe(200);

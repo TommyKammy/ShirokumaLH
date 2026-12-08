@@ -43,6 +43,14 @@ export class HttpEngine implements EnginePort {
     });
   }
 
+  async checkMappingPins(_size: string, pins: string): Promise<boolean> {
+    return mappingPinsMatch(await this.fetchImpl(this.url("v1/query-results/check-mappings"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: pins,
+    }));
+  }
+
   /** 送った文の中断（POST /v1/statements/{query_id}/cancel）。 */
   async cancel(_size: string, queryId: string): Promise<void> {
     const res = await this.fetchImpl(this.url(`v1/statements/${encodeURIComponent(queryId)}/cancel`), { method: "POST" });
@@ -75,6 +83,13 @@ export class HttpEngine implements EnginePort {
     });
     return columnsResult(res);
   }
+}
+
+/** エンジンが明示的に照合できたときだけ保存結果を返す。 */
+export async function mappingPinsMatch(response: Response): Promise<boolean> {
+  if (response.status === 404) return false;
+  if (!response.ok) throw edgeError("AUTHORIZATION_UNAVAILABLE", "Could not verify mapping table versions.");
+  return (await response.json()) === true;
 }
 
 /** 作成の応答（固定した版）のschema ID。 */

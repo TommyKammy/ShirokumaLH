@@ -255,6 +255,7 @@ export function meteredEngine(
       }
       return response;
     },
+    checkMappingPins: (size, pins) => inner.checkMappingPins(size, pins),
     cancel: (size, queryId) => inner.cancel(size, queryId),
   };
 }

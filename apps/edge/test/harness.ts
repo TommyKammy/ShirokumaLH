@@ -209,6 +209,10 @@ export class FakeEngine implements EnginePort {
     });
   }
 
+  async checkMappingPins(): Promise<boolean> {
+    throw new Error("mapping version verification requires the engine");
+  }
+
   async cancel(_size: string, queryId: string): Promise<void> {
     this.cancelled.push(queryId);
     this.inFlight.get(queryId)?.();

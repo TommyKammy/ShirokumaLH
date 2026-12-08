@@ -38,7 +38,7 @@ use serde_json::json;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{
-    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, Prepared,
+    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, MappingPin, Prepared,
     SecurityContext, StatementResult, StatementScope, ViewBinding,
 };
 
@@ -133,6 +133,8 @@ struct ExecuteStatement {
     /// 中断に使う問い合わせID（ウェアハウスのDOが付ける）。
     #[serde(default)]
     query_id: Option<String>,
+    #[serde(default)]
+    rows_per_resultset: u64,
     /// 実行の時間の上限（ミリ秒。`STATEMENT_TIMEOUT_IN_SECONDS`。0か省略で無制限）。エンジンの待ち行列を出てから数える。
     #[serde(default)]
     timeout_ms: Option<u64>,
@@ -239,6 +241,19 @@ async fn table_version(
     Ok(Json(engine.current_version(&namespace, &table).await?).into_response())
 }
 
+/// 結果ページの再認可。snapshot IDはRust側で64ビットのまま比較する。
+async fn check_mapping_pins(
+    State(engine): State<Arc<Engine>>,
+    Json(pins): Json<Vec<MappingPin>>,
+) -> ApiResult<Json<bool>> {
+    for pin in pins {
+        if engine.current_version(&pin.namespace, &pin.table).await? != pin.version {
+            return Ok(Json(false));
+        }
+    }
+    Ok(Json(true))
+}
+
 async fn rename_column(
     State(engine): State<Arc<Engine>>,
     Path((namespace, table)): Path<(String, String)>,
@@ -284,11 +299,28 @@ async fn change_columns(
 
 /// 結果をArrow IPCのストリームにする。
 pub fn to_ipc(result: &StatementResult) -> Result<Vec<u8>, EngineError> {
+    to_ipc_with_limit(result, 0)
+}
+
+fn to_ipc_with_limit(result: &StatementResult, limit: u64) -> Result<Vec<u8>, EngineError> {
+    let mut remaining = if limit == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    };
     let mut buf = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut buf, &result.schema)?;
         for b in &result.batches {
+            if remaining == 0 {
+                break;
+            }
+            if b.num_rows() > remaining {
+                writer.write(&b.slice(0, remaining))?;
+                break;
+            }
             writer.write(b)?;
+            remaining -= b.num_rows();
         }
         writer.finish()?;
     }
@@ -395,7 +427,7 @@ async fn execute(
             r
         }
     };
-    let body = to_ipc(&result)?;
+    let body = to_ipc_with_limit(&result, req.rows_per_resultset)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
     let pinned: Vec<_> = result
@@ -405,6 +437,13 @@ async fn execute(
         .collect();
     if let Ok(v) = HeaderValue::from_str(&serde_json::Value::Array(pinned).to_string()) {
         headers.insert("x-shirokuma-pinned", v);
+    }
+    {
+        let pins = serde_json::to_string(&result.mapping_pins)
+            .map_err(|_| EngineError::internal("invalid mapping pins"))?;
+        let value = HeaderValue::from_str(&pins)
+            .map_err(|_| EngineError::internal("invalid mapping pin header"))?;
+        headers.insert("x-shirokuma-internal-mapping-pins", value);
     }
     if let Some(s) = result.committed_snapshot {
         headers.insert("x-shirokuma-committed-snapshot", HeaderValue::from(s));
@@ -438,6 +477,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
             "/v1/tables/{namespace}/{table}/columns",
             post(change_columns),
         )
+        .route("/v1/query-results/check-mappings", post(check_mapping_pins))
         .route("/v1/statements", post(execute))
         .route("/v1/statements/{query_id}/cancel", post(cancel_statement))
         .route("/v1/sessions", post(open_session))

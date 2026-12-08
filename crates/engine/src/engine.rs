@@ -207,6 +207,14 @@ pub struct StatementScope {
     pub security: SecurityContext,
 }
 
+/// 認可に使われたマッピングテーブルの物理名と、実際に読んだ版。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MappingPin {
+    pub namespace: String,
+    pub table: String,
+    pub version: PinnedVersion,
+}
+
 /// 文の結果。
 #[derive(Debug, Clone)]
 pub struct StatementResult {
@@ -214,6 +222,7 @@ pub struct StatementResult {
     pub batches: Vec<RecordBatch>,
     /// 束縛ごとに固定した版。
     pub pinned: Vec<(String, PinnedVersion)>,
+    pub mapping_pins: Vec<MappingPin>,
     /// 書き込みでコミットしたスナップショット。
     pub committed_snapshot: Option<i64>,
 }
@@ -417,7 +426,7 @@ impl Engine {
         let mut tables = Vec::with_capacity(scope.bindings.len());
         let mut target = None;
         // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
-        let report: VersionReport = std::sync::Mutex::new(Vec::new());
+        let report = VersionReport::default();
         for b in &scope.bindings {
             let t = self.pin(b).await?;
             push_version(&report, b.name.clone(), t.version());
@@ -437,21 +446,27 @@ impl Engine {
         for v in &scope.views {
             views.push(self.resolve_view(v, v.name.clone(), &report).await?);
         }
-        let versions = report.into_inner().unwrap_or_default();
+        let report = report
+            .into_inner()
+            .map_err(|_| EngineError::internal("invalid version report"))?;
         let resolved = Resolved {
             tables,
             views,
             security: scope.security.clone(),
         };
-        run_statement(
+        let mut prepared = run_statement(
             stmt,
             &resolved,
             target_name.as_deref(),
             target.as_ref(),
-            versions,
+            report.versions,
             evidence,
         )
-        .await
+        .await?;
+        if let Prepared::Done(result) = &mut prepared {
+            result.mapping_pins = report.mappings;
+        }
+        Ok(prepared)
     }
 
     /// 準備した書き込みを送り、応答を文の結果にする。`idempotency_key` を省くと、カタログが冪等キーの
@@ -541,6 +556,7 @@ impl Engine {
                     let mut mapping = Vec::with_capacity(p.mapping.len());
                     for m in &p.mapping {
                         let t = self.pin(m).await?;
+                        record_mapping(report, m, t.version())?;
                         push_version(
                             report,
                             format!("{} policy mapping {}", b.name, m.name),
@@ -590,6 +606,7 @@ impl Engine {
                     let mut mapping = Vec::with_capacity(v.row_access_mapping.len());
                     for m in &v.row_access_mapping {
                         let t = self.pin(m).await?;
+                        record_mapping(report, m, t.version())?;
                         push_version(
                             report,
                             format!("{path} policy mapping {}", m.name),
@@ -1518,11 +1535,30 @@ pub fn register_provider(
     Ok(())
 }
 
-type VersionReport = std::sync::Mutex<Vec<(String, PinnedVersion)>>;
+#[derive(Default)]
+struct ReadVersions {
+    versions: Vec<(String, PinnedVersion)>,
+    mappings: Vec<MappingPin>,
+}
+
+type VersionReport = std::sync::Mutex<ReadVersions>;
+
+fn record_mapping(report: &VersionReport, binding: &Binding, version: PinnedVersion) -> Result<()> {
+    report
+        .lock()
+        .map_err(|_| EngineError::internal("invalid version report"))?
+        .mappings
+        .push(MappingPin {
+            namespace: binding.namespace.clone(),
+            table: binding.table.clone(),
+            version,
+        });
+    Ok(())
+}
 
 fn push_version(report: &VersionReport, name: String, version: PinnedVersion) {
     if let Ok(mut r) = report.lock() {
-        r.push((name, version));
+        r.versions.push((name, version));
     }
 }
 
@@ -1595,6 +1631,7 @@ impl PreparedWrite {
             schema,
             batches: vec![batch],
             pinned: self.pinned.clone(),
+            mapping_pins: Vec::new(),
             committed_snapshot: committed,
         }
     }
@@ -2031,6 +2068,7 @@ async fn run_statement(
                     schema,
                     batches,
                     pinned: versions,
+                    mapping_pins: Vec::new(),
                     committed_snapshot: None,
                 }))
             }
@@ -2117,6 +2155,7 @@ async fn run_statement(
                 schema,
                 batches,
                 pinned: versions,
+                mapping_pins: Vec::new(),
                 committed_snapshot: None,
             }))
         }

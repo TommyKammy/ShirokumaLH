@@ -536,6 +536,7 @@ pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineEr
         schema,
         batches: vec![batch],
         pinned: Vec::new(),
+        mapping_pins: Vec::new(),
         committed_snapshot: None,
     })
 }

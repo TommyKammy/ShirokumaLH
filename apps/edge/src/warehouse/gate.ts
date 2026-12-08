@@ -57,6 +57,7 @@ import type {
   WarehouseRequest,
 } from "../core/types";
 import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
+import { resultFingerprint, type SavedQueryAccess } from "../query/authorization";
 import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
@@ -82,6 +83,7 @@ export interface EnginePort {
   stop(size: string): Promise<void>;
   /** 束縛した文を、そのサイズのインスタンスに送る。呼んだ時点で送り始める（実行の開始）。 */
   execute(size: string, request: WarehouseRequest): Promise<Response>;
+  checkMappingPins(size: string, pins: string): Promise<boolean>;
   /** 送った文（`request.query_id`）を中断する。文より先に着いても、後から着いた文を中断する。 */
   cancel(size: string, queryId: string): Promise<void>;
   /**
@@ -162,7 +164,7 @@ export function timeoutTimer(fire: () => void, now: () => number = Date.now): Ga
 type Cause = "query" | "reconcile" | "alarm" | "switch";
 
 export type GateResult =
-  | { kind: "engine"; queryId: string; response: Response; version: number }
+  | { kind: "engine"; queryId: string; request: WarehouseRequest; response: Response; version: number }
   | { kind: "rows"; rows: ResultSet; version: number }
   | { kind: "redirect"; warehouse: string };
 
@@ -196,10 +198,10 @@ interface Waiting {
 }
 
 type Admitted =
-  | { kind: "started"; response: Promise<Response>; version: number }
+  | { kind: "started"; response: Promise<Response>; request: WarehouseRequest; version: number }
   | { kind: "rows"; rows: ResultSet; version: number }
   | { kind: "redirect"; warehouse: string }
-  | { kind: "probe"; version: number };
+  | { kind: "probe"; version: number; request: WarehouseRequest };
 
 /** 数を数えるだけのセマフォ（先着順）。上限は変えられ、待つ時間の上限と中断がある。 */
 class Slots {
@@ -516,12 +518,34 @@ export class WarehouseGate {
       return {
         kind: "engine",
         queryId: run.id,
+        request: admitted.request,
         response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
         version: admitted.version,
       };
     } catch (e) {
       release();
       throw e;
+    }
+  }
+
+  /** 保存結果の再取得も、実行と同じキューでAccount DOの版を確かめて束縛する。 */
+  async authorizePage(session: string, saved: SavedQueryAccess): Promise<void> {
+    const missing = () => edgeError("OBJECT_NOT_FOUND", "Query result not found.");
+    const check = async () => {
+      let admitted;
+      try {
+        admitted = await this.admit(session, saved.sql, true, ["read"]);
+      } catch (e) {
+        if (e instanceof CoreFailure && e.status < 500) throw missing();
+        throw e;
+      }
+      if (admitted.kind !== "probe" || (await resultFingerprint(admitted.request)) !== saved.fingerprint) throw missing();
+    };
+    await check();
+    if (saved.mappingPins !== null) {
+      const pins = saved.mappingPins;
+      if (!(await this.use(size => this.engine.checkMappingPins(size, pins)))) throw missing();
+      await check();
     }
   }
 
@@ -1184,7 +1208,7 @@ export class WarehouseGate {
       ...(w.allowed ? { allowed: w.allowed } : {}),
     });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version };
-    if (w.probe) return { kind: "probe", version };
+    if (w.probe) return { kind: "probe", version, request: bound.request };
     // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
     if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
     // 門を通った時点のサイズのインスタンスに送る（サイズの変更の後も、前のサイズで最後まで実行する）。
@@ -1206,7 +1230,7 @@ export class WarehouseGate {
             timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
             queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
           };
-    return { kind: "started", response: this.engine.execute(size, request), version };
+    return { kind: "started", response: this.engine.execute(size, request), request, version };
   }
 
   /** 写しをAccount DOの今の版まで進める。 */

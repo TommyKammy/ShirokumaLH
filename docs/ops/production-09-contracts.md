@@ -71,3 +71,7 @@ scripts/contracts-prod.sh                               # デプロイ → 契�
   - かかった時間（Containerの起動を含む）、Containerの稼働の時間。
 - 了承を得てから、`set -a; source ~/.config/shirokumalh/basin.env; set +a` の後に、表示されたコマンド（`scripts/catalog-cleanup.py --namespace ...`）で一覧を見て、`--yes` を付けて消す。`--orphans` で残りがないことを確かめる。
 - 請求の画面で、Workers・Durable Objects・Containers の要求数と稼働を確かめる。
+
+### 明示的にページングするクエリの保存先
+
+エッジの `RESULTS` には非公開のR2バケットをバインドする。`query-results/` 配下のオブジェクトを作成から1日で削除するライフサイクルルールを設定する。これで途中で失敗した書き込みも回収される。APIは目録の期限（24時間）を過ぎたページを拒否する。ネイティブ版はデータディレクトリの `query-results.sqlite` に保存し、起動時と稼働中に期限切れを削除する。

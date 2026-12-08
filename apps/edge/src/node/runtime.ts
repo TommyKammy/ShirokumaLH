@@ -10,6 +10,7 @@
 // 一貫性はWorkers版と同じ形で守る: 記録の適用と書き込みは同期的（`node:sqlite` は同期のAPIで、書き込みは
 // 戻る前に確定する）で、JSの1つのスレッドの中で別の要求が割り込まない。1つのアカウントに1つのプロセスだけを
 // 動かす（複数のプロセスで同じ記録のファイルを書かない。複数台にする方法は段階1）。
+import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -105,6 +106,18 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     throw new Error(`${config.coreWasmPath} がありません。apps/edge/scripts/build-core.sh を先に実行してください`);
   }
   const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(config.coreWasmPath)));
+  const resultsDb = open(config.dataDir, "query-results.sqlite");
+  resultsDb.exec("CREATE TABLE IF NOT EXISTS pages (key TEXT PRIMARY KEY, bytes BLOB NOT NULL, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS page_expiry ON pages(expires)");
+  const expirePages = () => resultsDb.prepare("DELETE FROM pages WHERE expires <= ?").run(Date.now());
+  expirePages();
+  const pageTimer = setInterval(expirePages, 60_000).unref();
+  const pages: PageObjects = {
+    put: async (key, bytes, expires) => { resultsDb.prepare("INSERT INTO pages VALUES (?, ?, ?)").run(key, bytes, expires); },
+    get: async (key) => {
+      const row = resultsDb.prepare("SELECT bytes FROM pages WHERE key = ? AND expires > ?").get(key, Date.now());
+      return row ? row.bytes as Uint8Array : null;
+    },
+  };
   const accountDb = open(config.dataDir, "account.sqlite");
   const authDb = open(config.dataDir, "auth.sqlite");
   migrateAuth(authDb, config.authMigrationPath);
@@ -259,11 +272,12 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const deps = {
     core: new CoreWasm(coreModule),
     account: accountApi,
+    resultPage: (warehouse: string, session: string, id: string, index: number) => readPage(pages, gate(warehouse), session, id, index),
     warehouse: async (
       name: string,
       session: string,
       sql: string,
-      options?: { redirected?: boolean; probe?: "with" | "without"; allowed?: import("../core/types").Capability[] },
+      options?: { pageRows?: number; redirected?: boolean; probe?: "with" | "without"; allowed?: import("../core/types").Capability[] },
     ) => {
       try {
         // 門を作る前に、プロセスの中のAccountでセッションを確かめる（ネイティブ版では往復がない）。知らない
@@ -278,7 +292,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
-        return gateResponse(await gate(name).submit(session, sql, options?.redirected === true, options?.allowed));
+        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed), options?.pageRows);
       } catch (e) {
         return errorResponse(e);
       }
@@ -322,6 +336,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           }
         }
       }
+      clearInterval(pageTimer);
+      resultsDb.close();
       accountDb.close();
       authDb.close();
     },

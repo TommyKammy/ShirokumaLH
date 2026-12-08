@@ -41,6 +41,7 @@ export interface AccountApi {
 }
 
 export interface WarehouseOptions {
+  pageRows?: number;
   redirected?: boolean;
   probe?: "with" | "without";
   allowed?: Capability[];
@@ -50,6 +51,7 @@ export interface WarehouseOptions {
 export interface StatementDeps {
   core: CoreWasm;
   account: AccountApi;
+  resultPage?(warehouse: string, session: string, id: string, index: number): Promise<Response>;
   /** ウェアハウスのDO（オブジェクトIDで引く）に文を送る。応答は wire.ts の gateResponse の形。 */
   warehouse(id: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
   /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
@@ -98,7 +100,7 @@ export async function runStatement(
   d: StatementDeps,
   key: string,
   sql: string,
-  options: { warehouseId?: string | null; allowed?: Capability[]; operationId?: string } = {},
+  options: { warehouseId?: string | null; allowed?: Capability[]; operationId?: string; pageRows?: number } = {},
 ): Promise<Response> {
   const { operationId } = options;
   if (operationId !== undefined && !isOperationId(operationId)) {
@@ -112,7 +114,7 @@ export async function runStatement(
       return rowsResponse("control", r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
-    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed);
+    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows);
   }
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
@@ -120,7 +122,7 @@ export async function runStatement(
   warehouse ??= (
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
   ).warehouse_id;
-  return runOnWarehouse(d, key, sql, warehouse, options.allowed);
+  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows);
 }
 
 async function runOnWarehouse(
@@ -129,9 +131,10 @@ async function runOnWarehouse(
   sql: string,
   warehouse: string | null,
   allowed: Capability[] | undefined,
+  pageRows?: number,
 ): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
-  const base = allowed === undefined ? {} : { allowed };
+  const base = { ...(allowed === undefined ? {} : { allowed }), ...(pageRows === undefined ? {} : { pageRows }) };
   // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
   let res = await d.warehouse(warehouse, key, sql, base);
   for (let i = 0; i < 2; i++) {
