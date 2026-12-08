@@ -54,3 +54,30 @@ describe("制御プレーンの文の操作ID", () => {
     expect(h.warehouseCalls).toBe(0);
   });
 });
+
+it("serializes retries through preparation and resumes the durable lease after restart", async () => {
+  const h = new Harness();
+  await standardSetup(h);
+  const record = h.log.entries.find((entry) => entry.type === "execute" && entry.sql === "CREATE WAREHOUSE wh");
+  if (record?.type !== "execute") throw new Error("missing admin session");
+  const operation = uuid7();
+  const sql = "INSERT INTO sales.raw.orders (id) VALUES (1)";
+  const epochs: number[] = [];
+  let active = 0;
+  let inspections = 0;
+  const run = (id: string) => h.account.withInsertLease(record.session, sql, id, async (target) => {
+    inspections++;
+    return { ...target, table_uuid: "test-uuid", schema_id: 0, snapshot_id: null, prefixes: ["test/data/op"] };
+  }, async (work) => {
+    if (work.kind !== "prepare_insert") throw new Error("expected lease");
+    expect(++active).toBe(1);
+    epochs.push(work.epoch);
+    await Promise.resolve();
+    active--;
+  });
+  await Promise.all([run(operation), run(operation.toUpperCase())]);
+  h.restartAccount();
+  await run(operation);
+  expect(inspections).toBe(1);
+  expect(epochs).toEqual([1, 2, 3]);
+});
