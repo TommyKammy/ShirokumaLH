@@ -1356,6 +1356,15 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
         pin,
         now: 1000,
     };
+    assert_eq!(
+        p.apply(admit(
+            "analyst",
+            "INSERT OVERWRITE INTO orders (id) VALUES (1)",
+            None
+        ))
+        .unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
     let target = p.apply(admit("analyst", sql, None)).unwrap();
     let pin = InsertPin {
         namespace: target["namespace"].as_str().unwrap().into(),

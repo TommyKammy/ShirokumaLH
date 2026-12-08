@@ -34,7 +34,8 @@ impl Analysis {
         use sqlparser::ast::{SetExpr, Statement as Ast};
         matches!(&self.statement, Statement::Query(stmt)
             if matches!(stmt.as_ref(), Ast::Insert(insert)
-                if insert.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))))
+                if insert.into && !insert.overwrite && !insert.replace_into && insert.on.is_none()
+                    && insert.multi_table_insert_type.is_none() && insert.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))))
     }
 
     /// 必要な能力。ビュー・UDF・ポリシーの本体を `defs` で展開して合成する。

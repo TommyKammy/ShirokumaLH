@@ -147,9 +147,7 @@ impl Account {
             ));
         }
         let bound = self.bind(session, &saved.sql, operation, None)?;
-        if bound["request"] != saved.request
-            || self.usable_warehouse(session)? != saved.warehouse
-        {
+        if bound["request"] != saved.request || self.usable_warehouse(session)? != saved.warehouse {
             return Err(conflict());
         }
         let now = Timestamp(ms.saturating_mul(1000));
