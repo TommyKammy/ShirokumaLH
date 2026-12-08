@@ -423,6 +423,9 @@ impl Coordinator {
     }
 
     fn key_lifetime(&self) -> Option<i64> {
+        if !self.engine.recovery.resend_with_key {
+            return None;
+        }
         self.engine
             .idempotency_key_lifetime()
             .and_then(parse_duration_seconds)
@@ -868,7 +871,13 @@ impl Coordinator {
                 None => {
                     // 証跡が見えない: カタログの設定が許し、期限内なら、同じキーで送り直す（既存のテーブルへの
                     // コミットだけ。テーブルの作成は物理名と印で照合する）。
-                    let key = self.store.read(|l| l.resend_key(id, child, now));
+                    let key = self.store.read(|l| {
+                        let recorded = l.operation(id)?.child(child)?;
+                        if recorded.catalog != self.catalog {
+                            return None;
+                        }
+                        l.resend_key_with_profile(id, child, now, &self.engine.recovery)
+                    });
                     match (key, &target) {
                         (Some(key), ChildTarget::Table { .. }) => {
                             self.resend(id, child, namespace, table, &key).await?;
@@ -907,14 +916,14 @@ impl Coordinator {
         table: &str,
         key: &str,
     ) -> Result<()> {
-        let (body, catalog) = self
+        let body = self
             .store
             .read(|l| {
                 let c = l.operation(id)?.child(child)?;
-                Some((c.body.clone()?, c.catalog.clone()))
+                c.body.clone()
             })
             .ok_or_else(|| EngineError::internal("the request body was already removed"))?;
-        let recovery = self.store.read(|l| l.catalog_recovery(&catalog));
+        let recovery = &self.engine.recovery;
         let body = CommitBody::from_json(&body)?;
         // 送り直すことを先に永続化する（その後は、元の要求への直接の拒否を不成立の証拠にしない）。元の担当が
         // 先に決着させていたら、送り直さない。
@@ -944,7 +953,7 @@ impl Coordinator {
             Err(_) => (None, None),
         };
         let verdict = classify_resend(
-            &recovery,
+            recovery,
             Endpoint::CommitTable,
             status,
             error_type.as_deref(),
@@ -1010,6 +1019,7 @@ impl Coordinator {
         namespace: &str,
         table: &str,
     ) -> Result<OperationResult> {
+        let _flight = self.single_flight(id).await;
         self.reconcile_children(id, namespace, table).await?;
         self.result(id)
     }

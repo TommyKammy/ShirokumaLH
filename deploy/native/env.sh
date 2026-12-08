@@ -1,4 +1,6 @@
 # deploy/native/compose.yaml に向けるエンジンの設定（開発用の固定値）。`source deploy/native/env.sh`
+export SHIROKUMA_CATALOG_TYPE=lakekeeper
+export SHIROKUMA_CATALOG_VERSION=0.15.1
 export SHIROKUMA_CATALOG_URI=http://localhost:8181/catalog
 export SHIROKUMA_WAREHOUSE=shirokuma
 export SHIROKUMA_S3_ENDPOINT=http://localhost:8333

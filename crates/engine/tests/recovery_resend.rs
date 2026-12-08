@@ -25,7 +25,7 @@ use datafusion::arrow::array::{AsArray, RecordBatch};
 use datafusion::arrow::datatypes::Int64Type;
 use serde_json::json;
 use shirokuma_core::id::{ObjectId, OperationId};
-use shirokuma_core::operation::{CatalogRecovery, ChildState, LedgerConfig, OperationState};
+use shirokuma_core::operation::{ChildState, LedgerConfig, OperationState};
 use shirokuma_engine::error::ErrorCode;
 use shirokuma_engine::operations::{
     Clock, Coordinator, FaultPoint, Faults, FixedClock, FlagGate, LedgerStore, SchemaChange,
@@ -78,6 +78,8 @@ impl Env {
             eprintln!("SHIROKUMA_CATALOG_URI is not set; skipping");
             return None;
         };
+        cfg.catalog_type = Some(if resend { "lakekeeper" } else { "basin" }.into());
+        cfg.catalog_version = Some("0.15.1".into());
         let proxy = CatalogProxy::start(&cfg.catalog_uri).await;
         cfg.catalog_uri = proxy.uri.clone();
         let engine = Arc::new(Engine::connect(&cfg).await.unwrap());
@@ -96,14 +98,6 @@ impl Env {
             .await
             .unwrap();
         let store = Arc::new(LedgerStore::new(LedgerConfig::default()));
-        if resend {
-            store
-                .update(|l| {
-                    l.set_catalog_recovery(CATALOG, CatalogRecovery::lakekeeper_v0_15());
-                    Ok(())
-                })
-                .unwrap();
-        }
         let env = Env {
             proxy,
             engine,
@@ -943,4 +937,17 @@ async fn recovery_alongside_normal_writers() {
     extra += report_recoveries("C_same_table", &wr, &ids, times).await;
 
     assert_eq!(extra, 0, "同じ操作が2回コミットされない");
+}
+
+#[test]
+fn basin_concurrent_update_without_proof_is_unknown() {
+    use shirokuma_engine::engine::{CommitOutcome, commit_outcome};
+    use shirokuma_engine::rest::CommitResponse;
+    assert_eq!(
+        commit_outcome(&CommitResponse {
+            status: 409,
+            body: serde_json::json!({"error": {"type": "ConcurrentUpdateError"}})
+        }),
+        CommitOutcome::Unknown
+    );
 }

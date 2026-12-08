@@ -50,6 +50,8 @@ use crate::types::iceberg_type;
 pub struct EngineConfig {
     /// Iceberg RESTカタログのURI（例: `http://localhost:8181/catalog`）。
     pub catalog_uri: String,
+    pub catalog_type: Option<String>,
+    pub catalog_version: Option<String>,
     pub warehouse: String,
     pub s3_endpoint: Option<String>,
     pub s3_region: String,
@@ -70,6 +72,8 @@ impl EngineConfig {
         Ok(EngineConfig {
             catalog_uri: get("SHIROKUMA_CATALOG_URI")
                 .ok_or_else(|| EngineError::internal("SHIROKUMA_CATALOG_URI is not set"))?,
+            catalog_type: get("SHIROKUMA_CATALOG_TYPE"),
+            catalog_version: get("SHIROKUMA_CATALOG_VERSION"),
             warehouse: get("SHIROKUMA_WAREHOUSE").unwrap_or_else(|| "shirokuma".into()),
             s3_endpoint: get("SHIROKUMA_S3_ENDPOINT"),
             s3_region: get("SHIROKUMA_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
@@ -231,6 +235,7 @@ pub struct StatementResult {
 }
 
 pub struct Engine {
+    pub(crate) recovery: shirokuma_core::operation::CatalogRecovery,
     catalog: Arc<RestCatalog>,
     rest: RawRest,
 }
@@ -280,6 +285,10 @@ impl Engine {
         )
         .await?;
         Ok(Engine {
+            recovery: shirokuma_core::operation::CatalogRecovery::for_catalog(
+                cfg.catalog_type.as_deref(),
+                cfg.catalog_version.as_deref(),
+            ),
             catalog: Arc::new(catalog),
             rest,
         })

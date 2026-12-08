@@ -1044,3 +1044,20 @@ fn an_operation_without_children_can_wait_for_publication() {
     let epoch2 = two_table_create(&mut l, id2, now);
     assert!(l.ready_without_children(id2, epoch2, now).is_err());
 }
+
+#[test]
+fn same_key_replay_requires_a_measured_product_and_version() {
+    for (kind, version, expected) in [
+        (Some("lakekeeper"), Some("0.15.1"), true),
+        (Some("lakekeeper"), Some("v0.15.1"), true),
+        (Some("lakekeeper"), Some("0.15.2"), false),
+        (Some("lakekeeper"), None, false),
+        (Some("basin"), Some("0.15.1"), false),
+        (None, Some("0.15.1"), false),
+    ] {
+        assert_eq!(
+            CatalogRecovery::for_catalog(kind, version).resend_with_key,
+            expected
+        );
+    }
+}
