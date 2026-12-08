@@ -2559,6 +2559,19 @@ async fn prepare_insert(
         .source
         .as_ref()
         .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
+    let metadata = target.pinned.table().metadata();
+    let identity = crate::row_identity::field_id(metadata)?;
+    if identity.is_some()
+        && (insert.overwrite
+            || !matches!(
+                source.body.as_ref(),
+                datafusion::sql::sqlparser::ast::SetExpr::Values(_)
+            ))
+    {
+        return Err(EngineError::unsupported(
+            "Row identity currently supports INSERT INTO ... VALUES.",
+        ));
+    }
     let df = ctx.sql(&source.to_string()).await?;
     let pinned_schema = target.pinned.iceberg_schema();
     // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
@@ -2663,7 +2676,9 @@ async fn prepare_insert(
             pinned,
         ));
     }
-    crate::row_identity::require_legacy_write(table.metadata())?;
+    if let Some(id) = identity {
+        aligned = crate::row_identity::assign(metadata.current_schema(), id, aligned)?;
+    }
     let data_files = dml::write_data_files(table, aligned, &evidence).await?;
     let change = SnapshotChange {
         added_data: data_files,

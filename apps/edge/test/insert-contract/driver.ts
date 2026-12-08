@@ -7,15 +7,16 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
-  if (!/^C_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
+  if (!/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
   const session = crypto.randomUUID();
   account.openSession(session, "ADMIN");
   await account.execute(session, "USE ROLE ACCOUNTADMIN");
   await account.execute(session, "USE WAREHOUSE INSERT_CONTRACT");
+  const values = probe.table.startsWith("RID_") ? "(42), (42)" : "(42)";
   return account
     .insertValues(
       session,
-      `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES (42)${probe.table === "C_EMPTY" ? " LIMIT 0" : ""}`,
+      `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES ${values}${probe.table.endsWith("_EMPTY") ? " LIMIT 0" : ""}`,
       probe.operation,
       (point) => {
         if (point === probe.stop) throw new Error(`stopped after ${point}`);
@@ -29,5 +30,5 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
 
 
 export function rowIdentityFixture(table: {display: string}): boolean {
-  return table.display === "RID_SCHEMA";
+  return table.display.startsWith("RID_");
 }

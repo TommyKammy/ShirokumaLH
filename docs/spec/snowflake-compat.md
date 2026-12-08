@@ -505,7 +505,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 v2では、同じ利用者値の2行に異なるUUIDを物理列として保存した。片方の更新で元のデータファイル1本が新しい1本に置き換わり、フェンスの後も2行とも元のIDと期待値で読めた。既存2行へのNULL許容列の追加ではスナップショットIDは変わらず、2行とも内部列はNULLだった。列追加だけでは既存行にIDを付けられない。v2方式には1行ごとの保存容量と、既存表の初回書き直しの費用がある。
 
-再現はローカルのネイティブ依存サービスを起動し、`deploy/native/env.sh` を読み込んで `cargo test -p shirokuma-engine --test dml row_identity_ -- --ignored --nocapture` を実行する。試験では内部列に相当する物理列を直接操作した。自動採番・SQLからの非表示・CTAS・移行の障害復旧は後続の実装と契約試験で確認する。Basinでのv3動作と移行の所要時間は未測定。
+再現はローカルのネイティブ依存サービスを起動し、`deploy/native/env.sh` を読み込んで `cargo test -p shirokuma-engine --test dml row_identity_ -- --ignored --nocapture` を実行する。この方式比較では内部列に相当する物理列を直接操作した。実装の契約試験は `scripts/contracts.sh` で実行する。Wrangler・ネイティブの隔離した新規v2表で、内部列の非表示、`INSERT … VALUES` の自動採番、再送前後のParquetファイルと行IDを確認する。通常の新規表での有効化、CTAS、既存表の移行は後続とする。Basinでのv3動作と移行の所要時間は未測定。
 
 ### 7.2 CLONE
 
