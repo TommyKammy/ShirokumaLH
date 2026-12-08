@@ -366,8 +366,19 @@ impl ScalarUDFImpl for Conversion {
                 return datetime::to_date().invoke_with_args(args);
             }
             if self.name.starts_with("to_timestamp") {
+                let native = datetime::to_timestamp(&args.config_options);
+                let native_type = native.inner().return_type(std::slice::from_ref(&input))?;
                 let output = self.return_type(&[input])?;
-                let epoch = datetime::to_timestamp(&args.config_options).invoke_with_args(args)?;
+                let return_field = Arc::new(
+                    args.return_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(native_type),
+                );
+                let epoch = native.invoke_with_args(ScalarFunctionArgs {
+                    return_field,
+                    ..args
+                })?;
                 // Epoch numbers are instants even when DataFusion emits a timezone-free timestamp.
                 let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
                 return epoch.cast_to(&utc, None)?.cast_to(&output, None);
