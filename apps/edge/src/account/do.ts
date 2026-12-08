@@ -97,7 +97,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** CREATE TABLE のIceberg側の作成。ウェアハウスのDOが自動起動し、終わるまで枠を持って行う（計画1A-03）。 */
-  private async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
+  protected async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
     return unwrap(await (await this.gate(warehouse)).createTable(warehouse, pending));
   }
 

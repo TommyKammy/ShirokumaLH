@@ -40,6 +40,10 @@ struct Fixture {
 }
 
 async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
+    fixture_with_identity(columns, false).await
+}
+
+async fn fixture_with_identity(columns: &[(&str, &str)], row_identity: bool) -> Option<Fixture> {
     let cfg = config()?;
     let engine = Engine::connect(&cfg).await.unwrap();
     let ns = namespace_name(ObjectId(fresh_id()));
@@ -53,7 +57,7 @@ async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
         })
         .collect();
     engine
-        .create_table(&ns, &table, &cols, evidence())
+        .create_table_with_row_identity(&ns, &table, &cols, evidence(), row_identity)
         .await
         .unwrap();
     Some(Fixture { engine, ns, table })
@@ -703,4 +707,47 @@ async fn row_identity_legacy_schema() {
         r.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         2
     );
+}
+
+#[tokio::test]
+async fn row_identity_field_is_physical_and_user_names_remain_available() {
+    let Some(f) =
+        fixture_with_identity(&[("SHIROKUMA_ROW_ID", "BIGINT"), ("V", "BIGINT")], true).await
+    else {
+        return;
+    };
+    let t = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let metadata = t.metadata();
+    assert_eq!(metadata.format_version(), iceberg::spec::FormatVersion::V2);
+    let id: i32 = metadata.properties()[shirokuma_engine::row_identity::FIELD_ID_PROPERTY]
+        .parse()
+        .unwrap();
+    let schema = metadata.current_schema();
+    let hidden = schema
+        .as_struct()
+        .fields()
+        .iter()
+        .find(|f| f.id == id)
+        .unwrap();
+    assert!(hidden.required);
+    assert_eq!(hidden.name, "SHIROKUMA_ROW_ID_");
+    assert_eq!(
+        *hidden.field_type,
+        iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
+    );
+    let result = f.owner("SELECT * FROM DB.S.T").await;
+    assert_eq!(result.schema.fields().len(), 2);
+    f.owner("INSERT INTO DB.S.T VALUES (1, 2) LIMIT 0").await;
+    for sql in [
+        "SELECT SHIROKUMA_ROW_ID_ FROM DB.S.T",
+        "INSERT INTO DB.S.T (SHIROKUMA_ROW_ID_) VALUES ('x')",
+    ] {
+        assert!(
+            f.engine
+                .execute(sql, &[f.binding()], Some(evidence()))
+                .await
+                .is_err(),
+            "{sql}"
+        );
+    }
 }

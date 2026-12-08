@@ -82,6 +82,7 @@ impl PinnedTable {
             })?,
             None => metadata.current_schema().clone(),
         };
+        let schema = crate::row_identity::logical_schema(metadata, schema)?;
         let arrow_schema = pinned_arrow_schema(&schema)?;
         Ok(PinnedTable {
             table,

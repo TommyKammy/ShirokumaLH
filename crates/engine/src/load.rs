@@ -43,6 +43,7 @@ impl Engine {
     ) -> Result<LoadReport> {
         let t = self.load(namespace, table).await?;
         let tm = t.metadata();
+        crate::row_identity::require_legacy_write(tm)?;
         if !tm.default_partition_spec().is_unpartitioned() {
             return Err(EngineError::unsupported(
                 "loading into a partitioned table is not supported yet",

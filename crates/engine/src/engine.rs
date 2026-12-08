@@ -319,6 +319,19 @@ impl Engine {
         columns: &[ColumnSpec],
         evidence: Evidence,
     ) -> Result<PinnedVersion> {
+        self.create_table_with_row_identity(namespace, table, columns, evidence, false)
+            .await
+    }
+
+    /// Create a new table with an optional engine-owned field. Existing tables are never upgraded here.
+    pub async fn create_table_with_row_identity(
+        &self,
+        namespace: &str,
+        table: &str,
+        columns: &[ColumnSpec],
+        evidence: Evidence,
+        row_identity: bool,
+    ) -> Result<PinnedVersion> {
         let ns = self.ensure_namespace(namespace).await?;
         let mut fields = Vec::with_capacity(columns.len());
         for (i, c) in columns.iter().enumerate() {
@@ -330,11 +343,20 @@ impl Engine {
                 NestedField::required(id, &c.name, ty)
             }));
         }
+        let mut properties = HashMap::from([(evidence.key(), "create".to_owned())]);
+        if row_identity {
+            let id = crate::row_identity::add_field(&mut fields);
+            properties.insert(
+                crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
+                id.to_string(),
+            );
+            properties.insert("format-version".into(), "2".into());
+        }
         let schema = Schema::builder().with_fields(fields).build()?;
         let creation = TableCreation::builder()
             .name(table.to_string())
             .schema(schema)
-            .properties(HashMap::from([(evidence.key(), "create".to_string())]))
+            .properties(properties)
             .build();
         let created = self.catalog.create_table(&ns, creation).await?;
         Ok(PinnedTable::pin(created, None, None)?.version())
@@ -750,11 +772,12 @@ impl Engine {
 
         let t = self.load(namespace, table).await?;
         let schema = t.metadata().current_schema().clone();
+        let hidden = crate::row_identity::field_id(t.metadata())?;
         let field = schema
             .as_struct()
             .fields()
             .iter()
-            .find(|f| f.name == column)
+            .find(|f| f.name == column && Some(f.id) != hidden)
             .ok_or_else(|| EngineError::new(ErrorCode::ObjectNotFound, "no such column"))?;
         let config = EqualityDeleteWriterConfig::new(vec![field.id], schema.clone())?;
         let delete_schema = Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref())?);
@@ -924,11 +947,12 @@ impl Engine {
                 "the table schema changed after the statement started",
             ));
         }
+        let hidden = crate::row_identity::field_id(metadata)?;
         let field = schema
             .as_struct()
             .fields()
             .iter()
-            .find(|f| f.name == column)
+            .find(|f| f.name == column && Some(f.id) != hidden)
             .cloned()
             .ok_or_else(|| {
                 EngineError::new(
@@ -941,7 +965,7 @@ impl Engine {
                 "an identifier column cannot be dropped",
             ));
         }
-        if schema.as_struct().fields().len() == 1 {
+        if schema.as_struct().fields().len() == 1 + usize::from(hidden.is_some()) {
             return Err(EngineError::unsupported(
                 "the last column cannot be dropped",
             ));
@@ -1117,6 +1141,18 @@ impl Engine {
             return Ok((replay, version));
         }
         let schema = metadata.current_schema();
+        let hidden = crate::row_identity::field_id(metadata)?;
+        if schema
+            .as_struct()
+            .fields()
+            .iter()
+            .any(|f| Some(f.id) == hidden && (f.name == from || f.name == to))
+        {
+            return Err(EngineError::new(
+                ErrorCode::ObjectNotFound,
+                "Invalid column name.",
+            ));
+        }
         if !schema.as_struct().fields().iter().any(|f| f.name == from) {
             return Err(EngineError::new(
                 ErrorCode::ObjectNotFound,
@@ -1245,13 +1281,17 @@ impl Engine {
             ));
         }
         let fields = schema.as_struct().fields();
+        let hidden = crate::row_identity::field_id(metadata)?;
         let find = |name: &str| {
-            fields.iter().find(|f| f.name == name).ok_or_else(|| {
-                EngineError::new(
-                    ErrorCode::ObjectNotFound,
-                    format!("column {name} does not exist"),
-                )
-            })
+            fields
+                .iter()
+                .find(|f| f.name == name && Some(f.id) != hidden)
+                .ok_or_else(|| {
+                    EngineError::new(
+                        ErrorCode::ObjectNotFound,
+                        format!("column {name} does not exist"),
+                    )
+                })
         };
         let absent = |name: &str| {
             if fields.iter().any(|f| f.name == name) {
@@ -1298,7 +1338,7 @@ impl Engine {
                     .filter(|f| !ids.contains(&f.id))
                     .cloned()
                     .collect();
-                if out.is_empty() {
+                if out.iter().all(|f| Some(f.id) == hidden) {
                     return Err(EngineError::unsupported(
                         "the last column cannot be dropped",
                     ));
@@ -2328,6 +2368,7 @@ async fn prepare_rewrite(
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
 ) -> Result<PreparedWrite> {
+    crate::row_identity::require_legacy_write(target.pinned.table().metadata())?;
     check_current(target)?;
     let table = target.pinned.table();
     let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
@@ -2537,7 +2578,7 @@ async fn prepare_insert(
     // 書く先は「書き込みの時点の現在のスキーマ」。固定したスキーマと違えば止める（列の変更と競合した）。
     check_current(target)?;
     let table = target.pinned.table();
-    let current_schema = table.metadata().current_schema();
+    let current_schema = pinned_schema;
     let arrow_target = Arc::new(schema_to_arrow_schema(current_schema)?);
     let target_fields = current_schema.as_struct().fields();
     let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
@@ -2622,6 +2663,7 @@ async fn prepare_insert(
             pinned,
         ));
     }
+    crate::row_identity::require_legacy_write(table.metadata())?;
     let data_files = dml::write_data_files(table, aligned, &evidence).await?;
     let change = SnapshotChange {
         added_data: data_files,

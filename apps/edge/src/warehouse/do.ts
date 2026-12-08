@@ -333,6 +333,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
           namespace: pending.namespace,
           table: pending.physical,
           columns: pending.columns,
+          row_identity: pending.row_identity,
           operation_id: pending.operation,
           child_id: 0,
         });
