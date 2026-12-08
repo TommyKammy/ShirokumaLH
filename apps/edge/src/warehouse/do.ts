@@ -2,13 +2,14 @@
 // ステップ5）。文のキュー・認可の確定・エンジンへの送信と、実体の起動・
 // 停止（計画1A-03。gate.ts の冒頭）を行う。Containerの起動・停止と費用の抑制は、apps/warehouse の Warehouse DO
 // （計画06b）に任せる（ENGINE）。自動停止のタイマーはDOのalarmで、DOが作り直されても残る。
+import { firstPage, readPage, type PageObjects } from "../query/store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type { Capability, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
 import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
-import { type Outcome, capture, encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
+import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId, mappingPinsMatch } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
@@ -366,7 +367,17 @@ export class WarehouseGateDO extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     // 測定用（計画07【本番】）: このDOの実際の場所。エッジが開発用のときだけ呼ぶ。
     if (new URL(request.url).pathname === "/placement") return Response.json(await whereAmI());
+    const objects: PageObjects = {
+      put: async (key, bytes) => { await this.env.RESULTS.put(key, new Uint8Array(bytes)); },
+      get: async (key) => {
+        const object = await this.env.RESULTS.get(key);
+        return object ? new Uint8Array(await object.arrayBuffer()) : null;
+      },
+    };
     const body = (await request.json().catch(() => null)) as {
+      pageRows?: number;
+      id?: string;
+      index?: number;
       warehouse?: unknown;
       session?: unknown;
       sql?: unknown;
@@ -374,17 +385,21 @@ export class WarehouseGateDO extends DurableObject<Env> {
       redirected?: unknown;
       allowed?: unknown;
     } | null;
-    if (typeof body?.warehouse !== "string" || typeof body.session !== "string" || typeof body.sql !== "string") {
+    if (typeof body?.warehouse !== "string" || typeof body.session !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
     }
     try {
       const gate = await this.open(body.warehouse);
+      if (new URL(request.url).pathname === "/page" && body.id !== undefined && body.index !== undefined) {
+        return await readPage(objects, gate, body.session, body.id, body.index);
+      }
+      if (typeof body.sql !== "string") return Response.json({ error: "sql is required" }, { status: 400 });
       if (body.probe === "with" || body.probe === "without") {
         // 測定用（計画07の測定方法）。エッジが開発用のときだけ送る。
         return Response.json({ version: await gate.probe(body.session, body.sql, body.probe === "with") });
       }
       const allowed = Array.isArray(body.allowed) ? (body.allowed as Capability[]) : undefined;
-      return gateResponse(await gate.submit(body.session, body.sql, body.redirected === true, allowed));
+      return await firstPage(objects, gate.warehouse, body.sql, await gate.submit(body.session, body.sql, body.redirected === true, allowed), body.pageRows);
     } catch (e) {
       return errorResponse(e);
     }

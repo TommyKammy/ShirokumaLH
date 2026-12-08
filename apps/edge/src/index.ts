@@ -41,6 +41,10 @@ export default createApp<Env>((env) => {
   return {
     core: edgeCore,
     account: accountStub(env) as unknown as AccountApi,
+    resultPage: async (warehouse, session, id, index) =>
+      gateStub(env, warehouse, await placementHint(env)).fetch("http://gate/page", {
+        method: "POST", body: JSON.stringify({ warehouse, session, id, index }),
+      }),
     warehouse: async (id, session, sql, options) =>
       gateStub(env, id, await placementHint(env)).fetch("http://gate/submit", {
         method: "POST",

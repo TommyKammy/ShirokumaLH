@@ -2,6 +2,7 @@ import type { AccountDO } from "./account/do";
 import type { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
 
 export interface Env {
+  RESULTS: R2Bucket;
   ACCOUNT: DurableObjectNamespace<AccountDO>;
   WAREHOUSE_GATE: DurableObjectNamespace<WarehouseGateDO>;
   /** 待機プール（仕様書 §6.3。warehouse/pool.ts）。アカウントで1つ。 */

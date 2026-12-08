@@ -233,6 +233,17 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
   });
 
+  app.get("/v1/query-results/:warehouse/:id/pages/:index", async (c) => {
+    const d = deps(c.env);
+    const { warehouse, id, index } = c.req.param();
+    const key = await sessionKey(bearer(c.req.header("authorization")));
+    if (!isWarehouseId(warehouse) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ||
+        !/^(0|[1-9][0-9]{0,9})$/.test(index) || !d.resultPage) throw edgeError("OBJECT_NOT_FOUND", "Query result not found.");
+    const info = await fromAccount(() => d.account.sessionInfo(key));
+    if (info.warehouse_id !== warehouse) throw edgeError("OBJECT_NOT_FOUND", "Query result not found.");
+    return d.resultPage(warehouse, key, id, Number(index));
+  });
+
   app.post("/v1/sql", async (c) => {
     const d = deps(c.env);
     const key = await sessionKey(bearer(c.req.header("authorization")));
@@ -240,12 +251,18 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       sql?: unknown;
       warehouse_id?: unknown;
       operation_id?: unknown;
+      page_size?: unknown;
     } | null;
     if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
     if (body.operation_id !== undefined && typeof body.operation_id !== "string") {
       return c.json({ error: "operation_id must be a string" }, 400);
     }
+    const pageRows = body.page_size;
+    if (pageRows !== undefined && (typeof pageRows !== "number" || !Number.isSafeInteger(pageRows) || pageRows < 1 || pageRows > 65536)) {
+      return c.json({ error: "page_size must be an integer between 1 and 65536" }, 400);
+    }
     return runStatement(d, key, body.sql, {
+      ...(pageRows === undefined ? {} : { pageRows }),
       ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
     });
