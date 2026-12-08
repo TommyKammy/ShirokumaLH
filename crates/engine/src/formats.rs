@@ -49,6 +49,22 @@ pub fn timestamp_view(
     )
 }
 
+fn timestamp_value(v: &ScalarValue) -> Result<DateTime<Utc>> {
+    match v {
+        ScalarValue::TimestampSecond(Some(n), _) => DateTime::<Utc>::from_timestamp(*n, 0),
+        ScalarValue::TimestampMillisecond(Some(n), _) => DateTime::from_timestamp_millis(*n),
+        ScalarValue::TimestampMicrosecond(Some(n), _) => DateTime::from_timestamp_micros(*n),
+        ScalarValue::TimestampNanosecond(Some(n), _) => Some(DateTime::from_timestamp_nanos(*n)),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("Timestamp out of range"))
+}
+
+fn arrow_zone(zone: &str) -> Result<datafusion::arrow::array::timezone::Tz> {
+    zone.parse()
+        .map_err(|_| invalid("Unknown timestamp timezone"))
+}
+
 fn invalid(message: &str) -> DataFusionError {
     DataFusionError::Execution(message.to_owned())
 }
@@ -206,32 +222,12 @@ impl Conversion {
                 Ok(rendered)
             }
             DataType::Timestamp(_, tz) => {
-                let utc = match v {
-                    ScalarValue::TimestampSecond(Some(n), _) => {
-                        DateTime::<Utc>::from_timestamp(*n, 0)
-                    }
-                    ScalarValue::TimestampMillisecond(Some(n), _) => {
-                        DateTime::from_timestamp_millis(*n)
-                    }
-                    ScalarValue::TimestampMicrosecond(Some(n), _) => {
-                        DateTime::from_timestamp_micros(*n)
-                    }
-                    ScalarValue::TimestampNanosecond(Some(n), _) => {
-                        Some(DateTime::from_timestamp_nanos(*n))
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| invalid("Timestamp out of range"))?;
+                let utc = timestamp_value(v)?;
                 let fmt = pattern(explicit.unwrap_or(self.setting(
                     "TIMESTAMP_OUTPUT_FORMAT",
                     "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
                 )))?;
-                let zone = match tz.as_deref() {
-                    None | Some("+00:00") => chrono_tz::UTC,
-                    Some(zone) => zone
-                        .parse()
-                        .map_err(|_| invalid("Unknown timestamp timezone"))?,
-                };
+                let zone = arrow_zone(tz.as_deref().unwrap_or("UTC"))?;
                 Ok(utc.with_timezone(&zone).format(&fmt).to_string())
             }
             DataType::Binary
@@ -282,6 +278,15 @@ impl Conversion {
                 Ok(ScalarValue::Date32(Some(date.to_epoch_days())))
             }
             "to_binary" => {
+                if matches!(
+                    value.data_type(),
+                    DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView
+                        | DataType::FixedSizeBinary(_)
+                ) {
+                    return value.cast_to(&DataType::Binary);
+                }
                 let bytes = match model
                     .unwrap_or(self.setting("BINARY_INPUT_FORMAT", "HEX"))
                     .to_ascii_uppercase()
@@ -297,16 +302,30 @@ impl Conversion {
                 Ok(ScalarValue::Binary(Some(bytes)))
             }
             _ => {
-                let ty = self.return_type(&[])?;
-                if matches!(value.data_type(), DataType::Timestamp(_, _)) {
-                    return value.cast_to(&ty);
-                }
-                let us = self.timestamp(
-                    &text,
-                    model.unwrap_or(self.setting("TIMESTAMP_INPUT_FORMAT", "AUTO")),
-                )?;
-                let DataType::Timestamp(_, zone) = ty else {
+                let DataType::Timestamp(_, zone) = self.return_type(&[])? else {
                     unreachable!()
+                };
+                let us = if let DataType::Timestamp(_, source_zone) = value.data_type() {
+                    let utc = timestamp_value(&value)?;
+                    match (source_zone, &zone) {
+                        (Some(source), None) => utc
+                            .with_timezone(&arrow_zone(&source)?)
+                            .naive_local()
+                            .and_utc()
+                            .timestamp_micros(),
+                        (None, Some(_)) => self
+                            .zone()?
+                            .from_local_datetime(&utc.naive_utc())
+                            .single()
+                            .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))?
+                            .timestamp_micros(),
+                        _ => utc.timestamp_micros(),
+                    }
+                } else {
+                    self.timestamp(
+                        &text,
+                        model.unwrap_or(self.setting("TIMESTAMP_INPUT_FORMAT", "AUTO")),
+                    )?
                 };
                 Ok(ScalarValue::TimestampMicrosecond(Some(us), zone))
             }
@@ -348,9 +367,10 @@ impl ScalarUDFImpl for Conversion {
             }
             if self.name.starts_with("to_timestamp") {
                 let output = self.return_type(&[input])?;
-                return datetime::to_timestamp(&args.config_options)
-                    .invoke_with_args(args)?
-                    .cast_to(&output, None);
+                let epoch = datetime::to_timestamp(&args.config_options).invoke_with_args(args)?;
+                // Epoch numbers are instants even when DataFusion emits a timezone-free timestamp.
+                let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+                return epoch.cast_to(&utc, None)?.cast_to(&output, None);
             }
         }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
