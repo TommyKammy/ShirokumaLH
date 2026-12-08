@@ -423,6 +423,9 @@ impl Coordinator {
     }
 
     fn key_lifetime(&self) -> Option<i64> {
+        if !self.engine.recovery.resend_with_key {
+            return None;
+        }
         self.engine
             .idempotency_key_lifetime()
             .and_then(parse_duration_seconds)
