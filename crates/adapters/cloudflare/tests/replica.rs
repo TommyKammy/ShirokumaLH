@@ -1338,3 +1338,62 @@ fn cost_limits_are_logged_and_checked_by_the_replica() {
         ]
     );
 }
+
+#[test]
+fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
+    use shirokuma_adapters_cloudflare::account::InsertPin;
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst",
+    );
+    let sql = "INSERT INTO orders (id) VALUES (1)";
+    let operation = U128((1000 << 80) | (7 << 76) | (2 << 62) | 17);
+    let admit = |session: &str, sql: &str, pin| Entry::AdmitInsert {
+        operation,
+        session: session.into(),
+        sql: sql.into(),
+        pin,
+        now: 1000,
+    };
+    let target = p.apply(admit("analyst", sql, None)).unwrap();
+    let pin = InsertPin {
+        namespace: target["namespace"].as_str().unwrap().into(),
+        table: target["table"].as_str().unwrap().into(),
+        table_uuid: "table-uuid".into(),
+        schema_id: 0,
+        snapshot_id: Some("9007199254740993".into()),
+        prefixes: vec![
+            "warehouse/data/operation-tag".into(),
+            "warehouse/metadata/operation-tag".into(),
+        ],
+    };
+    let first = p.apply(admit("analyst", sql, Some(pin.clone()))).unwrap();
+    assert_eq!(first["epoch"], 0);
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(admit("analyst", sql, None)).unwrap(), first);
+    assert_eq!(
+        p.apply(admit("admin", sql, None)).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    assert_eq!(
+        p.apply(admit("analyst", "INSERT INTO orders (id) VALUES (2)", None))
+            .unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    let lease = |epoch| Entry::LeaseInsert {
+        session: "analyst".into(),
+        operation,
+        epoch,
+        now: 1001,
+    };
+    let work = p.apply(lease(0)).unwrap();
+    assert_eq!(work["pin"], json!(pin));
+    assert_eq!(work["epoch"], 1);
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(lease(0)).unwrap_err(), "COMMIT_CONFLICT");
+    let resumed = p.apply(lease(1)).unwrap();
+    assert_eq!(resumed["epoch"], 2);
+    assert_eq!(work["request"], resumed["request"]);
+    assert_eq!(work["pin"], resumed["pin"]);
+}

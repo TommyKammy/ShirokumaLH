@@ -13,7 +13,22 @@ export interface DataIntent {
   statement: string;
 }
 
+export interface InsertPin {
+  namespace: string;
+  table: string;
+  table_uuid: string;
+  schema_id: number;
+  snapshot_id: string | null;
+  prefixes: string[];
+}
+
+export type InsertState = { kind: "insert_state"; epoch: number; state: string; children: number };
+export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
+export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
+
 export type Entry =
+  | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
+  | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
   | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
   | { type: "data_proof"; session: string; actor: string; operation: string; proof: string; now: number }
   | {
@@ -179,6 +194,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
+  | InsertState | InsertLease | InsertTarget
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {

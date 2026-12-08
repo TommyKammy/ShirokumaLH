@@ -15,6 +15,10 @@ import type {
   ColumnChangeResult,
   Entry,
   InstanceGrant,
+  InsertLease,
+  InsertPin,
+  InsertState,
+  InsertTarget,
   Limits,
   PendingColumns,
   PendingTable,
@@ -436,14 +440,39 @@ export class AccountService {
    */
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
-    const key = operationId.toLowerCase();
+    return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
+  }
+
+  /** Internal durable writer. Keep the per-ID slot until the lease holder finishes its work. */
+  async withInsertLease<T>(
+    session: string, sql: string, operation: string,
+    inspect: (target: InsertTarget) => Promise<InsertPin>,
+    work: (step: InsertLease | InsertState) => Promise<T>,
+  ): Promise<T> {
+    return this.withOperation(operation, async () => {
+      const admit = (pin: InsertPin | null) => this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
+      let state = admit(null);
+      if ("error" in state) throw new CoreFailure(state.error);
+      if (state.kind === "inspect_insert") state = admit(await inspect(state));
+      if ("error" in state) throw new CoreFailure(state.error);
+      if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
+      if (state.children || state.state !== "RUNNING") return work(state);
+      const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
+      if ("error" in lease) throw new CoreFailure(lease.error);
+      if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
+      return work(lease);
+    });
+  }
+
+  private async withOperation<T>(operationId: string, work: () => Promise<T>): Promise<T> {
+    const key = operationId.replaceAll("-", "").toLowerCase();
     const previous = this.operations.get(key);
     let release!: () => void;
     const current = new Promise<void>((resolve) => { release = resolve; });
     this.operations.set(key, current);
     try {
       if (previous) await previous;
-      return await this.executeStatement(session, sql, allowed, key);
+      return await work();
     } finally {
       release();
       if (this.operations.get(key) === current) this.operations.delete(key);

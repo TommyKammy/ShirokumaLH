@@ -66,6 +66,19 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    AdmitInsert {
+        session: String,
+        operation: U128,
+        sql: String,
+        pin: Option<InsertPin>,
+        now: i64,
+    },
+    LeaseInsert {
+        session: String,
+        operation: U128,
+        epoch: u32,
+        now: i64,
+    },
     /// Internal durable boundary preceding the first catalog send (step 5 supplies the writer).
     ClaimDataIntent {
         session: String,
@@ -282,6 +295,9 @@ pub const LOG_FORMAT: u32 = 1;
 
 mod recovery;
 pub use recovery::DataIntent;
+mod insert;
+use insert::AdmittedInsert;
+pub use insert::InsertPin;
 
 /// アカウントの状態。
 #[derive(Default)]
@@ -296,6 +312,7 @@ pub struct Account {
     used_credentials: BTreeSet<String>,
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
+    inserts: BTreeMap<OperationId, AdmittedInsert>,
     data_intents: BTreeMap<OperationId, DataIntent>,
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
@@ -354,6 +371,19 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::AdmitInsert {
+                session,
+                operation,
+                sql,
+                pin,
+                now,
+            } => self.admit_insert(session, *operation, sql, pin.as_ref(), *now),
+            Entry::LeaseInsert {
+                session,
+                operation,
+                epoch,
+                now,
+            } => self.lease_insert(session, *operation, *epoch, *now),
             Entry::ClaimDataIntent {
                 session,
                 intent,
