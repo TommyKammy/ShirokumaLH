@@ -436,6 +436,7 @@ impl Engine {
             let resolved = self.resolve_table(b, Arc::new(t.clone()), &report).await?;
             if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {
                 target = Some(WriteTarget {
+                    timestamp_zones: b.timestamp_zones.clone(),
                     name: b.name.clone(),
                     namespace: b.namespace.clone(),
                     table: b.table.clone(),
@@ -655,6 +656,7 @@ impl Engine {
             pinned.iter().find(|(n, _)| n == name).map(|(n, t)| {
                 let ident = t.table().identifier();
                 WriteTarget {
+                    timestamp_zones: vec![],
                     name: n.clone(),
                     namespace: ident.namespace().as_ref().join("."),
                     table: ident.name().to_string(),
@@ -1678,6 +1680,7 @@ pub fn commit_outcome(resp: &CommitResponse) -> CommitOutcome {
 
 /// 書き込みの対象（束縛の生の表とポリシー）。
 pub struct WriteTarget {
+    pub timestamp_zones: Vec<(u32, String)>,
     pub name: String,
     pub namespace: String,
     pub table: String,
@@ -2338,8 +2341,9 @@ async fn prepare_rewrite(
         })
         .find(|c| !reserved.contains(c))
         .unwrap_or_default();
+    let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
     let ctx = resolved
-        .session_with_target(&target.name, &scan_name, Arc::new(raw))
+        .session_with_target(&target.name, &scan_name, provider)
         .await?;
     let alias_name = match alias {
         Some(a) if !a.columns.is_empty() => {
@@ -2432,7 +2436,14 @@ async fn prepare_rewrite(
     // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
     // 残り、操作の決着の後に回収の手順に渡る）。
     if is_update {
-        dml::check_row_access(&resolved.security, &target.policies, &base, updated).await?;
+        dml::check_row_access(
+            &resolved.security,
+            &target.policies,
+            &target.timestamp_zones,
+            &base,
+            updated,
+        )
+        .await?;
     }
     let built = build_commit(
         table,
@@ -2555,7 +2566,14 @@ async fn prepare_insert(
     }
     dml::check_not_null(&aligned)?;
     // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。
-    dml::check_row_access(security, &target.policies, &arrow_target, aligned.clone()).await?;
+    dml::check_row_access(
+        security,
+        &target.policies,
+        &target.timestamp_zones,
+        &arrow_target,
+        aligned.clone(),
+    )
+    .await?;
 
     // 0行なら何も書かず、コミットもしない（OVERWRITE は、0行でも中身を空にする）。
     if rows == 0 && !insert.overwrite {

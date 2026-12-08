@@ -171,13 +171,22 @@ impl Conversion {
                 Ok(rendered)
             }
             DataType::Timestamp(_, tz) => {
-                let ScalarValue::TimestampMicrosecond(Some(us), _) =
-                    v.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))?
-                else {
-                    return Err(invalid("Invalid timestamp"));
-                };
-                let utc = DateTime::<Utc>::from_timestamp_micros(us)
-                    .ok_or_else(|| invalid("Timestamp out of range"))?;
+                let utc = match v {
+                    ScalarValue::TimestampSecond(Some(n), _) => {
+                        DateTime::<Utc>::from_timestamp(*n, 0)
+                    }
+                    ScalarValue::TimestampMillisecond(Some(n), _) => {
+                        DateTime::from_timestamp_millis(*n)
+                    }
+                    ScalarValue::TimestampMicrosecond(Some(n), _) => {
+                        DateTime::from_timestamp_micros(*n)
+                    }
+                    ScalarValue::TimestampNanosecond(Some(n), _) => {
+                        Some(DateTime::from_timestamp_nanos(*n))
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| invalid("Timestamp out of range"))?;
                 let fmt = pattern(explicit.unwrap_or(self.setting(
                     "TIMESTAMP_OUTPUT_FORMAT",
                     "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
@@ -280,11 +289,14 @@ impl ScalarUDFImpl for Conversion {
     fn signature(&self) -> &Signature {
         &self.signature
     }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         Ok(match self.name {
             "to_char" | "to_varchar" => DataType::Utf8,
             "to_date" => DataType::Date32,
             "to_binary" => DataType::Binary,
+            "to_timestamp" if types.first().is_some_and(DataType::is_numeric) => {
+                DataType::Timestamp(TimeUnit::Nanosecond, None)
+            }
             "to_timestamp_tz" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             "to_timestamp_ltz" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(self.zone()?.name().into()))
@@ -293,6 +305,19 @@ impl ScalarUDFImpl for Conversion {
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let input = args.args[0].data_type();
+        if input.is_numeric() {
+            use datafusion::functions::datetime;
+            if self.name == "to_date" {
+                return datetime::to_date().invoke_with_args(args);
+            }
+            if self.name.starts_with("to_timestamp") {
+                let output = self.return_type(&[input])?;
+                return datetime::to_timestamp(&args.config_options)
+                    .invoke_with_args(args)?
+                    .cast_to(&output, None);
+            }
+        }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let ty = self.return_type(&[])?;
         let mut out = Vec::with_capacity(arrays[0].len());

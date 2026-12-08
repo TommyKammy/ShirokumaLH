@@ -424,6 +424,7 @@ pub fn check_not_null(batches: &[RecordBatch]) -> Result<()> {
 pub async fn check_row_access(
     security: &SecurityContext,
     policies: &ResolvedPolicies,
+    zones: &[(u32, String)],
     schema: &SchemaRef,
     rows: Vec<RecordBatch>,
 ) -> Result<()> {
@@ -439,7 +440,7 @@ pub async fn check_row_access(
         security.clone(),
         ResolvedTable {
             name: "__shirokuma_check".into(),
-            provider: Arc::new(mem),
+            provider: crate::formats::timestamp_view(Arc::new(mem), zones)?,
             policies: ResolvedPolicies {
                 row_access: Some(row_access.clone()),
                 masks: Vec::new(),

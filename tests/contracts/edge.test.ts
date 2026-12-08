@@ -467,6 +467,9 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const input = "'09/12/2026 03:04:05 +0900'";
     expect(await admin("insert formatted inputs", `INSERT INTO ${formats} VALUES (TO_DATE('09/12/2026'), TO_TIMESTAMP_TZ(${input}), TO_TIMESTAMP_LTZ(${input}), TO_BINARY('yv4='))`)).toMatchObject({status: 200});
     expect(await admin("render formatted outputs", `SELECT TO_CHAR(d), TO_CHAR(z), TO_CHAR(l), TO_CHAR(b) FROM ${formats}`)).toMatchObject({rows: [["2026.12.09", "2026-12-08 18:04 +0000", "2026-12-09 03:04 +0900", "CAFE"]]});
+    expect(await admin("render numeric epoch", "SELECT TO_CHAR(TO_TIMESTAMP(0), 'YYYY-MM-DD HH24:MI:SS'), TO_CHAR(TO_TIMESTAMP(-1.5), 'SS.FF3'), TO_CHAR(TO_DATE(1), 'YYYY-MM-DD')")).toMatchObject({rows: [["1970-01-01 00:00:00","58.500","1970-01-02"]]});
+    expect(await admin("update with local timestamp predicate", `UPDATE ${formats} SET b = TO_BINARY('AA==') WHERE TO_CHAR(l) = '2026-12-09 03:04 +0900'`)).toMatchObject({rows: [[1]]});
+    expect(await admin("delete with local timestamp predicate", `DELETE FROM ${formats} WHERE TO_CHAR(l) = '2026-12-09 03:04 +0900' AND TO_CHAR(b) = '00'`)).toMatchObject({rows: [[1]]});
     expect(await admin("drop format fixture", `DROP TABLE ${formats}`)).toMatchObject({status: 200});
     expect(await admin("reset output formatting", "ALTER SESSION UNSET TIMEZONE, DATE_INPUT_FORMAT, DATE_OUTPUT_FORMAT, TIMESTAMP_INPUT_FORMAT, TIMESTAMP_OUTPUT_FORMAT, BINARY_INPUT_FORMAT, BINARY_OUTPUT_FORMAT")).toMatchObject({status: 200});
     const explainSql = "SELECT 1 AS n";
