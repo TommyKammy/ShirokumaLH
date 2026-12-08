@@ -194,7 +194,14 @@ export type ApplyReply =
   | ({ kind: "instance" } & InstanceGrant)
   | { error: CoreError };
 
+export interface QueryTargets {
+  user: string;
+  targets: { warehouse: string; operate: boolean }[];
+}
+
 export interface SessionInfo {
+  user_id?: string;
+  query_tag?: string;
   user: string | null;
   role: string | null;
   warehouse: string | null;
@@ -226,6 +233,7 @@ export interface WarehouseRequest {
   };
   /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
   query_id?: string;
+  query_tag?: string;
   /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。エンジンの待ち行列を出てから数える。 */
   timeout_ms?: number;
   /** エンジンの待ち行列で待てる時間（ミリ秒。門のキューで使った残りの `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`。0は無制限）。 */
@@ -241,6 +249,7 @@ export type CoreRequest =
   | { op: "analyze"; session: string; sql: string }
   | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
   | { op: "classify"; sql: string }
+  | { op: "query_targets"; session: string }
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; id: string }
   | { op: "active_warehouses" }
@@ -260,7 +269,8 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route }
+            ? { route: Route; cancel_query?: string }
+            : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
               : R extends { op: "warehouse" }

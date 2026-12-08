@@ -21,7 +21,7 @@ import { credentialDigest } from "./account/service";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
-import { type AccountApi, type StatementDeps, fromAccount, isWarehouseId, runStatement } from "./statement";
+import { type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
 import { errorResponse } from "./wire";
 
 export type { AccountApi } from "./statement";
@@ -232,6 +232,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const cf = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
     return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
   });
+
+  app.get("/v1/queries/active", async (c) =>
+    queryControl(deps(c.env), await sessionKey(bearer(c.req.header("authorization")))));
 
   app.get("/v1/query-results/:warehouse/:id/pages/:index", async (c) => {
     const d = deps(c.env);

@@ -117,6 +117,7 @@ fn orders_table(visible: bool) -> ResolvedTable {
 
 fn analyst() -> SecurityContext {
     SecurityContext {
+        formats: Default::default(),
         user: "ANALYST_U".into(),
         role: "ANALYST".into(),
         roles: vec!["ANALYST".into(), "PUBLIC".into()],
@@ -125,6 +126,7 @@ fn analyst() -> SecurityContext {
 
 fn owner() -> SecurityContext {
     SecurityContext {
+        formats: Default::default(),
         user: "OWNER".into(),
         role: "OWNER_ROLE".into(),
         roles: vec!["OWNER_ROLE".into(), "PII_READER".into(), "PUBLIC".into()],
@@ -382,7 +384,7 @@ async fn pushed_down_predicates_never_reference_raw_masked_columns() {
 // ---- EXPLAIN とプロファイル ----
 
 async fn explain_lines(ctx: &SessionContext, sql: &str, analyze: bool) -> Vec<String> {
-    let (_, batches) = explain(ctx, sql, analyze).await.unwrap();
+    let (_, batches) = explain(ctx, sql, analyze, None).await.unwrap();
     strings(&batches, 0).into_iter().flatten().collect()
 }
 

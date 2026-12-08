@@ -408,6 +408,9 @@ Snowflakeのデータベースロール（`CREATE DATABASE ROLE`）は段階2で
 | `USE_CACHED_RESULT` | セッション | `TRUE` | 2 | 結果キャッシュを使うか |
 | `DATA_RETENTION_TIME_IN_DAYS` | オブジェクト（アカウント、データベース、スキーマ、テーブル） | 1 | 1B | Time Travelの保持日数。0〜90 |
 | `MAX_DATA_EXTENSION_TIME_IN_DAYS` | オブジェクト | 14 | 2 | ストリームのために保持を延ばす上限 |
+
+1AのSQLでは `TO_DATE`、`TO_TIMESTAMP[_NTZ｜_TZ｜_LTZ]`、`TO_BINARY` がセッションの入力形式を使い、`TO_CHAR` と `TO_VARCHAR` が出力形式を使う。第2引数の形式はセッション値より優先する。日時は `YYYY`・`YY`・`MM`・`MON`・`DD`・`HH24`・`MI`・`SS`・`FF`・`FF3`・`FF6`・`FF9`・`TZHTZM`・`TZH:TZM` と二重引用符のリテラル、バイナリは `HEX`・`BASE64`・`UTF-8` に対応する。Arrow IPCでは型付きの値を返し、`TIMESTAMP_TZ` と `TIMESTAMP_LTZ` には表示に使うタイムゾーンを付ける。
+
 | `DEFAULT_DDL_COLLATION` | オブジェクト | ― | 範囲外 | 照合順序は持たない |
 
 ユーザーの属性（パラメータではない）: `LOGIN_NAME`、`DISPLAY_NAME`、`EMAIL`、`EXTERNAL_ID`（`(ISSUER = '...', SUBJECT = '...')` の組。必須。§4.1）、`DEFAULT_ROLE`、`DEFAULT_SECONDARY_ROLES`、`DEFAULT_WAREHOUSE`、`DEFAULT_NAMESPACE`、`DISABLED`、`COMMENT`。
@@ -806,7 +809,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可 |
 | `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可 |
 | `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 使う句に応じた権限 | sqlparser | 可 |
-| `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 一部（`USING TEXT｜JSON` は不可） |
+| `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
 | `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
@@ -835,6 +838,8 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 `INFORMATION_SCHEMA` への問い合わせはウェアハウスを起こす（Snowflakeと同じ）。ワークベンチの閲覧は `SHOW`／`DESCRIBE` を使う（§1の6）。
 
 `POST /v1/sql` でウェアハウスのSELECTを実行すると、応答の `x-shirokuma-query-id` に実行ごとのUUID、本文にArrow IPCストリームを返す。
+
+実行中の文は、認証済みの `GET /v1/queries/active` で本人またはウェアハウスの `OPERATE` を持つ利用者が照会できる。返す項目は `query_id`・`warehouse_id`・実行開始時の `query_tag`。そのIDを `SELECT SYSTEM$CANCEL_QUERY('…')` に渡す。実行開始後のカタログコミットは完了まで待つ（§6.3）。7日間の履歴は1A-06で扱う。
 
 1Aで保存するのは `POST /v1/sql` に `page_size`（1〜65536行）を明示したSELECTだけ。通常の結果は先頭ページをArrow IPCで返し、続きがあれば `x-shirokuma-next-page` に同じサービス上の相対URLを返す。各ページはセッションのBearerトークンでGETする。実行時のウェアハウスを選択した状態で、24時間以内に取得する。時刻依存ポリシーの場合はページ指定があっても最初のストリームで全行を返す。
 

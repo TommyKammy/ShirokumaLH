@@ -54,6 +54,23 @@ pub fn parse(sql: &str) -> Result<Analysis> {
             route,
         });
     }
+    // sqlparser and DataFusion spell the format clause FORMAT; preserve the query for binding.
+    let normalized;
+    let sql = if first.is_word("EXPLAIN") && tokens.get(1).is_some_and(|t| t.is_word("USING")) {
+        if !tokens
+            .get(2)
+            .is_some_and(|t| t.is_word("TEXT") || t.is_word("JSON"))
+        {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "EXPLAIN USING expects TEXT or JSON",
+            ));
+        }
+        normalized = format!("EXPLAIN FORMAT {}", &sql[tokens[2].start..]);
+        &normalized
+    } else {
+        sql
+    };
     let stmt = query::parse_statement(sql)?;
     check_supported(&stmt)?;
     Ok(Analysis {

@@ -1253,6 +1253,30 @@ impl Account {
     }
 
     /// 停止中でないウェアハウスのオブジェクトID（ネイティブ版のエッジが再起動の後に、門と自動停止のタイマーを作り直す）。
+    pub fn query_targets(&self, key: &str) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let session = self.session(key)?;
+        let roles = catalog.role_set(&catalog.principal(session))?;
+        let mut targets = self.active_warehouses()?;
+        if let Some(id) = session.warehouse {
+            let current = format!("{:032x}", id.0);
+            targets.retain(|id| id != &current);
+            targets.insert(0, current);
+        }
+        let targets = targets
+            .into_iter()
+            .map(|warehouse| {
+                let id =
+                    ObjectId(u128::from_str_radix(&warehouse, 16).expect("internal warehouse ID"));
+                let operate = catalog
+                    .check_privilege_with(&roles, id, shirokuma_core::privilege::Privilege::Operate)
+                    .is_ok();
+                json!({"warehouse": warehouse, "operate": operate})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"user": format!("{:032x}", session.user.0), "targets": targets}))
+    }
+
     pub fn active_warehouses(&self) -> Result<Vec<String>> {
         let catalog = self.catalog()?;
         Ok(catalog
@@ -1310,6 +1334,8 @@ impl Account {
         };
         Ok(json!({
             "user": name(Some(s.user)),
+            "user_id": format!("{:032x}", s.user.0),
+            "query_tag": catalog.session_param(s, Param::QueryTag).display(),
             "role": name(Some(s.primary_role)),
             "warehouse": name(s.warehouse),
             // ウェアハウスのDOを引くオブジェクトID（改名の後も同じDO）。

@@ -109,6 +109,7 @@ impl Fixture {
             bindings: vec![b],
             views: vec![],
             security: SecurityContext {
+                formats: Default::default(),
                 user: "RESTRICTED_U".into(),
                 role: "RESTRICTED".into(),
                 roles: vec!["RESTRICTED".into()],

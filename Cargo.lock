@@ -4434,9 +4434,13 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
+ "chrono-tz",
  "datafusion",
  "futures",
+ "hex",
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-datafusion",

@@ -69,6 +69,9 @@ pub fn bind(
     };
     let binder = Binder {
         catalog,
+        timezone: catalog
+            .session_param(session, shirokuma_core::param::Param::Timezone)
+            .display(),
         invoker: &roles,
         budget: Cell::new(MAX_BINDINGS),
         object_versions: RefCell::default(),
@@ -167,7 +170,26 @@ pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -
             .map(|o| o.name.as_str().to_string())
             .unwrap_or_default()
     };
+    use shirokuma_core::param::Param::*;
+    let formats = [
+        Timezone,
+        DateInputFormat,
+        DateOutputFormat,
+        TimestampInputFormat,
+        TimestampOutputFormat,
+        BinaryInputFormat,
+        BinaryOutputFormat,
+    ]
+    .into_iter()
+    .map(|p| {
+        (
+            p.name().to_string(),
+            catalog.session_param(session, p).display(),
+        )
+    })
+    .collect();
     SecurityContext {
+        formats,
         user: name(session.user),
         role: name(roles.primary()),
         roles: roles.all().iter().map(|r| name(*r)).collect(),
@@ -277,6 +299,7 @@ fn reads_columns(e: &Expr) -> bool {
 }
 
 struct Binder<'a> {
+    timezone: String,
     catalog: &'a Catalog,
     /// 実行者の有効なロール（ビュー・ポリシーの所有者かの判定に使う）。
     invoker: &'a RoleSet,
@@ -482,7 +505,22 @@ impl Binder<'_> {
             .ok_or_else(|| Error::internal("table without a database"))?;
         self.object_versions.borrow_mut().insert(id, o.version);
         let policies = self.policies(id, o.detail.columns().unwrap_or(&[]), depth)?;
+        let timestamp_zones = o
+            .detail
+            .columns()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| {
+                let zone = match c.logical_type.split('(').next()? {
+                    "TIMESTAMP_LTZ" => &self.timezone,
+                    "TIMESTAMP_TZ" => "UTC",
+                    _ => return None,
+                };
+                Some((c.field_id, zone.to_string()))
+            })
+            .collect();
         Ok(TableBinding {
+            timestamp_zones,
             name,
             namespace: physical_namespace(database),
             table: physical_table(id),

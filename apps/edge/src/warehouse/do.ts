@@ -364,6 +364,10 @@ export class WarehouseGateDO extends DurableObject<Env> {
     return engine.fetch(`http://warehouse/engine/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
   }
 
+  async activeQueries(warehouse: string, user: string, operate: boolean, cancel?: string): Promise<Response> {
+    return (await this.open(warehouse)).activeQueries(user, operate, cancel);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     // 測定用（計画07【本番】）: このDOの実際の場所。エッジが開発用のときだけ呼ぶ。
     if (new URL(request.url).pathname === "/placement") return Response.json(await whereAmI());
