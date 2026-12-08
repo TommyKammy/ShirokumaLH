@@ -1020,6 +1020,11 @@ impl<'a> Parser<'a> {
     }
 
     fn alter(&mut self) -> Result<Command> {
+        if self.eat_word("OPERATION") {
+            let id = self.string()?;
+            self.expect_word("RECONCILE")?;
+            return Ok(Command::ReconcileOperation { id });
+        }
         if self.eat_word("SESSION") {
             return Ok(Command::AlterSession {
                 change: self.param_change()?,

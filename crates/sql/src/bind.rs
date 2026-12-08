@@ -60,6 +60,17 @@ pub fn bind(
     statement: &analyze::Statement,
     operation_id: Option<String>,
 ) -> Result<Bound> {
+    bind_guarded(catalog, session, statement, operation_id, &|_| Ok(()))
+}
+
+/// Run the account's quarantine check after authorizing the actual write target.
+pub fn bind_guarded(
+    catalog: &Catalog,
+    session: &Session,
+    statement: &analyze::Statement,
+    operation_id: Option<String>,
+    check_write: &dyn Fn(ObjectId) -> Result<()>,
+) -> Result<Bound> {
     let principal = catalog.principal(session);
     let roles = catalog.role_set(&principal)?;
     check_warehouse(catalog, session, &roles)?;
@@ -68,6 +79,7 @@ pub fn bind(
             .map(|o| o.name.as_str().to_string())
     };
     let binder = Binder {
+        check_write,
         catalog,
         timezone: catalog
             .session_param(session, shirokuma_core::param::Param::Timezone)
@@ -102,6 +114,7 @@ pub fn bind(
                 Err(e) => return Err(e),
             };
             catalog.check_privilege(&principal, id, Privilege::Truncate)?;
+            check_write(id)?;
             let (canonical, quoted) = binder.canonical(id)?;
             let binding = binder.table_binding(id, canonical, 0)?;
             (
@@ -299,6 +312,7 @@ fn reads_columns(e: &Expr) -> bool {
 }
 
 struct Binder<'a> {
+    check_write: &'a dyn Fn(ObjectId) -> Result<()>,
     timezone: String,
     catalog: &'a Catalog,
     /// 実行者の有効なロール（ビュー・ポリシーの所有者かの判定に使う）。
@@ -787,6 +801,9 @@ impl<'b, 'a> Rewriter<'b, 'a> {
         };
         for p in privileges {
             catalog.check_privilege(&self.principal, id, p)?;
+        }
+        if is_target {
+            (self.binder.check_write)(id)?;
         }
         let (canonical, _) = self.binder.canonical(id)?;
         *relation = SqlObjectName(

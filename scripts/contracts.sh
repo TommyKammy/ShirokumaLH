@@ -73,6 +73,7 @@ node tests/contracts/oidc-issuer.mjs --port "$oidc_port" --client-id "$oidc_clie
 pids+=($!)
 wait_for "$oidc_issuer/healthz" "test OIDC issuer"
 
+start_edges() {
 echo "== native edge (Node) on :$node_port"
 (
   # ネイティブ版のエッジは、ウェアハウスとサイズの組ごとにエンジンのプロセスを起動・停止する（ENGINE_COMMAND。1A-03の
@@ -89,22 +90,27 @@ echo "== native edge (Node) on :$node_port"
     MAX_RUNNING_INSTANCES="$max_instances" DAILY_RUN_SECONDS="$daily_run_seconds" STORAGE_LIMIT_BYTES="$storage_limit" \
     exec node dist/node-server.mjs
 ) >"$work/node.log" 2>&1 &
-pids+=($!)
+node_pid=$!
+pids+=("$node_pid")
 wait_for "http://localhost:$node_port/healthz" "native edge"
 
 echo "== Workers edge (wrangler dev) on :$workers_port"
 (
   cd apps/edge
   npx wrangler d1 migrations apply shirokumalh-auth-dev --local --env dev --persist-to "$work/wrangler" >/dev/null
-  exec npx wrangler dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
+  exec node node_modules/wrangler/bin/wrangler.js dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
     --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms" \
     --var "MAX_RUNNING_INSTANCES:$max_instances" --var "DAILY_RUN_SECONDS:$daily_run_seconds" \
     --var "STORAGE_LIMIT_BYTES:$storage_limit"
 ) >"$work/workers.log" 2>&1 &
-pids+=($!)
+workers_pid=$!
+pids+=("$workers_pid")
 wait_for "http://localhost:$workers_port/healthz" "Workers edge"
+
+}
+start_edges
 
 status=0
 for target in workers:$workers_port native:$node_port; do
@@ -135,6 +141,18 @@ if [[ $status -eq 0 ]]; then
       status=1
     fi
   done
+fi
+if [[ $status -eq 0 ]]; then
+  echo "== recovery after durable intent and before catalog send"
+  (source deploy/native/env.sh
+   SHIROKUMA_RECOVERY_FIXTURES="$work/intents.json" cargo test -q -p shirokuma-engine --test recovery export_recovery_contract_intents -- --ignored --exact)
+  python3 scripts/contracts-recovery.py setup "$work" "$workers_port" "$node_port"
+  kill "$workers_pid" "$node_pid"
+  wait "$workers_pid" || true
+  wait "$node_pid" || true
+  python3 scripts/contracts-recovery.py seed "$work" "$workers_port" "$node_port"
+  start_edges
+  python3 scripts/contracts-recovery.py verify "$work" "$workers_port" "$node_port"
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"

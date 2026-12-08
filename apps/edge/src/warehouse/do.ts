@@ -2,6 +2,8 @@
 // ステップ5）。文のキュー・認可の確定・エンジンへの送信と、実体の起動・
 // 停止（計画1A-03。gate.ts の冒頭）を行う。Containerの起動・停止と費用の抑制は、apps/warehouse の Warehouse DO
 // （計画06b）に任せる（ENGINE）。自動停止のタイマーはDOのalarmで、DOが作り直されても残る。
+import { recoveryProof } from "../engine/http";
+import type { DataIntent } from "../core/types";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
@@ -348,6 +350,14 @@ export class WarehouseGateDO extends DurableObject<Env> {
         return columnsResult(await this.engineFetch(size, columnsPath(pending), JSON.parse(columnsBody(pending))));
       }),
     );
+  }
+
+  async reconcileData(warehouse: string, intent: DataIntent): Promise<Outcome<string>> {
+    return capture(async () => (await this.open(warehouse)).use(async (size) => {
+      const dev = this.devEngine();
+      if (dev) return dev.reconcileData(intent);
+      return recoveryProof(await this.engineFetch(size, "v1/operations/reconcile", intent));
+    }));
   }
 
   /** 開発用の共有のエンジン（ENGINE_URL）。 */

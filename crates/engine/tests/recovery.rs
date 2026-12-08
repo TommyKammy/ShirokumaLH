@@ -1,8 +1,7 @@
 //! 結果が分からなくなったときの復旧（仕様書 §3.6.8 のうち、カタログに固有の自動復旧に依らないもの。計画05a）。
 //! Lakekeeper＋SeaweedFSに対して、各永続化の直後と送信の前後で処理を止め、同じ操作IDで再送する。
 //!
-//! 台帳にカタログの設定を書かない（既定は冪等キーで送り直さない）ので、証跡が見えない子要求は結果不明のまま
-//! 止まる。冪等キーの再送による自動の決着は `recovery_resend.rs`（計画05b）。
+//! 冪等キーに依存しないDMLの復旧では、証跡と要件失効をフェンスも含めて確かめる。冪等キーの再送による自動の決着は `recovery_resend.rs`（計画05b）。
 //! 時刻の境界（5分・30日・期間の延長）は、固定の時計で crates/core/tests/operation.rs が確かめる。
 //!
 //! `SHIROKUMA_CATALOG_URI` が設定されていなければ、何もせずに終わる。
@@ -237,63 +236,48 @@ async fn stopping_after_each_persistence_converges_to_one_execution() {
 }
 
 #[tokio::test]
-async fn a_claimed_but_unsent_request_stays_unknown_and_quarantined() {
+async fn a_pre_send_crash_is_fenced_without_data_changes() {
     let Some(env) = Env::new(&[("ID", "BIGINT")], Some("(1), (2)")).await else {
         return;
     };
     let id = op();
     let req = env.write(id, "DELETE FROM DB.S.T WHERE ID = 1");
-    // 「送信した可能性あり」に移した直後・送る前に止まる。
     let err = env
         .faulty(FaultPoint::AfterClaim)
         .execute(&req)
         .await
         .unwrap_err();
     assert!(is_injected_stop(&err));
-    let before = env.snapshot().await;
-
-    // 再送しても、未送信と断定しない（証跡がないので結果不明のまま）。再実行もしない。
-    for _ in 0..2 {
-        let err = env
-            .worker(Faults::default())
-            .execute(&req)
+    let before = env.engine.load(&env.ns, &env.table).await.unwrap();
+    let worker = env.worker(Faults::default());
+    assert!(worker.quarantined_bytes() > 0);
+    assert_eq!(
+        worker
+            .reconcile(id, &env.ns, &env.table)
             .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::OperationOutcomeUnknown, "{err}");
-    }
-    assert_eq!(env.state(id), Some(OperationState::Unknown));
-    assert_eq!(env.snapshot().await, before);
+            .unwrap()
+            .state,
+        OperationState::Failed
+    );
+    let after = env.engine.load(&env.ns, &env.table).await.unwrap();
+    let old = before.metadata().current_snapshot().unwrap();
+    let fence = after.metadata().current_snapshot().unwrap();
+    assert_eq!(fence.parent_snapshot_id(), Some(old.snapshot_id()));
+    assert_eq!(fence.manifest_list(), old.manifest_list());
+    assert!(
+        fence
+            .summary()
+            .additional_properties
+            .contains_key(&format!("shirokuma.fence.{:032x}.0", id.0))
+    );
     assert_eq!(env.ids().await, vec![1, 2]);
-    // 管理者の再照合でも、証跡がなければ決着しない（「不成立」の宣言はない）。
-    let r = env
-        .worker(Faults::default())
-        .reconcile(id, &env.ns, &env.table)
-        .await
-        .unwrap();
-    assert_eq!(r.state, OperationState::Unknown);
-
-    // 結果不明の間: 借用を解かず、期限を過ぎても回収せず、対象のテーブルへの書き込みを止める。
-    let (lease, prefixes) = env.store.read(|l| {
-        let o = l.operation(id).unwrap();
-        (
-            o.lease.clone(),
-            o.lease.as_ref().map(|x| x.prefixes.clone()),
-        )
-    });
-    assert!(lease.is_some());
-    let file = format!("{}-00000.parquet", prefixes.unwrap()[0]);
-    let uuid = env.table_uuid().await;
-    let far = shirokuma_core::id::Timestamp(i64::MAX / 2);
-    assert!(!env.store.read(|l| l.may_reclaim(Some(&uuid), &file, far)));
-    assert!(!env.store.read(|l| l.may_rerun(id)));
-    let err = env
-        .worker(Faults::default())
-        .execute(&env.write(op(), "DELETE FROM DB.S.T WHERE ID = 2"))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::OperationOutcomeUnknown);
-    // 読み取りは続けられる。
-    assert_eq!(env.ids().await, vec![1, 2]);
+    assert_eq!(worker.quarantined_bytes(), 0);
+    assert!(
+        env.store
+            .read(|l| l.operation(id).unwrap().lease.is_none() && !l.may_rerun(id))
+    );
+    worker.reconcile(id, &env.ns, &env.table).await.unwrap();
+    assert_eq!(env.snapshot().await, Some(fence.snapshot_id()));
 }
 
 #[tokio::test]
@@ -1035,4 +1019,112 @@ async fn adding_a_not_null_column_is_rejected_before_commit() {
             .unwrap(),
         before
     );
+}
+
+/// Generate authentic pre-send intents for cold-restart contracts on both edge targets.
+#[tokio::test]
+#[ignore = "run by scripts/contracts.sh with a local Lakekeeper catalog"]
+async fn export_recovery_contract_intents() {
+    let dest = std::env::var("SHIROKUMA_RECOVERY_FIXTURES").unwrap();
+    let mut fixtures = vec![];
+    for target in ["native", "workers"] {
+        for scenario in ["first", "other_writer", "lost_reply"] {
+            let env = Env::new(&[("ID", "BIGINT")], (scenario != "first").then_some("(1)"))
+                .await
+                .unwrap();
+            let id = op();
+            let req = env.write(id, "INSERT INTO DB.S.T VALUES (17)");
+            env.faulty(FaultPoint::AfterClaim)
+                .execute(&req)
+                .await
+                .unwrap_err();
+            let operation = env.store.read(|l| l.operation(id).cloned().unwrap());
+            let body = operation.children[0].body.as_ref().unwrap();
+            if scenario == "other_writer" {
+                env.engine
+                    .execute(
+                        "INSERT INTO DB.S.T VALUES (99)",
+                        &[env.raw_binding()],
+                        Some(Evidence {
+                            operation: op(),
+                            child: 0,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            } else if scenario == "lost_reply" {
+                let original = shirokuma_engine::snapshot::CommitBody::from_json(body).unwrap();
+                let reply = env
+                    .engine
+                    .send_body(&env.ns, &env.table, &original, None)
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status, 200);
+            }
+            fixtures.push(
+                serde_json::json!({"target":target,"scenario":scenario, "intent":{
+                    "operation": uuid::Uuid::from_u128(id.0).to_string(), "body":body,
+                    "namespace":env.ns, "table":env.table, "table_uuid":operation.target_table,
+                    "statement":"INSERT","prefixes":operation.lease.unwrap().prefixes,
+                    "bytes":env.worker(Faults::default()).quarantined_bytes()
+                }}),
+            );
+        }
+    }
+    std::fs::write(dest, serde_json::to_vec(&fixtures).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_precondition_or_unrelated_main_cannot_prove_failure() {
+    use shirokuma_engine::recovery::Proof;
+    let Some(env) = Env::new(&[("ID", "BIGINT")], Some("(1)")).await else {
+        return;
+    };
+    let id = op();
+    let req = env.write(id, "INSERT INTO DB.S.T VALUES (2)");
+    env.faulty(FaultPoint::AfterClaim)
+        .execute(&req)
+        .await
+        .unwrap_err();
+    let body = env
+        .store
+        .read(|l| l.operation(id).unwrap().children[0].body.clone().unwrap());
+    let original = shirokuma_engine::snapshot::CommitBody::from_json(&body).unwrap();
+    let uuid = env.table_uuid().await;
+    let evidence = Evidence {
+        operation: id,
+        child: 0,
+    };
+    let before = env.snapshot().await;
+    for bad_parent in [None, Some(-100)] {
+        let mut body = original.clone();
+        let req = body
+            .requirements
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["type"] == "assert-ref-snapshot-id")
+            .unwrap();
+        if let Some(id) = bad_parent {
+            req["snapshot-id"] = serde_json::json!(id);
+        } else {
+            req.as_object_mut().unwrap().remove("snapshot-id");
+        }
+        assert!(matches!(
+            env.engine
+                .reconcile_data(&env.ns, &env.table, &uuid, &body, &evidence)
+                .await
+                .unwrap(),
+            Proof::Unknown
+        ));
+    }
+    assert!(matches!(
+        env.engine
+            .reconcile_data(&env.ns, &env.table, "different-table", &original, &evidence)
+            .await
+            .unwrap(),
+        Proof::Unknown
+    ));
+    assert_eq!(env.snapshot().await, before);
+    assert!(env.worker(Faults::default()).quarantined_bytes() > 0);
 }

@@ -57,6 +57,12 @@ export class HttpEngine implements EnginePort {
     if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await res.text()}`);
   }
 
+  async reconcileData(intent: import("../core/types").DataIntent): Promise<string> {
+    return recoveryProof(await this.fetchImpl(this.url("v1/operations/reconcile"), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intent),
+    }));
+  }
+
   /** CREATE TABLE のIceberg側の作成（POST /v1/tables）。作ったテーブルのschema IDを返す。 */
   async createTable(pending: PendingTable): Promise<number | undefined> {
     const res = await this.fetchImpl(this.url("v1/tables"), {
@@ -90,6 +96,12 @@ export async function mappingPinsMatch(response: Response): Promise<boolean> {
   if (response.status === 404) return false;
   if (!response.ok) throw edgeError("AUTHORIZATION_UNAVAILABLE", "Could not verify mapping table versions.");
   return (await response.json()) === true;
+}
+
+/** Pass proof JSON to the ledger verbatim, preserving 64-bit Iceberg snapshot IDs. */
+export async function recoveryProof(res: Response): Promise<string> {
+  if (!res.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Could not inspect the catalog. The operation remains quarantined.");
+  return res.text();
 }
 
 /** 作成の応答（固定した版）のschema ID。 */

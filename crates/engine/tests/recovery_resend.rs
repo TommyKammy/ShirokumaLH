@@ -416,13 +416,8 @@ async fn a_lost_recovery_response_a_restart_and_a_late_original_commit_once() {
         tokio::spawn(async move { w.execute(&req).await })
     };
     original.arrived().await;
-    let err = env
-        .worker(Faults::default())
-        .execute(&req)
-        .await
-        .unwrap_err();
-    assert!(unknown(&err), "{err:?}");
-    assert_eq!(env.state(id), Some(OperationState::Unknown));
+    let recovered = env.worker(Faults::default()).execute(&req).await.unwrap();
+    assert_eq!(recovered.state, OperationState::Committed);
     // 復旧の担当を再起動する: 証跡で確定する（送り直さない）。
     let r = env.worker(Faults::default()).execute(&req).await.unwrap();
     assert_eq!(r.state, OperationState::Committed);
@@ -515,6 +510,11 @@ async fn a_forbidden_resend_is_not_a_failure() {
             json!({"error": {"code": 403, "type": "ForbiddenException", "message": "revoked"}}),
         ),
     );
+    // The same revoked catalog credentials cannot install the fence either.
+    env.proxy.on_key(
+        &format!("shirokuma.fence.{:032x}.0", id.0),
+        Action::Respond(403, json!({})),
+    );
     let a = {
         let w = env.worker(Faults::default());
         let req = req.clone();
@@ -536,7 +536,7 @@ async fn a_forbidden_resend_is_not_a_failure() {
 }
 
 #[tokio::test]
-async fn a_resend_that_meets_the_original_in_progress_is_not_a_failure() {
+async fn an_inconclusive_same_key_resend_allows_a_fence_before_expiry() {
     let Some(env) = Env::with_keys().await else {
         return;
     };
@@ -564,14 +564,18 @@ async fn a_resend_that_meets_the_original_in_progress_is_not_a_failure() {
         .execute(&req)
         .await
         .unwrap_err();
-    assert!(unknown(&err), "{err:?}");
+    assert_eq!(err.code, ErrorCode::CommitConflict);
+    assert_eq!(env.state(id), Some(OperationState::Failed));
     original.release();
-    assert_eq!(a.await.unwrap().unwrap().state, OperationState::Committed);
-    assert_eq!(env.evidence_snapshots(id).await, 1);
+    assert_eq!(
+        a.await.unwrap().unwrap_err().code,
+        ErrorCode::CommitConflict
+    );
+    assert_eq!(env.evidence_snapshots(id).await, 0);
 }
 
 #[tokio::test]
-async fn a_resend_rejected_by_a_conflict_stays_unknown() {
+async fn a_resend_conflict_is_settled_by_the_other_writers_snapshot() {
     let Some(env) = Env::with_keys().await else {
         return;
     };
@@ -593,21 +597,20 @@ async fn a_resend_rejected_by_a_conflict_stays_unknown() {
         .execute(&req)
         .await
         .unwrap_err();
-    assert!(unknown(&err), "{err:?}");
-    assert_eq!(env.state(id), Some(OperationState::Unknown));
+    assert_eq!(err.code, ErrorCode::CommitConflict);
+    assert_eq!(env.state(id), Some(OperationState::Failed));
     let seen = env.proxy.seen(&key_of(id));
     assert_eq!(seen.last().unwrap().status, 409);
     assert_eq!(
         seen.last().unwrap().error_type.as_deref(),
         Some("CatalogCommitConflicts")
     );
-    // 元の要求への直接の拒否（要件の不一致）も、送り直した後は不成立の証拠にしない（再送が先にコミットして、
-    // 元の要求がその競合で拒まれた場合と区別できない）。結果不明のまま、ファイルを回収に渡さない。
+    // The late original cannot satisfy its immutable main requirement.
     original.release();
     let e = a.await.unwrap().unwrap_err();
-    assert!(unknown(&e), "{e:?}");
-    assert_eq!(env.state(id), Some(OperationState::Unknown));
-    assert!(env.store.read(|l| l.reclaim_items().is_empty()));
+    assert_eq!(e.code, ErrorCode::CommitConflict);
+    assert_eq!(env.state(id), Some(OperationState::Failed));
+    assert!(env.store.read(|l| !l.reclaim_items().is_empty()));
     assert_eq!(env.evidence_snapshots(id).await, 0);
     assert_eq!(env.ids().await, vec![9]);
 }
@@ -700,7 +703,7 @@ async fn the_committed_version_comes_from_evidence_not_from_a_newer_resend_respo
 }
 
 #[tokio::test]
-async fn without_resend_or_after_the_key_expires_the_operation_stays_unknown() {
+async fn without_resend_or_after_expiry_an_empty_fence_releases_quarantine() {
     // カタログの設定がない（冪等キーに対応しないカタログ。Basin Catalog を含む）。
     if let Some(env) = Env::new(false).await {
         let id = op();
@@ -714,12 +717,12 @@ async fn without_resend_or_after_the_key_expires_the_operation_stays_unknown() {
             .execute(&req)
             .await
             .unwrap_err();
-        assert!(unknown(&err), "{err:?}");
-        assert_eq!(env.state(id), Some(OperationState::Unknown));
+        assert_eq!(err.code, ErrorCode::CommitConflict);
+        assert_eq!(env.state(id), Some(OperationState::Failed));
         assert_eq!(env.sent_with_key(id), 0, "送り直さない");
-        // 再実行・借用の解放・回収が起きない。
-        assert!(env.store.read(|l| !l.may_rerun(id)));
-        assert!(env.store.read(|l| l.operation(id).unwrap().lease.is_some()));
+        // The empty fence permits a new operation and releases the lease.
+        assert!(!env.store.read(|l| l.may_rerun(id)));
+        assert!(env.store.read(|l| l.operation(id).unwrap().lease.is_none()));
         assert_eq!(env.evidence_snapshots(id).await, 0);
         assert_eq!(env.ids().await, Vec::<i64>::new());
     }
@@ -751,12 +754,12 @@ async fn without_resend_or_after_the_key_expires_the_operation_stays_unknown() {
         .execute(&req)
         .await
         .unwrap_err();
-    assert!(unknown(&err), "{err:?}");
+    assert_eq!(err.code, ErrorCode::CommitConflict);
     assert_eq!(env.sent_with_key(id), 0, "期限を過ぎた子要求を送り直さない");
     let child = env
         .store
         .read(|l| l.operation(id).unwrap().children[0].state);
-    assert_eq!(child, ChildState::Unknown);
+    assert_eq!(child, ChildState::Failed);
     assert_eq!(env.ids().await, Vec::<i64>::new());
 }
 
@@ -950,4 +953,68 @@ fn basin_concurrent_update_without_proof_is_unknown() {
         }),
         CommitOutcome::Unknown
     );
+}
+
+#[tokio::test]
+async fn lost_fence_reply_and_an_original_winning_the_race_are_resolved_by_reread() {
+    for original_wins in [false, true] {
+        let Some(env) = Env::new(false).await else {
+            return;
+        };
+        let id = op();
+        let req = env.insert(id, "(1)");
+        env.faulty(FaultPoint::AfterClaim)
+            .execute(&req)
+            .await
+            .unwrap_err();
+        let marker = format!("shirokuma.fence.{:032x}.0", id.0);
+        let recovery = env.worker(Faults::default());
+        if original_wins {
+            let (action, mut held) = hold();
+            env.proxy.on_key(&marker, action);
+            let future = recovery.reconcile(id, &env.ns, &env.table);
+            let send_original = async {
+                held.arrived().await;
+                let body = env
+                    .store
+                    .read(|l| l.operation(id).unwrap().children[0].body.clone().unwrap());
+                let body = shirokuma_engine::snapshot::CommitBody::from_json(&body).unwrap();
+                assert_eq!(
+                    env.engine
+                        .send_body(&env.ns, &env.table, &body, None)
+                        .await
+                        .unwrap()
+                        .status,
+                    200
+                );
+                held.release();
+            };
+            let (r, ()) = tokio::join!(future, send_original);
+            assert_eq!(r.unwrap().state, OperationState::Committed);
+            assert_eq!(env.ids().await, vec![1]);
+            assert_eq!(env.proxy.seen(&marker)[0].upstream_status, Some(409));
+        } else {
+            env.proxy.on_key(&marker, Action::DropResponse);
+            assert_eq!(
+                recovery
+                    .reconcile(id, &env.ns, &env.table)
+                    .await
+                    .unwrap()
+                    .state,
+                OperationState::Failed
+            );
+            assert_eq!(
+                recovery
+                    .reconcile(id, &env.ns, &env.table)
+                    .await
+                    .unwrap()
+                    .state,
+                OperationState::Failed
+            );
+            let seen = env.proxy.seen(&marker);
+            assert_eq!(seen.len(), 1);
+            assert_eq!((seen[0].status, seen[0].upstream_status), (502, Some(200)));
+            assert!(env.ids().await.is_empty());
+        }
+    }
 }

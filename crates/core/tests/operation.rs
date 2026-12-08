@@ -482,7 +482,7 @@ fn a_proven_resend_failure_fails_the_operation_and_hands_files_to_reclamation() 
     let c = in_flight(&mut l, id, now);
     assert_eq!(l.settle(id, now).unwrap(), OperationState::Unknown);
     assert_eq!(
-        l.record_resend_failure(id, c, now).unwrap(),
+        l.record_proven_failure(id, c, now).unwrap(),
         OperationState::Failed
     );
     assert_eq!(
@@ -491,7 +491,7 @@ fn a_proven_resend_failure_fails_the_operation_and_hands_files_to_reclamation() 
     );
     // 決着した後は使えない。
     assert_eq!(
-        l.record_resend_failure(id, c, now).unwrap_err().code,
+        l.record_proven_failure(id, c, now).unwrap_err().code,
         ErrorCode::InvalidState
     );
 }

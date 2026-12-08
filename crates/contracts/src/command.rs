@@ -461,6 +461,9 @@ pub enum Command {
     ShowRegistrations,
     /// `SHOW LIMITS`（費用の上限と使用量。ACCOUNTADMINだけ。仕様書 §6.4）。
     ShowLimits,
+    ReconcileOperation {
+        id: String,
+    },
     /// `SHOW OPERATIONS [LIKE '...'] [ID = 'op_id']`（本人の操作の状態。仕様書 §3.6.7）。
     ShowOperations {
         like: Option<String>,

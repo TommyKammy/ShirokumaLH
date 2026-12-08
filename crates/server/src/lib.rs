@@ -220,6 +220,36 @@ async fn catalog_info(State(engine): State<Arc<Engine>>) -> Json<serde_json::Val
     Json(json!({ "idempotency_key_lifetime": engine.idempotency_key_lifetime() }))
 }
 
+#[derive(Deserialize)]
+struct RecoveryRequest {
+    operation: String,
+    namespace: String,
+    table: String,
+    table_uuid: String,
+    body: String,
+}
+
+async fn reconcile_data(
+    State(engine): State<Arc<Engine>>,
+    Json(req): Json<RecoveryRequest>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation)?,
+        child: 0,
+    };
+    let body = shirokuma_engine::snapshot::CommitBody::from_json(&req.body)?;
+    let proof = engine
+        .reconcile_data(
+            &req.namespace,
+            &req.table,
+            &req.table_uuid,
+            &body,
+            &evidence,
+        )
+        .await?;
+    Ok(Json(proof).into_response())
+}
+
 async fn create_table(
     State(engine): State<Arc<Engine>>,
     Json(req): Json<CreateTable>,
@@ -467,6 +497,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/catalog", get(catalog_info))
         .route("/v1/stats", get(runtime_stats))
         .route("/v1/stats/reset", post(reset_runtime_peaks))
+        .route("/v1/operations/reconcile", post(reconcile_data))
         .route("/v1/tables", post(create_table))
         .route("/v1/tables/{namespace}/{table}", get(table_version))
         .route(
