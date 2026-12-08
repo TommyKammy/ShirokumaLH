@@ -26,6 +26,7 @@ oidc_client="contracts"
 work="$(mktemp -d)"
 secret="$(openssl rand -hex 32)"
 oidc_secret="$(openssl rand -hex 24)"
+insert_key="$(openssl rand -hex 24)"
 # 管理者の復旧（1A-01、tests/contracts/admin.test.ts）に使うセットアップ用の資格情報。一度だけ使えるので、実行ごとに作る。
 setup_token="$(openssl rand -hex 32)"
 # ウェアハウスの AUTO_SUSPEND の1秒の長さ（ミリ秒）。自動停止の契約テスト（仕様書 §6.3）で 60秒を 1.2秒に縮める。
@@ -73,6 +74,14 @@ node tests/contracts/oidc-issuer.mjs --port "$oidc_port" --client-id "$oidc_clie
 pids+=($!)
 wait_for "$oidc_issuer/healthz" "test OIDC issuer"
 
+stop_edges() {
+  kill "$workers_pid" "$node_pid"
+  wait "$workers_pid" || true
+  wait "$node_pid" || true
+}
+
+node_entry=dist/node-server.mjs
+worker_args=()
 start_edges() {
 echo "== native edge (Node) on :$node_port"
 (
@@ -88,7 +97,7 @@ echo "== native edge (Node) on :$node_port"
     BETTER_AUTH_SECRET="$secret" ALLOW_SIGNUP=1 ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev DEV_WAREHOUSE_SECOND_MS="$second_ms" \
     OIDC_ISSUER="$oidc_issuer" OIDC_CLIENT_ID="$oidc_client" OIDC_CLIENT_SECRET="$oidc_secret" SETUP_TOKEN="$setup_token" \
     MAX_RUNNING_INSTANCES="$max_instances" DAILY_RUN_SECONDS="$daily_run_seconds" STORAGE_LIMIT_BYTES="$storage_limit" \
-    exec node dist/node-server.mjs
+    INSERT_CONTRACT_KEY="$insert_key" exec node "$node_entry"
 ) >"$work/node.log" 2>&1 &
 node_pid=$!
 pids+=("$node_pid")
@@ -98,12 +107,12 @@ echo "== Workers edge (wrangler dev) on :$workers_port"
 (
   cd apps/edge
   npx wrangler d1 migrations apply shirokumalh-auth-dev --local --env dev --persist-to "$work/wrangler" >/dev/null
-  exec node node_modules/wrangler/bin/wrangler.js dev --env dev --port "$workers_port" --persist-to "$work/wrangler" \
+  exec node node_modules/wrangler/bin/wrangler.js dev ${worker_args[@]+"${worker_args[@]}"} --env dev --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
     --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms" \
     --var "MAX_RUNNING_INSTANCES:$max_instances" --var "DAILY_RUN_SECONDS:$daily_run_seconds" \
-    --var "STORAGE_LIMIT_BYTES:$storage_limit"
+    --var "STORAGE_LIMIT_BYTES:$storage_limit" --var "INSERT_CONTRACT_KEY:$insert_key"
 ) >"$work/workers.log" 2>&1 &
 workers_pid=$!
 pids+=("$workers_pid")
@@ -147,12 +156,22 @@ if [[ $status -eq 0 ]]; then
   (source deploy/native/env.sh
    SHIROKUMA_RECOVERY_FIXTURES="$work/intents.json" cargo test -q -p shirokuma-engine --test recovery export_recovery_contract_intents -- --ignored --exact)
   python3 scripts/contracts-recovery.py setup "$work" "$workers_port" "$node_port"
-  kill "$workers_pid" "$node_pid"
-  wait "$workers_pid" || true
-  wait "$node_pid" || true
+  stop_edges
   python3 scripts/contracts-recovery.py seed "$work" "$workers_port" "$node_port"
   start_edges
   python3 scripts/contracts-recovery.py verify "$work" "$workers_port" "$node_port"
+fi
+if [[ $status -eq 0 ]]; then
+  echo "== durable INSERT recovery on both edges"
+  stop_edges
+  node_entry=dist/insert-contract.mjs
+  worker_args=(test/insert-contract/worker.ts)
+  pnpm --dir apps/edge exec esbuild test/insert-contract/native.ts --bundle --platform=node --format=esm --packages=external --outfile="$node_entry"
+  start_edges
+  INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs stop "$work" "$workers_port" "$node_port"
+  stop_edges
+  start_edges
+  INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs resume "$work" "$workers_port" "$node_port"
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"

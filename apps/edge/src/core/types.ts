@@ -26,7 +26,19 @@ export type InsertState = { kind: "insert_state"; epoch: number; state: string; 
 export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
 export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
 
+export type InsertAction =
+  | { stage: "prepared"; body: string | null; rows: string }
+  | { stage: "claim" }
+  | { stage: "fail"; reason: string }
+  | { stage: "proof"; proof: string };
+
+export type InsertEngineRequest =
+  | { stage: "inspect"; operation: string; namespace: string; table: string }
+  | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
+  | ({ stage: "send" } & DataIntent);
+
 export type Entry =
+  | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
   | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
   | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
   | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
@@ -195,6 +207,8 @@ export interface ColumnChangeResult {
 
 export type ApplyReply =
   | InsertState | InsertLease | InsertTarget
+  | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
+  | { kind: "insert_result"; state: string }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {

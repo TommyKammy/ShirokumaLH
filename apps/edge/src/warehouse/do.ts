@@ -1,3 +1,4 @@
+import { insertReply } from "../engine/http";
 // ウェアハウスのDO（計画07の門）。ウェアハウスごとに1つで、オブジェクトIDで引く（改名の後も同じDO。計画1A-03の
 // ステップ5）。文のキュー・認可の確定・エンジンへの送信と、実体の起動・
 // 停止（計画1A-03。gate.ts の冒頭）を行う。Containerの起動・停止と費用の抑制は、apps/warehouse の Warehouse DO
@@ -350,6 +351,14 @@ export class WarehouseGateDO extends DurableObject<Env> {
         return columnsResult(await this.engineFetch(size, columnsPath(pending), JSON.parse(columnsBody(pending))));
       }),
     );
+  }
+
+  async insertStep(warehouse: string, request: import("../core/types").InsertEngineRequest): Promise<Outcome<string>> {
+    return capture(async () => (await this.open(warehouse)).use(async (size) => {
+      const dev = this.devEngine();
+      if (dev) return dev.insertStep(request);
+      return insertReply(await this.engineFetch(size, "v1/operations/insert", request));
+    }));
   }
 
   async reconcileData(warehouse: string, intent: DataIntent): Promise<Outcome<string>> {

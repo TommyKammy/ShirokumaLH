@@ -148,6 +148,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     new SqliteLog(accountDb),
     {
       // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      insertStep: (warehouse, request) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).insertStep(request)),
       reconcileData: (warehouse, intent) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).reconcileData(intent)),
       create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(pending)),
       alterColumns: (warehouse, pending) =>
@@ -311,6 +312,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   });
   return {
     app,
+    account,
     /** 持っている門の数（テスト用）。 */
     gateCount: () => gates.size,
     /** 待機プール（テスト用）。 */

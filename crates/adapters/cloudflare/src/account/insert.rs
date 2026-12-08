@@ -167,3 +167,141 @@ impl Account {
         })
     }
 }
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum InsertAction {
+    Prepared { body: Option<String>, rows: String },
+    Claim,
+    Proof { proof: String },
+    Fail { reason: String },
+}
+
+impl Account {
+    pub(super) fn insert_step(
+        &mut self,
+        session: &str,
+        operation: U128,
+        epoch: u32,
+        action: &InsertAction,
+        ms: i64,
+    ) -> Result<Applied> {
+        use shirokuma_core::operation::{ChildSpec, ChildState, ChildTarget};
+        let id = OperationId(operation.0);
+        let now = Timestamp(ms.saturating_mul(1000));
+        let op = self.ledger.operation(id).ok_or_else(conflict)?;
+        let saved = self.inserts.get(&id).ok_or_else(conflict)?;
+        if principal_key(self.session(session)?.user) != op.principal || epoch != op.epoch {
+            return Err(conflict());
+        }
+        let state = |changed: bool, state: &str| Applied {
+            changed,
+            reply: json!({"kind":"insert_result","state":state}),
+        };
+        if op.state.is_decided() {
+            return Ok(state(false, op.state.name()));
+        }
+        let check_binding = || -> Result<()> {
+            if self.bind(session, &saved.sql, operation, None)?["request"] != saved.request
+                || self.usable_warehouse(session)? != saved.warehouse
+            {
+                return Err(conflict());
+            }
+            Ok(())
+        };
+        match action {
+            InsertAction::Prepared { body, rows } => {
+                check_binding()?;
+                if op.lease.is_none() || !op.children.is_empty() || rows.parse::<u64>().is_err() {
+                    return Err(conflict());
+                }
+                let Some(body) = body else {
+                    if rows != "0" {
+                        return Err(internal("missing INSERT body for nonzero rows"));
+                    }
+                    self.ledger
+                        .finish_without_changes(id, epoch, Some(rows.clone()), now)?;
+                    self.ledger.release_lease(id, now)?;
+                    return Ok(state(true, "COMMITTED"));
+                };
+                let parsed: Json =
+                    serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
+                let snapshot = &parsed["updates"][0]["snapshot"];
+                if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)] != "insert"
+                    || snapshot["summary"]["added-files-size"]
+                        .as_str()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_none()
+                {
+                    return Err(internal("invalid INSERT evidence"));
+                }
+                self.ledger.add_child(
+                    id,
+                    epoch,
+                    ChildSpec {
+                        target: ChildTarget::Table {
+                            table_uuid: saved.pin.table_uuid.clone(),
+                        },
+                        catalog: "default".into(),
+                        body: body.clone(),
+                        idempotency_key: None,
+                    },
+                    Some(rows.clone()),
+                    None,
+                    now,
+                )?;
+                Ok(state(true, "RUNNING"))
+            }
+            InsertAction::Claim => {
+                if let Some(intent) = self.data_intents.get(&id) {
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({"kind":"insert_dispatch","send":false,"intent":intent,"warehouse":self.usable_warehouse(session)?}),
+                    });
+                }
+                check_binding()?;
+                let child = op
+                    .children
+                    .first()
+                    .filter(|c| c.state == ChildState::Unsent)
+                    .ok_or_else(conflict)?;
+                let body = child.body.as_ref().ok_or_else(conflict)?;
+                let parsed: Json =
+                    serde_json::from_str(body).map_err(|_| internal("invalid saved INSERT"))?;
+                let bytes = parsed["updates"][0]["snapshot"]["summary"]["added-files-size"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(conflict)?;
+                let intent = DataIntent {
+                    operation,
+                    namespace: saved.pin.namespace.clone(),
+                    table: saved.pin.table.clone(),
+                    table_uuid: saved.pin.table_uuid.clone(),
+                    warehouse: saved.warehouse.clone(),
+                    body: body.clone(),
+                    prefixes: saved.pin.prefixes.clone(),
+                    bytes,
+                    statement: "INSERT".into(),
+                };
+                self.ledger.claim_send(id, epoch, 0, None, now)?;
+                let reply = json!({"kind":"insert_dispatch","send":true,"intent":intent,"warehouse":intent.warehouse});
+                self.data_intents.insert(id, intent);
+                self.refresh_quarantine();
+                Ok(Applied {
+                    changed: true,
+                    reply,
+                })
+            }
+            InsertAction::Proof { proof } => {
+                let result = self.record_data_proof(id, proof, ms)?;
+                Ok(state(true, result.name()))
+            }
+            InsertAction::Fail { reason } => {
+                self.ledger
+                    .fail_before_send(id, epoch, Some(reason.clone()), now)?;
+                self.ledger.release_lease(id, now)?;
+                Ok(state(true, "FAILED"))
+            }
+        }
+    }
+}

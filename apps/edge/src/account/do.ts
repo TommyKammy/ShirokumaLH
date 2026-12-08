@@ -53,7 +53,7 @@ class SqlLog implements LogStore {
 }
 
 export class AccountDO extends DurableObject<Env> {
-  private readonly service: AccountService;
+  protected readonly service: AccountService;
   /** このインスタンスで知った地域（region()。undefined はまだ調べていない）。 */
   private regionSeen: string | null | undefined;
 
@@ -63,6 +63,7 @@ export class AccountDO extends DurableObject<Env> {
       coreModule,
       new SqlLog(ctx.storage.sql),
       {
+        insertStep: async (warehouse, request) => unwrap(await (await this.gate(warehouse)).insertStep(warehouse, request)),
         reconcileData: async (warehouse, intent) => unwrap(await (await this.gate(warehouse)).reconcileData(warehouse, intent)),
         create: (warehouse, pending) => this.createPhysical(warehouse, pending),
         alterColumns: (warehouse, pending) => this.alterPhysical(warehouse, pending),

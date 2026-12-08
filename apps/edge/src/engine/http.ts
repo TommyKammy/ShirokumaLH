@@ -57,6 +57,12 @@ export class HttpEngine implements EnginePort {
     if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await res.text()}`);
   }
 
+  async insertStep(request: import("../core/types").InsertEngineRequest): Promise<string> {
+    return insertReply(await this.fetchImpl(this.url("v1/operations/insert"), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request),
+    }));
+  }
+
   async reconcileData(intent: import("../core/types").DataIntent): Promise<string> {
     return recoveryProof(await this.fetchImpl(this.url("v1/operations/reconcile"), {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(intent),
@@ -151,4 +157,10 @@ export async function columnsResult(res: Response): Promise<ColumnChangeResult> 
     added_field_id: typeof r.added_field_id === "number" ? r.added_field_id : null,
     base_schema_id: typeof r.base_schema_id === "number" ? r.base_schema_id : null,
   };
+}
+
+export async function insertReply(response: Response): Promise<string> {
+  if (response.ok) return response.text();
+  const error = await response.json() as { code: string; sqlstate: string; message: string };
+  throw new CoreFailure({ ...error, status: response.status });
 }
