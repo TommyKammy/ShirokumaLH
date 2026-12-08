@@ -92,7 +92,6 @@ impl Engine {
         uuid: &str,
         body: &CommitBody,
         evidence: &Evidence,
-        allow_fence: bool,
     ) -> Result<Proof> {
         let Some(parent) = original_parent(body, uuid, evidence) else {
             return Ok(Proof::Unknown);
@@ -101,7 +100,7 @@ impl Engine {
         if table.metadata().uuid().to_string() != uuid {
             return Ok(Proof::Unknown);
         }
-        if !allow_fence || table.metadata().current_snapshot_id() != parent {
+        if table.metadata().current_snapshot_id() != parent {
             return Ok(inspect(&table, parent, evidence));
         }
         let fence = fence_body(&table, evidence).await?;

@@ -1112,7 +1112,7 @@ async fn a_missing_precondition_or_unrelated_main_cannot_prove_failure() {
         }
         assert!(matches!(
             env.engine
-                .reconcile_data(&env.ns, &env.table, &uuid, &body, &evidence, true)
+                .reconcile_data(&env.ns, &env.table, &uuid, &body, &evidence)
                 .await
                 .unwrap(),
             Proof::Unknown
@@ -1120,14 +1120,7 @@ async fn a_missing_precondition_or_unrelated_main_cannot_prove_failure() {
     }
     assert!(matches!(
         env.engine
-            .reconcile_data(
-                &env.ns,
-                &env.table,
-                "different-table",
-                &original,
-                &evidence,
-                true
-            )
+            .reconcile_data(&env.ns, &env.table, "different-table", &original, &evidence)
             .await
             .unwrap(),
         Proof::Unknown

@@ -352,8 +352,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
     );
   }
 
-  async reconcileData(intent: DataIntent): Promise<Outcome<string>> {
-    return capture(async () => (await this.open(intent.warehouse)).use(async (size) => {
+  async reconcileData(warehouse: string, intent: DataIntent): Promise<Outcome<string>> {
+    return capture(async () => (await this.open(warehouse)).use(async (size) => {
       const dev = this.devEngine();
       if (dev) return dev.reconcileData(intent);
       return recoveryProof(await this.engineFetch(size, "v1/operations/reconcile", intent));

@@ -66,6 +66,9 @@ for target, port in [("workers", workers_port), ("native", native_port)]:
     def limits():
         return {row[0]: row[2] for row in sql("SHOW LIMITS")}
 
+    sql("CREATE WAREHOUSE RECOVERY_ALTERNATE INITIALLY_SUSPENDED = TRUE")
+    sql("USE WAREHOUSE RECOVERY_ALTERNATE")
+    sql("DROP WAREHOUSE RECOVERY_CONTRACT")
     remaining = sum(case["intent"]["bytes"] for case in cases)
     before = limits()
     assert before["quarantined_storage"] == remaining and before["oldest_unsettled_operation"] >= 2

@@ -179,7 +179,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
-  | { kind: "reconcile_data"; intent: DataIntent; actor: string }
+  | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {
       kind: "done";

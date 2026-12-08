@@ -510,6 +510,11 @@ async fn a_forbidden_resend_is_not_a_failure() {
             json!({"error": {"code": 403, "type": "ForbiddenException", "message": "revoked"}}),
         ),
     );
+    // The same revoked catalog credentials cannot install the fence either.
+    env.proxy.on_key(
+        &format!("shirokuma.fence.{:032x}.0", id.0),
+        Action::Respond(403, json!({})),
+    );
     let a = {
         let w = env.worker(Faults::default());
         let req = req.clone();
@@ -531,7 +536,7 @@ async fn a_forbidden_resend_is_not_a_failure() {
 }
 
 #[tokio::test]
-async fn a_resend_that_meets_the_original_in_progress_is_not_a_failure() {
+async fn an_inconclusive_same_key_resend_allows_a_fence_before_expiry() {
     let Some(env) = Env::with_keys().await else {
         return;
     };
@@ -559,10 +564,14 @@ async fn a_resend_that_meets_the_original_in_progress_is_not_a_failure() {
         .execute(&req)
         .await
         .unwrap_err();
-    assert!(unknown(&err), "{err:?}");
+    assert_eq!(err.code, ErrorCode::CommitConflict);
+    assert_eq!(env.state(id), Some(OperationState::Failed));
     original.release();
-    assert_eq!(a.await.unwrap().unwrap().state, OperationState::Committed);
-    assert_eq!(env.evidence_snapshots(id).await, 1);
+    assert_eq!(
+        a.await.unwrap().unwrap_err().code,
+        ErrorCode::CommitConflict
+    );
+    assert_eq!(env.evidence_snapshots(id).await, 0);
 }
 
 #[tokio::test]

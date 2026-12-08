@@ -37,7 +37,7 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
-  reconcileData?(intent: import("../core/types").DataIntent): Promise<string>;
+  reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
   /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
   create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
   /** Icebergに列の変更をコミットする（メタデータだけ）。 */
@@ -493,7 +493,7 @@ export class AccountService {
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
       case "reconcile_data": {
         if (!this.physical.reconcileData) throw edgeError("INTERNAL_ERROR", "Catalog recovery is unavailable.");
-        const proof = await this.physical.reconcileData(reply.intent);
+        const proof = await this.physical.reconcileData(reply.warehouse, reply.intent);
         const recorded = this.apply({ type: "data_proof", actor: reply.actor, operation: reply.intent.operation, session, proof, now: this.clock() });
         if ("error" in recorded) throw new CoreFailure(recorded.error);
         if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected recovery reply.");

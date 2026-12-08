@@ -903,7 +903,6 @@ impl Coordinator {
                                     table_uuid,
                                     &CommitBody::from_json(&body)?,
                                     &evidence,
-                                    key.is_none(),
                                 )
                                 .await?
                         }

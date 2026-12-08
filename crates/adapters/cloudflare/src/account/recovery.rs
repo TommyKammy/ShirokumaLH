@@ -167,7 +167,7 @@ impl Account {
         if let Some(intent) = self.data_intents.get(&id) {
             Ok(Applied {
                 changed: true,
-                reply: json!({"kind":"reconcile_data","actor":actor,"intent":intent}),
+                reply: json!({"kind":"reconcile_data","actor":actor,"intent":intent,"warehouse":self.usable_warehouse(session)?}),
             })
         } else {
             self.operation_rows(session, id)

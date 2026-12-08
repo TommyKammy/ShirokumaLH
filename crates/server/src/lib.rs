@@ -245,7 +245,6 @@ async fn reconcile_data(
             &req.table_uuid,
             &body,
             &evidence,
-            true,
         )
         .await?;
     Ok(Json(proof).into_response())
