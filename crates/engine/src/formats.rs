@@ -305,6 +305,12 @@ impl Conversion {
                 let DataType::Timestamp(_, zone) = self.return_type(&[])? else {
                     unreachable!()
                 };
+                let value = match value.data_type() {
+                    DataType::Date32 | DataType::Date64 => value
+                        .cast_to(&DataType::Date32)?
+                        .cast_to(&DataType::Timestamp(TimeUnit::Microsecond, None))?,
+                    _ => value,
+                };
                 let us = if let DataType::Timestamp(_, source_zone) = value.data_type() {
                     let utc = timestamp_value(&value)?;
                     match (source_zone, &zone) {
