@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::format::{Item, Numeric, Parsed, StrftimeItems, parse_and_remainder};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{Array, new_empty_array};
@@ -100,6 +101,33 @@ fn pattern(model: &str) -> Result<String> {
     Ok(output)
 }
 
+/// Chrono's numeric %f means an integer count of nanoseconds. Snowflake's bare
+/// FF instead takes fractional digits, so "01" represents ten milliseconds.
+fn parse_timestamp_model(text: &str, model: &str) -> Result<Parsed> {
+    let fmt = pattern(model)?;
+    let mut parsed = Parsed::new();
+    let mut rest = text;
+    for item in StrftimeItems::new(&fmt) {
+        if matches!(item, Item::Numeric(Numeric::Nanosecond, _)) {
+            let digits = rest.bytes().take(9).take_while(u8::is_ascii_digit).count();
+            let fraction: u32 = rest[..digits]
+                .parse()
+                .map_err(|_| invalid("Expected fractional seconds"))?;
+            parsed
+                .set_nanosecond(i64::from(fraction * 10u32.pow(9 - digits as u32)))
+                .map_err(|_| invalid("Invalid fractional seconds"))?;
+            rest = &rest[digits..];
+        } else {
+            rest = parse_and_remainder(&mut parsed, rest, std::iter::once(item))
+                .map_err(|_| invalid("Timestamp does not match input format"))?;
+        }
+    }
+    if !rest.is_empty() {
+        return Err(invalid("Unexpected trailing timestamp input"));
+    }
+    Ok(parsed)
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Conversion {
     name: &'static str,
@@ -142,15 +170,14 @@ impl Conversion {
                         .and_hms_opt(0, 0, 0)
                 })
         } else {
-            let fmt = pattern(model)?;
-            if let Ok(dt) = DateTime::parse_from_str(text, &fmt) {
+            let parsed = parse_timestamp_model(text, model)?;
+            if let Ok(dt) = parsed.to_datetime() {
                 return Ok(micros(dt));
             }
-            NaiveDateTime::parse_from_str(text, &fmt).ok().or_else(|| {
-                NaiveDate::parse_from_str(text, &fmt)
-                    .ok()?
-                    .and_hms_opt(0, 0, 0)
-            })
+            parsed
+                .to_naive_datetime_with_offset(0)
+                .ok()
+                .or_else(|| parsed.to_naive_date().ok()?.and_hms_opt(0, 0, 0))
         }
         .ok_or_else(|| invalid("Timestamp does not match input format"))?;
         if ntz {
