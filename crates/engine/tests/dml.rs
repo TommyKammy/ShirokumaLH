@@ -751,3 +751,47 @@ async fn row_identity_field_is_physical_and_user_names_remain_available() {
         );
     }
 }
+
+#[tokio::test]
+async fn row_identity_insert_checks_logical_rows_before_writing() {
+    let Some(f) = fixture_with_identity(
+        &[
+            ("ID", "BIGINT"),
+            ("REGION", "VARCHAR"),
+            ("EMAIL", "VARCHAR"),
+            ("SALARY", "BIGINT"),
+        ],
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let err = f
+        .restricted_run("INSERT INTO DB.S.T VALUES (1,'APAC','a@x',100)")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicyViolation);
+    assert_eq!(f.snapshot().await, None);
+    let ok = f
+        .restricted_run("INSERT INTO DB.S.T VALUES (1,'JAPAN','a@x',100)")
+        .await
+        .unwrap();
+    assert_eq!(count(&ok), 1);
+    let snapshot = f.snapshot().await;
+    for sql in [
+        "UPDATE DB.S.T SET SALARY=200",
+        "INSERT INTO DB.S.T SELECT * FROM DB.S.T",
+    ] {
+        let err = f
+            .engine
+            .execute(sql, &[f.binding()], Some(evidence()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported);
+    }
+    assert_eq!(snapshot, f.snapshot().await);
+}
+
+#[path = "dml/row_ids.rs"]
+mod row_id_contract;

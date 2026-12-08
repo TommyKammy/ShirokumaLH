@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use crate::error::{EngineError, Result};
+use datafusion::arrow::array::{RecordBatch, StringArray};
 use iceberg::spec::{NestedField, PrimitiveType, Schema, SchemaRef, TableMetadata, Type};
 
 pub const FIELD_ID_PROPERTY: &str = "shirokuma.row-id.field-id";
@@ -67,4 +68,30 @@ pub(crate) fn require_legacy_write(metadata: &TableMetadata) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Add the physical field after checking policies against the caller's logical rows.
+pub(crate) fn assign(
+    schema: &Schema,
+    id: i32,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>> {
+    let position = schema
+        .as_struct()
+        .fields()
+        .iter()
+        .position(|f| f.id == id)
+        .ok_or_else(|| EngineError::internal("Missing row identity field"))?;
+    let physical = Arc::new(iceberg::arrow::schema_to_arrow_schema(schema)?);
+    batches
+        .into_iter()
+        .map(|batch| {
+            let ids = StringArray::from_iter_values(
+                (0..batch.num_rows()).map(|_| uuid::Uuid::now_v7().to_string()),
+            );
+            let mut columns = batch.columns().to_vec();
+            columns.insert(position, Arc::new(ids));
+            Ok(RecordBatch::try_new(physical.clone(), columns)?)
+        })
+        .collect()
 }

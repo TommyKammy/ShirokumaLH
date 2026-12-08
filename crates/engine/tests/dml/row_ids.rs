@@ -1,0 +1,220 @@
+//! Inspect physical Parquet files independently of SQL projection and recovery responses.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::Int64Type;
+use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use iceberg::TableUpdate;
+use iceberg::spec::SnapshotRef;
+use iceberg::table::Table;
+use serde::{Deserialize, Serialize};
+use shirokuma_engine::{
+    Engine, EngineConfig, row_identity::FIELD_ID_PROPERTY, snapshot::CommitBody,
+};
+
+#[derive(Deserialize)]
+struct Case {
+    target: String,
+    operation: String,
+    point: String,
+    seed: usize,
+    pin: Pin,
+    body: Option<String>,
+}
+#[derive(Deserialize)]
+struct Pin {
+    namespace: String,
+    table: String,
+    table_uuid: String,
+}
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+struct Seen {
+    files: BTreeSet<String>,
+    rows: BTreeMap<String, i64>,
+}
+
+async fn inspect(table: &Table, snapshot: Option<&SnapshotRef>) -> Seen {
+    let mut seen = Seen {
+        files: BTreeSet::new(),
+        rows: BTreeMap::new(),
+    };
+    let id: i32 = table.metadata().properties()[FIELD_ID_PROPERTY]
+        .parse()
+        .unwrap();
+    let field = table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .find(|f| f.id == id)
+        .unwrap();
+    let Some(snapshot) = snapshot else {
+        return seen;
+    };
+    for manifest in table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .unwrap()
+        .entries()
+    {
+        for entry in table
+            .manifest_reader()
+            .read(manifest)
+            .await
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|e| e.is_alive())
+        {
+            let path = entry.data_file().file_path();
+            assert!(seen.files.insert(path.to_string()));
+            let bytes = table
+                .file_io()
+                .new_input(path)
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            for batch in ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .unwrap()
+                .build()
+                .unwrap()
+            {
+                let batch = batch.unwrap();
+                assert_eq!(
+                    batch
+                        .schema()
+                        .field_with_name(&field.name)
+                        .unwrap()
+                        .metadata()
+                        .get("PARQUET:field_id"),
+                    Some(&id.to_string())
+                );
+                let ids = batch
+                    .column_by_name(&field.name)
+                    .unwrap()
+                    .as_string::<i32>();
+                let values = batch
+                    .column_by_name("ID")
+                    .unwrap()
+                    .as_primitive::<Int64Type>();
+                assert_eq!(ids.null_count(), 0);
+                for (text, value) in ids.iter().zip(values.iter()) {
+                    let text = text.unwrap();
+                    let uuid = uuid::Uuid::parse_str(text).unwrap();
+                    assert_eq!(uuid.get_version_num(), 7);
+                    assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122);
+                    assert_eq!(uuid.to_string(), text);
+                    assert!(
+                        seen.rows.insert(text.into(), value.unwrap()).is_none(),
+                        "duplicate physical ID"
+                    );
+                }
+            }
+        }
+    }
+    seen
+}
+
+#[derive(Serialize, Deserialize)]
+struct Before {
+    live: Seen,
+    prepared: Option<Seen>,
+    body: Option<String>,
+}
+
+#[tokio::test]
+#[ignore = "called by scripts/contracts.sh against stopped edges"]
+async fn physical_row_ids_at_recovery_boundaries() {
+    let root = PathBuf::from(std::env::var("ROW_ID_CONTRACT_DIR").unwrap());
+    let phase = std::env::var("ROW_ID_CONTRACT_PHASE").unwrap();
+    let cases: Vec<Case> =
+        serde_json::from_slice(&fs::read(root.join(format!("row-id-{phase}.json"))).unwrap())
+            .unwrap();
+    let engine = Engine::connect(&EngineConfig::from_env().unwrap())
+        .await
+        .unwrap();
+    for case in cases {
+        let table = engine
+            .load(&case.pin.namespace, &case.pin.table)
+            .await
+            .unwrap();
+        assert_eq!(table.metadata().uuid().to_string(), case.pin.table_uuid);
+        let live = inspect(&table, table.metadata().current_snapshot()).await;
+        let prepared = if let Some(body) = &case.body {
+            let commit = CommitBody::from_json(body).unwrap();
+            let TableUpdate::AddSnapshot { snapshot } =
+                serde_json::from_value(commit.updates[0].clone()).unwrap()
+            else {
+                panic!("missing add-snapshot");
+            };
+            Some(inspect(&table, Some(&std::sync::Arc::new(snapshot))).await)
+        } else {
+            None
+        };
+        let path = root.join(format!("row-id-before-{}.json", case.operation));
+        let inserted = if phase == "stop" {
+            case.point == "sent"
+        } else {
+            !matches!(case.point.as_str(), "claimed" | "empty" | "version")
+        };
+        let values = |seen: &Seen, value: i64| seen.rows.values().filter(|v| **v == value).count();
+        assert_eq!(values(&live, 42), if inserted { 2 } else { 0 });
+        assert_eq!(values(&live, 7), case.seed);
+        assert_eq!(
+            live.rows.len(),
+            case.seed + 2 * usize::from(inserted) + usize::from(case.point == "version")
+        );
+        if phase == "stop" {
+            assert_eq!(
+                prepared.is_some(),
+                matches!(case.point.as_str(), "child" | "claimed" | "sent")
+            );
+            if let Some(ref saved) = prepared {
+                assert_eq!(values(saved, 42), 2);
+            }
+            fs::write(
+                path,
+                serde_json::to_vec(&Before {
+                    live,
+                    prepared,
+                    body: case.body,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        } else {
+            let before: Before = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            for (id, value) in before.live.rows {
+                assert_eq!(live.rows.get(&id), Some(&value));
+            }
+            if let Some(saved) = before.prepared {
+                assert_eq!(case.body, before.body);
+                assert_eq!(Some(&saved), prepared.as_ref());
+                if case.point == "claimed" {
+                    for (id, v) in saved.rows {
+                        if v == 42 {
+                            assert!(!live.rows.contains_key(&id));
+                        }
+                    }
+                } else {
+                    assert_eq!(live, saved);
+                }
+            }
+            if inserted {
+                assert_eq!(Some(&live), prepared.as_ref());
+            }
+            eprintln!(
+                "OK {} {}: {} published INSERT IDs, {} live files",
+                case.target,
+                case.point,
+                values(&live, 42),
+                live.files.len()
+            );
+        }
+    }
+}

@@ -58,21 +58,26 @@ for (const [target, port] of [
       // This would succeed on an ordinary table. It verifies creation of the collision-suffixed field.
       `ALTER TABLE ${path} ADD COLUMN SHIROKUMA_ROW_ID_ VARCHAR`,
     ]) await assert.rejects(sql(statement), /HTTP 4/);
+    // The new user column follows the hidden physical field.
+    await sql(`ALTER TABLE ${path} ADD COLUMN extra BIGINT`);
+    assert.deepEqual(await sql(`INSERT INTO ${path} VALUES (11, 22, 33)`), [[1]]);
+    assert.deepEqual(await sql(`SELECT * FROM ${path}`), [[11,22,33]]);
     console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
   const cases =
     phase === "stop"
-      ? points.map((point, i) => ({ point, operation: operationId(), table: "C_" + point.toUpperCase(), seed: i % 2 }))
+      ? points.flatMap((point, i) => ["C_", "RID_"].map(prefix => ({ point, operation: operationId(), table: prefix + point.toUpperCase(), seed: i % 2 })))
       : JSON.parse(readFileSync(file));
   const quarantine = async () => (await sql("SHOW LIMITS")).rows.find((row) => row[0] === "quarantined_storage")[2];
   for (const { point, operation, table, seed } of cases) {
     const path = "INSERT_CONTRACT_DB.S." + table;
+    const inserts = table.startsWith("RID_") ? [[42],[42]] : [[42]];
     if (phase === "stop") {
       await sql(`CREATE TABLE ${path} (id BIGINT)`);
       if (seed) await sql(`INSERT INTO ${path} (id) VALUES (7)`);
       assert.equal(await probe({ operation, table, stop: ["empty","version"].includes(point) ? "leased" : point }), "STOPPED", point);
       const rows = await sql(`SELECT id FROM ${path} ORDER BY id`);
-      assert.deepEqual(rows, [...(seed ? [[7]] : []), ...(point === "sent" ? [[42]] : [])], point);
+      assert.deepEqual(rows, [...(seed ? [[7]] : []), ...(point === "sent" ? inserts : [])], point);
       if (point === "version") await sql(`INSERT INTO ${path} (id) VALUES (99)`);
       continue;
     }
@@ -84,13 +89,13 @@ for (const [target, port] of [
     assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], expected);
     assert.deepEqual(
       await sql(`SELECT id FROM ${path} ORDER BY id`),
-      [...(seed ? [[7]] : []), ...(inserted ? [[42]] : []), ...(point === "version" ? [[99]] : [])],
+      [...(seed ? [[7]] : []), ...(inserted ? inserts : []), ...(point === "version" ? [[99]] : [])],
       point,
     );
     const after = await quarantine();
     if (point === "claimed" || point === "sent") assert.ok(after < before, point);
     console.log(
-      `OK: ${target} ${point}: ${expected}, inserted rows=${inserted ? 1 : 0}, quarantine ${before} -> ${after}`,
+      `OK: ${target} ${table}: ${expected}, inserted rows=${inserted ? inserts.length : 0}, quarantine ${before} -> ${after}`,
     );
   }
   if (phase === "stop") writeFileSync(file, JSON.stringify(cases));

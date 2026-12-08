@@ -74,6 +74,12 @@ node tests/contracts/oidc-issuer.mjs --port "$oidc_port" --client-id "$oidc_clie
 pids+=($!)
 wait_for "$oidc_issuer/healthz" "test OIDC issuer"
 
+check_row_ids() {
+  python3 scripts/contracts-row-ids.py "$work" "$1"
+  (source deploy/native/env.sh
+   ROW_ID_CONTRACT_DIR="$work" ROW_ID_CONTRACT_PHASE="$1" cargo test -q -p shirokuma-engine --test dml row_id_contract::physical_row_ids_at_recovery_boundaries -- --ignored --exact --nocapture)
+}
+
 stop_edges() {
   kill "$workers_pid" "$node_pid"
   wait "$workers_pid" || true
@@ -170,8 +176,11 @@ if [[ $status -eq 0 ]]; then
   start_edges
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs stop "$work" "$workers_port" "$node_port"
   stop_edges
+  check_row_ids stop
   start_edges
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs resume "$work" "$workers_port" "$node_port"
+  stop_edges
+  check_row_ids resume
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"
