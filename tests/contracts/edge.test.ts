@@ -472,12 +472,12 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       return Array.from(t.getChildAt(0)!, Number);
     };
     // 100万行。実際のHTTPの次ページリンクをたどり、各行を順に照合する。
-    expect((await admin("page digits", `CREATE TABLE ${s5}.digits (d INT)`)).status).toBe(200);
-    expect((await admin("seed page digits", `INSERT INTO ${s5}.digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)`)).status).toBe(200);
-    const digits = ["a","b","c","d","e","f"];
-    const series = digits.map((a,i) => `${a}.d * ${10 ** i}`).join(" + ");
-    const from = digits.map(a => `${s5}.digits AS ${a}`).join(" CROSS JOIN ");
-    let page = await paged(`SELECT ${series} AS n FROM ${from} ORDER BY n`, 32768, adminToken);
+    const digitTable = `${s5}.digits`;
+    expect(await admin("create page fixture", `CREATE TABLE ${digitTable} (d INT)`)).toMatchObject({ status: 200 });
+    const values = Array.from({length: 1000}, (_, i) => `(${i})`).join(",");
+    expect(await admin("seed page fixture", `INSERT INTO ${digitTable} VALUES ${values}`)).toMatchObject({ status: 200 });
+    const pairs = `${digitTable} AS a CROSS JOIN ${digitTable} AS b`;
+    let page = await paged(`SELECT a.d * 1000 + b.d AS n FROM ${pairs} ORDER BY n`, 32768, adminToken);
     const resultLink = page.headers.get("x-shirokuma-next-page")!;
     let seen = 0;
     for (;;) {
@@ -489,7 +489,6 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       page = await getPage(next, adminToken);
     }
     expect(seen).toBe(1_000_000);
-    const digitTable = `${s5}.digits`;
     const smallQuery = `SELECT d FROM ${digitTable} ORDER BY d`;
     expect((await admin("set paged result cap", "ALTER SESSION SET ROWS_PER_RESULTSET = 3")).status).toBe(200);
     const capped = await paged(smallQuery, 2, adminToken);
@@ -503,7 +502,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const literal = new Date(deadline).toISOString();
     expect(await admin("create timed page policy", `CREATE ROW ACCESS POLICY ${s5}.timed AS (v INT) RETURNS BOOLEAN -> CURRENT_TIMESTAMP() < CAST('${literal}' AS TIMESTAMP)`)).toMatchObject({status: 200});
     expect(await admin("attach timed page policy", `ALTER TABLE ${digitTable} ADD ROW ACCESS POLICY ${s5}.timed ON (d)`)).toMatchObject({status: 200});
-    const protectedQuery = `SELECT a.d FROM ${digits.slice(0, 4).map(a => `${digitTable} AS ${a}`).join(" CROSS JOIN ")}`;
+    const protectedQuery = `SELECT a.d FROM ${pairs} WHERE b.d < 10`;
     const protectedStream = await paged(protectedQuery, 1, adminToken);
     if (!protectedStream.ok) throw new Error(await protectedStream.text());
     expect(protectedStream.headers.get("x-shirokuma-next-page")).toBeNull();
