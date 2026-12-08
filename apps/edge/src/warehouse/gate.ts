@@ -170,6 +170,8 @@ export type GateResult =
 
 /** 門に着いた文（中断の対象）。 */
 interface Run {
+  user?: string;
+  tag?: string;
   /** 問い合わせID（エンジンでの中断に使う）。 */
   id: string;
   /** `ABORT ALL QUERIES` で中断する。 */
@@ -553,6 +555,18 @@ export class WarehouseGate {
    * `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。門はオブジェクトIDで
    * 引くので、この門の文はすべてこのウェアハウスの文。`id` を与えたら、それがこの門のときだけ。
    */
+  async activeQueries(user: string, operate: boolean, cancel?: string): Promise<Response> {
+    const visible = Array.from(this.runs).filter(run => run.sent && (run.user === user || operate));
+    if (cancel === undefined) {
+      return Response.json({queries: visible.map(run => ({query_id: run.id, query_tag: run.tag, warehouse_id: this.warehouse}))});
+    }
+    const run = visible.find(run => run.id === cancel);
+    if (!run || run.size === undefined) return new Response(null, {status: 404});
+    run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled."));
+    await this.engine.cancel(run.size, run.id);
+    return Response.json({route: "control", columns: [{name: "SYSTEM$CANCEL_QUERY", type: "VARCHAR"}], rows: [[run.id]]});
+  }
+
   async abortAll(id?: string): Promise<void> {
     if (id !== undefined && id !== this.warehouse) return;
     const sent: [string, string][] = [];
@@ -1215,6 +1229,8 @@ export class WarehouseGate {
     const size = w.size;
     if (size === undefined) throw edgeError("INTERNAL_ERROR", "the statement has no instance to run on");
     if (w.run !== undefined) {
+      if (info.user_id !== undefined) w.run.user = info.user_id;
+      w.run.tag = info.query_tag ?? "";
       w.run.sent = true;
       w.run.size = size;
     }
@@ -1227,6 +1243,7 @@ export class WarehouseGate {
         : {
             ...bound.request,
             query_id: w.run.id,
+            query_tag: w.run.tag ?? "",
             timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
             queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
           };

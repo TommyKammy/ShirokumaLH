@@ -461,6 +461,21 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(await user("show another user's operation", `SHOW OPERATIONS ID = '${op}'`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect(await sqlWithOperation(userToken, "warehouse statement with operation id", "SELECT 1", uuid7())).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
 
+    expect(await admin("set datetime and binary formats", "ALTER SESSION SET TIMEZONE = 'Asia/Tokyo' DATE_INPUT_FORMAT = 'DD/MM/YYYY' DATE_OUTPUT_FORMAT = 'YYYY.MM.DD' TIMESTAMP_INPUT_FORMAT = 'DD/MM/YYYY HH24:MI:SS TZHTZM' TIMESTAMP_OUTPUT_FORMAT = 'YYYY-MM-DD HH24:MI TZHTZM' BINARY_INPUT_FORMAT = 'BASE64' BINARY_OUTPUT_FORMAT = 'HEX'")).toMatchObject({status: 200});
+    const formats = `db_${RUN}.s.formats`;
+    expect(await admin("create format fixture", `CREATE TABLE ${formats} (d DATE, z TIMESTAMP_TZ, l TIMESTAMP_LTZ, b BINARY)`)).toMatchObject({status: 200});
+    const input = "'09/12/2026 03:04:05 +0900'";
+    expect(await admin("insert formatted inputs", `INSERT INTO ${formats} VALUES (TO_DATE('09/12/2026'), TO_TIMESTAMP_TZ(${input}), TO_TIMESTAMP_LTZ(${input}), TO_BINARY('yv4='))`)).toMatchObject({status: 200});
+    expect(await admin("render formatted outputs", `SELECT TO_CHAR(d), TO_CHAR(z), TO_CHAR(l), TO_CHAR(b) FROM ${formats}`)).toMatchObject({rows: [["2026.12.09", "2026-12-08 18:04 +0000", "2026-12-09 03:04 +0900", "CAFE"]]});
+    expect(await admin("drop format fixture", `DROP TABLE ${formats}`)).toMatchObject({status: 200});
+    expect(await admin("reset output formatting", "ALTER SESSION UNSET TIMEZONE, DATE_INPUT_FORMAT, DATE_OUTPUT_FORMAT, TIMESTAMP_INPUT_FORMAT, TIMESTAMP_OUTPUT_FORMAT, BINARY_INPUT_FORMAT, BINARY_OUTPUT_FORMAT")).toMatchObject({status: 200});
+    const explainSql = "SELECT 1 AS n";
+    const planText = await user("explain using text", `EXPLAIN USING TEXT ${explainSql}`);
+    const planJson = await user("explain using json", `EXPLAIN USING JSON ${explainSql}`);
+    expect(planText.status).toBe(200);
+    expect(planJson.status).toBe(200);
+    expect(JSON.parse(String(planJson.rows![0]![0])).plan).toEqual(planText.rows!.map(row => row[0]));
+
     const paged = async (sql: string, size: number, token = userToken) =>
       post("/v1/sql", { sql, page_size: size }, { authorization: `Bearer ${token}` });
     const getPage = (link: string, token = userToken) =>
@@ -900,6 +915,39 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(body.code).toBe("QUERY_CANCELLED");
     await ok(other, ["ALTER SESSION UNSET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS", "SELECT 1"]);
 
+    const role = `qr_${X}`;
+    const name = `qu_${X}`;
+    await ok(admin, [`CREATE ROLE ${role}`, `CREATE USER ${name} EXTERNAL_ID = (ISSUER = 'https://contract.example.test' SUBJECT = 'qu-${X}') DEFAULT_ROLE = ${role}`,
+      `GRANT ROLE ${role} TO USER ${name}`, `GRANT USAGE ON WAREHOUSE ${wh} TO ROLE ${role}`]);
+    const operator = await open(name.toUpperCase());
+    await ok(operator.as, [`USE WAREHOUSE ${wh}`]);
+    await ok(admin, ["ALTER SESSION SET QUERY_TAG = 'target-run'"]);
+    const active = async (token: string) => {
+      const res = await fetch(`${BASE}/v1/queries/active`, {headers: base({authorization: `Bearer ${token}`})});
+      expect(res.status).toBe(200);
+      return ((await res.json()) as {queries: {query_tag:string; query_id:string}[]}).queries;
+    };
+    for (const asOwner of [true, false]) {
+      const work = post("/v1/sql", {sql: heavy}, {authorization: `Bearer ${adminToken}`});
+      let id: string | undefined;
+      for (let i = 0; i < 100 && !id; i++) {
+        id = (await active(adminToken)).find(q => q.query_tag === "target-run")?.query_id;
+        if (!id) await new Promise(r => setTimeout(r, 30));
+      }
+      expect(id).toBeTruthy();
+      const cancel = `SELECT SYSTEM$CANCEL_QUERY('${id}')`;
+      if (asOwner) {
+        expect(await active(operator.token)).not.toContainEqual(expect.objectContaining({query_id: id}));
+        expect(await operator.as("unauthorized cancellation", cancel)).toMatchObject({code: "OBJECT_NOT_FOUND"});
+      } else {
+        await ok(admin, [`GRANT OPERATE ON WAREHOUSE ${wh} TO ROLE ${role}`]);
+      }
+      expect(await (asOwner ? other : operator.as)("targeted cancellation", cancel)).toMatchObject({status: 200});
+      const cancelled = await work;
+      expect(await cancelled.json()).toMatchObject({code: "QUERY_CANCELLED"});
+      expect(cancelled.headers.get("x-shirokuma-query-id")).toBe(id);
+    }
+    await ok(admin, [`DROP USER ${name}`, `DROP ROLE ${role}`]);
     await ok(admin, [`DROP WAREHOUSE ${wh}`]);
   });
 

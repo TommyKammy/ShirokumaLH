@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 /// 文の実行者の文脈。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityContext {
+    #[serde(default)]
+    pub formats: std::collections::BTreeMap<String, String>,
     pub user: String,
     /// 主ロール（`CURRENT_ROLE()`）。
     pub role: String,
@@ -32,6 +34,7 @@ pub struct SecurityContext {
 impl Default for SecurityContext {
     fn default() -> Self {
         SecurityContext {
+            formats: Default::default(),
             user: String::new(),
             role: "PUBLIC".into(),
             roles: vec!["PUBLIC".into()],
@@ -136,6 +139,7 @@ fn const_string(name: &'static str, value: &str) -> ScalarUDF {
 
 /// セッションにコンテキスト関数を登録する。
 pub fn register(ctx: &SessionContext, security: &SecurityContext) {
+    crate::formats::register(ctx, &security.formats);
     ctx.register_udf(const_string("current_role", &security.role));
     ctx.register_udf(const_string("current_user", &security.user));
     let mut roles: BTreeSet<String> = security.roles.iter().cloned().collect();

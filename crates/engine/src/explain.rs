@@ -73,6 +73,7 @@ pub async fn explain(
     ctx: &SessionContext,
     inner_sql: &str,
     analyze: bool,
+    format: Option<&str>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let df = ctx.sql(&crate::engine::rewrite_sql(inner_sql)?).await?;
     let lines = if analyze {
@@ -82,6 +83,15 @@ pub async fn explain(
     } else {
         let optimized = ctx.state().optimize(df.logical_plan())?;
         render_logical(&optimized)
+    };
+    let lines = match format.map(str::to_ascii_uppercase).as_deref() {
+        None | Some("TEXT") => lines,
+        Some("JSON") => vec![serde_json::json!({ "plan": lines }).to_string()],
+        _ => {
+            return Err(crate::error::EngineError::unsupported(
+                "unsupported EXPLAIN format",
+            ));
+        }
     };
     let schema = Arc::new(Schema::new(vec![Field::new("plan", DataType::Utf8, false)]));
     let batch = RecordBatch::try_new(

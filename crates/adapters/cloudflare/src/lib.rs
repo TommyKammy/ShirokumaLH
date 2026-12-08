@@ -62,6 +62,9 @@ pub enum Request {
         id: String,
     },
     ActiveWarehouses,
+    QueryTargets {
+        session: String,
+    },
     WarehouseId {
         name: String,
     },
@@ -115,15 +118,30 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .usable_warehouse(&session)
             .map(|w| json!({ "warehouse": w })),
         Request::Warehouse { id } => account.warehouse_info(&id),
+        Request::QueryTargets { session } => account.query_targets(&session),
         Request::ActiveWarehouses => account.active_warehouses().map(|ids| json!({ "ids": ids })),
         Request::WarehouseId { name } => account
             .warehouse_ids(&[name])
             .map(|ids| json!({ "id": ids.into_iter().next() })),
         Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
         Request::Limits => Ok(account.limits()),
-        Request::Classify { sql } => {
-            shirokuma_sql::parse(&sql).map(|a| json!({ "route": a.route }))
-        }
+        Request::Classify { sql } => shirokuma_sql::parse(&sql).and_then(|a| {
+            use shirokuma_sql::lexer::{Kind, tokenize};
+            let mut tokens = tokenize(&sql)?;
+            if tokens.last().is_some_and(|t| t.is_symbol(";")) {
+                tokens.pop();
+            }
+            if let [select, function, open, value, close] = tokens.as_slice()
+                && select.is_word("SELECT")
+                && function.is_word("SYSTEM$CANCEL_QUERY")
+                && open.is_symbol("(")
+                && close.is_symbol(")")
+                && let Kind::Str(id) = &value.kind
+            {
+                return Ok(json!({"route": "control", "cancel_query": id}));
+            }
+            Ok(json!({"route": a.route}))
+        }),
     };
     match result {
         Ok(v) => json!({ "ok": v }),

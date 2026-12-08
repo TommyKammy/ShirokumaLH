@@ -15,6 +15,7 @@ export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
 
 /** Account DOの入口（RPC）。 */
 export interface AccountApi {
+  queryTargets?(session: string): Promise<Outcome<import("./core/types").QueryTargets>>;
   openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
   devCreateUser(
     session: string,
@@ -51,6 +52,7 @@ export interface WarehouseOptions {
 export interface StatementDeps {
   core: CoreWasm;
   account: AccountApi;
+  activeQueries?(warehouse: string, user: string, operate: boolean, cancel?: string): Promise<Response>;
   resultPage?(warehouse: string, session: string, id: string, index: number): Promise<Response>;
   /** ウェアハウスのDO（オブジェクトIDで引く）に文を送る。応答は wire.ts の gateResponse の形。 */
   warehouse(id: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
@@ -107,7 +109,12 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query } = d.core.call({ op: "classify", sql });
+  if (cancel_query !== undefined) {
+    if (operationId !== undefined) throw operationIdsForWarehouse();
+    if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
+    return queryControl(d, key, cancel_query);
+  }
   if (route === "control") {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
     if (r.kind === "rows") {
@@ -123,6 +130,22 @@ export async function runStatement(
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
   ).warehouse_id;
   return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows);
+}
+
+/** Resolve the active ID across warehouses; visibility and cancellation use the same current actor. */
+export async function queryControl(d: StatementDeps, session: string, cancel?: string): Promise<Response> {
+  if (!d.account.queryTargets || !d.activeQueries) throw edgeError("INTERNAL_ERROR", "Query control unavailable.");
+  if (cancel !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  const actor = await fromAccount(() => d.account.queryTargets!(session), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const queries: unknown[] = [];
+  for (const {warehouse, operate} of actor.targets) {
+    const response = await d.activeQueries(warehouse, actor.user, operate, cancel);
+    if (cancel !== undefined && response.status === 404) continue;
+    if (cancel !== undefined || !response.ok) return response;
+    queries.push(...(await response.json() as {queries: unknown[]}).queries);
+  }
+  if (cancel !== undefined) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  return Response.json({queries}, {headers: {"cache-control": "no-store"}});
 }
 
 async function runOnWarehouse(

@@ -47,6 +47,8 @@ pub struct PolicyBindings {
 /// テーブルの束縛。`name` は文の中の名前（`DB.SCHEMA.TABLE`）、`namespace`・`table` はIcebergの物理名。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct TableBinding {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timestamp_zones: Vec<(u32, String)>,
     pub name: String,
     pub namespace: String,
     pub table: String,
@@ -71,6 +73,8 @@ pub struct ViewBinding {
 /// 実行者の文脈。
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct SecurityContext {
+    #[serde(default)]
+    pub formats: alloc::collections::BTreeMap<String, String>,
     pub user: String,
     pub role: String,
     pub roles: Vec<String>,

@@ -64,6 +64,7 @@ async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
 impl Fixture {
     fn binding(&self, name: &str) -> Binding {
         Binding {
+            timestamp_zones: vec![],
             name: name.to_string(),
             namespace: self.ns.clone(),
             table: self.table.clone(),
@@ -133,6 +134,7 @@ async fn create_insert_select_and_read_again_after_restart() {
     drop(f.engine);
     let engine = Engine::connect(&config().unwrap()).await.unwrap();
     let b = Binding {
+        timestamp_zones: vec![],
         name: "DB.S.T".into(),
         namespace: f.ns.clone(),
         table: f.table.clone(),
@@ -557,6 +559,7 @@ async fn policies_apply_to_pinned_iceberg_tables() {
         bindings: vec![b],
         views: vec![],
         security: SecurityContext {
+            formats: Default::default(),
             user: "U".into(),
             role: "ANALYST".into(),
             roles: vec!["ANALYST".into()],

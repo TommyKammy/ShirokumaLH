@@ -24,6 +24,7 @@ pub mod dml;
 pub mod engine;
 pub mod error;
 pub mod explain;
+mod formats;
 pub mod load;
 pub mod numeric;
 pub mod operations;

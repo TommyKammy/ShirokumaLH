@@ -1,0 +1,350 @@
+//! Session-aware SQL conversions. Arrow timestamp values stay typed through joins and aliases.
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use datafusion::arrow::array::{Array, new_empty_array};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::catalog::TableProvider;
+use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility, cast,
+};
+use datafusion::prelude::SessionContext;
+
+pub fn timestamp_view(
+    provider: Arc<dyn TableProvider>,
+    zones: &[(u32, String)],
+) -> crate::error::Result<Arc<dyn TableProvider>> {
+    if zones.is_empty() {
+        return Ok(provider);
+    }
+    let by_id: HashMap<_, _> = zones.iter().map(|(id, tz)| (id.to_string(), tz)).collect();
+    let schema = provider.schema();
+    let mut columns = Vec::new();
+    for field in schema.fields() {
+        let column = Expr::Column(Column::from_name(field.name()));
+        let zone = field
+            .metadata()
+            .get("PARQUET:field_id")
+            .and_then(|id| by_id.get(id));
+        columns.push(match (field.data_type(), zone) {
+            (DataType::Timestamp(unit, _), Some(zone)) => cast(
+                column,
+                DataType::Timestamp(*unit, Some(zone.as_str().into())),
+            )
+            .alias(field.name()),
+            _ => column,
+        });
+    }
+    Ok(
+        SessionContext::new_with_config_rt(Default::default(), crate::runtime::env())
+            .read_table(provider)?
+            .select(columns)?
+            .into_view(),
+    )
+}
+
+fn invalid(message: &str) -> DataFusionError {
+    DataFusionError::Execution(message.to_owned())
+}
+
+/// Parse the supported Snowflake format elements. Quoted text is literal and cannot introduce chrono directives.
+fn pattern(model: &str) -> Result<String> {
+    let elements = [
+        ("TZH:TZM", "%:z"),
+        ("TZHTZM", "%z"),
+        ("HH24", "%H"),
+        ("YYYY", "%Y"),
+        ("MON", "%b"),
+        ("FF9", "%9f"),
+        ("FF6", "%6f"),
+        ("FF3", "%3f"),
+        ("FF", "%f"),
+        ("YY", "%y"),
+        ("MM", "%m"),
+        ("DD", "%d"),
+        ("MI", "%M"),
+        ("SS", "%S"),
+    ];
+    let mut rest = model;
+    let mut output = String::new();
+    while !rest.is_empty() {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (literal, tail) = quoted
+                .split_once('"')
+                .ok_or_else(|| invalid("Unclosed format literal"))?;
+            output.push_str(&literal.replace('%', "%%"));
+            rest = tail;
+        } else if let Some((key, value)) = elements.iter().find(|(key, _)| {
+            rest.get(..key.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(key))
+        }) {
+            output.push_str(value);
+            rest = &rest[key.len()..];
+        } else {
+            let c = rest.chars().next().expect("nonempty");
+            if c.is_alphabetic() {
+                return Err(invalid("Unsupported datetime format element"));
+            }
+            if c == '%' {
+                output.push('%');
+            }
+            output.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Conversion {
+    name: &'static str,
+    aliases: Vec<String>,
+    signature: Signature,
+    params: BTreeMap<String, String>,
+}
+
+impl Conversion {
+    fn setting(&self, key: &str, fallback: &'static str) -> &str {
+        self.params.get(key).map_or(fallback, String::as_str)
+    }
+    fn zone(&self) -> Result<Tz> {
+        self.setting("TIMEZONE", "UTC")
+            .parse()
+            .map_err(|_| invalid("Invalid session TIMEZONE"))
+    }
+    fn timestamp(&self, text: &str, model: &str) -> Result<i64> {
+        let naive = if model.eq_ignore_ascii_case("AUTO") {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
+                return Ok(dt.timestamp_micros());
+            }
+            if let Ok(dt) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z") {
+                return Ok(dt.timestamp_micros());
+            }
+            ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+                .iter()
+                .find_map(|fmt| NaiveDateTime::parse_from_str(text, fmt).ok())
+                .or_else(|| {
+                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                        .ok()?
+                        .and_hms_opt(0, 0, 0)
+                })
+        } else {
+            let fmt = pattern(model)?;
+            if let Ok(dt) = DateTime::parse_from_str(text, &fmt) {
+                return Ok(dt.timestamp_micros());
+            }
+            NaiveDateTime::parse_from_str(text, &fmt).ok().or_else(|| {
+                NaiveDate::parse_from_str(text, &fmt)
+                    .ok()?
+                    .and_hms_opt(0, 0, 0)
+            })
+        }
+        .ok_or_else(|| invalid("Timestamp does not match input format"))?;
+        if matches!(self.name, "to_timestamp" | "to_timestamp_ntz") {
+            return Ok(naive.and_utc().timestamp_micros());
+        }
+        self.zone()?
+            .from_local_datetime(&naive)
+            .single()
+            .map(|d| d.timestamp_micros())
+            .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))
+    }
+    fn output(&self, v: &ScalarValue, explicit: Option<&str>) -> Result<String> {
+        match v.data_type() {
+            DataType::Date32 | DataType::Date64 => {
+                let ScalarValue::Date32(Some(days)) = v.cast_to(&DataType::Date32)? else {
+                    return Err(invalid("Invalid date"));
+                };
+                let day =
+                    NaiveDate::from_epoch_days(days).ok_or_else(|| invalid("Date out of range"))?;
+                use std::fmt::Write;
+                let fmt =
+                    pattern(explicit.unwrap_or(self.setting("DATE_OUTPUT_FORMAT", "YYYY-MM-DD")))?;
+                let mut rendered = String::new();
+                write!(&mut rendered, "{}", day.format(&fmt))
+                    .map_err(|_| invalid("Date format requires time fields"))?;
+                Ok(rendered)
+            }
+            DataType::Timestamp(_, tz) => {
+                let ScalarValue::TimestampMicrosecond(Some(us), _) =
+                    v.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))?
+                else {
+                    return Err(invalid("Invalid timestamp"));
+                };
+                let utc = DateTime::<Utc>::from_timestamp_micros(us)
+                    .ok_or_else(|| invalid("Timestamp out of range"))?;
+                let fmt = pattern(explicit.unwrap_or(self.setting(
+                    "TIMESTAMP_OUTPUT_FORMAT",
+                    "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+                )))?;
+                let zone = match tz.as_deref() {
+                    None | Some("+00:00") => chrono_tz::UTC,
+                    Some(zone) => zone
+                        .parse()
+                        .map_err(|_| invalid("Unknown timestamp timezone"))?,
+                };
+                Ok(utc.with_timezone(&zone).format(&fmt).to_string())
+            }
+            DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_) => {
+                let ScalarValue::Binary(Some(bytes)) = v.cast_to(&DataType::Binary)? else {
+                    return Err(invalid("Invalid binary"));
+                };
+                match explicit
+                    .unwrap_or(self.setting("BINARY_OUTPUT_FORMAT", "HEX"))
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "HEX" => Ok(hex::encode_upper(bytes)),
+                    "BASE64" => Ok(STANDARD.encode(bytes)),
+                    "UTF-8" | "UTF8" => {
+                        String::from_utf8(bytes).map_err(|_| invalid("Invalid UTF-8"))
+                    }
+                    _ => Err(invalid("Unsupported BINARY_OUTPUT_FORMAT")),
+                }
+            }
+            _ if explicit.is_none() => Ok(v.to_string()),
+            _ => Err(invalid("Unsupported formatted value")),
+        }
+    }
+    fn convert(&self, value: ScalarValue, model: Option<&str>) -> Result<ScalarValue> {
+        if matches!(self.name, "to_char" | "to_varchar") {
+            return Ok(ScalarValue::Utf8(Some(self.output(&value, model)?)));
+        }
+        let text = value.to_string();
+        match self.name {
+            "to_date" => {
+                if matches!(
+                    value.data_type(),
+                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+                ) {
+                    return value.cast_to(&DataType::Date32);
+                }
+                let model = model.unwrap_or(self.setting("DATE_INPUT_FORMAT", "AUTO"));
+                let fmt = if model.eq_ignore_ascii_case("AUTO") {
+                    "%Y-%m-%d".into()
+                } else {
+                    pattern(model)?
+                };
+                let date = NaiveDate::parse_from_str(&text, &fmt)
+                    .map_err(|_| invalid("Date does not match input format"))?;
+                Ok(ScalarValue::Date32(Some(date.to_epoch_days())))
+            }
+            "to_binary" => {
+                let bytes = match model
+                    .unwrap_or(self.setting("BINARY_INPUT_FORMAT", "HEX"))
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "HEX" => hex::decode(text).map_err(|_| invalid("Invalid hex binary input"))?,
+                    "BASE64" => STANDARD
+                        .decode(text)
+                        .map_err(|_| invalid("Invalid base64 binary input"))?,
+                    "UTF-8" | "UTF8" => text.into_bytes(),
+                    _ => return Err(invalid("Unsupported BINARY_INPUT_FORMAT")),
+                };
+                Ok(ScalarValue::Binary(Some(bytes)))
+            }
+            _ => {
+                let ty = self.return_type(&[])?;
+                if matches!(value.data_type(), DataType::Timestamp(_, _)) {
+                    return value.cast_to(&ty);
+                }
+                let us = self.timestamp(
+                    &text,
+                    model.unwrap_or(self.setting("TIMESTAMP_INPUT_FORMAT", "AUTO")),
+                )?;
+                let DataType::Timestamp(_, zone) = ty else {
+                    unreachable!()
+                };
+                Ok(ScalarValue::TimestampMicrosecond(Some(us), zone))
+            }
+        }
+    }
+}
+
+impl ScalarUDFImpl for Conversion {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(match self.name {
+            "to_char" | "to_varchar" => DataType::Utf8,
+            "to_date" => DataType::Date32,
+            "to_binary" => DataType::Binary,
+            "to_timestamp_tz" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "to_timestamp_ltz" => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some(self.zone()?.name().into()))
+            }
+            _ => DataType::Timestamp(TimeUnit::Microsecond, None),
+        })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let ty = self.return_type(&[])?;
+        let mut out = Vec::with_capacity(arrays[0].len());
+        for i in 0..arrays[0].len() {
+            if arrays.iter().any(|a| a.is_null(i)) {
+                out.push(ScalarValue::try_from(&ty)?);
+                continue;
+            }
+            let model = arrays
+                .get(1)
+                .map(|a| ScalarValue::try_from_array(a, i).map(|v| v.to_string()))
+                .transpose()?;
+            out.push(self.convert(
+                ScalarValue::try_from_array(&arrays[0], i)?,
+                model.as_deref(),
+            )?);
+        }
+        if args
+            .args
+            .iter()
+            .all(|v| matches!(v, ColumnarValue::Scalar(_)))
+            && out.len() == 1
+        {
+            return Ok(ColumnarValue::Scalar(out.remove(0)));
+        }
+        Ok(ColumnarValue::Array(if out.is_empty() {
+            new_empty_array(&ty)
+        } else {
+            ScalarValue::iter_to_array(out)?
+        }))
+    }
+}
+
+pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
+    for name in [
+        "to_char",
+        "to_varchar",
+        "to_date",
+        "to_binary",
+        "to_timestamp",
+        "to_timestamp_ntz",
+        "to_timestamp_tz",
+        "to_timestamp_ltz",
+    ] {
+        ctx.register_udf(ScalarUDF::new_from_impl(Conversion {
+            name,
+            aliases: vec![name.to_uppercase()],
+            params: params.clone(),
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Stable,
+            ),
+        }));
+    }
+}

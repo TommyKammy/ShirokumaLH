@@ -356,6 +356,10 @@ export class AccountService {
     if ("error" in r) throw new CoreFailure(r.error);
   }
 
+  queryTargets(session: string) {
+    return this.state().call({op: "query_targets", session});
+  }
+
   sessionInfo(session: string): SessionInfo {
     return this.state().call({ op: "session", session });
   }

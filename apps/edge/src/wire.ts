@@ -83,6 +83,7 @@ export function gateResponse(r: GateResult): Response {
       headers.delete("x-shirokuma-internal-mapping-pins");
       headers.set("x-shirokuma-route", "warehouse");
       headers.set("x-shirokuma-query-id", r.queryId);
+      if (r.request.query_tag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.request.query_tag));
       headers.set("x-shirokuma-authz-version", String(r.version));
       return new Response(r.response.body, { status: r.response.status, headers });
     }

@@ -263,6 +263,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         account.devCreateUser(s, u);
         return null;
       }),
+    queryTargets: (s) => capture(() => account.queryTargets(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     execute: (s, q, allowed, op) => capture(() => account.execute(s, q, allowed, op)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
@@ -272,6 +273,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const deps = {
     core: new CoreWasm(coreModule),
     account: accountApi,
+    activeQueries: (warehouse: string, user: string, operate: boolean, cancel?: string) => gate(warehouse).activeQueries(user, operate, cancel),
     resultPage: (warehouse: string, session: string, id: string, index: number) => readPage(pages, gate(warehouse), session, id, index),
     warehouse: async (
       name: string,

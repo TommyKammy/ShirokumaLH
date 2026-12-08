@@ -188,6 +188,7 @@ pub const BUILTINS: &[(&str, Capabilities)] = &[
     // 変換
     ("CAST", R),
     ("TO_BOOLEAN", R),
+    ("TO_BINARY", R),
     ("TO_CHAR", R),
     ("TO_DATE", R),
     ("TO_DECIMAL", R),

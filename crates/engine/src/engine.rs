@@ -133,6 +133,8 @@ fn default_true() -> bool {
 /// 文が参照するテーブルの束縛。`snapshot_id`・`schema_id` を省くと、文の開始時の現在の版で固定する。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
+    #[serde(default)]
+    pub timestamp_zones: Vec<(u32, String)>,
     /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子は正規化済みの値で比べる（制御プレーンが文の識別子を正規化して書き換える。crates/sql の bind）。
     pub name: String,
     pub namespace: String,
@@ -154,6 +156,7 @@ impl Binding {
         table: impl Into<String>,
     ) -> Binding {
         Binding {
+            timestamp_zones: vec![],
             name: name.into(),
             namespace: namespace.into(),
             table: table.into(),
@@ -571,6 +574,7 @@ impl Engine {
                     }
                 }
             };
+            let provider = crate::formats::timestamp_view(provider, &b.timestamp_zones)?;
             Ok(ResolvedTable {
                 name: b.name.clone(),
                 provider,
@@ -2149,8 +2153,13 @@ async fn run_statement(
                 return Err(EngineError::unsupported("EXPLAIN supports queries only"));
             }
             let ctx = resolved.session().await?;
-            let (schema, batches) =
-                crate::explain::explain(&ctx, &e.statement.to_string(), e.analyze).await?;
+            let (schema, batches) = crate::explain::explain(
+                &ctx,
+                &e.statement.to_string(),
+                e.analyze,
+                e.format.as_deref(),
+            )
+            .await?;
             Ok(Prepared::Done(StatementResult {
                 schema,
                 batches,

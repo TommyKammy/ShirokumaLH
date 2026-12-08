@@ -138,6 +138,10 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
+  async queryTargets(session: string) {
+    return capture(() => this.service.queryTargets(session));
+  }
+
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
     return capture(() => this.service.sessionInfo(session));
   }
