@@ -87,6 +87,8 @@ fn parse_operation(s: &str) -> ApiResult<OperationId> {
 
 #[derive(Deserialize)]
 struct CreateTable {
+    #[serde(default)]
+    row_identity: bool,
     namespace: String,
     table: String,
     columns: Vec<ColumnSpec>,
@@ -260,7 +262,13 @@ async fn create_table(
         child: req.child_id,
     };
     let version = engine
-        .create_table(&req.namespace, &req.table, &req.columns, evidence)
+        .create_table_with_row_identity(
+            &req.namespace,
+            &req.table,
+            &req.columns,
+            evidence,
+            req.row_identity,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(version)).into_response())
 }

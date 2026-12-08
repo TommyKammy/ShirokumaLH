@@ -40,6 +40,25 @@ for (const [target, port] of [
   if (phase === "stop") {
     await sql("CREATE DATABASE INSERT_CONTRACT_DB");
     await sql("CREATE SCHEMA INSERT_CONTRACT_DB.S");
+    // A real user column collides with the preferred physical name.
+    const path = "INSERT_CONTRACT_DB.S.RID_SCHEMA";
+    await sql(`CREATE TABLE ${path} (id BIGINT, SHIROKUMA_ROW_ID BIGINT)`);
+    const columns = (await sql(`DESCRIBE TABLE ${path}`)).rows.map(r => r[0]);
+    assert.deepEqual(columns, ["ID", "SHIROKUMA_ROW_ID"]);
+    const response = await fetch(base + "/v1/sql", {method:"POST",headers:{
+      "content-type":"application/json",origin:base, authorization:`Bearer ${token}`},body:JSON.stringify({sql:`SELECT * FROM ${path}`})});
+    assert.equal(response.status, 200);
+    assert.deepEqual(tableFromIPC(new Uint8Array(await response.arrayBuffer())).schema.fields.map(f=>f.name.toUpperCase()), columns);
+    assert.deepEqual(await sql(`INSERT INTO ${path} VALUES (1, 2) LIMIT 0`), [[0]]);
+    for (const statement of [
+      `SELECT SHIROKUMA_ROW_ID_ FROM ${path}`,
+      `INSERT INTO ${path} (SHIROKUMA_ROW_ID_) VALUES ('x')`,
+      `INSERT INTO ${path} VALUES (1, 2, 3)`,
+      `ALTER TABLE ${path} DROP COLUMN SHIROKUMA_ROW_ID_`,
+      // This would succeed on an ordinary table. It verifies creation of the collision-suffixed field.
+      `ALTER TABLE ${path} ADD COLUMN SHIROKUMA_ROW_ID_ VARCHAR`,
+    ]) await assert.rejects(sql(statement), /HTTP 4/);
+    console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
   const cases =
     phase === "stop"

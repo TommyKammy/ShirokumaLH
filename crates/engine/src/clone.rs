@@ -170,6 +170,7 @@ impl Engine {
     /// （応答を失ったときに、物理名・テーブルUUID・証跡で照合するため）。
     pub async fn write_register_metadata(&self, req: &CloneRequest) -> Result<(String, String)> {
         let source = self.load(&req.source_namespace, &req.source_table).await?;
+        crate::row_identity::require_legacy_write(source.metadata())?;
         let raw = self
             .rest()
             .load_table(&req.source_namespace, &req.source_table)
@@ -258,6 +259,7 @@ impl Engine {
     /// 方式2: 空のテーブルに、同じスキーマと仕様を積み直してから、ファイルを追加する。
     async fn clone_by_add_files(&self, req: &CloneRequest) -> Result<()> {
         let source = self.load(&req.source_namespace, &req.source_table).await?;
+        crate::row_identity::require_legacy_write(source.metadata())?;
         let raw = self
             .rest()
             .load_table(&req.source_namespace, &req.source_table)
@@ -526,6 +528,7 @@ impl Engine {
     /// 方式3: 指定時点の行（削除を適用した後の全行）を新しいテーブルに書く。
     async fn clone_by_copy(&self, req: &CloneRequest) -> Result<()> {
         let source = self.load(&req.source_namespace, &req.source_table).await?;
+        crate::row_identity::require_legacy_write(source.metadata())?;
         let chosen = Self::clone_snapshot(&source, req.snapshot_id)?;
         let src = source.metadata();
         let schema = match chosen.and_then(|id| src.snapshot_by_id(id)?.schema_id()) {
@@ -612,6 +615,7 @@ impl Engine {
     ) -> Result<i64> {
         let t = self.load(namespace, table).await?;
         let tm = t.metadata();
+        crate::row_identity::require_legacy_write(tm)?;
         let parent = tm.current_snapshot().cloned();
         let parent_id = parent.as_ref().map(|s| s.snapshot_id());
         let sequence = tm.last_sequence_number() + 1;

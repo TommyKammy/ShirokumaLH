@@ -1,10 +1,11 @@
 import { serve } from "@hono/node-server";
 import { createNodeEdge } from "../../src/node/runtime";
-import { drive, type Probe } from "./driver";
+import { drive, rowIdentityFixture, type Probe } from "./driver";
 
 const env = process.env;
 const port = Number(new URL(env.PUBLIC_URL!).port);
 const edge = createNodeEdge({
+  rowIdentityOnCreate: rowIdentityFixture,
   dataDir: env.SHIROKUMA_EDGE_DATA!,
   coreWasmPath: "wasm/core.wasm",
   authMigrationPath: "migrations/0001_better_auth.sql",

@@ -170,6 +170,7 @@ export interface ResultSet {
 }
 
 export interface PendingTable {
+  row_identity?: boolean;
   operation: string;
   table: string;
   namespace: string;

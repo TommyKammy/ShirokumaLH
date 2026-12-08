@@ -26,3 +26,8 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw error;
     });
 }
+
+
+export function rowIdentityFixture(table: {display: string}): boolean {
+  return table.display === "RID_SCHEMA";
+}

@@ -33,6 +33,7 @@ pub mod pinned;
 pub mod policy;
 pub mod recovery;
 pub mod rest;
+pub mod row_identity;
 pub mod runtime;
 pub mod snapshot;
 pub mod types;
