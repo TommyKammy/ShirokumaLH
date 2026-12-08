@@ -15,6 +15,8 @@ import type {
   ColumnChangeResult,
   Entry,
   InstanceGrant,
+  InsertAction,
+  InsertEngineRequest,
   InsertLease,
   InsertPin,
   InsertState,
@@ -41,6 +43,7 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
+  insertStep?(warehouse: string, request: InsertEngineRequest): Promise<string>;
   reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
   /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
   create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
@@ -445,23 +448,98 @@ export class AccountService {
 
   /** Internal durable writer. Keep the per-ID slot until the lease holder finishes its work. */
   async withInsertLease<T>(
-    session: string, sql: string, operation: string,
+    session: string,
+    sql: string,
+    operation: string,
     inspect: (target: InsertTarget) => Promise<InsertPin>,
     work: (step: InsertLease | InsertState) => Promise<T>,
+    admitted?: () => void,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
-      const admit = (pin: InsertPin | null) => this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
+      const admit = (pin: InsertPin | null) =>
+        this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
       let state = admit(null);
       if ("error" in state) throw new CoreFailure(state.error);
       if (state.kind === "inspect_insert") state = admit(await inspect(state));
       if ("error" in state) throw new CoreFailure(state.error);
       if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
+      admitted?.();
       if (state.children || state.state !== "RUNNING") return work(state);
       const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
       if ("error" in lease) throw new CoreFailure(lease.error);
       if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
       return work(lease);
     });
+  }
+
+  /** Internal INSERT driver. The account log is authoritative across edge and engine restarts. */
+  async insertValues(
+    session: string,
+    sql: string,
+    operation: string,
+    checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
+  ): Promise<string> {
+    const physical = this.physical;
+    if (!physical.insertStep || !physical.reconcileData)
+      throw edgeError("INTERNAL_ERROR", "Missing durable INSERT transport.");
+    const engine = physical.insertStep.bind(physical);
+    const reconcile = physical.reconcileData.bind(physical);
+    return this.withInsertLease(
+      session,
+      sql,
+      operation,
+      async ({ warehouse, namespace, table }) =>
+        JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table })) as InsertPin,
+      async (work) => {
+        if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return work.state;
+        const apply = (action: InsertAction) => {
+          const reply = this.apply({
+            type: "insert_step",
+            session,
+            operation,
+            epoch: work.epoch,
+            action,
+            now: this.clock(),
+          });
+          if ("error" in reply) throw new CoreFailure(reply.error);
+          return reply;
+        };
+        if (work.kind === "prepare_insert") {
+          checkpoint?.("leased");
+          let prepared: { body: string; rows: string };
+          try {
+            prepared = JSON.parse(
+              await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }),
+            );
+          } catch (error) {
+            // No child exists yet. A failed preparation cannot have sent a commit.
+            const failed = apply({ stage: "fail", reason: String(error) });
+            if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing preparation outcome.");
+            return failed.state;
+          }
+          checkpoint?.("files");
+          apply({ stage: "prepared", ...prepared });
+          checkpoint?.("child");
+        }
+        const dispatch = apply({ stage: "claim" });
+        if (dispatch.kind === "insert_result") return dispatch.state;
+        if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");
+        if (dispatch.send) checkpoint?.("claimed");
+        let proof: string;
+        try {
+          proof = dispatch.send
+            ? await engine(dispatch.warehouse, { stage: "send", ...dispatch.intent })
+            : await reconcile(dispatch.warehouse, dispatch.intent);
+        } catch {
+          proof = '{"kind":"unknown"}';
+        }
+        if (dispatch.send) checkpoint?.("sent");
+        const result = apply({ stage: "proof", proof });
+        if (result.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT outcome.");
+        return result.state;
+      },
+      () => checkpoint?.("admitted"),
+    );
   }
 
   private async withOperation<T>(operationId: string, work: () => Promise<T>): Promise<T> {

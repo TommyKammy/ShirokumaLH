@@ -430,6 +430,17 @@ impl Engine {
         scope: &StatementScope,
         evidence: Option<Evidence>,
     ) -> Result<Prepared> {
+        self.prepare_with_lease(sql, scope, evidence, None).await
+    }
+
+    /// Verify the durable lease against the very table handle used to write the files.
+    pub async fn prepare_with_lease(
+        &self,
+        sql: &str,
+        scope: &StatementScope,
+        evidence: Option<Evidence>,
+        lease: Option<(&PinnedVersion, &[String])>,
+    ) -> Result<Prepared> {
         // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
         let _ticket = crate::runtime::admit().await;
         crate::cancel::admitted();
@@ -441,6 +452,22 @@ impl Engine {
         let report = VersionReport::default();
         for b in &scope.bindings {
             let t = self.pin(b).await?;
+            if let Some((version, prefixes)) = lease {
+                let ev =
+                    evidence.ok_or_else(|| EngineError::internal("missing INSERT evidence"))?;
+                if scope.bindings.len() != 1
+                    || target_name.as_deref() != Some(b.name.as_str())
+                    || t.version() != *version
+                    || t.table().metadata().current_snapshot_id() != version.snapshot_id
+                    || t.table().metadata().current_schema_id() != version.schema_id
+                    || crate::snapshot::write_prefixes(t.table(), &ev) != prefixes
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The INSERT target or file lease changed.",
+                    ));
+                }
+            }
             push_version(&report, b.name.clone(), t.version());
             let resolved = self.resolve_table(b, Arc::new(t.clone()), &report).await?;
             if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {

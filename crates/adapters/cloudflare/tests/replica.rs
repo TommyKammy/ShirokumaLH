@@ -1405,4 +1405,49 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     assert_eq!(resumed["epoch"], 2);
     assert_eq!(work["request"], resumed["request"]);
     assert_eq!(work["pin"], resumed["pin"]);
+    use shirokuma_adapters_cloudflare::account::InsertAction;
+    let step = |epoch, action| Entry::InsertStep {
+        session: "analyst".into(),
+        operation,
+        epoch,
+        action,
+        now: 1002,
+    };
+    let body = json!({"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":42,"schema-id":0,
+        "summary":{format!("shirokuma.op.{:032x}.0",operation.0):"insert","added-files-size":"512"}}}]}).to_string();
+    let prepared = InsertAction::Prepared {
+        body: body.clone(),
+        rows: "1".into(),
+    };
+    assert_eq!(
+        p.apply(step(1, prepared.clone())).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    p.apply(step(2, prepared)).unwrap();
+    p.account = replay(&p.log);
+    let first = p.apply(step(2, InsertAction::Claim)).unwrap();
+    assert_eq!(first["send"], true);
+    assert_eq!(first["intent"]["body"], body);
+    p.account = replay(&p.log);
+    let retry = p.apply(step(2, InsertAction::Claim)).unwrap();
+    assert_eq!(retry["send"], false);
+    assert_eq!(retry["intent"], first["intent"]);
+    assert!(
+        p.apply(step(
+            2,
+            InsertAction::Fail {
+                reason: "no proof".into()
+            }
+        ))
+        .is_err()
+    );
+    let proof=InsertAction::Proof{proof:json!({"kind":"committed","version":{"table_uuid":"table-uuid","schema_id":0,"snapshot_id":42}}).to_string()};
+    assert_eq!(
+        p.apply(step(2, proof.clone())).unwrap()["state"],
+        "COMMITTED"
+    );
+    p.account = replay(&p.log);
+    let head = p.log.len();
+    assert_eq!(p.apply(step(2, proof)).unwrap()["state"], "COMMITTED");
+    assert_eq!(head, p.log.len());
 }

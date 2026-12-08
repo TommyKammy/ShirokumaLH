@@ -66,6 +66,13 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    InsertStep {
+        session: String,
+        operation: U128,
+        epoch: u32,
+        action: InsertAction,
+        now: i64,
+    },
     AdmitInsert {
         session: String,
         operation: U128,
@@ -297,7 +304,7 @@ mod recovery;
 pub use recovery::DataIntent;
 mod insert;
 use insert::AdmittedInsert;
-pub use insert::InsertPin;
+pub use insert::{InsertAction, InsertPin};
 
 /// アカウントの状態。
 #[derive(Default)]
@@ -371,6 +378,13 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::InsertStep {
+                session,
+                operation,
+                epoch,
+                action,
+                now,
+            } => self.insert_step(session, *operation, *epoch, action, *now),
             Entry::AdmitInsert {
                 session,
                 operation,

@@ -116,7 +116,7 @@ impl Account {
         Ok(())
     }
 
-    fn refresh_quarantine(&mut self) {
+    pub(super) fn refresh_quarantine(&mut self) {
         self.usage.set_quarantined(
             self.data_intents
                 .values()
@@ -188,16 +188,44 @@ impl Account {
                 "Administrator changed.",
             ));
         }
-        let now = Timestamp(ms.saturating_mul(1000));
-        let Some(intent) = self.data_intents.get(&id) else {
+        if !self.data_intents.contains_key(&id) {
             return self.operation_rows(session, id);
-        };
+        }
+        self.record_data_proof(id, proof, ms)?;
+        let mut r = self.operation_rows(session, id)?;
+        r.changed = true;
+        Ok(r)
+    }
+
+    pub(super) fn record_data_proof(
+        &mut self,
+        id: OperationId,
+        proof: &str,
+        ms: i64,
+    ) -> Result<OperationState> {
+        let now = Timestamp(ms.saturating_mul(1000));
+        let intent = self
+            .data_intents
+            .get(&id)
+            .ok_or_else(|| internal("missing pending data intent"))?;
         let mut ledger = self.ledger.clone();
         match serde_json::from_str(proof).map_err(|_| internal("invalid recovery proof"))? {
             CatalogProof::Invalidated { main } if main > 0 => {
                 ledger.record_proven_failure(id, 0, now)?;
             }
             CatalogProof::Committed { version } if version.table_uuid == intent.table_uuid => {
+                if self.inserts.contains_key(&id) {
+                    let body: Json = serde_json::from_str(&intent.body)
+                        .map_err(|_| internal("invalid saved INSERT"))?;
+                    let snapshot = &body["updates"][0]["snapshot"];
+                    if snapshot["snapshot-id"] != version.snapshot_id
+                        || snapshot["schema-id"] != version.schema_id
+                    {
+                        return Err(internal(
+                            "catalog proof disagrees with the saved INSERT snapshot",
+                        ));
+                    }
+                }
                 ledger.record_committed(
                     id,
                     0,
@@ -226,8 +254,6 @@ impl Account {
         }
         self.ledger = ledger;
         self.refresh_quarantine();
-        let mut r = self.operation_rows(session, id)?;
-        r.changed = true;
-        Ok(r)
+        Ok(state)
     }
 }
