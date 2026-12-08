@@ -9,7 +9,7 @@ import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, gateResponse, unwrap } from "../wire";
-import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId } from "../engine/http";
+import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId, mappingPinsMatch } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
 import { POOL_SIZE, type PoolEngine, type PoolPort, type PoolSlot, type PoolState, WarmPool } from "./pool";
@@ -104,6 +104,7 @@ export function containerEngine(
       // 引き取った実体を止めたら、次はこのウェアハウスのContainerのDOで起動する。
       if (routes.delete(size)) await save();
     },
+    checkMappingPins: async (size, pins) => mappingPinsMatch(await call(size, "/engine/v1/query-results/check-mappings", pins)),
     cancel: async (size, queryId) => {
       const r = await call(size, `/engine/v1/statements/${encodeURIComponent(queryId)}/cancel`);
       // 409はContainerが動いていない（実行中の文はない）。

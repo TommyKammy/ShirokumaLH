@@ -216,6 +216,14 @@ export interface WarehouseRequest {
   security: { user: string; role: string; roles: string[] };
   operation_id: string | null;
   child_id: number;
+  result_authorization?: {
+    user_id: string;
+    primary_role_id: string;
+    effective_role_ids: string[];
+    grants_version: number;
+    object_versions: [string, number][];
+    time_dependent_policy: boolean;
+  };
   /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
   query_id?: string;
   /** 実行の時間の上限（ミリ秒。門が `STATEMENT_TIMEOUT_IN_SECONDS` から付ける。0は無制限）。エンジンの待ち行列を出てから数える。 */

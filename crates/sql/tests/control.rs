@@ -210,6 +210,24 @@ fn texts(r: &ResultSet, column: &str) -> Vec<String> {
 }
 
 #[test]
+fn saved_result_authorization_tracks_nested_time_policies_and_definition_changes() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all("CREATE VIEW order_view AS SELECT region FROM orders;
+            CREATE ROW ACCESS POLICY p AS (v VARCHAR) RETURNS BOOLEAN -> CURRENT_TIMESTAMP() IS NOT NULL;
+            ALTER TABLE orders ADD ROW ACCESS POLICY p ON (region)");
+    let query = "SELECT region FROM order_view";
+    let first = fx.request(query).result_authorization.unwrap();
+    assert!(first.time_dependent_policy);
+    assert!(first.object_versions.len() >= 3);
+    assert_eq!(first, fx.request(query).result_authorization.unwrap());
+    fx.rows("ALTER ROW ACCESS POLICY p SET BODY -> TRUE");
+    let second = fx.request(query).result_authorization.unwrap();
+    assert!(!second.time_dependent_policy);
+    assert_ne!(first.object_versions, second.object_versions);
+}
+
+#[test]
 fn stage0_flow_on_the_control_plane() {
     let mut fx = Fx::new();
     // CREATE WAREHOUSE → USE WAREHOUSE → CREATE DATABASE → CREATE SCHEMA → CREATE TABLE → GRANT → SHOW GRANTS → SELECT

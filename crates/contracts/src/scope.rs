@@ -3,6 +3,7 @@
 //! JSONの形は、エンジンサーバーの `POST /v1/statements` の本文（crates/engine の `StatementScope` と
 //! 証跡）と同じにする。制御プレーンが名前を解決し、認可を確定してから作る（仕様書 §4.3の13）。
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -75,6 +76,17 @@ pub struct SecurityContext {
     pub roles: Vec<String>,
 }
 
+/// 保存したページを読み直すときに照合する制御プレーンの依存先（仕様書 §9.12）。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ResultAuthorization {
+    pub user_id: String,
+    pub primary_role_id: String,
+    pub effective_role_ids: Vec<String>,
+    pub grants_version: u64,
+    pub object_versions: Vec<(String, u64)>,
+    pub time_dependent_policy: bool,
+}
+
 /// ウェアハウスで実行する文。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct WarehouseRequest {
@@ -86,4 +98,9 @@ pub struct WarehouseRequest {
     /// 書き込みの文の操作ID（UUIDの文字列）。
     pub operation_id: Option<String>,
     pub child_id: u32,
+    /// 全バッチを通した結果行数の上限（0は無制限）。
+    #[serde(default)]
+    pub rows_per_resultset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_authorization: Option<Box<ResultAuthorization>>,
 }

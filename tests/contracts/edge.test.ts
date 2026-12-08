@@ -281,6 +281,10 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     }
     expect(queryIds.size).toBe(2);
 
+    expect((await user("limit result rows", "ALTER SESSION SET ROWS_PER_RESULTSET = 1")).status).toBe(200);
+    expect((await user("limited ordered result", `SELECT id FROM db_${RUN}.s.people ORDER BY id`)).rows).toEqual([[1]]);
+    expect((await user("unset result row limit", "ALTER SESSION UNSET ROWS_PER_RESULTSET")).status).toBe(200);
+
     // ポリシーの適用: マスキングポリシーを付けると、利用者には伏せた値、管理者には元の値。
     expect((await admin("set masking policy", "ALTER TABLE people MODIFY COLUMN email SET MASKING POLICY hide")).status).toBe(200);
     expect(await user("user select masked", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`)).toMatchObject({

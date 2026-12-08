@@ -195,6 +195,10 @@ export class EngineProcesses implements EnginePort {
     }
   }
 
+  checkMappingPins(size: string, pins: string): Promise<boolean> {
+    return this.engine(size).checkMappingPins(size, pins);
+  }
+
   async cancel(size: string, queryId: string): Promise<void> {
     // 動いていなければ、実行中の文はない。
     const r = this.running.get(size);
