@@ -171,7 +171,7 @@ impl Account {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum InsertAction {
-    Prepared { body: String, rows: String },
+    Prepared { body: Option<String>, rows: String },
     Claim,
     Proof { proof: String },
     Fail { reason: String },
@@ -215,6 +215,15 @@ impl Account {
                 if op.lease.is_none() || !op.children.is_empty() || rows.parse::<u64>().is_err() {
                     return Err(conflict());
                 }
+                let Some(body) = body else {
+                    if rows != "0" {
+                        return Err(internal("missing INSERT body for nonzero rows"));
+                    }
+                    self.ledger
+                        .finish_without_changes(id, epoch, Some(rows.clone()), now)?;
+                    self.ledger.release_lease(id, now)?;
+                    return Ok(state(true, "COMMITTED"));
+                };
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];

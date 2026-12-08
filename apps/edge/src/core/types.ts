@@ -27,7 +27,7 @@ export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: st
 export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
 
 export type InsertAction =
-  | { stage: "prepared"; body: string; rows: string }
+  | { stage: "prepared"; body: string | null; rows: string }
   | { stage: "claim" }
   | { stage: "fail"; reason: string }
   | { stage: "proof"; proof: string };

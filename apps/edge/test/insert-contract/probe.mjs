@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 const [phase, dir, workers, native] = process.argv.slice(2);
-const points = ["admitted", "leased", "files", "child", "claimed", "sent", "version"];
+const points = ["admitted", "leased", "files", "child", "claimed", "sent", "version", "empty"];
 function operationId() {
   const b = randomBytes(16);
   b.writeUIntBE(Date.now(), 0, 6);
@@ -51,7 +51,7 @@ for (const [target, port] of [
     if (phase === "stop") {
       await sql(`CREATE TABLE ${path} (id BIGINT)`);
       if (seed) await sql(`INSERT INTO ${path} (id) VALUES (7)`);
-      assert.equal(await probe({ operation, table, stop: point === "version" ? "leased" : point }), "STOPPED", point);
+      assert.equal(await probe({ operation, table, stop: ["empty","version"].includes(point) ? "leased" : point }), "STOPPED", point);
       const rows = await sql(`SELECT id FROM ${path} ORDER BY id`);
       assert.deepEqual(rows, [...(seed ? [[7]] : []), ...(point === "sent" ? [[42]] : [])], point);
       if (point === "version") await sql(`INSERT INTO ${path} (id) VALUES (99)`);
@@ -59,18 +59,19 @@ for (const [target, port] of [
     }
     const before = await quarantine();
     const expected = point === "claimed" || point === "version" ? "FAILED" : "COMMITTED";
+    const inserted = expected === "COMMITTED" && point !== "empty";
     const results = await Promise.all([probe({ operation, table }), probe({ operation, table })]);
     assert.deepEqual(results, [expected, expected], point);
     assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], expected);
     assert.deepEqual(
       await sql(`SELECT id FROM ${path} ORDER BY id`),
-      [...(seed ? [[7]] : []), ...(expected === "COMMITTED" ? [[42]] : []), ...(point === "version" ? [[99]] : [])],
+      [...(seed ? [[7]] : []), ...(inserted ? [[42]] : []), ...(point === "version" ? [[99]] : [])],
       point,
     );
     const after = await quarantine();
     if (point === "claimed" || point === "sent") assert.ok(after < before, point);
     console.log(
-      `OK: ${target} ${point}: ${expected}, inserted rows=${expected === "COMMITTED" ? 1 : 0}, quarantine ${before} -> ${after}`,
+      `OK: ${target} ${point}: ${expected}, inserted rows=${inserted ? 1 : 0}, quarantine ${before} -> ${after}`,
     );
   }
   if (phase === "stop") writeFileSync(file, JSON.stringify(cases));

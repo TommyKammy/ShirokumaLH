@@ -7,7 +7,7 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
-  if (!/^C_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION)$/.test(probe.table)) throw new Error("invalid fixture");
+  if (!/^C_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
   const session = crypto.randomUUID();
   account.openSession(session, "ADMIN");
   await account.execute(session, "USE ROLE ACCOUNTADMIN");
@@ -15,7 +15,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   return account
     .insertValues(
       session,
-      `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES (42)`,
+      `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES (42)${probe.table === "C_EMPTY" ? " LIMIT 0" : ""}`,
       probe.operation,
       (point) => {
         if (point === probe.stop) throw new Error(`stopped after ${point}`);

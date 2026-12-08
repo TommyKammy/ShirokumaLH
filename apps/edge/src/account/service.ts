@@ -506,7 +506,7 @@ export class AccountService {
         };
         if (work.kind === "prepare_insert") {
           checkpoint?.("leased");
-          let prepared: { body: string; rows: string };
+          let prepared: { body: string | null; rows: string };
           try {
             prepared = JSON.parse(
               await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }),
@@ -518,7 +518,9 @@ export class AccountService {
             return failed.state;
           }
           checkpoint?.("files");
-          apply({ stage: "prepared", ...prepared });
+          const saved = apply({ stage: "prepared", ...prepared });
+          if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
+          if (saved.state === "COMMITTED") return saved.state;
           checkpoint?.("child");
         }
         const dispatch = apply({ stage: "claim" });

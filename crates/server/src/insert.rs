@@ -105,8 +105,11 @@ pub(super) async fn run(
             else {
                 return Err(invalid());
             };
-            let body = w.body.ok_or_else(invalid)?;
-            json!({"body":body.to_json(),"rows":w.rows.ok_or_else(invalid)?.to_string()})
+            let rows = w.rows.ok_or_else(invalid)?;
+            if w.body.is_none() && rows != 0 {
+                return Err(invalid());
+            }
+            json!({"body": w.body.map(|b| b.to_json()), "rows": rows.to_string()})
         }
         Insert::Send {
             operation,
