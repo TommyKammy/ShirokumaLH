@@ -541,3 +541,166 @@ async fn target_qualified_columns_resolve_in_the_rewrite() {
         vec![(2, "22".to_string()), (3, "30".to_string())]
     );
 }
+
+// Decision probe, run on disposable tables in the local catalog.
+#[tokio::test]
+#[ignore = "1A-05 row identity measurement"]
+async fn row_identity_candidates() {
+    use serde_json::json;
+    use shirokuma_engine::recovery::Proof;
+    let v3 = fixture(&[("VALUE", "BIGINT")])
+        .await
+        .expect("local catalog");
+    let upgrade = v3
+        .engine
+        .rest()
+        .commit(
+            &v3.ns,
+            &v3.table,
+            json!([]),
+            json!([{"action":"upgrade-format-version","format-version":3}]),
+            None,
+        )
+        .await
+        .unwrap();
+    eprintln!(
+        "v3 upgrade status {} type {}",
+        upgrade.status, upgrade.body["error"]["type"]
+    );
+    assert_eq!(upgrade.status, 200);
+    assert_eq!(upgrade.body["metadata"]["format-version"], 3);
+    assert_eq!(upgrade.body["metadata"]["next-row-id"], 0);
+    let err = v3
+        .engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (1)",
+            &[v3.binding()],
+            Some(evidence()),
+        )
+        .await
+        .expect_err("v3 write support changed: repeat the comparison");
+    assert_eq!(err.code, ErrorCode::FeatureNotSupported);
+    assert!(err.message.contains("only Iceberg format version 2"));
+    eprintln!("v3 insert: {err}");
+
+    let v2 = fixture(&[("RID", "VARCHAR"), ("V", "BIGINT")])
+        .await
+        .unwrap();
+    let ids = [
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+    ];
+    assert_ne!(ids[0], ids[1]);
+    v2.owner(&format!(
+        "INSERT INTO DB.S.T VALUES ('{}', 1), ('{}', 1)",
+        ids[0], ids[1]
+    ))
+    .await;
+    let files = |t: &iceberg::table::Table| {
+        let t = t.clone();
+        async move {
+            shirokuma_engine::snapshot::live_data_files(&t)
+                .await
+                .unwrap()
+                .iter()
+                .map(|f| f.file_path().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let before = files(&v2.engine.load(&v2.ns, &v2.table).await.unwrap()).await;
+    assert_eq!(before.len(), 1);
+    v2.owner(&format!("UPDATE DB.S.T SET V = 2 WHERE RID = '{}'", ids[0]))
+        .await;
+    let after = files(&v2.engine.load(&v2.ns, &v2.table).await.unwrap()).await;
+    assert_eq!(after.len(), 1);
+    assert_ne!(before, after);
+
+    let ev = evidence();
+    let scope = StatementScope {
+        bindings: vec![v2.binding()],
+        ..Default::default()
+    };
+    let Prepared::Write(w) = v2
+        .engine
+        .prepare_scoped("DELETE FROM DB.S.T WHERE V = 2", &scope, Some(ev))
+        .await
+        .unwrap()
+    else {
+        panic!("expected prepared delete")
+    };
+    assert!(matches!(
+        v2.engine
+            .reconcile_data(
+                &v2.ns,
+                &v2.table,
+                &w.table_uuid,
+                w.body.as_ref().unwrap(),
+                &ev
+            )
+            .await
+            .unwrap(),
+        Proof::Invalidated { .. }
+    ));
+    assert_eq!(
+        files(&v2.engine.load(&v2.ns, &v2.table).await.unwrap()).await,
+        after
+    );
+    for (id, v) in ids.iter().zip([2, 1]) {
+        let r = v2
+            .owner(&format!("SELECT V FROM DB.S.T WHERE RID = '{id}'"))
+            .await;
+        let values: Vec<i64> = r
+            .batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect();
+        assert_eq!(values, [v]);
+    }
+    eprintln!("v2: 2 distinct ids, 1 rewritten file, both ids preserved after update and fence");
+}
+
+#[tokio::test]
+#[ignore = "1A-05 row identity measurement"]
+async fn row_identity_legacy_schema() {
+    let old = fixture(&[("V", "BIGINT")]).await.expect("local catalog");
+    old.owner("INSERT INTO DB.S.T VALUES (1), (1)").await;
+    let before = old
+        .engine
+        .current_version(&old.ns, &old.table)
+        .await
+        .unwrap();
+    let change = old
+        .engine
+        .prepare_add_column(
+            &old.ns,
+            &old.table,
+            &ColumnSpec {
+                name: "RID".into(),
+                logical_type: "VARCHAR".into(),
+                nullable: true,
+            },
+            before.schema_id,
+            evidence(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        old.engine
+            .send_body(&old.ns, &old.table, &change.body, None)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let after = old
+        .engine
+        .current_version(&old.ns, &old.table)
+        .await
+        .unwrap();
+    assert_eq!(before.snapshot_id, after.snapshot_id);
+    let r = old.owner("SELECT V FROM DB.S.T WHERE RID IS NULL").await;
+    assert_eq!(
+        r.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2
+    );
+}
