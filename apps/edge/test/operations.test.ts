@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { insertOutcome } from "../src/account/service";
 import { uuid7 } from "../src/core/wasm";
-import { Harness, standardSetup } from "./harness";
+import { Harness, errorCode, standardSetup } from "./harness";
 
 function withOp(h: Harness, token: string, sql: string, operation_id: unknown) {
   return h.app.request("/v1/sql", {
@@ -91,4 +91,40 @@ it("retains exact INSERT counts and distinguishes missing counts, failure and un
   const body = { code: "INVALID_PARAMETER_VALUE", sqlstate: "22023", message: "bad value" };
   expect(outcome("FAILED", JSON.stringify({ status: 400, body }))).toEqual({ state: "FAILED", error: { status: 400, ...body } });
   expect(outcome("FAILED", "2")).toMatchObject({ state: "FAILED", error: { code: "COMMIT_CONFLICT" } });
+});
+
+it("checks token scope and replays an unknown INSERT by reconciliation alone", async () => {
+  let sends = 0;
+  let committed = false;
+  const h = new Harness({insert: {
+    insertStep: async (_warehouse, request) => {
+      if (request.stage === "inspect") return JSON.stringify({ ...request, schema_id: 0, snapshot_id: null,
+        prefixes: ["fixture/data"], table_uuid: "fixture" });
+      if (request.stage === "prepare") {
+        const marker = `shirokuma.op.${request.operation.replaceAll("-", "")}.0`;
+        return JSON.stringify({ rows: "1", body: JSON.stringify({ updates: [{snapshot: {
+          "snapshot-id": 42, "schema-id": 0, summary: { [marker]: "insert", "added-files-size": "512" },
+        }}] }) });
+      }
+      sends++;
+      return '{"kind":"unknown"}';
+    },
+    reconcileData: async () => committed
+      ? '{"kind":"committed","version":{"table_uuid":"fixture","schema_id":0,"snapshot_id":42}}'
+      : '{"kind":"unknown"}',
+  }});
+  const { admin, alice } = await standardSetup(h);
+  const entry = h.log.entries.find(e => e.type === "execute" && e.sql === "CREATE WAREHOUSE wh");
+  if (entry?.type !== "execute") throw new Error("missing admin session");
+  const id = uuid7();
+  const sql = "INSERT INTO sales.raw.orders (id) VALUES (7)";
+  await expect(h.account.execute(entry.session, sql, ["read"], id)).rejects.toMatchObject({code: "INSUFFICIENT_PRIVILEGES"});
+  expect(await errorCode(await withOp(h, alice, sql, id))).toBe("INSUFFICIENT_PRIVILEGES");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await errorCode(await withOp(h, admin, sql, id))).toBe("OPERATION_OUTCOME_UNKNOWN");
+    h.restartAccount();
+  }
+  committed = true;
+  expect((await withOp(h, admin, sql, id)).status).toBe(200);
+  expect(sends).toBe(1);
 });

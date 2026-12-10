@@ -13,6 +13,8 @@ pub struct InsertPin {
 }
 
 pub(super) struct AdmittedInsert {
+    pub primary_role: ObjectId,
+    pub secondary_roles: shirokuma_core::session::SecondaryRoles,
     pub sql: String,
     pub request: Json,
     pub warehouse: String,
@@ -44,10 +46,33 @@ impl Account {
         ms: i64,
     ) -> Result<Applied> {
         let id = OperationId(operation.0);
-        let principal = principal_key(self.session(session)?.user);
+        let actor = self.session(session)?;
+        let principal = principal_key(actor.user);
         if let Some(op) = self.ledger.operation(id) {
             let saved = self.inserts.get(&id).ok_or_else(conflict)?;
-            if op.principal != principal || saved.sql != sql {
+            if op.principal != principal
+                || saved.sql != sql
+                || saved.primary_role != actor.primary_role
+                || saved.secondary_roles != actor.secondary_roles
+            {
+                return Err(conflict());
+            }
+            // Re-authorize against the live catalog. Reconciliation itself must work
+            // even if this operation is the reason the table is quarantined.
+            let Bound::Request(bound) = shirokuma_sql::bind::bind(
+                self.catalog()?,
+                actor,
+                &parse(sql)?.statement,
+                Some(uuid_string(operation.0)),
+            )?
+            else {
+                return Err(conflict());
+            };
+            if self.usable_warehouse(session)? != saved.warehouse
+                || bound.bindings.len() != 1
+                || bound.bindings[0].namespace != saved.pin.namespace
+                || bound.bindings[0].table != saved.pin.table
+            {
                 return Err(conflict());
             }
             return Ok(Applied {
@@ -122,6 +147,8 @@ impl Account {
         self.inserts.insert(
             id,
             AdmittedInsert {
+                primary_role: actor.primary_role,
+                secondary_roles: actor.secondary_roles.clone(),
                 sql: sql.into(),
                 warehouse,
                 pin: pin.clone(),

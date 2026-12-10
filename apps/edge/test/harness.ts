@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { getMigrations } from "better-auth/db/migration";
-import { AccountService, MemoryLog } from "../src/account/service";
+import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type {
@@ -327,6 +327,7 @@ export class AccountLink {
 }
 
 export interface HarnessOptions {
+  insert?: Pick<PhysicalTables, "insertStep" | "reconcileData">;
   gate?: Partial<GateOptions>;
   /** Account DO から門に実体を合わせさせる（計画1A-03。既定は偽: 文の到着でだけ合わせる）。 */
   reconcile?: boolean;
@@ -453,6 +454,7 @@ export class Harness {
       coreModule,
       this.log,
       {
+        ...this.options.insert,
         create: async (warehouse, pending) => {
           this.createdOn.push(warehouse);
           this.created.push(pending);

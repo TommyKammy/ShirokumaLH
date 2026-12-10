@@ -158,13 +158,13 @@ export function firstAdminConfig(mode: FirstAdminMode): Pick<AccountConfig, "set
 export function operationIdsForWarehouse(): CoreFailure {
   return edgeError(
     "FEATURE_NOT_SUPPORTED",
-    "Operation IDs for warehouse statements are not supported yet (planned for plan 1A-04).",
+    "This warehouse statement does not support an operation ID.",
   );
 }
 
 /** クライアントの操作IDの形（UUID）。版（UUIDv7）と時刻は Account DO の台帳で確かめる。 */
 export function isOperationId(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
 /** セットアップ用の資格情報の要約（記録には資格情報そのものを残さない）。 */
@@ -208,6 +208,7 @@ export type ExecuteResult =
    * 文で知らせる。ウェアハウスのDOを引く）。
    */
   | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
+  | { kind: "insert"; operation: string; rows: string; version: number; queryTag: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
@@ -467,6 +468,14 @@ export class AccountService {
    */
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
+    if (this.state().call({ op: "classify", sql }).insert_values) {
+      const result = await this.insertValues(session, sql, operationId, undefined, allowed);
+      if (result.state === "FAILED") throw new CoreFailure(result.error);
+      if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The INSERT requires reconciliation.");
+      if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
+        throw edgeError("INTERNAL_ERROR", "The INSERT committed but its affected row count is unavailable.");
+      return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryTag: this.sessionInfo(session).query_tag ?? "" };
+    }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
 
@@ -478,10 +487,13 @@ export class AccountService {
     inspect: (target: InsertTarget) => Promise<InsertPin>,
     work: (step: InsertLease | InsertState) => Promise<T>,
     admitted?: () => void,
+    allowed?: Capability[],
   ): Promise<T> {
     return this.withOperation(operation, async () => {
-      const admit = (pin: InsertPin | null) =>
-        this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
+      const admit = (pin: InsertPin | null) => {
+        if (allowed !== undefined) this.checkScope(session, sql, allowed);
+        return this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
+      };
       let state = admit(null);
       if ("error" in state) throw new CoreFailure(state.error);
       if (state.kind === "inspect_insert") state = admit(await inspect(state));
@@ -502,6 +514,7 @@ export class AccountService {
     sql: string,
     operation: string,
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
+    allowed?: Capability[],
   ): Promise<InsertOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -517,6 +530,8 @@ export class AccountService {
       async (work) => {
         if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return insertOutcome(work);
         const apply = (action: InsertAction) => {
+          if (allowed !== undefined && (action.stage === "claim" || action.stage === "prepared"))
+            this.checkScope(session, sql, allowed);
           const reply = this.apply({
             type: "insert_step",
             session,
@@ -565,6 +580,7 @@ export class AccountService {
         return insertOutcome(result);
       },
       () => checkpoint?.("admitted"),
+      allowed,
     );
   }
 
@@ -583,7 +599,7 @@ export class AccountService {
     }
   }
 
-  private async executeStatement(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
+  private checkScope(session: string, sql: string, allowed?: Capability[]) {
     const core = this.state();
     const analysis = core.call({ op: "analyze", session, sql });
     if (allowed !== undefined) {
@@ -597,6 +613,12 @@ export class AccountService {
         });
       }
     }
+    return analysis;
+  }
+
+  private async executeStatement(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
+    const core = this.state();
+    const analysis = this.checkScope(session, sql, allowed);
     if (analysis.route === "warehouse") {
       if (operationId !== undefined) throw operationIdsForWarehouse();
       const info = core.call({ op: "session", session });
