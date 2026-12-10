@@ -129,6 +129,29 @@ for (const [target, port] of [
       `OK: ${target} ${table}: ${expected}, inserted rows=${inserted ? inserts.length : 0}, quarantine ${before} -> ${after}`,
     );
   }
+  const truncFile = `${dir}/truncate-${target}.json`;
+  const truncations = phase === "stop"
+    ? ["admitted", "child", "claimed", "sent", "version", "empty"].map(point =>
+        ({point, operation: operationId(), table: `RID_TRUNC_${point.toUpperCase()}`}))
+    : JSON.parse(readFileSync(truncFile));
+  for (const {point, operation, table} of truncations) {
+    const path = `INSERT_CONTRACT_DB.S.${table}`;
+    if (phase === "stop") {
+      await sql(`CREATE TABLE ${path} (id BIGINT)`);
+      if (point !== "empty") await sql(`INSERT INTO ${path} VALUES (1)`);
+      const stop = ["empty","version"].includes(point) ? "admitted" : point;
+      assert.equal(await probe({operation, table, stop}), "STOPPED");
+      if (point === "version") await sql(`INSERT INTO ${path} VALUES (2)`);
+    } else {
+      const failed = point === "claimed" || point === "version";
+      const result = failed ? "FAILED" : "COMMITTED:Statement executed successfully.";
+      assert.deepEqual(await Promise.all([probe({operation, table}), probe({operation, table})]), [result, result]);
+      assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], failed ? "FAILED" : "COMMITTED");
+      assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), point === "version" ? [[1],[2]] : failed ? [[1]] : []);
+      console.log(`OK: ${target} TRUNCATE ${point}: ${result}`);
+    }
+  }
+  if (phase === "stop") writeFileSync(truncFile, JSON.stringify(truncations));
   if (phase === "stop") writeFileSync(file, JSON.stringify(cases));
   else assert.equal(await quarantine(), 0);
 }

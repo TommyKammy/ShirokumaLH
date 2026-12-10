@@ -29,6 +29,13 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    pub fn is_truncate(&self) -> bool {
+        matches!(
+            &self.statement,
+            Statement::Command(Command::Truncate { .. })
+        )
+    }
+
     /// The first durable data writer accepts a single VALUES source.
     pub fn is_insert_values(&self) -> bool {
         use sqlparser::ast::{SetExpr, Statement as Ast};

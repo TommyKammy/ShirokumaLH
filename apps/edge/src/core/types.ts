@@ -22,12 +22,13 @@ export interface InsertPin {
   prefixes: string[];
 }
 
-export type InsertState = { kind: "insert_state"; epoch: number; state: string; children: number; result: string | null };
+export type InsertState = { kind: "insert_state"; epoch: number; state: string; statement?: string; children: number; result: string | null };
 export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
 export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
 
 export type InsertAction =
   | { stage: "prepared"; body: string | null; rows: string }
+  | { stage: "prepared_status"; body: string | null; status: string }
   | { stage: "claim" }
   | { stage: "fail"; reason: string }
   | { stage: "proof"; proof: string };
@@ -219,7 +220,7 @@ export interface ColumnChangeResult {
 export type ApplyReply =
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
-  | { kind: "insert_result"; state: string; result: string | null }
+  | { kind: "insert_result"; state: string; statement?: string; result: string | null }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {

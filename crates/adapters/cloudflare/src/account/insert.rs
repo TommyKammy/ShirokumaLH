@@ -33,7 +33,7 @@ impl Account {
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
         Ok(Applied {
             changed,
-            reply: json!({"kind":"insert_result","state":op.state.name(),"result":op.result}),
+            reply: json!({"kind":"insert_result","state":op.state.name(),"statement":op.statement,"result":op.result}),
         })
     }
 
@@ -77,13 +77,19 @@ impl Account {
             }
             return Ok(Applied {
                 changed: false,
-                reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"children":op.children.len(),"result":op.result}),
+                reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"statement":op.statement,"children":op.children.len(),"result":op.result}),
             });
         }
-        if !parse(sql)?.is_insert_values() {
+        let analysis = parse(sql)?;
+        let statement = if analysis.is_truncate() {
+            "TRUNCATE"
+        } else {
+            "INSERT"
+        };
+        if !analysis.is_truncate() && !analysis.is_insert_values() {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT INTO ... VALUES.",
+                "Expected INSERT INTO ... VALUES or TRUNCATE.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
@@ -135,7 +141,7 @@ impl Account {
                 principal,
                 request_hash: request_hash(request.as_bytes()),
                 kind: OperationKind::Data,
-                statement: Some("INSERT".into()),
+                statement: Some(statement.into()),
                 target_table: Some(pin.table_uuid.clone()),
                 expected_version: i64::from(pin.schema_id),
             },
@@ -158,7 +164,7 @@ impl Account {
         self.ledger = ledger;
         Ok(Applied {
             changed: true,
-            reply: json!({"kind":"insert_state","epoch":epoch,"state":"RUNNING","children":0,"result":null}),
+            reply: json!({"kind":"insert_state","epoch":epoch,"state":"RUNNING","statement":statement,"children":0,"result":null}),
         })
     }
 
@@ -206,10 +212,21 @@ impl Account {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum InsertAction {
-    Prepared { body: Option<String>, rows: String },
+    Prepared {
+        body: Option<String>,
+        rows: String,
+    },
+    PreparedStatus {
+        body: Option<String>,
+        status: String,
+    },
     Claim,
-    Proof { proof: String },
-    Fail { reason: String },
+    Proof {
+        proof: String,
+    },
+    Fail {
+        reason: String,
+    },
 }
 
 impl Account {
@@ -241,24 +258,37 @@ impl Account {
             Ok(())
         };
         match action {
-            InsertAction::Prepared { body, rows } => {
+            InsertAction::Prepared { body, rows: result }
+            | InsertAction::PreparedStatus {
+                body,
+                status: result,
+            } => {
+                let truncate = op.statement.as_deref() == Some("TRUNCATE");
+                if truncate != matches!(action, InsertAction::PreparedStatus { .. })
+                    || (truncate && result != shirokuma_core::operation::STATEMENT_SUCCEEDED)
+                    || (!truncate && result.parse::<u64>().is_err())
+                {
+                    return Err(conflict());
+                }
                 check_binding()?;
-                if op.lease.is_none() || !op.children.is_empty() || rows.parse::<u64>().is_err() {
+                if op.lease.is_none() || !op.children.is_empty() {
                     return Err(conflict());
                 }
                 let Some(body) = body else {
-                    if rows != "0" {
+                    if (!truncate && result != "0") || (truncate && saved.pin.snapshot_id.is_some())
+                    {
                         return Err(internal("missing INSERT body for nonzero rows"));
                     }
                     self.ledger
-                        .finish_without_changes(id, epoch, Some(rows.clone()), now)?;
+                        .finish_without_changes(id, epoch, Some(result.clone()), now)?;
                     self.ledger.release_lease(id, now)?;
                     return self.insert_result(id, true);
                 };
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];
-                if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)] != "insert"
+                if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)]
+                    != if truncate { "truncate" } else { "insert" }
                     || snapshot["summary"]["added-files-size"]
                         .as_str()
                         .and_then(|v| v.parse::<u64>().ok())
@@ -277,7 +307,7 @@ impl Account {
                         body: body.clone(),
                         idempotency_key: None,
                     },
-                    Some(rows.clone()),
+                    Some(result.clone()),
                     None,
                     now,
                 )?;
@@ -312,7 +342,7 @@ impl Account {
                     body: body.clone(),
                     prefixes: saved.pin.prefixes.clone(),
                     bytes,
-                    statement: "INSERT".into(),
+                    statement: op.statement.clone().ok_or_else(conflict)?,
                 };
                 self.ledger.claim_send(id, epoch, 0, None, now)?;
                 let reply = json!({"kind":"insert_dispatch","send":true,"intent":intent,"warehouse":intent.warehouse});
