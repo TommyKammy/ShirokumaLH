@@ -13,7 +13,7 @@ import { edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
-import { HttpEngine, columnsBody, columnsPath, columnsResult, createdSchemaId, mappingPinsMatch } from "../engine/http";
+import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, mappingPinsMatch } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
 import { POOL_SIZE, type PoolEngine, type PoolPort, type PoolSlot, type PoolState, WarmPool } from "./pool";
@@ -341,6 +341,14 @@ export class WarehouseGateDO extends DurableObject<Env> {
         return createdSchemaId(await res.json());
       }),
     );
+  }
+
+  async findCreated(warehouse: string, pending: PendingTable) {
+    return capture(async () => (await this.open(warehouse)).use(async size => {
+      const dev = this.devEngine();
+      if (dev) return dev.findCreated(pending);
+      return createdProof(await this.engineFetch(size, "v1/tables/find-created", createLookup(pending)));
+    }));
   }
 
   /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、枠を持って行う。 */

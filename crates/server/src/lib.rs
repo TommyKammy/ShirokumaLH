@@ -273,6 +273,32 @@ async fn create_table(
     Ok((StatusCode::CREATED, Json(version)).into_response())
 }
 
+#[derive(Deserialize)]
+struct FindCreated {
+    namespace: String,
+    table: String,
+    operation_id: String,
+}
+
+async fn find_created(
+    State(engine): State<Arc<Engine>>,
+    Json(req): Json<FindCreated>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation_id)?,
+        child: 0,
+    };
+    let found = engine
+        .find_created(&req.namespace, &req.table, evidence)
+        .await?;
+    Ok(Json(
+        found
+            .filter(|v| v.schema_id == 0 && v.snapshot_id.is_none())
+            .map(|v| serde_json::json!({"table_uuid":v.table_uuid,"schema_id":v.schema_id})),
+    )
+    .into_response())
+}
+
 async fn table_version(
     State(engine): State<Arc<Engine>>,
     Path((namespace, table)): Path<(String, String)>,
@@ -520,6 +546,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/operations/insert", post(insert::run))
         .route("/v1/operations/reconcile", post(reconcile_data))
         .route("/v1/tables", post(create_table))
+        .route("/v1/tables/find-created", post(find_created))
         .route("/v1/tables/{namespace}/{table}", get(table_version))
         .route(
             "/v1/tables/{namespace}/{table}/rename-column",

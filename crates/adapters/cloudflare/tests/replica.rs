@@ -1487,3 +1487,62 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     assert_eq!(settled["result"], "0");
     assert_eq!(p.log.len(), head);
 }
+
+#[test]
+fn durable_create_recovers_from_the_journal_and_rechecks_grants() {
+    let mut p = setup();
+    p.sql(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    )
+    .unwrap();
+    for (sequence, revoke) in [(1, false), (2, true)] {
+        let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | sequence);
+        let sql = format!("CREATE TABLE sales.raw.new{sequence} (id BIGINT)");
+        let prepare = Entry::PrepareCreate {
+            session: "analyst".into(),
+            operation,
+            sql: sql.clone(),
+            seed: p.next(),
+            now: 10,
+        };
+        let first = p.apply(prepare.clone()).unwrap();
+        assert_eq!(first["send"], true);
+        p.account = replay(&p.log);
+        assert_eq!(
+            p.apply(Entry::FinishCreate {
+                session: "analyst".into(),
+                operation,
+                proof: None,
+                now: 11
+            })
+            .unwrap_err(),
+            "OPERATION_OUTCOME_UNKNOWN"
+        );
+        p.account = replay(&p.log);
+        let again = p.apply(prepare.clone()).unwrap();
+        assert_eq!(again["send"], false);
+        assert_eq!(again["pending"], first["pending"]);
+        if revoke {
+            p.sql(
+                "admin",
+                "REVOKE CREATE TABLE ON SCHEMA sales.raw FROM ROLE analyst",
+            )
+            .unwrap();
+        }
+        let finish = serde_json::from_value(json!({"type":"finish_create","session":"analyst","operation":operation,"proof":{"table_uuid":"00000000-0000-4000-8000-000000000001","schema_id":0},"now":12})).unwrap();
+        let result = p.apply(finish);
+        assert_eq!(result.is_err(), revoke);
+        p.account = replay(&p.log);
+        assert_eq!(p.apply(prepare), result);
+        assert_eq!(
+            bind(
+                &p.account,
+                "analyst",
+                &format!("SELECT id FROM sales.raw.new{sequence}")
+            )
+            .is_ok(),
+            !revoke
+        );
+    }
+}

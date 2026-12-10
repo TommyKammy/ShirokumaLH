@@ -14,6 +14,7 @@ import type {
   Capability,
   ColumnChangeResult,
   CoreError,
+  CreateProof,
   Entry,
   InstanceGrant,
   InsertAction,
@@ -45,6 +46,7 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
+  findCreated?(warehouse: string, pending: PendingTable): Promise<CreateProof | null>;
   insertStep?(warehouse: string, request: InsertEngineRequest, execution?: InsertExecution): Promise<string>;
   reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
   /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
@@ -489,6 +491,28 @@ export class AccountService {
       return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
+  }
+
+  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[]): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.checkScope(session, sql, allowed);
+      if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
+      let reply = this.apply({ type: "prepare_create", session, sql, operation, seed: random128(), now: this.clock() });
+      if (!("error" in reply) && reply.kind === "durable_create") {
+        const { warehouse, pending, send } = reply;
+        if (send) {
+          try { await this.physical.create(warehouse, pending); }
+          catch { /* The catalog may have committed before the connection failed. */ }
+        }
+        let proof: CreateProof | null = null;
+        try { proof = await this.physical.findCreated(warehouse, pending); }
+        catch { /* A later retry may find the evidence. */ }
+        reply = this.apply({ type: "finish_create", session, operation, proof, now: this.clock() });
+      }
+      if ("error" in reply) throw new CoreFailure(reply.error);
+      if (reply.kind !== "done" || !reply.operation) throw edgeError("INTERNAL_ERROR", "Unexpected CREATE result.");
+      return { ...this.rows(session, reply.rows), operation: reply.operation };
+    });
   }
 
   /** Internal durable writer. Keep the per-ID slot until the lease holder finishes its work. */
