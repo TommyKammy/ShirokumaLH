@@ -157,6 +157,37 @@ async fn physical_row_ids_at_recovery_boundaries() {
             None
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
+        if case.point == "truncate_reply" {
+            let key = format!(
+                "shirokuma.op.{}.0",
+                case.operation.replace('-', "").to_lowercase()
+            );
+            let commits = table
+                .metadata()
+                .snapshots()
+                .filter(|s| {
+                    s.summary()
+                        .additional_properties
+                        .get(&key)
+                        .is_some_and(|v| v == "truncate")
+                })
+                .count();
+            assert_eq!(commits, 1);
+            assert!(prepared.as_ref().unwrap().rows.is_empty());
+            assert_eq!(live.rows.values().copied().collect::<Vec<_>>(), vec![2]);
+            let snapshot = table.metadata().current_snapshot_id().unwrap();
+            if phase == "stop" {
+                fs::write(path, serde_json::to_vec(&(snapshot, &live)).unwrap()).unwrap();
+            } else {
+                let before: (i64, Seen) = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(before, (snapshot, live));
+                eprintln!(
+                    "OK {} TRUNCATE replay: one commit, later row ID, files and snapshot preserved",
+                    case.target
+                );
+            }
+            continue;
+        }
         let inserted = if phase == "stop" {
             matches!(case.point.as_str(), "sent" | "reply")
         } else {

@@ -18,7 +18,7 @@ pub(super) struct AdmittedInsert {
     pub sql: String,
     pub request: Json,
     pub warehouse: String,
-    pub pin: InsertPin,
+    pub pin: Option<InsertPin>,
 }
 
 fn conflict() -> Error {
@@ -57,28 +57,29 @@ impl Account {
             {
                 return Err(conflict());
             }
-            // Re-authorize against the live catalog. Reconciliation itself must work
-            // even if this operation is the reason the table is quarantined.
-            let Bound::Request(bound) = shirokuma_sql::bind::bind(
-                self.catalog()?,
-                actor,
-                &parse(sql)?.statement,
-                Some(uuid_string(operation.0)),
-            )?
-            else {
-                return Err(conflict());
-            };
-            if self.usable_warehouse(session)? != saved.warehouse
-                || bound.bindings.len() != 1
-                || bound.bindings[0].namespace != saved.pin.namespace
-                || bound.bindings[0].table != saved.pin.table
-            {
+            if self.usable_warehouse(session)? != saved.warehouse {
                 return Err(conflict());
             }
-            return Ok(Applied {
-                changed: false,
-                reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"statement":op.statement,"children":op.children.len(),"result":op.result}),
-            });
+            if let Some(pin) = &saved.pin {
+                // Re-authorize against the live catalog. Reconciliation itself must work
+                // even if this operation is the reason the table is quarantined.
+                let Bound::Request(bound) = shirokuma_sql::bind::bind(
+                    self.catalog()?,
+                    actor,
+                    &parse(sql)?.statement,
+                    Some(uuid_string(operation.0)),
+                )?
+                else {
+                    return Err(conflict());
+                };
+                if bound.bindings.len() != 1
+                    || bound.bindings[0].namespace != pin.namespace
+                    || bound.bindings[0].table != pin.table
+                {
+                    return Err(conflict());
+                }
+            }
+            return self.write_state(id, false);
         }
         let analysis = parse(sql)?;
         let statement = if analysis.is_truncate() {
@@ -95,45 +96,62 @@ impl Account {
         let bound = self.bind(session, sql, operation, None)?;
         let req = &bound["request"];
         let warehouse = self.usable_warehouse(session)?;
-        let binding = req["bindings"]
-            .as_array()
-            .filter(|b| b.len() == 1)
-            .and_then(|b| b.first())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::FeatureNotSupported,
-                    "Expected a single physical target.",
-                )
-            })?;
-        let Some(pin) = pin else {
-            return Ok(Applied {
-                changed: false,
-                reply: json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]}),
-            });
+        let missing_status = if analysis.is_truncate() && bound["kind"] == "done" {
+            if pin.is_some() {
+                return Err(conflict());
+            }
+            Some(
+                bound["rows"]["rows"][0][0]
+                    .as_str()
+                    .ok_or_else(conflict)?
+                    .to_owned(),
+            )
+        } else {
+            let binding = req["bindings"]
+                .as_array()
+                .filter(|b| b.len() == 1)
+                .and_then(|b| b.first())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Expected a single physical target.",
+                    )
+                })?;
+            let Some(pin) = pin else {
+                return Ok(Applied {
+                    changed: false,
+                    reply: json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]}),
+                });
+            };
+            if binding["namespace"] != pin.namespace
+                || binding["table"] != pin.table
+                || binding["schema_id"]
+                    .as_i64()
+                    .is_some_and(|s| s != i64::from(pin.schema_id))
+                || binding["snapshot_id"]
+                    .as_i64()
+                    .is_some_and(|s| Some(s.to_string()) != pin.snapshot_id)
+                || pin.table_uuid.is_empty()
+                || pin.prefixes.is_empty()
+                || pin.prefixes.iter().any(String::is_empty)
+                || pin
+                    .snapshot_id
+                    .as_ref()
+                    .is_some_and(|s| s.parse::<i64>().is_err())
+            {
+                return Err(Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The physical INSERT target changed.",
+                ));
+            }
+            None
         };
-        if binding["namespace"] != pin.namespace
-            || binding["table"] != pin.table
-            || binding["schema_id"]
-                .as_i64()
-                .is_some_and(|s| s != i64::from(pin.schema_id))
-            || binding["snapshot_id"]
-                .as_i64()
-                .is_some_and(|s| Some(s.to_string()) != pin.snapshot_id)
-            || pin.table_uuid.is_empty()
-            || pin.prefixes.is_empty()
-            || pin.prefixes.iter().any(String::is_empty)
-            || pin
-                .snapshot_id
-                .as_ref()
-                .is_some_and(|s| s.parse::<i64>().is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::CatalogVersionChanged,
-                "The physical INSERT target changed.",
-            ));
-        }
         let now = Timestamp(ms.saturating_mul(1000));
-        let request = req.to_string();
+        let request = if missing_status.is_some() {
+            sql.to_owned()
+        } else {
+            req.to_string()
+        };
         let mut ledger = self.ledger.clone();
         let Begun::New { epoch } = ledger.begin(
             OperationRequest {
@@ -142,14 +160,17 @@ impl Account {
                 request_hash: request_hash(request.as_bytes()),
                 kind: OperationKind::Data,
                 statement: Some(statement.into()),
-                target_table: Some(pin.table_uuid.clone()),
-                expected_version: i64::from(pin.schema_id),
+                target_table: pin.map(|p| p.table_uuid.clone()),
+                expected_version: pin.map_or(0, |p| i64::from(p.schema_id)),
             },
             now,
         )?
         else {
             unreachable!()
         };
+        if missing_status.is_some() {
+            ledger.finish_without_changes(id, epoch, missing_status, now)?;
+        }
         self.inserts.insert(
             id,
             AdmittedInsert {
@@ -157,14 +178,20 @@ impl Account {
                 secondary_roles: actor.secondary_roles.clone(),
                 sql: sql.into(),
                 warehouse,
-                pin: pin.clone(),
+                pin: pin.cloned(),
                 request: req.clone(),
             },
         );
         self.ledger = ledger;
+        self.write_state(id, true)
+    }
+
+    fn write_state(&self, id: OperationId, changed: bool) -> Result<Applied> {
+        let op = self.ledger.operation(id).ok_or_else(conflict)?;
         Ok(Applied {
-            changed: true,
-            reply: json!({"kind":"insert_state","epoch":epoch,"state":"RUNNING","statement":statement,"children":0,"result":null}),
+            changed,
+            reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"statement":op.statement,
+                "missing":op.target_table.is_none(),"children":op.children.len(),"result":op.result}),
         })
     }
 
@@ -177,6 +204,7 @@ impl Account {
     ) -> Result<Applied> {
         let id = OperationId(operation.0);
         let saved = self.inserts.get(&id).ok_or_else(conflict)?;
+        let pin = saved.pin.as_ref().ok_or_else(conflict)?;
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
         if op.principal != principal_key(self.session(session)?.user) {
             return Err(conflict());
@@ -194,17 +222,11 @@ impl Account {
         let now = Timestamp(ms.saturating_mul(1000));
         let mut ledger = self.ledger.clone();
         let epoch = ledger.take_over(id, now)?;
-        ledger.register_lease(
-            id,
-            epoch,
-            saved.pin.prefixes.clone(),
-            now.plus_seconds(3600),
-            now,
-        )?;
+        ledger.register_lease(id, epoch, pin.prefixes.clone(), now.plus_seconds(3600), now)?;
         self.ledger = ledger;
         Ok(Applied {
             changed: true,
-            reply: json!({"kind":"prepare_insert","epoch":epoch,"pin":saved.pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
+            reply: json!({"kind":"prepare_insert","epoch":epoch,"pin":pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
         })
     }
 }
@@ -243,6 +265,7 @@ impl Account {
         let now = Timestamp(ms.saturating_mul(1000));
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
         let saved = self.inserts.get(&id).ok_or_else(conflict)?;
+        let pin = saved.pin.as_ref().ok_or_else(conflict)?;
         if principal_key(self.session(session)?.user) != op.principal || epoch != op.epoch {
             return Err(conflict());
         }
@@ -275,8 +298,7 @@ impl Account {
                     return Err(conflict());
                 }
                 let Some(body) = body else {
-                    if (!truncate && result != "0") || (truncate && saved.pin.snapshot_id.is_some())
-                    {
+                    if (!truncate && result != "0") || (truncate && pin.snapshot_id.is_some()) {
                         return Err(internal("missing INSERT body for nonzero rows"));
                     }
                     self.ledger
@@ -301,7 +323,7 @@ impl Account {
                     epoch,
                     ChildSpec {
                         target: ChildTarget::Table {
-                            table_uuid: saved.pin.table_uuid.clone(),
+                            table_uuid: pin.table_uuid.clone(),
                         },
                         catalog: "default".into(),
                         body: body.clone(),
@@ -335,12 +357,12 @@ impl Account {
                     .ok_or_else(conflict)?;
                 let intent = DataIntent {
                     operation,
-                    namespace: saved.pin.namespace.clone(),
-                    table: saved.pin.table.clone(),
-                    table_uuid: saved.pin.table_uuid.clone(),
+                    namespace: pin.namespace.clone(),
+                    table: pin.table.clone(),
+                    table_uuid: pin.table_uuid.clone(),
                     warehouse: saved.warehouse.clone(),
                     body: body.clone(),
-                    prefixes: saved.pin.prefixes.clone(),
+                    prefixes: pin.prefixes.clone(),
                     bytes,
                     statement: op.statement.clone().ok_or_else(conflict)?,
                 };

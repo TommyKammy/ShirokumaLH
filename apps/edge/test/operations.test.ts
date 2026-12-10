@@ -1,6 +1,6 @@
 // 制御プレーンの文の操作ID と SHOW OPERATIONS（段階1Aの1A-01、仕様書 §3.6.1・§3.6.7）。
 import { describe, expect, it } from "vitest";
-import { insertOutcome } from "../src/account/service";
+import { writeOutcome } from "../src/account/service";
 import { uuid7 } from "../src/core/wasm";
 import { Harness, errorCode, standardSetup } from "./harness";
 
@@ -84,7 +84,7 @@ it("serializes retries through preparation and resumes the durable lease after r
 });
 
 it("retains exact INSERT counts and distinguishes missing counts, failure and unknown", () => {
-  const outcome = (state: string, result: string | null) => insertOutcome({ state, result });
+  const outcome = (state: string, result: string | null) => writeOutcome({ state, result });
   expect(outcome("COMMITTED", "9007199254740993")).toEqual({ state: "COMMITTED", rows: "9007199254740993" });
   expect(outcome("COMMITTED", null)).toEqual({ state: "COMMITTED", rows: null });
   expect(outcome("UNKNOWN", "2")).toEqual({ state: "UNKNOWN" });

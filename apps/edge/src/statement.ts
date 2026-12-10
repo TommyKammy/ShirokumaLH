@@ -4,12 +4,19 @@
 // DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
-import { tableFromArrays, tableToIPC } from "apache-arrow";
+import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
 import { type CoreWasm, edgeError } from "./core/wasm";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
+
+/** Construct the single non-null UTF-8 status without Arrow's dynamic builder on Workers. */
+function statusTable(status: string): Table {
+  const bytes = new TextEncoder().encode(status);
+  const data = makeData({ type: new Utf8(), length: 1, valueOffsets: Int32Array.of(0, bytes.length), data: bytes });
+  return new Table({ status: makeVector(data) });
+}
 
 /** Account DOに読むだけの問い合わせをするときに待つ時間（ウェアハウスのDOの照合と同じ）。 */
 export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
@@ -110,16 +117,15 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query, insert_values } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values, truncate } = d.core.call({ op: "classify", sql });
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query);
   }
-  if (route === "control" || (insert_values && operationId !== undefined)) {
+  if (route === "control" || ((insert_values || truncate) && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
-    if (r.kind === "insert") {
-      const table = tableFromArrays({ "number of rows inserted": BigInt64Array.of(BigInt(r.rows)) });
+    if (r.kind === "insert" || r.kind === "truncate") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
@@ -128,6 +134,12 @@ export async function runStatement(
         "x-shirokuma-query-id": r.queryId,
       });
       if (r.queryTag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.queryTag));
+      if (r.kind === "truncate" && r.missing) {
+        headers.set("content-type", "application/json");
+        return Response.json({route: "warehouse", version: r.version, columns: [{name: "status", type: "text"}], rows: [[r.status]]}, {headers});
+      }
+      const table = r.kind === "truncate" ? statusTable(r.status)
+        : tableFromArrays({ "number of rows inserted": BigInt64Array.of(BigInt(r.rows)) });
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
     }
     if (r.kind === "rows") {
