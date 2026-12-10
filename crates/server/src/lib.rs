@@ -393,6 +393,44 @@ impl Drop for Finish<'_> {
     }
 }
 
+async fn prepare_task<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, EngineError>> + Send + 'static,
+    queue_ms: Option<u64>,
+    run_ms: Option<u64>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> ApiResult<T> {
+    let stop = Arc::new(shirokuma_engine::cancel::Cancel::default());
+    let task =
+        running::statements().spawn(shirokuma_engine::cancel::scope(Arc::clone(&stop), work));
+    let abort = task.abort_handle();
+    let halt = || {
+        stop.cancel();
+        abort.abort();
+    };
+    // 時間の上限。エンジンの待ち行列で待つ間はキューの上限（QUEUE_TIMEOUT）で、出てから実行の上限
+    // （STATEMENT_TIMEOUT）で数える（待ち行列で待った時間を実行の時間に数えない）。
+    let limits = running::limits(Arc::clone(&stop), queue_ms, run_ms);
+    let cancelled_by_request = async {
+        match cancel {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        r = task => Ok(r.map_err(|e| EngineError::new(ErrorCode::InternalError, format!("the statement task failed: {e}")))??),
+        e = limits => {
+            halt();
+            Err(ApiError(e))
+        }
+        () = cancelled_by_request => {
+            halt();
+            Err(ApiError(cancelled()))
+        }
+    }
+}
+
 async fn execute(
     State(state): State<AppState>,
     Json(req): Json<ExecuteStatement>,
@@ -418,42 +456,15 @@ async fn execute(
     // 計画と実行（書き込みはデータファイルの書き出しまで）を文のランタイムで行い、時間の上限か中断の要求で止める
     // （計画のノードが中断の印を確かめる。shirokuma_engine::cancel）。コミット（カタログへの送信）は中断しない
     // （送った書き込みの結果を不明にしないため）。
-    let stop = Arc::new(shirokuma_engine::cancel::Cancel::default());
-    let task = {
-        let engine = Arc::clone(&engine);
-        let sql = req.sql.clone();
-        let stop = Arc::clone(&stop);
-        running::statements().spawn(shirokuma_engine::cancel::scope(stop, async move {
-            engine.prepare_scoped(&sql, &scope, evidence).await
-        }))
-    };
-    let abort = task.abort_handle();
-    let halt = || {
-        stop.cancel();
-        abort.abort();
-    };
-    // 時間の上限。エンジンの待ち行列で待つ間はキューの上限（QUEUE_TIMEOUT）で、出てから実行の上限
-    // （STATEMENT_TIMEOUT）で数える（待ち行列で待った時間を実行の時間に数えない）。
-    let limits = running::limits(Arc::clone(&stop), req.queue_timeout_ms, req.timeout_ms);
-    let cancelled_by_request = async {
-        match cancel {
-            Some(rx) => {
-                let _ = rx.await;
-            }
-            None => std::future::pending().await,
-        }
-    };
-    let prepared = tokio::select! {
-        r = task => r.map_err(|e| EngineError::new(ErrorCode::InternalError, format!("the statement task failed: {e}")))??,
-        e = limits => {
-            halt();
-            return Err(ApiError(e));
-        }
-        () = cancelled_by_request => {
-            halt();
-            return Err(ApiError(cancelled()));
-        }
-    };
+    let sql = req.sql.clone();
+    let prepare_engine = Arc::clone(&engine);
+    let prepared = prepare_task(
+        async move { prepare_engine.prepare_scoped(&sql, &scope, evidence).await },
+        req.queue_timeout_ms,
+        req.timeout_ms,
+        cancel,
+    )
+    .await?;
     let mut added_bytes = None;
     let result = match prepared {
         Prepared::Done(r) => r,

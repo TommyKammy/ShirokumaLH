@@ -16,11 +16,15 @@ pub(super) struct Pin {
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub(super) enum Insert {
     Inspect {
+        #[serde(flatten)]
+        execution: Execution,
         operation: String,
         namespace: String,
         table: String,
     },
     Prepare {
+        #[serde(flatten)]
+        execution: Execution,
         operation: String,
         request: String,
         pin: Pin,
@@ -34,16 +38,41 @@ pub(super) enum Insert {
     },
 }
 
+#[derive(Deserialize)]
+pub(super) struct Execution {
+    query_id: Option<String>,
+    timeout_ms: Option<u64>,
+    queue_timeout_ms: Option<u64>,
+}
+
+impl Execution {
+    async fn run<T: Send + 'static>(
+        self,
+        state: &AppState,
+        work: impl std::future::Future<Output = Result<T, EngineError>> + Send + 'static,
+    ) -> ApiResult<T> {
+        let cancel = self
+            .query_id
+            .as_ref()
+            .map(|id| state.running.register(id).ok_or_else(cancelled))
+            .transpose()?;
+        let _finish = Finish(&state.running, self.query_id);
+        prepare_task(work, self.queue_timeout_ms, self.timeout_ms, cancel).await
+    }
+}
+
 fn invalid() -> ApiError {
     ApiError(EngineError::syntax("Invalid durable INSERT request."))
 }
 
 pub(super) async fn run(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
     Json(input): Json<Insert>,
 ) -> ApiResult<Response> {
+    let engine = Arc::clone(&state.engine);
     let reply = match input {
         Insert::Inspect {
+            execution,
             operation,
             namespace,
             table,
@@ -52,11 +81,22 @@ pub(super) async fn run(
                 operation: parse_operation(&operation)?,
                 child: 0,
             };
-            let handle = engine.load(&namespace, &table).await?;
-            let m = handle.metadata();
-            json!({"namespace":namespace,"table":table,"table_uuid":m.uuid().to_string(),"snapshot_id":m.current_snapshot_id().map(|s|s.to_string()),"schema_id":m.current_schema_id(),"prefixes":shirokuma_engine::snapshot::write_prefixes(&handle,&evidence)})
+            execution
+                .run(&state, async move {
+                    shirokuma_engine::cancel::admitted();
+                    let handle = engine.load(&namespace, &table).await?;
+                    let metadata = handle.metadata();
+                    Ok(json!({
+                        "namespace": namespace, "table": table, "table_uuid": metadata.uuid().to_string(),
+                        "snapshot_id": metadata.current_snapshot_id().map(|s| s.to_string()),
+                        "schema_id": metadata.current_schema_id(),
+                        "prefixes": shirokuma_engine::snapshot::write_prefixes(&handle, &evidence)
+                    }))
+                })
+                .await?
         }
         Insert::Prepare {
+            execution,
             operation,
             request,
             pin,
@@ -94,13 +134,17 @@ pub(super) async fn run(
                     .transpose()
                     .map_err(|_| invalid())?,
             };
-            let Prepared::Write(w) = engine
-                .prepare_with_lease(
-                    &req.sql,
-                    &scope,
-                    Some(evidence),
-                    Some((&version, &pin.prefixes)),
-                )
+            let Prepared::Write(w) = execution
+                .run(&state, async move {
+                    engine
+                        .prepare_with_lease(
+                            &req.sql,
+                            &scope,
+                            Some(evidence),
+                            Some((&version, &pin.prefixes)),
+                        )
+                        .await
+                })
                 .await?
             else {
                 return Err(invalid());

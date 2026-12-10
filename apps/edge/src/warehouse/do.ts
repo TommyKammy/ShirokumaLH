@@ -354,11 +354,11 @@ export class WarehouseGateDO extends DurableObject<Env> {
     );
   }
 
-  async insertStep(warehouse: string, request: import("../core/types").InsertEngineRequest): Promise<Outcome<string>> {
-    return capture(async () => (await this.open(warehouse)).use(async (size) => {
+  async insertStep(warehouse: string, request: import("../core/types").InsertEngineRequest, execution?: import("../core/types").InsertExecution): Promise<Outcome<string>> {
+    return capture(async () => (await this.open(warehouse)).useInsert(request, execution, async (size, input) => {
       const dev = this.devEngine();
-      if (dev) return dev.insertStep(request);
-      return insertReply(await this.engineFetch(size, "v1/operations/insert", request));
+      if (dev) return dev.insertStep(input);
+      return insertReply(await this.engineFetch(size, "v1/operations/insert", input));
     }));
   }
 

@@ -32,6 +32,16 @@ export type InsertAction =
   | { stage: "fail"; reason: string }
   | { stage: "proof"; proof: string };
 
+export interface InsertExecution {
+  queryId: string;
+  user: string;
+  tag: string;
+  queueSeconds: number;
+  runSeconds: number;
+  queuedMs: number;
+  ranMs: number;
+}
+
 export type InsertEngineRequest =
   | { stage: "inspect"; operation: string; namespace: string; table: string }
   | { stage: "prepare"; operation: string; request: string; pin: InsertPin }

@@ -50,6 +50,8 @@ import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/w
 import type {
   Capability,
   InstanceGrant,
+  InsertEngineRequest,
+  InsertExecution,
   ResultSet,
   SyncPage,
   WarehouseInfo,
@@ -702,17 +704,52 @@ export class WarehouseGate {
     }
   }
 
+  /** Only inspection and preparation are cancellable. Once claimed, the catalog send and proof must finish. */
+  async useInsert(
+    request: InsertEngineRequest,
+    execution: InsertExecution | undefined,
+    send: (size: string, input: InsertEngineRequest) => Promise<string>,
+  ): Promise<string> {
+    if (!execution || request.stage === "send") return this.use(size => send(size, request));
+    const started = this.now();
+    const deadline = execution.queueSeconds > 0
+      ? started + execution.queueSeconds * this.secondMs - execution.queuedMs : undefined;
+    const run: Run = {id: execution.queryId, user: execution.user, tag: execution.tag, sent: false, abort: new AbortController()};
+    this.runs.add(run);
+    try {
+      return await this.use(async size => {
+        const admitted = this.now();
+        const timeout = execution.runSeconds * this.secondMs - execution.ranMs;
+        if (execution.runSeconds > 0 && timeout <= 0)
+          throw edgeError("STATEMENT_TIMEOUT", "The INSERT reached STATEMENT_TIMEOUT_IN_SECONDS.");
+        run.sent = true;
+        run.size = size;
+        const input = {...request, query_id: run.id, timeout_ms: execution.runSeconds > 0 ? timeout : 0,
+          queue_timeout_ms: deadline === undefined ? 0 : Math.max(1, deadline - admitted)};
+        const result = await send(size, input);
+        if (request.stage === "prepare") return result;
+        return JSON.stringify({...JSON.parse(result), queueUsedMs: admitted - started, runUsedMs: this.now() - admitted});
+      }, { ...(deadline === undefined ? {} : {deadline}), signal: run.abort.signal });
+    } finally {
+      this.runs.delete(run);
+    }
+  }
+
   /**
    * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う。文と同じく、終わるまで枠を
    * 持ち（その間は SUSPEND も自動停止も実体を止めない）、自動起動し、終わった時刻から自動停止を数える。
    */
-  async use<T>(f: (size: string) => Promise<T>): Promise<T> {
+  async use<T>(f: (size: string) => Promise<T>, wait: {deadline?: number; signal?: AbortSignal} = {}): Promise<T> {
     const ticket = ++this.arrivals;
     if (!this.limitKnown) await this.loadLimit();
-    await this.slots.acquire();
+    const timeoutMs = wait.deadline === undefined ? 0 : wait.deadline - this.now();
+    if (wait.deadline !== undefined && timeoutMs <= 0) throw queueTimeout();
+    await this.slots.acquire({timeoutMs, timeoutError: queueTimeout, ...wait});
     let size: string | undefined;
     try {
-      size = await this.ensureStarted(ticket);
+      size = await this.ensureStarted(ticket, wait);
+      if (wait.signal?.aborted) throw wait.signal.reason;
+      if (wait.deadline !== undefined && this.now() >= wait.deadline) throw queueTimeout();
       return await f(size);
     } finally {
       if (size !== undefined) this.leave(size);

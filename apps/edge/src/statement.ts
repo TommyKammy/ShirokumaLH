@@ -125,6 +125,7 @@ export async function runStatement(
         "x-shirokuma-route": "warehouse",
         "x-shirokuma-authz-version": String(r.version),
         "x-shirokuma-operation-id": r.operation,
+        "x-shirokuma-query-id": r.queryId,
       });
       if (r.queryTag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.queryTag));
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });

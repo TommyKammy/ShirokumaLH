@@ -18,6 +18,7 @@ import type {
   InstanceGrant,
   InsertAction,
   InsertEngineRequest,
+  InsertExecution,
   InsertLease,
   InsertPin,
   InsertState,
@@ -44,7 +45,7 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
-  insertStep?(warehouse: string, request: InsertEngineRequest): Promise<string>;
+  insertStep?(warehouse: string, request: InsertEngineRequest, execution?: InsertExecution): Promise<string>;
   reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
   /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
   create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
@@ -208,7 +209,7 @@ export type ExecuteResult =
    * 文で知らせる。ウェアハウスのDOを引く）。
    */
   | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
-  | { kind: "insert"; operation: string; rows: string; version: number; queryTag: string }
+  | { kind: "insert"; operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
@@ -469,12 +470,14 @@ export class AccountService {
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (this.state().call({ op: "classify", sql }).insert_values) {
-      const result = await this.insertValues(session, sql, operationId, undefined, allowed);
+      const queryId = crypto.randomUUID();
+      const queryTag = this.sessionInfo(session).query_tag ?? "";
+      const result = await this.insertValues(session, sql, operationId, undefined, allowed, queryId);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The INSERT requires reconciliation.");
       if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The INSERT committed but its affected row count is unavailable.");
-      return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryTag: this.sessionInfo(session).query_tag ?? "" };
+      return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
@@ -515,18 +518,32 @@ export class AccountService {
     operation: string,
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
     allowed?: Capability[],
+    queryId = crypto.randomUUID(),
   ): Promise<InsertOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
       throw edgeError("INTERNAL_ERROR", "Missing durable INSERT transport.");
     const engine = physical.insertStep.bind(physical);
     const reconcile = physical.reconcileData.bind(physical);
+    let queuedMs = 0;
+    let ranMs = 0;
+    const execution = (): InsertExecution => {
+      const info = this.sessionInfo(session);
+      return { queryId, user: info.user_id ?? "", tag: info.query_tag ?? "",
+        queueSeconds: info.statement_queued_timeout_in_seconds, runSeconds: info.statement_timeout_in_seconds,
+        queuedMs, ranMs };
+    };
     return this.withInsertLease(
       session,
       sql,
       operation,
-      async ({ warehouse, namespace, table }) =>
-        JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table })) as InsertPin,
+      async ({ warehouse, namespace, table }) => {
+        const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table }, execution()));
+        const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
+        queuedMs = queueUsedMs;
+        ranMs = runUsedMs;
+        return pin as InsertPin;
+      },
       async (work) => {
         if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return insertOutcome(work);
         const apply = (action: InsertAction) => {
@@ -548,7 +565,7 @@ export class AccountService {
           let prepared: { body: string | null; rows: string };
           try {
             prepared = JSON.parse(
-              await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }),
+              await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }, execution()),
             );
           } catch (error) {
             // No child exists yet. A failed preparation cannot have sent a commit.
