@@ -31,6 +31,9 @@ use crate::id::{ObjectId, OperationId, Timestamp};
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
 
+/// Status returned for a successful statement without an affected row count.
+pub const STATEMENT_SUCCEEDED: &str = "Statement executed successfully.";
+
 /// 台帳の設定（仕様書 §3.6.7。どれも初版の既定値で、設定で変えられる）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LedgerConfig {

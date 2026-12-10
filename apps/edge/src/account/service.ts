@@ -182,10 +182,12 @@ export type LoginResult =
 
 export type InsertOutcome =
   | { state: "COMMITTED"; rows: string | null }
+  | { state: "COMMITTED"; status: string }
   | { state: "FAILED"; error: CoreError }
   | { state: "UNKNOWN" };
 
-export function insertOutcome({ state, result }: Pick<InsertState, "state" | "result">): InsertOutcome {
+export function insertOutcome({ state, result, statement }: Pick<InsertState, "state" | "result" | "statement">): InsertOutcome {
+  if (state === "COMMITTED" && statement === "TRUNCATE" && result !== null) return {state, status: result};
   if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null };
   if (state === "FAILED") {
     // Preparation failures retain their SQL error. Older journals store plain text,
@@ -196,7 +198,7 @@ export function insertOutcome({ state, result }: Pick<InsertState, "state" | "re
         typeof saved.body.sqlstate === "string" && Number.isInteger(saved.status) && saved.status >= 400 && saved.status <= 599) {
       return { state, error: { ...saved.body, status: saved.status } };
     }
-    const message = result && !/^\d+$/.test(result) ? result : "The INSERT did not commit.";
+    const message = result && result !== "Statement executed successfully." && !/^\d+$/.test(result) ? result : `The ${statement ?? "INSERT"} did not commit.`;
     return { state, error: { code: "COMMIT_CONFLICT", sqlstate: "40001", status: 409, message } };
   }
   if (state === "UNKNOWN") return { state };
@@ -472,10 +474,10 @@ export class AccountService {
     if (this.state().call({ op: "classify", sql }).insert_values) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.insertValues(session, sql, operationId, undefined, allowed, queryId);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The INSERT requires reconciliation.");
-      if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
+      if (!("rows" in result) || result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The INSERT committed but its affected row count is unavailable.");
       return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
@@ -512,7 +514,7 @@ export class AccountService {
   }
 
   /** Internal INSERT driver. The account log is authoritative across edge and engine restarts. */
-  async insertValues(
+  async durableWrite(
     session: string,
     sql: string,
     operation: string,
@@ -547,7 +549,7 @@ export class AccountService {
       async (work) => {
         if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return insertOutcome(work);
         const apply = (action: InsertAction) => {
-          if (allowed !== undefined && (action.stage === "claim" || action.stage === "prepared"))
+          if (allowed !== undefined && (action.stage === "claim" || action.stage === "prepared" || action.stage === "prepared_status"))
             this.checkScope(session, sql, allowed);
           const reply = this.apply({
             type: "insert_step",
@@ -562,7 +564,7 @@ export class AccountService {
         };
         if (work.kind === "prepare_insert") {
           checkpoint?.("leased");
-          let prepared: { body: string | null; rows: string };
+          let prepared: { body: string | null; rows: string } | { body: string | null; status: string };
           try {
             prepared = JSON.parse(
               await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }, execution()),
@@ -574,7 +576,7 @@ export class AccountService {
             return insertOutcome(failed);
           }
           checkpoint?.("files");
-          const saved = apply({ stage: "prepared", ...prepared });
+          const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
           if (saved.state === "COMMITTED") return insertOutcome(saved);
           checkpoint?.("child");

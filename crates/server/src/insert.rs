@@ -30,6 +30,7 @@ pub(super) enum Insert {
         pin: Pin,
     },
     Send {
+        statement: Option<String>,
         operation: String,
         namespace: String,
         table: String,
@@ -106,7 +107,8 @@ pub(super) async fn run(
                 child: 0,
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
-            if !shirokuma_sql::parse(&req.sql).is_ok_and(|a| a.is_insert_values())
+            let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
+            if !(analysis.is_insert_values() || analysis.is_truncate())
                 || req.child_id != 0
                 || req
                     .operation_id
@@ -149,6 +151,12 @@ pub(super) async fn run(
             else {
                 return Err(invalid());
             };
+            if analysis.is_truncate() {
+                if w.rows.is_some() {
+                    return Err(invalid());
+                }
+                return Ok(Json(json!({"body":w.body.map(|b| b.to_json()), "status":shirokuma_core::operation::STATEMENT_SUCCEEDED})).into_response());
+            }
             let rows = w.rows.ok_or_else(invalid)?;
             if w.body.is_none() && rows != 0 {
                 return Err(invalid());
@@ -156,6 +164,7 @@ pub(super) async fn run(
             json!({"body": w.body.map(|b| b.to_json()), "rows": rows.to_string()})
         }
         Insert::Send {
+            statement,
             operation,
             namespace,
             table,
@@ -182,12 +191,23 @@ pub(super) async fn run(
                 evidence.operation.0
             );
             let reqs = body.requirements.as_array().ok_or_else(invalid)?;
+            let summary = &snap["summary"];
+            let valid_change = match statement.as_deref().unwrap_or("INSERT") {
+                "INSERT" => summary[evidence.key()] == "insert" && summary["operation"] == "append",
+                "TRUNCATE" => {
+                    summary[evidence.key()] == "truncate"
+                        && matches!(summary["operation"].as_str(), Some("delete" | "append"))
+                        && summary["added-data-files"] == "0"
+                        && summary["added-records"] == "0"
+                        && summary["added-files-size"] == "0"
+                }
+                _ => false,
+            };
             if metadata.uuid().to_string() != table_uuid
                 || snap["manifest-list"] != manifest
                 || set.as_object().is_none_or(|object| object.len() != 4)
                 || add["action"] != "add-snapshot"
-                || snap["summary"][evidence.key()] != "insert"
-                || snap["summary"]["operation"] != "append"
+                || !valid_change
                 || set["action"] != "set-snapshot-ref"
                 || set["ref-name"] != "main"
                 || set["type"] != "branch"

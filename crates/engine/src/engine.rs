@@ -1704,7 +1704,9 @@ impl PreparedWrite {
                     DataType::Utf8,
                     false,
                 )])),
-                Arc::new(StringArray::from(vec!["Statement executed successfully."])),
+                Arc::new(StringArray::from(vec![
+                    shirokuma_core::operation::STATEMENT_SUCCEEDED,
+                ])),
             ),
         };
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])
