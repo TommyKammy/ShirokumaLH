@@ -22,6 +22,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
         if (point === probe.stop) throw new Error(`stopped after ${point}`);
       },
     )
+    .then((result) => result.state === "COMMITTED" ? `COMMITTED:${result.rows}` : result.state)
     .catch((error: unknown) => {
       if (probe.stop && error instanceof Error && error.message === `stopped after ${probe.stop}`) return "STOPPED";
       throw error;

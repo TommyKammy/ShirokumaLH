@@ -1,5 +1,6 @@
 // 制御プレーンの文の操作ID と SHOW OPERATIONS（段階1Aの1A-01、仕様書 §3.6.1・§3.6.7）。
 import { describe, expect, it } from "vitest";
+import { insertOutcome } from "../src/account/service";
 import { uuid7 } from "../src/core/wasm";
 import { Harness, standardSetup } from "./harness";
 
@@ -80,4 +81,14 @@ it("serializes retries through preparation and resumes the durable lease after r
   await run(operation);
   expect(inspections).toBe(1);
   expect(epochs).toEqual([1, 2, 3]);
+});
+
+it("retains exact INSERT counts and distinguishes missing counts, failure and unknown", () => {
+  const outcome = (state: string, result: string | null) => insertOutcome({ state, result });
+  expect(outcome("COMMITTED", "9007199254740993")).toEqual({ state: "COMMITTED", rows: "9007199254740993" });
+  expect(outcome("COMMITTED", null)).toEqual({ state: "COMMITTED", rows: null });
+  expect(outcome("UNKNOWN", "2")).toEqual({ state: "UNKNOWN" });
+  const body = { code: "INVALID_PARAMETER_VALUE", sqlstate: "22023", message: "bad value" };
+  expect(outcome("FAILED", JSON.stringify({ status: 400, body }))).toEqual({ state: "FAILED", error: { status: 400, ...body } });
+  expect(outcome("FAILED", "2")).toMatchObject({ state: "FAILED", error: { code: "COMMIT_CONFLICT" } });
 });

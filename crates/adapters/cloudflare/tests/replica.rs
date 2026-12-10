@@ -1448,7 +1448,7 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     );
     p.account = replay(&p.log);
     let head = p.log.len();
-    assert_eq!(p.apply(step(2, proof)).unwrap()["state"], "COMMITTED");
+    assert_eq!(p.apply(step(2, proof)).unwrap()["result"], "1");
     assert_eq!(head, p.log.len());
 
     // A successful zero-row preparation closes the operation without allocating a child.
@@ -1484,5 +1484,6 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     let settled = p.apply(admit_empty(None)).unwrap();
     assert_eq!(settled["state"], "COMMITTED");
     assert_eq!(settled["children"], 0);
+    assert_eq!(settled["result"], "0");
     assert_eq!(p.log.len(), head);
 }

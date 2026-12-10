@@ -8,11 +8,12 @@
 //   （publish。認可と期待する版を確かめ直す）に分ける。作成を待つ間に別の要求が進んでよい。
 // - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
 import type { ExternalId } from "../auth/auth";
-import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128, uuid7 } from "../core/wasm";
+import { CoreFailure, CoreTrap, CoreWasm, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
 import type {
   ApplyReply,
   Capability,
   ColumnChangeResult,
+  CoreError,
   Entry,
   InstanceGrant,
   InsertAction,
@@ -177,6 +178,29 @@ export type LoginResult =
   | { kind: "session"; session: SessionInfo }
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string };
+
+export type InsertOutcome =
+  | { state: "COMMITTED"; rows: string | null }
+  | { state: "FAILED"; error: CoreError }
+  | { state: "UNKNOWN" };
+
+export function insertOutcome({ state, result }: Pick<InsertState, "state" | "result">): InsertOutcome {
+  if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null };
+  if (state === "FAILED") {
+    // Preparation failures retain their SQL error. Older journals store plain text,
+    // or the prepared row count when the catalog proves the child did not commit.
+    let saved;
+    try { saved = JSON.parse(result ?? "null"); } catch { /* legacy reason */ }
+    if (saved?.body && typeof saved.body.code === "string" && typeof saved.body.message === "string" &&
+        typeof saved.body.sqlstate === "string" && Number.isInteger(saved.status) && saved.status >= 400 && saved.status <= 599) {
+      return { state, error: { ...saved.body, status: saved.status } };
+    }
+    const message = result && !/^\d+$/.test(result) ? result : "The INSERT did not commit.";
+    return { state, error: { code: "COMMIT_CONFLICT", sqlstate: "40001", status: 409, message } };
+  }
+  if (state === "UNKNOWN") return { state };
+  throw edgeError("INTERNAL_ERROR", `Unexpected INSERT outcome: ${state}`);
+}
 
 export type ExecuteResult =
   /**
@@ -478,7 +502,7 @@ export class AccountService {
     sql: string,
     operation: string,
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
-  ): Promise<string> {
+  ): Promise<InsertOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
       throw edgeError("INTERNAL_ERROR", "Missing durable INSERT transport.");
@@ -491,7 +515,7 @@ export class AccountService {
       async ({ warehouse, namespace, table }) =>
         JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table })) as InsertPin,
       async (work) => {
-        if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return work.state;
+        if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return insertOutcome(work);
         const apply = (action: InsertAction) => {
           const reply = this.apply({
             type: "insert_step",
@@ -513,18 +537,18 @@ export class AccountService {
             );
           } catch (error) {
             // No child exists yet. A failed preparation cannot have sent a commit.
-            const failed = apply({ stage: "fail", reason: String(error) });
+            const failed = apply({ stage: "fail", reason: JSON.stringify(errorBody(error)) });
             if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing preparation outcome.");
-            return failed.state;
+            return insertOutcome(failed);
           }
           checkpoint?.("files");
           const saved = apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
-          if (saved.state === "COMMITTED") return saved.state;
+          if (saved.state === "COMMITTED") return insertOutcome(saved);
           checkpoint?.("child");
         }
         const dispatch = apply({ stage: "claim" });
-        if (dispatch.kind === "insert_result") return dispatch.state;
+        if (dispatch.kind === "insert_result") return insertOutcome(dispatch);
         if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");
         if (dispatch.send) checkpoint?.("claimed");
         let proof: string;
@@ -538,7 +562,7 @@ export class AccountService {
         if (dispatch.send) checkpoint?.("sent");
         const result = apply({ stage: "proof", proof });
         if (result.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT outcome.");
-        return result.state;
+        return insertOutcome(result);
       },
       () => checkpoint?.("admitted"),
     );
