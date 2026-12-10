@@ -27,6 +27,14 @@ fn conflict() -> Error {
 }
 
 impl Account {
+    fn insert_result(&self, id: OperationId, changed: bool) -> Result<Applied> {
+        let op = self.ledger.operation(id).ok_or_else(conflict)?;
+        Ok(Applied {
+            changed,
+            reply: json!({"kind":"insert_result","state":op.state.name(),"result":op.result}),
+        })
+    }
+
     pub(super) fn admit_insert(
         &mut self,
         session: &str,
@@ -44,7 +52,7 @@ impl Account {
             }
             return Ok(Applied {
                 changed: false,
-                reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"children":op.children.len()}),
+                reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"children":op.children.len(),"result":op.result}),
             });
         }
         if !parse(sql)?.is_insert_values() {
@@ -123,7 +131,7 @@ impl Account {
         self.ledger = ledger;
         Ok(Applied {
             changed: true,
-            reply: json!({"kind":"insert_state","epoch":epoch,"state":"RUNNING","children":0}),
+            reply: json!({"kind":"insert_state","epoch":epoch,"state":"RUNNING","children":0,"result":null}),
         })
     }
 
@@ -194,12 +202,8 @@ impl Account {
         if principal_key(self.session(session)?.user) != op.principal || epoch != op.epoch {
             return Err(conflict());
         }
-        let state = |changed: bool, state: &str| Applied {
-            changed,
-            reply: json!({"kind":"insert_result","state":state}),
-        };
         if op.state.is_decided() {
-            return Ok(state(false, op.state.name()));
+            return self.insert_result(id, false);
         }
         let check_binding = || -> Result<()> {
             if self.bind(session, &saved.sql, operation, None)?["request"] != saved.request
@@ -222,7 +226,7 @@ impl Account {
                     self.ledger
                         .finish_without_changes(id, epoch, Some(rows.clone()), now)?;
                     self.ledger.release_lease(id, now)?;
-                    return Ok(state(true, "COMMITTED"));
+                    return self.insert_result(id, true);
                 };
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
@@ -250,7 +254,7 @@ impl Account {
                     None,
                     now,
                 )?;
-                Ok(state(true, "RUNNING"))
+                self.insert_result(id, true)
             }
             InsertAction::Claim => {
                 if let Some(intent) = self.data_intents.get(&id) {
@@ -293,14 +297,14 @@ impl Account {
                 })
             }
             InsertAction::Proof { proof } => {
-                let result = self.record_data_proof(id, proof, ms)?;
-                Ok(state(true, result.name()))
+                self.record_data_proof(id, proof, ms)?;
+                self.insert_result(id, true)
             }
             InsertAction::Fail { reason } => {
                 self.ledger
                     .fail_before_send(id, epoch, Some(reason.clone()), now)?;
                 self.ledger.release_lease(id, now)?;
-                Ok(state(true, "FAILED"))
+                self.insert_result(id, true)
             }
         }
     }

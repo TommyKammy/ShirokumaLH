@@ -85,7 +85,8 @@ for (const [target, port] of [
     const expected = point === "claimed" || point === "version" ? "FAILED" : "COMMITTED";
     const inserted = expected === "COMMITTED" && point !== "empty";
     const results = await Promise.all([probe({ operation, table }), probe({ operation, table })]);
-    assert.deepEqual(results, [expected, expected], point);
+    const result = expected === "COMMITTED" ? `COMMITTED:${inserted ? inserts.length : 0}` : expected;
+    assert.deepEqual(results, [result, result], point);
     assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], expected);
     assert.deepEqual(
       await sql(`SELECT id FROM ${path} ORDER BY id`),
