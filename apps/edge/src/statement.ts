@@ -4,11 +4,12 @@
 // DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
+import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
 import { type CoreWasm, edgeError } from "./core/wasm";
-import { type Outcome, decodeHeaderName, rowsResponse, unwrap } from "./wire";
+import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
 
 /** Account DOに読むだけの問い合わせをするときに待つ時間（ウェアハウスのDOの照合と同じ）。 */
 export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
@@ -109,14 +110,26 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values } = d.core.call({ op: "classify", sql });
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query);
   }
-  if (route === "control") {
+  if (route === "control" || (insert_values && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
+    if (r.kind === "insert") {
+      const table = tableFromArrays({ "number of rows inserted": BigInt64Array.of(BigInt(r.rows)) });
+      const headers = new Headers({
+        "content-type": ARROW_STREAM,
+        "x-shirokuma-route": "warehouse",
+        "x-shirokuma-authz-version": String(r.version),
+        "x-shirokuma-operation-id": r.operation,
+        "x-shirokuma-query-id": r.queryId,
+      });
+      if (r.queryTag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.queryTag));
+      return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
+    }
     if (r.kind === "rows") {
       return rowsResponse("control", r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
     }

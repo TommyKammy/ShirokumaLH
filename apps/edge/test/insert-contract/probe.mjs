@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 const [phase, dir, workers, native] = process.argv.slice(2);
-const points = ["admitted", "leased", "files", "child", "claimed", "sent", "version", "empty"];
+const points = ["admitted", "leased", "files", "child", "claimed", "sent", "version", "empty", "reply"];
 function operationId() {
   const b = randomBytes(16);
   b.writeUIntBE(Date.now(), 0, 6);
@@ -32,10 +32,11 @@ for (const [target, port] of [
     );
   }
   const { token } = await post("/v1/sessions", { user: "ADMIN" });
-  const sql = (sql) => post("/v1/sql", { sql }, { authorization: `Bearer ${token}` });
+  const sql = (sql, operation_id) => post("/v1/sql", { sql, operation_id }, { authorization: `Bearer ${token}` });
   const probe = (input) => post("/__insert_contract", input, { "x-contract-key": process.env.INSERT_CONTRACT_KEY });
   const file = `${dir}/insert-${target}.json`;
   if (phase === "stop") await sql("CREATE WAREHOUSE INSERT_CONTRACT INITIALLY_SUSPENDED = TRUE");
+  await sql("USE ROLE ACCOUNTADMIN");
   await sql("USE WAREHOUSE INSERT_CONTRACT");
   if (phase === "stop") {
     await sql("CREATE DATABASE INSERT_CONTRACT_DB");
@@ -68,26 +69,55 @@ for (const [target, port] of [
     phase === "stop"
       ? points.flatMap((point, i) => ["C_", "RID_"].map(prefix => ({ point, operation: operationId(), table: prefix + point.toUpperCase(), seed: i % 2 })))
       : JSON.parse(readFileSync(file));
+  let other;
+  if (phase !== "stop") {
+    await post("/v1/dev/users", { name: "INSERT_REPLAY_OTHER" }, { authorization: `Bearer ${token}` });
+    other = (await post("/v1/sessions", { user: "INSERT_REPLAY_OTHER" })).token;
+  }
   const quarantine = async () => (await sql("SHOW LIMITS")).rows.find((row) => row[0] === "quarantined_storage")[2];
   for (const { point, operation, table, seed } of cases) {
     const path = "INSERT_CONTRACT_DB.S." + table;
     const inserts = table.startsWith("RID_") ? [[42],[42]] : [[42]];
+    const statement = `INSERT INTO ${path} (id) VALUES ${inserts.map(() => "(42)").join(", ")}${point === "empty" ? " LIMIT 0" : ""}`;
     if (phase === "stop") {
       await sql(`CREATE TABLE ${path} (id BIGINT)`);
       if (seed) await sql(`INSERT INTO ${path} (id) VALUES (7)`);
-      assert.equal(await probe({ operation, table, stop: ["empty","version"].includes(point) ? "leased" : point }), "STOPPED", point);
+      if (point === "reply") {
+        // Two fresh public requests race. One client discards the response body.
+        const discarded = fetch(base + "/v1/sql", { method: "POST", headers: {
+          authorization: `Bearer ${token}`, origin: base, "content-type": "application/json",
+        }, body: JSON.stringify({ sql: statement, operation_id: operation }) }).then(async response => {
+          assert.equal(response.status, 200);
+          await response.body.cancel();
+        });
+        const [observed] = await Promise.all([sql(statement, operation), discarded]);
+        assert.deepEqual(observed, [[inserts.length]]);
+      } else assert.equal(await probe({ operation, table, stop: ["empty","version"].includes(point) ? "leased" : point }), "STOPPED", point);
       const rows = await sql(`SELECT id FROM ${path} ORDER BY id`);
-      assert.deepEqual(rows, [...(seed ? [[7]] : []), ...(point === "sent" ? inserts : [])], point);
+      assert.deepEqual(rows, [...(seed ? [[7]] : []), ...(["reply","sent"].includes(point) ? inserts : [])], point);
       if (point === "version") await sql(`INSERT INTO ${path} (id) VALUES (99)`);
       continue;
     }
     const before = await quarantine();
     const expected = point === "claimed" || point === "version" ? "FAILED" : "COMMITTED";
     const inserted = expected === "COMMITTED" && point !== "empty";
-    const results = await Promise.all([probe({ operation, table }), probe({ operation, table })]);
-    const result = expected === "COMMITTED" ? `COMMITTED:${inserted ? inserts.length : 0}` : expected;
-    assert.deepEqual(results, [result, result], point);
-    assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], expected);
+    if (expected === "COMMITTED") {
+      const count = inserted ? inserts.length : 0;
+      assert.deepEqual(await Promise.all([sql(statement, operation), sql(statement, operation.toUpperCase())]), [[[count]], [[count]]], point);
+    } else {
+      const failures = await Promise.allSettled([sql(statement, operation), sql(statement, operation.toUpperCase())]);
+      assert.equal(failures[0].status, "rejected");
+      assert.equal(failures[1].status, "rejected");
+      assert.equal(failures[0].reason.message, failures[1].reason.message);
+    }
+    if (point === "reply") {
+      await assert.rejects(sql(statement + " LIMIT 0", operation), /OPERATION_ID_CONFLICT/);
+      await assert.rejects(post("/v1/sql", { sql: statement, operation_id: operation },
+        { authorization: `Bearer ${other}` }), /OPERATION_ID_CONFLICT/);
+    }
+    const operations = (await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows;
+    assert.equal(operations.length, 1);
+    assert.equal(operations[0][2], expected);
     assert.deepEqual(
       await sql(`SELECT id FROM ${path} ORDER BY id`),
       [...(seed ? [[7]] : []), ...(inserted ? inserts : []), ...(point === "version" ? [[99]] : [])],

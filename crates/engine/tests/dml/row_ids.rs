@@ -158,7 +158,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
         let inserted = if phase == "stop" {
-            case.point == "sent"
+            matches!(case.point.as_str(), "sent" | "reply")
         } else {
             !matches!(case.point.as_str(), "claimed" | "empty" | "version")
         };
@@ -172,7 +172,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
         if phase == "stop" {
             assert_eq!(
                 prepared.is_some(),
-                matches!(case.point.as_str(), "child" | "claimed" | "sent")
+                matches!(case.point.as_str(), "child" | "claimed" | "sent" | "reply")
             );
             if let Some(ref saved) = prepared {
                 assert_eq!(values(saved, 42), 2);

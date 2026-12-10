@@ -63,7 +63,7 @@ export class AccountDO extends DurableObject<Env> {
       coreModule,
       new SqlLog(ctx.storage.sql),
       {
-        insertStep: async (warehouse, request) => unwrap(await (await this.gate(warehouse)).insertStep(warehouse, request)),
+        insertStep: async (warehouse, request, execution) => unwrap(await (await this.gate(warehouse)).insertStep(warehouse, request, execution)),
         reconcileData: async (warehouse, intent) => unwrap(await (await this.gate(warehouse)).reconcileData(warehouse, intent)),
         create: (warehouse, pending) => this.createPhysical(warehouse, pending),
         alterColumns: (warehouse, pending) => this.alterPhysical(warehouse, pending),

@@ -32,6 +32,16 @@ export type InsertAction =
   | { stage: "fail"; reason: string }
   | { stage: "proof"; proof: string };
 
+export interface InsertExecution {
+  queryId: string;
+  user: string;
+  tag: string;
+  queueSeconds: number;
+  runSeconds: number;
+  queuedMs: number;
+  ranMs: number;
+}
+
 export type InsertEngineRequest =
   | { stage: "inspect"; operation: string; namespace: string; table: string }
   | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
@@ -315,7 +325,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

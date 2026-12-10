@@ -899,7 +899,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       for (const q of script) expect((await as(label(q), q)).status, q).toBe(200);
     };
     const { as: admin, token: adminToken } = await open("ADMIN");
-    const { as: other } = await open("ADMIN");
+    const { as: other, token: otherToken } = await open("ADMIN");
     const wh = `QW_${X}`;
     // 中断しなければ終わらない重い問い合わせ（100行の5つの直積）。
     const values = `(VALUES ${Array.from({ length: 100 }, (_, i) => `(${i})`).join(", ")})`;
@@ -908,9 +908,14 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await ok(admin, ["USE ROLE ACCOUNTADMIN", `CREATE WAREHOUSE ${wh} MAX_CONCURRENCY_LEVEL = 1`, `USE WAREHOUSE ${wh}`]);
     await ok(other, ["USE ROLE ACCOUNTADMIN", `USE WAREHOUSE ${wh}`]);
 
+    const insertTable = `QI_${X}.S.T`;
+    await ok(admin, [`CREATE DATABASE QI_${X}`, `CREATE SCHEMA QI_${X}.S`, `CREATE TABLE ${insertTable} (v BIGINT)`]);
+
     // 時間の上限（契約テストでは1秒を20ミリ秒に縮めてある）。
     await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1"]);
     expect(await admin(heavyLabel, heavy)).toMatchObject({ code: "STATEMENT_TIMEOUT" });
+    expect(await sqlWithOperation(adminToken, "durable INSERT execution timeout",
+      `INSERT INTO ${insertTable} VALUES ((${heavy}))`, uuid7())).toMatchObject({code: "STATEMENT_TIMEOUT"});
     // 中断できなかった場合の安全網（30秒相当）。
     await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1500"]);
 
@@ -919,6 +924,9 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await new Promise((r) => setTimeout(r, 1_000));
     await ok(other, ["ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 1"]);
     expect(await other(label("SELECT 1"), "SELECT 1")).toMatchObject({ code: "QUEUE_TIMEOUT" });
+
+    expect(await sqlWithOperation(otherToken, "durable INSERT queue timeout",
+      `INSERT INTO ${insertTable} VALUES (7)`, uuid7())).toMatchObject({code: "QUEUE_TIMEOUT"});
 
     // ABORT ALL QUERIES は実行中の文を QUERY_CANCELLED にする。
     await ok(other, [`ALTER WAREHOUSE ${wh} ABORT ALL QUERIES`]);
@@ -961,7 +969,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       expect(cancelled.headers.get("x-shirokuma-query-id")).toBe(id);
     }
     await ok(admin, [`DROP USER ${name}`, `DROP ROLE ${role}`]);
-    await ok(admin, [`DROP WAREHOUSE ${wh}`]);
+    expect((await admin("timed out INSERTs leave no rows", `SELECT v FROM ${insertTable}`)).rows).toEqual([]);
+    await ok(admin, [`DROP DATABASE QI_${X}`, `DROP WAREHOUSE ${wh}`]);
   });
 
   afterAll(() => {
