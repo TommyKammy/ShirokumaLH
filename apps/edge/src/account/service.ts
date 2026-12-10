@@ -478,6 +478,7 @@ export class AccountService {
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     const classification = this.state().call({ op: "classify", sql });
+    if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
     if (classification.insert_values || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
@@ -493,7 +494,7 @@ export class AccountService {
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
 
-  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[]): Promise<ExecuteResult> {
+  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], afterSend?: () => void): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.checkScope(session, sql, allowed);
       if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
@@ -503,6 +504,7 @@ export class AccountService {
         if (send) {
           try { await this.physical.create(warehouse, pending); }
           catch { /* The catalog may have committed before the connection failed. */ }
+          afterSend?.();
         }
         let proof: CreateProof | null = null;
         try { proof = await this.physical.findCreated(warehouse, pending); }

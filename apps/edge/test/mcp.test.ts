@@ -1,5 +1,6 @@
 // 段階0の計画08のローカルの受け入れ条件（認証とMCP）。
 import { describe, expect, it } from "vitest";
+import { uuid7 } from "../src/core/wasm";
 import { authIssuer } from "../src/auth/auth";
 import { BASE_URL, Harness, standardSetup } from "./harness";
 import { type Fetch, OAuthClient, dpopKey, mcpClient, signIn, toolJson } from "./oauth";
@@ -34,6 +35,24 @@ async function aliceWithMcp(h: Harness) {
 }
 
 describe("認証とMCP（計画08）", () => {
+  it("run_sql replays the original CREATE TABLE result", async () => {
+    const h = new Harness();
+    const {admin, cookie} = await aliceWithMcp(h);
+    await h.all(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
+    const client = new OAuthClient(fetchOf(h), RESOURCE);
+    const mcp = await mcpClient(fetchOf(h), await client.login(cookie, "openid sql:read sql:admin"));
+    const run = async (args: {sql: string; operation_id?: string}) => toolJson(await mcp.callTool({name:"run_sql", arguments:args}));
+    expect((await run({sql:"USE WAREHOUSE wh"})).isError).toBe(false);
+    const args = {sql:"CREATE TABLE sales.raw.mcp_create (id BIGINT)", operation_id:uuid7()};
+    const count = h.created.length;
+    for (let i = 0; i < 2; i++) {
+      const result = await run(args);
+      expect(result.isError, JSON.stringify(result.body)).toBe(false);
+      expect(result.body.rows).toEqual([["Table MCP_CREATE successfully created."]]);
+    }
+    expect(h.created.length).toBe(count + 1);
+  });
+
   it("トークンのない要求には、保護リソースのメタデータへの案内を返す", async () => {
     const h = new Harness();
     const res = await h.app.request("/mcp", {

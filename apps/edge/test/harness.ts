@@ -455,6 +455,9 @@ export class Harness {
       this.log,
       {
         ...this.options.insert,
+        findCreated: async (_warehouse, pending) => this.created.some(table =>
+          table.operation === pending.operation && table.physical === pending.physical && table.namespace === pending.namespace)
+          ? { table_uuid: pending.operation, schema_id: 0 } : null,
         create: async (warehouse, pending) => {
           this.createdOn.push(warehouse);
           this.created.push(pending);

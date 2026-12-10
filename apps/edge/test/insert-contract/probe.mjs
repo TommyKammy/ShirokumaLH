@@ -1,4 +1,5 @@
 // Run once to stop at each boundary, then run again after both edge processes restart.
+import { checkCreateRecovery } from "./create.mjs";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -132,6 +133,7 @@ for (const [target, port] of [
       `OK: ${target} ${table}: ${expected}, inserted rows=${inserted ? inserts.length : 0}, quarantine ${before} -> ${after}`,
     );
   }
+  await checkCreateRecovery({phase, dir, target, base, token, sql, probe, operationId});
   const truncFile = `${dir}/truncate-${target}.json`;
   const truncations = phase === "stop"
     ? ["admitted", "child", "claimed", "sent", "version", "empty", "reply", "missing"].map(point =>

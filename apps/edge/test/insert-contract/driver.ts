@@ -8,11 +8,23 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
-  if (!truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
+  const create = probe.table === "CREATE_SENT" && probe.stop === "sent";
+  if (!create && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
   const session = crypto.randomUUID();
   account.openSession(session, "ADMIN");
   await account.execute(session, "USE ROLE ACCOUNTADMIN");
   await account.execute(session, "USE WAREHOUSE INSERT_CONTRACT");
+  if (create) {
+    const stop = new Error("stopped after physical creation");
+    try {
+      await account.durableCreate(session, "CREATE TABLE INSERT_CONTRACT_DB.S.CREATE_SENT (id BIGINT)", probe.operation,
+        undefined, () => { throw stop; });
+    } catch (e) {
+      if (e === stop) return "STOPPED";
+      throw e;
+    }
+    throw new Error("missing CREATE send");
+  }
   const values = probe.table.startsWith("RID_") ? "(42), (42)" : "(42)";
   return account
     .durableWrite(
