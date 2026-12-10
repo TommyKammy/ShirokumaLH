@@ -152,6 +152,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
       insertStep: (warehouse, request, execution) => gate(warehouse).useInsert(request, execution, (size, input) => engineFor(warehouse).engine(size).insertStep(input)),
       reconcileData: (warehouse, intent) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).reconcileData(intent)),
+      findCreated: (warehouse, pending) => gate(warehouse).use(size => engineFor(warehouse).engine(size).findCreated(pending)),
       create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(config.rowIdentityOnCreate?.(pending) ? { ...pending, row_identity: true } : pending)),
       alterColumns: (warehouse, pending) =>
         gate(warehouse).use((size) => engineFor(warehouse).engine(size).alterColumns(pending)),

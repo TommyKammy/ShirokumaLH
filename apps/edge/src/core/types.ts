@@ -109,6 +109,8 @@ export type Entry =
       /** 操作IDをクライアントが作った（再送に使う。失敗も記録する）。 */
       client_operation?: boolean;
     }
+  | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
+  | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
@@ -180,6 +182,8 @@ export interface ResultSet {
   rows: (string | number | boolean | null)[][];
 }
 
+export interface CreateProof { table_uuid: string; schema_id: number }
+
 export interface PendingTable {
   row_identity?: boolean;
   operation: string;
@@ -243,6 +247,7 @@ export type ApplyReply =
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
+  | { kind: "durable_create"; pending: PendingTable; warehouse: string; send: boolean }
   | { kind: "create_table"; pending: PendingTable }
   | { kind: "alter_columns"; pending: PendingColumns }
   | { kind: "abandoned"; objects: string[] }

@@ -4,7 +4,7 @@
 // これを使う（ContainerのDOを通らずに、手元のネイティブ版のエンジンにつなぐ。両ターゲットに同じ契約テストを流すため）。
 // エンジンは常に動いているプロセスなので、起動の代わりに生存確認だけをする。サイズは区別しない（すべてのサイズを
 // 同じエンジンで動かす。サイズごとにプロセスを起動するのは node/processes.ts）。
-import type { ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
+import type { CreateProof, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
 import { CoreFailure, edgeError } from "../core/wasm";
 import type { EnginePort } from "../warehouse/gate";
 
@@ -87,6 +87,12 @@ export class HttpEngine implements EnginePort {
     return createdSchemaId(await res.json());
   }
 
+  async findCreated(pending: PendingTable): Promise<CreateProof | null> {
+    return createdProof(await this.fetchImpl(this.url("v1/tables/find-created"), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(createLookup(pending)),
+    }));
+  }
+
   /** 列の変更のIcebergへのコミット（POST /v1/tables/{ns}/{table}/columns）。 */
   async alterColumns(pending: PendingColumns): Promise<ColumnChangeResult> {
     const res = await this.fetchImpl(this.url(columnsPath(pending)), {
@@ -112,6 +118,21 @@ export async function recoveryProof(res: Response): Promise<string> {
 }
 
 /** 作成の応答（固定した版）のschema ID。 */
+export function createLookup(pending: PendingTable) {
+  return { namespace: pending.namespace, table: pending.physical, operation_id: pending.operation };
+}
+
+export async function createdProof(response: Response): Promise<CreateProof | null> {
+  if (!response.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The creation evidence is unavailable.");
+  const proof = await response.json() as CreateProof | null;
+  if (proof === null) return null;
+  if (typeof proof.table_uuid !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(proof.table_uuid) ||
+      !Number.isInteger(proof.schema_id) || proof.schema_id < 0 || proof.schema_id > 2147483647) {
+    throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Invalid creation evidence.");
+  }
+  return proof;
+}
+
 export function createdSchemaId(body: unknown): number | undefined {
   const id = (body as { schema_id?: unknown } | null)?.schema_id;
   return typeof id === "number" ? id : undefined;
