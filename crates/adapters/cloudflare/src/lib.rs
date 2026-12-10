@@ -140,7 +140,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             {
                 return Ok(json!({"route": "control", "cancel_query": id}));
             }
-            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "truncate":a.is_truncate()}))
+            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
         }),
     };
     match result {

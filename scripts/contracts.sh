@@ -75,8 +75,8 @@ pids+=($!)
 wait_for "$oidc_issuer/healthz" "test OIDC issuer"
 
 check_row_ids() {
-  python3 scripts/contracts-row-ids.py "$work" "$1"
   (source deploy/native/env.sh
+   python3 scripts/contracts-row-ids.py "$work" "$1"
    ROW_ID_CONTRACT_DIR="$work" ROW_ID_CONTRACT_PHASE="$1" cargo test -q -p shirokuma-engine --test dml row_id_contract::physical_row_ids_at_recovery_boundaries -- --ignored --exact --nocapture)
 }
 
