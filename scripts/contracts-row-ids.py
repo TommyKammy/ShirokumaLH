@@ -9,6 +9,8 @@ cases = []
 for target in ("Wrangler", "native"):
     fixtures = [f for f in json.loads((root / f"insert-{target}.json").read_text())
                 if f["table"].startswith("RID_")]
+    fixtures.extend({**f, "seed": 0, "point": "truncate_reply"} for f in
+                    json.loads((root / f"truncate-{target}.json").read_text()) if f["point"] == "reply")
     assert fixtures, target
     paths = ([root / "node-data/account.sqlite"] if target == "native"
              else list((root / "wrangler").glob("v3/do/*-AccountDO/*.sqlite")))
@@ -26,7 +28,7 @@ for target in ("Wrangler", "native"):
                 pins = [e["pin"] for e in entries if e["type"] == "admit_insert"]
                 assert len(pins) == 1, fixture
                 bodies = [e["action"]["body"] for e in entries if e["type"] == "insert_step"
-                          and e["action"]["stage"] == "prepared"]
+                          and e["action"]["stage"] in ("prepared", "prepared_status")]
                 assert len(bodies) <= 1, fixture
                 cases.append({**fixture, "target": target, "pin": pins[0],
                               "body": bodies[0] if bodies else None})

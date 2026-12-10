@@ -180,14 +180,17 @@ export type LoginResult =
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string };
 
-export type InsertOutcome =
+export type WriteOutcome =
   | { state: "COMMITTED"; rows: string | null }
-  | { state: "COMMITTED"; status: string }
+  | { state: "COMMITTED"; status: string; missing: boolean }
   | { state: "FAILED"; error: CoreError }
   | { state: "UNKNOWN" };
 
-export function insertOutcome({ state, result, statement }: Pick<InsertState, "state" | "result" | "statement">): InsertOutcome {
-  if (state === "COMMITTED" && statement === "TRUNCATE" && result !== null) return {state, status: result};
+export function writeOutcome({ state, result, statement, missing }: Pick<InsertState, "state" | "result" | "statement" | "missing">): WriteOutcome {
+  if (state === "COMMITTED" && statement === "TRUNCATE") {
+    if (result === null) throw edgeError("INTERNAL_ERROR", "The committed TRUNCATE status is unavailable.");
+    return { state, status: result, missing: missing === true };
+  }
   if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null };
   if (state === "FAILED") {
     // Preparation failures retain their SQL error. Older journals store plain text,
@@ -211,6 +214,7 @@ export type ExecuteResult =
    * 文で知らせる。ウェアハウスのDOを引く）。
    */
   | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
+  | { kind: "truncate"; operation: string; status: string; missing: boolean; version: number; queryTag: string; queryId: string }
   | { kind: "insert"; operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
 
@@ -471,13 +475,16 @@ export class AccountService {
    */
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
-    if (this.state().call({ op: "classify", sql }).insert_values) {
+    const classification = this.state().call({ op: "classify", sql });
+    if (classification.insert_values || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
-      if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The INSERT requires reconciliation.");
-      if (!("rows" in result) || result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
+      if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
+      if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
+        missing: result.missing, version: this.version(), queryId, queryTag };
+      if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The INSERT committed but its affected row count is unavailable.");
       return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
@@ -521,7 +528,7 @@ export class AccountService {
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
     allowed?: Capability[],
     queryId = crypto.randomUUID(),
-  ): Promise<InsertOutcome> {
+  ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
       throw edgeError("INTERNAL_ERROR", "Missing durable INSERT transport.");
@@ -547,7 +554,7 @@ export class AccountService {
         return pin as InsertPin;
       },
       async (work) => {
-        if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return insertOutcome(work);
+        if (work.kind === "insert_state" && (work.state === "FAILED" || work.state === "COMMITTED")) return writeOutcome(work);
         const apply = (action: InsertAction) => {
           if (allowed !== undefined && (action.stage === "claim" || action.stage === "prepared" || action.stage === "prepared_status"))
             this.checkScope(session, sql, allowed);
@@ -573,16 +580,16 @@ export class AccountService {
             // No child exists yet. A failed preparation cannot have sent a commit.
             const failed = apply({ stage: "fail", reason: JSON.stringify(errorBody(error)) });
             if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing preparation outcome.");
-            return insertOutcome(failed);
+            return writeOutcome(failed);
           }
           checkpoint?.("files");
           const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
-          if (saved.state === "COMMITTED") return insertOutcome(saved);
+          if (saved.state === "COMMITTED") return writeOutcome(saved);
           checkpoint?.("child");
         }
         const dispatch = apply({ stage: "claim" });
-        if (dispatch.kind === "insert_result") return insertOutcome(dispatch);
+        if (dispatch.kind === "insert_result") return writeOutcome(dispatch);
         if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");
         if (dispatch.send) checkpoint?.("claimed");
         let proof: string;
@@ -596,7 +603,7 @@ export class AccountService {
         if (dispatch.send) checkpoint?.("sent");
         const result = apply({ stage: "proof", proof });
         if (result.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT outcome.");
-        return insertOutcome(result);
+        return writeOutcome(result);
       },
       () => checkpoint?.("admitted"),
       allowed,

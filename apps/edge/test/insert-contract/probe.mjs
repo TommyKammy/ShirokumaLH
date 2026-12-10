@@ -28,7 +28,10 @@ for (const [target, port] of [
     if (response.headers.get("content-type")?.includes("application/json")) return response.json();
     const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
     return Array.from({ length: table.numRows }, (_, row) =>
-      table.schema.fields.map((_, col) => Number(table.getChildAt(col).get(row))),
+      table.schema.fields.map((_, col) => {
+        const value = table.getChildAt(col).get(row);
+        return typeof value === "bigint" ? Number(value) : value;
+      }),
     );
   }
   const { token } = await post("/v1/sessions", { user: "ADMIN" });
@@ -131,25 +134,90 @@ for (const [target, port] of [
   }
   const truncFile = `${dir}/truncate-${target}.json`;
   const truncations = phase === "stop"
-    ? ["admitted", "child", "claimed", "sent", "version", "empty"].map(point =>
+    ? ["admitted", "child", "claimed", "sent", "version", "empty", "reply", "missing"].map(point =>
         ({point, operation: operationId(), table: `RID_TRUNC_${point.toUpperCase()}`}))
     : JSON.parse(readFileSync(truncFile));
   for (const {point, operation, table} of truncations) {
     const path = `INSERT_CONTRACT_DB.S.${table}`;
+    const statement = `TRUNCATE TABLE ${point === "missing" ? "IF EXISTS " : ""}${path}`;
     if (phase === "stop") {
+      if (point === "missing") {
+        const first = await sql(statement, operation);
+        assert.deepEqual(first.rows, [[`${table} does not exist, statement succeeded.`]]);
+      }
       await sql(`CREATE TABLE ${path} (id BIGINT)`);
+      if (point === "missing") {
+        await sql(`INSERT INTO ${path} VALUES (2)`);
+        continue;
+      }
       if (point !== "empty") await sql(`INSERT INTO ${path} VALUES (1)`);
-      const stop = ["empty","version"].includes(point) ? "admitted" : point;
-      assert.equal(await probe({operation, table, stop}), "STOPPED");
-      if (point === "version") await sql(`INSERT INTO ${path} VALUES (2)`);
+      if (point === "reply") {
+        const response = await fetch(base + "/v1/sql", {
+          method: "POST", headers: { authorization: `Bearer ${token}`, origin: base, "content-type": "application/json" },
+          body: JSON.stringify({sql: statement, operation_id: operation}),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        await response.body.cancel();
+        await sql(`INSERT INTO ${path} VALUES (2)`);
+      } else {
+        const stop = ["empty","version"].includes(point) ? "admitted" : point;
+        assert.equal(await probe({operation, table, stop}), "STOPPED");
+        if (point === "version") await sql(`INSERT INTO ${path} VALUES (2)`);
+      }
     } else {
       const failed = point === "claimed" || point === "version";
-      const result = failed ? "FAILED" : "COMMITTED:Statement executed successfully.";
-      assert.deepEqual(await Promise.all([probe({operation, table}), probe({operation, table})]), [result, result]);
-      assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], failed ? "FAILED" : "COMMITTED");
-      assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), point === "version" ? [[1],[2]] : failed ? [[1]] : []);
-      console.log(`OK: ${target} TRUNCATE ${point}: ${result}`);
+      const retry = id => sql(statement, id);
+      if (failed) {
+        const expected = point === "version" ? /CATALOG_VERSION_CHANGED/ : /COMMIT_CONFLICT/;
+        await Promise.all([assert.rejects(retry(operation), expected), assert.rejects(retry(operation), expected)]);
+      } else {
+        const expected = point === "missing" ? [[`${table} does not exist, statement succeeded.`]] : [["Statement executed successfully."]];
+        const results = await Promise.all([retry(operation), retry(operation.toUpperCase())]);
+        for (const response of results) assert.deepEqual(point === "missing" ? response.rows : response, expected);
+      }
+      if (point === "reply") {
+        await assert.rejects(sql(statement + " ", operation), /OPERATION_ID_CONFLICT/);
+        await assert.rejects(post("/v1/sql", {sql: statement, operation_id: operation},
+          {authorization: `Bearer ${other}`}), /OPERATION_ID_CONFLICT/);
+      }
+      const ledger = (await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows;
+      assert.equal(ledger.length, 1);
+      assert.deepEqual(ledger[0].slice(1,3), ["TRUNCATE", failed ? "FAILED" : "COMMITTED"]);
+      assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`),
+        point === "version" ? [[1],[2]] : failed ? [[1]] : ["reply","missing"].includes(point) ? [[2]] : []);
+      console.log(`OK: ${target} public TRUNCATE ${point}: ${ledger[0][2]}`);
     }
+  }
+  if (phase === "resume") {
+    const path = "INSERT_CONTRACT_DB.S.RID_TRUNC_REPLY";
+    const checkPin = async () => {
+      const r = await fetch(base + "/v1/sql", {method: "POST", headers: {
+        authorization: `Bearer ${token}`, origin: base, "content-type": "application/json",
+      }, body: JSON.stringify({sql: `SELECT id FROM ${path}`})});
+      assert.equal(r.status, 200);
+      const pin = r.headers.get("x-shirokuma-pinned");
+      assert.ok(pin && pin !== "[]");
+      await r.arrayBuffer();
+      return pin;
+    };
+    const before = await checkPin();
+    await sql("CREATE ROLE TRUNCATE_READER");
+    for (const object of ["WAREHOUSE INSERT_CONTRACT","DATABASE INSERT_CONTRACT_DB","SCHEMA INSERT_CONTRACT_DB.S"])
+      await sql(`GRANT USAGE ON ${object} TO ROLE TRUNCATE_READER`);
+    await sql(`GRANT SELECT ON TABLE ${path} TO ROLE TRUNCATE_READER`);
+    await sql("GRANT ROLE TRUNCATE_READER TO USER INSERT_REPLAY_OTHER");
+    const limited = (statement, operation_id) => post("/v1/sql", {sql: statement, operation_id}, {authorization: `Bearer ${other}`});
+    await limited("USE ROLE TRUNCATE_READER");
+    await limited("USE WAREHOUSE INSERT_CONTRACT");
+    await assert.rejects(limited(`TRUNCATE TABLE ${path}`, operationId()), /INSUFFICIENT_PRIVILEGES/);
+    await sql("CREATE ROW ACCESS POLICY INSERT_CONTRACT_DB.S.TRUNC_POLICY AS (v BIGINT) RETURNS BOOLEAN -> TRUE");
+    await sql(`ALTER TABLE ${path} ADD ROW ACCESS POLICY INSERT_CONTRACT_DB.S.TRUNC_POLICY ON (id)`);
+    const policyId = operationId();
+    await assert.rejects(sql(`TRUNCATE TABLE ${path}`, policyId), /FEATURE_NOT_SUPPORTED/);
+    await assert.rejects(sql(`TRUNCATE TABLE ${path}`, policyId), /FEATURE_NOT_SUPPORTED/);
+    assert.deepEqual(await sql(`SELECT id FROM ${path}`), [[2]]);
+    assert.equal(await checkPin(), before);
+    console.log(`OK: ${target} TRUNCATE privilege and row access policy preserve rows and snapshot`);
   }
   if (phase === "stop") writeFileSync(truncFile, JSON.stringify(truncations));
   if (phase === "stop") writeFileSync(file, JSON.stringify(cases));

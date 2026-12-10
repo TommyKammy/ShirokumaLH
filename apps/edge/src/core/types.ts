@@ -22,7 +22,7 @@ export interface InsertPin {
   prefixes: string[];
 }
 
-export type InsertState = { kind: "insert_state"; epoch: number; state: string; statement?: string; children: number; result: string | null };
+export type InsertState = { kind: "insert_state"; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
 export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
 export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
 
@@ -220,7 +220,7 @@ export interface ColumnChangeResult {
 export type ApplyReply =
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
-  | { kind: "insert_result"; state: string; statement?: string; result: string | null }
+  | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {
@@ -326,7 +326,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; truncate?: boolean; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
