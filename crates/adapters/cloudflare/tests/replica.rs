@@ -1899,3 +1899,28 @@ fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
     );
     assert!(p.sql("analyst", "DESCRIBE TABLE sales.raw.dest").is_err());
 }
+
+#[test]
+fn ctas_source_select_must_be_authorized_by_the_primary_role() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "CREATE ROLE side_reader;
+        GRANT ROLE side_reader TO USER alice;
+        REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst;
+        GRANT SELECT ON TABLE sales.raw.orders TO ROLE side_reader;
+        GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    p.all("analyst", "USE SECONDARY ROLES ALL");
+    bind(&p.account, "analyst", "SELECT region FROM orders").unwrap();
+    let seed = p.next();
+    let result = p.apply(Entry::AdmitCtas {
+        session: "analyst".into(),
+        operation: U128((10 << 80) | (7 << 76) | (2 << 62) | 21),
+        sql: "CREATE TABLE dest AS SELECT region FROM orders".into(),
+        seed,
+        now: 10,
+        input: None,
+    });
+    assert!(result.is_err());
+}

@@ -33,6 +33,28 @@ impl CtasIntent {
 }
 
 impl Account {
+    /// CTAS is object creation: the primary role must authorize the source SELECT.
+    pub(super) fn bind_ctas_select(&self, session: &Session, select: &str) -> Result<Json> {
+        let statement = parse(select)?.statement;
+        let mut primary = session.clone();
+        primary.secondary_roles = shirokuma_core::session::SecondaryRoles::None;
+        let Bound::Request(mut request) =
+            shirokuma_sql::bind::bind(self.catalog()?, &primary, &statement, None)?
+        else {
+            return Err(internal("Expected a CTAS read request"));
+        };
+        if primary != *session {
+            // Policies evaluate in the actual invoker context after checking read privileges.
+            let Bound::Request(invoker) =
+                shirokuma_sql::bind::bind(self.catalog()?, session, &statement, None)?
+            else {
+                return Err(internal("Expected a CTAS invoker binding"));
+            };
+            request = invoker;
+        }
+        Ok(json!(request))
+    }
+
     pub(super) fn admit_ctas(
         &mut self,
         session: &str,
@@ -81,8 +103,7 @@ impl Account {
         let admitted = (|| {
             self.usage.check_write().map_err(limit_error)?;
             let warehouse = self.usable_warehouse(session)?;
-            let bound = self.bind(session, &select, operation, None)?;
-            let request = bound["request"].to_string();
+            let request = self.bind_ctas_select(&original, &select)?.to_string();
             let Some(input) = input else {
                 return Ok(Applied {
                     changed: false,
