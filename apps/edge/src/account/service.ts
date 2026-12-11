@@ -484,6 +484,11 @@ export class AccountService {
       // Serialize with the original writer, including its network round trip.
       return this.withOperation(classification.reconcile_operation, () => this.executeStatement(session, sql, allowed, operationId));
     }
+    if (classification.ctas) {
+      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed);
+      if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
+      return { ...this.rows(session, result.rows), operation: result.operation };
+    }
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
     if (classification.insert_values || classification.truncate) {
@@ -518,14 +523,16 @@ export class AccountService {
     return this.withOperation(operation, () => this.reserveCtas(session, sql, operation));
   }
 
-  /** Internal writer. Only contract fixtures call this until public CTAS routing is enabled. */
+  /** Serialize scope checks and admission with retries and administrator reconciliation. */
   async durableCtas(
     session: string,
     sql: string,
     operation: string,
     checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
+    allowed?: Capability[],
   ) {
     return this.withOperation(operation, async () => {
+      this.checkScope(session, sql, allowed);
       const state = await this.reserveCtas(session, sql, operation);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");

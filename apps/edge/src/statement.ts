@@ -117,13 +117,13 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query, insert_values, truncate } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values, truncate, ctas } = d.core.call({ op: "classify", sql });
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query);
   }
-  if (route === "control" || ((insert_values || truncate) && operationId !== undefined)) {
+  if (ctas || route === "control" || ((insert_values || truncate) && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
     if (r.kind === "insert" || r.kind === "truncate") {
       const headers = new Headers({
@@ -143,7 +143,7 @@ export async function runStatement(
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
     }
     if (r.kind === "rows") {
-      return rowsResponse("control", r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
+      return rowsResponse(route, r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
     return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows);

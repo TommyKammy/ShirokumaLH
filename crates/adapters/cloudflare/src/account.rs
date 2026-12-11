@@ -1536,7 +1536,17 @@ impl Account {
     pub fn analyze(&self, session: &str, sql: &str) -> Result<(Route, Capabilities)> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
-        let analysis = parse(sql)?;
+        let analysis = match parse(sql) {
+            Ok(analysis) => analysis,
+            Err(error) => {
+                let (_, select) = shirokuma_sql::parser::parse_ctas(sql).map_err(|_| error)?;
+                let (_, read) = self.analyze(session, &select)?;
+                return Ok((
+                    Route::Warehouse,
+                    read.union(Capabilities::ADMIN).union(Capabilities::WRITE),
+                ));
+            }
+        };
         let scope = name_scope(catalog, s);
         // 主ロールが取り消された後でも `USE ROLE` で切り替えられるように、ここでは失敗させない
         // （crates/server の制御プレーンと同じ）。

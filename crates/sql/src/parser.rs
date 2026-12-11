@@ -47,7 +47,7 @@ pub fn parse_command(sql: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Parse the internal new-table CTAS form. Public classification stays gated until publication supports recovery.
+/// Parse the new-table CTAS form, excluding replacement and conditional creation.
 pub fn parse_ctas(sql: &str) -> Result<(Name, String)> {
     let mut p = Parser {
         sql,
