@@ -172,7 +172,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
             let sent = phase != "stop"
                 || !matches!(
                     case.point.as_str(),
-                    "CTAS_ZERO" | "CTAS_CREATED" | "CTAS_SWAP_CREATED"
+                    "CTAS_ZERO" | "CTAS_CREATED" | "CTAS_SWAP_CREATED" | "CTAS_IF_CREATED"
                 );
             let expected = if sent && case.point != "CTAS_ZERO" {
                 vec![42, 42]

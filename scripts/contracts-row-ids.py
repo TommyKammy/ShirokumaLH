@@ -107,11 +107,17 @@ def ctas_cases(db, target, root, catalog, phase):
     status, listing = catalog.call("GET", catalog.table(ns, "").rstrip("/"))
     assert status == 200 and not listing.get("next-page-token"), listing
     tables = [(ident["name"], catalog.load(ns, ident["name"])) for ident in listing["identifiers"]]
-    for name, op in (case["cases"] | case["swaps"]).items():
+    noop = case["noop"]
+    entries = operation_entries(db, noop)
+    assert [e["type"] for e in entries] == ["admit_ctas"]
+    assert entries[0]["input"] is None
+    marker = "shirokuma.op." + noop.replace("-", "") + ".0"
+    assert all(marker not in m["properties"] for _, m in tables)
+    for name, op in (case["cases"] | case["swaps"] | case["conditional"]).items():
         key = f"shirokuma.op.{op.replace('-', '')}"
         (table, metadata), = [(t, m) for t, m in tables if m["properties"].get(key + ".0") == "create"]
         snapshots = [snap for snap in metadata.get("snapshots", []) if snap["summary"].get(key + ".1") == "ctas"]
-        expected = phase != "stop" or name not in ("CTAS_ZERO", "CTAS_CREATED", "CTAS_SWAP_CREATED")
+        expected = phase != "stop" or name not in ("CTAS_ZERO", "CTAS_CREATED", "CTAS_SWAP_CREATED", "CTAS_IF_CREATED")
         assert len(snapshots) == int(expected), (name, snapshots)
         entries = operation_entries(db, op)
         assert sum(e["type"] == "admit_ctas" for e in entries) == 1

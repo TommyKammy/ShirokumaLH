@@ -236,27 +236,21 @@ impl Catalog {
         }
     }
 
-    /// Resolve the authorized replacement before planning, including an absent destination.
-    pub fn replacement_table(
+    /// Resolve an authorized existing table before CTAS planning.
+    pub fn table_create_target(
         &self,
         p: &Principal,
         ctx: NameContext,
         name: &ObjectName,
+        mode: CreateMode,
     ) -> Result<Option<(ObjectId, ObjectId, u64)>> {
         let rs = self.role_set(p)?;
         let kind = ObjectKind::Table;
         let parent = self.resolve_parent(kind, ctx, name)?;
         let display = Self::display(name);
         self.check_create_privilege(&rs, kind, parent, &display)?;
-        match self.plan_create(
-            &rs,
-            kind,
-            parent,
-            name.name(),
-            CreateMode::OrReplace,
-            &display,
-        )? {
-            CreatePlan::Replace(old) => {
+        match self.plan_create(&rs, kind, parent, name.name(), mode, &display)? {
+            CreatePlan::Existing(old) | CreatePlan::Replace(old) => {
                 let db = parent
                     .and_then(|schema| self.objects[&schema].parent)
                     .ok_or_else(|| Error::internal("table without database"))?;

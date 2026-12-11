@@ -8,7 +8,8 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);
-  if (swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
+  const conditional = /^CTAS_IF_(EXISTS|CREATED|DATA|RACE|REPLY)$/.test(probe.table);
+  if (conditional || swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
     const session = crypto.randomUUID();
     account.openSession(session, "CTAS_USER");
     await account.execute(session, "USE ROLE CTAS_OWNER");
@@ -17,7 +18,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     const destination = `CTAS_DB.S.${probe.table}`;
     const sql = swap
       ? `CREATE OR REPLACE TABLE ${destination} AS SELECT * FROM ${probe.table === "CTAS_SWAP_SELF" ? destination : "CTAS_DB.S." + source}`
-      : `CREATE TABLE CTAS_DB.S.${probe.table} AS SELECT * FROM CTAS_DB.S.${source}` +
+      : `CREATE TABLE ${conditional ? "IF NOT EXISTS " : ""}${destination} AS SELECT * FROM CTAS_DB.S.${source}` +
       (probe.table === "CTAS_ZERO" ? " WHERE ID < 0" : "");
     const stopped = new Error("Stopped CTAS");
     try {

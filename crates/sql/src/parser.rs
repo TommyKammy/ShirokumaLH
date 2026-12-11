@@ -54,12 +54,9 @@ pub fn parse_ctas(sql: &str) -> Result<(CreateMode, Name, String)> {
         pos: 0,
     };
     p.expect_word("CREATE")?;
-    let mode = if p.or_replace() {
-        CreateMode::OrReplace
-    } else {
-        CreateMode::Create
-    };
+    let replace = p.or_replace();
     p.expect_word("TABLE")?;
+    let mode = p.create_mode(replace)?;
     let name = p.name()?;
     p.expect_word("AS")?;
     let select = p.rest_from(p.pos)?;
