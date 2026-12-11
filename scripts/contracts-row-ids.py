@@ -82,7 +82,9 @@ def check_create_evidence(db, target, root, catalog, phase, fixture):
         for name, original_op in case["originals"].items():
             old, = [e["pin"] for e in operation_entries(db, original_op) if e["type"] == "admit_insert"]
             assert old["table_uuid"] != physical[name][0]
-        assert pin["table_uuid"] == physical["SWAP_REPLY"][0]
+        for name, later_op in case["later"].items():
+            later, = [e["pin"] for e in operation_entries(db, later_op) if e["type"] == "admit_insert"]
+            assert later["table_uuid"] == physical[name][0]
     before = root / f"{fixture}-physical-{target}.json"
     if phase == "stop":
         before.write_text(json.dumps(physical))

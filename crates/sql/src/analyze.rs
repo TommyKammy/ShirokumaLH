@@ -30,16 +30,9 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn is_empty_create(&self) -> bool {
-        use shirokuma_contracts::command::CreateMode;
         matches!(
             &self.statement,
-            Statement::Command(
-                Command::CreateTable { .. }
-                    | Command::CreateTableLike {
-                        mode: CreateMode::Create | CreateMode::IfNotExists,
-                        ..
-                    }
-            )
+            Statement::Command(Command::CreateTable { .. } | Command::CreateTableLike { .. })
         )
     }
 

@@ -17,10 +17,13 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   let role = "ACCOUNTADMIN";
   let warehouse = "INSERT_CONTRACT";
   let createSql: string | undefined;
-  if (replacement) {
+  const likeReplacement = probe.table === "SWAP_LIKE_SENT" || probe.table === "SWAP_LIKE_CHANGED";
+  if (replacement || likeReplacement) {
     user = "REPLACE_WRITER";
     role = "REPLACE_OWNER";
-    createSql = `CREATE OR REPLACE TABLE REPLACE_DB.S.${probe.table} (new_col BIGINT)`;
+    const definition = probe.table === "SWAP_LIKE_SENT" ? "LIKE REPLACE_DB.S.SRC"
+      : probe.table === "SWAP_LIKE_CHANGED" ? "LIKE REPLACE_DB.S.OTHER_SRC" : "(new_col BIGINT)";
+    createSql = `CREATE OR REPLACE TABLE REPLACE_DB.S.${probe.table} ${definition}`;
   } else if (source) {
     user = "LIKE_WRITER";
     role = "LIKE_OWNER";
