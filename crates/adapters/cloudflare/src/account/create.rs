@@ -1,6 +1,5 @@
 //! Ordinary empty CREATE TABLE. The reservation and send claim share a journal entry.
 use super::*;
-use shirokuma_contracts::command::CreateMode;
 use shirokuma_core::operation::{
     ChildSpec, ChildTarget, CommittedVersion, PublishedColumn, PublishedVersion,
 };
@@ -23,9 +22,7 @@ impl Account {
         let statement = parse(sql)?.statement;
         let (cmd, context_parts) = match &statement {
             Statement::Command(cmd @ Command::CreateTable { name, .. }) => (cmd, name.0.len()),
-            Statement::Command(cmd @ Command::CreateTableLike { mode, name, source })
-                if *mode != CreateMode::OrReplace =>
-            {
+            Statement::Command(cmd @ Command::CreateTableLike { name, source, .. }) => {
                 (cmd, name.0.len().min(source.0.len()))
             }
             _ => {
