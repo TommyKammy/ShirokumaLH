@@ -35,7 +35,7 @@ async function aliceWithMcp(h: Harness) {
 }
 
 describe("認証とMCP（計画08）", () => {
-  it.each(["CREATE", "CREATE OR REPLACE"])("checks %s CTAS scopes and replays run_sql", async (verb) => {
+  it.each(["CREATE TABLE", "CREATE OR REPLACE TABLE", "CREATE TABLE IF NOT EXISTS"])("checks %s CTAS scopes and replays run_sql", async (verb) => {
     const operation = uuid7();
     let sends = 0;
     const stages: [string, string, number, number][] = [];
@@ -71,7 +71,7 @@ describe("認証とMCP（計画08）", () => {
     } });
     const { admin, cookie } = await aliceWithMcp(h);
     await h.all(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
-    const args = { sql: `${verb} TABLE sales.raw.copy_orders AS SELECT * FROM sales.raw.orders`, operation_id: operation };
+    const args = { sql: `${verb} sales.raw.copy_orders AS SELECT * FROM sales.raw.orders`, operation_id: operation };
     for (const scopes of ["openid sql:read", "openid sql:read sql:admin", "openid sql:read sql:admin sql:write"]) {
       const client = new OAuthClient(fetchOf(h), RESOURCE);
       const mcp = await mcpClient(fetchOf(h), await client.login(cookie, scopes));
@@ -83,7 +83,7 @@ describe("認証とMCP（計画08）", () => {
         expect(sends).toBe(0);
         continue;
       }
-      if (verb === "CREATE OR REPLACE") {
+      if (verb === "CREATE OR REPLACE TABLE") {
         expect((await run({ sql: "CREATE TABLE sales.raw.copy_orders (old_val BIGINT)" })).isError).toBe(false);
       }
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -91,11 +91,19 @@ describe("認証とMCP（計画08）", () => {
         expect(result.isError, JSON.stringify(result.body)).toBe(false);
         expect(result.body.rows).toEqual([["Table COPY_ORDERS successfully created."]]);
       }
+      if (verb === "CREATE TABLE IF NOT EXISTS") {
+        const noop = { ...args, operation_id: uuid7() };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = await run(noop);
+          expect(result.isError).toBe(false);
+          expect(result.body.rows).toEqual([["COPY_ORDERS already exists, statement succeeded."]]);
+        }
+      }
     }
     expect(sends).toBe(1);
     const id = stages[0]?.[1];
     expect(id).toBeTruthy();
-    expect(stages).toEqual(verb === "CREATE" ? [
+    expect(stages).toEqual(verb !== "CREATE OR REPLACE TABLE" ? [
       ["plan_ctas", id, 0, 0], ["inspect", id, 3, 5], ["prepare_ctas", id, 10, 16],
     ] : [
       ["inspect", id, 0, 0], ["plan_ctas", id, 7, 11], ["inspect", id, 10, 16],

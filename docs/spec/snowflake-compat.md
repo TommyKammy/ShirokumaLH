@@ -95,7 +95,8 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
 - 再送を保証する書き込み（DDL、DML、`COPY INTO`、CLONE、ファイルの取り込み）では、**クライアントが送信の前に操作IDを作り、永続化して保持する**。操作IDはUUIDv7とする。エッジが払い出す方式にはしない（最初の応答が失われると、クライアントが同じIDで再送できないため）。操作IDのない書き込みは、再送を保証しない。
   - **Web**: 送信の前に、未完了の操作IDをブラウザの保存領域に書く。再読み込みや再ログインの後に、本人の未完了の操作の状態を照会する。
   - **CLI**: 呼び出し側が操作IDを指定できるようにし、同じIDで再開するコマンドを用意する。
-  - **CTAS**: `POST /v1/sql` と MCP の `run_sql` で `CREATE [OR REPLACE] TABLE t AS SELECT ...` を受け付ける。トークンには管理・書込と参照クエリに必要な能力が要る。受付時の入力スナップショットと出力列を固定し、物理表の作成（子0）とデータのコミット（子1）を確認してから作成者の主ロールで公開する。結果が空でも子1の証跡を残す。現在の出力型は BIGINT、DOUBLE、NUMBER、VARCHAR、BINARY、BOOLEAN、DATE。IF NOT EXISTS を伴うCTASは対象外。
+  - **CTAS**: `POST /v1/sql` と MCP の `run_sql` で `CREATE [OR REPLACE] TABLE t AS SELECT ...` を受け付ける。トークンには管理・書込と参照クエリに必要な能力が要る。受付時の入力スナップショットと出力列を固定し、物理表の作成（子0）とデータのコミット（子1）を確認してから作成者の主ロールで公開する。結果が空でも子1の証跡を残す。現在の出力型は BIGINT、DOUBLE、NUMBER、VARCHAR、BINARY、BOOLEAN、DATE。
+  - **条件付きCTAS**: `CREATE TABLE IF NOT EXISTS t AS SELECT ...` は同じ権限・スコープを確認する。主ロールから見える同名表があれば物理計画と実行を省略し、変更なしの成功を台帳に記録する。同じ操作IDでの再送は、表が削除されていても初回の結果を返す。見えない表や同名のビューには `OBJECT_ALREADY_EXISTS` を返す。物理作成後、公開時に別の見える表が先に作成されていた場合は、その表を保つ。SQLは既存表による成功を返し、公開しなかった物理表の操作は `ENDED_UNPUBLISHED` で決着する。
   - **置換CTAS**: 既存表には主ロール側の OWNERSHIP も必要。計画前に旧表のID・版とIcebergのUUID・スナップショットを固定する。公開まで旧表を読み取れる。予約中の旧表への新規DMLは `CATALOG_VERSION_CHANGED` で拒否する。旧表の変更、作成者の権限取消し、参照ポリシーの変更で公開できない場合は現在の表を保つ。同じ操作IDの再送と管理者の再照合は、保存した証跡から決着させる。
   - **MCP**: 書き込みのツールの引数に、再利用できる操作IDを持たせる。再接続の後は、同じIDで呼び直すか、状態を照会するツールで確かめる。
 - **元の結果を知るために、新しいSQLを送る必要はない**。操作の状態は、操作IDで照会する（`SHOW OPERATIONS`、§3.6.6）。
@@ -734,7 +735,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 可 |
-| `CREATE [OR REPLACE] TABLE t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT`、置換時は既存表の `OWNERSHIP` | 手書き＋sqlparser | 未確認 |
+| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT`、置換時は既存表の `OWNERSHIP` | 手書き＋sqlparser | 未確認 |
 | `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 可 |
 | `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
 | `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
