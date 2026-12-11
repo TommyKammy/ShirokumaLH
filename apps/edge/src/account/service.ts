@@ -476,8 +476,12 @@ export class AccountService {
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
   async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
-    if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     const classification = this.state().call({ op: "classify", sql });
+    if (classification.reconcile_operation !== undefined) {
+      // Serialize with the original writer, including its network round trip.
+      return this.withOperation(classification.reconcile_operation, () => this.executeStatement(session, sql, allowed, operationId));
+    }
+    if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
     if (classification.insert_values || classification.truncate) {
       const queryId = crypto.randomUUID();
@@ -494,7 +498,7 @@ export class AccountService {
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
 
-  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], afterSend?: () => void): Promise<ExecuteResult> {
+  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.checkScope(session, sql, allowed);
       if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
@@ -502,9 +506,10 @@ export class AccountService {
       if (!("error" in reply) && reply.kind === "durable_create") {
         const { warehouse, pending, send } = reply;
         if (send) {
+          checkpoint?.("claimed");
           try { await this.physical.create(warehouse, pending); }
           catch { /* The catalog may have committed before the connection failed. */ }
-          afterSend?.();
+          checkpoint?.("sent");
         }
         const proof = await this.inspectCreate(warehouse, pending);
         reply = this.apply({ type: "finish_create", session, operation, proof, now: this.clock() });
@@ -702,6 +707,14 @@ export class AccountService {
       }
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
+      case "reconcile_create": {
+        const proof = await this.inspectCreate(reply.warehouse, reply.pending);
+        const recorded = this.apply({ type: "admin_create_proof", session, actor: reply.actor,
+          operation: reply.pending.operation, proof, now: this.clock() });
+        if ("error" in recorded) throw new CoreFailure(recorded.error);
+        if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected CREATE recovery reply.");
+        return this.rows(session, recorded.rows);
+      }
       case "reconcile_data": {
         if (!this.physical.reconcileData) throw edgeError("INTERNAL_ERROR", "Catalog recovery is unavailable.");
         const proof = await this.physical.reconcileData(reply.warehouse, reply.intent);

@@ -164,6 +164,19 @@ impl Account {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        if self.create_sessions.contains_key(&id) {
+            let pending = self
+                .pending
+                .get(&id.0)
+                .ok_or_else(|| internal("missing CREATE reservation"))?;
+            return Ok(Applied {
+                changed: false,
+                reply: json!({
+                    "kind":"reconcile_create", "actor":actor, "pending":pending_json(pending),
+                    "warehouse":self.usable_warehouse(session)?,
+                }),
+            });
+        }
         if let Some(intent) = self.data_intents.get(&id) {
             Ok(Applied {
                 changed: true,

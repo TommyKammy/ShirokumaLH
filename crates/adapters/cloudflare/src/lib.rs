@@ -127,6 +127,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::Limits => Ok(account.limits()),
         Request::Classify { sql } => shirokuma_sql::parse(&sql).and_then(|a| {
             use shirokuma_sql::lexer::{Kind, tokenize};
+            if let shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::ReconcileOperation { id }) = &a.statement {
+                return Ok(json!({"route":a.route,"reconcile_operation":id}));
+            }
             let mut tokens = tokenize(&sql)?;
             if tokens.last().is_some_and(|t| t.is_symbol(";")) {
                 tokens.pop();
