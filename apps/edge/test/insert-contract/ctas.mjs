@@ -76,15 +76,23 @@ export async function checkCtas({
     await admin(
       "REVOKE SELECT ON TABLE CTAS_DB.S.PRIVATE_SRC FROM ROLE CTAS_OWNER",
     );
-    writeFileSync(file, JSON.stringify({ cases, anchor }));
+    const missing = operationId();
+    assert.equal(await probe({ table: "CTAS_MISSING", operation: missing, stop: "claimed" }), "STOPPED");
+    writeFileSync(file, JSON.stringify({ cases, anchor, missing }));
     return;
   }
-  const { cases } = JSON.parse(readFileSync(file));
+  const { cases, missing } = JSON.parse(readFileSync(file));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual((await admin(`ALTER OPERATION '${missing}' RECONCILE`)).rows, [[missing, "UNKNOWN"]]);
+  }
   const writer = execute(await session("CTAS_USER"));
   await writer("USE ROLE CTAS_OWNER");
   await writer("USE WAREHOUSE INSERT_CONTRACT");
   for (const [table, id] of Object.entries(cases)) {
+    const reconcile = `ALTER OPERATION '${id}' RECONCILE`;
+    await assert.rejects(writer(reconcile), /INSUFFICIENT_PRIVILEGES/);
     if (table === "CTAS_REVOKED") {
+      assert.equal((await admin(reconcile)).rows[0][1], "ENDED_UNPUBLISHED");
       await assert.rejects(probe({ table, operation: id }));
       assert.equal(
         (await writer(`SHOW OPERATIONS ID = '${id}'`)).rows[0][2],
@@ -96,11 +104,15 @@ export async function checkCtas({
       );
       continue;
     }
-    const results = await Promise.all([
+    if (table === "CTAS_CREATED" || table === "CTAS_DATA")
+      assert.equal((await admin(reconcile)).rows[0][1], "COMMITTED");
+    const [first, second, status] = await Promise.all([
       probe({ table, operation: id }),
       probe({ table, operation: id }),
+      admin(reconcile),
     ]);
-    assert.deepEqual(results, [id, id]);
+    assert.equal(status.rows[0][1], "COMMITTED");
+    assert.deepEqual([first, second], [id, id]);
     assert.deepEqual(
       await writer(`SELECT * FROM CTAS_DB.S.${table}`),
       table === "CTAS_ZERO" ? [] : [[42], [42]],

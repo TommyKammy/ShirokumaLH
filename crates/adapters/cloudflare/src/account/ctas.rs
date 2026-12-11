@@ -30,7 +30,7 @@ pub(super) struct CtasIntent {
 }
 
 impl CtasIntent {
-    fn reply(&self) -> Json {
+    pub(super) fn reply(&self) -> Json {
         let mut table = pending_json(&self.pending);
         table["row_identity"] = json!(true);
         json!({"kind":"ctas_reserved", "plan":self.input.plan, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
@@ -221,25 +221,54 @@ pub enum CtasStep {
 }
 
 impl Account {
-    pub(super) fn step_ctas(
+    pub(super) fn apply_ctas_step(
         &mut self,
         session: &str,
         operation: U128,
         step: &CtasStep,
         now: i64,
+        actor: Option<U128>,
     ) -> Result<Applied> {
+        let id = OperationId(operation.0);
+        if let Some(actor) = actor {
+            if self.admin_actor(session)? != actor {
+                return Err(Error::new(
+                    ErrorCode::InsufficientPrivileges,
+                    "Administrator changed.",
+                ));
+            }
+            if self
+                .ledger
+                .operation(id)
+                .and_then(|op| op.child(0))
+                .is_none()
+            {
+                return Err(internal("Missing CTAS create claim"));
+            }
+        } else if self.ctas.get(&id).map(|c| c.creator.user) != Some(self.session(session)?.user) {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "CTAS belongs to a different user.",
+            ));
+        }
+        let applied = self.step_ctas(operation, step, now)?;
+        if actor.is_some()
+            && (applied.reply.get("error").is_some() || applied.reply["kind"] == "done")
+        {
+            let mut rows = self.operation_rows(session, id)?;
+            rows.changed = applied.changed;
+            return Ok(rows);
+        }
+        Ok(applied)
+    }
+
+    fn step_ctas(&mut self, operation: U128, step: &CtasStep, now: i64) -> Result<Applied> {
         let id = OperationId(operation.0);
         let at = Timestamp(now.saturating_mul(1000));
         let original = self
             .ctas
             .get(&id)
             .ok_or_else(|| internal("Missing CTAS reservation"))?;
-        if self.session(session)?.user != original.creator.user {
-            return Err(Error::new(
-                ErrorCode::InsufficientPrivileges,
-                "CTAS belongs to a different user.",
-            ));
-        }
         let op = self
             .ledger
             .operation(id)
@@ -435,7 +464,7 @@ impl Account {
                         )
                     }
                     Some("unknown") => {
-                        self.step_ctas(session, operation, &CtasStep::Unknown { child: 1 }, now)
+                        self.step_ctas(operation, &CtasStep::Unknown { child: 1 }, now)
                     }
                     _ => Err(internal("CTAS proof does not match the reserved snapshot")),
                 };

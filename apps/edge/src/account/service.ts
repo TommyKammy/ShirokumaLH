@@ -1,3 +1,4 @@
+import type { CtasReservation } from "../core/types";
 // アカウントの権限の正本（Account DOの中身。段階0の計画07、ADR-0001 §3、仕様書 §4.3の13）。
 //
 // - 状態はcore.wasmの中にあり、状態を変えた記録（Entry）だけを順に永続化する。記録の数が権限の版。
@@ -522,87 +523,97 @@ export class AccountService {
     session: string,
     sql: string,
     operation: string,
-    checkpoint?: (stage: "reserved" | "created" | "committed" | "published") => void,
+    checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
   ) {
     return this.withOperation(operation, async () => {
-      const engine = this.physical.insertStep?.bind(this.physical);
-      const reconcile = this.physical.reconcileData?.bind(this.physical);
-      if (!engine || !reconcile) throw edgeError("INTERNAL_ERROR", "CTAS recovery is unavailable.");
-      const step = (action: CtasStep) => {
-        const result = this.apply({ type: "step_ctas", session, operation, step: action, now: this.clock() });
-        if ("error" in result) throw new CoreFailure(result.error);
-        return result;
-      };
       const state = await this.reserveCtas(session, sql, operation);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
-      const { pending, warehouse } = state;
-      let { pin, intent } = state;
-      checkpoint?.("reserved");
-      if (!pin) {
-        const claim = step({ stage: "claim_create" });
-        if (claim.kind !== "ctas_claim") throw edgeError("INTERNAL_ERROR", "Missing CTAS create claim.");
-        if (claim.send) {
-          try {
-            await this.physical.create(warehouse, pending);
-          } catch {
-            /* The create may have committed. Inspect its marker. */
-          }
-          checkpoint?.("created");
-        }
-        const proof = await this.inspectCreate(warehouse, pending);
-        if (!proof) {
-          step({ stage: "unknown", child: 0 });
-          throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Missing CTAS create evidence.");
-        }
-        pin = JSON.parse(
-          await engine(warehouse, {
-            stage: "inspect",
-            operation,
-            namespace: pending.namespace,
-            table: pending.physical,
-          }),
-        ) as InsertPin;
-        if (pin.table_uuid !== proof.table_uuid || pin.schema_id !== proof.schema_id) {
-          throw edgeError("OPERATION_OUTCOME_UNKNOWN", "CTAS create evidence changed.");
-        }
-        step({ stage: "created", pin });
-      }
-      if (!intent) {
-        let prepared: { body: string };
-        try {
-          prepared = JSON.parse(
-            await engine(warehouse, { stage: "prepare_ctas", operation, plan: state.plan, pin }),
-          );
-        } catch (e) {
-          if (e instanceof CoreFailure && e.status < 500) step({ stage: "abandon", message: e.message });
-          throw e;
-        }
-        const claimed = step({ stage: "prepared", body: prepared.body });
-        if (claimed.kind !== "ctas_reserved" || !claimed.intent)
-          throw edgeError("INTERNAL_ERROR", "Missing CTAS data claim.");
-        intent = claimed.intent;
-        try {
-          await engine(warehouse, { stage: "send", ...intent });
-        } catch {
-          /* Resolve ambiguous responses from the snapshot evidence. */
-        }
-        checkpoint?.("committed");
-      }
-      let proof: string;
-      try {
-        proof = await reconcile(warehouse, { ...intent, child_id: 1 });
-      } catch {
-        proof = JSON.stringify({ kind: "unknown" });
-      }
-      const mappingAccess =
-        JSON.parse(proof).kind === "committed" &&
-        JSON.parse(await engine(warehouse, { stage: "check_ctas_mappings", plan: state.plan })) === true;
-      const result = step({ stage: "finish", proof, mapping_access: mappingAccess });
+      const result = await this.resumeCtas(session, operation, state, undefined, checkpoint);
       if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
-      checkpoint?.("published");
       return result;
     });
+  }
+
+  private async resumeCtas(
+    session: string, operation: string, state: CtasReservation, actor?: string,
+    checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
+  ) {
+    const engine = this.physical.insertStep?.bind(this.physical);
+    const reconcile = this.physical.reconcileData?.bind(this.physical);
+    if (!engine || !reconcile) throw edgeError("INTERNAL_ERROR", "CTAS recovery is unavailable.");
+    const step = (action: CtasStep) => {
+      const result = this.apply({ type: "step_ctas", ...(actor && {actor}), session, operation, step: action, now: this.clock() });
+      if ("error" in result) throw new CoreFailure(result.error);
+      return result;
+    };
+    const { pending, warehouse } = state;
+    let { pin, intent } = state;
+    checkpoint?.("reserved");
+    if (!pin) {
+      const claim = step({ stage: "claim_create" });
+      if (claim.kind !== "ctas_claim") throw edgeError("INTERNAL_ERROR", "Missing CTAS create claim.");
+      if (claim.send) {
+        checkpoint?.("claimed");
+        try {
+          await this.physical.create(warehouse, pending);
+        } catch {
+          /* The create may have committed. Inspect its marker. */
+        }
+        checkpoint?.("created");
+      }
+      const proof = await this.inspectCreate(warehouse, pending);
+      if (!proof) {
+        return step({ stage: "unknown", child: 0 });
+      }
+      pin = JSON.parse(
+        await engine(warehouse, {
+          stage: "inspect",
+          operation,
+          namespace: pending.namespace,
+          table: pending.physical,
+        }),
+      ) as InsertPin;
+      if (pin.table_uuid !== proof.table_uuid || pin.schema_id !== proof.schema_id) {
+        throw edgeError("OPERATION_OUTCOME_UNKNOWN", "CTAS create evidence changed.");
+      }
+      step({ stage: "created", pin });
+    }
+    if (!intent) {
+      let prepared: { body: string };
+      try {
+        prepared = JSON.parse(
+          await engine(warehouse, { stage: "prepare_ctas", operation, plan: state.plan, pin }),
+        );
+      } catch (e) {
+        if (e instanceof CoreFailure && e.status < 500) return step({ stage: "abandon", message: e.message });
+        throw e;
+      }
+      const claimed = step({ stage: "prepared", body: prepared.body });
+      if (claimed.kind !== "ctas_reserved" || !claimed.intent)
+        throw edgeError("INTERNAL_ERROR", "Missing CTAS data claim.");
+      intent = claimed.intent;
+      try {
+        await engine(warehouse, { stage: "send", ...intent });
+      } catch {
+        /* Resolve ambiguous responses from the snapshot evidence. */
+      }
+      checkpoint?.("committed");
+    }
+    let proof: string;
+    try {
+      proof = await reconcile(warehouse, { ...intent, child_id: 1 });
+    } catch {
+      proof = JSON.stringify({ kind: "unknown" });
+    }
+    const mappingAccess =
+      JSON.parse(proof).kind === "committed" &&
+      JSON.parse(await engine(warehouse, { stage: "check_ctas_mappings", plan: state.plan })) === true;
+    const result = step({ stage: "finish", proof, mapping_access: mappingAccess });
+    if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
+    checkpoint?.("published");
+    return result;
+
   }
 
   async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void): Promise<ExecuteResult> {
@@ -814,6 +825,12 @@ export class AccountService {
       }
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
+      case "reconcile_ctas": {
+        const state = { ...reply.reservation, warehouse: reply.warehouse };
+        const recorded = await this.resumeCtas(session, state.pending.operation, state, reply.actor);
+        if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected CTAS recovery reply.");
+        return this.rows(session, recorded.rows);
+      }
       case "reconcile_create": {
         const proof = await this.inspectCreate(reply.warehouse, reply.pending);
         const recorded = this.apply({ type: "admin_create_proof", session, actor: reply.actor,

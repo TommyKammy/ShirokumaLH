@@ -165,6 +165,22 @@ impl Account {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        if let Some(ctas) = self.ctas.get(&id) {
+            // A reservation alone is not evidence that the creator sent anything.
+            if self
+                .ledger
+                .operation(id)
+                .and_then(|op| op.child(0))
+                .is_none()
+            {
+                return self.operation_rows(session, id);
+            }
+            return Ok(Applied {
+                changed: false,
+                reply: json!({"kind":"reconcile_ctas", "actor":actor,
+                    "warehouse":self.usable_warehouse(session)?, "reservation":ctas.reply()}),
+            });
+        }
         if self.create_sessions.contains_key(&id) {
             let pending = self
                 .pending
