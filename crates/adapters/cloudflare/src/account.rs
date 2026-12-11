@@ -67,6 +67,8 @@ impl<'de> Deserialize<'de> for U128 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
     StepCtas {
+        #[serde(default)]
+        actor: Option<U128>,
         session: String,
         operation: U128,
         step: CtasStep,
@@ -419,11 +421,12 @@ impl Account {
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
             Entry::StepCtas {
+                actor,
                 session,
                 operation,
                 step,
                 now,
-            } => self.step_ctas(session, *operation, step, *now),
+            } => self.apply_ctas_step(session, *operation, step, *now, *actor),
             Entry::AdmitCtas {
                 session,
                 operation,

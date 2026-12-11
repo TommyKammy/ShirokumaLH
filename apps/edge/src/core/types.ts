@@ -45,6 +45,7 @@ export interface InsertExecution {
 }
 
 export interface CtasInput { request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
+export type CtasReservation = {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null};
 export type CtasStep =
   | {stage: "claim_create"}
   | {stage: "created"; pin: InsertPin}
@@ -61,7 +62,7 @@ export type InsertEngineRequest =
   | ({ stage: "send" } & DataIntent);
 
 export type Entry =
-  | {type:"step_ctas"; session:string; operation:string; step:CtasStep; now:number}
+  | {type:"step_ctas"; actor?:string; session:string; operation:string; step:CtasStep; now:number}
   | {type:"admit_ctas"; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
   | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
   | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
@@ -239,10 +240,11 @@ export interface ColumnChangeResult {
 export type ApplyReply =
   | {kind:"inspect_ctas"; request:string; warehouse:string}
   | {kind:"ctas_claim"; send:boolean}
-  | {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null}
+  | CtasReservation
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
   | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }
+  | { kind: "reconcile_ctas"; actor:string; warehouse:string; reservation: CtasReservation }
   | { kind: "reconcile_create"; pending: PendingTable; actor: string; warehouse: string }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
