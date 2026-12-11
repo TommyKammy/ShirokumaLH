@@ -23,6 +23,8 @@ export async function checkCtas({
   const statement = table => `CREATE TABLE CTAS_DB.S.${table} AS SELECT * FROM CTAS_DB.S.` +
     (table === "CTAS_REVOKED" ? "PRIVATE_SRC" : "SRC") +
     (table === "CTAS_ZERO" ? " WHERE ID < 0" : "");
+  const replace = table => statement(table).replace("CREATE TABLE", "CREATE OR REPLACE TABLE")
+    .replace(/\.SRC$/, table === "CTAS_SWAP_SELF" ? "." + table : table === "CTAS_SWAP_POLICY" ? ".POLICY_SRC" : ".SRC");
   const stages = {
     CTAS_CREATED: "created",
     CTAS_DATA: "committed",
@@ -50,7 +52,7 @@ export async function checkCtas({
     ])
       await admin(sql);
     const anchor = operationId();
-    for (const src of ["SRC", "PRIVATE_SRC"]) {
+    for (const src of ["SRC", "PRIVATE_SRC", "POLICY_SRC"]) {
       await admin(`CREATE TABLE CTAS_DB.S.${src} (ID BIGINT)`);
       await admin(
         `INSERT INTO CTAS_DB.S.${src} VALUES (42),(42),(-1)`,
@@ -63,10 +65,11 @@ export async function checkCtas({
     }
     const swaps = {};
     const publicId = operationId();
+    const swapId = operationId();
     const initial = execute(await session("CTAS_USER"));
     await initial("USE ROLE CTAS_OWNER");
     await initial("USE WAREHOUSE INSERT_CONTRACT");
-    for (const suffix of ["CREATED", "DATA", "SELF", "CHANGED", "VERSION", "OWNER", "REPLY"]) {
+    for (const suffix of ["CREATED", "DATA", "SELF", "CHANGED", "VERSION", "OWNER", "POLICY", "REPLY"]) {
       const table = "CTAS_SWAP_" + suffix;
       const dest = "CTAS_DB.S." + table;
       const operation = operationId();
@@ -88,6 +91,10 @@ export async function checkCtas({
     await initial("INSERT INTO CTAS_DB.S.CTAS_SWAP_CHANGED VALUES (9)");
     await initial("ALTER TABLE CTAS_DB.S.CTAS_SWAP_VERSION ADD COLUMN EXTRA BIGINT");
     await admin("GRANT OWNERSHIP ON TABLE CTAS_DB.S.CTAS_SWAP_OWNER TO ROLE ACCOUNTADMIN");
+    await initial("CREATE TABLE CTAS_DB.S.SAVED (OLD_VAL BIGINT)");
+    await admin("ALTER TABLE CTAS_DB.S.POLICY_SRC DROP ROW ACCESS POLICY CTAS_DB.S.VISIBLE");
+    await initial(replace("SAVED"), swapId);
+    await initial("INSERT INTO CTAS_DB.S.SAVED VALUES (17)", operationId());
     await initial(statement("PUBLIC_COPY"), publicId); // discard response, retry after restart
     const cases = {};
     for (const [table, stop] of Object.entries(stages)) {
@@ -109,10 +116,10 @@ export async function checkCtas({
     );
     const missing = operationId();
     assert.equal(await probe({ table: "CTAS_MISSING", operation: missing, stop: "claimed" }), "STOPPED");
-    writeFileSync(file, JSON.stringify({ cases, swaps, anchor, missing, publicId }));
+    writeFileSync(file, JSON.stringify({ cases, swaps, anchor, missing, publicId, swapId }));
     return;
   }
-  const { cases, swaps, missing, publicId } = JSON.parse(readFileSync(file));
+  const { cases, swaps, missing, publicId, swapId } = JSON.parse(readFileSync(file));
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.deepEqual((await admin(`ALTER OPERATION '${missing}' RECONCILE`)).rows, [[missing, "UNKNOWN"]]);
   }
@@ -121,15 +128,29 @@ export async function checkCtas({
   await writer("USE WAREHOUSE INSERT_CONTRACT");
   for (const [table, operation] of Object.entries(swaps)) {
     const dest = "CTAS_DB.S." + table;
-    const failure = ["CTAS_SWAP_CHANGED", "CTAS_SWAP_VERSION", "CTAS_SWAP_OWNER"].includes(table);
-    if (failure) await assert.rejects(probe({ table, operation }));
-    else assert.equal(await probe({ table, operation }), operation);
+    const failure = ["CTAS_SWAP_CHANGED", "CTAS_SWAP_VERSION", "CTAS_SWAP_OWNER", "CTAS_SWAP_POLICY"].includes(table);
+    const reconcile = `ALTER OPERATION '${operation}' RECONCILE`;
+    await assert.rejects(writer(reconcile), /INSUFFICIENT_PRIVILEGES/);
+    if (failure) {
+      assert.equal((await admin(reconcile)).rows[0][1], "ENDED_UNPUBLISHED");
+      await assert.rejects(writer(replace(table), operation));
+    } else {
+      if (table === "CTAS_SWAP_CREATED") assert.equal((await admin(reconcile)).rows[0][1], "COMMITTED");
+      const [reply, status] = await Promise.all([writer(replace(table), operation), admin(reconcile)]);
+      assert.equal(reply.operation, operation);
+      assert.equal(status.rows[0][1], "COMMITTED");
+    }
     assert.equal((await writer(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2],
       failure ? "ENDED_UNPUBLISHED" : "COMMITTED");
     const read = table === "CTAS_SWAP_OWNER" ? admin : writer;
-    const expected = {CTAS_SWAP_OWNER: [[7]], CTAS_SWAP_VERSION: [[7, null]], CTAS_SWAP_CHANGED: [[9]]};
+    const expected = {CTAS_SWAP_POLICY: [[7]], CTAS_SWAP_OWNER: [[7]], CTAS_SWAP_VERSION: [[7, null]], CTAS_SWAP_CHANGED: [[9]]};
     assert.deepEqual(await read(`SELECT * FROM ${dest}`), expected[table] ?? [[42], [42]]);
   }
+  assert.equal((await writer(replace("SAVED"), swapId)).operation, swapId);
+  assert.deepEqual(await writer("SELECT * FROM CTAS_DB.S.SAVED ORDER BY ID"), [[17], [42], [42]]);
+  await assert.rejects(writer(statement("SAVED"), swapId), /OPERATION_ID_CONFLICT/);
+  await writer(replace("ABSENT"), operationId());
+  assert.deepEqual(await writer("SELECT ID FROM CTAS_DB.S.ABSENT ORDER BY ID"), [[42], [42], [99]]);
   const replay = await writer(statement("PUBLIC_COPY"), publicId);
   assert.equal(replay.operation, publicId);
   assert.equal(replay.route, "warehouse");
