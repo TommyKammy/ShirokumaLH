@@ -33,10 +33,8 @@ impl Analysis {
         use shirokuma_contracts::command::CreateMode;
         matches!(
             &self.statement,
-            Statement::Command(Command::CreateTable {
-                mode: CreateMode::Create | CreateMode::IfNotExists,
-                ..
-            })
+            Statement::Command(Command::CreateTable { mode, .. } | Command::CreateTableLike { mode, .. })
+                if matches!(mode, CreateMode::Create | CreateMode::IfNotExists)
         )
     }
 

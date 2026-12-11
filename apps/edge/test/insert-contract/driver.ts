@@ -9,18 +9,22 @@ export interface Probe {
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
-  const create = (probe.table === "CREATE_SENT" || adminRecovery) &&
+  const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
+    ["LIKE_NO_SELECT", "PRIVATE_SRC"], ["LIKE_NO_CREATE", "SRC"]]);
+  const source = likeSources.get(probe.table);
+  const create = (probe.table === "CREATE_SENT" || adminRecovery || source !== undefined) &&
     probe.stop === (probe.table === "NO_PROOF" ? "claimed" : "sent");
   if (!create && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
   const session = crypto.randomUUID();
-  account.openSession(session, adminRecovery ? "DDL_WRITER" : "ADMIN");
-  await account.execute(session, adminRecovery ? "USE ROLE DDL_AUTHOR" : "USE ROLE ACCOUNTADMIN");
+  account.openSession(session, source ? "LIKE_WRITER" : adminRecovery ? "DDL_WRITER" : "ADMIN");
+  await account.execute(session, source ? "USE ROLE LIKE_OWNER" : adminRecovery ? "USE ROLE DDL_AUTHOR" : "USE ROLE ACCOUNTADMIN");
   await account.execute(session, adminRecovery ? "USE WAREHOUSE DDL_WH" : "USE WAREHOUSE INSERT_CONTRACT");
   if (create) {
     const stop = new Error("stopped after physical creation");
     try {
       const path = adminRecovery ? `ADMIN_RECOVERY.S.${probe.table}` : "INSERT_CONTRACT_DB.S.CREATE_SENT";
-      await account.durableCreate(session, `CREATE TABLE ${path} (id BIGINT)`, probe.operation,
+      const sql = source ? `CREATE TABLE LIKE_DB.S.${probe.table} LIKE LIKE_DB.S.${source}` : `CREATE TABLE ${path} (id BIGINT)`;
+      await account.durableCreate(session, sql, probe.operation,
         undefined, stage => { if (stage === probe.stop) throw stop; });
     } catch (e) {
       if (e === stop) return "STOPPED";

@@ -64,6 +64,34 @@ def check_admin_creation(db, target, root, catalog, phase):
         print(f"OK: {target} admin recovery preserved all three physical UUIDs and created no table without evidence")
 
 
+def check_like(db, target, root, catalog, phase):
+    case = json.loads((root / f"like-{target}.json").read_text())
+    pin, = [e["pin"] for e in operation_entries(db, case["anchor"]) if e["type"] == "admit_insert"]
+    ns = pin["namespace"]
+    status, listing = catalog.call("GET", catalog.table(ns, "").rstrip("/"))
+    assert status == 200 and not listing.get("next-page-token"), listing
+    physical = {}
+    for ident in listing["identifiers"]:
+        meta = catalog.load(ns, ident["name"])
+        for name, op in case["cases"].items():
+            if meta["properties"].get(f"shirokuma.op.{op.replace('-', '')}.0") == "create":
+                assert name not in physical, name
+                physical[name] = [meta["table-uuid"], meta.get("current-snapshot-id")]
+    assert physical.keys() == case["cases"].keys()
+    before = root / f"like-physical-{target}.json"
+    if phase == "stop":
+        before.write_text(json.dumps(physical))
+    else:
+        assert json.loads(before.read_text()) == physical
+        for name, op in case["cases"].items():
+            records = operation_entries(db, op)
+            assert sum(e["type"] == "prepare_create" for e in records) == 1
+            proof, = [e["proof"] for e in records if e["type"] in ("finish_create", "admin_create_proof")]
+            assert proof["table_uuid"] == physical[name][0]
+        assert [e["type"] for e in operation_entries(db, case["noopId"])] == ["prepare_create"]
+        print(f"OK: {target} LIKE one physical table per send, stable UUIDs and snapshots, one decision per operation")
+
+
 root, phase = Path(sys.argv[1]), sys.argv[2]
 catalog = Catalog()
 cases = []
@@ -86,6 +114,7 @@ for target in ("Wrangler", "native"):
                 continue
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)
+            check_like(db, target, root, catalog, phase)
             for fixture in fixtures:
                 entries = [json.loads(row[0]) for row in db.execute(query, (fixture["operation"],))]
                 pins = [e["pin"] for e in entries if e["type"] == "admit_insert"]

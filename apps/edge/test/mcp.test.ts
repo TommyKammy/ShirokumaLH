@@ -35,7 +35,7 @@ async function aliceWithMcp(h: Harness) {
 }
 
 describe("認証とMCP（計画08）", () => {
-  it("run_sql replays the original CREATE TABLE result", async () => {
+  it.each(["(id BIGINT)", "LIKE sales.raw.orders"])("run_sql replays CREATE TABLE %s", async definition => {
     const h = new Harness();
     const {admin, cookie} = await aliceWithMcp(h);
     await h.all(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
@@ -43,7 +43,7 @@ describe("認証とMCP（計画08）", () => {
     const mcp = await mcpClient(fetchOf(h), await client.login(cookie, "openid sql:read sql:admin"));
     const run = async (args: {sql: string; operation_id?: string}) => toolJson(await mcp.callTool({name:"run_sql", arguments:args}));
     expect((await run({sql:"USE WAREHOUSE wh"})).isError).toBe(false);
-    const args = {sql:"CREATE TABLE sales.raw.mcp_create (id BIGINT)", operation_id:uuid7()};
+    const args = {sql:`CREATE TABLE sales.raw.mcp_create ${definition}`, operation_id:uuid7()};
     const count = h.created.length;
     for (let i = 0; i < 2; i++) {
       const result = await run(args);
