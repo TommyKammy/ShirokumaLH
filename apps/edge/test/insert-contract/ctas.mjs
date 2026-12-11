@@ -96,6 +96,23 @@ export async function checkCtas({
     await initial(replace("SAVED"), swapId);
     await initial("INSERT INTO CTAS_DB.S.SAVED VALUES (17)", operationId());
     await initial(statement("PUBLIC_COPY"), publicId); // discard response, retry after restart
+    const conditional = {};
+    const noop = operationId();
+    await initial("CREATE TABLE CTAS_DB.S.CTAS_IF_EXISTS (OLD_VAL BIGINT)");
+    await initial("INSERT INTO CTAS_DB.S.CTAS_IF_EXISTS VALUES (17)");
+    assert.equal(await probe({ table: "CTAS_IF_EXISTS", operation: noop }), noop);
+    assert.deepEqual(await initial("SELECT OLD_VAL FROM CTAS_DB.S.CTAS_IF_EXISTS"), [[17]]);
+    await initial("DROP TABLE CTAS_DB.S.CTAS_IF_EXISTS");
+    for (const [table, stop] of Object.entries({
+      CTAS_IF_CREATED: "created", CTAS_IF_DATA: "committed",
+      CTAS_IF_RACE: "committed", CTAS_IF_REPLY: "published",
+    })) {
+      const operation = operationId();
+      conditional[table] = operation;
+      assert.equal(await probe({ table, operation, stop }), "STOPPED");
+    }
+    await initial("CREATE TABLE CTAS_DB.S.CTAS_IF_RACE (WINNER BIGINT)");
+    await initial("INSERT INTO CTAS_DB.S.CTAS_IF_RACE VALUES (23)");
     const cases = {};
     for (const [table, stop] of Object.entries(stages)) {
       cases[table] = operationId();
@@ -116,16 +133,27 @@ export async function checkCtas({
     );
     const missing = operationId();
     assert.equal(await probe({ table: "CTAS_MISSING", operation: missing, stop: "claimed" }), "STOPPED");
-    writeFileSync(file, JSON.stringify({ cases, swaps, anchor, missing, publicId, swapId }));
+    writeFileSync(file, JSON.stringify({ cases, swaps, conditional, noop, anchor, missing, publicId, swapId }));
     return;
   }
-  const { cases, swaps, missing, publicId, swapId } = JSON.parse(readFileSync(file));
+  const { cases, swaps, conditional, noop, missing, publicId, swapId } = JSON.parse(readFileSync(file));
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.deepEqual((await admin(`ALTER OPERATION '${missing}' RECONCILE`)).rows, [[missing, "UNKNOWN"]]);
   }
   const writer = execute(await session("CTAS_USER"));
   await writer("USE ROLE CTAS_OWNER");
   await writer("USE WAREHOUSE INSERT_CONTRACT");
+  assert.equal(await probe({ table: "CTAS_IF_EXISTS", operation: noop }), noop);
+  await assert.rejects(writer("SELECT * FROM CTAS_DB.S.CTAS_IF_EXISTS"), /OBJECT_NOT_FOUND/);
+  for (const [table, operation] of Object.entries(conditional)) {
+    const race = table === "CTAS_IF_RACE";
+    const replies = await Promise.all([probe({table, operation}), probe({table, operation})]);
+    assert.deepEqual(replies, [operation, operation]);
+    assert.equal((await writer(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2],
+      race ? "ENDED_UNPUBLISHED" : "COMMITTED");
+    assert.deepEqual(await writer(`SELECT ${race ? "WINNER" : "ID"} FROM CTAS_DB.S.${table}`),
+      race ? [[23]] : [[42], [42]]);
+  }
   for (const [table, operation] of Object.entries(swaps)) {
     const dest = "CTAS_DB.S." + table;
     const failure = ["CTAS_SWAP_CHANGED", "CTAS_SWAP_VERSION", "CTAS_SWAP_OWNER", "CTAS_SWAP_POLICY"].includes(table);

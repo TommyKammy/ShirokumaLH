@@ -822,7 +822,11 @@ impl Ledger {
         if op.kind != OperationKind::CreateTable
             || !matches!(
                 op.statement.as_deref(),
-                Some("CREATE TABLE AS SELECT" | "CREATE OR REPLACE TABLE AS SELECT")
+                Some(
+                    "CREATE TABLE AS SELECT"
+                        | "CREATE OR REPLACE TABLE AS SELECT"
+                        | "CREATE TABLE IF NOT EXISTS AS SELECT"
+                )
             )
             || !matches!(op.state, OperationState::Running | OperationState::Unknown)
             || !matches!(op.children.as_slice(),[c] if c.state==ChildState::Committed)

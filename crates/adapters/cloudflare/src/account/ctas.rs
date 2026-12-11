@@ -79,7 +79,7 @@ impl Account {
         input: Option<&CtasInput>,
     ) -> Result<Applied> {
         let (mode, name, select) = parse_ctas(sql)?;
-        let replacing = mode == CreateMode::OrReplace;
+
         let mut original = self.session(session)?.clone();
         let id = OperationId(operation.0);
         let at = Timestamp(now.saturating_mul(1000));
@@ -90,10 +90,10 @@ impl Account {
             kind: OperationKind::CreateTable,
             request_hash: request_hash(format!("CTAS\0{sql}\0{original:?}").as_bytes()),
             statement: Some(
-                if replacing {
-                    "CREATE OR REPLACE TABLE AS SELECT"
-                } else {
-                    "CREATE TABLE AS SELECT"
+                match mode {
+                    CreateMode::Create => "CREATE TABLE AS SELECT",
+                    CreateMode::OrReplace => "CREATE OR REPLACE TABLE AS SELECT",
+                    CreateMode::IfNotExists => "CREATE TABLE IF NOT EXISTS AS SELECT",
                 }
                 .into(),
             ),
@@ -126,13 +126,14 @@ impl Account {
             self.usage.check_write().map_err(limit_error)?;
             let warehouse = self.usable_warehouse(session)?;
             let request = self.bind_ctas_select(&original, &select)?.to_string();
-            let target = if replacing {
+            let target = if mode != CreateMode::Create {
                 let catalog = self.catalog()?;
                 catalog
-                    .replacement_table(
+                    .table_create_target(
                         &catalog.principal(&original),
                         original.name_context(),
                         &shirokuma_sql::names::object_name(&name)?,
+                        shirokuma_sql::names::create_mode(mode),
                     )?
                     .map(|(db, old, version)| {
                         (
@@ -145,6 +146,18 @@ impl Account {
                 None
             };
             if let Some((_, table, _)) = &target {
+                if mode == CreateMode::IfNotExists {
+                    let rows = ResultSet::status(format!(
+                        "{} already exists, statement succeeded.",
+                        name.last()
+                    ));
+                    let reply = json!({"kind":"done","rows":rows,"operation":uuid_string(id.0)});
+                    ledger.finish_without_changes(id, epoch, Some(reply.to_string()), at)?;
+                    return Ok(Applied {
+                        changed: true,
+                        reply,
+                    });
+                }
                 self.check_physical_write(table)?;
             }
             let Some(input) = input else {
@@ -630,7 +643,13 @@ impl Account {
         };
         let reply = match access.and_then(|()| control.publish_table(&original.pending, Some(0))) {
             Ok(rows) => {
-                ledger.publish(id, at)?;
+                // A concurrent creator can win after the data commit. Keep the SQL success
+                // separate from the disposition of our unpublished physical table.
+                if control.catalog.is_live(original.pending.table) {
+                    ledger.publish(id, at)?;
+                } else {
+                    ledger.abandon_publish(id, at)?;
+                }
                 json!({"kind":"done","rows":rows,"operation":uuid_string(id.0)})
             }
             Err(e) => {

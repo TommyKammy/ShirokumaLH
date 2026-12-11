@@ -146,7 +146,13 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
-                .map(|_| json!({"route":"warehouse", "ctas":true}))
+                .and_then(|(mode, _, _)| {
+                    if mode == shirokuma_contracts::command::CreateMode::IfNotExists {
+                        Err(error.clone())
+                    } else {
+                        Ok(json!({"route":"warehouse", "ctas":true}))
+                    }
+                })
                 .map_err(|_| error)
         }),
     };

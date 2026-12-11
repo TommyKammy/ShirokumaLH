@@ -1868,6 +1868,49 @@ fn self_like_replacement_matches_the_ordinary_statement() {
 }
 
 #[test]
+fn conditional_ctas_records_visibility_and_replays_a_planning_race() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    let seed = p.next();
+    let admit = |name: &str, input: Json, serial: u128| {
+        serde_json::from_value(json!({
+            "type":"admit_ctas", "session":"analyst",
+            "operation":U128((10 << 80) | (7 << 76) | (2 << 62) | serial),
+            "sql":format!("CREATE TABLE IF NOT EXISTS {name} AS SELECT region FROM orders"),
+            "seed":seed, "now":10, "input":input,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        p.apply(admit("regions", Json::Null, 41)).unwrap_err(),
+        "OBJECT_ALREADY_EXISTS"
+    );
+    let existing = p.apply(admit("orders", Json::Null, 42)).unwrap();
+    assert_eq!(existing["kind"], "done");
+    let inspect = p.apply(admit("late", Json::Null, 43)).unwrap();
+    assert_eq!(inspect["kind"], "inspect_ctas");
+    p.all("analyst", "CREATE TABLE late (winner BIGINT)");
+    let input = json!({"request":inspect["request"],"plan":"unused",
+        "columns":[{"name":"REGION","logical_type":"VARCHAR","nullable":true}]});
+    let result = p.apply(admit("late", input, 43)).unwrap();
+    assert_eq!(
+        result["rows"]["rows"][0][0],
+        "LATE already exists, statement succeeded."
+    );
+    p.all("analyst", "DROP TABLE late");
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(admit("late", Json::Null, 43)).unwrap(), result);
+    assert_eq!(
+        p.apply(admit("orders", Json::Null, 43)).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    assert!(p.sql("analyst", "DESCRIBE TABLE late").is_err());
+}
+
+#[test]
 fn replacement_ctas_checks_ownership_and_never_adopts_a_late_destination() {
     let mut p = setup();
     p.all(
