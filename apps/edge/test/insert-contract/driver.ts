@@ -7,13 +7,17 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
-  if (["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
+  const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|REPLY)$/.test(probe.table);
+  if (swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
     const session = crypto.randomUUID();
     account.openSession(session, "CTAS_USER");
     await account.execute(session, "USE ROLE CTAS_OWNER");
     await account.execute(session, "USE WAREHOUSE INSERT_CONTRACT");
     const source = probe.table === "CTAS_REVOKED" ? "PRIVATE_SRC" : "SRC";
-    const sql = `CREATE TABLE CTAS_DB.S.${probe.table} AS SELECT * FROM CTAS_DB.S.${source}` +
+    const destination = `CTAS_DB.S.${probe.table}`;
+    const sql = swap
+      ? `CREATE OR REPLACE TABLE ${destination} AS SELECT * FROM ${probe.table === "CTAS_SWAP_SELF" ? destination : "CTAS_DB.S.SRC"}`
+      : `CREATE TABLE CTAS_DB.S.${probe.table} AS SELECT * FROM CTAS_DB.S.${source}` +
       (probe.table === "CTAS_ZERO" ? " WHERE ID < 0" : "");
     const stopped = new Error("Stopped CTAS");
     try {

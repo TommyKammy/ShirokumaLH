@@ -21,6 +21,7 @@ struct Case {
     point: String,
     seed: usize,
     pin: Pin,
+    previous: Option<Pin>,
     body: Option<String>,
 }
 #[derive(Deserialize)]
@@ -158,8 +159,21 @@ async fn physical_row_ids_at_recovery_boundaries() {
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
         if case.point.starts_with("CTAS_") {
-            let sent =
-                phase != "stop" || !matches!(case.point.as_str(), "CTAS_ZERO" | "CTAS_CREATED");
+            if let Some(old) = case.previous {
+                let before = engine.load(&old.namespace, &old.table).await.unwrap();
+                assert_ne!(old.table_uuid, case.pin.table_uuid);
+                assert_eq!(before.metadata().uuid().to_string(), old.table_uuid);
+                if case.point == "CTAS_SWAP_SELF" {
+                    let original = inspect(&before, before.metadata().current_snapshot()).await;
+                    assert_eq!(original.rows.len(), 2);
+                    assert!(original.rows.keys().all(|id| !live.rows.contains_key(id)));
+                }
+            }
+            let sent = phase != "stop"
+                || !matches!(
+                    case.point.as_str(),
+                    "CTAS_ZERO" | "CTAS_CREATED" | "CTAS_SWAP_CREATED"
+                );
             let expected = if sent && case.point != "CTAS_ZERO" {
                 vec![42, 42]
             } else {

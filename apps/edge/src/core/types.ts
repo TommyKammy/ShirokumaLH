@@ -44,14 +44,14 @@ export interface InsertExecution {
   ranMs: number;
 }
 
-export interface CtasInput { request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
-export type CtasReservation = {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null};
+export interface CtasInput { previous?: InsertPin; target_version?: string; request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
+export type CtasReservation = {previous: InsertPin | null; kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null};
 export type CtasStep =
   | {stage: "claim_create"}
   | {stage: "created"; pin: InsertPin}
   | {stage: "prepared"; body: string}
   | {stage: "unknown"; child: number}
-  | {stage: "finish"; proof: string; mapping_access:boolean}
+  | {stage: "finish"; proof: string; mapping_access:boolean; previous?: InsertPin}
   | {stage: "abandon"; message: string; code?: string};
 export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
@@ -238,7 +238,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
-  | {kind:"inspect_ctas"; request:string; warehouse:string}
+  | {kind:"inspect_ctas"; target: {namespace:string; table:string; version:string} | null; request:string; warehouse:string}
   | {kind:"ctas_claim"; send:boolean}
   | CtasReservation
   | InsertState | InsertLease | InsertTarget

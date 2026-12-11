@@ -530,8 +530,16 @@ export class AccountService {
     const result = this.apply({...entry, input:null});
     if ("error" in result) throw new CoreFailure(result.error);
     if (result.kind !== "inspect_ctas") return result;
+    const target = result.target;
+    const previous = target && await this.ctasStage<InsertPin>(result.warehouse, {
+      stage: "inspect", operation, namespace: target.namespace, table: target.table,
+    }, execution);
     const input = await this.ctasStage<CtasInput>(result.warehouse,
       { stage: "plan_ctas", request: result.request }, execution);
+    if (previous && target) {
+      input.previous = previous;
+      input.target_version = target.version;
+    }
     const reserved = this.apply({ ...entry, input });
     if ("error" in reserved) throw new CoreFailure(reserved.error);
     return reserved;
@@ -550,7 +558,7 @@ export class AccountService {
     allowed?: Capability[],
   ) {
     return this.withOperation(operation, async () => {
-      this.checkScope(session, sql, allowed);
+      if (allowed !== undefined) this.checkScope(session, sql, allowed);
       const execution = this.writeExecution(session);
       const state = await this.reserveCtas(session, sql, operation, execution);
       if (state.kind === "done") return state;
@@ -630,7 +638,11 @@ export class AccountService {
     const mappingAccess =
       JSON.parse(proof).kind === "committed" &&
       JSON.parse(await engine(warehouse, { stage: "check_ctas_mappings", plan: state.plan })) === true;
-    const result = step({ stage: "finish", proof, mapping_access: mappingAccess });
+    const old = state.previous;
+    const previous = old && mappingAccess && await this.ctasStage<InsertPin>(warehouse, {
+      stage: "inspect", operation, namespace: old.namespace, table: old.table,
+    }, execution);
+    const result = step({ stage: "finish", proof, mapping_access: mappingAccess, ...(previous && { previous }) });
     if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
     checkpoint?.("published");
     return result;

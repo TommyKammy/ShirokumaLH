@@ -61,10 +61,33 @@ export async function checkCtas({
       );
       await admin(`GRANT SELECT ON TABLE CTAS_DB.S.${src} TO ROLE CTAS_OWNER`);
     }
+    const swaps = {};
     const publicId = operationId();
     const initial = execute(await session("CTAS_USER"));
     await initial("USE ROLE CTAS_OWNER");
     await initial("USE WAREHOUSE INSERT_CONTRACT");
+    for (const suffix of ["CREATED", "DATA", "SELF", "CHANGED", "VERSION", "OWNER", "REPLY"]) {
+      const table = "CTAS_SWAP_" + suffix;
+      const dest = "CTAS_DB.S." + table;
+      const operation = operationId();
+      swaps[table] = operation;
+      const self = suffix === "SELF";
+      if (self) {
+        await initial(statement(table), operationId());
+      } else {
+        await initial(`CREATE TABLE ${dest} (ID BIGINT)`);
+        await initial(`INSERT INTO ${dest} VALUES (7)`, operationId());
+      }
+      const stop = suffix === "CREATED" ? "created" : suffix === "REPLY" ? "published" : "committed";
+      assert.equal(await probe({ table, operation, stop }), "STOPPED");
+      assert.deepEqual(await initial(`SELECT * FROM ${dest}`), self || suffix === "REPLY" ? [[42], [42]] : [[7]]);
+    }
+    await assert.rejects(initial("INSERT INTO CTAS_DB.S.CTAS_SWAP_DATA VALUES (8)", operationId()), /CATALOG_VERSION_CHANGED/);
+    await assert.rejects(initial("INSERT INTO CTAS_DB.S.CTAS_SWAP_DATA VALUES (8)"), /CATALOG_VERSION_CHANGED/);
+    await initial("CREATE OR REPLACE TABLE CTAS_DB.S.CTAS_SWAP_CHANGED (OTHER BIGINT)");
+    await initial("INSERT INTO CTAS_DB.S.CTAS_SWAP_CHANGED VALUES (9)");
+    await initial("ALTER TABLE CTAS_DB.S.CTAS_SWAP_VERSION ADD COLUMN EXTRA BIGINT");
+    await admin("GRANT OWNERSHIP ON TABLE CTAS_DB.S.CTAS_SWAP_OWNER TO ROLE ACCOUNTADMIN");
     await initial(statement("PUBLIC_COPY"), publicId); // discard response, retry after restart
     const cases = {};
     for (const [table, stop] of Object.entries(stages)) {
@@ -86,16 +109,27 @@ export async function checkCtas({
     );
     const missing = operationId();
     assert.equal(await probe({ table: "CTAS_MISSING", operation: missing, stop: "claimed" }), "STOPPED");
-    writeFileSync(file, JSON.stringify({ cases, anchor, missing, publicId }));
+    writeFileSync(file, JSON.stringify({ cases, swaps, anchor, missing, publicId }));
     return;
   }
-  const { cases, missing, publicId } = JSON.parse(readFileSync(file));
+  const { cases, swaps, missing, publicId } = JSON.parse(readFileSync(file));
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.deepEqual((await admin(`ALTER OPERATION '${missing}' RECONCILE`)).rows, [[missing, "UNKNOWN"]]);
   }
   const writer = execute(await session("CTAS_USER"));
   await writer("USE ROLE CTAS_OWNER");
   await writer("USE WAREHOUSE INSERT_CONTRACT");
+  for (const [table, operation] of Object.entries(swaps)) {
+    const dest = "CTAS_DB.S." + table;
+    const failure = ["CTAS_SWAP_CHANGED", "CTAS_SWAP_VERSION", "CTAS_SWAP_OWNER"].includes(table);
+    if (failure) await assert.rejects(probe({ table, operation }));
+    else assert.equal(await probe({ table, operation }), operation);
+    assert.equal((await writer(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2],
+      failure ? "ENDED_UNPUBLISHED" : "COMMITTED");
+    const read = table === "CTAS_SWAP_OWNER" ? admin : writer;
+    const expected = {CTAS_SWAP_OWNER: [[7]], CTAS_SWAP_VERSION: [[7, null]], CTAS_SWAP_CHANGED: [[9]]};
+    assert.deepEqual(await read(`SELECT * FROM ${dest}`), expected[table] ?? [[42], [42]]);
+  }
   const replay = await writer(statement("PUBLIC_COPY"), publicId);
   assert.equal(replay.operation, publicId);
   assert.equal(replay.route, "warehouse");
@@ -152,7 +186,7 @@ export async function checkCtas({
   const column = (name) =>
     visible.columns.findIndex((c) => c.name.toLowerCase() === name);
   const targets = visible.rows.filter((row) =>
-    row[column("name")].startsWith("CTAS_"),
+    Object.hasOwn(cases, row[column("name")]),
   );
   assert.equal(targets.length, 4);
   assert.ok(targets.every((row) => row[column("owner")] === "CTAS_OWNER"));
