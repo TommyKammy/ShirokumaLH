@@ -68,6 +68,31 @@ pub struct PendingTable {
     pub display: String,
     /// 列のマスキングポリシー。公開と同じ変更で割り当てる（保護のない時点を作らない）。
     pub masks: Vec<PendingMask>,
+    like_source: Option<Box<LikeSource>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct LikeSource {
+    object: ObjectId,
+    name: ObjectName,
+    principal: Principal,
+}
+impl PendingTable {
+    /// Recheck the source binding and its original reader before publishing a journaled LIKE.
+    pub fn check_like_source(&self, catalog: &Catalog, context: NameContext) -> Result<()> {
+        if let Some(source) = &self.like_source {
+            let current =
+                catalog.resolve(&source.principal, ObjectKind::Table, context, &source.name)?;
+            if current != source.object {
+                return Err(Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The source table was replaced.",
+                ));
+            }
+            catalog.check_privilege(&source.principal, current, Privilege::Select)?;
+        }
+        Ok(())
+    }
 }
 
 /// `CREATE TABLE` の列のマスキングポリシー（名前は完全な名前に解決済み）。
@@ -509,9 +534,8 @@ impl Control<'_> {
             }
             Command::CreateTableLike { mode, name, source } => {
                 // 列の定義（名前・型・NULLの可否・コメント）だけを写す。データとポリシーは写さない。
-                let src =
-                    self.catalog
-                        .resolve(&p, ObjectKind::Table, ctx, &object_name(source)?)?;
+                let source = object_name(source)?;
+                let src = self.catalog.resolve(&p, ObjectKind::Table, ctx, &source)?;
                 self.catalog.check_privilege(&p, src, Privilege::Select)?;
                 let cols = self
                     .catalog
@@ -525,7 +549,16 @@ impl Control<'_> {
                         ..c.clone()
                     })
                     .collect();
-                self.prepare_table(&p, ctx, op, name, *mode, cols, None, Vec::new())
+                let mut outcome =
+                    self.prepare_table(&p, ctx, op, name, *mode, cols, None, Vec::new())?;
+                if let Outcome::CreateTable(pending) = &mut outcome {
+                    pending.like_source = Some(Box::new(LikeSource {
+                        object: src,
+                        name: source,
+                        principal: p,
+                    }));
+                }
+                Ok(outcome)
             }
             Command::CreateView {
                 mode,
@@ -1547,6 +1580,7 @@ impl Control<'_> {
                         .collect(),
                     display: name.last().to_string(),
                     masks,
+                    like_source: None,
                 }))
             }
             CreateOutcome::Existing(_) => Ok(Outcome::Done(ResultSet::status(format!(

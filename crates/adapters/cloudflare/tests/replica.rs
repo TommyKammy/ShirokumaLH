@@ -1602,3 +1602,101 @@ fn administrator_records_create_evidence_with_the_original_creators_grants() {
         assert_eq!(p.log.len(), head);
     }
 }
+
+#[test]
+fn like_recovery_binds_the_source_name_and_checks_both_grants() {
+    for change in ["extend", "replace", "revoke_select", "revoke_create"] {
+        let mut p = setup();
+        p.all(
+            "admin",
+            "CREATE SCHEMA sales.other;
+            GRANT USAGE ON SCHEMA sales.other TO ROLE analyst;
+            GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+        );
+        let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 10);
+        let prepare = Entry::PrepareCreate {
+            session: "analyst".into(),
+            operation,
+            seed: p.next(),
+            now: 10,
+            sql: "CREATE TABLE sales.raw.copy LIKE orders".into(),
+        };
+        let first = p.apply(prepare.clone()).unwrap();
+        assert_eq!(first["send"], true);
+        assert_eq!(first["pending"]["columns"].as_array().unwrap().len(), 3);
+        p.all("analyst", "USE SCHEMA sales.other");
+        assert_eq!(
+            p.apply(prepare.clone()).unwrap_err(),
+            "OPERATION_ID_CONFLICT"
+        );
+        p.all("analyst", "USE SCHEMA sales.raw");
+        match change {
+            "replace" => p.all(
+                "admin",
+                "CREATE OR REPLACE TABLE sales.raw.orders (new_col BIGINT);
+                GRANT SELECT ON TABLE sales.raw.orders TO ROLE analyst",
+            ),
+            "revoke_select" => p.all(
+                "admin",
+                "REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst",
+            ),
+            "revoke_create" => p.all(
+                "admin",
+                "REVOKE CREATE TABLE ON SCHEMA sales.raw FROM ROLE analyst",
+            ),
+            "extend" => {
+                let alter = p
+                    .sql(
+                        "admin",
+                        "ALTER TABLE sales.raw.orders ADD COLUMN later BIGINT",
+                    )
+                    .unwrap();
+                p.apply(serde_json::from_value(json!({
+                    "type":"publish_columns","session":"admin","operation":alter["pending"]["operation"],
+                    "schema_id":1,"added_field":4,"base_schema_id":0,"now":11
+                })).unwrap()).unwrap();
+                assert_eq!(
+                    p.sql("analyst", "DESCRIBE TABLE sales.raw.orders").unwrap()["rows"]["rows"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    4
+                );
+            }
+            _ => unreachable!(),
+        }
+        p.account = replay(&p.log);
+        let again = p.apply(prepare.clone()).unwrap();
+        assert_eq!(again["pending"], first["pending"]);
+        assert_eq!(again["send"], false);
+        let actor = p.account.session_info("admin").unwrap()["user_id"].clone();
+        let inspected = p.apply(serde_json::from_value(json!({
+            "type":"admin_create_proof","session":"admin","actor":actor,"operation":operation,
+            "proof":{"table_uuid":"00000000-0000-4000-8000-000000000010","schema_id":0},"now":12,
+        })).unwrap()).unwrap();
+        let success = change == "extend";
+        assert_eq!(
+            inspected["rows"]["rows"][0][1],
+            if success {
+                "COMMITTED"
+            } else {
+                "ENDED_UNPUBLISHED"
+            }
+        );
+        p.account = replay(&p.log);
+        assert_eq!(p.apply(prepare).is_ok(), success);
+        if success {
+            assert_eq!(
+                p.sql("analyst", "DESCRIBE TABLE sales.raw.copy").unwrap()["rows"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+        assert_eq!(
+            bind(&p.account, "analyst", "SELECT region FROM sales.raw.copy").is_ok(),
+            success
+        );
+    }
+}
