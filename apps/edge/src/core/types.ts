@@ -110,6 +110,7 @@ export type Entry =
       client_operation?: boolean;
     }
   | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
+  | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
   | { type: "abandon_table"; session: string; operation: string; now: number }
@@ -225,6 +226,7 @@ export type ApplyReply =
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
   | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }
+  | { kind: "reconcile_create"; pending: PendingTable; actor: string; warehouse: string }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
   | { kind: "bootstrapped" }
   | {
@@ -331,7 +333,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; truncate?: boolean; empty_create?: boolean; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; truncate?: boolean; empty_create?: boolean; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

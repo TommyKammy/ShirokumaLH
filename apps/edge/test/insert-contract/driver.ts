@@ -8,17 +8,20 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
-  const create = probe.table === "CREATE_SENT" && probe.stop === "sent";
+  const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
+  const create = (probe.table === "CREATE_SENT" || adminRecovery) &&
+    probe.stop === (probe.table === "NO_PROOF" ? "claimed" : "sent");
   if (!create && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
   const session = crypto.randomUUID();
-  account.openSession(session, "ADMIN");
-  await account.execute(session, "USE ROLE ACCOUNTADMIN");
-  await account.execute(session, "USE WAREHOUSE INSERT_CONTRACT");
+  account.openSession(session, adminRecovery ? "DDL_WRITER" : "ADMIN");
+  await account.execute(session, adminRecovery ? "USE ROLE DDL_AUTHOR" : "USE ROLE ACCOUNTADMIN");
+  await account.execute(session, adminRecovery ? "USE WAREHOUSE DDL_WH" : "USE WAREHOUSE INSERT_CONTRACT");
   if (create) {
     const stop = new Error("stopped after physical creation");
     try {
-      await account.durableCreate(session, "CREATE TABLE INSERT_CONTRACT_DB.S.CREATE_SENT (id BIGINT)", probe.operation,
-        undefined, () => { throw stop; });
+      const path = adminRecovery ? `ADMIN_RECOVERY.S.${probe.table}` : "INSERT_CONTRACT_DB.S.CREATE_SENT";
+      await account.durableCreate(session, `CREATE TABLE ${path} (id BIGINT)`, probe.operation,
+        undefined, stage => { if (stage === probe.stop) throw stop; });
     } catch (e) {
       if (e === stop) return "STOPPED";
       throw e;
