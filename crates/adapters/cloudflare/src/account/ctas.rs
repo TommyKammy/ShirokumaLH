@@ -2,7 +2,7 @@
 //! so Iceberg snapshot IDs never pass through a floating point JSON number.
 use super::*;
 use shirokuma_contracts::command::{ColumnDef, CreateMode};
-use shirokuma_sql::parser::parse_ctas_mode;
+use shirokuma_sql::parser::parse_ctas;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtasInput {
@@ -21,7 +21,6 @@ struct CtasColumn {
 }
 
 pub(super) struct CtasIntent {
-    pub(super) replacing: bool,
     input: CtasInput,
     select: String,
     creator: Session,
@@ -79,7 +78,7 @@ impl Account {
         now: i64,
         input: Option<&CtasInput>,
     ) -> Result<Applied> {
-        let (mode, name, select) = parse_ctas_mode(sql)?;
+        let (mode, name, select) = parse_ctas(sql)?;
         let replacing = mode == CreateMode::OrReplace;
         let mut original = self.session(session)?.clone();
         let id = OperationId(operation.0);
@@ -210,7 +209,6 @@ impl Account {
                 return Err(internal("Expected an unpublished CTAS table"));
             };
             let intent = CtasIntent {
-                replacing,
                 input: input.clone(),
                 select,
                 creator_identity: self
@@ -273,6 +271,7 @@ pub enum CtasStep {
         previous: Option<Box<InsertPin>>,
     },
     Abandon {
+        created_uuid: Option<String>,
         message: String,
         code: Option<String>,
     },
@@ -528,9 +527,29 @@ impl Account {
                     _ => Err(internal("CTAS proof does not match the reserved snapshot")),
                 };
             }
-            CtasStep::Abandon { message, code } => {
-                if original.pin.is_none() || original.data.is_some() {
+            CtasStep::Abandon {
+                message,
+                code,
+                created_uuid,
+            } => {
+                if original.data.is_some() {
                     return Err(internal("CTAS data may already have been sent"));
+                }
+                if original.pin.is_none() {
+                    // Cancellation during inspection: the create marker already proved child 0.
+                    let uuid = created_uuid
+                        .as_ref()
+                        .ok_or_else(|| internal("Missing CTAS create proof"))?;
+                    ledger.record_committed(
+                        id,
+                        0,
+                        CommittedVersion {
+                            table_uuid: uuid.clone(),
+                            schema_id: 0,
+                            snapshot_id: None,
+                        },
+                        at,
+                    )?;
                 }
                 ledger.settle(id, at)?;
                 return self.finish_ctas(

@@ -1,7 +1,7 @@
 // 制御プレーンの文の操作ID と SHOW OPERATIONS（段階1Aの1A-01、仕様書 §3.6.1・§3.6.7）。
 import { describe, expect, it } from "vitest";
 import { writeOutcome } from "../src/account/service";
-import { uuid7 } from "../src/core/wasm";
+import { CoreFailure, uuid7 } from "../src/core/wasm";
 import { Harness, errorCode, standardSetup } from "./harness";
 
 function withOp(h: Harness, token: string, sql: string, operation_id: unknown) {
@@ -91,6 +91,31 @@ it("retains exact INSERT counts and distinguishes missing counts, failure and un
   const body = { code: "INVALID_PARAMETER_VALUE", sqlstate: "22023", message: "bad value" };
   expect(outcome("FAILED", JSON.stringify({ status: 400, body }))).toEqual({ state: "FAILED", error: { status: 400, ...body } });
   expect(outcome("FAILED", "2")).toMatchObject({ state: "FAILED", error: { code: "COMMIT_CONFLICT" } });
+});
+
+it("ends a replacement cancelled after physical creation and before lease registration", async () => {
+  let inspections = 0;
+  const h = new Harness({insert: {
+    insertStep: async (_warehouse, request) => {
+      if (request.stage === "plan_ctas") return JSON.stringify({
+        request: request.request, plan: "fixture", columns: [{name: "ID", logical_type: "BIGINT", nullable: true}],
+      });
+      if (request.stage === "inspect" && ++inspections === 1)
+        return JSON.stringify({...request, table_uuid: uuid7(), schema_id: 0, snapshot_id: null, prefixes: ["old/data"]});
+      throw new CoreFailure({code: "QUERY_CANCELLED", message: "Cancelled", status: 499, sqlstate: "57014"});
+    },
+    reconcileData: async () => { throw new Error("No commit should be sent"); },
+  }});
+  const { admin } = await standardSetup(h);
+  const id = uuid7();
+  const sql = "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await errorCode(await withOp(h, admin, sql, id))).toBe("QUERY_CANCELLED");
+    h.restartAccount();
+  }
+  expect(inspections).toBe(2);
+  const shown = await h.ok(admin, `SHOW OPERATIONS ID = '${id}'`);
+  expect(await shown.text()).toContain("ENDED_UNPUBLISHED");
 });
 
 it("checks token scope and replays an unknown INSERT by reconciliation alone", async () => {

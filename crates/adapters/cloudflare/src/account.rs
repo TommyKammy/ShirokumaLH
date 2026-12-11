@@ -1539,7 +1539,7 @@ impl Account {
         let analysis = match parse(sql) {
             Ok(analysis) => analysis,
             Err(error) => {
-                let (_, select) = shirokuma_sql::parser::parse_ctas(sql).map_err(|_| error)?;
+                let (_, _, select) = shirokuma_sql::parser::parse_ctas(sql).map_err(|_| error)?;
                 let (_, read) = self.analyze(session, &select)?;
                 return Ok((
                     Route::Warehouse,

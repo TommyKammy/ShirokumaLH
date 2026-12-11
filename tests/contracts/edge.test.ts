@@ -911,6 +911,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const insertTable = `QI_${X}.S.T`;
     await ok(admin, [`CREATE DATABASE QI_${X}`, `CREATE SCHEMA QI_${X}.S`, `CREATE TABLE ${insertTable} (v BIGINT)`]);
 
+    const old = `QI_${X}.S.CANCELLED`;
+    await ok(admin, [`CREATE TABLE ${old} (ID BIGINT)`, `INSERT INTO ${old} VALUES (37)`]);
     // 時間の上限（契約テストでは1秒を20ミリ秒に縮めてある）。
     await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1"]);
     expect(await admin(heavyLabel, heavy)).toMatchObject({ code: "STATEMENT_TIMEOUT" });
@@ -918,6 +920,9 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       `INSERT INTO ${insertTable} VALUES ((${heavy}))`, uuid7())).toMatchObject({code: "STATEMENT_TIMEOUT"});
     const ctas = `CREATE TABLE QI_${X}.S.HEAVY AS ${heavy.replace(" FROM ", " AS TOTAL FROM ")}`;
     expect(await sqlWithOperation(adminToken, "CTAS execution timeout", ctas, uuid7()))
+      .toMatchObject({code: "STATEMENT_TIMEOUT"});
+    const replacement = ctas.replace("CREATE TABLE", "CREATE OR REPLACE TABLE").replace(".HEAVY AS", ".CANCELLED AS");
+    expect(await sqlWithOperation(adminToken, "replacement CTAS execution timeout", replacement, uuid7()))
       .toMatchObject({code: "STATEMENT_TIMEOUT"});
     // 中断できなかった場合の安全網（30秒相当）。
     await ok(admin, ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1500"]);
@@ -934,6 +939,8 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(await sqlWithOperation(otherToken, "CTAS queue timeout",
       `CREATE TABLE QI_${X}.S.QUEUED AS SELECT 1 AS ID`, uuid7())).toMatchObject({code: "QUEUE_TIMEOUT"});
 
+    expect(await sqlWithOperation(otherToken, "replacement CTAS queue timeout", replacement, uuid7()))
+      .toMatchObject({code: "QUEUE_TIMEOUT"});
     // ABORT ALL QUERIES は実行中の文を QUERY_CANCELLED にする。
     await ok(other, [`ALTER WAREHOUSE ${wh} ABORT ALL QUERIES`]);
     const aborted = await running;
@@ -974,16 +981,22 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       expect(await cancelled.json()).toMatchObject({code: "QUERY_CANCELLED"});
       expect(cancelled.headers.get("x-shirokuma-query-id")).toBe(id);
     }
-    const pending = post("/v1/sql", {
-      sql: ctas.replace(".HEAVY AS", ".CANCELLED AS"), operation_id: uuid7(),
-    }, {authorization: `Bearer ${adminToken}`});
-    // Observe the long SELECT after the short planning and physical inspection stages.
-    await new Promise(resolve => setTimeout(resolve, 1_000));
-    const current = (await active(adminToken)).find(q => q.query_tag === "target-run");
-    expect(current).toBeDefined();
-    expect(await other("cancel CTAS", `SELECT SYSTEM$CANCEL_QUERY('${current!.query_id}')`))
-      .toMatchObject({status: 200});
-    expect(await (await pending).json()).toMatchObject({code: "QUERY_CANCELLED"});
+    for (const sql of [
+      ctas.replace(".HEAVY AS", ".CANCELLED_NEW AS"),
+      replacement,
+    ]) {
+      const pending = post("/v1/sql", {
+        sql, operation_id: uuid7(),
+      }, {authorization: `Bearer ${adminToken}`});
+      // Observe the long SELECT after the short planning and physical inspection stages.
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      const current = (await active(adminToken)).find(q => q.query_tag === "target-run");
+      expect(current).toBeDefined();
+      expect(await other("cancel CTAS", `SELECT SYSTEM$CANCEL_QUERY('${current!.query_id}')`))
+        .toMatchObject({status: 200});
+      expect(await (await pending).json()).toMatchObject({code: "QUERY_CANCELLED"});
+    }
+    expect((await admin("cancelled replacement preserves original", `SELECT ID FROM ${old}`)).rows).toEqual([[37]]);
     await ok(admin, [`DROP USER ${name}`, `DROP ROLE ${role}`]);
     expect((await admin("timed out INSERTs leave no rows", `SELECT v FROM ${insertTable}`)).rows).toEqual([]);
     await ok(admin, [`DROP DATABASE QI_${X}`, `DROP WAREHOUSE ${wh}`]);

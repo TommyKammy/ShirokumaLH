@@ -558,7 +558,7 @@ export class AccountService {
     allowed?: Capability[],
   ) {
     return this.withOperation(operation, async () => {
-      if (allowed !== undefined) this.checkScope(session, sql, allowed);
+      this.checkScope(session, sql, allowed);
       const execution = this.writeExecution(session);
       const state = await this.reserveCtas(session, sql, operation, execution);
       if (state.kind === "done") return state;
@@ -581,6 +581,14 @@ export class AccountService {
       if ("error" in result) throw new CoreFailure(result.error);
       return result;
     };
+    const abandon = (error: unknown, created?: CreateProof) => {
+      if (error instanceof CoreFailure &&
+          (error.status < 500 || error.code === "STATEMENT_TIMEOUT" || error.code === "QUEUE_TIMEOUT")) {
+        return step({ stage: "abandon", message: error.message, code: error.code,
+          ...(created && { created_uuid: created.table_uuid }) });
+      }
+      throw error;
+    };
     const { pending, warehouse } = state;
     let { pin, intent } = state;
     checkpoint?.("reserved");
@@ -600,9 +608,14 @@ export class AccountService {
       if (!proof) {
         return step({ stage: "unknown", child: 0 });
       }
-      pin = await this.ctasStage<InsertPin>(warehouse, {
-        stage: "inspect", operation, namespace: pending.namespace, table: pending.physical,
-      }, execution);
+      try {
+        pin = await this.ctasStage<InsertPin>(warehouse, {
+          stage: "inspect", operation, namespace: pending.namespace, table: pending.physical,
+        }, execution);
+      } catch (error) {
+        if (proof.schema_id !== 0) throw error;
+        return abandon(error, proof);
+      }
       if (pin.table_uuid !== proof.table_uuid || pin.schema_id !== proof.schema_id) {
         throw edgeError("OPERATION_OUTCOME_UNKNOWN", "CTAS create evidence changed.");
       }
@@ -614,9 +627,7 @@ export class AccountService {
         prepared = await this.ctasStage(warehouse,
           { stage: "prepare_ctas", operation, plan: state.plan, pin }, execution);
       } catch (e) {
-        if (e instanceof CoreFailure && (e.status < 500 || e.code === "STATEMENT_TIMEOUT" || e.code === "QUEUE_TIMEOUT"))
-          return step({ stage: "abandon", message: e.message, code: e.code });
-        throw e;
+        return abandon(e);
       }
       const claimed = step({ stage: "prepared", body: prepared.body });
       if (claimed.kind !== "ctas_reserved" || !claimed.intent)

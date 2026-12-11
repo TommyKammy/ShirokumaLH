@@ -38,7 +38,7 @@ export async function checkReplacement({ phase, dir, target, base, post, probe, 
   const reconcile = id => admin(`ALTER OPERATION '${id}' RECONCILE`);
 
   if (phase === "stop") {
-    await assert.rejects(writer("CREATE OR REPLACE TABLE REPLACE_DB.S.EXCLUDED AS SELECT 1 AS id", operationId()),
+    await assert.rejects(writer("CREATE TABLE IF NOT EXISTS REPLACE_DB.S.EXCLUDED AS SELECT 1 AS id", operationId()),
       /FEATURE_NOT_SUPPORTED/);
     for (const name of ["SRC", "OTHER_SRC"]) {
       await writer(`CREATE TABLE ${path(name)} (new_col BIGINT NOT NULL COMMENT 'copied column')`);

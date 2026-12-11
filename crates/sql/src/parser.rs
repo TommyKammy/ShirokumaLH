@@ -47,15 +47,7 @@ pub fn parse_command(sql: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-pub fn parse_ctas(sql: &str) -> Result<(Name, String)> {
-    let (mode, name, select) = parse_ctas_mode(sql)?;
-    if mode != CreateMode::Create {
-        return Err(unsupported("CREATE OR REPLACE TABLE AS SELECT", "1A"));
-    }
-    Ok((name, select))
-}
-
-pub fn parse_ctas_mode(sql: &str) -> Result<(CreateMode, Name, String)> {
+pub fn parse_ctas(sql: &str) -> Result<(CreateMode, Name, String)> {
     let mut p = Parser {
         sql,
         tokens: tokenize(sql)?,
