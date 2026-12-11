@@ -8,7 +8,7 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);
-  const conditional = /^CTAS_IF_(EXISTS|CREATED|DATA|RACE|REPLY)$/.test(probe.table);
+  const conditional = /^CTAS_IF_(CREATED|DATA|RACE|REPLY)$/.test(probe.table);
   if (conditional || swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
     const session = crypto.randomUUID();
     account.openSession(session, "CTAS_USER");

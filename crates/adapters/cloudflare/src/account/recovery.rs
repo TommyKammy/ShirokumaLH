@@ -166,14 +166,6 @@ impl Account {
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
         if let Some(ctas) = self.ctas.get(&id) {
-            if self
-                .ledger
-                .operation(id)
-                .and_then(|op| op.statement.as_deref())
-                == Some("CREATE TABLE IF NOT EXISTS AS SELECT")
-            {
-                return self.operation_rows(session, id);
-            }
             // A reservation alone is not evidence that the creator sent anything.
             if self
                 .ledger

@@ -23,6 +23,7 @@ export async function checkCtas({
   const statement = table => `CREATE TABLE CTAS_DB.S.${table} AS SELECT * FROM CTAS_DB.S.` +
     (table === "CTAS_REVOKED" ? "PRIVATE_SRC" : "SRC") +
     (table === "CTAS_ZERO" ? " WHERE ID < 0" : "");
+  const ifAbsent = table => statement(table).replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS");
   const replace = table => statement(table).replace("CREATE TABLE", "CREATE OR REPLACE TABLE")
     .replace(/\.SRC$/, table === "CTAS_SWAP_SELF" ? "." + table : table === "CTAS_SWAP_POLICY" ? ".POLICY_SRC" : ".SRC");
   const stages = {
@@ -96,11 +97,15 @@ export async function checkCtas({
     await initial(replace("SAVED"), swapId);
     await initial("INSERT INTO CTAS_DB.S.SAVED VALUES (17)", operationId());
     await initial(statement("PUBLIC_COPY"), publicId); // discard response, retry after restart
+    const copyId = operationId();
+    await initial(ifAbsent("RETAINED"), copyId);
+    await initial("INSERT INTO CTAS_DB.S.RETAINED VALUES (18)", operationId());
     const conditional = {};
     const noop = operationId();
     await initial("CREATE TABLE CTAS_DB.S.CTAS_IF_EXISTS (OLD_VAL BIGINT)");
     await initial("INSERT INTO CTAS_DB.S.CTAS_IF_EXISTS VALUES (17)");
-    assert.equal(await probe({ table: "CTAS_IF_EXISTS", operation: noop }), noop);
+    const skipped = await initial(ifAbsent("CTAS_IF_EXISTS"), noop);
+    assert.deepEqual(skipped.rows, [["CTAS_IF_EXISTS already exists, statement succeeded."]]);
     assert.deepEqual(await initial("SELECT OLD_VAL FROM CTAS_DB.S.CTAS_IF_EXISTS"), [[17]]);
     await initial("DROP TABLE CTAS_DB.S.CTAS_IF_EXISTS");
     for (const [table, stop] of Object.entries({
@@ -133,22 +138,54 @@ export async function checkCtas({
     );
     const missing = operationId();
     assert.equal(await probe({ table: "CTAS_MISSING", operation: missing, stop: "claimed" }), "STOPPED");
-    writeFileSync(file, JSON.stringify({ cases, swaps, conditional, noop, anchor, missing, publicId, swapId }));
+    writeFileSync(file, JSON.stringify({ cases, swaps, conditional, noop, copyId, anchor, missing, publicId, swapId }));
     return;
   }
-  const { cases, swaps, conditional, noop, missing, publicId, swapId } = JSON.parse(readFileSync(file));
+  const { cases, swaps, conditional, noop, copyId, missing, publicId, swapId } = JSON.parse(readFileSync(file));
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.deepEqual((await admin(`ALTER OPERATION '${missing}' RECONCILE`)).rows, [[missing, "UNKNOWN"]]);
   }
   const writer = execute(await session("CTAS_USER"));
   await writer("USE ROLE CTAS_OWNER");
   await writer("USE WAREHOUSE INSERT_CONTRACT");
-  assert.equal(await probe({ table: "CTAS_IF_EXISTS", operation: noop }), noop);
+  const skipped = await writer(ifAbsent("CTAS_IF_EXISTS"), noop);
+  assert.deepEqual(skipped.rows, [["CTAS_IF_EXISTS already exists, statement succeeded."]]);
+  assert.equal(skipped.operation, noop);
+  await assert.rejects(writer(statement("CTAS_IF_EXISTS"), noop), /OPERATION_ID_CONFLICT/);
+  assert.equal((await writer(ifAbsent("RETAINED"), copyId)).operation, copyId);
+  assert.deepEqual(await writer("SELECT * FROM CTAS_DB.S.RETAINED ORDER BY ID"), [[18], [42], [42]]);
+  await admin("CREATE TABLE CTAS_DB.S.INVISIBLE (ID BIGINT)");
+  await assert.rejects(writer(ifAbsent("INVISIBLE"), operationId()), /OBJECT_ALREADY_EXISTS/);
+  const candidates = [31, 32].map(value => ({
+    sql: `CREATE TABLE IF NOT EXISTS CTAS_DB.S.SINGLE AS SELECT ${value} AS ID`,
+    id: operationId(), value,
+  }));
+  const outcomes = await Promise.all(candidates.map(c => writer(c.sql, c.id)));
+  const created = outcomes.map(r => r.rows[0][0] === "Table SINGLE successfully created.");
+  assert.equal(created.filter(Boolean).length, 1);
+  for (const [index, c] of candidates.entries()) {
+    assert.deepEqual((await writer(c.sql, c.id)).rows, outcomes[index].rows);
+  }
+  assert.deepEqual(await writer("SELECT ID FROM CTAS_DB.S.SINGLE"), [[candidates[created.indexOf(true)].value]]);
   await assert.rejects(writer("SELECT * FROM CTAS_DB.S.CTAS_IF_EXISTS"), /OBJECT_NOT_FOUND/);
   for (const [table, operation] of Object.entries(conditional)) {
     const race = table === "CTAS_IF_RACE";
-    const replies = await Promise.all([probe({table, operation}), probe({table, operation})]);
-    assert.deepEqual(replies, [operation, operation]);
+    const reconcile = `ALTER OPERATION '${operation}' RECONCILE`;
+    await assert.rejects(writer(reconcile), /INSUFFICIENT_PRIVILEGES/);
+    if (table === "CTAS_IF_CREATED") assert.equal((await admin(reconcile)).rows[0][1], "COMMITTED");
+    const [first, second, status] = await Promise.all([
+      writer(ifAbsent(table), operation), writer(ifAbsent(table), operation), admin(reconcile),
+    ]);
+    assert.equal(status.rows[0][1], race ? "ENDED_UNPUBLISHED" : "COMMITTED");
+    assert.deepEqual([first.operation, second.operation], [operation, operation]);
+    assert.deepEqual(first.rows, second.rows);
+    if (race) assert.deepEqual(first.rows, [[`${table} already exists, statement succeeded.`]]);
+    if (table === "CTAS_IF_REPLY") {
+      // The physical verifier compares this table’s UUID, snapshot, files and row IDs across restart.
+      const skip = await writer(ifAbsent(table), operationId());
+      assert.deepEqual(skip.rows, [[`${table} already exists, statement succeeded.`]]);
+      assert.deepEqual((await writer(`DESCRIBE TABLE CTAS_DB.S.${table}`)).rows.map(r => r[0]), ["ID"]);
+    }
     assert.equal((await writer(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2],
       race ? "ENDED_UNPUBLISHED" : "COMMITTED");
     assert.deepEqual(await writer(`SELECT ${race ? "WINNER" : "ID"} FROM CTAS_DB.S.${table}`),
@@ -234,6 +271,9 @@ export async function checkCtas({
   const visible = await writer("SHOW TABLES IN SCHEMA CTAS_DB.S");
   const column = (name) =>
     visible.columns.findIndex((c) => c.name.toLowerCase() === name);
+  const conditionalTargets = visible.rows.filter(row => Object.hasOwn(conditional, row[column("name")]));
+  assert.equal(conditionalTargets.length, 4);
+  assert.ok(conditionalTargets.every(row => row[column("owner")] === "CTAS_OWNER"));
   const targets = visible.rows.filter((row) =>
     Object.hasOwn(cases, row[column("name")]),
   );

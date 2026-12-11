@@ -171,7 +171,13 @@ impl Account {
                 .as_ref()
                 .zip(input.target_version.as_ref())
                 .map(|(pin, version)| (pin.namespace.clone(), pin.table.clone(), version.clone()));
-            if target != observed || input.request != request {
+            // A concurrent reservation can advance the account-wide grant counter.
+            // Both bindings have passed authorization. Compare roles, object versions,
+            // policies and all other inputs exactly, even when the counter changed.
+            let binding_matches = input.request == request
+                || (mode == CreateMode::IfNotExists
+                    && planning_binding(&input.request)? == planning_binding(&request)?);
+            if target != observed || !binding_matches {
                 return Err(Error::new(
                     ErrorCode::CatalogVersionChanged,
                     "The CTAS query binding changed during planning.",
@@ -677,6 +683,15 @@ impl Account {
             reply,
         })
     }
+}
+
+fn planning_binding(request: &str) -> Result<Json> {
+    let mut value: Json =
+        serde_json::from_str(request).map_err(|_| internal("Invalid CTAS binding"))?;
+    if let Some(auth) = value["result_authorization"].as_object_mut() {
+        auth.remove("grants_version");
+    }
+    Ok(value)
 }
 
 fn access_binding(mut request: Json) -> Json {
