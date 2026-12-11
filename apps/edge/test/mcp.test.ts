@@ -35,7 +35,7 @@ async function aliceWithMcp(h: Harness) {
 }
 
 describe("認証とMCP（計画08）", () => {
-  it.each([["CREATE", "(id BIGINT)"], ["CREATE", "LIKE sales.raw.orders"], ["CREATE OR REPLACE", "(id BIGINT)"]])("run_sql replays %s TABLE %s", async (verb, definition) => {
+  it.each([["CREATE", "(id BIGINT)"], ["CREATE", "LIKE sales.raw.orders"], ["CREATE OR REPLACE", "(id BIGINT)"], ["CREATE OR REPLACE", "LIKE sales.raw.orders"]])("run_sql replays %s TABLE %s", async (verb, definition) => {
     const h = new Harness();
     const {admin, cookie} = await aliceWithMcp(h);
     await h.all(admin, "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
