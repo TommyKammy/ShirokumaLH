@@ -73,6 +73,13 @@ pub enum Entry {
         seed: U128,
         now: i64,
     },
+    AdminCreateProof {
+        session: String,
+        actor: U128,
+        operation: U128,
+        proof: Option<CreateProof>,
+        now: i64,
+    },
     FinishCreate {
         session: String,
         operation: U128,
@@ -327,7 +334,7 @@ pub struct Account {
     catalog: Option<Catalog>,
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
-    create_sessions: BTreeMap<OperationId, Session>,
+    create_sessions: BTreeMap<OperationId, (Session, ExternalId)>,
     pending_columns: BTreeMap<u128, PendingColumns>,
     version: u64,
     format: u32,
@@ -401,6 +408,13 @@ impl Account {
                 seed,
                 now,
             } => self.prepare_create(session, *operation, sql, *seed, *now),
+            Entry::AdminCreateProof {
+                session,
+                actor,
+                operation,
+                proof,
+                now,
+            } => self.apply_admin_create_proof(session, *actor, *operation, proof.as_ref(), *now),
             Entry::FinishCreate {
                 session,
                 operation,

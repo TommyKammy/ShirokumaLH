@@ -1546,3 +1546,59 @@ fn durable_create_recovers_from_the_journal_and_rechecks_grants() {
         );
     }
 }
+
+#[test]
+fn administrator_records_create_evidence_with_the_original_creators_grants() {
+    let mut p = setup();
+    let actor = p.account.session_info("admin").unwrap()["user_id"].clone();
+    p.all(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    for (i, expected) in [(1, "COMMITTED"), (2, "ENDED_UNPUBLISHED")] {
+        let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | i);
+        let seed = p.next();
+        let prepare = Entry::PrepareCreate {
+            session: "analyst".into(),
+            operation,
+            sql: format!("CREATE TABLE sales.raw.by_admin{i} (v BIGINT)"),
+            seed,
+            now: 10,
+        };
+        p.apply(prepare.clone()).unwrap();
+        p.account = replay(&p.log);
+        let inspect = |session: &str, actor: &Json, proof: Json| {
+            serde_json::from_value(json!({
+            "type":"admin_create_proof","session":session,"actor":actor,"operation":operation,"proof":proof,"now":11
+        })).unwrap()
+        };
+        let proof = json!({"table_uuid":format!("{i:032x}"),"schema_id":0});
+        let head = p.log.len();
+        assert_eq!(
+            p.apply(inspect("analyst", &actor, proof.clone()))
+                .unwrap_err(),
+            "INSUFFICIENT_PRIVILEGES"
+        );
+        assert_eq!(p.log.len(), head);
+        assert!(
+            p.apply(inspect("admin", &actor, Json::Null))
+                .unwrap()
+                .to_string()
+                .contains("UNKNOWN")
+        );
+        assert_eq!(p.apply(prepare.clone()).unwrap()["send"], false);
+        if i == 2 {
+            p.all(
+                "admin",
+                "REVOKE CREATE TABLE ON SCHEMA sales.raw FROM ROLE analyst",
+            );
+        }
+        let decision = p.apply(inspect("admin", &actor, proof.clone())).unwrap();
+        assert!(decision.to_string().contains(expected));
+        p.account = replay(&p.log);
+        let head = p.log.len();
+        assert_eq!(p.apply(inspect("admin", &actor, proof)).unwrap(), decision);
+        assert_eq!(p.apply(prepare).is_ok(), i == 1);
+        assert_eq!(p.log.len(), head);
+    }
+}
