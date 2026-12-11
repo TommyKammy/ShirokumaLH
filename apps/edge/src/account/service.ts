@@ -15,6 +15,7 @@ import type {
   ColumnChangeResult,
   CoreError,
   CreateProof,
+  CtasInput,
   Entry,
   InstanceGrant,
   InsertAction,
@@ -496,6 +497,23 @@ export class AccountService {
       return { kind: "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
+  }
+
+  /** Internal admission only. Call under the operation slot shared with reconciliation. */
+  private async reserveCtas(session: string, sql: string, operation: string) {
+    const entry = {type:"admit_ctas" as const, session, operation, sql, seed:random128(), now:this.clock()};
+    const result = this.apply({...entry, input:null});
+    if ("error" in result) throw new CoreFailure(result.error);
+    if (result.kind !== "inspect_ctas") return result;
+    if (!this.physical.insertStep) throw edgeError("INTERNAL_ERROR", "Missing CTAS planner.");
+    const inspected = await this.physical.insertStep(result.warehouse, {stage:"plan_ctas", request:result.request});
+    const reserved = this.apply({...entry, input:JSON.parse(inspected) as CtasInput});
+    if ("error" in reserved) throw new CoreFailure(reserved.error);
+    return reserved;
+  }
+
+  async admitCtas(session:string, sql:string, operation:string) {
+    return this.withOperation(operation, () => this.reserveCtas(session, sql, operation));
   }
 
   async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void): Promise<ExecuteResult> {

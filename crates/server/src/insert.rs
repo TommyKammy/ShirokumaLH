@@ -15,6 +15,11 @@ pub(super) struct Pin {
 #[derive(Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub(super) enum Insert {
+    PlanCtas {
+        #[serde(flatten)]
+        execution: Execution,
+        request: String,
+    },
     Inspect {
         #[serde(flatten)]
         execution: Execution,
@@ -72,6 +77,21 @@ pub(super) async fn run(
 ) -> ApiResult<Response> {
     let engine = Arc::clone(&state.engine);
     let reply = match input {
+        Insert::PlanCtas { execution, request } => {
+            let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
+            let scope = StatementScope {
+                bindings: req.bindings,
+                views: req.views,
+                security: req.security,
+            };
+            let plan = execution
+                .run(
+                    &state,
+                    async move { engine.plan_ctas(req.sql, scope).await },
+                )
+                .await?;
+            json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_|invalid())?,"columns":plan.columns})
+        }
         Insert::Inspect {
             execution,
             operation,

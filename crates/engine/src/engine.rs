@@ -137,6 +137,9 @@ fn default_true() -> bool {
 /// 文が参照するテーブルの束縛。`snapshot_id`・`schema_id` を省くと、文の開始時の現在の版で固定する。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
+    /// Exact version admitted for a durable read, including an explicitly empty snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<PinnedVersion>,
     #[serde(default)]
     pub timestamp_zones: Vec<(u32, String)>,
     /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子は正規化済みの値で比べる（制御プレーンが文の識別子を正規化して書き換える。crates/sql の bind）。
@@ -160,6 +163,7 @@ impl Binding {
         table: impl Into<String>,
     ) -> Binding {
         Binding {
+            frozen: None,
             timestamp_zones: vec![],
             name: name.into(),
             namespace: namespace.into(),
@@ -233,6 +237,10 @@ pub struct StatementResult {
     /// 書き込みでコミットしたスナップショット。
     pub committed_snapshot: Option<i64>,
 }
+
+#[path = "ctas.rs"]
+mod ctas;
+pub use ctas::CtasPlan;
 
 pub struct Engine {
     pub(crate) recovery: shirokuma_core::operation::CatalogRecovery,
@@ -407,6 +415,9 @@ impl Engine {
     /// 束縛を固定する（文の開始時に1回だけ読む）。
     pub async fn pin(&self, binding: &Binding) -> Result<PinnedTable> {
         let table = self.load(&binding.namespace, &binding.table).await?;
+        if let Some(version) = &binding.frozen {
+            return PinnedTable::reopen(table, version);
+        }
         PinnedTable::pin(table, binding.snapshot_id, binding.schema_id)
     }
 

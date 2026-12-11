@@ -1866,3 +1866,61 @@ fn self_like_replacement_matches_the_ordinary_statement() {
             .unwrap()["rows"]
     );
 }
+
+#[test]
+fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 20);
+    let seed = p.next();
+    let sql = "CREATE TABLE sales.raw.dest AS SELECT region FROM orders";
+    let admit = |sql: &str, input: Json| {
+        serde_json::from_value(json!({
+            "type":"admit_ctas","session":"analyst","operation":operation,"sql":sql,
+            "seed":seed,"now":10,"input":input,
+        }))
+        .unwrap()
+    };
+    let inspect = p.apply(admit(sql, Json::Null)).unwrap();
+    let input = json!({"request":inspect["request"],"plan":"opaque frozen engine plan",
+        "columns":[{"name":"REGION","logical_type":"VARCHAR","nullable":true}]});
+    let first = p.apply(admit(sql, input)).unwrap();
+    assert_eq!(first["pending"]["row_identity"], true);
+    p.all("admin", "CREATE OR REPLACE TABLE orders (different BIGINT)");
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(admit(sql, Json::Null)).unwrap(), first);
+    assert_eq!(
+        p.apply(admit("CREATE TABLE sales.raw.dest AS SELECT 1", Json::Null))
+            .unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    assert!(p.sql("analyst", "DESCRIBE TABLE sales.raw.dest").is_err());
+}
+
+#[test]
+fn ctas_source_select_must_be_authorized_by_the_primary_role() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "CREATE ROLE side_reader;
+        GRANT ROLE side_reader TO USER alice;
+        REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst;
+        GRANT SELECT ON TABLE sales.raw.orders TO ROLE side_reader;
+        GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    p.all("analyst", "USE SECONDARY ROLES ALL");
+    bind(&p.account, "analyst", "SELECT region FROM orders").unwrap();
+    let seed = p.next();
+    let result = p.apply(Entry::AdmitCtas {
+        session: "analyst".into(),
+        operation: U128((10 << 80) | (7 << 76) | (2 << 62) | 21),
+        sql: "CREATE TABLE dest AS SELECT region FROM orders".into(),
+        seed,
+        now: 10,
+        input: None,
+    });
+    assert!(result.is_err());
+}

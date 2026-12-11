@@ -64,6 +64,7 @@ async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
 impl Fixture {
     fn binding(&self, name: &str) -> Binding {
         Binding {
+            frozen: None,
             timestamp_zones: vec![],
             name: name.to_string(),
             namespace: self.ns.clone(),
@@ -134,6 +135,7 @@ async fn create_insert_select_and_read_again_after_restart() {
     drop(f.engine);
     let engine = Engine::connect(&config().unwrap()).await.unwrap();
     let b = Binding {
+        frozen: None,
         timestamp_zones: vec![],
         name: "DB.S.T".into(),
         namespace: f.ns.clone(),
@@ -808,4 +810,31 @@ async fn column_alias_lists_keep_upper_case_names() {
         )
         .await;
     assert_eq!(ints(&r.batches, 0), vec![6]);
+}
+
+#[tokio::test]
+async fn ctas_reopens_an_empty_input_after_a_later_insert() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let scope = shirokuma_engine::StatementScope {
+        bindings: vec![f.binding("DB.S.T")],
+        ..Default::default()
+    };
+    let plan = f
+        .engine
+        .plan_ctas("SELECT * FROM DB.S.T".into(), scope)
+        .await
+        .unwrap();
+    assert_eq!(plan.columns[0].logical_type, "BIGINT");
+    f.run("INSERT INTO DB.S.T VALUES (9)").await;
+    let result = f
+        .engine
+        .execute_scoped(&plan.sql, &plan.scope, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        0
+    );
 }

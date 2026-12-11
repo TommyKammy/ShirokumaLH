@@ -92,6 +92,18 @@ impl PinnedTable {
         })
     }
 
+    pub(super) fn reopen(table: Table, expected: &PinnedVersion) -> Result<Self> {
+        if table.metadata().uuid().to_string() != expected.table_uuid {
+            return Err(EngineError::new(
+                shirokuma_core::ErrorCode::CatalogVersionChanged,
+                "The admitted table was replaced.",
+            ));
+        }
+        let mut pinned = Self::pin(table, expected.snapshot_id, Some(expected.schema_id))?;
+        pinned.snapshot_id = expected.snapshot_id;
+        Ok(pinned)
+    }
+
     pub fn version(&self) -> PinnedVersion {
         PinnedVersion {
             table_uuid: self.table.metadata().uuid().to_string(),
