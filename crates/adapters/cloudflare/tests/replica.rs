@@ -1605,6 +1605,11 @@ fn administrator_records_create_evidence_with_the_original_creators_grants() {
 
 #[test]
 fn like_recovery_binds_the_source_name_and_checks_both_grants() {
+    check_like_recovery(false);
+    check_like_recovery(true);
+}
+
+fn check_like_recovery(replace: bool) {
     for change in ["extend", "replace", "revoke_select", "revoke_create"] {
         let mut p = setup();
         p.all(
@@ -1613,13 +1618,19 @@ fn like_recovery_binds_the_source_name_and_checks_both_grants() {
             GRANT USAGE ON SCHEMA sales.other TO ROLE analyst;
             GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
         );
+        let verb = if replace {
+            p.all("analyst", "CREATE TABLE sales.raw.copy (old_col BIGINT)");
+            "CREATE OR REPLACE"
+        } else {
+            "CREATE"
+        };
         let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 10);
         let prepare = Entry::PrepareCreate {
             session: "analyst".into(),
             operation,
             seed: p.next(),
             now: 10,
-            sql: "CREATE TABLE sales.raw.copy LIKE orders".into(),
+            sql: format!("{verb} TABLE sales.raw.copy LIKE orders"),
         };
         let first = p.apply(prepare.clone()).unwrap();
         assert_eq!(first["send"], true);
@@ -1685,6 +1696,12 @@ fn like_recovery_binds_the_source_name_and_checks_both_grants() {
         );
         p.account = replay(&p.log);
         assert_eq!(p.apply(prepare).is_ok(), success);
+        if replace && !success {
+            assert_eq!(
+                p.sql("analyst", "DESCRIBE TABLE sales.raw.copy").unwrap()["rows"]["rows"][0][0],
+                "OLD_COL"
+            );
+        }
         if success {
             assert_eq!(
                 p.sql("analyst", "DESCRIBE TABLE sales.raw.copy").unwrap()["rows"]["rows"]
@@ -1695,18 +1712,24 @@ fn like_recovery_binds_the_source_name_and_checks_both_grants() {
             );
         }
         assert_eq!(
-            bind(&p.account, "analyst", "SELECT region FROM sales.raw.copy").is_ok(),
-            success
+            p.sql("analyst", "DESCRIBE TABLE sales.raw.copy").is_ok(),
+            success || replace
         );
     }
 }
 
 #[test]
 fn replacement_recovery_publishes_only_over_the_authorized_original() {
+    check_replacement_recovery("(new_col BIGINT)", "new_col");
+    check_replacement_recovery("LIKE sales.raw.orders", "region");
+}
+
+fn check_replacement_recovery(definition: &str, result_column: &str) {
     for change in [
         "unchanged",
         "absent",
         "appeared",
+        "altered",
         "replaced",
         "ownership",
         "create_grant",
@@ -1727,7 +1750,7 @@ fn replacement_recovery_publishes_only_over_the_authorized_original() {
             operation,
             seed: p.next(),
             now: 10,
-            sql: "CREATE OR REPLACE TABLE sales.raw.dst (new_col BIGINT)".into(),
+            sql: format!("CREATE OR REPLACE TABLE sales.raw.dst {definition}"),
         };
         let first = p.apply(prepare.clone()).unwrap();
         assert_eq!(first["send"], true);
@@ -1740,6 +1763,18 @@ fn replacement_recovery_publishes_only_over_the_authorized_original() {
                 "analyst",
                 "CREATE OR REPLACE TABLE sales.raw.dst (other_col BIGINT)",
             ),
+            "altered" => {
+                let alter = p
+                    .sql(
+                        "analyst",
+                        "ALTER TABLE sales.raw.dst ADD COLUMN later BIGINT",
+                    )
+                    .unwrap();
+                p.apply(serde_json::from_value(json!({
+                    "type":"publish_columns","session":"analyst","operation":alter["pending"]["operation"],
+                    "schema_id":1,"added_field":2,"base_schema_id":0,"now":11
+                })).unwrap()).unwrap();
+            }
             "ownership" => p.all(
                 "admin",
                 "GRANT OWNERSHIP ON TABLE sales.raw.dst TO ROLE ACCOUNTADMIN",
@@ -1776,17 +1811,58 @@ fn replacement_recovery_publishes_only_over_the_authorized_original() {
         let column = match change {
             "appeared" | "replaced" => "other_col",
             "ownership" | "create_grant" => "old_col",
-            _ => "new_col",
+            "altered" => "later",
+            _ => result_column,
         };
-        bind(
-            &p.account,
-            if change == "ownership" {
-                "admin"
-            } else {
-                "analyst"
-            },
-            &format!("SELECT {column} FROM sales.raw.dst"),
+        let reader = if change == "ownership" {
+            "admin"
+        } else {
+            "analyst"
+        };
+        let description = p.sql(reader, "DESCRIBE TABLE sales.raw.dst").unwrap();
+        assert!(
+            description["rows"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == column.to_uppercase()),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn self_like_replacement_matches_the_ordinary_statement() {
+    let mut p = setup();
+    let sql = "CREATE OR REPLACE TABLE sales.raw.orders LIKE orders";
+    let mut ordinary = setup();
+    let expected = ordinary.sql("admin", sql).unwrap();
+    let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 12);
+    let prepare = Entry::PrepareCreate {
+        session: "admin".into(),
+        operation,
+        seed: p.next(),
+        now: 10,
+        sql: sql.into(),
+    };
+    p.all("admin", "USE WAREHOUSE wh");
+    assert_eq!(p.apply(prepare.clone()).unwrap()["send"], true);
+    p.account = replay(&p.log);
+    let result = p
+        .apply(
+            serde_json::from_value(json!({
+                "type":"finish_create","session":"admin","operation":operation,
+                "proof":{"table_uuid":"00000000-0000-4000-8000-000000000012","schema_id":0},"now":12
+            }))
+            .unwrap(),
         )
         .unwrap();
-    }
+    assert_eq!(result["rows"], expected["rows"]);
+    assert_eq!(p.apply(prepare).unwrap(), result);
+    assert_eq!(
+        p.sql("admin", "DESCRIBE TABLE sales.raw.orders").unwrap()["rows"],
+        ordinary
+            .sql("admin", "DESCRIBE TABLE sales.raw.orders")
+            .unwrap()["rows"]
+    );
 }
