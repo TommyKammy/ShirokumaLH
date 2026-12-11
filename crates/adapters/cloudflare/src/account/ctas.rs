@@ -213,11 +213,23 @@ use shirokuma_core::operation::{
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum CtasStep {
     ClaimCreate,
-    Created { pin: InsertPin },
-    Prepared { body: String },
-    Unknown { child: u32 },
-    Finish { proof: String, mapping_access: bool },
-    Abandon { message: String },
+    Created {
+        pin: InsertPin,
+    },
+    Prepared {
+        body: String,
+    },
+    Unknown {
+        child: u32,
+    },
+    Finish {
+        proof: String,
+        mapping_access: bool,
+    },
+    Abandon {
+        message: String,
+        code: Option<String>,
+    },
 }
 
 impl Account {
@@ -469,7 +481,7 @@ impl Account {
                     _ => Err(internal("CTAS proof does not match the reserved snapshot")),
                 };
             }
-            CtasStep::Abandon { message } => {
+            CtasStep::Abandon { message, code } => {
                 if original.pin.is_none() || original.data.is_some() {
                     return Err(internal("CTAS data may already have been sent"));
                 }
@@ -478,7 +490,14 @@ impl Account {
                     id,
                     ledger,
                     now,
-                    Some(Error::new(ErrorCode::InvalidState, message)),
+                    Some(Error::new(
+                        ErrorCode::ALL
+                            .iter()
+                            .copied()
+                            .find(|c| Some(c.as_str()) == code.as_deref())
+                            .unwrap_or(ErrorCode::InvalidState),
+                        message,
+                    )),
                 );
             }
         };

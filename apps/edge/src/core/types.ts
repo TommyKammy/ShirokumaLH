@@ -52,7 +52,7 @@ export type CtasStep =
   | {stage: "prepared"; body: string}
   | {stage: "unknown"; child: number}
   | {stage: "finish"; proof: string; mapping_access:boolean}
-  | {stage: "abandon"; message: string};
+  | {stage: "abandon"; message: string; code?: string};
 export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
   | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}
@@ -352,7 +352,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; truncate?: boolean; empty_create?: boolean; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

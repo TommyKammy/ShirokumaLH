@@ -721,7 +721,7 @@ export class WarehouseGate {
         const admitted = this.now();
         const timeout = execution.runSeconds * this.secondMs - execution.ranMs;
         if (execution.runSeconds > 0 && timeout <= 0)
-          throw edgeError("STATEMENT_TIMEOUT", "The INSERT reached STATEMENT_TIMEOUT_IN_SECONDS.");
+          throw edgeError("STATEMENT_TIMEOUT", "The statement reached STATEMENT_TIMEOUT_IN_SECONDS.");
         run.sent = true;
         run.size = size;
         const input = {...request, query_id: run.id, timeout_ms: execution.runSeconds > 0 ? timeout : 0,
