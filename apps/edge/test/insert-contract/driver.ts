@@ -12,19 +12,39 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
     ["LIKE_NO_SELECT", "PRIVATE_SRC"], ["LIKE_NO_CREATE", "SRC"]]);
   const source = likeSources.get(probe.table);
-  const create = (probe.table === "CREATE_SENT" || adminRecovery || source !== undefined) &&
-    probe.stop === (probe.table === "NO_PROOF" ? "claimed" : "sent");
-  if (!create && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) throw new Error("invalid fixture");
+  const replacement = ["SWAP_SENT", "SWAP_CHANGED", "SWAP_VERSION", "SWAP_REVOKED"].includes(probe.table);
+  let user = "ADMIN";
+  let role = "ACCOUNTADMIN";
+  let warehouse = "INSERT_CONTRACT";
+  let createSql: string | undefined;
+  if (replacement) {
+    user = "REPLACE_WRITER";
+    role = "REPLACE_OWNER";
+    createSql = `CREATE OR REPLACE TABLE REPLACE_DB.S.${probe.table} (new_col BIGINT)`;
+  } else if (source) {
+    user = "LIKE_WRITER";
+    role = "LIKE_OWNER";
+    createSql = `CREATE TABLE LIKE_DB.S.${probe.table} LIKE LIKE_DB.S.${source}`;
+  } else if (adminRecovery) {
+    user = "DDL_WRITER";
+    role = "DDL_AUTHOR";
+    warehouse = "DDL_WH";
+    createSql = `CREATE TABLE ADMIN_RECOVERY.S.${probe.table} (id BIGINT)`;
+  } else if (probe.table === "CREATE_SENT") {
+    createSql = "CREATE TABLE INSERT_CONTRACT_DB.S.CREATE_SENT (id BIGINT)";
+  }
+  if (createSql ? probe.stop !== (probe.table === "NO_PROOF" ? "claimed" : "sent")
+    : !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) {
+    throw new Error("invalid fixture");
+  }
   const session = crypto.randomUUID();
-  account.openSession(session, source ? "LIKE_WRITER" : adminRecovery ? "DDL_WRITER" : "ADMIN");
-  await account.execute(session, source ? "USE ROLE LIKE_OWNER" : adminRecovery ? "USE ROLE DDL_AUTHOR" : "USE ROLE ACCOUNTADMIN");
-  await account.execute(session, adminRecovery ? "USE WAREHOUSE DDL_WH" : "USE WAREHOUSE INSERT_CONTRACT");
-  if (create) {
+  account.openSession(session, user);
+  await account.execute(session, `USE ROLE ${role}`);
+  await account.execute(session, `USE WAREHOUSE ${warehouse}`);
+  if (createSql) {
     const stop = new Error("stopped after physical creation");
     try {
-      const path = adminRecovery ? `ADMIN_RECOVERY.S.${probe.table}` : "INSERT_CONTRACT_DB.S.CREATE_SENT";
-      const sql = source ? `CREATE TABLE LIKE_DB.S.${probe.table} LIKE LIKE_DB.S.${source}` : `CREATE TABLE ${path} (id BIGINT)`;
-      await account.durableCreate(session, sql, probe.operation,
+      await account.durableCreate(session, createSql, probe.operation,
         undefined, stage => { if (stage === probe.stop) throw stop; });
     } catch (e) {
       if (e === stop) return "STOPPED";
