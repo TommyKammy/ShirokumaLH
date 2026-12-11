@@ -20,14 +20,20 @@ impl Account {
         seed: U128,
         now: i64,
     ) -> Result<Applied> {
-        let Statement::Command(cmd @ Command::CreateTable { .. }) = parse(sql)?.statement else {
-            return Err(Error::new(
-                ErrorCode::FeatureNotSupported,
-                "Expected an ordinary CREATE TABLE.",
-            ));
-        };
-        let Command::CreateTable { mode, name, .. } = &cmd else {
-            unreachable!()
+        let statement = parse(sql)?.statement;
+        let (cmd, mode, context_parts) = match &statement {
+            Statement::Command(cmd @ Command::CreateTable { mode, name, .. }) => {
+                (cmd, mode, name.0.len())
+            }
+            Statement::Command(cmd @ Command::CreateTableLike { mode, name, source }) => {
+                (cmd, mode, name.0.len().min(source.0.len()))
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "Expected an empty CREATE TABLE.",
+                ));
+            }
         };
         if *mode == CreateMode::OrReplace {
             return Err(Error::new(
@@ -39,12 +45,12 @@ impl Account {
         let at = Timestamp(now.saturating_mul(1000));
         let id = OperationId(operation.0);
         let context = (
-            if name.0.len() < 3 {
+            if context_parts < 3 {
                 original.database
             } else {
                 None
             },
-            if name.0.len() == 1 {
+            if context_parts == 1 {
                 original.schema
             } else {
                 None
@@ -61,7 +67,7 @@ impl Account {
                 )
                 .as_bytes(),
             ),
-            statement: Some(statement_label(&cmd)),
+            statement: Some(statement_label(cmd)),
             target_table: None,
             expected_version: 0,
         };
@@ -280,7 +286,9 @@ impl Account {
             now: time_in(self.format, now),
         };
         let result = if creator_valid {
-            control.publish_table(pending, Some(proof.schema_id))
+            pending
+                .check_like_source(control.catalog, control.session.name_context())
+                .and_then(|()| control.publish_table(pending, Some(proof.schema_id)))
         } else {
             Err(Error::new(
                 ErrorCode::ObjectNotFound,
