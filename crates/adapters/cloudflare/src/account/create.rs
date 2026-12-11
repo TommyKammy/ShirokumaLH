@@ -162,7 +162,13 @@ impl Account {
                         at,
                     )?;
                     ledger.claim_send(id, epoch, child, None, at)?;
-                    self.create_sessions.insert(id, original);
+                    let identity = self
+                        .catalog()?
+                        .user_detail(original.user)
+                        .ok_or_else(|| internal("missing CREATE principal"))?
+                        .external_id
+                        .clone();
+                    self.create_sessions.insert(id, (original, identity));
                     json!({"kind":"durable_create","send":true,"pending":body,"warehouse":warehouse})
                 }
             },
@@ -183,8 +189,55 @@ impl Account {
         now: i64,
     ) -> Result<Applied> {
         let id = OperationId(operation.0);
+        let (original, _) = self
+            .create_sessions
+            .get(&id)
+            .ok_or_else(|| internal("missing CREATE session"))?;
+        let live_creator = self
+            .sessions
+            .get(session)
+            .is_some_and(|s| s.user == original.user);
+        self.record_create_proof(id, proof, live_creator, now)
+    }
+
+    pub(super) fn apply_admin_create_proof(
+        &mut self,
+        session: &str,
+        actor: U128,
+        operation: U128,
+        proof: Option<&CreateProof>,
+        now: i64,
+    ) -> Result<Applied> {
+        if self.admin_actor(session)? != actor {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "Administrator changed.",
+            ));
+        }
+        let id = OperationId(operation.0);
+        let Some((creator, original_identity)) = self.create_sessions.get(&id) else {
+            return self.operation_rows(session, id);
+        };
+        let same_creator = self
+            .catalog()?
+            .user_detail(creator.user)
+            .is_some_and(|detail| &detail.external_id == original_identity);
+        let applied = self.record_create_proof(id, proof, same_creator, now)?;
+        let mut rows = self.operation_rows(session, id)?;
+        rows.changed = applied.changed;
+        Ok(rows)
+    }
+
+    // The caller authenticates the observer. Publication always uses the creator recorded at admission.
+    fn record_create_proof(
+        &mut self,
+        id: OperationId,
+        proof: Option<&CreateProof>,
+        creator_valid: bool,
+        now: i64,
+    ) -> Result<Applied> {
         let at = Timestamp(now.saturating_mul(1000));
-        let mut original = self
+        let (mut original, _) = self
             .create_sessions
             .get(&id)
             .cloned()
@@ -212,13 +265,9 @@ impl Account {
             at,
         )?;
         ledger.settle(id, at)?;
-        let pending = &self.pending[&operation.0];
-        let live_session = self
-            .sessions
-            .get(session)
-            .is_some_and(|s| s.user == original.user);
+        let pending = &self.pending[&id.0];
         let mut ids = SeededIds {
-            seed: operation.0,
+            seed: id.0,
             next: 1 << 64,
         };
         let mut control = Control {
@@ -230,7 +279,7 @@ impl Account {
             ids: &mut ids,
             now: time_in(self.format, now),
         };
-        let result = if live_session {
+        let result = if creator_valid {
             control.publish_table(pending, Some(proof.schema_id))
         } else {
             Err(Error::new(
@@ -254,7 +303,7 @@ impl Account {
             }
         };
         ledger.set_result(id, reply.to_string())?;
-        self.pending.remove(&operation.0);
+        self.pending.remove(&id.0);
         self.create_sessions.remove(&id);
         self.ledger = ledger;
         Ok(Applied {

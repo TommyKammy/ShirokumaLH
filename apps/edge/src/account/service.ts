@@ -506,15 +506,19 @@ export class AccountService {
           catch { /* The catalog may have committed before the connection failed. */ }
           afterSend?.();
         }
-        let proof: CreateProof | null = null;
-        try { proof = await this.physical.findCreated(warehouse, pending); }
-        catch { /* A later retry may find the evidence. */ }
+        const proof = await this.inspectCreate(warehouse, pending);
         reply = this.apply({ type: "finish_create", session, operation, proof, now: this.clock() });
       }
       if ("error" in reply) throw new CoreFailure(reply.error);
       if (reply.kind !== "done" || !reply.operation) throw edgeError("INTERNAL_ERROR", "Unexpected CREATE result.");
       return { ...this.rows(session, reply.rows), operation: reply.operation };
     });
+  }
+
+  private async inspectCreate(warehouse: string, pending: PendingTable): Promise<CreateProof | null> {
+    if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
+    try { return await this.physical.findCreated(warehouse, pending); }
+    catch { return null; } // An unavailable catalog cannot establish whether the send committed.
   }
 
   /** Internal durable writer. Keep the per-ID slot until the lease holder finishes its work. */

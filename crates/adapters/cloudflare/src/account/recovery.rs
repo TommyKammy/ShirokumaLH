@@ -124,7 +124,7 @@ impl Account {
         );
     }
 
-    fn admin_actor(&self, session: &str) -> Result<U128> {
+    pub(super) fn admin_actor(&self, session: &str) -> Result<U128> {
         let catalog = self.catalog()?;
         let session = self.session(session)?;
         if !catalog
@@ -139,7 +139,7 @@ impl Account {
         Ok(U128(session.user.0))
     }
 
-    fn operation_rows(&self, session: &str, id: OperationId) -> Result<Applied> {
+    pub(super) fn operation_rows(&self, session: &str, id: OperationId) -> Result<Applied> {
         use shirokuma_contracts::result::{ColumnType, Value};
         let _ = self.admin_actor(session)?;
         let op = self
