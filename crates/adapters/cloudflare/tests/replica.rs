@@ -1700,3 +1700,93 @@ fn like_recovery_binds_the_source_name_and_checks_both_grants() {
         );
     }
 }
+
+#[test]
+fn replacement_recovery_publishes_only_over_the_authorized_original() {
+    for change in [
+        "unchanged",
+        "absent",
+        "appeared",
+        "replaced",
+        "ownership",
+        "create_grant",
+    ] {
+        let mut p = setup();
+        p.all(
+            "admin",
+            "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+        );
+        p.all("admin", "USE WAREHOUSE wh");
+        let had_original = !matches!(change, "absent" | "appeared");
+        if had_original {
+            p.all("analyst", "CREATE TABLE sales.raw.dst (old_col BIGINT)");
+        }
+        let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 11);
+        let prepare = Entry::PrepareCreate {
+            session: "analyst".into(),
+            operation,
+            seed: p.next(),
+            now: 10,
+            sql: "CREATE OR REPLACE TABLE sales.raw.dst (new_col BIGINT)".into(),
+        };
+        let first = p.apply(prepare.clone()).unwrap();
+        assert_eq!(first["send"], true);
+        assert_eq!(
+            bind(&p.account, "analyst", "SELECT old_col FROM sales.raw.dst").is_ok(),
+            had_original
+        );
+        match change {
+            "appeared" | "replaced" => p.all(
+                "analyst",
+                "CREATE OR REPLACE TABLE sales.raw.dst (other_col BIGINT)",
+            ),
+            "ownership" => p.all(
+                "admin",
+                "GRANT OWNERSHIP ON TABLE sales.raw.dst TO ROLE ACCOUNTADMIN",
+            ),
+            "create_grant" => p.all(
+                "admin",
+                "REVOKE CREATE TABLE ON SCHEMA sales.raw FROM ROLE analyst",
+            ),
+            _ => {}
+        }
+        p.account = replay(&p.log);
+        let retry = p.apply(prepare.clone()).unwrap();
+        assert_eq!(retry["pending"], first["pending"]);
+        assert_eq!(retry["send"], false);
+        let actor = p.account.session_info("admin").unwrap()["user_id"].clone();
+        let inspect: Entry = serde_json::from_value(json!({"type":"admin_create_proof","session":"admin","actor":actor,"operation":operation,
+            "proof":{"table_uuid":"00000000-0000-4000-8000-000000000011","schema_id":0},"now":12})).unwrap();
+        let success = matches!(change, "unchanged" | "absent");
+        let decision = p.apply(inspect.clone()).unwrap();
+        assert_eq!(
+            decision["rows"]["rows"][0][1],
+            if success {
+                "COMMITTED"
+            } else {
+                "ENDED_UNPUBLISHED"
+            },
+            "{change}"
+        );
+        p.account = replay(&p.log);
+        let head = p.log.len();
+        assert_eq!(p.apply(inspect).unwrap(), decision);
+        assert_eq!(p.apply(prepare).is_ok(), success);
+        assert_eq!(p.log.len(), head);
+        let column = match change {
+            "appeared" | "replaced" => "other_col",
+            "ownership" | "create_grant" => "old_col",
+            _ => "new_col",
+        };
+        bind(
+            &p.account,
+            if change == "ownership" {
+                "admin"
+            } else {
+                "analyst"
+            },
+            &format!("SELECT {column} FROM sales.raw.dst"),
+        )
+        .unwrap();
+    }
+}
