@@ -816,6 +816,20 @@ impl Ledger {
         Ok(child)
     }
 
+    /// A confirmed CTAS allocation still needs its data child, even after an unknown create reply.
+    pub fn continue_ctas_after_create(&mut self, id: OperationId) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if op.kind != OperationKind::CreateTable
+            || op.statement.as_deref() != Some("CREATE TABLE AS SELECT")
+            || !matches!(op.state, OperationState::Running | OperationState::Unknown)
+            || !matches!(op.children.as_slice(),[c] if c.state==ChildState::Committed)
+        {
+            return Err(invalid_state("CTAS creation has not been confirmed."));
+        }
+        op.state = OperationState::Running;
+        Ok(())
+    }
+
     /// 利用者に返す結果の要約を記録する（不成立の理由など）。
     pub fn set_result(&mut self, id: OperationId, result: String) -> Result<()> {
         let op = self.op_mut(id)?;

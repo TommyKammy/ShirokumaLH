@@ -2,6 +2,7 @@
 
 /** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
 export interface DataIntent {
+  child_id?: number;
   operation: string;
   namespace: string;
   table: string;
@@ -44,13 +45,23 @@ export interface InsertExecution {
 }
 
 export interface CtasInput { request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
+export type CtasStep =
+  | {stage: "claim_create"}
+  | {stage: "created"; pin: InsertPin}
+  | {stage: "prepared"; body: string}
+  | {stage: "unknown"; child: number}
+  | {stage: "finish"; proof: string; mapping_access:boolean}
+  | {stage: "abandon"; message: string};
 export type InsertEngineRequest =
+  | {stage:"check_ctas_mappings"; plan:string}
+  | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}
   | {stage:"plan_ctas"; request:string}
   | { stage: "inspect"; operation: string; namespace: string; table: string }
   | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
   | ({ stage: "send" } & DataIntent);
 
 export type Entry =
+  | {type:"step_ctas"; session:string; operation:string; step:CtasStep; now:number}
   | {type:"admit_ctas"; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
   | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
   | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
@@ -227,7 +238,8 @@ export interface ColumnChangeResult {
 
 export type ApplyReply =
   | {kind:"inspect_ctas"; request:string; warehouse:string}
-  | {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string}
+  | {kind:"ctas_claim"; send:boolean}
+  | {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null}
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
   | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }

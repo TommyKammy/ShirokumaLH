@@ -225,6 +225,8 @@ async fn catalog_info(State(engine): State<Arc<Engine>>) -> Json<serde_json::Val
 
 #[derive(Deserialize)]
 struct RecoveryRequest {
+    #[serde(default)]
+    child_id: u32,
     operation: String,
     namespace: String,
     table: String,
@@ -238,7 +240,7 @@ async fn reconcile_data(
 ) -> ApiResult<Response> {
     let evidence = Evidence {
         operation: parse_operation(&req.operation)?,
-        child: 0,
+        child: req.child_id,
     };
     let body = shirokuma_engine::snapshot::CommitBody::from_json(&req.body)?;
     let proof = engine

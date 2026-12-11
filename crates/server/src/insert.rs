@@ -15,6 +15,16 @@ pub(super) struct Pin {
 #[derive(Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub(super) enum Insert {
+    CheckCtasMappings {
+        plan: String,
+    },
+    PrepareCtas {
+        #[serde(flatten)]
+        execution: Execution,
+        operation: String,
+        plan: String,
+        pin: Pin,
+    },
     PlanCtas {
         #[serde(flatten)]
         execution: Execution,
@@ -77,6 +87,38 @@ pub(super) async fn run(
 ) -> ApiResult<Response> {
     let engine = Arc::clone(&state.engine);
     let reply = match input {
+        Insert::CheckCtasMappings { plan } => {
+            let plan: shirokuma_engine::engine::CtasPlan =
+                serde_json::from_str(&plan).map_err(|_| invalid())?;
+            json!(plan.mapping_access_current(&engine).await?)
+        }
+        Insert::PrepareCtas {
+            execution,
+            operation,
+            plan,
+            pin,
+        } => {
+            let evidence = Evidence {
+                operation: parse_operation(&operation)?,
+                child: 1,
+            };
+            let plan = serde_json::from_str(&plan).map_err(|_| invalid())?;
+            let body = execution
+                .run(&state, async move {
+                    engine
+                        .prepare_ctas_data(
+                            &plan,
+                            &pin.namespace,
+                            &pin.table,
+                            &pin.table_uuid,
+                            &pin.prefixes,
+                            evidence,
+                        )
+                        .await
+                })
+                .await?;
+            json!({"body":body.to_json()})
+        }
         Insert::PlanCtas { execution, request } => {
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             let scope = StatementScope {
@@ -193,7 +235,7 @@ pub(super) async fn run(
         } => {
             let evidence = Evidence {
                 operation: parse_operation(&operation)?,
-                child: 0,
+                child: u32::from(statement.as_deref() == Some("CTAS")),
             };
             let body = CommitBody::from_json(&body)?;
             let updates = body.updates.as_array().ok_or_else(invalid)?;
@@ -213,6 +255,11 @@ pub(super) async fn run(
             let reqs = body.requirements.as_array().ok_or_else(invalid)?;
             let summary = &snap["summary"];
             let valid_change = match statement.as_deref().unwrap_or("INSERT") {
+                "CTAS" => {
+                    summary[evidence.key()] == "ctas"
+                        && summary["operation"] == "append"
+                        && snap["parent-snapshot-id"].is_null()
+                }
                 "INSERT" => summary[evidence.key()] == "insert" && summary["operation"] == "append",
                 "TRUNCATE" => {
                     summary[evidence.key()] == "truncate"

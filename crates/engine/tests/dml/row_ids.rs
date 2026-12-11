@@ -157,6 +157,39 @@ async fn physical_row_ids_at_recovery_boundaries() {
             None
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
+        if case.point.starts_with("CTAS_") {
+            let sent =
+                phase != "stop" || !matches!(case.point.as_str(), "CTAS_ZERO" | "CTAS_CREATED");
+            let expected = if sent && case.point != "CTAS_ZERO" {
+                vec![42, 42]
+            } else {
+                vec![]
+            };
+            assert_eq!(live.rows.values().copied().collect::<Vec<_>>(), expected);
+            let version = (
+                table.metadata().uuid().to_string(),
+                table.metadata().current_snapshot_id(),
+                live,
+            );
+            assert_eq!(version.1.is_some(), sent);
+            if phase == "stop" {
+                fs::write(path, serde_json::to_vec(&version).unwrap()).unwrap();
+            } else {
+                let before: (String, Option<i64>, Seen) =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(before.0, version.0);
+                if before.1.is_some() {
+                    assert_eq!(before, version);
+                }
+            }
+            println!(
+                "OK {} {}: {} physical UUIDv7 row IDs",
+                case.target,
+                case.point,
+                version.2.rows.len()
+            );
+            continue;
+        }
         if case.point == "truncate_reply" {
             let key = format!(
                 "shirokuma.op.{}.0",

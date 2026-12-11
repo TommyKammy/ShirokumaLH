@@ -100,6 +100,30 @@ def check_create_evidence(db, target, root, catalog, phase, fixture):
         print(f"OK: {target} {fixture} one physical table per send, stable UUIDs and snapshots, one decision per operation")
 
 
+def ctas_cases(db, target, root, catalog, phase):
+    case = json.loads((root / f"ctas-{target}.json").read_text())
+    pin, = [e["pin"] for e in operation_entries(db, case["anchor"]) if e["type"] == "admit_insert"]
+    ns = pin["namespace"]
+    status, listing = catalog.call("GET", catalog.table(ns, "").rstrip("/"))
+    assert status == 200 and not listing.get("next-page-token"), listing
+    tables = [(ident["name"], catalog.load(ns, ident["name"])) for ident in listing["identifiers"]]
+    for name, op in case["cases"].items():
+        key = f"shirokuma.op.{op.replace('-', '')}"
+        (table, metadata), = [(t, m) for t, m in tables if m["properties"].get(key + ".0") == "create"]
+        snapshots = [snap for snap in metadata.get("snapshots", []) if snap["summary"].get(key + ".1") == "ctas"]
+        expected = phase != "stop" or name not in ("CTAS_ZERO", "CTAS_CREATED")
+        assert len(snapshots) == int(expected), (name, snapshots)
+        entries = operation_entries(db, op)
+        assert sum(e["type"] == "admit_ctas" for e in entries) == 1
+        steps = [e["step"] for e in entries if e["type"] == "step_ctas"]
+        assert sum(step["stage"] == "claim_create" for step in steps) == 1
+        assert sum(step["stage"] == "prepared" for step in steps) == int(expected)
+        if phase != "stop":
+            assert sum(step["stage"] == "finish" for step in steps) == 1
+        yield {"target":target, "operation":op, "point":name, "seed":0,
+               "pin":{"namespace":ns,"table":table,"table_uuid":metadata["table-uuid"]}, "body":None}
+
+
 root, phase = Path(sys.argv[1]), sys.argv[2]
 catalog = Catalog()
 cases = []
@@ -120,6 +144,7 @@ for target in ("Wrangler", "native"):
             query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? ORDER BY version"
             if not db.execute(query, (fixtures[0]["operation"],)).fetchone():
                 continue
+            cases.extend(ctas_cases(db, target, root, catalog, phase))
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)
             for fixture_name in ("like", "replace"):

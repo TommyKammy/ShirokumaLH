@@ -128,3 +128,131 @@ impl Engine {
         })
     }
 }
+
+impl Engine {
+    /// Build a data snapshot even for zero rows. A CREATE marker alone never proves CTAS completion.
+    pub async fn prepare_ctas_data(
+        &self,
+        plan: &CtasPlan,
+        namespace: &str,
+        name: &str,
+        uuid: &str,
+        prefixes: &[String],
+        evidence: Evidence,
+    ) -> Result<CommitBody> {
+        let table = self.load(namespace, name).await?;
+        let metadata = table.metadata();
+        let create = Evidence {
+            operation: evidence.operation,
+            child: 0,
+        };
+        if evidence.child != 1
+            || metadata.uuid().to_string() != uuid
+            || metadata.current_snapshot_id().is_some()
+            || metadata.current_schema_id() != 0
+            || !metadata.properties().contains_key(&create.key())
+            || crate::snapshot::write_prefixes(&table, &evidence) != prefixes
+        {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "The CTAS destination or lease changed.",
+            ));
+        }
+        let identity = crate::row_identity::field_id(metadata)?
+            .ok_or_else(|| EngineError::internal("Missing CTAS row identity"))?;
+        let schema =
+            crate::row_identity::logical_schema(metadata, metadata.current_schema().clone())?;
+        let target = Arc::new(schema_to_arrow_schema(&schema)?);
+        let result = self.execute_scoped(&plan.sql, &plan.scope, None).await?;
+        if result.schema.fields().len() != target.fields().len()
+            || !result
+                .schema
+                .fields()
+                .iter()
+                .zip(target.fields())
+                .all(|(a, b)| a.name() == b.name())
+        {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "The CTAS output schema changed.",
+            ));
+        }
+        let mut batches = Vec::new();
+        for batch in result.batches {
+            let cols = batch
+                .columns()
+                .iter()
+                .zip(target.fields())
+                .map(|(column, field)| {
+                    cast_with_options(
+                        column,
+                        field.data_type(),
+                        &CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            batches.push(RecordBatch::try_new(target.clone(), cols)?);
+        }
+        dml::check_not_null(&batches)?;
+        let physical = crate::row_identity::assign(metadata.current_schema(), identity, batches)?;
+        let added_data = dml::write_data_files(&table, physical, &evidence).await?;
+        Ok(build_commit(
+            &table,
+            SnapshotChange {
+                added_data,
+                ..Default::default()
+            },
+            &evidence,
+            "ctas",
+        )
+        .await?
+        .body)
+    }
+}
+
+impl CtasPlan {
+    /// Revalidate tables whose data participated in row/masking policy decisions
+    /// before making materialized rows visible. Ordinary inputs stay snapshot-isolated.
+    pub async fn mapping_access_current(&self, engine: &Engine) -> Result<bool> {
+        fn table_mappings<'a>(b: &'a Binding, mapping: bool, out: &mut Vec<&'a Binding>) {
+            if mapping {
+                out.push(b);
+            }
+            if let Some(p) = &b.policies {
+                for m in &p.mapping {
+                    table_mappings(m, true, out);
+                }
+            }
+        }
+        fn view_mappings<'a>(v: &'a ViewBinding, out: &mut Vec<&'a Binding>) {
+            for b in &v.bindings {
+                table_mappings(b, false, out);
+            }
+            for b in &v.row_access_mapping {
+                table_mappings(b, true, out);
+            }
+            for nested in &v.views {
+                view_mappings(nested, out);
+            }
+        }
+        let mut mappings = Vec::new();
+        for b in &self.scope.bindings {
+            table_mappings(b, false, &mut mappings);
+        }
+        for v in &self.scope.views {
+            view_mappings(v, &mut mappings);
+        }
+        for binding in mappings {
+            let current = engine
+                .current_version(&binding.namespace, &binding.table)
+                .await?;
+            if binding.frozen.as_ref() != Some(&current) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
