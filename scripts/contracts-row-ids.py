@@ -107,11 +107,11 @@ def ctas_cases(db, target, root, catalog, phase):
     status, listing = catalog.call("GET", catalog.table(ns, "").rstrip("/"))
     assert status == 200 and not listing.get("next-page-token"), listing
     tables = [(ident["name"], catalog.load(ns, ident["name"])) for ident in listing["identifiers"]]
-    for name, op in case["cases"].items():
+    for name, op in (case["cases"] | case["swaps"]).items():
         key = f"shirokuma.op.{op.replace('-', '')}"
         (table, metadata), = [(t, m) for t, m in tables if m["properties"].get(key + ".0") == "create"]
         snapshots = [snap for snap in metadata.get("snapshots", []) if snap["summary"].get(key + ".1") == "ctas"]
-        expected = phase != "stop" or name not in ("CTAS_ZERO", "CTAS_CREATED")
+        expected = phase != "stop" or name not in ("CTAS_ZERO", "CTAS_CREATED", "CTAS_SWAP_CREATED")
         assert len(snapshots) == int(expected), (name, snapshots)
         entries = operation_entries(db, op)
         assert sum(e["type"] == "admit_ctas" for e in entries) == 1
@@ -120,7 +120,8 @@ def ctas_cases(db, target, root, catalog, phase):
         assert sum(step["stage"] == "prepared" for step in steps) == int(expected)
         if phase != "stop":
             assert sum(step["stage"] == "finish" for step in steps) == 1
-        yield {"target":target, "operation":op, "point":name, "seed":0,
+        previous = next(e["input"]["previous"] for e in entries if e["type"] == "admit_ctas") if name in case["swaps"] else None
+        yield {"previous":previous, "target":target, "operation":op, "point":name, "seed":0,
                "pin":{"namespace":ns,"table":table,"table_uuid":metadata["table-uuid"]}, "body":None}
 
 

@@ -1,14 +1,16 @@
-//! Admission of an unpublished, new-table CTAS. The engine plan stays opaque across JS
+//! Admission of an unpublished CTAS. The engine plan stays opaque across JS
 //! so Iceberg snapshot IDs never pass through a floating point JSON number.
 use super::*;
 use shirokuma_contracts::command::{ColumnDef, CreateMode};
-use shirokuma_sql::parser::parse_ctas;
+use shirokuma_sql::parser::parse_ctas_mode;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtasInput {
     request: String,
     plan: String,
     columns: Vec<CtasColumn>,
+    previous: Option<Box<InsertPin>>,
+    target_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +21,7 @@ struct CtasColumn {
 }
 
 pub(super) struct CtasIntent {
+    pub(super) replacing: bool,
     input: CtasInput,
     select: String,
     creator: Session,
@@ -30,10 +33,17 @@ pub(super) struct CtasIntent {
 }
 
 impl CtasIntent {
+    pub(super) fn protects(&self, physical: &str) -> bool {
+        self.input
+            .previous
+            .as_ref()
+            .is_some_and(|p| p.table == physical)
+    }
+
     pub(super) fn reply(&self) -> Json {
         let mut table = pending_json(&self.pending);
         table["row_identity"] = json!(true);
-        json!({"kind":"ctas_reserved", "plan":self.input.plan, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
+        json!({"kind":"ctas_reserved", "plan":self.input.plan, "previous":self.input.previous, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
     }
 }
 
@@ -69,7 +79,8 @@ impl Account {
         now: i64,
         input: Option<&CtasInput>,
     ) -> Result<Applied> {
-        let (name, select) = parse_ctas(sql)?;
+        let (mode, name, select) = parse_ctas_mode(sql)?;
+        let replacing = mode == CreateMode::OrReplace;
         let mut original = self.session(session)?.clone();
         let id = OperationId(operation.0);
         let at = Timestamp(now.saturating_mul(1000));
@@ -79,7 +90,14 @@ impl Account {
             principal: principal_key(original.user),
             kind: OperationKind::CreateTable,
             request_hash: request_hash(format!("CTAS\0{sql}\0{original:?}").as_bytes()),
-            statement: Some("CREATE TABLE AS SELECT".into()),
+            statement: Some(
+                if replacing {
+                    "CREATE OR REPLACE TABLE AS SELECT"
+                } else {
+                    "CREATE TABLE AS SELECT"
+                }
+                .into(),
+            ),
             target_table: None,
             expected_version: 0,
         };
@@ -109,13 +127,39 @@ impl Account {
             self.usage.check_write().map_err(limit_error)?;
             let warehouse = self.usable_warehouse(session)?;
             let request = self.bind_ctas_select(&original, &select)?.to_string();
+            let target = if replacing {
+                let catalog = self.catalog()?;
+                catalog
+                    .replacement_table(
+                        &catalog.principal(&original),
+                        original.name_context(),
+                        &shirokuma_sql::names::object_name(&name)?,
+                    )?
+                    .map(|(db, old, version)| {
+                        (
+                            shirokuma_sql::control::physical_namespace(db),
+                            shirokuma_sql::control::physical_table(old),
+                            version.to_string(),
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some((_, table, _)) = &target {
+                self.check_physical_write(table)?;
+            }
             let Some(input) = input else {
                 return Ok(Applied {
                     changed: false,
-                    reply: json!({"kind":"inspect_ctas","warehouse":warehouse,"request":request}),
+                    reply: json!({"kind":"inspect_ctas","target":target.as_ref().map(|(namespace,table,version)| json!({ "namespace":namespace,"table":table,"version":version })), "warehouse":warehouse,"request":request}),
                 });
             };
-            if input.request != request {
+            let observed = input
+                .previous
+                .as_ref()
+                .zip(input.target_version.as_ref())
+                .map(|(pin, version)| (pin.namespace.clone(), pin.table.clone(), version.clone()));
+            if target != observed || input.request != request {
                 return Err(Error::new(
                     ErrorCode::CatalogVersionChanged,
                     "The CTAS query binding changed during planning.",
@@ -155,7 +199,7 @@ impl Account {
             };
             let Outcome::CreateTable(pending) = control.execute(
                 &Command::CreateTable {
-                    mode: CreateMode::Create,
+                    mode,
                     name,
                     columns,
                     comment: None,
@@ -166,6 +210,7 @@ impl Account {
                 return Err(internal("Expected an unpublished CTAS table"));
             };
             let intent = CtasIntent {
+                replacing,
                 input: input.clone(),
                 select,
                 creator_identity: self
@@ -225,6 +270,7 @@ pub enum CtasStep {
     Finish {
         proof: String,
         mapping_access: bool,
+        previous: Option<Box<InsertPin>>,
     },
     Abandon {
         message: String,
@@ -421,6 +467,7 @@ impl Account {
             CtasStep::Finish {
                 proof,
                 mapping_access,
+                previous,
             } => {
                 let data = original
                     .data
@@ -455,10 +502,10 @@ impl Account {
                             id,
                             ledger,
                             now,
-                            (!mapping_access).then(|| {
+                            (previous != &original.input.previous || !mapping_access).then(|| {
                                 Error::new(
                                     ErrorCode::CatalogVersionChanged,
-                                    "CTAS policy mapping changed.",
+                                    "CTAS destination or policy mapping changed.",
                                 )
                             }),
                         )

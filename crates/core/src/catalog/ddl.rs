@@ -236,6 +236,36 @@ impl Catalog {
         }
     }
 
+    /// Resolve the authorized replacement before planning, including an absent destination.
+    pub fn replacement_table(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<Option<(ObjectId, ObjectId, u64)>> {
+        let rs = self.role_set(p)?;
+        let kind = ObjectKind::Table;
+        let parent = self.resolve_parent(kind, ctx, name)?;
+        let display = Self::display(name);
+        self.check_create_privilege(&rs, kind, parent, &display)?;
+        match self.plan_create(
+            &rs,
+            kind,
+            parent,
+            name.name(),
+            CreateMode::OrReplace,
+            &display,
+        )? {
+            CreatePlan::Replace(old) => {
+                let db = parent
+                    .and_then(|schema| self.objects[&schema].parent)
+                    .ok_or_else(|| Error::internal("table without database"))?;
+                Ok(Some((db, old, self.objects[&old].version)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// 同じ名前の扱い（仕様書 §4.3の14・15）。
     fn plan_create(
         &self,

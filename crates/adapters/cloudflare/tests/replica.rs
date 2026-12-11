@@ -1868,6 +1868,41 @@ fn self_like_replacement_matches_the_ordinary_statement() {
 }
 
 #[test]
+fn replacement_ctas_checks_ownership_and_never_adopts_a_late_destination() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    let seed = p.next();
+    let admit = |name: &str, input: Json, serial: u128| {
+        serde_json::from_value(json!({
+            "type":"admit_ctas", "session":"analyst",
+            "operation":U128((10 << 80) | (7 << 76) | (2 << 62) | serial),
+            "sql":format!("CREATE OR REPLACE TABLE {name} AS SELECT region FROM orders"),
+            "seed":seed, "now":10, "input":input,
+        }))
+        .unwrap()
+    };
+    let denied = p.apply(admit("orders", Json::Null, 31)).unwrap_err();
+    assert_eq!(denied, "INSUFFICIENT_PRIVILEGES");
+    let inspect = p.apply(admit("dest", Json::Null, 32)).unwrap();
+    assert!(inspect["target"].is_null());
+    p.all("analyst", "CREATE TABLE dest (other BIGINT)");
+    let input = json!({"request":inspect["request"],"plan":"frozen",
+        "columns":[{"name":"REGION","logical_type":"VARCHAR","nullable":true}]});
+    let failed = p.apply(admit("dest", input, 32)).unwrap_err();
+    assert_eq!(failed, "CATALOG_VERSION_CHANGED");
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(admit("dest", Json::Null, 32)).unwrap_err(), failed);
+    assert!(
+        p.sql("analyst", "DESCRIBE TABLE dest").unwrap()["rows"]
+            .to_string()
+            .contains("OTHER")
+    );
+}
+
+#[test]
 fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
     let mut p = setup();
     p.all(

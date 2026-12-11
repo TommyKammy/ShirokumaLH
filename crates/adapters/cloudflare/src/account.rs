@@ -1588,7 +1588,14 @@ impl Account {
         let op = write.then(|| uuid_string(operation.0));
         let bound = bind_guarded(catalog, s, &analysis.statement, op, &|id| {
             if write {
-                self.check_physical_write(&shirokuma_sql::control::physical_table(id))
+                let physical = shirokuma_sql::control::physical_table(id);
+                if self.ctas.values().any(|c| c.protects(&physical)) {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "A pending CTAS is replacing this table.",
+                    ));
+                }
+                self.check_physical_write(&physical)
             } else {
                 Ok(())
             }

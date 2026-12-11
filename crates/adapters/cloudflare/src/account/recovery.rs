@@ -165,7 +165,7 @@ impl Account {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
-        if let Some(ctas) = self.ctas.get(&id) {
+        if let Some(ctas) = self.ctas.get(&id).filter(|c| !c.replacing) {
             // A reservation alone is not evidence that the creator sent anything.
             if self
                 .ledger

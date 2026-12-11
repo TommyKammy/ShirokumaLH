@@ -820,7 +820,10 @@ impl Ledger {
     pub fn continue_ctas_after_create(&mut self, id: OperationId) -> Result<()> {
         let op = self.op_mut(id)?;
         if op.kind != OperationKind::CreateTable
-            || op.statement.as_deref() != Some("CREATE TABLE AS SELECT")
+            || !matches!(
+                op.statement.as_deref(),
+                Some("CREATE TABLE AS SELECT" | "CREATE OR REPLACE TABLE AS SELECT")
+            )
             || !matches!(op.state, OperationState::Running | OperationState::Unknown)
             || !matches!(op.children.as_slice(),[c] if c.state==ChildState::Committed)
         {
