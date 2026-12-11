@@ -1866,3 +1866,36 @@ fn self_like_replacement_matches_the_ordinary_statement() {
             .unwrap()["rows"]
     );
 }
+
+#[test]
+fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 20);
+    let seed = p.next();
+    let sql = "CREATE TABLE sales.raw.dest AS SELECT region FROM orders";
+    let admit = |sql: &str, input: Json| {
+        serde_json::from_value(json!({
+            "type":"admit_ctas","session":"analyst","operation":operation,"sql":sql,
+            "seed":seed,"now":10,"input":input,
+        }))
+        .unwrap()
+    };
+    let inspect = p.apply(admit(sql, Json::Null)).unwrap();
+    let input = json!({"request":inspect["request"],"plan":"opaque frozen engine plan",
+        "columns":[{"name":"REGION","logical_type":"VARCHAR","nullable":true}]});
+    let first = p.apply(admit(sql, input)).unwrap();
+    assert_eq!(first["pending"]["row_identity"], true);
+    p.all("admin", "CREATE OR REPLACE TABLE orders (different BIGINT)");
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(admit(sql, Json::Null)).unwrap(), first);
+    assert_eq!(
+        p.apply(admit("CREATE TABLE sales.raw.dest AS SELECT 1", Json::Null))
+            .unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    assert!(p.sql("analyst", "DESCRIBE TABLE sales.raw.dest").is_err());
+}

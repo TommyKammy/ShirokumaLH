@@ -47,6 +47,23 @@ pub fn parse_command(sql: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Parse the internal new-table CTAS form. Public classification stays gated until publication supports recovery.
+pub fn parse_ctas(sql: &str) -> Result<(Name, String)> {
+    let mut p = Parser {
+        sql,
+        tokens: tokenize(sql)?,
+        pos: 0,
+    };
+    p.expect_word("CREATE")?;
+    p.expect_word("TABLE")?;
+    let name = p.name()?;
+    p.expect_word("AS")?;
+    let select = p.rest_from(p.pos)?;
+    query::check_query(&select)?;
+    p.finish()?;
+    Ok((name, select))
+}
+
 struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,

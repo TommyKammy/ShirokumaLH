@@ -43,12 +43,15 @@ export interface InsertExecution {
   ranMs: number;
 }
 
+export interface CtasInput { request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
 export type InsertEngineRequest =
+  | {stage:"plan_ctas"; request:string}
   | { stage: "inspect"; operation: string; namespace: string; table: string }
   | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
   | ({ stage: "send" } & DataIntent);
 
 export type Entry =
+  | {type:"admit_ctas"; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
   | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
   | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
   | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
@@ -223,6 +226,8 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
+  | {kind:"inspect_ctas"; request:string; warehouse:string}
+  | {kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string}
   | InsertState | InsertLease | InsertTarget
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
   | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }

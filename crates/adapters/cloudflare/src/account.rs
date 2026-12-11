@@ -66,6 +66,14 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    AdmitCtas {
+        session: String,
+        operation: U128,
+        sql: String,
+        seed: U128,
+        now: i64,
+        input: Option<CtasInput>,
+    },
     PrepareCreate {
         session: String,
         operation: U128,
@@ -322,6 +330,8 @@ pub const LOG_FORMAT: u32 = 1;
 
 mod recovery;
 pub use recovery::DataIntent;
+mod ctas;
+pub use ctas::CtasInput;
 mod create;
 pub use create::CreateProof;
 mod insert;
@@ -334,6 +344,7 @@ pub struct Account {
     catalog: Option<Catalog>,
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
+    ctas: BTreeMap<OperationId, ctas::CtasIntent>,
     create_sessions: BTreeMap<OperationId, (Session, ExternalId)>,
     pending_columns: BTreeMap<u128, PendingColumns>,
     version: u64,
@@ -401,6 +412,14 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::AdmitCtas {
+                session,
+                operation,
+                sql,
+                seed,
+                now,
+                input,
+            } => self.admit_ctas(session, *operation, sql, *seed, *now, input.as_ref()),
             Entry::PrepareCreate {
                 session,
                 operation,

@@ -589,6 +589,7 @@ impl Engine {
         schema_id: i32,
     ) -> Result<()> {
         let src_binding = Binding {
+            frozen: None,
             snapshot_id: chosen,
             schema_id: Some(schema_id),
             ..Binding::table("CLONE.S.SRC", &req.source_namespace, &req.source_table)
