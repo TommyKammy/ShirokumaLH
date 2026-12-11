@@ -1,4 +1,5 @@
 // Run once to stop at each boundary, then run again after both edge processes restart.
+import { checkReplacement } from "./replace.mjs";
 import { checkLikeRecovery } from "./like.mjs";
 import { checkAdminCreate } from "./admin-create.mjs";
 import { checkCreateRecovery } from "./create.mjs";
@@ -137,6 +138,7 @@ for (const [target, port] of [
   }
   await checkCreateRecovery({phase, dir, target, base, token, sql, probe, operationId});
   await checkAdminCreate({ phase, dir, target, post, probe, operationId });
+  await checkReplacement({ phase, dir, target, base, post, probe, operationId });
   await checkLikeRecovery({ phase, dir, target, base, post, probe, operationId });
   const truncFile = `${dir}/truncate-${target}.json`;
   const truncations = phase === "stop"
