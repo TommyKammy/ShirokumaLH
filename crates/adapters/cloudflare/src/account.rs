@@ -66,6 +66,12 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    StepCtas {
+        session: String,
+        operation: U128,
+        step: CtasStep,
+        now: i64,
+    },
     AdmitCtas {
         session: String,
         operation: U128,
@@ -331,7 +337,7 @@ pub const LOG_FORMAT: u32 = 1;
 mod recovery;
 pub use recovery::DataIntent;
 mod ctas;
-pub use ctas::CtasInput;
+pub use ctas::{CtasInput, CtasStep};
 mod create;
 pub use create::CreateProof;
 mod insert;
@@ -412,6 +418,12 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::StepCtas {
+                session,
+                operation,
+                step,
+                now,
+            } => self.step_ctas(session, *operation, step, *now),
             Entry::AdmitCtas {
                 session,
                 operation,

@@ -120,6 +120,7 @@ impl Account {
         self.usage.set_quarantined(
             self.data_intents
                 .values()
+                .chain(self.ctas.values().filter_map(|c| c.data.as_ref()))
                 .fold(0u64, |sum, i| sum.saturating_add(i.bytes)),
         );
     }

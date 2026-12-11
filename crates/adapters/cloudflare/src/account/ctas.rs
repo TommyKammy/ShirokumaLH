@@ -20,6 +20,11 @@ struct CtasColumn {
 
 pub(super) struct CtasIntent {
     input: CtasInput,
+    select: String,
+    creator: Session,
+    creator_identity: ExternalId,
+    pin: Option<InsertPin>,
+    pub(super) data: Option<DataIntent>,
     pending: PendingTable,
     warehouse: String,
 }
@@ -28,7 +33,7 @@ impl CtasIntent {
     fn reply(&self) -> Json {
         let mut table = pending_json(&self.pending);
         table["row_identity"] = json!(true);
-        json!({"kind":"ctas_reserved", "plan":self.input.plan, "pending":table, "warehouse":self.warehouse})
+        json!({"kind":"ctas_reserved", "plan":self.input.plan, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
     }
 }
 
@@ -162,6 +167,16 @@ impl Account {
             };
             let intent = CtasIntent {
                 input: input.clone(),
+                select,
+                creator_identity: self
+                    .catalog()?
+                    .user_detail(original.user)
+                    .ok_or_else(|| internal("Missing CTAS principal"))?
+                    .external_id
+                    .clone(),
+                creator: original,
+                pin: None,
+                data: None,
                 pending,
                 warehouse,
             };
@@ -188,4 +203,372 @@ impl Account {
         self.ledger = ledger;
         Ok(applied)
     }
+}
+
+use shirokuma_core::operation::{
+    ChildSpec, ChildTarget, CommittedVersion, PublishedColumn, PublishedVersion,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum CtasStep {
+    ClaimCreate,
+    Created { pin: InsertPin },
+    Prepared { body: String },
+    Unknown { child: u32 },
+    Finish { proof: String, mapping_access: bool },
+    Abandon { message: String },
+}
+
+impl Account {
+    pub(super) fn step_ctas(
+        &mut self,
+        session: &str,
+        operation: U128,
+        step: &CtasStep,
+        now: i64,
+    ) -> Result<Applied> {
+        let id = OperationId(operation.0);
+        let at = Timestamp(now.saturating_mul(1000));
+        let original = self
+            .ctas
+            .get(&id)
+            .ok_or_else(|| internal("Missing CTAS reservation"))?;
+        if self.session(session)?.user != original.creator.user {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "CTAS belongs to a different user.",
+            ));
+        }
+        let op = self
+            .ledger
+            .operation(id)
+            .ok_or_else(|| internal("Missing CTAS operation"))?;
+        let epoch = op.epoch;
+        let mut ledger = self.ledger.clone();
+        let reply = match step {
+            CtasStep::ClaimCreate => {
+                if op.child(0).is_some() {
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({"kind":"ctas_claim","send":false}),
+                    });
+                }
+                let pending = &original.pending;
+                let publish = PublishedVersion {
+                    schema_id: 0,
+                    columns: pending
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| PublishedColumn {
+                            field_id: i as i32 + 1,
+                            name: c.name.clone(),
+                            logical_type: c.logical_type.clone(),
+                        })
+                        .collect(),
+                };
+                ledger.add_child(
+                    id,
+                    epoch,
+                    ChildSpec {
+                        target: ChildTarget::NewTable {
+                            object: pending.table,
+                            namespace: pending.namespace.clone(),
+                            physical_name: pending.physical.clone(),
+                        },
+                        body: original.reply()["pending"].to_string(),
+                        catalog: original.warehouse.clone(),
+                        idempotency_key: None,
+                    },
+                    None,
+                    Some(publish),
+                    at,
+                )?;
+                ledger.claim_send(id, epoch, 0, None, at)?;
+                json!({"kind":"ctas_claim","send":true})
+            }
+            CtasStep::Created { pin } => {
+                if original.pin.is_some()
+                    || pin.namespace != original.pending.namespace
+                    || pin.table != original.pending.physical
+                    || pin.schema_id != 0
+                    || pin.snapshot_id.is_some()
+                    || pin.prefixes.is_empty()
+                {
+                    return Err(internal("Invalid CTAS create proof or lease"));
+                }
+                ledger.record_committed(
+                    id,
+                    0,
+                    CommittedVersion {
+                        table_uuid: pin.table_uuid.clone(),
+                        schema_id: 0,
+                        snapshot_id: None,
+                    },
+                    at,
+                )?;
+                ledger.continue_ctas_after_create(id)?;
+                ledger.register_lease(
+                    id,
+                    epoch,
+                    pin.prefixes.clone(),
+                    at.plus_seconds(3600),
+                    at,
+                )?;
+                let intent = self.ctas.get_mut(&id).unwrap();
+                intent.pin = Some(pin.clone());
+                intent.reply()
+            }
+            CtasStep::Prepared { body } => {
+                let pin = original
+                    .pin
+                    .as_ref()
+                    .ok_or_else(|| internal("Missing CTAS lease"))?;
+                if original.data.is_some() {
+                    return Err(internal("Duplicate CTAS data intent"));
+                }
+                let parsed: Json =
+                    serde_json::from_str(body).map_err(|_| internal("Invalid CTAS body"))?;
+                let summary = &parsed["updates"][0]["snapshot"]["summary"];
+                if summary[format!("shirokuma.op.{:032x}.1", id.0)] != "ctas" {
+                    return Err(internal("Missing CTAS evidence"));
+                }
+                let bytes = summary["added-files-size"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| internal("Missing CTAS size"))?;
+                ledger.add_child(
+                    id,
+                    epoch,
+                    ChildSpec {
+                        target: ChildTarget::Table {
+                            table_uuid: pin.table_uuid.clone(),
+                        },
+                        catalog: original.warehouse.clone(),
+                        body: body.clone(),
+                        idempotency_key: None,
+                    },
+                    None,
+                    None,
+                    at,
+                )?;
+                ledger.claim_send(id, epoch, 1, None, at)?;
+                let data = DataIntent {
+                    operation,
+                    namespace: pin.namespace.clone(),
+                    table: pin.table.clone(),
+                    table_uuid: pin.table_uuid.clone(),
+                    warehouse: original.warehouse.clone(),
+                    prefixes: pin.prefixes.clone(),
+                    body: body.clone(),
+                    statement: "CTAS".into(),
+                    bytes,
+                };
+                let intent = self.ctas.get_mut(&id).unwrap();
+                intent.data = Some(data);
+                intent.reply()
+            }
+            CtasStep::Unknown { child } => {
+                ledger.mark_unknown(id, *child, at)?;
+                ledger.settle(id, at)?;
+                error_json(&Error::new(
+                    ErrorCode::OperationOutcomeUnknown,
+                    "CTAS requires reconciliation.",
+                ))
+            }
+            CtasStep::Finish {
+                proof,
+                mapping_access,
+            } => {
+                let data = original
+                    .data
+                    .as_ref()
+                    .ok_or_else(|| internal("Missing CTAS data intent"))?;
+                let body: Json = serde_json::from_str(&data.body)
+                    .map_err(|_| internal("Invalid saved CTAS body"))?;
+                let snapshot = &body["updates"][0]["snapshot"];
+                let proof: Json =
+                    serde_json::from_str(proof).map_err(|_| internal("Invalid CTAS proof"))?;
+                return match proof["kind"].as_str() {
+                    Some("committed")
+                        if proof["version"]["table_uuid"] == data.table_uuid
+                            && proof["version"]["snapshot_id"] == snapshot["snapshot-id"]
+                            && proof["version"]["schema_id"] == 0 =>
+                    {
+                        let snapshot_id = snapshot["snapshot-id"]
+                            .as_i64()
+                            .ok_or_else(|| internal("Invalid CTAS snapshot"))?;
+                        ledger.record_committed(
+                            id,
+                            1,
+                            CommittedVersion {
+                                table_uuid: data.table_uuid.clone(),
+                                schema_id: 0,
+                                snapshot_id: Some(snapshot_id),
+                            },
+                            at,
+                        )?;
+                        ledger.settle(id, at)?;
+                        self.finish_ctas(
+                            id,
+                            ledger,
+                            now,
+                            (!mapping_access).then(|| {
+                                Error::new(
+                                    ErrorCode::CatalogVersionChanged,
+                                    "CTAS policy mapping changed.",
+                                )
+                            }),
+                        )
+                    }
+                    Some("invalidated") if proof["main"].as_i64().is_some_and(|n| n > 0) => {
+                        ledger.record_proven_failure(id, 1, at)?;
+                        self.finish_ctas(
+                            id,
+                            ledger,
+                            now,
+                            Some(Error::new(
+                                ErrorCode::CommitConflict,
+                                "CTAS data commit was invalidated.",
+                            )),
+                        )
+                    }
+                    Some("unknown") => {
+                        self.step_ctas(session, operation, &CtasStep::Unknown { child: 1 }, now)
+                    }
+                    _ => Err(internal("CTAS proof does not match the reserved snapshot")),
+                };
+            }
+            CtasStep::Abandon { message } => {
+                if original.pin.is_none() || original.data.is_some() {
+                    return Err(internal("CTAS data may already have been sent"));
+                }
+                ledger.settle(id, at)?;
+                return self.finish_ctas(
+                    id,
+                    ledger,
+                    now,
+                    Some(Error::new(ErrorCode::InvalidState, message)),
+                );
+            }
+        };
+        self.ledger = ledger;
+        self.refresh_quarantine();
+        Ok(Applied {
+            changed: true,
+            reply,
+        })
+    }
+
+    fn finish_ctas(
+        &mut self,
+        id: OperationId,
+        mut ledger: Ledger,
+        now: i64,
+        failure: Option<Error>,
+    ) -> Result<Applied> {
+        let at = Timestamp(now.saturating_mul(1000));
+        let original = &self.ctas[&id];
+        let mut creator = original.creator.clone();
+        let bytes = original.data.as_ref().map_or(0, |d| d.bytes);
+        // Resolve the source again with current permissions before exposing the materialized rows.
+        let access = failure.map_or_else(
+            || {
+                if !self
+                    .catalog()?
+                    .user_detail(creator.user)
+                    .is_some_and(|detail| {
+                        !detail.disabled && detail.external_id == original.creator_identity
+                    })
+                {
+                    return Err(Error::new(
+                        ErrorCode::InsufficientPrivileges,
+                        "CTAS creator identity changed.",
+                    ));
+                }
+                let current = self.bind_ctas_select(&creator, &original.select)?;
+                let previous: Json = serde_json::from_str(&original.input.request)
+                    .map_err(|_| internal("Invalid admitted CTAS request"))?;
+                if access_binding(current) != access_binding(previous) {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "CTAS source authorization changed.",
+                    ));
+                }
+                Ok(())
+            },
+            Err,
+        );
+        let time = self.time(now);
+        let mut ids = SeededIds {
+            seed: id.0,
+            next: 1 << 64,
+        };
+        let mut control = Control {
+            catalog: self
+                .catalog
+                .as_mut()
+                .ok_or_else(|| internal("Missing catalog"))?,
+            session: &mut creator,
+            ids: &mut ids,
+            now: time,
+        };
+        let reply = match access.and_then(|()| control.publish_table(&original.pending, Some(0))) {
+            Ok(rows) => {
+                ledger.publish(id, at)?;
+                json!({"kind":"done","rows":rows,"operation":uuid_string(id.0)})
+            }
+            Err(e) => {
+                control.abandon_table(&original.pending)?;
+                if !ledger.operation(id).unwrap().state.is_decided() {
+                    ledger.abandon_publish(id, at)?;
+                }
+                error_json(&e)
+            }
+        };
+        ledger.set_result(id, reply.to_string())?;
+        ledger.release_lease(id, at)?;
+        if ledger
+            .operation(id)
+            .and_then(|op| op.child(1))
+            .is_some_and(|child| child.committed.is_some())
+        {
+            self.usage.add_storage(bytes);
+        }
+        self.ctas.remove(&id);
+        self.ledger = ledger;
+        self.refresh_quarantine();
+        Ok(Applied {
+            changed: true,
+            reply,
+        })
+    }
+}
+
+fn access_binding(mut request: Json) -> Json {
+    // The bound SQL and policy definitions identify the authorized read. Schema IDs may
+    // advance on an additive change; execution still reads the original frozen schema.
+    fn strip_schema(node: &mut Json) {
+        match node {
+            Json::Object(fields) => {
+                fields.remove("schema_id");
+                for v in fields.values_mut() {
+                    strip_schema(v)
+                }
+            }
+            Json::Array(items) => {
+                for v in items {
+                    strip_schema(v)
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(auth) = request["result_authorization"].as_object_mut() {
+        auth.remove("grants_version");
+        auth.remove("object_versions");
+    }
+    strip_schema(&mut request);
+    request
 }

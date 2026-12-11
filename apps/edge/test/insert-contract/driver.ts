@@ -7,6 +7,24 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
+  if (["CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {
+    const session = crypto.randomUUID();
+    account.openSession(session, "CTAS_USER");
+    await account.execute(session, "USE ROLE CTAS_OWNER");
+    await account.execute(session, "USE WAREHOUSE INSERT_CONTRACT");
+    const source = probe.table === "CTAS_REVOKED" ? "PRIVATE_SRC" : "SRC";
+    const sql = `CREATE TABLE CTAS_DB.S.${probe.table} AS SELECT * FROM CTAS_DB.S.${source}` +
+      (probe.table === "CTAS_ZERO" ? " WHERE ID < 0" : "");
+    const stopped = new Error("Stopped CTAS");
+    try {
+      const result = await account.durableCtas(session, sql, probe.operation,
+        point => { if (point === probe.stop) throw stopped; });
+      return result.operation ?? "";
+    } catch (e) {
+      if (e === stopped) return "STOPPED";
+      throw e;
+    }
+  }
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
