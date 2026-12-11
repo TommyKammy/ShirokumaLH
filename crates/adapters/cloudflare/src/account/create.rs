@@ -21,12 +21,12 @@ impl Account {
         now: i64,
     ) -> Result<Applied> {
         let statement = parse(sql)?.statement;
-        let (cmd, mode, context_parts) = match &statement {
-            Statement::Command(cmd @ Command::CreateTable { mode, name, .. }) => {
-                (cmd, mode, name.0.len())
-            }
-            Statement::Command(cmd @ Command::CreateTableLike { mode, name, source }) => {
-                (cmd, mode, name.0.len().min(source.0.len()))
+        let (cmd, context_parts) = match &statement {
+            Statement::Command(cmd @ Command::CreateTable { name, .. }) => (cmd, name.0.len()),
+            Statement::Command(cmd @ Command::CreateTableLike { mode, name, source })
+                if *mode != CreateMode::OrReplace =>
+            {
+                (cmd, name.0.len().min(source.0.len()))
             }
             _ => {
                 return Err(Error::new(
@@ -35,12 +35,6 @@ impl Account {
                 ));
             }
         };
-        if *mode == CreateMode::OrReplace {
-            return Err(Error::new(
-                ErrorCode::FeatureNotSupported,
-                "CREATE OR REPLACE TABLE does not support operation IDs.",
-            ));
-        }
         let original = self.session(session)?.clone();
         let at = Timestamp(now.saturating_mul(1000));
         let id = OperationId(operation.0);
