@@ -506,15 +506,33 @@ export class AccountService {
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
 
+  private writeExecution(session: string, queryId: string = crypto.randomUUID()): InsertExecution {
+    const info = this.sessionInfo(session);
+    return { queryId, user: info.user_id ?? "", tag: info.query_tag ?? "",
+      queueSeconds: info.statement_queued_timeout_in_seconds, runSeconds: info.statement_timeout_in_seconds,
+      queuedMs: 0, ranMs: 0 };
+  }
+
+  /** Charge each pre-commit stage against the same statement budget. */
+  private async ctasStage<T>(warehouse: string, request: Extract<InsertEngineRequest,
+    { stage: "plan_ctas" | "inspect" | "prepare_ctas" }>, execution: InsertExecution): Promise<T> {
+    if (!this.physical.insertStep) throw edgeError("INTERNAL_ERROR", "Missing CTAS transport.");
+    const raw = await this.physical.insertStep(warehouse, request, execution);
+    const { queueUsedMs = 0, runUsedMs = 0, ...result } = JSON.parse(raw);
+    execution.queuedMs += queueUsedMs;
+    execution.ranMs += runUsedMs;
+    return result as T;
+  }
+
   /** Internal admission only. Call under the operation slot shared with reconciliation. */
-  private async reserveCtas(session: string, sql: string, operation: string) {
+  private async reserveCtas(session: string, sql: string, operation: string, execution = this.writeExecution(session)) {
     const entry = {type:"admit_ctas" as const, session, operation, sql, seed:random128(), now:this.clock()};
     const result = this.apply({...entry, input:null});
     if ("error" in result) throw new CoreFailure(result.error);
     if (result.kind !== "inspect_ctas") return result;
-    if (!this.physical.insertStep) throw edgeError("INTERNAL_ERROR", "Missing CTAS planner.");
-    const inspected = await this.physical.insertStep(result.warehouse, {stage:"plan_ctas", request:result.request});
-    const reserved = this.apply({...entry, input:JSON.parse(inspected) as CtasInput});
+    const input = await this.ctasStage<CtasInput>(result.warehouse,
+      { stage: "plan_ctas", request: result.request }, execution);
+    const reserved = this.apply({ ...entry, input });
     if ("error" in reserved) throw new CoreFailure(reserved.error);
     return reserved;
   }
@@ -533,17 +551,18 @@ export class AccountService {
   ) {
     return this.withOperation(operation, async () => {
       this.checkScope(session, sql, allowed);
-      const state = await this.reserveCtas(session, sql, operation);
+      const execution = this.writeExecution(session);
+      const state = await this.reserveCtas(session, sql, operation, execution);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
-      const result = await this.resumeCtas(session, operation, state, undefined, checkpoint);
+      const result = await this.resumeCtas(session, operation, state, execution, undefined, checkpoint);
       if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
       return result;
     });
   }
 
   private async resumeCtas(
-    session: string, operation: string, state: CtasReservation, actor?: string,
+    session: string, operation: string, state: CtasReservation, execution: InsertExecution, actor?: string,
     checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
   ) {
     const engine = this.physical.insertStep?.bind(this.physical);
@@ -573,14 +592,9 @@ export class AccountService {
       if (!proof) {
         return step({ stage: "unknown", child: 0 });
       }
-      pin = JSON.parse(
-        await engine(warehouse, {
-          stage: "inspect",
-          operation,
-          namespace: pending.namespace,
-          table: pending.physical,
-        }),
-      ) as InsertPin;
+      pin = await this.ctasStage<InsertPin>(warehouse, {
+        stage: "inspect", operation, namespace: pending.namespace, table: pending.physical,
+      }, execution);
       if (pin.table_uuid !== proof.table_uuid || pin.schema_id !== proof.schema_id) {
         throw edgeError("OPERATION_OUTCOME_UNKNOWN", "CTAS create evidence changed.");
       }
@@ -589,11 +603,11 @@ export class AccountService {
     if (!intent) {
       let prepared: { body: string };
       try {
-        prepared = JSON.parse(
-          await engine(warehouse, { stage: "prepare_ctas", operation, plan: state.plan, pin }),
-        );
+        prepared = await this.ctasStage(warehouse,
+          { stage: "prepare_ctas", operation, plan: state.plan, pin }, execution);
       } catch (e) {
-        if (e instanceof CoreFailure && e.status < 500) return step({ stage: "abandon", message: e.message });
+        if (e instanceof CoreFailure && (e.status < 500 || e.code === "STATEMENT_TIMEOUT" || e.code === "QUEUE_TIMEOUT"))
+          return step({ stage: "abandon", message: e.message, code: e.code });
         throw e;
       }
       const claimed = step({ stage: "prepared", body: prepared.body });
@@ -697,10 +711,7 @@ export class AccountService {
     let queuedMs = 0;
     let ranMs = 0;
     const execution = (): InsertExecution => {
-      const info = this.sessionInfo(session);
-      return { queryId, user: info.user_id ?? "", tag: info.query_tag ?? "",
-        queueSeconds: info.statement_queued_timeout_in_seconds, runSeconds: info.statement_timeout_in_seconds,
-        queuedMs, ranMs };
+      return { ...this.writeExecution(session, queryId), queuedMs, ranMs };
     };
     return this.withInsertLease(
       session,
@@ -834,7 +845,7 @@ export class AccountService {
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
       case "reconcile_ctas": {
         const state = { ...reply.reservation, warehouse: reply.warehouse };
-        const recorded = await this.resumeCtas(session, state.pending.operation, state, reply.actor);
+        const recorded = await this.resumeCtas(session, state.pending.operation, state, this.writeExecution(session), reply.actor);
         if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected CTAS recovery reply.");
         return this.rows(session, recorded.rows);
       }

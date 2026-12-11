@@ -52,7 +52,7 @@ export type CtasStep =
   | {stage: "prepared"; body: string}
   | {stage: "unknown"; child: number}
   | {stage: "finish"; proof: string; mapping_access:boolean}
-  | {stage: "abandon"; message: string};
+  | {stage: "abandon"; message: string; code?: string};
 export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
   | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}

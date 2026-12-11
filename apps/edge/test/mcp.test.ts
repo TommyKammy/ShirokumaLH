@@ -38,15 +38,20 @@ describe("認証とMCP（計画08）", () => {
   it("checks CTAS scopes and replays the same run_sql operation", async () => {
     const operation = uuid7();
     let sends = 0;
+    const stages: [string, string, number, number][] = [];
     const h = new Harness({ insert: {
-      insertStep: async (_warehouse, request) => {
+      insertStep: async (_warehouse, request, execution) => {
+        if (execution) {
+          expect(execution.user).toBeTruthy();
+          stages.push([request.stage, execution.queryId, execution.queuedMs, execution.ranMs]);
+        }
         switch (request.stage) {
           case "plan_ctas":
-            return JSON.stringify({ request: request.request, plan: "fixture",
+            return JSON.stringify({ request: request.request, plan: "fixture", queueUsedMs: 3, runUsedMs: 5,
               columns: [{ name: "ID", logical_type: "BIGINT", nullable: true }] });
           case "inspect":
             return JSON.stringify({ ...request, table_uuid: operation, schema_id: 0,
-              snapshot_id: null, prefixes: ["fixture/data"] });
+              snapshot_id: null, prefixes: ["fixture/data"], queueUsedMs: 7, runUsedMs: 11 });
           case "prepare_ctas":
             return JSON.stringify({ body: JSON.stringify({ updates: [{ snapshot: {
               "snapshot-id": 42, summary: { "added-files-size": "512",
@@ -85,6 +90,11 @@ describe("認証とMCP（計画08）", () => {
       }
     }
     expect(sends).toBe(1);
+    const id = stages[0]?.[1];
+    expect(id).toBeTruthy();
+    expect(stages).toEqual([
+      ["plan_ctas", id, 0, 0], ["inspect", id, 3, 5], ["prepare_ctas", id, 10, 16],
+    ]);
   });
 
   it.each([["CREATE", "(id BIGINT)"], ["CREATE", "LIKE sales.raw.orders"], ["CREATE OR REPLACE", "(id BIGINT)"], ["CREATE OR REPLACE", "LIKE sales.raw.orders"]])("run_sql replays %s TABLE %s", async (verb, definition) => {
