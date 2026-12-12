@@ -2035,11 +2035,13 @@ fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
     let mut p = setup();
     p.all(
         "admin",
-        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst",
+        "GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst;
+         CREATE SECURE VIEW protected_orders AS SELECT region FROM orders;
+         GRANT SELECT ON VIEW protected_orders TO ROLE analyst",
     );
     let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 20);
     let seed = p.next();
-    let sql = "CREATE TABLE sales.raw.dest AS SELECT region FROM orders";
+    let sql = "CREATE TABLE sales.raw.dest AS SELECT region FROM protected_orders";
     let admit = |sql: &str, input: Json| {
         serde_json::from_value(json!({
             "type":"admit_ctas","session":"analyst","operation":operation,"sql":sql,
@@ -2048,6 +2050,12 @@ fn ctas_reservation_is_hidden_and_replayed_before_rebinding() {
         .unwrap()
     };
     let inspect = p.apply(admit(sql, Json::Null)).unwrap();
+    assert!(
+        !inspect["request"]
+            .as_str()
+            .unwrap()
+            .contains("profile_owners")
+    );
     let input = json!({"request":inspect["request"],"plan":"opaque frozen engine plan",
         "columns":[{"name":"REGION","logical_type":"VARCHAR","nullable":true}]});
     let first = p.apply(admit(sql, input)).unwrap();

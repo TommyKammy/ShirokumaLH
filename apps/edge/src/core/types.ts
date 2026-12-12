@@ -314,6 +314,7 @@ export interface SessionInfo {
 
 /** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
 export interface WarehouseRequest {
+  profile_owners?: Record<string, string[]>;
   sql: string;
   bindings: unknown[];
   views: unknown[];

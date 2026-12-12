@@ -637,6 +637,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ACCESS_HISTORY` | 2 | クエリが実際に読み書きした列 |
 | `POLICY_REFERENCES`、`TAG_REFERENCES` | 2 | ポリシー・タグの割り当て |
 
+履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
+
 ## 9. SQLコマンド一覧
 
 **段階**: 段階1は2つに分ける。**1A（縦の一本）**は、認証、ウェアハウス、基本のDDL・DCL、`SELECT`・DML、ポリシー、最小の監査、ワークベンチ。**1B（Snowflakeの体験）**は、Time Travel・CLONE・UNDROP、ステージと `COPY INTO`、`MERGE`、`RESULT_SCAN` など。

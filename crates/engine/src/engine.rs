@@ -1770,6 +1770,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         .with_query_planner(Arc::new(ShirokumaQueryPlanner))
         .build();
     let ctx = SessionContext::new_with_state(state);
+    crate::visibility::register(&ctx);
     crate::context::register(&ctx, security);
     ctx
 }
@@ -2366,7 +2367,9 @@ async fn run_statement(
                 let df = ctx.sql(&q.to_string()).await?;
                 let plan = df.create_physical_plan().await?;
                 let schema: SchemaRef = plan.schema();
-                let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+                let batches =
+                    datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+                crate::profile::record(&plan);
                 Ok(Prepared::Done(StatementResult {
                     schema,
                     batches,

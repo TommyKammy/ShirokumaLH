@@ -75,6 +75,8 @@ impl Account {
                 "System views cannot be used in CTAS.",
             ));
         }
+        // 既存の CTAS 台帳で照合する SELECT の形を維持する。
+        request.profile_owners.clear();
         Ok(json!(request))
     }
 

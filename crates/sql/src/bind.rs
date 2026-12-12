@@ -86,6 +86,7 @@ pub fn bind_guarded(
             .display(),
         invoker: &roles,
         budget: Cell::new(MAX_BINDINGS),
+        profile_owners: RefCell::default(),
         object_versions: RefCell::default(),
         time_dependent_policy: Cell::new(false),
         // 文の開始時のセッションの文脈。ビュー・ポリシーの中でも実行者のセッションの値を使う（Snowflakeと同じ）。
@@ -138,15 +139,34 @@ pub fn bind_guarded(
             (stmt.to_string(), r.tables, r.views)
         }
     };
+    // 過去の台帳は保存済みの束縛と同一でなければ再生できない。書き込みに表示用データを足さない。
+    let read = matches!(statement, analyze::Statement::Query(stmt) if matches!(stmt.as_ref(), Statement::Query(_)));
+    if operation_id.is_some() || !read {
+        binder.profile_owners.borrow_mut().clear();
+    } else {
+        for view in &views {
+            if view.bindings.iter().any(|b| b.namespace == "__audit__") {
+                binder
+                    .profile_owners
+                    .borrow_mut()
+                    .remove(&format!("view:{}", view.name));
+            }
+        }
+    }
     Ok(Bound::Request(WarehouseRequest {
+        profile_owners: binder
+            .profile_owners
+            .into_inner()
+            .into_iter()
+            .map(|(key, ids)| (key, ids.into_iter().collect()))
+            .collect(),
         sql,
         bindings: tables,
         views,
         security: security_context(catalog, session, &roles),
         operation_id,
         child_id: 0,
-        result_authorization: if matches!(statement, analyze::Statement::Query(stmt) if matches!(stmt.as_ref(), Statement::Query(_)))
-        {
+        result_authorization: if read {
             Some(Box::new(shirokuma_contracts::scope::ResultAuthorization {
                 user_id: format!("{:032x}", session.user.0),
                 primary_role_id: format!("{:032x}", roles.primary().0),
@@ -322,6 +342,7 @@ struct Binder<'a> {
     context: Vec<(&'static str, Option<String>)>,
     /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
     budget: Cell<usize>,
+    profile_owners: RefCell<BTreeMap<String, BTreeSet<String>>>,
     object_versions: RefCell<BTreeMap<ObjectId, u64>>,
     time_dependent_policy: Cell<bool>,
 }
@@ -559,6 +580,7 @@ impl Binder<'_> {
         depth: usize,
     ) -> Result<PolicyBindings> {
         let mut out = PolicyBindings::default();
+        let mut owners = BTreeSet::new();
         if depth >= MAX_DEPTH && self.catalog.assignments_on(target).next().is_some() {
             // マッピングテーブルのポリシーが元のテーブルを参照する循環など。
             return Err(Error::new(
@@ -618,6 +640,7 @@ impl Binder<'_> {
                     out.mapping.push(t);
                 }
             }
+            owners.insert(crate::history::ownership(policy));
             let visible = self.invoker.all().contains(&policy.owner);
             let name = self.catalog.qualified_name(a.policy);
             match policy.kind {
@@ -641,6 +664,21 @@ impl Binder<'_> {
                 }),
                 _ => return Err(Error::internal("not a policy")),
             }
+        }
+        if !owners.is_empty() {
+            // policy::ResolvedPolicies::label と同じ順序。同一表示名の境界は全所有者を要求する。
+            let label = out
+                .row_access
+                .iter()
+                .map(|r| r.policy.as_str())
+                .chain(out.masks.iter().map(|m| m.policy.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.profile_owners
+                .borrow_mut()
+                .entry(format!("policy:{label}"))
+                .or_default()
+                .extend(owners);
         }
         Ok(out)
     }
@@ -668,6 +706,13 @@ impl Binder<'_> {
             return Err(Error::internal("not a view"));
         };
         // Secure Viewの所有者でなければ、内側を束縛する途中のエラーの中身（参照先の名前など）を伏せる（仕様書 §8.5）。
+        if *secure {
+            self.profile_owners
+                .borrow_mut()
+                .entry(format!("view:{name}"))
+                .or_default()
+                .insert(crate::history::ownership(o));
+        }
         let visible = !*secure || self.invoker.all().contains(&o.owner);
         let mut stmt = redact_unless(visible, query::parse_statement(definition))?;
         let mut r = Rewriter::new(

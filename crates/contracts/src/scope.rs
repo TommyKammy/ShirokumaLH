@@ -100,6 +100,12 @@ pub struct ResultAuthorization {
 /// ウェアハウスで実行する文。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct WarehouseRequest {
+    /// 表示用の境界ラベルからオブジェクトID・所有ロールIDの組への対応。エンジンとの内部通信だけで使う。
+    #[serde(
+        default,
+        skip_serializing_if = "alloc::collections::BTreeMap::is_empty"
+    )]
+    pub profile_owners: alloc::collections::BTreeMap<String, Vec<String>>,
     /// 名前を正規化し、テーブルとビューを完全な名前に書き換えた文。
     pub sql: String,
     pub bindings: Vec<TableBinding>,

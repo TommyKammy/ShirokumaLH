@@ -81,6 +81,25 @@ export function gateResponse(r: GateResult): Response {
     case "engine": {
       const headers = new Headers(r.response.headers);
       headers.delete("x-shirokuma-internal-mapping-pins");
+      // エンジンは直接参照した表の版を返す。更新中の旧エンジンから内部の版も届いた場合だけ伏せる。
+      // snapshot_id は64ビットなので、検査後にJSONを再構築しない。
+      const pins = headers.get("x-shirokuma-pinned");
+      if (pins !== null) {
+        const tables = new Set(r.request.bindings.map(b => (b as {name: string}).name));
+        try {
+          const entries: unknown = JSON.parse(pins);
+          if (!Array.isArray(entries) || !entries.every(p => typeof p?.name === "string" && tables.has(p.name))) {
+            headers.delete("x-shirokuma-pinned");
+          }
+        } catch {
+          headers.delete("x-shirokuma-pinned");
+        }
+      }
+      if (!r.response.ok && r.request.profile_owners) {
+        const owners = [...new Set(Object.values(r.request.profile_owners).flat())];
+        // 上限超過は誰にも開示しない。エラーの本文は保存しない。
+        headers.set("x-shirokuma-internal-profile", JSON.stringify({ error_owners: owners.length <= 80 ? owners : [] }));
+      }
       headers.set("x-shirokuma-route", "warehouse");
       headers.set("x-shirokuma-query-id", r.queryId);
       if (r.request.query_tag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.request.query_tag));
