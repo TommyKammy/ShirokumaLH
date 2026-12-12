@@ -2227,7 +2227,7 @@ async fn run_statement(
                     alias.as_ref(),
                     &u.assignments,
                     u.selection.as_ref(),
-                    false,
+                    leased,
                     evidence,
                     versions,
                 )
@@ -2392,19 +2392,19 @@ async fn prepare_rewrite(
     alias: Option<&TableAlias>,
     assignments: &[Assignment],
     selection: Option<&datafusion::sql::sqlparser::ast::Expr>,
-    leased_delete: bool,
+    leased: bool,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
 ) -> Result<PreparedWrite> {
-    if !leased_delete || !assignments.is_empty() {
+    if !leased {
         crate::row_identity::require_legacy_write(target.pinned.table().metadata())?;
     }
     check_current(target)?;
     let table = target.pinned.table();
     let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
     let is_update = !assignments.is_empty();
-    // Evaluate predicates on the logical schema only. A DELETE filters whole physical
-    // records by file position, preserving the internal UUID even after column changes.
+    // Evaluate predicates, assignments and policies on logical columns only.
+    // Rewrite whole physical records so that the original UUID stays with each row.
     let rewrite_schema = if crate::row_identity::field_id(table.metadata())?.is_some() {
         Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?)
     } else {
@@ -2527,6 +2527,31 @@ async fn prepare_rewrite(
         return Ok(write_result(target, evidence, None, label, Some(0), pinned));
     }
 
+    // A column added after the internal field has different logical and physical
+    // positions. Translate by Iceberg field ID, never by the user's column name.
+    let positions: std::collections::HashMap<_, _> = table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(pos, f)| (f.id, pos))
+        .collect();
+    let projection = target
+        .pinned
+        .iceberg_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| {
+            positions
+                .get(&field.id)
+                .copied()
+                .ok_or_else(|| EngineError::internal("Missing physical DML column"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
     let mut change = SnapshotChange::default();
     let mut updated: Vec<RecordBatch> = Vec::new();
     for (file, file_hits) in &hits.rows {
@@ -2538,10 +2563,12 @@ async fn prepare_rewrite(
             batches,
             file_hits,
             &hits.values,
-            is_update.then_some(assign.as_slice()),
+            is_update.then_some(physical_assign.as_slice()),
         )?;
         dml::check_not_null(&rewritten.updated)?;
-        updated.extend(rewritten.updated);
+        for batch in rewritten.updated {
+            updated.push(batch.project(&projection)?);
+        }
         change
             .added_data
             .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);

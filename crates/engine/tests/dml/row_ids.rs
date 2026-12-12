@@ -533,3 +533,116 @@ async fn leased_delete_preserves_physical_ids_and_protected_values() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn leased_update_preserves_ids_across_schema_changes_and_masks() {
+    use super::{ColumnSpec, Prepared, evidence, fixture_with_identity, pairs};
+    use shirokuma_engine::snapshot::write_prefixes;
+    let Some(f) = fixture_with_identity(
+        &[
+            ("ID", "BIGINT"),
+            ("REGION", "VARCHAR"),
+            ("EMAIL", "VARCHAR"),
+        ],
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    f.owner(
+        "INSERT INTO DB.S.T VALUES (1,'JAPAN','a'),(1,'JAPAN','a'),(2,'APAC','b'),(3,'JAPAN','c')",
+    )
+    .await;
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let before = inspect(&table, table.metadata().current_snapshot()).await;
+    assert_eq!(before.rows.len(), 4);
+    let change = f
+        .engine
+        .prepare_add_column(
+            &f.ns,
+            &f.table,
+            &ColumnSpec {
+                name: "EXTRA".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            },
+            table.metadata().current_schema_id(),
+            evidence(),
+        )
+        .await
+        .unwrap();
+    let response = f
+        .engine
+        .send_body(&f.ns, &f.table, &change.body, None)
+        .await
+        .unwrap();
+    assert!((200..300).contains(&response.status));
+    for (sql, count) in [
+        ("UPDATE DB.S.T SET SHIROKUMA_ROW_ID = 'x'", None),
+        ("UPDATE DB.S.T SET EMAIL = SHIROKUMA_ROW_ID", None),
+        ("UPDATE DB.S.T SET REGION = 'APAC'", None),
+        ("UPDATE DB.S.T SET EXTRA = 'bad'", None),
+        ("UPDATE DB.S.T SET ID = 9 WHERE EMAIL = 'a'", Some(0)),
+        (
+            "UPDATE DB.S.T SET ID = ID + 10, EXTRA = ID WHERE ID <= 2 AND EMAIL = '***'",
+            Some(2),
+        ),
+        ("UPDATE DB.S.T SET EMAIL = EMAIL WHERE ID = 3", Some(1)),
+    ] {
+        let ev = evidence();
+        let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+        let pin = f.engine.current_version(&f.ns, &f.table).await.unwrap();
+        let plan = f
+            .engine
+            .plan_frozen_dml(sql.into(), f.restricted(), &pin)
+            .await
+            .unwrap();
+        assert!(plan.matches_dml_scope(&f.restricted()));
+        let prefixes = write_prefixes(&table, &ev);
+        let result = f
+            .engine
+            .prepare_with_lease(sql, &plan.scope, Some(ev), Some((&pin, &prefixes)))
+            .await;
+        if let Some(n) = count {
+            let Prepared::Write(w) = result.unwrap_or_else(|e| panic!("{sql}: {e}")) else {
+                panic!()
+            };
+            assert_eq!(w.rows, Some(n));
+            assert_eq!(w.body.is_none(), n == 0);
+            f.engine.commit_prepared(&w, None).await.unwrap();
+        } else {
+            assert!(result.is_err(), "{sql}");
+        }
+        if count.unwrap_or_default() == 0 {
+            assert_eq!(pin.snapshot_id, f.snapshot().await);
+        }
+    }
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let after = inspect(&table, table.metadata().current_snapshot()).await;
+    let mut expected = before.rows;
+    for value in expected.values_mut() {
+        if *value == 1 {
+            *value = 11;
+        }
+    }
+    assert_eq!(after.rows, expected);
+    assert_eq!(
+        pairs(&f.owner("SELECT ID, EMAIL FROM DB.S.T").await.batches),
+        vec![
+            (2, "b".into()),
+            (3, "***".into()),
+            (11, "a".into()),
+            (11, "a".into())
+        ]
+    );
+    assert_eq!(
+        pairs(&f.owner("SELECT ID, EXTRA FROM DB.S.T").await.batches),
+        vec![
+            (2, "NULL".into()),
+            (3, "NULL".into()),
+            (11, "1".into()),
+            (11, "1".into())
+        ]
+    );
+}
