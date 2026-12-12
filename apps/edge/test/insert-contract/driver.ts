@@ -30,7 +30,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
-  const deleting = /^(RID_DEL_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|POLICY_ZERO|REVOKED|ADMIN)|LEGACY_DEL)$/.test(probe.table);
+  const deleting = /^(RID_DEL_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|POLICY_ZERO|REVOKED|ADMIN|ADMIN_ALL)|LEGACY_DEL)$/.test(probe.table);
   const select = /^RID_SELECT_(ADMIN|FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
@@ -43,7 +43,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   let warehouse = "INSERT_CONTRACT";
   let createSql: string | undefined;
   const likeReplacement = probe.table === "SWAP_LIKE_SENT" || probe.table === "SWAP_LIKE_CHANGED";
-  if (probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_DEL_REVOKED") {
+  if (probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_DEL_REVOKED" || probe.table === "RID_DEL_ADMIN") {
     user = "SELECT_WRITER";
     role = "SELECT_AUTHOR";
   }
@@ -84,11 +84,26 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     }
     throw new Error("missing CREATE send");
   }
-  const predicate = probe.table === "RID_DEL_ALL" ? "" : probe.table.endsWith("_ZERO") ? " WHERE id < 0"
+  if (probe.table === "RID_DEL_ADMIN_ALL" && probe.stop === "no-evidence") {
+    // Inject a missing catalog proof for this operation only, after the restart.
+    if (!/^[0-9a-f-]{36}$/.test(probe.operation)) throw new Error("invalid fixture ID");
+    const physical = account["physical"];
+    const original = physical.reconcileData!;
+    physical.reconcileData = (wh, intent) => intent.operation.replaceAll("-", "") === probe.operation.replaceAll("-", "")
+      ? Promise.resolve('{"kind":"unknown"}') : original.call(physical, wh, intent);
+    try {
+      const result = await account.execute(session, `ALTER OPERATION '${probe.operation}' RECONCILE`);
+      if (result.kind !== "rows") throw new Error("Missing operation state");
+      return String(result.rows.rows[0]?.[1]);
+    } finally {
+      physical.reconcileData = original;
+    }
+  }
+  const predicate = probe.table.endsWith("_ALL") ? "" : probe.table.endsWith("_ZERO") ? " WHERE id < 0"
     : probe.table === "RID_DEL_FILTER" ? " WHERE id IN (SELECT id FROM INSERT_CONTRACT_DB.S.DEL_FILTER)"
     : " WHERE id < 30";
   const deletion = `DELETE FROM INSERT_CONTRACT_DB.S.${probe.table}${predicate}`;
-  if ((probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_DEL_ADMIN") && probe.stop === "lost-proof") {
+  if ((probe.table === "RID_SELECT_ADMIN" || probe.table.startsWith("RID_DEL_ADMIN")) && probe.stop === "lost-proof") {
     // Contract-only fault injection. Drop the response after the real catalog write.
     const physical = account["physical"];
     const send = physical.insertStep!;

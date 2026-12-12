@@ -76,7 +76,7 @@ for (const [target, port] of [
     console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
-  await checkDelete({ phase, dir, target, operationId, sql, probe });
+  await checkDelete({ phase, dir, target, operationId, sql, probe, post });
   const cases =
     phase === "stop"
       ? points.flatMap((point, i) => ["C_", "RID_"].map(prefix => ({ point, operation: operationId(), table: prefix + point.toUpperCase(), seed: i % 2 })))

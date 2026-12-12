@@ -233,7 +233,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
             let base = inspect(&table, Some(metadata.snapshot_by_id(original).unwrap())).await;
             assert_eq!(base.rows.len(), 100);
             let published = if phase == "stop" {
-                matches!(point, "SENT" | "ADMIN" | "REPLY")
+                matches!(point, "SENT" | "ADMIN" | "ADMIN_ALL" | "REPLY")
             } else {
                 !matches!(
                     point,
@@ -252,7 +252,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
                 .collect();
             assert_eq!(commits.len(), usize::from(published));
             let mut survivors = base.rows.clone();
-            survivors.retain(|_, id| point != "ALL" && *id >= 30);
+            survivors.retain(|_, id| !point.ends_with("ALL") && *id >= 30);
             if let Some(saved) = &prepared {
                 assert_eq!(saved.rows, survivors);
             }
@@ -290,7 +290,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
                     assert_eq!(before.body, case.body);
                     assert_eq!(before.prepared, prepared);
                 }
-                if !published || matches!(point, "ADMIN" | "SENT" | "REPLY") {
+                if !published || matches!(point, "ADMIN" | "ADMIN_ALL" | "SENT" | "REPLY") {
                     assert_eq!(before.live, live);
                 }
                 eprintln!(
