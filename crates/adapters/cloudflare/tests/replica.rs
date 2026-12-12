@@ -1344,10 +1344,11 @@ fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
     let mut p = setup();
     p.all(
         "admin",
-        "GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst",
+        "CREATE TABLE sales.raw.bounded (region VARCHAR(3));
+         GRANT INSERT ON TABLE sales.raw.bounded TO ROLE analyst",
     );
     let operation = U128((1000 << 80) | (7 << 76) | (2 << 62) | 18);
-    let sql = "INSERT INTO orders (region) SELECT region FROM regions";
+    let sql = "INSERT INTO bounded (region) SELECT region FROM regions";
     let admit = |sql: &str, pin| Entry::AdmitInsert {
         operation,
         session: "analyst".into(),
@@ -1373,6 +1374,7 @@ fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
     let bound: Json = serde_json::from_str(request).unwrap();
     assert_eq!(bound["bindings"].as_array().unwrap().len(), 2);
     assert_eq!(bound["bindings"][0]["table"], inspect["table"]);
+    assert!(!request.contains("string_limits"));
     let plan = r#"{"snapshot_id":9007199254740993}"#;
     let mut pin = json!({"namespace":inspect["namespace"],"table":inspect["table"],"table_uuid":"dst",
         "schema_id":0,"snapshot_id":null,"prefixes":["operation-tag"],"input":{"request":"stale","plan":plan}});
@@ -1398,6 +1400,7 @@ fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
             now: 1001,
         })
         .unwrap();
+    pin["string_limits"] = json!([[1, 3]]);
     assert_eq!(lease["pin"], pin);
     assert_eq!(lease["request"], request);
     p.all(

@@ -508,7 +508,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 v2では、同じ利用者値の2行に異なるUUIDを物理列として保存した。片方の更新で元のデータファイル1本が新しい1本に置き換わり、フェンスの後も2行とも元のIDと期待値で読めた。既存2行へのNULL許容列の追加ではスナップショットIDは変わらず、2行とも内部列はNULLだった。列追加だけでは既存行にIDを付けられない。v2方式には1行ごとの保存容量と、既存表の初回書き直しの費用がある。
 
-再現はローカルのネイティブ依存サービスを起動し、`deploy/native/env.sh` を読み込んで `cargo test -p shirokuma-engine --test dml row_identity_ -- --ignored --nocapture` を実行する。この方式比較では内部列に相当する物理列を直接操作した。実装の契約試験は `scripts/contracts.sh` で実行する。Wrangler・ネイティブの隔離した新規v2表で、内部列の非表示、`INSERT … VALUES` の自動採番、再送前後のParquetファイルと行IDを確認する。通常の新規表での有効化、CTAS、既存表の移行は後続とする。Basinでのv3動作と移行の所要時間は未測定。
+再現はローカルのネイティブ依存サービスを起動し、`deploy/native/env.sh` を読み込んで `cargo test -p shirokuma-engine --test dml row_identity_ -- --ignored --nocapture` を実行する。この方式比較では内部列に相当する物理列を直接操作した。実装の契約試験は `scripts/contracts.sh` で実行する。Wrangler・ネイティブで、通常の新規管理表（LIKE・CTASを含む）は作成時に内部列を持つ。操作IDを省略した書き込みにも同じ採番・保持規則を適用する。初回応答喪失時の再送保証には、初回から同じ操作IDを指定する。契約試験では内部列の非表示、再送前後のParquetファイルと行IDを確認する。内部列のない既存v2表は従来どおり読み書きし、自動移行しない。上記の明示的な移行処理は未実装。Basinでのv3動作と移行の所要時間は未測定。
 
 ### 7.2 CLONE
 
@@ -891,9 +891,9 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | Snowflake | Icebergの型 | 段階 | 備考 |
 |---|---|---|---|
 | `NUMBER(p, s)`、`DECIMAL`、`NUMERIC` | `decimal(p, s)` | 0 | 精度は最大38。`NUMBER` の既定は `(38, 0)` |
-| `INT`、`INTEGER`、`BIGINT`、`SMALLINT`、`TINYINT`、`BYTEINT` | `long` | 0 | **差異**: Snowflakeでは `NUMBER(38,0)` の別名だが、性能のため64ビット整数にする。論理型は `BIGINT` として返す。演算の規則は §10.2 |
+| `INT`、`INTEGER`、`BIGINT`、`SMALLINT`、`TINYINT`、`BYTEINT` | `long` | 0 | **差異**: Snowflakeでは `NUMBER(38,0)` の別名だが、性能のため64ビット整数にする。明示した列の `DESCRIBE TABLE` は宣言した整数型名を返す。演算の規則は §10.2 |
 | `FLOAT`、`DOUBLE`、`REAL` | `double` | 0 | |
-| `VARCHAR(n)`、`STRING`、`TEXT`、`CHAR(n)` | `string` | 0 | 長さ `n` は書き込み時に検査する。`CHAR` も末尾を空白で埋めない（Snowflakeと同じ） |
+| `VARCHAR(n)`、`STRING`、`TEXT`、`CHAR(n)` | `string` | 0 | 明示した正の長さ `n` は型変換後のUnicodeスカラー値の数で検査する。NULLは長さ検査の対象外。INSERT・UPDATEのいずれも超過があれば文全体を `POLICY_VIOLATION` で拒否する。`CHAR` も末尾を空白で埋めない（Snowflakeと同じ） |
 | `BINARY`、`VARBINARY` | `binary` | 0 | |
 | `BOOLEAN` | `boolean` | 0 | |
 | `DATE` | `date` | 0 | |

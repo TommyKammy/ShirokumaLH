@@ -1,11 +1,11 @@
 import app, { AccountDO as ProductionAccount } from "../../src/index";
 import { accountStub } from "../../src/placement";
 import type { Env } from "../../src/env";
-import { drive, rowIdentityFixture, type Probe } from "./driver";
+import { drive, legacyFixture, type Probe } from "./driver";
 export { WarehouseGateDO, WarmPoolDO } from "../../src/index";
 export class AccountDO extends ProductionAccount {
   protected override createPhysical(warehouse: string, pending: import("../../src/core/types").PendingTable) {
-    return super.createPhysical(warehouse, rowIdentityFixture(pending) ? {...pending, row_identity:true} : pending);
+    return super.createPhysical(warehouse, legacyFixture(pending));
   }
   probe(input: Probe) {
     return drive(this.service, input);

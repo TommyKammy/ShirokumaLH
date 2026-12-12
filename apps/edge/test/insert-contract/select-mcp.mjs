@@ -158,9 +158,10 @@ assert.equal((await (await insert(crypto.randomUUID(), remove)).json()).code, "I
 assert.equal((await (await insert(uuid7(), `DELETE FROM ${delTable} USING ${src} WHERE ${delTable}.id = ${src}.id`)).json()).code, "FEATURE_NOT_SUPPORTED");
 assert.equal((await (await insert(crypto.randomUUID(), update)).json()).code, "INVALID_PARAMETER_VALUE");
 assert.equal((await (await insert(uuid7(), `UPDATE ${updTable} SET id = 0 FROM ${src}`)).json()).code, "FEATURE_NOT_SUPPORTED");
-// Without an operation ID the warehouse still guards physical row IDs.
-const guarded = await post("/v1/sql", {sql:update}, admin);
-assert.equal((await guarded.json()).code, "FEATURE_NOT_SUPPORTED");
+// The ordinary warehouse route also rewrites rows with their physical IDs.
+const direct = await post("/v1/sql", {sql:`UPDATE ${updTable} SET id = id + 1`}, admin);
+assert.equal(direct.status, 200, direct.ok ? undefined : await direct.text());
+assert.equal(tableFromIPC(new Uint8Array(await direct.arrayBuffer())).getChildAt(0).get(0), 1n);
 const ordinaryUpdate = await post("/v1/sql", {sql:`UPDATE ${src} SET id = 0 WHERE id < 0`}, admin);
 assert.equal(ordinaryUpdate.status, 200, ordinaryUpdate.ok ? undefined : await ordinaryUpdate.text());
 assert.equal(tableFromIPC(new Uint8Array(await ordinaryUpdate.arrayBuffer())).getChildAt(0).get(0), 0n);

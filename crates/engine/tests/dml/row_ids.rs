@@ -749,3 +749,37 @@ async fn leased_update_preserves_ids_across_schema_changes_and_masks() {
         ]
     );
 }
+
+#[tokio::test]
+async fn direct_warehouse_writes_preserve_ids_and_assign_new_ones_only_to_new_rows() {
+    let Some(f) = super::fixture_with_identity(&[("ID", "BIGINT")], true).await else {
+        return;
+    };
+    let read = || async {
+        let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+        inspect(&table, table.metadata().current_snapshot()).await
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1), (2)").await;
+    let before = read().await;
+    let mut expected = before.rows;
+    assert_eq!(expected.len(), 2);
+    f.owner("UPDATE DB.S.T SET ID = 3 WHERE ID = 1").await;
+    let after = read().await;
+    assert!(before.files.is_disjoint(&after.files));
+    *expected.values_mut().find(|v| **v == 1).unwrap() = 3;
+    assert_eq!(after.rows, expected);
+
+    f.owner("DELETE FROM DB.S.T WHERE ID = 3").await;
+    expected.retain(|_, value| *value == 2);
+    assert_eq!(read().await.rows, expected);
+    f.owner("INSERT INTO DB.S.T SELECT ID FROM DB.S.T").await;
+    let copied = read().await;
+    assert_eq!(copied.rows.len(), 2);
+    assert!(copied.rows.values().all(|v| *v == 2));
+    assert!(expected.keys().all(|id| copied.rows.contains_key(id)));
+
+    f.owner("INSERT OVERWRITE INTO DB.S.T VALUES (2)").await;
+    let replaced = read().await;
+    assert_eq!(replaced.rows.len(), 1);
+    assert!(replaced.rows.keys().all(|id| !copied.rows.contains_key(id)));
+}

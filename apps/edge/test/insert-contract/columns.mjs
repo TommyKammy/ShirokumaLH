@@ -1,6 +1,54 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 
+async function describe(sql, path) {
+  return (await sql(`DESCRIBE TABLE ${path}`)).rows.map(row => [row[0], row[1], row[3]]);
+}
+
+// A length change updates the logical type, while Iceberg keeps the same string field.
+async function checkWidth({phase,dir,target,operationId,sql,probe}) {
+  const file = `${dir}/width-${target}.json`;
+  const table = "RID_COL_WIDTH";
+  const path = `INSERT_CONTRACT_DB.S.${table}`;
+  const check = async width => {
+    assert.deepEqual(await describe(sql,path), [["LABEL", `VARCHAR(${width})`, "Y"]]);
+    assert.deepEqual(await sql(`SELECT * FROM ${path}`), [["雪山"]]);
+  };
+  if (phase === "stop") {
+    const operation = operationId();
+    await sql(`CREATE TABLE ${path} (label VARCHAR(3))`);
+    await sql(`INSERT INTO ${path} VALUES ('雪山')`, operationId());
+    for (const statement of [
+      `INSERT INTO ${path} VALUES ('ok'), ('abcd')`,
+      `INSERT INTO ${path} SELECT '1234'`,
+      `UPDATE ${path} SET label = '春夏秋冬'`,
+    ]) {
+      for (const id of [undefined, operationId()]) {
+        await assert.rejects(sql(statement, id), /POLICY_VIOLATION/, statement);
+      }
+      await check(3);
+    }
+    assert.equal(await probe({table,operation,stop:"claimed"}), "STOPPED");
+    await check(3);
+    writeFileSync(file, JSON.stringify({operation}));
+    return;
+  }
+  const {operation} = JSON.parse(readFileSync(file));
+  await check(3);
+  assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows, [[operation, "COMMITTED"]]);
+  assert.equal(await probe({table,operation}), operation);
+  await check(5);
+  await sql(`INSERT INTO ${path} VALUES ('abcde')`, operationId());
+  await assert.rejects(sql(`INSERT INTO ${path} SELECT '123456'`, operationId()), /POLICY_VIOLATION/);
+  await sql(`ALTER TABLE ${path} ADD COLUMN short CHAR(1)`, operationId());
+  await sql(`ALTER TABLE ${path} RENAME COLUMN short TO tag`, operationId());
+  await sql(`UPDATE ${path} SET tag = '🐻'`, operationId());
+  await assert.rejects(sql(`UPDATE ${path} SET tag = '🐻雪'`, operationId()), /POLICY_VIOLATION/);
+  assert.deepEqual(await sql(`SELECT tag FROM ${path}`), [["🐻"], ["🐻"]]);
+  assert.deepEqual(await sql(`SELECT label FROM ${path} WHERE label = 'abcde'`), [["abcde"]]);
+  console.log(`OK: ${target} logical VARCHAR widening after restart, reconcile and replay`);
+}
+
 export async function checkColumns({phase,dir,target,operationId,sql,probe,post}) {
   const file = `${dir}/columns-${target}.json`;
   if (phase==="stop") {
@@ -33,13 +81,23 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
     await assert.rejects(sql(`ALTER TABLE ${empty} ALTER COLUMN extra SET NOT NULL`),/POLICY_VIOLATION/);
     console.log(`OK: ${target} SET NOT NULL concurrent insert, hidden NULL, failed replay, empty and added column`);
   }
+  await checkWidth({phase,dir,target,operationId,sql,probe});
   const cases = phase === "stop" ? ["REQUIRED","CONTEXT","REJECT","ADD","DROP","RENAME","NULL","TYPE","BEFORE","NOPROOF","REVOKED"]
     .map(point => ({point, operation:operationId(),insert:operationId()})) : JSON.parse(readFileSync(file));
   for (const {point, operation,insert} of cases) {
     const table = "RID_COL_" + point;
     const path = "INSERT_CONTRACT_DB.S." + table;
     const run = stop => probe({table,operation,stop});
-    const columns = async () => (await sql(`DESCRIBE TABLE ${path}`)).rows.map(r=>r[0]);
+    const id = ["ID","BIGINT","N"];
+    const val = ["VAL","BIGINT","Y"];
+    const amount = ["AMOUNT","NUMBER(10,2)","Y"];
+    const old = [id,val,amount];
+    const checkRow = async (schema, expected) => {
+      assert.deepEqual(await describe(sql,path), schema, table);
+      // Compare the decimal in SQL to avoid depending on the Arrow JS decimal representation.
+      const projection = schema.map(([name]) => name === "AMOUNT" ? "amount = 5.25" : name);
+      assert.deepEqual(await sql(`SELECT ${projection.join(", ")} FROM ${path}`), [expected], table);
+    };
     const reconcile = `ALTER OPERATION '${operation}' RECONCILE`;
     const verifyLock = async () => {
       for (const statement of [`INSERT INTO ${path} VALUES (9,9,9)`,`DELETE FROM ${path}`,
@@ -51,10 +109,9 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
         await assert.rejects(sql(statement),/OPERATION_OUTCOME_UNKNOWN/,statement);
       assert.deepEqual(await sql(`SELECT id,val FROM ${path}`),[[1,77]]);
     };
-    const old = ["ID","VAL","AMOUNT"];
     if (phase === "stop") {
       await sql(`CREATE TABLE ${path} (id BIGINT NOT NULL, val BIGINT, amount NUMBER(10,2))`,operationId());
-      await sql(`INSERT INTO ${path} VALUES (1,77,5)`,insert);
+      await sql(`INSERT INTO ${path} VALUES (1,77,5.25)`,insert);
       if(point==="REVOKED"){
         for(const cmd of ["GRANT ROLE COLUMN_OWNER TO USER COLUMN_WRITER",
           "GRANT USAGE ON DATABASE INSERT_CONTRACT_DB TO ROLE COLUMN_OWNER",
@@ -73,11 +130,10 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
         assert.deepEqual((await sql(reconcile)).rows,[[operation,"CHANGED_UNPUBLISHED"]]);
       }
       if(point==="DROP") await verifyLock();
-      assert.deepEqual(await columns(),old);
+      assert.deepEqual(await describe(sql,path),old);
       continue;
     }
-    assert.deepEqual(await columns(),old);
-    assert.deepEqual(await sql(`SELECT id,val FROM ${path}`),[[1,77]]);
+    await checkRow(old,[1,77,true]);
     if(point==="REJECT"){
       assert.equal(await run(),"CATALOG_VERSION_CHANGED");
       assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2],"FAILED");
@@ -121,21 +177,33 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
     const state=(await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows;
     assert.equal(state.length,1);
     assert.equal(state[0][2],unknown?"UNKNOWN":"COMMITTED");
-    assert.deepEqual(await columns(),["DROP","REVOKED"].includes(point)?["ID","AMOUNT"]:point==="RENAME"?["ID","RENAMED","AMOUNT"]:
-      ["CONTEXT","ADD","BEFORE"].includes(point)?[...old,"EXTRA"]:old);
-    assert.deepEqual(await sql(`SELECT id FROM ${path}`),[[1]]);
+    const extra = ["EXTRA","BIGINT","Y"];
+    if (["DROP","REVOKED"].includes(point)) {
+      await checkRow([id,amount],[1,true]);
+    } else if (["CONTEXT","ADD","BEFORE"].includes(point)) {
+      await checkRow([...old,extra],[1,77,true,null]);
+    } else {
+      const schema = {
+        RENAME: [id,["RENAMED","BIGINT","Y"],amount],
+        REQUIRED: [id,["VAL","BIGINT","N"],amount],
+        NULL: [["ID","BIGINT","Y"],val,amount],
+        TYPE: [id,val,["AMOUNT","NUMBER(12,2)","Y"]],
+        NOPROOF: old,
+      }[point];
+      await checkRow(schema,[1,77,true]);
+    }
     assert.deepEqual((await sql(reconcile)).rows,[[operation,state[0][2]]]);
     if(point==="REVOKED"){
       const follow=`ALTER TABLE ${path} ADD COLUMN val BIGINT`;
       const next=operationId();
       assert.equal((await sql(follow,next)).operation,next);
       assert.equal((await sql(follow,next)).operation,next);
-      assert.deepEqual(await sql(`SELECT id,val FROM ${path}`),[[1,null]]);
+      await checkRow([id,amount,val],[1,true,null]);
     }
     if(point==="ADD") {
       const next=operationId();
       assert.equal(await probe({table:"RID_COL_ADD",operation:next,stop:"next"}),next);
-      assert.deepEqual(await columns(),[...old,"EXTRA","MORE"]);
+      await checkRow([...old,extra,["MORE","BIGINT","Y"]],[1,77,true,null,null]);
     }
     console.log(`OK: ${target} columns ${point} ${state[0][2]}`);
   }

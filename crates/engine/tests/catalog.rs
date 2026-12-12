@@ -65,6 +65,7 @@ impl Fixture {
     fn binding(&self, name: &str) -> Binding {
         Binding {
             frozen: None,
+            string_limits: vec![],
             timestamp_zones: vec![],
             name: name.to_string(),
             namespace: self.ns.clone(),
@@ -136,6 +137,7 @@ async fn create_insert_select_and_read_again_after_restart() {
     let engine = Engine::connect(&config().unwrap()).await.unwrap();
     let b = Binding {
         frozen: None,
+        string_limits: vec![],
         timestamp_zones: vec![],
         name: "DB.S.T".into(),
         namespace: f.ns.clone(),

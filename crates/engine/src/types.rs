@@ -44,7 +44,16 @@ pub fn iceberg_type(logical: &str) -> Result<Type> {
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
             PrimitiveType::Double
         }
-        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" => PrimitiveType::String,
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" => {
+            if let Some(length) = args
+                && !matches!(length.trim().parse::<u32>(), Ok(1..))
+            {
+                return Err(EngineError::syntax(format!(
+                    "invalid character length: {logical}"
+                )));
+            }
+            PrimitiveType::String
+        }
         "BINARY" | "VARBINARY" => PrimitiveType::Binary,
         "BOOLEAN" => PrimitiveType::Boolean,
         "DATE" => PrimitiveType::Date,

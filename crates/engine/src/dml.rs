@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
     new_null_array,
 };
 use datafusion::arrow::compute::{CastOptions, cast_with_options, filter_record_batch, interleave};
@@ -403,6 +403,31 @@ pub fn rewrite_file(
         offset += n as u64;
     }
     Ok(Rewritten { kept, updated })
+}
+
+/// Count Unicode scalar values after casting to Iceberg string. Do not echo protected data.
+pub(crate) fn check_string_length(name: &str, column: &ArrayRef, limit: u32) -> Result<()> {
+    let values = column
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "Expected a string column.",
+            )
+        })?;
+    let n = limit as usize;
+    if values
+        .iter()
+        .flatten()
+        .any(|s| s.len() > n && s.chars().count() > n)
+    {
+        return Err(EngineError::new(
+            ErrorCode::PolicyViolation,
+            format!("String exceeds the declared length of {limit} characters for column {name}"),
+        ));
+    }
+    Ok(())
 }
 
 /// NOT NULLの列にNULLを書こうとしていないか。

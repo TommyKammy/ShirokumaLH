@@ -28,6 +28,7 @@ def check_creation(db, target, root, catalog, phase):
     assert metadata["table-uuid"] == json.loads(case["pin"])[0]["version"]["table_uuid"]
     key = f"shirokuma.op.{case['operation'].replace('-', '')}.0"
     assert metadata["properties"].get(key) == "create"
+    assert "shirokuma.row-id.field-id" in metadata["properties"]
     print(f"OK: {target} {phase} one physical CREATE, one journal claim, UUID {metadata['table-uuid']}")
 
 
@@ -175,6 +176,9 @@ for target in ("Wrangler", "native"):
                 bodies = [a["body"] for a in actions if a["stage"] == "prepared"]
                 assert len(bodies) <= 1
                 assert sum(a["stage"] == "claim" for a in actions) <= 1
+                meta = catalog.load(pin["namespace"], pin["table"])
+                has_ids = "shirokuma.row-id.field-id" in meta["properties"]
+                assert has_ids == (fixture["point"] != "legacy"), fixture["table"]
                 if fixture["point"] != "legacy":
                     cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
                                   "body": bodies[0] if bodies else None})

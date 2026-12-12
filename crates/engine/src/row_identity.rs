@@ -1,4 +1,4 @@
-//! Iceberg field ID of the engine-owned UUID column on opt-in v2 tables.
+//! Iceberg field ID of the engine-owned UUID column on managed v2 tables.
 use std::sync::Arc;
 
 use crate::error::{EngineError, Result};

@@ -4,6 +4,9 @@ use shirokuma_engine::{PinnedVersion, snapshot::CommitBody};
 
 #[derive(Deserialize)]
 pub(super) struct Pin {
+    /// Supplied by the account after rechecking the frozen DML binding.
+    #[serde(default)]
+    string_limits: Vec<(u32, u32)>,
     namespace: String,
     table: String,
     table_uuid: String,
@@ -218,7 +221,7 @@ pub(super) async fn run(
                 security: req.security,
                 views: req.views,
             };
-            let scope = if let Some(input) = pin.input {
+            let mut scope = if let Some(input) = pin.input {
                 let plan: shirokuma_engine::engine::CtasPlan =
                     serde_json::from_str(&input.plan).map_err(|_| invalid())?;
                 if input.request != request
@@ -231,6 +234,7 @@ pub(super) async fn run(
             } else {
                 scope
             };
+            scope.bindings[0].string_limits = pin.string_limits;
             let version = PinnedVersion {
                 table_uuid: pin.table_uuid,
                 schema_id: pin.schema_id,

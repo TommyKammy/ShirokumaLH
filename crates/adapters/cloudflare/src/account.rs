@@ -1809,6 +1809,7 @@ fn pending_columns_json(p: &PendingColumns) -> Json {
 
 fn pending_json(p: &PendingTable) -> Json {
     json!({
+        "row_identity": true,
         "operation": uuid_string(p.operation.0),
         "table": format!("{:032x}", p.table.0),
         "namespace": p.namespace,
