@@ -290,6 +290,10 @@ export class AccountService {
    * wasmが落ちた・永続化に失敗した場合は、メモリの状態を捨てて次の要求で記録から作り直す。
    */
   private apply(entry: Entry): ApplyReply {
+    // 旧ログは表制約を読み飛ばす文法で再生する。新しい文には適用時から同じ版を記録する。
+    if (entry.type === "execute" || entry.type === "execute_columns" || entry.type === "prepare_create") {
+      entry = { ...entry, ddl_v2: true };
+    }
     const core = this.state();
     let r;
     try {

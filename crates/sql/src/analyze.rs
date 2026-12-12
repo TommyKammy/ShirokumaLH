@@ -9,7 +9,7 @@ use shirokuma_core::error::{Error, ErrorCode, Result};
 
 use crate::classify::{self, Definitions, NameScope};
 use crate::lexer::{Kind, tokenize};
-use crate::parser::{ADMIN_KEYWORDS, parse_command};
+use crate::parser::{ADMIN_KEYWORDS, parse_command_version};
 use crate::query;
 
 /// パースした文。
@@ -114,6 +114,11 @@ impl Analysis {
 
 /// 文を1つパースし、振り分け先を決める。
 pub fn parse(sql: &str) -> Result<Analysis> {
+    parse_ddl_version(sql, true)
+}
+
+/// アカウント記録を当時のDDL文法で再生する。新規のSQLには `parse` を使う。
+pub fn parse_ddl_version(sql: &str, ddl_v2: bool) -> Result<Analysis> {
     let tokens = tokenize(sql)?;
     let first = tokens
         .first()
@@ -121,7 +126,7 @@ pub fn parse(sql: &str) -> Result<Analysis> {
     if let Kind::Word(w) = &first.kind
         && ADMIN_KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k))
     {
-        let command = parse_command(sql)?;
+        let command = parse_command_version(sql, ddl_v2)?;
         let route = command.route();
         return Ok(Analysis {
             statement: Statement::Command(command),

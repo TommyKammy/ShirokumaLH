@@ -26,4 +26,4 @@ pub mod parser;
 pub mod query;
 pub mod viewcols;
 
-pub use analyze::{Analysis, Statement, parse};
+pub use analyze::{Analysis, Statement, parse, parse_ddl_version};

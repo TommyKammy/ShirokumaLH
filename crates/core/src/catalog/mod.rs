@@ -25,7 +25,7 @@ mod policy;
 mod users;
 
 pub use authz::{Principal, RoleSet};
-pub use columns::{ColumnChange, PreparedColumnChange};
+pub use columns::{ColumnChange, KeyDefinition, KeyKind, PreparedColumnChange, TableKey};
 pub use dcl::{CurrentGrants, FutureScope, GrantInfo, GranteeName, PrivilegeSet, TargetName};
 pub use ddl::{
     CloneSpec, ContainerChange, CreateMode, CreateOutcome, DropOutcome, NewObject, PublishOutcome,
@@ -150,6 +150,7 @@ pub enum Detail {
     },
     Table {
         columns: Vec<Column>,
+        keys: Vec<TableKey>,
     },
     View {
         secure: bool,
@@ -213,7 +214,7 @@ impl Detail {
 
     pub fn columns(&self) -> Option<&[Column]> {
         match self {
-            Detail::Table { columns } | Detail::View { columns, .. } => Some(columns),
+            Detail::Table { columns, .. } | Detail::View { columns, .. } => Some(columns),
             _ => None,
         }
     }

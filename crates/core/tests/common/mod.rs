@@ -247,6 +247,7 @@ impl Fx {
             ObjectKind::Table,
             s,
             Detail::Table {
+                keys: Vec::new(),
                 columns: cols(columns),
             },
         )

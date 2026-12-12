@@ -16,10 +16,10 @@ use shirokuma_contracts::command::{
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, ColumnChange, ContainerChange as CoreContainerChange, CreateOutcome,
-    DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, NameContext,
-    NewObject, Object, PolicyDetail, Principal, PublishOutcome, ReferenceReason,
-    RelationChange as CoreRelationChange, TargetName, UserChange as CoreUserChange, UserDetail,
-    UserExtras, WarehouseChange as CoreWarehouseChange,
+    DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, KeyDefinition,
+    KeyKind, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
+    ReferenceReason, RelationChange as CoreRelationChange, TableKey, TargetName,
+    UserChange as CoreUserChange, UserDetail, UserExtras, WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::{
@@ -36,6 +36,51 @@ use sqlparser::ast::{ObjectName as SqlObjectName, Query, Visit, Visitor};
 use crate::classify::normalize_name;
 use crate::names::{self, ident, object_kind, object_name};
 use crate::query;
+
+fn key_definition(key: &shirokuma_contracts::command::TableKey) -> Result<KeyDefinition> {
+    use shirokuma_contracts::command::KeyKind as Kind;
+    Ok(KeyDefinition {
+        name: key.name.as_deref().map(ident).transpose()?,
+        kind: match &key.kind {
+            Kind::Primary => KeyKind::Primary,
+            Kind::Unique => KeyKind::Unique,
+            Kind::Foreign { table, columns } => KeyKind::Foreign {
+                table: object_name(table)?,
+                columns: columns.iter().map(|n| ident(n)).collect::<Result<_>>()?,
+            },
+        },
+    })
+}
+
+fn table_keys(
+    columns: &[Column],
+    keys: &[shirokuma_contracts::command::TableKey],
+) -> Result<Vec<TableKey>> {
+    keys.iter()
+        .map(|key| {
+            let fields = key
+                .columns
+                .iter()
+                .map(|name| {
+                    columns
+                        .iter()
+                        .find(|col| col.name.as_str() == name)
+                        .map(|col| col.field_id)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::ObjectNotFound,
+                                format!("Unknown key column '{name}'."),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(TableKey {
+                definition: key_definition(key)?,
+                fields,
+            })
+        })
+        .collect()
+}
 
 /// テーブルのIcebergのnamespace（`d_<データベースID>`。仕様書 §3.3）。
 pub fn physical_namespace(database: ObjectId) -> String {
@@ -500,6 +545,7 @@ impl Control<'_> {
                 Ok(r)
             }
             Command::CreateTable {
+                keys,
                 mode,
                 name,
                 columns,
@@ -531,7 +577,8 @@ impl Control<'_> {
                         comment: c.comment.clone(),
                     });
                 }
-                self.prepare_table(&p, ctx, op, name, *mode, cols, comment.clone(), masks)
+                let keys = table_keys(&cols, keys)?;
+                self.prepare_table(&p, ctx, op, name, *mode, cols, keys, comment.clone(), masks)
             }
             Command::CreateTableLike { mode, name, source } => {
                 // 列の定義（名前・型・NULLの可否・コメント）だけを写す。データとポリシーは写さない。
@@ -550,8 +597,17 @@ impl Control<'_> {
                         ..c.clone()
                     })
                     .collect();
-                let mut outcome =
-                    self.prepare_table(&p, ctx, op, name, *mode, cols, None, Vec::new())?;
+                let mut outcome = self.prepare_table(
+                    &p,
+                    ctx,
+                    op,
+                    name,
+                    *mode,
+                    cols,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )?;
                 if let Outcome::CreateTable(pending) = &mut outcome {
                     pending.like_source = Some(Box::new(LikeSource {
                         object: src,
@@ -1131,6 +1187,7 @@ impl Control<'_> {
                 };
                 let change = match change {
                     ColumnAlteration::Add {
+                        keys,
                         if_not_exists,
                         column,
                     } => {
@@ -1155,6 +1212,7 @@ impl Control<'_> {
                             return skip(self);
                         }
                         ColumnChange::Add {
+                            keys: keys.iter().map(key_definition).collect::<Result<_>>()?,
                             name,
                             logical_type: column.data_type.clone(),
                             comment: column.comment.clone(),
@@ -1537,6 +1595,7 @@ impl Control<'_> {
         name: &Name,
         mode: shirokuma_contracts::command::CreateMode,
         cols: Vec<Column>,
+        keys: Vec<TableKey>,
         comment: Option<String>,
         masks: Vec<PendingMask>,
     ) -> Result<Outcome> {
@@ -1545,6 +1604,7 @@ impl Control<'_> {
             ObjectKind::Table,
             object_name(name)?,
             Detail::Table {
+                keys,
                 columns: cols.clone(),
             },
         )
@@ -2788,7 +2848,7 @@ impl Control<'_> {
                 .ok_or_else(|| Error::internal("resolved object is missing"))?,
         );
         match &o.detail {
-            Detail::Table { columns } | Detail::View { columns, .. } => {
+            Detail::Table { columns, .. } | Detail::View { columns, .. } => {
                 let mut r = ResultSet::new(&[
                     ("name", ColumnType::Text),
                     ("type", ColumnType::Text),
@@ -2804,7 +2864,15 @@ impl Control<'_> {
                     ("privacy domain", ColumnType::Text),
                 ]);
                 let masks: Vec<_> = self.catalog.assignments_on(id).collect();
+                let keys = match &o.detail {
+                    Detail::Table { keys, .. } => keys.as_slice(),
+                    _ => &[],
+                };
                 for c in columns {
+                    let has_key = |kind| {
+                        keys.iter()
+                            .any(|k| k.definition.kind == kind && k.fields.contains(&c.field_id))
+                    };
                     let policy = masks
                         .iter()
                         .find(|a| {
@@ -2821,8 +2889,8 @@ impl Control<'_> {
                         Value::Text("COLUMN".into()),
                         yn(c.nullable),
                         Value::Null,
-                        Value::Text("N".into()),
-                        Value::Text("N".into()),
+                        yn(has_key(KeyKind::Primary)),
+                        yn(has_key(KeyKind::Unique)),
                         Value::Null,
                         Value::Null,
                         c.comment.clone().into(),

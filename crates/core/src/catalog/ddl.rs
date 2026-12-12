@@ -330,6 +330,7 @@ impl Catalog {
             Ok(())
         };
         match detail {
+            Detail::Table { columns, keys } => super::columns::validate_keys(columns, keys),
             Detail::View { referenced, .. } => check_refs(referenced),
             Detail::MaskingPolicy(p) | Detail::RowAccessPolicy(p) => {
                 check_refs(&p.referenced_tables)
@@ -1395,7 +1396,7 @@ impl Catalog {
                     }
                     (RelationChange::ColumnComment(column, v), detail) => {
                         let col = match detail {
-                            Detail::Table { columns } | Detail::View { columns, .. } => {
+                            Detail::Table { columns, .. } | Detail::View { columns, .. } => {
                                 columns.iter_mut().find(|c| c.name == column)
                             }
                             _ => None,

@@ -253,6 +253,8 @@ pub enum ColumnAlteration {
     Add {
         if_not_exists: bool,
         column: ColumnDef,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<TableKey>,
     },
     Drop {
         if_exists: bool,
@@ -269,6 +271,26 @@ pub enum ColumnAlteration {
     },
     DropNotNull(String),
     SetNotNull(String),
+}
+
+/// 情報として保持する列・表のキー制約（§9.6）。列の順序は宣言どおり。
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TableKey {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub kind: KeyKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    Primary,
+    Unique,
+    Foreign {
+        table: Name,
+        /// 参照列のリストを省略した場合は空。
+        columns: Vec<String>,
+    },
 }
 
 /// 列の定義。
@@ -497,6 +519,8 @@ pub enum Command {
         mode: CreateMode,
         name: Name,
         columns: Vec<ColumnDef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<TableKey>,
         comment: Option<String>,
     },
     /// `CREATE TABLE t LIKE src`。列の定義だけを写す。

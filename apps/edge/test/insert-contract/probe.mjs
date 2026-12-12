@@ -1,3 +1,4 @@
+import { checkKeys } from "./keys.mjs";
 import { checkColumns } from "./columns.mjs";
 import { checkUpdate } from "./update.mjs";
 import { checkDelete } from "./delete.mjs";
@@ -109,6 +110,7 @@ for (const [target, port] of [
   }
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });
+  await checkKeys({phase, target, operationId, sql});
   await checkColumns({ phase,dir,target,operationId,sql,probe,post });
   await checkUpdate({ phase, dir, target, operationId, sql, probe, post });
   const cases =

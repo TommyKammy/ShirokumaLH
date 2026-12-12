@@ -13,6 +13,7 @@ use shirokuma_core::privilege::Privilege;
 
 fn table() -> Detail {
     Detail::Table {
+        keys: Vec::new(),
         columns: cols(&["A"]),
     }
 }

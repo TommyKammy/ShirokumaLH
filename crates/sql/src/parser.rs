@@ -6,9 +6,10 @@
 
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, ColumnDef, ColumnMasking, Command, Container, ContainerChange,
-    CreateMode, CurrentGrants, GrantOn, Grantee, Name, ObjectType, ParamChange, ParamLiteral,
-    ParamScope, PolicyArg, PolicyType, Privileges, RelationChange, SecondaryRoles, ShowGrants,
-    ShowIn, ShowKind, ShowPage, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
+    CreateMode, CurrentGrants, GrantOn, Grantee, KeyKind, Name, ObjectType, ParamChange,
+    ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges, RelationChange, SecondaryRoles,
+    ShowGrants, ShowIn, ShowKind, ShowPage, TableKey, UserChange, UserSetting, WarehouseChange,
+    WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::Ident;
@@ -36,10 +37,15 @@ fn unsupported(what: &str, stage: &str) -> Error {
 
 /// 管理系の文を1つパースする。
 pub fn parse_command(sql: &str) -> Result<Command> {
+    parse_command_version(sql, true)
+}
+
+pub(crate) fn parse_command_version(sql: &str, ddl_v2: bool) -> Result<Command> {
     let tokens = tokenize(sql)?;
     let mut p = Parser {
         sql,
         tokens,
+        ddl_v2,
         pos: 0,
     };
     let cmd = p.statement()?;
@@ -51,6 +57,7 @@ pub fn parse_ctas(sql: &str) -> Result<(CreateMode, Name, String)> {
     let mut p = Parser {
         sql,
         tokens: tokenize(sql)?,
+        ddl_v2: true,
         pos: 0,
     };
     p.expect_word("CREATE")?;
@@ -68,6 +75,7 @@ pub fn parse_ctas(sql: &str) -> Result<(CreateMode, Name, String)> {
 struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
+    ddl_v2: bool,
     pos: usize,
 }
 
@@ -696,11 +704,10 @@ impl<'a> Parser<'a> {
         }
         self.expect_symbol("(")?;
         let mut columns = Vec::new();
+        let mut keys = Vec::new();
         loop {
-            if self.table_constraint()? {
-                // 表の制約は情報としてだけ受け付ける（強制しない。仕様書 §9.6）。
-            } else {
-                columns.push(self.column_def()?);
+            if !self.table_constraint(&mut keys)? {
+                columns.push(self.column_def(&mut keys)?);
             }
             if self.eat_symbol(",") {
                 continue;
@@ -727,25 +734,54 @@ impl<'a> Parser<'a> {
             mode,
             name,
             columns,
+            keys,
             comment,
         })
     }
 
-    /// 表の制約（`[CONSTRAINT n] PRIMARY KEY (...)` など）なら読み飛ばして `true`。
-    fn table_constraint(&mut self) -> Result<bool> {
+    fn references(&mut self) -> Result<KeyKind> {
+        self.expect_word("REFERENCES")?;
+        let table = self.name()?;
+        let columns = if self.peek_symbol("(") {
+            self.ident_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(KeyKind::Foreign { table, columns })
+    }
+
+    fn table_constraint(&mut self, keys: &mut Vec<TableKey>) -> Result<bool> {
         let start = self.pos;
-        if self.eat_word("CONSTRAINT") {
-            self.ident()?;
-        }
-        if self.eat_words(&["PRIMARY", "KEY"])
-            || self.eat_word("UNIQUE")
-            || self.eat_words(&["FOREIGN", "KEY"])
-        {
+        let name = self
+            .eat_word("CONSTRAINT")
+            .then(|| self.ident())
+            .transpose()?;
+        let kind = if self.eat_words(&["PRIMARY", "KEY"]) {
+            Some(KeyKind::Primary)
+        } else if self.eat_word("UNIQUE") {
+            Some(KeyKind::Unique)
+        } else if self.eat_words(&["FOREIGN", "KEY"]) {
+            None
+        } else {
+            self.pos = start;
+            return Ok(false);
+        };
+        if !self.ddl_v2 {
+            // 旧ログでは制約本体を検査せずに読み飛ばしていた。
             self.skip_to_list_end()?;
             return Ok(true);
         }
-        self.pos = start;
-        Ok(false)
+        let columns = self.ident_list()?;
+        let kind = match kind {
+            Some(k) => k,
+            None => self.references()?,
+        };
+        keys.push(TableKey {
+            name,
+            columns,
+            kind,
+        });
+        Ok(true)
     }
 
     /// 括弧の深さ0の `,` か `)` の手前まで進む。
@@ -808,7 +844,7 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    fn column_def(&mut self) -> Result<ColumnDef> {
+    fn column_def(&mut self, keys: &mut Vec<TableKey>) -> Result<ColumnDef> {
         let name = self.ident()?;
         let data_type = self.data_type()?;
         let mut nullable = true;
@@ -824,13 +860,33 @@ impl<'a> Parser<'a> {
                 default = Some(self.column_default()?);
             } else if self.peek_word("COMMENT") {
                 comment = self.comment_clause()?;
+            } else if self.ddl_v2
+                && (self.peek_word("CONSTRAINT")
+                    || self.peek_words(&["PRIMARY", "KEY"])
+                    || self.peek_word("UNIQUE")
+                    || self.peek_word("REFERENCES"))
+            {
+                let key_name = self
+                    .eat_word("CONSTRAINT")
+                    .then(|| self.ident())
+                    .transpose()?;
+                let kind = if self.eat_words(&["PRIMARY", "KEY"]) {
+                    KeyKind::Primary
+                } else if self.eat_word("UNIQUE") {
+                    KeyKind::Unique
+                } else {
+                    self.references()?
+                };
+                keys.push(TableKey {
+                    name: key_name,
+                    columns: vec![name.clone()],
+                    kind,
+                });
             } else if self.eat_words(&["PRIMARY", "KEY"]) || self.eat_word("UNIQUE") {
-                // 情報としてだけ受け付ける（強制しない）。
-            } else if self.peek_word("REFERENCES") {
-                self.pos += 1;
+                // 旧ログの列制約も読み飛ばす。
+            } else if self.eat_word("REFERENCES") {
                 self.name()?;
-                if self.peek_symbol("(") {
-                    self.pos += 1;
+                if self.eat_symbol("(") {
                     self.skip_to_list_end()?;
                     self.expect_symbol(")")?;
                 }
@@ -1171,10 +1227,12 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     self.eat_word("COLUMN");
                     let if_not_exists = self.eat_words(&["IF", "NOT", "EXISTS"]);
-                    let column = self.column_def()?;
+                    let mut keys = Vec::new();
+                    let column = self.column_def(&mut keys)?;
                     return Ok(Command::AlterColumns {
                         table: target,
                         change: ColumnAlteration::Add {
+                            keys,
                             if_not_exists,
                             column,
                         },

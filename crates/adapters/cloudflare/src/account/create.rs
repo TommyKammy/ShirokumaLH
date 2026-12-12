@@ -18,8 +18,9 @@ impl Account {
         sql: &str,
         seed: U128,
         now: i64,
+        ddl_v2: bool,
     ) -> Result<Applied> {
-        let statement = parse(sql)?.statement;
+        let statement = parse_ddl_version(sql, ddl_v2)?.statement;
         let (cmd, context_parts) = match &statement {
             Statement::Command(cmd @ Command::CreateTable { name, .. }) => (cmd, name.0.len()),
             Statement::Command(cmd @ Command::CreateTableLike { name, source, .. }) => {
@@ -97,6 +98,7 @@ impl Account {
             Begun::New { epoch } => epoch,
         };
         let prepared = self.apply_inner(&Entry::Execute {
+            ddl_v2,
             session: session.into(),
             sql: sql.into(),
             operation,
