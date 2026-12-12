@@ -485,6 +485,9 @@ export class AccountService {
       // Serialize with the original writer, including its network round trip.
       return this.withOperation(classification.reconcile_operation, () => this.executeStatement(session, sql, allowed, operationId));
     }
+    if (classification.alter_columns) {
+      return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined);
+    }
     if (classification.ctas) {
       const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
@@ -887,6 +890,9 @@ export class AccountService {
       }
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
+      case "column_step":
+        if (!reply.actor || !reply.plan) throw edgeError("INTERNAL_ERROR","Missing column reconciliation context");
+        return this.resumeColumns(session,reply);
       case "reconcile_ctas": {
         const state = { ...reply.reservation, warehouse: reply.warehouse };
         const recorded = await this.resumeCtas(session, state.pending.operation, state, this.writeExecution(session), reply.actor);
@@ -970,7 +976,7 @@ export class AccountService {
       this.checkScope(session, sql, allowed);
       const reply = this.apply({type:"execute_columns",session,sql,operation,seed:random128(),now:this.clock(),client_operation:client});
       if ("error" in reply) throw new CoreFailure(reply.error);
-      if (reply.kind === "done") return {...this.rows(session,reply.rows),operation};
+      if (reply.kind === "done") return {...this.rows(session,reply.rows),operation:reply.operation ?? operation.toLowerCase()};
       if (reply.kind !== "column_step") throw edgeError("INTERNAL_ERROR","Missing column intent");
       checkpoint?.("admitted");
       return this.resumeColumns(session,reply,checkpoint);
@@ -1013,10 +1019,10 @@ export class AccountService {
       }
     }
     checkpoint?.("sent");
-    const recorded = this.apply({type:"column_proof",session,operation,proof,now:this.clock()});
+    const recorded = this.apply({type:"column_proof",session,operation,proof,now:this.clock(),...(reply.actor ? {actor:reply.actor} : {})});
     if ("error" in recorded) throw new CoreFailure(recorded.error);
     if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR","Unexpected column proof reply");
-    return {...this.rows(session,recorded.rows),operation};
+    return reply.actor ? this.rows(session,recorded.rows) : {...this.rows(session,recorded.rows),operation};
   }
 
   private async alterColumns(session: string, pending: PendingColumns): Promise<ExecuteResult> {

@@ -298,6 +298,7 @@ impl Catalog {
                 if !roles.contains(&self.objects[&existing].owner) {
                     return Err(Error::insufficient("replace", display));
                 }
+                self.check_column_lock(existing)?;
                 self.check_drop_dependents(existing)?;
                 Ok(CreatePlan::Replace(existing))
             }

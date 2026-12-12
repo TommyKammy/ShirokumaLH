@@ -9,6 +9,7 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const changes = new Map([
+    ["RID_COL_REVOKED","DROP COLUMN val"],
     ["RID_COL_REJECT","ADD COLUMN extra BIGINT"], ["RID_COL_CONTEXT","ADD COLUMN extra BIGINT"],
     ["RID_COL_ADD","ADD COLUMN extra BIGINT"], ["RID_COL_DROP","DROP COLUMN val"],
     ["RID_COL_RENAME","RENAME COLUMN val TO renamed"], ["RID_COL_NULL","ALTER COLUMN id DROP NOT NULL"],
@@ -18,8 +19,9 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   const change=probe.table==="RID_COL_ADD" && probe.stop==="next" ? "ADD COLUMN more BIGINT" : changes.get(probe.table);
   if (change) {
     const session=crypto.randomUUID();
-    account.openSession(session,"ADMIN");
-    await account.execute(session,"USE ROLE ACCOUNTADMIN");
+    const revoked=probe.table==="RID_COL_REVOKED";
+    account.openSession(session,revoked?"COLUMN_WRITER":"ADMIN");
+    await account.execute(session,revoked?"USE ROLE COLUMN_OWNER":"USE ROLE ACCOUNTADMIN");
     await account.execute(session,"USE WAREHOUSE INSERT_CONTRACT");
     const context=probe.table==="RID_COL_CONTEXT";
     if(context) await account.execute(session,"USE SCHEMA INSERT_CONTRACT_DB."+(probe.stop==="other"?"OTHER_COL":"S"));

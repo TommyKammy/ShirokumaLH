@@ -466,10 +466,12 @@ export class Harness {
         },
         // 偽のエンジン: schema IDを1つ進め、追加した列には大きなfield IDを付ける。
         alterColumns: async (_warehouse, pending) => {
-          this.altered.push(pending);
+          const field = 1001 + this.altered.length;
+          if (pending.mode !== "prepare") this.altered.push(pending);
           return {
+            table_uuid: pending.physical,
             schema_id: (pending.expected_schema_id ?? 0) + 1,
-            added_field_id: pending.change.kind === "add" ? 1000 + this.altered.length : null,
+            added_field_id: pending.change.kind === "add" ? field : null,
             base_schema_id: pending.expected_schema_id ?? 0,
           };
         },

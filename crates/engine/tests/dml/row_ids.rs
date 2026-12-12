@@ -159,6 +159,21 @@ async fn physical_row_ids_at_recovery_boundaries() {
             None
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
+        if let Some(point) = case.point.strip_prefix("RID_COL_") {
+            assert_eq!(live.rows.values().copied().collect::<Vec<_>>(), vec![1]);
+            assert_eq!(table.metadata().snapshots().count(), 1);
+            if phase == "stop" {
+                fs::write(path, serde_json::to_vec(&live).unwrap()).unwrap();
+            } else {
+                let before: Seen = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(live, before);
+                println!(
+                    "OK {} columns {point}: same Parquet file, UUIDv7 and value",
+                    case.target
+                );
+            }
+            continue;
+        }
         if let Some(point) = case.point.strip_prefix("RID_SELECT_") {
             let published = if phase == "stop" {
                 matches!(point, "SENT" | "REPLY" | "ADMIN")

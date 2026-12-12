@@ -128,7 +128,7 @@ export type Entry =
   | { type: "execute_columns"; session:string; sql:string; seed:string; operation:string; now:number; client_operation:boolean }
   | { type: "claim_columns"; operation:string; plan:ColumnPlan|null; failure?:CoreError; now:number }
   | { type:"reject_columns";operation:string;now:number }
-  | { type: "column_proof"; session:string; operation:string; proof:ColumnPlan|null; now:number }
+  | { type: "column_proof"; actor?:string; session:string; operation:string; proof:ColumnPlan|null; now:number }
   | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
@@ -246,7 +246,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
-  | {kind:"column_step"; warehouse:string; pending:PendingColumns; plan?:ColumnPlan|null}
+  | {kind:"column_step"; actor?:string; warehouse:string; pending:PendingColumns; plan?:ColumnPlan|null}
   | {kind:"column_claim"}
   | {kind:"inspect_ctas"; target: {namespace:string; table:string; version:string} | null; request:string; warehouse:string}
   | {kind:"ctas_claim"; send:boolean}
@@ -362,7 +362,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

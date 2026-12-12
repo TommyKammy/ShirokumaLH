@@ -51,6 +51,9 @@ for (const [target, port] of [
   await sql("USE ROLE ACCOUNTADMIN");
   await sql("USE WAREHOUSE INSERT_CONTRACT");
   if (phase === "stop") {
+    await post("/v1/dev/users", {name:"COLUMN_WRITER"}, {authorization:`Bearer ${token}`});
+    await sql("CREATE ROLE COLUMN_OWNER");
+    await sql("GRANT ROLE COLUMN_OWNER TO ROLE ACCOUNTADMIN");
     await sql("CREATE DATABASE INSERT_CONTRACT_DB");
     await sql("CREATE SCHEMA INSERT_CONTRACT_DB.S");
     // A real user column collides with the preferred physical name.
@@ -79,7 +82,7 @@ for (const [target, port] of [
   }
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });
-  await checkColumns({ phase,dir,target,operationId,sql,probe });
+  await checkColumns({ phase,dir,target,operationId,sql,probe,post });
   await checkUpdate({ phase, dir, target, operationId, sql, probe, post });
   const cases =
     phase === "stop"

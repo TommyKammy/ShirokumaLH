@@ -52,6 +52,7 @@ pub struct PreparedColumnChange {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PendingColumnChange {
+    locked: bool,
     principal: Principal,
     table: ObjectId,
     version: u64,
@@ -106,6 +107,7 @@ impl Catalog {
             c.pending_columns.insert(
                 op,
                 PendingColumnChange {
+                    locked: false,
                     principal: p.clone(),
                     table,
                     version: c.objects[&table].version,
@@ -183,6 +185,45 @@ impl Catalog {
                 find(column).map(|_| ())
             }
         }
+    }
+
+    /// Lock from the durable dispatch boundary until publication or a proven rejection.
+    pub fn lock_column_send(&mut self, op: OperationId) -> Result<()> {
+        self.pending_columns
+            .get_mut(&op)
+            .ok_or_else(|| Error::internal("Missing column intent"))?
+            .locked = true;
+        Ok(())
+    }
+
+    pub(crate) fn check_column_lock(&self, table: ObjectId) -> Result<()> {
+        if self
+            .pending_columns
+            .values()
+            .any(|p| p.locked && p.table == table)
+        {
+            return Err(Error::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "A column change is awaiting publication.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_column_changes(&self, next: &Self) -> Result<()> {
+        for (op, p) in &self.pending_columns {
+            // Publishing the intent removes it in this same transaction.
+            if p.locked
+                && next.pending_columns.contains_key(op)
+                && (self.objects.get(&p.table) != next.objects.get(&p.table)
+                    || !self
+                        .assignments_on(p.table)
+                        .eq(next.assignments_on(p.table)))
+            {
+                self.check_column_lock(p.table)?;
+            }
+        }
+        Ok(())
     }
 
     /// Revalidate the original principal and object version before dispatch.
