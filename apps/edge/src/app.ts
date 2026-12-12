@@ -162,13 +162,15 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   app.post("/v1/sessions", async (c) => {
     const d = deps(c.env);
-    const event = auditEvent("LOGIN", clientRoute(c.req.header("x-shirokuma-client")));
+    // 受付時点の経路は参考値。Cookie や外部 ID は保存しない。
+    const client = c.req.header("x-shirokuma-client");
+    const event = auditEvent("LOGIN", clientRoute(client, c.req.header("cookie") ? "WEB" : "SQL"));
     return audited(d.account, event, async () => {
       const token = newToken();
       const id = await sessionKey(token);
       const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
+      event.route = clientRoute(client, signedIn ? "WEB" : "SQL");
       if (signedIn !== null) {
-        event.route = clientRoute(c.req.header("x-shirokuma-client"), "WEB");
         const who = await identity(d, signedIn.user.id);
         if (who === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
         const r = await fromAccount(() => d.account.login(id, who, signedIn.user.name ?? null));

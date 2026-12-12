@@ -71,7 +71,7 @@ export class AccountDO extends DurableObject<Env> {
       },
     );
     // 再起動や送信先の設定後は、次のログインを待たず残っているイベントの送信を再開する。
-    if (this.outbox.pending()) ctx.blockConcurrencyWhile(() => this.scheduleAudit(5000));
+    ctx.blockConcurrencyWhile(() => this.scheduleAudit(5000));
     this.service = new AccountService(
       coreModule,
       new SqlLog(ctx.storage.sql),
@@ -141,9 +141,19 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   private async scheduleAudit(delay: number): Promise<void> {
-    if ((this.env.AUDIT_PIPELINE || this.env.ENGINE_URL) && await this.ctx.storage.getAlarm() === null) {
-      await this.ctx.storage.setAlarm(Date.now() + delay);
-    }
+    if (!this.env.AUDIT_PIPELINE && !this.env.ENGINE_URL) return;
+    const next = this.outbox.pending() ? Date.now() + delay : this.outbox.nextDeadline();
+    if (next === null) return;
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || existing > next) await this.ctx.storage.setAlarm(next);
+  }
+
+  async beginAudit(event: AuditEvent): Promise<Outcome<null>> {
+    return capture(async () => {
+      this.outbox.begin(event);
+      await this.scheduleAudit(5000);
+      return null;
+    });
   }
 
   async audit(events: AuditEvent[]): Promise<Outcome<null>> {
@@ -155,11 +165,10 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    if (!this.outbox.pending()) return;
     try {
-      await this.outbox.flush();
+      if (this.outbox.pending()) await this.outbox.flush();
     } finally {
-      if (this.outbox.pending()) await this.scheduleAudit(30000);
+      await this.scheduleAudit(30000);
     }
   }
 
@@ -181,8 +190,8 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  async queryTargets(session: string) {
-    return capture(() => this.service.queryTargets(session));
+  async queryTargets(session: string, actor?: import("../core/wasm").StatementActor) {
+    return capture(() => this.service.queryTargets(session, actor));
   }
 
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
@@ -194,8 +203,9 @@ export class AccountDO extends DurableObject<Env> {
     sql: string,
     allowed?: Capability[],
     operationId?: string,
+    actor?: import("../core/wasm").StatementActor,
   ): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed, operationId));
+    return capture(() => this.service.execute(session, sql, allowed, operationId, actor));
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {

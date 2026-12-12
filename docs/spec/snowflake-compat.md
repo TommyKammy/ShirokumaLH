@@ -637,6 +637,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ACCESS_HISTORY` | 2 | クエリが実際に読み書きした列 |
 | `POLICY_REFERENCES`、`TAG_REFERENCES` | 2 | ポリシー・タグの割り当て |
 
+受付後24時間を過ぎても監査に結果が届かない場合、履歴には `UNKNOWN`（`AUDIT_RESULT_PENDING`）と表示する。同じイベントの結果が後で記録されれば結果を優先する。監査の表示によって操作台帳の状態は変更しない。
+
 履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
 
 ## 9. SQLコマンド一覧
@@ -848,8 +850,8 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 |---|---|---|---|
 | `SHOW TERSE <種類>` | 1B | 制御 | 主要な列だけを返す |
 | `GET_DDL('<種類>', 'name')` | 1B | WH（DDLの生成は制御プレーン） | Secure Viewの定義は所有者だけ |
-| `INFORMATION_SCHEMA.<ビュー>` | 1A（主要なビュー）、1B（残り） | WH | 下記。中身は制御プレーンからGRANTで絞った状態で受け取る |
-| `INFORMATION_SCHEMA.QUERY_HISTORY[_BY_USER｜_BY_WAREHOUSE]()` | 1A | WH | 7日間のクエリ履歴 |
+| `INFORMATION_SCHEMA.<ビュー>` | 1A（主要なビュー）、1B（残り） | WH | 1Aの8ビューは可。制御プレーンでGRANTに基づいて行を絞る |
+| `INFORMATION_SCHEMA.QUERY_HISTORY[_BY_USER｜_BY_WAREHOUSE]()` | 1A | WH | 7日間のクエリ履歴。3関数とも可 |
 | `RESULT_SCAN('query_id'｜LAST_QUERY_ID())` | 1B | WH | 24時間以内の結果を再利用。結果はクエリを実行したユーザーだけが読める |
 | `GET_QUERY_OPERATOR_STATS('query_id')` | 1B | WH | クエリプロファイル（演算子ごとの行数・時間・スピル量） |
 | `SYSTEM$CANCEL_QUERY('query_id')` | 1A | 制御 | 本人のクエリ、またはウェアハウスの `OPERATE` |

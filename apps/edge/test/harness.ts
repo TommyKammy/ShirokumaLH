@@ -328,6 +328,7 @@ export class AccountLink {
 }
 
 export interface HarnessOptions {
+  beginAudit?: AccountApi["beginAudit"];
   audit?: AccountApi["audit"];
   insert?: Pick<PhysicalTables, "insertStep" | "reconcileData">;
   gate?: Partial<GateOptions>;
@@ -417,6 +418,7 @@ export class Harness {
     this.app = createApp(() => ({
       core: new CoreWasm(coreModule),
       account: {
+        ...(options.beginAudit ? { beginAudit: options.beginAudit } : {}),
         ...(options.audit ? { audit: options.audit } : {}),
         openSession: (s, u) => capture(() => this.account.openSession(s, u)),
         devCreateUser: (s, u) =>
@@ -429,7 +431,7 @@ export class Harness {
           if (this.accountFault === "hang") return new Promise(() => {});
           return capture(() => this.account.sessionInfo(s));
         },
-        execute: (s, q, allowed, op) => capture(() => this.account.execute(s, q, allowed, op)),
+        execute: (s, q, allowed, op, actor) => capture(() => this.account.execute(s, q, allowed, op, actor)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
@@ -439,7 +441,7 @@ export class Harness {
         try {
           const probe = options?.probe;
           if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
-          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed));
+          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor));
         } catch (e) {
           return errorResponse(e);
         }

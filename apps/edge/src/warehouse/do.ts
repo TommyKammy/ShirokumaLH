@@ -9,7 +9,7 @@ import { firstPage, readPage, type PageObjects } from "../query/store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type { Capability, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
-import { edgeError } from "../core/wasm";
+import { type StatementActor, edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
@@ -417,6 +417,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       probe?: unknown;
       redirected?: unknown;
       allowed?: unknown;
+      actor?: StatementActor;
     } | null;
     if (typeof body?.warehouse !== "string" || typeof body.session !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
@@ -432,7 +433,11 @@ export class WarehouseGateDO extends DurableObject<Env> {
         return Response.json({ version: await gate.probe(body.session, body.sql, body.probe === "with") });
       }
       const allowed = Array.isArray(body.allowed) ? (body.allowed as Capability[]) : undefined;
-      return await firstPage(objects, gate.warehouse, body.sql, await gate.submit(body.session, body.sql, body.redirected === true, allowed), body.pageRows);
+      if (body.actor !== undefined && (typeof body.actor?.userId !== "string" || typeof body.actor?.role !== "string")) {
+        throw edgeError("AUTHORIZATION_UNAVAILABLE", "Invalid session actor.");
+      }
+      const result = await gate.submit(body.session, body.sql, body.redirected === true, allowed, body.actor);
+      return await firstPage(objects, gate.warehouse, body.sql, result, body.pageRows);
     } catch (e) {
       return errorResponse(e);
     }

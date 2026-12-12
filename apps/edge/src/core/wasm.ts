@@ -1,7 +1,19 @@
 // core.wasm（crates/adapters/cloudflare）の呼び出し。JSONの要求を渡し、JSONの応答を受け取る。
 // インスタンスは1つのアカウントの状態（正本か写し）を持つ。DOはインスタンスを自分で作り、捨てるときは作り直す。
 // wasmが落ちた（trap）インスタンスは状態が壊れているかもしれないので、呼び出し側で捨てる（CoreTrap）。
-import type { CoreError, CoreReply, CoreRequest } from "./types";
+import type { CoreError, CoreReply, CoreRequest, SessionInfo } from "./types";
+
+/** 監査の受付時点の利用者と主ロール。実際に認可するセッションと照合する。 */
+export interface StatementActor {
+  userId: string;
+  role: string;
+}
+
+export function checkActor(info: SessionInfo, actor: StatementActor): void {
+  if (actor.userId !== info.user_id || actor.role !== (info.role ?? "")) {
+    throw edgeError("AUTHORIZATION_UNAVAILABLE", "The session actor changed before execution.");
+  }
+}
 
 interface CoreExports {
   memory: WebAssembly.Memory;

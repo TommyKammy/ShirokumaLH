@@ -3,6 +3,7 @@ import json
 import sqlite3
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -48,9 +49,30 @@ for target, port in [("workers", workers_port), ("native", native_port)]:
         state_path.write_text(json.dumps([token, reply["warehouse_id"]]))
         continue
     token, warehouse = json.loads(state_path.read_text())
-    if mode == "seed":
+    if mode in ("seed", "audit-complete"):
         path, session = database(target)
+        receipt_path = root / f"{target}-audit.json"
         with sqlite3.connect(path) as db:
+            if mode == "audit-complete":
+                # The original writer finally replied after the provisional event was delivered.
+                receipt = json.loads(receipt_path.read_text())
+                assert db.execute("SELECT COUNT(*) FROM audit_inflight WHERE event_id = ?",
+                                  [receipt["event_id"]]).fetchone() == (0,)
+                receipt.update(execution_status="SUCCESS", end_time=int(time.time() * 1000), query_id=str(uuid.uuid4()))
+                db.execute("INSERT INTO audit_outbox(payload) VALUES (?)", [json.dumps(receipt)])
+                continue
+            # Cold start after a dispatch with no terminal record. Backdate only this test receipt.
+            start_ms = int(time.time() * 1000) - 25 * 3600 * 1000
+            event_id = str(uuid.uuid4())
+            receipt = dict(event_id=event_id, query_id=event_id, event_type="QUERY", route="SQL",
+                           operation_id="", user_id="", user_name="ADMIN", role_name="ACCOUNTADMIN",
+                           warehouse_id="", warehouse_name="", query_tag="audit.receipt.1a06",
+                           query_text="SELECT ?", execution_status="UNKNOWN", error_code="",
+                           object_name="", grantee_name="", privilege="", profile="",
+                           start_time=start_ms, end_time=0, bytes_scanned=-1)
+            receipt_path.write_text(json.dumps(receipt))
+            db.execute("INSERT INTO audit_inflight(event_id, started_ms, payload) VALUES (?,?,?)",
+                       [event_id, start_ms, json.dumps(receipt)])
             for case in cases:
                 intent = {**case["intent"], "warehouse": warehouse}
                 assert intent["bytes"] > 0

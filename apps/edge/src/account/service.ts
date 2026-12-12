@@ -9,7 +9,7 @@ import type { CtasReservation } from "../core/types";
 //   （publish。認可と期待する版を確かめ直す）に分ける。作成を待つ間に別の要求が進んでよい。
 // - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
 import type { ExternalId } from "../auth/auth";
-import { CoreFailure, CoreTrap, CoreWasm, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
+import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
 import type {
   ApplyReply,
   Capability,
@@ -408,7 +408,8 @@ export class AccountService {
     if ("error" in r) throw new CoreFailure(r.error);
   }
 
-  queryTargets(session: string) {
+  queryTargets(session: string, actor?: StatementActor) {
+    if (actor) checkActor(this.sessionInfo(session), actor);
     return this.state().call({op: "query_targets", session});
   }
 
@@ -484,29 +485,34 @@ export class AccountService {
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
-  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<ExecuteResult> {
+  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor): Promise<ExecuteResult> {
+    // 操作 ID の順番待ちをする経路では、順番が回ってきた時点でも照合する。
+    const run = () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
+      return this.executeStatement(session, sql, allowed, operationId);
+    };
     const classification = this.state().call({ op: "classify", sql });
     if (classification.reconcile_operation !== undefined) {
       // Serialize with the original writer, including its network round trip.
-      return this.withOperation(classification.reconcile_operation, () => this.executeStatement(session, sql, allowed, operationId));
+      return this.withOperation(classification.reconcile_operation, run);
     }
     if (classification.alter_columns) {
-      return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined);
+      return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined,actor);
     }
     // 操作の確定結果を返すだけの再送は、選択中のウェアハウスの履歴に加えない。
     const audit: { executedOn?: string } = {};
     const recordWarehouse = (id: string) => { audit.executedOn = id; };
     if (classification.ctas) {
-      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse);
+      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
       return { ...this.rows(session, result.rows), operation: result.operation, ...audit };
     }
-    if (operationId === undefined) return this.executeStatement(session, sql, allowed);
-    if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
+    if (operationId === undefined) return run();
+    if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed, undefined, actor);
     if (classification.insert_values || classification.insert_select || classification.simple_delete || classification.simple_update || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
@@ -515,7 +521,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", "The write committed but its affected row count is unavailable.");
       return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit };
     }
-    return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
+    return this.withOperation(operationId, run);
   }
 
   private writeExecution(session: string, queryId: string = crypto.randomUUID()): InsertExecution {
@@ -537,7 +543,7 @@ export class AccountService {
   }
 
   /** Internal admission only. Call under the operation slot shared with reconciliation. */
-  private async reserveCtas(session: string, sql: string, operation: string, execution = this.writeExecution(session)) {
+  private async reserveCtas(session: string, sql: string, operation: string, execution = this.writeExecution(session), actor?: StatementActor) {
     const entry = {type:"admit_ctas" as const, session, operation, sql, seed:random128(), now:this.clock()};
     const result = this.apply({...entry, input:null});
     if ("error" in result) throw new CoreFailure(result.error);
@@ -552,6 +558,7 @@ export class AccountService {
       input.previous = previous;
       input.target_version = target.version;
     }
+    if (actor) checkActor(this.sessionInfo(session), actor);
     const reserved = this.apply({ ...entry, input });
     if ("error" in reserved) throw new CoreFailure(reserved.error);
     return reserved;
@@ -569,11 +576,13 @@ export class AccountService {
     checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
     allowed?: Capability[],
     recordWarehouse?: (id: string) => void,
+    actor?: StatementActor,
   ) {
     return this.withOperation(operation, async () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
       this.checkScope(session, sql, allowed);
       const execution = this.writeExecution(session);
-      const state = await this.reserveCtas(session, sql, operation, execution);
+      const state = await this.reserveCtas(session, sql, operation, execution, actor);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
       recordWarehouse?.(state.warehouse);
@@ -674,8 +683,9 @@ export class AccountService {
 
   }
 
-  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void): Promise<ExecuteResult> {
+  async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void, actor?: StatementActor): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
       this.checkScope(session, sql, allowed);
       if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
       let reply = this.apply({ type: "prepare_create", session, sql, operation, seed: random128(), now: this.clock() });
@@ -711,9 +721,11 @@ export class AccountService {
     work: (step: InsertLease | InsertState) => Promise<T>,
     admitted?: () => void,
     allowed?: Capability[],
+    actor?: StatementActor,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
       const admit = (pin: InsertPin | null) => {
+        if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
         return this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
       };
@@ -740,6 +752,7 @@ export class AccountService {
     allowed?: Capability[],
     queryId = crypto.randomUUID(),
     recordWarehouse?: (id: string) => void,
+    actor?: StatementActor,
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -837,6 +850,7 @@ export class AccountService {
       },
       () => checkpoint?.("admitted"),
       allowed,
+      actor,
     );
   }
 
@@ -983,8 +997,9 @@ export class AccountService {
 
   // 列の変更: Icebergにコミットしてから公開する（仕様書 §4.3の13）。コミットできなければ公開しない。
   // 公開できなかった場合も、エンジンは公開済みのschema IDで読むので、コミットした変更は見えない。
-  async durableColumns(session:string, sql:string, operation:string, checkpoint?:(stage:string)=>void, allowed?:Capability[], client=true):Promise<ExecuteResult> {
+  async durableColumns(session:string, sql:string, operation:string, checkpoint?:(stage:string)=>void, allowed?:Capability[], client=true, actor?: StatementActor):Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
       this.checkScope(session, sql, allowed);
       const reply = this.apply({type:"execute_columns",session,sql,operation,seed:random128(),now:this.clock(),client_operation:client});
       if ("error" in reply) throw new CoreFailure(reply.error);

@@ -3,6 +3,22 @@ import assert from "node:assert/strict";
 // Public SQL only. Read the same history again after both edges restart.
 export async function checkAudit({ phase, target, sql, post, token }) {
   const usage = "SHIROKUMA.ACCOUNT_USAGE.";
+  const receipt = " FROM " + usage + "QUERY_HISTORY WHERE QUERY_TAG='audit.receipt.1a06'";
+  const state = await sql("SELECT EXECUTION_STATUS, ERROR_CODE, END_TIME IS NULL" + receipt);
+  assert.deepEqual(state, phase === "stop" ? [["UNKNOWN", "AUDIT_RESULT_PENDING", true]] : [["SUCCESS", null, false]]);
+  const [[eventId, queryId]] = await sql("SELECT EVENT_ID, QUERY_ID" + receipt);
+  assert.ok(eventId);
+  if (phase === "stop") {
+    assert.equal(queryId, null);
+    // 未確定の終了時刻は NULL。25時間前の受付が新しい結果を押しのけない。
+    const [[recent]] = await sql("SELECT EVENT_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY(RESULT_LIMIT => 1))");
+    assert.notEqual(recent, eventId);
+  }
+  if (phase === "resume") {
+    assert.ok(queryId && queryId !== eventId);
+    assert.deepEqual(await sql("SELECT EVENT_ID" + receipt + " AND EXECUTION_STATUS='UNKNOWN'"), []);
+  }
+  console.log("OK: " + target + " recovered audit receipt " + phase + " " + state[0][0]);
   const adminTag = "audit.admin.1a06";
   const readerTag = "audit.reader.1a06";
   const history = "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY(RESULT_LIMIT => 100))";
@@ -47,14 +63,20 @@ export async function checkAudit({ phase, target, sql, post, token }) {
       await assert.rejects(limited("SELECT * FROM " + usage + view), /OBJECT_NOT_FOUND/);
     }
     assert.deepEqual(await limited(own), [["AUDIT_READER"]]);
+    const byUser = "SELECT DISTINCT USER_NAME FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'ADMIN'))";
+    const byWarehouse = "SELECT DISTINCT WAREHOUSE_NAME FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_WAREHOUSE(WAREHOUSE_NAME => 'INSERT_CONTRACT'))";
+    assert.deepEqual(await limited(byUser), []);
+    assert.deepEqual(await limited(byWarehouse), [["INSERT_CONTRACT"]]);
     assert.deepEqual(await limited(visible), []);
     await sql("GRANT MONITOR ON WAREHOUSE INSERT_CONTRACT TO ROLE AUDIT_ROLE");
     assert.deepEqual(await limited(visible), [["ADMIN"]]);
+    assert.deepEqual(await limited(byUser), [["ADMIN"]]);
     // 同じウェアハウスを選択していた管理者の制御文まで見えない。
     assert.deepEqual(await limited("SELECT GRANTEE_NAME FROM " + history + " WHERE EVENT_TYPE='GRANT_ROLE'"), []);
     await assert.rejects(limited("SELECT * FROM " + usage + "QUERY_HISTORY"), /OBJECT_NOT_FOUND/);
     await sql("REVOKE MONITOR ON WAREHOUSE INSERT_CONTRACT FROM ROLE AUDIT_ROLE");
     assert.deepEqual(await limited(visible), []);
+    assert.deepEqual(await limited(byUser), []);
     await sql("REVOKE ROLE AUDIT_ROLE FROM USER AUDIT_READER");
   }
 
