@@ -1,11 +1,10 @@
 import { serve } from "@hono/node-server";
 import { createNodeEdge } from "../../src/node/runtime";
-import { drive, rowIdentityFixture, type Probe } from "./driver";
+import { drive, legacyFixture, type Probe } from "./driver";
 
 const env = process.env;
 const port = Number(new URL(env.PUBLIC_URL!).port);
 const edge = createNodeEdge({
-  rowIdentityOnCreate: rowIdentityFixture,
   dataDir: env.SHIROKUMA_EDGE_DATA!,
   coreWasmPath: "wasm/core.wasm",
   authMigrationPath: "migrations/0001_better_auth.sql",
@@ -19,6 +18,9 @@ const edge = createNodeEdge({
   accountName: "SHIROKUMA",
   adminUser: "ADMIN",
 });
+const physical = edge.account["physical"];
+const create = physical.create.bind(physical);
+physical.create = (warehouse, table) => create(warehouse, legacyFixture(table));
 const server = serve({
   hostname: "127.0.0.1",
   port,

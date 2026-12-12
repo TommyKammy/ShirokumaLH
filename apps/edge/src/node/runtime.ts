@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
-import type { Limits, PendingTable } from "../core/types";
+import type { Limits } from "../core/types";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
@@ -27,8 +27,6 @@ import { EngineProcesses, engineEnvFrom } from "./processes";
 import { capture, errorResponse, gateResponse } from "../wire";
 
 export interface NodeEdgeConfig {
-  /** Opt-in physical format for newly created tables. */
-  rowIdentityOnCreate?: (table: PendingTable) => boolean;
   /** 記録と認証のSQLiteのファイルを置くディレクトリ（`:memory:` ならメモリ）。 */
   dataDir: string;
   /** core.wasm のパス。 */
@@ -153,7 +151,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       insertStep: (warehouse, request, execution) => gate(warehouse).useInsert(request, execution, (size, input) => engineFor(warehouse).engine(size).insertStep(input)),
       reconcileData: (warehouse, intent) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).reconcileData(intent)),
       findCreated: (warehouse, pending) => gate(warehouse).use(size => engineFor(warehouse).engine(size).findCreated(pending)),
-      create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(config.rowIdentityOnCreate?.(pending) ? { ...pending, row_identity: true } : pending)),
+      create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(pending)),
       alterColumns: (warehouse, pending) =>
         gate(warehouse).use((size) => engineFor(warehouse).engine(size).alterColumns(pending)),
     },

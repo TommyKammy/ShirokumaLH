@@ -162,6 +162,9 @@ pub struct Binding {
     pub frozen: Option<PinnedVersion>,
     #[serde(default)]
     pub timestamp_zones: Vec<(u32, String)>,
+    /// Declared character limits keyed by Iceberg field ID. Iceberg stores only string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_limits: Vec<(u32, u32)>,
     /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子は正規化済みの値で比べる（制御プレーンが文の識別子を正規化して書き換える。crates/sql の bind）。
     pub name: String,
     pub namespace: String,
@@ -185,6 +188,7 @@ impl Binding {
         Binding {
             frozen: None,
             timestamp_zones: vec![],
+            string_limits: vec![],
             name: name.into(),
             namespace: namespace.into(),
             table: table.into(),
@@ -534,6 +538,7 @@ impl Engine {
             if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {
                 target = Some(WriteTarget {
                     timestamp_zones: b.timestamp_zones.clone(),
+                    string_limits: b.string_limits.clone(),
                     name: b.name.clone(),
                     namespace: b.namespace.clone(),
                     table: b.table.clone(),
@@ -562,7 +567,6 @@ impl Engine {
             target.as_ref(),
             report.versions,
             evidence,
-            lease.is_some(),
         )
         .await?;
         if let Prepared::Done(result) = &mut prepared {
@@ -755,6 +759,7 @@ impl Engine {
                 let ident = t.table().identifier();
                 WriteTarget {
                     timestamp_zones: vec![],
+                    string_limits: vec![],
                     name: n.clone(),
                     namespace: ident.namespace().as_ref().join("."),
                     table: ident.name().to_string(),
@@ -779,7 +784,6 @@ impl Engine {
             target.as_ref(),
             versions,
             evidence,
-            false,
         )
         .await?
         {
@@ -1924,12 +1928,40 @@ pub fn commit_outcome(resp: &CommitResponse) -> CommitOutcome {
 
 /// 書き込みの対象（束縛の生の表とポリシー）。
 pub struct WriteTarget {
+    pub string_limits: Vec<(u32, u32)>,
     pub timestamp_zones: Vec<(u32, String)>,
     pub name: String,
     pub namespace: String,
     pub table: String,
     pub pinned: PinnedTable,
     pub policies: ResolvedPolicies,
+}
+
+impl WriteTarget {
+    /// Resolve against the pinned logical schema, including columns added after the hidden row ID.
+    fn bounded_strings(&self) -> Result<Vec<(usize, u32)>> {
+        if self.string_limits.is_empty() {
+            return Ok(vec![]);
+        }
+        let fields = self.pinned.iceberg_schema().as_struct().fields();
+        let positions: HashMap<_, _> = fields
+            .iter()
+            .enumerate()
+            .map(|(pos, f)| (f.id as u32, pos))
+            .collect();
+        self.string_limits
+            .iter()
+            .map(|&(id, limit)| {
+                let pos = positions.get(&id).ok_or_else(|| {
+                    EngineError::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The string length constraint no longer matches the target schema.",
+                    )
+                })?;
+                Ok((*pos, limit))
+            })
+            .collect()
+    }
 }
 
 /// 解決済みの表・ビューと、実行者の文脈。
@@ -2299,7 +2331,6 @@ async fn run_statement(
     target: Option<&WriteTarget>,
     versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
-    leased: bool,
 ) -> Result<Prepared> {
     let is_write = target_name.is_some();
     if is_write && evidence.is_none() {
@@ -2335,7 +2366,6 @@ async fn run_statement(
                     evidence,
                     &resolved.security,
                     versions,
-                    leased,
                 )
                 .await
                 .map(Prepared::Write)
@@ -2351,7 +2381,6 @@ async fn run_statement(
                     alias.as_ref(),
                     &[],
                     d.selection.as_ref(),
-                    leased,
                     evidence,
                     versions,
                 )
@@ -2372,7 +2401,6 @@ async fn run_statement(
                     alias.as_ref(),
                     &u.assignments,
                     u.selection.as_ref(),
-                    leased,
                     evidence,
                     versions,
                 )
@@ -2537,13 +2565,9 @@ async fn prepare_rewrite(
     alias: Option<&TableAlias>,
     assignments: &[Assignment],
     selection: Option<&datafusion::sql::sqlparser::ast::Expr>,
-    leased: bool,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
 ) -> Result<PreparedWrite> {
-    if !leased {
-        crate::row_identity::require_legacy_write(target.pinned.table().metadata())?;
-    }
     check_current(target)?;
     let table = target.pinned.table();
     let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
@@ -2662,6 +2686,16 @@ async fn prepare_rewrite(
         .map(|p| Arc::new(base.field(*p).clone()))
         .collect();
     let hits = dml::collect_hits(&ctx, &query, &targets).await?;
+    // Check all converted assignments before rewriting even the first data file.
+    if is_update {
+        for (pos, limit) in target.bounded_strings()? {
+            if let Some(k) = assign.iter().position(|&p| p == pos) {
+                for values in &hits.values {
+                    dml::check_string_length(base.field(pos).name(), &values[k], limit)?;
+                }
+            }
+        }
+    }
     let label = if is_update {
         "number of rows updated"
     } else {
@@ -2757,7 +2791,6 @@ async fn prepare_insert(
     evidence: Evidence,
     security: &SecurityContext,
     pinned: Vec<(String, PinnedVersion)>,
-    leased: bool,
 ) -> Result<PreparedWrite> {
     if insert.overwrite && target.policies.row_access.is_some() {
         // 見えない行まで消すので拒否する（仕様書 §8.4）。
@@ -2771,18 +2804,6 @@ async fn prepare_insert(
         .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
     let metadata = target.pinned.table().metadata();
     let identity = crate::row_identity::field_id(metadata)?;
-    if identity.is_some()
-        && (insert.overwrite
-            || !leased
-                && !matches!(
-                    source.body.as_ref(),
-                    datafusion::sql::sqlparser::ast::SetExpr::Values(_)
-                ))
-    {
-        return Err(EngineError::unsupported(
-            "Row identity requires VALUES or a leased INSERT SELECT.",
-        ));
-    }
     let df = ctx.sql(&source.to_string()).await?;
     let pinned_schema = target.pinned.iceberg_schema();
     // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
@@ -2837,6 +2858,7 @@ async fn prepare_insert(
             .collect()
     };
     let mut rows: i64 = 0;
+    let limits = target.bounded_strings()?;
     let mut aligned = Vec::with_capacity(batches.len());
     for b in batches {
         if b.num_columns() != expected {
@@ -2864,6 +2886,9 @@ async fn prepare_insert(
         }
         rows += b.num_rows() as i64;
         dml::check_required_fields(&arrow_target, &cols)?;
+        for &(pos, limit) in &limits {
+            dml::check_string_length(arrow_target.field(pos).name(), &cols[pos], limit)?;
+        }
         aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
     }
     // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。

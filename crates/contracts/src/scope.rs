@@ -47,6 +47,9 @@ pub struct PolicyBindings {
 /// テーブルの束縛。`name` は文の中の名前（`DB.SCHEMA.TABLE`）、`namespace`・`table` はIcebergの物理名。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct TableBinding {
+    /// Logical character limits keyed by Iceberg field ID (not physical position).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_limits: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timestamp_zones: Vec<(u32, String)>,
     pub name: String,

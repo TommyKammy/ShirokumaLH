@@ -534,6 +534,7 @@ impl Binder<'_> {
             })
             .collect();
         Ok(TableBinding {
+            string_limits: Vec::new(),
             timestamp_zones,
             name,
             namespace: physical_namespace(database),
@@ -817,7 +818,29 @@ impl<'b, 'a> Rewriter<'b, 'a> {
         }
         match kind {
             ObjectKind::Table => {
-                let b = self.binder.table_binding(id, canonical, self.depth)?;
+                let mut b = self.binder.table_binding(id, canonical, self.depth)?;
+                if is_target {
+                    let table = catalog
+                        .object(id)
+                        .ok_or_else(|| Error::internal("missing write target"))?;
+                    b.string_limits = table
+                        .detail
+                        .columns()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|column| {
+                            let (name, args) = column.logical_type.split_once('(')?;
+                            if !matches!(
+                                name.trim().to_ascii_uppercase().as_str(),
+                                "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER"
+                            ) {
+                                return None;
+                            }
+                            let length = args.strip_suffix(')')?.trim().parse::<u32>().ok()?;
+                            Some((column.field_id, length))
+                        })
+                        .collect();
+                }
                 self.tables.push(b);
             }
             _ => {

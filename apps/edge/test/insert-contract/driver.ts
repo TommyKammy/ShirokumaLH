@@ -11,6 +11,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   const changes = new Map([
     ["RID_NN_RACE","ALTER COLUMN val SET NOT NULL"],
     ["RID_COL_AGE","ADD COLUMN extra BIGINT"],
+    ["RID_COL_WIDTH","ALTER COLUMN label SET DATA TYPE VARCHAR(5)"],
     ["RID_COL_REQUIRED","ALTER COLUMN val SET NOT NULL"],
     ["RID_COL_REVOKED","DROP COLUMN val"],
     ["RID_COL_REJECT","ADD COLUMN extra BIGINT"], ["RID_COL_CONTEXT","ADD COLUMN extra BIGINT"],
@@ -209,6 +210,8 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
 }
 
 
-export function rowIdentityFixture(table: {display: string}): boolean {
-  return table.display.startsWith("RID_");
+// Simulate pre-1A-05 tables only in this contract harness. All other tables
+// must receive their row identity setting from the production control plane.
+export function legacyFixture<T extends {display: string}>(table: T): T {
+  return ["LEGACY_DEL", "LEGACY_UPD"].includes(table.display) ? {...table, row_identity: false} : table;
 }

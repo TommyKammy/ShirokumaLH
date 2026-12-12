@@ -778,20 +778,141 @@ async fn row_identity_insert_checks_logical_rows_before_writing() {
         .await
         .unwrap();
     assert_eq!(count(&ok), 1);
-    let snapshot = f.snapshot().await;
-    for sql in [
-        "UPDATE DB.S.T SET SALARY=200",
-        "INSERT INTO DB.S.T SELECT * FROM DB.S.T",
-    ] {
-        let err = f
-            .engine
-            .execute(sql, &[f.binding()], Some(evidence()))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::FeatureNotSupported);
-    }
-    assert_eq!(snapshot, f.snapshot().await);
+    // Direct warehouse statements use the same physical assignment and CoW
+    // projection as the lease-backed path, even without a client operation ID.
+    assert_eq!(count(&f.owner("UPDATE DB.S.T SET SALARY=200").await), 1);
+    assert_eq!(
+        count(&f.owner("INSERT INTO DB.S.T SELECT * FROM DB.S.T").await),
+        1
+    );
+    assert_eq!(
+        count(&f.owner("DELETE FROM DB.S.T WHERE SALARY=200").await),
+        2
+    );
+    assert_eq!(
+        count(
+            &f.owner("INSERT OVERWRITE INTO DB.S.T VALUES (1,'JAPAN','b@x',50)")
+                .await
+        ),
+        1
+    );
 }
 
 #[path = "dml/row_ids.rs"]
 mod row_id_contract;
+
+#[tokio::test]
+async fn string_limits_are_checked_after_conversion_before_any_write() {
+    let Some(f) = fixture(&[
+        ("ID", "BIGINT"),
+        ("LABEL", "VARCHAR(2)"),
+        ("TAG", "CHAR(1)"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let mut binding = f.binding();
+    binding.string_limits = vec![(3, 1), (2, 2)];
+    let bindings = &[binding];
+    f.engine.execute(
+        "INSERT INTO DB.S.T (TAG, LABEL, ID) VALUES ('鯨', '雪🐻', 1), ('', NULL, 2), (NULL, 'A', 3)",
+        bindings, Some(evidence()),
+    ).await.unwrap();
+    let snapshot = f.snapshot().await;
+    for sql in [
+        "INSERT INTO DB.S.T VALUES (4, 'ok', 'x'), (5, '雪🐻熊', 'y')",
+        "INSERT INTO DB.S.T (LABEL, ID) VALUES (123, 6)",
+        "INSERT INTO DB.S.T (TAG) SELECT LABEL FROM DB.S.T",
+        "UPDATE DB.S.T SET ID=10, LABEL='abc' WHERE ID=1",
+        "UPDATE DB.S.T SET TAG=LABEL",
+    ] {
+        let error = f
+            .engine
+            .execute(sql, bindings, Some(evidence()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyViolation, "{sql}: {error}");
+        assert_eq!(f.snapshot().await, snapshot, "{sql}");
+    }
+    assert_eq!(
+        pairs(&f.owner("SELECT ID, LABEL FROM DB.S.T").await.batches),
+        [(1, "雪🐻".into()), (2, "NULL".into()), (3, "A".into())]
+    );
+    let mut stale = f.binding();
+    stale.string_limits = vec![(99, 1)];
+    let error = f
+        .engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (7, 'z', 'a')",
+            &[stale],
+            Some(evidence()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::CatalogVersionChanged);
+    assert_eq!(f.snapshot().await, snapshot);
+}
+
+#[tokio::test]
+async fn string_limits_follow_fields_added_after_internal_row_id() {
+    let Some(f) = fixture_with_identity(&[("ID", "BIGINT")], true).await else {
+        return;
+    };
+    let version = f.engine.current_version(&f.ns, &f.table).await.unwrap();
+    let add = f
+        .engine
+        .prepare_add_column(
+            &f.ns,
+            &f.table,
+            &ColumnSpec {
+                name: "LABEL".into(),
+                logical_type: "VARCHAR(2)".into(),
+                nullable: true,
+            },
+            version.schema_id,
+            evidence(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .send_body(&f.ns, &f.table, &add.body, None)
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let mut binding = f.binding();
+    binding.string_limits = vec![(add.added.unwrap().0 as u32, 2)];
+    f.engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (1,'雪熊')",
+            &[binding.clone()],
+            Some(evidence()),
+        )
+        .await
+        .unwrap();
+    let snapshot = f.snapshot().await;
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let scope = StatementScope {
+        bindings: vec![binding],
+        ..Default::default()
+    };
+    let version = f.engine.current_version(&f.ns, &f.table).await.unwrap();
+    for sql in [
+        "INSERT INTO DB.S.T (LABEL) SELECT '長すぎ'",
+        "UPDATE DB.S.T SET LABEL='長すぎ'",
+    ] {
+        let ev = evidence();
+        let prefixes = shirokuma_engine::snapshot::write_prefixes(&table, &ev);
+        let error = f
+            .engine
+            .prepare_with_lease(sql, &scope, Some(ev), Some((&version, &prefixes)))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::PolicyViolation, "{sql}: {error}");
+        assert_eq!(f.snapshot().await, snapshot);
+    }
+}

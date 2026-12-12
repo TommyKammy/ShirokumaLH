@@ -40,8 +40,7 @@ impl CtasIntent {
     }
 
     pub(super) fn reply(&self) -> Json {
-        let mut table = pending_json(&self.pending);
-        table["row_identity"] = json!(true);
+        let table = pending_json(&self.pending);
         json!({"kind":"ctas_reserved", "plan":self.input.plan, "previous":self.input.previous, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
     }
 }

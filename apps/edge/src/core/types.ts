@@ -25,7 +25,9 @@ export interface InsertPin {
 }
 
 export type InsertState = { kind: "insert_state"; mapping_check?: { warehouse: string; plan: string }; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
-export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
+/** The lease adds the original target limits without changing the stored pin. */
+type PreparePin = InsertPin & { string_limits?: [number, number][] };
+export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: PreparePin };
 export type InsertTarget = { kind: "inspect_insert"; request?: string; warehouse: string; namespace: string; table: string };
 
 export type InsertAction =
@@ -59,7 +61,7 @@ export type InsertEngineRequest =
   | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}
   | {stage:"plan_ctas"; request:string}
   | { stage: "inspect"; request?: string; operation: string; namespace: string; table: string }
-  | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
+  | { stage: "prepare"; operation: string; request: string; pin: PreparePin }
   | ({ stage: "send" } & DataIntent);
 
 export type Entry =

@@ -20,14 +20,26 @@ pub struct InsertInput {
     pub plan: String,
 }
 
+// Keep persisted requests and opaque plans byte-compatible with pre-1A-05
+// entries. Lengths can only widen without a schema ID change, so always
+// enforce the original (possibly stricter) target limits at preparation.
+fn take_limits(request: &mut Json) -> Option<Json> {
+    request
+        .get_mut("bindings")?
+        .get_mut(0)?
+        .as_object_mut()?
+        .remove("string_limits")
+}
+
 impl AdmittedInsert {
     fn matches_binding(&self, current: &Json) -> bool {
+        let mut current = current.clone();
+        take_limits(&mut current);
         if self.pin.as_ref().is_some_and(|p| p.input.is_some()) {
             current["bindings"][0]["schema_id"] == self.request["bindings"][0]["schema_id"]
-                && ctas::access_binding(current.clone())
-                    == ctas::access_binding(self.request.clone())
+                && ctas::access_binding(current) == ctas::access_binding(self.request.clone())
         } else {
-            current == &self.request
+            current == self.request
         }
     }
 }
@@ -37,6 +49,7 @@ pub(super) struct AdmittedInsert {
     pub secondary_roles: shirokuma_core::session::SecondaryRoles,
     pub sql: String,
     pub request: Json,
+    string_limits: Option<Json>,
     pub warehouse: String,
     pub pin: Option<InsertPin>,
 }
@@ -122,7 +135,8 @@ impl Account {
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
-        let req = &bound["request"];
+        let mut req = bound["request"].clone();
+        let string_limits = take_limits(&mut req);
         let warehouse = self.usable_warehouse(session)?;
         let serialized = req.to_string();
         let missing_status = if analysis.is_truncate() && bound["kind"] == "done" {
@@ -217,7 +231,8 @@ impl Account {
                 sql: sql.into(),
                 warehouse,
                 pin: pin.cloned(),
-                request: req.clone(),
+                request: req,
+                string_limits,
             },
         );
         self.ledger = ledger;
@@ -271,9 +286,13 @@ impl Account {
         let epoch = ledger.take_over(id, now)?;
         ledger.register_lease(id, epoch, pin.prefixes.clone(), now.plus_seconds(3600), now)?;
         self.ledger = ledger;
+        let mut prepare_pin = json!(pin);
+        if let Some(limits) = &saved.string_limits {
+            prepare_pin["string_limits"] = limits.clone();
+        }
         Ok(Applied {
             changed: true,
-            reply: json!({"kind":"prepare_insert","epoch":epoch,"pin":pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
+            reply: json!({"kind":"prepare_insert","epoch":epoch,"pin":prepare_pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
         })
     }
 }
