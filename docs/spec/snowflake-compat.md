@@ -4,7 +4,7 @@
 |---|---|
 | 状態 | 確定（段階0 計画02、2026-11-29）。以後の変更は下の「更新の規則」に従い、コアの型・判定・テストと同じPRで直す |
 | 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §3（コア）、§8（エンジン内のポリシー強制）、§9（Snowflake互換の範囲） |
-| UIモックアップ | [docs/ui/mockups](../ui/mockups/README.md)（2026-11-28採用。13画面。ワークベンチの実装は段階1A） |
+| UIモックアップ | [docs/ui/mockups](../ui/mockups/README.md)（2026-11-28に13画面を採用、2026-12-13に操作の確認を追加。ワークベンチの実装は段階1A） |
 | 更新の規則 | 新しい管理機能は、実装より先にこの文書のコマンド一覧に追加する。Snowflakeと違う振る舞いは「Snowflakeとの差異」に必ず書く |
 
 この文書は、ShirokumaLHが取り入れるSnowflakeの概念（オブジェクト、権限、セッション、パラメータ、SQLコマンド）の正本である。コア（`crates/core`）の型と判定、`crates/sql` のパースと振り分け、契約テストは、この文書に従う。
@@ -865,6 +865,12 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 `INFORMATION_SCHEMA` への問い合わせはウェアハウスを起こす（Snowflakeと同じ）。ワークベンチの閲覧は `SHOW`／`DESCRIBE` を使う（§1の6）。
 
 `POST /v1/sql` でウェアハウスのSELECTを実行すると、応答の `x-shirokuma-query-id` に実行ごとのUUID、本文にArrow IPCストリームを返す。
+
+ワークベンチでは、認証済みの次の入口を使う。管理操作は SQL を確認してから通常の SQL 入口へ送る。
+
+- `GET /v1/session` は現在のセッション、利用できるロールと有効なロール、セカンダリロール、管理メニューを表示するための権限を返す。オブジェクトの作成には主ロールから継承する権限を使う。画面での表示にかかわらず、文ごとに認可する。
+- `POST /v1/sql/classify` は `sql` を受け取り、実行せずに操作 ID の要否（`operation_id_required`）を返す。書き込みは送信前にブラウザに UUIDv7 を保存する。結果ページを保存したときは初回応答の `x-shirokuma-first-page` で再取得用の先頭ページを知らせる。ページを保存しない場合は初回に受信した結果から CSV を作る。
+- `DESCRIBE TABLE` は列のポリシーに加えて行アクセスの情報を返し、応答の `x-shirokuma-object-id` でその時点の対象の ID を知らせる。`POST /v1/uploads` はこの `object_id`、完全修飾名の3要素（`table`）、`columns`、`rows`、`operation_id` を受け取る。ブラウザでファイルを読み、1回に1,000行・JSON本文256 KiBまでを1つの一括書き込みとして扱う。上限を超えても自動分割しない。表示後に同名の別テーブルになった場合は拒否する。通常の INSERT と同じ認可・行検査・操作台帳を通し、取り込みの監査に本人、表 ID、操作 ID、結果を残す。
 
 実行中の文は、認証済みの `GET /v1/queries/active` で本人またはウェアハウスの `OPERATE` を持つ利用者が照会できる。返す項目は `query_id`・`warehouse_id`・実行開始時の `query_tag`。そのIDを `SELECT SYSTEM$CANCEL_QUERY('…')` に渡す。実行開始後のカタログコミットは完了まで待つ（§6.3）。7日間の履歴は1A-06で扱う。
 

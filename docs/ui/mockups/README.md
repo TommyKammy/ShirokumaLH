@@ -1,13 +1,14 @@
 # UIモックアップ
 
-2026-11-28に採用したワークベンチのUIモックアップ。ワークベンチ（`apps/web`）は、[段階1](../../plans/stage-1.md)の計画1A-07と1B-09で、この画面のとおりに実装する。
+2026-11-28に採用したワークベンチのUIモックアップに、2026-12-13に「操作の確認」を追加して採用した。ワークベンチ（`apps/web`）は、[段階1](../../plans/stage-1.md)の計画1A-07と1B-09で、この画面のとおりに実装する。
 
-ブラウザで [index.html](index.html) を開くと、13画面と、ユーザー画面の別の状態（外部IDの直接入力）の一覧が表示される。13画面すべて採用済み（最初の7画面と、レビューを受けて追加した6画面。どちらも2026-11-28に採用）。各画面は単独で開けるHTMLで、ビルドは要らない（フォントだけGoogle Fontsから読み込む）。サイドバーのメニューから画面同士を行き来できる。
+ブラウザで [index.html](index.html) を開くと、14画面と、ユーザー画面の別の状態（外部IDの直接入力）の一覧が表示される。各画面は単独で開けるHTMLで、ビルドは要らない（フォントだけGoogle Fontsから読み込む）。サイドバーのメニューから画面同士を行き来できる。
 
 | ファイル | 画面 | 対象 |
 |---|---|---|
 | [worksheet.html](worksheet.html) | ワークシート | 利用者 |
 | [query-history.html](query-history.html) | クエリ履歴 | 利用者 |
+| [operations.html](operations.html) | 操作の確認と再照合 | 本人・監視者・管理者 |
 | [table-detail.html](table-detail.html) | テーブル詳細 | 利用者 |
 | [warehouses.html](warehouses.html) | ウェアハウス | 管理者 |
 | [roles-and-users.html](roles-and-users.html) | ロールとユーザー | 管理者 |
@@ -38,6 +39,13 @@
 
 | 画面 | 操作 | 発行するSQL | 必要な権限 | 段階 | WH |
 |---|---|---|---|---|---|
+| 共通 | セッションの確認とメニューの絞り込み | `GET /v1/session`（認証済みセッションの状態） | 本人 | 1A | 起こさない |
+| ワークシート | 文の事前判定 | `POST /v1/sql/classify`（操作 ID の要否だけを判定） | 本人 | 1A | 起こさない |
+| ワークシート | 実行計画 | `EXPLAIN` | 対象の照会権限 | 1A | 起こす |
+| 操作の確認 | 未決着の一覧・個別照会 | `SHOW OPERATIONS`／`SHOW OPERATIONS ID = '…'` | 本人、他人の操作には MONITOR EXECUTION | 1A | 起こさない |
+| 操作の確認 | 保護中のバイト数・最古の経過秒数 | `SHOW LIMITS` | ACCOUNTADMIN | 1A | 起こさない |
+| 操作の確認 | 台帳と物理状態の再照合 | `ALTER OPERATION '…' RECONCILE`（確認後のみ） | ACCOUNTADMIN | 1A | 物理照合では起こす |
+| 操作の確認 | 送信の再開 | 同じ文または取り込みと同じ操作 ID | 元の操作と同じ | 1A | 文による |
 | ワークシート | コンテキストの切り替え | `USE ROLE`／`USE SECONDARY ROLES`／`USE WAREHOUSE`／`USE DATABASE`／`USE SCHEMA` | ロールの付与、各 `USAGE` | 0〜1A | 起こさない |
 | ワークシート | オブジェクトブラウザ | `SHOW DATABASES`／`SHOW SCHEMAS`／`SHOW TABLES`／`SHOW VIEWS` | 見える権限のあるものだけ | 0 | 起こさない |
 | ワークシート | 実行 | 利用者が書いたSQL | 文による | 0〜 | 文による |
@@ -50,8 +58,8 @@
 | テーブル詳細 | CLONE・DROP・DDLの表示 | `CREATE TABLE ... CLONE`／`DROP TABLE`／`GET_DDL` | 仕様書 §9.6 | 1A〜1B | `GET_DDL` は起こす |
 | ウェアハウス | 一覧と状態 | `SHOW WAREHOUSES` | いずれかの権限 | 0 | 起こさない |
 | ウェアハウス | 作成 | `CREATE WAREHOUSE` | `CREATE WAREHOUSE` | 0 | 起こさない（`INITIALLY_SUSPENDED` でなければ作成後に起動する） |
-| ウェアハウス | 実行中のクエリ | 実行中のクエリを返す文（仕様書に追加が必要） | `MONITOR` | 1A | 起こさない予定 |
-| ウェアハウス | 設定の変更・停止・中断 | `ALTER WAREHOUSE ... SET`／`SUSPEND`／`ABORT ALL QUERIES` | `MODIFY`／`OPERATE` | 1A | 起こさない |
+| ウェアハウス | 実行中のクエリ | `GET /v1/queries/active`（仕様書 §9.12） | 本人または `OPERATE` | 1A | 起こさない |
+| ウェアハウス | 設定の変更・停止・中断 | `ALTER WAREHOUSE ... SET`／`SUSPEND`／`RESUME`／`ABORT ALL QUERIES` | `MODIFY`／`OPERATE` | 1A | 起こさない |
 | ロールとユーザー | 階層・権限・将来の付与 | `SHOW ROLES`／`SHOW GRANTS TO ROLE`／`SHOW FUTURE GRANTS IN SCHEMA` | 仕様書 §9.2〜9.3 | 0〜1A | 起こさない |
 | ロールとユーザー | 付与・取り消し | `GRANT`／`REVOKE` | 仕様書 §4.3 | 0 | 起こさない |
 | ロールとユーザー | ロールの作成 | `CREATE ROLE` | `CREATE ROLE` | 0 | 起こさない |
@@ -73,10 +81,14 @@
 | ユーザー | 登録待ちの一覧 | `SHOW REGISTRATIONS` | `CREATE USER` | 1A | 起こさない |
 | ユーザー | 登録待ちからユーザーを作成 | `CREATE USER ... FROM REGISTRATION 'reg_id'`（サーバーが保持する組を使う） | `CREATE USER` | 1A | 起こさない |
 | ユーザー | 無効にする・有効にする | `ALTER USER ... SET DISABLED = TRUE｜FALSE`（最後の管理者は拒否） | `OWNERSHIP` | 1A | 起こさない |
-| ファイルの取り込み | 取り込む | なし（エッジ経由のバルク書き込み。`INSERT` と同じ認可・書き込み後の検査。監査ログには実行主体・対象のID・操作ID・結果を残す。仕様書 §8.4・§9.8） | テーブルの `INSERT` | 1A | 起こす |
+| ファイルの取り込み | 取り込む | `POST /v1/uploads`（エッジ経由のバルク書き込み。`INSERT` と同じ認可・書き込み後の検査。監査ログには実行主体・対象のID・操作ID・結果を残す。仕様書 §8.4・§9.8） | テーブルの `INSERT` | 1A | 起こす |
 | エラーの表示 | 書き込みの状態の確認 | `SHOW OPERATIONS ID = '...'` | 本人の操作 | 1A | 起こさない |
 
-「仕様書に追加が必要」の2つの操作は、画面で使う列を返す制御プレーンの文がまだ仕様書にない。段階1Aの計画1A-07の前に仕様書へ加える。
+## 操作の確認（2026-12-13 採用）
+
+- 本人は再読み込み・再ログイン後も同じ ID で状態を確認する。ブラウザに残すのは本人にひも付けた操作 ID で、SQL やファイルの内容は保存しない。応答が途切れても、新しい ID で自動再送しない。再開時に元の要求が手元にない場合は、本人が再入力し、同じ ID でサーバーが一致を確認する。
+- 管理者だけに `SHOW LIMITS` の2つの値と再照合の操作を表示する。対象がないときの経過時間は「該当なし」。SQL と選択中のウェアハウスを確認してから実行する。確認画面はキャンセルに初期フォーカスを置き、Esc でも戻れる。
+- 状態は台帳から取得する。履歴の受信遅延や監査の `UNKNOWN` では再照合対象と決めない。
 
 ## レビューを受けて追加した画面
 
@@ -88,7 +100,7 @@
 - 権限のエラー、書き込み後の検査、停止中のウェアハウス、セッション切れ、書き込みの結果不明の表示（[errors.html](errors.html)）
 - クエリ履歴と監査ログの照会前の状態（[query-history-empty.html](query-history-empty.html)、[audit-log-empty.html](audit-log-empty.html)）
 
-仕様書の追加が要る操作（実行中のクエリの一覧、Time Travelの変更一覧）は、まだ仕様書にない。
+Time Travel の変更一覧は1Bで仕様書に追加する。
 
 ## 更新の規則
 

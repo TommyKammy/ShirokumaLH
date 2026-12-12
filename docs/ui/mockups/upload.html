@@ -62,6 +62,7 @@ a{color:#3d48c4}a:hover{color:#2a338f}
       <div class="nav">
         <a href="worksheet.html">ワークシート</a>
         <a href="query-history-empty.html">クエリ履歴</a>
+        <a href="operations.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6M9 14l2 2 5-5"/></svg>操作の確認</a>
         <a class="on" href="table-detail.html">データ</a>
       </div>
     </div>
@@ -111,6 +112,7 @@ a{color:#3d48c4}a:hover{color:#2a338f}
           <div class="field"><label for="fmt">形式</label><select id="fmt" class="inp"><option>CSV</option><option>Parquet</option><option>JSON</option></select></div>
           <div class="field"><label for="hdr">見出し行</label><select id="hdr" class="inp"><option>1行目</option><option>なし</option></select></div>
         </div>
+        <div class="hint">一度に1,000行、送信データは256 KiBまで。選択時のテーブルIDで照合します。</div>
         <div class="note info">テーブルへの <span class="mono">INSERT</span> と同じ認可・書き込み後の検査・監査を通ります。行アクセスポリシーを満たさない行が1行でもあれば、何も取り込まずにエラーになります。</div>
         <button class="btn pri" type="button" style="align-self:flex-start">ANALYTICS.SALES.CUSTOMERS に取り込む</button>
         <p class="hint" style="margin:0">取り込みにはウェアハウス ETL_WH を使います（停止中なら起動します）。</p>
