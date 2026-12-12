@@ -104,6 +104,28 @@ impl PinnedTable {
         Ok(pinned)
     }
 
+    /// Constraint validation reads every live row without applying masks or row filters.
+    pub(crate) async fn validate_not_null(&self, column: &str) -> Result<()> {
+        use datafusion::physical_plan::execute_stream;
+        use futures::TryStreamExt;
+
+        let ctx = crate::engine::base_session(&crate::context::SecurityContext::default());
+        let projection = vec![self.arrow_schema.index_of(column)?];
+        let plan = self
+            .scan(&ctx.state(), Some(&projection), &[], None)
+            .await?;
+        let mut batches = execute_stream(plan, ctx.task_ctx())?;
+        while let Some(batch) = batches.try_next().await? {
+            if batch.column(0).null_count() != 0 {
+                return Err(EngineError::new(
+                    shirokuma_core::ErrorCode::PolicyViolation,
+                    "Cannot set NOT NULL on a column containing NULL values.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn version(&self) -> PinnedVersion {
         PinnedVersion {
             table_uuid: self.table.metadata().uuid().to_string(),

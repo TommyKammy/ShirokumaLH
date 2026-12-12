@@ -10,7 +10,7 @@
 //! | `POST /v1/tables` | 空のテーブルを作る（作成の要求に証跡を含める） |
 //! | `GET /v1/tables/{namespace}/{table}` | 現在の版 |
 //! | `POST /v1/tables/{namespace}/{table}/rename-column` | 列の改名（メタデータだけのコミット） |
-//! | `POST /v1/tables/{namespace}/{table}/columns` | 列の構造の変更（追加・削除・改名・型の拡大・`DROP NOT NULL`。メタデータだけのコミット） |
+//! | `POST /v1/tables/{namespace}/{table}/columns` | 列の構造の変更（追加・削除・改名・型の拡大・`SET NOT NULL`・`DROP NOT NULL`。メタデータだけのコミット） |
 //! | `POST /v1/statements` | 文の実行。結果はArrow IPC。固定した版はヘッダー `x-shirokuma-pinned`。`query_id` を付けると中断でき、`timeout_ms` を過ぎたら中断する |
 //! | `POST /v1/statements/{query_id}/cancel` | 文の中断（`ABORT ALL QUERIES`。計画1A-03のステップ2） |
 //! | `POST /v1/sessions` | セッションを作る（計画11。開発用で、利用者の名前だけで作る） |

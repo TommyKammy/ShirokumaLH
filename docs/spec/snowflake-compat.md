@@ -741,7 +741,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t SWAP WITH t2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
 | `ALTER TABLE t ADD｜DROP｜RENAME COLUMN` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 可（`SET NOT NULL` は1A-04まで `FEATURE_NOT_SUPPORTED`） |
+| `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t MODIFY COLUMN c SET｜UNSET MASKING POLICY` | 0 | 制御 | §8.1 | 手書き | 可 |
 | `ALTER TABLE t ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
 | `ALTER TABLE t SET｜UNSET DATA_RETENTION_TIME_IN_DAYS ...` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |

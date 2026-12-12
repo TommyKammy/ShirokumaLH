@@ -118,6 +118,7 @@ pub enum PhysicalColumnChange {
         logical_type: String,
     },
     DropNotNull(String),
+    SetNotNull(String),
 }
 
 /// 公開前の列の変更。呼び出し側がIcebergにコミットしてから公開する（仕様書 §4.3の13）。
@@ -1190,6 +1191,9 @@ impl Control<'_> {
                     ColumnAlteration::DropNotNull(column) => {
                         ColumnChange::DropNotNull(ident(column)?)
                     }
+                    ColumnAlteration::SetNotNull(column) => {
+                        ColumnChange::SetNotNull(ident(column)?)
+                    }
                 };
                 let prepared =
                     self.catalog
@@ -1237,6 +1241,9 @@ impl Control<'_> {
                     },
                     ColumnChange::DropNotNull(c) => {
                         PhysicalColumnChange::DropNotNull(c.as_str().to_string())
+                    }
+                    ColumnChange::SetNotNull(c) => {
+                        PhysicalColumnChange::SetNotNull(c.as_str().to_string())
                     }
                 };
                 Ok(Outcome::AlterColumns(PendingColumns {

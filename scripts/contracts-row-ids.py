@@ -223,6 +223,13 @@ for target in ("Wrangler", "native"):
                 schemas = {s["schema-id"]: {f["name"]: f["id"] for f in s["fields"]} for s in meta["schemas"]}
                 original, current = schemas[0], schemas[meta["current-schema-id"]]
                 assert original["ID"] == current["ID"]
+                if point == "REQUIRED":
+                    assert current["VAL"] == original["VAL"]
+                    assert claims[0]["plan"]["checked_snapshot"] == str(meta["current-snapshot-id"])
+                    schema, = [s for s in meta["schemas"] if s["schema-id"] == meta["current-schema-id"]]
+                    field, = [f for f in schema["fields"] if f["id"] == current["VAL"]]
+                    assert field["required"] is True
+                    assert meta["properties"][key].startswith("set-not-null ")
                 if point == "RENAME":
                     assert original["VAL"] == current["RENAMED"]
                 if point in ("DROP", "REVOKED"):

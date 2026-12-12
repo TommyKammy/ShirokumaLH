@@ -1786,6 +1786,9 @@ fn pending_columns_json(p: &PendingColumns) -> Json {
         PhysicalColumnChange::DropNotNull(column) => {
             json!({ "kind": "drop_not_null", "column": column })
         }
+        PhysicalColumnChange::SetNotNull(column) => {
+            json!({ "kind": "set_not_null", "column": column })
+        }
     };
     json!({
         "operation": uuid_string(p.operation.0),

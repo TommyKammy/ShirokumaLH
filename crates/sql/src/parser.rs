@@ -1283,12 +1283,11 @@ impl<'a> Parser<'a> {
                             change: ColumnAlteration::DropNotNull(column),
                         });
                     }
-                    if self.peek_words(&["SET", "NOT", "NULL"]) {
-                        // 既存の行にNULLがないことの検査にウェアハウスが要るので、1A-04のSQLの入口と合わせて入れる。
-                        return Err(unsupported(
-                            "ALTER TABLE ... ALTER COLUMN ... SET NOT NULL",
-                            "1A (plan 1A-04)",
-                        ));
+                    if self.eat_words(&["SET", "NOT", "NULL"]) {
+                        return Ok(Command::AlterColumns {
+                            table: target,
+                            change: ColumnAlteration::SetNotNull(column),
+                        });
                     }
                     return Err(unsupported(
                         "this form of ALTER TABLE ... ALTER COLUMN",

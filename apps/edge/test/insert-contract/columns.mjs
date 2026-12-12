@@ -3,7 +3,37 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 export async function checkColumns({phase,dir,target,operationId,sql,probe,post}) {
   const file = `${dir}/columns-${target}.json`;
-  const cases = phase === "stop" ? ["CONTEXT","REJECT","ADD","DROP","RENAME","NULL","TYPE","BEFORE","NOPROOF","REVOKED"]
+  if (phase==="stop") {
+    const race="INSERT_CONTRACT_DB.S.RID_NN_RACE";
+    await sql(`CREATE TABLE ${race} (id BIGINT, val BIGINT)`);
+    await sql(`INSERT INTO ${race} VALUES (1,77)`,operationId());
+    const id=operationId();
+    assert.equal(await probe({table:"RID_NN_RACE",operation:id}),"CATALOG_VERSION_CHANGED");
+    assert.equal((await sql(`SHOW OPERATIONS ID = '${id}'`)).rows[0][2],"FAILED");
+    assert.deepEqual(await sql(`SELECT * FROM ${race} ORDER BY id`),[[1,77],[2,null]]);
+    const stmt=`ALTER TABLE ${race} ALTER COLUMN val SET NOT NULL`;
+    const failed=operationId();
+    await sql(`CREATE ROW ACCESS POLICY INSERT_CONTRACT_DB.S.NN_VISIBLE AS (v BIGINT) RETURNS BOOLEAN -> v = 1`);
+    await sql(`ALTER TABLE ${race} ADD ROW ACCESS POLICY INSERT_CONTRACT_DB.S.NN_VISIBLE ON (id)`);
+    assert.deepEqual(await sql(`SELECT val FROM ${race}`),[[77]]);
+    await assert.rejects(sql(stmt,failed),/POLICY_VIOLATION/);
+    await sql(`ALTER TABLE ${race} DROP ROW ACCESS POLICY INSERT_CONTRACT_DB.S.NN_VISIBLE`);
+    await sql(`DELETE FROM ${race} WHERE id = 2`,operationId());
+    await assert.rejects(sql(stmt,failed),/POLICY_VIOLATION/);
+    await sql(stmt,operationId());
+    assert.equal((await sql(`DESCRIBE TABLE ${race}`)).rows[1][3],"N");
+    await sql(`ALTER TABLE ${race} ALTER COLUMN val DROP NOT NULL`,operationId());
+    await sql(`INSERT INTO ${race} VALUES (3,NULL)`,operationId());
+    assert.deepEqual(await sql(`SELECT val FROM ${race} ORDER BY id`),[[77],[null]]);
+    const empty="INSERT_CONTRACT_DB.S.RID_NN_EMPTY";
+    await sql(`CREATE TABLE ${empty} (id BIGINT)`);
+    await sql(`ALTER TABLE ${empty} ALTER COLUMN id SET NOT NULL`);
+    await sql(`INSERT INTO ${empty} VALUES (1)`,operationId());
+    await sql(`ALTER TABLE ${empty} ADD COLUMN extra BIGINT`);
+    await assert.rejects(sql(`ALTER TABLE ${empty} ALTER COLUMN extra SET NOT NULL`),/POLICY_VIOLATION/);
+    console.log(`OK: ${target} SET NOT NULL concurrent insert, hidden NULL, failed replay, empty and added column`);
+  }
+  const cases = phase === "stop" ? ["REQUIRED","CONTEXT","REJECT","ADD","DROP","RENAME","NULL","TYPE","BEFORE","NOPROOF","REVOKED"]
     .map(point => ({point, operation:operationId(),insert:operationId()})) : JSON.parse(readFileSync(file));
   for (const {point, operation,insert} of cases) {
     const table = "RID_COL_" + point;
@@ -67,6 +97,16 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
         await sql("GRANT ROLE COLUMN_OWNER TO USER COLUMN_WRITER");
         assert.deepEqual((await sql(reconcile)).rows,[[operation,"COMMITTED"]]);
       }
+    }
+    if(point==="REQUIRED"){
+      const query=`ALTER TABLE ${path} ALTER COLUMN val SET NOT NULL`;
+      assert.equal((await sql(`DESCRIBE TABLE ${path}`)).rows[1][3],"Y");
+      await assert.rejects(sql(`INSERT INTO ${path} VALUES (2,NULL,5)`,operationId()),/OPERATION_OUTCOME_UNKNOWN/);
+      assert.deepEqual((await sql(reconcile)).rows,[[operation,"COMMITTED"]]);
+      assert.equal((await sql(query,operation)).operation,operation);
+      assert.equal((await sql(`DESCRIBE TABLE ${path}`)).rows[1][3],"N");
+      await assert.rejects(sql(`INSERT INTO ${path} VALUES (2,NULL,5)`,operationId()),/POLICY_VIOLATION/);
+      await assert.rejects(sql(`UPDATE ${path} SET val=NULL`,operationId()),/POLICY_VIOLATION/);
     }
     if(point==="DROP"){
       const query=`ALTER TABLE ${path} DROP COLUMN val`;

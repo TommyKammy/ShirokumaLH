@@ -394,6 +394,7 @@ pub fn rewrite_file(
                         .collect();
                     cols[*pos] = interleave(&sources, &indices)?;
                 }
+                check_required_fields(&b.schema(), &cols)?;
                 let nb = RecordBatch::try_new(b.schema(), cols)?;
                 updated.push(filter_record_batch(&nb, &hit)?);
                 kept.push(nb);
@@ -407,13 +408,19 @@ pub fn rewrite_file(
 /// NOT NULLの列にNULLを書こうとしていないか。
 pub fn check_not_null(batches: &[RecordBatch]) -> Result<()> {
     for b in batches {
-        for (i, f) in b.schema().fields().iter().enumerate() {
-            if !f.is_nullable() && b.column(i).null_count() > 0 {
-                return Err(EngineError::new(
-                    ErrorCode::PolicyViolation,
-                    format!("NULL result in a non-nullable column {}", f.name()),
-                ));
-            }
+        check_required_fields(&b.schema(), b.columns())?;
+    }
+    Ok(())
+}
+
+// Check before Arrow rejects the batch, so the SQL caller gets a constraint error.
+pub(crate) fn check_required_fields(schema: &ArrowSchema, columns: &[ArrayRef]) -> Result<()> {
+    for (f, column) in schema.fields().iter().zip(columns) {
+        if !f.is_nullable() && column.null_count() > 0 {
+            return Err(EngineError::new(
+                ErrorCode::PolicyViolation,
+                format!("NULL result in a non-nullable column {}", f.name()),
+            ));
         }
     }
     Ok(())

@@ -221,11 +221,11 @@ export type ColumnChange =
   | { kind: "drop"; columns: string[] }
   | { kind: "rename"; from: string; to: string }
   | { kind: "set_type"; column: string; logical_type: string }
-  | { kind: "drop_not_null"; column: string };
+  | { kind: "drop_not_null" | "set_not_null"; column: string };
 
 /** 公開前の列の変更（仕様書 §4.3の13）。Icebergにコミットしてから公開する。 */
 export interface PendingColumns {
-  mode?: "prepare" | {commit:string} | {inspect:string};
+  mode?: "prepare" | {commit:string} | {commit_checked:{uuid:string;snapshot:string}} | {inspect:string};
   operation: string;
   table: string;
   namespace: string;
@@ -236,8 +236,9 @@ export interface PendingColumns {
 }
 
 /** 列の変更の結果（エンジンの応答）。 */
-export type ColumnPlan = { table_uuid:string; base_schema_id:number; schema_id:number; added_field_id:number|null };
+export type ColumnPlan = { checked_snapshot?:string; table_uuid:string; base_schema_id:number; schema_id:number; added_field_id:number|null };
 export interface ColumnChangeResult {
+  checked_snapshot?: string;
   table_uuid?: string;
   schema_id: number;
   added_field_id: number | null;
