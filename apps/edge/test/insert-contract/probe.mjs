@@ -41,6 +41,9 @@ for (const [target, port] of [
       assert.equal(response.headers.has("x-shirokuma-internal-mapping-pins"), false);
       const pins = response.headers.get("x-shirokuma-pinned") ?? "";
       assert.doesNotMatch(pins, /policy mapping/);
+      if (response.ok && body.sql.includes("PF_DIRECT d JOIN")) {
+        assert.deepEqual(JSON.parse(pins).map(pin => pin.name), ["INSERT_CONTRACT_DB.S.PF_DIRECT"]);
+      }
       if (/FROM INSERT_CONTRACT_DB\.S\.PF_(READ|BAD)/.test(body.sql)) assert.doesNotMatch(pins, /PF_SOURCE/);
     }
     if (!response.ok) throw new Error(`${target} ${path} HTTP ${response.status}: ${await response.text()}`);

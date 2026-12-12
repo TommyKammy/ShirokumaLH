@@ -117,5 +117,17 @@ export async function checkProfile({ sql, post, token, target }) {
       await verify(reader, false);
     }
   }
+  // Preserve direct table pins beside a protected view. A second hidden scan
+  // prevents reporting the visible table's byte count as a complete total.
+  const direct = schema + ".PF_DIRECT";
+  await sql("CREATE TABLE " + direct + " (id BIGINT)");
+  await sql("INSERT INTO " + direct + " VALUES (1)");
+  assert.deepEqual(await sql("SELECT d.id FROM " + direct + " d JOIN " + view + " v ON d.id=v.id"), [[1]]);
+  await sql("ALTER SESSION SET QUERY_TAG = 'profile.incomplete.1a06'");
+  await sql("SELECT d.id, h.query_id FROM " + direct +
+    " d CROSS JOIN TABLE(INFORMATION_SCHEMA.QUERY_HISTORY(RESULT_LIMIT => 1)) h");
+  await sql("ALTER SESSION UNSET QUERY_TAG");
+  assert.deepEqual(await sql("SELECT BYTES_SCANNED FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
+    "WHERE QUERY_TAG='profile.incomplete.1a06' AND QUERY_TEXT LIKE 'SELECT d.id%'"), [[null]]);
   console.log("OK: " + target + " nested secure view, row and mask policy profile, plan, bytes and error visibility before/after revocation");
 }

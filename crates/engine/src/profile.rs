@@ -170,6 +170,7 @@ impl Capture<'_> {
         let share = remaining / boundaries.len().max(1);
         'boundary: for (index, label, child, depth) in boundaries {
             let Some(owners) = self.owners.get(&label) else {
+                self.truncated = true;
                 continue;
             };
             if owners.is_empty()
@@ -180,6 +181,7 @@ impl Capture<'_> {
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 })
             {
+                self.truncated = true;
                 continue;
             }
             let mut path = required.to_vec();
@@ -288,6 +290,7 @@ mod tests {
         ] {
             let raw = capture(&plan, &owners).unwrap();
             let result: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["truncated"], true);
             assert_eq!(
                 result["nodes"],
                 json!([{"op":"Protected","depth":0,"owners":[]}])

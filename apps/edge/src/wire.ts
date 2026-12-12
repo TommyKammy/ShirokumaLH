@@ -81,10 +81,20 @@ export function gateResponse(r: GateResult): Response {
     case "engine": {
       const headers = new Headers(r.response.headers);
       headers.delete("x-shirokuma-internal-mapping-pins");
-      // 保護された表の名前やビューの参照先を版情報から開示しない。
-      if (r.request.views.length || r.request.bindings.some(binding =>
-        (binding as { policies?: { mapping?: unknown[] } } | null)?.policies?.mapping?.length,
-      )) headers.delete("x-shirokuma-pinned");
+      // エンジンは直接参照した表の版を返す。更新中の旧エンジンから内部の版も届いた場合だけ伏せる。
+      // snapshot_id は64ビットなので、検査後にJSONを再構築しない。
+      const pins = headers.get("x-shirokuma-pinned");
+      if (pins !== null) {
+        const tables = new Set(r.request.bindings.map(b => (b as {name: string}).name));
+        try {
+          const entries: unknown = JSON.parse(pins);
+          if (!Array.isArray(entries) || !entries.every(p => typeof p?.name === "string" && tables.has(p.name))) {
+            headers.delete("x-shirokuma-pinned");
+          }
+        } catch {
+          headers.delete("x-shirokuma-pinned");
+        }
+      }
       if (!r.response.ok && r.request.profile_owners) {
         const owners = [...new Set(Object.values(r.request.profile_owners).flat())];
         // 上限超過は誰にも開示しない。エラーの本文は保存しない。
