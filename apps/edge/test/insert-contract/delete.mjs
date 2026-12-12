@@ -24,6 +24,16 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
   for (const { point, operation, table } of cases) {
     const path = db + "." + table;
     const run = stop => probe({ table, operation, stop });
+    const predicate = point.endsWith("all") ? "" : point.endsWith("zero") ? " WHERE id < 0"
+      : point === "filter" ? ` WHERE id IN (SELECT id FROM ${db}.DEL_FILTER)` : " WHERE id < 30";
+    const query = `DELETE FROM ${path}${predicate}`;
+    let execute = sql;
+    if (phase !== "stop" && ["admin", "revoked"].includes(point)) {
+      const {token} = await post("/v1/sessions", {user:"SELECT_WRITER"});
+      execute = (sql, operation_id) => post("/v1/sql", {sql, operation_id}, {authorization:`Bearer ${token}`});
+      await execute("USE ROLE SELECT_AUTHOR");
+      await execute("USE WAREHOUSE INSERT_CONTRACT");
+    }
     if (phase === "stop") {
       await sql(`CREATE TABLE ${path} (id BIGINT NOT NULL)`);
       await sql(`INSERT INTO ${path} VALUES ${values}`, operationId());
@@ -32,7 +42,7 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
         for (const p of ["SELECT","DELETE"]) await sql(`GRANT ${p} ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
       }
       if (point === "reply") {
-        assert.equal(await run(), "COMMITTED:30");
+        assert.deepEqual(await sql(query, operation), [[30]]);
         await sql(`INSERT INTO ${path} VALUES (7)`, operationId());
       } else if (point.startsWith("admin")) {
         const before = await usage();
@@ -49,7 +59,7 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
       continue;
     }
     if (point === "revoked") {
-      assert.equal(await run("denied"), "DENIED");
+      await assert.rejects(execute(query, operation), /INSUFFICIENT_PRIVILEGES/);
       assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), ids.map(i => [i]));
       await sql(`GRANT DELETE ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
     }
@@ -62,17 +72,15 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
         if (point === "admin_all") {
           assert.equal(await run("no-evidence"), "UNKNOWN");
         } else {
-          const {token} = await post("/v1/sessions", {user:"SELECT_WRITER"});
-          const limited = sql => post("/v1/sql", {sql}, {authorization:`Bearer ${token}`});
-          await limited("USE ROLE SELECT_AUTHOR");
-          await assert.rejects(limited(command), /INSUFFICIENT_PRIVILEGES/);
+          await assert.rejects(execute(command), /INSUFFICIENT_PRIVILEGES/);
+          await assert.rejects(execute(query, operation), /INSUFFICIENT_PRIVILEGES/);
         }
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
         assert.deepEqual(await usage(), before);
       }
-      const [first, retry] = await Promise.all([sql(command), point === "sent" ? run() : undefined]);
+      const [first, retry] = await Promise.all([sql(command), point === "sent" ? execute(query, operation) : undefined]);
       assert.deepEqual(first.rows, [[operation, state]]);
-      if (point === "sent") assert.equal(retry, "COMMITTED:30");
+      if (point === "sent") assert.deepEqual(retry, [[30]]);
       const after = await usage();
       assert.deepEqual((await sql(command)).rows, first.rows);
       assert.deepEqual(await usage(), after);
@@ -92,7 +100,15 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
     const failed = ["claimed","version","policy","policy_zero"].includes(point);
     const count = failed || point === "zero" ? 0 : point.endsWith("all") ? 100 : 30;
     const result = failed ? "FAILED" : `COMMITTED:${count}`;
-    assert.deepEqual(await Promise.all([run(), run()]), [result, result], point);
+    const retries = [execute(query, operation), execute(query, operation.toUpperCase())];
+    if (failed) {
+      const errors = await Promise.allSettled(retries);
+      assert.ok(errors.every(e => e.status === "rejected"), point);
+      assert.equal(errors[0].reason.message, errors[1].reason.message);
+    } else {
+      assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
+      if (point === "reply") await assert.rejects(execute(query + " AND id = 7", operation), /OPERATION_ID_CONFLICT/);
+    }
     if (point.startsWith("policy")) await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.DEL_VISIBLE`);
     const expected = ids.slice(count);
     if (["reply","version"].includes(point)) expected.push(7);
