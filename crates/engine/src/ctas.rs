@@ -46,6 +46,9 @@ impl Engine {
         versions: &'a mut Versions,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if view.metadata.is_some() {
+                return Err(EngineError::unsupported("System views are read-only"));
+            }
             for binding in view.bindings.iter_mut().chain(&mut view.row_access_mapping) {
                 self.freeze_table(binding, versions).await?;
             }

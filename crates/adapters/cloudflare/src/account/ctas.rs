@@ -65,6 +65,16 @@ impl Account {
             };
             request = invoker;
         }
+        if request
+            .views
+            .iter()
+            .any(|v| v.metadata.is_some() || v.bindings.iter().any(|b| b.namespace == "__audit__"))
+        {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "System views cannot be used in CTAS.",
+            ));
+        }
         Ok(json!(request))
     }
 

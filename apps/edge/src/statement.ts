@@ -6,6 +6,7 @@
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
+import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited } from "./audit";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
 import { type CoreWasm, edgeError } from "./core/wasm";
@@ -23,6 +24,8 @@ export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
 
 /** Account DOの入口（RPC）。 */
 export interface AccountApi {
+  /** テスト用の簡易アダプタだけが省略する。 */
+  audit?(events: AuditEvent[]): Promise<Outcome<null>>;
   queryTargets?(session: string): Promise<Outcome<import("./core/types").QueryTargets>>;
   openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
   devCreateUser(
@@ -102,6 +105,16 @@ export function isWarehouseId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
 }
 
+interface StatementOptions {
+  warehouseId?: string | null;
+  allowed?: Capability[];
+  operationId?: string;
+  pageRows?: number;
+  route?: AuditRoute;
+  /** MCPの認証直後は取得済みのセッションを使う。 */
+  session?: SessionInfo;
+}
+
 /**
  * 文を1つ実行し、HTTPの応答を返す（制御プレーンの結果はJSON、エンジンの結果はArrow IPC）。
  * `warehouseId` は利用者が前の応答で知ったウェアハウスのオブジェクトID（なければAccount DOに聞く）。
@@ -110,14 +123,36 @@ export async function runStatement(
   d: StatementDeps,
   key: string,
   sql: string,
-  options: { warehouseId?: string | null; allowed?: Capability[]; operationId?: string; pageRows?: number } = {},
+  options: StatementOptions = {},
+): Promise<Response> {
+  if (!d.account.audit) return executeStatement(d, key, sql, options);
+  const event = auditEvent("QUERY", options.route ?? "SQL");
+  return audited(d.account, event, async () => {
+    // USE ROLE や ALTER SESSION による変更の前に、実行者とセッションの文脈を確定する。
+    const session = options.session ?? await fromAccount(
+      () => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS,
+    );
+    auditSession(event, session);
+    auditStatement(event, sql, options.operationId);
+    const res = await executeStatement(d, key, sql, { ...options, session }, event);
+    if (res.headers.has("x-shirokuma-query-id")) return res;
+    const response = new Response(res.body, res);
+    response.headers.set("x-shirokuma-query-id", event.query_id);
+    return response;
+  });
+}
+
+async function executeStatement(
+  d: StatementDeps, key: string, sql: string, options: StatementOptions, event?: AuditEvent,
 ): Promise<Response> {
   const { operationId } = options;
   if (operationId !== undefined && !isOperationId(operationId)) {
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = d.core.call({ op: "classify", sql });
+  const command = d.core.call({ op: "classify", sql });
+  if (event) auditCommand(event, command);
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
@@ -144,7 +179,15 @@ export async function runStatement(
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
     }
     if (r.kind === "rows") {
-      return rowsResponse(route, r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
+      if (event?.event_type === "RECONCILE") {
+        const state = r.rows.rows[0]?.[1];
+        if (typeof state === "string" && /^[A-Z_]{1,32}$/.test(state)) {
+          event.profile = JSON.stringify({ route: "control", operation_state: state });
+        }
+      }
+      const response = rowsResponse(route, r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
+      if (r.operation) response.headers.set("x-shirokuma-operation-id", r.operation);
+      return response;
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
     return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows);
@@ -152,7 +195,7 @@ export async function runStatement(
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
   let warehouse = isWarehouseId(options.warehouseId) ? options.warehouseId : null;
-  warehouse ??= (
+  warehouse ??= (options.session ??
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
   ).warehouse_id;
   return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows);

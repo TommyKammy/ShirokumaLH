@@ -63,6 +63,7 @@ import { resultFingerprint, type SavedQueryAccess } from "../query/authorization
 import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
+  auditNamespace?(): Promise<string>;
   sync(after: number, limit: number): Promise<SyncPage>;
   /** オブジェクトIDのウェアハウスの今の状態（なければ null。削除・置き換えの後）。 */
   warehouse(id: string): Promise<WarehouseInfo | null>;
@@ -172,6 +173,7 @@ export type GateResult =
 
 /** 門に着いた文（中断の対象）。 */
 interface Run {
+  auditNamespace?: string;
   user?: string;
   tag?: string;
   /** 問い合わせID（エンジンでの中断に使う）。 */
@@ -506,7 +508,12 @@ export class WarehouseGate {
         throw e;
       }
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
-      const admitted = await this.admit(session, sql, false, allowed, run, size);
+      let admitted = await this.admit(session, sql, false, allowed, run, size);
+      if (admitted.kind === "probe" && this.account.auditNamespace) {
+        // 監査の書き出しを待った後に権限を取り直す。古い束縛では送信しない。
+        run.auditNamespace = await this.account.auditNamespace();
+        admitted = await this.admit(session, sql, false, allowed, run, size);
+      }
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
         release();
@@ -1260,6 +1267,14 @@ export class WarehouseGate {
     });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version };
     if (w.probe) return { kind: "probe", version, request: bound.request };
+    // 制御プレーンが作ったシステムビューの中の専用束縛に限り、アカウントの名前空間を補う。
+    for (const view of bound.request.views as { bindings?: { namespace: string; table: string }[] }[]) {
+      for (const binding of view.bindings ?? []) {
+        if (binding.namespace !== "__audit__" || binding.table !== "events") continue;
+        if (!w.run?.auditNamespace) return { kind: "probe", version, request: bound.request };
+        binding.namespace = w.run.auditNamespace;
+      }
+    }
     // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
     if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
     // 門を通った時点のサイズのインスタンスに送る（サイズの変更の後も、前のサイズで最後まで実行する）。

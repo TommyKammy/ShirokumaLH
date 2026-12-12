@@ -16,6 +16,7 @@
 //! - [`runtime`](mod@runtime): メモリの上限、ディスクへの退避、その最大値、文の待ち行列（計画06c）
 //! - [`uniform_parts`](mod@uniform_parts): R2のマルチパートのために、書き込みを同じ大きさのパートに分ける（計画06c）
 
+pub mod audit;
 pub mod barrier;
 pub mod cancel;
 pub mod clone;
@@ -26,6 +27,7 @@ pub mod error;
 pub mod explain;
 mod formats;
 pub mod load;
+pub mod metadata;
 pub mod numeric;
 pub mod operations;
 pub mod physical;

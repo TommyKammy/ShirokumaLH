@@ -1,3 +1,4 @@
+import { checkAudit } from "./audit.mjs";
 import { checkKeys } from "./keys.mjs";
 import { checkColumns } from "./columns.mjs";
 import { checkUpdate } from "./update.mjs";
@@ -108,6 +109,7 @@ for (const [target, port] of [
     assert.deepEqual(await sql(`SELECT * FROM ${path}`), [[11,22,33]]);
     console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
+  await checkAudit({ phase, target, sql, post, token });
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });
   await checkKeys({phase, target, operationId, sql});

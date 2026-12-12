@@ -17,6 +17,7 @@ chrono-tz = "0.10"
 base64 = "0.22"
 hex = "0.4"
 shirokuma-core = { path = "../core" }
+shirokuma-contracts = { path = "../contracts" }
 datafusion = "=54.2.0"
 iceberg = "=0.11.0"
 iceberg-catalog-rest = "=0.11.0"

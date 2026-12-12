@@ -17,6 +17,7 @@
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
+import { auditEvent, auditFailure, auditSession, audited, clientRoute } from "./audit";
 import { credentialDigest } from "./account/service";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
@@ -95,7 +96,18 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   // ---- 認証（Better Auth） ----
 
-  app.on(["GET", "POST"], `${AUTH_BASE_PATH}/*`, (c) => deps(c.env).auth.handler(c.req.raw));
+  app.on(["GET", "POST"], `${AUTH_BASE_PATH}/*`, async (c) => {
+    const d = deps(c.env);
+    // OAuth開始時のリダイレクトを成功に数えず、IdPのコールバックを記録する。
+    const path = c.req.path.slice(AUTH_BASE_PATH.length);
+    if (/^\/sign-in\/(?:social|oauth2)\/?$/.test(path)) {
+      const event = auditEvent("LOGIN", "WEB");
+      const res = await d.auth.handler(c.req.raw);
+      return res.status < 400 ? res : audited(d.account, event, async () => res);
+    }
+    if (!/^\/(?:sign-(?:in|up)\/email|(?:oauth2\/)?callback\/[^/]+)\/?$/.test(path)) return d.auth.handler(c.req.raw);
+    return audited(d.account, auditEvent("LOGIN", "WEB"), () => d.auth.handler(c.req.raw));
+  });
   app.get(`/.well-known/oauth-authorization-server${AUTH_BASE_PATH}`, (c) =>
     oauthProviderAuthServerMetadata(deps(c.env).auth)(c.req.raw),
   );
@@ -110,58 +122,74 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   // ---- MCP ----
 
-  app.post(MCP_PATH, (c) => {
+  app.post(MCP_PATH, async (c) => {
     const d = deps(c.env);
     let route = mcpRoutes.get(d.auth);
     if (route === undefined) {
       route = createMcpRoute(d.auth, d.resource);
       mcpRoutes.set(d.auth, route);
     }
-    return route(c.req.raw, d);
+    const event = auditEvent("LOGIN", "MCP");
+    const res = await route(c.req.raw, d);
+    return res.status === 401 || res.status === 403 ? audited(d.account, event, async () => res) : res;
   });
 
   // ---- SQL ----
 
   app.post("/v1/setup", async (c) => {
     const d = deps(c.env);
-    const session = await d.auth.api.getSession({ headers: c.req.raw.headers });
-    if (session === null) return c.json({ error: "sign in first" }, 401);
-    const body = (await c.req.json().catch(() => null)) as { token?: unknown; name?: unknown } | null;
-    if (typeof body?.token !== "string" || typeof body.name !== "string") {
-      return c.json({ error: "token and name are required" }, 400);
-    }
-    if (d.setupToken === undefined || d.setupToken === "" || !(await sameSecret(body.token, d.setupToken))) {
-      return c.json({ error: "invalid setup credential" }, 403);
-    }
-    const name = body.name;
-    const id = await identity(d, session.user.id);
-    if (id === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
-    const credential = await credentialDigest(body.token);
-    const r = await fromAccount(() => d.account.completeSetup(name, id, credential));
-    return c.json({ admin: name, recovered: r.recovered }, 201);
+    const event = auditEvent("SETUP", "WEB");
+    return audited(d.account, event, async () => {
+      const session = await d.auth.api.getSession({ headers: c.req.raw.headers });
+      if (session === null) return c.json({ error: "sign in first" }, 401);
+      const body = (await c.req.json().catch(() => null)) as { token?: unknown; name?: unknown } | null;
+      if (typeof body?.token !== "string" || typeof body.name !== "string") {
+        return c.json({ error: "token and name are required" }, 400);
+      }
+      if (d.setupToken === undefined || d.setupToken === "" || !(await sameSecret(body.token, d.setupToken))) {
+        return c.json({ error: "invalid setup credential" }, 403);
+      }
+      const name = body.name;
+      const id = await identity(d, session.user.id);
+      if (id === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
+      const credential = await credentialDigest(body.token);
+      const r = await fromAccount(() => d.account.completeSetup(name, id, credential));
+      event.user_name = name;
+      if (r.recovered) event.event_type = "ADMIN_RECOVERED";
+      return c.json({ admin: name, recovered: r.recovered }, 201);
+    });
   });
 
   app.post("/v1/sessions", async (c) => {
     const d = deps(c.env);
-    const token = newToken();
-    const id = await sessionKey(token);
-    const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
-    if (signedIn !== null) {
-      const who = await identity(d, signedIn.user.id);
-      if (who === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
-      const r = await fromAccount(() => d.account.login(id, who, signedIn.user.name ?? null));
-      if (r.kind === "session") return c.json({ token, session: r.session }, 201);
-      if (r.kind === "registration") {
-        return c.json({ registration: r.registration, message: "Registration is pending. Ask an administrator." }, 202);
+    const event = auditEvent("LOGIN", clientRoute(c.req.header("x-shirokuma-client")));
+    return audited(d.account, event, async () => {
+      const token = newToken();
+      const id = await sessionKey(token);
+      const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
+      if (signedIn !== null) {
+        event.route = clientRoute(c.req.header("x-shirokuma-client"), "WEB");
+        const who = await identity(d, signedIn.user.id);
+        if (who === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
+        const r = await fromAccount(() => d.account.login(id, who, signedIn.user.name ?? null));
+        if (r.kind === "session") {
+          auditSession(event, r.session);
+          return c.json({ token, session: r.session }, 201);
+        }
+        if (r.kind === "registration") {
+          auditFailure(event, "REGISTRATION_PENDING");
+          return c.json({ registration: r.registration, message: "Registration is pending. Ask an administrator." }, 202);
+        }
+        return c.json({ error: "login rejected", reason: r.reason }, 403);
       }
-      return c.json({ error: "login rejected", reason: r.reason }, 403);
-    }
-    if (!d.allowDevSessions) return c.json({ error: "sign in first" }, 401);
-    const body = (await c.req.json().catch(() => null)) as { user?: unknown } | null;
-    if (typeof body?.user !== "string") return c.json({ error: "user must be a string" }, 400);
-    const user = body.user;
-    const session = await fromAccount(() => d.account.openSession(id, user));
-    return c.json({ token, session }, 201);
+      if (!d.allowDevSessions) return c.json({ error: "sign in first" }, 401);
+      const body = (await c.req.json().catch(() => null)) as { user?: unknown } | null;
+      if (typeof body?.user !== "string") return c.json({ error: "user must be a string" }, 400);
+      const user = body.user;
+      const session = await fromAccount(() => d.account.openSession(id, user));
+      auditSession(event, session);
+      return c.json({ token, session }, 201);
+    });
   });
 
   app.post("/v1/dev/users", async (c) => {
@@ -249,22 +277,30 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   app.post("/v1/sql", async (c) => {
     const d = deps(c.env);
-    const key = await sessionKey(bearer(c.req.header("authorization")));
+    const route = clientRoute(c.req.header("x-shirokuma-client"));
+    let key: string;
+    try {
+      key = await sessionKey(bearer(c.req.header("authorization")));
+    } catch (e) {
+      return audited(d.account, auditEvent("LOGIN", route), async () => { throw e; });
+    }
+    const invalid = (error: string) => audited(d.account, auditEvent("QUERY", route), async () => c.json({ error }, 400));
     const body = (await c.req.json().catch(() => null)) as {
       sql?: unknown;
       warehouse_id?: unknown;
       operation_id?: unknown;
       page_size?: unknown;
     } | null;
-    if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
+    if (typeof body?.sql !== "string") return invalid("sql must be a string");
     if (body.operation_id !== undefined && typeof body.operation_id !== "string") {
-      return c.json({ error: "operation_id must be a string" }, 400);
+      return invalid("operation_id must be a string");
     }
     const pageRows = body.page_size;
     if (pageRows !== undefined && (typeof pageRows !== "number" || !Number.isSafeInteger(pageRows) || pageRows < 1 || pageRows > 65536)) {
-      return c.json({ error: "page_size must be an integer between 1 and 65536" }, 400);
+      return invalid("page_size must be an integer between 1 and 65536");
     }
     return runStatement(d, key, body.sql, {
+      route,
       ...(pageRows === undefined ? {} : { pageRows }),
       ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),

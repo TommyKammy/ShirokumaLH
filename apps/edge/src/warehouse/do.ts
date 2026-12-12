@@ -270,6 +270,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       coreModule,
       warehouse,
       {
+        auditNamespace: () => accountStub(env).auditNamespace(),
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
         warehouse: async (id) => unwrap(await accountStub(env).warehouse(id)),
         warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),

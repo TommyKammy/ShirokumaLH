@@ -21,6 +21,7 @@ import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/au
 import type { Entry } from "../core/types";
 import { CoreWasm, edgeError } from "../core/wasm";
 import { HttpEngine } from "../engine/http";
+import { AuditStore } from "../account/audit-store";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
 import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
 import { EngineProcesses, engineEnvFrom } from "./processes";
@@ -35,6 +36,8 @@ export interface NodeEdgeConfig {
   authMigrationPath: string;
   /** エンジンサーバーのURL（すべてのウェアハウス・サイズで共有する、動き続けるエンジン）。 */
   engineUrl: string;
+  auditEngineUrl?: string;
+  auditNamespace?: string;
   /**
    * エンジンサーバーの実行ファイル。与えたら `engineUrl` を使わずに、ウェアハウスとサイズの組ごとにプロセスを起動・停止する
    * （サイズごとのCPUとメモリの上限。計画1A-03のステップ3）。
@@ -119,6 +122,19 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     },
   };
   const accountDb = open(config.dataDir, "account.sqlite");
+  const auditUrl = config.auditEngineUrl ?? (config.engineCommand ? undefined : config.engineUrl);
+  const outbox = new AuditStore(
+    (sql, ...args) => accountDb.prepare(sql).all(...args),
+    {
+      ...(auditUrl ? { engineUrl: auditUrl } : {}),
+      ...(config.auditNamespace ? { namespace: config.auditNamespace } : {}),
+    },
+  );
+  const auditTimer = setInterval(() => {
+    if (auditUrl && outbox.pending()) {
+      void outbox.flush().catch(() => console.warn("Audit delivery deferred"));
+    }
+  }, 5000);
   const authDb = open(config.dataDir, "auth.sqlite");
   migrateAuth(authDb, config.authMigrationPath);
 
@@ -218,6 +234,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         coreModule,
         name,
         {
+          auditNamespace: () => outbox.flush(),
           sync: async (after, limit) => account.sync(after, limit),
           warehouse: async (id) => account.warehouse(id),
           warehouseEvent: async (id, event, gate) => account.warehouseEvent(id, event, gate),
@@ -260,6 +277,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     ...(config.oidc === undefined ? {} : { oidc: config.oidc }),
   });
   const accountApi: AccountApi = {
+    audit: (events) => capture(() => {
+      outbox.enqueue(events);
+      return null;
+    }),
     openSession: (s, u) => capture(() => account.openSession(s, u)),
     devCreateUser: (s, u) =>
       capture(() => {
@@ -319,6 +340,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     /** 待機プール（テスト用）。 */
     pool,
     close() {
+      clearInterval(auditTimer);
       for (const g of gates.values()) g.dispose();
       pool?.dispose();
       // 待機中のプロセスを止め、その稼働を閉じる。

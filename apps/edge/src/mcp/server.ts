@@ -16,6 +16,7 @@ import { requireMcpAuth } from "@better-auth/mcp";
 import { type AuthInfo, McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { type Auth, OidcIdentityError, externalIdOf } from "../auth/auth";
+import { auditEvent, auditFailure, auditSession, audited } from "../audit";
 import { capabilitiesOf, scopeList } from "../auth/scopes";
 import type { Capability } from "../core/types";
 import { CoreFailure } from "../core/wasm";
@@ -67,6 +68,16 @@ function failure(e: unknown) {
 
 /** 利用者のセッションを開く（登録待ちなら、その旨を返す）。 */
 async function openFor(d: McpDeps, caller: Caller) {
+  const event = auditEvent("LOGIN", "MCP");
+  return audited(d.account, event, async () => {
+    const result = await loginFor(d, caller);
+    if (result.login.kind === "session") auditSession(event, result.login.session);
+    else auditFailure(event, result.login.kind === "registration" ? "REGISTRATION_PENDING" : "LOGIN_REJECTED");
+    return result;
+  });
+}
+
+async function loginFor(d: McpDeps, caller: Caller) {
   const key = await mcpSessionKey(caller.subject, caller.clientId);
   // アクセストークンの sub は Better Auth の利用者のID。外部ID（OIDCなら IdP の (iss, sub)）に読み替える。
   let id;
@@ -132,6 +143,8 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
           return text({ code: "OBJECT_NOT_FOUND", message: "User does not exist (registration may be pending)." }, true);
         }
         const res = await runStatement(d, key, sql, {
+          route: "MCP",
+          session: login.session,
           allowed: caller.allowed,
           ...(warehouse_id === undefined ? {} : { warehouseId: warehouse_id }),
           ...(operation_id === undefined ? {} : { operationId: operation_id }),

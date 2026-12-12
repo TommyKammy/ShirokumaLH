@@ -2,6 +2,9 @@ import type { AccountDO } from "./account/do";
 import type { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
 
 export interface Env {
+  /** アカウント専用の監査用ストリームと、書き込み先の Iceberg 名前空間。 */
+  AUDIT_PIPELINE?: { send(events: import("./audit").AuditEvent[]): Promise<void> };
+  AUDIT_NAMESPACE?: string;
   RESULTS: R2Bucket;
   ACCOUNT: DurableObjectNamespace<AccountDO>;
   WAREHOUSE_GATE: DurableObjectNamespace<WarehouseGateDO>;

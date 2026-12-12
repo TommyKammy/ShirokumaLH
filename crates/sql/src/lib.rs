@@ -19,6 +19,8 @@ pub mod classify;
 pub mod control;
 pub mod definitions;
 pub mod functions;
+mod history;
+mod information;
 pub mod lexer;
 pub mod names;
 pub mod operations;

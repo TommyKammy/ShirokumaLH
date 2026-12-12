@@ -63,6 +63,9 @@ pub struct TableBinding {
 /// ビューの束縛。`bindings`・`views` はビューの所有者向けに解決したもの（definer）。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ViewBinding {
+    /// システムビューの認可済みの行。SQLへの値の埋め込みを避ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<crate::result::ResultSet>,
     pub name: String,
     pub sql: String,
     pub secure: bool,

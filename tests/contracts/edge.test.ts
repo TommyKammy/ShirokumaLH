@@ -888,6 +888,69 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     await ok(admin, [`DROP USER lu_${X}`, `DROP ROLE lr_${X}`, `DROP WAREHOUSE ${cold}`, `DROP WAREHOUSE ${hot}`]);
   });
 
+  it("仕様書 §9.12 の INFORMATION_SCHEMA は有効な権限で絞った行だけを返す", { timeout: TIMEOUT }, async () => {
+    const res = await post("/v1/sessions", { user: "ADMIN" });
+    expect(res.status).toBe(201);
+    const token = ((await res.json()) as { token: string }).token;
+    const as = sqlAs(token);
+    const db = `MD_${RUN}`;
+    const role = `MR_${RUN}`;
+    const wh = `MW_${RUN}`;
+    const run = (q: string) => as(`metadata ${q.replaceAll(RUN, "<run>")}`, q);
+    const ok = async (...queries: string[]) => {
+      for (const q of queries) expect(await run(q), q).toMatchObject({ status: 200 });
+    };
+    const check = async (q: string, rows: unknown[][]) => {
+      expect(await run(q), q).toMatchObject({ status: 200, route: "warehouse", rows });
+    };
+    await ok(
+      "USE ROLE ACCOUNTADMIN",
+      "USE SECONDARY ROLES NONE",
+      `CREATE WAREHOUSE ${wh}`,
+      `USE WAREHOUSE ${wh}`,
+      `CREATE DATABASE ${db}`,
+      `CREATE SCHEMA ${db}.S`,
+      `USE SCHEMA ${db}.S`,
+      "CREATE TABLE orders (id INT NOT NULL, item VARCHAR(25))",
+      "CREATE TABLE hidden (private_id INT)",
+      "CREATE SECURE VIEW items AS SELECT private_id AS id FROM hidden",
+      `CREATE ROLE ${role}`,
+      `GRANT ROLE ${role} TO USER ADMIN`,
+      `GRANT USAGE ON WAREHOUSE ${wh} TO ROLE ${role}`,
+      `GRANT USAGE ON DATABASE ${db} TO ROLE ${role}`,
+      `GRANT USAGE ON SCHEMA ${db}.S TO ROLE ${role}`,
+      `GRANT SELECT ON TABLE orders TO ROLE ${role}`,
+      `GRANT SELECT ON VIEW items TO ROLE ${role}`,
+    );
+    await check("SELECT COUNT(view_definition) FROM information_schema.views", [[1]]);
+    expect(await sqlWithOperation(token, "reject metadata in CTAS",
+      "CREATE TABLE extract_meta AS SELECT table_name FROM information_schema.tables", uuid7()))
+      .toMatchObject({ code: "FEATURE_NOT_SUPPORTED" });
+    await ok(`USE ROLE ${role}`);
+    await check(`SELECT COUNT(*) FROM ${db}.information_schema.databases WHERE database_name = '${db}'`, [[1]]);
+    await check("SELECT schema_name FROM information_schema.schemata", [["S"]]);
+    await check("SELECT table_name, table_type FROM information_schema.tables ORDER BY table_name",
+      [["ITEMS", "VIEW"], ["ORDERS", "BASE TABLE"]]);
+    await check(`SELECT c.column_name, c.ordinal_position, c.is_nullable, c.character_maximum_length
+      FROM information_schema.columns c JOIN information_schema.tables t ON t.table_name = c.table_name
+      WHERE t.table_type = 'BASE TABLE' ORDER BY c.ordinal_position`, [["ID", 1, "NO", null], ["ITEM", 2, "YES", 25]]);
+    await check("SELECT table_name, is_secure, view_definition FROM information_schema.views", [["ITEMS", "YES", null]]);
+    await check(`SELECT table_name FROM information_schema.table_privileges
+      WHERE grantee = '${role}' AND privilege_type = 'SELECT' ORDER BY table_name`, [["ITEMS"], ["ORDERS"]]);
+    await check(`SELECT COUNT(*) FROM information_schema.applicable_roles WHERE role_name = '${role}'`, [[1]]);
+    await check("SELECT COUNT(*) FROM information_schema.enabled_roles WHERE role_name = 'ACCOUNTADMIN'", [[0]]);
+    // REVOKE の前の結果を再取得できるページは作らない。
+    const page = await post("/v1/sql", {
+      sql: "SELECT table_name FROM information_schema.tables ORDER BY table_name", page_size: 1,
+    }, { authorization: `Bearer ${token}` });
+    expect(page.headers.get("x-shirokuma-next-page")).toBeNull();
+    expect(await normalize("metadata page", page)).toMatchObject({ status: 200, rows: [["ITEMS"], ["ORDERS"]] });
+    await ok("USE ROLE ACCOUNTADMIN", `REVOKE SELECT ON TABLE orders FROM ROLE ${role}`, `USE ROLE ${role}`);
+    await check("SELECT table_name FROM information_schema.tables", [["ITEMS"]]);
+    await check("SELECT column_name FROM information_schema.columns WHERE table_name = 'ORDERS'", []);
+    await ok("USE ROLE ACCOUNTADMIN", `DROP DATABASE ${db}`, `DROP ROLE ${role}`, `DROP WAREHOUSE ${wh}`);
+  });
+
   it("仕様書 §5.3・§6.3 の同時実行・キュー・時間の上限・中断", { timeout: TIMEOUT }, async () => {
     const open = async (user: string) => {
       const res = await post("/v1/sessions", { user });

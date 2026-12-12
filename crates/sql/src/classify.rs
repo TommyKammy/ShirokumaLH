@@ -275,6 +275,10 @@ impl Walker<'_> {
                 format!("Function {name} is not supported."),
             ));
         };
+        if crate::history::is_function(&parts) {
+            self.caps.insert(Capabilities::READ);
+            return Ok(());
+        }
         if parts.len() == 1
             && let Some(c) = functions::builtin(&parts[0])
         {
