@@ -751,7 +751,10 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `SHOW TABLES [LIKE] [IN ...]`、`SHOW COLUMNS [IN TABLE t]`、`DESCRIBE TABLE t` | 0 | 制御 | いずれかの権限のあるものだけ表示 | 手書き | 可 |
 | `ALTER TABLE t CLUSTER BY (...)` | 2 | 制御 | `OWNERSHIP` | 手書き | 未確認 |
 
-- `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY` は情報としてだけ保持し、強制しない（Snowflakeと同じ）。`NOT NULL` は強制する。
+- `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY` は宣言情報として保持し、行の一意性や参照整合性は強制しない。主キーだけではNULLを拒否しない。`NOT NULL` は強制する。
+  - 制約名と対象列の順序を記録し、対象列は表内のfield IDで追跡する。列の改名後も保持し、構成列を1つでも削除するとそのキーを公開時に丸ごと除く。同名列の再追加で復元しない。`DESCRIBE TABLE` の `primary key` と `unique key` は構成列ごとにY/Nを返す。
+  - 外部キーは宣言上の参照先名と指定した参照列の順序を保持する。参照先の表や行を検索せず、参照先の存在確認や改名の追跡はしない。LIKE・CTASは元表のキーを継承しない。
+  - キー情報の記録開始前のログは当時の構文規則で再生する。当時読み飛ばしたキーの遡及的な適用は行わない。
 - `CLUSTER BY` はIcebergのソート順に対応させる（段階2）。
 - 列の型の変更は、Icebergのスキーマ進化で許される拡大（`INT` → `BIGINT`、decimalの精度の拡大など）だけ。
 - `TEMPORARY`・`TRANSIENT` テーブルは段階2で検討する。
