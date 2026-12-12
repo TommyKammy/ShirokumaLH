@@ -50,6 +50,8 @@ export async function checkAudit({ phase, target, sql, post, token }) {
     assert.deepEqual(await limited(visible), []);
     await sql("GRANT MONITOR ON WAREHOUSE INSERT_CONTRACT TO ROLE AUDIT_ROLE");
     assert.deepEqual(await limited(visible), [["ADMIN"]]);
+    // 同じウェアハウスを選択していた管理者の制御文まで見えない。
+    assert.deepEqual(await limited("SELECT GRANTEE_NAME FROM " + history + " WHERE EVENT_TYPE='GRANT_ROLE'"), []);
     await assert.rejects(limited("SELECT * FROM " + usage + "QUERY_HISTORY"), /OBJECT_NOT_FOUND/);
     await sql("REVOKE MONITOR ON WAREHOUSE INSERT_CONTRACT FROM ROLE AUDIT_ROLE");
     assert.deepEqual(await limited(visible), []);

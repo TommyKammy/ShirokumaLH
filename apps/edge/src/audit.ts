@@ -61,8 +61,7 @@ export function auditSession(event: AuditEvent, session: SessionInfo): void {
   event.user_id = session.user_id ?? "";
   event.user_name = session.user ?? "";
   event.role_name = session.role ?? "";
-  event.warehouse_id = session.warehouse_id ?? "";
-  event.warehouse_name = session.warehouse ?? "";
+  // 選択中のウェアハウスだけで監視者に開示しない。実行経路が確定した後にだけ設定する。
   if (event.query_id) event.query_tag = safeTag(session.query_tag);
 }
 
@@ -88,6 +87,8 @@ export function redactSql(sql: string): string {
       out += part;
     }
   }
+  // 定義中の参照先や条件は、履歴の閲覧者が所有しているとは限らない。
+  if (/^\s*(?:CREATE|ALTER)\b/i.test(out) && /\b(?:VIEW|POLICY)\b/i.test(out)) return masked;
   return secret.test(out) ? masked : out.trim().slice(0, 8192);
 }
 

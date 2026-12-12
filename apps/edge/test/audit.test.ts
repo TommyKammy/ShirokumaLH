@@ -23,6 +23,9 @@ describe("監査の入口", () => {
       "select 1 // PRIVATE", "select 1 -- comment\rPRIVATE", "select /* PRIVATE */ 1", "SELECT /* /* comment */ PRIVATE */ 2", "SELECT E'\\'PRIVATE'",
       'CREATE STAGE st CREDENTIALS = (AWS_KEY_ID="PRIVATE")', "SET PASSWORD=PRIVATE",
       "CREATE USER foo EXTERNAL_ID = ('foo','PRIVATE')", "/* comment */ authorization: Bearer PRIVATE",
+      "CREATE OR REPLACE SECURE /* comment */ VIEW v AS SELECT * FROM PRIVATE",
+      "CREATE ROW ACCESS POLICY p AS (x INT) RETURNS BOOLEAN -> PRIVATE",
+      "ALTER MASKING POLICY p SET BODY -> PRIVATE",
       "GRANT ROLE foo TO USER bar /* PRIVATE */", "select 1; -- PRIVATE\nselect 'PRIVATE'",
     ]) expect(redactSql(input)).not.toContain("PRIVATE");
     expect(redactSql('SELECT "ID" FROM t WHERE col = 44')).toBe('SELECT "ID" FROM t WHERE col = ?');
@@ -61,7 +64,7 @@ describe("監査の入口", () => {
     expect((await h.sql(alice, "SELECT * FROM 'PRIVATE' WHERE")).ok).toBe(false);
     expect(events.at(-1)).toMatchObject({ execution_status: "FAIL", query_tag: "[REDACTED]", user_name: "ALICE" });
     await h.ok(admin, "REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst");
-    expect(events.at(-1)).toMatchObject({ event_type: "REVOKE_ROLE", privilege: "SELECT", object_name: "SALES.RAW.ORDERS" });
+    expect(events.at(-1)).toMatchObject({ event_type: "REVOKE_ROLE", warehouse_id: "", warehouse_name: "", privilege: "SELECT", object_name: "SALES.RAW.ORDERS" });
     expect(events.at(-1)?.operation_id).toBeTruthy();
     expect(events.every(e => e.start_time > 0 && e.start_time <= e.end_time)).toBe(true);
     expect(new Set(events.map(e => e.event_id)).size).toBe(events.length);

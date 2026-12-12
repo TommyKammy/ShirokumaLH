@@ -160,6 +160,10 @@ async function executeStatement(
   }
   if (ctas || route === "control" || ((insert_values || insert_select || simple_delete || simple_update || truncate) && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
+    if (event && r.executedOn) {
+      event.warehouse_id = r.executedOn;
+      if (options.session?.warehouse_id === r.executedOn) event.warehouse_name = options.session.warehouse ?? "";
+    }
     if (r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
@@ -190,7 +194,7 @@ async function executeStatement(
       return response;
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
-    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows);
+    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows, event, options.session);
   }
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
@@ -198,7 +202,7 @@ async function executeStatement(
   warehouse ??= (options.session ??
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
   ).warehouse_id;
-  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows);
+  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows, event, options.session);
 }
 
 /** Resolve the active ID across warehouses; visibility and cancellation use the same current actor. */
@@ -224,6 +228,8 @@ async function runOnWarehouse(
   warehouse: string | null,
   allowed: Capability[] | undefined,
   pageRows?: number,
+  event?: AuditEvent,
+  session?: SessionInfo,
 ): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
   const base = { ...(allowed === undefined ? {} : { allowed }), ...(pageRows === undefined ? {} : { pageRows }) };
@@ -232,7 +238,12 @@ async function runOnWarehouse(
   for (let i = 0; i < 2; i++) {
     const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
     if (res.status !== 307 || !isWarehouseId(redirect)) break;
+    warehouse = redirect;
     res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
+  }
+  if (event && res.headers.get("x-shirokuma-route") === "warehouse") {
+    event.warehouse_id = warehouse;
+    if (session?.warehouse_id === warehouse) event.warehouse_name = session.warehouse ?? "";
   }
   return res;
 }
