@@ -158,6 +158,71 @@ async fn physical_row_ids_at_recovery_boundaries() {
             None
         };
         let path = root.join(format!("row-id-before-{}.json", case.operation));
+        if let Some(point) = case.point.strip_prefix("RID_SELECT_") {
+            let published = if phase == "stop" {
+                matches!(point, "SENT" | "REPLY")
+            } else {
+                !matches!(
+                    point,
+                    "CLAIMED" | "EMPTY" | "POLICY" | "VERSION" | "INVALID" | "NULLS"
+                )
+            };
+            let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));
+            assert_eq!(
+                table
+                    .metadata()
+                    .snapshots()
+                    .filter(|s| s
+                        .summary()
+                        .additional_properties
+                        .get(&key)
+                        .is_some_and(|v| v == "insert"))
+                    .count(),
+                usize::from(published)
+            );
+            if published {
+                let staged = prepared.as_ref().unwrap();
+                assert_eq!(staged.rows.len(), if point == "SELF" { 200 } else { 2 });
+                for (id, value) in &staged.rows {
+                    assert_eq!(live.rows.get(id), Some(value));
+                }
+            }
+            if phase == "stop" {
+                assert_eq!(
+                    prepared.is_some(),
+                    matches!(point, "CHILD" | "CLAIMED" | "SENT" | "REPLY" | "POLICY")
+                );
+                fs::write(
+                    path,
+                    serde_json::to_vec(&Before {
+                        live,
+                        prepared,
+                        body: case.body,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                let before: Before = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if before.prepared.is_some() {
+                    assert_eq!(before.body, case.body);
+                    assert_eq!(before.prepared, prepared);
+                }
+                if !published || matches!(point, "SENT" | "REPLY") {
+                    assert_eq!(before.live, live);
+                }
+                for (id, value) in before.live.rows {
+                    assert_eq!(live.rows.get(&id), Some(&value));
+                }
+                eprintln!(
+                    "OK {} INSERT SELECT {}: {} physical UUIDv7 IDs",
+                    case.target,
+                    point,
+                    live.rows.len()
+                );
+            }
+            continue;
+        }
         if case.point.starts_with("CTAS_") {
             if let Some(old) = case.previous {
                 let before = engine.load(&old.namespace, &old.table).await.unwrap();

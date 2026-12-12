@@ -479,18 +479,28 @@ impl Engine {
         crate::cancel::admitted();
         let stmt = parse_one(sql)?;
         let target_name = write_target(&stmt)?;
+        if lease.is_some()
+            && scope
+                .bindings
+                .first()
+                .is_none_or(|b| target_name.as_deref() != Some(&b.name))
+        {
+            return Err(EngineError::syntax(
+                "Expected a bound INSERT or TRUNCATE target",
+            ));
+        }
         let mut tables = Vec::with_capacity(scope.bindings.len());
         let mut target = None;
         // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
         let report = VersionReport::default();
         for b in &scope.bindings {
             let t = self.pin(b).await?;
-            if let Some((version, prefixes)) = lease {
+            if let Some((version, prefixes)) = lease
+                && target_name.as_deref() == Some(&b.name)
+            {
                 let ev =
                     evidence.ok_or_else(|| EngineError::internal("missing INSERT evidence"))?;
-                if scope.bindings.len() != 1
-                    || target_name.as_deref() != Some(b.name.as_str())
-                    || t.version() != *version
+                if t.version() != *version
                     || t.table().metadata().current_snapshot_id() != version.snapshot_id
                     || t.table().metadata().current_schema_id() != version.schema_id
                     || crate::snapshot::write_prefixes(t.table(), &ev) != prefixes
@@ -534,6 +544,7 @@ impl Engine {
             target.as_ref(),
             report.versions,
             evidence,
+            lease.is_some(),
         )
         .await?;
         if let Prepared::Done(result) = &mut prepared {
@@ -750,6 +761,7 @@ impl Engine {
             target.as_ref(),
             versions,
             evidence,
+            false,
         )
         .await?
         {
@@ -2144,6 +2156,7 @@ async fn run_statement(
     target: Option<&WriteTarget>,
     versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
+    leased: bool,
 ) -> Result<Prepared> {
     let is_write = target_name.is_some();
     if is_write && evidence.is_none() {
@@ -2179,6 +2192,7 @@ async fn run_statement(
                     evidence,
                     &resolved.security,
                     versions,
+                    leased,
                 )
                 .await
                 .map(Prepared::Write)
@@ -2561,6 +2575,7 @@ async fn prepare_insert(
     evidence: Evidence,
     security: &SecurityContext,
     pinned: Vec<(String, PinnedVersion)>,
+    leased: bool,
 ) -> Result<PreparedWrite> {
     if insert.overwrite && target.policies.row_access.is_some() {
         // 見えない行まで消すので拒否する（仕様書 §8.4）。
@@ -2576,13 +2591,14 @@ async fn prepare_insert(
     let identity = crate::row_identity::field_id(metadata)?;
     if identity.is_some()
         && (insert.overwrite
-            || !matches!(
-                source.body.as_ref(),
-                datafusion::sql::sqlparser::ast::SetExpr::Values(_)
-            ))
+            || !leased
+                && !matches!(
+                    source.body.as_ref(),
+                    datafusion::sql::sqlparser::ast::SetExpr::Values(_)
+                ))
     {
         return Err(EngineError::unsupported(
-            "Row identity currently supports INSERT INTO ... VALUES.",
+            "Row identity requires VALUES or a leased INSERT SELECT.",
         ));
     }
     let df = ctx.sql(&source.to_string()).await?;

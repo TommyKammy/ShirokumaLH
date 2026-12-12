@@ -156,13 +156,21 @@ for target in ("Wrangler", "native"):
                 pin, = [e["pin"] for e in records if e["type"] == "admit_insert"]
                 bindings = json.loads(pin["input"]["plan"])["scope"]["bindings"]
                 assert bindings[0]["frozen"]["table_uuid"] == pin["table_uuid"]
-                assert len(bindings) == (1 if fixture["table"].endswith("_SELF") else 2)
+                point = fixture["table"].removeprefix("RID_SELECT_")
+                if point == "VIEW":
+                    bindings += json.loads(pin["input"]["plan"])["scope"]["views"][0]["bindings"]
+                assert len(bindings) == (1 if point == "SELF" else 2)
                 source = bindings[-1]["frozen"]
                 assert isinstance(source["snapshot_id"], int)
-                if len(bindings) == 2:
+                if len(bindings) == 2 and point != "POLICY":
                     meta = catalog.load(bindings[-1]["namespace"], bindings[-1]["table"])
                     assert source["snapshot_id"] != meta["current-snapshot-id"]
                     assert source["schema_id"] != meta["current-schema-id"]
+                bodies = [e["action"]["body"] for e in records if e["type"] == "insert_step"
+                          and e["action"]["stage"] == "prepared"]
+                assert len(bodies) <= 1
+                cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
+                              "body": bodies[0] if bodies else None})
             cases.extend(ctas_cases(db, target, root, catalog, phase))
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)
