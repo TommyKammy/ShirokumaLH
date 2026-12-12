@@ -81,6 +81,15 @@ export function gateResponse(r: GateResult): Response {
     case "engine": {
       const headers = new Headers(r.response.headers);
       headers.delete("x-shirokuma-internal-mapping-pins");
+      // 保護された表の名前やビューの参照先を版情報から開示しない。
+      if (r.request.views.length || r.request.bindings.some(binding =>
+        (binding as { policies?: { mapping?: unknown[] } } | null)?.policies?.mapping?.length,
+      )) headers.delete("x-shirokuma-pinned");
+      if (!r.response.ok && r.request.profile_owners) {
+        const owners = [...new Set(Object.values(r.request.profile_owners).flat())];
+        // 上限超過は誰にも開示しない。エラーの本文は保存しない。
+        headers.set("x-shirokuma-internal-profile", JSON.stringify({ error_owners: owners.length <= 80 ? owners : [] }));
+      }
       headers.set("x-shirokuma-route", "warehouse");
       headers.set("x-shirokuma-query-id", r.queryId);
       if (r.request.query_tag) headers.set("x-shirokuma-query-tag", encodeHeaderName(r.request.query_tag));

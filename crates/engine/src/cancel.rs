@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result, Statistics};
@@ -81,16 +81,37 @@ pub fn unwrap(plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
     }
 }
 
+/// Iceberg が返した Arrow バッチの行数とバッファのバイト数。圧縮したファイルの転送量とは異なる。
+#[derive(Debug, Default)]
+struct ScanStats {
+    rows: AtomicU64,
+    bytes: AtomicU64,
+}
+
+pub(crate) fn scan_stats(plan: &Arc<dyn ExecutionPlan>) -> Option<(u64, u64)> {
+    let stats = plan.as_ref().downcast_ref::<CancelExec>()?.scan.as_ref()?;
+    Some((
+        stats.rows.load(Ordering::Relaxed),
+        stats.bytes.load(Ordering::Relaxed),
+    ))
+}
+
 /// バッチを渡すたびに中断を確かめるノード。
 #[derive(Debug)]
 pub struct CancelExec {
+    scan: Option<Arc<ScanStats>>,
     input: Arc<dyn ExecutionPlan>,
     cancel: Arc<Cancel>,
 }
 
 impl CancelExec {
     fn new(input: Arc<dyn ExecutionPlan>, cancel: Arc<Cancel>) -> Self {
-        CancelExec { input, cancel }
+        let scan = (input.name() == "IcebergTableScan").then(|| Arc::new(ScanStats::default()));
+        CancelExec {
+            input,
+            cancel,
+            scan,
+        }
     }
 }
 
@@ -138,12 +159,24 @@ impl ExecutionPlan for CancelExec {
         let stream = self.input.execute(partition, context)?;
         let schema = stream.schema();
         let cancel = Arc::clone(&self.cancel);
+        let scan = self.scan.clone();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             stream.map(move |r| {
                 if cancel.is_cancelled() {
                     Err(DataFusionError::Execution(CANCELLED.to_string()))
                 } else {
+                    if let (Some(stats), Ok(batch)) = (&scan, &r) {
+                        stats
+                            .rows
+                            .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+                        let bytes = batch
+                            .columns()
+                            .iter()
+                            .map(|c| c.get_buffer_memory_size() as u64)
+                            .sum();
+                        stats.bytes.fetch_add(bytes, Ordering::Relaxed);
+                    }
                     r
                 }
             }),

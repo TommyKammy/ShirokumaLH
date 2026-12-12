@@ -33,6 +33,7 @@ pub mod operations;
 pub mod physical;
 pub mod pinned;
 pub mod policy;
+pub mod profile;
 pub mod recovery;
 pub mod rest;
 pub mod row_identity;
@@ -40,6 +41,7 @@ pub mod runtime;
 pub mod snapshot;
 pub mod types;
 pub mod uniform_parts;
+mod visibility;
 
 pub use context::SecurityContext;
 pub use engine::{

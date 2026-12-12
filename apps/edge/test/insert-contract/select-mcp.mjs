@@ -85,6 +85,22 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
   try {
     const run = async args => toolJson(await client.callTool({ name:"run_sql", arguments:args }));
     await run({sql:"USE WAREHOUSE INSERT_CONTRACT"});
+    if (!scopes.includes("sql:write")) {
+      await command("GRANT SELECT ON VIEW " + db + ".PF_READ TO ROLE MCP_WRITER");
+      const marker = await run({sql:"SELECT 'mcp-private' AS MCP_AUDIT FROM " + db + ".PF_READ"});
+      assert.deepEqual(marker.body.rows, [["mcp-private"]]);
+      const history = await run({sql:"SELECT USER_NAME, ROUTE, PROFILE, BYTES_SCANNED, QUERY_TEXT " +
+        "FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY()) WHERE QUERY_TEXT LIKE '%MCP_AUDIT%'"});
+      assert.equal(history.body.rows.length, 1);
+      const [user, route, profile, bytes] = history.body.rows[0];
+      assert.equal(user, "MCP_USER");
+      assert.equal(route, "MCP");
+      assert.equal(bytes, null);
+      assert.ok(JSON.parse(profile).nodes.some(n => n.op === "Protected"));
+      assert.doesNotMatch(JSON.stringify(history.body.rows), /owners|private-mask|mcp-private|PF_SOURCE|IcebergTableScan/i);
+      assert.equal((await run({sql:"SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY"})).body.code, "OBJECT_NOT_FOUND");
+      console.log("OK: " + base + " MCP history, private profile and ACCOUNT_USAGE denial");
+    }
     const result = await run({sql:query, operation_id:id});
     if (!scopes.includes("sql:write")) {
       assert.equal(result.body.code, "INSUFFICIENT_PRIVILEGES");

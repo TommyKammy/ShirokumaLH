@@ -1,3 +1,4 @@
+import { checkProfile } from "./profile.mjs";
 import { checkAudit } from "./audit.mjs";
 import { checkKeys } from "./keys.mjs";
 import { checkColumns } from "./columns.mjs";
@@ -35,6 +36,13 @@ for (const [target, port] of [
       headers: { "content-type": "application/json", origin: base, ...headers },
       body: JSON.stringify(body),
     });
+    if (path === "/v1/sql") {
+      assert.equal(response.headers.has("x-shirokuma-internal-profile"), false);
+      assert.equal(response.headers.has("x-shirokuma-internal-mapping-pins"), false);
+      const pins = response.headers.get("x-shirokuma-pinned") ?? "";
+      assert.doesNotMatch(pins, /policy mapping/);
+      if (/FROM INSERT_CONTRACT_DB\.S\.PF_(READ|BAD)/.test(body.sql)) assert.doesNotMatch(pins, /PF_SOURCE/);
+    }
     if (!response.ok) throw new Error(`${target} ${path} HTTP ${response.status}: ${await response.text()}`);
     if (response.headers.get("content-type")?.includes("application/json")) return response.json();
     const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
@@ -110,6 +118,7 @@ for (const [target, port] of [
     console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
   await checkAudit({ phase, target, sql, post, token });
+  if (phase === "stop") await checkProfile({ sql, post, token, target });
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });
   await checkKeys({phase, target, operationId, sql});

@@ -120,6 +120,8 @@ struct RenameColumn {
 
 #[derive(Deserialize)]
 struct ExecuteStatement {
+    #[serde(default)]
+    profile_owners: std::collections::BTreeMap<String, Vec<String>>,
     sql: String,
     #[serde(default)]
     bindings: Vec<Binding>,
@@ -503,6 +505,10 @@ async fn execute(
         }),
         None => None,
     };
+    // 応答ヘッダーには文が直接参照した表の版だけを出す。ビューの内側やポリシーの
+    // マッピング先の版は、再認可用の内部情報としてのみ取り扱う。
+    let public_tables: std::collections::BTreeSet<_> =
+        req.bindings.iter().map(|b| b.name.clone()).collect();
     let scope = StatementScope {
         bindings: req.bindings,
         views: req.views,
@@ -518,8 +524,14 @@ async fn execute(
     // （送った書き込みの結果を不明にしないため）。
     let sql = req.sql.clone();
     let prepare_engine = Arc::clone(&engine);
-    let prepared = prepare_task(
-        async move { prepare_engine.prepare_scoped(&sql, &scope, evidence).await },
+    let (prepared, profile) = prepare_task(
+        async move {
+            shirokuma_engine::profile::scope(
+                req.profile_owners,
+                prepare_engine.prepare_scoped(&sql, &scope, evidence),
+            )
+            .await
+        },
         req.queue_timeout_ms,
         req.timeout_ms,
         cancel,
@@ -540,9 +552,15 @@ async fn execute(
     let body = to_ipc_with_limit(&result, req.rows_per_resultset)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
+    if let Some(profile) = profile
+        && let Ok(value) = HeaderValue::from_str(&profile)
+    {
+        headers.insert("x-shirokuma-internal-profile", value);
+    }
     let pinned: Vec<_> = result
         .pinned
         .iter()
+        .filter(|(name, _)| public_tables.contains(name))
         .map(|(name, v)| json!({ "name": name, "version": v }))
         .collect();
     if let Ok(v) = HeaderValue::from_str(&serde_json::Value::Array(pinned).to_string()) {

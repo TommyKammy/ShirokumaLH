@@ -456,6 +456,10 @@ fn views_are_bound_with_the_owner_rights() {
     fx.rows("USE ROLE analyst");
     // 分析者はテーブルにも内側のビューにも権限がないが、ビューの所有者の権限で読める。
     let req = fx.request("SELECT ident FROM east_ids");
+    let proof = &req.profile_owners["view:SALES.RAW.EAST_IDS"];
+    assert_eq!(proof.len(), 1);
+    assert_eq!(proof[0].len(), 64);
+    assert!(proof[0].ends_with(&format!("{:032x}", 1)));
     assert_eq!(req.sql, r#"SELECT "IDENT" FROM "SALES"."RAW"."EAST_IDS""#);
     assert!(req.bindings.is_empty());
     let outer = &req.views[0];
@@ -479,6 +483,8 @@ fn views_are_bound_with_the_owner_rights() {
     // ビューへの書き込みは拒否する。
     fx.rows("USE ROLE ACCOUNTADMIN");
     assert_eq!(fx.err("DELETE FROM east"), ErrorCode::FeatureNotSupported);
+    let write = fx.request("INSERT INTO orders (id) SELECT ident FROM east_ids");
+    assert!(write.profile_owners.is_empty());
     // 作成時に参照先を検査する。
     assert_eq!(
         fx.err("CREATE VIEW broken AS SELECT * FROM nothing"),

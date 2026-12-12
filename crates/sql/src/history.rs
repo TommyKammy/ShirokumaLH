@@ -25,7 +25,24 @@ pub fn denied() -> Error {
     )
 }
 
-fn view(name: String, filter: &str, tail: &str) -> ViewBinding {
+/// 実行時・閲覧時の両方で同じ境界と所有者であることを確認する。名前の再利用も区別する。
+pub fn ownership(object: &shirokuma_core::catalog::Object) -> String {
+    format!("{:032x}{:032x}", object.id.0, object.owner.0)
+}
+
+fn view(name: String, filter: &str, tail: &str, catalog: &Catalog, roles: &RoleSet) -> ViewBinding {
+    let ids = catalog
+        .objects()
+        .filter(|o| {
+            matches!(
+                o.kind,
+                ObjectKind::View | ObjectKind::RowAccessPolicy | ObjectKind::MaskingPolicy
+            ) && roles.contains(o.owner)
+                && catalog.is_live(o.id)
+        })
+        .map(ownership)
+        .collect::<Vec<_>>()
+        .join(",");
     // DISTINCT は Pipelines が同じイベントを再配信したときのため。イベントIDが異なる再実行は区別する。
     let sql = format!(
         r#"SELECT DISTINCT
@@ -36,7 +53,10 @@ fn view(name: String, filter: &str, tail: &str) -> ViewBinding {
         NULLIF("query_text",'') AS "QUERY_TEXT", "execution_status" AS "EXECUTION_STATUS",
         NULLIF("error_code",'') AS "ERROR_CODE", NULLIF("object_name",'') AS "OBJECT_NAME",
         NULLIF("grantee_name",'') AS "GRANTEE_NAME", NULLIF("privilege",'') AS "PRIVILEGE",
-        NULLIF("profile",'') AS "PROFILE", NULLIF("bytes_scanned",-1) AS "BYTES_SCANNED",
+        __shirokuma_profile("profile",'{ids}') AS "PROFILE",
+        __shirokuma_plan("profile",'{ids}') AS "QUERY_PLAN",
+        __shirokuma_bytes("profile",'{ids}') AS "BYTES_SCANNED",
+        COALESCE(__shirokuma_error("profile",'{ids}'), NULLIF("error_code",'')) AS "ERROR_MESSAGE",
         to_timestamp_millis("start_time") AS "START_TIME", to_timestamp_millis("end_time") AS "END_TIME"
         FROM "AUDIT_EVENTS" WHERE {filter} {tail}"#
     );
@@ -84,7 +104,7 @@ pub fn usage(
         "GRANTS_TO_USERS" => r#""event_type" IN ('GRANT_USER','REVOKE_USER')"#,
         _ => return Err(denied()),
     };
-    Ok(Some(view(parts.join("."), filter, "")))
+    Ok(Some(view(parts.join("."), filter, "", catalog, roles)))
 }
 
 fn invalid() -> Error {
@@ -187,5 +207,7 @@ pub fn history(
         format!("SHIROKUMA.HISTORY_INTERNAL.QUERY_{index}"),
         &filter,
         &format!(r#"ORDER BY "END_TIME" DESC,"EVENT_ID" DESC LIMIT {limit}"#),
+        catalog,
+        roles,
     ))
 }

@@ -125,7 +125,7 @@ export async function runStatement(
   sql: string,
   options: StatementOptions = {},
 ): Promise<Response> {
-  if (!d.account.audit) return executeStatement(d, key, sql, options);
+  if (!d.account.audit) return stripProfile(await executeStatement(d, key, sql, options));
   const event = auditEvent("QUERY", options.route ?? "SQL");
   return audited(d.account, event, async () => {
     // USE ROLE や ALTER SESSION による変更の前に、実行者とセッションの文脈を確定する。
@@ -134,12 +134,24 @@ export async function runStatement(
     );
     auditSession(event, session);
     auditStatement(event, sql, options.operationId);
-    const res = await executeStatement(d, key, sql, { ...options, session }, event);
+    const res = stripProfile(await executeStatement(d, key, sql, { ...options, session }, event), event);
     if (res.headers.has("x-shirokuma-query-id")) return res;
     const response = new Response(res.body, res);
     response.headers.set("x-shirokuma-query-id", event.query_id);
     return response;
   });
+}
+
+// 門からの内部ヘッダーには境界ごとの所有ロール ID と未開示の統計がある。
+// 公開応答（MCP、ページングの初回を含む）に転送しない。
+function stripProfile(res: Response, event?: AuditEvent): Response {
+  const header = "x-shirokuma-internal-profile";
+  const value = res.headers.get(header);
+  if (value === null) return res;
+  if (event && value.length <= 6144) event.profile = value;
+  const headers = new Headers(res.headers);
+  headers.delete(header);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 async function executeStatement(
