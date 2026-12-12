@@ -216,6 +216,7 @@ impl Account {
             };
             let Outcome::CreateTable(pending) = control.execute(
                 &Command::CreateTable {
+                    keys: Vec::new(),
                     mode,
                     name,
                     columns,

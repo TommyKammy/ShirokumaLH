@@ -77,6 +77,7 @@ impl Primary {
     fn sql(&mut self, session: &str, sql: &str) -> Result<Json, String> {
         let (operation, seed) = (self.next(), self.next());
         let reply = self.apply(Entry::Execute {
+            ddl_v2: true,
             session: session.into(),
             sql: sql.into(),
             operation,
@@ -244,6 +245,7 @@ fn table_creation_is_logged_as_intent_then_publication() {
     let (operation, seed) = (p.next(), p.next());
     let reply = p
         .apply(Entry::Execute {
+            ddl_v2: true,
             session: "admin".into(),
             sql: "CREATE TABLE sales.raw.later (x INT)".into(),
             operation,
@@ -630,6 +632,7 @@ fn sql_op(
 ) -> Result<Json, String> {
     let seed = p.next();
     p.apply(Entry::Execute {
+        ddl_v2: true,
         session: session.into(),
         sql: sql.into(),
         operation: op,
@@ -861,6 +864,7 @@ fn control_writes_are_operations_and_resends_return_the_first_result() {
     let seed = p.next();
     let resend = replica
         .apply(&Entry::Execute {
+            ddl_v2: true,
             session: "admin".into(),
             sql: "CREATE ROLE r2".into(),
             operation: op_id(ms, 2),
@@ -908,6 +912,7 @@ fn reassigning_your_own_external_id_keeps_your_session_and_abandons_ended_create
     let (operation, seed) = (p.next(), p.next());
     let reply = p
         .apply(Entry::Execute {
+            ddl_v2: true,
             session: "admin2".into(),
             sql: "CREATE TABLE sales.raw.later2 (x INT)".into(),
             operation,
@@ -1084,6 +1089,7 @@ fn resume_is_not_recorded_as_a_finished_operation() {
     let (operation, seed) = (p.next(), p.next());
     let err = p
         .apply(Entry::Execute {
+            ddl_v2: true,
             session: "admin".into(),
             sql: "ALTER WAREHOUSE wh RESUME IF SUSPENDED".into(),
             operation,
@@ -1102,6 +1108,7 @@ fn resume_is_not_recorded_as_a_finished_operation() {
     let (operation, seed) = (p.next(), p.next());
     let err = p
         .apply(Entry::Execute {
+            ddl_v2: true,
             session: "admin".into(),
             sql: "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL".into(),
             operation,
@@ -1142,6 +1149,7 @@ fn abort_all_queries_names_the_warehouse_and_is_not_recorded() {
     let (operation, seed) = (p.next(), p.next());
     let err = p
         .apply(Entry::Execute {
+            ddl_v2: true,
             session: "admin".into(),
             sql: "ALTER WAREHOUSE wh ABORT ALL QUERIES".into(),
             operation,
@@ -1572,6 +1580,7 @@ fn durable_create_recovers_from_the_journal_and_rechecks_grants() {
         let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | sequence);
         let sql = format!("CREATE TABLE sales.raw.new{sequence} (id BIGINT)");
         let prepare = Entry::PrepareCreate {
+            ddl_v2: true,
             session: "analyst".into(),
             operation,
             sql: sql.clone(),
@@ -1631,6 +1640,7 @@ fn administrator_records_create_evidence_with_the_original_creators_grants() {
         let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | i);
         let seed = p.next();
         let prepare = Entry::PrepareCreate {
+            ddl_v2: true,
             session: "analyst".into(),
             operation,
             sql: format!("CREATE TABLE sales.raw.by_admin{i} (v BIGINT)"),
@@ -1698,6 +1708,7 @@ fn check_like_recovery(replace: bool) {
         };
         let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 10);
         let prepare = Entry::PrepareCreate {
+            ddl_v2: true,
             session: "analyst".into(),
             operation,
             seed: p.next(),
@@ -1818,6 +1829,7 @@ fn check_replacement_recovery(definition: &str, result_column: &str) {
         }
         let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 11);
         let prepare = Entry::PrepareCreate {
+            ddl_v2: true,
             session: "analyst".into(),
             operation,
             seed: p.next(),
@@ -1911,6 +1923,7 @@ fn self_like_replacement_matches_the_ordinary_statement() {
     let expected = ordinary.sql("admin", sql).unwrap();
     let operation = U128((10 << 80) | (7 << 76) | (2 << 62) | 12);
     let prepare = Entry::PrepareCreate {
+        ddl_v2: true,
         session: "admin".into(),
         operation,
         seed: p.next(),
@@ -2073,4 +2086,52 @@ fn ctas_source_select_must_be_authorized_by_the_primary_role() {
         input: None,
     });
     assert!(result.is_err());
+}
+
+#[test]
+fn replay_keeps_legacy_constraint_skipping_and_new_key_metadata() {
+    let mut p = setup();
+    let (operation, seed) = (p.next(), p.next());
+    // Before informational keys the parser skipped even an invalid local key.
+    let old: Entry = serde_json::from_value(json!({
+      "type":"execute", "session":"admin", "operation":operation, "seed":seed,
+      "sql":"CREATE TABLE sales.raw.old_keys (x BIGINT PRIMARY KEY, UNIQUE (absent))", "now":10
+    }))
+    .unwrap();
+    p.apply(old).unwrap();
+    p.apply(Entry::PublishTable {
+        session: "admin".into(),
+        operation,
+        now: 11,
+        schema_id: Some(0),
+    })
+    .unwrap();
+    let operation = op_id(12, 1);
+    let prepare = Entry::PrepareCreate {
+        ddl_v2: true,
+        session: "admin".into(),
+        operation,
+        seed: p.next(),
+        now: 12,
+        sql: "CREATE TABLE sales.raw.new_keys (x BIGINT PRIMARY KEY UNIQUE)".into(),
+    };
+    p.sql("admin", "USE WAREHOUSE wh").unwrap();
+    p.apply(prepare.clone()).unwrap();
+    p.account = replay(&p.log);
+    assert_eq!(p.apply(prepare).unwrap()["send"], false);
+    let finish = serde_json::from_value(
+        json!({"type":"finish_create","session":"admin","operation":operation,
+        "proof":{"table_uuid":"00000000-0000-4000-8000-000000000001","schema_id":0},"now":13}),
+    )
+    .unwrap();
+    p.apply(finish).unwrap();
+    p.account = replay(&p.log);
+    for (table, mark) in [("old_keys", "N"), ("new_keys", "Y")] {
+        let r = rows(
+            &p.sql("admin", &format!("DESCRIBE TABLE sales.raw.{table}"))
+                .unwrap(),
+        );
+        assert_eq!(r[0][5], mark);
+        assert_eq!(r[0][6], mark);
+    }
 }

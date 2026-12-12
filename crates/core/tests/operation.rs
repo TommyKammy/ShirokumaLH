@@ -707,6 +707,7 @@ fn prepare_table_mode(
                 ObjectKind::Table,
                 name("SALES.CORE.NEW_T"),
                 Detail::Table {
+                    keys: Vec::new(),
                     columns: cols(&["A"]),
                 },
             )

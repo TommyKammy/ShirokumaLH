@@ -166,11 +166,14 @@ fn create_table() {
         mode,
         name: n,
         columns,
+        keys,
         comment,
     } = c
     else {
         panic!("{c:?}")
     };
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[1].name.as_deref(), Some("PK"));
     assert_eq!(mode, CreateMode::IfNotExists);
     assert_eq!(n, name(&["DB", "S", "Orders"]));
     assert_eq!(comment.as_deref(), Some("orders"));
@@ -1312,6 +1315,7 @@ fn alter_table_column_structure_statements() {
         (
             "ALTER TABLE t ADD COLUMN IF NOT EXISTS note VARCHAR(10) COMMENT 'n'",
             ColumnAlteration::Add {
+                keys: Vec::new(),
                 if_not_exists: true,
                 column: col("NOTE", "VARCHAR(10)", true, Some("n")),
             },
@@ -1319,6 +1323,7 @@ fn alter_table_column_structure_statements() {
         (
             "ALTER TABLE t ADD c NUMBER NOT NULL",
             ColumnAlteration::Add {
+                keys: Vec::new(),
                 if_not_exists: false,
                 column: col("C", "NUMBER", false, None),
             },

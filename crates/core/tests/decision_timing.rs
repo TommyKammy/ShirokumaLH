@@ -66,6 +66,7 @@ fn decision_timing() {
                 ObjectKind::Table,
                 &format!("DB.S{s}.T{t}"),
                 Detail::Table {
+                    keys: Vec::new(),
                     columns: cols(&["A", "B"]),
                 },
             );

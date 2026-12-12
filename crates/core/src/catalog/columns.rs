@@ -11,6 +11,7 @@
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{Catalog, Column, Detail, NameContext, Principal};
@@ -20,6 +21,84 @@ use crate::ident::{Ident, ObjectName};
 use crate::kind::ObjectKind;
 use crate::privilege::Privilege;
 
+/// 宣言したキーの情報（§9.6）。行の検査やクエリの最適化には使わない。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KeyKind {
+    Primary,
+    Unique,
+    /// 参照先は宣言した名前と列順を保持する。参照列を省略した場合は空。
+    Foreign {
+        table: ObjectName,
+        columns: Vec<Ident>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KeyDefinition {
+    pub name: Option<Ident>,
+    pub kind: KeyKind,
+}
+
+/// 変更元の表内では列名でなく、宣言順のfield IDで追跡する。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TableKey {
+    pub definition: KeyDefinition,
+    pub fields: Vec<u32>,
+}
+
+fn validate_definitions<'a>(keys: impl Iterator<Item = (&'a KeyDefinition, usize)>) -> Result<()> {
+    let mut primary = false;
+    let mut names = BTreeSet::new();
+    for (key, count) in keys {
+        if let Some(name) = &key.name
+            && !names.insert(name)
+        {
+            return Err(Error::new(
+                ErrorCode::ObjectAlreadyExists,
+                format!("Duplicate constraint name '{}'.", name.to_sql()),
+            ));
+        }
+        match &key.kind {
+            KeyKind::Primary if primary => {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "A table can only have one primary key.",
+                ));
+            }
+            KeyKind::Primary => primary = true,
+            KeyKind::Foreign { columns, .. }
+                if !columns.is_empty()
+                    && (columns.len() != count
+                        || columns.iter().collect::<BTreeSet<_>>().len() != count) =>
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "A foreign key needs one distinct referenced column per local column.",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_keys(columns: &[Column], keys: &[TableKey]) -> Result<()> {
+    for key in keys {
+        let mut seen = BTreeSet::new();
+        if key.fields.is_empty()
+            || key.fields.iter().any(|field| {
+                !seen.insert(field) || !columns.iter().any(|column| column.field_id == *field)
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "A key must refer to distinct columns of this table.",
+            ));
+        }
+    }
+    validate_definitions(keys.iter().map(|key| (&key.definition, key.fields.len())))
+}
+
 /// 列の構造の変更。型の拡大が許されるかは呼び出し側（crates/sql）が確かめる。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ColumnChange {
@@ -28,6 +107,7 @@ pub enum ColumnChange {
         name: Ident,
         logical_type: String,
         comment: Option<String>,
+        keys: Vec<KeyDefinition>,
     },
     Drop(Vec<Ident>),
     Rename {
@@ -144,7 +224,19 @@ impl Catalog {
             }
         };
         match change {
-            ColumnChange::Add { name, .. } => absent(name),
+            ColumnChange::Add {
+                name, keys: added, ..
+            } => {
+                absent(name)?;
+                let Detail::Table { keys, .. } = &self.objects[&table].detail else {
+                    return Err(Error::internal("not a table"));
+                };
+                validate_definitions(
+                    keys.iter()
+                        .map(|k| (&k.definition, k.fields.len()))
+                        .chain(added.iter().map(|k| (k, 1))),
+                )
+            }
             ColumnChange::Drop(names) => {
                 let mut seen = BTreeSet::new();
                 for n in names {
@@ -276,10 +368,10 @@ impl Catalog {
                 return Err(Error::not_found(&c.qualified_name(table)));
             }
             c.check_privilege_with(&rs, table, Privilege::Ownership)?;
-            let Detail::Table { columns } = &mut c.object_mut(table)?.detail else {
+            let Detail::Table { columns, keys } = &mut c.object_mut(table)?.detail else {
                 return Err(Error::internal("not a table"));
             };
-            apply(columns, pending.change, added_field)?;
+            apply(columns, keys, pending.change, added_field)?;
             c.published_schemas.insert(table, schema_id);
             c.bump_object_version(table);
             Ok(())
@@ -306,7 +398,12 @@ impl Catalog {
     }
 }
 
-fn apply(columns: &mut Vec<Column>, change: ColumnChange, added_field: Option<u32>) -> Result<()> {
+fn apply(
+    columns: &mut Vec<Column>,
+    keys: &mut Vec<TableKey>,
+    change: ColumnChange,
+    added_field: Option<u32>,
+) -> Result<()> {
     let find = |columns: &mut Vec<Column>, n: &Ident| -> Result<usize> {
         columns
             .iter()
@@ -318,9 +415,14 @@ fn apply(columns: &mut Vec<Column>, change: ColumnChange, added_field: Option<u3
             name,
             logical_type,
             comment,
+            keys: added,
         } => {
             let field_id =
                 added_field.ok_or_else(|| Error::internal("the added column has no field ID"))?;
+            keys.extend(added.into_iter().map(|definition| TableKey {
+                definition,
+                fields: vec![field_id],
+            }));
             columns.push(Column {
                 field_id,
                 name,
@@ -329,7 +431,15 @@ fn apply(columns: &mut Vec<Column>, change: ColumnChange, added_field: Option<u3
                 comment,
             });
         }
-        ColumnChange::Drop(names) => columns.retain(|c| !names.contains(&c.name)),
+        ColumnChange::Drop(names) => {
+            columns.retain(|c| !names.contains(&c.name));
+            // 複合キーは一部を残さず、同名の列を作り直しても引き継がない。
+            keys.retain(|k| {
+                k.fields
+                    .iter()
+                    .all(|f| columns.iter().any(|c| c.field_id == *f))
+            });
+        }
         ColumnChange::Rename { from, to } => {
             let i = find(columns, &from)?;
             columns[i].name = to;

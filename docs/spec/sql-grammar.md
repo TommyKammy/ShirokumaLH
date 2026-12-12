@@ -104,14 +104,15 @@
                                 | MAX_CONCURRENCY_LEVEL = <整数>
                                 | <コメント句> }
 <列の定義>   ::= <識別子> <型> [ <列の制約> ... ]
-<列の制約>   ::= NOT NULL | NULL | DEFAULT <式> | <コメント句> | PRIMARY KEY | UNIQUE
+<列の制約>   ::= NOT NULL | NULL | DEFAULT <式> | <コメント句> | [ CONSTRAINT <識別子> ] { PRIMARY KEY | UNIQUE }
                | [ WITH ] MASKING POLICY <名前> [ USING ( <識別子> [, ...] ) ]
-               | REFERENCES <名前> [ ( <識別子> [, ...] ) ]
-<表の制約>   ::= [ CONSTRAINT <識別子> ] { PRIMARY KEY | UNIQUE | FOREIGN KEY } ( ... ) [ ... ]
+               | [ CONSTRAINT <識別子> ] REFERENCES <名前> [ ( <識別子> [, ...] ) ]
+<表の制約>   ::= [ CONSTRAINT <識別子> ] { PRIMARY KEY | UNIQUE } ( <識別子> [, ...] )
+               | [ CONSTRAINT <識別子> ] FOREIGN KEY ( <識別子> [, ...] ) REFERENCES <名前> [ ( <識別子> [, ...] ) ]
 ```
 
 - `DEFAULT <式>` は、深さ0の `,`・`)`・次の制約の語の手前までを式として切り出す。段階0は式を検査して保持するだけで、実行は `FEATURE_NOT_SUPPORTED`（段階1A）。
-- `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY`・`REFERENCES` は受け付けるが強制しない（仕様書 §9.6）。段階0では保持もしない。
+- `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY`・`REFERENCES` は受け付けるが強制しない（仕様書 §9.6）。1A-05以降、CREATE TABLE の列制約・表制約と ADD COLUMN の列制約を記録する。主キーの重複、同名の制約、ローカル列の不存在・重複、参照列を指定した場合の列数不一致・重複は拒否する。
 - ポリシーの本体の `<式>` は、深さ0の `COMMENT =` の手前までとする。
 - `DROP <種類> [ IF EXISTS ] <名前> [ CASCADE | RESTRICT ]` は、ロール・ウェアハウス・データベース・スキーマ・テーブル・ビュー・ポリシーで実装した（`CASCADE`・`RESTRICT` は受け付けて無視し、依存の扱いはコアの規則に従う）。
 - `TRUNCATE [ TABLE ] [ IF EXISTS ] <名前>` はウェアハウスに振り分ける。

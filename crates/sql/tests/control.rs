@@ -2985,3 +2985,111 @@ fn show_and_describe_columns_follow_snowflake() {
         ["ANALYST"]
     );
 }
+
+#[test]
+fn informational_keys_follow_field_ids_and_publication() {
+    use shirokuma_core::catalog::{KeyKind, TableKey};
+
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows(
+        r#"CREATE TABLE child (
+       id BIGINT CONSTRAINT pk PRIMARY KEY,
+       "Part" BIGINT UNIQUE, third BIGINT,
+       CONSTRAINT "Fk" FOREIGN KEY (third, "Part") REFERENCES db.s."Parent" (b,"A2"),
+       UNIQUE (id,third))"#,
+    );
+    let keys = |fx: &Fx| -> Vec<TableKey> {
+        let object = fx
+            .cat
+            .objects()
+            .find(|o| o.is_active() && o.name.as_str() == "CHILD")
+            .unwrap();
+        let Detail::Table { keys, .. } = &object.detail else {
+            panic!("missing table")
+        };
+        keys.clone()
+    };
+    let initial = keys(&fx);
+    assert_eq!(initial.len(), 4);
+    assert_eq!(initial[0].definition.name.as_ref().unwrap().as_str(), "PK");
+    assert_eq!(initial[2].definition.name.as_ref().unwrap().as_str(), "Fk");
+    assert_eq!(initial[2].fields, [3, 2]);
+    let KeyKind::Foreign { table, columns } = &initial[2].definition.kind else {
+        panic!("missing foreign key")
+    };
+    assert_eq!(table.to_sql(), r#"DB.S."Parent""#);
+    assert_eq!(
+        columns.iter().map(Ident::as_str).collect::<Vec<_>>(),
+        ["B", "A2"]
+    );
+    fx.rows("ALTER TABLE child RENAME COLUMN third TO renamed");
+    assert_eq!(keys(&fx), initial);
+    let r = fx.rows("DESCRIBE TABLE child");
+    assert_eq!(
+        &r.rows[0][3..7],
+        &[
+            Value::from("Y"),
+            Value::Null,
+            Value::from("Y"),
+            Value::from("Y")
+        ]
+    );
+    assert_eq!(r.rows[2][6], Value::from("Y"));
+
+    fx.hold_columns = true;
+    fx.rows("ALTER TABLE child DROP COLUMN renamed");
+    assert_eq!(keys(&fx), initial);
+    fx.publish_held().unwrap();
+    assert_eq!(keys(&fx), initial[..2]);
+    fx.hold_columns = false;
+    fx.rows("ALTER TABLE child ADD COLUMN renamed BIGINT");
+    assert_eq!(keys(&fx), initial[..2]);
+    let r = fx.rows("DESCRIBE TABLE child");
+    assert_eq!(r.rows[0][6], Value::from("N"));
+    assert_eq!(r.rows[2][6], Value::from("N"));
+    fx.rows("ALTER TABLE child ADD COLUMN link BIGINT REFERENCES db.s.parent");
+    assert!(
+        matches!(&keys(&fx)[2].definition.kind,KeyKind::Foreign{columns,..} if columns.is_empty())
+    );
+    fx.rows("CREATE OR REPLACE TABLE child (id BIGINT)");
+    assert!(keys(&fx).is_empty());
+}
+
+#[test]
+fn informational_keys_validate_definitions_before_commit() {
+    let mut fx = Fx::new();
+    fx.setup();
+    for (declaration, expected) in [
+        ("PRIMARY KEY (absent)", ErrorCode::ObjectNotFound),
+        ("PRIMARY KEY (id,id)", ErrorCode::InvalidParameterValue),
+        (
+            "PRIMARY KEY (id), PRIMARY KEY (id)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "FOREIGN KEY (id) REFERENCES parent(a,b)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CONSTRAINT k PRIMARY KEY (id), CONSTRAINT k UNIQUE(id)",
+            ErrorCode::ObjectAlreadyExists,
+        ),
+        ("FOREIGN KEY (id)", ErrorCode::SyntaxError),
+    ] {
+        assert_eq!(
+            fx.err(&format!("CREATE TABLE child (id BIGINT,{declaration})")),
+            expected
+        );
+    }
+    fx.rows("CREATE TABLE child (id BIGINT CONSTRAINT pk PRIMARY KEY)");
+    assert_eq!(
+        fx.err("ALTER TABLE child ADD COLUMN extra BIGINT PRIMARY KEY"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE child ADD COLUMN extra BIGINT CONSTRAINT pk UNIQUE"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(fx.rows("DESCRIBE TABLE child").rows.len(), 1);
+}

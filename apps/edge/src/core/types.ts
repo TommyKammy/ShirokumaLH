@@ -118,6 +118,7 @@ export type Entry =
   | { type: "open_session"; key: string; user: string }
   | {
       type: "execute";
+      ddl_v2?: boolean;
       session: string;
       sql: string;
       /** 操作ID（UUIDv7）。 */
@@ -127,11 +128,11 @@ export type Entry =
       /** 操作IDをクライアントが作った（再送に使う。失敗も記録する）。 */
       client_operation?: boolean;
     }
-  | { type: "execute_columns"; session:string; sql:string; seed:string; operation:string; now:number; client_operation:boolean }
+  | { type: "execute_columns"; ddl_v2?: boolean; session:string; sql:string; seed:string; operation:string; now:number; client_operation:boolean }
   | { type: "claim_columns"; operation:string; plan:ColumnPlan|null; failure?:CoreError; now:number }
   | { type:"reject_columns";operation:string;now:number }
   | { type: "column_proof"; actor?:string; session:string; operation:string; proof:ColumnPlan|null; now:number }
-  | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
+  | { type: "prepare_create"; ddl_v2?: boolean; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }

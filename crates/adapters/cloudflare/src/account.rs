@@ -39,7 +39,7 @@ use shirokuma_sql::definitions::CatalogDefinitions;
 use shirokuma_sql::operations::{
     format_operation_id, principal_key, show_operations, statement_label,
 };
-use shirokuma_sql::{Statement, parse};
+use shirokuma_sql::{Statement, parse, parse_ddl_version};
 
 /// 128ビットの値（JSONでは32桁の16進の文字列。JSの数値では表せないため）。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -69,6 +69,8 @@ impl<'de> Deserialize<'de> for U128 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
     ExecuteColumns {
+        #[serde(default)]
+        ddl_v2: bool,
         session: String,
         sql: String,
         operation: U128,
@@ -111,6 +113,8 @@ pub enum Entry {
         input: Option<CtasInput>,
     },
     PrepareCreate {
+        #[serde(default)]
+        ddl_v2: bool,
         session: String,
         operation: U128,
         sql: String,
@@ -234,6 +238,8 @@ pub enum Entry {
     /// `client_operation` が真なら、操作IDはクライアントが作ったもの（再送に使う）で、失敗も「不成立」として
     /// 記録する（再送には同じエラーを返す）。偽ならエッジが作ったもので、失敗は記録しない。
     Execute {
+        #[serde(default)]
+        ddl_v2: bool,
         session: String,
         sql: String,
         operation: U128,
@@ -475,12 +481,13 @@ impl Account {
                 input,
             } => self.admit_ctas(session, *operation, sql, *seed, *now, input.as_ref()),
             Entry::PrepareCreate {
+                ddl_v2,
                 session,
                 operation,
                 sql,
                 seed,
                 now,
-            } => self.prepare_create(session, *operation, sql, *seed, *now),
+            } => self.prepare_create(session, *operation, sql, *seed, *now, *ddl_v2),
             Entry::AdminCreateProof {
                 session,
                 actor,
@@ -778,6 +785,7 @@ impl Account {
                 Timestamp(now.saturating_mul(1000)),
             ),
             Entry::ExecuteColumns {
+                ddl_v2,
                 session,
                 sql,
                 operation,
@@ -786,6 +794,7 @@ impl Account {
                 client_operation,
             }
             | Entry::Execute {
+                ddl_v2,
                 session,
                 sql,
                 operation,
@@ -793,7 +802,7 @@ impl Account {
                 now,
                 client_operation,
             } => {
-                let analysis = parse(sql)?;
+                let analysis = parse_ddl_version(sql, *ddl_v2)?;
                 if analysis.route != Route::Control && *client_operation {
                     return Err(Error::new(
                         ErrorCode::FeatureNotSupported,

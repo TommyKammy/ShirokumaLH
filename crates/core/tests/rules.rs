@@ -662,6 +662,7 @@ fn rule_09_creation_uses_primary_role_only() {
             ObjectKind::Table,
             "SALES.CORE.NEW_T",
             Detail::Table {
+                keys: Vec::new(),
                 columns: cols(&["A"]),
             },
         )
@@ -962,6 +963,7 @@ fn rule_13_publish_rechecks_authorization() {
                     ObjectKind::Table,
                     name("SALES.CORE.LATE"),
                     Detail::Table {
+                        keys: Vec::new(),
                         columns: cols(&["A"]),
                     },
                 ),
@@ -1018,6 +1020,7 @@ fn rule_13_publish_succeeds_when_nothing_changed() {
                 ObjectKind::Table,
                 name("SALES.CORE.FRESH"),
                 Detail::Table {
+                    keys: Vec::new(),
                     columns: cols(&["A"]),
                 },
             ),
@@ -1062,6 +1065,7 @@ fn rule_14_create_needs_only_create_privilege_but_replace_needs_ownership() {
             ObjectKind::Table,
             "SALES.CORE.ORDERS",
             Detail::Table {
+                keys: Vec::new(),
                 columns: cols(&["A"]),
             },
             CreateMode::OrReplace,
@@ -1075,6 +1079,7 @@ fn rule_14_create_needs_only_create_privilege_but_replace_needs_ownership() {
             ObjectKind::Table,
             "SALES.CORE.ANALYST_T",
             Detail::Table {
+                keys: Vec::new(),
                 columns: cols(&["B"]),
             },
             CreateMode::OrReplace,
@@ -1329,6 +1334,7 @@ fn rule_15_invisible_names_collide_but_do_not_count_as_existing() {
     let restricted = g.fx.p("RESTRICTED_U", "RESTRICTED");
 
     let detail = || Detail::Table {
+        keys: Vec::new(),
         columns: cols(&["A"]),
     };
     let err =
