@@ -4,6 +4,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 export async function checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token }) {
   const file = `${dir}/select-${target}.json`;
   const db = "INSERT_CONTRACT_DB.S";
+  const statement = table => {
+    const source = table.endsWith("_SELF") ? table : table.endsWith("_VIEW") ? "SELECT_VIEW"
+      : table.endsWith("_POLICY") ? "SELECT_POLICY" : "SELECT_SRC";
+    const columns = table.endsWith("_INVALID") ? "id, id" : table.endsWith("_NULLS") ? "NULL"
+      : table.endsWith("_CAST") ? "CAST(id AS VARCHAR)" : "*";
+    return `INSERT INTO ${db}.${table} (id) SELECT ${columns} FROM ${db}.${source}${table.endsWith("_EMPTY") ? " WHERE id < 0" : ""}`;
+  };
   const cases = phase === "stop"
     ? ["ADMIN", "FROZEN", "SELF", "LEASED", "FILES", "CHILD", "CLAIMED", "SENT", "REPLY", "VERSION", "EMPTY", "POLICY", "VIEW", "INVALID", "NULLS", "CAST"].map(name => ({ table: "RID_SELECT_" + name, operation: operationId() }))
     : JSON.parse(readFileSync(file));
@@ -40,7 +47,7 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
         await sql(`INSERT INTO ${db}.${c.table} VALUES ${rows}`, operationId());
       }
       if (point === "reply") {
-        assert.equal(await probe(c), "COMMITTED:2");
+        assert.deepEqual(await sql(statement(c.table), c.operation), [[2]]);
         await sql(`INSERT INTO ${db}.${c.table} VALUES (99)`, operationId());
         continue;
       }
@@ -92,7 +99,16 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
       const failed = ["version", "claimed", "policy", "invalid", "nulls"].includes(point);
       const count = point === "self" ? 100 : point === "empty" ? 0 : 2;
       const result = failed ? "FAILED" : `COMMITTED:${count}`;
-      assert.deepEqual(await Promise.all([probe(c), probe(c)]), [result, result], point);
+      const query = statement(c.table);
+      const retries = [sql(query, c.operation), sql(query, c.operation.toUpperCase())];
+      if (failed) {
+        const errors = await Promise.allSettled(retries);
+        assert.ok(errors.every(e => e.status === "rejected"), point);
+        assert.equal(errors[0].reason.message, errors[1].reason.message);
+      } else {
+        assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
+        if (point === "self") await assert.rejects(sql(query + " LIMIT 1", c.operation), /OPERATION_ID_CONFLICT/);
+      }
       const expected = point === "self" ? Array.from({ length: 200 }, (_, i) => [Math.floor(i / 2)])
         : [...(failed || count === 0 ? [] : [[42], [42]]), ...(["reply","version"].includes(point) ? [[99]] : [])];
       assert.deepEqual(await sql(`SELECT * FROM ${db}.${c.table} ORDER BY id`), expected, point);

@@ -3,7 +3,7 @@
 // DPoPの証明は jose で作る（ES256。要求ごとに新しい jti）。
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { BASE_URL } from "./harness";
+import { BASE_URL } from "./base-url";
 
 export type Fetch = (request: Request) => Promise<Response> | Response;
 

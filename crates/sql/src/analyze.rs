@@ -52,7 +52,7 @@ impl Analysis {
                     && insert.multi_table_insert_type.is_none() && insert.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))))
     }
 
-    /// Internal durable append path. Keep public VALUES classification separate.
+    /// Classify SELECT appends separately so only explicit operation IDs opt into durable execution.
     pub fn is_insert_select(&self) -> bool {
         use sqlparser::ast::{SetExpr, Statement as Ast};
         fn select(expr: &SetExpr) -> bool {

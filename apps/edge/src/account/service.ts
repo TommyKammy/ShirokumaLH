@@ -491,7 +491,7 @@ export class AccountService {
     }
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
-    if (classification.insert_values || classification.truncate) {
+    if (classification.insert_values || classification.insert_select || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId);
