@@ -57,7 +57,7 @@ impl Engine {
     }
 
     /// Pin the destination and every read together, including self reads through views.
-    pub async fn plan_insert_select(
+    pub async fn plan_frozen_dml(
         &self,
         sql: String,
         mut scope: StatementScope,
@@ -74,12 +74,12 @@ impl Engine {
         let first = scope
             .bindings
             .first()
-            .ok_or_else(|| EngineError::syntax("Missing INSERT target"))?;
+            .ok_or_else(|| EngineError::syntax("Missing DML target"))?;
         if target.as_deref() != Some(first.name.as_str()) || first.frozen.as_ref() != Some(version)
         {
             return Err(EngineError::new(
                 ErrorCode::CatalogVersionChanged,
-                "INSERT target changed during inspection.",
+                "DML target changed during inspection.",
             ));
         }
         Ok(CtasPlan {
@@ -248,7 +248,7 @@ impl Engine {
 
 impl CtasPlan {
     /// Accept only the authorized scope with a physical version added to every dependency.
-    pub fn matches_insert_scope(&self, expected: &StatementScope) -> bool {
+    pub fn matches_dml_scope(&self, expected: &StatementScope) -> bool {
         fn clear_table(b: &mut Binding) -> bool {
             b.frozen.take().is_some()
                 && b.policies

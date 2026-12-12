@@ -175,7 +175,7 @@ pub(super) async fn run(
                         let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| EngineError::syntax("Invalid INSERT binding"))?;
                         let version = PinnedVersion { table_uuid: metadata.uuid().to_string(), schema_id: metadata.current_schema_id(), snapshot_id: metadata.current_snapshot_id() };
                         let scope = StatementScope { bindings: req.bindings, views: req.views, security: req.security };
-                        let plan = engine.plan_insert_select(req.sql, scope, &version).await?;
+                        let plan = engine.plan_frozen_dml(req.sql, scope, &version).await?;
                         reply["input"] = json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_| EngineError::internal("Invalid INSERT plan"))?});
                     }
                     Ok(reply)
@@ -221,7 +221,7 @@ pub(super) async fn run(
                     serde_json::from_str(&input.plan).map_err(|_| invalid())?;
                 if input.request != request
                     || plan.sql != req.sql
-                    || !plan.matches_insert_scope(&scope)
+                    || !plan.matches_dml_scope(&scope)
                 {
                     return Err(invalid());
                 }
