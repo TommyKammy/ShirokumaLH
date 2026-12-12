@@ -3281,7 +3281,7 @@ pub fn privilege_name(p: Privilege) -> &'static str {
 
 /// 論理型の分類（型の拡大の判定用。Icebergの型と同じ分け方。仕様書 §10.1）。
 #[derive(PartialEq, Eq)]
-enum TypeClass {
+pub(crate) enum TypeClass {
     Decimal {
         precision: u32,
         scale: u32,
@@ -3293,7 +3293,7 @@ enum TypeClass {
     Other(String),
 }
 
-fn type_class(logical: &str) -> TypeClass {
+pub(crate) fn type_class(logical: &str) -> TypeClass {
     let upper = logical.trim().to_ascii_uppercase();
     let (base, args) = match upper.find('(') {
         Some(i) => (

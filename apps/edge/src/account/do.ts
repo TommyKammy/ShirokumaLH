@@ -1,5 +1,7 @@
 // Account DO（段階0の計画07）。アカウントに1つだけ置く、権限の正本。中身は service.ts の AccountService。
 // 記録はDOのSQLiteに置く。`sql.exec` は同期的で、書いた内容は応答より前に永続化される（output gate）。
+import type { AuditEvent } from "../audit";
+import { AuditStore } from "./audit-store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type {
@@ -53,12 +55,23 @@ class SqlLog implements LogStore {
 }
 
 export class AccountDO extends DurableObject<Env> {
+  private readonly outbox: AuditStore;
   protected readonly service: AccountService;
   /** このインスタンスで知った地域（region()。undefined はまだ調べていない）。 */
   private regionSeen: string | null | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.outbox = new AuditStore(
+      (sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray(),
+      {
+        ...(env.ENGINE_URL ? { engineUrl: env.ENGINE_URL } : {}),
+        ...(env.AUDIT_PIPELINE ? { pipeline: env.AUDIT_PIPELINE } : {}),
+        ...(env.AUDIT_NAMESPACE ? { namespace: env.AUDIT_NAMESPACE } : {}),
+      },
+    );
+    // 再起動や送信先の設定後は、次のログインを待たず残っているイベントの送信を再開する。
+    if (this.outbox.pending()) ctx.blockConcurrencyWhile(() => this.scheduleAudit(5000));
     this.service = new AccountService(
       coreModule,
       new SqlLog(ctx.storage.sql),
@@ -125,6 +138,33 @@ export class AccountDO extends DurableObject<Env> {
     await this.ctx.storage.put(REGION_KEY, region ?? "");
     console.log(JSON.stringify({ event: "account_region_detected", loc, colo, region }));
     return (this.regionSeen = region);
+  }
+
+  private async scheduleAudit(delay: number): Promise<void> {
+    if ((this.env.AUDIT_PIPELINE || this.env.ENGINE_URL) && await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(Date.now() + delay);
+    }
+  }
+
+  async audit(events: AuditEvent[]): Promise<Outcome<null>> {
+    return capture(async () => {
+      this.outbox.enqueue(events);
+      await this.scheduleAudit(5000);
+      return null;
+    });
+  }
+
+  override async alarm(): Promise<void> {
+    if (!this.outbox.pending()) return;
+    try {
+      await this.outbox.flush();
+    } finally {
+      if (this.outbox.pending()) await this.scheduleAudit(30000);
+    }
+  }
+
+  async auditNamespace(): Promise<string> {
+    return this.outbox.flush();
   }
 
   async openSession(session: string, user: string): Promise<Outcome<SessionInfo>> {

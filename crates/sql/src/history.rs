@@ -1,0 +1,191 @@
+//! 監査用 Iceberg 表は利用者の名前空間に登録しない。認可条件を含む
+//! Secure View を文ごとに作り、外側の述語・LIMIT より先に適用する。
+use shirokuma_contracts::scope::{TableBinding, ViewBinding};
+use shirokuma_core::catalog::{Catalog, NameContext, Principal, RoleSet};
+use shirokuma_core::error::{Error, ErrorCode, Result};
+use shirokuma_core::ident::ObjectName;
+use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::privilege::Privilege;
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Value,
+};
+
+use crate::classify::normalize_ident;
+use crate::names::ident;
+
+pub fn is_function(parts: &[String]) -> bool {
+    matches!(parts, [schema, name] | [_, schema, name] if schema=="INFORMATION_SCHEMA" &&
+        matches!(name.as_str(),"QUERY_HISTORY"|"QUERY_HISTORY_BY_USER"|"QUERY_HISTORY_BY_WAREHOUSE"))
+}
+
+pub fn denied() -> Error {
+    Error::new(
+        ErrorCode::ObjectNotFound,
+        "History does not exist or not authorized.",
+    )
+}
+
+fn view(name: String, filter: &str, tail: &str) -> ViewBinding {
+    // DISTINCT は Pipelines が同じイベントを再配信したときのため。イベントIDが異なる再実行は区別する。
+    let sql = format!(
+        r#"SELECT DISTINCT
+        "event_id" AS "EVENT_ID", "event_type" AS "EVENT_TYPE", "route" AS "ROUTE",
+        NULLIF("query_id",'') AS "QUERY_ID", NULLIF("operation_id",'') AS "OPERATION_ID",
+        NULLIF("user_name",'') AS "USER_NAME", NULLIF("role_name",'') AS "ROLE_NAME",
+        NULLIF("warehouse_name",'') AS "WAREHOUSE_NAME", NULLIF("query_tag",'') AS "QUERY_TAG",
+        NULLIF("query_text",'') AS "QUERY_TEXT", "execution_status" AS "EXECUTION_STATUS",
+        NULLIF("error_code",'') AS "ERROR_CODE", NULLIF("object_name",'') AS "OBJECT_NAME",
+        NULLIF("grantee_name",'') AS "GRANTEE_NAME", NULLIF("privilege",'') AS "PRIVILEGE",
+        NULLIF("profile",'') AS "PROFILE", NULLIF("bytes_scanned",-1) AS "BYTES_SCANNED",
+        to_timestamp_millis("start_time") AS "START_TIME", to_timestamp_millis("end_time") AS "END_TIME"
+        FROM "AUDIT_EVENTS" WHERE {filter} {tail}"#
+    );
+    ViewBinding {
+        name,
+        sql,
+        secure: true,
+        visible: false,
+        metadata: None,
+        bindings: vec![TableBinding {
+            name: "AUDIT_EVENTS".into(),
+            namespace: "__audit__".into(),
+            table: "events".into(),
+            policies: None,
+            snapshot_id: None,
+            schema_id: None,
+            string_limits: vec![],
+            timestamp_zones: vec![],
+        }],
+        views: vec![],
+        row_access: None,
+        row_access_mapping: vec![],
+    }
+}
+
+pub fn usage(
+    parts: &[String],
+    catalog: &Catalog,
+    roles: &RoleSet,
+    system_read: bool,
+) -> Result<Option<ViewBinding>> {
+    let [db, schema, name] = parts else {
+        return Ok(None);
+    };
+    if db != "SHIROKUMA" || schema != "ACCOUNT_USAGE" {
+        return Ok(None);
+    }
+    if !system_read || !roles.contains(catalog.system_roles().accountadmin) {
+        return Err(denied());
+    }
+    let filter = match name.as_str() {
+        "QUERY_HISTORY" => r#""query_id" <> ''"#,
+        "LOGIN_HISTORY" => r#""event_type" IN ('LOGIN','SETUP','ADMIN_RECOVERED')"#,
+        "GRANTS_TO_ROLES" => r#""event_type" IN ('GRANT_ROLE','REVOKE_ROLE')"#,
+        "GRANTS_TO_USERS" => r#""event_type" IN ('GRANT_USER','REVOKE_USER')"#,
+        _ => return Err(denied()),
+    };
+    Ok(Some(view(parts.join("."), filter, "")))
+}
+
+fn invalid() -> Error {
+    Error::new(
+        ErrorCode::InvalidParameterValue,
+        "Invalid query history arguments.",
+    )
+}
+
+fn arguments(f: &Function, kind: &str) -> Result<(u32, String)> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Err(invalid());
+    };
+    if list.duplicate_treatment.is_some()
+        || !list.clauses.is_empty()
+        || f.filter.is_some()
+        || f.over.is_some()
+        || !f.within_group.is_empty()
+        || f.null_treatment.is_some()
+        || !matches!(f.parameters, FunctionArguments::None)
+    {
+        return Err(invalid());
+    }
+    let mut limit = None;
+    let mut filter = String::new();
+    for arg in &list.args {
+        let FunctionArg::Named {
+            name,
+            arg: FunctionArgExpr::Expr(Expr::Value(v)),
+            operator: FunctionArgOperator::RightArrow,
+        } = arg
+        else {
+            return Err(invalid());
+        };
+        let key = normalize_ident(name);
+        match (key.as_str(), &v.value) {
+            ("RESULT_LIMIT", Value::Number(n, false)) if limit.is_none() => {
+                limit = Some(
+                    n.parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=10000).contains(n))
+                        .ok_or_else(invalid)?,
+                );
+            }
+            (_, Value::SingleQuotedString(s))
+                if filter.is_empty() && !s.contains(['\'', '\\', '\0']) =>
+            {
+                let column = match (kind, key.as_str()) {
+                    ("QUERY_HISTORY_BY_USER", "USER_NAME") => "user_name",
+                    ("QUERY_HISTORY_BY_WAREHOUSE", "WAREHOUSE_NAME") => "warehouse_name",
+                    _ => return Err(invalid()),
+                };
+                filter = format!(r#" AND "{column}" = '{s}'"#);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok((limit.unwrap_or(100), filter))
+}
+
+pub fn history(
+    catalog: &Catalog,
+    principal: &Principal,
+    ctx: NameContext,
+    roles: &RoleSet,
+    parts: &[String],
+    f: &Function,
+    index: usize,
+) -> Result<ViewBinding> {
+    if let [db, _, _] = parts {
+        let db = catalog.resolve(
+            principal,
+            ObjectKind::Database,
+            ctx,
+            &ObjectName::new(vec![ident(db)?])?,
+        )?;
+        catalog.check_privilege_with(roles, db, Privilege::Usage)?;
+    }
+    let (limit, extra) = arguments(f, parts.last().ok_or_else(invalid)?)?;
+    let mut filter =
+        r#""query_id" <> '' AND "end_time" >= (to_unixtime(now()) - 604800) * 1000"#.to_owned();
+    if !roles.contains(catalog.system_roles().accountadmin)
+        && !catalog.has_account_privilege(roles, Privilege::MonitorExecution)
+    {
+        let user = principal.user.ok_or_else(denied)?;
+        filter.push_str(&format!(r#" AND ("user_id" = '{:032x}'"#, user.0));
+        for wh in catalog.objects().filter(|o| {
+            o.kind == ObjectKind::Warehouse
+                && catalog.is_live(o.id)
+                && catalog
+                    .check_privilege_with(roles, o.id, Privilege::Monitor)
+                    .is_ok()
+        }) {
+            filter.push_str(&format!(r#" OR "warehouse_id" = '{:032x}'"#, wh.id.0));
+        }
+        filter.push(')');
+    }
+    filter.push_str(&extra);
+    Ok(view(
+        format!("SHIROKUMA.HISTORY_INTERNAL.QUERY_{index}"),
+        &filter,
+        &format!(r#"ORDER BY "END_TIME" DESC,"EVENT_ID" DESC LIMIT {limit}"#),
+    ))
+}

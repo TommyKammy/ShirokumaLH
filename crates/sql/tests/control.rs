@@ -3093,3 +3093,203 @@ fn informational_keys_validate_definitions_before_commit() {
     );
     assert_eq!(fx.rows("DESCRIBE TABLE child").rows.len(), 1);
 }
+
+fn information(fx: &mut Fx, view: &str) -> ResultSet {
+    let mut request = fx.request(&format!("SELECT * FROM information_schema.{view}"));
+    assert_eq!(request.views.len(), 1);
+    assert!(request.bindings.is_empty());
+    assert!(request.result_authorization.unwrap().time_dependent_policy);
+    let binding = request.views.pop().unwrap();
+    assert!(binding.sql.is_empty());
+    binding.metadata.unwrap()
+}
+
+#[test]
+fn information_schema_filters_metadata_before_binding() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE secrets (internal_key INT);
+         CREATE SECURE VIEW items AS SELECT internal_key AS public_id FROM secrets;
+         GRANT SELECT ON VIEW items TO ROLE analyst;
+         GRANT SELECT ON TABLE orders TO ROLE analyst;
+         CREATE ROLE inactive;
+         CREATE ROLE unrelated;
+         GRANT ROLE inactive TO USER admin;
+         CREATE DATABASE private_db;
+         CREATE SCHEMA private_db.raw;
+         CREATE TABLE orders (private_id INT);
+         USE SCHEMA sales.raw",
+    );
+    assert!(matches!(
+        information(&mut fx, "views").column("VIEW_DEFINITION").unwrap()[0],
+        Value::Text(s) if s.to_uppercase().contains("SECRETS")
+    ));
+    fx.rows("USE ROLE analyst");
+    assert_eq!(
+        texts(&information(&mut fx, "databases"), "DATABASE_NAME"),
+        ["SALES"]
+    );
+    assert_eq!(
+        texts(&information(&mut fx, "schemata"), "SCHEMA_NAME"),
+        ["RAW"]
+    );
+    let tables = information(&mut fx, "tables");
+    assert_eq!(texts(&tables, "TABLE_NAME"), ["ORDERS", "ITEMS"]);
+    assert_eq!(texts(&tables, "TABLE_TYPE"), ["BASE TABLE", "VIEW"]);
+    let columns = information(&mut fx, "columns");
+    assert_eq!(
+        texts(&columns, "COLUMN_NAME"),
+        ["ID", "REGION", "EMAIL", "AMOUNT", "PUBLIC_ID"]
+    );
+    assert_eq!(
+        columns.column("ORDINAL_POSITION").unwrap()[3],
+        &Value::Int(4)
+    );
+    assert_eq!(
+        columns.column("IS_NULLABLE").unwrap()[0],
+        &Value::from("NO")
+    );
+    assert_eq!(
+        columns.column("NUMERIC_PRECISION").unwrap()[3],
+        &Value::Int(10)
+    );
+    assert_eq!(columns.column("NUMERIC_SCALE").unwrap()[3], &Value::Int(2));
+    let views = information(&mut fx, "views");
+    assert_eq!(texts(&views, "TABLE_NAME"), ["ITEMS"]);
+    assert_eq!(views.column("VIEW_DEFINITION").unwrap(), [&Value::Null]);
+    assert_eq!(texts(&views, "IS_SECURE"), ["YES"]);
+    let grants = information(&mut fx, "table_privileges");
+    assert!(
+        texts(&grants, "PRIVILEGE_TYPE")
+            .iter()
+            .any(|s| s == "SELECT")
+    );
+    assert!(
+        texts(&grants, "TABLE_NAME")
+            .iter()
+            .all(|s| s == "ORDERS" || s == "ITEMS")
+    );
+    let enabled = texts(&information(&mut fx, "enabled_roles"), "ROLE_NAME");
+    assert_eq!(enabled, ["PUBLIC", "ANALYST"]);
+    let available = texts(&information(&mut fx, "applicable_roles"), "ROLE_NAME");
+    assert!(available.iter().any(|s| s == "INACTIVE"));
+    assert!(!available.iter().any(|s| s == "UNRELATED"));
+    assert_eq!(
+        fx.err("SELECT * FROM private_db.information_schema.tables"),
+        ErrorCode::ObjectNotFound
+    );
+    let query = fx.request(
+        "SELECT a.table_name FROM sales.information_schema.tables a JOIN information_schema.tables b ON a.table_name = b.table_name",
+    );
+    assert_eq!(query.views.len(), 1);
+    assert_eq!(query.views[0].name, "SALES.INFORMATION_SCHEMA.TABLES");
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+            REVOKE SELECT ON TABLE orders FROM ROLE analyst;
+            USE ROLE analyst",
+    );
+    assert_eq!(
+        texts(&information(&mut fx, "tables"), "TABLE_NAME"),
+        ["ITEMS"]
+    );
+    assert_eq!(
+        texts(&information(&mut fx, "columns"), "COLUMN_NAME"),
+        ["PUBLIC_ID"]
+    );
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+            REVOKE USAGE ON SCHEMA sales.raw FROM ROLE analyst;
+            USE ROLE analyst",
+    );
+    assert!(information(&mut fx, "tables").rows.is_empty());
+    assert!(information(&mut fx, "table_privileges").rows.is_empty());
+}
+
+#[test]
+fn information_schema_is_scoped_and_read_only() {
+    let mut fx = Fx::new();
+    fx.rows("CREATE WAREHOUSE wh");
+    fx.rows("USE WAREHOUSE wh");
+    assert_eq!(
+        fx.err("SELECT * FROM information_schema.columns"),
+        ErrorCode::NoCurrentDatabase
+    );
+    fx.all("CREATE DATABASE test_db; CREATE SCHEMA test_db.s; CREATE TABLE t(name VARCHAR)");
+    let quoted = r#"CREATE TABLE "T'\X" ("C's" VARCHAR(23))"#;
+    fx.rows(quoted);
+    let columns = information(&mut fx, "columns");
+    assert_eq!(texts(&columns, "TABLE_NAME"), ["T", r"T'\X"]);
+    assert_eq!(texts(&columns, "COLUMN_NAME"), ["NAME", "C's"]);
+    assert_eq!(
+        columns.column("CHARACTER_MAXIMUM_LENGTH").unwrap()[1],
+        &Value::Int(23)
+    );
+    for sql in [
+        "INSERT INTO information_schema.tables VALUES ('X')",
+        "UPDATE information_schema.tables SET table_name = 'X'",
+        "DELETE FROM information_schema.tables",
+        "INSERT INTO t SELECT table_name FROM information_schema.tables",
+        "WITH x AS (SELECT table_name FROM information_schema.tables) INSERT INTO t SELECT * FROM x",
+        "SELECT table_name INTO t FROM information_schema.tables",
+        "DELETE FROM t WHERE name IN (SELECT table_name FROM information_schema.tables)",
+    ] {
+        assert_eq!(fx.err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+    }
+    assert!(
+        fx.try_run("CREATE VIEW leak AS SELECT * FROM information_schema.tables")
+            .is_err()
+    );
+    assert_eq!(
+        fx.err("SELECT * FROM information_schema.no_such_view"),
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn audit_history_is_authorized_before_warehouse_execution() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let usage = "SELECT * FROM shirokuma.account_usage.query_history";
+    let own = "SELECT * FROM TABLE(information_schema.query_history(result_limit => 20)) h";
+    let request = fx.request(usage);
+    let view = &request.views[0];
+    assert!(view.secure && !view.visible);
+    assert!(request.result_authorization.unwrap().time_dependent_policy);
+    assert_eq!(view.bindings[0].namespace, "__audit__");
+    assert_eq!(view.bindings[0].table, "events");
+    assert!(fx.request(own).views[0].sql.contains("LIMIT 20"));
+    fx.rows("USE ROLE analyst");
+    assert_eq!(fx.err(usage), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("SELECT * FROM shirokuma.history_internal.query_0"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("DELETE FROM shirokuma.account_usage.login_history"),
+        ErrorCode::ObjectNotFound
+    );
+    let request = fx.request(own);
+    let text = &request.views[0].sql;
+    assert!(text.contains("0000000000000000000000000000000a") && text.contains("604800"));
+    assert!(!text.contains("warehouse_id"));
+    assert!(fx.request("SELECT * FROM TABLE(sales.information_schema.query_history_by_user(user_name => 'ADMIN'))").views[0].sql.contains("= 'ADMIN'"));
+    assert!(fx.request("SELECT * FROM TABLE(information_schema.query_history_by_warehouse(warehouse_name => 'WH'))").views[0].sql.contains("= 'WH'"));
+    for args in [
+        "result_limit => 0",
+        "result_limit => 10001",
+        "result_limit => 2, result_limit => 3",
+        "user_name => 'abc'' OR TRUE --'",
+    ] {
+        assert_eq!(
+            fx.err(&format!(
+                "SELECT * FROM TABLE(information_schema.query_history_by_user({args}))"
+            )),
+            ErrorCode::InvalidParameterValue
+        );
+    }
+    fx.all(
+        "USE ROLE ACCOUNTADMIN; GRANT MONITOR ON WAREHOUSE wh TO ROLE analyst; USE ROLE analyst",
+    );
+    assert!(fx.request(own).views[0].sql.contains("warehouse_id"));
+}

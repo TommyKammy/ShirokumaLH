@@ -133,6 +133,11 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::AlterColumns{..})) {
                 return Ok(json!({"route":a.route,"alter_columns":true}));
             }
+            if let shirokuma_sql::Statement::Command(cmd) = &a.statement
+                && let Some(grant) = grant_audit(cmd)
+            {
+                return Ok(json!({"route":a.route, "grant":grant}));
+            }
             let mut tokens = tokenize(&sql)?;
             if tokens.last().is_some_and(|t| t.is_symbol(";")) {
                 tokens.pop();
@@ -156,5 +161,84 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
     match result {
         Ok(v) => json!({ "ok": v }),
         Err(e) => error_json(&e),
+    }
+}
+
+/// 監査に必要な DCL の対象だけを渡す。引用符付き識別子を含む SQL をエッジで再解釈しない。
+fn grant_audit(cmd: &shirokuma_contracts::command::Command) -> Option<Json> {
+    use shirokuma_contracts::command::{Command, Container, GrantOn, Grantee, Privileges};
+
+    let object = |target: &GrantOn| match target {
+        GrantOn::Account => String::from("ACCOUNT"),
+        GrantOn::Object { name, .. } => name.0.join("."),
+        GrantOn::All { container, .. } | GrantOn::Future { container, .. } => {
+            let (Container::Database(name) | Container::Schema(name)) = container;
+            name.0.join(".")
+        }
+    };
+    let privilege = |p: &Privileges| match p {
+        Privileges::All => String::from("ALL"),
+        Privileges::List(list) => list.join(", "),
+    };
+    let (grantee, user, object_name, privilege) = match cmd {
+        Command::GrantRole { role, to } | Command::RevokeRole { role, from: to } => {
+            let (Grantee::Role(name) | Grantee::User(name)) = to;
+            (
+                name,
+                matches!(to, Grantee::User(_)),
+                role.clone(),
+                String::from("ROLE"),
+            )
+        }
+        Command::Grant {
+            privileges, on, to, ..
+        } => (to, false, object(on), privilege(privileges)),
+        Command::Revoke {
+            privileges,
+            on,
+            from,
+            grant_option_for,
+            ..
+        } => {
+            let mut value = privilege(privileges);
+            if *grant_option_for {
+                value.insert_str(0, "GRANT OPTION FOR ");
+            }
+            (from, false, object(on), value)
+        }
+        Command::GrantOwnership { on, to, .. } => {
+            (to, false, object(on), String::from("OWNERSHIP"))
+        }
+        _ => return None,
+    };
+    let revoke = matches!(cmd, Command::RevokeRole { .. } | Command::Revoke { .. });
+    Some(
+        json!({ "revoke": revoke, "user": user, "object_name": object_name, "grantee_name": grantee, "privilege": privilege }),
+    )
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn classify_only_exports_dcl_metadata() {
+        let classify = |sql| {
+            let input = json!({"op":"classify", "sql":sql}).to_string();
+            call(&mut Account::new(), input.as_bytes())["ok"]["grant"].clone()
+        };
+        assert_eq!(
+            classify(r#"REVOKE ROLE "role TO" FROM USER "a""b""#),
+            json!({"revoke":true, "user":true, "object_name":"role TO", "grantee_name":"a\"b", "privilege":"ROLE"})
+        );
+        assert_eq!(
+            classify("GRANT SELECT, INSERT ON TABLE db.s.t TO ROLE analyst"),
+            json!({"revoke":false, "user":false, "object_name":"DB.S.T", "grantee_name":"ANALYST", "privilege":"SELECT, INSERT"})
+        );
+        assert_eq!(
+            classify("GRANT OWNERSHIP ON ALL TABLES IN SCHEMA db.s TO ROLE owner")["object_name"],
+            "DB.S"
+        );
+        assert_eq!(classify("SELECT 'private'"), Json::Null);
     }
 }

@@ -21,6 +21,7 @@
 //! `/v1/statements` は制御プレーンが束縛を作った後の文を受ける。`/v1/sql` はネイティブ版の制御プレーン
 //! （[`control`]）が文をパースし、制御プレーンの文はコアで、ウェアハウスの文はエンジンで実行する。
 
+mod audit;
 pub mod control;
 mod insert;
 pub mod lifecycle;
@@ -576,6 +577,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/catalog", get(catalog_info))
         .route("/v1/stats", get(runtime_stats))
         .route("/v1/stats/reset", post(reset_runtime_peaks))
+        .route("/v1/audit", post(audit::append))
         .route("/v1/operations/insert", post(insert::run))
         .route("/v1/operations/reconcile", post(reconcile_data))
         .route("/v1/tables", post(create_table))

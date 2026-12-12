@@ -712,6 +712,7 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
     let scope = StatementScope {
         bindings: vec![],
         views: vec![ViewBinding {
+            metadata: None,
             name: "DB.S.V".into(),
             sql: "SELECT ID FROM DB.S.T".into(),
             secure: false,

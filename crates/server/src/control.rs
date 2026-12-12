@@ -11,18 +11,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use datafusion::arrow::array::{
-    ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, StringBuilder, TimestampMicrosecondBuilder,
-};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use shirokuma_contracts::capability::{Capabilities, Route};
-use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
+use shirokuma_contracts::result::ResultSet;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
 use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
 use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::Session;
+pub use shirokuma_engine::metadata::to_statement_result;
 use shirokuma_engine::{
     ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, StatementResult, StatementScope,
 };
@@ -454,91 +451,6 @@ fn name_scope(catalog: &Catalog, session: &Session) -> NameScope {
         database: name(session.database),
         schema: name(session.schema),
     }
-}
-
-/// 制御プレーンの結果セットをArrowにする。
-pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineError> {
-    let fields: Vec<Field> = rows
-        .columns
-        .iter()
-        .map(|c| {
-            let ty = match c.column_type {
-                ColumnType::Text => DataType::Utf8,
-                ColumnType::Int => DataType::Int64,
-                ColumnType::Bool => DataType::Boolean,
-                ColumnType::Timestamp => {
-                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-                }
-            };
-            Field::new(&c.name, ty, true)
-        })
-        .collect();
-    let schema = Arc::new(Schema::new(fields));
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(rows.columns.len());
-    for (i, c) in rows.columns.iter().enumerate() {
-        let values = rows.rows.iter().map(|r| &r[i]);
-        let mismatch = || {
-            EngineError::new(
-                ErrorCode::InternalError,
-                format!("column {} has a value of another type", c.name),
-            )
-        };
-        let array: ArrayRef = match c.column_type {
-            ColumnType::Text => {
-                let mut b = StringBuilder::new();
-                for v in values {
-                    match v {
-                        Value::Text(s) => b.append_value(s),
-                        Value::Null => b.append_null(),
-                        _ => return Err(mismatch()),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-            ColumnType::Int => {
-                let mut b = Int64Builder::new();
-                for v in values {
-                    match v {
-                        Value::Int(n) => b.append_value(*n),
-                        Value::Null => b.append_null(),
-                        _ => return Err(mismatch()),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-            ColumnType::Bool => {
-                let mut b = BooleanBuilder::new();
-                for v in values {
-                    match v {
-                        Value::Bool(x) => b.append_value(*x),
-                        Value::Null => b.append_null(),
-                        _ => return Err(mismatch()),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-            ColumnType::Timestamp => {
-                let mut b = TimestampMicrosecondBuilder::new().with_timezone("UTC");
-                for v in values {
-                    match v {
-                        Value::Int(n) => b.append_value(*n),
-                        Value::Null => b.append_null(),
-                        _ => return Err(mismatch()),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-        };
-        arrays.push(array);
-    }
-    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
-    Ok(StatementResult {
-        schema,
-        batches: vec![batch],
-        pinned: Vec::new(),
-        mapping_pins: Vec::new(),
-        committed_snapshot: None,
-    })
 }
 
 /// 制御プレーンの列の変更を、エンジンの要求の形にする。

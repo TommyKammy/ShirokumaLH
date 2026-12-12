@@ -9,6 +9,7 @@ const edge = createNodeEdge({
   coreWasmPath: "wasm/core.wasm",
   authMigrationPath: "migrations/0001_better_auth.sql",
   engineUrl: env.ENGINE_URL!,
+  auditEngineUrl: env.ENGINE_URL!,
   ...(env.ENGINE_COMMAND ? { engineCommand: env.ENGINE_COMMAND } : {}),
   publicUrl: env.PUBLIC_URL!,
   secret: env.BETTER_AUTH_SECRET!,

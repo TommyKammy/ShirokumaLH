@@ -213,6 +213,9 @@ pub struct BindingPolicies {
 /// ビューの束縛。`bindings`・`views` はビューの所有者向けに解決したもの（definer）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewBinding {
+    /// システムビューの認可済みの行。SQLへの値の埋め込みを避ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<shirokuma_contracts::result::ResultSet>,
     pub name: String,
     pub sql: String,
     #[serde(default)]
@@ -550,7 +553,21 @@ impl Engine {
         }
         let mut views = Vec::with_capacity(scope.views.len());
         for v in &scope.views {
-            views.push(self.resolve_view(v, v.name.clone(), &report).await?);
+            if let Some(rows) = &v.metadata {
+                if !matches!(&stmt, DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
+                    || !v.sql.is_empty()
+                    || v.secure
+                    || v.row_access.is_some()
+                    || !v.bindings.is_empty()
+                    || !v.views.is_empty()
+                    || !v.row_access_mapping.is_empty()
+                {
+                    return Err(EngineError::unsupported("Invalid system view binding"));
+                }
+                tables.push(crate::metadata::resolve(v.name.clone(), rows)?);
+            } else {
+                views.push(self.resolve_view(v, v.name.clone(), &report).await?);
+            }
         }
         let report = report
             .into_inner()
@@ -694,6 +711,9 @@ impl Engine {
         report: &'a VersionReport,
     ) -> futures::future::BoxFuture<'a, Result<ResolvedView>> {
         Box::pin(async move {
+            if v.metadata.is_some() {
+                return Err(EngineError::unsupported("System views cannot be nested"));
+            }
             let mut tables = Vec::with_capacity(v.bindings.len());
             for b in &v.bindings {
                 let t = self.pin(b).await?;

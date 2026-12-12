@@ -355,6 +355,15 @@ export type CoreRequest =
   | { op: "limits" }
   | { op: "session_owner"; session: string; issuer: string; subject: string };
 
+/** classify の DCL 対象。パーサで正規化した名前・権限だけを運ぶ。 */
+export interface GrantAudit {
+  revoke: boolean;
+  user: boolean;
+  object_name: string;
+  grantee_name: string;
+  privilege: string;
+}
+
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
   : R extends { op: "version" }
@@ -366,7 +375,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

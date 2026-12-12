@@ -6,7 +6,7 @@ import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { getMigrations } from "better-auth/db/migration";
 import { BASE_URL } from "./base-url";
 import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
-import { createApp } from "../src/app";
+import { type AccountApi, createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type {
   InstanceGrant,
@@ -328,6 +328,7 @@ export class AccountLink {
 }
 
 export interface HarnessOptions {
+  audit?: AccountApi["audit"];
   insert?: Pick<PhysicalTables, "insertStep" | "reconcileData">;
   gate?: Partial<GateOptions>;
   /** Account DO から門に実体を合わせさせる（計画1A-03。既定は偽: 文の到着でだけ合わせる）。 */
@@ -416,6 +417,7 @@ export class Harness {
     this.app = createApp(() => ({
       core: new CoreWasm(coreModule),
       account: {
+        ...(options.audit ? { audit: options.audit } : {}),
         openSession: (s, u) => capture(() => this.account.openSession(s, u)),
         devCreateUser: (s, u) =>
           capture(() => {

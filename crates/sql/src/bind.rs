@@ -132,6 +132,7 @@ pub fn bind_guarded(
             let mut stmt = stmt.as_ref().clone();
             let target = write_target(&stmt)?;
             let mut r = Rewriter::new(&binder, principal.clone(), ctx, 0);
+            r.system_read = matches!(stmt, Statement::Query(_));
             r.target = target;
             r.rewrite(&mut stmt)?;
             (stmt.to_string(), r.tables, r.views)
@@ -678,6 +679,7 @@ impl Binder<'_> {
         redact_unless(visible, r.rewrite(&mut stmt))?;
         let policies = self.policies(id, columns, depth)?;
         Ok(ViewBinding {
+            metadata: None,
             name,
             sql: stmt.to_string(),
             secure: *secure,
@@ -734,6 +736,8 @@ struct Rewriter<'b, 'a> {
     depth: usize,
     /// 書き込みの対象（最初の出現にだけ、`SELECT` の代わりにこの権限を求める）。
     target: Option<(Vec<String>, Vec<Privilege>)>,
+    /// システムビューは実行者本人の読み取り文だけで参照できる。
+    system_read: bool,
     /// ポリシーの本体（ビューは参照できない）。
     policy_body: bool,
     ctes: crate::classify::CteScopes,
@@ -750,6 +754,7 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             ctx,
             depth,
             target: None,
+            system_read: false,
             policy_body: false,
             ctes: Default::default(),
             seen: BTreeSet::new(),
@@ -772,12 +777,73 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 format!("invalid table name '{relation}'"),
             )
         })?;
+        if parts.len() == 3 && parts[..2] == ["SHIROKUMA", "HISTORY_INTERNAL"] {
+            return if self.views.iter().any(|v| v.name == parts.join(".")) {
+                Ok(())
+            } else {
+                Err(crate::history::denied())
+            };
+        }
+        if let Some(view) = crate::history::usage(
+            &parts,
+            self.binder.catalog,
+            self.binder.invoker,
+            self.system_read,
+        )? {
+            self.binder.time_dependent_policy.set(true);
+            normalize_object_name(relation);
+            if !self.views.iter().any(|v| v.name == view.name) {
+                self.binder.spend()?;
+                self.views.push(view);
+            }
+            return Ok(());
+        }
         let is_target = self.target.as_ref().is_some_and(|(t, _)| *t == parts);
         if parts.len() == 1 && self.ctes.contains(&parts[0]) && !is_target {
             normalize_object_name(relation);
             return Ok(());
         }
         let catalog = self.binder.catalog;
+        if let Some(view) = crate::information::View::parse(&parts) {
+            if !self.system_read {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "INFORMATION_SCHEMA views are available in read-only queries only.",
+                ));
+            }
+            let source = crate::information::Information::resolve(
+                catalog,
+                self.binder.invoker,
+                &self.principal,
+                self.ctx,
+                &parts,
+            )?;
+            let canonical = source.name(&parts[parts.len() - 1]);
+            *relation = SqlObjectName(
+                canonical
+                    .split('.')
+                    .map(|p| ObjectNamePart::Identifier(quoted_ident(p)))
+                    .collect(),
+            );
+            if self.views.iter().any(|v| v.name == canonical) {
+                return Ok(());
+            }
+            self.binder.spend()?;
+            // 行の追加・削除・権限変更に依存するため、保存済みの結果から再表示しない。
+            self.binder.time_dependent_policy.set(true);
+            self.views.push(ViewBinding {
+                name: canonical,
+                metadata: Some(source.rows(view)),
+                sql: String::new(),
+                secure: false,
+                visible: true,
+                bindings: Vec::new(),
+                views: Vec::new(),
+                row_access: None,
+                row_access_mapping: Vec::new(),
+            });
+            return Ok(());
+        }
         let name = ObjectName::new(parts.iter().map(|s| ident(s)).collect::<Result<_>>()?)?;
         let (id, kind) = match catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name)
         {
@@ -887,6 +953,12 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<Error> {
+        if self.system_read && s.into.is_some() {
+            return ControlFlow::Break(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "SELECT INTO is not supported.",
+            ));
+        }
         for item in &mut s.projection {
             match item {
                 SelectItem::Wildcard(opts) => normalize_wildcard_options(opts),
@@ -928,6 +1000,52 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
+        if let TableFactor::TableFunction {
+            expr: Expr::Function(func),
+            alias,
+        } = f
+            && let Some(parts) = normalize_name(&func.name)
+            && crate::history::is_function(&parts)
+        {
+            if !self.system_read {
+                return ControlFlow::Break(crate::history::denied());
+            }
+            if let Err(e) = self.binder.spend() {
+                return ControlFlow::Break(e);
+            }
+            let view = match crate::history::history(
+                self.binder.catalog,
+                &self.principal,
+                self.ctx,
+                self.binder.invoker,
+                &parts,
+                func,
+                self.views.len(),
+            ) {
+                Ok(view) => view,
+                Err(e) => return ControlFlow::Break(e),
+            };
+            let name = SqlObjectName(
+                view.name
+                    .split('.')
+                    .map(|p| ObjectNamePart::Identifier(quoted_ident(p)))
+                    .collect(),
+            );
+            self.binder.time_dependent_policy.set(true);
+            self.views.push(view);
+            *f = TableFactor::Table {
+                name,
+                alias: alias.take(),
+                args: None,
+                with_hints: vec![],
+                version: None,
+                with_ordinality: false,
+                partitions: vec![],
+                json_path: None,
+                sample: None,
+                index_hints: vec![],
+            };
+        }
         match f {
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -997,6 +1115,14 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Error> {
+        // WITH ... INSERT などは外側が Query、内側が DML になる。CTE を先に
+        // 訪問した場合も、読み取りとして束縛済みの入力をそのまま渡さない。
+        if self.system_read && !matches!(s, Statement::Query(_)) {
+            return ControlFlow::Break(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Nested writes are not supported in a query.",
+            ));
+        }
         match s {
             Statement::Insert(i) => {
                 for c in &mut i.columns {

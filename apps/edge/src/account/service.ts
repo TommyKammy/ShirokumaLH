@@ -214,7 +214,7 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
   throw edgeError("INTERNAL_ERROR", `Unexpected INSERT outcome: ${state}`);
 }
 
-export type ExecuteResult =
+export type ExecuteResult = { executedOn?: string } & (
   /**
    * `warehouse` は文の後のセッションのウェアハウスの名前、`warehouse_id` はそのオブジェクトID（利用者が次のウェアハウスの
    * 文で知らせる。ウェアハウスのDOを引く）。
@@ -222,7 +222,8 @@ export type ExecuteResult =
   | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
   | { kind: "truncate"; operation: string; status: string; missing: boolean; version: number; queryTag: string; queryId: string }
   | ({ kind: "insert" } | { kind: "delete" } | { kind: "update" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
-  | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
+  | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
+);
 
 const SYNC_LIMIT_MAX = 1000;
 
@@ -492,24 +493,27 @@ export class AccountService {
     if (classification.alter_columns) {
       return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined);
     }
+    // 操作の確定結果を返すだけの再送は、選択中のウェアハウスの履歴に加えない。
+    const audit: { executedOn?: string } = {};
+    const recordWarehouse = (id: string) => { audit.executedOn = id; };
     if (classification.ctas) {
-      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed);
+      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
-      return { ...this.rows(session, result.rows), operation: result.operation };
+      return { ...this.rows(session, result.rows), operation: result.operation, ...audit };
     }
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
     if (classification.insert_values || classification.insert_select || classification.simple_delete || classification.simple_update || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
-        missing: result.missing, version: this.version(), queryId, queryTag };
+        missing: result.missing, version: this.version(), queryId, queryTag, ...audit };
       if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The write committed but its affected row count is unavailable.");
-      return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
+      return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit };
     }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }
@@ -564,6 +568,7 @@ export class AccountService {
     operation: string,
     checkpoint?: (stage: "reserved" | "claimed" | "created" | "committed" | "published") => void,
     allowed?: Capability[],
+    recordWarehouse?: (id: string) => void,
   ) {
     return this.withOperation(operation, async () => {
       this.checkScope(session, sql, allowed);
@@ -571,6 +576,7 @@ export class AccountService {
       const state = await this.reserveCtas(session, sql, operation, execution);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
+      recordWarehouse?.(state.warehouse);
       const result = await this.resumeCtas(session, operation, state, execution, undefined, checkpoint);
       if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
       return result;
@@ -733,6 +739,7 @@ export class AccountService {
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
     allowed?: Capability[],
     queryId = crypto.randomUUID(),
+    recordWarehouse?: (id: string) => void,
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -771,6 +778,7 @@ export class AccountService {
           if ("error" in reply) throw new CoreFailure(reply.error);
           return reply;
         };
+        if (work.kind === "prepare_insert") recordWarehouse?.(work.warehouse);
         const check = work.kind === "prepare_insert"
           ? work.pin.input && { warehouse: work.warehouse, plan: work.pin.input.plan }
           : work.mapping_check;
