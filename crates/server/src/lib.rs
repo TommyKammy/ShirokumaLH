@@ -343,6 +343,37 @@ async fn rename_column(
     Ok(Json(version).into_response())
 }
 
+#[derive(Deserialize)]
+struct ColumnStep {
+    #[serde(flatten)]
+    req: ChangeColumns,
+    mode: shirokuma_engine::ColumnMode,
+}
+
+async fn column_step(
+    State(engine): State<Arc<Engine>>,
+    Path((ns, table)): Path<(String, String)>,
+    Json(ColumnStep { req, mode }): Json<ColumnStep>,
+) -> ApiResult<Response> {
+    let evidence = Evidence {
+        operation: parse_operation(&req.operation_id)?,
+        child: req.child_id,
+    };
+    Ok(Json(
+        engine
+            .column_step(
+                &ns,
+                &table,
+                &req.change,
+                req.expected_schema_id,
+                evidence,
+                mode,
+            )
+            .await?,
+    )
+    .into_response())
+}
+
 async fn change_columns(
     State(engine): State<Arc<Engine>>,
     Path((namespace, table)): Path<(String, String)>,
@@ -553,6 +584,10 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route(
             "/v1/tables/{namespace}/{table}/rename-column",
             post(rename_column),
+        )
+        .route(
+            "/v1/tables/{namespace}/{table}/column-step",
+            post(column_step),
         )
         .route(
             "/v1/tables/{namespace}/{table}/columns",

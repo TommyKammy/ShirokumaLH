@@ -14,6 +14,7 @@ import type {
   ApplyReply,
   Capability,
   ColumnChangeResult,
+  ColumnPlan,
   CoreError,
   CreateProof,
   CtasInput,
@@ -964,6 +965,60 @@ export class AccountService {
 
   // 列の変更: Icebergにコミットしてから公開する（仕様書 §4.3の13）。コミットできなければ公開しない。
   // 公開できなかった場合も、エンジンは公開済みのschema IDで読むので、コミットした変更は見えない。
+  async durableColumns(session:string, sql:string, operation:string, checkpoint?:(stage:string)=>void, allowed?:Capability[], client=true):Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.checkScope(session, sql, allowed);
+      const reply = this.apply({type:"execute_columns",session,sql,operation,seed:random128(),now:this.clock(),client_operation:client});
+      if ("error" in reply) throw new CoreFailure(reply.error);
+      if (reply.kind === "done") return {...this.rows(session,reply.rows),operation};
+      if (reply.kind !== "column_step") throw edgeError("INTERNAL_ERROR","Missing column intent");
+      checkpoint?.("admitted");
+      return this.resumeColumns(session,reply,checkpoint);
+    });
+  }
+
+  private async resumeColumns(session:string, reply:Extract<ApplyReply,{kind:"column_step"}>, checkpoint?:(stage:string)=>void):Promise<ExecuteResult> {
+    const {warehouse,pending} = reply;
+    const {operation} = pending;
+    let plan = reply.plan;
+    const inspect = !!plan;
+    if (!plan) {
+      try {
+        const result = await this.physical.alterColumns(warehouse,{...pending, mode:"prepare"});
+        if (!result.table_uuid || result.base_schema_id === null) throw edgeError("INTERNAL_ERROR","Missing column pin");
+        plan = {...result, table_uuid:result.table_uuid,base_schema_id:result.base_schema_id};
+      } catch (e) {
+        const failure = e instanceof CoreFailure ? {code:e.code,sqlstate:e.sqlstate,message:e.message,status:e.status} : undefined;
+        const result = this.apply({type:"claim_columns",operation,plan:null,now:this.clock(),...(failure ? {failure} : {})});
+        if ("error" in result) throw new CoreFailure(result.error);
+        throw e;
+      }
+      const claim = this.apply({type:"claim_columns",operation,plan,now:this.clock()});
+      if ("error" in claim) throw new CoreFailure(claim.error);
+      checkpoint?.("claimed");
+    }
+    let proof:ColumnPlan|null = null;
+    if (plan.schema_id !== plan.base_schema_id) {
+      try {
+        const result = await this.physical.alterColumns(warehouse,{...pending,expected_schema_id:plan.base_schema_id,
+          mode:inspect ? {inspect:plan.table_uuid} : {commit:plan.table_uuid}});
+        if (result.table_uuid) proof = {...result,table_uuid:result.table_uuid,base_schema_id:plan.base_schema_id};
+      } catch (e) {
+        if (!inspect && e instanceof CoreFailure && e.code==="CATALOG_VERSION_CHANGED") {
+          const rejected=this.apply({type:"reject_columns",operation,now:this.clock()});
+          if ("error" in rejected) throw new CoreFailure(rejected.error);
+          throw e;
+        }
+        // A lost response cannot authorize a second metadata commit.
+      }
+    }
+    checkpoint?.("sent");
+    const recorded = this.apply({type:"column_proof",session,operation,proof,now:this.clock()});
+    if ("error" in recorded) throw new CoreFailure(recorded.error);
+    if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR","Unexpected column proof reply");
+    return {...this.rows(session,recorded.rows),operation};
+  }
+
   private async alterColumns(session: string, pending: PendingColumns): Promise<ExecuteResult> {
     let result: ColumnChangeResult | undefined;
     let failure: unknown;

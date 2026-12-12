@@ -1,4 +1,5 @@
 // Bundled exclusively by scripts/contracts.sh. The session and statement types are fixed here.
+import { CoreFailure } from "../../src/core/wasm";
 import type { AccountService } from "../../src/account/service";
 
 export interface Probe {
@@ -7,6 +8,42 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
+  const changes = new Map([
+    ["RID_COL_REJECT","ADD COLUMN extra BIGINT"], ["RID_COL_CONTEXT","ADD COLUMN extra BIGINT"],
+    ["RID_COL_ADD","ADD COLUMN extra BIGINT"], ["RID_COL_DROP","DROP COLUMN val"],
+    ["RID_COL_RENAME","RENAME COLUMN val TO renamed"], ["RID_COL_NULL","ALTER COLUMN id DROP NOT NULL"],
+    ["RID_COL_TYPE","ALTER COLUMN amount SET DATA TYPE NUMBER(12,2)"],
+    ["RID_COL_BEFORE","ADD COLUMN extra BIGINT"], ["RID_COL_NOPROOF","ADD COLUMN extra BIGINT"],
+  ]);
+  const change=probe.table==="RID_COL_ADD" && probe.stop==="next" ? "ADD COLUMN more BIGINT" : changes.get(probe.table);
+  if (change) {
+    const session=crypto.randomUUID();
+    account.openSession(session,"ADMIN");
+    await account.execute(session,"USE ROLE ACCOUNTADMIN");
+    await account.execute(session,"USE WAREHOUSE INSERT_CONTRACT");
+    const context=probe.table==="RID_COL_CONTEXT";
+    if(context) await account.execute(session,"USE SCHEMA INSERT_CONTRACT_DB."+(probe.stop==="other"?"OTHER_COL":"S"));
+    const physical=account["physical"];
+    const original=physical.alterColumns;
+    if(probe.stop==="reject") physical.alterColumns=(wh,p)=> {
+      if(p.operation===probe.operation && typeof p.mode==="object" && "commit" in p.mode)
+        throw new CoreFailure({code:"CATALOG_VERSION_CHANGED",sqlstate:"40001",status:409,message:"Rejected"});
+      return original.call(physical,wh,p);
+    };
+    const stopped=new Error("Column checkpoint");
+    try {
+      const result=await account.durableColumns(session,`ALTER TABLE ${context?"":"INSERT_CONTRACT_DB.S."}${probe.table} ${change}`,
+        probe.operation, stage=>{if(stage===probe.stop) throw stopped;});
+      return "operation" in result ? result.operation ?? "" : "";
+    } catch(e) {
+      if(e===stopped) return "STOPPED";
+      if(e instanceof Error && "code" in e && e.code==="OPERATION_OUTCOME_UNKNOWN") return "UNKNOWN";
+      if(e instanceof CoreFailure) return e.code;
+      throw e;
+    } finally {
+      if(probe.stop==="reject") physical.alterColumns=original;
+    }
+  }
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);
   const conditional = /^CTAS_IF_(CREATED|DATA|RACE|REPLY)$/.test(probe.table);
   if (conditional || swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {

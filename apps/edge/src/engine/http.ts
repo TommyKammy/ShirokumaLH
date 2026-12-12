@@ -139,11 +139,12 @@ export function createdSchemaId(body: unknown): number | undefined {
 }
 
 export function columnsPath(pending: PendingColumns): string {
-  return `v1/tables/${encodeURIComponent(pending.namespace)}/${encodeURIComponent(pending.physical)}/columns`;
+  return `v1/tables/${encodeURIComponent(pending.namespace)}/${encodeURIComponent(pending.physical)}/${pending.mode ? "column-step" : "columns"}`;
 }
 
 export function columnsBody(pending: PendingColumns): string {
   return JSON.stringify({
+    mode: pending.mode,
     change: pending.change,
     expected_schema_id: pending.expected_schema_id,
     operation_id: pending.operation,
@@ -172,9 +173,10 @@ export async function columnsResult(res: Response): Promise<ColumnChangeResult> 
     }
     throw edgeError("INTERNAL_ERROR", `the engine could not change the columns: ${text}`);
   }
-  const r = body as { schema_id?: unknown; added_field_id?: unknown; base_schema_id?: unknown };
+  const r = body as { table_uuid?:unknown; schema_id?: unknown; added_field_id?: unknown; base_schema_id?: unknown };
   if (typeof r?.schema_id !== "number") throw edgeError("INTERNAL_ERROR", `unexpected engine reply: ${text}`);
   return {
+    ...(typeof r.table_uuid === "string" ? {table_uuid:r.table_uuid} : {}),
     schema_id: r.schema_id,
     added_field_id: typeof r.added_field_id === "number" ? r.added_field_id : null,
     base_schema_id: typeof r.base_schema_id === "number" ? r.base_schema_id : null,

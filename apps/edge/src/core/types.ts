@@ -125,6 +125,10 @@ export type Entry =
       /** 操作IDをクライアントが作った（再送に使う。失敗も記録する）。 */
       client_operation?: boolean;
     }
+  | { type: "execute_columns"; session:string; sql:string; seed:string; operation:string; now:number; client_operation:boolean }
+  | { type: "claim_columns"; operation:string; plan:ColumnPlan|null; failure?:CoreError; now:number }
+  | { type:"reject_columns";operation:string;now:number }
+  | { type: "column_proof"; session:string; operation:string; proof:ColumnPlan|null; now:number }
   | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
@@ -221,6 +225,7 @@ export type ColumnChange =
 
 /** 公開前の列の変更（仕様書 §4.3の13）。Icebergにコミットしてから公開する。 */
 export interface PendingColumns {
+  mode?: "prepare" | {commit:string} | {inspect:string};
   operation: string;
   table: string;
   namespace: string;
@@ -231,7 +236,9 @@ export interface PendingColumns {
 }
 
 /** 列の変更の結果（エンジンの応答）。 */
+export type ColumnPlan = { table_uuid:string; base_schema_id:number; schema_id:number; added_field_id:number|null };
 export interface ColumnChangeResult {
+  table_uuid?: string;
   schema_id: number;
   added_field_id: number | null;
   /** 変更を当てる前のschema ID（記録した証拠から再生したときは null）。 */
@@ -239,6 +246,8 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
+  | {kind:"column_step"; warehouse:string; pending:PendingColumns; plan?:ColumnPlan|null}
+  | {kind:"column_claim"}
   | {kind:"inspect_ctas"; target: {namespace:string; table:string; version:string} | null; request:string; warehouse:string}
   | {kind:"ctas_claim"; send:boolean}
   | CtasReservation

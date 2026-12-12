@@ -41,8 +41,8 @@ pub mod uniform_parts;
 
 pub use context::SecurityContext;
 pub use engine::{
-    Binding, BindingPolicies, ColumnChangeResult, ColumnChangeSpec, ColumnSpec, CommitOutcome,
-    Engine, EngineConfig, MappingPin, Prepared, PreparedSchemaChange, PreparedWrite,
+    Binding, BindingPolicies, ColumnChangeResult, ColumnChangeSpec, ColumnMode, ColumnSpec,
+    CommitOutcome, Engine, EngineConfig, MappingPin, Prepared, PreparedSchemaChange, PreparedWrite,
     StatementResult, StatementScope, ViewBinding, commit_outcome,
 };
 pub use error::{EngineError, Result};
