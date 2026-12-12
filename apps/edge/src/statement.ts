@@ -6,10 +6,10 @@
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
-import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited } from "./audit";
+import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo } from "./core/types";
-import { type CoreWasm, edgeError } from "./core/wasm";
+import { type CoreWasm, type StatementActor, edgeError } from "./core/wasm";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
 
 /** Construct the single non-null UTF-8 status without Arrow's dynamic builder on Workers. */
@@ -25,15 +25,16 @@ export const ACCOUNT_LOOKUP_TIMEOUT_MS = 5_000;
 /** Account DOの入口（RPC）。 */
 export interface AccountApi {
   /** テスト用の簡易アダプタだけが省略する。 */
+  beginAudit?(event: AuditEvent): Promise<Outcome<null>>;
   audit?(events: AuditEvent[]): Promise<Outcome<null>>;
-  queryTargets?(session: string): Promise<Outcome<import("./core/types").QueryTargets>>;
+  queryTargets?(session: string, actor?: StatementActor): Promise<Outcome<import("./core/types").QueryTargets>>;
   openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
   devCreateUser(
     session: string,
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
-  execute(session: string, sql: string, allowed?: Capability[], operationId?: string): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -53,6 +54,7 @@ export interface AccountApi {
 }
 
 export interface WarehouseOptions {
+  actor?: StatementActor;
   pageRows?: number;
   redirected?: boolean;
   probe?: "with" | "without";
@@ -154,6 +156,10 @@ function stripProfile(res: Response, event?: AuditEvent): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
+function auditActor(event?: AuditEvent): StatementActor | undefined {
+  return event?.user_id ? { userId: event.user_id, role: event.role_name } : undefined;
+}
+
 async function executeStatement(
   d: StatementDeps, key: string, sql: string, options: StatementOptions, event?: AuditEvent,
 ): Promise<Response> {
@@ -163,15 +169,18 @@ async function executeStatement(
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const command = d.core.call({ op: "classify", sql });
-  if (event) auditCommand(event, command);
+  if (event) {
+    auditCommand(event, command);
+    await beginAudit(d.account, event);
+  }
   const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
-    return queryControl(d, key, cancel_query);
+    return queryControl(d, key, cancel_query, auditActor(event));
   }
   if (ctas || route === "control" || ((insert_values || insert_select || simple_delete || simple_update || truncate) && operationId !== undefined)) {
-    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
+    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId, auditActor(event)));
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
       if (options.session?.warehouse_id === r.executedOn) event.warehouse_name = options.session.warehouse ?? "";
@@ -218,10 +227,10 @@ async function executeStatement(
 }
 
 /** Resolve the active ID across warehouses; visibility and cancellation use the same current actor. */
-export async function queryControl(d: StatementDeps, session: string, cancel?: string): Promise<Response> {
+export async function queryControl(d: StatementDeps, session: string, cancel?: string, expected?: StatementActor): Promise<Response> {
   if (!d.account.queryTargets || !d.activeQueries) throw edgeError("INTERNAL_ERROR", "Query control unavailable.");
   if (cancel !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
-  const actor = await fromAccount(() => d.account.queryTargets!(session), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const actor = await fromAccount(() => d.account.queryTargets!(session, expected), ACCOUNT_LOOKUP_TIMEOUT_MS);
   const queries: unknown[] = [];
   for (const {warehouse, operate} of actor.targets) {
     const response = await d.activeQueries(warehouse, actor.user, operate, cancel);
@@ -244,7 +253,8 @@ async function runOnWarehouse(
   session?: SessionInfo,
 ): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
-  const base = { ...(allowed === undefined ? {} : { allowed }), ...(pageRows === undefined ? {} : { pageRows }) };
+  const actor = auditActor(event);
+  const base = { ...(actor && { actor }), ...(allowed === undefined ? {} : { allowed }), ...(pageRows === undefined ? {} : { pageRows }) };
   // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
   let res = await d.warehouse(warehouse, key, sql, base);
   for (let i = 0; i < 2; i++) {

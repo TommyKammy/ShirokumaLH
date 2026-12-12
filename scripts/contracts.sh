@@ -180,6 +180,7 @@ if [[ $status -eq 0 ]]; then
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs stop "$work" "$workers_port" "$node_port"
   stop_edges
   check_row_ids stop
+  python3 scripts/contracts-recovery.py audit-complete "$work" "$workers_port" "$node_port"
   start_edges
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs resume "$work" "$workers_port" "$node_port"
   pnpm --dir apps/edge exec esbuild test/insert-contract/select-mcp.mjs --bundle --platform=node --format=esm --packages=external --outfile=dist/select-mcp.mjs

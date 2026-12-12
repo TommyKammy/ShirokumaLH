@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AuditSql, AuditStore } from "../src/account/audit-store";
@@ -18,6 +21,115 @@ beforeEach(() => { db = new DatabaseSync(":memory:"); });
 afterEach(() => {
   db.close();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("監査の受付と終端", () => {
+  const day = 86_400_000;
+
+  it("受付だけでは配信せず、終端の 1 件だけを送る", async () => {
+    const send = vi.fn(async (_rows: AuditEvent[]) => {});
+    const store = new AuditStore(sql, { pipeline: { send }, namespace });
+    const row = auditEvent("QUERY", "SQL");
+    row.query_text = "SELECT ?";
+    store.begin(row);
+    expect(store.nextDeadline()).toBe(row.start_time + day);
+    expect(store.pending()).toBe(false);
+    await store.flush();
+    expect(send).not.toHaveBeenCalled();
+    row.end_time = row.start_time + 17;
+    store.enqueue([row]);
+    expect(store.nextDeadline()).toBeNull();
+    expect(store.pending()).toBe(true);
+    await store.flush();
+    vi.spyOn(Date, "now").mockReturnValue(row.start_time + day);
+    await store.flush();
+    expect(send.mock.calls.map(([rows]) => rows)).toEqual([[row]]);
+    expect(store.pending()).toBe(false);
+  });
+
+  it("Node の SQLite を開き直しても最古の受付から 24 時間後に一度だけ未確定にする", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shirokuma-audit-"));
+    const path = join(dir, "account.sqlite");
+    const send = vi.fn(async (_rows: AuditEvent[]) => {});
+    const config = { pipeline: { send }, namespace };
+    const first = auditEvent("QUERY", "SQL");
+    const second = { ...event(), start_time: first.start_time + 1 };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(first.start_time + day - 1);
+    try {
+      db.close();
+      db = new DatabaseSync(path);
+      const store = new AuditStore(sql, config);
+      store.begin(second);
+      store.begin(first);
+      db.close();
+      db = new DatabaseSync(path);
+      const reopened = new AuditStore(sql, config);
+      expect(reopened.nextDeadline()).toBe(first.start_time + day);
+      expect(reopened.pending()).toBe(false);
+      await reopened.flush();
+      expect(send).not.toHaveBeenCalled();
+      clock.mockReturnValue(first.start_time + day);
+      expect(reopened.pending()).toBe(true);
+      await reopened.flush();
+      await reopened.flush();
+      expect(reopened.pending()).toBe(false);
+      expect(reopened.nextDeadline()).toBe(second.start_time + day);
+      expect(send.mock.calls.map(([rows]) => rows)).toEqual([[{
+        ...first, end_time: first.start_time, execution_status: "UNKNOWN", error_code: "AUDIT_RESULT_PENDING",
+      }]]);
+    } finally {
+      if (db.isOpen) db.close();
+      db = new DatabaseSync(":memory:");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("未確定の移送後に遅着した終端は、同じ ID で別バッチとして受理する", async () => {
+    const row = auditEvent("QUERY", "SQL");
+    const offline = new AuditStore(sql, {});
+    offline.begin(row);
+    vi.spyOn(Date, "now").mockReturnValue(row.start_time + day);
+    await expect(offline.flush()).rejects.toThrow();
+    expect(offline.nextDeadline()).toBeNull();
+    expect(offline.pending()).toBe(true);
+    const final = { ...row, end_time: row.start_time + day + 100 };
+    offline.enqueue([final]);
+    const post = vi.fn(async (_url: URL, _init: RequestInit) => Response.json({ accepted: 1 }));
+    vi.stubGlobal("fetch", post);
+    const store = new AuditStore(sql, { engineUrl });
+    await store.flush();
+    await store.flush();
+    expect(post.mock.calls.map(([, init]) => JSON.parse(String(init.body)).events)).toEqual([
+      [{ ...row, end_time: row.start_time, execution_status: "UNKNOWN", error_code: "AUDIT_RESULT_PENDING" }],
+      [final],
+    ]);
+    expect(store.pending()).toBe(false);
+  });
+
+  it("複数行の終端か期限到達の移送に失敗したら、同じ文で削除された先頭の受付も復元する", async () => {
+    const send = vi.fn(async (_rows: AuditEvent[]) => {});
+    const store = new AuditStore(sql, { pipeline: { send }, namespace });
+    const first = event();
+    const second = { ...event(), start_time: first.start_time + 1, end_time: first.end_time + 1, query_text: "reject" };
+    store.begin(first);
+    store.begin(second);
+    db.exec(`CREATE TRIGGER reject_second BEFORE INSERT ON audit_outbox
+      WHEN json_extract(NEW.payload, '$.query_text') = 'reject'
+      BEGIN SELECT RAISE(ABORT, 'forced rollback'); END`);
+    expect(() => store.enqueue([first, second])).toThrow("forced rollback");
+    expect(store.pending()).toBe(false);
+    expect(store.nextDeadline()).toBe(first.start_time + day);
+    vi.spyOn(Date, "now").mockReturnValue(second.start_time + day);
+    await expect(store.flush()).rejects.toThrow("forced rollback");
+    expect(sql("SELECT count(*) AS n FROM audit_outbox")[0]?.n).toBe(0);
+    expect(sql("SELECT count(*) AS n FROM audit_inflight")[0]?.n).toBe(2);
+    expect(send).not.toHaveBeenCalled();
+    db.exec("DROP TRIGGER reject_second");
+    await store.flush();
+    expect(store.nextDeadline()).toBeNull();
+    expect(send.mock.calls[0]?.[0].map(e => e.event_id)).toEqual([first.event_id, second.event_id]);
+  });
 });
 
 describe("監査の送信待ち SQLite", () => {

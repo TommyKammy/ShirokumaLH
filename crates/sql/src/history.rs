@@ -43,11 +43,13 @@ fn view(name: String, filter: &str, tail: &str, catalog: &Catalog, roles: &RoleS
         .map(ownership)
         .collect::<Vec<_>>()
         .join(",");
-    // DISTINCT は Pipelines が同じイベントを再配信したときのため。イベントIDが異なる再実行は区別する。
+    // 同一イベントの再配信と、受付だけが先に配信された場合の遅い終端を統合する。
+    // 表示範囲、個別の検索条件、LIMIT を適用する前に、終端を優先して1件にする。
     let sql = format!(
-        r#"SELECT DISTINCT
+        r#"SELECT
         "event_id" AS "EVENT_ID", "event_type" AS "EVENT_TYPE", "route" AS "ROUTE",
-        NULLIF("query_id",'') AS "QUERY_ID", NULLIF("operation_id",'') AS "OPERATION_ID",
+        CASE WHEN "error_code" = 'AUDIT_RESULT_PENDING' THEN NULL ELSE NULLIF("query_id",'') END AS "QUERY_ID",
+        NULLIF("operation_id",'') AS "OPERATION_ID",
         NULLIF("user_name",'') AS "USER_NAME", NULLIF("role_name",'') AS "ROLE_NAME",
         NULLIF("warehouse_name",'') AS "WAREHOUSE_NAME", NULLIF("query_tag",'') AS "QUERY_TAG",
         NULLIF("query_text",'') AS "QUERY_TEXT", "execution_status" AS "EXECUTION_STATUS",
@@ -57,8 +59,13 @@ fn view(name: String, filter: &str, tail: &str, catalog: &Catalog, roles: &RoleS
         __shirokuma_plan("profile",'{ids}') AS "QUERY_PLAN",
         __shirokuma_bytes("profile",'{ids}') AS "BYTES_SCANNED",
         COALESCE(__shirokuma_error("profile",'{ids}'), NULLIF("error_code",'')) AS "ERROR_MESSAGE",
-        to_timestamp_millis("start_time") AS "START_TIME", to_timestamp_millis("end_time") AS "END_TIME"
-        FROM "AUDIT_EVENTS" WHERE {filter} {tail}"#
+        to_timestamp_millis("start_time") AS "START_TIME", CASE WHEN "error_code" = 'AUDIT_RESULT_PENDING' THEN NULL ELSE to_timestamp_millis("end_time") END AS "END_TIME"
+        FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY "event_id"
+                ORDER BY CASE WHEN "error_code" = 'AUDIT_RESULT_PENDING' THEN 1 ELSE 0 END, "end_time" DESC
+            ) AS "delivery_rank" FROM "AUDIT_EVENTS"
+        ) AS "delivery" WHERE "delivery_rank" = 1 AND {filter} {tail}"#
     );
     ViewBinding {
         name,
@@ -206,7 +213,7 @@ pub fn history(
     Ok(view(
         format!("SHIROKUMA.HISTORY_INTERNAL.QUERY_{index}"),
         &filter,
-        &format!(r#"ORDER BY "END_TIME" DESC,"EVENT_ID" DESC LIMIT {limit}"#),
+        &format!(r#"ORDER BY "end_time" DESC,"EVENT_ID" DESC LIMIT {limit}"#),
         catalog,
         roles,
     ))

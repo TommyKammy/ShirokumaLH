@@ -277,6 +277,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     ...(config.oidc === undefined ? {} : { oidc: config.oidc }),
   });
   const accountApi: AccountApi = {
+    beginAudit: (event) => capture(() => {
+      outbox.begin(event);
+      return null;
+    }),
     audit: (events) => capture(() => {
       outbox.enqueue(events);
       return null;
@@ -287,9 +291,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         account.devCreateUser(s, u);
         return null;
       }),
-    queryTargets: (s) => capture(() => account.queryTargets(s)),
+    queryTargets: (s, actor) => capture(() => account.queryTargets(s, actor)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
-    execute: (s, q, allowed, op) => capture(() => account.execute(s, q, allowed, op)),
+    execute: (s, q, allowed, op, actor) => capture(() => account.execute(s, q, allowed, op, actor)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),
@@ -303,7 +307,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       name: string,
       session: string,
       sql: string,
-      options?: { pageRows?: number; redirected?: boolean; probe?: "with" | "without"; allowed?: import("../core/types").Capability[] },
+      options?: import("../statement").WarehouseOptions,
     ) => {
       try {
         // 門を作る前に、プロセスの中のAccountでセッションを確かめる（ネイティブ版では往復がない）。知らない
@@ -318,7 +322,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
-        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed), options?.pageRows);
+        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor), options?.pageRows);
       } catch (e) {
         return errorResponse(e);
       }

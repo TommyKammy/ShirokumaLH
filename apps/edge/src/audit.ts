@@ -168,10 +168,25 @@ async function recordResponse(event: AuditEvent, res: Response): Promise<void> {
   } else if (!res.ok && !event.error_code) auditFailure(event, "HTTP_" + res.status);
 }
 
-/** 応答の前に監査の受け付けを確かめる。Arrowの本文は読まない。 */
+/** 実行前の受付は結果と区別し、同じ event_id で結び付ける。
+ * 更新 RPC なので読み取りのタイムアウトで待機を打ち切らない。 */
+export async function beginAudit(account: AccountApi, event: AuditEvent): Promise<void> {
+  if (!account.beginAudit) return;
+  try {
+    const saved = await account.beginAudit({ ...event, execution_status: "UNKNOWN", end_time: 0 });
+    if ("ok" in saved && saved.ok === null) return;
+  } catch {
+    // RPC の例外の本文や接続先は、応答にも監査にも含めない。
+  }
+  throw edgeError("AUTHORIZATION_UNAVAILABLE", "Audit recording unavailable.");
+}
+
+/** 応答の前に監査の終端記録を確かめる。Arrowの本文は読まない。 */
 export async function audited<T>(account: AccountApi, event: AuditEvent, run: () => Promise<T>): Promise<T> {
   if (!account.audit) return run();
   try {
+    // SQL は認証と構文解析を済ませた時点で受け付ける。ログインとセットアップは副作用の前に待つ。
+    if (event.event_type === "LOGIN" || event.event_type === "SETUP") await beginAudit(account, event);
     const result = await run();
     if (result instanceof Response) await recordResponse(event, result);
     return result;

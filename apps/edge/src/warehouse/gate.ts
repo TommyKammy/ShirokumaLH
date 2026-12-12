@@ -46,7 +46,7 @@
 //     （STATEMENT_TIMEOUT）。時間は認可を確定した版で決める。
 //   - `ABORT ALL QUERIES` は、キューの文と、認可の確定を待つ文を QUERY_CANCELLED にし、エンジンに送った文は
 //     エンジンに中断を頼む。エンジンを使う処理（`use`。CREATE TABLE のIceberg側の作成など）は中断しない。
-import { CoreFailure, CoreTrap, CoreWasm, edgeError, random128 } from "../core/wasm";
+import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, random128 } from "../core/wasm";
 import type {
   Capability,
   InstanceGrant,
@@ -173,6 +173,7 @@ export type GateResult =
 
 /** 門に着いた文（中断の対象）。 */
 interface Run {
+  actor?: StatementActor;
   auditNamespace?: string;
   user?: string;
   tag?: string;
@@ -444,9 +445,10 @@ export class WarehouseGate {
    * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
-  async submit(session: string, sql: string, redirected = false, allowed?: Capability[]): Promise<GateResult> {
+  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
+    if (actor) run.actor = actor;
     this.runs.add(run);
     try {
       return await this.runStatement(session, sql, redirected, allowed, ticket, run);
@@ -1254,6 +1256,9 @@ export class WarehouseGate {
 
   private bindAndStart(replica: CoreWasm, w: Waiting): Admitted {
     const info = replica.call({ op: "session", session: w.session });
+    // キューや監査の配信を待つ間に主体が変わったら、受付時と異なる権限で実行しない。
+    const actor = w.run?.actor;
+    if (actor) checkActor(info, actor);
     if (info.warehouse_id === null) {
       throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
     }
