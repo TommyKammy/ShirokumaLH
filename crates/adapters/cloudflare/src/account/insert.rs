@@ -10,6 +10,26 @@ pub struct InsertPin {
     pub schema_id: i32,
     pub snapshot_id: Option<String>,
     pub prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Box<InsertInput>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertInput {
+    pub request: String,
+    pub plan: String,
+}
+
+impl AdmittedInsert {
+    fn matches_binding(&self, current: &Json) -> bool {
+        if self.pin.as_ref().is_some_and(|p| p.input.is_some()) {
+            current["bindings"][0]["schema_id"] == self.request["bindings"][0]["schema_id"]
+                && ctas::access_binding(current.clone())
+                    == ctas::access_binding(self.request.clone())
+        } else {
+            current == &self.request
+        }
+    }
 }
 
 pub(super) struct AdmittedInsert {
@@ -72,7 +92,8 @@ impl Account {
                 else {
                     return Err(conflict());
                 };
-                if bound.bindings.len() != 1
+                if bound.bindings.is_empty()
+                    || (pin.input.is_none() && bound.bindings.len() != 1)
                     || bound.bindings[0].namespace != pin.namespace
                     || bound.bindings[0].table != pin.table
                 {
@@ -87,15 +108,16 @@ impl Account {
         } else {
             "INSERT"
         };
-        if !analysis.is_truncate() && !analysis.is_insert_values() {
+        if !analysis.is_truncate() && !analysis.is_insert_values() && !analysis.is_insert_select() {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT INTO ... VALUES or TRUNCATE.",
+                "Expected INSERT INTO ... VALUES, INSERT INTO ... SELECT or TRUNCATE.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
         let req = &bound["request"];
         let warehouse = self.usable_warehouse(session)?;
+        let serialized = req.to_string();
         let missing_status = if analysis.is_truncate() && bound["kind"] == "done" {
             if pin.is_some() {
                 return Err(conflict());
@@ -109,7 +131,7 @@ impl Account {
         } else {
             let binding = req["bindings"]
                 .as_array()
-                .filter(|b| b.len() == 1)
+                .filter(|b| b.len() == 1 || analysis.is_insert_select())
                 .and_then(|b| b.first())
                 .ok_or_else(|| {
                     Error::new(
@@ -118,12 +140,21 @@ impl Account {
                     )
                 })?;
             let Some(pin) = pin else {
+                let mut reply = json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]});
+                if analysis.is_insert_select() {
+                    reply["request"] = Json::String(serialized);
+                }
                 return Ok(Applied {
                     changed: false,
-                    reply: json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]}),
+                    reply,
                 });
             };
-            if binding["namespace"] != pin.namespace
+            if pin.input.is_some() != analysis.is_insert_select()
+                || pin
+                    .input
+                    .as_ref()
+                    .is_some_and(|i| i.request != serialized || i.plan.is_empty())
+                || binding["namespace"] != pin.namespace
                 || binding["table"] != pin.table
                 || binding["schema_id"]
                     .as_i64()
@@ -150,7 +181,7 @@ impl Account {
         let request = if missing_status.is_some() {
             sql.to_owned()
         } else {
-            req.to_string()
+            serialized
         };
         let mut ledger = self.ledger.clone();
         let Begun::New { epoch } = ledger.begin(
@@ -216,7 +247,9 @@ impl Account {
             ));
         }
         let bound = self.bind(session, &saved.sql, operation, None)?;
-        if bound["request"] != saved.request || self.usable_warehouse(session)? != saved.warehouse {
+        if !saved.matches_binding(&bound["request"])
+            || self.usable_warehouse(session)? != saved.warehouse
+        {
             return Err(conflict());
         }
         let now = Timestamp(ms.saturating_mul(1000));
@@ -273,7 +306,7 @@ impl Account {
             return self.insert_result(id, false);
         }
         let check_binding = || -> Result<()> {
-            if self.bind(session, &saved.sql, operation, None)?["request"] != saved.request
+            if !saved.matches_binding(&self.bind(session, &saved.sql, operation, None)?["request"])
                 || self.usable_warehouse(session)? != saved.warehouse
             {
                 return Err(conflict());

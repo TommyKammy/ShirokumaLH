@@ -52,6 +52,24 @@ impl Analysis {
                     && insert.multi_table_insert_type.is_none() && insert.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))))
     }
 
+    /// Internal durable append path. Keep public VALUES classification separate.
+    pub fn is_insert_select(&self) -> bool {
+        use sqlparser::ast::{SetExpr, Statement as Ast};
+        fn select(expr: &SetExpr) -> bool {
+            match expr {
+                SetExpr::Select(s) => s.into.is_none(),
+                SetExpr::Query(q) => select(&q.body),
+                SetExpr::SetOperation { left, right, .. } => select(left) && select(right),
+                _ => false,
+            }
+        }
+        matches!(&self.statement, Statement::Query(stmt)
+            if matches!(stmt.as_ref(), Ast::Insert(i)
+                if i.into && !i.overwrite && !i.replace_into && i.on.is_none()
+                    && i.returning.is_none() && i.multi_table_insert_type.is_none()
+                    && i.source.as_ref().is_some_and(|q| select(&q.body))))
+    }
+
     /// 必要な能力。ビュー・UDF・ポリシーの本体を `defs` で展開して合成する。
     pub fn capabilities(&self, defs: &dyn Definitions, scope: &NameScope) -> Result<Capabilities> {
         match &self.statement {

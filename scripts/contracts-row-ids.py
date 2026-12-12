@@ -151,6 +151,18 @@ for target in ("Wrangler", "native"):
             query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? ORDER BY version"
             if not db.execute(query, (fixtures[0]["operation"],)).fetchone():
                 continue
+            for fixture in json.loads((root / f"select-{target}.json").read_text()):
+                records = operation_entries(db, fixture["operation"])
+                pin, = [e["pin"] for e in records if e["type"] == "admit_insert"]
+                bindings = json.loads(pin["input"]["plan"])["scope"]["bindings"]
+                assert bindings[0]["frozen"]["table_uuid"] == pin["table_uuid"]
+                assert len(bindings) == (1 if fixture["table"].endswith("_SELF") else 2)
+                source = bindings[-1]["frozen"]
+                assert isinstance(source["snapshot_id"], int)
+                if len(bindings) == 2:
+                    meta = catalog.load(bindings[-1]["namespace"], bindings[-1]["table"])
+                    assert source["snapshot_id"] != meta["current-snapshot-id"]
+                    assert source["schema_id"] != meta["current-schema-id"]
             cases.extend(ctas_cases(db, target, root, catalog, phase))
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)

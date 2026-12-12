@@ -1340,6 +1340,74 @@ fn cost_limits_are_logged_and_checked_by_the_replica() {
 }
 
 #[test]
+fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst",
+    );
+    let operation = U128((1000 << 80) | (7 << 76) | (2 << 62) | 18);
+    let sql = "INSERT INTO orders (region) SELECT region FROM regions";
+    let admit = |sql: &str, pin| Entry::AdmitInsert {
+        operation,
+        session: "analyst".into(),
+        sql: sql.into(),
+        pin,
+        now: 1000,
+    };
+    assert_eq!(p.apply(admit(sql, None)).unwrap_err(), "OBJECT_NOT_FOUND");
+    assert_eq!(
+        p.apply(admit(
+            "INSERT OVERWRITE INTO orders SELECT * FROM orders",
+            None
+        ))
+        .unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+    p.all(
+        "admin",
+        "GRANT SELECT ON TABLE sales.raw.regions TO ROLE analyst",
+    );
+    let inspect = p.apply(admit(sql, None)).unwrap();
+    let request = inspect["request"].as_str().unwrap();
+    let bound: Json = serde_json::from_str(request).unwrap();
+    assert_eq!(bound["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(bound["bindings"][0]["table"], inspect["table"]);
+    let plan = r#"{"snapshot_id":9007199254740993}"#;
+    let mut pin = json!({"namespace":inspect["namespace"],"table":inspect["table"],"table_uuid":"dst",
+        "schema_id":0,"snapshot_id":null,"prefixes":["operation-tag"],"input":{"request":"stale","plan":plan}});
+    assert!(
+        p.apply(admit(
+            sql,
+            Some(serde_json::from_value(pin.clone()).unwrap())
+        ))
+        .is_err()
+    );
+    pin["input"]["request"] = json!(request);
+    p.apply(admit(
+        sql,
+        Some(serde_json::from_value(pin.clone()).unwrap()),
+    ))
+    .unwrap();
+    p.account = replay(&p.log);
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: "analyst".into(),
+            operation,
+            epoch: 0,
+            now: 1001,
+        })
+        .unwrap();
+    assert_eq!(lease["pin"], pin);
+    assert_eq!(lease["request"], request);
+    p.all(
+        "admin",
+        "REVOKE SELECT ON TABLE sales.raw.regions FROM ROLE analyst",
+    );
+    assert_eq!(p.apply(admit(sql, None)).unwrap_err(), "OBJECT_NOT_FOUND");
+}
+
+#[test]
 fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     use shirokuma_adapters_cloudflare::account::InsertPin;
     let mut p = setup();
@@ -1367,6 +1435,7 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     );
     let target = p.apply(admit("analyst", sql, None)).unwrap();
     let pin = InsertPin {
+        input: None,
         namespace: target["namespace"].as_str().unwrap().into(),
         table: target["table"].as_str().unwrap().into(),
         table_uuid: "table-uuid".into(),
