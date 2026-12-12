@@ -1424,3 +1424,20 @@ fn create_table_column_masking() {
         ErrorCode::SyntaxError
     );
 }
+
+#[test]
+fn durable_delete_requires_a_single_target() {
+    for sql in [
+        "DELETE FROM t",
+        "DELETE FROM t WHERE id IN (SELECT id FROM u)",
+    ] {
+        assert!(parse(sql).unwrap().is_simple_delete());
+    }
+    for sql in [
+        "DELETE FROM t USING u WHERE t.id = u.id",
+        "DELETE FROM t RETURNING id",
+        "UPDATE t SET id = 1",
+    ] {
+        assert!(!parse(sql).unwrap().is_simple_delete());
+    }
+}

@@ -103,15 +103,18 @@ impl Account {
             return self.write_state(id, false);
         }
         let analysis = parse(sql)?;
-        let statement = if analysis.is_truncate() {
+        let frozen = analysis.is_insert_select() || analysis.is_simple_delete();
+        let statement = if analysis.is_simple_delete() {
+            "DELETE"
+        } else if analysis.is_truncate() {
             "TRUNCATE"
         } else {
             "INSERT"
         };
-        if !analysis.is_truncate() && !analysis.is_insert_values() && !analysis.is_insert_select() {
+        if !analysis.is_truncate() && !analysis.is_insert_values() && !frozen {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT INTO ... VALUES, INSERT INTO ... SELECT or TRUNCATE.",
+                "Expected INSERT INTO ... VALUES/SELECT, DELETE FROM or TRUNCATE.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
@@ -131,7 +134,7 @@ impl Account {
         } else {
             let binding = req["bindings"]
                 .as_array()
-                .filter(|b| b.len() == 1 || analysis.is_insert_select())
+                .filter(|b| b.len() == 1 || frozen)
                 .and_then(|b| b.first())
                 .ok_or_else(|| {
                     Error::new(
@@ -141,7 +144,7 @@ impl Account {
                 })?;
             let Some(pin) = pin else {
                 let mut reply = json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]});
-                if analysis.is_insert_select() {
+                if frozen {
                     reply["request"] = Json::String(serialized);
                 }
                 return Ok(Applied {
@@ -149,7 +152,7 @@ impl Account {
                     reply,
                 });
             };
-            if pin.input.is_some() != analysis.is_insert_select()
+            if pin.input.is_some() != frozen
                 || pin
                     .input
                     .as_ref()
@@ -349,14 +352,33 @@ impl Account {
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];
-                if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)]
-                    != if truncate { "truncate" } else { "insert" }
+                let marker = match op.statement.as_deref() {
+                    Some("DELETE") => {
+                        if result == "0"
+                            || pin.snapshot_id.is_none()
+                            || snapshot["parent-snapshot-id"]
+                                .as_i64()
+                                .map(|v| v.to_string())
+                                != pin.snapshot_id
+                            || snapshot["schema-id"].as_i64() != Some(i64::from(pin.schema_id))
+                        {
+                            return Err(internal(
+                                "DELETE does not match the admitted table version",
+                            ));
+                        }
+                        "delete"
+                    }
+                    Some("TRUNCATE") => "truncate",
+                    Some("INSERT") => "insert",
+                    _ => return Err(conflict()),
+                };
+                if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)] != marker
                     || snapshot["summary"]["added-files-size"]
                         .as_str()
                         .and_then(|v| v.parse::<u64>().ok())
                         .is_none()
                 {
-                    return Err(internal("invalid INSERT evidence"));
+                    return Err(internal("invalid DML evidence"));
                 }
                 self.ledger.add_child(
                     id,

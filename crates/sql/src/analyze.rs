@@ -43,6 +43,27 @@ impl Analysis {
         )
     }
 
+    /// Internal single-target DELETE. The public operation-ID route remains separate.
+    pub fn is_simple_delete(&self) -> bool {
+        use sqlparser::ast::{FromTable, Statement as Ast, TableFactor};
+        let Statement::Query(stmt) = &self.statement else {
+            return false;
+        };
+        let Ast::Delete(d) = stmt.as_ref() else {
+            return false;
+        };
+        let FromTable::WithFromKeyword(tables) = &d.from else {
+            return false;
+        };
+        matches!(tables.as_slice(), [t] if t.joins.is_empty() && matches!(&t.relation, TableFactor::Table { args: None, .. }))
+            && d.tables.is_empty()
+            && d.using.is_none()
+            && d.returning.is_none()
+            && d.output.is_none()
+            && d.order_by.is_empty()
+            && d.limit.is_none()
+    }
+
     /// The first durable data writer accepts a single VALUES source.
     pub fn is_insert_values(&self) -> bool {
         use sqlparser::ast::{SetExpr, Statement as Ast};

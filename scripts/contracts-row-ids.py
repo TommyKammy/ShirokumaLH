@@ -151,6 +151,24 @@ for target in ("Wrangler", "native"):
             query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? COLLATE NOCASE ORDER BY version"
             if not db.execute(query, (fixtures[0]["operation"],)).fetchone():
                 continue
+            for fixture in json.loads((root / f"delete-{target}.json").read_text()):
+                records = operation_entries(db, fixture["operation"])
+                pin, = [e["pin"] for e in records if e["type"] == "admit_insert"]
+                bindings = json.loads(pin["input"]["plan"])["scope"]["bindings"]
+                frozen = bindings[0]["frozen"]
+                assert frozen["table_uuid"] == pin["table_uuid"]
+                assert frozen["schema_id"] == pin["schema_id"]
+                assert frozen["snapshot_id"] == int(pin["snapshot_id"])
+                if fixture["point"] == "filter":
+                    source = bindings[1]
+                    assert source["frozen"]["snapshot_id"] != catalog.load(source["namespace"], source["table"])["current-snapshot-id"]
+                actions = [e["action"] for e in records if e["type"] == "insert_step"]
+                bodies = [a["body"] for a in actions if a["stage"] == "prepared"]
+                assert len(bodies) <= 1
+                assert sum(a["stage"] == "claim" for a in actions) <= 1
+                if fixture["point"] != "legacy":
+                    cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
+                                  "body": bodies[0] if bodies else None})
             for fixture in json.loads((root / f"select-{target}.json").read_text()):
                 records = operation_entries(db, fixture["operation"])
                 pin, = [e["pin"] for e in records if e["type"] == "admit_insert"]
