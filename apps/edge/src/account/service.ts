@@ -1003,7 +1003,12 @@ export class AccountService {
         const result = await this.physical.alterColumns(warehouse,{...pending,expected_schema_id:plan.base_schema_id,
           mode:inspect ? {inspect:plan.table_uuid} : {commit:plan.table_uuid}});
         if (result.table_uuid) proof = {...result,table_uuid:result.table_uuid,base_schema_id:plan.base_schema_id};
-      } catch {
+      } catch (e) {
+        if (!inspect && e instanceof CoreFailure && e.code==="CATALOG_VERSION_CHANGED") {
+          const rejected=this.apply({type:"reject_columns",operation,now:this.clock()});
+          if ("error" in rejected) throw new CoreFailure(rejected.error);
+          throw e;
+        }
         // A lost response cannot authorize a second metadata commit.
       }
     }

@@ -1541,6 +1541,23 @@ impl Engine {
                 Some(&key),
             )
             .await?;
+        if mode != ColumnMode::Legacy {
+            match commit_outcome(&resp) {
+                CommitOutcome::Rejected => {
+                    return Err(EngineError::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "Column commit rejected",
+                    ));
+                }
+                CommitOutcome::Unknown => {
+                    return Err(EngineError::new(
+                        ErrorCode::OperationOutcomeUnknown,
+                        "Column commit outcome unknown",
+                    ));
+                }
+                CommitOutcome::Committed => {}
+            }
+        }
         match resp.status {
             200..=299 => {}
             409 => {

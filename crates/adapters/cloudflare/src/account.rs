@@ -80,6 +80,10 @@ pub enum Entry {
         failure: Option<Json>,
         now: i64,
     },
+    RejectColumns {
+        operation: U128,
+        now: i64,
+    },
     ColumnProof {
         session: String,
         operation: U128,
@@ -215,7 +219,10 @@ pub enum Entry {
         now: i64,
     },
     /// セッションを開く。`key` は呼び出し側が作る推測できない値。
-    OpenSession { key: String, user: String },
+    OpenSession {
+        key: String,
+        user: String,
+    },
     /// 制御プレーンの文。
     ///
     /// `operation` は操作ID（UUIDv7）。状態を変える文（能力が ADMIN の文）は、操作の台帳に子要求のない操作
@@ -299,7 +306,10 @@ pub enum Entry {
         replaces: Option<String>,
     },
     /// インスタンスの停止。動いていなければ記録しない。
-    InstanceStop { instance: String, now: i64 },
+    InstanceStop {
+        instance: String,
+        now: i64,
+    },
     /// 門 `gate` のサイズ `size` の実体を止めた（どのオブジェクトIDで記録したか門が分からない）。その門とサイズの
     /// 稼働を、オブジェクトIDによらず閉じる。
     GateInstanceStop {
@@ -308,7 +318,9 @@ pub enum Entry {
         now: i64,
     },
     /// コミットが書いたファイルのバイト数（保存量。仕様書 §6.4）。
-    StorageAdded { bytes: u64 },
+    StorageAdded {
+        bytes: u64,
+    },
 }
 
 /// 記録の適用の結果。
@@ -732,6 +744,10 @@ impl Account {
                 failure.as_ref(),
                 Timestamp(now.saturating_mul(1000)),
             ),
+            Entry::RejectColumns { operation, now } => self.reject_columns(
+                OperationId(operation.0),
+                Timestamp(now.saturating_mul(1000)),
+            ),
             Entry::ColumnProof {
                 session,
                 operation,
@@ -882,10 +898,20 @@ impl Account {
                     let request = OperationRequest {
                         id: OperationId(operation.0),
                         principal: principal_key(s.user),
-                        request_hash: request_hash(
-                            format!("{sql}\u{0}{:?}\u{0}{:?}", s.primary_role, s.secondary_roles)
-                                .as_bytes(),
-                        ),
+                        request_hash: {
+                            let mut key = format!(
+                                "{sql}\u{0}{:?}\u{0}{:?}",
+                                s.primary_role, s.secondary_roles
+                            );
+                            if let Command::AlterColumns { table, .. } = cmd {
+                                let context = (
+                                    if table.0.len() < 3 { s.database } else { None },
+                                    if table.0.len() == 1 { s.schema } else { None },
+                                );
+                                key.push_str(&format!("\0{context:?}"));
+                            }
+                            request_hash(key.as_bytes())
+                        },
                         kind: if durable_columns {
                             OperationKind::SchemaChange
                         } else {

@@ -9,6 +9,25 @@ pub struct ColumnPlan {
     added_field_id: Option<u32>,
 }
 
+use shirokuma_core::operation::{PublishedColumn, PublishedVersion};
+fn version(c: &Catalog, table: ObjectId, schema_id: i32) -> Result<PublishedVersion> {
+    let columns = c
+        .object(table)
+        .and_then(|o| o.detail.columns())
+        .ok_or_else(unknown)?;
+    Ok(PublishedVersion {
+        schema_id,
+        columns: columns
+            .iter()
+            .map(|col| PublishedColumn {
+                field_id: col.field_id as i32,
+                name: col.name.as_str().into(),
+                logical_type: col.logical_type.clone(),
+            })
+            .collect(),
+    })
+}
+
 fn unknown() -> Error {
     Error::new(
         ErrorCode::OperationOutcomeUnknown,
@@ -92,9 +111,16 @@ impl Account {
             if pending.expected_schema.is_none() {
                 catalog.record_published_schema(pending.table, p.base_schema_id)?;
             }
+            // Old column changes predate the ledger. Synchronize from the verified catalog baseline.
+            ledger.register_published(
+                &p.table_uuid,
+                version(&catalog, pending.table, p.base_schema_id)?,
+            );
             if p.schema_id == p.base_schema_id {
                 ledger.ready_without_children(id, epoch, now)?;
             } else {
+                let mut preview = catalog.clone();
+                preview.publish_column_change(id, p.schema_id, p.added_field_id)?;
                 ledger.add_child(
                     id,
                     epoch,
@@ -107,7 +133,7 @@ impl Account {
                         idempotency_key: None,
                     },
                     None,
-                    None,
+                    Some(version(&preview, pending.table, p.schema_id)?),
                     now,
                 )?;
                 ledger.claim_send(id, epoch, 0, None, now)?;
@@ -115,6 +141,31 @@ impl Account {
             self.column_plans.insert(id, p.clone());
         }
         self.catalog = Some(catalog);
+        self.ledger = ledger;
+        Ok(Applied {
+            changed: true,
+            reply,
+        })
+    }
+
+    pub(super) fn reject_columns(&mut self, id: OperationId, now: Timestamp) -> Result<Applied> {
+        let mut ledger = self.ledger.clone();
+        let epoch = ledger.operation(id).ok_or_else(unknown)?.epoch;
+        if !self.column_plans.contains_key(&id) || !ledger.record_rejected(id, epoch, 0, now)? {
+            return Err(unknown());
+        }
+        let reply = error_json(&Error::new(
+            ErrorCode::CatalogVersionChanged,
+            "Column commit was rejected",
+        ));
+        ledger.set_result(id, reply.to_string())?;
+        ledger.settle(id, now)?;
+        self.catalog
+            .as_mut()
+            .ok_or_else(unknown)?
+            .abandon_column_change(id, None)?;
+        self.pending_columns.remove(&id.0);
+        self.column_plans.remove(&id);
         self.ledger = ledger;
         Ok(Applied {
             changed: true,

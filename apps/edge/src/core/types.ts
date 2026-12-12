@@ -127,6 +127,7 @@ export type Entry =
     }
   | { type: "execute_columns"; session:string; sql:string; seed:string; operation:string; now:number; client_operation:boolean }
   | { type: "claim_columns"; operation:string; plan:ColumnPlan|null; failure?:CoreError; now:number }
+  | { type:"reject_columns";operation:string;now:number }
   | { type: "column_proof"; session:string; operation:string; proof:ColumnPlan|null; now:number }
   | { type: "prepare_create"; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
