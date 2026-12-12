@@ -43,7 +43,7 @@ impl Analysis {
         )
     }
 
-    /// Internal single-target DELETE. The public operation-ID route remains separate.
+    /// Single-target DELETE eligible for the operation-ID route.
     pub fn is_simple_delete(&self) -> bool {
         use sqlparser::ast::{FromTable, Statement as Ast, TableFactor};
         let Statement::Query(stmt) = &self.statement else {
