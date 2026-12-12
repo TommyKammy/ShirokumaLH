@@ -148,6 +148,13 @@ pub(super) async fn run(
             };
             execution
                 .run(&state, async move {
+                    // Only SELECT inspection enters the query queue. Hold its permit
+                    // across both destination lookup and recursive input pinning.
+                    let _ticket = if request.is_some() {
+                        Some(shirokuma_engine::runtime::admit().await)
+                    } else {
+                        None
+                    };
                     shirokuma_engine::cancel::admitted();
                     let handle = engine.load(&namespace, &table).await?;
                     let metadata = handle.metadata();

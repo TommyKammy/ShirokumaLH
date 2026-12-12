@@ -63,7 +63,6 @@ impl Engine {
         mut scope: StatementScope,
         version: &PinnedVersion,
     ) -> Result<CtasPlan> {
-        let _ticket = crate::runtime::admit().await;
         let target = write_target(&parse_one(&sql)?)?;
         let mut versions = Versions::new();
         for b in &mut scope.bindings {
