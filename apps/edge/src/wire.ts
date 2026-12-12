@@ -55,6 +55,7 @@ export function rowsResponse(
   const body: Record<string, unknown> = { route, version, columns: rows.columns, rows: rows.rows };
   // 状態を変えた制御プレーンの文の操作ID（SHOW OPERATIONS で状態を照会できる。仕様書 §3.6）。
   if (operation !== undefined) body.operation = operation;
+  if (rows.object_id) headers["x-shirokuma-object-id"] = rows.object_id;
   if (warehouse !== undefined) {
     // セッションの今のウェアハウスの名前と、次のウェアハウスの文で `warehouse_id` として知らせる値（オブジェクトID。
     // 改名の後も同じ）。

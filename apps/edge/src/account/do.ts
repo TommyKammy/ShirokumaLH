@@ -25,6 +25,7 @@ import {
   type ExecuteResult,
   type LogStore,
   type LoginResult,
+  type UploadAdmission,
   firstAdminConfig,
   firstAdminFromEnv,
   limitsFromEnv,
@@ -194,8 +195,16 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.queryTargets(session, actor));
   }
 
+  async workbenchSession(session: string) {
+    return capture(() => this.service.workbenchSession(session));
+  }
+
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
     return capture(() => this.service.sessionInfo(session));
+  }
+
+  async upload(session: string, request: UploadAdmission) {
+    return capture(() => this.service.upload(session, request));
   }
 
   async execute(

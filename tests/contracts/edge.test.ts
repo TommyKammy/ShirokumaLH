@@ -218,6 +218,25 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect(withDefaults.status).toBe(201);
     expect(withDefaults.session).toMatchObject({ role: `R_${RUN}`, warehouse: `WH_${RUN}`, database: `DB_${RUN}`, schema: "S" });
 
+    // 表示権限は SQL セッションの現在の有効ロールと、作成に使える主ロールで区別する。
+    const snapshot = async (token: string) => {
+      const res = await fetch(`${BASE}/v1/session`, { headers: base({ authorization: `Bearer ${token}` }) });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      return res.json();
+    };
+    expect(await snapshot(adminToken)).toMatchObject({
+      active_roles: expect.arrayContaining(["ACCOUNTADMIN"]),
+      create_privileges: expect.arrayContaining(["CREATE WAREHOUSE", "CREATE USER"]),
+      has_policy: true,
+    });
+    expect(await snapshot(withDefaults.token!)).toMatchObject({
+      user: name, role: `R_${RUN}`, secondary_roles: "NONE", create_privileges: [],
+      warehouses: expect.arrayContaining([expect.objectContaining({
+        name: `WH_${RUN}`, privileges: ["USAGE"],
+      })]),
+    });
+
     // 主ロール: 付与されていないロールの USE ROLE は、ないロールと同じエラー（セッションの主ロールは変わらない）。
     expect(await user("user use role not granted", "USE ROLE ACCOUNTADMIN")).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect(await user("user use role missing", `USE ROLE nope_${RUN}`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
@@ -533,6 +552,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     const protectedQuery = `SELECT a.d FROM ${pairs} WHERE b.d < 10`;
     const protectedStream = await paged(protectedQuery, 1, adminToken);
     if (!protectedStream.ok) throw new Error(await protectedStream.text());
+    expect(protectedStream.headers.get("x-shirokuma-first-page")).toBeNull();
     expect(protectedStream.headers.get("x-shirokuma-next-page")).toBeNull();
     const batches = tableFromIPC(new Uint8Array(await protectedStream.arrayBuffer()));
     expect(batches.numRows).toBe(10000);
@@ -547,17 +567,28 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     expect((await getPage(protectedPage(protectedStream), adminToken)).status).toBe(404);
     expect(await readIds(await paged(smallQuery, 1, adminToken))).toEqual([]);
     expect((await admin("drop page digits", `DROP TABLE ${s5}.digits`)).status).toBe(200);
+    // CSV は結果が1ページだけでも先頭から再認可する。
+    const single = await paged(ordered, 10);
+    expect(await readIds(single)).toEqual([1, 2]);
+    expect(single.headers.get("x-shirokuma-next-page")).toBeNull();
+    const start = single.headers.get("x-shirokuma-first-page")!;
+    expect(start.endsWith(`/${single.headers.get("x-shirokuma-query-id")}/pages/0`)).toBe(true);
+    expect(await readIds(await getPage(start))).toEqual([1, 2]);
+    expect((await getPage(start, adminToken)).status).toBe(404);
     const first = await paged(ordered, 1);
     expect(await readIds(first)).toEqual([1]);
     const next = first.headers.get("x-shirokuma-next-page")!;
+    expect(first.headers.get("x-shirokuma-first-page")).toBe(next.replace(/1$/, "0"));
     expect(await readIds(await getPage(next))).toEqual([2]);
     expect((await getPage(next, adminToken)).status).toBe(404);
     const plain = await post("/v1/sql", { sql: ordered }, { authorization: `Bearer ${userToken}` });
+    expect(plain.headers.get("x-shirokuma-first-page")).toBeNull();
     expect(await readIds(plain)).toEqual([1, 2]);
     expect((await getPage(next.replace(first.headers.get("x-shirokuma-query-id")!, plain.headers.get("x-shirokuma-query-id")!))).status).toBe(404);
     // REVOKE → 拒否（REVOKE が成功を返した後の文は、エンジンに届く前に拒否される）。
     expect((await admin("revoke", `REVOKE SELECT ON TABLE db_${RUN}.s.people FROM ROLE r_${RUN}`)).status).toBe(200);
     expect(await (await getPage(next)).json()).toMatchObject({ code: "OBJECT_NOT_FOUND" });
+    expect(await (await getPage(start)).json()).toMatchObject({ code: "OBJECT_NOT_FOUND" });
     const denied = await user("user select after revoke", `SELECT id, email FROM db_${RUN}.s.people ORDER BY id`);
     expect(denied).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
     expect((await admin("revoke warehouse", `REVOKE USAGE ON WAREHOUSE wh_${RUN} FROM ROLE r_${RUN}`)).status).toBe(200);

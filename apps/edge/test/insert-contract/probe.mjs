@@ -1,3 +1,4 @@
+import { checkUpload } from "./upload.mjs";
 import { checkProfile } from "./profile.mjs";
 import { checkAudit } from "./audit.mjs";
 import { checkKeys } from "./keys.mjs";
@@ -121,6 +122,7 @@ for (const [target, port] of [
     console.log(`OK: ${target} logical schema, name collision, positional INSERT and hidden-column rejection`);
   }
   await checkAudit({ phase, target, sql, post, token });
+  await checkUpload({ phase, dir, target, operationId, base, token, sql, post });
   if (phase === "stop") await checkProfile({ sql, post, token, target });
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });

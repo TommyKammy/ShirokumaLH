@@ -2940,8 +2940,16 @@ fn show_and_describe_columns_follow_snowflake() {
             vec!["key", "value", "default", "level", "description", "type"],
             vec![],
         ),
-        ("DESCRIBE TABLE orders", describe_columns.to_vec(), vec![]),
-        ("DESCRIBE VIEW v", describe_columns.to_vec(), vec![]),
+        (
+            "DESCRIBE TABLE orders",
+            describe_columns.to_vec(),
+            vec!["row access policy"],
+        ),
+        (
+            "DESCRIBE VIEW v",
+            describe_columns.to_vec(),
+            vec!["row access policy"],
+        ),
         (
             "DESCRIBE MASKING POLICY m",
             vec!["name", "signature", "return_type", "body"],
@@ -3298,4 +3306,35 @@ fn audit_history_is_authorized_before_warehouse_execution() {
         "USE ROLE ACCOUNTADMIN; GRANT MONITOR ON WAREHOUSE wh TO ROLE analyst; USE ROLE analyst",
     );
     assert!(fx.request(own).views[0].sql.contains("warehouse_id"));
+}
+
+#[test]
+fn describe_reports_applied_policies_without_disclosing_hidden_names() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY private_mask AS (a VARCHAR) RETURNS VARCHAR -> a;
+        ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY private_mask;
+        CREATE ROW ACCESS POLICY private_row AS (a NUMBER,b VARCHAR) RETURNS BOOLEAN -> TRUE;
+        ALTER TABLE orders ADD ROW ACCESS POLICY private_row ON (id,region);
+        GRANT SELECT ON TABLE orders TO ROLE analyst",
+    );
+    let owner = fx.rows("DESCRIBE TABLE orders");
+    assert_eq!(
+        texts(&owner, "row access policy"),
+        [
+            "SALES.RAW.PRIVATE_ROW",
+            "SALES.RAW.PRIVATE_ROW",
+            "Null",
+            "Null"
+        ]
+    );
+    assert_eq!(texts(&owner, "policy name")[2], "SALES.RAW.PRIVATE_MASK");
+    fx.all("USE SECONDARY ROLES NONE; USE ROLE analyst");
+    let reader = fx.rows("DESCRIBE TABLE orders");
+    assert_eq!(
+        texts(&reader, "row access policy"),
+        ["[REDACTED]", "[REDACTED]", "Null", "Null"]
+    );
+    assert_eq!(texts(&reader, "policy name")[2], "[REDACTED]");
 }

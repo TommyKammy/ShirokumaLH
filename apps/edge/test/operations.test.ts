@@ -13,6 +13,33 @@ function withOp(h: Harness, token: string, sql: string, operation_id: unknown) {
 }
 
 describe("制御プレーンの文の操作ID", () => {
+  it("実行前の分類はセッションを確かめ、対象の存在も権限も返さず文を実行しない", async () => {
+    const h = new Harness();
+    const { alice } = await standardSetup(h);
+    const classify = (sql: unknown, token = alice) => h.app.request("/v1/sql/classify", {
+      method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ sql }),
+    });
+    const head = h.log.head();
+    expect((await classify("SELECT 1", "invalid")).status).toBe(404);
+    expect((await classify(1)).status).toBe(400);
+    for (const sql of [
+      "/* SELECT */ CREATE ROLE testrole", "REVOKE ROLE r FROM USER u",
+      "CREATE TABLE dup LIKE missing", "CREATE OR REPLACE TABLE t AS SELECT 1 AS id",
+      "ALTER TABLE t RENAME COLUMN a TO b", "ALTER WAREHOUSE w SUSPEND",
+      "INSERT INTO t VALUES (1)", "INSERT INTO t SELECT 1", "TRUNCATE TABLE t",
+      "UPDATE t SET a=1", "DELETE FROM t",
+    ]) expect(await (await classify(sql)).json(), sql).toEqual({ operation_id_required: true });
+    for (const sql of [
+      "SHOW OPERATIONS", "USE ROLE analyst", "SELECT 'DELETE FROM t'", "EXPLAIN SELECT 1",
+      "SELECT SYSTEM$CANCEL_QUERY('11111111-1111-4111-8111-111111111111')",
+      "ALTER OPERATION '" + uuid7() + "' RECONCILE", "ALTER WAREHOUSE w RESUME",
+      "ALTER WAREHOUSE w SET WAREHOUSE_SIZE = SMALL", "ALTER WAREHOUSE w UNSET WAREHOUSE_SIZE",
+      "ALTER WAREHOUSE w ABORT ALL QUERIES", "SELECT 'unterminated",
+    ]) expect(await (await classify(sql)).json(), sql).toEqual({ operation_id_required: false });
+    expect(h.log.head()).toBe(head);
+    expect(h.warehouseCalls).toBe(0);
+  });
+
   it("同じ操作IDの再送は最初の結果を返し、SHOW OPERATIONS で状態を照会できる", async () => {
     const h = new Harness();
     const { admin, alice } = await standardSetup(h);

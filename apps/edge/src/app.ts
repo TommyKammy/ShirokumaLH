@@ -9,8 +9,11 @@
 // | `GET /login`、`GET /consent` | ログインと同意の画面（段階0の最小のもの） |
 // | `POST /mcp` | MCP（2026-07-28）。OAuthのアクセストークン（Bearer か DPoP）が要る |
 // | `POST /v1/setup`（本文 `{"token","name"}`、ログイン済み） | セットアップ用の資格情報で最初の管理者になる（仕様書 §4.1） |
+// | `GET /v1/session` | 本人の SQL セッションの文脈と表示に使う現在の権限（読み取りのみ） |
 // | `POST /v1/sessions` | SQLのセッションを開く。ログイン済みなら本人のセッション、開発用（`ALLOW_DEV_SESSIONS=1`）なら本文 `{"user"}` の利用者 |
 // | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
+// | `POST /v1/uploads` | テーブル ID を照合して取り込みデータを一括で書き込む |
+// | `POST /v1/sql/classify` | 操作 ID の要否を実行前に確認する |
 // | `POST /v1/sql`（本文 `{"sql","warehouse_id"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する（`warehouse_id` は前の応答のもの） |
 // | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse_id"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
 // | `POST /v1/dev/placement`（本文 `{"warehouse_id"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
@@ -22,7 +25,8 @@ import { credentialDigest } from "./account/service";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
-import { type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
+import { ACCOUNT_LOOKUP_TIMEOUT_MS, type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
+import { upload } from "./upload";
 import { errorResponse } from "./wire";
 
 export type { AccountApi } from "./statement";
@@ -263,8 +267,20 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
   });
 
+  app.get("/v1/session", async (c) => {
+    const d = deps(c.env);
+    const key = await sessionKey(bearer(c.req.header("authorization")));
+    const session = await fromAccount(() => d.account.workbenchSession(key),
+      d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS);
+    return Response.json(session, { headers: { "cache-control": "no-store" } });
+  });
+
   app.get("/v1/queries/active", async (c) =>
     queryControl(deps(c.env), await sessionKey(bearer(c.req.header("authorization")))));
+
+  // 一つの表への一括取り込み。クライアントから SQL やステージのパスは受け取らない。
+  app.post("/v1/uploads", (c) =>
+    upload(deps(c.env), c.req.raw, () => sessionKey(bearer(c.req.header("authorization")))));
 
   app.get("/v1/query-results/:warehouse/:id/pages/:index", async (c) => {
     const d = deps(c.env);
@@ -275,6 +291,17 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const info = await fromAccount(() => d.account.sessionInfo(key));
     if (info.warehouse_id !== warehouse) throw edgeError("OBJECT_NOT_FOUND", "Query result not found.");
     return d.resultPage(warehouse, key, id, Number(index));
+  });
+
+  // 送信前に UUIDv7 を永続化する必要がある文かだけを返す。実行と監査は /v1/sql に集約する。
+  app.post("/v1/sql/classify", async (c) => {
+    const d = deps(c.env);
+    const key = await sessionKey(bearer(c.req.header("authorization")));
+    await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS);
+    const body = await c.req.json().catch(() => null) as { sql?: unknown } | null;
+    if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
+    const { operation_id_required } = d.core.call({ op: "classify_operation", sql: body.sql });
+    return c.json({ operation_id_required });
   });
 
   app.post("/v1/sql", async (c) => {

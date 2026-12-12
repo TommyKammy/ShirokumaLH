@@ -9,6 +9,7 @@
 //! | `apply` | 記録（[`account::Entry`]）を適用する。応答の `changed` が真のときだけ、呼び出し側が記録を永続化する |
 //! | `version` | 権限の版 |
 //! | `session` | セッションの文脈（名前） |
+//! | `workbench_session` | ワークベンチの文脈・現在の表示権限 |
 //! | `analyze` | 振り分け先と必要な能力 |
 //! | `bind` | ウェアハウスの文の束縛（名前の解決と認可の確定） |
 //! | `session_owner` | セッションの持ち主が今も外部ID `(issuer, subject)` の利用者か |
@@ -41,6 +42,9 @@ pub enum Request {
     Session {
         session: String,
     },
+    WorkbenchSession {
+        session: String,
+    },
     Analyze {
         session: String,
         sql: String,
@@ -51,6 +55,9 @@ pub enum Request {
         operation: U128,
         #[serde(default)]
         allowed: Option<shirokuma_contracts::capability::Capabilities>,
+    },
+    ClassifyOperation {
+        sql: String,
     },
     Classify {
         sql: String,
@@ -96,6 +103,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         ),
         Request::Version => Ok(json!({ "version": account.version() })),
         Request::Session { session } => account.session_info(&session),
+        Request::WorkbenchSession { session } => account.workbench_session(&session),
         Request::Analyze { session, sql } => account
             .analyze(&session, &sql)
             .map(|(route, caps)| json!({ "route": route, "capabilities": caps })),
@@ -125,6 +133,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .map(|ids| json!({ "id": ids.into_iter().next() })),
         Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
         Request::Limits => Ok(account.limits()),
+        Request::ClassifyOperation { sql } => {
+            Ok(json!({"operation_id_required":account::operation_id_required(&sql)}))
+        }
         Request::Classify { sql } => shirokuma_sql::parse(&sql).and_then(|a| {
             use shirokuma_sql::lexer::{Kind, tokenize};
             if let shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::ReconcileOperation { id }) = &a.statement {

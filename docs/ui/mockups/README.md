@@ -59,8 +59,11 @@
 | ウェアハウス | 一覧と状態 | `SHOW WAREHOUSES` | いずれかの権限 | 0 | 起こさない |
 | ウェアハウス | 作成 | `CREATE WAREHOUSE` | `CREATE WAREHOUSE` | 0 | 起こさない（`INITIALLY_SUSPENDED` でなければ作成後に起動する） |
 | ウェアハウス | 実行中のクエリ | `GET /v1/queries/active`（仕様書 §9.12） | 本人または `OPERATE` | 1A | 起こさない |
-| ウェアハウス | 設定の変更・停止・中断 | `ALTER WAREHOUSE ... SET`／`SUSPEND`／`RESUME`／`ABORT ALL QUERIES` | `MODIFY`／`OPERATE` | 1A | 起こさない |
+| ウェアハウス | 設定の確認 | `SHOW PARAMETERS IN WAREHOUSE` | `MODIFY` | 1A | 起こさない
+| ウェアハウス | 設定の変更・停止・起動・中断 | `ALTER WAREHOUSE ... SET`／`SUSPEND`／`RESUME`／`ABORT ALL QUERIES` | `MODIFY`／`OPERATE` | 1A | 起動・稼働中のサイズ変更は起こす |
 | ロールとユーザー | 階層・権限・将来の付与 | `SHOW ROLES`／`SHOW GRANTS TO ROLE`／`SHOW FUTURE GRANTS IN SCHEMA` | 仕様書 §9.2〜9.3 | 0〜1A | 起こさない |
+| ロールとユーザー | ユーザーと上位ロールへの付与先 | `SHOW GRANTS OF ROLE` | 対象の所有者または MANAGE GRANTS 等 | 1A | 起こさない |
+| ロールとユーザー | ロールへの将来の付与 | `SHOW FUTURE GRANTS TO ROLE` | 対象の所有者または MANAGE GRANTS 等 | 1A | 起こさない |
 | ロールとユーザー | 付与・取り消し | `GRANT`／`REVOKE` | 仕様書 §4.3 | 0 | 起こさない |
 | ロールとユーザー | ロールの作成 | `CREATE ROLE` | `CREATE ROLE` | 0 | 起こさない |
 | ロールとユーザー | ユーザーの付与を外す | `REVOKE ROLE ... FROM USER` | ロールの `OWNERSHIP` または `MANAGE GRANTS` | 0 | 起こさない |
@@ -77,6 +80,7 @@
 | ログイン | ログイン・CLIの承認 | なし（Better Authの処理。ログインは監査ログに残る） | ― | 1A | 起こさない |
 | ログイン | 最初の管理者の確定 | なし（セットアップ用の資格情報の検証と、ACCOUNTADMINの付与） | セットアップ用の資格情報 | 1A | 起こさない |
 | ユーザー | 一覧 | `SHOW USERS` | `OWNERSHIP` または `MONITOR` | 1A | 起こさない |
+| ユーザー | 外部 ID の確認 | `DESCRIBE USER` | 表示を許された利用者 | 1A | 起こさない |
 | ユーザー | 作成 | `CREATE USER ... EXTERNAL_ID = (ISSUER = ..., SUBJECT = ...)`＋`GRANT ROLE ... TO USER` | `CREATE USER`、付与するロールの `OWNERSHIP` または `MANAGE GRANTS`（2文目だけが失敗したら「作成済み・付与未完了」と表示し、付与から再開） | 1A | 起こさない |
 | ユーザー | 登録待ちの一覧 | `SHOW REGISTRATIONS` | `CREATE USER` | 1A | 起こさない |
 | ユーザー | 登録待ちからユーザーを作成 | `CREATE USER ... FROM REGISTRATION 'reg_id'`（サーバーが保持する組を使う） | `CREATE USER` | 1A | 起こさない |
@@ -86,7 +90,7 @@
 
 ## 操作の確認（2026-12-13 採用）
 
-- 本人は再読み込み・再ログイン後も同じ ID で状態を確認する。ブラウザに残すのは本人にひも付けた操作 ID で、SQL やファイルの内容は保存しない。応答が途切れても、新しい ID で自動再送しない。再開時に元の要求が手元にない場合は、本人が再入力し、同じ ID でサーバーが一致を確認する。
+- 本人は再読み込み・再ログイン後も同じ ID で状態を確認する。ブラウザには利用者 ID にひも付けて操作 ID と要求の照合用ハッシュを保存し、取り込み時には表 ID も記録する。SQL やファイルの内容は保存しない。応答が途切れても、新しい ID で自動再送しない。再開時に元の要求が手元にない場合は、本人が再入力し、同じ ID でサーバーが一致を確認する。
 - 管理者だけに `SHOW LIMITS` の2つの値と再照合の操作を表示する。対象がないときの経過時間は「該当なし」。SQL と選択中のウェアハウスを確認してから実行する。確認画面はキャンセルに初期フォーカスを置き、Esc でも戻れる。
 - 状態は台帳から取得する。履歴の受信遅延や監査の `UNKNOWN` では再照合対象と決めない。
 

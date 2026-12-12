@@ -68,6 +68,7 @@ export type Entry =
   | {type:"step_ctas"; actor?:string; session:string; operation:string; step:CtasStep; now:number}
   | {type:"admit_ctas"; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
   | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
+  | { type: "admit_upload"; operation: string; session: string; sql: string; object_id: string; pin: InsertPin | null; now: number }
   | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
   | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
   | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
@@ -202,6 +203,7 @@ export interface CoreError {
 
 export type ColumnType = "text" | "int" | "bool" | "timestamp";
 export interface ResultSet {
+  object_id?: string;
   columns: { name: string; type: ColumnType }[];
   rows: (string | number | boolean | null)[][];
 }
@@ -296,6 +298,20 @@ export interface QueryTargets {
   targets: { warehouse: string; operate: boolean }[];
 }
 
+/** 表示に使う時点の権限。操作は必ず通常の SQL の認可を通す。 */
+export interface WorkbenchSession extends SessionInfo {
+  active_roles: string[];
+  available_roles: string[];
+  secondary_roles: "ALL" | "NONE" | string[];
+  account_privileges: string[];
+  create_privileges: string[];
+  warehouses: { name: string; warehouse_id: string; privileges: string[] }[];
+  policy_schemas: { database: string; schema: string; privileges: string[] }[];
+  has_policy: boolean;
+  owns_role: boolean;
+  manages_users: boolean;
+}
+
 export interface SessionInfo {
   user_id?: string;
   query_tag?: string;
@@ -344,8 +360,10 @@ export type CoreRequest =
   | { op: "apply"; entry: Entry }
   | { op: "version" }
   | { op: "session"; session: string }
+  | { op: "workbench_session"; session: string }
   | { op: "analyze"; session: string; sql: string }
   | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
+  | { op: "classify_operation"; sql: string }
   | { op: "classify"; sql: string }
   | { op: "query_targets"; session: string }
   | { op: "usable_warehouse"; session: string }
@@ -369,12 +387,14 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
   : R extends { op: "version" }
     ? { version: number }
+    : R extends { op: "workbench_session" } ? WorkbenchSession
     : R extends { op: "session" }
       ? SessionInfo
       : R extends { op: "analyze" }
         ? { route: Route; capabilities: Capability[] }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
+          : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
           : R extends { op: "classify" }
             ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets

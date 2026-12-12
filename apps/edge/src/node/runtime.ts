@@ -292,7 +292,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         return null;
       }),
     queryTargets: (s, actor) => capture(() => account.queryTargets(s, actor)),
+    workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
+    upload: (s, request) => capture(() => account.upload(s, request)),
     execute: (s, q, allowed, op, actor) => capture(() => account.execute(s, q, allowed, op, actor)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),

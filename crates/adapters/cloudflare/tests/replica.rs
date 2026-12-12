@@ -1944,12 +1944,21 @@ fn self_like_replacement_matches_the_ordinary_statement() {
         .unwrap();
     assert_eq!(result["rows"], expected["rows"]);
     assert_eq!(p.apply(prepare).unwrap(), result);
-    assert_eq!(
-        p.sql("admin", "DESCRIBE TABLE sales.raw.orders").unwrap()["rows"],
-        ordinary
-            .sql("admin", "DESCRIBE TABLE sales.raw.orders")
-            .unwrap()["rows"]
-    );
+    // The catalogs allocate their replacement IDs independently. The public
+    // schema must match, and the durable path must retain its own ID on replay.
+    let describe = "DESCRIBE TABLE sales.raw.orders";
+    let actual = p.sql("admin", describe).unwrap();
+    let reference = ordinary.sql("admin", describe).unwrap();
+    for key in ["columns", "rows"] {
+        assert_eq!(actual["rows"][key], reference["rows"][key]);
+    }
+    for response in [&actual, &reference] {
+        let id = response["rows"]["object_id"].as_str().unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    p.account = replay(&p.log);
+    assert_eq!(actual["rows"], p.sql("admin", describe).unwrap()["rows"]);
 }
 
 #[test]
@@ -2142,4 +2151,75 @@ fn replay_keeps_legacy_constraint_skipping_and_new_key_metadata() {
         assert_eq!(r[0][5], mark);
         assert_eq!(r[0][6], mark);
     }
+}
+
+#[test]
+fn workbench_rechecks_visible_objects_and_creation_scope() {
+    let mut p = setup();
+    let read = |p: &Primary| p.account.workbench_session("analyst").unwrap();
+    let initial = read(&p);
+    assert_eq!(initial["active_roles"], json!(["ANALYST", "PUBLIC"]));
+    assert_eq!(initial["available_roles"], initial["active_roles"]);
+    assert_eq!(initial["secondary_roles"], "NONE");
+    assert_eq!(initial["has_policy"], false);
+    assert_eq!(initial["manages_users"], false);
+    assert_eq!(initial["owns_role"], false);
+    assert_eq!(initial["account_privileges"], json!([]));
+    assert_eq!(initial["policy_schemas"], json!([]));
+    let wh = |s: &Json| {
+        s["warehouses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == "WH")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(wh(&initial)["privileges"], json!(["USAGE"]));
+    assert_eq!(wh(&initial)["warehouse_id"], initial["warehouse_id"]);
+    p.all(
+        "admin",
+        "CREATE ROLE operator;
+        GRANT ROLE operator TO USER alice;
+        GRANT CREATE USER ON ACCOUNT TO ROLE operator;
+        GRANT MODIFY ON WAREHOUSE wh TO ROLE operator;
+        GRANT CREATE MASKING POLICY ON SCHEMA sales.raw TO ROLE analyst",
+    );
+    let granted = read(&p);
+    assert_eq!(
+        granted["available_roles"],
+        json!(["ANALYST", "OPERATOR", "PUBLIC"])
+    );
+    assert_eq!(granted["active_roles"], initial["active_roles"]);
+    assert_eq!(
+        granted["policy_schemas"],
+        json!([{"database":"SALES", "schema":"RAW","privileges":["CREATE MASKING POLICY"]}])
+    );
+    p.all("analyst", "USE SECONDARY ROLES operator");
+    let secondary = read(&p);
+    assert_eq!(secondary["secondary_roles"], json!(["OPERATOR"]));
+    assert_eq!(secondary["account_privileges"], json!(["CREATE USER"]));
+    assert_eq!(secondary["create_privileges"], json!([]));
+    assert_eq!(wh(&secondary)["privileges"], json!(["USAGE", "MODIFY"]));
+    p.all("analyst", "USE ROLE operator; USE SECONDARY ROLES ALL");
+    let primary = read(&p);
+    assert_eq!(primary["create_privileges"], json!(["CREATE USER"]));
+    assert_eq!(primary["policy_schemas"], json!([]));
+    p.all("analyst", "USE ROLE analyst");
+    p.all(
+        "admin",
+        "REVOKE ROLE operator FROM USER alice;
+         REVOKE USAGE ON WAREHOUSE wh FROM ROLE analyst;
+         ALTER WAREHOUSE wh RENAME TO hidden",
+    );
+    let revoked = read(&p);
+    assert_eq!(revoked["active_roles"], initial["active_roles"]);
+    assert_eq!(revoked["account_privileges"], json!([]));
+    assert_eq!(revoked["warehouse"], Json::Null);
+    assert_eq!(revoked["warehouse_id"], Json::Null);
+    assert!(!revoked.to_string().contains("HIDDEN"));
+    assert_eq!(
+        revoked,
+        replay(&p.log).workbench_session("analyst").unwrap()
+    );
 }
