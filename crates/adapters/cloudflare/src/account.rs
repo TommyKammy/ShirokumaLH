@@ -23,7 +23,9 @@ use shirokuma_core::id::{
 };
 use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
-use shirokuma_core::operation::{Begun, Ledger, OperationKind, OperationRequest, request_hash};
+use shirokuma_core::operation::{
+    Begun, Ledger, OperationKind, OperationRequest, OperationState, request_hash,
+};
 use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
 use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
@@ -1494,9 +1496,14 @@ impl Account {
             (
                 "oldest_unsettled_operation",
                 None,
-                self.data_intents
-                    .keys()
-                    .filter_map(|id| self.ledger.operation(*id))
+                // 隔離中のDMLに加え、保護ファイルのないDDLも台帳の結果不明から拾う。
+                // 物理変更が確定した CHANGED_UNPUBLISHED は公開待ちで、結果不明ではない。
+                self.ledger
+                    .operations()
+                    .filter(|op| {
+                        op.state == OperationState::Unknown
+                            || self.data_intents.contains_key(&op.id)
+                    })
                     .map(|op| now.0.saturating_sub(op.accepted_at.0).max(0) as u64 / 1_000_000)
                     .max(),
                 "seconds",

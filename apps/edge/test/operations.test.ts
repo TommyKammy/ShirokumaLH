@@ -118,10 +118,55 @@ it("ends a replacement cancelled after physical creation and before lease regist
   expect(await shown.text()).toContain("ENDED_UNPUBLISHED");
 });
 
-it("checks token scope and replays an unknown INSERT by reconciliation alone", async () => {
+async function expectLimits(h: Harness, admin: string, seconds: number | null, bytes: number) {
+  const { rows } = await (await h.ok(admin, "SHOW LIMITS")).json() as { rows: unknown[][] };
+  expect(rows).toContainEqual(["oldest_unsettled_operation", null, seconds, "seconds"]);
+  expect(rows).toContainEqual(["quarantined_storage", null, bytes, "bytes"]);
+}
+
+it.each(["(id BIGINT)", "AS SELECT 1 AS id"])("counts unknown CREATE TABLE %s without data files", async definition => {
+  let now = Date.now();
+  const h = new Harness({ clock: () => now, insert: {
+    insertStep: async (_warehouse, request) => {
+      if (request.stage !== "plan_ctas") throw new Error("Unexpected data step");
+      return JSON.stringify({ request: request.request, plan: "fixture",
+        columns: [{name: "ID", logical_type: "BIGINT", nullable: true}] });
+    },
+    reconcileData: async () => { throw new Error("Unexpected data reconciliation"); },
+  }});
+  const { admin } = await standardSetup(h);
+  h.account["physical"].create = async () => { throw new Error("Missing create proof"); };
+  const id = uuid7(now);
+  const result = await withOp(h, admin, `CREATE TABLE sales.raw.missing ${definition}`, id);
+  expect(await errorCode(result)).toBe("OPERATION_OUTCOME_UNKNOWN");
+  now += 3_999;
+  h.restartAccount();
+  await expectLimits(h, admin, 3, 0);
+});
+
+it("excludes a confirmed column change waiting for publication", async () => {
+  const h = new Harness();
+  const { admin, alice } = await standardSetup(h);
+  await h.ok(admin, "GRANT OWNERSHIP ON TABLE sales.raw.regions TO ROLE analyst");
+  const id = uuid7();
+  const physical = h.account["physical"];
+  const original = physical.alterColumns.bind(physical);
+  physical.alterColumns = async (warehouse, request) => {
+    const result = await original(warehouse, request);
+    if (request.mode !== "prepare") await h.ok(admin, "REVOKE ROLE analyst FROM USER alice");
+    return result;
+  };
+  await withOp(h, alice, "ALTER TABLE sales.raw.regions DROP COLUMN role_name", id);
+  const { rows } = await (await h.ok(admin, `SHOW OPERATIONS ID = '${id}'`)).json() as { rows: unknown[][] };
+  expect(rows[0]?.[2]).toBe("CHANGED_UNPUBLISHED");
+  await expectLimits(h, admin, null, 0);
+});
+
+it("keeps the oldest unknown across restart and advances it after column and INSERT reconciliation", async () => {
+  let now = Date.now();
   let sends = 0;
   let committed = false;
-  const h = new Harness({insert: {
+  const h = new Harness({clock: () => now, insert: {
     insertStep: async (_warehouse, request) => {
       if (request.stage === "inspect") return JSON.stringify({ ...request, schema_id: 0, snapshot_id: null,
         prefixes: ["fixture/data"], table_uuid: "fixture" });
@@ -139,19 +184,38 @@ it("checks token scope and replays an unknown INSERT by reconciliation alone", a
       : '{"kind":"unknown"}',
   }});
   const { admin, alice } = await standardSetup(h);
+  await expectLimits(h, admin, null, 0);
+  const column = uuid7(now);
+  const physical = h.account["physical"];
+  const original = physical.alterColumns.bind(physical);
+  physical.alterColumns = async (warehouse, request) => {
+    if (request.mode === "prepare") return original(warehouse, request);
+    throw new Error("Lost column response");
+  };
+  const alter = "ALTER TABLE sales.raw.regions ADD COLUMN extra BIGINT";
+  expect(await errorCode(await withOp(h, admin, alter, column))).toBe("OPERATION_OUTCOME_UNKNOWN");
+  await expectLimits(h, admin, 0, 0);
+  now += 7_000;
+  h.restartAccount();
+  await expectLimits(h, admin, 7, 0);
   const entry = h.log.entries.find(e => e.type === "execute" && e.sql === "CREATE WAREHOUSE wh");
   if (entry?.type !== "execute") throw new Error("missing admin session");
-  const id = uuid7();
+  const id = uuid7(now);
   const sql = "INSERT INTO sales.raw.orders (id) VALUES (7)";
   await expect(h.account.execute(entry.session, sql, ["read"], id)).rejects.toMatchObject({code: "INSUFFICIENT_PRIVILEGES"});
   expect(await errorCode(await withOp(h, alice, sql, id))).toBe("INSUFFICIENT_PRIVILEGES");
   for (let attempt = 0; attempt < 2; attempt++) {
     expect(await errorCode(await withOp(h, admin, sql, id))).toBe("OPERATION_OUTCOME_UNKNOWN");
+    now += 2_000;
     h.restartAccount();
+    await expectLimits(h, admin, 9 + attempt * 2, 512);
   }
+  await h.ok(admin, `ALTER OPERATION '${column}' RECONCILE`);
+  await expectLimits(h, admin, 4, 512);
   committed = true;
   expect((await withOp(h, admin, sql, id)).status).toBe(200);
   expect(sends).toBe(1);
+  await expectLimits(h, admin, null, 0);
 });
 
 it("送信前に中断した列変更は別操作を妨げず、版の変わった元の操作は送信しない", async () => {

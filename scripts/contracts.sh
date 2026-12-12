@@ -174,6 +174,9 @@ if [[ $status -eq 0 ]]; then
   worker_args=(test/insert-contract/worker.ts)
   pnpm --dir apps/edge exec esbuild test/insert-contract/native.ts --bundle --platform=node --format=esm --packages=external --outfile="$node_entry"
   start_edges
+  INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs age "$work" "$workers_port" "$node_port"
+  stop_edges
+  start_edges
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs stop "$work" "$workers_port" "$node_port"
   stop_edges
   check_row_ids stop
