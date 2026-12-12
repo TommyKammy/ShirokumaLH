@@ -157,6 +157,17 @@ for target in ("Wrangler", "native"):
                 bindings = json.loads(pin["input"]["plan"])["scope"]["bindings"]
                 assert bindings[0]["frozen"]["table_uuid"] == pin["table_uuid"]
                 point = fixture["table"].removeprefix("RID_SELECT_")
+                if point in ("ADMIN", "SENT", "CLAIMED", "CHILD"):
+                    proofs = operation_entries(db, fixture["operation"].replace("-", ""))
+                    assert sum(e["type"] == "data_proof" for e in proofs) == int(phase != "stop" and point != "CHILD")
+                if point in ("ADMIN", "SENT"):
+                    meta = catalog.load(pin["namespace"], pin["table"])
+                    snapshot = meta["current-snapshot-id"]
+                    saved = root / f"select-snapshot-{target}-{point}.json"
+                    if phase == "stop":
+                        saved.write_text(json.dumps(snapshot))
+                    else:
+                        assert snapshot == json.loads(saved.read_text())
                 if point == "VIEW":
                     bindings += json.loads(pin["input"]["plan"])["scope"]["views"][0]["bindings"]
                 assert len(bindings) == (1 if point == "SELF" else 2)

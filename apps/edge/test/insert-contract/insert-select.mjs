@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 
-export async function checkInsertSelect({ phase, dir, target, operationId, sql, probe }) {
+export async function checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token }) {
   const file = `${dir}/select-${target}.json`;
   const db = "INSERT_CONTRACT_DB.S";
   const cases = phase === "stop"
-    ? ["FROZEN", "SELF", "LEASED", "FILES", "CHILD", "CLAIMED", "SENT", "REPLY", "VERSION", "EMPTY", "POLICY", "VIEW", "INVALID", "NULLS", "CAST"].map(name => ({ table: "RID_SELECT_" + name, operation: operationId() }))
+    ? ["ADMIN", "FROZEN", "SELF", "LEASED", "FILES", "CHILD", "CLAIMED", "SENT", "REPLY", "VERSION", "EMPTY", "POLICY", "VIEW", "INVALID", "NULLS", "CAST"].map(name => ({ table: "RID_SELECT_" + name, operation: operationId() }))
     : JSON.parse(readFileSync(file));
   if (phase === "stop") {
     await sql(`CREATE TABLE ${db}.SELECT_SRC (id BIGINT)`);
@@ -20,6 +20,21 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
     for (const c of cases) {
       const point = c.table.slice("RID_SELECT_".length).toLowerCase();
       await sql(`CREATE TABLE ${db}.${c.table} (id BIGINT NOT NULL)`);
+      if (point === "admin") {
+        await post("/v1/dev/users", { name: "SELECT_WRITER" }, { authorization: `Bearer ${token}` });
+        for (const command of [
+          "CREATE ROLE SELECT_AUTHOR", "GRANT ROLE SELECT_AUTHOR TO USER SELECT_WRITER",
+          "GRANT USAGE ON WAREHOUSE INSERT_CONTRACT TO ROLE SELECT_AUTHOR",
+          "GRANT USAGE ON DATABASE INSERT_CONTRACT_DB TO ROLE SELECT_AUTHOR",
+          `GRANT USAGE ON SCHEMA ${db} TO ROLE SELECT_AUTHOR`,
+          `GRANT SELECT ON TABLE ${db}.SELECT_SRC TO ROLE SELECT_AUTHOR`,
+          `GRANT INSERT ON TABLE ${db}.${c.table} TO ROLE SELECT_AUTHOR`,
+        ]) await sql(command);
+        assert.equal(await probe({ ...c, stop: "lost-proof" }), "UNKNOWN");
+        await sql(`REVOKE SELECT ON TABLE ${db}.SELECT_SRC FROM ROLE SELECT_AUTHOR`);
+        await sql(`REVOKE INSERT ON TABLE ${db}.${c.table} FROM ROLE SELECT_AUTHOR`);
+        continue;
+      }
       if (c.table.endsWith("_SELF")) {
         const rows = Array.from({ length: 100 }, (_, i) => `(${i})`).join(",");
         await sql(`INSERT INTO ${db}.${c.table} VALUES ${rows}`, operationId());
@@ -41,6 +56,39 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
   } else {
     for (const c of cases) {
       const point = c.table.slice("RID_SELECT_".length).toLowerCase();
+      if (["admin", "sent", "claimed", "child"].includes(point)) {
+        const command = `ALTER OPERATION '${c.operation}' RECONCILE`;
+        const usage = async () => Object.fromEntries((await sql("SHOW LIMITS")).rows
+          .filter(([key]) => ["storage", "quarantined_storage"].includes(key)).map(([key,, value]) => [key, Number(value)]));
+        const before = await usage();
+        if (point === "admin") {
+          const writer = (await post("/v1/sessions", { user: "SELECT_WRITER" })).token;
+          const limited = sql => post("/v1/sql", { sql }, { authorization: `Bearer ${writer}` });
+          await limited("USE ROLE SELECT_AUTHOR");
+          await assert.rejects(limited(command), /INSUFFICIENT_PRIVILEGES/);
+          assert.equal((await sql(`SHOW OPERATIONS ID = '${c.operation}'`)).rows[0][2], "UNKNOWN");
+          await assert.rejects(sql(`INSERT INTO ${db}.${c.table} VALUES (0)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
+          assert.deepEqual(await usage(), before);
+        }
+        const state = point === "child" ? "RUNNING" : point === "claimed" ? "FAILED" : "COMMITTED";
+        assert.deepEqual((await sql(command)).rows, [[c.operation, state]]);
+        const after = await usage();
+        assert.deepEqual((await sql(command)).rows, [[c.operation, state]]);
+        assert.deepEqual(await usage(), after);
+        if (point === "child") {
+          assert.deepEqual(after, before);
+          assert.deepEqual(await sql(`SELECT * FROM ${db}.${c.table}`), []);
+        } else {
+          assert.ok(after.quarantined_storage < before.quarantined_storage);
+          if (point === "claimed") assert.equal(before.storage - after.storage, before.quarantined_storage - after.quarantined_storage);
+          else assert.equal(after.storage, before.storage);
+        }
+        console.log(`OK: ${target} INSERT SELECT admin ${point} repeated ${state}, storage verified`);
+        if (point === "admin") {
+          assert.deepEqual(await sql(`SELECT * FROM ${db}.${c.table}`), [[42],[42]]);
+          continue;
+        }
+      }
       const failed = ["version", "claimed", "policy", "invalid", "nulls"].includes(point);
       const count = point === "self" ? 100 : point === "empty" ? 0 : 2;
       const result = failed ? "FAILED" : `COMMITTED:${count}`;
