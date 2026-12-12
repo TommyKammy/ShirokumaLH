@@ -44,7 +44,8 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   let warehouse = "INSERT_CONTRACT";
   let createSql: string | undefined;
   const likeReplacement = probe.table === "SWAP_LIKE_SENT" || probe.table === "SWAP_LIKE_CHANGED";
-  if (probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_UPD_REVOKED" || probe.table === "RID_DEL_REVOKED" || probe.table === "RID_DEL_ADMIN") {
+  if (probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_UPD_REVOKED" || probe.table === "RID_DEL_REVOKED" || probe.table === "RID_DEL_ADMIN"
+      || (probe.table === "RID_UPD_ADMIN" && probe.stop !== "no-evidence")) {
     user = "SELECT_WRITER";
     role = "SELECT_AUTHOR";
   }
@@ -85,7 +86,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     }
     throw new Error("missing CREATE send");
   }
-  if (probe.table === "RID_DEL_ADMIN_ALL" && probe.stop === "no-evidence") {
+  if ((probe.table === "RID_DEL_ADMIN_ALL" || probe.table === "RID_UPD_ADMIN") && probe.stop === "no-evidence") {
     // Inject a missing catalog proof for this operation only, after the restart.
     if (!/^[0-9a-f-]{36}$/.test(probe.operation)) throw new Error("invalid fixture ID");
     const physical = account["physical"];
