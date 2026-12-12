@@ -47,15 +47,42 @@ for (const [target, port] of [
   const sql = (sql, operation_id) => post("/v1/sql", { sql, operation_id }, { authorization: `Bearer ${token}` });
   const probe = (input) => post("/__insert_contract", input, { "x-contract-key": process.env.INSERT_CONTRACT_KEY });
   const file = `${dir}/insert-${target}.json`;
-  if (phase === "stop") await sql("CREATE WAREHOUSE INSERT_CONTRACT INITIALLY_SUSPENDED = TRUE");
+  if (phase === "age") await sql("CREATE WAREHOUSE INSERT_CONTRACT INITIALLY_SUSPENDED = TRUE");
   await sql("USE ROLE ACCOUNTADMIN");
   await sql("USE WAREHOUSE INSERT_CONTRACT");
+  // Isolate the lost DDL response from unrelated data intents across a real restart.
+  const ageFile = `${dir}/age-${target}.json`;
+  const checkAge = async (operation, state) => {
+    assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], state);
+    const limits = Object.fromEntries((await sql("SHOW LIMITS")).rows.map(([key, , used]) => [key, used]));
+    assert.equal(limits.quarantined_storage, 0);
+    const age = limits.oldest_unsettled_operation;
+    if (state === "UNKNOWN") assert.ok(Number.isInteger(age) && age >= 0, `age=${age}`);
+    else assert.equal(age, null);
+    return age;
+  };
+  if (phase === "age") {
+    await sql("CREATE DATABASE INSERT_CONTRACT_DB");
+    await sql("CREATE SCHEMA INSERT_CONTRACT_DB.S");
+    await sql("CREATE TABLE INSERT_CONTRACT_DB.S.RID_COL_AGE (id BIGINT)");
+    const operation = operationId();
+    assert.equal(await probe({table: "RID_COL_AGE", operation, stop: "lost"}), "UNKNOWN");
+    const age = await checkAge(operation, "UNKNOWN");
+    writeFileSync(ageFile, JSON.stringify({operation, age}));
+    continue;
+  }
+  if (phase === "stop") {
+    const {operation, age} = JSON.parse(readFileSync(ageFile));
+    const restored = await checkAge(operation, "UNKNOWN");
+    assert.ok(restored >= age);
+    assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows, [[operation, "COMMITTED"]]);
+    await checkAge(operation, "COMMITTED");
+    console.log(`OK: ${target} column age ${age} -> ${restored} -> NULL, quarantined bytes 0`);
+  }
   if (phase === "stop") {
     await post("/v1/dev/users", {name:"COLUMN_WRITER"}, {authorization:`Bearer ${token}`});
     await sql("CREATE ROLE COLUMN_OWNER");
     await sql("GRANT ROLE COLUMN_OWNER TO ROLE ACCOUNTADMIN");
-    await sql("CREATE DATABASE INSERT_CONTRACT_DB");
-    await sql("CREATE SCHEMA INSERT_CONTRACT_DB.S");
     // A real user column collides with the preferred physical name.
     const path = "INSERT_CONTRACT_DB.S.RID_SCHEMA";
     await sql(`CREATE TABLE ${path} (id BIGINT, SHIROKUMA_ROW_ID BIGINT)`);

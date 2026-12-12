@@ -10,6 +10,7 @@ export interface Probe {
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const changes = new Map([
     ["RID_NN_RACE","ALTER COLUMN val SET NOT NULL"],
+    ["RID_COL_AGE","ADD COLUMN extra BIGINT"],
     ["RID_COL_REQUIRED","ALTER COLUMN val SET NOT NULL"],
     ["RID_COL_REVOKED","DROP COLUMN val"],
     ["RID_COL_REJECT","ADD COLUMN extra BIGINT"], ["RID_COL_CONTEXT","ADD COLUMN extra BIGINT"],
@@ -29,6 +30,12 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     if(context) await account.execute(session,"USE SCHEMA INSERT_CONTRACT_DB."+(probe.stop==="other"?"OTHER_COL":"S"));
     const physical=account["physical"];
     const original=physical.alterColumns;
+    if (probe.stop === "lost") physical.alterColumns = async (wh, p) => {
+      const result = await original.call(physical, wh, p);
+      if (p.operation === probe.operation && typeof p.mode === "object" && "commit" in p.mode)
+        throw new Error("Lost column commit response");
+      return result;
+    };
     if(probe.stop==="reject") physical.alterColumns=(wh,p)=> {
       if(p.operation===probe.operation && typeof p.mode==="object" && "commit" in p.mode)
         throw new CoreFailure({code:"CATALOG_VERSION_CHANGED",sqlstate:"40001",status:409,message:"Rejected"});
@@ -53,7 +60,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       if(e instanceof CoreFailure) return e.code;
       throw e;
     } finally {
-      if(probe.stop==="reject" || probe.table==="RID_NN_RACE") physical.alterColumns=original;
+      if(probe.stop==="lost" || probe.stop==="reject" || probe.table==="RID_NN_RACE") physical.alterColumns=original;
     }
   }
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);
