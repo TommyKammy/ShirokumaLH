@@ -103,8 +103,12 @@ impl Account {
             return self.write_state(id, false);
         }
         let analysis = parse(sql)?;
-        let frozen = analysis.is_insert_select() || analysis.is_simple_delete();
-        let statement = if analysis.is_simple_delete() {
+        let frozen = analysis.is_insert_select()
+            || analysis.is_simple_delete()
+            || analysis.is_simple_update();
+        let statement = if analysis.is_simple_update() {
+            "UPDATE"
+        } else if analysis.is_simple_delete() {
             "DELETE"
         } else if analysis.is_truncate() {
             "TRUNCATE"
@@ -114,7 +118,7 @@ impl Account {
         if !analysis.is_truncate() && !analysis.is_insert_values() && !frozen {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT INTO ... VALUES/SELECT, DELETE FROM or TRUNCATE.",
+                "Expected INSERT INTO ... VALUES/SELECT, DELETE FROM, UPDATE or TRUNCATE.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
@@ -353,7 +357,7 @@ impl Account {
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];
                 let marker = match op.statement.as_deref() {
-                    Some("DELETE") => {
+                    Some(statement @ ("DELETE" | "UPDATE")) => {
                         if result == "0"
                             || pin.snapshot_id.is_none()
                             || snapshot["parent-snapshot-id"]
@@ -363,10 +367,14 @@ impl Account {
                             || snapshot["schema-id"].as_i64() != Some(i64::from(pin.schema_id))
                         {
                             return Err(internal(
-                                "DELETE does not match the admitted table version",
+                                "Rewrite does not match the admitted table version",
                             ));
                         }
-                        "delete"
+                        if statement == "UPDATE" {
+                            "update"
+                        } else {
+                            "delete"
+                        }
                     }
                     Some("TRUNCATE") => "truncate",
                     Some("INSERT") => "insert",

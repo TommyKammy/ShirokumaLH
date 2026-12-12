@@ -227,6 +227,94 @@ async fn physical_row_ids_at_recovery_boundaries() {
             }
             continue;
         }
+        if let Some(point) = case.point.strip_prefix("RID_UPD_") {
+            let metadata = table.metadata();
+            let original = case.pin.snapshot_id.as_ref().unwrap().parse().unwrap();
+            let base = inspect(&table, Some(metadata.snapshot_by_id(original).unwrap())).await;
+            assert_eq!(base.rows.len(), 100);
+            let already_sent = matches!(point, "ADMIN" | "SENT" | "REPLY");
+            let published = if phase == "stop" {
+                already_sent
+            } else {
+                !matches!(
+                    point,
+                    "CLAIMED" | "ZERO" | "VERSION" | "POLICY" | "VIOLATION" | "NULLS" | "CAST"
+                )
+            };
+            let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));
+            let commits: Vec<_> = metadata
+                .snapshots()
+                .filter(|s| {
+                    s.summary()
+                        .additional_properties
+                        .get(&key)
+                        .is_some_and(|v| v == "update")
+                })
+                .collect();
+            assert_eq!(commits.len(), usize::from(published));
+            let expected = |delta: i64| {
+                base.rows
+                    .iter()
+                    .map(|(uuid, old)| {
+                        (
+                            uuid.clone(),
+                            if point == "ALL" || *old < 1030 {
+                                old + delta
+                            } else {
+                                *old
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            if let Some(saved) = &prepared {
+                assert_eq!(saved.rows, expected(100));
+            }
+            if published {
+                assert_eq!(
+                    prepared.as_ref().unwrap(),
+                    &inspect(&table, Some(commits[0])).await
+                );
+            }
+            let delta = if matches!(point, "REPLY" | "VERSION") {
+                50
+            } else {
+                0
+            } + if published { 100 } else { 0 };
+            assert_eq!(live.rows, expected(delta));
+            if point == "ZERO" {
+                assert_eq!(metadata.current_snapshot_id(), Some(original));
+            }
+            if phase == "stop" {
+                fs::write(
+                    path,
+                    serde_json::to_vec(&Before {
+                        live,
+                        prepared,
+                        body: case.body,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                let before: Before = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if before.prepared.is_some() {
+                    assert_eq!(case.body, before.body);
+                    assert_eq!(prepared, before.prepared);
+                }
+                if !published || already_sent {
+                    assert_eq!(live, before.live);
+                }
+                eprintln!(
+                    "OK {} UPDATE {}: {} stable UUIDv7 IDs, {} commits",
+                    case.target,
+                    point,
+                    live.rows.len(),
+                    commits.len()
+                );
+            }
+            continue;
+        }
         if let Some(point) = case.point.strip_prefix("RID_DEL_") {
             let metadata = table.metadata();
             let original = case.pin.snapshot_id.as_ref().unwrap().parse().unwrap();
