@@ -1441,3 +1441,19 @@ fn durable_delete_requires_a_single_target() {
         assert!(!parse(sql).unwrap().is_simple_delete());
     }
 }
+
+#[test]
+fn durable_update_is_single_target_only() {
+    assert!(
+        parse("UPDATE t SET a = b, b = a WHERE id IN (SELECT id FROM u)")
+            .unwrap()
+            .is_simple_update()
+    );
+    for sql in [
+        "UPDATE t SET a = u.b FROM u WHERE t.id = u.id",
+        "UPDATE t SET a = 1 RETURNING a",
+        "DELETE FROM t",
+    ] {
+        assert!(!parse(sql).unwrap().is_simple_update());
+    }
+}

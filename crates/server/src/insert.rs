@@ -194,7 +194,9 @@ pub(super) async fn run(
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
-            let frozen = analysis.is_insert_select() || analysis.is_simple_delete();
+            let frozen = analysis.is_insert_select()
+                || analysis.is_simple_delete()
+                || analysis.is_simple_update();
             if !(analysis.is_insert_values() || analysis.is_truncate() || frozen)
                 || frozen != pin.input.is_some()
                 || req.child_id != 0
@@ -301,6 +303,19 @@ pub(super) async fn run(
                         && snap["parent-snapshot-id"].is_null()
                 }
                 "INSERT" => summary[evidence.key()] == "insert" && summary["operation"] == "append",
+                "UPDATE" => {
+                    summary[evidence.key()] == "update"
+                        && snap["parent-snapshot-id"].is_i64()
+                        && summary["operation"] == "overwrite"
+                        && ["deleted-data-files", "added-data-files"]
+                            .iter()
+                            .all(|&field| {
+                                summary[field]
+                                    .as_str()
+                                    .and_then(|n| n.parse::<u64>().ok())
+                                    .is_some_and(|n| n > 0)
+                            })
+                }
                 "DELETE" => {
                     summary[evidence.key()] == "delete"
                         && snap["parent-snapshot-id"].is_i64()

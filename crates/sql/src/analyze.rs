@@ -43,6 +43,18 @@ impl Analysis {
         )
     }
 
+    /// Single-target UPDATE for the internal leased write driver.
+    pub fn is_simple_update(&self) -> bool {
+        use sqlparser::ast::{AssignmentTarget, Statement as Ast, TableFactor};
+        matches!(&self.statement, Statement::Query(stmt)
+            if matches!(stmt.as_ref(), Ast::Update(u)
+                if u.table.joins.is_empty() && matches!(&u.table.relation, TableFactor::Table { args: None, .. })
+                    && !u.assignments.is_empty()
+                    && u.assignments.iter().all(|a| matches!(a.target, AssignmentTarget::ColumnName(_)))
+                    && u.from.is_none() && u.returning.is_none() && u.output.is_none()
+                    && u.or.is_none() && u.order_by.is_empty() && u.limit.is_none()))
+    }
+
     /// Single-target DELETE eligible for the operation-ID route.
     pub fn is_simple_delete(&self) -> bool {
         use sqlparser::ast::{FromTable, Statement as Ast, TableFactor};

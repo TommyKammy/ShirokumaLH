@@ -151,7 +151,9 @@ for target in ("Wrangler", "native"):
             query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? COLLATE NOCASE ORDER BY version"
             if not db.execute(query, (fixtures[0]["operation"],)).fetchone():
                 continue
-            for fixture in json.loads((root / f"delete-{target}.json").read_text()):
+            rewrites = [(kind, f) for kind in ("delete", "update")
+                        for f in json.loads((root / f"{kind}-{target}.json").read_text())]
+            for kind, fixture in rewrites:
                 records = operation_entries(db, fixture["operation"])
                 pin, = [e["pin"] for e in records if e["type"] == "admit_insert"]
                 bindings = json.loads(pin["input"]["plan"])["scope"]["bindings"]
@@ -161,7 +163,7 @@ for target in ("Wrangler", "native"):
                 assert frozen["snapshot_id"] == int(pin["snapshot_id"])
                 if fixture["point"] in ("admin", "admin_all", "sent"):
                     snapshot = catalog.load(pin["namespace"], pin["table"])["current-snapshot-id"]
-                    saved = root / f"delete-{target}-{fixture['point']}.json"
+                    saved = root / f"{kind}-{target}-{fixture['point']}.json"
                     if phase == "stop":
                         saved.write_text(json.dumps(snapshot))
                     else:
