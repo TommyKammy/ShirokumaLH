@@ -30,7 +30,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
-  const select = /^RID_SELECT_(FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
+  const select = /^RID_SELECT_(ADMIN|FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
@@ -42,6 +42,10 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   let warehouse = "INSERT_CONTRACT";
   let createSql: string | undefined;
   const likeReplacement = probe.table === "SWAP_LIKE_SENT" || probe.table === "SWAP_LIKE_CHANGED";
+  if (probe.table === "RID_SELECT_ADMIN") {
+    user = "SELECT_WRITER";
+    role = "SELECT_AUTHOR";
+  }
   if (replacement || likeReplacement) {
     user = "REPLACE_WRITER";
     role = "REPLACE_OWNER";
@@ -78,6 +82,24 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
     throw new Error("missing CREATE send");
+  }
+  if (probe.table === "RID_SELECT_ADMIN" && probe.stop === "lost-proof") {
+    // Contract-only fault injection. Drop the response after the real catalog write.
+    const physical = account["physical"];
+    const send = physical.insertStep!;
+    physical.insertStep = async (warehouse, input, execution) => {
+      const result = await send.call(physical, warehouse, input, execution);
+      if (input.stage === "send" && input.operation.replaceAll("-", "") === probe.operation.replaceAll("-", "")) throw new Error("Lost INSERT response");
+      return result;
+    };
+    try {
+      const result = await account.durableWrite(session,
+        "INSERT INTO INSERT_CONTRACT_DB.S.RID_SELECT_ADMIN (id) SELECT * FROM INSERT_CONTRACT_DB.S.SELECT_SRC",
+        probe.operation);
+      return result.state;
+    } finally {
+      physical.insertStep = send;
+    }
   }
   const from = probe.table.endsWith("_SELF") ? probe.table
     : probe.table.endsWith("_POLICY") ? "SELECT_POLICY"

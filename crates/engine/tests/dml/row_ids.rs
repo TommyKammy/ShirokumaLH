@@ -160,7 +160,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
         let path = root.join(format!("row-id-before-{}.json", case.operation));
         if let Some(point) = case.point.strip_prefix("RID_SELECT_") {
             let published = if phase == "stop" {
-                matches!(point, "SENT" | "REPLY")
+                matches!(point, "SENT" | "REPLY" | "ADMIN")
             } else {
                 !matches!(
                     point,
@@ -190,7 +190,10 @@ async fn physical_row_ids_at_recovery_boundaries() {
             if phase == "stop" {
                 assert_eq!(
                     prepared.is_some(),
-                    matches!(point, "CHILD" | "CLAIMED" | "SENT" | "REPLY" | "POLICY")
+                    matches!(
+                        point,
+                        "CHILD" | "CLAIMED" | "SENT" | "REPLY" | "POLICY" | "ADMIN"
+                    )
                 );
                 fs::write(
                     path,
@@ -208,7 +211,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
                     assert_eq!(before.body, case.body);
                     assert_eq!(before.prepared, prepared);
                 }
-                if !published || matches!(point, "SENT" | "REPLY") {
+                if !published || matches!(point, "SENT" | "REPLY" | "ADMIN") {
                     assert_eq!(before.live, live);
                 }
                 for (id, value) in before.live.rows {
