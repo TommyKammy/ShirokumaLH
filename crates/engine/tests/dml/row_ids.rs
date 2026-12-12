@@ -364,3 +364,95 @@ async fn physical_row_ids_at_recovery_boundaries() {
         }
     }
 }
+
+#[tokio::test]
+async fn leased_delete_preserves_physical_ids_and_protected_values() {
+    use super::{Prepared, evidence, fixture_with_identity, pairs};
+    use shirokuma_engine::{StatementScope, snapshot::write_prefixes};
+    let Some(f) = fixture_with_identity(
+        &[
+            ("ID", "BIGINT"),
+            ("REGION", "VARCHAR"),
+            ("EMAIL", "VARCHAR"),
+        ],
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    f.owner(
+        "INSERT INTO DB.S.T VALUES (1,'JAPAN','a'),(1,'JAPAN','a'),(2,'APAC','b'),(3,'JAPAN','c')",
+    )
+    .await;
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let before = inspect(&table, table.metadata().current_snapshot()).await;
+    assert_eq!(before.rows.len(), 4);
+    let plain = StatementScope {
+        bindings: vec![f.binding()],
+        ..Default::default()
+    };
+    for (sql, scope, count) in [
+        ("DELETE FROM DB.S.T WHERE EMAIL = 'a'", f.restricted(), 0),
+        (
+            "DELETE FROM DB.S.T WHERE ID <= 2 AND EMAIL = '***'",
+            f.restricted(),
+            2,
+        ),
+        ("DELETE FROM DB.S.T", plain, 2),
+    ] {
+        let ev = evidence();
+        let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+        let pin = f.engine.current_version(&f.ns, &f.table).await.unwrap();
+        let plan = f
+            .engine
+            .plan_frozen_dml(sql.into(), scope.clone(), &pin)
+            .await
+            .unwrap();
+        assert!(plan.matches_dml_scope(&scope));
+        assert_eq!(plan.scope.bindings[0].frozen.as_ref(), Some(&pin));
+        let prefixes = write_prefixes(&table, &ev);
+        let Prepared::Write(w) = f
+            .engine
+            .prepare_with_lease(sql, &plan.scope, Some(ev), Some((&pin, &prefixes)))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(w.rows, Some(count));
+        assert_eq!(w.body.is_none(), count == 0);
+        f.engine.commit_prepared(&w, None).await.unwrap();
+        if count == 0 {
+            assert_eq!(pin.snapshot_id, f.snapshot().await);
+        } else if sql.contains("WHERE") {
+            let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+            let after = inspect(&table, table.metadata().current_snapshot()).await;
+            assert_eq!(
+                after.rows,
+                before
+                    .rows
+                    .clone()
+                    .into_iter()
+                    .filter(|(_, v)| *v > 1)
+                    .collect()
+            );
+            assert_eq!(
+                pairs(&f.owner("SELECT ID, EMAIL FROM DB.S.T").await.batches),
+                vec![(2, "b".into()), (3, "c".into())]
+            );
+            let stale = f
+                .engine
+                .prepare_with_lease(sql, &plan.scope, Some(ev), Some((&pin, &prefixes)))
+                .await;
+            assert!(matches!(stale,Err(e) if e.code == super::ErrorCode::CatalogVersionChanged));
+        }
+    }
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    assert!(
+        inspect(&table, table.metadata().current_snapshot())
+            .await
+            .rows
+            .is_empty()
+    );
+}

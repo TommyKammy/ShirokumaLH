@@ -485,9 +485,7 @@ impl Engine {
                 .first()
                 .is_none_or(|b| target_name.as_deref() != Some(&b.name))
         {
-            return Err(EngineError::syntax(
-                "Expected a bound INSERT or TRUNCATE target",
-            ));
+            return Err(EngineError::syntax("Expected a bound write target"));
         }
         let mut tables = Vec::with_capacity(scope.bindings.len());
         let mut target = None;
@@ -507,7 +505,7 @@ impl Engine {
                 {
                     return Err(EngineError::new(
                         ErrorCode::CatalogVersionChanged,
-                        "The INSERT target or file lease changed.",
+                        "The write target or file lease changed.",
                     ));
                 }
             }
@@ -2208,6 +2206,7 @@ async fn run_statement(
                     alias.as_ref(),
                     &[],
                     d.selection.as_ref(),
+                    leased,
                     evidence,
                     versions,
                 )
@@ -2228,6 +2227,7 @@ async fn run_statement(
                     alias.as_ref(),
                     &u.assignments,
                     u.selection.as_ref(),
+                    false,
                     evidence,
                     versions,
                 )
@@ -2392,14 +2392,24 @@ async fn prepare_rewrite(
     alias: Option<&TableAlias>,
     assignments: &[Assignment],
     selection: Option<&datafusion::sql::sqlparser::ast::Expr>,
+    leased_delete: bool,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
 ) -> Result<PreparedWrite> {
-    crate::row_identity::require_legacy_write(target.pinned.table().metadata())?;
+    if !leased_delete || !assignments.is_empty() {
+        crate::row_identity::require_legacy_write(target.pinned.table().metadata())?;
+    }
     check_current(target)?;
     let table = target.pinned.table();
     let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
     let is_update = !assignments.is_empty();
+    // Evaluate predicates on the logical schema only. A DELETE filters whole physical
+    // records by file position, preserving the internal UUID even after column changes.
+    let rewrite_schema = if crate::row_identity::field_id(table.metadata())?.is_some() {
+        Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?)
+    } else {
+        Arc::clone(&base)
+    };
 
     // 代入する列（引用符を外した値で比べる）。重複と存在しない列はエラー。
     let mut assign: Vec<usize> = Vec::with_capacity(assignments.len());
@@ -2523,7 +2533,7 @@ async fn prepare_rewrite(
         let task = tasks
             .get(*file as usize)
             .ok_or_else(|| EngineError::internal("unknown data file"))?;
-        let batches = dml::read_file(task, table.file_io(), &base).await?;
+        let batches = dml::read_file(task, table.file_io(), &rewrite_schema).await?;
         let rewritten = dml::rewrite_file(
             batches,
             file_hits,
