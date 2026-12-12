@@ -31,6 +31,7 @@ pub(super) enum Insert {
         request: String,
     },
     Inspect {
+        request: Option<String>,
         #[serde(flatten)]
         execution: Execution,
         operation: String,
@@ -135,6 +136,7 @@ pub(super) async fn run(
             json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_|invalid())?,"columns":plan.columns})
         }
         Insert::Inspect {
+            request,
             execution,
             operation,
             namespace,
@@ -146,15 +148,30 @@ pub(super) async fn run(
             };
             execution
                 .run(&state, async move {
+                    // Only SELECT inspection enters the query queue. Hold its permit
+                    // across both destination lookup and recursive input pinning.
+                    let _ticket = if request.is_some() {
+                        Some(shirokuma_engine::runtime::admit().await)
+                    } else {
+                        None
+                    };
                     shirokuma_engine::cancel::admitted();
                     let handle = engine.load(&namespace, &table).await?;
                     let metadata = handle.metadata();
-                    Ok(json!({
+                    let mut reply = json!({
                         "namespace": namespace, "table": table, "table_uuid": metadata.uuid().to_string(),
                         "snapshot_id": metadata.current_snapshot_id().map(|s| s.to_string()),
                         "schema_id": metadata.current_schema_id(),
                         "prefixes": shirokuma_engine::snapshot::write_prefixes(&handle, &evidence)
-                    }))
+                    });
+                    if let Some(request) = request {
+                        let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| EngineError::syntax("Invalid INSERT binding"))?;
+                        let version = PinnedVersion { table_uuid: metadata.uuid().to_string(), schema_id: metadata.current_schema_id(), snapshot_id: metadata.current_snapshot_id() };
+                        let scope = StatementScope { bindings: req.bindings, views: req.views, security: req.security };
+                        let plan = engine.plan_insert_select(req.sql, scope, &version).await?;
+                        reply["input"] = json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_| EngineError::internal("Invalid INSERT plan"))?});
+                    }
+                    Ok(reply)
                 })
                 .await?
         }

@@ -740,8 +740,8 @@ export class AccountService {
       session,
       sql,
       operation,
-      async ({ warehouse, namespace, table }) => {
-        const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table }, execution()));
+      async ({ warehouse, namespace, table, request }) => {
+        const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table, ...(request ? { request } : {}) }, execution()));
         const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
         queuedMs = queueUsedMs;
         ranMs = runUsedMs;

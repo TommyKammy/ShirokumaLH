@@ -694,7 +694,7 @@ fn planning_binding(request: &str) -> Result<Json> {
     Ok(value)
 }
 
-fn access_binding(mut request: Json) -> Json {
+pub(super) fn access_binding(mut request: Json) -> Json {
     // The bound SQL and policy definitions identify the authorized read. Schema IDs may
     // advance on an additive change; execution still reads the original frozen schema.
     fn strip_schema(node: &mut Json) {

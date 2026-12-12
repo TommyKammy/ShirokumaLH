@@ -56,6 +56,39 @@ impl Engine {
         })
     }
 
+    /// Pin the destination and every read together, including self reads through views.
+    pub async fn plan_insert_select(
+        &self,
+        sql: String,
+        mut scope: StatementScope,
+        version: &PinnedVersion,
+    ) -> Result<CtasPlan> {
+        let target = write_target(&parse_one(&sql)?)?;
+        let mut versions = Versions::new();
+        for b in &mut scope.bindings {
+            self.freeze_table(b, &mut versions).await?;
+        }
+        for v in &mut scope.views {
+            self.freeze_view(v, &mut versions).await?;
+        }
+        let first = scope
+            .bindings
+            .first()
+            .ok_or_else(|| EngineError::syntax("Missing INSERT target"))?;
+        if target.as_deref() != Some(first.name.as_str()) || first.frozen.as_ref() != Some(version)
+        {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "INSERT target changed during inspection.",
+            ));
+        }
+        Ok(CtasPlan {
+            sql,
+            scope,
+            columns: Vec::new(),
+        })
+    }
+
     pub async fn plan_ctas(&self, sql: String, mut scope: StatementScope) -> Result<CtasPlan> {
         let _ticket = crate::runtime::admit().await;
         crate::cancel::admitted();

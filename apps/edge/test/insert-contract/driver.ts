@@ -30,6 +30,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
+  const select = probe.table === "RID_SELECT_FROZEN" || probe.table === "RID_SELECT_SELF";
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
@@ -60,7 +61,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     createSql = "CREATE TABLE INSERT_CONTRACT_DB.S.CREATE_SENT (id BIGINT)";
   }
   if (createSql ? probe.stop !== (probe.table === "NO_PROOF" ? "claimed" : "sent")
-    : !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) {
+    : !select && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) {
     throw new Error("invalid fixture");
   }
   const session = crypto.randomUUID();
@@ -82,6 +83,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   return account
     .durableWrite(
       session,
+      select ? `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) SELECT * FROM INSERT_CONTRACT_DB.S.${probe.table === "RID_SELECT_SELF" ? probe.table : "SELECT_SRC"}` :
       truncate ? `TRUNCATE TABLE INSERT_CONTRACT_DB.S.${probe.table}` : `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES ${values}${probe.table.endsWith("_EMPTY") ? " LIMIT 0" : ""}`,
       probe.operation,
       (point) => {

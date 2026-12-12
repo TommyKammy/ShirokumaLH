@@ -15,6 +15,7 @@ export interface DataIntent {
 }
 
 export interface InsertPin {
+  input?: { request: string; plan: string };
   namespace: string;
   table: string;
   table_uuid: string;
@@ -25,7 +26,7 @@ export interface InsertPin {
 
 export type InsertState = { kind: "insert_state"; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
 export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
-export type InsertTarget = { kind: "inspect_insert"; warehouse: string; namespace: string; table: string };
+export type InsertTarget = { kind: "inspect_insert"; request?: string; warehouse: string; namespace: string; table: string };
 
 export type InsertAction =
   | { stage: "prepared"; body: string | null; rows: string }
@@ -57,7 +58,7 @@ export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
   | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}
   | {stage:"plan_ctas"; request:string}
-  | { stage: "inspect"; operation: string; namespace: string; table: string }
+  | { stage: "inspect"; request?: string; operation: string; namespace: string; table: string }
   | { stage: "prepare"; operation: string; request: string; pin: InsertPin }
   | ({ stage: "send" } & DataIntent);
 
