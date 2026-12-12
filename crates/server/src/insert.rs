@@ -194,9 +194,9 @@ pub(super) async fn run(
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
-            let select = analysis.is_insert_select();
-            if !(analysis.is_insert_values() || analysis.is_truncate() || select)
-                || select != pin.input.is_some()
+            let frozen = analysis.is_insert_select() || analysis.is_simple_delete();
+            if !(analysis.is_insert_values() || analysis.is_truncate() || frozen)
+                || frozen != pin.input.is_some()
                 || req.child_id != 0
                 || req
                     .operation_id
@@ -205,7 +205,7 @@ pub(super) async fn run(
                     .transpose()?
                     != Some(evidence.operation)
                 || req.bindings.is_empty()
-                || (!select && req.bindings.len() != 1)
+                || (!frozen && req.bindings.len() != 1)
                 || req.bindings[0].table != pin.table
                 || req.bindings[0].namespace != pin.namespace
             {
@@ -301,6 +301,15 @@ pub(super) async fn run(
                         && snap["parent-snapshot-id"].is_null()
                 }
                 "INSERT" => summary[evidence.key()] == "insert" && summary["operation"] == "append",
+                "DELETE" => {
+                    summary[evidence.key()] == "delete"
+                        && snap["parent-snapshot-id"].is_i64()
+                        && summary["deleted-data-files"]
+                            .as_str()
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .is_some_and(|n| n > 0)
+                        && matches!(summary["operation"].as_str(), Some("delete" | "overwrite"))
+                }
                 "TRUNCATE" => {
                     summary[evidence.key()] == "truncate"
                         && matches!(summary["operation"].as_str(), Some("delete" | "append"))

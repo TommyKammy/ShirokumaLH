@@ -763,6 +763,15 @@ export class AccountService {
           if ("error" in reply) throw new CoreFailure(reply.error);
           return reply;
         };
+        const check = work.kind === "prepare_insert"
+          ? work.pin.input && { warehouse: work.warehouse, plan: work.pin.input.plan }
+          : work.mapping_check;
+        const mappingFailure = async () => {
+          if (!check || JSON.parse(await engine(check.warehouse, { stage: "check_ctas_mappings", plan: check.plan })) === true) return;
+          const failed = apply({ stage: "fail", reason: "DML policy mapping changed." });
+          if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing DML failure.");
+          return writeOutcome(failed);
+        };
         if (work.kind === "prepare_insert") {
           checkpoint?.("leased");
           let prepared: { body: string | null; rows: string } | { body: string | null; status: string };
@@ -777,6 +786,11 @@ export class AccountService {
             return writeOutcome(failed);
           }
           checkpoint?.("files");
+          // A zero-row result is final at preparation and never reaches claim.
+          if (prepared.body === null && check) {
+            const denied = await mappingFailure();
+            if (denied) return denied;
+          }
           const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
           if (saved.state === "COMMITTED") return writeOutcome(saved);
@@ -784,13 +798,9 @@ export class AccountService {
         }
         // Once claimed, reconcile only. Before the first send recheck policy data,
         // including when a restarted edge resumes an already prepared child.
-        const check = work.kind === "prepare_insert"
-          ? work.pin.input && { warehouse: work.warehouse, plan: work.pin.input.plan }
-          : work.mapping_check;
-        if (check && JSON.parse(await engine(check.warehouse, { stage: "check_ctas_mappings", plan: check.plan })) !== true) {
-          const failed = apply({ stage: "fail", reason: "INSERT policy mapping changed." });
-          if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT failure.");
-          return writeOutcome(failed);
+        if (check) {
+          const denied = await mappingFailure();
+          if (denied) return denied;
         }
         const dispatch = apply({ stage: "claim" });
         if (dispatch.kind === "insert_result") return writeOutcome(dispatch);

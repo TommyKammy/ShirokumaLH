@@ -30,6 +30,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
+  const deleting = /^(RID_DEL_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|POLICY_ZERO|REVOKED|ADMIN)|LEGACY_DEL)$/.test(probe.table);
   const select = /^RID_SELECT_(ADMIN|FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
@@ -42,7 +43,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   let warehouse = "INSERT_CONTRACT";
   let createSql: string | undefined;
   const likeReplacement = probe.table === "SWAP_LIKE_SENT" || probe.table === "SWAP_LIKE_CHANGED";
-  if (probe.table === "RID_SELECT_ADMIN") {
+  if (probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_DEL_REVOKED") {
     user = "SELECT_WRITER";
     role = "SELECT_AUTHOR";
   }
@@ -65,7 +66,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     createSql = "CREATE TABLE INSERT_CONTRACT_DB.S.CREATE_SENT (id BIGINT)";
   }
   if (createSql ? probe.stop !== (probe.table === "NO_PROOF" ? "claimed" : "sent")
-    : !select && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) {
+    : !deleting && !select && !truncate && !/^(C|RID)_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|VERSION|EMPTY)$/.test(probe.table)) {
     throw new Error("invalid fixture");
   }
   const session = crypto.randomUUID();
@@ -83,18 +84,22 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     }
     throw new Error("missing CREATE send");
   }
-  if (probe.table === "RID_SELECT_ADMIN" && probe.stop === "lost-proof") {
+  const predicate = probe.table === "RID_DEL_ALL" ? "" : probe.table.endsWith("_ZERO") ? " WHERE id < 0"
+    : probe.table === "RID_DEL_FILTER" ? " WHERE id IN (SELECT id FROM INSERT_CONTRACT_DB.S.DEL_FILTER)"
+    : " WHERE id < 30";
+  const deletion = `DELETE FROM INSERT_CONTRACT_DB.S.${probe.table}${predicate}`;
+  if ((probe.table === "RID_SELECT_ADMIN" || probe.table === "RID_DEL_ADMIN") && probe.stop === "lost-proof") {
     // Contract-only fault injection. Drop the response after the real catalog write.
     const physical = account["physical"];
     const send = physical.insertStep!;
     physical.insertStep = async (warehouse, input, execution) => {
       const result = await send.call(physical, warehouse, input, execution);
-      if (input.stage === "send" && input.operation.replaceAll("-", "") === probe.operation.replaceAll("-", "")) throw new Error("Lost INSERT response");
+      if (input.stage === "send" && input.operation.replaceAll("-", "") === probe.operation.replaceAll("-", "")) throw new Error("Lost write response");
       return result;
     };
     try {
       const result = await account.durableWrite(session,
-        "INSERT INTO INSERT_CONTRACT_DB.S.RID_SELECT_ADMIN (id) SELECT * FROM INSERT_CONTRACT_DB.S.SELECT_SRC",
+        deleting ? deletion : "INSERT INTO INSERT_CONTRACT_DB.S.RID_SELECT_ADMIN (id) SELECT * FROM INSERT_CONTRACT_DB.S.SELECT_SRC",
         probe.operation);
       return result.state;
     } finally {
@@ -110,7 +115,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
   return account
     .durableWrite(
       session,
-      select ? `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) SELECT ${expression} FROM INSERT_CONTRACT_DB.S.${from}${probe.table.endsWith("_EMPTY") ? " WHERE id < 0" : ""}` :
+      deleting ? deletion : select ? `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) SELECT ${expression} FROM INSERT_CONTRACT_DB.S.${from}${probe.table.endsWith("_EMPTY") ? " WHERE id < 0" : ""}` :
       truncate ? `TRUNCATE TABLE INSERT_CONTRACT_DB.S.${probe.table}` : `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES ${values}${probe.table.endsWith("_EMPTY") ? " LIMIT 0" : ""}`,
       probe.operation,
       (point) => {
@@ -119,6 +124,8 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     )
     .then((result) => result.state === "COMMITTED" ? `COMMITTED:${"status" in result ? result.status : result.rows}` : result.state)
     .catch((error: unknown) => {
+      if (probe.table === "RID_DEL_REVOKED" && probe.stop === "denied"
+        && error instanceof Error && "code" in error && error.code === "INSUFFICIENT_PRIVILEGES") return "DENIED";
       if (probe.stop && error instanceof Error && error.message === `stopped after ${probe.stop}`) return "STOPPED";
       throw error;
     });

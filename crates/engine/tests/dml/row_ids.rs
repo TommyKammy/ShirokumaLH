@@ -29,6 +29,7 @@ struct Pin {
     namespace: String,
     table: String,
     table_uuid: String,
+    snapshot_id: Option<String>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Seen {
@@ -222,6 +223,82 @@ async fn physical_row_ids_at_recovery_boundaries() {
                     case.target,
                     point,
                     live.rows.len()
+                );
+            }
+            continue;
+        }
+        if let Some(point) = case.point.strip_prefix("RID_DEL_") {
+            let metadata = table.metadata();
+            let original = case.pin.snapshot_id.as_ref().unwrap().parse().unwrap();
+            let base = inspect(&table, Some(metadata.snapshot_by_id(original).unwrap())).await;
+            assert_eq!(base.rows.len(), 100);
+            let published = if phase == "stop" {
+                matches!(point, "SENT" | "ADMIN" | "REPLY")
+            } else {
+                !matches!(
+                    point,
+                    "CLAIMED" | "ZERO" | "VERSION" | "POLICY" | "POLICY_ZERO"
+                )
+            };
+            let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));
+            let commits: Vec<_> = metadata
+                .snapshots()
+                .filter(|s| {
+                    s.summary()
+                        .additional_properties
+                        .get(&key)
+                        .is_some_and(|v| v == "delete")
+                })
+                .collect();
+            assert_eq!(commits.len(), usize::from(published));
+            let mut survivors = base.rows.clone();
+            survivors.retain(|_, id| point != "ALL" && *id >= 30);
+            if let Some(saved) = &prepared {
+                assert_eq!(saved.rows, survivors);
+            }
+            if published {
+                assert_eq!(
+                    prepared.as_ref().unwrap(),
+                    &inspect(&table, Some(commits[0])).await
+                );
+            }
+            if point == "ZERO" {
+                assert_eq!(metadata.current_snapshot_id(), Some(original));
+            }
+            let expected = if published { &survivors } else { &base.rows };
+            for (id, v) in expected {
+                assert_eq!(live.rows.get(id), Some(v));
+            }
+            assert_eq!(
+                live.rows.len(),
+                expected.len() + usize::from(matches!(point, "VERSION" | "REPLY"))
+            );
+            if phase == "stop" {
+                fs::write(
+                    path,
+                    serde_json::to_vec(&Before {
+                        live,
+                        prepared,
+                        body: case.body,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                let before: Before = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if before.prepared.is_some() {
+                    assert_eq!(before.body, case.body);
+                    assert_eq!(before.prepared, prepared);
+                }
+                if !published || matches!(point, "ADMIN" | "SENT" | "REPLY") {
+                    assert_eq!(before.live, live);
+                }
+                eprintln!(
+                    "OK {} DELETE {}: {} stable IDs, {} commits",
+                    case.target,
+                    point,
+                    expected.len(),
+                    commits.len()
                 );
             }
             continue;
