@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 
-export async function checkDelete({ phase, dir, target, operationId, sql, probe }) {
+export async function checkDelete({ phase, dir, target, operationId, sql, probe, post }) {
   const db = "INSERT_CONTRACT_DB.S";
   const file = `${dir}/delete-${target}.json`;
   const cases = phase === "stop" ? [
     "admitted", "leased", "files", "child", "claimed", "sent", "reply", "all", "zero",
-    "version", "filter", "policy", "policy_zero", "revoked", "admin", "legacy",
+    "version", "filter", "policy", "policy_zero", "revoked", "admin", "admin_all", "legacy",
   ].map(point => ({ point, operation: operationId(),
     table: point === "legacy" ? "LEGACY_DEL" : "RID_DEL_" + point.toUpperCase() }))
     : JSON.parse(readFileSync(file));
@@ -19,6 +19,8 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe 
     }
     await sql(`CREATE ROW ACCESS POLICY ${db}.DEL_VISIBLE AS (v BIGINT) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM ${db}.DEL_MAP m WHERE m.id = v)`);
   }
+  const usage = async () => Object.fromEntries((await sql("SHOW LIMITS")).rows
+    .filter(([key]) => ["storage","quarantined_storage"].includes(key)).map(([key,,v]) => [key, Number(v)]));
   for (const { point, operation, table } of cases) {
     const path = db + "." + table;
     const run = stop => probe({ table, operation, stop });
@@ -26,14 +28,16 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe 
       await sql(`CREATE TABLE ${path} (id BIGINT NOT NULL)`);
       await sql(`INSERT INTO ${path} VALUES ${values}`, operationId());
       if (point.startsWith("policy")) await sql(`ALTER TABLE ${path} ADD ROW ACCESS POLICY ${db}.DEL_VISIBLE ON (id)`);
-      if (point === "revoked") {
+      if (["revoked","admin"].includes(point)) {
         for (const p of ["SELECT","DELETE"]) await sql(`GRANT ${p} ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
       }
       if (point === "reply") {
         assert.equal(await run(), "COMMITTED:30");
         await sql(`INSERT INTO ${path} VALUES (7)`, operationId());
-      } else if (point === "admin") {
+      } else if (point.startsWith("admin")) {
+        const before = await usage();
         assert.equal(await run("lost-proof"), "UNKNOWN");
+        if (point === "admin_all") assert.deepEqual(await usage(), before);
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
       } else {
         const stop = ["policy","revoked"].includes(point) ? "child"
@@ -41,7 +45,7 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe 
         assert.equal(await run(stop), "STOPPED", point);
       }
       if (point === "version") await sql(`INSERT INTO ${path} VALUES (7)`, operationId());
-      if (point === "revoked") await sql(`REVOKE DELETE ON TABLE ${path} FROM ROLE SELECT_AUTHOR`);
+      if (["revoked","admin"].includes(point)) await sql(`REVOKE DELETE ON TABLE ${path} FROM ROLE SELECT_AUTHOR`);
       continue;
     }
     if (point === "revoked") {
@@ -49,13 +53,44 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe 
       assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), ids.map(i => [i]));
       await sql(`GRANT DELETE ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
     }
-    if (point === "admin") {
-      assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], "UNKNOWN");
-      for (let i = 0; i < 2; i++)
-        assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows, [[operation, "COMMITTED"]]);
+    if (["child","claimed","sent","admin","admin_all"].includes(point)) {
+      const before = await usage();
+      const command = `ALTER OPERATION '${operation}' RECONCILE`;
+      const state = point === "child" ? "RUNNING" : point === "claimed" ? "FAILED" : "COMMITTED";
+      if (point.startsWith("admin")) {
+        assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], "UNKNOWN");
+        if (point === "admin_all") {
+          assert.equal(await run("no-evidence"), "UNKNOWN");
+        } else {
+          const {token} = await post("/v1/sessions", {user:"SELECT_WRITER"});
+          const limited = sql => post("/v1/sql", {sql}, {authorization:`Bearer ${token}`});
+          await limited("USE ROLE SELECT_AUTHOR");
+          await assert.rejects(limited(command), /INSUFFICIENT_PRIVILEGES/);
+        }
+        await assert.rejects(sql(`INSERT INTO ${path} VALUES (7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
+        assert.deepEqual(await usage(), before);
+      }
+      const [first, retry] = await Promise.all([sql(command), point === "sent" ? run() : undefined]);
+      assert.deepEqual(first.rows, [[operation, state]]);
+      if (point === "sent") assert.equal(retry, "COMMITTED:30");
+      const after = await usage();
+      assert.deepEqual((await sql(command)).rows, first.rows);
+      assert.deepEqual(await usage(), after);
+      if (point === "child" || point === "admin_all") assert.deepEqual(after, before);
+      else {
+        const released = before.quarantined_storage - after.quarantined_storage;
+        assert.ok(released > 0);
+        assert.equal(before.storage - after.storage, point === "claimed" ? released : 0);
+      }
+      if (point === "child") assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), ids.map(i=>[i]));
+      if (point === "admin") {
+        assert.deepEqual(await sql(`SELECT id FROM ${path} ORDER BY id`), ids.slice(30).map(i=>[i]));
+        await sql(`GRANT DELETE ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
+      }
+      console.log(`OK: ${target} reconcile DELETE ${point} repeated ${state}, storage verified`);
     }
     const failed = ["claimed","version","policy","policy_zero"].includes(point);
-    const count = failed || point === "zero" ? 0 : point === "all" ? 100 : 30;
+    const count = failed || point === "zero" ? 0 : point.endsWith("all") ? 100 : 30;
     const result = failed ? "FAILED" : `COMMITTED:${count}`;
     assert.deepEqual(await Promise.all([run(), run()]), [result, result], point);
     if (point.startsWith("policy")) await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.DEL_VISIBLE`);

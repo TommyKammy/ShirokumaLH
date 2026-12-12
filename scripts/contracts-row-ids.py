@@ -159,6 +159,13 @@ for target in ("Wrangler", "native"):
                 assert frozen["table_uuid"] == pin["table_uuid"]
                 assert frozen["schema_id"] == pin["schema_id"]
                 assert frozen["snapshot_id"] == int(pin["snapshot_id"])
+                if fixture["point"] in ("admin", "admin_all", "sent"):
+                    snapshot = catalog.load(pin["namespace"], pin["table"])["current-snapshot-id"]
+                    saved = root / f"delete-{target}-{fixture['point']}.json"
+                    if phase == "stop":
+                        saved.write_text(json.dumps(snapshot))
+                    else:
+                        assert snapshot == json.loads(saved.read_text())
                 if fixture["point"] == "filter":
                     source = bindings[1]
                     assert source["frozen"]["snapshot_id"] != catalog.load(source["namespace"], source["table"])["current-snapshot-id"]
