@@ -45,6 +45,7 @@ impl AdmittedInsert {
 }
 
 pub(super) struct AdmittedInsert {
+    upload_target: Option<U128>,
     pub primary_role: ObjectId,
     pub secondary_roles: shirokuma_core::session::SecondaryRoles,
     pub sql: String,
@@ -77,6 +78,7 @@ impl Account {
         sql: &str,
         pin: Option<&InsertPin>,
         ms: i64,
+        upload_target: Option<U128>,
     ) -> Result<Applied> {
         let id = OperationId(operation.0);
         let actor = self.session(session)?;
@@ -84,6 +86,7 @@ impl Account {
         if let Some(op) = self.ledger.operation(id) {
             let saved = self.inserts.get(&id).ok_or_else(conflict)?;
             if op.principal != principal
+                || saved.upload_target != upload_target
                 || saved.sql != sql
                 || saved.primary_role != actor.primary_role
                 || saved.secondary_roles != actor.secondary_roles
@@ -116,6 +119,9 @@ impl Account {
             return self.write_state(id, false);
         }
         let analysis = parse(sql)?;
+        if upload_target.is_some() && !analysis.is_insert_values() {
+            return Err(conflict());
+        }
         let frozen = analysis.is_insert_select()
             || analysis.is_simple_delete()
             || analysis.is_simple_update();
@@ -160,6 +166,16 @@ impl Account {
                         "Expected a single physical target.",
                     )
                 })?;
+            // Check both before the catalog read and after it, in the same state
+            // transition that authorizes the INSERT and reserves its operation ID.
+            if let Some(target) = upload_target
+                && binding["table"] != shirokuma_sql::control::physical_table(ObjectId(target.0))
+            {
+                return Err(Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "Upload target changed. Reload the table details.",
+                ));
+            }
             let Some(pin) = pin else {
                 let mut reply = json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]});
                 if frozen {
@@ -226,6 +242,7 @@ impl Account {
         self.inserts.insert(
             id,
             AdmittedInsert {
+                upload_target,
                 primary_role: actor.primary_role,
                 secondary_roles: actor.secondary_roles.clone(),
                 sql: sql.into(),

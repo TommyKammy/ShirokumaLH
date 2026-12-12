@@ -2862,8 +2862,23 @@ impl Control<'_> {
                     ("comment", ColumnType::Text),
                     ("policy name", ColumnType::Text),
                     ("privacy domain", ColumnType::Text),
+                    ("row access policy", ColumnType::Text),
                 ]);
-                let masks: Vec<_> = self.catalog.assignments_on(id).collect();
+                let assignments: Vec<_> = self.catalog.assignments_on(id).collect();
+                let policy_name = |policy: ObjectId| {
+                    let apply = match self.catalog.object(policy).map(|o| o.kind) {
+                        Some(ObjectKind::RowAccessPolicy) => Privilege::ApplyRowAccessPolicy,
+                        _ => Privilege::ApplyMaskingPolicy,
+                    };
+                    if self.catalog.is_visible(roles.all(), policy)
+                        || (self.catalog.has_account_privilege(&roles, apply)
+                            && self.catalog.parents_usable(roles.all(), policy))
+                    {
+                        self.catalog.qualified_name(policy)
+                    } else {
+                        "[REDACTED]".to_string()
+                    }
+                };
                 let keys = match &o.detail {
                     Detail::Table { keys, .. } => keys.as_slice(),
                     _ => &[],
@@ -2873,7 +2888,7 @@ impl Control<'_> {
                         keys.iter()
                             .any(|k| k.definition.kind == kind && k.fields.contains(&c.field_id))
                     };
-                    let policy = masks
+                    let policy = assignments
                         .iter()
                         .find(|a| {
                             a.columns.first() == Some(&c.field_id)
@@ -2882,7 +2897,17 @@ impl Control<'_> {
                                     .object(a.policy)
                                     .is_some_and(|po| po.kind == ObjectKind::MaskingPolicy)
                         })
-                        .map(|a| self.catalog.qualified_name(a.policy));
+                        .map(|a| policy_name(a.policy));
+                    let row_access = assignments
+                        .iter()
+                        .find(|a| {
+                            a.columns.contains(&c.field_id)
+                                && self
+                                    .catalog
+                                    .object(a.policy)
+                                    .is_some_and(|po| po.kind == ObjectKind::RowAccessPolicy)
+                        })
+                        .map(|a| policy_name(a.policy));
                     r.push(vec![
                         Value::Text(c.name.as_str().into()),
                         Value::Text(c.logical_type.clone()),
@@ -2896,6 +2921,7 @@ impl Control<'_> {
                         c.comment.clone().into(),
                         policy.into(),
                         Value::Null,
+                        row_access.into(),
                     ]);
                 }
                 Ok(r)

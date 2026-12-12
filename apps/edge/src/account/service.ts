@@ -186,6 +186,18 @@ export type LoginResult =
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string };
 
+export interface UploadAdmission {
+  operation: string;
+  objectId: string;
+  sql: string;
+  actor: StatementActor;
+  queryId: string;
+}
+export interface UploadResult {
+  outcome: WriteOutcome;
+  executedOn?: string;
+}
+
 export type WriteOutcome =
   | { state: "COMMITTED"; rows: string | null }
   | { state: "COMMITTED"; status: string; missing: boolean }
@@ -411,6 +423,10 @@ export class AccountService {
   queryTargets(session: string, actor?: StatementActor) {
     if (actor) checkActor(this.sessionInfo(session), actor);
     return this.state().call({op: "query_targets", session});
+  }
+
+  workbenchSession(session: string) {
+    return this.state().call({ op: "workbench_session", session });
   }
 
   sessionInfo(session: string): SessionInfo {
@@ -712,6 +728,16 @@ export class AccountService {
     catch { return null; } // An unavailable catalog cannot establish whether the send committed.
   }
 
+  /** 表示済みの表 ID を要求する入口。通常の SQL と同じキューと台帳を通る。 */
+  async upload(session: string, upload: UploadAdmission): Promise<UploadResult> {
+    const info: { executedOn?: string } = {};
+    const outcome = await this.durableWrite(
+      session, upload.sql, upload.operation, undefined, undefined, upload.queryId,
+      (id) => { info.executedOn = id; }, upload.actor, upload.objectId,
+    );
+    return { outcome, ...info };
+  }
+
   /** Internal durable writer. Keep the per-ID slot until the lease holder finishes its work. */
   async withInsertLease<T>(
     session: string,
@@ -722,12 +748,16 @@ export class AccountService {
     admitted?: () => void,
     allowed?: Capability[],
     actor?: StatementActor,
+    uploadTarget?: string,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
       const admit = (pin: InsertPin | null) => {
         if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
-        return this.apply({ type: "admit_insert", session, operation, sql, pin, now: this.clock() });
+        const request = { session, operation, sql, pin, now: this.clock() };
+        return this.apply(uploadTarget === undefined
+          ? { type: "admit_insert", ...request }
+          : { type: "admit_upload", object_id: uploadTarget, ...request });
       };
       let state = admit(null);
       if ("error" in state) throw new CoreFailure(state.error);
@@ -750,9 +780,10 @@ export class AccountService {
     operation: string,
     checkpoint?: (point: "admitted" | "leased" | "files" | "child" | "claimed" | "sent") => void,
     allowed?: Capability[],
-    queryId = crypto.randomUUID(),
+    queryId: string = crypto.randomUUID(),
     recordWarehouse?: (id: string) => void,
     actor?: StatementActor,
+    uploadTarget?: string,
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -851,6 +882,7 @@ export class AccountService {
       () => checkpoint?.("admitted"),
       allowed,
       actor,
+      uploadTarget,
     );
   }
 

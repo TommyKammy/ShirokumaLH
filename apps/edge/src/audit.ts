@@ -9,7 +9,7 @@ export type AuditRoute = "SQL" | "WEB" | "CLI" | "MCP";
 
 export interface AuditEvent {
   event_id: string;
-  event_type: "QUERY" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE";
+  event_type: "QUERY" | "UPLOAD" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE";
   route: AuditRoute;
   query_id: string;
   operation_id: string;

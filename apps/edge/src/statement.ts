@@ -5,10 +5,10 @@
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
-import { type ExecuteResult, isOperationId, operationIdsForWarehouse } from "./account/service";
+import { type ExecuteResult, type UploadAdmission, type UploadResult, isOperationId, operationIdsForWarehouse } from "./account/service";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
-import type { Capability, SessionInfo } from "./core/types";
+import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
 import { type CoreWasm, type StatementActor, edgeError } from "./core/wasm";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
 
@@ -33,7 +33,9 @@ export interface AccountApi {
     session: string,
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>>;
+  workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
+  upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
   execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(

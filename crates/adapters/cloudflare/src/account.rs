@@ -148,6 +148,16 @@ pub enum Entry {
         pin: Option<InsertPin>,
         now: i64,
     },
+    // A distinct variant keeps the existing admission journal byte-compatible and prevents
+    // an older binary silently discarding the expected object ID on a new upload.
+    AdmitUpload {
+        session: String,
+        operation: U128,
+        object_id: U128,
+        sql: String,
+        pin: Option<InsertPin>,
+        now: i64,
+    },
     LeaseInsert {
         session: String,
         operation: U128,
@@ -514,7 +524,22 @@ impl Account {
                 sql,
                 pin,
                 now,
-            } => self.admit_insert(session, *operation, sql, pin.as_ref(), *now),
+            } => self.admit_insert(session, *operation, sql, pin.as_ref(), *now, None),
+            Entry::AdmitUpload {
+                session,
+                operation,
+                object_id,
+                sql,
+                pin,
+                now,
+            } => self.admit_insert(
+                session,
+                *operation,
+                sql,
+                pin.as_ref(),
+                *now,
+                Some(*object_id),
+            ),
             Entry::LeaseInsert {
                 session,
                 operation,
@@ -1045,6 +1070,21 @@ impl Account {
                 match outcome {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
+                        // Resolve the ID in the same synchronous catalog read as the visible
+                        // column list. It is sent as response metadata, not a DESCRIBE column.
+                        if let Command::Describe {
+                            object_type: shirokuma_contracts::command::ObjectType::Table,
+                            name,
+                        } = cmd
+                        {
+                            let table = catalog.resolve(
+                                &catalog.principal(state),
+                                ObjectKind::Table,
+                                state.name_context(),
+                                &shirokuma_sql::names::object_name(name)?,
+                            )?;
+                            reply["rows"]["object_id"] = json!(U128(table.0));
+                        }
                         if let Some(name) = aborted_warehouse(cmd) {
                             // 中断するウェアハウスのDO（名前で引く）。`IF EXISTS` で見えない・ないウェアハウスの
                             // 文は何もしないで成功するので、OPERATE を確かめ直し、通ったときだけ中断する（見えない
@@ -1671,6 +1711,114 @@ impl Account {
         }))
     }
 
+    /// Web の表示に使う現在の文脈。管理メニューに使う権限は、要求ごとに判定する。
+    /// 通常の SQL 実行で使う session_info には一覧を作る負荷をかけない。
+    pub fn workbench_session(&self, key: &str) -> Result<Json> {
+        use shirokuma_core::catalog::GrantTarget;
+        use shirokuma_core::privilege::{Privilege as P, account_privileges, object_privileges};
+        use shirokuma_core::session::SecondaryRoles;
+        let catalog = self.catalog()?;
+        let session = self.session(key)?;
+        let roles = catalog.role_set(&catalog.principal(session))?;
+        let available = catalog.available_roles(session.user);
+        let names = |ids: &BTreeSet<ObjectId>| {
+            let mut names = ids
+                .iter()
+                .filter_map(|id| catalog.object(*id))
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        let mut result = self.session_info(key)?;
+        result["active_roles"] = json!(names(roles.all()));
+        result["available_roles"] = json!(names(&available));
+        result["secondary_roles"] = match &session.secondary_roles {
+            SecondaryRoles::All => json!("ALL"),
+            SecondaryRoles::None => json!("NONE"),
+            SecondaryRoles::List(ids) => json!(names(
+                &ids.iter()
+                    .copied()
+                    .filter(|id| available.contains(id))
+                    .collect()
+            )),
+        };
+        // 改名や権限の取り消しがあった場合、既に見えないオブジェクトの現在の名前を返さない。
+        for (id, field) in [
+            (session.database, "database"),
+            (session.schema, "schema"),
+            (session.warehouse, "warehouse"),
+        ] {
+            if id.is_some_and(|id| !catalog.is_visible(roles.all(), id)) {
+                result[field] = Json::Null;
+                if field == "warehouse" {
+                    result["warehouse_id"] = Json::Null;
+                }
+            }
+        }
+        let account = account_privileges()
+            .iter()
+            .filter(|&&p| catalog.has_account_privilege(&roles, p))
+            .map(|p| p.name())
+            .collect::<Vec<_>>();
+        // 作成に使えるのは主ロールとその継承先だけ。セカンダリの付与は使わない。
+        let primary = roles.primary_closure();
+        let create = [P::CreateUser, P::CreateRole, P::CreateWarehouse]
+            .into_iter()
+            .filter(|&p| catalog.holds(primary, GrantTarget::Account, p))
+            .map(P::name)
+            .collect::<Vec<_>>();
+        let mut warehouses = vec![];
+        let mut schemas = vec![];
+        let mut has_policy = false;
+        let mut owns_role = false;
+        let mut manages_users = false;
+        for object in catalog.objects() {
+            let id = object.id;
+            match object.kind {
+                ObjectKind::Warehouse if catalog.is_visible(roles.all(), id) => {
+                    let privileges = object_privileges(object.kind, false)
+                        .iter()
+                        .filter(|&&p| catalog.holds(roles.all(), GrantTarget::Object(id), p))
+                        .map(|p| p.name())
+                        .collect::<Vec<_>>();
+                    warehouses.push(json!({"name": object.name.as_str(), "warehouse_id": format!("{:032x}", id.0), "privileges": privileges}));
+                }
+                ObjectKind::Schema
+                    if catalog.is_visible(primary, id)
+                        && catalog.holds(primary, GrantTarget::Object(id), P::Usage) =>
+                {
+                    let privileges = [P::CreateMaskingPolicy, P::CreateRowAccessPolicy]
+                        .into_iter()
+                        .filter(|&p| catalog.holds(primary, GrantTarget::Object(id), p))
+                        .map(P::name)
+                        .collect::<Vec<_>>();
+                    if !privileges.is_empty()
+                        && let Some(db) = object.parent.and_then(|id| catalog.object(id))
+                    {
+                        schemas.push(json!({"database": db.name.as_str(), "schema": object.name.as_str(), "privileges": privileges}));
+                    }
+                }
+                ObjectKind::MaskingPolicy | ObjectKind::RowAccessPolicy => {
+                    has_policy |= catalog.is_visible(roles.all(), id)
+                }
+                ObjectKind::Role => {
+                    owns_role |= roles.contains(object.owner) && catalog.is_live(id)
+                }
+                ObjectKind::User => manages_users |= catalog.is_visible(roles.all(), id),
+                _ => {}
+            }
+        }
+        result["account_privileges"] = json!(account);
+        result["create_privileges"] = json!(create);
+        result["warehouses"] = Json::Array(warehouses);
+        result["policy_schemas"] = Json::Array(schemas);
+        result["has_policy"] = json!(has_policy);
+        result["owns_role"] = json!(owns_role);
+        result["manages_users"] = json!(manages_users);
+        Ok(result)
+    }
+
     /// 文の振り分け先と、必要な能力（ビュー・ポリシーの本体を展開して合成する）。
     pub fn analyze(&self, session: &str, sql: &str) -> Result<(Route, Capabilities)> {
         let catalog = self.catalog()?;
@@ -1847,6 +1995,29 @@ pub fn error_json(e: &Error) -> Json {
 /// 結果セットの型（テスト用）。
 pub fn rows_of(reply: &Json) -> Option<ResultSet> {
     serde_json::from_value(reply.get("rows")?.clone()).ok()
+}
+
+/// ブラウザが実行の前に保存する操作 ID の要否。文の解析だけで判断し、
+/// 権限とオブジェクトの存在は問い合わせない。解析エラーも実行入口で記録する。
+pub(crate) fn operation_id_required(sql: &str) -> bool {
+    let Ok(a) = parse(sql) else {
+        return shirokuma_sql::parser::parse_ctas(sql).is_ok();
+    };
+    match &a.statement {
+        Statement::Command(cmd) => {
+            a.is_truncate()
+                || (cmd.capabilities() == Capabilities::ADMIN
+                    && !matches!(cmd, Command::ReconcileOperation { .. })
+                    && !warehouse_gates(cmd).1
+                    && aborted_warehouse(cmd).is_none())
+        }
+        Statement::Query(_) => {
+            a.is_insert_values()
+                || a.is_insert_select()
+                || a.is_simple_delete()
+                || a.is_simple_update()
+        }
+    }
 }
 
 /// `ALTER WAREHOUSE w ABORT ALL QUERIES` のウェアハウスの名前。

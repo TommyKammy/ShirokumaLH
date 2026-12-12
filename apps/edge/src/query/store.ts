@@ -35,6 +35,8 @@ export async function firstPage(objects: PageObjects, warehouse: string, sql: st
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.set("cache-control", "private, no-store");
+  // 1ページでも再取得できることを伝える。時刻依存の結果は保存せず、このURLを出さない。
+  headers.set("x-shirokuma-first-page", pageLink(warehouse, result.queryId, 0));
   if (count > 1) headers.set("x-shirokuma-next-page", pageLink(warehouse, result.queryId, 1));
   return new Response(new Uint8Array(first), { headers });
 }

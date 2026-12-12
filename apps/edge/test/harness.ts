@@ -426,11 +426,13 @@ export class Harness {
             this.account.devCreateUser(s, u);
             return null;
           }),
+        workbenchSession: (s) => capture(() => this.account.workbenchSession(s)),
         sessionInfo: (s) => {
           if (this.accountFault === "down") return Promise.reject(new Error("connection refused"));
           if (this.accountFault === "hang") return new Promise(() => {});
           return capture(() => this.account.sessionInfo(s));
         },
+        upload: (s, request) => capture(() => this.account.upload(s, request)),
         execute: (s, q, allowed, op, actor) => capture(() => this.account.execute(s, q, allowed, op, actor)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
