@@ -85,6 +85,8 @@ pub enum Entry {
         now: i64,
     },
     ColumnProof {
+        #[serde(default)]
+        actor: Option<U128>,
         session: String,
         operation: U128,
         proof: Option<ColumnPlan>,
@@ -749,6 +751,20 @@ impl Account {
                 Timestamp(now.saturating_mul(1000)),
             ),
             Entry::ColumnProof {
+                actor: Some(actor),
+                session,
+                operation,
+                proof,
+                now,
+            } => self.admin_column_proof(
+                session,
+                *actor,
+                OperationId(operation.0),
+                proof.as_ref(),
+                Timestamp(now.saturating_mul(1000)),
+            ),
+            Entry::ColumnProof {
+                actor: None,
                 session,
                 operation,
                 proof,

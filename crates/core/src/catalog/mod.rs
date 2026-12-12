@@ -480,6 +480,7 @@ impl Catalog {
     pub(crate) fn transact<T>(&mut self, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let mut next = self.clone();
         let out = f(&mut next)?;
+        self.check_column_changes(&next)?;
         if self.loginable_admin_count() > 0 && next.loginable_admin_count() == 0 {
             return Err(Error::new(
                 ErrorCode::LastAccountadmin,

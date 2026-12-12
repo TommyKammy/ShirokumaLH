@@ -49,11 +49,10 @@ impl Account {
             &shirokuma_sql::names::object_name(name)?,
         )?;
         c.check_privilege(&p, table, shirokuma_core::privilege::Privilege::Ownership)?;
-        self.check_physical_write(&shirokuma_sql::control::physical_table(table))?;
-        if self.pending_columns.values().any(|v| v.table == table) {
-            return Err(unknown());
-        }
-        Ok(())
+        // An admission alone may have been interrupted before the caller learned
+        // the generated operation ID. Only claimed sends quarantine the table.
+        // claim_columns checks both the version and the lock again after prepare.
+        self.check_physical_write(&shirokuma_sql::control::physical_table(table))
     }
 
     pub(super) fn pending_column_reply(&self, session: &str, id: OperationId) -> Result<Applied> {
@@ -138,6 +137,7 @@ impl Account {
                 )?;
                 ledger.claim_send(id, epoch, 0, None, now)?;
             }
+            catalog.lock_column_send(id)?;
             self.column_plans.insert(id, p.clone());
         }
         self.catalog = Some(catalog);
@@ -171,6 +171,30 @@ impl Account {
             changed: true,
             reply,
         })
+    }
+
+    pub(super) fn admin_column_proof(
+        &mut self,
+        session: &str,
+        actor: U128,
+        id: OperationId,
+        proof: Option<&ColumnPlan>,
+        now: Timestamp,
+    ) -> Result<Applied> {
+        if self.admin_actor(session)? != actor {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "Administrator changed.",
+            ));
+        }
+        if !self.column_plans.contains_key(&id) {
+            return self.operation_rows(session, id);
+        }
+        // Publication validates the original principal stored by the catalog.
+        let result = self.column_proof(session, id, proof, now)?;
+        let mut reply = self.operation_rows(session, id)?;
+        reply.changed = result.changed;
+        Ok(reply)
     }
 
     pub(super) fn column_proof(

@@ -407,10 +407,11 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       ["PRICE", "NUMBER(12,2)", "Y"],
     ]);
     expect(await user("user alter columns", `ALTER TABLE ${cols} ADD COLUMN x NUMBER`)).toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
-    expect(await sqlWithOperation(adminToken, "column change with operation id", `ALTER TABLE ${cols} ADD COLUMN y NUMBER`, uuid7())).toMatchObject({
-      status: 501,
-      code: "FEATURE_NOT_SUPPORTED",
-    });
+    const columnId = uuid7();
+    for (const id of [columnId, columnId.toUpperCase()]) {
+      expect(await sqlWithOperation(adminToken, "column change with operation id", `ALTER TABLE ${cols} ADD COLUMN y NUMBER`, id))
+        .toMatchObject({status: 200, operation: columnId});
+    }
     expect((await admin("drop column table", `DROP TABLE ${cols}`)).status).toBe(200);
 
     // CREATE TABLE の列のマスキングポリシー: 公開と同時に割り当てる。

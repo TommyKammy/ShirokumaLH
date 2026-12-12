@@ -130,6 +130,9 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             if let shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::ReconcileOperation { id }) = &a.statement {
                 return Ok(json!({"route":a.route,"reconcile_operation":id}));
             }
+            if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::AlterColumns{..})) {
+                return Ok(json!({"route":a.route,"alter_columns":true}));
+            }
             let mut tokens = tokenize(&sql)?;
             if tokens.last().is_some_and(|t| t.is_symbol(";")) {
                 tokens.pop();

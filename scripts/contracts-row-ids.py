@@ -209,6 +209,28 @@ for target in ("Wrangler", "native"):
                 assert len(bodies) <= 1
                 cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
                               "body": bodies[0] if bodies else None})
+            for fixture in json.loads((root / f"columns-{target}.json").read_text()):
+                point, op = fixture["point"], fixture["operation"]
+                if point == "REJECT":  # This case deliberately appends another row after rejection.
+                    continue
+                pin, = [e["pin"] for e in operation_entries(db, fixture["insert"]) if e["type"] == "admit_insert"]
+                meta = catalog.load(pin["namespace"], pin["table"])
+                key = f"shirokuma.op.{op.replace('-', '')}.0"
+                sent = point != "NOPROOF" and (phase != "stop" or point != "BEFORE")
+                assert (key in meta["properties"]) == sent
+                claims = [e for e in operation_entries(db, op) if e["type"] == "claim_columns"]
+                assert len(claims) == int(phase != "stop" or point != "BEFORE")
+                schemas = {s["schema-id"]: {f["name"]: f["id"] for f in s["fields"]} for s in meta["schemas"]}
+                original, current = schemas[0], schemas[meta["current-schema-id"]]
+                assert original["ID"] == current["ID"]
+                if point == "RENAME":
+                    assert original["VAL"] == current["RENAMED"]
+                if point in ("DROP", "REVOKED"):
+                    if point == "REVOKED" and phase != "stop":
+                        assert current["VAL"] != original["VAL"]
+                    else:
+                        assert "VAL" not in current
+                cases.append({"operation": op, "target": target, "pin": pin, "seed": 1, "point": "RID_COL_" + point})
             cases.extend(ctas_cases(db, target, root, catalog, phase))
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)

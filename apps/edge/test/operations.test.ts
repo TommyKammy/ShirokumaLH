@@ -153,3 +153,20 @@ it("checks token scope and replays an unknown INSERT by reconciliation alone", a
   expect((await withOp(h, admin, sql, id)).status).toBe(200);
   expect(sends).toBe(1);
 });
+
+it("送信前に中断した列変更は別操作を妨げず、版の変わった元の操作は送信しない", async () => {
+  const h = new Harness();
+  const { admin } = await standardSetup(h);
+  const entry = h.log.entries.find(e => e.type === "execute" && e.sql === "CREATE WAREHOUSE wh");
+  if (entry?.type !== "execute") throw new Error("missing admin session");
+  const id = uuid7();
+  const query = "ALTER TABLE sales.raw.orders ADD COLUMN late BIGINT";
+  await expect(h.account.durableColumns(entry.session, query, id, stage => {
+    if (stage === "admitted") throw new Error("stopped");
+  })).rejects.toThrow("stopped");
+  await h.ok(admin, "ALTER TABLE sales.raw.orders ADD COLUMN newer BIGINT");
+  for (let i = 0; i < 2; i++) {
+    expect(await errorCode(await withOp(h, admin, query, id))).toBe("CATALOG_VERSION_CHANGED");
+  }
+  expect(h.altered).toHaveLength(1);
+});

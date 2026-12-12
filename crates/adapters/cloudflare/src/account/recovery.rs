@@ -107,7 +107,12 @@ impl Account {
     }
 
     pub(super) fn check_physical_write(&self, physical: &str) -> Result<()> {
-        if self.data_intents.values().any(|i| i.table == physical) {
+        if self.column_plans.keys().any(|id| {
+            self.pending_columns
+                .get(&id.0)
+                .is_some_and(|p| p.physical == physical)
+        }) || self.data_intents.values().any(|i| i.table == physical)
+        {
             return Err(Error::new(
                 ErrorCode::OperationOutcomeUnknown,
                 "A pending commit on this table requires reconciliation.",
@@ -165,6 +170,11 @@ impl Account {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        if self.column_plans.contains_key(&id) {
+            let mut result = self.pending_column_reply(session, id)?;
+            result.reply["actor"] = json!(actor);
+            return Ok(result);
+        }
         if let Some(ctas) = self.ctas.get(&id) {
             // A reservation alone is not evidence that the creator sent anything.
             if self
