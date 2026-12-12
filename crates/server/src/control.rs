@@ -568,5 +568,8 @@ pub fn column_change_spec(change: &PhysicalColumnChange) -> ColumnChangeSpec {
         PhysicalColumnChange::DropNotNull(column) => ColumnChangeSpec::DropNotNull {
             column: column.clone(),
         },
+        PhysicalColumnChange::SetNotNull(column) => ColumnChangeSpec::SetNotNull {
+            column: column.clone(),
+        },
     }
 }

@@ -1,5 +1,5 @@
 // Bundled exclusively by scripts/contracts.sh. The session and statement types are fixed here.
-import { CoreFailure } from "../../src/core/wasm";
+import { CoreFailure, uuid7 } from "../../src/core/wasm";
 import type { AccountService } from "../../src/account/service";
 
 export interface Probe {
@@ -9,6 +9,8 @@ export interface Probe {
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
   const changes = new Map([
+    ["RID_NN_RACE","ALTER COLUMN val SET NOT NULL"],
+    ["RID_COL_REQUIRED","ALTER COLUMN val SET NOT NULL"],
     ["RID_COL_REVOKED","DROP COLUMN val"],
     ["RID_COL_REJECT","ADD COLUMN extra BIGINT"], ["RID_COL_CONTEXT","ADD COLUMN extra BIGINT"],
     ["RID_COL_ADD","ADD COLUMN extra BIGINT"], ["RID_COL_DROP","DROP COLUMN val"],
@@ -32,6 +34,14 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
         throw new CoreFailure({code:"CATALOG_VERSION_CHANGED",sqlstate:"40001",status:409,message:"Rejected"});
       return original.call(physical,wh,p);
     };
+    if(probe.table==="RID_NN_RACE") physical.alterColumns=async (wh,p)=> {
+      const plan=await original.call(physical,wh,p);
+      if(p.operation===probe.operation && p.mode==="prepare") {
+        const write=await account.execute(session,"INSERT INTO INSERT_CONTRACT_DB.S.RID_NN_RACE VALUES (2,NULL)",undefined,uuid7());
+        if(write.kind!=="insert" || write.rows!=="1") throw new Error("missing concurrent insert");
+      }
+      return plan;
+    };
     const stopped=new Error("Column checkpoint");
     try {
       const result=await account.durableColumns(session,`ALTER TABLE ${context?"":"INSERT_CONTRACT_DB.S."}${probe.table} ${change}`,
@@ -43,7 +53,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       if(e instanceof CoreFailure) return e.code;
       throw e;
     } finally {
-      if(probe.stop==="reject") physical.alterColumns=original;
+      if(probe.stop==="reject" || probe.table==="RID_NN_RACE") physical.alterColumns=original;
     }
   }
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);

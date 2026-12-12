@@ -3,6 +3,8 @@ use shirokuma_core::operation::{ChildSpec, ChildTarget, CommittedVersion, Operat
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_snapshot: Option<String>,
     table_uuid: String,
     base_schema_id: i32,
     schema_id: i32,

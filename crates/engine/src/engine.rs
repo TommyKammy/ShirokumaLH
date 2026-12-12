@@ -105,6 +105,9 @@ pub enum ColumnChangeSpec {
         column: String,
         logical_type: String,
     },
+    SetNotNull {
+        column: String,
+    },
     DropNotNull {
         column: String,
     },
@@ -117,12 +120,18 @@ pub enum ColumnMode {
     Legacy,
     Prepare,
     Commit(String),
+    CommitChecked {
+        uuid: String,
+        snapshot: String,
+    },
     Inspect(String),
 }
 
 /// 列の変更の結果。`schema_id` はコミット後の現在のschema ID（変えるものがなければ元のまま）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColumnChangeResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_snapshot: Option<String>,
     pub table_uuid: String,
     pub schema_id: i32,
     pub added_field_id: Option<i32>,
@@ -1046,11 +1055,23 @@ impl Engine {
             .with_fields(fields)
             .with_identifier_field_ids(schema.identifier_field_ids())
             .build()?;
+        // Reversing nullability can restore an existing schema. Name that exact
+        // schema in both the REST update and the evidence, including its field IDs.
+        let existing = metadata
+            .schemas_iter()
+            .filter(|s| {
+                matches!(kind, "set-not-null" | "drop-not-null")
+                    && s.as_struct() == new_schema.as_struct()
+                    && s.identifier_field_ids()
+                        .eq(new_schema.identifier_field_ids())
+            })
+            .map(|s| s.schema_id())
+            .min();
         let snapshot = metadata.current_snapshot_id();
         let version = PinnedVersion {
             table_uuid: metadata.uuid().to_string(),
             snapshot_id: snapshot,
-            schema_id: new_id,
+            schema_id: existing.unwrap_or(new_id),
         };
         let requirements = json!([
             { "type": "assert-table-uuid", "uuid": metadata.uuid().to_string() },
@@ -1063,11 +1084,14 @@ impl Engine {
         if let Some((field_id, _)) = &added {
             add_schema["last-column-id"] = json!(field_id);
         }
-        let updates = json!([
-            add_schema,
-            { "action": "set-current-schema", "schema-id": -1 },
-            { "action": "set-properties", "updates": { evidence.key(): schema_evidence(kind, &version) } },
-        ]);
+        let mut updates = Vec::new();
+        if existing.is_none() {
+            updates.push(add_schema);
+        }
+        updates
+            .push(json!({ "action": "set-current-schema", "schema-id": existing.unwrap_or(-1) }));
+        updates.push(json!({ "action": "set-properties", "updates": { evidence.key(): schema_evidence(kind, &version) } }));
+        let updates = json!(updates);
         Ok(PreparedSchemaChange {
             namespace: namespace.to_string(),
             table: table.to_string(),
@@ -1307,7 +1331,9 @@ impl Engine {
         let current = self.load(namespace, table).await?;
         let metadata = current.metadata();
         let table_uuid = metadata.uuid().to_string();
-        if let ColumnMode::Commit(uuid) | ColumnMode::Inspect(uuid) = &mode
+        if let ColumnMode::Commit(uuid)
+        | ColumnMode::CommitChecked { uuid, .. }
+        | ColumnMode::Inspect(uuid) = &mode
             && uuid != &table_uuid
         {
             return Err(EngineError::new(
@@ -1315,6 +1341,12 @@ impl Engine {
                 "Column target changed",
             ));
         }
+        // Keep i64 snapshot IDs out of JavaScript numbers. An empty table is a distinct pin.
+        let pin = |snapshot: Option<i64>| {
+            matches!(change, ColumnChangeSpec::SetNotNull { .. })
+                .then(|| snapshot.map_or_else(|| "empty".into(), |id| id.to_string()))
+        };
+        let checked_snapshot = pin(metadata.current_snapshot_id());
         let added_id = |schema: &Schema| match change {
             ColumnChangeSpec::Add { column } => schema
                 .as_struct()
@@ -1341,6 +1373,7 @@ impl Engine {
             }
             return Ok(ColumnChangeResult {
                 table_uuid,
+                checked_snapshot: pin(version.snapshot_id),
                 schema_id: version.schema_id,
                 added_field_id: added,
                 base_schema_id: None,
@@ -1490,30 +1523,54 @@ impl Engine {
                     ("set-type", Some(out))
                 }
             }
-            ColumnChangeSpec::DropNotNull { column } => {
+            ColumnChangeSpec::DropNotNull { column } | ColumnChangeSpec::SetNotNull { column } => {
                 let f = find(column)?;
-                if !f.required {
-                    ("drop-not-null", None)
+                let required = matches!(change, ColumnChangeSpec::SetNotNull { .. });
+                let kind = if required {
+                    "set-not-null"
+                } else {
+                    "drop-not-null"
+                };
+                if required && !f.required {
+                    match &mode {
+                        ColumnMode::CommitChecked { snapshot, .. }
+                            if Some(snapshot) == checked_snapshot.as_ref() => {}
+                        ColumnMode::Prepare | ColumnMode::Legacy => {
+                            PinnedTable::pin(current.clone(), None, None)?
+                                .validate_not_null(column)
+                                .await?;
+                        }
+                        _ => {
+                            return Err(EngineError::new(
+                                ErrorCode::CatalogVersionChanged,
+                                "Table changed after NOT NULL validation",
+                            ));
+                        }
+                    }
+                }
+                if required == f.required {
+                    (kind, None)
                 } else {
                     let out = fields
                         .iter()
                         .map(|g| {
                             if g.id == f.id {
                                 let mut h = (**g).clone();
-                                h.required = false;
+                                h.required = required;
                                 Arc::new(h)
                             } else {
                                 Arc::clone(g)
                             }
                         })
                         .collect();
-                    ("drop-not-null", Some(out))
+                    (kind, Some(out))
                 }
             }
         };
         let Some(new_fields) = new_fields else {
             return Ok(ColumnChangeResult {
                 table_uuid,
+                checked_snapshot,
                 schema_id: schema.schema_id(),
                 added_field_id: None,
                 base_schema_id: base,
@@ -1525,6 +1582,7 @@ impl Engine {
         if mode == ColumnMode::Prepare {
             return Ok(ColumnChangeResult {
                 table_uuid,
+                checked_snapshot,
                 schema_id: prepared.version.schema_id,
                 added_field_id: prepared.added.map(|(id, _)| id),
                 base_schema_id: base,
@@ -1589,6 +1647,7 @@ impl Engine {
         }
         Ok(ColumnChangeResult {
             table_uuid,
+            checked_snapshot,
             schema_id: new_id,
             added_field_id: prepared.added.map(|(id, _)| id),
             base_schema_id: base,
@@ -2804,9 +2863,9 @@ async fn prepare_insert(
             cols.push(col);
         }
         rows += b.num_rows() as i64;
+        dml::check_required_fields(&arrow_target, &cols)?;
         aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
     }
-    dml::check_not_null(&aligned)?;
     // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。
     dml::check_row_access(
         security,

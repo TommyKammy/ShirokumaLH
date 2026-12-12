@@ -396,13 +396,15 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       code: "INVALID_PARAMETER_VALUE",
     });
     expect((await admin("drop not null", `ALTER TABLE ${cols} ALTER COLUMN id DROP NOT NULL`)).status).toBe(200);
-    expect(await admin("set not null", `ALTER TABLE ${cols} ALTER COLUMN id SET NOT NULL`)).toMatchObject({ status: 501, code: "FEATURE_NOT_SUPPORTED" });
+    expect(await admin("reject existing null", `ALTER TABLE ${cols} ALTER COLUMN note SET NOT NULL`)).toMatchObject({ code: "POLICY_VIOLATION" });
+    expect((await admin("set not null", `ALTER TABLE ${cols} ALTER COLUMN id SET NOT NULL`)).status).toBe(200);
+    expect((await admin("repeat not null", `ALTER TABLE ${cols} ALTER COLUMN id SET NOT NULL`)).status).toBe(200);
     expect((await admin("drop column", `ALTER TABLE ${cols} DROP COLUMN note`)).status).toBe(200);
     // 数値の値は結果の形式で比べにくいので、件数で読めることを確かめる。
     expect((await admin("select after drop column", `SELECT COUNT(id), COUNT(title), COUNT(price) FROM ${cols}`)).rows).toEqual([[2, 2, 2]]);
     const colsDesc = await admin("describe changed table", `DESCRIBE TABLE ${cols}`);
     expect(colsDesc.rows?.map((r) => [r[0], r[1], r[3]])).toEqual([
-      ["ID", "INT", "Y"],
+      ["ID", "INT", "N"],
       ["TITLE", "VARCHAR(20)", "Y"],
       ["PRICE", "NUMBER(12,2)", "Y"],
     ]);

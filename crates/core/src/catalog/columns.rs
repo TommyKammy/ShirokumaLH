@@ -1,4 +1,4 @@
-//! テーブルの列の構造の変更（`ALTER TABLE ... ADD | DROP | RENAME COLUMN`、型の拡大、`DROP NOT NULL`）。
+//! テーブルの列の構造の変更（`ALTER TABLE ... ADD | DROP | RENAME COLUMN`、型の拡大、`SET NOT NULL`・`DROP NOT NULL`）。
 //!
 //! Icebergのメタデータのコミットが要るので、`CREATE TABLE` と同じく「認可して意図を残す」と「公開する」を分ける
 //! （仕様書 §4.3の13）。準備では認可と名前を確かめて意図を残し、呼び出し側がIcebergにコミットした後で公開する。
@@ -39,6 +39,7 @@ pub enum ColumnChange {
         logical_type: String,
     },
     DropNotNull(Ident),
+    SetNotNull(Ident),
 }
 
 /// 準備した列の変更。呼び出し側はIcebergにコミットしてから [`Catalog::publish_column_change`] を呼ぶ。
@@ -181,9 +182,9 @@ impl Catalog {
                 find(from)?;
                 absent(to)
             }
-            ColumnChange::SetType { column, .. } | ColumnChange::DropNotNull(column) => {
-                find(column).map(|_| ())
-            }
+            ColumnChange::SetType { column, .. }
+            | ColumnChange::DropNotNull(column)
+            | ColumnChange::SetNotNull(column) => find(column).map(|_| ()),
         }
     }
 
@@ -339,6 +340,10 @@ fn apply(columns: &mut Vec<Column>, change: ColumnChange, added_field: Option<u3
         } => {
             let i = find(columns, &column)?;
             columns[i].logical_type = logical_type;
+        }
+        ColumnChange::SetNotNull(column) => {
+            let i = find(columns, &column)?;
+            columns[i].nullable = false;
         }
         ColumnChange::DropNotNull(column) => {
             let i = find(columns, &column)?;

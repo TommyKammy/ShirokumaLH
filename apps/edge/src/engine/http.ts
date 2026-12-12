@@ -173,9 +173,10 @@ export async function columnsResult(res: Response): Promise<ColumnChangeResult> 
     }
     throw edgeError("INTERNAL_ERROR", `the engine could not change the columns: ${text}`);
   }
-  const r = body as { table_uuid?:unknown; schema_id?: unknown; added_field_id?: unknown; base_schema_id?: unknown };
+  const r = body as { checked_snapshot?:unknown; table_uuid?:unknown; schema_id?: unknown; added_field_id?: unknown; base_schema_id?: unknown };
   if (typeof r?.schema_id !== "number") throw edgeError("INTERNAL_ERROR", `unexpected engine reply: ${text}`);
   return {
+    ...(typeof r.checked_snapshot === "string" ? {checked_snapshot:r.checked_snapshot} : {}),
     ...(typeof r.table_uuid === "string" ? {table_uuid:r.table_uuid} : {}),
     schema_id: r.schema_id,
     added_field_id: typeof r.added_field_id === "number" ? r.added_field_id : null,

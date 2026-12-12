@@ -411,10 +411,6 @@ fn alter_table_policies() {
             columns: vec![],
         }
     );
-    assert_eq!(
-        err("ALTER TABLE t ALTER COLUMN c SET NOT NULL"),
-        ErrorCode::FeatureNotSupported
-    );
 }
 
 #[test]
@@ -1361,6 +1357,10 @@ fn alter_table_column_structure_statements() {
                 column: "A".into(),
                 data_type: "VARCHAR(50)".into(),
             },
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL",
+            ColumnAlteration::SetNotNull("A".into()),
         ),
         (
             "ALTER TABLE t ALTER a DROP NOT NULL",

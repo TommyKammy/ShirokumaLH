@@ -268,6 +268,7 @@ pub enum ColumnAlteration {
         data_type: String,
     },
     DropNotNull(String),
+    SetNotNull(String),
 }
 
 /// 列の定義。

@@ -992,6 +992,9 @@ export class AccountService {
       try {
         const result = await this.physical.alterColumns(warehouse,{...pending, mode:"prepare"});
         if (!result.table_uuid || result.base_schema_id === null) throw edgeError("INTERNAL_ERROR","Missing column pin");
+        if (pending.change.kind === "set_not_null" && !result.checked_snapshot) {
+          throw edgeError("INTERNAL_ERROR", "Missing NOT NULL validation snapshot");
+        }
         plan = {...result, table_uuid:result.table_uuid,base_schema_id:result.base_schema_id};
       } catch (e) {
         const failure = e instanceof CoreFailure ? {code:e.code,sqlstate:e.sqlstate,message:e.message,status:e.status} : undefined;
@@ -1007,7 +1010,9 @@ export class AccountService {
     if (plan.schema_id !== plan.base_schema_id) {
       try {
         const result = await this.physical.alterColumns(warehouse,{...pending,expected_schema_id:plan.base_schema_id,
-          mode:inspect ? {inspect:plan.table_uuid} : {commit:plan.table_uuid}});
+          mode:inspect ? {inspect:plan.table_uuid} : plan.checked_snapshot !== undefined
+            ? {commit_checked:{uuid:plan.table_uuid,snapshot:plan.checked_snapshot}}
+            : {commit:plan.table_uuid}});
         if (result.table_uuid) proof = {...result,table_uuid:result.table_uuid,base_schema_id:plan.base_schema_id};
       } catch (e) {
         if (!inspect && e instanceof CoreFailure && e.code==="CATALOG_VERSION_CHANGED") {
