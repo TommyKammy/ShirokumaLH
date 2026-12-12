@@ -353,7 +353,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

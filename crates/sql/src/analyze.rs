@@ -43,7 +43,7 @@ impl Analysis {
         )
     }
 
-    /// Single-target UPDATE for the internal leased write driver.
+    /// Single-target UPDATE eligible for the operation-ID route.
     pub fn is_simple_update(&self) -> bool {
         use sqlparser::ast::{AssignmentTarget, Statement as Ast, TableFactor};
         matches!(&self.statement, Statement::Query(stmt)

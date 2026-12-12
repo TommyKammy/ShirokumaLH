@@ -117,15 +117,15 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query, insert_values, insert_select, simple_delete, truncate, ctas } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = d.core.call({ op: "classify", sql });
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query);
   }
-  if (ctas || route === "control" || ((insert_values || insert_select || simple_delete || truncate) && operationId !== undefined)) {
+  if (ctas || route === "control" || ((insert_values || insert_select || simple_delete || simple_update || truncate) && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
-    if (r.kind === "insert" || r.kind === "delete" || r.kind === "truncate") {
+    if (r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
@@ -139,7 +139,8 @@ export async function runStatement(
         return Response.json({route: "warehouse", version: r.version, columns: [{name: "status", type: "text"}], rows: [[r.status]]}, {headers});
       }
       const table = r.kind === "truncate" ? statusTable(r.status)
-        : tableFromArrays({ [r.kind === "delete" ? "number of rows deleted" : "number of rows inserted"]: BigInt64Array.of(BigInt(r.rows)) });
+        : tableFromArrays({ [r.kind === "update" ? "number of rows updated"
+          : r.kind === "delete" ? "number of rows deleted" : "number of rows inserted"]: BigInt64Array.of(BigInt(r.rows)) });
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
     }
     if (r.kind === "rows") {

@@ -143,7 +143,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             {
                 return Ok(json!({"route": "control", "cancel_query": id}));
             }
-            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
+            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
                 .map(|_| json!({"route":"warehouse", "ctas":true}))

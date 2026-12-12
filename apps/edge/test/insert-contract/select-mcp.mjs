@@ -25,12 +25,17 @@ await command("CREATE ROLE MCP_WRITER");
 await command(`CREATE TABLE ${dest} (id BIGINT)`);
 const delTable = db + ".RID_MCP_DELETE";
 await command(`CREATE TABLE ${delTable} (id BIGINT)`);
-const seed = async values => {
-  const r = await post("/v1/sql", {sql:`INSERT INTO ${delTable} VALUES ${values}`, operation_id:uuid7()}, admin);
+const updTable = db + ".RID_MCP_UPDATE";
+await command(`CREATE TABLE ${updTable} (id BIGINT)`);
+const seed = async (values, table = delTable) => {
+  const r = await post("/v1/sql", {sql:`INSERT INTO ${table} VALUES ${values}`, operation_id:uuid7()}, admin);
   assert.equal(r.status, 200);
   await r.arrayBuffer();
 };
 await seed("(1),(1),(2),(3)");
+await seed("(1000)", updTable);
+const update = `UPDATE ${updTable} SET id = id + 100 WHERE id >= 1000`;
+const updateId = uuid7();
 const signup = await post("/api/auth/sign-up/email", {
   name: "MCP_USER", email: "insert-select@example.com", password: crypto.randomUUID(),
 });
@@ -41,6 +46,7 @@ await json("/v1/dev/users", { name: "MCP_USER", subject: (await signup.json()).u
 for (const grant of ["ROLE MCP_WRITER TO USER MCP_USER",
   ...["USAGE ON DATABASE INSERT_CONTRACT_DB", "USAGE ON SCHEMA " + db,
     "USAGE ON WAREHOUSE INSERT_CONTRACT", "INSERT ON TABLE " + dest,
+    "UPDATE ON TABLE " + updTable, "SELECT ON TABLE " + updTable,
     "DELETE ON TABLE " + delTable, "SELECT ON TABLE " + delTable, "SELECT ON TABLE " + src].map(g => g + " TO ROLE MCP_WRITER")]) await command("GRANT " + grant);
 const writer = (await json("/v1/sessions", { user: "MCP_USER" })).token;
 await json("/v1/sql", {sql:"USE ROLE MCP_WRITER"}, writer);
@@ -57,13 +63,13 @@ async function count(operation) {
 }
 const remove = `DELETE FROM ${delTable} WHERE id = 1`;
 const removeId = uuid7();
-async function deleted(sql, operation_id, expected) {
+async function affected(sql, operation_id, expected, action = "deleted") {
   const r = await post("/v1/sql", {sql, operation_id}, writer);
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("x-shirokuma-operation-id"), operation_id);
   assert.ok(r.headers.get("x-shirokuma-query-id"));
   const table = tableFromIPC(new Uint8Array(await r.arrayBuffer()));
-  assert.equal(table.schema.fields[0].name, "number of rows deleted");
+  assert.equal(table.schema.fields[0].name, "number of rows " + action);
   assert.equal(table.getChildAt(0).get(0), BigInt(expected));
 }
 for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sql:write"]) {
@@ -82,6 +88,7 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
     const result = await run({sql:query, operation_id:id});
     if (!scopes.includes("sql:write")) {
       assert.equal(result.body.code, "INSUFFICIENT_PRIVILEGES");
+      assert.equal((await run({sql:update, operation_id:updateId})).body.code, "INSUFFICIENT_PRIVILEGES");
       assert.equal((await run({sql:remove, operation_id:removeId})).body.code, "INSUFFICIENT_PRIVILEGES");
       continue;
     }
@@ -98,11 +105,33 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
       }
       await command(`GRANT ${privilege} TO ROLE MCP_WRITER`);
     }
+    const updated = await run({sql:update, operation_id:updateId});
+    assert.deepEqual(updated.body.rows, [[1]], JSON.stringify(updated.body));
+    assert.equal(updated.body.columns[0].name, "number of rows updated");
+    const later = {sql:`UPDATE ${updTable} SET id = id + 50`, operation_id:uuid7()};
+    await affected(later.sql, later.operation_id, 1, "updated");
+    await affected(update, updateId, 1, "updated");
+    assert.deepEqual((await run(later)).body.rows, [[1]]);
+    const current = async () => (await run({sql:`SELECT id FROM ${updTable}`})).body.rows;
+    assert.deepEqual(await current(), [[1150]]);
+    for (const privilege of ["UPDATE", "SELECT"]) {
+      await command(`REVOKE ${privilege} ON TABLE ${updTable} FROM ROLE MCP_WRITER`);
+      for (const args of [later, {sql:later.sql, operation_id:uuid7()},
+        {sql:update, operation_id:updateId}, {sql:`UPDATE ${updTable} SET id = 0 WHERE id > 0`, operation_id:uuid7()}]) {
+        const denied = await run(args);
+        assert.ok(denied.isError && ["INSUFFICIENT_PRIVILEGES","OBJECT_NOT_FOUND"].includes(denied.body.code), JSON.stringify(denied.body));
+      }
+      if (privilege === "SELECT") await affected(`UPDATE ${updTable} SET id = 42`, uuid7(), 1, "updated");
+      await command(`GRANT ${privilege} ON TABLE ${updTable} TO ROLE MCP_WRITER`);
+    }
+    await affected(update, updateId, 1, "updated");
+    assert.deepEqual(await current(), [[42]]);
+    console.log(`OK: ${base} UPDATE SQL/MCP replay in both directions, grants, later value preserved`);
     const removed = await run({sql:remove, operation_id:removeId});
     assert.deepEqual(removed.body.rows, [[2]]);
     assert.equal(removed.body.columns[0].name, "number of rows deleted");
     await seed("(1)");
-    await deleted(remove, removeId, 2);
+    await affected(remove, removeId, 2);
     for (const privilege of ["DELETE", "SELECT"]) {
       await command(`REVOKE ${privilege} ON TABLE ${delTable} FROM ROLE MCP_WRITER`);
       for (const operation_id of [removeId, uuid7()]) {
@@ -114,7 +143,7 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
     const all = {sql:`DELETE FROM ${delTable}`, operation_id:uuid7()};
     // Unconditional DELETE needs no SELECT privilege on the target.
     await command(`REVOKE SELECT ON TABLE ${delTable} FROM ROLE MCP_WRITER`);
-    await deleted(all.sql, all.operation_id, 3);
+    await affected(all.sql, all.operation_id, 3);
     await seed("(9)");
     assert.deepEqual((await run(all)).body.rows, [[3]]);
     await command(`GRANT SELECT ON TABLE ${delTable} TO ROLE MCP_WRITER`);
@@ -127,6 +156,14 @@ assert.equal((await (await insert(crypto.randomUUID())).json()).code, "INVALID_P
 assert.equal((await (await insert(uuid7(), query.replace("INSERT INTO","INSERT OVERWRITE INTO"))).json()).code, "FEATURE_NOT_SUPPORTED");
 assert.equal((await (await insert(crypto.randomUUID(), remove)).json()).code, "INVALID_PARAMETER_VALUE");
 assert.equal((await (await insert(uuid7(), `DELETE FROM ${delTable} USING ${src} WHERE ${delTable}.id = ${src}.id`)).json()).code, "FEATURE_NOT_SUPPORTED");
+assert.equal((await (await insert(crypto.randomUUID(), update)).json()).code, "INVALID_PARAMETER_VALUE");
+assert.equal((await (await insert(uuid7(), `UPDATE ${updTable} SET id = 0 FROM ${src}`)).json()).code, "FEATURE_NOT_SUPPORTED");
+// Without an operation ID the warehouse still guards physical row IDs.
+const guarded = await post("/v1/sql", {sql:update}, admin);
+assert.equal((await guarded.json()).code, "FEATURE_NOT_SUPPORTED");
+const ordinaryUpdate = await post("/v1/sql", {sql:`UPDATE ${src} SET id = 0 WHERE id < 0`}, admin);
+assert.equal(ordinaryUpdate.status, 200, ordinaryUpdate.ok ? undefined : await ordinaryUpdate.text());
+assert.equal(tableFromIPC(new Uint8Array(await ordinaryUpdate.arrayBuffer())).getChildAt(0).get(0), 0n);
 const ordinaryDelete = await post("/v1/sql", {sql:`DELETE FROM ${src} WHERE id < 0`}, admin);
 assert.equal(ordinaryDelete.status, 200);
 assert.equal(tableFromIPC(new Uint8Array(await ordinaryDelete.arrayBuffer())).getChildAt(0).get(0), 0n);
