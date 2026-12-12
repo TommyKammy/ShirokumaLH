@@ -179,6 +179,10 @@ if [[ $status -eq 0 ]]; then
   check_row_ids stop
   start_edges
   INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs resume "$work" "$workers_port" "$node_port"
+  pnpm --dir apps/edge exec esbuild test/insert-contract/select-mcp.mjs --bundle --platform=node --format=esm --packages=external --outfile=dist/select-mcp.mjs
+  for port in "$workers_port" "$node_port"; do
+    SHIROKUMA_EDGE_URL="http://localhost:$port" node apps/edge/dist/select-mcp.mjs
+  done
   stop_edges
   check_row_ids resume
 fi

@@ -10,7 +10,7 @@ from probe import Catalog
 
 def operation_entries(db, operation):
     return [json.loads(row[0]) for row in db.execute(
-        "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? ORDER BY version",
+        "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? COLLATE NOCASE ORDER BY version",
         [operation])]
 
 
@@ -148,7 +148,7 @@ for target in ("Wrangler", "native"):
             db.execute("PRAGMA query_only=ON")
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='authz_log'").fetchone():
                 continue
-            query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? ORDER BY version"
+            query = "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? COLLATE NOCASE ORDER BY version"
             if not db.execute(query, (fixtures[0]["operation"],)).fetchone():
                 continue
             for fixture in json.loads((root / f"select-{target}.json").read_text()):

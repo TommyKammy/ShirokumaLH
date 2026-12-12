@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { getMigrations } from "better-auth/db/migration";
+import { BASE_URL } from "./base-url";
 import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
 import { createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
@@ -36,7 +37,7 @@ export function loadCore(): WebAssembly.Module {
 export const coreModule = loadCore();
 
 /** テストの公開のURL（ループバックなのでHTTPでよい）。live.test.ts・production.test.ts では SHIROKUMA_EDGE_URL。 */
-export const BASE_URL = process.env.SHIROKUMA_EDGE_URL ?? "http://localhost:8799";
+export { BASE_URL };
 export const AUTH_SECRET = "test-secret-test-secret-test-secret-0123";
 
 export function newAuth(database: DatabaseSync, options: { accessTokenExpiresIn?: number } = {}): Auth {

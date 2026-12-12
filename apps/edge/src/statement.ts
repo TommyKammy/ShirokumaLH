@@ -117,13 +117,13 @@ export async function runStatement(
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
-  const { route, cancel_query, insert_values, truncate, ctas } = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values, insert_select, truncate, ctas } = d.core.call({ op: "classify", sql });
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query);
   }
-  if (ctas || route === "control" || ((insert_values || truncate) && operationId !== undefined)) {
+  if (ctas || route === "control" || ((insert_values || insert_select || truncate) && operationId !== undefined)) {
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId));
     if (r.kind === "insert" || r.kind === "truncate") {
       const headers = new Headers({
