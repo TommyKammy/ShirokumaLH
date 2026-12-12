@@ -66,6 +66,26 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    ExecuteColumns {
+        session: String,
+        sql: String,
+        operation: U128,
+        seed: U128,
+        now: i64,
+        client_operation: bool,
+    },
+    ClaimColumns {
+        operation: U128,
+        plan: Option<ColumnPlan>,
+        failure: Option<Json>,
+        now: i64,
+    },
+    ColumnProof {
+        session: String,
+        operation: U128,
+        proof: Option<ColumnPlan>,
+        now: i64,
+    },
     StepCtas {
         #[serde(default)]
         actor: Option<U128>,
@@ -342,6 +362,8 @@ mod ctas;
 pub use ctas::{CtasInput, CtasStep};
 mod create;
 pub use create::CreateProof;
+mod columns;
+pub use columns::ColumnPlan;
 mod insert;
 use insert::AdmittedInsert;
 pub use insert::{InsertAction, InsertPin};
@@ -354,6 +376,7 @@ pub struct Account {
     pending: BTreeMap<u128, PendingTable>,
     ctas: BTreeMap<OperationId, ctas::CtasIntent>,
     create_sessions: BTreeMap<OperationId, (Session, ExternalId)>,
+    column_plans: BTreeMap<OperationId, ColumnPlan>,
     pending_columns: BTreeMap<u128, PendingColumns>,
     version: u64,
     format: u32,
@@ -698,7 +721,37 @@ impl Account {
                     reply: json!({ "kind": "session", "session": self.session_info(key)? }),
                 })
             }
-            Entry::Execute {
+            Entry::ClaimColumns {
+                operation,
+                plan,
+                failure,
+                now,
+            } => self.claim_columns(
+                OperationId(operation.0),
+                plan.as_ref(),
+                failure.as_ref(),
+                Timestamp(now.saturating_mul(1000)),
+            ),
+            Entry::ColumnProof {
+                session,
+                operation,
+                proof,
+                now,
+            } => self.column_proof(
+                session,
+                OperationId(operation.0),
+                proof.as_ref(),
+                Timestamp(now.saturating_mul(1000)),
+            ),
+            Entry::ExecuteColumns {
+                session,
+                sql,
+                operation,
+                seed,
+                now,
+                client_operation,
+            }
+            | Entry::Execute {
                 session,
                 sql,
                 operation,
@@ -755,7 +808,12 @@ impl Account {
                         reply: json!({ "kind": "done", "rows": rows }),
                     });
                 }
-                if !self.data_intents.is_empty()
+                let durable_columns = matches!(entry, Entry::ExecuteColumns { .. });
+                if durable_columns && !matches!(cmd, Command::AlterColumns { .. }) {
+                    return Err(internal("Expected ALTER COLUMN"));
+                }
+                if !durable_columns
+                    && !self.data_intents.is_empty()
                     && let Command::AlterColumns { table: name, .. } = cmd
                 {
                     let c = self.catalog()?;
@@ -778,7 +836,7 @@ impl Account {
                     cmd,
                     Command::CreateTable { .. }
                         | Command::CreateTableLike { .. }
-                        | Command::AlterColumns { .. }
+                        | Command::AlterColumns { .. } if !durable_columns
                 );
                 if creates_table && *client_operation {
                     return Err(Error::new(
@@ -828,7 +886,11 @@ impl Account {
                             format!("{sql}\u{0}{:?}\u{0}{:?}", s.primary_role, s.secondary_roles)
                                 .as_bytes(),
                         ),
-                        kind: OperationKind::Control,
+                        kind: if durable_columns {
+                            OperationKind::SchemaChange
+                        } else {
+                            OperationKind::Control
+                        },
                         statement: Some(statement_label(cmd)),
                         target_table: None,
                         expected_version: 0,
@@ -836,6 +898,9 @@ impl Account {
                     let mut working = self.ledger.clone();
                     match working.begin(request, ledger_now) {
                         Ok(Begun::Existing(op)) => {
+                            if durable_columns && !op.state.is_decided() {
+                                return self.pending_column_reply(session, op.id);
+                            }
                             // 再送: 文を実行し直さずに、最初の結果を返す。
                             let reply = op
                                 .result
@@ -849,7 +914,7 @@ impl Account {
                         }
                         Ok(Begun::New { epoch }) => ledger = Some((working, epoch)),
                         // クライアントの操作IDの誤り（形・期限・時計・別の内容）は、文を実行せずに返す。
-                        Err(e) if *client_operation => return Err(e),
+                        Err(e) if *client_operation || durable_columns => return Err(e),
                         // エッジが作った操作IDで受け付けられなければ、記録せずに実行する（古い記録の再生を壊さない）。
                         Err(_) => {}
                     }
@@ -870,6 +935,13 @@ impl Account {
                     } else {
                         Vec::new()
                     };
+                let column_warehouse = if durable_columns {
+                    let wh = self.usable_warehouse(session)?;
+                    self.check_column_target(session, cmd)?;
+                    Some(wh)
+                } else {
+                    None
+                };
                 let gates_before = self.warehouse_ids(&warehouse_gates(cmd).0)?;
                 let catalog = self
                     .catalog
@@ -1003,6 +1075,15 @@ impl Account {
                         })
                     }
                     Outcome::AlterColumns(pending) => {
+                        if let (Some(wh), Some((working, _))) = (column_warehouse, ledger) {
+                            let reply = json!({"kind":"column_step","warehouse":wh,"pending":pending_columns_json(&pending)});
+                            self.ledger = working;
+                            self.pending_columns.insert(pending.operation.0, pending);
+                            return Ok(Applied {
+                                changed: true,
+                                reply,
+                            });
+                        }
                         let reply = json!({
                             "kind": "alter_columns",
                             "pending": pending_columns_json(&pending),

@@ -110,9 +110,20 @@ pub enum ColumnChangeSpec {
     },
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnMode {
+    #[serde(skip)]
+    Legacy,
+    Prepare,
+    Commit(String),
+    Inspect(String),
+}
+
 /// 列の変更の結果。`schema_id` はコミット後の現在のschema ID（変えるものがなければ元のまま）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ColumnChangeResult {
+    pub table_uuid: String,
     pub schema_id: i32,
     pub added_field_id: Option<i32>,
     /// 変更を当てる前の現在のschema ID。記録した証拠から再生したときは分からない（`None`）。
@@ -1271,8 +1282,39 @@ impl Engine {
         expected_schema_id: Option<i32>,
         evidence: Evidence,
     ) -> Result<ColumnChangeResult> {
+        self.column_step(
+            namespace,
+            table,
+            change,
+            expected_schema_id,
+            evidence,
+            ColumnMode::Legacy,
+        )
+        .await
+    }
+
+    /// Prepare validates without writing. Inspect only reads the original commit property.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn column_step(
+        &self,
+        namespace: &str,
+        table: &str,
+        change: &ColumnChangeSpec,
+        expected_schema_id: Option<i32>,
+        evidence: Evidence,
+        mode: ColumnMode,
+    ) -> Result<ColumnChangeResult> {
         let current = self.load(namespace, table).await?;
         let metadata = current.metadata();
+        let table_uuid = metadata.uuid().to_string();
+        if let ColumnMode::Commit(uuid) | ColumnMode::Inspect(uuid) = &mode
+            && uuid != &table_uuid
+        {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "Column target changed",
+            ));
+        }
         let added_id = |schema: &Schema| match change {
             ColumnChangeSpec::Add { column } => schema
                 .as_struct()
@@ -1287,11 +1329,28 @@ impl Engine {
             let added = metadata
                 .schema_by_id(version.schema_id)
                 .and_then(|s| added_id(s));
+            if matches!(mode, ColumnMode::Prepare)
+                || (mode != ColumnMode::Legacy
+                    && (metadata.current_schema().schema_id() != version.schema_id
+                        || (matches!(change, ColumnChangeSpec::Add { .. }) && added.is_none())))
+            {
+                return Err(EngineError::new(
+                    ErrorCode::OperationOutcomeUnknown,
+                    "Stale column evidence",
+                ));
+            }
             return Ok(ColumnChangeResult {
+                table_uuid,
                 schema_id: version.schema_id,
                 added_field_id: added,
                 base_schema_id: None,
             });
+        }
+        if matches!(mode, ColumnMode::Inspect(_)) {
+            return Err(EngineError::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "No column commit evidence",
+            ));
         }
         let schema = metadata.current_schema();
         let base = Some(schema.schema_id());
@@ -1454,6 +1513,7 @@ impl Engine {
         };
         let Some(new_fields) = new_fields else {
             return Ok(ColumnChangeResult {
+                table_uuid,
                 schema_id: schema.schema_id(),
                 added_field_id: None,
                 base_schema_id: base,
@@ -1462,6 +1522,14 @@ impl Engine {
         let prepared = self.schema_change(
             namespace, table, &current, new_fields, kind, evidence, added, None,
         )?;
+        if mode == ColumnMode::Prepare {
+            return Ok(ColumnChangeResult {
+                table_uuid,
+                schema_id: prepared.version.schema_id,
+                added_field_id: prepared.added.map(|(id, _)| id),
+                base_schema_id: base,
+            });
+        }
         let key = prepared.evidence.idempotency_key();
         let resp = self
             .rest
@@ -1503,6 +1571,7 @@ impl Engine {
             )));
         }
         Ok(ColumnChangeResult {
+            table_uuid,
             schema_id: new_id,
             added_field_id: prepared.added.map(|(id, _)| id),
             base_schema_id: base,

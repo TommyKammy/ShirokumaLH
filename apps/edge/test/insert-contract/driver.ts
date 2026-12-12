@@ -7,6 +7,29 @@ export interface Probe {
   stop?: string;
 }
 export async function drive(account: AccountService, probe: Probe): Promise<string> {
+  const changes = new Map([
+    ["RID_COL_ADD","ADD COLUMN extra BIGINT"], ["RID_COL_DROP","DROP COLUMN val"],
+    ["RID_COL_RENAME","RENAME COLUMN val TO renamed"], ["RID_COL_NULL","ALTER COLUMN id DROP NOT NULL"],
+    ["RID_COL_TYPE","ALTER COLUMN amount SET DATA TYPE NUMBER(12,2)"],
+    ["RID_COL_BEFORE","ADD COLUMN extra BIGINT"], ["RID_COL_NOPROOF","ADD COLUMN extra BIGINT"],
+  ]);
+  const change=changes.get(probe.table);
+  if (change) {
+    const session=crypto.randomUUID();
+    account.openSession(session,"ADMIN");
+    await account.execute(session,"USE ROLE ACCOUNTADMIN");
+    await account.execute(session,"USE WAREHOUSE INSERT_CONTRACT");
+    const stopped=new Error("Column checkpoint");
+    try {
+      const result=await account.durableColumns(session,`ALTER TABLE INSERT_CONTRACT_DB.S.${probe.table} ${change}`,
+        probe.operation, stage=>{if(stage===probe.stop) throw stopped;});
+      return "operation" in result ? result.operation ?? "" : "";
+    } catch(e) {
+      if(e===stopped) return "STOPPED";
+      if(e instanceof Error && "code" in e && e.code==="OPERATION_OUTCOME_UNKNOWN") return "UNKNOWN";
+      throw e;
+    }
+  }
   const swap = /^CTAS_SWAP_(CREATED|DATA|SELF|CHANGED|VERSION|OWNER|POLICY|REPLY)$/.test(probe.table);
   const conditional = /^CTAS_IF_(CREATED|DATA|RACE|REPLY)$/.test(probe.table);
   if (conditional || swap || ["CTAS_MISSING", "CTAS_CREATED", "CTAS_DATA", "CTAS_REPLY", "CTAS_ZERO", "CTAS_REVOKED"].includes(probe.table)) {

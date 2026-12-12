@@ -185,6 +185,26 @@ impl Catalog {
         }
     }
 
+    /// Revalidate the original principal and object version before dispatch.
+    pub fn validate_column_send(&self, op: OperationId) -> Result<()> {
+        let pending = self
+            .pending_columns
+            .get(&op)
+            .ok_or_else(|| Error::internal("Missing column intent"))?;
+        if !self
+            .objects
+            .get(&pending.table)
+            .is_some_and(|t| t.is_active() && t.version == pending.version)
+        {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "Column target changed",
+            ));
+        }
+        let rs = self.role_set(&pending.principal)?;
+        self.check_privilege_with(&rs, pending.table, Privilege::Ownership)
+    }
+
     /// Icebergにコミットした後で公開する。認可とテーブルの版を確かめ直し、変わっていれば公開しない
     /// （エラーを返し、意図は残す。呼び出し側は [`Catalog::abandon_column_change`] で捨てる）。
     /// `added_field` は追加した列にIcebergが付けたfield ID。

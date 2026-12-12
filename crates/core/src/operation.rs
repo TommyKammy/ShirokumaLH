@@ -778,6 +778,22 @@ impl Ledger {
         Ok(())
     }
 
+    /// Bind the catalog identity discovered by read-only column preparation.
+    pub fn pin_schema_change(&mut self, id: OperationId, uuid: &str, base: i32) -> Result<()> {
+        self.check_writable(uuid)?;
+        let op = self.op_mut(id)?;
+        if op.kind != OperationKind::SchemaChange
+            || op.state != OperationState::Running
+            || !op.children.is_empty()
+            || op.target_table.is_some()
+        {
+            return Err(invalid_state("Cannot change the pinned schema"));
+        }
+        op.target_table = Some(uuid.into());
+        op.expected_version = i64::from(base);
+        Ok(())
+    }
+
     /// 子要求を「未送信」で記録する（送る前に、不変の要求本文と一緒に永続化する）。
     pub fn add_child(
         &mut self,
