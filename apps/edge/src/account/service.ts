@@ -220,7 +220,7 @@ export type ExecuteResult =
    */
   | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
   | { kind: "truncate"; operation: string; status: string; missing: boolean; version: number; queryTag: string; queryId: string }
-  | ({ kind: "insert" } | { kind: "delete" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
+  | ({ kind: "insert" } | { kind: "delete" } | { kind: "update" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null };
 
 const SYNC_LIMIT_MAX = 1000;
@@ -491,7 +491,7 @@ export class AccountService {
     }
     if (operationId === undefined) return this.executeStatement(session, sql, allowed);
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed);
-    if (classification.insert_values || classification.insert_select || classification.simple_delete || classification.truncate) {
+    if (classification.insert_values || classification.insert_select || classification.simple_delete || classification.simple_update || classification.truncate) {
       const queryId = crypto.randomUUID();
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId);
@@ -501,7 +501,7 @@ export class AccountService {
         missing: result.missing, version: this.version(), queryId, queryTag };
       if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The write committed but its affected row count is unavailable.");
-      return { kind: classification.simple_delete ? "delete" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
+      return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag };
     }
     return this.withOperation(operationId, () => this.executeStatement(session, sql, allowed, operationId));
   }

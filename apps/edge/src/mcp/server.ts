@@ -112,7 +112,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
       title: "Run SQL",
       description:
         "Run one SQL statement. Statements that need more than the token scope allows (read/write/admin/egress) are rejected. " +
-        "For column-defined CREATE TABLE and CREATE TABLE LIKE (both including OR REPLACE), CREATE TABLE ... AS SELECT (also with OR REPLACE or IF NOT EXISTS), TRUNCATE TABLE, single-table DELETE FROM ... [WHERE ...] without USING, INSERT INTO ... VALUES, INSERT INTO ... SELECT and control-plane writes (GRANT, CREATE USER, DROP, ...), pass a UUIDv7 operation_id you keep: calling again with the same " +
+        "For column-defined CREATE TABLE and CREATE TABLE LIKE (both including OR REPLACE), CREATE TABLE ... AS SELECT (also with OR REPLACE or IF NOT EXISTS), TRUNCATE TABLE, single-table DELETE FROM ... [WHERE ...] without USING, single-table UPDATE ... SET ... [WHERE ...] without FROM, INSERT INTO ... VALUES, INSERT INTO ... SELECT and control-plane writes (GRANT, CREATE USER, DROP, ...), pass a UUIDv7 operation_id you keep: calling again with the same " +
         "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state.",
       inputSchema: z.object({
         sql: z.string().min(1).max(100_000),

@@ -25,6 +25,10 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
   for (const { point, operation, table } of cases) {
     const path = db + "." + table;
     const run = stop => probe({ table, operation, stop });
+    const value = point === "nulls" ? "NULL" : point === "cast" ? "'bad'" : "id + 100";
+    const predicate = point === "all" ? "" : point === "zero" ? " WHERE k < 0"
+      : point === "filter" ? ` WHERE k IN (SELECT k FROM ${db}.UPD_FILTER)` : " WHERE k < 30";
+    const query = `UPDATE ${path} SET id = ${value}${predicate}`;
     let execute = sql;
     if (phase !== "stop" && ["admin", "revoked"].includes(point)) {
       const {token} = await post("/v1/sessions", {user:"SELECT_WRITER"});
@@ -42,11 +46,12 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
         for (const p of ["SELECT","UPDATE"]) await sql(`GRANT ${p} ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
       }
       if (point === "reply") {
-        assert.equal(await run(), "COMMITTED:30");
+        assert.deepEqual(await sql(query, operation), [[30]]);
         assert.equal((await rows())[0][0], 1100);
-        assert.equal(await run(), "COMMITTED:30");
+        assert.deepEqual(await sql(query, operation), [[30]]);
         assert.equal((await rows())[0][0], 1100);
-        assert.equal(await probe({ table, operation: operationId(), stop:"later" }), "COMMITTED:30");
+        assert.deepEqual(await sql(query.replace("id + 100", "id + 50"), operationId()), [[30]]);
+        assert.equal((await rows())[0][0], 1150);
       } else if (point === "admin") {
         assert.equal(await run("lost-proof"), "UNKNOWN");
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7,7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
@@ -60,7 +65,7 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
       continue;
     }
     if (point === "revoked") {
-      assert.equal(await run("denied"), "DENIED");
+      await assert.rejects(execute(query, operation), /INSUFFICIENT_PRIVILEGES/);
       assert.deepEqual(await rows(), keys.map(i=>[1000+i,i]));
       await sql(`GRANT UPDATE ON TABLE ${path} TO ROLE SELECT_AUTHOR`);
     }
@@ -71,13 +76,14 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
       if (point === "admin") {
         assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], "UNKNOWN");
         await assert.rejects(execute(command), /INSUFFICIENT_PRIVILEGES/);
+        await assert.rejects(execute(query, operation), /INSUFFICIENT_PRIVILEGES/);
         assert.equal(await run("no-evidence"), "UNKNOWN");
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7,7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
         assert.deepEqual(await usage(), before);
       }
-      const [first, retry] = await Promise.all([sql(command), point === "sent" ? run() : undefined]);
+      const [first, retry] = await Promise.all([sql(command), point === "sent" ? execute(query, operation) : undefined]);
       assert.deepEqual(first.rows, [[operation, state]]);
-      if (point === "sent") assert.equal(retry, "COMMITTED:30");
+      if (point === "sent") assert.deepEqual(retry, [[30]]);
       const after = await usage();
       assert.deepEqual((await sql(command)).rows, first.rows);
       assert.deepEqual(await usage(), after);
@@ -97,7 +103,15 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
     const failed = ["claimed","version","policy","violation","nulls","cast"].includes(point);
     const count = failed || point === "zero" ? 0 : point === "all" ? 100 : 30;
     const result = failed ? "FAILED" : `COMMITTED:${count}`;
-    assert.deepEqual(await Promise.all([run(), run()]), [result, result], point);
+    const retries = [execute(query, operation), execute(query, operation.toUpperCase())];
+    if (failed) {
+      const errors = await Promise.allSettled(retries);
+      assert.ok(errors.every(e => e.status === "rejected"), point);
+      assert.equal(errors[0].reason.message, errors[1].reason.message);
+    } else {
+      assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
+      if (point === "reply") await assert.rejects(execute(query + " AND id = 7", operation), /OPERATION_ID_CONFLICT/);
+    }
     if (point === "policy") await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.UPD_VISIBLE`);
     if (point === "violation") await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.UPD_BOUND`);
     const later = ["reply","version"].includes(point);

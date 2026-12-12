@@ -147,8 +147,6 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     )
     .then((result) => result.state === "COMMITTED" ? `COMMITTED:${"status" in result ? result.status : result.rows}` : result.state)
     .catch((error: unknown) => {
-      if (probe.table === "RID_UPD_REVOKED" && probe.stop === "denied"
-        && error instanceof Error && "code" in error && error.code === "INSUFFICIENT_PRIVILEGES") return "DENIED";
       if (probe.stop && error instanceof Error && error.message === `stopped after ${probe.stop}`) return "STOPPED";
       throw error;
     });
