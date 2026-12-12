@@ -30,7 +30,7 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
-  const select = probe.table === "RID_SELECT_FROZEN" || probe.table === "RID_SELECT_SELF";
+  const select = /^RID_SELECT_(FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],
@@ -79,11 +79,16 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     }
     throw new Error("missing CREATE send");
   }
+  const from = probe.table.endsWith("_SELF") ? probe.table
+    : probe.table.endsWith("_POLICY") ? "SELECT_POLICY"
+    : probe.table.endsWith("_VIEW") ? "SELECT_VIEW" : "SELECT_SRC";
+  const expression = probe.table.endsWith("_INVALID") ? "id, id" : probe.table.endsWith("_NULLS") ? "NULL"
+    : probe.table.endsWith("_CAST") ? "CAST(id AS VARCHAR)" : "*";
   const values = probe.table.startsWith("RID_") ? "(42), (42)" : "(42)";
   return account
     .durableWrite(
       session,
-      select ? `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) SELECT * FROM INSERT_CONTRACT_DB.S.${probe.table === "RID_SELECT_SELF" ? probe.table : "SELECT_SRC"}` :
+      select ? `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) SELECT ${expression} FROM INSERT_CONTRACT_DB.S.${from}${probe.table.endsWith("_EMPTY") ? " WHERE id < 0" : ""}` :
       truncate ? `TRUNCATE TABLE INSERT_CONTRACT_DB.S.${probe.table}` : `INSERT INTO INSERT_CONTRACT_DB.S.${probe.table} (id) VALUES ${values}${probe.table.endsWith("_EMPTY") ? " LIMIT 0" : ""}`,
       probe.operation,
       (point) => {

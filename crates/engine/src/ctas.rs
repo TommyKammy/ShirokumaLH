@@ -247,6 +247,28 @@ impl Engine {
 }
 
 impl CtasPlan {
+    /// Accept only the authorized scope with a physical version added to every dependency.
+    pub fn matches_insert_scope(&self, expected: &StatementScope) -> bool {
+        fn clear_table(b: &mut Binding) -> bool {
+            b.frozen.take().is_some()
+                && b.policies
+                    .as_mut()
+                    .is_none_or(|p| p.mapping.iter_mut().all(clear_table))
+        }
+        fn clear_view(v: &mut ViewBinding) -> bool {
+            v.bindings
+                .iter_mut()
+                .chain(&mut v.row_access_mapping)
+                .all(clear_table)
+                && v.views.iter_mut().all(clear_view)
+        }
+        let mut scope = self.scope.clone();
+        scope.bindings.iter_mut().all(clear_table)
+            && scope.views.iter_mut().all(clear_view)
+            && serde_json::to_value(scope)
+                .is_ok_and(|s| serde_json::to_value(expected).is_ok_and(|e| s == e))
+    }
+
     /// Revalidate tables whose data participated in row/masking policy decisions
     /// before making materialized rows visible. Ordinary inputs stay snapshot-isolated.
     pub async fn mapping_access_current(&self, engine: &Engine) -> Result<bool> {

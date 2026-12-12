@@ -782,6 +782,16 @@ export class AccountService {
           if (saved.state === "COMMITTED") return writeOutcome(saved);
           checkpoint?.("child");
         }
+        // Once claimed, reconcile only. Before the first send recheck policy data,
+        // including when a restarted edge resumes an already prepared child.
+        const check = work.kind === "prepare_insert"
+          ? work.pin.input && { warehouse: work.warehouse, plan: work.pin.input.plan }
+          : work.mapping_check;
+        if (check && JSON.parse(await engine(check.warehouse, { stage: "check_ctas_mappings", plan: check.plan })) !== true) {
+          const failed = apply({ stage: "fail", reason: "INSERT policy mapping changed." });
+          if (failed.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT failure.");
+          return writeOutcome(failed);
+        }
         const dispatch = apply({ stage: "claim" });
         if (dispatch.kind === "insert_result") return writeOutcome(dispatch);
         if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");

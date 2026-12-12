@@ -219,11 +219,18 @@ impl Account {
 
     fn write_state(&self, id: OperationId, changed: bool) -> Result<Applied> {
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
-        Ok(Applied {
-            changed,
-            reply: json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"statement":op.statement,
-                "missing":op.target_table.is_none(),"children":op.children.len(),"result":op.result}),
-        })
+        let mut reply = json!({"kind":"insert_state","epoch":op.epoch,"state":op.state.name(),"statement":op.statement,
+                "missing":op.target_table.is_none(),"children":op.children.len(),"result":op.result});
+        // Recheck policy inputs only for a prepared child that has never been sent.
+        if !op.children.is_empty()
+            && !op.state.is_decided()
+            && !self.data_intents.contains_key(&id)
+            && let Some(saved) = self.inserts.get(&id)
+            && let Some(input) = saved.pin.as_ref().and_then(|p| p.input.as_ref())
+        {
+            reply["mapping_check"] = json!({"warehouse":saved.warehouse,"plan":input.plan});
+        }
+        Ok(Applied { changed, reply })
     }
 
     pub(super) fn lease_insert(

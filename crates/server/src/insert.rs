@@ -10,6 +10,13 @@ pub(super) struct Pin {
     snapshot_id: Option<String>,
     schema_id: i32,
     prefixes: Vec<String>,
+    input: Option<Box<InsertInput>>,
+}
+
+#[derive(Deserialize)]
+struct InsertInput {
+    request: String,
+    plan: String,
 }
 
 #[derive(Deserialize)]
@@ -187,7 +194,9 @@ pub(super) async fn run(
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
-            if !(analysis.is_insert_values() || analysis.is_truncate())
+            let select = analysis.is_insert_select();
+            if !(analysis.is_insert_values() || analysis.is_truncate() || select)
+                || select != pin.input.is_some()
                 || req.child_id != 0
                 || req
                     .operation_id
@@ -195,7 +204,8 @@ pub(super) async fn run(
                     .map(parse_operation)
                     .transpose()?
                     != Some(evidence.operation)
-                || req.bindings.len() != 1
+                || req.bindings.is_empty()
+                || (!select && req.bindings.len() != 1)
                 || req.bindings[0].table != pin.table
                 || req.bindings[0].namespace != pin.namespace
             {
@@ -205,6 +215,19 @@ pub(super) async fn run(
                 bindings: req.bindings,
                 security: req.security,
                 views: req.views,
+            };
+            let scope = if let Some(input) = pin.input {
+                let plan: shirokuma_engine::engine::CtasPlan =
+                    serde_json::from_str(&input.plan).map_err(|_| invalid())?;
+                if input.request != request
+                    || plan.sql != req.sql
+                    || !plan.matches_insert_scope(&scope)
+                {
+                    return Err(invalid());
+                }
+                plan.scope
+            } else {
+                scope
             };
             let version = PinnedVersion {
                 table_uuid: pin.table_uuid,

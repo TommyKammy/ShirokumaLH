@@ -24,7 +24,7 @@ export interface InsertPin {
   prefixes: string[];
 }
 
-export type InsertState = { kind: "insert_state"; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
+export type InsertState = { kind: "insert_state"; mapping_check?: { warehouse: string; plan: string }; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
 export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: InsertPin };
 export type InsertTarget = { kind: "inspect_insert"; request?: string; warehouse: string; namespace: string; table: string };
 
