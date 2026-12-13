@@ -101,7 +101,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: ネイティブ版の依存（docker compose）
         run: deploy/native/up.sh
-      - name: 両ターゲットの契約テスト
+      - name: ワークベンチの試験用ブラウザ
+        run: pnpm --filter @shirokumalh/web exec playwright install --with-deps chromium --only-shell
+      - name: 両ターゲットの契約テストとワークベンチの操作
+        env:
+          SHIROKUMA_BROWSER_TEST: "1"
         run: scripts/contracts.sh
 
   container:

@@ -17,6 +17,7 @@
 // | `SETUP_TOKEN` | なし | セットアップ用の資格情報（一度だけ使える。値を変えると管理者の復旧に使える） |
 // | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
 // | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
+import { readFile } from "node:fs/promises";
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
 import { type FirstAdminMode, firstAdminFromEnv, limitsFromEnv } from "../account/service";
@@ -68,6 +69,22 @@ const edge = createNodeEdge({
   adminUser: env.ADMIN_USER ?? "ADMIN",
   limits,
   ...(unit === undefined ? {} : { gate: { autoSuspendUnitMs: unit } }),
+});
+
+// 本体の GET と API を同じオリジンで扱う。ビルドした公開資産以外にはアクセスさせない。
+edge.app.on("GET", ["/", "/:file"], async (c) => {
+  const name = c.req.path === "/" ? "index.html" : c.req.path.slice(1);
+  if (!/^(index\.html|workbench\.(js|css)|chunk-[A-Z0-9]{8}\.js)$/.test(name)) return c.notFound();
+  try {
+    const data = await readFile(new URL("../../web/dist/" + name, import.meta.url));
+    const type = name.endsWith(".html") ? "text/html" : name.endsWith(".css") ? "text/css" : "text/javascript";
+    return new Response(new Uint8Array(data), { headers: {
+      "content-type": type + "; charset=utf-8", "cache-control": "no-cache", "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff", "content-security-policy": "frame-ancestors 'none'",
+    } });
+  } catch {
+    return c.notFound();
+  }
 });
 
 const server = serve({ fetch: edge.app.fetch, hostname: host, port }, (info) => {

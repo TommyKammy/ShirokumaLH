@@ -4,10 +4,26 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build": "node build.mjs",
+    "e2e": "node test/browser.mjs"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@types/node": "^22.20.8",
+    "@types/papaparse": "^5.5.2",
+    "esbuild": "0.28.2",
+    "playwright": "1.59.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "apache-arrow": "21.2.0",
+    "codemirror": "^6.0.2",
+    "hyparquet": "^1.35.1",
+    "papaparse": "^5.7.1"
   }
 }
