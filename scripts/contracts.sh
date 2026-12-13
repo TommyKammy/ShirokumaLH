@@ -128,7 +128,8 @@ wait_for "http://localhost:$workers_port/healthz" "Workers edge"
 
 # 通常の契約試験の利用者や表、過去の操作がブラウザ試験と混ざらないよう保存先を分ける。
 if [[ "${SHIROKUMA_BROWSER_TEST:-0}" == 1 ]]; then
-  echo "== workbench on both edges"
+  echo "== workbench and CLI on both edges"
+  pnpm --filter @shirokumalh/cli build
   contract_work="$work"
   work="$work/browser"
   mkdir -p "$work"

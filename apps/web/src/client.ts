@@ -73,7 +73,7 @@ const operation = /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{1
 const pagePath =
   /^\/v1\/query-results\/[\da-f]{32}\/([\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12})\/pages\/(0|[1-9]\d{0,9})$/;
 
-function uuid7(): string {
+export function uuid7(): string {
   const ms = Date.now().toString(16).padStart(12, "0");
   const uuid = crypto.randomUUID();
   return ms.slice(0, 8) + "-" + ms.slice(8) + "-7" + uuid.slice(15);
@@ -127,7 +127,7 @@ function timestampText(type: Timestamp) {
 }
 
 // まだ台帳に届いていない要求も、別の名前解決先・実行ロールで再開させない。
-function executionContext(s: Session, upload = false): string {
+export function executionContext(s: Session, upload = false): string {
   const secondary = Array.isArray(s.secondary_roles) ? [...s.secondary_roles].sort() : s.secondary_roles;
   // TO_BINARY の入力だけでなく TO_CHAR の出力も書き込み値になり得る。旧版の応答では送信しない。
   const required = [
@@ -153,7 +153,7 @@ function invalidPage(): never {
   throw new ApiError("INVALID_PAGE", "結果ページの参照先を確認できません。");
 }
 
-async function decode(response: Response, path?: string): Promise<Result> {
+export async function decode(response: Response, path?: string): Promise<Result> {
   const queryId = response.headers.get("x-shirokuma-query-id");
   const route = response.headers.get("x-shirokuma-route");
   const objectId = response.headers.get("x-shirokuma-object-id");
