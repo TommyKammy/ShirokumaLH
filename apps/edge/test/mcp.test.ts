@@ -157,7 +157,7 @@ describe("認証とMCP（計画08）", () => {
     expect(tokens.token_type.toLowerCase()).toBe("bearer");
     const mcp = await mcpClient(fetchOf(h), tokens);
     const tools = await mcp.listTools();
-    expect(tools.tools.map((t) => t.name).sort()).toEqual(["run_sql", "whoami"]);
+    expect(tools.tools.map((t) => t.name).sort()).toEqual(["describe_object", "explain", "list_objects", "query_history", "run_sql", "whoami"]);
     const me = toolJson(await mcp.callTool({ name: "whoami", arguments: {} }));
     expect(me.isError).toBe(false);
     expect(me.body).toMatchObject({ user: "BOB", role: "ANALYST", capabilities: ["read"] });
@@ -299,6 +299,59 @@ describe("スコープと文の能力（計画08、仕様書 §9）", () => {
     return { ...ctx, mcp: await mcpClient(fetchOf(h), tokens) };
   }
 
+  it("オブジェクト名を要素ごとに扱い、参照権限の取り消しを反映する", async () => {
+    const h = new Harness();
+    const { admin, mcp } = await readOnly(h);
+    const call = async (name: string, args: Record<string, unknown>) =>
+      toolJson(await mcp.callTool({ name, arguments: args }));
+    const name = 'x.雪"; SHOW USERS; --';
+    const target = 'SALES.RAW."x.雪""; SHOW USERS; --"';
+    await h.ok(admin, "CREATE TABLE " + target + " (n BIGINT)");
+    await h.ok(admin, "GRANT SELECT ON TABLE " + target + " TO ROLE analyst");
+    const args = { kind: "table", name: ["SALES", "RAW", name] };
+    const list = { kind: "table", database: "SALES", schema: "RAW" };
+    expect((await call("list_objects", list)).body.rows).toContainEqual(expect.arrayContaining([name]));
+    const result = await call("describe_object", args);
+    expect(result.isError, JSON.stringify(result.body)).toBe(false);
+    expect(result.body.rows).toContainEqual(expect.arrayContaining(["N", "BIGINT"]));
+    await h.ok(admin, "REVOKE SELECT ON TABLE " + target + " FROM ROLE analyst");
+    expect((await call("describe_object", args)).isError).toBe(true);
+    expect((await call("list_objects", list)).body.rows).not.toContainEqual(expect.arrayContaining([name]));
+    expect(h.engine("WH").received).toHaveLength(0);
+  });
+
+  it("EXPLAIN は内側の文の能力も検査し、複数文を受け付けない", async () => {
+    const h = new Harness();
+    const { mcp } = await readOnly(h);
+    await mcp.callTool({ name: "run_sql", arguments: { sql: "USE WAREHOUSE wh" } });
+    for (const sql of ["SELECT seq.NEXTVAL", "SELECT 1; SELECT 2"]) {
+      const denied = toolJson(await mcp.callTool({ name: "explain", arguments: { sql } }));
+      expect(denied.isError).toBe(true);
+      if (sql.includes("NEXTVAL")) expect(denied.body.code).toBe("INSUFFICIENT_PRIVILEGES");
+    }
+    expect(h.engine("WH").received).toHaveLength(0);
+  });
+
+  it("引数の範囲や組み合わせが不正なときは SQL を実行しない", async () => {
+    const h = new Harness();
+    const { mcp } = await readOnly(h);
+    const cases: [string, Record<string, unknown>][] = [
+      ["describe_object", { kind: "table", name: [] }],
+      ["describe_object", { kind: "user", name: ["A", "B"] }],
+      ["list_objects", { kind: "role", database: "SALES" }],
+      ["list_objects", { kind: "table", sql: "SHOW USERS" }],
+      ["query_history", { limit: 1001 }],
+      ["query_history", { limit: 1.2 }],
+      ["query_history", { limit: "1" }],
+      ["explain", { sql: "SELECT 1", format: "analyze" }],
+    ];
+    for (const [name, args] of cases) {
+      const result = await mcp.callTool({ name, arguments: args });
+      expect(result.isError, JSON.stringify(args)).toBe(true);
+    }
+    expect(h.engine("WH").received).toHaveLength(0);
+  });
+
   it("読取だけのスコープで、読む文は通り、DDL・書込・NEXTVALは拒否する", async () => {
     const h = new Harness();
     const { admin, mcp } = await readOnly(h);
@@ -358,7 +411,7 @@ describe("最初の管理者とログイン（仕様書 §4.1）", () => {
     expect(((await g.json()) as { registration?: string }).registration).toMatch(/^[0-9a-f]{32}$/);
   });
 
-  it("MCPでも、知らない人の whoami は登録待ちを返し、run_sql は実行しない", async () => {
+  it("MCPでも、知らない人の whoami は登録待ちを返し、SQL ツールは実行しない", async () => {
     const h = new Harness();
     await standardSetup(h);
     await h.auth.api.signUpEmail({ body: { email: "eve@example.com", password: "eve password 1234", name: "Eve" } });
@@ -367,8 +420,17 @@ describe("最初の管理者とログイン（仕様書 §4.1）", () => {
     const mcp = await mcpClient(fetchOf(h), await client.login(cookie, "openid sql:read"));
     const me = toolJson(await mcp.callTool({ name: "whoami", arguments: {} }));
     expect(me.body.registration).toMatch(/^[0-9a-f]{32}$/);
-    const r = toolJson(await mcp.callTool({ name: "run_sql", arguments: { sql: "SHOW DATABASES" } }));
-    expect(r.isError).toBe(true);
+    for (const [name, args] of [
+      ["run_sql", { sql: "SHOW DATABASES" }],
+      ["list_objects", { kind: "database" }],
+      ["describe_object", { kind: "database", name: ["SALES"] }],
+      ["explain", { sql: "SELECT 1" }],
+      ["query_history", {}],
+    ] as const) {
+      const result = toolJson(await mcp.callTool({ name, arguments: args }));
+      expect(result.isError).toBe(true);
+      expect(result.body.code).toBe("OBJECT_NOT_FOUND");
+    }
   });
 });
 

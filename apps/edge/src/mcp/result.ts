@@ -1,10 +1,11 @@
 // 文の結果（HTTPの応答）を、MCPのツールの結果にするためのJSONにする。
-// エンジンの結果はArrow IPCのストリーム、制御プレーンの結果とエラーはJSON。行数は上限で切る（ADR-0001 §5「MCP」）。
+// エンジンの結果はArrow IPCのストリーム、制御プレーンの結果とエラーはJSON。行数と列数は上限で切る（ADR-0001 §5「MCP」）。
 import { type DataType, Type, tableFromIPC } from "apache-arrow";
 import { ARROW_STREAM } from "../wire";
 
-/** MCPのツールが返す行数の上限。 */
+/** MCPのツールが返す行数と列数の上限。 */
 export const MCP_MAX_ROWS = 1000;
+export const MCP_MAX_COLUMNS = 64;
 
 /**
  * Arrowのdecimal（32ビットの語を下位から並べた2の補数）を、scaleを当てた正確な10進の文字列にする。
@@ -43,6 +44,7 @@ function plain(v: unknown): unknown {
 }
 
 export interface SqlResult {
+  query_id?: string;
   route?: string;
   columns?: { name: string; type?: string }[];
   rows?: unknown[][];
@@ -53,10 +55,12 @@ export interface SqlResult {
 }
 
 export async function decodeResult(res: Response): Promise<SqlResult> {
+  const queryId = res.headers.get("x-shirokuma-query-id");
+  const metadata = queryId ? { query_id: queryId } : {};
   const type = res.headers.get("content-type") ?? "";
   if (res.ok && type.startsWith(ARROW_STREAM)) {
     const table = tableFromIPC(new Uint8Array(await res.arrayBuffer()));
-    const fields = table.schema.fields;
+    const fields = table.schema.fields.slice(0, MCP_MAX_COLUMNS);
     const columns = fields.map((f) => ({ name: f.name, type: String(f.type) }));
     // 列は位置で読む（同じ名前の列が2つあっても取り違えない）。
     const vectors = fields.map((_, j) => table.getChildAt(j));
@@ -65,13 +69,26 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
     for (let i = 0; i < n; i++) {
       rows.push(fields.map((f, j) => cell(vectors[j]?.get(i), f.type)));
     }
-    return { route: "warehouse", columns, rows, truncated: table.numRows > MCP_MAX_ROWS };
+    return { ...metadata, route: "warehouse", columns, rows,
+      truncated: table.numRows > MCP_MAX_ROWS || table.numCols > MCP_MAX_COLUMNS };
   }
-  const body = (await res.json().catch(() => ({ code: "INTERNAL_ERROR", message: `HTTP ${res.status}` }))) as SqlResult & {
-    rows?: unknown[][];
-  };
-  if (Array.isArray(body.rows) && body.rows.length > MCP_MAX_ROWS) {
-    return { ...body, rows: body.rows.slice(0, MCP_MAX_ROWS), truncated: true };
+  const body = (await res.json().catch(() => ({ code: "INTERNAL_ERROR", message: `HTTP ${res.status}` }))) as SqlResult;
+  if (body.columns && body.columns.length > MCP_MAX_COLUMNS) {
+    body.columns = body.columns.slice(0, MCP_MAX_COLUMNS);
+    body.truncated = true;
   }
-  return body;
+  if (body.rows) {
+    if (body.rows.length > MCP_MAX_ROWS) {
+      body.rows = body.rows.slice(0, MCP_MAX_ROWS);
+      body.truncated = true;
+    }
+    const width = body.columns?.length ?? MCP_MAX_COLUMNS;
+    for (const row of body.rows) {
+      if (row.length > width) {
+        row.length = width;
+        body.truncated = true;
+      }
+    }
+  }
+  return { ...body, ...metadata };
 }

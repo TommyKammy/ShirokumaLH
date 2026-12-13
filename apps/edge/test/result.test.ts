@@ -35,3 +35,34 @@ describe("run_sql の結果", () => {
     expect(decimalString(new Uint32Array([5, 0, 0, 0]), 3)).toBe("0.005");
   });
 });
+
+describe("MCP の応答上限", () => {
+  it.each([[1000, 64, false], [1001, 1, true], [1, 65, true], [1001, 65, true], [0, 65, true]] as const)(
+    "制御プレーンの %i 行 %i 列で行・列定義・値を一緒に制限する",
+    async (height, width, truncated) => {
+      const columns = Array.from({ length: width }, (_, i) => ({ name: "N" + i }));
+      const rows = Array.from({ length: height }, (_, i) => columns.map((_, j) => i * width + j));
+      const r = await decodeResult(Response.json({ columns, rows, warehouse_id: "wh", operation: "op" },
+        { headers: { "x-shirokuma-query-id": "qid" } }));
+      expect(r).toMatchObject({ warehouse_id: "wh", operation: "op", query_id: "qid" });
+      expect(r.truncated ?? false).toBe(truncated);
+      expect(r.columns).toEqual(columns.slice(0, 64));
+      expect(r.rows).toEqual(rows.slice(0, 1000).map(row => row.slice(0, 64)));
+    },
+  );
+
+  it("列定義がなくても JSON の行と値に上限を適用する", async () => {
+    const r = await decodeResult(Response.json({ rows: Array(1001).fill(Array(65).fill(1)) }));
+    expect(r.truncated).toBe(true);
+    expect(r.rows).toHaveLength(1000);
+    expect(r.rows?.[0]).toHaveLength(64);
+  });
+
+  it("Arrow で列が上限を超えた場合、行がなくても列名を制限する", async () => {
+    const fields = Array.from({ length: 65 }, (_, i) => new Field("N" + i, new Int32(), true));
+    const result = await decodeResult(ipc(new Table(new Schema(fields))));
+    expect(result.truncated).toBe(true);
+    expect(result.columns?.map(c => c.name)).toEqual(fields.slice(0, 64).map(f => f.name));
+    expect(result.rows).toEqual([]);
+  });
+});

@@ -1,4 +1,4 @@
-// MCPサーバー（段階0の計画08）。公式MCP TypeScript SDK v2（`@modelcontextprotocol/server`）で、
+// MCPサーバー（段階0の計画08、1A-09）。公式MCP TypeScript SDK v2（`@modelcontextprotocol/server`）で、
 // MCP 2026-07-28 の要求だけを受ける（`legacy: "reject"`）。入口は `@better-auth/mcp` の `requireMcpAuth` で守る
 // （署名・発行者・audience・期限・DPoPの証明と使い回しを確かめる）。
 //
@@ -9,6 +9,7 @@
 // ツール:
 // - `whoami`: 本人確認（利用者・主ロール・ウェアハウス・トークンのスコープ）。
 // - `run_sql`: SQL文を1つ実行する。トークンのスコープが許す能力を超える文は拒否する（仕様書 §9）。
+// - describe_object、list_objects、explain、query_history も同じ SQL 実行経路を通す。
 //
 // セッション: MCPのクライアント（`client_id`）と利用者（`sub`）の組ごとに、Account DOのセッションを1つ開いて使い続ける
 // （`USE ROLE` などは次の呼び出しにも残る）。
@@ -21,7 +22,8 @@ import { capabilitiesOf, scopeList } from "../auth/scopes";
 import type { Capability } from "../core/types";
 import { CoreFailure } from "../core/wasm";
 import { type StatementDeps, fromAccount, runStatement } from "../statement";
-import { decodeResult } from "./result";
+import { decodeResult, MCP_MAX_COLUMNS, MCP_MAX_ROWS } from "./result";
+import { describeInput, describeSql, explainInput, explainSql, historyInput, historySql, listInput, listSql } from "./tools";
 
 export interface McpDeps extends StatementDeps {
   auth: Auth;
@@ -117,6 +119,51 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
     },
   );
 
+  async function execute({ sql, warehouse_id, operation_id }: {
+    sql: string; warehouse_id?: string | undefined; operation_id?: string | undefined;
+  }) {
+    try {
+      const caller = callerOf(authInfo);
+      const { key, login } = await openFor(d, caller);
+      if (login.kind !== "session") {
+        return text({ code: "OBJECT_NOT_FOUND", message: "User does not exist (registration may be pending)." }, true);
+      }
+      const res = await runStatement(d, key, sql, {
+        route: "MCP",
+        session: login.session,
+        allowed: caller.allowed,
+        ...(warehouse_id === undefined ? {} : { warehouseId: warehouse_id }),
+        ...(operation_id === undefined ? {} : { operationId: operation_id }),
+      });
+      const result = await decodeResult(res);
+      return text(result, !res.ok);
+    } catch (e) {
+      return failure(e);
+    }
+  }
+
+  const limits = ` Results are limited to ${MCP_MAX_ROWS} rows and ${MCP_MAX_COLUMNS} columns. Check truncated for omissions.`;
+  server.registerTool("describe_object", {
+    title: "Describe object",
+    description: "Run DESCRIBE on one visible object. Supply exact name parts in catalog case." + limits,
+    inputSchema: describeInput,
+  }, args => execute({ sql: describeSql(args) }));
+  server.registerTool("list_objects", {
+    title: "List objects",
+    description: "Run SHOW for objects visible to the current role. Uses the current context unless scoped." + limits,
+    inputSchema: listInput,
+  }, args => execute({ sql: listSql(args) }));
+  server.registerTool("explain", {
+    title: "Explain query",
+    description: "Show the permitted plan for a query in text (default) or JSON. Requires a warehouse." + limits,
+    inputSchema: explainInput,
+  }, args => execute({ sql: explainSql(args) }));
+  server.registerTool("query_history", {
+    title: "Query history",
+    description: "Show recent queries visible to the current role over the last seven days. Requires a warehouse." + limits,
+    inputSchema: historyInput,
+  }, args => execute({ sql: historySql(args) }));
+
   server.registerTool(
     "run_sql",
     {
@@ -124,7 +171,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
       description:
         "Run one SQL statement. Statements that need more than the token scope allows (read/write/admin/egress) are rejected. " +
         "For ALTER TABLE column changes (ADD, DROP, RENAME, widening types, SET/DROP NOT NULL), column-defined CREATE TABLE and CREATE TABLE LIKE (both including OR REPLACE), CREATE TABLE ... AS SELECT (also with OR REPLACE or IF NOT EXISTS), TRUNCATE TABLE, single-table DELETE FROM ... [WHERE ...] without USING, single-table UPDATE ... SET ... [WHERE ...] without FROM, INSERT INTO ... VALUES, INSERT INTO ... SELECT and control-plane writes (GRANT, CREATE USER, DROP, ...), pass a UUIDv7 operation_id you keep: calling again with the same " +
-        "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state.",
+        "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state." + limits,
       inputSchema: z.object({
         sql: z.string().min(1).max(100_000),
         warehouse_id: z
@@ -135,26 +182,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         operation_id: z.string().uuid().optional(),
       }),
     },
-    async ({ sql, warehouse_id, operation_id }) => {
-      try {
-        const caller = callerOf(authInfo);
-        const { key, login } = await openFor(d, caller);
-        if (login.kind !== "session") {
-          return text({ code: "OBJECT_NOT_FOUND", message: "User does not exist (registration may be pending)." }, true);
-        }
-        const res = await runStatement(d, key, sql, {
-          route: "MCP",
-          session: login.session,
-          allowed: caller.allowed,
-          ...(warehouse_id === undefined ? {} : { warehouseId: warehouse_id }),
-          ...(operation_id === undefined ? {} : { operationId: operation_id }),
-        });
-        const result = await decodeResult(res);
-        return text(result, !res.ok);
-      } catch (e) {
-        return failure(e);
-      }
-    },
+    execute,
   );
 
   return server;

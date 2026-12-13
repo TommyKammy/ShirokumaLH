@@ -98,7 +98,7 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
   - **CTAS**: `POST /v1/sql` と MCP の `run_sql` で `CREATE [OR REPLACE] TABLE t AS SELECT ...` を受け付ける。トークンには管理・書込と参照クエリに必要な能力が要る。受付時の入力スナップショットと出力列を固定し、物理表の作成（子0）とデータのコミット（子1）を確認してから作成者の主ロールで公開する。結果が空でも子1の証跡を残す。現在の出力型は BIGINT、DOUBLE、NUMBER、VARCHAR、BINARY、BOOLEAN、DATE。
   - **条件付きCTAS**: `CREATE TABLE IF NOT EXISTS t AS SELECT ...` は同じ権限・スコープを確認する。主ロールから見える同名表があれば物理計画と実行を省略し、変更なしの成功を台帳に記録する。同じ操作IDでの再送は、表が削除されていても初回の結果を返す。見えない表や同名のビューには `OBJECT_ALREADY_EXISTS` を返す。物理作成後、公開時に別の見える表が先に作成されていた場合は、その表を保つ。SQLは既存表による成功を返し、公開しなかった物理表の操作は `ENDED_UNPUBLISHED` で決着する。
   - **置換CTAS**: 既存表には主ロール側の OWNERSHIP も必要。計画前に旧表のID・版とIcebergのUUID・スナップショットを固定する。公開まで旧表を読み取れる。予約中の旧表への新規DMLは `CATALOG_VERSION_CHANGED` で拒否する。旧表の変更、作成者の権限取消し、参照ポリシーの変更で公開できない場合は現在の表を保つ。同じ操作IDの再送と管理者の再照合は、保存した証跡から決着させる。
-  - **MCP**: 書き込みのツールの引数に、再利用できる操作IDを持たせる。再接続の後は、同じIDで呼び直すか、状態を照会するツールで確かめる。
+  - [**MCP**](../measurements/1a-09-mcp.md) では `run_sql` の `operation_id` に UUIDv7 を渡す。再接続後は同じ ID で呼び直すか、`run_sql` から `SHOW OPERATIONS ID = '<ID>'` を実行して状態を確かめる。
 - **元の結果を知るために、新しいSQLを送る必要はない**。操作の状態は、操作IDで照会する（`SHOW OPERATIONS`、§3.6.6）。
 - 操作IDは、実行主体（利用者）と要求の内容（文と、結果に影響するパラメータのハッシュ）に結び付ける。同じ操作IDで内容が違う要求は `OPERATION_ID_CONFLICT` で拒否する。
 - 同じ操作IDの再送は、同じ文の再実行ではなく、最初の実行の結果を返すか、続きを完了させる。同じ操作IDの同時の再送は、1つだけが処理を進め、ほかはその結果を待つ。
@@ -648,6 +648,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 **振り分け**: 「制御」は制御プレーンで処理し、ウェアハウスを起こさない。「WH」はウェアハウスで実行する。
 
 **必要な能力**: すべての文と関数に、必要な能力を「読取」「書込」「管理」「外部送信」の組み合わせで割り当てる。分類は文の先頭の語ではなく、パースした結果（呼び出す関数を含む）で決め、さらに**参照するビュー・SQL UDF・ポリシー本体を、固定した定義（§4.3の13）で展開した後の依存先まで合成する**。たとえばビューの定義の中の `NEXTVAL` やAIの関数も、そのビューを読む文の必要な能力に含める。たとえば `SELECT` でも、`NEXTVAL`（書込）、`SYSTEM$CANCEL_QUERY`（管理）、AIの関数（外部送信）を含めばその能力が要る。実行時は、ロールの権限とトークンのスコープ（MCP・CLI）の両方で判定する。分類のない文と関数は拒否する。分類は段階0の計画11で `crates/sql` に入れ、計画08のMCPのトークンから使う。直接の呼び出しと、ビュー・UDF越しの呼び出しに、同じスコープの判定が効くことを確かめる。
+
+[MCP の SQL ツール](../measurements/1a-09-mcp.md)は `run_sql` と同じ認可、監査、結果の制限を使う。`list_objects` は `SHOW`、`describe_object` は `DESCRIBE`、`explain` は `EXPLAIN USING TEXT` または `EXPLAIN USING JSON`、`query_history` は `INFORMATION_SCHEMA.QUERY_HISTORY` を参照する。応答は先頭1,000行・64列までとし、行または列を省略した場合は `truncated: true` を返す。
 
 **パーサ**: 「手書き」は `crates/sql` の手書きパーサで `contracts` のコマンド型に直接変換する（管理系の文）。「sqlparser」はsqlparser-rsの `SnowflakeDialect` に任せる（クエリ、DML、ビューの本体、ポリシーと関数の本体の式）。手書きの文に含まれる式やSELECT（`CREATE VIEW ... AS` の本体、ポリシーの本体、`CTAS` の `SELECT`）は、手書きパーサが切り出してsqlparserに渡す。手書きの文の文法は [手書きの文の文法](sql-grammar.md) に定める。**確認**欄は、計画11でパースの確認が済んだかを書く（未確認、可）。手書きの文は `crates/sql/tests/parse.rs`、sqlparserに任せる文は `crates/sql/tests/sqlparser_coverage.rs`（版は `=0.62.0`）で確かめた。
 
