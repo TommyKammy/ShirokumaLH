@@ -344,6 +344,46 @@ async function check(url, target) {
       [before, before],
     );
     console.log("OK", url, "relogin and explicit retry with original ID");
+    const confirmAdmin = async (name) => {
+      const old = await page.locator(".feedback").textContent();
+      await btn(name).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("実行する").click();
+      await page.waitForFunction((old) => {
+        const msg = document.querySelector(".feedback")?.textContent;
+        return msg && msg !== old;
+      }, old);
+      assert.equal(await page.locator(".feedback .danger").count(), 0);
+    };
+    await nav("ウェアハウス");
+    await page.getByText("＋ ウェアハウスを作成", { exact: true }).click();
+    await page.getByLabel("名前", { exact: true }).fill("EXTRA_" + suffix);
+    await confirmAdmin("ウェアハウスを作成");
+    assert.ok((await sql("SHOW WAREHOUSES")).some((row) => row.includes("EXTRA_" + suffix) && row.includes("SUSPENDED")));
+    console.log("OK", url, "created suspended WH");
+    await page.locator(".side").getByText("ユーザー", { exact: true }).click();
+    await btn("外部IDを直接入力").click();
+    await page.getByLabel("ログイン名", { exact: true }).fill("USER_" + suffix);
+    await page.getByLabel("発行者（iss）", { exact: true }).fill("https://example.invalid");
+    await page.getByLabel("識別子（sub）", { exact: true }).fill("subject-" + suffix);
+    await page.getByRole("combobox", { name: "既定のロール", exact: true }).selectOption(role);
+    await confirmAdmin("ユーザーを作成");
+    assert.ok((await sql("SHOW GRANTS OF ROLE " + role)).some((row) => row.includes("USER_" + suffix)));
+    console.log("OK", url, "created external user with role");
+    await nav("ポリシー");
+    await page.getByText("＋ マスキングポリシー", { exact: true }).click();
+    const form = page.locator("details[open] form").first();
+    await form.getByLabel("名前", { exact: true }).fill("MASK_" + suffix);
+    await form.getByRole("combobox", { name: "スキーマ", exact: true }).selectOption('"' + db + '"."S"');
+    await confirmAdmin("マスキングポリシーを作成");
+    await page.getByText("＋ 列に割り当てる", { exact: true }).click();
+    await page.getByRole("combobox", { name: "テーブル", exact: true }).selectOption('"' + db + '"."S"."' + table + '"');
+    await page.getByLabel(/対象列/).fill("TITLE");
+    await confirmAdmin("割り当てる");
+    assert.ok(JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
+    await confirmAdmin("解除");
+    assert.ok(!JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
+    console.log("OK", url, "created, attached, detached masking policy");
     await choose("セカンダリ", "NONE");
     await choose("ロール", "PUBLIC");
     assert.equal(await btn("監査ログ").count(), 0);
