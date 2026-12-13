@@ -22,18 +22,26 @@ def until(fd, needle):
     return seen
 
 
-def run(interrupt):
+def run(case):
     cmd = sys.argv[1:]
-    if interrupt:
+    if case != "multiline":
         cmd[1:1] = ["--import", Path(__file__).resolve().with_name("hold-response.mjs").as_uri()]
     master, slave = pty.openpty()
     child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     try:
         until(master, b"shirokumalh> ")
-        if interrupt:
+        if case == "eof":
+            os.write(master, b"SELECT 42;\r")
+            until(master, b"test: waiting for input")
+            # 応答を待つ間に貼り付けた2文を EOF 後も処理し、末尾の未完の文は捨てる。
+            os.write(master, b"SELECT 500+501;\rSELECT 500+502;\rUSE ROLE ACCOUNTADMIN\r\x04")
+            received = until(master, b"1002")
+            assert b"1001" in received
+            assert child.wait(timeout=5) == 0
+        elif case == "interrupt":
             os.write(master, b"SELECT 42; USE ROLE ACCOUNTADMIN;\r")
-            until(master, b"test: waiting for interrupt")
+            until(master, b"test: waiting for input")
             os.write(master, b"\x03")
             assert child.wait(timeout=10) == 130
         else:
@@ -51,5 +59,6 @@ def run(interrupt):
             child.wait()
 
 
-run(False)
-run(True)
+run("multiline")
+run("eof")
+run("interrupt")

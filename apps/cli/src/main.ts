@@ -67,7 +67,9 @@ async function interactive(o: Options, state: State) {
           pending = "";
         }
       }
-      if (closed || signal.aborted) break;
+      if (signal.aborted) break;
+      // EOF 後にも readline のイテレータに入力済みの行が残る。次のプロンプトだけを省く。
+      if (closed) continue;
       input.setPrompt(pending ? "         ... " : "shirokumalh> ");
       input.prompt();
     }

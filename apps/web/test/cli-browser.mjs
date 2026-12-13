@@ -101,10 +101,10 @@ export async function cliBrowser(page, url, user, suffix) {
     assert.equal(csv.toUpperCase(), 'ID,NOTE\r\n1,A;B\r\n9007199254740993,"雪,空"\r\n');
     assert.ok((await sql(read)).includes("雪,空"));
     await run([], { interactive: true });
-    // Ctrl+C で中断した行の2文目が送られていないことを実セッションで確認。
+    // EOF 時の未完の文も Ctrl+C で中断した行の2文目も送られていないことを実セッションで確認。
     const current = JSON.parse(await run(["--format", "json", "-e", "SELECT CURRENT_ROLE()"]));
     assert.equal(current.rows[0][0], role);
-    console.log("OK", url, "CLI interactive PTY, Ctrl+C stopped next statement, paged JSON, large integers, CSV, table, stdin");
+    console.log("OK", url, "CLI interactive PTY, EOF drained queued statements, Ctrl+C stopped next statement, paged JSON, large integers, CSV, table, stdin");
     await sql("USE ROLE ACCOUNTADMIN; REVOKE SELECT ON TABLE " + table + " FROM ROLE " + role);
     await sql("USE ROLE " + role);
     assert.equal(await run(["-e", read], { failure: /OBJECT_NOT_FOUND|INSUFFICIENT_PRIVILEGES/ }), "");
