@@ -4,10 +4,10 @@
   "type": "module",
   "scripts": {
     "build:core": "scripts/build-core.sh",
-    "dev": "scripts/build-core.sh && wrangler dev --env dev",
+    "dev": "pnpm --filter @shirokumalh/web build && scripts/build-core.sh && wrangler dev --env dev --assets ../web/dist",
     "typecheck": "tsc -p .",
     "test": "vitest run",
-    "build:node": "esbuild src/node/server.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=dist/node-server.mjs",
+    "build:node": "pnpm --filter @shirokumalh/web build && esbuild src/node/server.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=dist/node-server.mjs",
     "start:node": "node dist/node-server.mjs"
   },
   "dependencies": {

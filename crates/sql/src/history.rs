@@ -1,5 +1,7 @@
 //! 監査用 Iceberg 表は利用者の名前空間に登録しない。認可条件を含む
 //! Secure View を文ごとに作り、外側の述語・LIMIT より先に適用する。
+use std::fmt::Write;
+
 use shirokuma_contracts::scope::{TableBinding, ViewBinding};
 use shirokuma_core::catalog::{Catalog, NameContext, Principal, RoleSet};
 use shirokuma_core::error::{Error, ErrorCode, Result};
@@ -156,15 +158,24 @@ fn arguments(f: &Function, kind: &str) -> Result<(u32, String)> {
                         .ok_or_else(invalid)?,
                 );
             }
-            (_, Value::SingleQuotedString(s))
-                if filter.is_empty() && !s.contains(['\'', '\\', '\0']) =>
-            {
+            (_, Value::SingleQuotedString(s)) if filter.is_empty() && !s.contains('\0') => {
                 let column = match (kind, key.as_str()) {
                     ("QUERY_HISTORY_BY_USER", "USER_NAME") => "user_name",
                     ("QUERY_HISTORY_BY_WAREHOUSE", "WAREHOUSE_NAME") => "warehouse_name",
                     _ => return Err(invalid()),
                 };
-                filter = format!(r#" AND "{column}" = '{s}'"#);
+                // 生成したビューはエンジンでも再パースされる。引用符とバックスラッシュが
+                // 再解釈されないよう、これらを含む名前は UTF-8 のバイト列から復元する。
+                let value = if s.contains(['\'', '\\']) {
+                    let mut hex = String::with_capacity(s.len() * 2);
+                    for byte in s.bytes() {
+                        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+                    }
+                    format!("CAST(decode('{hex}', 'hex') AS VARCHAR)")
+                } else {
+                    format!("'{s}'")
+                };
+                filter = format!(r#" AND "{column}" = {value}"#);
             }
             _ => return Err(invalid()),
         }

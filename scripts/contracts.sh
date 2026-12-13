@@ -113,7 +113,7 @@ echo "== Workers edge (wrangler dev) on :$workers_port"
 (
   cd apps/edge
   npx wrangler d1 migrations apply shirokumalh-auth-dev --local --env dev --persist-to "$work/wrangler" >/dev/null
-  exec node node_modules/wrangler/bin/wrangler.js dev ${worker_args[@]+"${worker_args[@]}"} --env dev --port "$workers_port" --persist-to "$work/wrangler" \
+  exec node node_modules/wrangler/bin/wrangler.js dev ${worker_args[@]+"${worker_args[@]}"} --env dev --assets ../web/dist --port "$workers_port" --persist-to "$work/wrangler" \
     --var "ENGINE_URL:http://127.0.0.1:$engine_port" --var "PUBLIC_URL:http://localhost:$workers_port" \
     --var "BETTER_AUTH_SECRET:$secret" --var "OIDC_ISSUER:$oidc_issuer" --var "OIDC_CLIENT_ID:$oidc_client" \
     --var "OIDC_CLIENT_SECRET:$oidc_secret" --var "SETUP_TOKEN:$setup_token" --var "DEV_WAREHOUSE_SECOND_MS:$second_ms" \
@@ -125,6 +125,27 @@ pids+=("$workers_pid")
 wait_for "http://localhost:$workers_port/healthz" "Workers edge"
 
 }
+
+# 通常の契約試験の利用者や表、過去の操作がブラウザ試験と混ざらないよう保存先を分ける。
+if [[ "${SHIROKUMA_BROWSER_TEST:-0}" == 1 ]]; then
+  echo "== workbench on both edges"
+  contract_work="$work"
+  work="$work/browser"
+  mkdir -p "$work"
+  # 列変更のコミット応答だけを失った状態で止め、通常の公開エントリポイントから再照合する。
+  node_entry=dist/insert-contract.mjs
+  worker_args=(test/insert-contract/worker.ts)
+  pnpm --dir apps/edge exec esbuild test/insert-contract/native.ts --bundle --platform=node --format=esm --packages=external --outfile="$node_entry"
+  start_edges
+  INSERT_CONTRACT_KEY="$insert_key" node apps/edge/test/insert-contract/probe.mjs age "$work" "$workers_port" "$node_port"
+  stop_edges
+  node_entry=dist/node-server.mjs
+  worker_args=()
+  start_edges
+  SHIROKUMA_BROWSER_FIXTURES="$work" pnpm --dir apps/web run e2e "$workers_port" "$node_port"
+  stop_edges
+  work="$contract_work"
+fi
 start_edges
 
 status=0

@@ -1,0 +1,142 @@
+.panel.td-heading {
+  padding-block-end: 0;
+  background: white;
+  border-block-end: 1px solid var(--line);
+}
+.td-heading-row,
+.td-pair {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.td-heading-row p {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+}
+.td-heading-row h2 {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0;
+}
+.td-switches {
+  display: flex;
+  gap: 4px;
+  margin-block-start: 12px;
+}
+.td-switch {
+  padding: 9px 12px;
+  font: inherit;
+  background: none;
+  color: #60605c;
+  border: 0;
+  border-block-end: 2px solid transparent;
+  cursor: pointer;
+}
+.td-switch[aria-pressed="true"] {
+  color: #1a1a19;
+  border-block-end-color: currentColor;
+  font-weight: 600;
+}
+.td-split {
+  padding: clamp(12px, 2vw, 24px);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  align-items: start;
+}
+.td-split > div,
+.td-split > section {
+  flex: 999 1 540px;
+  min-width: 0;
+}
+.td-split > aside {
+  flex: 1 1 324px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.td-split h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+.td-pair {
+  font-size: 12.5px;
+}
+.td-pair:empty {
+  display: none;
+}
+.td-flags {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 4px;
+}
+.td-split .scroll {
+  max-height: 65dvh;
+}
+.td-split .scroll th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: #fafaf9;
+}
+.td-split .panel {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 10px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.td-split .note {
+  font-size: 12px;
+  background: #f3f4fd;
+  color: #2a338f;
+  padding: 12px 14px;
+  border-radius: 8px;
+}
+.td-setup .field {
+  flex: 1;
+  min-width: 115px;
+}
+.td-setup .inp {
+  min-width: 0;
+}
+.td-setup .btn {
+  align-self: start;
+  padding-block: 8px;
+  height: auto;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  word-break: break-word;
+}
+.td-drop {
+  position: relative;
+  text-align: center;
+  display: grid;
+  padding: 28px 12px;
+  gap: 8px;
+  background: #fafaf9;
+  border: 1px dashed #b6b6ae;
+  border-radius: 8px;
+}
+.td-drop input {
+  cursor: pointer;
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+}
+.td-drop strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+.td-drop:focus-within,
+.td-drop.over {
+  outline: 2px solid #4f5bd5;
+  outline-offset: 2px;
+  background: #f3f4fd;
+}

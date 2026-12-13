@@ -1731,6 +1731,9 @@ impl Account {
             names
         };
         let mut result = self.session_info(key)?;
+        // 再開時にも変換関数が同じ値を返すよう、実行時と同じ優先順位で解決した書式を渡す。
+        result["formats"] =
+            json!(shirokuma_sql::bind::security_context(catalog, session, &roles).formats);
         result["active_roles"] = json!(names(roles.all()));
         result["available_roles"] = json!(names(&available));
         result["secondary_roles"] = match &session.secondary_roles {

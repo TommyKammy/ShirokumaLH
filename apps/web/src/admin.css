@@ -1,0 +1,198 @@
+.adm,
+.adm-stack,
+.adm-panel,
+.adm-form {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.adm {
+  padding: 20px 24px;
+  height: 100%;
+  overflow: auto;
+  font-size: 13px;
+}
+.adm h2,
+.adm h3,
+.adm p {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.adm h2 {
+  font-size: 15px;
+  font-weight: 600;
+}
+.adm h3,
+.adm-caption {
+  font-size: 12px;
+  font-weight: 600;
+  color: #50504d;
+}
+.adm-panel {
+  background: #fff;
+  border: 1px solid #e6e6e3;
+  border-radius: 9px;
+  padding: 16px;
+  gap: 12px;
+}
+.adm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.adm-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: #585854;
+  padding: 6px 12px;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+}
+.adm-tab[aria-current] {
+  border-color: #4f5bd5;
+  color: #3944b5;
+  font-weight: 600;
+}
+.adm-link {
+  border: 0;
+  color: #3d48c4;
+  background: transparent;
+  padding: 4px 0;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 500;
+}
+.adm-link:hover,
+.adm-tab:hover {
+  text-decoration: underline;
+}
+.adm-danger {
+  color: #a52525;
+}
+.adm-live {
+  color: #226447;
+  font-weight: 600;
+}
+.adm-live::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: #24764e;
+}
+.adm-warn {
+  color: #8a510e;
+}
+.adm-split {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) minmax(0, 3fr);
+  align-items: start;
+  gap: 16px;
+}
+.adm-nav {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+.adm-nav h2 {
+  margin: 12px 8px 6px;
+  font-size: 12px;
+  color: #50504d;
+}
+.adm-item {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-weight: 500;
+  color: inherit;
+  padding: 9px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.adm-item small {
+  font-weight: 400;
+  line-height: 1.4;
+}
+.adm-item:hover,
+.adm-item[aria-current] {
+  background: #eeeffc;
+  color: #3d48c4;
+}
+.adm-item:disabled {
+  color: #66665f;
+  background: none;
+  cursor: default;
+}
+.adm-fields {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+.adm-fields .field {
+  min-width: 0;
+}
+.adm-fields .field:has(textarea) {
+  grid-column: 1/-1;
+}
+.adm-sql,
+.adm-path,
+.adm .adm-code {
+  font:
+    12px/1.65 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.adm-sql {
+  border: 1px solid #e6e6e3;
+  border-radius: 6px;
+  background: #fafaf9;
+  padding: 12px;
+}
+.adm .adm-code {
+  height: auto;
+  min-height: 5rem;
+  resize: vertical;
+}
+.adm-more > summary {
+  color: #3d48c4;
+  cursor: pointer;
+  font-weight: 500;
+  padding: 5px 0;
+}
+.adm-more[open] > summary {
+  margin-bottom: 12px;
+}
+.adm-create:empty,
+.adm-stack:empty {
+  display: none;
+}
+.adm .scroll {
+  max-height: 420px;
+}
+@media (max-width: 920px) {
+  .adm {
+    padding: 12px;
+  }
+  .adm-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .adm-nav {
+    max-height: 240px;
+    overflow: auto;
+  }
+}

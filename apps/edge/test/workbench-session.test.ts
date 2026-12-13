@@ -17,11 +17,15 @@ it("本人のセッションの最新の表示権限だけをウェアハウス�
   expect(initial.headers.get("cache-control")).toBe("no-store");
   expect(await initial.json()).toMatchObject({
     user: "ALICE", role: "ANALYST", secondary_roles: "ALL",
+    formats: { TIMEZONE: "UTC", BINARY_INPUT_FORMAT: "HEX", DATE_INPUT_FORMAT: "AUTO" },
     active_roles: ["ANALYST", "CREATOR", "PUBLIC"],
     create_privileges: [], account_privileges: ["CREATE USER"],
   });
   await h.ok(admin, "REVOKE ROLE creator FROM USER alice");
+  await h.ok(admin, "ALTER USER alice SET TIMEZONE = 'Asia/Tokyo' BINARY_INPUT_FORMAT = 'UTF-8'");
+  await h.ok(alice, "ALTER SESSION SET BINARY_INPUT_FORMAT = 'BASE64'");
   expect(await (await read(alice)).json()).toMatchObject({
+    formats: { TIMEZONE: "Asia/Tokyo", BINARY_INPUT_FORMAT: "BASE64", BINARY_OUTPUT_FORMAT: "HEX" },
     active_roles: ["ANALYST", "PUBLIC"], available_roles: ["ANALYST", "PUBLIC"],
     create_privileges: [], account_privileges: [],
   });
