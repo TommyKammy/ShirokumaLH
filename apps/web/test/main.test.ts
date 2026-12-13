@@ -28,7 +28,11 @@ it("カスタムロールの管理権限がある項目だけを表示する", (
 
 it("履歴の対象を本人に絞り、監査の照会先を固定する", () => {
   expect(historySql(false, "QUERY_HISTORY", "ALICE", true)).toContain("USER_NAME => 'ALICE'");
-  expect(historySql(false, "QUERY_HISTORY", "O'HARA", false)).toContain("USER_NAME = 'O''HARA'");
+  const special = historySql(false, "QUERY_HISTORY", "O'HARA\\team", false);
+  expect(special).toContain(
+    "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'O''HARA\\\\team', RESULT_LIMIT => 100))",
+  );
+  expect(special).not.toContain("WHERE USER_NAME");
   expect(historySql(true, "LOGIN_HISTORY", "ALICE", false)).toContain("SHIROKUMA.ACCOUNT_USAGE.LOGIN_HISTORY");
   expect(() => historySql(true, "BAD", "ALICE", false)).toThrow();
 });

@@ -3293,7 +3293,9 @@ fn audit_history_is_authorized_before_warehouse_execution() {
         "result_limit => 0",
         "result_limit => 10001",
         "result_limit => 2, result_limit => 3",
-        "user_name => 'abc'' OR TRUE --'",
+        "user_name => 'a', user_name => 'b'",
+        "user_name => 'a' || 'b'",
+        "user_name => 'a\0b'",
     ] {
         assert_eq!(
             fx.err(&format!(
@@ -3306,6 +3308,31 @@ fn audit_history_is_authorized_before_warehouse_execution() {
         "USE ROLE ACCOUNTADMIN; GRANT MONITOR ON WAREHOUSE wh TO ROLE analyst; USE ROLE analyst",
     );
     assert!(fx.request(own).views[0].sql.contains("warehouse_id"));
+}
+
+#[test]
+fn audit_history_filters_escaped_usernames_before_limiting_even_for_admins() {
+    use shirokuma_sql::query::parse_statement;
+    let mut fx = Fx::new();
+    fx.setup();
+    // 入力は Snowflake 方言の SQL リテラル。ビュー化・再パース後も一つの値であること。
+    for (literal, hex) in [
+        (r"'O''HARA\\team'", "4f27484152415c7465616d"),
+        (r"'雪\\''O\\n'", "e99baa5c274f5c6e"),
+        (r"'abc'' OR TRUE --'", "61626327204f522054525545202d2d"),
+    ] {
+        let request = fx.request(&format!(
+            "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => {literal}, RESULT_LIMIT => 1))"
+        ));
+        let view = &request.views[0];
+        assert!(view.secure && !view.visible);
+        let expected = format!(
+            r#" AND "user_name" = CAST(decode('{hex}', 'hex') AS VARCHAR) ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#
+        );
+        let rendered = parse_statement(&view.sql).unwrap().to_string();
+        assert!(rendered.ends_with(&expected), "{rendered}");
+        assert_eq!(parse_statement(&rendered).unwrap().to_string(), rendered);
+    }
 }
 
 #[test]

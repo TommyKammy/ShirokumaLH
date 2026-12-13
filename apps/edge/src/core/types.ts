@@ -300,6 +300,7 @@ export interface QueryTargets {
 
 /** 表示に使う時点の権限。操作は必ず通常の SQL の認可を通す。 */
 export interface WorkbenchSession extends SessionInfo {
+  formats: Record<string, string>;
   active_roles: string[];
   available_roles: string[];
   secondary_roles: "ALL" | "NONE" | string[];

@@ -9,6 +9,7 @@ export interface Session {
   database: string | null;
   schema: string | null;
   query_tag?: string;
+  formats: Record<string, string>;
   available_roles: string[];
   active_roles: string[];
   secondary_roles: "ALL" | "NONE" | string[];

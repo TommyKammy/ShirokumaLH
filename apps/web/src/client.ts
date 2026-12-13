@@ -129,8 +129,24 @@ function timestampText(type: Timestamp) {
 // まだ台帳に届いていない要求も、別の名前解決先・実行ロールで再開させない。
 function executionContext(s: Session, upload = false): string {
   const secondary = Array.isArray(s.secondary_roles) ? [...s.secondary_roles].sort() : s.secondary_roles;
+  // TO_BINARY の入力だけでなく TO_CHAR の出力も書き込み値になり得る。旧版の応答では送信しない。
+  const required = [
+    "TIMEZONE",
+    "DATE_INPUT_FORMAT",
+    "DATE_OUTPUT_FORMAT",
+    "TIMESTAMP_INPUT_FORMAT",
+    "TIMESTAMP_OUTPUT_FORMAT",
+    "BINARY_INPUT_FORMAT",
+    "BINARY_OUTPUT_FORMAT",
+  ];
+  if (required.some((key) => typeof s.formats?.[key] !== "string"))
+    throw new ApiError("INVALID_RESPONSE", "日時・バイナリの変換設定を確認できないため、送信を中止しました。");
+  const formats = Object.keys(s.formats).sort().map((key) => [key, s.formats[key]]);
   // 取り込み先は完全修飾名と表 ID で固定済み。SQL の名前解決には現在の DB とスキーマも必要。
-  return JSON.stringify([s.user_id, s.role, secondary, s.warehouse_id, ...(upload ? [] : [s.database, s.schema])]);
+  return JSON.stringify([
+    s.user_id, s.user, s.role, secondary, [...s.active_roles].sort(), s.warehouse_id, formats,
+    ...(upload ? [] : [s.database, s.schema]),
+  ]);
 }
 
 function invalidPage(): never {
@@ -327,7 +343,7 @@ export class Client {
     if (expected && executionContext(expected, upload) !== context) {
       throw new ApiError(
         "CONTEXT_CHANGED",
-        "実行条件が変わりました。ロール・ウェアハウス・データベース・スキーマを確認してください。",
+        "実行条件が変わりました。ロール・ウェアハウス・データベース・スキーマ・タイムゾーン・書式を確認してください。",
       );
     }
     const payload = JSON.stringify(upload ? [id, data.table, data.columns, data.rows, context] : [id, data, context]);
@@ -342,8 +358,8 @@ export class Client {
         throw new ApiError(
           "OPERATION_ID_CONFLICT",
           upload
-            ? "最初の操作と同じロール・セカンダリ・ウェアハウス・取り込み先・内容で再開してください。"
-            : "最初と同じロール・セカンダリ・ウェアハウス・データベース・スキーマを選び、空白・改行を含めて同じ SQL を入力してください。",
+            ? "最初と同じロール・セカンダリ・ウェアハウス・タイムゾーン・書式・取り込み先・内容で再開してください。"
+            : "最初と同じロール・セカンダリ・ウェアハウス・データベース・スキーマ・タイムゾーン・書式を設定し、空白・改行を含めて同じ SQL を入力してください。",
         );
       }
       localStorage.setItem(key, marker);

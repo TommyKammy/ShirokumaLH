@@ -22,7 +22,8 @@ async function check(url, target) {
   const page = await context.newPage();
   page.setDefaultTimeout(25000);
   const suffix = randomBytes(4).toString("hex").toUpperCase();
-  const user = "BROWSER_" + suffix,
+  // 引用符・バックスラッシュのある名前でも、履歴の件数制限より前に本人を絞り込む。
+  const user = "BROWSER_O'\\TEAM_" + suffix,
     wh = "BWH_" + suffix,
     db = "BDB_" + suffix,
     table = "T_" + suffix;
@@ -82,8 +83,8 @@ async function check(url, target) {
     const { registration } = await (await waiting).json();
     await page.getByText(/登録待ちです/).waitFor();
     assert.match(registration, /^[0-9a-f-]+$/i);
-    await sql("CREATE USER " + user + " FROM REGISTRATION '" + registration + "'");
-    await sql("GRANT ROLE ACCOUNTADMIN TO USER " + user);
+    await sql('CREATE USER "' + user + '" FROM REGISTRATION \'' + registration + "'");
+    await sql('GRANT ROLE ACCOUNTADMIN TO USER "' + user + '"');
     await sql("CREATE WAREHOUSE " + wh + " INITIALLY_SUSPENDED = TRUE AUTO_SUSPEND = 600");
     await sql("USE WAREHOUSE " + wh);
     await sql("CREATE DATABASE " + db);
@@ -113,7 +114,7 @@ async function check(url, target) {
     console.log("OK", url, "browsing kept warehouse suspended");
     await btn("照会する").click();
     await page.getByRole("table", { name: "クエリの一覧" }).waitFor();
-    assert.ok(statements.some((r) => r.sql.includes("QUERY_HISTORY_BY_USER")));
+    assert.ok(statements.some((r) => r.sql.includes("QUERY_HISTORY_BY_USER(USER_NAME => 'BROWSER_O''\\\\TEAM_")));
     await nav("ワークシート");
     const edit = page.locator(".cm-content");
     const execute = async (text) => {
@@ -250,10 +251,8 @@ async function check(url, target) {
     const created = statements.find((q) => q.sql === preview);
     await nav("ワークシート");
     await execute(
-      "SELECT OPERATION_ID,OBJECT_NAME,QUERY_TEXT FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
-        "WHERE EXECUTION_STATUS='SUCCESS' AND ROUTE='WEB' AND USER_NAME='" +
-        user +
-        "' " +
+      "SELECT OPERATION_ID,OBJECT_NAME,QUERY_TEXT,USER_NAME FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
+        "WHERE EXECUTION_STATUS='SUCCESS' AND ROUTE='WEB' " +
         "AND OPERATION_ID IN ('" +
         receipt.operation_id +
         "','" +
@@ -262,7 +261,7 @@ async function check(url, target) {
     );
     const output = page.locator(".ws-output");
     const auditRow = (id) => output.getByRole("row").filter({ hasText: id }).getByRole("cell").allTextContents();
-    assert.deepEqual(await auditRow(receipt.operation_id), [receipt.operation_id, receipt.object_id, "NULL"]);
+    assert.deepEqual(await auditRow(receipt.operation_id), [receipt.operation_id, receipt.object_id, "NULL", user]);
     assert.equal((await auditRow(created.operation_id))[2], preview);
     console.log("OK", url, "WEB login, admin statement and upload audit without data");
     const insert = "INSERT INTO " + db + ".S." + table + " VALUES (12,'once')";
@@ -301,7 +300,9 @@ async function check(url, target) {
     // エッジが受け付ける前に切断した場合も、自動再送せず再入力・確認した同じ ID だけを使用。
     await choose("ロール", "ACCOUNTADMIN");
     await choose("ウェアハウス", wh);
-    const again = "INSERT INTO " + db + ".S." + table + " VALUES (13,'resume')";
+    const format = "ALTER SESSION SET BINARY_INPUT_FORMAT = 'BASE64'";
+    await execute(format);
+    const again = "INSERT INTO " + db + ".S." + table + " VALUES (13, TO_CHAR(TO_BINARY('4142')))";
     let before;
     await page.route("**/v1/sql", async (route) => {
       const r = route.request().postDataJSON();
@@ -310,6 +311,7 @@ async function check(url, target) {
       return route.abort("failed");
     });
     await edit.click();
+    await edit.press("ControlOrMeta+a");
     await page.keyboard.insertText(again);
     await edit.press("ControlOrMeta+Enter");
     await page
@@ -338,12 +340,23 @@ async function check(url, target) {
     assert.ok(await retry.evaluate((el) => el === document.activeElement));
     await retry.press("Enter");
     await dialog.getByText("実行する").click();
+    // 再ログイン後は HEX に戻る。同じ SQL でも値が変わるので、送信前に拒否する。
+    await page.locator(".feedback").getByText(/OPERATION_ID_CONFLICT/).waitFor();
+    assert.equal(statements.filter((q) => q.sql === again).length, 1);
+    const resumeTab = await page.getByRole("tab", { selected: true }).innerText();
+    await btn("ワークシートを追加").click();
+    await execute(format);
+    await page.getByRole("tab", { name: resumeTab, exact: true }).click();
+    await retry.press("Enter");
+    await dialog.getByText("実行する").click();
     await page.locator(".ws-status .b-green").waitFor();
     assert.deepEqual(
       statements.filter((q) => q.sql === again).map((q) => q.operation_id),
       [before, before],
     );
-    console.log("OK", url, "relogin and explicit retry with original ID");
+    await execute("SELECT TITLE FROM " + db + ".S." + table + " WHERE ID = 13");
+    await output.getByRole("cell", { name: "E35E36", exact: true }).waitFor();
+    console.log("OK", url, "relogin blocked HEX, explicit retry with original ID and BASE64 value");
     const confirmAdmin = async (name) => {
       const old = await page.locator(".feedback").textContent();
       await btn(name).click();

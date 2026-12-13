@@ -2,7 +2,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| 状態 | 1A実装中（2026-12-13）。[1A-04の全6ステップが完了](../measurements/1a-04-review.md)。[1A-05の完了条件も確認済み](../measurements/1a-05-review.md)。[1A-06の監査ログとクエリ履歴](../measurements/1a-06-audit.md)は両ターゲットで受け入れ条件を確認済み。[1A-07のワークベンチ](../measurements/1a-07-workbench.md)は両ターゲットのブラウザ試験で確認済み。次は1A-08の専用CLI。 |
+| 状態 | 1A実装中（2026-12-14）。[1A-04の全6ステップが完了](../measurements/1a-04-review.md)。[1A-05の完了条件も確認済み](../measurements/1a-05-review.md)。[1A-06の監査ログとクエリ履歴](../measurements/1a-06-audit.md)は両ターゲットで受け入れ条件を確認済み。[1A-07のワークベンチ](../measurements/1a-07-workbench.md)は両ターゲットのブラウザ試験で確認済み。次は1A-08の専用CLI。 |
 | 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §9、[Snowflake互換仕様](../spec/snowflake-compat.md)（以下、仕様書）、採用済みのUIモックアップ（仕様書の冒頭にリンク） |
 | 前の段階 | [段階0](stage-0.md)。段階0の出口のすべての項目に合格するか、代替案を採ってADR-0001を更新したことが着手の条件。**満たした**: 2026-12-05に7項目すべてに合格し、ADR-0001 は `accepted`（[段階0の判定](../measurements/10-stage0-judgement.md)） |
 | 次の段階 | [段階2](stage-2.md) |

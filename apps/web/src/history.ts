@@ -9,20 +9,15 @@ type Row = Record<string, unknown>;
 export function historySql(audit: boolean, name: string, user: string, day: boolean) {
   const source = sources.find((s) => s === name);
   if (!source) throw new Error("照会先が不正です。");
-  // 名前付き引数が許さない文字を含む場合は、通常の SELECT 式で利用者を絞る。
-  const outer = !audit && /['\\]/.test(user);
+  // 監視権限のある利用者でも、本人の絞り込みを表関数の RESULT_LIMIT より先に行う。
   const from = audit
     ? "SHIROKUMA.ACCOUNT_USAGE." + source
-    : outer
-      ? "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(RESULT_LIMIT => 10000))"
-      : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " + literal(user) + ", RESULT_LIMIT => 100))";
+    : "TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => " + literal(user) + ", RESULT_LIMIT => 100))";
   return (
     "SELECT EVENT_ID, QUERY_ID, OPERATION_ID, USER_NAME, ROLE_NAME, WAREHOUSE_NAME, QUERY_TAG, START_TIME, END_TIME, " +
     "EVENT_TYPE, ROUTE, EXECUTION_STATUS, ERROR_CODE, ERROR_MESSAGE, OBJECT_NAME, GRANTEE_NAME, PRIVILEGE, QUERY_TEXT, BYTES_SCANNED, QUERY_PLAN\nFROM " +
     from +
-    "\nWHERE " +
-    (outer ? "USER_NAME = " + literal(user) + " AND " : "") +
-    "START_TIME >= CURRENT_TIMESTAMP - INTERVAL '" +
+    "\nWHERE START_TIME >= CURRENT_TIMESTAMP - INTERVAL '" +
     (day ? "1 day" : "7 days") +
     "'\nORDER BY START_TIME DESC LIMIT 100"
   );

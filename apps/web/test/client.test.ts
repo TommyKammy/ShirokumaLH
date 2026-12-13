@@ -35,6 +35,15 @@ const context: Session = {
   user_id: owner,
   user: "NAME",
   role: "WRITER",
+  formats: {
+    TIMEZONE: "UTC",
+    DATE_INPUT_FORMAT: "AUTO",
+    DATE_OUTPUT_FORMAT: "YYYY-MM-DD",
+    TIMESTAMP_INPUT_FORMAT: "AUTO",
+    TIMESTAMP_OUTPUT_FORMAT: "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+    BINARY_INPUT_FORMAT: "HEX",
+    BINARY_OUTPUT_FORMAT: "HEX",
+  },
   secondary_roles: ["R1", "R2"],
   database: "ANALYTICS",
   schema: "SALES",
@@ -120,6 +129,7 @@ it("台帳の受付前に通信が切れた場合も初回の実行条件が違�
     { schema: "PUBLIC" },
     { role: "ADMIN" },
     { secondary_roles: "NONE" },
+    { active_roles: ["ANALYST"] },
     { warehouse_id: "c".repeat(32) },
   ] satisfies Partial<Session>[]) {
     classify(true, change);
@@ -128,6 +138,30 @@ it("台帳の受付前に通信が切れた場合も初回の実行条件が違�
   }
   expect(fetcher.mock.calls.filter(([path]) => path === "/v1/sql")).toHaveLength(1);
   classify(true, { secondary_roles: ["R2", "R1"] });
+  fetcher.mockResolvedValueOnce(Response.json({ columns: [], rows: [] }, { headers: { "x-shirokuma-operation-id": id } }));
+  await expect(login.sql(sql, { operationId: id })).resolves.toMatchObject({ operationId: id });
+  expect(login.pending()).toEqual([]);
+});
+
+it("再ログインで変換の設定が戻った場合は書式が一致するまで元の ID を保持し、データを送らない", async () => {
+  const sql = "INSERT INTO t VALUES (TO_BINARY('4142'))";
+  const client = new Client("token", owner);
+  const formats = { ...context.formats, BINARY_INPUT_FORMAT: "BASE64", TIMEZONE: "Asia/Tokyo" };
+  classify(true, { formats });
+  fetcher.mockRejectedValueOnce(new Error("offline"));
+  await expect(client.sql(sql)).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+  const id = client.pending()[0]!;
+  expect(JSON.stringify(storage)).not.toMatch(/BASE64|Tokyo|4142/);
+  const login = new Client("new-token", owner);
+  for (const key of Object.keys(formats)) {
+    classify(true, { formats: { ...formats, [key]: key === "BINARY_INPUT_FORMAT" ? "HEX" : "other" } });
+    await expect(login.sql(sql, { operationId: id })).rejects.toMatchObject({ code: "OPERATION_ID_CONFLICT" });
+  }
+  classify(true, { formats: {} });
+  await expect(login.sql(sql, { operationId: id })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  expect(login.pending()).toEqual([id]);
+  expect(fetcher.mock.calls.filter(([path]) => path === "/v1/sql")).toHaveLength(1);
+  classify(true, { formats: Object.fromEntries(Object.entries(formats).reverse()) });
   fetcher.mockResolvedValueOnce(Response.json({ columns: [], rows: [] }, { headers: { "x-shirokuma-operation-id": id } }));
   await expect(login.sql(sql, { operationId: id })).resolves.toMatchObject({ operationId: id });
   expect(login.pending()).toEqual([]);
@@ -189,7 +223,12 @@ it("同じ取り込み先と内容を確認できるまでファイルを再送�
   expect(client.uploadTarget(id)).toBe(data.object_id);
   expect(client.isUpload(id)).toBe(true);
   expect(JSON.stringify(storage)).not.toContain("private-file-cell");
-  for (const change of [{ role: "OTHER" }, { secondary_roles: "ALL" }, { warehouse_id: "c".repeat(32) }]) {
+  for (const change of [
+    { role: "OTHER" },
+    { secondary_roles: "ALL" },
+    { warehouse_id: "c".repeat(32) },
+    { formats: { ...context.formats, TIMEZONE: "Asia/Tokyo" } },
+  ]) {
     fetcher.mockResolvedValueOnce(Response.json({ ...context, ...change }));
     await expect(client.upload(data, id)).rejects.toMatchObject({ code: "OPERATION_ID_CONFLICT" });
   }
