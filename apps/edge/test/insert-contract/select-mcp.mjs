@@ -4,6 +4,7 @@ import { tableFromIPC } from "apache-arrow";
 import { uuid7 } from "../../src/core/wasm";
 import { BASE_URL as base } from "../base-url";
 import { OAuthClient, mcpClient, toolJson } from "../oauth";
+import { checkMcpTools } from "./tools-mcp.mjs";
 
 const post = (path, body, token) => fetch(base + path, {
   method: "POST", headers: { origin: base, "content-type": "application/json",
@@ -191,3 +192,11 @@ assert.equal(tableFromIPC(new Uint8Array(await ordinary.arrayBuffer())).getChild
 const rows = await post("/v1/sql", {sql:`SELECT id FROM ${dest} ORDER BY id`}, admin);
 assert.deepEqual([...tableFromIPC(new Uint8Array(await rows.arrayBuffer())).getChildAt(0)], [42n,42n,42n,42n,99n,99n]);
 console.log(`OK: ${base} INSERT SELECT SQL/MCP both replay directions, OAuth scopes, grants and six rows`);
+await checkMcpTools(command, cookie, async sql => {
+  const res = await post("/v1/sql", {sql}, admin);
+  assert.equal(res.status, 200);
+  await res.arrayBuffer();
+  const query = res.headers.get("x-shirokuma-query-id");
+  assert.ok(query);
+  return query;
+});
