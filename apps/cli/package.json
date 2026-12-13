@@ -1,0 +1,19 @@
+{
+  "name": "@shirokumalh/cli",
+  "private": true,
+  "type": "module",
+  "bin": { "shirokumalh": "dist/cli.mjs" },
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "build": "esbuild src/main.ts --platform=node --target=node22 --format=esm --bundle --outfile=dist/cli.mjs",
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "apache-arrow": "21.2.0",
+    "esbuild": "0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

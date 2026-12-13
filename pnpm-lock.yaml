@@ -185,6 +185,24 @@ importers:
 
   .: {}
 
+  apps/cli:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.20.8
+        version: 22.20.8
+      apache-arrow:
+        specifier: 21.2.0
+        version: 21.2.0
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@22.20.8)(vite@8.4.0(@types/node@22.20.8)(esbuild@0.28.2))
+
   apps/edge:
     dependencies:
       '@better-auth/core':
