@@ -24,6 +24,7 @@ import { HttpEngine } from "../engine/http";
 import { AuditStore } from "../account/audit-store";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
 import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
+import { deviceDB } from "./device-db";
 import { EngineProcesses, engineEnvFrom } from "./processes";
 import { capture, errorResponse, gateResponse } from "../wire";
 
@@ -292,6 +293,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         return null;
       }),
     queryTargets: (s, actor) => capture(() => account.queryTargets(s, actor)),
+    ownsSession: (s, id, user) => capture(() => account.ownsSession(s, id, user)),
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     upload: (s, request) => capture(() => account.upload(s, request)),
@@ -303,6 +305,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const deps = {
     core: new CoreWasm(coreModule),
     account: accountApi,
+    deviceDB: deviceDB(authDb, config.authMigrationPath),
     activeQueries: (warehouse: string, user: string, operate: boolean, cancel?: string) => gate(warehouse).activeQueries(user, operate, cancel),
     resultPage: (warehouse: string, session: string, id: string, index: number) => readPage(pages, gate(warehouse), session, id, index),
     warehouse: async (

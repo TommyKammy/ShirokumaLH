@@ -425,6 +425,13 @@ export class AccountService {
     return this.state().call({op: "query_targets", session});
   }
 
+  // CLI の許可を別の利用者に引き継がない。login と違い、古い鍵での開き直しは行わない。
+  ownsSession(session: string, id: ExternalId, userId: string): boolean {
+    const state = this.state();
+    return state.call({ op: "session_owner", session, ...id }).owner &&
+      state.call({ op: "session", session }).user_id === userId;
+  }
+
   workbenchSession(session: string) {
     return this.state().call({ op: "workbench_session", session });
   }

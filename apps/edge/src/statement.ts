@@ -33,6 +33,7 @@ export interface AccountApi {
     session: string,
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>>;
+  ownsSession(session: string, id: ExternalId, userId: string): Promise<Outcome<boolean>>;
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;

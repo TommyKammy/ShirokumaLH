@@ -195,6 +195,10 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.queryTargets(session, actor));
   }
 
+  async ownsSession(session: string, id: ExternalId, userId: string) {
+    return capture(() => this.service.ownsSession(session, id, userId));
+  }
+
   async workbenchSession(session: string) {
     return capture(() => this.service.workbenchSession(session));
   }

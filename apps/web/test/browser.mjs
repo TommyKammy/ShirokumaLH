@@ -1,4 +1,5 @@
 // 実サーバーの開発用アカウントで試験する。ログイン自体はブラウザから OIDC を通す。
+import { deviceBrowser } from "./device-browser.mjs";
 import { chromium } from "playwright";
 import AxeBuilder from "@axe-core/playwright";
 import assert from "node:assert/strict";
@@ -409,6 +410,7 @@ async function check(url, target) {
     await other.close();
     await inspect("login");
     console.log("OK", url, "reduced privileges and logout");
+    await deviceBrowser(page, url, user);
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error("browser", url, errors, (await page.locator("body").innerText()).slice(-700));

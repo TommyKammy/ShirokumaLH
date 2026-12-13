@@ -40,6 +40,7 @@ export default createApp<Env>((env) => {
   if (edgeCore === undefined || edgeCore.isBroken) edgeCore = new CoreWasm(coreModule);
   return {
     core: edgeCore,
+    deviceDB: (sql, ...args) => env.DB.prepare(sql).bind(...args).first<Record<string, unknown>>(),
     account: accountStub(env) as unknown as AccountApi,
     activeQueries: async (warehouse, user, operate, cancel) =>
       gateStub(env, warehouse, await placementHint(env)).activeQueries(warehouse, user, operate, cancel),
