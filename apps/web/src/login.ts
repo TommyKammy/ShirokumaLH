@@ -1,4 +1,5 @@
 import { button, el, field, input } from "./ui";
+import { deviceApproval, verificationPath } from "./device";
 
 export function brand() {
   return el("div", "brand", el("span", "logo", "LH"), "ShirokumaLH");
@@ -27,10 +28,12 @@ async function post(path: string, body: object) {
 }
 
 // 同じオリジンに開いた別タブからも、メモリ上のトークンや表示済みの結果を破棄する。
+const device = new URLSearchParams(location.search).get("device") === "1";
+const callbackURL = device ? verificationPath : "/";
 const logout = new BroadcastChannel("shirokuma.logout");
-logout.onmessage = () => location.replace("/");
+logout.onmessage = () => location.replace(callbackURL);
 window.addEventListener("pageshow", (e) => {
-  if (e.persisted) location.replace("/");
+  if (e.persisted) location.replace(callbackURL);
 });
 export async function signOut() {
   // サーバーからの応答を受け取るまでログアウト成功とは扱わない。
@@ -41,7 +44,7 @@ export async function signOut() {
   });
   if (!r.ok) throw new Error("ログアウトに失敗しました。再度お試しください。");
   logout.postMessage("logout");
-  location.replace("/");
+  location.replace(callbackURL);
 }
 
 export function login(root: HTMLElement, ready: (token: string, userId: string) => Promise<void>, message = "") {
@@ -50,7 +53,9 @@ export function login(root: HTMLElement, ready: (token: string, userId: string) 
   const status = el("p", "muted", message);
   status.setAttribute("role", "status");
   const main = el("main", "login");
-  const panel = el("section", "login-panel", brand(), el("h1", "", "ログイン"), status, error);
+  const heading = device ? "CLIログイン" : "ログイン";
+  document.title = heading + " — ShirokumaLH";
+  const panel = el("section", "login-panel", brand(), el("h1", "", heading), status, error);
   main.append(panel);
   root.replaceChildren(main);
   let busy = false;
@@ -98,7 +103,7 @@ export function login(root: HTMLElement, ready: (token: string, userId: string) 
       "IDプロバイダでログイン",
       () =>
         run(async () => {
-          const data = await post("/api/auth/sign-in/social", { provider: "oidc", callbackURL: "/" });
+          const data = await post("/api/auth/sign-in/social", { provider: "oidc", callbackURL });
           const url = new URL(data.url);
           if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)))
             throw new Error("認証先を確認してください。");
@@ -109,6 +114,11 @@ export function login(root: HTMLElement, ready: (token: string, userId: string) 
     el("details", "", el("summary", "", "メールアドレスでログイン"), form),
     el("p", "hint", "初めてログインする場合は、管理者による登録が必要です。"),
   );
+  if (!device) {
+    const link = el("a", "btn", "CLIのコードを確認");
+    link.href = verificationPath;
+    options.append(link);
+  }
   const admin = input("ユーザー名");
   admin.required = true;
   const key = input();
@@ -162,13 +172,27 @@ export function login(root: HTMLElement, ready: (token: string, userId: string) 
       return;
     }
     if (!data.token || !data.session?.user_id) throw new Error("セッションを確認できません。");
+    if (device) {
+      owner.remove();
+      if (!data.session.user) throw new Error("ログイン中のユーザー名を確認できません。");
+      panel.replaceChildren(brand());
+      deviceApproval(panel, data.session, data.token, signOut);
+      return;
+    }
     await ready(data.token, data.session.user_id);
   }
   panel.append(options);
-  if (!message)
+  if (!message) {
+    // ログイン済みかどうかを調べている間に、認証開始のクリックを取りこぼさない。
+    options.inert = true;
     void run(async () => {
       const res = await fetch("/api/auth/get-session", { cache: "no-store", redirect: "error" });
       if (res.ok && (await res.json())?.user) await open();
-      else status.textContent = "このデプロイに設定されたIDプロバイダでログインします。";
+      else status.textContent = device
+        ? "ログイン後、手元の端末に表示されたコードを入力してください。"
+        : "このデプロイに設定されたIDプロバイダでログインします。";
+    }).finally(() => {
+      options.inert = false;
     });
+  }
 }

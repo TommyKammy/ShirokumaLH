@@ -482,6 +482,65 @@ dialog h1 {
 .login details form {
   margin-top: 16px;
 }
+.login-panel a.btn {
+  text-decoration: none;
+}
+.device {
+  flex-basis: 415px;
+  overflow-wrap: anywhere;
+}
+.device-account {
+  margin-top: -12px;
+  color: var(--muted);
+}
+.device-account bdi {
+  font-weight: 600;
+  color: #1a1a19;
+}
+.device-code {
+  font: 600 max(1rem, 18px)/1.5 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border-color: #767676;
+}
+.device .btn,
+.device-code {
+  min-height: 48px;
+}
+.device input[aria-invalid] {
+  border-color: #a3261b;
+}
+.device .hint {
+  margin-top: -9px;
+}
+.device-preview {
+  padding-block: 10px;
+  text-align: center;
+  border-radius: 7px;
+  background: #f3f4fd;
+  color: #2a338f;
+}
+.device-scopes {
+  margin: 0;
+  padding: 0;
+}
+.device-scopes li,
+.device-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.device-scopes li {
+  padding-bottom: 8px;
+}
+.device-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
 .message:empty {
   display: none;
 }

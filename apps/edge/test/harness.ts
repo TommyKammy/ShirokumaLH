@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { getMigrations } from "better-auth/db/migration";
+import { deviceDB } from "../src/node/device-db";
 import { BASE_URL } from "./base-url";
 import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
 import { type AccountApi, createApp } from "../src/app";
@@ -415,7 +416,9 @@ export class Harness {
         () => (options.clock ?? Date.now)(),
       );
     }
+    const device = deviceDB(this.db, new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname);
     this.app = createApp(() => ({
+      deviceDB: device,
       core: new CoreWasm(coreModule),
       account: {
         ...(options.beginAudit ? { beginAudit: options.beginAudit } : {}),
@@ -426,6 +429,7 @@ export class Harness {
             this.account.devCreateUser(s, u);
             return null;
           }),
+        ownsSession: (s, id, user) => capture(() => this.account.ownsSession(s, id, user)),
         workbenchSession: (s) => capture(() => this.account.workbenchSession(s)),
         sessionInfo: (s) => {
           if (this.accountFault === "down") return Promise.reject(new Error("connection refused"));

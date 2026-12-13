@@ -9,6 +9,7 @@
 // | `GET /login`、`GET /consent` | ログインと同意の画面（段階0の最小のもの） |
 // | `POST /mcp` | MCP（2026-07-28）。OAuthのアクセストークン（Bearer か DPoP）が要る |
 // | `POST /v1/setup`（本文 `{"token","name"}`、ログイン済み） | セットアップ用の資格情報で最初の管理者になる（仕様書 §4.1） |
+// | `POST /v1/cli/{device,verify,decision,token,logout}` | 専用 CLI のコード発行、確認、許可、交換、失効 |
 // | `GET /v1/session` | 本人の SQL セッションの文脈と表示に使う現在の権限（読み取りのみ） |
 // | `POST /v1/sessions` | SQLのセッションを開く。ログイン済みなら本人のセッション、開発用（`ALLOW_DEV_SESSIONS=1`）なら本文 `{"user"}` の利用者 |
 // | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
@@ -19,9 +20,12 @@
 // | `POST /v1/dev/placement`（本文 `{"warehouse_id"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
 import { auditEvent, auditFailure, auditSession, audited, clientRoute } from "./audit";
 import { credentialDigest } from "./account/service";
+import { newToken, sessionKey } from "./auth/token";
+import { type DeviceDB, checkPageScope, deviceRequest, sqlAccess } from "./auth/device";
 import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
@@ -33,6 +37,7 @@ export type { AccountApi } from "./statement";
 
 export interface EdgeDeps extends StatementDeps {
   account: AccountApi;
+  deviceDB: DeviceDB;
   /** Better Auth（ログインとOAuth）。 */
   auth: Auth;
   /** MCPの保護リソースの識別子。 */
@@ -45,17 +50,7 @@ export interface EdgeDeps extends StatementDeps {
   placement?: (warehouseId?: string) => Promise<unknown>;
 }
 
-/** トークンのハッシュをセッションの鍵にする（DOの記録にトークンそのものを残さない）。 */
-export async function sessionKey(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function newToken(): string {
-  const b = new Uint8Array(32);
-  crypto.getRandomValues(b);
-  return btoa(String.fromCharCode(...b)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
+export { sessionKey } from "./auth/token";
 
 function bearer(header: string | undefined): string {
   const m = header?.match(/^Bearer\s+(\S+)$/i);
@@ -137,6 +132,12 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const res = await route(c.req.raw, d);
     return res.status === 401 || res.status === 403 ? audited(d.account, event, async () => res) : res;
   });
+
+  app.use("/v1/cli/*", bodyLimit({
+    maxSize: 4096,
+    onError: (c) => c.json({ error: "invalid_request" }, 413),
+  }));
+  app.post("/v1/cli/:action", (c) => deviceRequest(deps(c.env), c.req.raw, c.req.param("action")));
 
   // ---- SQL ----
 
@@ -269,7 +270,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   app.get("/v1/session", async (c) => {
     const d = deps(c.env);
-    const key = await sessionKey(bearer(c.req.header("authorization")));
+    const access = await sqlAccess(d, bearer(c.req.header("authorization")));
+    if (access instanceof Response) return access;
+    const { key } = access;
     const session = await fromAccount(() => d.account.workbenchSession(key),
       d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS);
     return Response.json(session, { headers: { "cache-control": "no-store" } });
@@ -285,7 +288,10 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
   app.get("/v1/query-results/:warehouse/:id/pages/:index", async (c) => {
     const d = deps(c.env);
     const { warehouse, id, index } = c.req.param();
-    const key = await sessionKey(bearer(c.req.header("authorization")));
+    const access = await sqlAccess(d, bearer(c.req.header("authorization")));
+    if (access instanceof Response) return access;
+    const { key } = access;
+    checkPageScope(access.allowed);
     if (!isWarehouseId(warehouse) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ||
         !/^(0|[1-9][0-9]{0,9})$/.test(index) || !d.resultPage) throw edgeError("OBJECT_NOT_FOUND", "Query result not found.");
     const info = await fromAccount(() => d.account.sessionInfo(key));
@@ -296,7 +302,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
   // 送信前に UUIDv7 を永続化する必要がある文かだけを返す。実行と監査は /v1/sql に集約する。
   app.post("/v1/sql/classify", async (c) => {
     const d = deps(c.env);
-    const key = await sessionKey(bearer(c.req.header("authorization")));
+    const access = await sqlAccess(d, bearer(c.req.header("authorization")));
+    if (access instanceof Response) return access;
+    const { key } = access;
     await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS);
     const body = await c.req.json().catch(() => null) as { sql?: unknown } | null;
     if (typeof body?.sql !== "string") return c.json({ error: "sql must be a string" }, 400);
@@ -306,10 +314,15 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
 
   app.post("/v1/sql", async (c) => {
     const d = deps(c.env);
-    const route = clientRoute(c.req.header("x-shirokuma-client"));
-    let key: string;
+    let route = clientRoute(c.req.header("x-shirokuma-client"));
+    let access;
     try {
-      key = await sessionKey(bearer(c.req.header("authorization")));
+      access = await sqlAccess(d, bearer(c.req.header("authorization")));
+      if (access instanceof Response) {
+        const denied = access;
+        return audited(d.account, auditEvent("LOGIN", "CLI"), async () => denied);
+      }
+      if (access.allowed) route = "CLI";
     } catch (e) {
       return audited(d.account, auditEvent("LOGIN", route), async () => { throw e; });
     }
@@ -328,8 +341,9 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     if (pageRows !== undefined && (typeof pageRows !== "number" || !Number.isSafeInteger(pageRows) || pageRows < 1 || pageRows > 65536)) {
       return invalid("page_size must be an integer between 1 and 65536");
     }
-    return runStatement(d, key, body.sql, {
+    return runStatement(d, access.key, body.sql, {
       route,
+      ...(access.allowed && { allowed: access.allowed }),
       ...(pageRows === undefined ? {} : { pageRows }),
       ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
