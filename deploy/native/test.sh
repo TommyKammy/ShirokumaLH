@@ -31,7 +31,10 @@ cleanup() {
 trap cleanup EXIT
 stack() { node deploy/native/stack.mjs "$@"; }
 probe() {
-  export TEST_EDGE="$(cat "$root/$1/project")-edge-1"
+  local project
+  project=$(cat "$root/$1/project")
+  test "$(docker exec "$project-seaweedfs-1" stat -c '%a:%U' /run/lake/s3.json)" = "400:seaweed"
+  export TEST_EDGE="$project-edge-1"
   docker cp tests/contracts/oidc-issuer.mjs "$TEST_EDGE:/tmp/issuer.mjs"
   docker exec -d "$TEST_EDGE" node /tmp/issuer.mjs
   for i in {1..30}; do

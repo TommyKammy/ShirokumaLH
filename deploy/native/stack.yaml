@@ -29,7 +29,20 @@ services:
       retries: 40
   seaweedfs:
     image: chrislusf/seaweedfs:4.55
-    command: ["server", "-ip=seaweedfs", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/s3.json", "-master.volumeSizeLimitMB=1024"]
+    # The Linux host owner need not match the seaweed user. Only root reads the
+    # private bind mount. The original entrypoint drops privileges after copying.
+    tmpfs: [/run/lake]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        cp /etc/s3.json /run/lake/s3.json
+        chmod 0400 /run/lake/s3.json
+        chown seaweed:seaweed /run/lake/s3.json
+        exec /entrypoint.sh "$$@"
+      - prepare
+    command: ["server", "-ip=seaweedfs", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/run/lake/s3.json", "-master.volumeSizeLimitMB=1024"]
     volumes:
       - objects:/data
       - type: bind
