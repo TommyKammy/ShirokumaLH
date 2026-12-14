@@ -1,4 +1,5 @@
-// 実サーバーの開発用アカウントで試験する。ログイン自体はブラウザから OIDC を通す。
+// 通常は開発用アカウントと契約試験用 OIDC。明示指定時だけ Cloudflare 専用環境で試験する。
+import { checkCloudflareGuard, cloudflareTrial } from "./cloudflare-browser.mjs";
 import { cliBrowser } from "./cli-browser.mjs";
 import { deviceBrowser } from "./device-browser.mjs";
 import { chromium } from "playwright";
@@ -11,7 +12,13 @@ const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath
 try {
   const ports = process.argv.slice(2);
   assert.ok(ports.length);
-  for (const port of ports) {
+  if (ports.length === 3 && ports[0] === "--cloudflare-guard") {
+    await checkCloudflareGuard(browser, await cloudflareTrial(process.env), ports[1], ports[2]);
+  } else if (ports.length === 1 && ports[0] === "--cloudflare") {
+    const trial = await cloudflareTrial(process.env);
+    console.log("Cloudflare browser", browser.version());
+    await check(trial.url, "Cloudflare", trial);
+  } else for (const port of ports) {
     assert.match(port, /^[0-9]+$/);
     await check("http://localhost:" + port, port === ports[0] ? "Wrangler" : "native");
   }
@@ -19,34 +26,19 @@ try {
   await browser.close();
 }
 
-async function check(url, target) {
+async function check(url, target, trial) {
   const context = await browser.newContext({ locale: "ja-JP", viewport: { width: 1440, height: 900 } });
+  if (trial) await trial.connect(context);
   const page = await context.newPage();
-  page.setDefaultTimeout(25000);
+  page.setDefaultTimeout(trial ? 90000 : 25000);
   const suffix = randomBytes(4).toString("hex").toUpperCase();
   // 引用符・バックスラッシュのある名前でも、履歴の件数制限より前に本人を絞り込む。
-  const user = "BROWSER_O'\\TEAM_" + suffix,
+  const user = trial ? "ADMIN" : "BROWSER_O'\\TEAM_" + suffix,
     wh = "BWH_" + suffix,
     db = "BDB_" + suffix,
     table = "T_" + suffix;
   const subject = "browser-" + suffix;
-  const admin = await fetch(url + "/v1/sessions", {
-    method: "POST",
-    body: JSON.stringify({ user: "ADMIN" }),
-    headers: { "content-type": "application/json" },
-  });
-  assert.equal(admin.status, 201);
-  const { token } = await admin.json();
-  const sql = async (sql) => {
-    const res = await fetch(url + "/v1/sql", {
-      method: "POST",
-      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-      body: JSON.stringify({ sql }),
-    });
-    const data = await res.json();
-    assert.ok(res.ok, sql + " " + data.code + " " + data.message);
-    return data.rows;
-  };
+  const sql = trial ? trial.sql : await localAdmin(url);
   const statements = [];
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
@@ -80,24 +72,33 @@ async function check(url, target) {
   try {
     await sql("USE ROLE ACCOUNTADMIN");
     await page.goto(url);
-    const waiting = page.waitForResponse((r) => r.url() === url + "/v1/sessions" && r.status() === 202);
-    await btn("IDプロバイダでログイン").press("Enter");
-    const { registration } = await (await waiting).json();
-    await page.getByText(/登録待ちです/).waitFor();
-    assert.match(registration, /^[0-9a-f-]+$/i);
-    await sql('CREATE USER "' + user + '" FROM REGISTRATION \'' + registration + "'");
-    await sql('GRANT ROLE ACCOUNTADMIN TO USER "' + user + '"');
+    if (trial) {
+      console.log("Cloudflare fixture", suffix);
+      const limits = await trial.limits();
+      assert.equal(limits.running_instances.used, 0);
+      assert.ok(limits.daily_run_time.cap - limits.daily_run_time.used >= 300);
+      await trial.login(page);
+    } else {
+      const waiting = page.waitForResponse((r) => r.url() === url + "/v1/sessions" && r.status() === 202);
+      await btn("IDプロバイダでログイン").press("Enter");
+      const { registration } = await (await waiting).json();
+      await page.getByText(/登録待ちです/).waitFor();
+      assert.match(registration, /^[0-9a-f-]+$/i);
+      await sql('CREATE USER "' + user + '" FROM REGISTRATION \'' + registration + "'");
+      await sql('GRANT ROLE ACCOUNTADMIN TO USER "' + user + '"');
+    }
     await sql("CREATE WAREHOUSE " + wh + " INITIALLY_SUSPENDED = TRUE AUTO_SUSPEND = 600");
     await sql("USE WAREHOUSE " + wh);
     await sql("CREATE DATABASE " + db);
     await sql("CREATE SCHEMA " + db + ".S");
     await sql("CREATE TABLE " + db + ".S." + table + " (ID BIGINT NOT NULL, TITLE VARCHAR)");
     await sql("ALTER WAREHOUSE " + wh + " SUSPEND");
-    await btn("登録状況を確認").click();
+    if (!trial) await btn("登録状況を確認").click();
+    else await page.reload();
     await choose("ロール", "ACCOUNTADMIN");
     await choose("ウェアハウス", wh);
     await page.locator(".cm-content").waitFor();
-    console.log("OK", url, "OIDC enrollment and session");
+    console.log("OK", url, trial ? "email session" : "OIDC enrollment and session");
     if (process.env.SCREEN_DIR) await page.screenshot({ path: process.env.SCREEN_DIR + "/ws.png" });
     await nav("データ");
     await btn(table).click();
@@ -105,6 +106,7 @@ async function check(url, target) {
     await inspect("detail");
     await nav("監査ログ");
     await btn("照会する").waitFor();
+    if (trial) await inspect("audit-entry");
     await nav("クエリ履歴");
     await btn("照会する").waitFor();
     await inspect("history-entry");
@@ -113,10 +115,15 @@ async function check(url, target) {
       "implicit execution",
     );
     assert.ok((await sql("SHOW WAREHOUSES")).some((row) => row.includes(wh) && row.includes("SUSPENDED")));
+    if (trial) {
+      assert.equal((await trial.limits()).running_instances.used, 0);
+      console.log("browsing SQL", statements.length);
+    }
     console.log("OK", url, "browsing kept warehouse suspended");
     await btn("照会する").click();
     await page.getByRole("table", { name: "クエリの一覧" }).waitFor();
-    assert.ok(statements.some((r) => r.sql.includes("QUERY_HISTORY_BY_USER(USER_NAME => 'BROWSER_O''\\\\TEAM_")));
+    if (trial) assert.ok(statements.some((r) => r.sql.includes("QUERY_HISTORY_BY_USER(USER_NAME => 'ADMIN'")));
+    else assert.ok(statements.some((r) => r.sql.includes("QUERY_HISTORY_BY_USER(USER_NAME => 'BROWSER_O''\\\\TEAM_")));
     await nav("ワークシート");
     const edit = page.locator(".cm-content");
     const execute = async (text) => {
@@ -126,11 +133,21 @@ async function check(url, target) {
       await edit.press("ControlOrMeta+Enter");
       await page.locator(".ws-status .b-green").waitFor();
     };
+    const answer = page.waitForResponse((r) =>
+      r.url() === url + "/v1/sql" && r.request().postDataJSON()?.sql === "SELECT 42 AS ANSWER",
+    );
     await execute("SELECT 42 AS ANSWER");
+    const queryId = (await answer).headers()["x-shirokuma-query-id"];
+    assert.match(queryId, /^[0-9a-f-]{32,36}$/i);
     await page.locator(".ws-output").getByText("42", { exact: true }).waitFor();
     const download = page.waitForEvent("download");
     await btn("CSVで保存").click();
-    assert.equal(await (await download).failure(), null);
+    const csv = await download;
+    assert.equal(await csv.failure(), null);
+    if (trial) {
+      assert.match(await readFile(await csv.path(), "utf8"), /ANSWER[\s\S]*42/);
+      await trial.delivered("QUERY_ID='" + queryId + "'");
+    }
     await nav("クエリ履歴");
     await btn("照会する").click();
     await page
@@ -139,8 +156,10 @@ async function check(url, target) {
       .first()
       .waitFor();
     const entry = page.getByRole("row").filter({ hasText: "ANSWER" }).first();
+    if (trial) assert.match(await entry.innerText(), /SELECT \? AS ANSWER/);
     await entry.getByRole("button").click();
     await page.locator(".inspector .plan li").first().waitFor();
+    if (trial) await page.locator(".inspector").getByText(queryId, { exact: true }).waitFor();
     await inspect("history");
     await nav("監査ログ");
     await btn("照会する").click();
@@ -153,7 +172,7 @@ async function check(url, target) {
     await page.locator(".inspector").getByText("WEB", { exact: true }).waitFor();
     await nav("操作の確認");
     await page.getByRole("table", { name: "操作の一覧" }).waitFor();
-    if (process.env.SHIROKUMA_BROWSER_FIXTURES) {
+    if (!trial && process.env.SHIROKUMA_BROWSER_FIXTURES) {
       const file = process.env.SHIROKUMA_BROWSER_FIXTURES + "/age-" + target + ".json";
       const { operation } = JSON.parse(await readFile(file, "utf8"));
       const row = page.getByRole("row").filter({ hasText: operation });
@@ -200,6 +219,7 @@ async function check(url, target) {
     await edit.press("Escape");
     console.log("OK", url, "CSV and lossless JSON upload to pinned table");
     async function inspect(name) {
+      if (trial) console.log("inspect", name);
       const result = await new AxeBuilder({ page })
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
         .analyze();
@@ -251,6 +271,10 @@ async function check(url, target) {
     await inspect("roles");
     console.log("OK", url, "admin views, confirmation, Escape and executed SQL match");
     const created = statements.find((q) => q.sql === preview);
+    if (trial) {
+      await trial.delivered("OPERATION_ID='" + created.operation_id + "'");
+      await trial.delivered("OPERATION_ID='" + receipt.operation_id + "'");
+    }
     await nav("ワークシート");
     await execute(
       "SELECT OPERATION_ID,OBJECT_NAME,QUERY_TEXT,USER_NAME FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
@@ -270,12 +294,12 @@ async function check(url, target) {
     let lostId;
     await page.route("**/v1/sql", async (route) => {
       const request = route.request().postDataJSON();
-      if (request.sql !== insert || lostId) return route.continue();
+      if (request.sql !== insert || lostId) return route.fallback();
       lostId = request.operation_id;
       assert.ok(lostId);
       const saved = await page.evaluate((id) => Object.keys(localStorage).some((k) => k.endsWith(id)), lostId);
       assert.ok(saved, "ID before send");
-      const response = await route.fetch();
+      const response = trial ? await trial.request(route) : await route.fetch();
       assert.ok(response.ok(), "commit before losing response");
       await route.abort("failed");
     });
@@ -322,7 +346,8 @@ async function check(url, target) {
       .waitFor();
     assert.ok(before);
     await btn("ログアウト").click();
-    await btn("IDプロバイダでログイン").click();
+    if (trial) await trial.login(page);
+    else await btn("IDプロバイダでログイン").click();
     await page
       .locator(".feedback")
       .getByText(/MISSING/)
@@ -376,6 +401,19 @@ async function check(url, target) {
     await confirmAdmin("ウェアハウスを作成");
     assert.ok((await sql("SHOW WAREHOUSES")).some((row) => row.includes("EXTRA_" + suffix) && row.includes("SUSPENDED")));
     console.log("OK", url, "created suspended WH");
+    if (trial) {
+      await nav("ワークシート");
+      await choose("ウェアハウス", "EXTRA_" + suffix);
+      await edit.click();
+      await edit.press("ControlOrMeta+a");
+      await page.keyboard.insertText("SELECT 1 AS SECOND_WH");
+      await edit.press("ControlOrMeta+Enter");
+      await page.locator(".feedback").getByText(/RESOURCE_LIMIT_EXCEEDED/).waitFor();
+      assert.ok((await sql("SHOW WAREHOUSES")).some((row) => row.includes("EXTRA_" + suffix) && row.includes("SUSPENDED")));
+      assert.match(await page.locator(".feedback .danger").innerText(), /同時起動数/);
+      await inspect("instance-limit");
+      await choose("ウェアハウス", wh);
+    }
     await page.locator(".side").getByText("ユーザー", { exact: true }).click();
     await btn("外部IDを直接入力").click();
     await page.getByLabel("ログイン名", { exact: true }).fill("USER_" + suffix);
@@ -391,17 +429,36 @@ async function check(url, target) {
     await form.getByLabel("名前", { exact: true }).fill("MASK_" + suffix);
     await form.getByRole("combobox", { name: "スキーマ", exact: true }).selectOption('"' + db + '"."S"');
     await confirmAdmin("マスキングポリシーを作成");
+    if (trial) await page.locator(".adm-nav button").filter({ hasText: "MASK_" + suffix }).click();
     await page.getByText("＋ 列に割り当てる", { exact: true }).click();
     await page.getByRole("combobox", { name: "テーブル", exact: true }).selectOption('"' + db + '"."S"."' + table + '"');
     await page.getByLabel(/対象列/).fill("TITLE");
     await confirmAdmin("割り当てる");
     assert.ok(JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
+    if (trial) {
+      await nav("ワークシート");
+      await execute("SELECT TITLE FROM " + db + ".S." + table + " WHERE ID=10");
+      await output.getByRole("cell", { name: "***", exact: true }).waitFor();
+      await inspect("masked");
+      await nav("ポリシー");
+      await page.locator(".adm-nav button").filter({ hasText: "MASK_" + suffix }).click();
+    }
     await confirmAdmin("解除");
     assert.ok(!JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
     console.log("OK", url, "created, attached, detached masking policy");
     await choose("セカンダリ", "NONE");
     await choose("ロール", "PUBLIC");
     assert.equal(await btn("監査ログ").count(), 0);
+    if (trial) {
+      await nav("ワークシート");
+      await edit.click();
+      await edit.press("ControlOrMeta+a");
+      await page.keyboard.insertText("CREATE ROLE BLOCKED_" + suffix);
+      await edit.press("ControlOrMeta+Enter");
+      await page.locator(".feedback").getByText(/INSUFFICIENT_PRIVILEGES/).waitFor();
+      assert.ok(!(await sql("SHOW ROLES")).some((r) => r.includes("BLOCKED_" + suffix)));
+      await inspect("denied");
+    }
     const other = await context.newPage();
     await other.goto(url);
     await other.locator(".cm-content").waitFor();
@@ -411,13 +468,42 @@ async function check(url, target) {
     await other.close();
     await inspect("login");
     console.log("OK", url, "reduced privileges and logout");
-    await deviceBrowser(page, url, user);
-    await cliBrowser(page, url, user, suffix);
+    if (!trial) {
+      await deviceBrowser(page, url, user);
+      await cliBrowser(page, url, user, suffix);
+    }
     assert.deepEqual(errors, []);
   } catch (e) {
     console.error("browser", url, errors, (await page.locator("body").innerText()).slice(-700));
     throw e;
   } finally {
     await context.close();
+    if (trial) {
+      const warehouses = await sql("SHOW WAREHOUSES");
+      if (warehouses.some((row) => row.includes(wh) && !row.includes("SUSPENDED"))) {
+        await sql("ALTER WAREHOUSE " + wh + " SUSPEND");
+      }
+      assert.equal((await trial.limits()).running_instances.used, 0);
+    }
   }
+}
+
+async function localAdmin(url) {
+  const admin = await fetch(url + "/v1/sessions", {
+    method: "POST",
+    body: JSON.stringify({ user: "ADMIN" }),
+    headers: { "content-type": "application/json" },
+  });
+  assert.equal(admin.status, 201);
+  const { token } = await admin.json();
+  return async (sql) => {
+    const res = await fetch(url + "/v1/sql", {
+      method: "POST",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: JSON.stringify({ sql }),
+    });
+    const data = await res.json();
+    assert.ok(res.ok, sql + " " + data.code + " " + data.message);
+    return data.rows;
+  };
 }

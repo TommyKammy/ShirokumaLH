@@ -31,6 +31,18 @@ interface ActiveQuery {
   query_tag: string;
 }
 
+// 同じ 429 でも同時起動・日次・保存量では対処が異なる。既知の理由だけを訳す。
+function limitMessage(message: string): string {
+  const reason = message.replace(/^the warehouse could not start: /, "");
+  if (reason.startsWith("The account has reached its limit on running warehouse instances."))
+    return "ウェアハウスの同時起動数が上限に達しました。ほかのウェアハウスを停止してから再実行してください。";
+  if (reason.startsWith("The account has used up its daily warehouse run time."))
+    return "本日のウェアハウスの実行時間を使い切りました。次の UTC 00:00 以降に再実行してください。";
+  if (reason.startsWith("The account has reached its storage limit."))
+    return "保存量が上限に達したため、書き込めません。管理者に空き容量の確保または上限の変更を依頼してください。";
+  return message;
+}
+
 export class ApiError extends Error {
   operationId?: string;
   queryId?: string;
@@ -40,7 +52,7 @@ export class ApiError extends Error {
     message: string,
     public status = 0,
   ) {
-    super(message);
+    super(code === "RESOURCE_LIMIT_EXCEEDED" ? limitMessage(message) : message);
     this.name = "ApiError";
   }
 }

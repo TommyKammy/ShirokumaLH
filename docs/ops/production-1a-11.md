@@ -25,8 +25,33 @@ node apps/edge/dist/cycle.mjs
 ## 実環境での注意点
 
 - 初回の配送前は監査表の照会が404になる場合がある。測定プログラムで待つのは、実環境の履歴照会で `OBJECT_NOT_FOUND` が返った場合と履歴がまだ空の場合だけ。10秒ごとに確認し、360秒を超えても確認できなければ失敗とする。認証や権限のエラーは直ちに調査する。再試験時は前の試験で残ったデータを点検し、開始条件を無条件に緩めない。
-- 上限を変えたときは、対象セッションで `SHOW LIMITS` の設定値が切り替わったことを確認してから判定する。デプロイ直後は旧値で受け付ける時間がある。
+- 上限を変えたときは、対象セッションで `SHOW LIMITS` の設定値が切り替わったことを確認してから判定する。デプロイ直後は旧値で受け付ける時間がある。変更中は利用者の入口を閉じ、確認要求を連続させず間隔を空ける。待ち時間の長さだけで変更済みと判定しない。
 - 撤去時は先にウェアハウスの停止を確認し、入口を削除してから Access 設定を消す。監査の配送停止後、専用のカタログとバケットだけを対象にする。バケットが空に見えても削除が409なら、S3 の `ListMultipartUploads` で未完了の転送を調べる。今回の検証で作ったものだけを `AbortMultipartUpload` で中止し、再度一覧を確認する。イメージのタグと一時キーも撤去し、開始前の一覧と比較する。
+
+## ワークベンチの実ブラウザ試験
+
+[ブラウザ試験](../../apps/web/test/browser.mjs)の `--cloudflare` は検証専用アカウントに実際の書き込みを行う。通常の契約試験はローカルのポートだけを受け取り、このモードを使わない。
+
+1. 使い捨ての `lhwb-<小文字16進6桁>-edge.<サブドメイン>.workers.dev` を Access の検証者限定にする。匿名のトップページと `/v1/session` が401になることを確認する。実サービス、既存のカタログ、開発用セッションを使わない。
+2. メール認証用の合成利用者を用意し、初回管理者 `ADMIN` として登録する。登録後は新規登録を無効にする。同じ利用者の照合用セッションを別に開く。環境変数は上記の `SHIROKUMA_EDGE_URL`、`SHIROKUMA_TEST_HOST`、`SHIROKUMA_SQL_TOKEN`、`CF_ACCESS_CLIENT_ID`、`CF_ACCESS_CLIENT_SECRET` と、ブラウザ入力用の `SHIROKUMA_TEST_EMAIL`、`SHIROKUMA_TEST_PASSWORD`。値は秘密管理から渡し、ブラウザのトレースや詳細な通信ログは取らない。Access ヘッダーは対象オリジンだけに追加し、リダイレクトには追従しない。
+3. `CHROME_PATH` に Chrome の実行ファイルを指定するか、Playwright 対応の Chromium を用意する。`SCREEN_DIR` を使う場合は非公開の空ディレクトリとし、画像には試験データだけを映す。Pipelines が初回配送を終え、ウェアハウスが停止し、実行時間が300秒以上残っていることを確認する。
+
+```bash
+node apps/web/test/browser.mjs --cloudflare
+```
+
+4. 出力の `Cloudflare fixture` の8桁を `FIXTURE` に控える。履歴への反映は実行応答のクエリ ID か操作 ID で待つ。取り込み、ロール、外部 ID を持つ試験ユーザー、マスキングポリシー、2台目の起動拒否、通信切断と再開を検査する。ログアウトと稼働0を確認する。
+5. 同じ検証環境で以下を順に実行する。`revoke` は専用の閲覧ロールを作り、CSV 保存後に SELECT を取り消す。続いて Edge の `STORAGE_LIMIT_BYTES` だけを1に変更し、反映を確認してから `storage` を実行する。最後に `DAILY_RUN_SECONDS` を1に変更し、反映後に `daily_run_time` を実行する。上限変更は試験コードに含めない。設定値または使用量が想定と違う場合は停止する。
+
+```bash
+node apps/web/test/browser.mjs --cloudflare-guard "$FIXTURE" revoke
+# 保存上限の変更後
+node apps/web/test/browser.mjs --cloudflare-guard "$FIXTURE" storage
+# 日次上限の変更後
+node apps/web/test/browser.mjs --cloudflare-guard "$FIXTURE" daily_run_time
+```
+
+6. 残った稼働、未決着、隔離を確認し、上記の撤去手順に従う。画面の自動検査、実際の画像の確認、利用者自身の受け入れは分けて記録する。
 
 ## 残りの判定
 
