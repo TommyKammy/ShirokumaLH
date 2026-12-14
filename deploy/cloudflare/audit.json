@@ -1,0 +1,25 @@
+{
+  "fields": [
+    {"name": "event_id", "type": "string", "required": true},
+    {"name": "event_type", "type": "string", "required": true},
+    {"name": "route", "type": "string", "required": true},
+    {"name": "query_id", "type": "string", "required": true},
+    {"name": "operation_id", "type": "string", "required": true},
+    {"name": "user_id", "type": "string", "required": true},
+    {"name": "user_name", "type": "string", "required": true},
+    {"name": "role_name", "type": "string", "required": true},
+    {"name": "warehouse_id", "type": "string", "required": true},
+    {"name": "warehouse_name", "type": "string", "required": true},
+    {"name": "query_tag", "type": "string", "required": true},
+    {"name": "query_text", "type": "string", "required": true},
+    {"name": "execution_status", "type": "string", "required": true},
+    {"name": "error_code", "type": "string", "required": true},
+    {"name": "object_name", "type": "string", "required": true},
+    {"name": "grantee_name", "type": "string", "required": true},
+    {"name": "privilege", "type": "string", "required": true},
+    {"name": "profile", "type": "string", "required": true},
+    {"name": "start_time", "type": "int64", "required": true},
+    {"name": "end_time", "type": "int64", "required": true},
+    {"name": "bytes_scanned", "type": "int64", "required": true}
+  ]
+}

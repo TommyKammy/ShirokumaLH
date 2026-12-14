@@ -10,6 +10,7 @@
 // 一貫性はWorkers版と同じ形で守る: 記録の適用と書き込みは同期的（`node:sqlite` は同期のAPIで、書き込みは
 // 戻る前に確定する）で、JSの1つのスレッドの中で別の要求が割り込まない。1つのアカウントに1つのプロセスだけを
 // 動かす（複数のプロセスで同じ記録のファイルを書かない。複数台にする方法は段階1）。
+import { migrateAccount } from "../account/schema";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -72,7 +73,7 @@ const MAX_GATES = 64;
 /** 記録の保存先（`node:sqlite`）。Account DOの SqlLog と同じ表。 */
 export class SqliteLog implements LogStore {
   constructor(private readonly db: DatabaseSync) {
-    db.exec("CREATE TABLE IF NOT EXISTS authz_log (version INTEGER PRIMARY KEY, entry TEXT NOT NULL)");
+    migrateAccount(statement => db.prepare(statement).all());
   }
   head(): number {
     const row = this.db.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").get() as { v: number };
@@ -123,6 +124,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     },
   };
   const accountDb = open(config.dataDir, "account.sqlite");
+  const log = new SqliteLog(accountDb);
   const auditUrl = config.auditEngineUrl ?? (config.engineCommand ? undefined : config.engineUrl);
   const outbox = new AuditStore(
     (sql, ...args) => accountDb.prepare(sql).all(...args),
@@ -162,7 +164,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   }
   const account: AccountService = new AccountService(
     coreModule,
-    new SqliteLog(accountDb),
+    log,
     {
       // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
       insertStep: (warehouse, request, execution) => gate(warehouse).useInsert(request, execution, (size, input) => engineFor(warehouse).engine(size).insertStep(input)),

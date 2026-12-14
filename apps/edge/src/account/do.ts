@@ -1,5 +1,6 @@
 // Account DO（段階0の計画07）。アカウントに1つだけ置く、権限の正本。中身は service.ts の AccountService。
 // 記録はDOのSQLiteに置く。`sql.exec` は同期的で、書いた内容は応答より前に永続化される（output gate）。
+import { invalidateAfterRestore, migrateAccount } from "./schema";
 import type { AuditEvent } from "../audit";
 import { AuditStore } from "./audit-store";
 import { DurableObject } from "cloudflare:workers";
@@ -39,7 +40,7 @@ const REGION_KEY = "region";
 
 class SqlLog implements LogStore {
   constructor(private readonly sql: SqlStorage) {
-    sql.exec("CREATE TABLE IF NOT EXISTS authz_log (version INTEGER PRIMARY KEY, entry TEXT NOT NULL)");
+    migrateAccount(statement => sql.exec(statement).toArray());
   }
   head(): number {
     return this.sql.exec<{ v: number }>("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").one().v;
@@ -63,6 +64,13 @@ export class AccountDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const log = new SqlLog(ctx.storage.sql);
+    const restoreId = env.ACCOUNT_RESTORE_ID;
+    if (restoreId !== undefined) {
+      ctx.storage.transactionSync(() => invalidateAfterRestore(
+        (sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray(), restoreId,
+      ));
+    }
     this.outbox = new AuditStore(
       (sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray(),
       {
@@ -75,7 +83,7 @@ export class AccountDO extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(() => this.scheduleAudit(5000));
     this.service = new AccountService(
       coreModule,
-      new SqlLog(ctx.storage.sql),
+      log,
       {
         insertStep: async (warehouse, request, execution) => unwrap(await (await this.gate(warehouse)).insertStep(warehouse, request, execution)),
         reconcileData: async (warehouse, intent) => unwrap(await (await this.gate(warehouse)).reconcileData(warehouse, intent)),

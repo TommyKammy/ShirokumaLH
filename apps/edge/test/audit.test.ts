@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { type AuditEvent, auditCommand, auditEvent, auditStatement, redactSql } from "../src/audit";
 import { uuid7 } from "../src/core/wasm";
@@ -20,6 +21,15 @@ function recording(options: HarnessOptions = {}) {
   });
   return { h, starts, events };
 }
+
+it("Pipelines の列名・順序・型を監査イベントに合わせる", () => {
+  const schema = new URL("../../../deploy/cloudflare/audit.json", import.meta.url);
+  expect(JSON.parse(readFileSync(schema, "utf8")).fields).toEqual(
+    Object.entries(auditEvent("QUERY", "SQL")).map(([name, value]) => ({
+      name, type: typeof value === "number" ? "int64" : "string", required: true,
+    })),
+  );
+});
 
 describe("監査の入口", () => {
   it("構文エラー、引用符、コメント、資格情報の節も保存前に除去する", () => {
