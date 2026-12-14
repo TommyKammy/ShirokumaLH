@@ -1,0 +1,63 @@
+// Read only non-secret settings. Emit sibling configs to preserve Wrangler's relative paths.
+import { readFileSync, writeFileSync } from "node:fs";
+const root = new URL("../../apps/", import.meta.url);
+const source = (app) =>
+  JSON.parse(readFileSync(new URL(app + "/wrangler.jsonc", root), "utf8").replace(/^\s*\/\/.*$/gm, ""));
+const file = process.argv[3] === "--check" ? "wrangler.check.json" : "wrangler.release.json";
+const c = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const keys = Object.keys(JSON.parse(readFileSync(new URL("example.json", import.meta.url), "utf8")));
+if (
+  Object.keys(c).length !== keys.length ||
+  keys.some((k) => typeof c[k] !== "string" || !c[k].trim() || c[k].trim() !== c[k])
+)
+  throw Error("expected the non-secret fields from example.json");
+for (const key of ["issuer", "origin"]) {
+  const u = new URL(c[key]);
+  if (
+    u.protocol !== "https:" ||
+    u.username ||
+    u.password ||
+    u.search ||
+    u.hash ||
+    (key === "origin" && u.origin !== c.origin)
+  )
+    throw Error("invalid " + key);
+}
+if (
+  !/^[a-z][a-z0-9-]{1,39}[a-z0-9]$/.test(c.prefix) ||
+  !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(c.databaseId) ||
+  !/^[a-f0-9]{32}$/.test(c.streamId) ||
+  !/^audit_[a-f0-9]{32}$/.test(c.auditNamespace)
+)
+  throw Error("invalid resource identifier");
+const warehouse = source("warehouse");
+warehouse.name = c.prefix + "-warehouse";
+warehouse.vars.OVERAGE_USD = "0";
+const edge = source("edge");
+delete edge.env;
+edge.name = c.prefix + "-edge";
+edge.workers_dev = false;
+edge.routes = [{ pattern: new URL(c.origin).hostname, custom_domain: true }];
+edge.assets = { directory: "../web/dist" };
+Object.assign(edge.vars, {
+  PUBLIC_URL: c.origin,
+  OIDC_ISSUER: c.issuer,
+  OIDC_CLIENT_ID: c.clientId,
+  FIRST_ADMIN_SUBJECT: c.adminSubject,
+  AUDIT_NAMESPACE: c.auditNamespace,
+  MAX_RUNNING_INSTANCES: "1",
+  DAILY_RUN_SECONDS: "900",
+  STORAGE_LIMIT_BYTES: "1073741824",
+});
+if (process.env.ACCOUNT_RESTORE_ID !== undefined) {
+  if (!/^[a-f0-9]{32}$/.test(process.env.ACCOUNT_RESTORE_ID)) throw Error("invalid restore ID");
+  edge.vars.ACCOUNT_RESTORE_ID = process.env.ACCOUNT_RESTORE_ID;
+}
+edge.pipelines = [{ binding: "AUDIT_PIPELINE", stream: c.streamId }];
+edge.d1_databases[0].database_name = c.prefix + "-auth";
+edge.d1_databases[0].database_id = c.databaseId;
+edge.r2_buckets[0].bucket_name = c.prefix + "-results";
+edge.durable_objects.bindings.find((b) => b.name === "ENGINE").script_name = warehouse.name;
+for (const [app, config] of Object.entries({ warehouse, edge })) {
+  writeFileSync(new URL(app + "/" + file, root), JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+}

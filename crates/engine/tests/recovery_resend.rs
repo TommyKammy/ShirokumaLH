@@ -1018,3 +1018,58 @@ async fn lost_fence_reply_and_an_original_winning_the_race_are_resolved_by_rerea
         }
     }
 }
+
+/// 1A-10。実時間で広告期限を超えるため、通常のCIでは固定時計の境界試験を使う。
+#[tokio::test]
+#[ignore = "requires local Lakekeeper v0.15.1 and 30 minutes"]
+async fn recovery_after_real_lakekeeper_expiry() {
+    let sent = Env::with_keys().await.expect("Lakekeeper required");
+    let unsent = Env::with_keys().await.unwrap();
+    let lifetime = shirokuma_engine::operations::parse_duration_seconds(
+        sent.engine.idempotency_key_lifetime().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lifetime, 1800);
+    let a = op();
+    let b = op();
+    let accepted = sent.insert(a, "(1)");
+    let claimed = unsent.insert(b, "(2)");
+    sent.proxy.on_key(&key_of(a), Action::DropResponse);
+    let err = sent
+        .worker(Faults::default())
+        .execute(&accepted)
+        .await
+        .unwrap_err();
+    assert!(unknown(&err));
+    unsent
+        .faulty(FaultPoint::AfterClaim)
+        .execute(&claimed)
+        .await
+        .unwrap_err();
+    assert_eq!(sent.sent_with_key(a), 1);
+    assert_eq!(unsent.sent_with_key(b), 0);
+
+    eprintln!("waiting past Lakekeeper's {lifetime}s key lifetime");
+    tokio::time::sleep(Duration::from_secs(lifetime as u64 + 1)).await;
+
+    let result = sent
+        .worker(Faults::default())
+        .execute(&accepted)
+        .await
+        .unwrap();
+    assert_eq!(result.state, OperationState::Committed);
+    assert_eq!(sent.sent_with_key(a), 1);
+    assert_eq!(sent.evidence_snapshots(a).await, 1);
+    assert_eq!(sent.ids().await, vec![1]);
+
+    let err = unsent
+        .worker(Faults::default())
+        .execute(&claimed)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitConflict);
+    assert_eq!(unsent.state(b), Some(OperationState::Failed));
+    assert_eq!(unsent.sent_with_key(b), 0);
+    assert_eq!(unsent.evidence_snapshots(b).await, 0);
+    assert!(unsent.ids().await.is_empty());
+}

@@ -68,6 +68,8 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    /// オフライン復元時に正本の末尾に加える。未確定の操作に固定した実行情報は残す。
+    InvalidateSessions,
     ExecuteColumns {
         #[serde(default)]
         ddl_v2: bool,
@@ -748,6 +750,14 @@ impl Account {
                     now,
                 )?;
                 self.catalog = Some(working);
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({ "kind": "done" }),
+                })
+            }
+            Entry::InvalidateSessions => {
+                self.catalog()?;
+                self.sessions.clear();
                 Ok(Applied {
                     changed: true,
                     reply: json!({ "kind": "done" }),

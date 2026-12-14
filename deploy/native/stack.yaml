@@ -1,0 +1,121 @@
+# 独立した配布用。開発用 compose.yaml の資格情報・ポート・ボリュームを共有しない。
+x-engine: &engine
+  SHIROKUMA_CATALOG_TYPE: lakekeeper
+  SHIROKUMA_CATALOG_VERSION: "0.15.1"
+  SHIROKUMA_CATALOG_URI: http://lakekeeper:8181/catalog
+  SHIROKUMA_WAREHOUSE: shirokuma
+  SHIROKUMA_S3_ENDPOINT: http://seaweedfs:8333
+  SHIROKUMA_S3_REGION: us-east-1
+  SHIROKUMA_S3_ACCESS_KEY_ID: ${LH_ACCESS:?}
+  SHIROKUMA_S3_SECRET_ACCESS_KEY: ${LH_SECRET:?}
+  SHIROKUMA_S3_PATH_STYLE: "true"
+
+x-lake: &lake
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:${LH_PG:?}@postgres:5432/lakekeeper
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:${LH_PG:?}@postgres:5432/lakekeeper
+  LAKEKEEPER__PG_ENCRYPTION_KEY: ${LH_KEY:?}
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: ${LH_PG:?}
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lakekeeper -h 127.0.0.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.55
+    command: ["server", "-ip=seaweedfs", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/s3.json", "-master.volumeSizeLimitMB=1024"]
+    volumes:
+      - objects:/data
+      - type: bind
+        source: ${LH_HOME:?}/s3.json
+        target: /etc/s3.json
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && wget -q -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  create-bucket:
+    image: chrislusf/seaweedfs:4.55
+    depends_on:
+      seaweedfs: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-ec", "echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q warehouse || echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
+  migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["migrate"]
+    environment: *lake
+    depends_on:
+      postgres: {condition: service_healthy}
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    command: ["serve"]
+    environment: *lake
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+  setup:
+    image: curlimages/curl:8.16.0
+    depends_on:
+      lakekeeper: {condition: service_healthy}
+      create-bucket: {condition: service_completed_successfully}
+    volumes: ["./setup-stack.sh:/setup.sh:ro"]
+    environment:
+      LH_ACCESS: ${LH_ACCESS:?}
+      LH_SECRET: ${LH_SECRET:?}
+    entrypoint: ["/bin/sh", "/setup.sh"]
+  audit:
+    image: ${LH_IMAGE:?}
+    command: ["/usr/local/bin/shirokuma-server"]
+    environment:
+      <<: *engine
+      SHIROKUMA_LISTEN: 0.0.0.0:8080
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  edge:
+    image: ${LH_IMAGE:?}
+    init: true
+    stop_grace_period: 90s
+    depends_on:
+      audit: {condition: service_healthy}
+    environment:
+      <<: *engine
+      SHIROKUMA_EDGE_DATA: /state
+      SHIROKUMA_EDGE_LISTEN: 0.0.0.0:8798
+      ENGINE_COMMAND: /usr/local/bin/shirokuma-server
+      AUDIT_ENGINE_URL: http://audit:8080
+      PUBLIC_URL: ${PUBLIC_URL:?}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
+      OIDC_ISSUER: ${OIDC_ISSUER:?}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      FIRST_ADMIN_SUBJECT: ${FIRST_ADMIN_SUBJECT:?}
+      MAX_RUNNING_INSTANCES: ${MAX_RUNNING_INSTANCES:-4}
+      DAILY_RUN_SECONDS: ${DAILY_RUN_SECONDS:-86400}
+      STORAGE_LIMIT_BYTES: ${STORAGE_LIMIT_BYTES:-10737418240}
+    volumes: [edge:/state]
+    ports: ["127.0.0.1:${LH_PORT:?}:8798"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8798/healthz"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+volumes:
+  pg:
+  objects:
+  edge:

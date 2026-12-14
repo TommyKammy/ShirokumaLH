@@ -139,3 +139,17 @@ jobs:
           docker logs engine 2>&1 | tee engine.log
           test "$code" = 0
           grep -q "max lifetime reached" engine.log
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 配布物と両 Worker のオフライン検証
+        run: |
+          apps/edge/scripts/build-core.sh
+          deploy/native/build.sh shirokumalh-native:local --built
+          deploy/cloudflare/check.sh
+      - name: Compose の新規起動・再起動・暗号化バックアップ・別環境への復元
+        timeout-minutes: 12
+        run: deploy/native/test.sh

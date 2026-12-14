@@ -11,3 +11,6 @@ node_modules/
 .dev.vars*
 wrangler.measure.jsonc
 wrangler.auth.jsonc
+
+/apps/*/wrangler.release.json
+/apps/*/wrangler.check.json

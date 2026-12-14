@@ -55,7 +55,7 @@ SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_WAREHOUSE(WAREHOUSE_NAME
 
 ## 本番確認の範囲
 
-2026-12-12 に [Cloudflare の料金表](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)を確認した。Workers Paid で取り込みは無料、SQL 変換・出力はそれぞれ月50 GBまでを含む。超過時は変換が 0.04 米ドル/GB、Iceberg 出力が 0.06 米ドル/GB。R2 とカタログは別に見積もる。今回は有料リソースを作成しない。実ストリームの設定・デプロイは1A-10、本番での費用と反映遅延の測定は1A-11で扱う。
+2026-12-12 に [Cloudflare の料金表](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)を確認した。Workers Paid で取り込みは無料、SQL 変換・出力はそれぞれ月50 GBまでを含む。超過時は変換が 0.04 米ドル/GB、Iceberg 出力が 0.06 米ドル/GB。R2 とカタログは別に見積もる。今回は有料リソースを作成しない。[1A-10](1a-10-deploy.md) で配布設定を用意し、実ストリームの作成・デプロイ、費用と反映遅延の測定は1A-11で扱う。
 
 ## プロファイルとプランの開示
 

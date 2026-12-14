@@ -116,6 +116,7 @@ export type Entry =
       seed: string;
       now: number;
     }
+  | { type: "invalidate_sessions" }
   | { type: "open_session"; key: string; user: string }
   | {
       type: "execute";

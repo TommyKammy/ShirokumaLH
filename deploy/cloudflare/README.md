@@ -1,0 +1,43 @@
+# Cloudflare 配布手順
+
+1A-10 ではオフライン検証までを実施する。実リソースの作成、実アカウントへの反映、外部 IdP と復旧の検証は 1A-11 で扱う。
+
+## ローカルで確認する
+
+[ビルド環境](../native/README.md)を用意し、リポジトリのルートから実行する。Wrangler はロックファイルの版を使う。Wrangler のログには公開設定や識別子が出るため、CI では架空の [example.json](example.json) だけを使う。
+
+```bash
+pnpm install --frozen-lockfile
+apps/edge/scripts/build-core.sh
+apps/warehouse/scripts/build-engine.sh
+pnpm --filter @shirokumalh/web build
+deploy/cloudflare/check.sh
+```
+
+[設定生成](config.mjs) は両アプリの [Wrangler 設定](https://developers.cloudflare.com/workers/wrangler/configuration/) を読み、相対パスを保った検証用の `wrangler.check.json` を作る。Warehouse と Edge を dry-run し、一時ディレクトリの D1 に移行を2回適用する。復元用の認証消去 SQL と、停止中に複製したローカルの Account DO での失効も試す。API への公開や実カタログとの通信は行わない。Container のイメージビルドとサイズ検査は CI の別ステップで行う。
+
+## 実アカウントでの手順（1A-11）
+
+[費用のガード](../../docs/ops/cloudflare-cost-guard.md) に従い、対象アカウント、費用、削除対象と停止方法を確認してから進める。例の設定では同時起動1、1日の実行900秒、保存1 GiB、Budget DO の超過許容額0ドル。Cloudflare 全体の請求上限を保証する設定ではない。
+
+1. 専用のプロジェクト名を `prefix` に決める。配布用ドメインを管理者に制限し、OIDC に `<origin>/api/auth/callback/oidc` を登録する。HTTPS の発行者、クライアントID、最初の管理者の検証済み `sub` を準備する。開発用登録と開発用セッションは無効のままにする。
+2. D1 に `<prefix>-auth`、非公開の R2 に `<prefix>-results` を作る。結果用バケットの `query-results/` に1日後の削除規則を設定する。Iceberg は[専用の別バケットと Basin Catalog](../../docs/ops/production-06a-basin.md)を使う。自動回収と compaction は止める。結果の削除規則をデータバケットに適用しない。
+3. [構造化ストリーム](https://developers.cloudflare.com/basin-pipelines/streams/manage-streams/)を [audit.json](audit.json) で作り、Worker のバインドだけを許可する。例は `pnpm --dir apps/edge exec wrangler pipelines streams create lh_audit --schema-file ../../deploy/cloudflare/audit.json --http-enabled=false`。乱数で決めた `audit_` + 小文字16進32桁の名前空間を固定し、同じ Basin Catalog の `events` 表を出力先にする。Pipelines の設定で Iceberg sink を作り、21列すべてを定義順に明示して転送する。追加の列や型変換を入れず、[エンジンの判定](../../crates/engine/src/audit.rs)に必要な必須列・フィールドID・非分割を照合する。実際の sink と履歴の互換性は 1A-11 の判定項目。
+4. 例をリポジトリ外にコピーし、設定を実値に置き換える。D1 の UUID とストリームの ID を使う。Warehouse 用の非公開 JSON に `CONTROL_TOKEN`、`SHIROKUMA_CATALOG_URI`、`SHIROKUMA_WAREHOUSE`、`SHIROKUMA_CATALOG_TOKEN` を入れる。Edge 用の別の非公開 JSON に乱数の `BETTER_AUTH_SECRET`（32文字以上）と秘密クライアントの場合の `OIDC_CLIENT_SECRET` を入れる。各ファイルは 0600 で保管し、コマンドラインや変数設定に秘密の値を直接書かない。
+5. 対象アカウントと生成した2ファイルを確認する。初回は `ACCOUNT_RESTORE_ID` を未設定にする。[D1 の移行](https://developers.cloudflare.com/d1/reference/migrations/)を先に適用し、Container と Warehouse DO を持つ Worker、その名前を参照する Edge の順にデプロイする。公開は Edge の独自ドメインだけとし、[同一オリジンの静的資産](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/)を配信する。
+
+```bash
+node deploy/cloudflare/config.mjs "$HOME/lh/site.json"
+pnpm --dir apps/edge exec wrangler d1 migrations apply DB --remote --config wrangler.release.json
+pnpm --dir apps/warehouse exec wrangler deploy --config wrangler.release.json --secrets-file "$HOME/lh/warehouse.json"
+pnpm --dir apps/edge exec wrangler deploy --config wrangler.release.json --secrets-file "$HOME/lh/edge.json"
+```
+
+6. 外部公開前に OIDC、Web・CLI・MCP、ポリシー、監査履歴の反映遅延、停止・再開、上限、未決着操作を確認する。途中で失敗したら入口を閉じ、必要に応じて Warehouse の `CONTAINERS_HALT` を有効にする。鍵とデータを保持し、移行後の版と互換なコードだけを使う。
+
+## 更新・障害復旧の確認項目
+
+- 書き込みを止め、実行と監査配送の完了を確認する。アラーム、外部書き込み、回収が進まない時間帯で、[Account DO の復旧地点](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)、D1 の復旧地点とエクスポート、Iceberg の表 UUID・メタデータの位置・スナップショット、参照中の R2 オブジェクト、監査名前空間、配布版と鍵の版を同じ記録に対応させる。更新後も戻せるよう独立した保管先で参照先を保全する。
+- 隔離した復旧先で正本とカタログ、データ、D1 を同じ時点へ戻し、外部入口を閉じたまま移行を適用する。D1 の復旧先にだけ [clear-auth.sql](../clear-auth.sql) を適用し、認証秘密を交換する。結果バケットには新しい空のものを使う。`ACCOUNT_RESTORE_ID` に復旧のたびに新しい16バイトの乱数を小文字16進で渡し、設定を生成する。Account DO は正本に旧セッション失効を一度だけ追記する。同じ復旧作業中は同じ値を使う。
+- 旧トークンが拒否され、新しいログインが再起動後も有効であること、権限とレコードの一致、操作台帳とコミット証跡、履歴の可視性を照合してから公開と回収を再開する。
+- **未実証**。ローカルの保存先コピーは、実アカウント間の移送には使えない。DO の時点復旧だけでは D1、Basin、R2 との整合も保証できない。実アカウントで復旧地点を取得し、空の環境へ移送する方法と一式の復旧が検証できるまで実データの受け入れを保留する。
