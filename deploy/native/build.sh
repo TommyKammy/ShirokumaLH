@@ -20,4 +20,7 @@ cp -R apps/edge/migrations "$stage/apps/edge/"
 cp -R apps/web/dist "$stage/apps/web/"
 cp apps/warehouse/container/shirokuma-server "$stage/"
 cp deploy/native/Dockerfile "$stage/"
+# The container runs as node. A restrictive host umask must not hide the
+# bundled application from that user. The private staging root stays 0700.
+chmod -R a+rX "$stage/apps"
 docker build -t "$tag" "$stage"
