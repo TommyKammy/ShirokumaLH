@@ -15,8 +15,11 @@ if (!local) {
 }
 assert.ok(env.SHIROKUMA_SQL_TOKEN);
 const headers = { authorization: "Bearer " + env.SHIROKUMA_SQL_TOKEN, "content-type": "application/json" };
-if (env.SHIROKUMA_ACCESS_TOKEN) headers["cf-access-token"] = env.SHIROKUMA_ACCESS_TOKEN;
-if (env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET) {
+if (env.SHIROKUMA_ACCESS_TOKEN) {
+  assert.ok(!local, "unexpected Access destination");
+  headers["cf-access-token"] = env.SHIROKUMA_ACCESS_TOKEN;
+} else if (env.CF_ACCESS_CLIENT_ID || env.CF_ACCESS_CLIENT_SECRET) {
+  assert.ok(!local && env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET, "check Access credentials and host");
   headers["CF-Access-Client-Id"] = env.CF_ACCESS_CLIENT_ID;
   headers["CF-Access-Client-Secret"] = env.CF_ACCESS_CLIENT_SECRET;
 }
@@ -36,7 +39,7 @@ async function sql(statement, operation_id, expected) {
   if (!r.ok) {
     const code = (await r.json().catch(() => ({}))).code;
     if (expected && code === expected) return;
-    throw Error(statement.split(" ")[0] + " HTTP " + r.status + " " + code);
+    throw Object.assign(Error(statement.split(" ")[0] + " HTTP " + r.status + " " + code), { status: r.status, code });
   }
   assert.ok(!expected, "expected a refusal");
   if (r.headers.get("content-type")?.includes("json")) return r.json();
@@ -95,7 +98,14 @@ try {
   report.replayAndMask = true;
   // 監査の読み取りでもウェアハウスが稼働する。自動停止の時計は読み取り終了後から測る。
   const history = "SELECT QUERY_ID FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY WHERE OPERATION_ID='" + op + "'";
-  while (!(await sql(history)).rows.length) {
+  // 初回の配送前は Basin に events 表自体がまだない場合がある。
+  for (;;) {
+    try {
+      if ((await sql(history)).rows.length) break;
+    } catch (error) {
+      if (local || error.status !== 404 || error.code !== "OBJECT_NOT_FOUND") throw error;
+      report.waitedForAuditTable = true;
+    }
     if (elapsed(written) > 360000) throw Error("audit visibility timeout");
     await delay(10000);
   }

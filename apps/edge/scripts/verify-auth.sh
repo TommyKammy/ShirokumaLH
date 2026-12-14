@@ -27,9 +27,9 @@ mkdir -p "$out"
 prefix="$out/$(date -u +%Y%m%dT%H%M%SZ)-$label"
 
 case "$SHIROKUMA_EDGE_URL" in
-  http://localhost*|http://127.0.0.1*) export SHIROKUMA_ACCESS_TOKEN="" ;;
+  http://localhost*|http://127.0.0.1*) export SHIROKUMA_ACCESS_TOKEN="" CF_ACCESS_CLIENT_ID="" CF_ACCESS_CLIENT_SECRET="" ;;
   *)
-    if [[ -z "${SHIROKUMA_ACCESS_TOKEN:-}" ]]; then
+    if [[ -z "${SHIROKUMA_ACCESS_TOKEN:-}" && -z "${CF_ACCESS_CLIENT_ID:-}" && -z "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
       SHIROKUMA_ACCESS_TOKEN="$(cloudflared access token -app="$SHIROKUMA_EDGE_URL" 2>/dev/null || true)"
       export SHIROKUMA_ACCESS_TOKEN
       [[ -n "$SHIROKUMA_ACCESS_TOKEN" ]] || echo "warning: no Access token (run: cloudflared access login $SHIROKUMA_EDGE_URL)" >&2
