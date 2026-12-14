@@ -145,6 +145,11 @@ jobs:
           node-version: lts/*
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: 復元用の Iceberg v2 変換を合成データで検査
+        run: |
+          python3 -m venv "$RUNNER_TEMP/restore"
+          "$RUNNER_TEMP/restore/bin/python" -m pip install --only-binary=:all: fastavro==1.14.0
+          "$RUNNER_TEMP/restore/bin/python" -B deploy/cloudflare/test_restore_iceberg.py
       - name: 配布物と両 Worker のオフライン検証
         run: |
           apps/edge/scripts/build-core.sh

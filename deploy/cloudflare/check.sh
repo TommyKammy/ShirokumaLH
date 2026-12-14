@@ -14,4 +14,5 @@ for pass in 1 2; do
   pnpm --dir apps/edge exec wrangler d1 migrations apply DB --config wrangler.check.json --local --persist-to "$state"
 done
 pnpm --dir apps/edge exec wrangler d1 execute DB --config wrangler.check.json --local --persist-to "$state" --file ../../deploy/clear-auth.sql
+node deploy/cloudflare/test-restore-account.mjs
 node deploy/cloudflare/test-restore.mjs
