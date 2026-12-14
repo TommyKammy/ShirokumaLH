@@ -741,7 +741,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 可 |
-| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT`、置換時は既存表の `OWNERSHIP` | 手書き＋sqlparser | 未確認 |
+| `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT`、置換時は既存表の `OWNERSHIP` | 手書き＋sqlparser | 可（専用の `parse_ctas` で新規・置換・条件付きの3形式を確認） |
 | `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 可 |
 | `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
 | `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |

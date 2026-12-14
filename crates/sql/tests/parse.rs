@@ -1462,3 +1462,26 @@ fn durable_update_is_single_target_only() {
         assert!(!parse(sql).unwrap().is_simple_update());
     }
 }
+
+#[test]
+fn ctas_uses_the_dedicated_warehouse_parser() {
+    use shirokuma_sql::parser::parse_ctas;
+    for (prefix, mode) in [
+        ("CREATE TABLE", CreateMode::Create),
+        ("CREATE OR REPLACE TABLE", CreateMode::OrReplace),
+        ("CREATE TABLE IF NOT EXISTS", CreateMode::IfNotExists),
+    ] {
+        let sql = format!("{prefix} d.s.t AS SELECT id FROM src");
+        let (actual, target, query) = parse_ctas(&sql).unwrap();
+        assert_eq!(actual, mode);
+        assert_eq!(target, name(&["D", "S", "T"]));
+        assert_eq!(query, "SELECT id FROM src");
+    }
+    for invalid in [
+        "CREATE OR REPLACE TABLE IF NOT EXISTS t AS SELECT 1",
+        "CREATE TABLE t AS DELETE FROM src",
+        "CREATE TABLE t AS SELECT 1; SELECT 2",
+    ] {
+        assert!(parse_ctas(invalid).is_err(), "{invalid}");
+    }
+}
