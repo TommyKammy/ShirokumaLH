@@ -1297,9 +1297,11 @@ export class WarehouseGate {
       throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
     }
     if (info.warehouse_id !== this.warehouse) return { kind: "redirect", warehouse: info.warehouse_id };
+    // Rechecks use the same Time Travel boundaries, even after loading saved results.
+    const startedMs = w.startedMs ?? this.now();
     const { version, bound } = replica.call({
       op: "bind",
-      started_ms: w.startedMs ?? this.now(),
+      started_ms: startedMs,
       session: w.session,
       sql: w.sql,
       operation: random128(),
@@ -1361,7 +1363,7 @@ export class WarehouseGate {
       ).then(async deadline => {
         // A query may join a saved result to a live table. Rebind that table
         // after all storage reads, without sending the stored data to the binder.
-        const check = await this.admit(w.session, w.sql, true, w.allowed, run, undefined, w.startedMs);
+        const check = await this.admit(w.session, w.sql, true, w.allowed, run, undefined, startedMs);
         if (check.kind !== "probe" || JSON.stringify(check.request) !== JSON.stringify(bound.request)
             || deadline <= Date.now()) throw missingPage();
         if (run.abort.signal.aborted) throw run.abort.signal.reason;

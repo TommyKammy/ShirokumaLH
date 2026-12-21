@@ -8,6 +8,8 @@ import {
   type PageObjects,
 } from "../src/query/store";
 import type { GateResult } from "../src/warehouse/gate";
+import { sessionKey } from "../src/app";
+import { Harness, standardSetup } from "./harness";
 
 const queryId = "01234567-89ab-cdef-0123-456789abcdef";
 function engine(time = false, body: BodyInit = new Uint8Array([1, 2, 3])): GateResult {
@@ -72,6 +74,33 @@ describe("RESULT_SCAN", () => {
     vi.advanceTimersByTime(1);
     await expect(read()).rejects.toMatchObject({ code: "OBJECT_NOT_FOUND" });
   });
+  it("keeps the initial Time Travel clock when storage delays the final RESULT_SCAN rebind", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const h = new Harness();
+    const { admin } = await standardSetup(h);
+    const session = await sessionKey(admin);
+    const gate = h.gate("WH");
+    const { store } = fixture();
+    const source = "SELECT 1 AS x";
+    const saved = await gate.submit(session, source);
+    if (saved.kind !== "engine") throw Error("expected a query");
+    saved.response.headers.set("x-shirokuma-internal-mapping-pins", "[]");
+    await (await firstPage(store, gate.warehouse, source, saved)).arrayBuffer();
+
+    const started = Date.now();
+    const get = store.get;
+    store.get = async (key) => {
+      vi.setSystemTime(started + 25);
+      return get(key);
+    };
+    const sql = "SELECT o.id FROM orders AT(OFFSET => 0) o CROSS JOIN TABLE(RESULT_SCAN('" + saved.queryId + "')) s";
+    const joined = await gate.submit(session, sql, false, undefined, undefined, store);
+    if (joined.kind !== "engine") throw Error("expected a join");
+    await joined.response.arrayBuffer();
+    expect(Date.now()).toBeGreaterThan(started);
+    expect(joined.request.bindings[0]).toMatchObject({ history: { started_ms: started } });
+  });
+
   it("rejects expiry during the last authorization check", async () => {
     vi.useFakeTimers();
     const { store, auth, read } = fixture();

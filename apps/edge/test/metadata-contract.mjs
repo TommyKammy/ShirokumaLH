@@ -89,6 +89,13 @@ assert.deepEqual(await admin("SELECT id FROM T AT(STATEMENT => '" + changes[0][2
 assert.equal((await admin(snapshots)).length, 2);
 assert.deepEqual(
   await admin(
+    "SELECT t.id FROM T AT(STATEMENT => '" + changes[0][2] + "') t " +
+      "JOIN TABLE(RESULT_SCAN('" + paged.query + "')) s ON t.id=s.id ORDER BY 1",
+  ),
+  first,
+);
+assert.deepEqual(
+  await admin(
     "SELECT t.id FROM t LEFT JOIN TABLE(RESULT_SCAN('" +
       paged.query +
       "')) AS old_rows ON t.id=old_rows.id WHERE old_rows.id IS NULL",
