@@ -41,7 +41,7 @@ try {
   assert.equal(Object.fromEntries((await query("DESC STAGE DEMO.C.LOAD_ST")).rows).FILE_FORMAT, "DEMO.C.NEW_F");
   await query("USE SCHEMA DEMO.S");
   const put = "PUT file://" + path + " @LOAD_ST/in AUTO_COMPRESS=FALSE";
-  const get = "GET @LOAD_ST/in/payload.bin 'file://" + out + "/'";
+  const get = "GET @LOAD_ST/'in/payload.bin' 'file://" + out + "/'";
   const ticket = (await query(put)).transfer;
   const url = new URL(ticket.url);
   assert.equal(url.origin, endpoint);

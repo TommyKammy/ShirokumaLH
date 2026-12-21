@@ -18,8 +18,9 @@ function intent(sql: string) {
   const method = m[1]!.toUpperCase();
   if ((method === "GET") !== !!m[2]) return;
   const local = m[3]?.replaceAll("''", "'") ?? m[4]!;
-  const key = basename(m[2] ?? local);
-  const name = m[2] && /^'(?:[^']|'')*'$/.test(key) ? key.slice(1, -1).replaceAll("''", "'") : key;
+  // The final SQL string can include directory separators, as in @s/'dir/file.csv'.
+  const stage = m[2]?.replace(/\/'((?:[^']|'')*)'$/, (_, path: string) => "/" + path.replaceAll("''", "'"));
+  const name = basename(stage ?? local);
   if (!name || name === "." || name === ".." || /[\\\0]/.test(name + local)) return;
   const rest = command.slice(m[0].length);
   if (method === "GET" && !/^\s*(?:OVERWRITE\s*=\s*(?:TRUE|FALSE))?\s*$/i.test(rest)) return;

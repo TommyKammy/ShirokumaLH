@@ -53,3 +53,23 @@ it("a failed GET removes its temporary file and keeps the old destination", asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it.each([
+  ["@s/'dir/file.csv'", "file.csv"],
+  ["@s/root/'sub dir/a''b.csv'", "a'b.csv"],
+  ["@s/dir/'a b.csv'", "a b.csv"],
+])("GET decodes the stage path before selecting the local file for %s", async (stage, name) => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-download-"));
+  try {
+    const fetch = vi.fn(async () => new Response("data"));
+    vi.stubGlobal("fetch", fetch);
+    const sql = "GET " + stage + " file://" + dir + "/";
+    await expect(transfer(ticket("wrong.csv"), sql)).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    await transfer(ticket(name), sql);
+    expect(readdirSync(dir)).toEqual([name]);
+    expect(readFileSync(join(dir, name), "utf8")).toBe("data");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
