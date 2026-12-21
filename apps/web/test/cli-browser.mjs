@@ -105,6 +105,17 @@ export async function cliBrowser(page, url, user, suffix) {
     const current = JSON.parse(await run(["--format", "json", "-e", "SELECT CURRENT_ROLE()"]));
     assert.equal(current.rows[0][0], role);
     console.log("OK", url, "CLI interactive PTY, EOF drained queued statements, Ctrl+C stopped next statement, paged JSON, large integers, CSV, table, stdin");
+    await sql("USE ROLE ACCOUNTADMIN; CREATE MASKING POLICY " + db + ".S.HIDE AS (v VARCHAR) RETURNS VARCHAR -> " +
+      "CASE WHEN CURRENT_ROLE() = 'ACCOUNTADMIN' THEN v ELSE '***' END; " +
+      "ALTER TABLE " + table + " MODIFY COLUMN NOTE SET MASKING POLICY " + db + ".S.HIDE; USE ROLE " + role);
+    const masked = JSON.parse(await run(["--format", "json", "-e", read]));
+    assert.deepEqual(masked.rows, [["1", "***"], ["9007199254740993", "***"]]);
+    assert.ok(masked.query_id);
+    const history = JSON.parse(await run(["--format", "json", "-e",
+      "SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY()) " +
+      "WHERE ROUTE='CLI' AND EXECUTION_STATUS='SUCCESS' AND QUERY_ID='" + masked.query_id + "'"]));
+    assert.deepEqual(history.rows, [[masked.query_id]]);
+    console.log("OK", url, "CLI masked SELECT and matching audit ID");
     await sql("USE ROLE ACCOUNTADMIN; REVOKE SELECT ON TABLE " + table + " FROM ROLE " + role);
     await sql("USE ROLE " + role);
     assert.equal(await run(["-e", read], { failure: /OBJECT_NOT_FOUND|INSUFFICIENT_PRIVILEGES/ }), "");

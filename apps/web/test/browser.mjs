@@ -133,12 +133,16 @@ async function check(url, target, trial) {
       await edit.press("ControlOrMeta+Enter");
       await page.locator(".ws-status .b-green").waitFor();
     };
-    const answer = page.waitForResponse((r) =>
-      r.url() === url + "/v1/sql" && r.request().postDataJSON()?.sql === "SELECT 42 AS ANSWER",
-    );
-    await execute("SELECT 42 AS ANSWER");
-    const queryId = (await answer).headers()["x-shirokuma-query-id"];
-    assert.match(queryId, /^[0-9a-f-]{32,36}$/i);
+    const executeWithId = async (text) => {
+      const answer = page.waitForResponse((r) =>
+        r.url() === url + "/v1/sql" && r.request().postDataJSON()?.sql === text,
+      );
+      await execute(text);
+      const id = (await answer).headers()["x-shirokuma-query-id"];
+      assert.match(id, /^[0-9a-f-]{32,36}$/i);
+      return id;
+    };
+    const queryId = await executeWithId("SELECT 42 AS ANSWER");
     await page.locator(".ws-output").getByText("42", { exact: true }).waitFor();
     const download = page.waitForEvent("download");
     await btn("CSVで保存").click();
@@ -251,9 +255,22 @@ async function check(url, target, trial) {
     await page.locator(".adm-split").waitFor();
     await inspect("policies");
     await nav("ロールとユーザー");
-    await page.getByText("＋ ロールを作成", { exact: true }).click();
+    const openRole = page.getByText("＋ ロールを作成", { exact: true });
+    const roleName = page.getByLabel("ロール名", { exact: true });
+    await openRole.click();
     const role = "NEW_" + suffix;
-    await page.getByLabel("ロール名", { exact: true }).fill(role);
+    await roleName.fill(role);
+    // 確認ダイアログを開く前にも、入力欄と SQL プレビューから Esc で折りたためる。
+    const inlineSql = page.getByRole("region", { name: "実行される SQL", exact: true }).filter({ hasText: role });
+    for (const source of [roleName, inlineSql]) {
+      assert.equal(await inlineSql.textContent(), 'CREATE ROLE "' + role + '"');
+      await source.press("Escape");
+      assert.equal(await roleName.isVisible(), false);
+      assert.ok(await openRole.evaluate((el) => el === document.activeElement));
+      assert.ok(!statements.some((q) => q.sql.includes(role)));
+      await openRole.press("Enter");
+      assert.equal(await roleName.inputValue(), role);
+    }
     await btn("ロールを作成").click();
     const dialog = page.getByRole("dialog");
     const preview = await dialog.locator("pre").textContent();
@@ -262,6 +279,7 @@ async function check(url, target, trial) {
     assert.ok(await btn("キャンセル").evaluate((el) => el === document.activeElement));
     await page.keyboard.press("Escape");
     await page.locator("dialog").waitFor({ state: "detached" });
+    assert.ok(await roleName.isVisible());
     assert.ok(await btn("ロールを作成").evaluate((el) => el === document.activeElement));
     assert.ok(!statements.some((q) => q.sql === preview));
     await btn("ロールを作成").click();
@@ -435,14 +453,17 @@ async function check(url, target, trial) {
     await page.getByLabel(/対象列/).fill("TITLE");
     await confirmAdmin("割り当てる");
     assert.ok(JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
-    if (trial) {
-      await nav("ワークシート");
-      await execute("SELECT TITLE FROM " + db + ".S." + table + " WHERE ID=10");
-      await output.getByRole("cell", { name: "***", exact: true }).waitFor();
-      await inspect("masked");
-      await nav("ポリシー");
-      await page.locator(".adm-nav button").filter({ hasText: "MASK_" + suffix }).click();
-    }
+    await nav("ワークシート");
+    const maskedId = await executeWithId("SELECT TITLE FROM " + db + ".S." + table + " WHERE ID=10");
+    await output.getByRole("cell", { name: "***", exact: true }).waitFor();
+    await inspect("masked");
+    if (trial) await trial.delivered("QUERY_ID='" + maskedId + "'");
+    await execute("SELECT QUERY_ID FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
+      "WHERE ROUTE='WEB' AND EXECUTION_STATUS='SUCCESS' AND QUERY_ID='" + maskedId + "'");
+    await output.getByRole("cell", { name: maskedId, exact: true }).waitFor();
+    console.log("OK", url, "WEB masked SELECT and matching audit ID");
+    await nav("ポリシー");
+    await page.locator(".adm-nav button").filter({ hasText: "MASK_" + suffix }).click();
     await confirmAdmin("解除");
     assert.ok(!JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
     console.log("OK", url, "created, attached, detached masking policy");
