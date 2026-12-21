@@ -229,7 +229,7 @@ impl ScalarUDFImpl for NextVal {
             self.block.as_ref().ok_or_else(exhausted)?;
         let n = u32::try_from(args.number_rows).map_err(|_| exhausted())?;
         let offset = cursor
-            .fetch_update(Relaxed, Relaxed, |i| {
+            .try_update(Relaxed, Relaxed, |i| {
                 i.checked_add(n).filter(|end| end <= count)
             })
             .map_err(|_| exhausted())?;
