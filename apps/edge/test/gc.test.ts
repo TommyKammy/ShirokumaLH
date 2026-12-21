@@ -1,5 +1,5 @@
 import { uuid7 } from "../src/core/wasm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { Readers, type Inventory, type Transport } from "../src/account/gc";
 import { Harness, standardSetup } from "./harness";
 
@@ -179,4 +179,27 @@ it("migrating readers without ownership preserves their protection", async () =>
   expect(await h.account.collect(async () => empty)).toEqual({ busy: true });
   h.account.readLease("legacy", false);
   expect(await h.account.collect(async () => empty)).toEqual(empty);
+});
+
+it("a failed lease release preserves the response and allows retirement after the body drains", async () => {
+  const h = new Harness({ reconcile: true });
+  const { admin } = await standardSetup(h);
+  enable(h);
+  let failRelease = true;
+  Object.assign(h.link("WH"), {
+    readLease: async (id: string, active: boolean, owner?: string) => {
+      if (!active && failRelease) throw Error("release RPC unavailable");
+      h.account.readLease(id, active, owner);
+    },
+    pendingReads: async (owner: string) => h.account.pendingReads(owner),
+  });
+  const response = await h.ok(admin, "SELECT * FROM orders");
+  expect(await h.account.collect(async () => empty)).toEqual({ busy: true });
+  failRelease = false;
+  await h.ok(admin, "ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = SMALL");
+  const engine = h.engine("WH");
+  expect(engine.runningSizes.has("XSMALL")).toBe(true);
+  expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  await vi.waitFor(() => expect(engine.stoppedSizes).toContain("XSMALL"));
+  await vi.waitFor(async () => expect(await h.account.collect(async () => empty)).toEqual(empty));
 });

@@ -554,7 +554,15 @@ export class WarehouseGate {
       release();
       throw e;
     } finally {
-      if (leased && (completed || !run.sent)) await this.account.readLease!(run.id,false);
+      if (leased && (completed || !run.sent)) {
+        try {
+          await this.ask(() => this.account.readLease!(run.id, false));
+        } catch {
+          // Keep the original result (and its body completion callback). A
+          // remaining lease stays protected until a confirmed stop in stopSize.
+          console.warn(JSON.stringify({ event: "gc_read_release_unconfirmed", warehouse: this.warehouse, query_id: run.id }));
+        }
+      }
     }
   }
 
