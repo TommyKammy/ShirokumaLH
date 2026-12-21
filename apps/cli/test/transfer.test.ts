@@ -21,6 +21,20 @@ it("quoted and bare file URLs remain separate statements", () => {
   expect(split(sql.join("; ") + ";").statements).toEqual(sql);
 });
 
+it("uses the first non-comment token to recognize bare file URLs in each statement", () => {
+  const statements = [
+    "/* upload */ PUT file:///tmp/x @s",
+    "-- download;\n// another comment\n/* stage */ gEt @s/x file:///tmp/out/",
+    "SELECT 1",
+  ];
+  const script = statements.join("; ");
+  expect(split(script + ";").statements).toEqual(statements);
+  expect(split(script, true)).toEqual({ statements: statements.slice(0, 2), rest: " SELECT 1" });
+  // Outside PUT/GET the double slash still starts a line comment.
+  expect(split(statements[0] + "; SELECT file:// ; ignored\n  FROM t;").statements)
+    .toEqual([statements[0], "SELECT file:// ; ignored\n  FROM t"]);
+});
+
 it("ignores file instructions unrelated to the supplied SQL and rejects overwrite changes", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);

@@ -49,11 +49,11 @@ try {
   assert.match(url.pathname, /\/stages\/[0-9a-f]{32}\/in\/payload.bin$/);
   object = url.origin + url.pathname;
   const start = Date.now();
-  assert.deepEqual(cli(put), [["payload.bin", size, "UPLOADED"]]);
+  assert.deepEqual(cli("/* upload */ " + put + ";"), [["payload.bin", size, "UPLOADED"]]);
   const listing = cli("LIST @LOAD_ST PATTERN='.*[.]bin'");
   assert.deepEqual(listing[0].slice(0, 2), ["in/payload.bin", size]);
   assert.equal((await query("LS @DEMO.C.LOAD_ST")).rows.length, 0);
-  assert.deepEqual(cli(get), [["payload.bin", size, "DOWNLOADED"]]);
+  assert.deepEqual(cli("-- download\n" + get + ";"), [["payload.bin", size, "DOWNLOADED"]]);
   const elapsed = Date.now() - start;
   assert.equal(await digest(out + "/payload.bin"), checksum);
   assert.throws(() => cli(get));
