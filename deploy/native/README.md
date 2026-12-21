@@ -57,3 +57,15 @@ node deploy/native/stack.mjs status "$restored"
 ## 使い捨ての試験
 
 `LH_IMAGE` を指定し `deploy/native/test.sh` を実行する。Docker から見えるリポジトリと空きポート 19879 が要る。任意で `LH_PREVIOUS_IMAGE` に同じコンテナ配置の旧イメージを指定できる。試験専用 IdP はコンテナ内のループバックで起動する。試験で払い出したプロジェクトだけを終了時に削除する。
+
+## スナップショットの期限切れとファイルの回収
+
+配布設定の `LH_GC_ENABLED` が文字列 `1` のときに有効になる。既定は無効。[回収の条件と復旧手順](../../docs/measurements/1b-02-gc.md#再現と運用)を確認する。
+
+### CLONE の接続先
+
+`ENGINE_COMMAND` を使う構成では、エッジが同じサーバーを `--clone` で起動し、標準入出力を通してカタログのメタデータを登録・照合する。ウェアハウスの選択や起動は不要。共有エンジンを使う構成では内部の `ENGINE_URL` に接続する。登録に必要な権限と、共有ファイルを保護するための自動メンテナンスの停止を確認する。[操作の照合と復旧](../../docs/measurements/1b-03-clone.md#中断と復旧)を参照。
+
+## 名前付きステージ
+
+[ステージの運用設定](../../docs/measurements/1b-04-stages.md#運用設定)に従い、エッジに `STAGE_ENDPOINT`、`STAGE_REGION`、`STAGE_BUCKET` を設定する。内部用の `STAGE_ACCESS_KEY_ID`・`STAGE_SECRET_ACCESS_KEY` と外部用の `STAGE_ENCRYPTION_KEY` はエッジのプロセスだけに環境変数で渡す。暗号鍵は復元用に別途保管する。署名付き URL の接続先には CLI 端末からも到達できる必要がある。ローカルの再現手順は `bash scripts/stage-contracts.sh`。

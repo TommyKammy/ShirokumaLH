@@ -42,3 +42,17 @@ pnpm --dir apps/edge exec wrangler deploy --config wrangler.release.json --secre
 - 旧トークンが拒否され、新しいログインが再起動後も有効であること、権限とレコードの一致、操作台帳とコミット証跡、履歴の可視性を照合してから公開と回収を再開する。
 - [1A-11 の復元試験](../../docs/measurements/1a-11-restore.md)で、同一アカウントに別の空の環境を作り、合成データを復元した。移送元と同じ表 UUID の登録は、元カタログとの併存時に409になった。復元に失敗しても元カタログは削除せず、元の正本とファイルを保持して中止する。[元環境を保持する復元手順](../../docs/ops/cloudflare-restore.md)では、復元先に新しい表 UUID を割り当てる。未決着の操作がなく、監査配送を終えた小規模な停止移送で確認した。
 - メール認証では発行者を維持するため `PUBLIC_URL` を切替前後で同じ値にする。新ホストで「登録待ち」になった場合は、権限の再付与を行う前に発行者と利用者 ID を照合する。Pipelines は既存表への接続に制約があるので、過去の履歴だけでなく、新規書き込みが履歴に現れることも確認する。
+
+## スナップショットの期限切れとファイルの回収
+
+設定生成時に `SHIROKUMA_GC_ENGINE_URL` を指定すると、回収用の Workflow と Cron が構成に追加される。専用の管理プロセスと秘密の設定が別途必要になる。既定は無効。[回収の条件と復旧手順](../../docs/measurements/1b-02-gc.md#再現と運用)を確認する。
+
+管理プロセスを公開せずに接続する場合は、Cloudflare Tunnel 経由でそのプロセスだけを宛先とする VPC Service を作り、設定生成時に `SHIROKUMA_GC_VPC_SERVICE_ID` にその UUID を指定する。エッジの `GC_SERVICE` バインディングを CLONE と回収の両方に使用する。Tunnel と同じホストのループバックに限定して待ち受ける場合は、例として `SHIROKUMA_GC_ENGINE_URL=http://127.0.0.1:18775` を指定し、VPC Service 側でも同じ宛先とポートを固定する。公開ホスト名や DNS ルートは不要。専用の `GC_TOKEN` は引き続き必要で、バインディング経由のリクエストが失敗しても公開経路には切り替わらない。
+
+### CLONE の接続先
+
+物理テーブルを含む CLONE は、上記のアカウント専用の管理プロセスに接続する。`SHIROKUMA_GC_ENGINE_URL` と `GC_TOKEN` を設定し、同じ版のサーバーを使う。この構成では定期回収も有効になるので、カタログの自動メンテナンスを停止してから使う。開発用の `ENGINE_URL` がある場合はローカルの共有エンジンでも試験できる。[操作の照合と復旧](../../docs/measurements/1b-03-clone.md#中断と復旧)を参照。
+
+## 名前付きステージ
+
+[ステージの運用設定](../../docs/measurements/1b-04-stages.md#運用設定)に従い、エッジに `STAGE_ENDPOINT`、`STAGE_REGION`、`STAGE_BUCKET` を設定する。内部用の `STAGE_ACCESS_KEY_ID`・`STAGE_SECRET_ACCESS_KEY` と外部用の `STAGE_ENCRYPTION_KEY` はWorkers のシークレットに登録する。暗号鍵は復元用に別途保管する。署名付き URL の接続先には CLI 端末からも到達できる必要がある。ローカルの再現手順は `bash scripts/stage-contracts.sh`。

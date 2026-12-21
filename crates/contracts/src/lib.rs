@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod capability;
+pub mod clone;
 pub mod command;
 pub mod result;
 pub mod scope;

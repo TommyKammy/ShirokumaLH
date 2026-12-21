@@ -168,6 +168,7 @@ impl Catalog {
             version: 1,
             grants_version: 1,
             objects: BTreeMap::new(),
+            deleted_views: Default::default(),
             names: BTreeMap::new(),
             role_edges: BTreeMap::new(),
             grants: BTreeMap::new(),
@@ -185,6 +186,10 @@ impl Catalog {
             pending_ops: BTreeMap::new(),
             pending_columns: BTreeMap::new(),
             published_schemas: BTreeMap::new(),
+            table_databases: BTreeMap::new(),
+            schema_history: BTreeMap::new(),
+            schema_timeline: BTreeMap::new(),
+            loads: BTreeMap::new(),
         };
         let roles = [
             (s.accountadmin, "ACCOUNTADMIN", s.accountadmin),

@@ -9,6 +9,7 @@
 //! - ビューの中は所有ロールの権限で解決する（definer）。ポリシーの本体の中のマッピングテーブルは、
 //!   ポリシーの所有ロールの権限で解決する。ポリシーは常に実行者のロールで評価する（エンジンが行う）。
 
+mod routine;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -71,6 +72,37 @@ pub fn bind_guarded(
     operation_id: Option<String>,
     check_write: &dyn Fn(ObjectId) -> Result<()>,
 ) -> Result<Bound> {
+    bind_with_history(
+        catalog,
+        session,
+        statement,
+        operation_id,
+        check_write,
+        &|_, _| Err(history_unsupported()),
+        None,
+    )
+}
+
+fn history_unsupported() -> Error {
+    Error::new(
+        ErrorCode::FeatureNotSupported,
+        "Time Travel is available on base tables in SELECT queries only.",
+    )
+}
+
+type HistoryResolver<'a> = dyn Fn(ObjectId, crate::time_travel::Selector) -> Result<shirokuma_contracts::scope::HistoricalRead>
+    + 'a;
+
+/// The caller provides a single statement clock and access to the commit journal.
+pub fn bind_with_history(
+    catalog: &Catalog,
+    session: &Session,
+    statement: &analyze::Statement,
+    operation_id: Option<String>,
+    check_write: &dyn Fn(ObjectId) -> Result<()>,
+    history: &HistoryResolver<'_>,
+    started_ms: Option<i64>,
+) -> Result<Bound> {
     let principal = catalog.principal(session);
     let roles = catalog.role_set(&principal)?;
     check_warehouse(catalog, session, &roles)?;
@@ -79,6 +111,8 @@ pub fn bind_guarded(
             .map(|o| o.name.as_str().to_string())
     };
     let binder = Binder {
+        started_ms,
+        history,
         check_write,
         catalog,
         timezone: catalog
@@ -86,6 +120,10 @@ pub fn bind_guarded(
             .display(),
         invoker: &roles,
         budget: Cell::new(MAX_BINDINGS),
+        sequences: RefCell::default(),
+        protected_function: Cell::new(false),
+        functions: RefCell::default(),
+        sequence_calls: RefCell::default(),
         profile_owners: RefCell::default(),
         object_versions: RefCell::default(),
         time_dependent_policy: Cell::new(false),
@@ -102,6 +140,25 @@ pub fn bind_guarded(
     };
     let ctx = session.name_context();
     let (sql, tables, views) = match statement {
+        analyze::Statement::Command(Command::CopyInto { spec }) => {
+            let id = catalog.resolve(
+                &principal,
+                ObjectKind::Table,
+                ctx,
+                &crate::names::object_name(&spec.target)?,
+            )?;
+            catalog.check_privilege(&principal, id, Privilege::Insert)?;
+            check_write(id)?;
+            let (canonical, quoted) = binder.canonical(id)?;
+            let binding = binder.table_binding(id, canonical, 0)?;
+            // Shape-only target for frozen DML planning. The engine receives typed
+            // COPY input separately, never interpolated file contents.
+            (
+                format!("INSERT INTO {quoted} SELECT NULL WHERE FALSE"),
+                vec![binding],
+                vec![],
+            )
+        }
         analyze::Statement::Command(Command::Truncate { if_exists, name }) => {
             let name = crate::names::object_name(name)?;
             let id = match catalog.resolve(&principal, ObjectKind::Table, ctx, &name) {
@@ -136,6 +193,9 @@ pub fn bind_guarded(
             r.system_read = matches!(stmt, Statement::Query(_));
             r.target = target;
             r.rewrite(&mut stmt)?;
+            if binder.protected_function.get() && matches!(stmt, Statement::Explain { .. }) {
+                return Err(Error::new(ErrorCode::PolicyViolation, REDACTED_ERROR));
+            }
             (stmt.to_string(), r.tables, r.views)
         }
     };
@@ -163,7 +223,12 @@ pub fn bind_guarded(
         sql,
         bindings: tables,
         views,
-        security: security_context(catalog, session, &roles),
+        security: Box::new(SecurityContext {
+            sequences: binder.sequences.into_inner(),
+            protected_function: binder.protected_function.get(),
+            functions: binder.functions.into_inner(),
+            ..security_context(catalog, session, &roles)
+        }),
         operation_id,
         child_id: 0,
         result_authorization: if read {
@@ -223,6 +288,9 @@ pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -
     })
     .collect();
     SecurityContext {
+        sequences: Default::default(),
+        functions: Default::default(),
+        protected_function: false,
         formats,
         user: name(session.user),
         role: name(roles.primary()),
@@ -257,7 +325,14 @@ fn write_target(stmt: &Statement) -> Result<Option<(Vec<String>, Vec<Privilege>)
     };
     Ok(match stmt {
         Statement::Insert(i) => match &i.table {
-            TableObject::TableName(n) => Some((name_of(n)?, vec![Privilege::Insert])),
+            TableObject::TableName(n) => Some((
+                name_of(n)?,
+                if i.overwrite {
+                    vec![Privilege::Insert, Privilege::Delete]
+                } else {
+                    vec![Privilege::Insert]
+                },
+            )),
             other => {
                 return Err(Error::new(
                     ErrorCode::FeatureNotSupported,
@@ -265,6 +340,32 @@ fn write_target(stmt: &Statement) -> Result<Option<(Vec<String>, Vec<Privilege>)
                 ));
             }
         },
+        Statement::Merge(m) => {
+            use sqlparser::ast::MergeAction;
+            let TableFactor::Table {
+                name, args: None, ..
+            } = &m.table
+            else {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "MERGE target must be a table.",
+                ));
+            };
+            // Matching reveals target rows. Every clause must be authorized,
+            // including branches that will not be taken for this input.
+            let mut privs = vec![Privilege::Select];
+            for clause in &m.clauses {
+                let p = match clause.action {
+                    MergeAction::Update(_) => Privilege::Update,
+                    MergeAction::Delete { .. } => Privilege::Delete,
+                    MergeAction::Insert(_) => Privilege::Insert,
+                };
+                if !privs.contains(&p) {
+                    privs.push(p);
+                }
+            }
+            Some((name_of(name)?, privs))
+        }
         Statement::Update(u) => {
             let TableFactor::Table { name, .. } = &u.table.relation else {
                 return Err(Error::new(
@@ -333,6 +434,8 @@ fn reads_columns(e: &Expr) -> bool {
 }
 
 struct Binder<'a> {
+    started_ms: Option<i64>,
+    history: &'a HistoryResolver<'a>,
     check_write: &'a dyn Fn(ObjectId) -> Result<()>,
     timezone: String,
     catalog: &'a Catalog,
@@ -342,6 +445,10 @@ struct Binder<'a> {
     context: Vec<(&'static str, Option<String>)>,
     /// 文全体で作れる束縛の残りの数（共有する依存先を持つビューの入れ子で、束縛が指数的に増えるのを防ぐ）。
     budget: Cell<usize>,
+    sequences: RefCell<BTreeMap<String, u64>>,
+    sequence_calls: RefCell<BTreeSet<String>>,
+    protected_function: Cell<bool>,
+    functions: RefCell<BTreeMap<String, shirokuma_contracts::scope::SqlFunction>>,
     profile_owners: RefCell<BTreeMap<String, BTreeSet<String>>>,
     object_versions: RefCell<BTreeMap<ObjectId, u64>>,
     time_dependent_policy: Cell<bool>,
@@ -556,10 +663,11 @@ impl Binder<'_> {
             })
             .collect();
         Ok(TableBinding {
+            history: None,
             string_limits: Vec::new(),
             timestamp_zones,
             name,
-            namespace: physical_namespace(database),
+            namespace: physical_namespace(self.catalog.table_database(id).unwrap_or(database)),
             table: physical_table(id),
             snapshot_id: None,
             // 公開済みのschema IDで読む（公開できなかった列の変更を見せない。仕様書 §3.6.5、§4.3の13）。
@@ -629,6 +737,7 @@ impl Binder<'_> {
                 depth + 1,
             );
             r.policy_body = true;
+            r.bind_ids(&expr, &detail.referenced_tables)?;
             // ポリシーの所有者でなければ、本体を束縛する途中のエラーの中身を伏せる（仕様書 §8.5）。
             redact_unless(
                 self.invoker.all().contains(&policy.owner),
@@ -700,7 +809,7 @@ impl Binder<'_> {
             secure,
             definition,
             columns,
-            ..
+            referenced,
         } = &o.detail
         else {
             return Err(Error::internal("not a view"));
@@ -721,6 +830,9 @@ impl Binder<'_> {
             self.context_of(id),
             depth + 1,
         );
+        if o.cloned_from.is_some() {
+            redact_unless(visible, r.bind_ids(&stmt, referenced))?;
+        }
         redact_unless(visible, r.rewrite(&mut stmt))?;
         let policies = self.policies(id, columns, depth)?;
         Ok(ViewBinding {
@@ -785,7 +897,9 @@ struct Rewriter<'b, 'a> {
     system_read: bool,
     /// ポリシーの本体（ビューは参照できない）。
     policy_body: bool,
+    bound: Option<BTreeMap<Vec<String>, ObjectId>>,
     ctes: crate::classify::CteScopes,
+    version: Option<(crate::time_travel::Selector, bool)>,
     seen: BTreeSet<ObjectId>,
     tables: Vec<TableBinding>,
     views: Vec<ViewBinding>,
@@ -801,11 +915,24 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             target: None,
             system_read: false,
             policy_body: false,
+            bound: None,
             ctes: Default::default(),
+            version: None,
             seen: BTreeSet::new(),
             tables: Vec::new(),
             views: Vec::new(),
         }
+    }
+
+    // Policy mapping tables and cloned views keep the ID resolved at
+    // definition time. A SWAP must not redirect a policy to a different table.
+    fn bind_ids<V: sqlparser::ast::Visit>(&mut self, node: &V, ids: &[ObjectId]) -> Result<()> {
+        let names = crate::control::referenced_relations(node);
+        if names.len() != ids.len() {
+            return Err(Error::new(ErrorCode::PolicyViolation, REDACTED_ERROR));
+        }
+        self.bound = Some(names.into_iter().zip(ids.iter().copied()).collect());
+        Ok(())
     }
 
     fn rewrite<V: VisitMut>(&mut self, node: &mut V) -> Result<()> {
@@ -822,6 +949,16 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 format!("invalid table name '{relation}'"),
             )
         })?;
+        let version = self.version.take();
+        if version.is_some()
+            && ((parts.len() == 1 && self.ctes.contains(&parts[0]))
+                || crate::information::View::parse(&parts).is_some()
+                || (parts.len() == 3
+                    && parts[0] == "SHIROKUMA"
+                    && matches!(parts[1].as_str(), "ACCOUNT_USAGE" | "HISTORY_INTERNAL")))
+        {
+            return Err(history_unsupported());
+        }
         if parts.len() == 3 && parts[..2] == ["SHIROKUMA", "HISTORY_INTERNAL"] {
             return if self.views.iter().any(|v| v.name == parts.join(".")) {
                 Ok(())
@@ -878,7 +1015,7 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             self.binder.time_dependent_policy.set(true);
             self.views.push(ViewBinding {
                 name: canonical,
-                metadata: Some(source.rows(view)),
+                metadata: Some(source.rows(view, self.binder.started_ms)),
                 sql: String::new(),
                 secure: false,
                 visible: true,
@@ -890,14 +1027,21 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             return Ok(());
         }
         let name = ObjectName::new(parts.iter().map(|s| ident(s)).collect::<Result<_>>()?)?;
-        let (id, kind) = match catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name)
-        {
-            Ok(id) => (id, ObjectKind::Table),
-            Err(e) if e.code == ErrorCode::ObjectNotFound => (
-                catalog.resolve(&self.principal, ObjectKind::View, self.ctx, &name)?,
-                ObjectKind::View,
-            ),
-            Err(e) => return Err(e),
+        let (id, kind) = if let Some(bound) = &self.bound {
+            let object = bound
+                .get(&parts)
+                .and_then(|id| catalog.object(*id))
+                .ok_or_else(|| Error::not_found(&name.to_sql()))?;
+            (object.id, object.kind)
+        } else {
+            match catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name) {
+                Ok(id) => (id, ObjectKind::Table),
+                Err(e) if e.code == ErrorCode::ObjectNotFound => (
+                    catalog.resolve(&self.principal, ObjectKind::View, self.ctx, &name)?,
+                    ObjectKind::View,
+                ),
+                Err(e) => return Err(e),
+            }
         };
         let privileges = if is_target {
             let (_, privs) = self.target.take().unwrap_or_default();
@@ -917,19 +1061,53 @@ impl<'b, 'a> Rewriter<'b, 'a> {
         if is_target {
             (self.binder.check_write)(id)?;
         }
-        let (canonical, _) = self.binder.canonical(id)?;
+        let (mut canonical, _) = self.binder.canonical(id)?;
+        // DataFusion registers providers by qualified name. Keep an aliased
+        // historical occurrence distinct even when the current table is also read.
+        let aliased = matches!(version, Some((_, true)));
+        let history = if let Some((point, _)) = version {
+            if kind != ObjectKind::Table {
+                return Err(history_unsupported());
+            }
+            let history = (self.binder.history)(id, point)?;
+            if aliased {
+                canonical.push_str(&format!("$HISTORY_{}", self.tables.len()));
+            }
+            Some(history)
+        } else {
+            None
+        };
         *relation = SqlObjectName(
             canonical
                 .split('.')
                 .map(|p| ObjectNamePart::Identifier(quoted_ident(p)))
                 .collect(),
         );
-        if !self.seen.insert(id) {
+        if !aliased && !self.seen.insert(id) {
+            if self
+                .tables
+                .iter()
+                .any(|b| b.name == canonical && b.history != history)
+            {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "Use aliases when reading different table versions.",
+                ));
+            }
             return Ok(());
+        }
+        if self.tables.iter().any(|b| b.name == canonical)
+            || self.views.iter().any(|v| v.name == canonical)
+        {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                "Ambiguous table binding.",
+            ));
         }
         match kind {
             ObjectKind::Table => {
                 let mut b = self.binder.table_binding(id, canonical, self.depth)?;
+                b.history = history;
                 if is_target {
                     let table = catalog
                         .object(id)
@@ -1004,8 +1182,22 @@ impl VisitorMut for Rewriter<'_, '_> {
                 "SELECT INTO is not supported.",
             ));
         }
-        for item in &mut s.projection {
+        let mut generated_names = BTreeSet::new();
+        for (index, item) in s.projection.iter_mut().enumerate() {
             match item {
+                SelectItem::UnnamedExpr(e) if routine::needs_alias(e) => {
+                    let mut name = match e {
+                        Expr::CompoundIdentifier(_) => "NEXTVAL".to_string(),
+                        _ => e.to_string(),
+                    };
+                    if !generated_names.insert(name.clone()) {
+                        name.push_str(&format!("_{}", index + 1));
+                    }
+                    *item = SelectItem::ExprWithAlias {
+                        alias: quoted_ident(&name),
+                        expr: e.clone(),
+                    };
+                }
                 SelectItem::Wildcard(opts) => normalize_wildcard_options(opts),
                 SelectItem::ExprWithAlias { alias, .. } => normalize_in_place(alias),
                 SelectItem::ExprWithAliases { aliases, .. } => {
@@ -1045,6 +1237,26 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
+        if let TableFactor::Table {
+            version,
+            alias,
+            args,
+            ..
+        } = f
+            && let Some(v) = version.take()
+        {
+            if !self.system_read || self.depth != 0 || self.policy_body || args.is_some() {
+                return ControlFlow::Break(history_unsupported());
+            }
+            // The table name is the first child visited by pre_visit_relation.
+            self.version = Some((
+                match crate::time_travel::parse(&v) {
+                    Ok(point) => point,
+                    Err(error) => return ControlFlow::Break(error),
+                },
+                alias.is_some(),
+            ));
+        }
         if let TableFactor::TableFunction {
             expr: Expr::Function(func),
             alias,
@@ -1077,7 +1289,9 @@ impl VisitorMut for Rewriter<'_, '_> {
                     .collect(),
             );
             self.binder.time_dependent_policy.set(true);
-            self.views.push(view);
+            if !self.views.iter().any(|v| v.name == view.name) {
+                self.views.push(view);
+            }
             *f = TableFactor::Table {
                 name,
                 alias: alias.take(),
@@ -1159,6 +1373,10 @@ impl VisitorMut for Rewriter<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
+        brk(self.expand_routine(e))
+    }
+
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Error> {
         // WITH ... INSERT などは外側が Query、内側が DML になる。CTE を先に
         // 訪問した場合も、読み取りとして束縛済みの入力をそのまま渡さない。
@@ -1172,6 +1390,24 @@ impl VisitorMut for Rewriter<'_, '_> {
             Statement::Insert(i) => {
                 for c in &mut i.columns {
                     normalize_object_name(c);
+                }
+            }
+            Statement::Merge(m) => {
+                use sqlparser::ast::MergeAction;
+                for clause in &mut m.clauses {
+                    match &mut clause.action {
+                        MergeAction::Update(u) => {
+                            for a in &mut u.assignments {
+                                if let AssignmentTarget::ColumnName(n) = &mut a.target {
+                                    normalize_object_name(n);
+                                }
+                            }
+                        }
+                        MergeAction::Insert(i) => {
+                            i.columns.iter_mut().for_each(normalize_object_name)
+                        }
+                        MergeAction::Delete { .. } => {}
+                    }
                 }
             }
             Statement::Update(u) => {

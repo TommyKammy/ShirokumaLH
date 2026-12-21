@@ -70,6 +70,7 @@ impl Coordinator {
     /// テーブルの組をCLONEし、すべて確定したら1回で公開する。同じ操作IDの再送は、最初の実行の続きを行う。
     pub async fn clone_tables(&self, req: &CloneTablesRequest) -> Result<OperationResult> {
         let _flight = self.single_flight(req.id).await;
+        let _source_lease = self.engine.gc_fence.read().await;
         let hash = request_hash(
             format!(
                 "clone\u{0}{}\u{0}{}\u{0}{}\u{0}{:?}\u{0}{}",
@@ -131,11 +132,37 @@ impl Coordinator {
                     ),
                 );
             }
+            let version = req.snapshot_id.or(source.metadata().current_snapshot_id());
+            let destination = uuid::Uuid::now_v7().to_string();
+            let prefix = format!(
+                "{}/{destination}/",
+                crate::clone::parent_dir(source.metadata().location())
+            );
+            let prefixes = if req.method == CloneMethod::Register {
+                vec![prefix]
+            } else {
+                vec![]
+            };
+            let now = self.now();
+            self.store.update(|l| {
+                l.register_lease(
+                    req.id,
+                    epoch,
+                    prefixes,
+                    now.plus_seconds(self.lease_seconds),
+                    now,
+                )?;
+                l.pin_clone_source(
+                    req.id,
+                    epoch,
+                    (source.metadata().uuid().to_string(), version),
+                )
+            })?;
             let mut body = CloneBody {
                 method: method_name(req.method).into(),
                 source_namespace: req.source_namespace.clone(),
                 source_table: item.source_table.clone(),
-                snapshot_id: req.snapshot_id,
+                snapshot_id: version,
                 metadata_location: None,
                 table_uuid: None,
             };
@@ -143,7 +170,7 @@ impl Coordinator {
                 // 登録するメタデータファイルを先に書き、その場所とUUIDを台帳に記録してから送る。
                 let (location, uuid) = self
                     .engine
-                    .write_register_metadata(&self.clone_request(req, item, child))
+                    .write_register_at(&self.clone_request(req, item, child), &source, destination)
                     .await?;
                 body.metadata_location = Some(location);
                 body.table_uuid = Some(uuid);
@@ -332,9 +359,9 @@ impl Coordinator {
                     .await
             }
             _ => {
-                self.engine
-                    .clone_table(&self.clone_request(req, item, child))
-                    .await
+                let mut pinned = self.clone_request(req, item, child);
+                pinned.snapshot_id = body.snapshot_id;
+                self.engine.clone_table(&pinned).await
             }
         }
     }

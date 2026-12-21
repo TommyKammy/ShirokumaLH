@@ -36,6 +36,18 @@ impl Analysis {
         )
     }
 
+    pub fn is_merge(&self) -> bool {
+        matches!(&self.statement, Statement::Query(s) if matches!(s.as_ref(),sqlparser::ast::Statement::Merge(_)))
+    }
+
+    pub fn is_overwrite(&self) -> bool {
+        matches!(&self.statement, Statement::Query(s) if matches!(s.as_ref(),sqlparser::ast::Statement::Insert(i) if i.overwrite))
+    }
+
+    pub fn is_copy(&self) -> bool {
+        matches!(self.statement, Statement::Command(Command::CopyInto { .. }))
+    }
+
     pub fn is_truncate(&self) -> bool {
         matches!(
             &self.statement,
@@ -85,7 +97,7 @@ impl Analysis {
                     && insert.multi_table_insert_type.is_none() && insert.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)))))
     }
 
-    /// Classify SELECT appends separately so only explicit operation IDs opt into durable execution.
+    /// Classify SELECT appends separately so admission can freeze the source bindings.
     pub fn is_insert_select(&self) -> bool {
         use sqlparser::ast::{SetExpr, Statement as Ast};
         fn select(expr: &SetExpr) -> bool {
@@ -163,19 +175,28 @@ fn check_supported(stmt: &sqlparser::ast::Statement) -> Result<()> {
     use sqlparser::ast::Statement as S;
     match stmt {
         S::Query(_) | S::Update(_) | S::Delete(_) => Ok(()),
-        S::Insert(i) => {
-            if i.overwrite {
-                return Err(Error::new(
-                    ErrorCode::FeatureNotSupported,
-                    "INSERT OVERWRITE is not supported yet (planned for stage 1B).",
-                ));
-            }
-            Ok(())
+        S::Insert(i)
+            if i.overwrite
+                && (!i.into
+                    || i.replace_into
+                    || i.partitioned.is_some()
+                    || !i.after_columns.is_empty()
+                    || i.output.is_some()
+                    || i.table_alias.is_some()
+                    || i.insert_alias.is_some()
+                    || i.settings.is_some()
+                    || !i.assignments.is_empty()
+                    || i.on.is_some()
+                    || i.returning.is_some()
+                    || i.multi_table_insert_type.is_some()
+                    || i.source.is_none()) =>
+        {
+            Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Expected INSERT OVERWRITE INTO table VALUES or SELECT.",
+            ))
         }
-        S::Merge(_) => Err(Error::new(
-            ErrorCode::FeatureNotSupported,
-            "MERGE is not supported yet (planned for stage 1B).",
-        )),
+        S::Insert(_) | S::Merge(_) => Ok(()),
         S::Explain { statement, .. } => check_supported(statement),
         other => Err(classify::unclassified(other)),
     }

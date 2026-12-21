@@ -16,6 +16,8 @@ pub struct InsertPin {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsertInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<shirokuma_contracts::command::CopyBatch>,
     pub request: String,
     pub plan: String,
 }
@@ -45,6 +47,7 @@ impl AdmittedInsert {
 }
 
 pub(super) struct AdmittedInsert {
+    pub(super) query_id: Option<U128>,
     upload_target: Option<U128>,
     pub primary_role: ObjectId,
     pub secondary_roles: shirokuma_core::session::SecondaryRoles,
@@ -74,12 +77,16 @@ impl Account {
     pub(super) fn admit_insert(
         &mut self,
         session: &str,
-        operation: U128,
+        write: WriteIdentity,
         sql: &str,
         pin: Option<&InsertPin>,
         ms: i64,
         upload_target: Option<U128>,
     ) -> Result<Applied> {
+        let WriteIdentity {
+            operation,
+            query_id,
+        } = write;
         let id = OperationId(operation.0);
         let actor = self.session(session)?;
         let principal = principal_key(actor.user);
@@ -96,6 +103,7 @@ impl Account {
             if self.usable_warehouse(session)? != saved.warehouse {
                 return Err(conflict());
             }
+            saved.check_copy(self, session)?;
             if let Some(pin) = &saved.pin {
                 // Re-authorize against the live catalog. Reconciliation itself must work
                 // even if this operation is the reason the table is quarantined.
@@ -122,10 +130,25 @@ impl Account {
         if upload_target.is_some() && !analysis.is_insert_values() {
             return Err(conflict());
         }
-        let frozen = analysis.is_insert_select()
+        let copy = if let Statement::Command(Command::CopyInto { spec }) = &analysis.statement {
+            self.copy_plan(session, spec)?;
+            Some(spec)
+        } else {
+            None
+        };
+        let frozen = copy.is_some()
+            || analysis.is_merge()
+            || analysis.is_overwrite()
+            || analysis.is_insert_select()
             || analysis.is_simple_delete()
             || analysis.is_simple_update();
-        let statement = if analysis.is_simple_update() {
+        let statement = if analysis.is_merge() {
+            "MERGE"
+        } else if analysis.is_overwrite() {
+            "INSERT OVERWRITE"
+        } else if copy.is_some() {
+            "COPY INTO"
+        } else if analysis.is_simple_update() {
             "UPDATE"
         } else if analysis.is_simple_delete() {
             "DELETE"
@@ -137,7 +160,7 @@ impl Account {
         if !analysis.is_truncate() && !analysis.is_insert_values() && !frozen {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT INTO ... VALUES/SELECT, DELETE FROM, UPDATE or TRUNCATE.",
+                "Expected INSERT, COPY INTO, MERGE, DELETE, UPDATE or TRUNCATE.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
@@ -178,6 +201,9 @@ impl Account {
             }
             let Some(pin) = pin else {
                 let mut reply = json!({"kind":"inspect_insert","warehouse":warehouse,"namespace":binding["namespace"],"table":binding["table"]});
+                if copy.is_some() {
+                    reply["copy"] = json!(true);
+                }
                 if frozen {
                     reply["request"] = Json::String(serialized);
                 }
@@ -239,15 +265,35 @@ impl Account {
         if missing_status.is_some() {
             ledger.finish_without_changes(id, epoch, missing_status, now)?;
         }
+        let mut selected = pin.cloned();
+        if let Some(spec) = copy {
+            let pin = selected.as_mut().ok_or_else(conflict)?;
+            self.select_copy(session, spec, pin, ms)?;
+            if pin
+                .input
+                .as_ref()
+                .and_then(|i| i.copy.as_ref())
+                .is_some_and(|b| b.files.is_empty())
+            {
+                ledger.finish_without_changes(id, epoch, Some("[]".into()), now)?;
+            }
+        } else if selected
+            .as_ref()
+            .and_then(|p| p.input.as_ref())
+            .is_some_and(|i| i.copy.is_some())
+        {
+            return Err(conflict());
+        }
         self.inserts.insert(
             id,
             AdmittedInsert {
+                query_id,
                 upload_target,
                 primary_role: actor.primary_role,
                 secondary_roles: actor.secondary_roles.clone(),
                 sql: sql.into(),
                 warehouse,
-                pin: pin.cloned(),
+                pin: selected,
                 request: req,
                 string_limits,
             },
@@ -292,6 +338,7 @@ impl Account {
                 "INSERT preparation was already claimed.",
             ));
         }
+        saved.check_copy(self, session)?;
         let bound = self.bind(session, &saved.sql, operation, None)?;
         if !saved.matches_binding(&bound["request"])
             || self.usable_warehouse(session)? != saved.warehouse
@@ -309,7 +356,7 @@ impl Account {
         }
         Ok(Applied {
             changed: true,
-            reply: json!({"kind":"prepare_insert","epoch":epoch,"pin":prepare_pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
+            reply: json!({"kind":"prepare_insert","sequences":saved.request["security"]["sequences"],"epoch":epoch,"pin":prepare_pin,"request":saved.request.to_string(),"warehouse":saved.warehouse}),
         })
     }
 }
@@ -356,6 +403,7 @@ impl Account {
             return self.insert_result(id, false);
         }
         let check_binding = || -> Result<()> {
+            saved.check_copy(self, session)?;
             if !saved.matches_binding(&self.bind(session, &saved.sql, operation, None)?["request"])
                 || self.usable_warehouse(session)? != saved.warehouse
             {
@@ -369,10 +417,21 @@ impl Account {
                 body,
                 status: result,
             } => {
+                let copying = saved.batch().is_some();
+                let merging = op.statement.as_deref() == Some("MERGE");
+                if merging {
+                    let counts: [u64; 3] = serde_json::from_str(result).map_err(|_| conflict())?;
+                    if result.bytes().any(|b| b.is_ascii_whitespace())
+                        || counts.iter().any(|&n| n > i64::MAX as u64)
+                        || body.is_none() != (counts == [0; 3])
+                    {
+                        return Err(conflict());
+                    }
+                }
                 let truncate = op.statement.as_deref() == Some("TRUNCATE");
                 if truncate != matches!(action, InsertAction::PreparedStatus { .. })
                     || (truncate && result != shirokuma_core::operation::STATEMENT_SUCCEEDED)
-                    || (!truncate && result.parse::<u64>().is_err())
+                    || (!truncate && !copying && !merging && result.parse::<u64>().is_err())
                 {
                     return Err(conflict());
                 }
@@ -381,17 +440,34 @@ impl Account {
                     return Err(conflict());
                 }
                 let Some(body) = body else {
-                    if (!truncate && result != "0") || (truncate && pin.snapshot_id.is_some()) {
+                    if (!truncate && !copying && !merging && result != "0")
+                        || (truncate && pin.snapshot_id.is_some())
+                    {
                         return Err(internal("missing INSERT body for nonzero rows"));
                     }
+                    let history = if copying {
+                        Some((
+                            copy::target_id(&pin.table)?,
+                            saved.outcomes(result, ms, None)?,
+                        ))
+                    } else {
+                        None
+                    };
                     self.ledger
                         .finish_without_changes(id, epoch, Some(result.clone()), now)?;
                     self.ledger.release_lease(id, now)?;
+                    if let Some((table, rows)) = history {
+                        self.catalog
+                            .as_mut()
+                            .ok_or_else(conflict)?
+                            .record_loads(table, rows, ms);
+                    }
                     return self.insert_result(id, true);
                 };
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];
+                self.check_prepared_snapshot(saved.query_id, pin, snapshot)?;
                 let marker = match op.statement.as_deref() {
                     Some(statement @ ("DELETE" | "UPDATE")) => {
                         if result == "0"
@@ -413,6 +489,12 @@ impl Account {
                         }
                     }
                     Some("TRUNCATE") => "truncate",
+                    Some("COPY INTO") if copying => {
+                        saved.outcomes(result, ms, Some(snapshot))?;
+                        "copy"
+                    }
+                    Some("MERGE") => "merge",
+                    Some("INSERT OVERWRITE") => "insert-overwrite",
                     Some("INSERT") => "insert",
                     _ => return Err(conflict()),
                 };

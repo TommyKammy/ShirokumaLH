@@ -52,8 +52,12 @@
                   | FUTURE <種類の複数形> <範囲>
 <ロール>        ::= [ ROLE ] <単純名>
 <SELECT>        ::= sqlparserがクエリとして受け付ける文（文の終わりまで）
+<過去の表>      ::= <名前> { AT | BEFORE } ( <時点> ) [ [ AS ] <識別子> ]
+<時点>          ::= TIMESTAMP => <時刻定数> | OFFSET => <整数秒の定数式> | STATEMENT => '<クエリID>'
 <式>            ::= sqlparserが式として受け付けるもの
 ```
+
+[Time Travel（仕様書 §7.1）](snowflake-compat.md#71-time-travel) の `<過去の表>` は、読み取り専用 SELECT の FROM や JOIN で実テーブルを指定する箇所に書く。時刻は文字列、TIMESTAMP リテラル、時刻型へのキャスト、文字列1引数の `TO_TIMESTAMP` 系関数で指定する。相対秒は0以下の整数の定数式。文 ID は書き込みを最初に受け付けたクエリの UUID。同じ表の異なる版を結合する場合は別名を指定する。
 
 ## 段階0
 
@@ -184,7 +188,7 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
   - 列は `id`・`kind`（文の種類。例: `CREATE ROLE`）・`state`（`RUNNING`・`PUBLISH_PENDING`・`CHANGED_UNPUBLISHED`・`COMMITTED`・`FAILED`・`ENDED_UNPUBLISHED`・`UNKNOWN`）・`accepted_on`・`updated_on`・`next_action`（`RESEND`・`WAIT`・`ASK_ADMIN`・`RETRY_WITH_NEW_ID`・`NONE`）。`LIKE` は `kind` に当てる。
   - 本人の操作だけ。ほかの人の操作は `MONITOR EXECUTION`。見えない操作IDと、ない操作IDは、どちらも `OBJECT_NOT_FOUND`。
   - `ALTER TABLE` の列追加・削除・改名・型拡大・`SET NOT NULL`・`DROP NOT NULL` も操作IDに対応する。省略した名前の解決に使うデータベース・スキーマも再送時に照合する。送信開始から決着まで公開済みの定義で読み取り、同じ表への書き込みと構造変更を拒否する。証跡のない送信は `UNKNOWN`、物理変更の確定後に公開できなければ `CHANGED_UNPUBLISHED` とする。本人の再送または ACCOUNTADMIN の `ALTER OPERATION '<ID>' RECONCILE` は物理変更を送り直さず、証跡・元の実行者の権限・表の版を検証して公開する。
-  - 操作IDは `/v1/sql` の `operation_id`（MCPの `run_sql` も同じ）で渡す。UUIDv7に限り、形が違えば `INVALID_PARAMETER_VALUE`。同じIDの再送は最初の結果（失敗も含む）を返し、同じIDで別の文は `OPERATION_ID_CONFLICT`。再送の同一性は文と主ロール・セカンダリロールで決め、現在のデータベース・スキーマは含めない（`CREATE DATABASE` などは文そのものがセッションの文脈を変えるため）。渡さなければサーバーが作り、成功した書き込みだけを残す。`INSERT INTO … VALUES` と `INSERT INTO … SELECT` では操作IDを指定でき、再送時も初回の挿入件数をArrowのInt64列で返す。SELECT の入力表・ビューの依存表・ポリシー参照表の版は受付時に固定する。再送時も対象表の INSERT 権限と入力の SELECT 権限を確認する。送信前にはポリシー参照表の版も再確認する。送信後は ACCOUNTADMIN が `ALTER OPERATION '<ID>' RECONCILE` で再送せずに照合できる。`INSERT OVERWRITE` は操作IDの対象外。結果不明なら `OPERATION_OUTCOME_UNKNOWN` を返し、同じIDで再照合する。単一表の `DELETE FROM t [WHERE ...]` は操作IDを指定すると対象と読み取り元の版を固定し、初回の削除件数を Arrow の Int64 列 `number of rows deleted` で返す。確定後に同じ条件の行が増えても、再送時はその行を削除せず初回の件数を返す。再送時も DELETE 権限と、WHERE がある場合は SELECT 権限を確認する。MCP は sql:read と sql:write を必要とする。`DELETE ... USING` は操作IDの対象外。単一表の `UPDATE t SET ... [WHERE ...]` も操作IDを受け付け、対象と読み取り元の版を固定する。再送時は式を再適用せず初回の更新件数を Arrow の Int64 列 `number of rows updated` で返す。再送時も UPDATE 権限と、WHERE または SET で列を読む場合の SELECT 権限を確認する。MCP は sql:read と sql:write が必要。`UPDATE ... FROM` は操作IDの対象外。単一表の `TRUNCATE TABLE [IF EXISTS]` も操作IDを受け付け、初回の `status` を返す。対象が存在しなかった `IF EXISTS` の成功も記録し、その後に同名表を作成して再送しても行を保つ。列を明示する空の `CREATE TABLE [IF NOT EXISTS]` と `CREATE TABLE [IF NOT EXISTS] dst LIKE src` も操作IDを受け付ける。作成時の結果を保存し、既存表について成功した操作は、その表を削除してから再送しても作り直さない。修飾を省いた名前は、補完に使うデータベース・スキーマも再送時に照合する。物理作成の結果が不明なら同じIDで作成の証跡を再照合する。ACCOUNTADMIN は自身が使用できるウェアハウスから `ALTER OPERATION '<ID>' RECONCILE` でも照合できる。物理作成を再送せず、証跡がなければ `UNKNOWN` を返す。証跡があれば元の作成者の権限で公開し、公開できなければ `ENDED_UNPUBLISHED` として物理表を回収対象にする。列定義または `LIKE` を指定した `CREATE OR REPLACE TABLE` も操作IDを受け付ける。受付時の旧表のID・版（または名前の空き）を記録し、物理作成後の公開時に再照合する。対象の変更や置換権限の喪失で公開できない場合、その時点の表と行を保つ。公開済みの再送では置換後に追加した行も保つ。`CREATE [OR REPLACE] TABLE dst AS SELECT ...` と `CREATE TABLE IF NOT EXISTS dst AS SELECT ...` も操作IDを受け付ける。OR REPLACE と IF NOT EXISTS は併用できない。既存表による成功は再送時にも保持する。入力と出力列を固定し、物理作成とデータコミットの証跡を確認してから公開する。その他のウェアハウスの文に操作IDを付けると `FEATURE_NOT_SUPPORTED`（1A-04）。
+  - 操作IDは `/v1/sql` の `operation_id`（MCPの `run_sql` も同じ）で渡す。UUIDv7に限り、形が違えば `INVALID_PARAMETER_VALUE`。同じIDの再送は最初の結果（失敗も含む）を返し、同じIDで別の文は `OPERATION_ID_CONFLICT`。再送の同一性は文と主ロール・セカンダリロールで決め、現在のデータベース・スキーマは含めない（`CREATE DATABASE` などは文そのものがセッションの文脈を変えるため）。渡さなければサーバーが作り、成功した書き込みだけを残す。`INSERT INTO … VALUES` と `INSERT INTO … SELECT` では操作IDを指定でき、再送時も初回の挿入件数をArrowのInt64列で返す。SELECT の入力表・ビューの依存表・ポリシー参照表の版は受付時に固定する。再送時も対象表の INSERT 権限と入力の SELECT 権限を確認する。送信前にはポリシー参照表の版も再確認する。送信後は ACCOUNTADMIN が `ALTER OPERATION '<ID>' RECONCILE` で再送せずに照合できる。`INSERT OVERWRITE` と `MERGE` の操作IDについては[段階1B](#段階1b)を参照。結果不明なら `OPERATION_OUTCOME_UNKNOWN` を返し、同じIDで再照合する。単一表の `DELETE FROM t [WHERE ...]` は操作IDを指定すると対象と読み取り元の版を固定し、初回の削除件数を Arrow の Int64 列 `number of rows deleted` で返す。確定後に同じ条件の行が増えても、再送時はその行を削除せず初回の件数を返す。再送時も DELETE 権限と、WHERE がある場合は SELECT 権限を確認する。MCP は sql:read と sql:write を必要とする。`DELETE ... USING` は操作IDの対象外。単一表の `UPDATE t SET ... [WHERE ...]` も操作IDを受け付け、対象と読み取り元の版を固定する。再送時は式を再適用せず初回の更新件数を Arrow の Int64 列 `number of rows updated` で返す。再送時も UPDATE 権限と、WHERE または SET で列を読む場合の SELECT 権限を確認する。MCP は sql:read と sql:write が必要。`UPDATE ... FROM` は操作IDの対象外。単一表の `TRUNCATE TABLE [IF EXISTS]` も操作IDを受け付け、初回の `status` を返す。対象が存在しなかった `IF EXISTS` の成功も記録し、その後に同名表を作成して再送しても行を保つ。列を明示する空の `CREATE TABLE [IF NOT EXISTS]` と `CREATE TABLE [IF NOT EXISTS] dst LIKE src` も操作IDを受け付ける。作成時の結果を保存し、既存表について成功した操作は、その表を削除してから再送しても作り直さない。修飾を省いた名前は、補完に使うデータベース・スキーマも再送時に照合する。物理作成の結果が不明なら同じIDで作成の証跡を再照合する。ACCOUNTADMIN は自身が使用できるウェアハウスから `ALTER OPERATION '<ID>' RECONCILE` でも照合できる。物理作成を再送せず、証跡がなければ `UNKNOWN` を返す。証跡があれば元の作成者の権限で公開し、公開できなければ `ENDED_UNPUBLISHED` として物理表を回収対象にする。列定義または `LIKE` を指定した `CREATE OR REPLACE TABLE` も操作IDを受け付ける。受付時の旧表のID・版（または名前の空き）を記録し、物理作成後の公開時に再照合する。対象の変更や置換権限の喪失で公開できない場合、その時点の表と行を保つ。公開済みの再送では置換後に追加した行も保つ。`CREATE [OR REPLACE] TABLE dst AS SELECT ...` と `CREATE TABLE IF NOT EXISTS dst AS SELECT ...` も操作IDを受け付ける。OR REPLACE と IF NOT EXISTS は併用できない。既存表による成功は再送時にも保持する。入力と出力列を固定し、物理作成とデータコミットの証跡を確認してから公開する。その他のウェアハウスの文に操作IDを付けると `FEATURE_NOT_SUPPORTED`（1A-04）。
 - 実装済み（1A-01の締めくくり）: `ALTER USER <単純名> SET EXTERNAL_ID = ( ISSUER = '<文字列>' SUBJECT = '<文字列>' )`（間の `,` は省ける。順は問わない）。
   - `ISSUER` と `SUBJECT` はどちらも必須で、空にできない（`INVALID_PARAMETER_VALUE`）。外部IDは必須の属性なので、`UNSET EXTERNAL_ID` も `INVALID_PARAMETER_VALUE`。
   - ほかの利用者の外部IDは `OBJECT_ALREADY_EXISTS`。ログインできるACCOUNTADMINが最後の1人なら `LAST_ACCOUNTADMIN`（仕様書 §4.1）。
@@ -269,6 +273,52 @@ SHOW POLICY REFERENCES FOR POLICY <名前>
 
 ## 段階1B
 
+[1B-08 のクエリ再利用とメタデータ](../measurements/1b-08-metadata.md)で使える構文は次のとおり。
+
+```sql
+SHOW TERSE <オブジェクトの種類> [ LIKE '<型紙>' ] [ IN ... ]
+SELECT COMMITTED_AT, OPERATION, USER_NAME, QUERY_ID
+  FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('<テーブル名>'))
+SELECT LAST_QUERY_ID()
+SELECT GET_DDL('<種類>', '<名前>')
+SELECT ... FROM TABLE(RESULT_SCAN({ '<クエリID>' | LAST_QUERY_ID() }))
+SELECT ... FROM TABLE(GET_QUERY_OPERATOR_STATS({ '<クエリID>' | LAST_QUERY_ID() }))
+SELECT ... FROM TABLE(INFORMATION_SCHEMA.POLICY_REFERENCES(POLICY_NAME => '<名前>'))
+SELECT ... FROM TABLE(INFORMATION_SCHEMA.POLICY_REFERENCES(
+  REF_ENTITY_NAME => '<名前>', REF_ENTITY_DOMAIN => 'TABLE' | 'VIEW'))
+```
+
+`LAST_QUERY_ID()` はセッション内の直前の成功した文を指す。`SHOW` の小文字の列名は `SELECT "name" FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))` のように引用する。`GET_DDL` の関数名には引数型を指定できる。例は `GET_DDL('FUNCTION', 'D.S.PLUS1(BIGINT)')`。メタデータ関数は読み取り専用の問い合わせで使う。
+
+[1B-06 で確認済み](../measurements/1b-06-merge.md)の書き込みは次の形を受け付ける。
+
+```sql
+MERGE INTO <表> [ [ AS ] <別名> ]
+  USING { <表またはビュー> | ( <問い合わせ> ) } [ [ AS ] <別名> ]
+  ON <条件>
+  <MERGEの句> [ <MERGEの句> ... ]
+
+<MERGEの句> ::= WHEN MATCHED [ AND <条件> ] THEN DELETE
+              | WHEN MATCHED [ AND <条件> ] THEN UPDATE SET <列> = <式> [, ...]
+              | WHEN NOT MATCHED [ AND <条件> ] THEN INSERT [ ( <列> [, ...] ) ] VALUES ( <式> [, ...] )
+
+INSERT OVERWRITE INTO <表> [ ( <列> [, ...] ) ] { VALUES ( <式> [, ...] ) [, ...] | <問い合わせ> }
+```
+
+- `MERGE` は対象表の `SELECT` と、書いた各句に応じて `UPDATE`、`DELETE`、`INSERT` を要求する。入力の表・ビューには `SELECT` が必要。各行で最初に条件を満たす句を使う。条件なしの句は同じ種類の最後に置く。複数の入力行が同じ対象行を変更する場合は文全体を拒否する。挿入・更新・削除の順で3列の件数を返す。
+- `INSERT OVERWRITE` は対象表の `INSERT` と `DELETE` が必要。挿入件数を返す。入力が0行なら表は空になる。対象表に行アクセスポリシーがあると `FEATURE_NOT_SUPPORTED` になる。
+- 両方とも UUIDv7 の操作IDを受け付ける。対象と入力、ポリシー参照表の版を固定し、結果不明のときは同じIDでカタログの証跡を照合する。確定後の再送では権限を再確認し、初回の件数を Arrow の Int64 で返す。
+
+[1B-03 で確認済み](../measurements/1b-03-clone.md)の文は、テーブル・スキーマ・データベースの `CLONE`、`SWAP WITH`、`UNDROP`、`SHOW ... HISTORY`。過去指定はテーブル単体で、SELECT と同じ時点の構文と保持期間を使う。`COPY GRANTS` もテーブル単体に限る。`HISTORY` は末尾に `dropped_on` 列を加え、現在有効な対象には NULL を返す。
+
+[1B-04 で確認済み](../measurements/1b-04-stages.md)の文は名前付きの内部・外部ステージと File Format の作成・変更・削除・表示、`LIST`／`LS`、`REMOVE`／`RM`、CLI の `PUT` と `GET`。外部ステージは `LIST` と取り込み元としての読み取りに対応する。
+
+[1B-05 で確認済み](../measurements/1b-05-copy.md)の `COPY INTO <名前>` は、取り込み先の列リストと列名による照合のどちらかを指定できる。`FILES` のファイル名は指定したパスからの相対名で、`PATTERN` はステージのルートからの相対名に適用する。CSV の列名照合には `PARSE_HEADER=TRUE` が必要。JSON では `MATCH_BY_COLUMN_NAME` に `CASE_SENSITIVE` または `CASE_INSENSITIVE` を指定する。
+
+[1B-07 で確認済み](../measurements/1b-07-routines.md)の `NEXTVAL` は正の増分に対応し、`USAGE` と書込スコープを必要とする。SQL UDF はスキーマ内の同名関数を1定義に限る。`DROP FUNCTION` と `DESCRIBE FUNCTION` では宣言した引数型を指定する。`GRANT USAGE ON FUNCTION f(BIGINT) TO ROLE r` のように権限の対象にも引数型を書ける。表を読む関数の引数はリテラルに限る。
+
+実装済みの `ALTER TABLE` の保持日数は整数で0〜90日。`SET` はテーブルの所有権を確認し、範囲外は `INVALID_PARAMETER_VALUE` で拒否する。`UNSET` も同じ所有権を必要とし、スキーマ、データベース、アカウント、既定値（1日）の順で継承する。
+
 ```text
 CREATE [ OR REPLACE ] { DATABASE | SCHEMA | TABLE } [ IF NOT EXISTS ] <名前> CLONE <名前>
       [ { AT | BEFORE } ( { TIMESTAMP => <式> | OFFSET => <式> | STATEMENT => '<クエリID>' } ) ]   -- 過去の時点はテーブルだけ（仕様書 §7.2）
@@ -300,7 +350,8 @@ SHOW STAGES [ LIKE ] [ IN ... ]、DESCRIBE STAGE <名前>
 LIST <ステージの場所> [ PATTERN = '<正規表現>' ]          -- LS も可
 REMOVE <ステージの場所> [ PATTERN = '<正規表現>' ]        -- RM も可
 PUT 'file://<パス>' <ステージの場所> [ <転送の属性> ... ]  -- 引用符なしの file://... も可
-GET <ステージの場所> 'file://<パス>' [ <転送の属性> ... ]
+GET <ステージの場所> 'file://<パス>' [ OVERWRITE = <真偽値> ]
+<転送の属性> ::= AUTO_COMPRESS = FALSE | OVERWRITE = <真偽値>
 COPY INTO <名前> [ ( <識別子> [, ...] ) ] FROM <ステージの場所>
       [ FILES = ( '<文字列>' [, ...] ) | PATTERN = '<正規表現>' ]
       [ FILE_FORMAT = { ( FORMAT_NAME = <名前> ) | ( <書式の属性> ... ) } ]
@@ -314,7 +365,7 @@ DROP SEQUENCE [ IF EXISTS ] <名前>
 SHOW SEQUENCES [ LIKE ] [ IN ... ]、DESCRIBE SEQUENCE <名前>
 ```
 
-- `CREDENTIALS` の値は `DESCRIBE` で見せず、クエリ履歴・監査ログには取り除いた文を記録する（仕様書 §9.8）。手書きパーサは、文の記録に使う「資格情報を伏せた原文」もコマンドと一緒に返す。
+- `CREDENTIALS` の値は `DESCRIBE` で見せず、クエリ履歴・監査ログには取り除いた文を記録する（仕様書 §9.8）。パーサは資格情報の範囲を特定し、アカウントは永続化前にこの範囲を暗号化済みの値と再送照合用の値に置き換える。監査では資格情報を含む文全体を伏せる。
 - `COPY INTO @st FROM ...`（書き出し）とステージの直接参照は段階2。
 
 ## 必要な能力

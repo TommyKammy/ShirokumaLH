@@ -26,6 +26,13 @@ describe("サイズごとのCPUとメモリの上限", () => {
 });
 
 describe.skipIf(!existsSync(server))("エンジンのプロセスの起動・停止", () => {
+  it("起動中に終了すると確保済みのサイズを返し、終了後に子プロセスを起動しない", async () => {
+    const p = new EngineProcesses("WH", { command: server, env: engineEnvFrom(process.env) });
+    const start = p.ensureRunning("XSMALL");
+    expect(p.kill()).toEqual(["XSMALL"]);
+    await expect(start).rejects.toMatchObject({ code: "WAREHOUSE_SUSPENDED" });
+    expect(p.sizes()).toEqual([]);
+  });
   it("サイズごとにプロセスを起動し、2つが同時に動き、止めたら答えなくなる", async () => {
     const p = new EngineProcesses("WH", { command: server, env: engineEnvFrom(process.env) });
     try {

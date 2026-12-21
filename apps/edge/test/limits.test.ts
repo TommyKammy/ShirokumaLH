@@ -3,7 +3,9 @@
 import { describe, expect, it } from "vitest";
 import { limitsFromEnv, NO_LIMITS } from "../src/account/service";
 import type { Limits } from "../src/core/types";
-import { Harness, deferred, errorCode } from "./harness";
+import { sessionKey } from "../src/app";
+import { gateResponse } from "../src/wire";
+import { Harness, type HarnessOptions, deferred, errorCode } from "./harness";
 
 const SELECT = "SELECT 1";
 
@@ -15,8 +17,8 @@ async function eventually(cond: () => boolean | Promise<boolean>, ms = 3_000): P
   }
 }
 
-async function setup(limits: Partial<Limits>) {
-  const h = new Harness({ reconcile: true, limits: { ...NO_LIMITS, ...limits } });
+async function setup(limits: Partial<Limits>, insert?: HarnessOptions["insert"]) {
+  const h = new Harness({ ...(insert && { insert }), reconcile: true, limits: { ...NO_LIMITS, ...limits } });
   const admin = await h.open("ADMIN");
   await h.ok(admin, "USE ROLE ACCOUNTADMIN");
   await h.ok(admin, "CREATE WAREHOUSE wh INITIALLY_SUSPENDED = TRUE");
@@ -315,6 +317,12 @@ describe("1日の実行時間", () => {
   });
 });
 
+// 通常の INSERT は操作台帳で加算する。ここでは門がエンジンの追加バイト数を
+// 受け取り、アカウントへの通知に失敗した場合の再送を直接検査する。
+async function gateWrite(h: Harness, token: string, sql: string) {
+  return gateResponse(await h.gate("WH").submit(await sessionKey(token), sql, false));
+}
+
 describe("知らせ直しの予定", () => {
   it("保存量を知らせられなくても、1日の実行時間を確かめ直す時刻を遅らせない", async () => {
     const { h, admin } = await setup({ daily_run_seconds: 2 });
@@ -331,7 +339,7 @@ describe("知らせ直しの予定", () => {
     // 保存量の知らせが届かない（少し後に知らせ直す予定を入れる）。
     engine.addedBytes = 10;
     h.link("WH").usageHang = true;
-    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    expect((await gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
     h.link("WH").usageHang = false;
     engine.addedBytes = 0;
     await new Promise((r) => setTimeout(r, 2_300));
@@ -358,19 +366,40 @@ describe("知らせ直しの予定", () => {
 
 describe("保存量", () => {
   it("コミットが書いたバイト数を足し、上限に達したら書き込みを止める（読み取りは続ける）", async () => {
-    const { h, admin } = await setup({ storage_bytes: 100 });
+    let snapshot = 0;
+    let inspections = 0;
+    const { h, admin } = await setup({ storage_bytes: 100 }, {
+      async insertStep(_wh, req) {
+        if (req.stage === "inspect") {
+          inspections++;
+          return JSON.stringify({ ...req, schema_id: 0, snapshot_id: snapshot ? String(snapshot) : null,
+            table_uuid: "fixture", prefixes: ["fixture/data"] });
+        }
+        if (req.stage === "prepare") {
+          const marker = "shirokuma.op." + req.operation.replaceAll("-", "") + ".0";
+          return JSON.stringify({ rows: "1", body: JSON.stringify({ updates: [{ snapshot: {
+            "snapshot-id": snapshot + 1, "parent-snapshot-id": snapshot || null, "schema-id": 0,
+            "timestamp-ms": Date.now(), summary: { [marker]: "insert", "added-files-size": "60" },
+          } }] }) });
+        }
+        return JSON.stringify({ kind: "committed", version: { table_uuid: "fixture", schema_id: 0, snapshot_id: ++snapshot } });
+      },
+      async reconcileData() { throw new Error("Unexpected reconciliation"); },
+    });
     await h.ok(admin, "CREATE DATABASE sales");
     await h.ok(admin, "CREATE SCHEMA sales.raw");
     await h.ok(admin, "CREATE TABLE sales.raw.t (x INT)");
-    const engine = h.engine("WH");
-    engine.addedBytes = 60;
-    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
-    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)")).status).toBe(200);
+    for (const id of [1, 2]) {
+      const response = await h.ok(admin, `INSERT INTO sales.raw.t (x) VALUES (${id})`);
+      const operation = response.headers.get("x-shirokuma-operation-id");
+      expect(operation).toBeTruthy();
+      expect(h.log.entries).toContainEqual(expect.objectContaining({
+        type: "admit_insert", operation, query_id: response.headers.get("x-shirokuma-query-id"),
+      }));
+    }
     expect((await limitsRows(h, admin)).storage).toEqual([100, 120]);
-    engine.addedBytes = 0;
-    const sent = engine.received.length;
     expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (3)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
-    expect(engine.received.length).toBe(sent);
+    expect(inspections).toBe(2);
     expect((await h.sql(admin, "SELECT x FROM sales.raw.t")).status).toBe(200);
   });
 
@@ -384,8 +413,8 @@ describe("保存量", () => {
     const hold = deferred();
     h.link("WH").storageHold = hold.promise;
     const writes = [
-      h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)"),
-      h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)"),
+      gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (1)"),
+      gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (2)"),
     ];
     await eventually(() => h.engine("WH").received.length >= 3);
     await new Promise((r) => setTimeout(r, 10));
@@ -403,13 +432,13 @@ describe("保存量", () => {
     const engine = h.engine("WH");
     engine.addedBytes = 120;
     h.link("WH").usageHang = true;
-    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    expect((await gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
     h.link("WH").usageHang = false;
     engine.addedBytes = 0;
     expect((await limitsRows(h, admin)).storage).toEqual([100, 0]);
     await h.gate("WH").alarm();
     expect((await limitsRows(h, admin)).storage).toEqual([100, 120]);
-    expect(await errorCode(await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (2)"))).toBe("RESOURCE_LIMIT_EXCEEDED");
+    await expect(gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (2)")).rejects.toMatchObject({ code: "RESOURCE_LIMIT_EXCEEDED" });
   });
 
   it("保存量の知らせに答えなくても、待ち続けずにコミット済みの文の結果を返す", async () => {
@@ -420,6 +449,6 @@ describe("保存量", () => {
     expect(await drain(h.sql(admin, SELECT))).toBe(200);
     h.engine("WH").addedBytes = 10;
     h.link("WH").usageHang = true;
-    expect((await h.sql(admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
+    expect((await gateWrite(h, admin, "INSERT INTO sales.raw.t (x) VALUES (1)")).status).toBe(200);
   });
 });

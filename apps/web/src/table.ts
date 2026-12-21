@@ -1,4 +1,5 @@
 import { ApiError, quote } from "./client";
+import { deletedButton, tableActions, tableName as fullName } from "./table-history";
 import { records, type Target, type View } from "./shared";
 import { button, el, field, grid, input, select } from "./ui";
 
@@ -10,7 +11,6 @@ interface Preview {
   rows: Cell[][];
 }
 type Row = Record<string, unknown>;
-const fullName = (t: Target) => t.map(quote).join(".");
 const read = (v: View, sql: string) => v.client.sql(sql, { signal: v.signal });
 const changed = "表示していたテーブルと一致しません。テーブルを選び直してください。";
 
@@ -26,17 +26,31 @@ function checkTarget(v: View, objectId: string | undefined) {
 
 async function details(v: View, target: Target) {
   const name = fullName(target);
-  const [description, access] = await Promise.all([
+  const [description, access, schema] = await Promise.all([
     read(v, "DESCRIBE TABLE " + name),
     read(v, "SHOW GRANTS ON TABLE " + name),
+    read(v, "SHOW GRANTS ON SCHEMA " + target.slice(0, 2).map(quote).join(".")),
   ]);
   v.signal.throwIfAborted();
   const grants = records(access);
-  const canUpload = grants.some(
-    (g) =>
-      v.session.active_roles.includes(String(g.grantee_name)) && (g.privilege === "INSERT" || g.privilege === "OWNERSHIP"),
-  );
-  return { name, columns: records(description), objectId: description.objectId, grants, canUpload };
+  const can = (rows: Row[], privilege: string) =>
+    rows.some(
+      (g) =>
+        v.session.active_roles.includes(String(g.grantee_name)) &&
+        (g.privilege === privilege || g.privilege === "OWNERSHIP"),
+    );
+  const canUpload = can(grants, "INSERT"),
+    canCreate = can(records(schema), "CREATE TABLE"),
+    canSelect = can(grants, "SELECT");
+  return {
+    name,
+    columns: records(description),
+    objectId: description.objectId,
+    grants,
+    canUpload,
+    canCreate,
+    canSelect,
+  };
 }
 
 async function tables(v: View) {
@@ -64,7 +78,7 @@ async function tables(v: View) {
     el(
       "section",
       "panel stack",
-      el("h2", "", "テーブル"),
+      el("div", "td-heading-row", el("h2", "", "テーブル"), !v.params.operationId && deletedButton(v)),
       v.params.operationId &&
         el("p", "note info", "取り込みを再開するテーブルを選択してください。元のテーブルの ID と照合します。"),
       field("検索", find),
@@ -87,7 +101,7 @@ function restrictions(c: Row) {
 export async function table(v: View) {
   const { target, operationId } = v.params;
   if (!target) return tables(v);
-  const { columns, grants, objectId, canUpload, name } = await details(v, target);
+  const { columns, grants, objectId, canUpload, canSelect, canCreate, name } = await details(v, target);
   if (operationId || v.params.objectId) checkTarget(v, objectId);
   const owner = grants.find((g) => g.privilege === "OWNERSHIP")?.grantee_name;
   const actions = el(
@@ -104,6 +118,10 @@ export async function table(v: View) {
       ),
     );
   }
+  const travel =
+    objectId && !operationId
+      ? tableActions(v, actions, target, objectId, canSelect, canCreate, v.session.active_roles.includes(String(owner)))
+      : null;
   const policies = new Map<string, Set<string>>();
   for (const col of columns) {
     for (const [key, type] of [
@@ -146,7 +164,9 @@ export async function table(v: View) {
   for (const [label, pane] of [
     ["列", attrs],
     ["権限", rights],
+    ["Time Travel", travel],
   ] as const) {
+    if (!pane) continue;
     const item = button(
       label,
       () => {

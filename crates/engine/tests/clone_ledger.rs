@@ -423,6 +423,20 @@ async fn a_lost_register_response_is_reconciled_by_name_uuid_and_evidence() {
         .filter(|k| k.starts_with("shirokuma."))
         .collect();
     assert_eq!(marks, vec![&ev(req.id.0, 0).key()]);
+    env.store.read(|l| {
+        let lease = l.operation(req.id).unwrap().lease.as_ref().unwrap();
+        assert_eq!(lease.sources.len(), 3);
+        assert_eq!(lease.prefixes.len(), 3);
+        for (uuid, snapshot) in &lease.sources {
+            assert!(snapshot.is_some());
+            assert!(!l.may_reclaim(Some(uuid), "any", shirokuma_core::id::Timestamp(i64::MAX)));
+        }
+        assert!(!l.may_reclaim(
+            None,
+            &lease.prefixes[0],
+            shirokuma_core::id::Timestamp(i64::MAX)
+        ));
+    });
     let recorded_uuid = env.store.read(|l| {
         let body = l.operation(req.id).unwrap().children[0]
             .body

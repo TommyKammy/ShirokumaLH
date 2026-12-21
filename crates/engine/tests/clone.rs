@@ -585,3 +585,315 @@ async fn live_files(e: &Engine, ns: &str, t: &str) -> Vec<(String, i32, i64)> {
     out.sort();
     out
 }
+
+// §7.4. Only the local test catalog and newly generated physical names.
+#[tokio::test]
+async fn gc_pending_clone_reader_and_restart() {
+    use shirokuma_engine::error::ErrorCode;
+    use shirokuma_engine::gc::{Collector, Inventory, Target};
+    let Some(cfg) = config() else { return };
+    if cfg.s3_endpoint.as_deref() != Some("http://localhost:8333") {
+        return;
+    }
+    let src = source().await.unwrap();
+    let e = &src.engine;
+    let gc = Collector::new(e, &cfg, "warehouse").unwrap();
+    let old = e.load(&src.ns, &src.table).await.unwrap();
+    let mut inventory = Inventory {
+        generation: 1,
+        roots: Default::default(),
+        protected_prefixes: vec![],
+        targets: vec![Target {
+            namespace: src.ns.clone(),
+            table: src.table.clone(),
+            identity: old.metadata().uuid().to_string(),
+            retired: false,
+            retain_zero: true,
+            cutoff_ms: Some(0),
+            pins: Default::default(),
+        }],
+    };
+    let target = table_name(ObjectId(fresh_id()));
+    let original = rows(e, &src.ns, &src.table).await;
+    let snapshot = old.metadata().current_snapshot_id().unwrap();
+    let req = CloneRequest {
+        source_namespace: src.ns.clone(),
+        source_table: src.table.clone(),
+        snapshot_id: Some(snapshot),
+        target_namespace: src.ns.clone(),
+        target_table: target.clone(),
+        method: CloneMethod::Register,
+        evidence: evidence(),
+    };
+    inventory.targets[0].pins.insert(snapshot.to_string());
+    let (location, uuid) = e.write_register_metadata(&req).await.unwrap();
+    let stale = gc.plan(inventory.clone()).await.unwrap();
+    append(e, &src.ns, &src.table, "west", &[5]).await;
+    assert_eq!(
+        gc.collect(&stale, inventory.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CatalogVersionChanged
+    );
+    let plan = gc.plan(inventory.clone()).await.unwrap();
+    assert_eq!(
+        gc.collect(&plan, inventory.clone()).await.unwrap().expired,
+        0
+    );
+    let r = e
+        .rest()
+        .register_table(&src.ns, &target, &location)
+        .await
+        .unwrap();
+    assert!((200..300).contains(&r.status));
+    inventory.targets[0].pins.clear();
+    inventory.targets.push(Target {
+        table: target.clone(),
+        identity: uuid,
+        cutoff_ms: None,
+        ..inventory.targets[0].clone()
+    });
+    inventory.generation += 1;
+    assert_eq!(rows(e, &src.ns, &target).await, original);
+    // Keep the exact old read pinned while its lifetime crosses the cutoff.
+    let mut read = Binding::table("DB.S.T", &src.ns, &src.table);
+    read.snapshot_id = Some(snapshot);
+    let reader = e.pin(&read).await.unwrap();
+    let plan = gc.plan(inventory.clone()).await.unwrap();
+    assert_eq!(
+        gc.collect(&plan, inventory.clone()).await.unwrap_err().code,
+        ErrorCode::CatalogVersionChanged
+    );
+    assert_eq!(select_pinned(e, read).await, 4);
+    drop(reader);
+    let report = gc.collect(&plan, inventory.clone()).await.unwrap();
+    assert!(report.expired > 0);
+    assert_eq!(
+        e.load(&src.ns, &src.table)
+            .await
+            .unwrap()
+            .metadata()
+            .snapshots()
+            .len(),
+        1
+    );
+    assert_eq!(rows(e, &src.ns, &target).await, original);
+    // Crash after unregister, before sweep. Persist just the roots, never trust
+    // the old marks. Resume on a fresh engine including a newly written snapshot.
+    inventory.targets[0].retired = true;
+    let plan = gc.plan(inventory.clone()).await.unwrap();
+    inventory.roots = serde_json::from_slice(&serde_json::to_vec(&plan.roots).unwrap()).unwrap();
+    e.rest()
+        .drop_table_keep_files(&src.ns, &src.table)
+        .await
+        .unwrap();
+    let fresh = Engine::connect(&cfg).await.unwrap();
+    let gc = Collector::new(&fresh, &cfg, "warehouse").unwrap();
+    let new_plan = gc.plan(inventory.clone()).await.unwrap();
+    let mut next = inventory.clone();
+    next.generation += 1;
+    assert_eq!(
+        gc.collect(&new_plan, next).await.unwrap_err().code,
+        ErrorCode::CatalogVersionChanged
+    );
+    let r = gc.collect(&new_plan, inventory.clone()).await.unwrap();
+    assert!(r.deleted > 0);
+    assert_eq!(rows(&fresh, &src.ns, &target).await, original);
+    let shared = fresh.referenced_files(&src.ns, &target).await.unwrap();
+    inventory.targets[1].retired = true;
+    let plan = gc.plan(inventory.clone()).await.unwrap();
+    let report = gc.collect(&plan, inventory.clone()).await.unwrap();
+    assert_eq!(report.unregistered, 1);
+    assert_eq!(report.storage_bytes, "0");
+    for f in shared {
+        assert!(!old.file_io().exists(&f).await.unwrap(), "{f}");
+    }
+    let plan = gc.plan(inventory.clone()).await.unwrap();
+    assert_eq!(gc.collect(&plan, inventory).await.unwrap().deleted, 0);
+}
+
+async fn select_pinned(e: &Engine, read: Binding) -> usize {
+    e.execute("SELECT ID FROM DB.S.T", &[read], None)
+        .await
+        .unwrap()
+        .batches
+        .iter()
+        .map(|b| b.num_rows())
+        .sum()
+}
+
+#[tokio::test]
+async fn gc_keeps_the_retention_boundary_and_defers_uncertain_files() {
+    use shirokuma_engine::gc::{Collector, Inventory, Target};
+    let Some(cfg) = config() else { return };
+    if cfg.s3_endpoint.as_deref() != Some("http://localhost:8333") {
+        return;
+    }
+    let src = source().await.unwrap();
+    let engine = &src.engine;
+    let gc = Collector::new(engine, &cfg, "warehouse").unwrap();
+    let t = engine.load(&src.ns, &src.table).await.unwrap();
+    let current = t.metadata().current_snapshot().unwrap();
+    let parent = current.parent_snapshot_id().unwrap();
+    let root = t.metadata().location();
+    let leased = format!("{root}/data/pending.parquet");
+    let unknown = format!("{root}/metadata/unknown.tmp");
+    for path in [&leased, &unknown] {
+        t.file_io()
+            .new_output(path)
+            .unwrap()
+            .write(bytes::Bytes::from_static(b"fixture"))
+            .await
+            .unwrap();
+    }
+    let mut inv = Inventory {
+        generation: 1,
+        roots: Default::default(),
+        protected_prefixes: vec![format!("{root}/data/pend")],
+        targets: vec![Target {
+            namespace: src.ns.clone(),
+            table: src.table.clone(),
+            identity: "different".into(),
+            retired: false,
+            cutoff_ms: Some(current.timestamp_ms()),
+            retain_zero: false,
+            pins: Default::default(),
+        }],
+    };
+    assert!(gc.plan(inv.clone()).await.is_err());
+    inv.targets[0].identity = t.metadata().uuid().to_string();
+    let plan = gc.plan(inv.clone()).await.unwrap();
+    let report = gc.collect(&plan, inv.clone()).await.unwrap();
+    assert!(report.expired > 0);
+    assert!(report.deferred >= 2);
+    let after = engine.load(&src.ns, &src.table).await.unwrap();
+    assert!(after.metadata().snapshot_by_id(parent).is_some());
+    assert_eq!(
+        after.metadata().current_snapshot_id(),
+        Some(current.snapshot_id())
+    );
+    assert!(t.file_io().exists(&leased).await.unwrap());
+    inv.protected_prefixes.clear();
+    let plan = gc.plan(inv.clone()).await.unwrap();
+    let report = gc.collect(&plan, inv).await.unwrap();
+    assert_eq!(report.expired, 0);
+    assert!(!t.file_io().exists(&leased).await.unwrap());
+    assert!(t.file_io().exists(&unknown).await.unwrap());
+    t.file_io().delete(&unknown).await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_registration_shares_files_and_preserves_row_identity_after_lost_reply() {
+    use shirokuma_contracts::clone::{ClonePlan, CloneStep, CloneTable};
+    use shirokuma_engine::row_identity::FIELD_ID_PROPERTY;
+    let Some(cfg) = config() else { return };
+    let engine = Engine::connect(&cfg).await.unwrap();
+    let namespace = namespace_name(ObjectId(fresh_id()));
+    let table = table_name(ObjectId(fresh_id()));
+    let target = table_name(ObjectId(fresh_id()));
+    let cols = [ColumnSpec {
+        name: "ID".into(),
+        logical_type: "BIGINT".into(),
+        nullable: true,
+    }];
+    let created = evidence();
+    engine
+        .create_table_with_row_identity(&namespace, &table, &cols, created, true)
+        .await
+        .unwrap();
+    let binding = [Binding::table("DB.S.T", &namespace, &table)];
+    engine
+        .execute(
+            "INSERT INTO DB.S.T VALUES (1),(2)",
+            &binding,
+            Some(evidence()),
+        )
+        .await
+        .unwrap();
+    let request = CloneTable {
+        namespace: namespace.clone(),
+        target_namespace: namespace.clone(),
+        table: table.clone(),
+        target: target.clone(),
+        schema_id: Some(0),
+        history: None,
+        evidence: evidence().key(),
+    };
+    let plan = || async {
+        let reply = engine
+            .clone_step(CloneStep::Plan {
+                table: request.clone(),
+            })
+            .await
+            .unwrap();
+        serde_json::from_value::<ClonePlan>(reply["plan"].clone()).unwrap()
+    };
+    let old = plan().await;
+    engine
+        .execute("INSERT INTO DB.S.T VALUES (3)", &binding, Some(evidence()))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .clone_step(CloneStep::Register {
+                table: request.clone(),
+                plan: old
+            })
+            .await
+            .unwrap_err()
+            .code,
+        shirokuma_core::ErrorCode::CatalogVersionChanged
+    );
+    let planned = plan().await;
+    engine
+        .clone_step(CloneStep::Register {
+            table: request.clone(),
+            plan: planned.clone(),
+        })
+        .await
+        .unwrap();
+    // Recover from the catalog without reusing the original engine or its response.
+    let reopened = Engine::connect(&cfg).await.unwrap();
+    assert_eq!(
+        reopened
+            .clone_step(CloneStep::Inspect {
+                table: request.clone(),
+                plan: planned.clone()
+            })
+            .await
+            .unwrap()["confirmed"],
+        true
+    );
+    let mut wrong = planned;
+    wrong.uuid = uuid::Uuid::now_v7().to_string();
+    assert_eq!(
+        reopened
+            .clone_step(CloneStep::Inspect {
+                table: request,
+                plan: wrong
+            })
+            .await
+            .unwrap()["confirmed"],
+        false
+    );
+    let data = live_files(&reopened, &namespace, &table).await;
+    assert!(!data.is_empty());
+    assert_eq!(data, live_files(&reopened, &namespace, &target).await);
+    let dest = reopened.load(&namespace, &target).await.unwrap();
+    assert_eq!(dest.metadata().properties()[FIELD_ID_PROPERTY], "2");
+    assert!(!dest.metadata().properties().contains_key(&created.key()));
+    let result = reopened
+        .execute(
+            "SELECT * FROM DB.S.T",
+            &[Binding::table("DB.S.T", &namespace, &target)],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3
+    );
+    assert!(result.batches.iter().all(|b| b.num_columns() == 1));
+}

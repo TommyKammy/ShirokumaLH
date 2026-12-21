@@ -4,6 +4,7 @@
 //! sqlparserで構文を確かめてから持たせる。段階0で実行しない文（段階1A以降）は
 //! `FEATURE_NOT_SUPPORTED` を返す。
 
+mod routine;
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, ColumnDef, ColumnMasking, Command, Container, ContainerChange,
     CreateMode, CurrentGrants, GrantOn, Grantee, KeyKind, Name, ObjectType, ParamChange,
@@ -71,6 +72,8 @@ pub fn parse_ctas(sql: &str) -> Result<(CreateMode, Name, String)> {
     p.finish()?;
     Ok((mode, name, select))
 }
+
+mod stage;
 
 struct Parser<'a> {
     sql: &'a str,
@@ -192,6 +195,9 @@ impl<'a> Parser<'a> {
     }
 
     fn unexpected(&self, expected: &str) -> Error {
+        if self.tokens.iter().any(|t| t.is_word("CREDENTIALS")) {
+            return syntax("invalid stage statement");
+        }
         match self.peek() {
             Some(t) => syntax(format!(
                 "syntax error at position {}: expected {expected}, found '{}'",
@@ -276,6 +282,20 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.unexpected("integer")),
         }
+    }
+
+    fn signed_integer(&mut self) -> Result<i64> {
+        if !self.eat_symbol("-") {
+            return self.integer();
+        }
+        let Some(Kind::Number(n)) = self.peek().map(|t| &t.kind) else {
+            return Err(self.unexpected("integer"));
+        };
+        let signed = format!("-{n}")
+            .parse::<i64>()
+            .map_err(|_| syntax("Invalid signed integer"))?;
+        self.pos += 1;
+        Ok(signed)
     }
 
     /// `LIMIT n` の行数（1〜10000。Snowflakeの `SHOW` の上限）。
@@ -386,7 +406,19 @@ impl<'a> Parser<'a> {
             "CREATE" => self.create(),
             "ALTER" => self.alter(),
             "DROP" => self.drop_stmt(),
-            "UNDROP" => Err(unsupported("UNDROP", "1B")),
+            "UNDROP" => {
+                let object_type = self.expect_kind()?;
+                if !matches!(
+                    object_type,
+                    ObjectType::Database | ObjectType::Schema | ObjectType::Table
+                ) {
+                    return Err(unsupported("UNDROP for this object", "future"));
+                }
+                Ok(Command::Undrop {
+                    object_type,
+                    name: self.name()?,
+                })
+            }
             "GRANT" => self.grant(),
             "REVOKE" => self.revoke(),
             "SHOW" => self.show(),
@@ -415,9 +447,9 @@ impl<'a> Parser<'a> {
                 self.eat_word("WORK");
                 Ok(Command::Rollback)
             }
-            "COPY" => Err(unsupported("COPY INTO", "1B")),
+            "COPY" => self.copy_into(),
             "LIST" | "LS" | "REMOVE" | "RM" | "PUT" | "GET" => {
-                Err(unsupported(&w.to_ascii_uppercase(), "1B"))
+                self.stage_files(&w.to_ascii_uppercase())
             }
             _ => Err(self.unexpected("statement")),
         }
@@ -477,10 +509,10 @@ impl<'a> Parser<'a> {
         if self.eat_word("VIEW") {
             return self.create_view(or_replace, secure);
         }
+        if self.eat_word("FUNCTION") {
+            return self.function(or_replace, secure);
+        }
         if secure {
-            if self.peek_word("FUNCTION") {
-                return Err(unsupported("CREATE FUNCTION", "1B"));
-            }
             return Err(self.unexpected("VIEW"));
         }
         if self.eat_words(&["MATERIALIZED", "VIEW"]) {
@@ -517,7 +549,7 @@ impl<'a> Parser<'a> {
                 let mode = self.create_mode(or_replace)?;
                 let name = self.simple_name()?;
                 if self.peek_word("CLONE") {
-                    return Err(unsupported("CREATE DATABASE ... CLONE", "1B"));
+                    return self.clone_stmt(ObjectType::Database, mode, Name::simple(name));
                 }
                 let (retention, comment) = self.retention_and_comment()?;
                 Ok(Command::CreateDatabase {
@@ -534,7 +566,7 @@ impl<'a> Parser<'a> {
                     return Err(syntax("a schema name has one or two parts"));
                 }
                 if self.peek_word("CLONE") {
-                    return Err(unsupported("CREATE SCHEMA ... CLONE", "1B"));
+                    return self.clone_stmt(ObjectType::Schema, mode, name);
                 }
                 let managed_access = self.eat_words(&["WITH", "MANAGED", "ACCESS"]);
                 let (retention, comment) = self.retention_and_comment()?;
@@ -601,12 +633,15 @@ impl<'a> Parser<'a> {
                     registration,
                 })
             }
-            ObjectType::Stage
-            | ObjectType::FileFormat
-            | ObjectType::Sequence
-            | ObjectType::Function => {
-                Err(unsupported(&format!("CREATE {}", kind_keyword(kind)), "1B"))
+            ObjectType::Stage | ObjectType::FileFormat => {
+                let mode = self.create_mode(or_replace)?;
+                self.storage(kind, Some(mode))
             }
+            ObjectType::Sequence => {
+                let mode = self.create_mode(or_replace)?;
+                self.sequence(Some(mode))
+            }
+            ObjectType::Function => Err(self.unexpected("FUNCTION")),
             ObjectType::Tag
             | ObjectType::Stream
             | ObjectType::Task
@@ -686,6 +721,50 @@ impl<'a> Parser<'a> {
         Ok(o)
     }
 
+    fn clone_stmt(
+        &mut self,
+        object_type: ObjectType,
+        mode: CreateMode,
+        name: Name,
+    ) -> Result<Command> {
+        self.expect_word("CLONE")?;
+        let source = self.name()?;
+        let selector = if self.peek_word("AT") || self.peek_word("BEFORE") {
+            if object_type != ObjectType::Table {
+                return Err(unsupported("Historical schema or database CLONE", "future"));
+            }
+            let start = self.tokens[self.pos].start;
+            self.pos += 1;
+            self.expect_symbol("(")?;
+            let mut depth = 1;
+            while depth > 0 {
+                if self.eat_symbol("(") {
+                    depth += 1;
+                } else if self.eat_symbol(")") {
+                    depth -= 1;
+                } else if self.at_end() {
+                    return Err(self.unexpected(")"));
+                } else {
+                    self.pos += 1;
+                }
+            }
+            let text = &self.sql[start..self.tokens[self.pos - 1].end];
+            crate::time_travel::parse_selector(text)?;
+            Some(text.to_owned())
+        } else {
+            None
+        };
+        let copy_grants = object_type == ObjectType::Table && self.eat_words(&["COPY", "GRANTS"]);
+        Ok(Command::Clone {
+            object_type,
+            mode,
+            name,
+            source,
+            selector,
+            copy_grants,
+        })
+    }
+
     fn create_table(&mut self, or_replace: bool) -> Result<Command> {
         let mode = self.create_mode(or_replace)?;
         let name = self.name()?;
@@ -700,7 +779,7 @@ impl<'a> Parser<'a> {
             return Ok(Command::CreateTableLike { mode, name, source });
         }
         if self.peek_word("CLONE") {
-            return Err(unsupported("CREATE TABLE ... CLONE", "1B"));
+            return self.clone_stmt(ObjectType::Table, mode, name);
         }
         self.expect_symbol("(")?;
         let mut columns = Vec::new();
@@ -1113,6 +1192,8 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected("object type"));
         };
         match kind {
+            ObjectType::Sequence => self.sequence(None),
+            ObjectType::Stage | ObjectType::FileFormat => self.storage(kind, None),
             ObjectType::User => self.alter_user(),
             ObjectType::Role => {
                 let if_exists = self.eat_words(&["IF", "EXISTS"]);
@@ -1185,6 +1266,13 @@ impl<'a> Parser<'a> {
             ObjectType::Table | ObjectType::View => {
                 let if_exists = self.eat_words(&["IF", "EXISTS"]);
                 let target = self.name()?;
+                if kind == ObjectType::Table && !if_exists && self.eat_words(&["SWAP", "WITH"]) {
+                    return Ok(Command::Swap {
+                        object_type: kind,
+                        name: target,
+                        other: self.name()?,
+                    });
+                }
                 if self.eat_words(&["RENAME", "TO"]) {
                     let new_name = qualify_like(self.name()?, &target);
                     return Ok(Command::Rename {
@@ -1219,6 +1307,25 @@ impl<'a> Parser<'a> {
                 if if_exists {
                     // テーブルの IF EXISTS は改名だけ（文法書）。
                     return Err(self.unexpected("RENAME TO"));
+                }
+                if kind == ObjectType::Table
+                    && (self.peek_words(&["SET", "DATA_RETENTION_TIME_IN_DAYS"])
+                        || self.peek_words(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"]))
+                {
+                    let set = self.peek_word("SET");
+                    self.pos += 2;
+                    let days = if set {
+                        self.expect_symbol("=")?;
+                        Some(self.signed_integer()?)
+                    } else {
+                        None
+                    };
+                    return Ok(Command::AlterRelation {
+                        object_type: kind,
+                        if_exists: false,
+                        name: target,
+                        change: RelationChange::RetentionDays(days),
+                    });
                 }
                 if kind == ObjectType::Table
                     && self.peek_word("ADD")
@@ -1380,9 +1487,7 @@ impl<'a> Parser<'a> {
         if self.peek().is_some_and(|t| matches!(t.kind, Kind::Str(_))) {
             return Ok(ParamLiteral::Str(self.string()?));
         }
-        let negative = self.eat_symbol("-");
-        let n = self.integer()?;
-        Ok(ParamLiteral::Int(if negative { -n } else { n }))
+        Ok(ParamLiteral::Int(self.signed_integer()?))
     }
 
     /// `SET p = v [,] p = v ...` または `UNSET p [, p ...]`。
@@ -1578,6 +1683,13 @@ impl<'a> Parser<'a> {
         } else {
             self.name()?
         };
+        if !if_exists && self.eat_words(&["SWAP", "WITH"]) {
+            return Ok(Command::Swap {
+                object_type: kind,
+                name,
+                other: self.name()?,
+            });
+        }
         if self.eat_words(&["RENAME", "TO"]) {
             let new_name = if kind == ObjectType::Database {
                 Name::simple(self.simple_name()?)
@@ -1719,6 +1831,10 @@ impl<'a> Parser<'a> {
             | ObjectType::View
             | ObjectType::MaskingPolicy
             | ObjectType::RowAccessPolicy
+            | ObjectType::Stage
+            | ObjectType::FileFormat
+            | ObjectType::Sequence
+            | ObjectType::Function
             | ObjectType::User => {}
             other => {
                 return Err(unsupported(&format!("DROP {}", kind_keyword(other)), "1B"));
@@ -1727,6 +1843,7 @@ impl<'a> Parser<'a> {
         // CASCADE・RESTRICT は受け付けて無視する（依存の扱いはコアの規則に従う）。
         let _ = self.eat_word("CASCADE") || self.eat_word("RESTRICT");
         Ok(Command::Drop {
+            signature: self.function_types(kind)?,
             object_type: kind,
             if_exists,
             name,
@@ -1807,11 +1924,16 @@ impl<'a> Parser<'a> {
             });
         }
         let object_type = self.expect_kind()?;
-        if object_type == ObjectType::Function {
-            return Err(unsupported("privileges on functions", "1B"));
-        }
         let name = self.name()?;
-        Ok(GrantOn::Object { object_type, name })
+        Ok(GrantOn::Object {
+            object_type,
+            name,
+            signature: if self.peek_symbol("(") {
+                self.function_types(object_type)?
+            } else {
+                None
+            },
+        })
     }
 
     /// `TO|FROM [ROLE] r`（ロール以外は未対応）。
@@ -1917,8 +2039,13 @@ impl<'a> Parser<'a> {
     }
 
     fn show(&mut self) -> Result<Command> {
-        if self.eat_word("TERSE") {
-            return Err(unsupported("SHOW TERSE", "1B"));
+        let terse = self.eat_word("TERSE");
+        if terse
+            && !KINDS.iter().any(|(_, words, _)| self.peek_words(words))
+            && !self.peek_words(&["COLUMNS"])
+            && !self.peek_words(&["USER", "FUNCTIONS"])
+        {
+            return Err(self.unexpected("object type"));
         }
         if self.eat_word("GRANTS") {
             let target = if self.eat_word("ON") {
@@ -2035,6 +2162,14 @@ impl<'a> Parser<'a> {
             ShowKind::Schemas
         } else if self.eat_word("TABLES") {
             ShowKind::Tables
+        } else if self.eat_words(&["USER", "FUNCTIONS"]) {
+            ShowKind::Functions
+        } else if self.eat_word("SEQUENCES") {
+            ShowKind::Sequences
+        } else if self.eat_word("STAGES") {
+            ShowKind::Stages
+        } else if self.eat_words(&["FILE", "FORMATS"]) {
+            ShowKind::FileFormats
         } else if self.eat_word("VIEWS") {
             ShowKind::Views
         } else if self.eat_word("COLUMNS") {
@@ -2050,9 +2185,10 @@ impl<'a> Parser<'a> {
                 .unwrap_or_default();
             return Err(unsupported(&format!("SHOW {what}"), "1A"));
         };
-        if self.peek_word("HISTORY") {
-            return Err(unsupported("SHOW ... HISTORY", "1B"));
-        }
+        let history = matches!(
+            kind,
+            ShowKind::Databases | ShowKind::Schemas | ShowKind::Tables
+        ) && self.eat_word("HISTORY");
         let like = if self.eat_word("LIKE") {
             Some(self.string()?)
         } else {
@@ -2066,7 +2202,10 @@ impl<'a> Parser<'a> {
         } else {
             ShowIn::Current
         };
-        let mut page = ShowPage::default();
+        let mut page = ShowPage {
+            terse,
+            ..Default::default()
+        };
         // SHOW COLUMNS には名前の列（`name`）がないので、Snowflakeと同じく受け付けない。
         if kind != ShowKind::Columns {
             if self.eat_words(&["STARTS", "WITH"]) {
@@ -2083,6 +2222,7 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected("end of statement"));
         }
         Ok(Command::Show {
+            history,
             kind,
             like,
             scope,
@@ -2133,6 +2273,10 @@ impl<'a> Parser<'a> {
             | ObjectType::View
             | ObjectType::MaskingPolicy
             | ObjectType::RowAccessPolicy
+            | ObjectType::Stage
+            | ObjectType::FileFormat
+            | ObjectType::Sequence
+            | ObjectType::Function
             | ObjectType::User => {}
             other => {
                 return Err(unsupported(
@@ -2148,7 +2292,11 @@ impl<'a> Parser<'a> {
                 return Err(unsupported("DESCRIBE TABLE ... TYPE = STAGE", "1B"));
             }
         }
-        Ok(Command::Describe { object_type, name })
+        Ok(Command::Describe {
+            object_type,
+            name,
+            signature: self.function_types(object_type)?,
+        })
     }
 
     fn truncate(&mut self) -> Result<Command> {

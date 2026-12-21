@@ -332,10 +332,15 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       warehouse_id?: unknown;
       operation_id?: unknown;
       page_size?: unknown;
+      expected_version?: unknown;
     } | null;
     if (typeof body?.sql !== "string") return invalid("sql must be a string");
     if (body.operation_id !== undefined && typeof body.operation_id !== "string") {
       return invalid("operation_id must be a string");
+    }
+    const version = body.expected_version;
+    if (version !== undefined && (typeof version !== "number" || !Number.isSafeInteger(version) || version < 0)) {
+      return invalid("expected_version must be a non-negative integer");
     }
     const pageRows = body.page_size;
     if (pageRows !== undefined && (typeof pageRows !== "number" || !Number.isSafeInteger(pageRows) || pageRows < 1 || pageRows > 65536)) {
@@ -345,6 +350,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       route,
       ...(access.allowed && { allowed: access.allowed }),
       ...(pageRows === undefined ? {} : { pageRows }),
+      ...(version === undefined ? {} : { expectedVersion: version }),
       ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
     });

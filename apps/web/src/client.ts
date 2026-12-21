@@ -8,6 +8,7 @@ export interface Result {
   operationId?: string;
   route?: string;
   objectId?: string;
+  version?: number;
   first?: string;
   next?: string;
 }
@@ -69,6 +70,7 @@ export function literal(text: string): string {
 // 初回の受付前に拒否、または確定失敗が明らかなものだけを除外する。
 // 競合や再送での失敗、通信切断については元の操作の決着を台帳で確かめる。
 const rejected = new Set([
+  "STALE_TABLE_SELECTION",
   "OBJECT_ALREADY_EXISTS",
   "ROLE_GRANT_CYCLE",
   "DEPENDENT_GRANTS_EXIST",
@@ -170,7 +172,9 @@ export async function decode(response: Response, path?: string): Promise<Result>
   const route = response.headers.get("x-shirokuma-route");
   const objectId = response.headers.get("x-shirokuma-object-id");
   const operationId = response.headers.get("x-shirokuma-operation-id");
+  const version = response.headers.get("x-shirokuma-authz-version");
   const metadata = {
+    ...(version && /^\d+$/.test(version) && { version: Number(version) }),
     ...(route && { route }),
     ...(queryId && { queryId }),
     ...(objectId && { objectId }),
@@ -394,7 +398,13 @@ export class Client {
 
   async sql(
     sql: string,
-    options: { pageSize?: number; operationId?: string; signal?: AbortSignal; expected?: Session } = {},
+    options: {
+      expectedVersion?: number;
+      pageSize?: number;
+      operationId?: string;
+      signal?: AbortSignal;
+      expected?: Session;
+    } = {},
   ): Promise<Result> {
     options.signal?.throwIfAborted();
     const info = (await (await this.request("/v1/sql/classify", { sql })).json()) as { operation_id_required?: boolean };
@@ -404,6 +414,7 @@ export class Client {
         await this.request("/v1/sql", {
           sql,
           page_size: options.pageSize,
+          expected_version: options.expectedVersion,
           operation_id,
         }),
       );

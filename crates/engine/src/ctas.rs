@@ -95,7 +95,7 @@ impl Engine {
     pub async fn plan_ctas(&self, sql: String, mut scope: StatementScope) -> Result<CtasPlan> {
         let _ticket = crate::runtime::admit().await;
         crate::cancel::admitted();
-        let DFStatement::Statement(stmt) = parse_one(&sql)? else {
+        let DFStatement::Statement(stmt) = parse_bound(&sql, &scope.security)? else {
             return Err(EngineError::syntax("Expected SELECT"));
         };
         let Statement::Query(query) = *stmt else {

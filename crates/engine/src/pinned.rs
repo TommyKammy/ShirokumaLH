@@ -41,6 +41,7 @@ pub struct PinnedVersion {
 /// 固定したテーブル。
 #[derive(Debug, Clone)]
 pub struct PinnedTable {
+    pub(crate) lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     table: Table,
     snapshot_id: Option<i64>,
     schema: IcebergSchemaRef,
@@ -85,6 +86,7 @@ impl PinnedTable {
         let schema = crate::row_identity::logical_schema(metadata, schema)?;
         let arrow_schema = pinned_arrow_schema(&schema)?;
         Ok(PinnedTable {
+            lease: None,
             table,
             snapshot_id,
             schema,

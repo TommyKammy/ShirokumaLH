@@ -8,7 +8,8 @@ use shirokuma_contracts::result::{
     ResultSet, Value,
 };
 use shirokuma_core::catalog::{
-    Catalog, Detail, GrantTarget, Grantee, NameContext, Object, Principal, RoleSet,
+    Catalog, Detail, GrantTarget, Grantee, KeyKind, NameContext, Object, ObjectState, Principal,
+    RoleSet,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::ObjectId;
@@ -21,6 +22,14 @@ use crate::control::{TypeClass, type_class};
 use crate::names::ident;
 
 pub(super) enum View {
+    Functions,
+    Sequences,
+    Stages,
+    FileFormats,
+    ObjectPrivileges,
+    UsagePrivileges,
+    TableConstraints,
+    LoadHistory,
     Databases,
     Schemata,
     Tables,
@@ -40,6 +49,14 @@ impl View {
             return None;
         }
         Some(match name.as_str() {
+            "FUNCTIONS" => Self::Functions,
+            "SEQUENCES" => Self::Sequences,
+            "STAGES" => Self::Stages,
+            "FILE_FORMATS" => Self::FileFormats,
+            "OBJECT_PRIVILEGES" => Self::ObjectPrivileges,
+            "USAGE_PRIVILEGES" => Self::UsagePrivileges,
+            "TABLE_CONSTRAINTS" => Self::TableConstraints,
+            "LOAD_HISTORY" => Self::LoadHistory,
             "DATABASES" => Self::Databases,
             "SCHEMATA" => Self::Schemata,
             "TABLES" => Self::Tables,
@@ -56,7 +73,7 @@ impl View {
 pub(super) struct Information<'a> {
     catalog: &'a Catalog,
     roles: &'a RoleSet,
-    database: &'a Object,
+    database: Option<&'a Object>,
     user: ObjectId,
 }
 
@@ -99,17 +116,29 @@ impl<'a> Information<'a> {
         Ok(Self {
             catalog,
             roles,
-            database,
+            database: Some(database),
             user,
         })
     }
 
-    pub(super) fn name(&self, view: &str) -> String {
-        format!("{}.INFORMATION_SCHEMA.{view}", self.database.name.as_str())
+    fn database_name(&self) -> &str {
+        self.database.map_or("SHIROKUMA", |db| db.name.as_str())
     }
 
-    pub(super) fn rows(&self, view: View) -> ResultSet {
+    pub(super) fn name(&self, view: &str) -> String {
+        format!("{}.INFORMATION_SCHEMA.{view}", self.database_name())
+    }
+
+    pub(super) fn rows(&self, view: View, started_ms: Option<i64>) -> ResultSet {
         match view {
+            View::Functions => self.functions(),
+            View::Sequences => self.sequences(),
+            View::Stages => self.stages(),
+            View::FileFormats => self.formats(),
+            View::TableConstraints => self.constraints(),
+            View::ObjectPrivileges => self.privileges(false),
+            View::UsagePrivileges => self.privileges(true),
+            View::LoadHistory => self.load_history(started_ms),
             View::Databases => self.databases(),
             View::Schemata => self.schemata(),
             View::Tables => self.tables(),
@@ -137,8 +166,43 @@ impl<'a> Information<'a> {
         }
     }
 
+    fn visible(&self, o: &Object) -> bool {
+        if self.database.is_none() {
+            !matches!(o.state, ObjectState::Pending(_))
+        } else {
+            self.catalog.is_visible(self.roles.all(), o.id)
+        }
+    }
+
+    fn push(&self, rows: &mut ResultSet, o: &Object, mut row: Vec<Value>) {
+        if self.database.is_none() {
+            let mut deleted = None;
+            let mut ancestor = Some(o);
+            while let Some(a) = ancestor {
+                if let ObjectState::Dropped { at, .. } = a.state {
+                    deleted = Some(deleted.map_or(at.0, |time: i64| time.min(at.0)));
+                }
+                ancestor = a.parent.and_then(|id| self.catalog.object(id));
+            }
+            row.push(deleted.map_or(Value::Null, Value::from));
+        }
+        rows.push(row);
+    }
+
+    fn object_rows(&self, fields: &[(&str, shirokuma_contracts::result::ColumnType)]) -> ResultSet {
+        let mut rows = ResultSet::new(fields);
+        if self.database.is_none() {
+            rows.columns
+                .push(shirokuma_contracts::result::ResultColumn {
+                    name: "DELETED".into(),
+                    column_type: Timestamp,
+                });
+        }
+        rows
+    }
+
     fn databases(&self) -> ResultSet {
-        let mut rows = ResultSet::new(&[
+        let mut rows = self.object_rows(&[
             ("DATABASE_NAME", Text),
             ("DATABASE_OWNER", Text),
             ("IS_TRANSIENT", Text),
@@ -146,23 +210,29 @@ impl<'a> Information<'a> {
             ("CREATED", Timestamp),
             ("COMMENT", Text),
         ]);
-        for db in self.catalog.objects().filter(|o| {
-            o.kind == ObjectKind::Database && self.catalog.is_visible(self.roles.all(), o.id)
-        }) {
-            rows.push(vec![
-                db.name.as_str().into(),
-                self.object_name(db.owner),
-                yes_no(false),
-                self.retention(db.id),
-                db.created_at.0.into(),
-                db.comment.clone().into(),
-            ]);
+        for db in self
+            .catalog
+            .objects()
+            .filter(|o| o.kind == ObjectKind::Database && self.visible(o))
+        {
+            self.push(
+                &mut rows,
+                db,
+                vec![
+                    db.name.as_str().into(),
+                    self.object_name(db.owner),
+                    yes_no(false),
+                    self.retention(db.id),
+                    db.created_at.0.into(),
+                    db.comment.clone().into(),
+                ],
+            );
         }
         rows
     }
 
     fn schemata(&self) -> ResultSet {
-        let mut rows = ResultSet::new(&[
+        let mut rows = self.object_rows(&[
             ("CATALOG_NAME", Text),
             ("SCHEMA_NAME", Text),
             ("SCHEMA_OWNER", Text),
@@ -174,43 +244,94 @@ impl<'a> Information<'a> {
         ]);
         for schema in self.catalog.objects().filter(|o| {
             o.kind == ObjectKind::Schema
-                && o.parent == Some(self.database.id)
-                && self.catalog.is_visible(self.roles.all(), o.id)
+                && (self.database.is_none_or(|db| o.parent == Some(db.id)))
+                && self.visible(o)
         }) {
-            rows.push(vec![
-                self.database.name.as_str().into(),
-                schema.name.as_str().into(),
-                self.object_name(schema.owner),
-                yes_no(false),
-                yes_no(matches!(
-                    schema.detail,
-                    Detail::Schema {
-                        managed_access: true
-                    }
-                )),
-                self.retention(schema.id),
-                schema.created_at.0.into(),
-                schema.comment.clone().into(),
-            ]);
+            self.push(
+                &mut rows,
+                schema,
+                vec![
+                    schema.parent.map_or(Value::Null, |db| self.object_name(db)),
+                    schema.name.as_str().into(),
+                    self.object_name(schema.owner),
+                    yes_no(false),
+                    yes_no(matches!(
+                        schema.detail,
+                        Detail::Schema {
+                            managed_access: true
+                        }
+                    )),
+                    self.retention(schema.id),
+                    schema.created_at.0.into(),
+                    schema.comment.clone().into(),
+                ],
+            );
         }
         rows
     }
 
     /// テーブルとビューを同じデータベース・親の USAGE・オブジェクトの権限で絞る。
     fn relations(&self) -> impl Iterator<Item = (&Object, &Object)> {
-        self.catalog.objects().filter_map(|o| {
-            if !matches!(o.kind, ObjectKind::Table | ObjectKind::View) {
-                return None;
+        self.catalog
+            .objects()
+            .chain(
+                self.catalog
+                    .deleted_views()
+                    .filter(|_| self.database.is_none()),
+            )
+            .filter_map(|o| {
+                if !matches!(o.kind, ObjectKind::Table | ObjectKind::View) {
+                    return None;
+                }
+                let schema = self.catalog.object(o.parent?)?;
+                ((self.database.is_none_or(|db| schema.parent == Some(db.id))) && self.visible(o))
+                    .then_some((schema, o))
+            })
+    }
+
+    fn load_history(&self, started_ms: Option<i64>) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("CATALOG_NAME", Text),
+            ("SCHEMA_NAME", Text),
+            ("TABLE_NAME", Text),
+            ("FILE_NAME", Text),
+            ("LAST_LOAD_TIME", Timestamp),
+            ("STATUS", Text),
+            ("ROW_COUNT", Int),
+            ("ROW_PARSED", Int),
+            ("ERROR_COUNT", Int),
+            ("QUERY_ID", Text),
+        ]);
+        let Some(ms) = started_ms else { return rows };
+        for (schema, t) in self.relations() {
+            if t.kind != ObjectKind::Table
+                || self
+                    .catalog
+                    .check_privilege_with(self.roles, t.id, Privilege::Insert)
+                    .is_err()
+            {
+                continue;
             }
-            let schema = self.catalog.object(o.parent?)?;
-            (schema.parent == Some(self.database.id)
-                && self.catalog.is_visible(self.roles.all(), o.id))
-            .then_some((schema, o))
-        })
+            for r in self.catalog.loads(t.id).iter().filter(|r| r.retained(ms)) {
+                rows.push(vec![
+                    self.database_name().into(),
+                    schema.name.as_str().into(),
+                    t.name.as_str().into(),
+                    r.name.clone().into(),
+                    r.at_ms.saturating_mul(1000).into(),
+                    r.status.clone().into(),
+                    r.loaded.into(),
+                    r.parsed.into(),
+                    r.errors.into(),
+                    r.query_id.clone().into(),
+                ]);
+            }
+        }
+        rows
     }
 
     fn tables(&self) -> ResultSet {
-        let mut rows = ResultSet::new(&[
+        let mut rows = self.object_rows(&[
             ("TABLE_CATALOG", Text),
             ("TABLE_SCHEMA", Text),
             ("TABLE_NAME", Text),
@@ -223,27 +344,31 @@ impl<'a> Information<'a> {
         ]);
         for (schema, table) in self.relations() {
             let view = table.kind == ObjectKind::View;
-            rows.push(vec![
-                self.database.name.as_str().into(),
-                schema.name.as_str().into(),
-                table.name.as_str().into(),
-                self.object_name(table.owner),
-                if view { "VIEW" } else { "BASE TABLE" }.into(),
-                yes_no(false),
-                if view {
-                    Value::Null
-                } else {
-                    self.retention(table.id)
-                },
-                table.created_at.0.into(),
-                table.comment.clone().into(),
-            ]);
+            self.push(
+                &mut rows,
+                table,
+                vec![
+                    schema.parent.map_or(Value::Null, |db| self.object_name(db)),
+                    schema.name.as_str().into(),
+                    table.name.as_str().into(),
+                    self.object_name(table.owner),
+                    if view { "VIEW" } else { "BASE TABLE" }.into(),
+                    yes_no(false),
+                    if view {
+                        Value::Null
+                    } else {
+                        self.retention(table.id)
+                    },
+                    table.created_at.0.into(),
+                    table.comment.clone().into(),
+                ],
+            );
         }
         rows
     }
 
     fn columns(&self) -> ResultSet {
-        let mut rows = ResultSet::new(&[
+        let mut rows = self.object_rows(&[
             ("TABLE_CATALOG", Text),
             ("TABLE_SCHEMA", Text),
             ("TABLE_NAME", Text),
@@ -287,27 +412,31 @@ impl<'a> Information<'a> {
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_uppercase();
-                rows.push(vec![
-                    self.database.name.as_str().into(),
-                    schema.name.as_str().into(),
-                    table.name.as_str().into(),
-                    column.name.as_str().into(),
-                    (index as i64 + 1).into(),
-                    Value::Null,
-                    yes_no(column.nullable),
-                    data_type.into(),
-                    length,
-                    precision,
-                    scale,
-                    column.comment.clone().into(),
-                ]);
+                self.push(
+                    &mut rows,
+                    table,
+                    vec![
+                        schema.parent.map_or(Value::Null, |db| self.object_name(db)),
+                        schema.name.as_str().into(),
+                        table.name.as_str().into(),
+                        column.name.as_str().into(),
+                        (index as i64 + 1).into(),
+                        Value::Null,
+                        yes_no(column.nullable),
+                        data_type.into(),
+                        length,
+                        precision,
+                        scale,
+                        column.comment.clone().into(),
+                    ],
+                );
             }
         }
         rows
     }
 
     fn views(&self) -> ResultSet {
-        let mut rows = ResultSet::new(&[
+        let mut rows = self.object_rows(&[
             ("TABLE_CATALOG", Text),
             ("TABLE_SCHEMA", Text),
             ("TABLE_NAME", Text),
@@ -322,20 +451,24 @@ impl<'a> Information<'a> {
                 secure, definition, ..
             } = Catalog::redact(self.roles.all(), view).detail
             {
-                rows.push(vec![
-                    self.database.name.as_str().into(),
-                    schema.name.as_str().into(),
-                    view.name.as_str().into(),
-                    self.object_name(view.owner),
-                    if definition.is_empty() {
-                        Value::Null
-                    } else {
-                        definition.into()
-                    },
-                    yes_no(secure),
-                    view.created_at.0.into(),
-                    view.comment.clone().into(),
-                ]);
+                self.push(
+                    &mut rows,
+                    view,
+                    vec![
+                        schema.parent.map_or(Value::Null, |db| self.object_name(db)),
+                        schema.name.as_str().into(),
+                        view.name.as_str().into(),
+                        self.object_name(view.owner),
+                        if definition.is_empty() {
+                            Value::Null
+                        } else {
+                            definition.into()
+                        },
+                        yes_no(secure),
+                        view.created_at.0.into(),
+                        view.comment.clone().into(),
+                    ],
+                );
             }
         }
         rows
@@ -363,7 +496,7 @@ impl<'a> Information<'a> {
             rows.push(vec![
                 grantor,
                 self.object_name(grantee),
-                self.database.name.as_str().into(),
+                self.database_name().into(),
                 schema.name.as_str().into(),
                 table.name.as_str().into(),
                 privilege.name().into(),
@@ -423,6 +556,304 @@ impl<'a> Information<'a> {
         let mut rows = ResultSet::new(&[("ROLE_NAME", Text)]);
         for &id in self.roles.all() {
             rows.push(vec![self.object_name(id)]);
+        }
+        rows
+    }
+}
+
+// Called only after the ACCOUNTADMIN check. The database filter is disabled in this mode.
+pub(super) fn account_usage(name: &str, catalog: &Catalog, roles: &RoleSet) -> Option<ResultSet> {
+    let view = match name {
+        "DATABASES" => View::Databases,
+        "SCHEMATA" => View::Schemata,
+        "TABLES" => View::Tables,
+        "COLUMNS" => View::Columns,
+        "VIEWS" => View::Views,
+        // The account journal supplies the measurements at bind time.
+        "WAREHOUSE_EVENTS_HISTORY" | "WAREHOUSE_METERING_HISTORY" => {
+            return Some(ResultSet::default());
+        }
+        _ => return None,
+    };
+    let source = Information {
+        catalog,
+        roles,
+        user: roles.primary(),
+        database: None,
+    };
+    Some(source.rows(view, None))
+}
+
+impl Information<'_> {
+    fn scoped(&self, kind: ObjectKind) -> impl Iterator<Item = (&Object, &Object)> {
+        self.catalog.objects().filter_map(move |o| {
+            if o.kind != kind || !self.visible(o) {
+                return None;
+            }
+            let s = self.catalog.object(o.parent?)?;
+            (s.parent == self.database.map(|db| db.id)).then_some((s, o))
+        })
+    }
+
+    fn functions(&self) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("FUNCTION_CATALOG", Text),
+            ("FUNCTION_SCHEMA", Text),
+            ("FUNCTION_NAME", Text),
+            ("FUNCTION_OWNER", Text),
+            ("ARGUMENT_SIGNATURE", Text),
+            ("DATA_TYPE", Text),
+            ("FUNCTION_LANGUAGE", Text),
+            ("FUNCTION_DEFINITION", Text),
+            ("IS_SECURE", Text),
+            ("CREATED", Timestamp),
+            ("COMMENT", Text),
+        ]);
+        for (s, o) in self.scoped(ObjectKind::Function) {
+            if let Detail::Function {
+                args,
+                return_type,
+                body,
+                secure,
+                ..
+            } = Catalog::redact(self.roles.all(), o).detail
+            {
+                let sig = args
+                    .iter()
+                    .map(|(n, t)| format!("{n} {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rows.push(vec![
+                    self.database_name().into(),
+                    s.name.as_str().into(),
+                    o.name.as_str().into(),
+                    self.object_name(o.owner),
+                    format!("({sig})").into(),
+                    return_type.into(),
+                    "SQL".into(),
+                    if body.is_empty() {
+                        Value::Null
+                    } else {
+                        body.into()
+                    },
+                    yes_no(secure),
+                    o.created_at.0.into(),
+                    o.comment.clone().into(),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn sequences(&self) -> ResultSet {
+        // The JS hop between the binder and Arrow can only carry 53-bit
+        // JSON integers exactly. Keep the logical column type as Int64.
+        let exact = |n: i64| {
+            if n.unsigned_abs() >= (1 << 53) {
+                Value::Text(n.to_string())
+            } else {
+                Value::Int(n)
+            }
+        };
+        let mut rows = ResultSet::new(&[
+            ("SEQUENCE_CATALOG", Text),
+            ("SEQUENCE_SCHEMA", Text),
+            ("SEQUENCE_NAME", Text),
+            ("SEQUENCE_OWNER", Text),
+            ("DATA_TYPE", Text),
+            ("START_VALUE", Int),
+            ("INCREMENT", Int),
+            ("NEXT_VALUE", Int),
+            ("CREATED", Timestamp),
+            ("COMMENT", Text),
+        ]);
+        for (s, o) in self.scoped(ObjectKind::Sequence) {
+            if let Detail::Sequence {
+                start,
+                next,
+                increment,
+            } = o.detail
+            {
+                rows.push(vec![
+                    self.database_name().into(),
+                    s.name.as_str().into(),
+                    o.name.as_str().into(),
+                    self.object_name(o.owner),
+                    "BIGINT".into(),
+                    exact(start),
+                    exact(increment),
+                    next.map_or(Value::Null, exact),
+                    o.created_at.0.into(),
+                    o.comment.clone().into(),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn stages(&self) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("STAGE_CATALOG", Text),
+            ("STAGE_SCHEMA", Text),
+            ("STAGE_NAME", Text),
+            ("STAGE_OWNER", Text),
+            ("STAGE_TYPE", Text),
+            ("STAGE_URL", Text),
+            ("CREATED", Timestamp),
+            ("COMMENT", Text),
+        ]);
+        for (s, o) in self.scoped(ObjectKind::Stage) {
+            if let Detail::Stage { external, url, .. } = &o.detail {
+                rows.push(vec![
+                    self.database_name().into(),
+                    s.name.as_str().into(),
+                    o.name.as_str().into(),
+                    self.object_name(o.owner),
+                    if *external { "EXTERNAL" } else { "INTERNAL" }.into(),
+                    if self.roles.contains(o.owner) {
+                        url.clone().into()
+                    } else {
+                        Value::Null
+                    },
+                    o.created_at.0.into(),
+                    o.comment.clone().into(),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn formats(&self) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("FILE_FORMAT_CATALOG", Text),
+            ("FILE_FORMAT_SCHEMA", Text),
+            ("FILE_FORMAT_NAME", Text),
+            ("FILE_FORMAT_OWNER", Text),
+            ("FILE_FORMAT_TYPE", Text),
+            ("FIELD_DELIMITER", Text),
+            ("COMPRESSION", Text),
+            ("CREATED", Timestamp),
+            ("COMMENT", Text),
+        ]);
+        for (s, o) in self.scoped(ObjectKind::FileFormat) {
+            if let Detail::FileFormat { options } = &o.detail {
+                rows.push(vec![
+                    self.database_name().into(),
+                    s.name.as_str().into(),
+                    o.name.as_str().into(),
+                    self.object_name(o.owner),
+                    options.get("TYPE").cloned().into(),
+                    options.get("FIELD_DELIMITER").cloned().into(),
+                    options.get("COMPRESSION").cloned().into(),
+                    o.created_at.0.into(),
+                    o.comment.clone().into(),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn constraints(&self) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("CONSTRAINT_CATALOG", Text),
+            ("CONSTRAINT_SCHEMA", Text),
+            ("CONSTRAINT_NAME", Text),
+            ("TABLE_CATALOG", Text),
+            ("TABLE_SCHEMA", Text),
+            ("TABLE_NAME", Text),
+            ("CONSTRAINT_TYPE", Text),
+            ("IS_DEFERRABLE", Text),
+            ("INITIALLY_DEFERRED", Text),
+            ("ENFORCED", Text),
+        ]);
+        for (s, o) in self.scoped(ObjectKind::Table) {
+            if let Detail::Table { keys, .. } = &o.detail {
+                for k in keys {
+                    let kind = match k.definition.kind {
+                        KeyKind::Primary => "PRIMARY KEY",
+                        KeyKind::Unique => "UNIQUE",
+                        KeyKind::Foreign { .. } => "FOREIGN KEY",
+                    };
+                    rows.push(vec![
+                        self.database_name().into(),
+                        s.name.as_str().into(),
+                        k.definition
+                            .name
+                            .as_ref()
+                            .map_or(Value::Null, |n| n.as_str().into()),
+                        self.database_name().into(),
+                        s.name.as_str().into(),
+                        o.name.as_str().into(),
+                        kind.into(),
+                        yes_no(false),
+                        yes_no(false),
+                        yes_no(false),
+                    ]);
+                }
+            }
+        }
+        rows
+    }
+
+    fn privileges(&self, usage_only: bool) -> ResultSet {
+        let mut rows = ResultSet::new(&[
+            ("GRANTOR", Text),
+            ("GRANTEE", Text),
+            ("OBJECT_CATALOG", Text),
+            ("OBJECT_SCHEMA", Text),
+            ("OBJECT_NAME", Text),
+            ("OBJECT_TYPE", Text),
+            ("PRIVILEGE_TYPE", Text),
+            ("IS_GRANTABLE", Text),
+        ]);
+        let mut push = |o: &Object, grantor, grantee, privilege: Privilege, option| {
+            if usage_only && privilege != Privilege::Usage {
+                return;
+            }
+            let schema = if Some(o.id) == self.database.map(|db| db.id) {
+                Value::Null
+            } else if o.parent == self.database.map(|db| db.id) {
+                o.name.as_str().into()
+            } else if let Some(s) = o
+                .parent
+                .and_then(|id| self.catalog.object(id))
+                .filter(|s| s.parent == self.database.map(|db| db.id))
+            {
+                s.name.as_str().into()
+            } else {
+                return;
+            };
+            if !self.visible(o) {
+                return;
+            }
+            rows.push(vec![
+                grantor,
+                self.object_name(grantee),
+                self.database_name().into(),
+                schema,
+                o.name.as_str().into(),
+                o.kind.keyword().into(),
+                privilege.name().into(),
+                yes_no(option),
+            ]);
+        };
+        if !usage_only {
+            for o in self.catalog.objects() {
+                push(o, Value::Null, o.owner, Privilege::Ownership, true);
+            }
+        }
+        for (g, option) in self.catalog.privilege_grants() {
+            if let GrantTarget::Object(id) = g.target
+                && let Some(o) = self.catalog.object(id)
+            {
+                push(
+                    o,
+                    self.object_name(g.grantor),
+                    g.grantee,
+                    g.privilege,
+                    option,
+                );
+            }
         }
         rows
     }

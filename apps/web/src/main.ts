@@ -177,21 +177,23 @@ class Workbench extends HTMLElement {
   private failure(e: unknown) {
     const error = e instanceof ApiError ? e : null;
     const text =
-      error?.code === "OPERATION_ID_CLOCK_SKEW"
-        ? "端末の時計が進んでいます。日付と時刻を確認してください。"
-        : error?.code === "OPERATION_ID_EXPIRED"
-          ? "操作 ID の受付期限が過ぎました。再実行する前に操作の状態を確認してください。"
-          : error?.code === "OBJECT_NOT_FOUND"
-            ? "対象が存在しないか、アクセス権限がありません。"
-            : error?.code === "POLICY_VIOLATION"
-              ? "ポリシーにより書き込めません。入力と現在のロールを確認してください。"
-              : error?.code === "WAREHOUSE_SUSPENDED"
-                ? "ウェアハウスが停止中です。起動するか、使用できるウェアハウスに切り替えてください。"
-                : error?.code === "INSUFFICIENT_PRIVILEGES"
-                  ? "権限がありません。現在のロールを確認してください。"
-                  : e instanceof Error
-                    ? e.message
-                    : "操作できませんでした。";
+      error?.code === "STALE_TABLE_SELECTION"
+        ? "確認後にアカウントの状態が変わったため、操作を中止しました。最新の一覧から選び直してください。"
+        : error?.code === "OPERATION_ID_CLOCK_SKEW"
+          ? "端末の時計が進んでいます。日付と時刻を確認してください。"
+          : error?.code === "OPERATION_ID_EXPIRED"
+            ? "操作 ID の受付期限が過ぎました。再実行する前に操作の状態を確認してください。"
+            : error?.code === "OBJECT_NOT_FOUND"
+              ? "対象が存在しないか、アクセス権限がありません。"
+              : error?.code === "POLICY_VIOLATION"
+                ? "ポリシーにより書き込めません。入力と現在のロールを確認してください。"
+                : error?.code === "WAREHOUSE_SUSPENDED"
+                  ? "ウェアハウスが停止中です。起動するか、使用できるウェアハウスに切り替えてください。"
+                  : error?.code === "INSUFFICIENT_PRIVILEGES"
+                    ? "権限がありません。現在のロールを確認してください。"
+                    : e instanceof Error
+                      ? e.message
+                      : "操作できませんでした。";
     this.status.replaceChildren(el("span", "danger", (error ? error.code + "　" : "") + text));
     const id = error?.operationId;
     if (id)

@@ -113,6 +113,10 @@ impl Fixture {
             bindings: vec![b],
             views: vec![],
             security: SecurityContext {
+                ranges: Default::default(),
+                sequences: Default::default(),
+                functions: Default::default(),
+                protected_function: false,
                 formats: Default::default(),
                 user: "RESTRICTED_U".into(),
                 role: "RESTRICTED".into(),
@@ -280,6 +284,11 @@ async fn merge_on_read_deletes_are_not_resurrected() {
     let r = f.owner("SELECT ID FROM DB.S.T").await;
     assert_eq!(ints(&r.batches, 0), vec![1, 3, 4, 5, 6]);
 
+    f.owner("MERGE INTO DB.S.T T USING (SELECT 1 AS ID) S ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=T.V").await;
+    assert_eq!(
+        ints(&f.owner("SELECT ID FROM DB.S.T").await.batches, 0),
+        [1, 3, 4, 5, 6]
+    );
     // 1つ目のファイルを書き換える。削除済みのID=2は書き戻さない。2つ目のファイルとその削除はそのまま。
     let r = f.owner("DELETE FROM DB.S.T WHERE ID = 5").await;
     assert_eq!(count(&r), 1);
@@ -914,5 +923,128 @@ async fn string_limits_follow_fields_added_after_internal_row_id() {
             .unwrap();
         assert_eq!(error.code, ErrorCode::PolicyViolation, "{sql}: {error}");
         assert_eq!(f.snapshot().await, snapshot);
+    }
+}
+
+#[tokio::test]
+async fn merge_guarded_join_and_ordered_clauses() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    let result = f
+        .restricted_run(
+            "MERGE INTO DB.S.T AS D USING
+        (SELECT 1 AS ID UNION ALL SELECT 3 UNION ALL SELECT 5) AS S
+        ON D.ID=S.ID AND D.EMAIL='***'
+        WHEN MATCHED AND D.ID=3 THEN DELETE
+        WHEN MATCHED THEN UPDATE SET D.SALARY=D.SALARY+S.ID
+        WHEN NOT MATCHED THEN INSERT (ID, REGION, EMAIL, SALARY) VALUES(S.ID,'JAPAN','new',500)",
+        )
+        .await
+        .unwrap();
+    for i in 0..3 {
+        assert_eq!(ints(&result.batches, i), [1]);
+    }
+    assert_eq!(
+        pairs(&f.owner("SELECT ID, EMAIL FROM DB.S.T").await.batches),
+        [
+            (1, "a@x".into()),
+            (2, "b@x".into()),
+            (4, "d@x".into()),
+            (5, "new".into())
+        ]
+    );
+    assert_eq!(
+        ints(
+            &f.owner("SELECT SALARY FROM DB.S.T WHERE ID=1")
+                .await
+                .batches,
+            0
+        ),
+        [101]
+    );
+    f.restricted_run("MERGE INTO DB.S.T USING (SELECT 1 AS ID) S ON DB.S.T.ID=S.ID WHEN MATCHED THEN UPDATE SET EMAIL=T.EMAIL").await.unwrap();
+    assert_eq!(
+        pairs(
+            &f.owner("SELECT ID, EMAIL FROM DB.S.T WHERE ID=1")
+                .await
+                .batches
+        ),
+        [(1, "***".into())]
+    );
+}
+
+#[tokio::test]
+async fn merge_rolls_back_duplicate_targets_and_postcheck_failures() {
+    let Some(f) = governed().await else {
+        return;
+    };
+    let snapshot = f.snapshot().await;
+    for clause in [
+        "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(S.ID,'APAC','x',1)",
+        "WHEN MATCHED THEN UPDATE SET REGION='APAC' WHEN NOT MATCHED THEN INSERT VALUES(S.ID,'JAPAN','x',1)",
+    ] {
+        let sql = format!(
+            "MERGE INTO DB.S.T T USING (SELECT 1 AS ID UNION ALL SELECT 5) S ON T.ID=S.ID {clause}"
+        );
+        assert_eq!(
+            f.restricted_run(&sql).await.unwrap_err().code,
+            ErrorCode::PolicyViolation
+        );
+        assert_eq!(snapshot, f.snapshot().await);
+    }
+    let dup = "MERGE INTO DB.S.T T USING (SELECT 1 AS ID UNION ALL SELECT 1) S ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET SALARY=1";
+    assert_eq!(
+        f.restricted_run(dup).await.unwrap_err().code,
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(snapshot, f.snapshot().await);
+}
+
+#[tokio::test]
+async fn merge_concurrent_commits_require_the_same_parent() {
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let scope = StatementScope {
+        bindings: vec![f.binding()],
+        ..Default::default()
+    };
+    for competing in [
+        "MERGE INTO DB.S.T T USING (SELECT 1 AS ID) S ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET ID=20",
+        "INSERT OVERWRITE INTO DB.S.T SELECT 20",
+    ] {
+        f.owner("INSERT OVERWRITE INTO DB.S.T VALUES (1)").await;
+        let sql = "MERGE INTO DB.S.T T USING (SELECT 1 AS ID) S ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET ID=10";
+        let Prepared::Write(a) = f
+            .engine
+            .prepare_scoped(sql, &scope, Some(evidence()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Prepared::Write(b) = f
+            .engine
+            .prepare_scoped(competing, &scope, Some(evidence()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let (ra, rb) = tokio::join!(
+            f.engine.commit_prepared(&a, None),
+            f.engine.commit_prepared(&b, None)
+        );
+        assert_ne!(ra.is_ok(), rb.is_ok());
+        let winner = if ra.is_ok() { 10 } else { 20 };
+        assert_eq!(
+            ra.err().or(rb.err()).unwrap().code,
+            ErrorCode::CommitConflict
+        );
+        assert_eq!(
+            ints(&f.owner("SELECT ID FROM DB.S.T").await.batches, 0),
+            [winner]
+        );
     }
 }

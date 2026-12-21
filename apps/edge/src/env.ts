@@ -1,7 +1,13 @@
 import type { AccountDO } from "./account/do";
 import type { WarehouseGateDO, WarmPoolDO } from "./warehouse/do";
 
-export interface Env {
+import type { StageEnv } from "./account/stage";
+export interface Env extends StageEnv {
+  GC_ENGINE_URL?: string;
+  /** Optional private VPC service for the dedicated /gc endpoint. */
+  GC_SERVICE?: Fetcher;
+  GC_TOKEN?: string;
+  GC_WORKFLOW?: Workflow;
   /** 復元した正本でだけ使用する一回限りの失効記録のID。 */
   ACCOUNT_RESTORE_ID?: string;
   /** アカウント専用の監査用ストリームと、書き込み先の Iceberg 名前空間。 */

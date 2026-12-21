@@ -338,6 +338,9 @@ pub struct ChildSpec {
 /// 書き込みの借用（§7.4）。借用中のファイルは回収しない。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Lease {
+    /// CLONE holds the source UUID and its snapshot (including the empty table)
+    /// independently of any destination prefixes to be reclaimed on failure.
+    pub sources: Vec<(String, Option<i64>)>,
     /// 書くファイルのプレフィックス。
     pub prefixes: Vec<String>,
     pub expires_at: Timestamp,
@@ -763,6 +766,7 @@ impl Ledger {
     ) -> Result<()> {
         let op = self.op_epoch_mut(id, epoch)?;
         let lease = op.lease.get_or_insert(Lease {
+            sources: Vec::new(),
             prefixes: Vec::new(),
             expires_at,
         });
@@ -775,6 +779,28 @@ impl Ledger {
             lease.expires_at = expires_at;
         }
         op.updated_at = now;
+        Ok(())
+    }
+
+    pub fn pin_clone_source(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        source: (String, Option<i64>),
+    ) -> Result<()> {
+        let op = self.op_epoch_mut(id, epoch)?;
+        if op.state != OperationState::Running || op.kind != OperationKind::CreateTable {
+            return Err(invalid_state(
+                "CLONE source requires an active create operation.",
+            ));
+        }
+        let lease = op
+            .lease
+            .as_mut()
+            .ok_or_else(|| invalid_state("Missing CLONE lease."))?;
+        if !lease.sources.contains(&source) {
+            lease.sources.push(source);
+        }
         Ok(())
     }
 
@@ -830,6 +856,22 @@ impl Ledger {
         }
         op.updated_at = now;
         Ok(child)
+    }
+
+    /// A multi-table registration may continue only after all earlier
+    /// children have been positively confirmed, including after lost replies.
+    pub fn continue_clone(&mut self, id: OperationId) -> Result<()> {
+        let op = self.op_mut(id)?;
+        if op.kind != OperationKind::CreateTable
+            || !matches!(op.state, OperationState::Running | OperationState::Unknown)
+            || op.lease.as_ref().is_none_or(|l| l.sources.is_empty())
+            || op.children.is_empty()
+            || op.children.iter().any(|c| c.state != ChildState::Committed)
+        {
+            return Err(invalid_state("CLONE registration has not been confirmed."));
+        }
+        op.state = OperationState::Running;
+        Ok(())
     }
 
     /// A confirmed CTAS allocation still needs its data child, even after an unknown create reply.
@@ -1246,6 +1288,14 @@ impl Ledger {
                 return false;
             }
             if let Some(lease) = &op.lease {
+                if !decided
+                    && lease
+                        .sources
+                        .iter()
+                        .any(|(uuid, _)| Some(uuid.as_str()) == table_uuid)
+                {
+                    return false;
+                }
                 let covers = lease.prefixes.iter().any(|p| path.starts_with(p.as_str()));
                 if covers && (!decided || lease.expires_at > now) {
                     return false;

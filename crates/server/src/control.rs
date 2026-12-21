@@ -274,18 +274,52 @@ impl ControlPlane {
                 match bound {
                     Bound::Done(rows) => to_statement_result(&rows)?,
                     Bound::Request(req) => {
-                        let scope: StatementScope =
+                        let mut scope: StatementScope =
                             serde_json::from_value(serde_json::to_value(&req).map_err(|e| {
                                 EngineError::new(ErrorCode::InternalError, e.to_string())
                             })?)
                             .map_err(|e| {
                                 EngineError::new(ErrorCode::InternalError, e.to_string())
                             })?;
+                        if !scope.security.sequences.is_empty() {
+                            let keys = scope
+                                .security
+                                .sequences
+                                .iter()
+                                .map(|(id, &v)| {
+                                    u128::from_str_radix(id, 16)
+                                        .map(|id| (ObjectId(id), v))
+                                        .map_err(|_| EngineError::internal("Invalid sequence ID."))
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let blocks =
+                                self.catalog().reserve_sequences(&keys).map_err(core_err)?;
+                            scope.security.ranges = scope
+                                .security
+                                .sequences
+                                .keys()
+                                .cloned()
+                                .zip(blocks.into_iter().map(|(first, step, count)| {
+                                    shirokuma_engine::context::SequenceBlock::new(
+                                        first, step, count,
+                                    )
+                                }))
+                                .collect();
+                        }
                         let evidence = write.then(|| Evidence {
                             operation: OperationId(op.as_u128()),
                             child: req.child_id,
                         });
-                        engine.execute_scoped(&req.sql, &scope, evidence).await?
+                        engine
+                            .execute_scoped(&req.sql, &scope, evidence)
+                            .await
+                            .map_err(|e| {
+                                crate::protected_error(
+                                    crate::ApiError(e),
+                                    scope.security.protected_function,
+                                )
+                                .0
+                            })?
                     }
                 }
             }

@@ -3,7 +3,7 @@
 //! 版は Cargo.toml で `=0.62.0` に固定する（DataFusion 54.2.0 と同じ版）。
 
 use shirokuma_core::error::{Error, ErrorCode, Result};
-use sqlparser::ast::{Expr, Statement};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArguments, Statement};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
 
@@ -71,4 +71,19 @@ pub fn check_query(text: &str) -> Result<()> {
 /// ポリシーの本体や列の既定値の式を確かめる。
 pub fn check_expr(text: &str) -> Result<()> {
     parse_expr(text).map(|_| ())
+}
+
+/// Ordinary arguments, without DISTINCT, window or aggregate modifiers.
+pub(crate) fn arguments(f: &sqlparser::ast::Function) -> Option<&[FunctionArg]> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    (list.duplicate_treatment.is_none()
+        && list.clauses.is_empty()
+        && f.filter.is_none()
+        && f.over.is_none()
+        && f.within_group.is_empty()
+        && f.null_treatment.is_none()
+        && matches!(f.parameters, FunctionArguments::None))
+    .then_some(&list.args)
 }

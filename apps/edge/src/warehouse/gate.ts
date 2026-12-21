@@ -59,11 +59,15 @@ import type {
   WarehouseRequest,
 } from "../core/types";
 import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
+import { attachResults, missingPage, savedView, type PageObjects } from "../query/store";
 import { resultFingerprint, type SavedQueryAccess } from "../query/authorization";
 import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
+  readLease?(query: string, active: boolean, owner?: string): Promise<void>;
+  pendingReads?(owner: string): Promise<string[]>;
   auditNamespace?(): Promise<string>;
+  reserveSequences?(ids: Record<string, number>): Promise<import("../core/types").SequenceRanges>;
   sync(after: number, limit: number): Promise<SyncPage>;
   /** オブジェクトIDのウェアハウスの今の状態（なければ null。削除・置き換えの後）。 */
   warehouse(id: string): Promise<WarehouseInfo | null>;
@@ -168,11 +172,12 @@ type Cause = "query" | "reconcile" | "alarm" | "switch";
 
 export type GateResult =
   | { kind: "engine"; queryId: string; request: WarehouseRequest; response: Response; version: number }
-  | { kind: "rows"; rows: ResultSet; version: number }
+  | { kind: "rows"; rows: ResultSet; version: number; show?:string }
   | { kind: "redirect"; warehouse: string };
 
 /** 門に着いた文（中断の対象）。 */
 interface Run {
+  objects?: PageObjects;
   actor?: StatementActor;
   auditNamespace?: string;
   user?: string;
@@ -190,6 +195,8 @@ interface Run {
 }
 
 interface Waiting {
+  /** 保存結果の再取得だけは元の文の時刻で履歴を束縛する。 */
+  startedMs: number | undefined;
   session: string;
   sql: string;
   /** 送るインスタンスのサイズ（門を通った時点のサイズ）。 */
@@ -206,7 +213,7 @@ interface Waiting {
 
 type Admitted =
   | { kind: "started"; response: Promise<Response>; request: WarehouseRequest; version: number }
-  | { kind: "rows"; rows: ResultSet; version: number }
+  | { kind: "rows"; rows: ResultSet; version: number; show?:string }
   | { kind: "redirect"; warehouse: string }
   | { kind: "probe"; version: number; request: WarehouseRequest };
 
@@ -445,10 +452,11 @@ export class WarehouseGate {
    * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
-  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor): Promise<GateResult> {
+  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
     if (actor) run.actor = actor;
+    if (objects) run.objects = objects;
     this.runs.add(run);
     try {
       return await this.runStatement(session, sql, redirected, allowed, ticket, run);
@@ -473,7 +481,7 @@ export class WarehouseGate {
     const local = this.localCheck(session, sql, allowed);
     if (local.kind === "redirect" && !redirected) return local;
     if (local.kind !== "ok" || !this.slots.free) {
-      const pre = await this.admit(session, sql, true, allowed);
+      const pre = await this.admit(session, sql, true, allowed, run);
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
     }
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
@@ -482,6 +490,8 @@ export class WarehouseGate {
     const queuedMs = this.queuedTimeoutMs(session);
     await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
     let released = false;
+    let leased = false;
+    let completed = false;
     let size: string | undefined;
     const release = () => {
       if (!released) {
@@ -502,7 +512,7 @@ export class WarehouseGate {
         // このウェアハウスがもうない（削除・置き換え）。手元の写しが古いと、セッションの新しいウェアハウスに送り直せ
         // ないので、照合した版で確かめてから拒否する。
         if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
-        const fresh = await this.admit(session, sql, true, allowed);
+        const fresh = await this.admit(session, sql, true, allowed, run);
         if (fresh.kind === "rows" || fresh.kind === "redirect") {
           release();
           return fresh;
@@ -510,6 +520,10 @@ export class WarehouseGate {
         throw e;
       }
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
+      if (this.account.readLease) {
+        await this.account.readLease(run.id, true, JSON.stringify([this.warehouse, size]));
+        leased = true;
+      }
       let admitted = await this.admit(session, sql, false, allowed, run, size);
       if (admitted.kind === "probe" && this.account.auditNamespace) {
         // 監査の書き出しを待った後に権限を取り直す。古い束縛では送信しない。
@@ -525,6 +539,7 @@ export class WarehouseGate {
       // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
       // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
+      completed = true;
       const held = size;
       size = undefined;
       release();
@@ -538,16 +553,18 @@ export class WarehouseGate {
     } catch (e) {
       release();
       throw e;
+    } finally {
+      if (leased && (completed || !run.sent)) await this.account.readLease!(run.id,false);
     }
   }
 
   /** 保存結果の再取得も、実行と同じキューでAccount DOの版を確かめて束縛する。 */
-  async authorizePage(session: string, saved: SavedQueryAccess): Promise<void> {
+  async authorizePage(session: string, saved: SavedQueryAccess, activeSize?: string): Promise<void> {
     const missing = () => edgeError("OBJECT_NOT_FOUND", "Query result not found.");
     const check = async () => {
       let admitted;
       try {
-        admitted = await this.admit(session, saved.sql, true, ["read"]);
+        admitted = await this.admit(session, saved.sql, true, ["read"], undefined, undefined, saved.startedMs);
       } catch (e) {
         if (e instanceof CoreFailure && e.status < 500) throw missing();
         throw e;
@@ -557,7 +574,9 @@ export class WarehouseGate {
     await check();
     if (saved.mappingPins !== null) {
       const pins = saved.mappingPins;
-      if (!(await this.use(size => this.engine.checkMappingPins(size, pins)))) throw missing();
+      const valid = activeSize ? await this.engine.checkMappingPins(activeSize, pins) :
+        await this.use(size => this.engine.checkMappingPins(size, pins));
+      if (!valid) throw missing();
       await check();
     }
   }
@@ -1063,12 +1082,12 @@ export class WarehouseGate {
         }
         this.instance = undefined;
         this.size = undefined;
-        await this.engine.stop(current);
+        await this.stopSize(current);
         this.instance = null;
         current = undefined;
       } else if (this.instance === undefined) {
         // DOが作り直された後で、別のサイズのインスタンスが残っているかもしれない（門を通った文はない）。止めてから起動する。
-        await Promise.all(WAREHOUSE_SIZES.filter((s) => s !== want).map((s) => this.engine.stop(s)));
+        await Promise.all(WAREHOUSE_SIZES.filter((s) => s !== want).map((s) => this.stopSize(s)));
       } else {
         throw e;
       }
@@ -1092,7 +1111,7 @@ export class WarehouseGate {
   private async retireIdle(): Promise<void> {
     for (const size of [...this.previous]) {
       if ((this.inflight.get(size) ?? 0) > 0) continue;
-      await this.engine.stop(size);
+      await this.stopSize(size);
       this.previous.delete(size);
     }
     if (this.previous.size > 0 || !this.overlapUnreported) return;
@@ -1117,7 +1136,7 @@ export class WarehouseGate {
       // 門を通った文がまだ使っているサイズは止めない（止められなかった後の立て直しで、動いている実体を残っているものと
       // 取り違えた場合など）。その文が終わったら leave が呼び直す。
       if ((this.inflight.get(size) ?? 0) > 0) continue;
-      await this.engine.stop(size);
+      await this.stopSize(size);
       this.orphans.delete(size);
     }
     if (this.orphans.size > 0) return;
@@ -1151,6 +1170,20 @@ export class WarehouseGate {
     }
   }
 
+  private async stopSize(size: string): Promise<void> {
+    // Lifecycle transitions are serialized. Only release the query IDs observed
+    // before a confirmed physical stop, never a later start or another size.
+    if (!this.account.pendingReads) return this.engine.stop(size);
+    let pending: string[];
+    try {
+      pending = await this.ask(() => this.account.pendingReads!(JSON.stringify([this.warehouse, size])));
+    } finally {
+      // An unavailable Account must not keep a billed instance running.
+      await this.engine.stop(size);
+    }
+    for (const id of pending) await this.ask(() => this.account.readLease!(id, false));
+  }
+
   private async stopInstance(): Promise<void> {
     this.clearTimer();
     this.draining = false;
@@ -1167,7 +1200,7 @@ export class WarehouseGate {
     // まま残し、次の判断で止め直す（止まったと記録しない）。
     this.instance = undefined;
     this.size = undefined;
-    await Promise.all(sizes.map((s) => this.engine.stop(s)));
+    await Promise.all(sizes.map((s) => this.stopSize(s)));
     this.renewAt = null;
     this.previous.clear();
     this.orphans.clear();
@@ -1184,7 +1217,7 @@ export class WarehouseGate {
       const w = this.replica.call({ op: "session", session }).warehouse_id;
       if (w === null) return { kind: "unknown" };
       if (w !== this.warehouse) return { kind: "redirect", warehouse: w };
-      const { bound } = this.replica.call({ op: "bind", session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
+      const { bound } = this.replica.call({ op: "bind", started_ms: this.now(), session, sql, operation: random128(), ...(allowed ? { allowed } : {}) });
       return bound.kind === "request" ? { kind: "ok" } : { kind: "unknown" };
     } catch {
       // 写しが壊れていれば、照合（catchUp）が作り直す。
@@ -1211,9 +1244,10 @@ export class WarehouseGate {
     allowed: Capability[] | undefined,
     run?: Run,
     size?: string,
+    startedMs?: number,
   ): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, allowed, run, size, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, run, size, startedMs, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -1265,12 +1299,13 @@ export class WarehouseGate {
     if (info.warehouse_id !== this.warehouse) return { kind: "redirect", warehouse: info.warehouse_id };
     const { version, bound } = replica.call({
       op: "bind",
+      started_ms: w.startedMs ?? this.now(),
       session: w.session,
       sql: w.sql,
       operation: random128(),
       ...(w.allowed ? { allowed: w.allowed } : {}),
     });
-    if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version };
+    if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version, ...(bound.show && {show:bound.show}) };
     if (w.probe) return { kind: "probe", version, request: bound.request };
     // 制御プレーンが作ったシステムビューの中の専用束縛に限り、アカウントの名前空間を補う。
     for (const view of bound.request.views as { bindings?: { namespace: string; table: string }[] }[]) {
@@ -1288,7 +1323,7 @@ export class WarehouseGate {
     if (w.run !== undefined) {
       if (info.user_id !== undefined) w.run.user = info.user_id;
       w.run.tag = info.query_tag ?? "";
-      w.run.sent = true;
+      w.run.sent = !bound.request.security.sequences && !bound.request.views.some(savedView);
       w.run.size = size;
     }
     // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り
@@ -1304,6 +1339,47 @@ export class WarehouseGate {
             timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
             queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
           };
+    if (request.views.some(savedView)) {
+      const run = w.run;
+      const objects = run?.objects;
+      if (!objects || !run || request.operation_id !== null) throw missingPage();
+      if (request.security.sequences) {
+        throw edgeError("FEATURE_NOT_SUPPORTED", "Sequences in a saved-result query are not supported.");
+      }
+      const views = structuredClone(request.views);
+      const response = attachResults(
+        objects, this.warehouse, w.session, views,
+        access => this.authorizePage(w.session, access, size),
+        async sql => {
+          try {
+            const fresh = await this.admit(w.session, sql, true, ["read"]);
+            return fresh.kind === "rows" ? fresh.show : undefined;
+          } catch {
+            throw missingPage();
+          }
+        },
+      ).then(async deadline => {
+        // A query may join a saved result to a live table. Rebind that table
+        // after all storage reads, without sending the stored data to the binder.
+        const check = await this.admit(w.session, w.sql, true, w.allowed, run, undefined, w.startedMs);
+        if (check.kind !== "probe" || JSON.stringify(check.request) !== JSON.stringify(bound.request)
+            || deadline <= Date.now()) throw missingPage();
+        if (run.abort.signal.aborted) throw run.abort.signal.reason;
+        run.sent = true;
+        return this.engine.execute(size, { ...request, views });
+      });
+      return { kind: "started", response, request, version };
+    }
+    const ids = request.security.sequences;
+    if (ids) {
+      if (!this.account.reserveSequences) throw edgeError("INTERNAL_ERROR", "Missing sequence allocator.");
+      const response = withTimeout(this.account.reserveSequences(ids), this.options.syncTimeoutMs).then(ranges => {
+        if (w.run?.abort.signal.aborted) throw w.run.abort.signal.reason;
+        if (w.run) w.run.sent = true;
+        return this.engine.execute(size, { ...request, security: { ...request.security, ranges } });
+      });
+      return { kind: "started", response, request, version };
+    }
     return { kind: "started", response: this.engine.execute(size, request), request, version };
   }
 

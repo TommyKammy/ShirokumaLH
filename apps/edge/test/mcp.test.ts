@@ -54,7 +54,7 @@ describe("認証とMCP（計画08）", () => {
               snapshot_id: null, prefixes: ["fixture/data"], queueUsedMs: 7, runUsedMs: 11 });
           case "prepare_ctas":
             return JSON.stringify({ body: JSON.stringify({ updates: [{ snapshot: {
-              "snapshot-id": 42, summary: { "added-files-size": "512",
+              "snapshot-id": 42, "schema-id": 0, "timestamp-ms": 1700000000000, summary: { "added-files-size": "512",
                 [`shirokuma.op.${operation.replaceAll("-", "")}.1`]: "ctas" },
             } }] }) });
           case "send":
@@ -353,7 +353,8 @@ describe("スコープと文の能力（計画08、仕様書 §9）", () => {
   });
 
   it("読取だけのスコープで、読む文は通り、DDL・書込・NEXTVALは拒否する", async () => {
-    const h = new Harness();
+    const unexpected = async () => { throw new Error("Read-only scope reached write transport"); };
+    const h = new Harness({ insert: { insertStep: unexpected, reconcileData: unexpected } });
     const { admin, mcp } = await readOnly(h);
     await h.all(admin, "USE SCHEMA sales.raw; GRANT INSERT ON TABLE sales.raw.orders TO ROLE analyst; GRANT CREATE TABLE ON SCHEMA sales.raw TO ROLE analyst");
     const run = async (sql: string) => toolJson(await mcp.callTool({ name: "run_sql", arguments: { sql } }));

@@ -26,6 +26,37 @@ fn name(parts: &[&str]) -> Name {
 }
 
 #[test]
+fn table_retention() {
+    for (clause, days) in [
+        ("SET DATA_RETENTION_TIME_IN_DAYS = 0", Some(0)),
+        ("UNSET DATA_RETENTION_TIME_IN_DAYS", None),
+    ] {
+        let sql = format!("ALTER TABLE db.s.t {clause}");
+        assert_eq!(route(&sql), Route::Control);
+        assert_eq!(
+            command(&sql),
+            Command::AlterRelation {
+                object_type: ObjectType::Table,
+                if_exists: false,
+                name: name(&["DB", "S", "T"]),
+                change: RelationChange::RetentionDays(days),
+            }
+        );
+    }
+    for clause in [
+        "SET DATA_RETENTION_TIME_IN_DAYS 1",
+        "SET DATA_RETENTION_TIME_IN_DAYS = 1.5",
+        "UNSET DATA_RETENTION_TIME_IN_DAYS = 0",
+    ] {
+        assert_eq!(
+            err(&format!("ALTER TABLE t {clause}")),
+            ErrorCode::SyntaxError
+        );
+    }
+    assert!(parse("ALTER VIEW v SET DATA_RETENTION_TIME_IN_DAYS = 1").is_err());
+}
+
+#[test]
 fn use_statements() {
     assert_eq!(
         command("use role analyst"),
@@ -146,11 +177,14 @@ fn create_statements() {
         ErrorCode::SyntaxError
     );
     assert_eq!(
-        err("CREATE DATABASE d CLONE e"),
+        err("CREATE DATABASE d CLONE e AT(OFFSET=>0)"),
         ErrorCode::FeatureNotSupported
     );
     assert_eq!(err("CREATE USER u"), ErrorCode::InvalidParameterValue);
-    assert_eq!(err("CREATE STAGE st"), ErrorCode::FeatureNotSupported);
+    assert!(matches!(
+        command("CREATE SEQUENCE s"),
+        Command::Sequence { .. }
+    ));
     assert_eq!(
         err("CREATE TRANSIENT TABLE t (a INT)"),
         ErrorCode::FeatureNotSupported
@@ -353,10 +387,12 @@ fn step5_grants_policies_and_show_paging() {
     assert_eq!(
         command("SHOW USERS LIKE 'a%' STARTS WITH 'A' LIMIT 10 FROM 'AB'"),
         Command::Show {
+            history: false,
             kind: ShowKind::Users,
             like: Some("a%".into()),
             scope: ShowIn::Current,
             page: ShowPage {
+                terse: false,
                 starts_with: Some("A".into()),
                 limit: Some(10),
                 from: Some("AB".into()),
@@ -583,6 +619,7 @@ fn grants() {
         Command::Grant {
             privileges: Privileges::List(vec!["USAGE".into(), "CREATE SCHEMA".into()]),
             on: GrantOn::Object {
+                signature: None,
                 object_type: ObjectType::Database,
                 name: name(&["D"]),
             },
@@ -626,6 +663,7 @@ fn grants() {
             grant_option_for: true,
             privileges: Privileges::List(vec!["SELECT".into()]),
             on: GrantOn::Object {
+                signature: None,
                 object_type: ObjectType::Table,
                 name: name(&["T"]),
             },
@@ -637,6 +675,7 @@ fn grants() {
         command("GRANT OWNERSHIP ON TABLE t TO ROLE r COPY CURRENT GRANTS"),
         Command::GrantOwnership {
             on: GrantOn::Object {
+                signature: None,
                 object_type: ObjectType::Table,
                 name: name(&["T"]),
             },
@@ -648,6 +687,7 @@ fn grants() {
         command("SHOW GRANTS ON MASKING POLICY p"),
         Command::ShowGrants {
             target: ShowGrants::On(GrantOn::Object {
+                signature: None,
                 object_type: ObjectType::MaskingPolicy,
                 name: name(&["P"]),
             }),
@@ -688,6 +728,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("SHOW TABLES LIKE 'ord%' IN SCHEMA d.s"),
         Command::Show {
+            history: false,
             kind: ShowKind::Tables,
             like: Some("ord%".into()),
             scope: ShowIn::Schema(name(&["D", "S"])),
@@ -697,6 +738,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("SHOW SCHEMAS IN DATABASE"),
         Command::Show {
+            history: false,
             kind: ShowKind::Schemas,
             like: None,
             scope: ShowIn::Database(Name(vec![])),
@@ -706,6 +748,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("SHOW COLUMNS IN TABLE t"),
         Command::Show {
+            history: false,
             kind: ShowKind::Columns,
             like: None,
             scope: ShowIn::Table(name(&["T"])),
@@ -715,6 +758,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("SHOW ROW ACCESS POLICIES"),
         Command::Show {
+            history: false,
             kind: ShowKind::RowAccessPolicies,
             like: None,
             scope: ShowIn::Current,
@@ -724,6 +768,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("DESC TABLE t"),
         Command::Describe {
+            signature: None,
             object_type: ObjectType::Table,
             name: name(&["T"]),
         }
@@ -731,6 +776,7 @@ fn show_describe_drop() {
     assert_eq!(
         command("DESCRIBE WAREHOUSE w"),
         Command::Describe {
+            signature: None,
             object_type: ObjectType::Warehouse,
             name: name(&["W"]),
         }
@@ -738,14 +784,30 @@ fn show_describe_drop() {
     assert_eq!(
         command("DROP ROLE IF EXISTS r"),
         Command::Drop {
+            signature: None,
             object_type: ObjectType::Role,
             if_exists: true,
             name: name(&["R"]),
         }
     );
     assert_eq!(err("SHOW USERS IN ACCOUNT"), ErrorCode::SyntaxError);
-    assert_eq!(err("SHOW TABLES HISTORY"), ErrorCode::FeatureNotSupported);
-    assert_eq!(err("UNDROP TABLE t"), ErrorCode::FeatureNotSupported);
+    assert!(matches!(
+        command("SHOW TABLES HISTORY"),
+        Command::Show { history: true, .. }
+    ));
+    assert!(matches!(command("UNDROP TABLE t"), Command::Undrop { .. }));
+    assert!(matches!(
+        command("CREATE TABLE t CLONE src BEFORE(OFFSET => -60*2) COPY GRANTS"),
+        Command::Clone {
+            copy_grants: true,
+            selector: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        command("ALTER DATABASE d SWAP WITH e"),
+        Command::Swap { .. }
+    ));
     assert_eq!(route("SHOW WAREHOUSES"), Route::Control);
     assert_eq!(route("DESCRIBE TABLE t"), Route::Control);
 }
@@ -774,6 +836,8 @@ fn queries_go_to_the_warehouse() {
         "with x as (select 1 a) select * from x",
         "INSERT INTO t (a) VALUES (1)",
         "UPDATE t SET a = 1 WHERE b = 2",
+        "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE",
+        "INSERT OVERWRITE INTO t SELECT 1",
         "DELETE FROM t WHERE a = 1",
         "(SELECT 1)",
         "EXPLAIN SELECT 1",
@@ -782,14 +846,6 @@ fn queries_go_to_the_warehouse() {
         assert_eq!(a.route, Route::Warehouse, "{sql}");
         assert!(matches!(a.statement, Statement::Query(_)), "{sql}");
     }
-    assert_eq!(
-        err("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE"),
-        ErrorCode::FeatureNotSupported
-    );
-    assert_eq!(
-        err("INSERT OVERWRITE INTO t SELECT 1"),
-        ErrorCode::FeatureNotSupported
-    );
     // 分類のない文は拒否する。
     assert_eq!(err("SET x = 1"), ErrorCode::FeatureNotSupported);
     assert_eq!(err("CALL proc()"), ErrorCode::FeatureNotSupported);
@@ -991,6 +1047,7 @@ fn user_and_role_statements() {
         assert_eq!(
             command(sql),
             Command::Show {
+                history: false,
                 kind,
                 like: Some("k%".into()),
                 scope: ShowIn::Current,
@@ -1002,6 +1059,7 @@ fn user_and_role_statements() {
     assert_eq!(
         command("DESCRIBE USER bob"),
         Command::Describe {
+            signature: None,
             object_type: ObjectType::User,
             name: name(&["BOB"]),
         }
@@ -1484,4 +1542,88 @@ fn ctas_uses_the_dedicated_warehouse_parser() {
     ] {
         assert!(parse_ctas(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn stage_files_are_control_statements_with_explicit_capabilities() {
+    use shirokuma_contracts::capability::Capabilities;
+    for sql in [
+        "LIST @stage",
+        "LS @db.sc.st/2026/01 PATTERN='.*csv'",
+        "GET @s/file.csv file:///tmp/out/",
+    ] {
+        let cmd = command(sql);
+        assert_eq!(cmd.route(), Route::Control);
+        assert_eq!(cmd.capabilities(), Capabilities::READ);
+    }
+    for sql in [
+        "PUT file:///tmp/data.csv @s/dir AUTO_COMPRESS=FALSE OVERWRITE=TRUE",
+        "RM @s/sub/",
+        "REMOVE @s",
+    ] {
+        assert_eq!(command(sql).capabilities(), Capabilities::WRITE);
+    }
+    assert!(
+        matches!(command("GET @\"Db\".s.st/dir/'a b.csv' 'file:///my files/'"),Command::StageFiles{name: n,path,local:Some(dest),..}
+        if n==name(&["Db","S","ST"]) && path=="dir/a b.csv" && dest=="/my files/")
+    );
+}
+
+#[test]
+fn stage_paths_cannot_escape_or_silently_shorten_a_prefix() {
+    for sql in [
+        "RM @s//path",
+        "REMOVE @s/a//b",
+        "RM @s/a--more",
+        "RM @s/*x*/",
+        "RM @s/..",
+        "RM @s/a/../b",
+        "RM @s/%2e%2e",
+        "PUT file:///tmp/ @s",
+        "GET @s file:///tmp/",
+        "PUT file:///tmp/a @s AUTO_COMPRESS=TRUE",
+        "CREATE STAGE x URL='s3://bucket/path'",
+        "CREATE STAGE x CREDENTIALS=(AWS_KEY_ID='id' AWS_SECRET_KEY='secret')",
+        "CREATE FILE FORMAT f TYPE=XML",
+        "ALTER FILE FORMAT f SET UNKNOWN=TRUE",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+    assert!(
+        !parse("CREATE STAGE ext CREDENTIALS=(AWS_KEY_ID=HIDDEN)")
+            .unwrap_err()
+            .message
+            .contains("HIDDEN")
+    );
+}
+
+#[test]
+fn copy_into_parses_paths_and_requires_write() {
+    use shirokuma_contracts::capability::Capabilities;
+    let cmd = command(
+        "COPY INTO t FROM @db.s.st/dir FILES=('a.csv','b.csv') FILE_FORMAT=(FORMAT_NAME='db.s.f') ON_ERROR='continue' FORCE=true",
+    );
+    assert_eq!(cmd.route(), Route::Warehouse);
+    assert_eq!(cmd.capabilities(), Capabilities::WRITE);
+    let Command::CopyInto { spec } = cmd else {
+        panic!()
+    };
+    assert_eq!(spec.stage, name(&["DB", "S", "ST"]));
+    assert_eq!(spec.format, Some(name(&["DB", "S", "F"])));
+    assert_eq!(spec.path, "dir");
+    assert_eq!(spec.files, ["a.csv", "b.csv"]);
+    assert_eq!(spec.on_error, "CONTINUE");
+    assert_eq!(spec.match_by, "NONE");
+    assert!(spec.force);
+    for sql in [
+        "COPY INTO t FROM @s FILES=('a','a')",
+        "COPY INTO t FROM @s FILES=('../x')",
+        "COPY INTO t FROM @s FILES=('a') PATTERN='.*'",
+        "COPY INTO t FROM @s ON_ERROR=IGNORE",
+        "COPY INTO t FROM @s FORCE=FALSE FORCE=TRUE",
+        "COPY INTO t (x) FROM @s MATCH_BY_COLUMN_NAME=CASE_SENSITIVE",
+    ] {
+        assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
+    }
+    assert_eq!(err("COPY INTO @s FROM t"), ErrorCode::FeatureNotSupported);
 }

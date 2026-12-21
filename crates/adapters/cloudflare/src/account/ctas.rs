@@ -21,6 +21,7 @@ struct CtasColumn {
 }
 
 pub(super) struct CtasIntent {
+    pub(super) query_id: Option<U128>,
     input: CtasInput,
     select: String,
     creator: Session,
@@ -41,7 +42,10 @@ impl CtasIntent {
 
     pub(super) fn reply(&self) -> Json {
         let table = pending_json(&self.pending);
-        json!({"kind":"ctas_reserved", "plan":self.input.plan, "previous":self.input.previous, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
+        let sequences = serde_json::from_str::<Json>(&self.input.request)
+            .ok()
+            .and_then(|mut v| v["security"].get_mut("sequences").map(Json::take));
+        json!({"kind":"ctas_reserved","sequences":sequences, "plan":self.input.plan, "previous":self.input.previous, "pending":table, "warehouse":self.warehouse,"pin":self.pin,"intent":self.data})
     }
 }
 
@@ -83,12 +87,16 @@ impl Account {
     pub(super) fn admit_ctas(
         &mut self,
         session: &str,
-        operation: U128,
+        write: WriteIdentity,
         sql: &str,
         seed: U128,
         now: i64,
         input: Option<&CtasInput>,
     ) -> Result<Applied> {
+        let WriteIdentity {
+            operation,
+            query_id,
+        } = write;
         let (mode, name, select) = parse_ctas(sql)?;
 
         let mut original = self.session(session)?.clone();
@@ -138,7 +146,8 @@ impl Account {
             let warehouse = self.usable_warehouse(session)?;
             let request = self.bind_ctas_select(&original, &select)?.to_string();
             let target = if mode != CreateMode::Create {
-                let catalog = self.catalog()?;
+                let mut catalog = self.catalog()?.clone();
+                catalog.purge_expired(at)?;
                 catalog
                     .table_create_target(
                         &catalog.principal(&original),
@@ -148,7 +157,9 @@ impl Account {
                     )?
                     .map(|(db, old, version)| {
                         (
-                            shirokuma_sql::control::physical_namespace(db),
+                            shirokuma_sql::control::physical_namespace(
+                                catalog.table_database(old).unwrap_or(db),
+                            ),
                             shirokuma_sql::control::physical_table(old),
                             version.to_string(),
                         )
@@ -240,6 +251,7 @@ impl Account {
                 return Err(internal("Expected an unpublished CTAS table"));
             };
             let intent = CtasIntent {
+                query_id,
                 input: input.clone(),
                 select,
                 creator_identity: self
@@ -255,6 +267,13 @@ impl Account {
                 warehouse,
             };
             let reply = intent.reply();
+            self.gc_owned.insert(
+                intent.pending.table,
+                (
+                    intent.pending.namespace.clone(),
+                    format!("shirokuma.op.{:032x}.0", id.0),
+                ),
+            );
             self.ctas.insert(id, intent);
             Ok(Applied {
                 changed: true,
@@ -447,7 +466,9 @@ impl Account {
                 }
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("Invalid CTAS body"))?;
-                let summary = &parsed["updates"][0]["snapshot"]["summary"];
+                let snapshot = &parsed["updates"][0]["snapshot"];
+                self.check_prepared_snapshot(original.query_id, pin, snapshot)?;
+                let summary = &snapshot["summary"];
                 if summary[format!("shirokuma.op.{:032x}.1", id.0)] != "ctas" {
                     return Err(internal("Missing CTAS evidence"));
                 }
@@ -532,6 +553,7 @@ impl Account {
                             id,
                             ledger,
                             now,
+                            self.snapshot_record(original.query_id, data, snapshot)?,
                             (previous != &original.input.previous || !mapping_access).then(|| {
                                 Error::new(
                                     ErrorCode::CatalogVersionChanged,
@@ -546,6 +568,7 @@ impl Account {
                             id,
                             ledger,
                             now,
+                            None,
                             Some(Error::new(
                                 ErrorCode::CommitConflict,
                                 "CTAS data commit was invalidated.",
@@ -587,6 +610,7 @@ impl Account {
                     id,
                     ledger,
                     now,
+                    None,
                     Some(Error::new(
                         ErrorCode::ALL
                             .iter()
@@ -611,6 +635,7 @@ impl Account {
         id: OperationId,
         mut ledger: Ledger,
         now: i64,
+        record: Option<(U128, StatementSnapshot)>,
         failure: Option<Error>,
     ) -> Result<Applied> {
         let at = Timestamp(now.saturating_mul(1000));
@@ -659,12 +684,14 @@ impl Account {
             ids: &mut ids,
             now: time,
         };
+        let mut published = None;
         let reply = match access.and_then(|()| control.publish_table(&original.pending, Some(0))) {
             Ok(rows) => {
                 // A concurrent creator can win after the data commit. Keep the SQL success
                 // separate from the disposition of our unpublished physical table.
                 if control.catalog.is_live(original.pending.table) {
                     ledger.publish(id, at)?;
+                    published = record;
                 } else {
                     ledger.abandon_publish(id, at)?;
                 }
@@ -686,6 +713,9 @@ impl Account {
             .is_some_and(|child| child.committed.is_some())
         {
             self.usage.add_storage(bytes);
+        }
+        if let Some((query, snapshot)) = published {
+            self.statement_snapshots.insert(query, snapshot);
         }
         self.ctas.remove(&id);
         self.ledger = ledger;

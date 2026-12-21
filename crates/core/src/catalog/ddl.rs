@@ -113,7 +113,7 @@ pub enum PublishOutcome {
     Existing(ObjectId),
 }
 
-/// CLONEの指定（仕様書 §7.2）。現在の時点の複製だけを扱う（過去の時点は段階1B以降）。
+/// CLONEの指定（仕様書 §7.2）。過去の列は登録前に select_clone_schema で確定する。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CloneSpec {
     pub kind: ObjectKind,
@@ -139,6 +139,7 @@ pub enum DropOutcome {
 pub(crate) struct CloneInfo {
     /// (新しいID, 複製元のID)。先頭がCLONEの対象そのもの。
     pairs: Vec<(ObjectId, ObjectId)>,
+    versions: Vec<(u64, ObjectId)>,
     copy_grants: bool,
 }
 
@@ -331,7 +332,9 @@ impl Catalog {
         };
         match detail {
             Detail::Table { columns, keys } => super::columns::validate_keys(columns, keys),
-            Detail::View { referenced, .. } => check_refs(referenced),
+            Detail::View { referenced, .. } | Detail::Function { referenced, .. } => {
+                check_refs(referenced)
+            }
             Detail::MaskingPolicy(p) | Detail::RowAccessPolicy(p) => {
                 check_refs(&p.referenced_tables)
             }
@@ -421,6 +424,9 @@ impl Catalog {
         new: NewObject,
         now: Timestamp,
     ) -> Result<CreateOutcome> {
+        if new.mode == CreateMode::OrReplace {
+            self.purge_expired_objects(now);
+        }
         if !new.detail.matches(new.kind) {
             return Err(Error::internal("detail does not match kind"));
         }
@@ -521,6 +527,16 @@ impl Catalog {
         self.check_create_privilege(&rs, pending.kind, pending.parent, &display)?;
         if let Some(ci) = &pending.clone {
             self.check_clone_sources(&rs, ci)?;
+            for ((target, src), expected) in ci.pairs.iter().zip(&ci.versions) {
+                let source = &self.objects[src];
+                if (source.version, source.owner) != *expected {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The CLONE source changed during registration.",
+                    ));
+                }
+                self.validate_clone_columns(*target, *src)?;
+            }
         }
         let replaced = match self.plan_create(
             &rs,
@@ -714,6 +730,9 @@ impl Catalog {
         }
         let rs = self.role_set(p)?;
         let roles = rs.primary_closure().clone();
+        if spec.mode == CreateMode::OrReplace {
+            self.purge_expired_objects(now);
+        }
         let source = self.resolve_visible(&roles, spec.kind, ctx, &spec.source)?;
         let display = Self::display(&spec.target);
         let parent = self.resolve_parent(spec.kind, ctx, &spec.target)?;
@@ -763,6 +782,10 @@ impl Catalog {
             pairs.push((new, *src));
         }
         let info = CloneInfo {
+            versions: members
+                .iter()
+                .map(|id| (self.objects[id].version, self.objects[id].owner))
+                .collect(),
             pairs: pairs.clone(),
             copy_grants: spec.copy_grants,
         };
@@ -796,7 +819,23 @@ impl Catalog {
                     version: 1,
                     comment: o.comment.clone(),
                     params: o.params.clone(),
-                    detail: o.detail.clone(),
+                    detail: {
+                        let mut detail = o.detail.clone();
+                        if let Detail::Stage {
+                            format: Some(id), ..
+                        } = &mut detail
+                        {
+                            *id = map(*id).unwrap_or(*id);
+                        }
+                        if let Detail::View { referenced, .. }
+                        | Detail::Function { referenced, .. } = &mut detail
+                        {
+                            for r in referenced {
+                                *r = map(*r).unwrap_or(*r);
+                            }
+                        }
+                        detail
+                    },
                     cloned_from: Some(*src),
                 },
             );
@@ -816,6 +855,56 @@ impl Catalog {
             },
         );
         Ok(CreateOutcome::Pending(root))
+    }
+
+    /// Resolve by physical schema ID, never by a reused column name.
+    pub fn select_clone_schema(
+        &mut self,
+        op: OperationId,
+        table: ObjectId,
+        schema: i32,
+    ) -> Result<()> {
+        let source = self
+            .objects
+            .get(&table)
+            .filter(|o| o.state == ObjectState::Pending(op))
+            .and_then(|o| o.cloned_from)
+            .ok_or_else(|| Error::internal("Missing pending CLONE"))?;
+        if self.published_schema(source).unwrap_or(0) != schema {
+            let old = self
+                .schema_history
+                .get(&(source, schema))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::TimeTravelDataNotAvailable,
+                        "Historical table definition is unavailable.",
+                    )
+                })?;
+            self.object_mut(table)?.detail = old;
+        }
+        self.validate_clone_columns(table, source)?;
+        self.published_schemas.insert(table, schema);
+        Ok(())
+    }
+
+    fn validate_clone_columns(&self, target: ObjectId, source: ObjectId) -> Result<()> {
+        let columns = self.objects[&target].detail.columns().unwrap_or_default();
+        let current = self.objects[&source].detail.columns().unwrap_or_default();
+        for field in self.assignments_on(source).flat_map(|a| &a.columns) {
+            if !columns.iter().any(|c| {
+                c.field_id == *field
+                    && current
+                        .iter()
+                        .any(|v| v.field_id == *field && v.logical_type == c.logical_type)
+            }) {
+                return Err(Error::new(
+                    ErrorCode::PolicyViolation,
+                    "Selected schema cannot enforce a current policy.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 複製元のすべてを主ロールで読めるか（仕様書 §4.3の14）。読めない子が1つでもあればエラー。
@@ -840,7 +929,12 @@ impl Catalog {
                 ));
             }
             for a in self.assignments.values().filter(|a| a.target == *src) {
-                if !self.is_live(a.policy) {
+                if !self.is_live(a.policy)
+                    || self.objects[&a.policy]
+                        .detail
+                        .policy()
+                        .is_none_or(|p| p.referenced_tables.iter().any(|id| !self.is_live(*id)))
+                {
                     return Err(Error::new(
                         ErrorCode::InvalidState,
                         "The clone source is protected by a policy that is no longer available.",
@@ -969,11 +1063,24 @@ impl Catalog {
                 _ => 1,
             };
             self.object_mut(id)?.state = ObjectState::Dropped {
+                order: self.version,
                 at: now,
                 purge_after: now.plus_days(days),
             };
             Ok(DropOutcome::Dropped(id))
         } else {
+            if kind == ObjectKind::View {
+                let mut view = self.objects[&id].clone();
+                view.state = ObjectState::Dropped {
+                    order: self.version,
+                    at: now,
+                    purge_after: now,
+                };
+                if self.deleted_views.len() >= 1024 {
+                    self.deleted_views.pop_front();
+                }
+                self.deleted_views.push_back(view);
+            }
             self.remove_object_fully(id);
             Ok(DropOutcome::Removed(id))
         }
@@ -1016,6 +1123,8 @@ impl Catalog {
             if !roles.contains(&c.objects[&id].owner) {
                 return Err(Error::insufficient("drop", &c.qualified_name(id)));
             }
+            // Release dependencies when retention ends, even with scheduled GC disabled.
+            c.purge_expired_objects(now);
             c.check_drop_dependents(id)?;
             c.drop_internal(id, now)
         })
@@ -1046,9 +1155,9 @@ impl Catalog {
                 .values()
                 .filter(|o| o.kind == kind && o.parent == parent && &o.name == name.name())
                 .filter_map(|o| match o.state {
-                    ObjectState::Dropped { at, purge_after } if purge_after > now => {
-                        Some((at, o.id))
-                    }
+                    ObjectState::Dropped {
+                        order, purge_after, ..
+                    } if purge_after > now => Some((order, o.id)),
                     _ => None,
                 })
                 .max();
@@ -1075,23 +1184,29 @@ impl Catalog {
     /// （Iceberg側の回収に使う。仕様書 §7.4）。
     pub fn purge_expired(&mut self, now: Timestamp) -> Result<Vec<ObjectId>> {
         self.transact(|c| {
-            let roots: Vec<ObjectId> = c
+            c.registrations.retain(|_, r| r.expires_at() > now);
+            Ok(c.purge_expired_objects(now))
+        })
+    }
+
+    fn purge_expired_objects(&mut self, now: Timestamp) -> Vec<ObjectId> {
+        let roots: Vec<ObjectId> = self
                 .objects
                 .values()
                 .filter(|o| matches!(o.state, ObjectState::Dropped { purge_after, .. } if purge_after <= now))
                 .map(|o| o.id)
                 .collect();
-            let mut all = BTreeSet::new();
-            for r in roots {
-                all.insert(r);
-                all.extend(c.descendants(r));
-            }
-            for id in &all {
-                c.remove_object_fully(*id);
-            }
-            c.registrations.retain(|_, r| r.expires_at() > now);
-            Ok(all.into_iter().collect())
-        })
+        let mut all = BTreeSet::new();
+        for r in roots {
+            all.insert(r);
+            all.extend(self.descendants(r));
+        }
+        // A reservation with a dropped parent is abandoned by its own journal.
+        all.retain(|id| !matches!(self.objects[id].state, ObjectState::Pending(_)));
+        for id in &all {
+            self.remove_object_fully(*id);
+        }
+        all.into_iter().collect()
     }
 
     // ---- 改名・入れ替え ----
@@ -1338,6 +1453,9 @@ impl Catalog {
     /// 利用者に返す形。Secure Viewとsecureな関数の定義と参照先は、所有ロールにだけ見せる（仕様書 §8.3）。
     pub fn redact(roles: &BTreeSet<ObjectId>, o: &Object) -> Object {
         let mut out = o.clone();
+        if let Detail::Stage { sealed, .. } = &mut out.detail {
+            *sealed = None;
+        }
         if !roles.contains(&o.owner) {
             match &mut out.detail {
                 Detail::View {
@@ -1350,8 +1468,14 @@ impl Catalog {
                     referenced.clear();
                 }
                 Detail::Function {
-                    secure: true, body, ..
-                } => body.clear(),
+                    secure: true,
+                    body,
+                    referenced,
+                    ..
+                } => {
+                    body.clear();
+                    referenced.clear();
+                }
                 _ => {}
             }
         }
@@ -1410,6 +1534,40 @@ impl Catalog {
                         col.comment = v;
                     }
                 }
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
+    }
+
+    /// A change of storage class needs a replacement and a new set of grants.
+    pub fn alter_storage(
+        &mut self,
+        p: &Principal,
+        id: ObjectId,
+        detail: Detail,
+        comment: Option<String>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            c.check_privilege(p, id, Privilege::Ownership)?;
+            let o = c
+                .objects
+                .get_mut(&id)
+                .ok_or_else(|| Error::not_found("storage object"))?;
+            if !matches!(
+                (&o.detail, &detail),
+                (Detail::Stage { .. }, Detail::Stage { .. })
+                    | (Detail::FileFormat { .. }, Detail::FileFormat { .. })
+            ) || o.detail.is_external_stage() != detail.is_external_stage()
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "Cannot change storage class with ALTER.",
+                ));
+            }
+            o.detail = detail;
+            if comment.is_some() {
+                o.comment = comment;
             }
             c.bump_object_version(id);
             Ok(())
@@ -1584,6 +1742,69 @@ impl Catalog {
                 ));
             }
             c.warehouse_mut(id)?.apply_at(event, now)
+        })
+    }
+}
+
+impl Catalog {
+    pub fn alter_sequence(
+        &mut self,
+        p: &Principal,
+        id: ObjectId,
+        step: Option<i64>,
+        comment: Option<String>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            c.check_privilege(p, id, Privilege::Ownership)?;
+            let o = c.object_mut(id)?;
+            let Detail::Sequence { increment, .. } = &mut o.detail else {
+                return Err(Error::not_found("sequence"));
+            };
+            if let Some(n) = step {
+                if n <= 0 {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "Sequence increment must be positive.",
+                    ));
+                }
+                *increment = n;
+            }
+            if comment.is_some() {
+                o.comment = comment;
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
+    }
+
+    /// Reserve a disjoint block for each sequence in one durable account entry.
+    /// Consuming a block changes the watermark, never the definition version.
+    pub fn reserve_sequences(&mut self, ids: &[(ObjectId, u64)]) -> Result<Vec<(i64, i64, u32)>> {
+        self.transact(|c| {
+            ids.iter()
+                .map(|&(id, version)| {
+                    if !c.is_live(id) || c.object(id).is_none_or(|o| o.version != version) {
+                        return Err(Error::new(
+                            ErrorCode::CommitConflict,
+                            "Sequence changed during admission.",
+                        ));
+                    }
+                    let Detail::Sequence {
+                        next, increment, ..
+                    } = &mut c.object_mut(id)?.detail
+                    else {
+                        return Err(Error::not_found("sequence"));
+                    };
+                    let first = next.filter(|_| *increment > 0).ok_or_else(|| {
+                        Error::new(ErrorCode::InvalidParameterValue, "Sequence exhausted.")
+                    })?;
+                    let step = i128::from(*increment);
+                    let available = (i128::from(i64::MAX) - i128::from(first)) / step + 1;
+                    let count = available.min(65536) as u32;
+                    *next = i64::try_from(i128::from(first) + i128::from(count) * step).ok();
+                    Ok((first, *increment, count))
+                })
+                .collect()
         })
     }
 }

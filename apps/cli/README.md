@@ -45,6 +45,41 @@ node apps/cli/dist/cli.mjs
 - CSV には元の値をそのまま出力する。表計算ソフトで読み込むときは、数式の実行や長整数の丸めを防ぐため、各列をテキストとして指定する。
 - ページサイズは `--page-size`（1〜65536）を指定したときだけ送る。ページを取得するたびに再認可され、途中で失敗するとその文の部分結果は出力しない。文の全ページをメモリに保持するため、大きい表では `LIMIT` などで必要な範囲に絞る。
 
+## ステージへの転送
+
+内部ステージでは `PUT` と `REMOVE` に `sql:write` とステージの `WRITE`、`LIST` と `GET` に `sql:read` と `READ` が必要。管理者は先に `READ` を付与し、取り消すときは `WRITE` から取り消す。外部ステージでは `USAGE` で `LIST` と `COPY INTO` の読み取りができる。
+
+現在のスキーマに内部ステージ `LOAD_ST` があり、ダウンロード先のディレクトリが存在する場合の例。
+
+```sql
+PUT 'file:///tmp/orders.csv' @LOAD_ST/in AUTO_COMPRESS=FALSE;
+LIST @LOAD_ST/in/ PATTERN='.*[.]csv$';
+GET @LOAD_ST/in/orders.csv 'file:///tmp/download/';
+```
+
+- 1文で1ファイルを転送する。自動圧縮は行わない。PUT は指定したプレフィックスの下に元のファイル名で保存する。GET ではファイル名か既存のディレクトリを指定する。上書きには `OVERWRITE=TRUE` が必要。
+- **署名付きURLは発行から15分間、発行後にロールや権限を取り消しても有効。** 対象ファイルと HTTP メソッドは固定され、期限までは同じ操作に再使用できる。CLI は URL を表示しない。
+- `REMOVE` はプレフィックスで対象を選ぶ。完全一致で削除する例は `REMOVE @LOAD_ST/in/ PATTERN='^in/orders[.]csv$'`。同じ条件で先に `LIST` して対象を確認できる。転送と削除は操作 ID による再送の対象外。中断時は `LIST` で保存先を確認する。
+- サーバーの監査は署名発行までを記録する。直接転送の完了は CLI の `UPLOADED`／`DOWNLOADED` とバイト数で確認する。
+
+### ステージからテーブルへの取り込み
+
+実行には `sql:write`、ウェアハウスの `USAGE`、表の `INSERT`、内部ステージの `READ` または外部ステージの `USAGE` が必要。名前付きの File Format を使う場合はその `USAGE` も必要。次の例では、選択中のスキーマに `ORDERS` があり、CSV の先頭行に列名があるものとする。
+
+```sql
+USE WAREHOUSE WH;
+COPY INTO ORDERS FROM @LOAD_ST/in
+  FILES = ('orders.csv')
+  FILE_FORMAT = (TYPE = CSV PARSE_HEADER = TRUE)
+  MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
+  ON_ERROR = ABORT_STATEMENT;
+SELECT FILE_NAME, STATUS, ROW_COUNT, ERROR_COUNT, QUERY_ID
+  FROM INFORMATION_SCHEMA.LOAD_HISTORY
+  WHERE TABLE_NAME = 'ORDERS' ORDER BY LAST_LOAD_TIME DESC;
+```
+
+取り込み済みの同じファイルは64日間スキップする。全件スキップなら結果は0行。応答を受け取れなかったときは、保存済みの操作 ID で再送する。`FORCE=TRUE` は意図的に再取り込みするときだけ使う。[エラー処理、対応書式、復旧の説明](../../docs/measurements/1b-05-copy.md)も参照。
+
 ## 書き込みの結果を確認する
 
 書き込みには送信前に UUIDv7 を作り、操作 ID と要求の照合用ハッシュを保存する。呼び出し側で用意する場合は1文に対して `--operation-id` を指定する。実行文と結果の値は保存しない。

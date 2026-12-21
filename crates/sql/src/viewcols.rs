@@ -407,6 +407,13 @@ impl Deriver<'_> {
         let typed = |e: &Expr| -> Result<(String, bool)> {
             let col = match e {
                 Expr::Identifier(i) => find(&[], &normalize_ident(i))?,
+                Expr::CompoundIdentifier(parts)
+                    if parts
+                        .last()
+                        .is_some_and(|i| normalize_ident(i) == "NEXTVAL") =>
+                {
+                    return Ok(("BIGINT".into(), false));
+                }
                 Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
                     let qualifier: Vec<String> = parts[..parts.len() - 1]
                         .iter()

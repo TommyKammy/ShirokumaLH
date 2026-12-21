@@ -88,6 +88,7 @@ function freePort(): Promise<number> {
 
 /** 1つのウェアハウスの、サイズごとのエンジンのプロセス。 */
 export class EngineProcesses implements EnginePort {
+  private closed = false;
   private readonly running = new Map<string, Running>();
   /** 起動・停止をサイズごとに1つずつ行う。 */
   private readonly busy = new Map<string, Promise<unknown>>();
@@ -105,7 +106,11 @@ export class EngineProcesses implements EnginePort {
 
   private serial<T>(size: string, f: () => Promise<T>): Promise<T> {
     const run = (this.busy.get(size) ?? Promise.resolve()).catch(() => undefined).then(f);
-    this.busy.set(size, run.catch(() => undefined));
+    const settled = run.catch(() => undefined);
+    this.busy.set(size, settled);
+    void settled.then(() => {
+      if (this.busy.get(size) === settled) this.busy.delete(size);
+    });
     return run;
   }
 
@@ -122,6 +127,7 @@ export class EngineProcesses implements EnginePort {
   private async start(size: string): Promise<void> {
     const limits = sizeEnv(size);
     const port = await freePort();
+    if (this.closed) throw edgeError("WAREHOUSE_SUSPENDED", "The edge is shutting down.");
     const child = spawn(this.config.command, [], {
       env: { ...this.config.env, ...limits, SHIROKUMA_LISTEN: `127.0.0.1:${port}` },
       stdio: ["ignore", "inherit", "inherit"],
@@ -225,6 +231,7 @@ export class EngineProcesses implements EnginePort {
    */
   async adopt(size: string, slot: string): Promise<void> {
     await this.serial(size, async () => {
+      if (this.closed) return;
       const r = this.config.pool?.(slot)?.take(size);
       if (r === undefined || this.running.has(size)) {
         r?.child.kill("SIGTERM");
@@ -238,9 +245,10 @@ export class EngineProcesses implements EnginePort {
     });
   }
 
-  /** すべてのプロセスに終了を送る（エッジの終了。待たない）。終了を送ったサイズを返す。 */
+  /** 起動枠の確保から spawn までの間や停止報告の前に終了しても、稼働を閉じる。 */
   kill(): string[] {
-    const sizes = [...this.running.keys()];
+    this.closed = true;
+    const sizes = [...new Set([...this.running.keys(), ...this.busy.keys()])];
     for (const r of this.running.values()) r.child.kill("SIGTERM");
     this.running.clear();
     return sizes;

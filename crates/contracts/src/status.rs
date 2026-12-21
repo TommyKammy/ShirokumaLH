@@ -8,6 +8,7 @@ pub const fn http_status(code: ErrorCode) -> u16 {
         ErrorCode::SyntaxError
         | ErrorCode::NumericValueOutOfRange
         | ErrorCode::InvalidValueForType
+        | ErrorCode::TimeTravelDataNotAvailable
         | ErrorCode::InvalidParameterValue
         | ErrorCode::InvalidPrivilege
         | ErrorCode::NoCurrentDatabase

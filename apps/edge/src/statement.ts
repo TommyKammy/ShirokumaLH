@@ -4,12 +4,13 @@
 // DDL・DCL）はAccount DOへ、ウェアハウスの文はセッションのウェアハウスのDOへ送る。エッジは構文の誤りを早く
 // 断るだけで、許可の判定はしない（最終的な許可はDOの中のcore.wasm。ADR-0001 §3）。トークンのスコープが許す
 // 能力（`allowed`）も、DOの中で文の必要な能力と照らし合わせる（計画08）。
+import { rememberQuery, rememberShow } from "./query/store";
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, type UploadAdmission, type UploadResult, isOperationId, operationIdsForWarehouse } from "./account/service";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
-import { type CoreWasm, type StatementActor, edgeError } from "./core/wasm";
+import { type CoreWasm, type StatementActor, edgeError, uuid7 } from "./core/wasm";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
 
 /** Construct the single non-null UTF-8 status without Arrow's dynamic builder on Workers. */
@@ -37,7 +38,7 @@ export interface AccountApi {
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
-  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -66,6 +67,7 @@ export interface WarehouseOptions {
 
 /** 文を実行するのに要るもの。 */
 export interface StatementDeps {
+  results?: import("./query/store").PageObjects;
   core: CoreWasm;
   account: AccountApi;
   activeQueries?(warehouse: string, user: string, operate: boolean, cancel?: string): Promise<Response>;
@@ -115,6 +117,7 @@ interface StatementOptions {
   allowed?: Capability[];
   operationId?: string;
   pageRows?: number;
+  expectedVersion?: number;
   route?: AuditRoute;
   /** MCPの認証直後は取得済みのセッションを使う。 */
   session?: SessionInfo;
@@ -140,6 +143,14 @@ export async function runStatement(
     auditSession(event, session);
     auditStatement(event, sql, options.operationId);
     const res = stripProfile(await executeStatement(d, key, sql, { ...options, session }, event), event);
+    if (d.results && res.ok) {
+      // A failed session bookmark must not turn a committed DML into a retry.
+      try {
+        await rememberQuery(d.results, key, res.headers.get("x-shirokuma-query-id") ?? event.query_id);
+      } catch {
+        console.warn("Could not persist LAST_QUERY_ID");
+      }
+    }
     if (res.headers.has("x-shirokuma-query-id")) return res;
     const response = new Response(res.body, res);
     response.headers.set("x-shirokuma-query-id", event.query_id);
@@ -172,23 +183,35 @@ async function executeStatement(
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const command = d.core.call({ op: "classify", sql });
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
+  // An omitted operation ID still needs durable admission: without the original
+  // query ID in the journal a lost commit reply cannot be indexed on recovery.
+  const dataWrite = command.merge || command.overwrite || command.copy_into || insert_values || insert_select || simple_delete || simple_update || truncate;
+  const operation = operationId ?? (dataWrite || ctas ? uuid7() : undefined);
   if (event) {
+    if (operation) event.operation_id = operation.toLowerCase();
     auditCommand(event, command);
     await beginAudit(d.account, event);
   }
-  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
+  if (options.expectedVersion !== undefined && !command.clone_object && !/^\s*(?:UN)?DROP\s+TABLE\s/i.test(sql)) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "expected_version is only supported for CLONE, DROP TABLE and UNDROP TABLE.");
+  }
+  if ((command.files === "Put" || command.files === "Get") && options.route !== "CLI") {
+    throw edgeError("FEATURE_NOT_SUPPORTED", "PUT and GET require the CLI.");
+  }
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query, auditActor(event));
   }
-  if (ctas || route === "control" || ((insert_values || insert_select || simple_delete || simple_update || truncate) && operationId !== undefined)) {
-    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operationId, auditActor(event)));
+  if (ctas || route === "control" || dataWrite) {
+    const queryId = event?.query_id ?? crypto.randomUUID();
+    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
       if (options.session?.warehouse_id === r.executedOn) event.warehouse_name = options.session.warehouse ?? "";
     }
-    if (r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
+    if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
@@ -202,19 +225,29 @@ async function executeStatement(
         return Response.json({route: "warehouse", version: r.version, columns: [{name: "status", type: "text"}], rows: [[r.status]]}, {headers});
       }
       const table = r.kind === "truncate" ? statusTable(r.status)
+        : r.kind === "merge" ? tableFromArrays({
+          "number of rows inserted": BigInt64Array.of(BigInt(r.counts[0]!)),
+          "number of rows updated": BigInt64Array.of(BigInt(r.counts[1]!)),
+          "number of rows deleted": BigInt64Array.of(BigInt(r.counts[2]!)),
+        })
         : tableFromArrays({ [r.kind === "update" ? "number of rows updated"
           : r.kind === "delete" ? "number of rows deleted" : "number of rows inserted"]: BigInt64Array.of(BigInt(r.rows)) });
       return new Response(new Uint8Array(tableToIPC(table, "stream")), { headers });
     }
     if (r.kind === "rows") {
+      if (r.ticket) return Response.json({ transfer: r.ticket }, { headers: {
+        "cache-control": "no-store", "x-shirokuma-route": "control", "x-shirokuma-transfer": "1",
+      } });
       if (event?.event_type === "RECONCILE") {
         const state = r.rows.rows[0]?.[1];
         if (typeof state === "string" && /^[A-Z_]{1,32}$/.test(state)) {
           event.profile = JSON.stringify({ route: "control", operation_state: state });
         }
       }
+      if (d.results && r.show) await rememberShow(d.results, queryId, sql, r.show);
       const response = rowsResponse(route, r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
       if (r.operation) response.headers.set("x-shirokuma-operation-id", r.operation);
+      if (ctas || command.copy_into) response.headers.set("x-shirokuma-query-id", queryId);
       return response;
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();

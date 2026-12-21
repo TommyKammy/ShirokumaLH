@@ -379,6 +379,68 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     // 改名用のウェアハウスを作って落としたので、現在のウェアハウスを戻す（テーブルの作成はウェアハウスを使う）。
     expect((await admin("use warehouse again", `USE WAREHOUSE wh_${RUN}`)).status).toBe(200);
     expect((await admin("create table with column comment", `CREATE TABLE db_${RUN}.s.notes (id NUMBER COMMENT 'key', body VARCHAR)`)).status).toBe(200);
+    // 1B-01: 保持期間は制御プレーンで決定し、UNSET 後はその時点の親の値を使う。
+    const retention = "DATA_RETENTION_TIME_IN_DAYS";
+    const notesTable = `db_${RUN}.s.notes`;
+    const days = async (step: string) =>
+      param(await admin(step, `SHOW PARAMETERS IN TABLE ${notesTable}`, true), retention);
+    expect(await admin("table retention zero", `ALTER TABLE ${notesTable} SET ${retention} = 0`))
+      .toMatchObject({ status: 200, route: "control" });
+    expect((await admin("schema retention", `ALTER SCHEMA db_${RUN}.s SET ${retention} = 7`)).status).toBe(200);
+    expect(await admin("invalid retention", `ALTER TABLE ${notesTable} SET ${retention} = 91`))
+      .toMatchObject({ code: "INVALID_PARAMETER_VALUE" });
+    expect(await days("table retention override")).toEqual(["0", "TABLE"]);
+    expect(await admin("inherit retention", `ALTER TABLE ${notesTable} UNSET ${retention}`))
+      .toMatchObject({ status: 200, route: "control" });
+    expect(await days("inherited retention")).toEqual(["7", "SCHEMA"]);
+    expect((await admin("reset schema retention", `ALTER SCHEMA db_${RUN}.s UNSET ${retention}`)).status).toBe(200);
+    expect(await days("default retention")).toEqual(["1", ""]);
+    for (const clause of [`SET ${retention} = 3`, `UNSET ${retention}`]) {
+      for (const name of ["notes", "missing"]) {
+        expect(await user(`hidden table ${name} ${clause}`, `ALTER TABLE db_${RUN}.s.${name} ${clause}`))
+          .toMatchObject({ status: 404, code: "OBJECT_NOT_FOUND" });
+      }
+      expect(await user(`reader cannot change ${clause}`, `ALTER TABLE db_${RUN}.s.people ${clause}`))
+        .toMatchObject({ status: 403, code: "INSUFFICIENT_PRIVILEGES" });
+    }
+    // 1B-01. Dynamic query IDs stay out of the cross-target transcript.
+    const tt = `db_${RUN}.s.tt_versions`;
+    expect((await admin("history create", `CREATE TABLE ${tt} (id BIGINT)`)).status).toBe(200);
+    const append = async (id: number) => {
+      const response = await post("/v1/sql", { sql: `INSERT INTO ${tt} VALUES (${id})` }, { authorization: `Bearer ${adminToken}` });
+      const step = await normalize(`history write ${id}`, response);
+      transcript.push(step);
+      expect(step.rows).toEqual([[1]]);
+      const query = response.headers.get("x-shirokuma-query-id");
+      expect(query).toBeTruthy();
+      return query;
+    };
+    const firstId = await append(1);
+    const between = new Date().toISOString();
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    const secondId = await append(2);
+    const asOf = (step: string, clause: string) => admin(step, `SELECT id FROM ${tt} ${clause} ORDER BY id`);
+    expect((await asOf("history offset past", "AT(OFFSET => -1)")).rows).toEqual([[1]]);
+    expect((await asOf("history offset now", "AT(OFFSET => 0)")).rows).toEqual([[1], [2]]);
+    expect((await asOf("history timestamp", `AT(TIMESTAMP => '${between}'::TIMESTAMP_LTZ)`)).rows).toEqual([[1]]);
+    expect((await asOf("history before first", `BEFORE(STATEMENT => '${firstId}')`)).rows).toEqual([]);
+    expect((await asOf("history at first", `AT(STATEMENT => '${firstId}')`)).rows).toEqual([[1]]);
+    expect((await asOf("history before second", `BEFORE(STATEMENT => '${secondId}')`)).rows).toEqual([[1]]);
+    expect((await asOf("history at second", `AT(STATEMENT => '${secondId}')`)).rows).toEqual([[1], [2]]);
+    expect((await admin("history join versions", `SELECT a.id, b.id FROM ${tt} BEFORE(STATEMENT => '${secondId}') a JOIN ${tt} b ON a.id < b.id`)).rows).toEqual([[1,2]]);
+    const unavailable = { status: 400, code: "TIME_TRAVEL_DATA_NOT_AVAILABLE" };
+    expect(await admin("history wrong table", `SELECT * FROM ${notesTable} AT(STATEMENT => '${firstId}')`)).toMatchObject(unavailable);
+    expect(await user("history hidden", `SELECT * FROM ${tt} AT(STATEMENT => '${firstId}')`)).toMatchObject({code:"OBJECT_NOT_FOUND"});
+    expect(await asOf("history expired", "AT(OFFSET => -86401)")).toMatchObject(unavailable);
+    expect(await asOf("history before creation", "AT(OFFSET => -3600)")).toMatchObject(unavailable);
+    expect(await asOf("history future", "AT(TIMESTAMP => '2099-01-01')")).toMatchObject(unavailable);
+    expect(await asOf("history bad timestamp", "AT(TIMESTAMP => 'bad')")).toMatchObject({code:"INVALID_PARAMETER_VALUE"});
+    expect((await admin("history disable", `ALTER TABLE ${tt} SET DATA_RETENTION_TIME_IN_DAYS = 0`)).status).toBe(200);
+    expect(await asOf("history disabled", `AT(STATEMENT => '${secondId}')`)).toMatchObject(unavailable);
+    expect((await asOf("history current unaffected", "")).rows).toEqual([[1],[2]]);
+    expect((await admin("history replace", `CREATE OR REPLACE TABLE ${tt} (id BIGINT)`)).status).toBe(200);
+    expect(await asOf("history replaced", `AT(STATEMENT => '${secondId}')`)).toMatchObject(unavailable);
+    expect((await admin("history drop", `DROP TABLE ${tt}`)).status).toBe(200);
     expect((await admin("column comment", `ALTER TABLE db_${RUN}.s.notes ALTER COLUMN body COMMENT 'text'`)).status).toBe(200);
     const notesDesc = await admin("describe commented table", `DESCRIBE TABLE db_${RUN}.s.notes`);
     expect(pick(notesDesc, "name", "comment")).toEqual([
@@ -512,6 +574,97 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
       post("/v1/sql", { sql, page_size: size }, { authorization: `Bearer ${token}` });
     const getPage = (link: string, token = userToken) =>
       fetch(new URL(link, BASE), { headers: base({ authorization: `Bearer ${token}` }) });
+    // 1B-01 §7.1・§4.3.13。同じ過去のデータに対し、現在の認可条件だけを変更する。
+    {
+      const fact = `${s5}.tt_secure`, map = `${s5}.tt_permit`, rap = `${s5}.tt_region`;
+      const role = `R_${RUN}`;
+      const change = async (label: string, sql: string) => {
+        expect(await admin(`history ${label}`, sql), label).toMatchObject({ status: 200 });
+      };
+      const write = async (label: string, sql: string) => {
+        const response = await post("/v1/sql", { sql }, { authorization: `Bearer ${adminToken}` });
+        const step = await normalize(`history ${label}`, response);
+        transcript.push(step);
+        expect(step, label).toMatchObject({ status: 200 });
+        const id = response.headers.get("x-shirokuma-query-id");
+        expect(id).toBeTruthy();
+        return id;
+      };
+      await change("create protected table", `CREATE TABLE ${fact} (id BIGINT, region VARCHAR, secret VARCHAR)`);
+      await change("create mapping", `CREATE TABLE ${map} (role_name VARCHAR, region VARCHAR)`);
+      const oldMap = await write("seed mapping", `INSERT INTO ${map} VALUES ('${role}', 'west'), ('ACCOUNTADMIN', 'east'), ('ACCOUNTADMIN', 'west')`);
+      const original = await write("seed protected table", `INSERT INTO ${fact} VALUES (1,'east','raw-A'), (2,'east','raw-B'), (3,'west','raw-C')`);
+      const later = await write("change protected table", `UPDATE ${fact} SET secret = 'new'`);
+      const at = `${fact} AT(STATEMENT => '${original}')`;
+      const before = `${fact} BEFORE(STATEMENT => '${later}')`;
+      const select = (from: string) => `SELECT id, secret FROM ${from} ORDER BY id`;
+      const hidden = {status: 404, code: "OBJECT_NOT_FOUND"};
+      const raw = [[1, "raw-A"], [2, "raw-B"], [3, "raw-C"]];
+      expect(await user("history no current grant", select(at))).toMatchObject(hidden);
+      await change("grant", `GRANT SELECT ON TABLE ${fact} TO ROLE ${role}`);
+      expect((await user("history grant after commit", select(at))).rows).toEqual(raw);
+      const unprotected = await paged(select(at), 1);
+      const oldLink = unprotected.headers.get("x-shirokuma-next-page")!;
+      expect(oldLink).toBeTruthy();
+      await unprotected.arrayBuffer();
+      await change("create row filter", `CREATE ROW ACCESS POLICY ${rap} AS (r VARCHAR) RETURNS BOOLEAN -> EXISTS (SELECT 1 FROM ${map} m WHERE m.role_name = CURRENT_ROLE() AND m.region = r)`);
+      await change("apply row filter", `ALTER TABLE ${fact} ADD ROW ACCESS POLICY ${rap} ON (region)`);
+      await change("apply mask", `ALTER TABLE ${fact} MODIFY COLUMN secret SET MASKING POLICY ${s5}.hide`);
+      expect((await getPage(oldLink)).status).toBe(404);
+      expect(await user("history mapping private", `SELECT * FROM ${map}`)).toMatchObject(hidden);
+      expect((await user("history west", select(at))).rows).toEqual([[3, "***"]]);
+      await change("switch mapping", `UPDATE ${map} SET region = 'east' WHERE role_name = '${role}'`);
+      const east = [[1, "***"], [2, "***"]];
+      expect((await user("history east", select(at))).rows).toEqual(east);
+      expect((await user("history east before", select(before))).rows).toEqual(east);
+      expect((await user("history masked predicate", `SELECT id FROM ${at} WHERE secret = 'raw-A'`)).rows).toEqual([]);
+      expect((await admin("history admin", select(at))).rows).toEqual(raw);
+      expect((await admin("history admin live", select(fact))).rows).toEqual([[1, "new"], [2, "new"], [3, "new"]]);
+      // SQLから同じ表の過去版を直接読んでも、ポリシーは現行版を使う。
+      await change("grant mapping", `GRANT SELECT ON TABLE ${map} TO ROLE ${role}`);
+      expect((await user("history dual mapping", `SELECT f.id, f.secret, h.region FROM ${at} f CROSS JOIN ${map} AT(STATEMENT => '${oldMap}') h WHERE h.role_name = CURRENT_ROLE() ORDER BY f.id`)).rows)
+        .toEqual([[1, "***", "west"], [2, "***", "west"]]);
+      await change("revoke mapping", `REVOKE SELECT ON TABLE ${map} FROM ROLE ${role}`);
+      // マッピング表自身のポリシーも元の利用者の文脈で評価する。
+      await change("create nested filter", `CREATE ROW ACCESS POLICY ${s5}.tt_nested AS (r VARCHAR) RETURNS BOOLEAN -> CURRENT_ROLE() = 'ACCOUNTADMIN' AND r = 'east'`);
+      await change("apply nested filter", `ALTER TABLE ${map} ADD ROW ACCESS POLICY ${s5}.tt_nested ON (region)`);
+      expect((await user("history nested invoker", select(at))).rows).toEqual([]);
+      expect((await admin("history nested admin", select(at))).rows).toEqual(raw.slice(0, 2));
+      await change("detach nested filter", `ALTER TABLE ${map} DROP ROW ACCESS POLICY ${s5}.tt_nested`);
+      await change("drop nested filter", `DROP ROW ACCESS POLICY ${s5}.tt_nested`);
+      const protectedPage = await paged(select(at), 1);
+      expect(protectedPage.headers.get("x-shirokuma-internal-mapping-pins")).toBeNull();
+      const link = protectedPage.headers.get("x-shirokuma-next-page")!;
+      expect(link).toBeTruthy();
+      expect((await normalize("history page one", protectedPage)).rows).toEqual([east[0]]);
+      expect((await normalize("history page two", await getPage(link))).rows).toEqual([east[1]]);
+      await change("reset mapping", `UPDATE ${map} SET region = 'west' WHERE role_name = '${role}'`);
+      expect((await getPage(link)).status).toBe(404);
+      expect((await user("history west again", select(before))).rows).toEqual([[3, "***"]]);
+      await change("revoke", `REVOKE SELECT ON TABLE ${fact} FROM ROLE ${role}`);
+      expect(await user("history revoked", select(at))).toMatchObject(hidden);
+      await change("restore", `GRANT SELECT ON TABLE ${fact} TO ROLE ${role}`);
+      await change("unset mask", `ALTER TABLE ${fact} MODIFY COLUMN secret UNSET MASKING POLICY`);
+      expect((await user("history mask removed", select(at))).rows).toEqual([[3, "raw-C"]]);
+      await change("rename", `ALTER TABLE ${fact} RENAME COLUMN secret TO renamed`);
+      await change("mask renamed", `ALTER TABLE ${fact} MODIFY COLUMN renamed SET MASKING POLICY ${s5}.hide`);
+      expect((await user("history renamed field", select(at))).rows).toEqual([[3, "***"]]);
+      await change("unset renamed", `ALTER TABLE ${fact} MODIFY COLUMN renamed UNSET MASKING POLICY`);
+      await change("reuse name", `ALTER TABLE ${fact} ADD COLUMN secret VARCHAR`);
+      await change("mask reused", `ALTER TABLE ${fact} MODIFY COLUMN secret SET MASKING POLICY ${s5}.hide`);
+      expect(await user("history different field", `SELECT id FROM ${at}`)).toMatchObject({status: 422, code: "POLICY_VIOLATION"});
+      await change("detach reused mask", `ALTER TABLE ${fact} MODIFY COLUMN secret UNSET MASKING POLICY`);
+      // マスク対象自体は過去にもある。追加の引数だけがない場合も拒否する。
+      await change("create conditional mask", `CREATE MASKING POLICY ${s5}.tt_cond AS (v VARCHAR, flag VARCHAR) RETURNS VARCHAR -> CASE WHEN flag = 'ok' THEN v ELSE '***' END`);
+      await change("apply conditional mask", `ALTER TABLE ${fact} MODIFY COLUMN renamed SET MASKING POLICY ${s5}.tt_cond USING (renamed, secret)`);
+      expect(await user("history missing mask argument", select(before))).toMatchObject({status: 422, code: "POLICY_VIOLATION"});
+      await change("detach conditional mask", `ALTER TABLE ${fact} MODIFY COLUMN renamed UNSET MASKING POLICY`);
+      await change("drop conditional mask", `DROP MASKING POLICY ${s5}.tt_cond`);
+      await change("detach row filter", `ALTER TABLE ${fact} DROP ROW ACCESS POLICY ${rap}`);
+      await change("drop protected table", `DROP TABLE ${fact}`);
+      await change("drop row filter", `DROP ROW ACCESS POLICY ${rap}`);
+      await change("drop mapping", `DROP TABLE ${map}`);
+    }
     const ordered = `SELECT id FROM db_${RUN}.s.people ORDER BY id`;
     const readIds = async (res: Response) => {
       if (!res.ok) throw new Error(await res.text());
@@ -602,7 +755,7 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
   });
 
   // 仕様書 §4.3 の判定の規則（段階1Aの1A-02の6）。規則ごとに、規則が効く場面と効かない場面を両ターゲットで確かめる。
-  // CLONE（§4.3の8・14の複製）は段階1B、Time Travel（13）は1Bで足す。
+  // CLONE（§4.3の8・14）の専用試験は apps/edge/test/clone-contract.mjs。Time Travel（13）は上の照会試験で確認する。
   it("仕様書 §4.3 の判定の規則", { timeout: TIMEOUT }, async () => {
     const open = async (user: string) => {
       const res = await post("/v1/sessions", { user });

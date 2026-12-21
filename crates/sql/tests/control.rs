@@ -2016,6 +2016,41 @@ fn alter_warehouse_set_unset_and_rename() {
 }
 
 #[test]
+fn retention_follows_table_schema_database_account_and_default() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let show = "SHOW PARAMETERS IN TABLE sales.raw.orders";
+    let key = "DATA_RETENTION_TIME_IN_DAYS";
+    assert_eq!(fx.param(show, key), pair("1", ""));
+    for (scope, days, value, level) in [
+        ("ACCOUNT", Some(2), "2", "ACCOUNT"),
+        ("DATABASE sales", Some(3), "3", "DATABASE"),
+        ("SCHEMA sales.raw", Some(4), "4", "SCHEMA"),
+        ("TABLE orders", Some(0), "0", "TABLE"),
+        ("TABLE orders", Some(90), "90", "TABLE"),
+        ("SCHEMA sales.raw", Some(7), "90", "TABLE"),
+        ("TABLE orders", None, "7", "SCHEMA"),
+        ("SCHEMA sales.raw", None, "3", "DATABASE"),
+        ("DATABASE sales", None, "2", "ACCOUNT"),
+        ("ACCOUNT", None, "1", ""),
+    ] {
+        let change = match days {
+            Some(n) => format!("SET {key} = {n}"),
+            None => format!("UNSET {key}"),
+        };
+        fx.rows(&format!("ALTER {scope} {change}"));
+        assert_eq!(fx.param(show, key), pair(value, level));
+    }
+    for n in [-1, 91] {
+        assert_eq!(
+            fx.err(&format!("ALTER TABLE orders SET {key} = {n}")),
+            ErrorCode::InvalidParameterValue
+        );
+        assert_eq!(fx.param(show, key), pair("1", ""));
+    }
+}
+
+#[test]
 fn alter_database_and_schema() {
     let mut fx = Fx::new();
     fx.setup();
@@ -2632,6 +2667,24 @@ fn revoke_on_all_future_grants_to_role_and_policy_forms() {
         ErrorCode::InsufficientPrivileges
     );
     fx.rows("USE ROLE ACCOUNTADMIN");
+}
+
+#[test]
+fn terse_projects_after_visibility_and_pagination_and_preserves_column_order() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE TABLE customers(id NUMBER)");
+    let page = fx.rows("SHOW TERSE TABLES LIMIT 1 FROM 'CUSTOMERS'");
+    assert_eq!(texts(&page, "name"), ["ORDERS"]);
+    assert!(page.column("owner").is_none());
+    let columns = fx.rows("SHOW TERSE COLUMNS IN TABLE orders");
+    assert_eq!(
+        texts(&columns, "column_name"),
+        ["ID", "REGION", "EMAIL", "AMOUNT"]
+    );
+    assert!(columns.column("comment").is_none());
+    fx.rows("USE ROLE analyst");
+    assert!(fx.rows("SHOW TERSE TABLES").rows.is_empty());
 }
 
 #[test]
@@ -3364,4 +3417,61 @@ fn describe_reports_applied_policies_without_disclosing_hidden_names() {
         ["[REDACTED]", "[REDACTED]", "Null", "Null"]
     );
     assert_eq!(texts(&reader, "policy name")[2], "[REDACTED]");
+}
+
+#[test]
+fn routine_ddl_and_definer_checks() {
+    let mut f = Fx::new();
+    f.setup();
+    f.all(
+        "CREATE SEQUENCE seq START = -9223372036854775808 INCREMENT BY 5;
+           CREATE SEQUENCE IF NOT EXISTS seq START=20;
+           ALTER SEQUENCE IF EXISTS seq SET COMMENT='first';
+           CREATE FUNCTION step(v BIGINT) RETURNS BIGINT AS $$v + seq.nextval$$;
+           CREATE SECURE FUNCTION wrapped(v BIGINT) RETURNS BIGINT AS 'step(v)';
+           GRANT USAGE ON FUNCTION wrapped(BIGINT) TO ROLE analyst",
+    );
+    assert_eq!(
+        texts(&f.rows("DESC SEQUENCE seq"), "value")[0],
+        "-9223372036854775808"
+    );
+    assert_eq!(
+        texts(
+            &f.rows("SHOW USER FUNCTIONS LIKE 'WR%' IN SCHEMA raw"),
+            "name"
+        ),
+        ["WRAPPED"]
+    );
+    f.all("USE SECONDARY ROLES NONE; USE ROLE analyst");
+    let req = f.request("SELECT wrapped(4)");
+    assert!(req.security.protected_function);
+    assert_eq!(req.security.sequences.len(), 1);
+    assert_eq!(req.security.functions.len(), 2);
+    assert!(!req.sql.contains("step"));
+    f.err("SELECT step(1)");
+    f.err("SELECT wrapped((SELECT id FROM orders))");
+    f.err("DESC FUNCTION wrapped(VARCHAR)");
+    f.err("ALTER SEQUENCE seq SET INCREMENT=6");
+    f.all(
+        "USE ROLE ACCOUNTADMIN; ALTER SEQUENCE seq SET INCREMENT=6;
+           DROP FUNCTION IF EXISTS wrapped(VARCHAR); DROP FUNCTION wrapped(BIGINT); DROP FUNCTION IF EXISTS wrapped(BIGINT);
+           CREATE OR REPLACE FUNCTION step(v BIGINT) RETURNS BIGINT AS 'v + 1';
+           DROP SEQUENCE seq",
+    );
+    assert!(f.request("SELECT step(4)").security.sequences.is_empty());
+    for sql in [
+        "CREATE FUNCTION bad(x INT) RETURNS INT AS 'outer_column + x'",
+        "CREATE FUNCTION bad(x INT) RETURNS INT AS 'sum(x)'",
+        "CREATE FUNCTION bad(x INT) RETURNS INT AS 'absent.nextval'",
+        "CREATE FUNCTION bad(x INT) RETURNS INT AS 'absent(x)'",
+        "CREATE FUNCTION bad(x INT,x INT) RETURNS INT AS 'x'",
+        "CREATE FUNCTION bad(x INT) RETURNS INT LANGUAGE JAVASCRIPT AS 'x'",
+        "CREATE FUNCTION bad(x INT) RETURNS INT AS 'x; SELECT 1'",
+        "CREATE SEQUENCE s INCREMENT=0",
+        "CREATE SEQUENCE s INCREMENT=-1",
+        "CREATE SEQUENCE s START=9223372036854775808",
+        "SELECT step()",
+    ] {
+        f.err(sql);
+    }
 }

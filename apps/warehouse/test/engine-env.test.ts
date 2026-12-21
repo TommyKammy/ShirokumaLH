@@ -39,11 +39,13 @@ describe("engine env (plan 06c)", () => {
 
   it("passes the catalog only when it is configured", () => {
     const without = engineEnv("lite", null);
+    expect(without.TMPDIR).toBe("/spill");
     expect(without.SHIROKUMA_CATALOG_URI).toBeUndefined();
     expect(without.SHIROKUMA_CATALOG_TOKEN).toBeUndefined();
     expect(without.SHIROKUMA_LISTEN).toBe("0.0.0.0:8080");
     const withCatalog = engineEnv("standard-4", catalogFromEnv(full));
     expect(withCatalog).toMatchObject({
+      TMPDIR: "/spill",
       SHIROKUMA_CATALOG_URI: full.SHIROKUMA_CATALOG_URI,
       SHIROKUMA_WAREHOUSE: "acct_bucket",
       SHIROKUMA_CATALOG_VENDED_CREDENTIALS: "true",

@@ -4,6 +4,8 @@ use shirokuma_engine::{PinnedVersion, snapshot::CommitBody};
 
 #[derive(Deserialize)]
 pub(super) struct Pin {
+    #[serde(default)]
+    ranges: std::collections::BTreeMap<String, shirokuma_engine::context::SequenceBlock>,
     /// Supplied by the account after rechecking the frozen DML binding.
     #[serde(default)]
     string_limits: Vec<(u32, u32)>,
@@ -49,6 +51,7 @@ pub(super) enum Insert {
         table: String,
     },
     Prepare {
+        copy: Option<shirokuma_engine::engine::CopyRead>,
         #[serde(flatten)]
         execution: Execution,
         operation: String,
@@ -96,11 +99,19 @@ pub(super) async fn run(
     State(state): State<AppState>,
     Json(input): Json<Insert>,
 ) -> ApiResult<Response> {
+    let mut hidden = false;
+    run_bound(state, input, &mut hidden)
+        .await
+        .map_err(|e| protected_error(e, hidden))
+}
+
+async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResult<Response> {
     let engine = Arc::clone(&state.engine);
     let reply = match input {
         Insert::CheckCtasMappings { plan } => {
             let plan: shirokuma_engine::engine::CtasPlan =
                 serde_json::from_str(&plan).map_err(|_| invalid())?;
+            *hidden = plan.scope.security.protected_function;
             json!(plan.mapping_access_current(&engine).await?)
         }
         Insert::PrepareCtas {
@@ -113,7 +124,10 @@ pub(super) async fn run(
                 operation: parse_operation(&operation)?,
                 child: 1,
             };
-            let plan = serde_json::from_str(&plan).map_err(|_| invalid())?;
+            let mut plan: shirokuma_engine::engine::CtasPlan =
+                serde_json::from_str(&plan).map_err(|_| invalid())?;
+            *hidden = plan.scope.security.protected_function;
+            plan.scope.security.ranges = pin.ranges;
             let body = execution
                 .run(&state, async move {
                     engine
@@ -132,6 +146,7 @@ pub(super) async fn run(
         }
         Insert::PlanCtas { execution, request } => {
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
+            *hidden = req.security.protected_function;
             let scope = StatementScope {
                 bindings: req.bindings,
                 views: req.views,
@@ -156,11 +171,19 @@ pub(super) async fn run(
                 operation: parse_operation(&operation)?,
                 child: 0,
             };
+            let inspection = if let Some(request) = request {
+                let req: ExecuteStatement =
+                    serde_json::from_str(&request).map_err(|_| invalid())?;
+                *hidden = req.security.protected_function;
+                Some((request, req))
+            } else {
+                None
+            };
             execution
                 .run(&state, async move {
                     // Only SELECT inspection enters the query queue. Hold its permit
                     // across both destination lookup and recursive input pinning.
-                    let _ticket = if request.is_some() {
+                    let _ticket = if inspection.is_some() {
                         Some(shirokuma_engine::runtime::admit().await)
                     } else {
                         None
@@ -174,8 +197,7 @@ pub(super) async fn run(
                         "schema_id": metadata.current_schema_id(),
                         "prefixes": shirokuma_engine::snapshot::write_prefixes(&handle, &evidence)
                     });
-                    if let Some(request) = request {
-                        let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| EngineError::syntax("Invalid INSERT binding"))?;
+                    if let Some((request,req)) = inspection {
                         let version = PinnedVersion { table_uuid: metadata.uuid().to_string(), schema_id: metadata.current_schema_id(), snapshot_id: metadata.current_snapshot_id() };
                         let scope = StatementScope { bindings: req.bindings, views: req.views, security: req.security };
                         let plan = engine.plan_frozen_dml(req.sql, scope, &version).await?;
@@ -186,6 +208,7 @@ pub(super) async fn run(
                 .await?
         }
         Insert::Prepare {
+            copy,
             execution,
             operation,
             request,
@@ -196,8 +219,11 @@ pub(super) async fn run(
                 child: 0,
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
+            *hidden = req.security.protected_function;
             let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
-            let frozen = analysis.is_insert_select()
+            let frozen = analysis.is_merge()
+                || analysis.is_overwrite()
+                || analysis.is_insert_select()
                 || analysis.is_simple_delete()
                 || analysis.is_simple_update();
             if !(analysis.is_insert_values() || analysis.is_truncate() || frozen)
@@ -234,6 +260,7 @@ pub(super) async fn run(
             } else {
                 scope
             };
+            scope.security.ranges = pin.ranges;
             scope.bindings[0].string_limits = pin.string_limits;
             let version = PinnedVersion {
                 table_uuid: pin.table_uuid,
@@ -244,6 +271,21 @@ pub(super) async fn run(
                     .transpose()
                     .map_err(|_| invalid())?,
             };
+            if let Some(copy) = copy {
+                if !analysis.is_insert_select() {
+                    return Err(invalid());
+                }
+                let (body, report) = execution
+                    .run(&state, async move {
+                        engine
+                            .prepare_copy(&scope, evidence, &version, &pin.prefixes, copy)
+                            .await
+                    })
+                    .await?;
+                return Ok(
+                    Json(json!({"body":body.map(|b|b.to_json()),"rows":report})).into_response()
+                );
+            }
             let Prepared::Write(w) = execution
                 .run(&state, async move {
                     engine
@@ -269,7 +311,10 @@ pub(super) async fn run(
             if w.body.is_none() && rows != 0 {
                 return Err(invalid());
             }
-            json!({"body": w.body.map(|b| b.to_json()), "rows": rows.to_string()})
+            let result = w
+                .merge_counts
+                .map_or_else(|| rows.to_string(), |counts| json!(counts).to_string());
+            json!({"body": w.body.map(|b| b.to_json()), "rows": result})
         }
         Insert::Send {
             statement,
@@ -305,6 +350,23 @@ pub(super) async fn run(
                     summary[evidence.key()] == "ctas"
                         && summary["operation"] == "append"
                         && snap["parent-snapshot-id"].is_null()
+                }
+                "COPY INTO" => {
+                    summary[evidence.key()] == "copy"
+                        && summary["operation"] == "append"
+                        && summary["shirokuma.copy.files"].is_string()
+                }
+                "MERGE" | "INSERT OVERWRITE" => {
+                    let marker = if statement.as_deref() == Some("MERGE") {
+                        "merge"
+                    } else {
+                        "insert-overwrite"
+                    };
+                    summary[evidence.key()] == marker
+                        && matches!(
+                            summary["operation"].as_str(),
+                            Some("append" | "delete" | "overwrite")
+                        )
                 }
                 "INSERT" => summary[evidence.key()] == "insert" && summary["operation"] == "append",
                 "UPDATE" => {

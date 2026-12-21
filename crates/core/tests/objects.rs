@@ -932,6 +932,9 @@ fn future_write_on_stages_needs_future_read() {
         Detail::Stage {
             external: false,
             url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
         },
     );
     let analyst = g.fx.p("ANALYST_U", "ANALYST");
@@ -1020,6 +1023,9 @@ fn revoking_read_cannot_leave_write_on_a_stage() {
         Detail::Stage {
             external: false,
             url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
         },
     );
     g.fx.grant(
@@ -1091,6 +1097,9 @@ fn ownership_transfer_cannot_leave_write_without_read_on_a_stage() {
         Detail::Stage {
             external: false,
             url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
         },
     );
     // SYSADMIN は所有ロールを継承するので READ を持つ。そこへ WRITE を直接付与する。
@@ -1126,4 +1135,33 @@ fn ownership_transfer_cannot_leave_write_without_read_on_a_stage() {
             Some(shirokuma_core::catalog::CurrentGrants::Revoke),
         )
         .unwrap();
+}
+
+#[test]
+fn load_history_expires_at_64_days_and_is_scoped_to_object_id() {
+    use shirokuma_core::catalog::LoadRecord;
+    let mut g = governed();
+    let owner = g.fx.p("OWNER", "OWNER_ROLE");
+    let a = g.fx.table(&owner, "SALES.CORE.A", &["ID"]);
+    let b = g.fx.table(&owner, "SALES.CORE.B", &["ID"]);
+    let record = LoadRecord {
+        name: "a.csv".into(),
+        location: "st/a.csv".into(),
+        etag: "etag".into(),
+        size: 10,
+        at_ms: 1000,
+        parsed: 1,
+        loaded: 1,
+        errors: 0,
+        status: "LOADED".into(),
+        query_id: "query".into(),
+    };
+    let expires = record.at_ms + 64 * 86_400_000;
+    assert!(record.retained(expires - 1));
+    assert!(!record.retained(expires));
+    g.fx.cat.record_loads(a, vec![record], 1000);
+    assert!(g.fx.cat.loads(b).is_empty());
+    assert_eq!(g.fx.cat.loads(a).len(), 1);
+    g.fx.cat.record_loads(a, vec![], expires);
+    assert!(g.fx.cat.loads(a).is_empty());
 }

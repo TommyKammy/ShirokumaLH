@@ -31,7 +31,8 @@ for (const [target, port] of [
   ["native", native],
 ]) {
   const base = `http://localhost:${port}`;
-  async function post(path, body, headers = {}) {
+  const receipts = {};
+  async function post(path, body, headers = {}, capture) {
     const response = await fetch(base + path, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base, ...headers },
@@ -48,6 +49,13 @@ for (const [target, port] of [
       if (/FROM INSERT_CONTRACT_DB\.S\.PF_(READ|BAD)/.test(body.sql)) assert.doesNotMatch(pins, /PF_SOURCE/);
     }
     if (!response.ok) throw new Error(`${target} ${path} HTTP ${response.status}: ${await response.text()}`);
+    if (capture || path === "/v1/uploads") {
+      const name = capture ?? "upload";
+      const query = response.headers.get("x-shirokuma-query-id");
+      const operation = response.headers.get("x-shirokuma-operation-id");
+      assert.ok(query && operation);
+      receipts[name] ??= { query, operation };
+    }
     if (response.headers.get("content-type")?.includes("application/json")) return response.json();
     const table = tableFromIPC(new Uint8Array(await response.arrayBuffer()));
     return Array.from({ length: table.numRows }, (_, row) =>
@@ -58,7 +66,7 @@ for (const [target, port] of [
     );
   }
   const { token } = await post("/v1/sessions", { user: "ADMIN" });
-  const sql = (sql, operation_id) => post("/v1/sql", { sql, operation_id }, { authorization: `Bearer ${token}` });
+  const sql = (sql, operation_id, capture) => post("/v1/sql", { sql, operation_id }, { authorization: `Bearer ${token}` }, capture);
   const probe = (input) => post("/__insert_contract", input, { "x-contract-key": process.env.INSERT_CONTRACT_KEY });
   const file = `${dir}/insert-${target}.json`;
   if (phase === "age") await sql("CREATE WAREHOUSE INSERT_CONTRACT INITIALLY_SUSPENDED = TRUE");
@@ -93,7 +101,64 @@ for (const [target, port] of [
     await checkAge(operation, "COMMITTED");
     console.log(`OK: ${target} column age ${age} -> ${restored} -> NULL, quarantined bytes 0`);
   }
+  if (phase === "resume") {
+    const saved = JSON.parse(readFileSync(`${dir}/snapshots-${target}.json`));
+    const path = "INSERT_CONTRACT_DB.S.TT_HISTORY";
+    const read = (name, when = "AT") => sql(`SELECT id FROM ${path} ${when}(STATEMENT => '${saved[name].query}') ORDER BY id`);
+    assert.deepEqual(await read("first", "BEFORE"), []);
+    assert.deepEqual(await read("second"), [[1],[2]]);
+    assert.deepEqual(await read("update"), [[1],[3]]);
+    assert.deepEqual(await read("delete"), [[1]]);
+    assert.deepEqual(await read("truncate", "BEFORE"), [[1]]);
+    assert.deepEqual(await read("truncate"), []);
+    for (const name of ["empty", "retry", "copy"]) await assert.rejects(read(name), /TIME_TRAVEL_DATA_NOT_AVAILABLE/);
+    const copy = `${path}_COPY`;
+    const atCopy = `SELECT id FROM ${copy} AT(STATEMENT => '${saved.copy.query}')`;
+    assert.deepEqual(await sql(atCopy), [[1]]);
+    await sql(`ALTER TABLE ${copy} ADD COLUMN scope_flag BIGINT`);
+    await sql("CREATE ROW ACCESS POLICY INSERT_CONTRACT_DB.S.TT_SCOPE AS (v BIGINT) RETURNS BOOLEAN -> v IS NULL");
+    await sql(`ALTER TABLE ${copy} ADD ROW ACCESS POLICY INSERT_CONTRACT_DB.S.TT_SCOPE ON (scope_flag)`);
+    assert.deepEqual(await sql(`SELECT id FROM ${copy}`), [[1]]);
+    await assert.rejects(sql(atCopy), /POLICY_VIOLATION/);
+    // Page authorization must keep the original clock while checking current grants.
+    const headers = { authorization: `Bearer ${token}`, origin: base, "content-type": "application/json" };
+    const response = await fetch(base + "/v1/sql", {
+      method: "POST", headers,
+      body: JSON.stringify({sql: `SELECT id FROM ${path} AT(STATEMENT => '${saved.second.query}') ORDER BY id`, page_size: 1}),
+    });
+    const next = response.headers.get("x-shirokuma-next-page");
+    assert.ok(next);
+    const pageId = async r => Number(tableFromIPC(new Uint8Array(await r.arrayBuffer())).getChildAt(0).get(0));
+    assert.equal(await pageId(response), 1);
+    const page = await fetch(new URL(next, base), {headers});
+    assert.equal(page.status, 200);
+    assert.equal(await pageId(page), 2);
+    await sql(`ALTER TABLE ${path} SET DATA_RETENTION_TIME_IN_DAYS = 0`);
+    assert.equal((await fetch(new URL(next, base), {headers})).status, 404);
+    console.log(`OK: ${target} AT and BEFORE after restart, including update, delete, truncate and absent IDs`);
+  }
   if (phase === "stop") {
+    // Compare public statement IDs with the journal after the cold restart.
+    const history = "INSERT_CONTRACT_DB.S.TT_HISTORY";
+    await sql(`CREATE TABLE ${history} (id BIGINT)`);
+    const write = async (name, text, operation) => {
+      await sql(text, operation, name);
+      if (operation) assert.equal(receipts[name].operation, operation);
+    };
+    await write("first", `INSERT INTO ${history} VALUES (1)`);
+    const second = `INSERT INTO ${history} SELECT id + 1 FROM ${history}`;
+    await write("second", second, operationId());
+    await write("retry", second, receipts.second.operation);
+    await write("update", `UPDATE ${history} SET id = 3 WHERE id = 2`);
+    await write("empty", `DELETE FROM ${history} WHERE id = 0`);
+    await write("delete", `DELETE FROM ${history} WHERE id = 3`);
+    await write("copy", `CREATE TABLE ${history}_COPY AS SELECT * FROM ${history}`);
+    await write("skip", `CREATE TABLE IF NOT EXISTS ${history}_COPY AS SELECT * FROM ${history}`);
+    await write("truncate", `TRUNCATE TABLE ${history}`);
+    assert.deepEqual(await sql(`SELECT id FROM ${history}_COPY`), [[1]]);
+    const {query, operation: original} = receipts.first;
+    assert.deepEqual(await sql("SELECT QUERY_ID FROM SHIROKUMA.ACCOUNT_USAGE.QUERY_HISTORY " +
+      `WHERE OPERATION_ID = '${original}'`), [[query]]);
     await post("/v1/dev/users", {name:"COLUMN_WRITER"}, {authorization:`Bearer ${token}`});
     await sql("CREATE ROLE COLUMN_OWNER");
     await sql("GRANT ROLE COLUMN_OWNER TO ROLE ACCOUNTADMIN");
@@ -123,6 +188,10 @@ for (const [target, port] of [
   }
   await checkAudit({ phase, target, sql, post, token });
   await checkUpload({ phase, dir, target, operationId, base, token, sql, post });
+  if (phase === "stop") {
+    assert.ok(receipts.upload);
+    writeFileSync(`${dir}/snapshots-${target}.json`, JSON.stringify(receipts));
+  }
   if (phase === "stop") await checkProfile({ sql, post, token, target });
   await checkInsertSelect({ phase, dir, target, operationId, sql, probe, post, token });
   await checkDelete({ phase, dir, target, operationId, sql, probe, post });

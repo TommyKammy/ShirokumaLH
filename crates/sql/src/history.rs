@@ -16,8 +16,9 @@ use crate::classify::normalize_ident;
 use crate::names::ident;
 
 pub fn is_function(parts: &[String]) -> bool {
-    matches!(parts, [schema, name] | [_, schema, name] if schema=="INFORMATION_SCHEMA" &&
-        matches!(name.as_str(),"QUERY_HISTORY"|"QUERY_HISTORY_BY_USER"|"QUERY_HISTORY_BY_WAREHOUSE"))
+    matches!(parts,[name] if matches!(name.as_str(),"RESULT_SCAN"|"GET_QUERY_OPERATOR_STATS"|"POLICY_REFERENCES"))
+        || matches!(parts, [schema, name] | [_, schema, name] if schema=="INFORMATION_SCHEMA" &&
+        matches!(name.as_str(),"TABLE_SNAPSHOTS"|"POLICY_REFERENCES"|"QUERY_HISTORY"|"QUERY_HISTORY_BY_USER"|"QUERY_HISTORY_BY_WAREHOUSE"))
 }
 
 pub fn denied() -> Error {
@@ -76,6 +77,7 @@ fn view(name: String, filter: &str, tail: &str, catalog: &Catalog, roles: &RoleS
         visible: false,
         metadata: None,
         bindings: vec![TableBinding {
+            history: None,
             name: "AUDIT_EVENTS".into(),
             namespace: "__audit__".into(),
             table: "events".into(),
@@ -105,6 +107,9 @@ pub fn usage(
     }
     if !system_read || !roles.contains(catalog.system_roles().accountadmin) {
         return Err(denied());
+    }
+    if let Some(rows) = crate::information::account_usage(name, catalog, roles) {
+        return Ok(Some(crate::metadata::table(parts.join("."), rows)));
     }
     let filter = match name.as_str() {
         "QUERY_HISTORY" => r#""query_id" <> ''"#,
@@ -200,6 +205,18 @@ pub fn history(
             &ObjectName::new(vec![ident(db)?])?,
         )?;
         catalog.check_privilege_with(roles, db, Privilege::Usage)?;
+    }
+    match parts.last().map(String::as_str) {
+        Some("TABLE_SNAPSHOTS") => {
+            return crate::metadata::snapshots(catalog, principal, ctx, f);
+        }
+        Some("POLICY_REFERENCES") => {
+            return crate::metadata::policies(catalog, principal, ctx, f, index);
+        }
+        Some(kind @ ("RESULT_SCAN" | "GET_QUERY_OPERATOR_STATS")) => {
+            return crate::metadata::saved(f, kind, roles, catalog);
+        }
+        _ => {}
     }
     let (limit, extra) = arguments(f, parts.last().ok_or_else(invalid)?)?;
     let mut filter =

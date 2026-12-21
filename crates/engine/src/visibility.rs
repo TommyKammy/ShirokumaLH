@@ -38,6 +38,10 @@ struct Node {
     // 欠落はパースエラー。所有者なしを意味するのは明示した [] だけ。
     #[serde(skip_serializing)]
     owners: Vec<String>,
+    #[serde(skip_serializing)]
+    elapsed_ns: Option<u64>,
+    #[serde(skip_serializing)]
+    spill_bytes: Option<u64>,
 }
 
 fn valid_id(s: &str) -> bool {
@@ -113,6 +117,64 @@ fn visible(raw: &str, roles: &Roles<'_>) -> Option<(Profile, Option<i64>)> {
         }
     };
     Some((profile, total))
+}
+
+pub(crate) fn operator_stats(
+    raw: &str,
+    owners: &shirokuma_contracts::result::ResultSet,
+    id: &str,
+) -> Option<shirokuma_contracts::result::ResultSet> {
+    use shirokuma_contracts::result::{
+        ColumnType::{Int, Text},
+        ResultSet, Value,
+    };
+    let roles = owners
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Text(key)) => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (Profile::Plan { nodes, .. }, _) = visible(raw, &roles)? else {
+        return None;
+    };
+    let mut result = ResultSet::new(&[
+        ("QUERY_ID", Text),
+        ("STEP_ID", Int),
+        ("OPERATOR_ID", Int),
+        ("PARENT_ID", Int),
+        ("OPERATOR_TYPE", Text),
+        ("OUTPUT_ROWS", Int),
+        ("BYTES_SCANNED", Int),
+        ("ELAPSED_NS", Int),
+        ("SPILL_BYTES", Int),
+        ("OPERATOR_STATISTICS", Text),
+    ]);
+    let mut parents = Vec::new();
+    let number = |n: Option<u64>| {
+        n.and_then(|x| i64::try_from(x).ok())
+            .map_or(Value::Null, Value::Int)
+    };
+    for (i, node) in nodes.into_iter().enumerate() {
+        parents.truncate(node.depth as usize);
+        let at = i as i64;
+        let stats = serde_json::json!({"output_rows":node.rows,"bytes_scanned":node.bytes,"elapsed_ns":node.elapsed_ns,"spill_bytes":node.spill_bytes});
+        result.push(vec![
+            id.into(),
+            1i64.into(),
+            at.into(),
+            parents.last().copied().map_or(Value::Null, Value::Int),
+            node.op.into(),
+            number(node.rows),
+            number(node.bytes),
+            number(node.elapsed_ns),
+            number(node.spill_bytes),
+            stats.to_string().into(),
+        ]);
+        parents.push(at);
+    }
+    Some(result)
 }
 
 const REDACTED: &str = "An error occurred while evaluating a protected object.";

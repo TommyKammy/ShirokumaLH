@@ -166,10 +166,59 @@ impl Account {
         })
     }
 
-    pub(super) fn reconcile_operation(&self, session: &str, text: &str) -> Result<Applied> {
+    pub(super) fn reconcile_operation(
+        &mut self,
+        session: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<Applied> {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
+        if self
+            .inserts
+            .get(&id)
+            .and_then(AdmittedInsert::batch)
+            .is_some()
+            && !self.data_intents.contains_key(&id)
+            && let Some(op) = self.ledger.operation(id)
+            && !op.state.is_decided()
+        {
+            let time = Timestamp(now.saturating_mul(1000));
+            self.ledger.fail_before_send(
+                id,
+                op.epoch,
+                Some("COPY abandoned before send.".into()),
+                time,
+            )?;
+            self.ledger.release_lease(id, time)?;
+            let mut r = self.operation_rows(session, id)?;
+            r.changed = true;
+            return Ok(r);
+        }
+        if let Some(res) = self.clones.get(&id) {
+            if self
+                .ledger
+                .operation(id)
+                .and_then(|op| op.child(0))
+                .is_none()
+            {
+                // No send claim exists. This also fences a stale planner.
+                return self.step_clone(
+                    session,
+                    U128(id.0),
+                    &CloneAction::Failed {
+                        code: "CATALOG_VERSION_CHANGED".into(),
+                    },
+                    Some(actor),
+                    now,
+                );
+            }
+            return Ok(Applied {
+                changed: false,
+                reply: res.reply(id, false, Some(actor)),
+            });
+        }
         if self.column_plans.contains_key(&id) {
             let mut result = self.pending_column_reply(session, id)?;
             result.reply["actor"] = json!(actor);
@@ -249,12 +298,14 @@ impl Account {
             .get(&id)
             .ok_or_else(|| internal("missing pending data intent"))?;
         let mut ledger = self.ledger.clone();
+        let mut record = None;
+        let mut history = None;
         match serde_json::from_str(proof).map_err(|_| internal("invalid recovery proof"))? {
             CatalogProof::Invalidated { main } if main > 0 => {
                 ledger.record_proven_failure(id, 0, now)?;
             }
             CatalogProof::Committed { version } if version.table_uuid == intent.table_uuid => {
-                if self.inserts.contains_key(&id) {
+                if let Some(admission) = self.inserts.get(&id) {
                     let body: Json = serde_json::from_str(&intent.body)
                         .map_err(|_| internal("invalid saved INSERT"))?;
                     let snapshot = &body["updates"][0]["snapshot"];
@@ -265,6 +316,20 @@ impl Account {
                             "catalog proof disagrees with the saved INSERT snapshot",
                         ));
                     }
+                    if admission.batch().is_some() {
+                        let result = ledger
+                            .operation(id)
+                            .and_then(|op| op.result.as_deref())
+                            .ok_or_else(|| internal("Missing COPY report"))?;
+                        let at = snapshot["timestamp-ms"]
+                            .as_i64()
+                            .ok_or_else(|| internal("Missing COPY timestamp"))?;
+                        history = Some((
+                            copy::target_id(&intent.table)?,
+                            admission.outcomes(result, at, Some(snapshot))?,
+                        ));
+                    }
+                    record = self.snapshot_record(admission.query_id, intent, snapshot)?;
                 }
                 ledger.record_committed(
                     id,
@@ -288,7 +353,16 @@ impl Account {
         if state != OperationState::Unknown {
             ledger.release_lease(id, now)?;
             if state == OperationState::Committed {
+                if let Some((table, rows)) = history {
+                    self.catalog
+                        .as_mut()
+                        .ok_or_else(|| internal("Missing catalog"))?
+                        .record_loads(table, rows, ms);
+                }
                 self.usage.add_storage(intent.bytes);
+                if let Some((query, snapshot)) = record {
+                    self.statement_snapshots.insert(query, snapshot);
+                }
             }
             self.data_intents.remove(&id);
         }

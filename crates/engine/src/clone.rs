@@ -28,6 +28,7 @@ use crate::engine::{Binding, Engine, commit_outcome};
 use crate::error::{EngineError, ErrorCode, Result};
 use crate::physical::Evidence;
 use crate::pinned::PinnedVersion;
+use shirokuma_contracts::clone::{ClonePlan, CloneStep, CloneTable};
 
 /// CLONEの方式（仕様書 §7.2の1〜3）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +116,7 @@ fn catalog_error(what: &str, status: u16, body: &Value) -> EngineError {
     EngineError::internal(format!("{what} failed ({status}): {body}"))
 }
 
-fn parent_dir(location: &str) -> &str {
+pub(crate) fn parent_dir(location: &str) -> &str {
     let trimmed = location.trim_end_matches('/');
     trimmed.rsplit_once('/').map(|(p, _)| p).unwrap_or(trimmed)
 }
@@ -123,6 +124,7 @@ fn parent_dir(location: &str) -> &str {
 impl Engine {
     /// テーブルをCLONEする（仕様書 §7.2）。複製先の現在の版を返す。
     pub async fn clone_table(&self, req: &CloneRequest) -> Result<PinnedVersion> {
+        let _source_lease = self.gc_fence.read().await;
         self.ensure_namespace(&req.target_namespace).await?;
         match req.method {
             CloneMethod::Register => self.clone_by_register(req).await?,
@@ -170,7 +172,35 @@ impl Engine {
     /// （応答を失ったときに、物理名・テーブルUUID・証跡で照合するため）。
     pub async fn write_register_metadata(&self, req: &CloneRequest) -> Result<(String, String)> {
         let source = self.load(&req.source_namespace, &req.source_table).await?;
-        crate::row_identity::require_legacy_write(source.metadata())?;
+        self.write_register_at(req, &source, uuid::Uuid::now_v7().to_string())
+            .await
+    }
+
+    pub(crate) async fn write_register_at(
+        &self,
+        req: &CloneRequest,
+        source: &Table,
+        uuid: String,
+    ) -> Result<(String, String)> {
+        let chosen = Self::clone_snapshot(source, req.snapshot_id)?;
+        let schema_id = req
+            .snapshot_id
+            .and_then(|id| source.metadata().snapshot_by_id(id))
+            .and_then(|s| s.schema_id())
+            .unwrap_or(source.metadata().current_schema_id());
+        self.write_selected(req, source, uuid, chosen, schema_id)
+            .await
+    }
+
+    async fn write_selected(
+        &self,
+        req: &CloneRequest,
+        source: &Table,
+        uuid: String,
+        chosen: Option<i64>,
+        schema_id: i32,
+    ) -> Result<(String, String)> {
+        let row_id = crate::row_identity::field_id(source.metadata())?;
         let raw = self
             .rest()
             .load_table(&req.source_namespace, &req.source_table)
@@ -179,9 +209,12 @@ impl Engine {
             .get("metadata")
             .cloned()
             .ok_or_else(|| EngineError::internal("load table response has no metadata"))?;
-        let chosen = Self::clone_snapshot(&source, req.snapshot_id)?;
-
-        let uuid = uuid::Uuid::now_v7().to_string();
+        if raw.get("metadata-location").and_then(Value::as_str) != source.metadata_location() {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "CLONE source changed",
+            ));
+        }
         let location = format!("{}/{uuid}", parent_dir(source.metadata().location()));
         let obj = meta
             .as_object_mut()
@@ -189,7 +222,11 @@ impl Engine {
         obj.insert("table-uuid".into(), Value::String(uuid.clone()));
         obj.insert("location".into(), Value::String(location.clone()));
         obj.insert("last-updated-ms".into(), json!(now_millis()));
-        let props = clone_properties(obj.get("properties"), &req.evidence, &[], CLONE_DONE);
+        obj.insert("current-schema-id".into(), json!(schema_id));
+        let mut props = clone_properties(obj.get("properties"), &req.evidence, &[], CLONE_DONE);
+        if let Some(id) = row_id {
+            props[crate::row_identity::FIELD_ID_PROPERTY] = json!(id.to_string());
+        }
         obj.insert("properties".into(), props);
         // 複製元のメタデータファイルの履歴と統計は引き継がない（複製元を回収すると消える）。
         obj.insert("metadata-log".into(), json!([]));
@@ -230,15 +267,6 @@ impl Engine {
                     "refs".into(),
                     json!({ "main": { "snapshot-id": id, "type": "branch" } }),
                 );
-                // 過去の時点を複製するときは、その時点のスキーマを現在のスキーマにする。
-                if req.snapshot_id.is_some()
-                    && let Some(schema_id) = source
-                        .metadata()
-                        .snapshot_by_id(id)
-                        .and_then(|s| s.schema_id())
-                {
-                    obj.insert("current-schema-id".into(), json!(schema_id));
-                }
             }
             None => {
                 obj.insert("current-snapshot-id".into(), json!(-1));
@@ -777,7 +805,20 @@ impl Engine {
     /// データファイル・削除ファイルと、メタデータファイル）。
     pub async fn referenced_files(&self, namespace: &str, table: &str) -> Result<BTreeSet<String>> {
         let t = self.load(namespace, table).await?;
+        Self::files_of(&t, &mut BTreeMap::new()).await
+    }
+
+    pub(crate) async fn files_of(
+        t: &Table,
+        sizes: &mut BTreeMap<String, u64>,
+    ) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
+        for f in t.metadata().statistics_iter() {
+            out.insert(f.statistics_path.clone());
+        }
+        for f in t.metadata().partition_statistics_iter() {
+            out.insert(f.statistics_path.clone());
+        }
         if let Some(loc) = t.metadata_location() {
             out.insert(loc.to_string());
         }
@@ -795,7 +836,18 @@ impl Engine {
                 out.insert(mf.manifest_path.clone());
                 let manifest = t.manifest_reader().read(mf).await?;
                 for e in manifest.entries() {
-                    out.insert(e.data_file().file_path().to_string());
+                    if e.is_alive() {
+                        let file = e.data_file();
+                        out.insert(file.file_path().to_string());
+                        if sizes
+                            .insert(file.file_path().to_owned(), file.file_size_in_bytes())
+                            .is_some_and(|old| old != file.file_size_in_bytes())
+                        {
+                            return Err(EngineError::internal(
+                                "Inconsistent file sizes in manifests",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -892,4 +944,104 @@ fn same_ids(
         return mismatch("current schema or default spec".into());
     }
     Ok(())
+}
+
+fn stale_clone() -> EngineError {
+    EngineError::new(
+        ErrorCode::CatalogVersionChanged,
+        "CLONE source or target changed.",
+    )
+}
+
+impl Engine {
+    async fn plan_registration(
+        &self,
+        table: &CloneTable,
+        uuid: String,
+    ) -> Result<(Table, ClonePlan)> {
+        let source = self.load(&table.namespace, &table.table).await?;
+        let m = source.metadata();
+        if table
+            .schema_id
+            .is_some_and(|id| id != m.current_schema_id())
+        {
+            return Err(stale_clone());
+        }
+        let version = match &table.history {
+            Some(read) => crate::time_travel::pin(source.clone(), read)?.version(),
+            None => crate::PinnedTable::pin(source.clone(), None, None)?.version(),
+        };
+        let plan = ClonePlan {
+            source_uuid: version.table_uuid,
+            metadata: source
+                .metadata_location()
+                .ok_or_else(stale_clone)?
+                .to_owned(),
+            snapshot: version.snapshot_id.map(|v| v.to_string()),
+            schema_id: version.schema_id,
+            root: format!("{}/{uuid}", parent_dir(m.location())),
+            uuid,
+        };
+        Ok((source, plan))
+    }
+
+    // The account journals the exact source and destination before register.
+    // Only the original sender may write. A retry is inspection only.
+    pub async fn clone_step(&self, step: CloneStep) -> Result<Value> {
+        let _lease = self.gc_fence.read().await;
+        match step {
+            CloneStep::Plan { table } => {
+                let (_, plan) = self
+                    .plan_registration(&table, uuid::Uuid::now_v7().to_string())
+                    .await?;
+                Ok(json!({"plan":plan}))
+            }
+            CloneStep::Register { table, plan } => {
+                let (source, observed) = self.plan_registration(&table, plan.uuid.clone()).await?;
+                if observed != plan || uuid::Uuid::parse_str(&plan.uuid).is_err() {
+                    return Err(stale_clone());
+                }
+                let req = CloneRequest {
+                    evidence: Evidence::parse_key(&table.evidence).ok_or_else(stale_clone)?,
+                    source_namespace: table.namespace,
+                    source_table: table.table,
+                    target_namespace: table.target_namespace,
+                    target_table: table.target,
+                    snapshot_id: plan
+                        .snapshot
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(|_| stale_clone())?,
+                    method: CloneMethod::Register,
+                };
+                self.ensure_namespace(&req.target_namespace).await?;
+                let (path, _) = self
+                    .write_selected(&req, &source, plan.uuid, req.snapshot_id, plan.schema_id)
+                    .await?;
+                // A transport failure is ambiguous once registration starts.
+                let response = self
+                    .rest()
+                    .register_table(&req.target_namespace, &req.target_table, &path)
+                    .await;
+                Ok(
+                    json!({"rejected":response.is_ok_and(|r| matches!(r.status,400|401|403|404|409|422))}),
+                )
+            }
+            CloneStep::Inspect { table, plan } => {
+                let t = self.load(&table.target_namespace, &table.target).await?;
+                let m = t.metadata();
+                Ok(json!({"confirmed":m.uuid().to_string()==plan.uuid
+                    && m.properties().get(&table.evidence).map(String::as_str)==Some(CLONE_DONE)
+                    && m.location()==plan.root && m.current_schema_id()==plan.schema_id
+                    && m.current_snapshot_id().map(|id|id.to_string())==plan.snapshot}))
+            }
+        }
+    }
+
+    pub async fn clone_reply(&self, step: CloneStep) -> Value {
+        self.clone_step(step)
+            .await
+            .unwrap_or_else(|err| json!({"failure":err.code.as_str()}))
+    }
 }

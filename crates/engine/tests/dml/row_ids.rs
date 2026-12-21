@@ -783,3 +783,38 @@ async fn direct_warehouse_writes_preserve_ids_and_assign_new_ones_only_to_new_ro
     assert_eq!(replaced.rows.len(), 1);
     assert!(replaced.rows.keys().all(|id| !copied.rows.contains_key(id)));
 }
+
+#[tokio::test]
+async fn merge_keeps_existing_ids_and_only_assigns_new_ids_to_inserts() {
+    let Some(f) = super::fixture_with_identity(&[("ID", "BIGINT")], true).await else {
+        return;
+    };
+    let read = || async {
+        let t = f.engine.load(&f.ns, &f.table).await.unwrap();
+        inspect(&t, t.metadata().current_snapshot()).await
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1),(2),(3)").await;
+    let before = read().await;
+    f.owner("MERGE INTO DB.S.T T USING (SELECT 1 AS ID UNION ALL SELECT 2 UNION ALL SELECT 4) S ON T.ID=S.ID
+        WHEN MATCHED AND S.ID=2 THEN DELETE WHEN MATCHED THEN UPDATE SET ID=10
+        WHEN NOT MATCHED THEN INSERT VALUES(S.ID)").await;
+    let after = read().await;
+    assert_eq!(after.rows.len(), 3);
+    for (k, id) in &before.rows {
+        assert_eq!(
+            after.rows.get(k).copied(),
+            match id {
+                1 => Some(10),
+                2 => None,
+                3 => Some(3),
+                _ => panic!(),
+            }
+        );
+    }
+    assert!(
+        after
+            .rows
+            .iter()
+            .any(|(k, id)| *id == 4 && !before.rows.contains_key(k))
+    );
+}

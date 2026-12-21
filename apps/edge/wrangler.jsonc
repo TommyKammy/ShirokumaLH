@@ -56,6 +56,7 @@
   "env": {
     // wrangler dev --env dev（ローカルの開発用。登録と開発用のセッションを許す）
     "dev": {
+      "workflows": [{ "binding":"GC_WORKFLOW", "name":"shirokumalh-gc-dev", "class_name":"CollectionWorkflow" }],
       "vars": {
         "PUBLIC_URL": "http://localhost:8799",
         "ALLOW_SIGNUP": "1",

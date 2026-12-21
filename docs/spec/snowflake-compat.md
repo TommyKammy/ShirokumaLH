@@ -481,7 +481,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 - 判定は両ターゲットで同じ（アカウントの記録。Account DO とネイティブ版の制御プレーン）。ウェアハウスのDOが起動の前に許可を求め、止めたら知らせる。稼働は、実体が止まったと確かめるまで閉じない（起動に失敗しても、止められなければ残し、DOが止め直す）。止めた知らせが届かなければ、DOが alarm で知らせ直す（ウェアハウスが削除された後も）。加えて、DOが実体を止めて `SUSPENDED` になった（`drained`）ら、そのDOの稼働を閉じる（多めに数える側に倒す）。`CREATE OR REPLACE` で置き換えたウェアハウスは別の実体なので、前の実体が実行中のクエリのために残っていれば、新しい実体と別に数える。どの名前で記録したかをDOが覚えていない（作り直された後・ウェアハウスが削除された後）ときは、止めたDOとサイズの稼働を閉じる（DOとサイズが同じなら同じ実体）。費用の上限の知らせも、ほかの Account DO への問い合わせと同じ時間で打ち切る（`AUTHORIZATION_UNAVAILABLE`）。
 - 動いているインスタンスは、1日の実行時間の残りを同時に動ける数（上限がなければ動いている数で、最長60秒）で割った時間ごとに確かめ直す。同時に動く数の上限があれば、後から起動したものがあっても確かめ直す前に上限を超えない（実行中のクエリが終わるまでの分は超えうる）。使い切って止める途中のウェアハウスは、新しいクエリで起動し直さない（`RESOURCE_LIMIT_EXCEEDED`）。
 - 稼働は、ウェアハウスのオブジェクトID・サイズ・実体を引くDOの組で数える（DOもオブジェクトIDで引くので、改名の後も同じ稼働）。
-- 保存量は、まだ表やスナップショットの削除で減らない（スナップショットの期限切れと回収は1B）。結果不明の操作の分は、操作の台帳が Account DO に入る1A-04で数える。
+- 保存量はコミット時に加算する。§7.4の回収が完了した時点で、有効な全スナップショットが参照するデータファイルと削除ファイルをパスごとに一度だけ数え直す。結果不明の操作による隔離分は、操作の台帳で別に管理する。
 - Cloudflareでは、これとは別に Budget DO が、月の金額・連続稼働・インスタンス種別でContainerを止める（[費用の上限](../ops/cloudflare-cost-guard.md) §3）。
 - `SHOW LIMITS`（ACCOUNTADMINだけ）が、上限と今の使用量を返す。列は `name`・`limit`・`used`・`unit`。行は `running_instances`・`daily_run_time`（秒）・`storage`（回収を止めている分を含むバイト数）・`quarantined_storage`・`oldest_unsettled_operation`（秒）・`warm_pool`。
 
@@ -491,9 +491,16 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 - 構文: `AT(TIMESTAMP => t)`、`AT(OFFSET => -秒)`、`AT(STATEMENT => 'query_id')`、`BEFORE(STATEMENT => 'query_id')`。テーブル名の直後に書く。
 - Icebergのスナップショットを選んで読む。`TIMESTAMP` と `OFFSET` は、その時刻以前で最新のスナップショット。`STATEMENT` は、そのクエリがコミットしたスナップショット（`AT` はコミット後、`BEFORE` はコミット直前）。クエリIDとスナップショットIDの対応は、コミット時に制御プレーンへ記録する。
+- 列定義は、時刻または相対秒で指定した時点で公開済みのものを使う。空表やデータ更新を伴わない列変更も対象とする。DMLのクエリIDで指定した場合は、直前・直後ともそのDMLで使った列定義を使う。テーブルの過去時点のCLONEにも同じ規則を適用する。
 - 保持期間（`DATA_RETENTION_TIME_IN_DAYS`）より古い時点を指定すると `TIME_TRAVEL_DATA_NOT_AVAILABLE`。
 - Time Travelで読む場合も、ポリシーは現在の定義で評価する（過去の時点のポリシーではない）。ポリシーのマッピングテーブルは、文の開始時点のものを読む（§4.3の13）。
 - 過去の時点のテーブルに、現在のポリシーが入力に使う列がない場合（列を後から追加した場合など）は、照会を `POLICY_VIOLATION` で拒否する。ポリシーを適用できないデータを返さない。
+
+#### ワークベンチの変更一覧（1B-09）
+
+`SELECT COMMITTED_AT, OPERATION, USER_NAME, QUERY_ID FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('DB.S.T'))` は独自の読み取り専用表関数を使う。対象は現在のテーブル ID に対して文とスナップショットの対応が確定し、保持期間内にある書き込み。時刻はコミット時刻。名前解決と `SELECT` の認可は照会のたびに行う。保持期間が 0 日なら空。SQL 本文と物理ファイルの場所は返さない。実行者名は本人または `MONITOR EXECUTION` を持つ利用者だけに返す。操作台帳で確かめられない操作種別や実行者は NULL とする。
+
+ワークベンチの「変更を照会」はウェアハウスで直近 100 件を取得する。「この時点を照会」は選択した ID の `AT(STATEMENT => …)` で先頭 100 行を表示する。同一時刻の変更もクエリ ID で区別する。
 
 #### 管理テーブルの行識別子（1A-05の方式決定）
 
@@ -637,6 +644,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `ACCESS_HISTORY` | 2 | クエリが実際に読み書きした列 |
 | `POLICY_REFERENCES`、`TAG_REFERENCES` | 2 | ポリシー・タグの割り当て |
 
+1B の `INFORMATION_SCHEMA.POLICY_REFERENCES` は表関数。ポリシーまたは参照元を指定し、指定対象の所有権と相手の可視性を確認する。上表のアカウント全体のビューは段階2で扱う。
+
 受付後24時間を過ぎても監査に結果が届かない場合、履歴には `UNKNOWN`（`AUDIT_RESULT_PENDING`）と表示する。同じイベントの結果が後で記録されれば結果を優先する。監査の表示によって操作台帳の状態は変更しない。
 
 履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
@@ -718,20 +727,20 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
 | `CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] d [DATA_RETENTION_TIME_IN_DAYS = n]` | 0 | 制御 | `CREATE DATABASE` | 手書き | 可 |
-| `CREATE DATABASE d CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE DATABASE`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
+| `CREATE DATABASE d CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE DATABASE`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 可 |
 | `CREATE DATABASE｜SCHEMA ... CLONE src AT｜BEFORE (...)` | 未定 | 制御 | ― | 手書き | 未確認 |
 | `ALTER DATABASE d RENAME TO｜SET｜UNSET` | 1A | 制御 | `OWNERSHIP`（`SET` は `MODIFY`） | 手書き | 可 |
-| `ALTER DATABASE d SWAP WITH d2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER DATABASE d SWAP WITH d2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 可 |
 | `DROP DATABASE [IF EXISTS] d` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `UNDROP DATABASE d` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `UNDROP DATABASE d` | 1B | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `SHOW DATABASES [LIKE]`、`DESCRIBE DATABASE d` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 可 |
-| `SHOW DATABASES HISTORY` | 1B | 制御 | 同上 | 手書き | 未確認 |
+| `SHOW DATABASES HISTORY` | 1B | 制御 | 同上 | 手書き | 可 |
 | `CREATE [OR REPLACE] SCHEMA [IF NOT EXISTS] s [WITH MANAGED ACCESS]` | 0 | 制御 | `CREATE SCHEMA` | 手書き | 可 |
-| `CREATE SCHEMA s CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE SCHEMA`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 未確認 |
+| `CREATE SCHEMA s CLONE src` | 1B | 制御（コピーの方式ではWH） | `CREATE SCHEMA`、元の全オブジェクトの読み取り（§4.3の14） | 手書き | 可 |
 | `ALTER SCHEMA s RENAME TO｜SET｜UNSET｜ENABLE｜DISABLE MANAGED ACCESS` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `ALTER SCHEMA s SWAP WITH s2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER SCHEMA s SWAP WITH s2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 可 |
 | `DROP SCHEMA [IF EXISTS] s` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `UNDROP SCHEMA s`、`SHOW SCHEMAS HISTORY` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
+| `UNDROP SCHEMA s`、`SHOW SCHEMAS HISTORY` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 可 |
 | `SHOW SCHEMAS [IN DATABASE d]`、`DESCRIBE SCHEMA s` | 0 | 制御 | `USAGE` のあるものだけ表示 | 手書き | 可 |
 
 CLONEはメタデータの操作なので制御プレーンで処理する（Iceberg側のテーブル作成は制御プレーンからカタログへ直接行う。ただし§7.2の3でコピーになる場合はウェアハウスで行う）。過去の時点のデータベース・スキーマのCLONEは、§7.2のとおり段階を決めていない。`CREATE OR REPLACE` で既存のものを置き換える場合の権限は §4.3の14。
@@ -743,16 +752,16 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (列定義)` | 0 | 制御 | `CREATE TABLE`（置き換えは既存の `OWNERSHIP` も。§4.3の14） | 手書き（列の既定値の式はsqlparser） | 可 |
 | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t AS SELECT ...` | 1A | WH | `CREATE TABLE`、参照先の `SELECT`、置換時は既存表の `OWNERSHIP` | 手書き＋sqlparser | 可（専用の `parse_ctas` で新規・置換・条件付きの3形式を確認） |
 | `CREATE TABLE t LIKE src` | 1A | 制御 | `CREATE TABLE`、元の `SELECT` | 手書き | 可 |
-| `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 未確認 |
+| `CREATE TABLE t CLONE src [AT｜BEFORE (...)] [COPY GRANTS]` | 1B | 制御（コピーの方式ではWH） | `CREATE TABLE`、元の `SELECT` | 手書き | 可 |
 | `ALTER TABLE t RENAME TO` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `ALTER TABLE t SWAP WITH t2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER TABLE t SWAP WITH t2` | 1B | 制御 | 両方の `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t ADD｜DROP｜RENAME COLUMN` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t ALTER COLUMN c SET DATA TYPE`（拡大だけ）、`SET｜DROP NOT NULL`、`COMMENT` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `ALTER TABLE t MODIFY COLUMN c SET｜UNSET MASKING POLICY` | 0 | 制御 | §8.1 | 手書き | 可 |
 | `ALTER TABLE t ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
-| `ALTER TABLE t SET｜UNSET DATA_RETENTION_TIME_IN_DAYS ...` | 1B | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER TABLE t SET｜UNSET DATA_RETENTION_TIME_IN_DAYS ...` | 1B | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `DROP TABLE [IF EXISTS] t` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
-| `UNDROP TABLE t`、`SHOW TABLES HISTORY` | 1B | 制御 | `OWNERSHIP`／いずれかの権限 | 手書き | 未確認 |
+| `UNDROP TABLE t`、`SHOW TABLES HISTORY` | 1B | 制御 | `OWNERSHIP`／いずれかの権限 | 手書き | 可 |
 | `TRUNCATE [TABLE] [IF EXISTS] t` | 1A | WH | `TRUNCATE` | 手書き | 可 |
 | `SHOW TABLES [LIKE] [IN ...]`、`SHOW COLUMNS [IN TABLE t]`、`DESCRIBE TABLE t` | 0 | 制御 | いずれかの権限のあるものだけ表示 | 手書き | 可 |
 | `ALTER TABLE t CLUSTER BY (...)` | 2 | 制御 | `OWNERSHIP` | 手書き | 未確認 |
@@ -774,33 +783,34 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `ALTER VIEW v ADD｜DROP ROW ACCESS POLICY p ON (cols)` | 0 | 制御 | §4.3の14 | 手書き | 可 |
 | `DROP VIEW [IF EXISTS] v` | 1A | 制御 | `OWNERSHIP` | 手書き | 可 |
 | `SHOW VIEWS`、`DESCRIBE VIEW v` | 0 | 制御 | いずれかの権限のあるものだけ表示（定義は所有者だけ。§8.3） | 手書き | 可 |
-| `CREATE [OR REPLACE] [SECURE] FUNCTION f(args) RETURNS type [LANGUAGE SQL] AS 'expr'` | 1B | 制御 | `CREATE FUNCTION` | 手書き＋sqlparser | 未確認 |
-| `DROP FUNCTION f(argtypes)`、`SHOW USER FUNCTIONS`、`DESCRIBE FUNCTION` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
+| `CREATE [OR REPLACE] [SECURE] FUNCTION f(args) RETURNS type [LANGUAGE SQL] AS 'expr'` | 1B | 制御 | `CREATE FUNCTION` | 手書き＋sqlparser | [可](../measurements/1b-07-routines.md) |
+| `DROP FUNCTION f(argtypes)`、`SHOW USER FUNCTIONS`、`DESCRIBE FUNCTION` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | [可](../measurements/1b-07-routines.md) |
 
 - ビューの定義はSQLとして保存し、クエリのたびにエンジンが展開する。作成時に構文と参照先を検査する。
 - 関数はスカラーのSQL式だけ。エンジンが呼び出し箇所にインライン展開する。表関数・JavaScript・Pythonは範囲外。
+- SQL UDF の引数に `NEXTVAL` を含む式を渡すと、インライン展開による重複採番を防ぐため、採番前に `FEATURE_NOT_SUPPORTED` を返す。採番する関数の呼び出しを別の SQL UDF の引数に渡した場合も同じ。関数本体からの直接の採番は可能。
 - マテリアライズドビューは範囲外（Dynamic Tablesと合わせて段階2の後に再検討）。
 
 ### 9.8 ステージ・File Format・取り込み
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `CREATE [OR REPLACE] FILE FORMAT ff TYPE = CSV｜PARQUET｜JSON [オプション]` | 1B | 制御 | `CREATE FILE FORMAT` | 手書き | 未確認 |
-| `ALTER｜DROP FILE FORMAT`、`SHOW FILE FORMATS`、`DESCRIBE FILE FORMAT` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
-| `CREATE [OR REPLACE] STAGE st [FILE_FORMAT = ...]`（内部） | 1B | 制御 | `CREATE STAGE` | 手書き | 未確認 |
-| `CREATE STAGE st URL = 's3://...' CREDENTIALS = (...)`（外部） | 1B | 制御 | `CREATE STAGE` | 手書き | 未確認 |
-| `ALTER｜DROP STAGE`、`SHOW STAGES`、`DESCRIBE STAGE` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 未確認 |
-| `LIST @st [PATTERN = '...']` | 1B | 制御 | `READ`／`USAGE` | 手書き | 未確認 |
-| `REMOVE @st/path` | 1B | 制御 | `WRITE` | 手書き | 未確認 |
-| `PUT file://... @st`、`GET @st/... file://...` | 1B | 制御（CLIが署名付きURLで直接転送） | `WRITE`／`READ` | 手書き | 未確認 |
-| `COPY INTO t FROM @st [FILES｜PATTERN] [FILE_FORMAT] [ON_ERROR] [MATCH_BY_COLUMN_NAME] [FORCE]` | 1B | WH | `INSERT`、ステージの `READ`／`USAGE` | 手書き | 未確認 |
+| `CREATE [OR REPLACE] FILE FORMAT ff TYPE = CSV｜PARQUET｜JSON [オプション]` | 1B | 制御 | `CREATE FILE FORMAT` | 手書き | 可 |
+| `ALTER｜DROP FILE FORMAT`、`SHOW FILE FORMATS`、`DESCRIBE FILE FORMAT` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | 可 |
+| `CREATE [OR REPLACE] STAGE st [FILE_FORMAT = ...]`（内部） | 1B | 制御 | `CREATE STAGE` | 手書き | 可 |
+| `CREATE STAGE st URL = 's3://...' CREDENTIALS = (...)`（外部） | 1B | 制御 | `CREATE STAGE` | 手書き | 可 |
+| `ALTER｜DROP STAGE`、`SHOW STAGES`、`DESCRIBE STAGE` | 1B | 制御 | 変更・削除は `OWNERSHIP`、参照は内部で `READ`、外部で `USAGE` | 手書き | 可 |
+| `LIST @st [PATTERN = '...']` | 1B | 制御 | `READ`／`USAGE` | 手書き | 可 |
+| `REMOVE @st/path` | 1B | 制御 | `WRITE` | 手書き | 可 |
+| `PUT file://... @st`、`GET @st/... file://...` | 1B | 制御（CLIが署名付きURLで直接転送） | `WRITE`／`READ` | 手書き | 可 |
+| `COPY INTO t FROM @st [FILES｜PATTERN] [FILE_FORMAT] [ON_ERROR] [MATCH_BY_COLUMN_NAME] [FORCE]` | 1B | WH | `INSERT`、ステージの `READ`／`USAGE`、名前付き書式の `USAGE` | 手書き | [可](../measurements/1b-05-copy.md) |
 | `COPY INTO @st FROM t｜(SELECT ...)`（書き出し） | 2 | WH | `SELECT`、ステージの `WRITE` | 手書き＋sqlparser | 未確認 |
 | `SELECT ... FROM @st (FILE_FORMAT => ...)`（ステージの直接参照） | 2 | WH | ステージの `READ`／`USAGE` | sqlparser | 可 |
 
 - 内部ステージは、オブジェクトストレージの `stages/<stage_id>/` に置く。ユーザーステージ（`@~`）とテーブルステージ（`@%t`）は段階2。
 - 外部ステージの資格情報は制御プレーンに暗号化して保存し、`DESCRIBE` では見せない。クエリ履歴・監査ログには、保存する前に取り除いた文を記録する（§8.5）。Storage Integrationは段階2。
 - `PUT`／`GET` の署名付きURLは、1つのファイル・1つの操作に限り、有効期間は15分とする。発行した後の `REVOKE` は、有効期間が終わるまで効かない（この期間を利用者向けの文書に明記する）。
-- `COPY INTO` は読み込んだファイルの履歴を64日間保持し、同じファイルを二度読み込まない（`FORCE = TRUE` で無視）。履歴は `INFORMATION_SCHEMA.LOAD_HISTORY` で見られる。
+- `COPY INTO` は読み込んだファイルの履歴を64日間保持し、同じファイルを二度読み込まない（`FORCE = TRUE` で無視）。履歴は `INFORMATION_SCHEMA.LOAD_HISTORY` で、現在 `INSERT` できる表について見られる。同一の表ID、保存先、ETag、サイズで照合する。`FORCE` でも未確定の入力の予約を奪えない。
 - `ON_ERROR`: `ABORT_STATEMENT`（既定）、`CONTINUE`、`SKIP_FILE`。
 - JSONは、段階1では `MATCH_BY_COLUMN_NAME` で通常の列へ読み込むだけ。VARIANT型（§10.1）は段階2。
 - 段階1Aの取り込みは、`INSERT ... VALUES`／`INSERT ... SELECT` と、ワークベンチからのファイルのアップロード（内部でステージと `COPY INTO` を使わず、エッジ経由でエンジンのバルク書き込みを呼ぶ）で足りるものとする。
@@ -809,11 +819,11 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 | コマンド | 段階 | 振り分け | パーサ | 確認 |
 |---|---|---|---|---|
-| `CREATE [OR REPLACE] SEQUENCE s [START = n] [INCREMENT = n]` | 1B | 制御 | 手書き | 未確認 |
-| `ALTER｜DROP SEQUENCE`、`SHOW SEQUENCES`、`DESCRIBE SEQUENCE` | 1B | 制御 | 手書き | 未確認 |
+| `CREATE [OR REPLACE] SEQUENCE s [START = n] [INCREMENT = n]` | 1B | 制御 | 手書き | [可](../measurements/1b-07-routines.md) |
+| `ALTER｜DROP SEQUENCE`、`SHOW SEQUENCES`、`DESCRIBE SEQUENCE` | 1B | 制御 | 手書き | [可](../measurements/1b-07-routines.md) |
 | `s.NEXTVAL`（式の中） | 1B | WH（値の範囲は制御プレーンからまとめて受け取る） | sqlparser | 可 |
 
-値は一意で増加するが、連続は保証しない（Snowflakeと同じ）。
+値は一意で増加するが、連続は保証しない（Snowflakeと同じ）。[1B-07 の実装](../measurements/1b-07-routines.md)では正の増分に対応する。範囲は文ごとに確保し、未使用分を再配布しない。
 
 ### 9.10 ポリシーとタグ
 
@@ -834,10 +844,10 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `SELECT`（`WITH`、`QUALIFY`、`SAMPLE` を含む） | 0 | WH | `SELECT`、ウェアハウスの `USAGE` | sqlparser | 可 |
 | `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 可 |
 | `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 可 |
-| `INSERT OVERWRITE INTO t SELECT` | 1B | WH | `INSERT`、`DELETE` | sqlparser | 可 |
+| `INSERT OVERWRITE INTO t VALUES｜SELECT` | 1B | WH | `INSERT`、`DELETE`、入力表の `SELECT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可 |
 | `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可 |
-| `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 使う句に応じた権限 | sqlparser | 可 |
+| `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 対象と入力の `SELECT`、使う句に応じた `UPDATE`・`DELETE`・`INSERT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
 | `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
 
@@ -870,13 +880,16 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 ワークベンチでは、認証済みの次の入口を使う。管理操作は SQL を確認してから通常の SQL 入口へ送る。
 
+- `POST /v1/sql` で表の CLONE・DROP・UNDROP を実行するとき、ワークベンチは確認した制御プレーンの版（`x-shirokuma-authz-version`）を `expected_version` で渡す。受付前に版が変わっていれば `STALE_TABLE_SELECTION`（HTTP 412）で中止する。対象以外の更新でも版は変わり得るため、最新の一覧で確認し直す。省略した場合は通常の SQL の名前解決を行う。
 - `GET /v1/session` は現在のセッション、利用できるロールと有効なロール、セカンダリロール、管理メニューを表示するための権限を返す。オブジェクトの作成には主ロールから継承する権限を使う。画面での表示にかかわらず、文ごとに認可する。
 - `POST /v1/sql/classify` は `sql` を受け取り、実行せずに操作 ID の要否（`operation_id_required`）を返す。書き込みは送信前にブラウザに UUIDv7 を保存する。結果ページを保存したときは初回応答の `x-shirokuma-first-page` で再取得用の先頭ページを知らせる。ページを保存しない場合は初回に受信した結果から CSV を作る。
 - `DESCRIBE TABLE` は列のポリシーに加えて行アクセスの情報を返し、応答の `x-shirokuma-object-id` でその時点の対象の ID を知らせる。`POST /v1/uploads` はこの `object_id`、完全修飾名の3要素（`table`）、`columns`、`rows`、`operation_id` を受け取る。各行の値は文字列・真偽値・NULL のいずれか。数値は精度を保つため十進表現の文字列で送る。ブラウザでファイルを読み、1回に1,000行・JSON本文256 KiBまでを1つの一括書き込みとして扱う。上限を超えても自動分割しない。表示後に同名の別テーブルになった場合は拒否する。通常の INSERT と同じ認可・行検査・操作台帳を通し、取り込みの監査に本人、表 ID、操作 ID、結果を残す。
 
 実行中の文は、認証済みの `GET /v1/queries/active` で本人またはウェアハウスの `OPERATE` を持つ利用者が照会できる。返す項目は `query_id`・`warehouse_id`・実行開始時の `query_tag`。そのIDを `SELECT SYSTEM$CANCEL_QUERY('…')` に渡す。実行開始後のカタログコミットは完了まで待つ（§6.3）。7日間の履歴は1A-06で扱う。
 
-1Aで保存するのは `POST /v1/sql` に `page_size`（1〜65536行）を明示したSELECTだけ。通常の結果は先頭ページをArrow IPCで返し、続きがあれば `x-shirokuma-next-page` に同じサービス上の相対URLを返す。各ページはセッションのBearerトークンでGETする。実行時のウェアハウスを選択した状態で、24時間以内に取得する。時刻依存ポリシーの場合はページ指定があっても最初のストリームで全行を返す。
+`POST /v1/sql` に `page_size`（1〜65536行）を明示したSELECTは1Aから保存する。通常の結果は先頭ページをArrow IPCで返し、続きがあれば `x-shirokuma-next-page` に同じサービス上の相対URLを返す。各ページはセッションのBearerトークンでGETする。実行時のウェアハウスを選択した状態で、24時間以内に取得する。時刻依存ポリシーの場合はページ指定があっても最初のストリームで全行を返す。
+
+[1B-08](../measurements/1b-08-metadata.md) からはページ指定のない通常のSELECTも、Arrow IPC の末尾まで受信した結果を16 MiBまで保存する。`RESULT_SCAN` は実行時と同じウェアハウスで、1文の入力合計16 MiBまで。`GET_QUERY_OPERATOR_STATS` も同じ再認可を通し、保護された演算子は履歴と同じ範囲で伏せる。メタデータ照会、再利用した結果の再保存、書き込み文は対象外。`SHOW TABLES` などのオブジェクト一覧は別途、現在の表示結果と権限を照合する。
 
 **保存した結果の再利用**（ページの再取得、`RESULT_SCAN`、段階2の結果キャッシュ）:
 
@@ -887,7 +900,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 - **時刻に依存する保護**: ポリシー本体が時刻の関数（`CURRENT_TIMESTAMP()` など）を使う場合、読み直しの時点での同等性を証明できない。そこで初版では、**最初の実行の応答として返すArrowのストリームは末尾まで読める**ものとし、切断した後のページの取り直し、`RESULT_SCAN`、結果キャッシュの再利用、MLモデルの利用を拒否する。ワークベンチは、この種類の結果では、最初のストリームから表示とCSVの保存を行い、切断した場合は再実行が必要と表示する。
 - 結果キャッシュ（段階2）は本人の中だけで再利用し、利用者をまたいで共有しない。キャッシュの鍵には、上の依存先と版に加えて、文、バインドした値、結果に影響するセッションの値（`TIMEZONE` など）を含める。時刻・乱数・シーケンス・AIの関数を含む文は、キャッシュの対象にしない。
 
-`SHOW` はSQLの結果セットとして返す。列名はSnowflakeの主要な列（`created_on`、`name`、`database_name`、`schema_name`、`owner`、`comment` など）と同じにする。`RESULT_SCAN(LAST_QUERY_ID())` による `SHOW` の結果の絞り込みは1Bで対応する。
+`SHOW` はSQLの結果セットとして返す。列名はSnowflakeの主要な列（`created_on`、`name`、`database_name`、`schema_name`、`owner`、`comment` など）と同じにする。`RESULT_SCAN(LAST_QUERY_ID())` でオブジェクト一覧を絞り込める。`SHOW TERSE` は名前・種類・所属などの主要列だけを返す。
 
 ### 9.13 段階2の自動化
 

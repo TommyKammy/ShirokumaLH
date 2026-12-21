@@ -17,6 +17,8 @@ export function split(text: string, interactive = false) {
         if ((delimiter === "'" || delimiter === '"') && text[i] === delimiter) i++;
         else delimiter = "";
       } else i += delimiter === "'" && char === "\\" ? 2 : 1;
+    } else if (text.slice(i, i + 7).toLowerCase() === "file://" && /^\s*(?:PUT|GET)\s/i.test(text.slice(start, i))) {
+      while (i < text.length && !/[\s;]/.test(text[i]!)) i++;
     } else if (char === ";") {
       if (content) statements.push(text.slice(start, i).trim());
       start = ++i;

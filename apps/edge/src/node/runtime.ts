@@ -10,6 +10,8 @@
 // 一貫性はWorkers版と同じ形で守る: 記録の適用と書き込みは同期的（`node:sqlite` は同期のAPIで、書き込みは
 // 戻る前に確定する）で、JSの1つのスレッドの中で別の要求が割り込まない。1つのアカウントに1つのプロセスだけを
 // 動かす（複数のプロセスで同じ記録のファイルを書かない。複数台にする方法は段階1）。
+import { Readers } from "../account/gc";
+import { startCollector } from "./gc";
 import { migrateAccount } from "../account/schema";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -21,6 +23,8 @@ import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
 import { CoreWasm, edgeError } from "../core/wasm";
+import { cloneProcess } from "./clone";
+import { cloneHttp } from "../account/clone";
 import { HttpEngine } from "../engine/http";
 import { AuditStore } from "../account/audit-store";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
@@ -45,6 +49,7 @@ export interface NodeEdgeConfig {
    * （サイズごとのCPUとメモリの上限。計画1A-03のステップ3）。
    */
   engineCommand?: string;
+  gcCommand?: string;
   /** エンジンのプロセスに渡す環境変数（カタログの接続など）。既定はこのプロセスの `SHIROKUMA_` の変数（processes.ts）。 */
   engineEnv?: NodeJS.ProcessEnv;
   publicUrl: string;
@@ -57,6 +62,7 @@ export interface NodeEdgeConfig {
   /** 最初の管理者（service.ts の firstAdminFromEnv）。 */
   firstAdmin: FirstAdminMode;
   setupToken?: string;
+  stage?: import("../account/stage").StageEnv;
   accountName: string;
   adminUser: string;
   /** 費用の上限（仕様書 §6.4。service.ts の limitsFromEnv）。 */
@@ -117,7 +123,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   expirePages();
   const pageTimer = setInterval(expirePages, 60_000).unref();
   const pages: PageObjects = {
-    put: async (key, bytes, expires) => { resultsDb.prepare("INSERT INTO pages VALUES (?, ?, ?)").run(key, bytes, expires); },
+    put: async (key, bytes, expires) => { resultsDb.prepare("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)").run(key, bytes, expires); },
     get: async (key) => {
       const row = resultsDb.prepare("SELECT bytes FROM pages WHERE key = ? AND expires > ?").get(key, Date.now());
       return row ? row.bytes as Uint8Array : null;
@@ -143,6 +149,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
 
   const shared = Object.assign(new HttpEngine(config.engineUrl), { engine: (_size: string) => shared });
   // ウェアハウスごとのプロセス。門を捨てても残す（作り直した門が同じプロセスを引き継ぐ）。
+  let closed = false;
+  // A new Node process cannot confirm termination of children from an older runtime.
+  const runtimeId = crypto.randomUUID();
   const processes = new Map<string, EngineProcesses>();
   const command = config.engineCommand;
   const engineEnv = config.engineEnv ?? engineEnvFrom(process.env);
@@ -167,6 +176,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     log,
     {
       // ウェアハウスの門を通して自動起動してから、そのサイズのエンジンを使う（状態の遷移をカタログに残す。計画1A-03）。
+      clone: command ? cloneProcess(command, engineEnv) : cloneHttp(config.engineUrl),
       insertStep: (warehouse, request, execution) => gate(warehouse).useInsert(request, execution, (size, input) => engineFor(warehouse).engine(size).insertStep(input)),
       reconcileData: (warehouse, intent) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).reconcileData(intent)),
       findCreated: (warehouse, pending) => gate(warehouse).use(size => engineFor(warehouse).engine(size).findCreated(pending)),
@@ -179,11 +189,16 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       adminUser: config.adminUser,
       issuer: authIssuer(config.publicUrl),
       ...firstAdminConfig(config.firstAdmin),
+      ...(config.stage && {stage: config.stage}),
       ...(config.limits === undefined ? {} : { limits: config.limits }),
     },
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse) => gate(warehouse).abortAll() },
   );
+  if (config.gcCommand) {
+    account.enableCollection(new Readers((sql,...args) => accountDb.prepare(sql).all(...args)));
+  }
+  const stopCollector = config.gcCommand ? startCollector(account,config.gcCommand,engineEnv) : undefined;
   // 待機プール（`WARM_POOL_SIZE`）。プロセスを起動・停止するとき（engineCommand）だけ。共有のエンジンには実体がない。
   const poolEngine: PoolEngine = {
     start: async (slot) => {
@@ -238,12 +253,19 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         name,
         {
           auditNamespace: () => outbox.flush(),
-          sync: async (after, limit) => account.sync(after, limit),
+          ...(config.gcCommand ? {
+            readLease: async (id: string, active: boolean, owner?: string) =>
+              account.readLease(id, active, owner && runtimeId + owner),
+            ...(command ? { pendingReads: async (owner: string) => account.pendingReads(runtimeId + owner) } : {}),
+          } : {}),
+          reserveSequences: async ids => account.reserveSequences(ids),
+        sync: async (after, limit) => account.sync(after, limit),
           warehouse: async (id) => account.warehouse(id),
           warehouseEvent: async (id, event, gate) => account.warehouseEvent(id, event, gate),
           instanceStart: async (instance, size, replaces) => account.instanceStart(instance, size, replaces),
-          instanceStop: async (instance) => account.instanceStop(instance),
-          gateInstanceStop: async (gate, size) => account.gateInstanceStop(gate, size),
+          // close() synchronously settles pending starts before SQLite is closed.
+          instanceStop: async (instance) => { if (!closed) account.instanceStop(instance); },
+          gateInstanceStop: async (gate, size) => { if (!closed) account.gateInstanceStop(gate, size); },
           instanceRenew: async () => account.instanceRenew(),
           storageAdded: async (bytes) => account.storageAdded(bytes),
         },
@@ -299,7 +321,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     upload: (s, request) => capture(() => account.upload(s, request)),
-    execute: (s, q, allowed, op, actor) => capture(() => account.execute(s, q, allowed, op, actor)),
+    execute: (s, q, allowed, op, actor, queryId, version) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),
@@ -307,6 +329,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   const deps = {
     core: new CoreWasm(coreModule),
     account: accountApi,
+    results: pages,
     deviceDB: deviceDB(authDb, config.authMigrationPath),
     activeQueries: (warehouse: string, user: string, operate: boolean, cancel?: string) => gate(warehouse).activeQueries(user, operate, cancel),
     resultPage: (warehouse: string, session: string, id: string, index: number) => readPage(pages, gate(warehouse), session, id, index),
@@ -329,7 +352,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
-        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor), options?.pageRows);
+        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages), options?.pageRows);
       } catch (e) {
         return errorResponse(e);
       }
@@ -351,6 +374,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     /** 待機プール（テスト用）。 */
     pool,
     close() {
+      closed = true;
+      stopCollector?.();
       clearInterval(auditTimer);
       for (const g of gates.values()) g.dispose();
       pool?.dispose();

@@ -1,5 +1,6 @@
 // 通常は開発用アカウントと契約試験用 OIDC。明示指定時だけ Cloudflare 専用環境で試験する。
 import { checkCloudflareGuard, cloudflareTrial } from "./cloudflare-browser.mjs";
+import { metadataBrowser } from "./metadata-browser.mjs";
 import { cliBrowser } from "./cli-browser.mjs";
 import { deviceBrowser } from "./device-browser.mjs";
 import { chromium } from "playwright";
@@ -104,6 +105,10 @@ async function check(url, target, trial) {
     await btn(table).click();
     await btn("ファイルを取り込む").waitFor();
     await inspect("detail");
+    if(!trial){
+      await btn("Time Travel").click();
+      await btn("変更を照会").waitFor();
+    }
     await nav("監査ログ");
     await btn("照会する").waitFor();
     if (trial) await inspect("audit-entry");
@@ -165,6 +170,8 @@ async function check(url, target, trial) {
     await page.locator(".inspector .plan li").first().waitFor();
     if (trial) await page.locator(".inspector").getByText(queryId, { exact: true }).waitFor();
     await inspect("history");
+    const metadata=metadataBrowser({page,url,btn,nav,inspect,execute,executeWithId,db,table,user});
+    if(!trial)await metadata.saved();
     await nav("監査ログ");
     await btn("照会する").click();
     await page.getByRole("table", { name: "監査イベント" }).waitFor();
@@ -245,6 +252,7 @@ async function check(url, target, trial) {
       await page.setViewportSize({ width: 1440, height: 900 });
     }
     await inspect("result");
+    if(!trial)await metadata.lifecycle();
     await nav("ウェアハウス");
     await page.getByRole("table", { name: "ウェアハウス", exact: true }).waitFor();
     await inspect("warehouses");
@@ -467,6 +475,7 @@ async function check(url, target, trial) {
     await confirmAdmin("解除");
     assert.ok(!JSON.stringify(await sql("DESCRIBE TABLE " + db + ".S." + table)).includes("MASK_" + suffix));
     console.log("OK", url, "created, attached, detached masking policy");
+    if(!trial)await metadata.stale(sql,maskedId);
     await choose("セカンダリ", "NONE");
     await choose("ロール", "PUBLIC");
     assert.equal(await btn("監査ログ").count(), 0);

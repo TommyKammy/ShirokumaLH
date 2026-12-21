@@ -157,6 +157,8 @@ impl CteScopes {
 }
 
 struct Walker<'d> {
+    // AT and BEFORE are represented as functions in the AST, not scalar UDFs.
+    versions: BTreeSet<*const Expr>,
     defs: &'d dyn Definitions,
     scope: NameScope,
     stack: Vec<String>,
@@ -323,6 +325,13 @@ impl Visitor for Walker<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Error> {
+        if let TableFactor::Table {
+            version: Some(sqlparser::ast::TableVersion::Function(expr)),
+            ..
+        } = factor
+        {
+            self.versions.insert(expr);
+        }
         let r = match factor {
             // `name(args)` の表関数。
             TableFactor::Table {
@@ -341,6 +350,7 @@ impl Visitor for Walker<'_> {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Error> {
         let r = match expr {
+            Expr::Function(_) if self.versions.remove(&std::ptr::from_ref(expr)) => Ok(()),
             Expr::Function(f) => self.function(&f.name),
             // `seq.NEXTVAL`（列名と区別できない場合も書込として扱う。広く分類する側に倒す）。
             Expr::CompoundIdentifier(parts)
@@ -377,6 +387,7 @@ pub fn statement_capabilities(
     scope: &NameScope,
 ) -> Result<Capabilities> {
     let mut w = Walker {
+        versions: BTreeSet::new(),
         defs,
         scope: scope.clone(),
         stack: Vec::new(),

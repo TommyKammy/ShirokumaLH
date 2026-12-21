@@ -17,7 +17,7 @@ async function fixture() {
           prepared.push(JSON.parse(req.request).sql);
           const marker = "shirokuma.op." + req.operation.replaceAll("-", "") + ".0";
           return JSON.stringify({ rows: "1", body: JSON.stringify({ updates: [{ snapshot: {
-            "snapshot-id": 42, "schema-id": 0, summary: { [marker]: "insert", "added-files-size": "512" },
+            "snapshot-id": 42, "schema-id": 0, "timestamp-ms": 1700000000000, summary: { [marker]: "insert", "added-files-size": "512" },
           } }] }) });
         }
         sends++;

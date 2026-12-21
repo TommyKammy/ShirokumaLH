@@ -11,7 +11,7 @@ const A: Capabilities = Capabilities::ADMIN;
 const E: Capabilities = Capabilities::EGRESS;
 
 /// 組み込み関数と必要な能力。名前は大文字。
-pub const BUILTINS: &[(&str, Capabilities)] = &[
+const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
     // 集約
     ("ANY_VALUE", R),
     ("APPROX_COUNT_DISTINCT", R),
@@ -50,6 +50,8 @@ pub const BUILTINS: &[(&str, Capabilities)] = &[
     ("PERCENT_RANK", R),
     ("RANK", R),
     ("ROW_NUMBER", R),
+];
+const SCALARS: &[(&str, Capabilities)] = &[
     // 条件・NULL
     ("COALESCE", R),
     ("DECODE", R),
@@ -223,7 +225,11 @@ pub const BUILTINS: &[(&str, Capabilities)] = &[
     ("LAST_QUERY_ID", R),
     // 表関数
     ("FLATTEN", R),
+    ("TABLE_SNAPSHOTS", R),
     ("RESULT_SCAN", R),
+    ("GET_QUERY_OPERATOR_STATS", R),
+    ("GET_DDL", R),
+    ("POLICY_REFERENCES", R),
     ("SPLIT_TO_TABLE", R),
     // 管理（仕様書 §9.12）
     ("SYSTEM$CANCEL_QUERY", A),
@@ -246,6 +252,19 @@ pub const BUILTINS: &[(&str, Capabilities)] = &[
 
 /// 書き込みになる疑似列（`seq.NEXTVAL`）の名前。
 pub const NEXTVAL: &str = "NEXTVAL";
+
+/// All classified builtins, including the non-scalar functions.
+pub const BUILTINS: &[(&str, Capabilities)] = &{
+    let mut all = [("", R); AGGREGATE_AND_WINDOW.len() + SCALARS.len()];
+    let (aggregate, scalar) = all.split_at_mut(AGGREGATE_AND_WINDOW.len());
+    aggregate.copy_from_slice(AGGREGATE_AND_WINDOW);
+    scalar.copy_from_slice(SCALARS);
+    all
+};
+
+pub(crate) fn aggregate_or_window(name: &str) -> bool {
+    AGGREGATE_AND_WINDOW.iter().any(|(n, _)| *n == name)
+}
 
 /// `SNOWFLAKE.CORTEX.*` は外部送信。
 pub const CORTEX_SCHEMA: [&str; 2] = ["SNOWFLAKE", "CORTEX"];
