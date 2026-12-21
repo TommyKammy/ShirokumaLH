@@ -6,14 +6,18 @@ use shirokuma_contracts::result::{
     Value,
 };
 use shirokuma_core::catalog::Detail;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const LIMIT: usize = 10_000;
 #[derive(Default)]
 pub(super) struct Metering {
+    // DROP can be journaled before the Gate reports the physical stop.
+    // Keep the last published identity only while that ID still has runs.
+    retired: BTreeMap<String, Warehouse>,
     events: VecDeque<Vec<Value>>,
     completed: VecDeque<Vec<Value>>,
 }
+#[derive(Clone)]
 struct Warehouse {
     name: String,
     size: &'static str,
@@ -65,9 +69,19 @@ impl Snapshot {
         }
     }
 
-    fn interval(&self, key: &str, start: i64, size: &str, finished: bool) -> Option<Vec<Value>> {
+    fn interval(
+        &self,
+        metering: &Metering,
+        key: &str,
+        start: i64,
+        size: &str,
+        finished: bool,
+    ) -> Option<Vec<Value>> {
         let id = key.split('@').next()?;
-        let w = self.warehouses.get(id)?;
+        let w = self
+            .warehouses
+            .get(id)
+            .or_else(|| metering.retired.get(id))?;
         let end = self.at.max(start);
         Some(vec![
             id.into(),
@@ -84,7 +98,7 @@ impl Snapshot {
         let m = &mut a.metering;
         for (key, (start, size)) in &self.running {
             if self.running.get(key) != after.running.get(key)
-                && let Some(row) = self.interval(key, *start, size, true)
+                && let Some(row) = self.interval(m, key, *start, size, true)
             {
                 m.completed.push_back(row);
             }
@@ -110,17 +124,26 @@ impl Snapshot {
         for (id, w) in &self.warehouses {
             if !after.warehouses.contains_key(id) {
                 event(id, w, "DROP", w.size);
+                m.retired.insert(id.clone(), w.clone());
             }
         }
         for (from, to, label) in [(&self, &after, "STOP"), (&after, &self, "START")] {
             for (key, run) in &from.running {
                 if to.running.get(key) != Some(run)
                     && let Some(id) = key.split('@').next()
-                    && let Some(w) = from.warehouses.get(id)
+                    && let Some(w) = from.warehouses.get(id).or_else(|| m.retired.get(id))
                 {
                     event(id, w, label, &run.1);
                 }
             }
+        }
+        if !m.retired.is_empty() {
+            let running: BTreeSet<_> = after
+                .running
+                .keys()
+                .filter_map(|key| key.split('@').next())
+                .collect();
+            m.retired.retain(|id, _| running.contains(id.as_str()));
         }
         while m.events.len() > LIMIT {
             m.events.pop_front();
@@ -159,7 +182,9 @@ impl Account {
                 if let Some(ms) = ms {
                     let snapshot = Snapshot::read(self, ms.saturating_mul(1000));
                     for (key, (since, size)) in &snapshot.running {
-                        if let Some(row) = snapshot.interval(key, *since, size, false) {
+                        if let Some(row) =
+                            snapshot.interval(&self.metering, key, *since, size, false)
+                        {
                             rows.push(row);
                         }
                     }

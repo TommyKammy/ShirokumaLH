@@ -275,3 +275,26 @@ const closed = await admin(
 );
 assert(closed.some(([ms]) => ms > 0));
 console.log(target, "clock, stop, resize and completed intervals passed");
+
+await run(
+  "CREATE WAREHOUSE old_wh",
+  "USE WAREHOUSE old_wh",
+  "SELECT 1",
+  "USE WAREHOUSE w",
+  "DROP WAREHOUSE old_wh",
+);
+const oldEvents = "SELECT WAREHOUSE_ID FROM " + usage + "WAREHOUSE_EVENTS_HISTORY WHERE WAREHOUSE_NAME='OLD_WH'";
+const started = await admin(oldEvents + " AND EVENT_NAME='START'");
+assert.equal(started.length, 1);
+let stopped;
+for (let i = 0; i < 100; i++) {
+  stopped = await admin(oldEvents + " AND EVENT_NAME='STOP'");
+  if (stopped.length) break;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+assert.deepEqual(stopped, started);
+const finalRun = await admin(
+  "SELECT WAREHOUSE_ID FROM " + usage + "WAREHOUSE_METERING_HISTORY WHERE WAREHOUSE_NAME='OLD_WH' AND END_TIME IS NOT NULL",
+);
+assert.deepEqual(finalRun, started);
+console.log(target, "dropped warehouse retains its final interval and stop event");

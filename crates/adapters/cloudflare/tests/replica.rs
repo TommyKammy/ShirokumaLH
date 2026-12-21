@@ -2521,3 +2521,71 @@ fn definer_sequence_usage_still_requires_caller_write_scope() {
     assert!(bind(&p.account, "analyst", "SELECT allocate_id()").is_err());
     assert!(bind(&p.account, "analyst", "SELECT n FROM issued").is_ok());
 }
+
+#[test]
+fn metering_keeps_the_last_interval_across_drop_replacement_and_replay() {
+    for replace in [false, true] {
+        let mut p = setup();
+        p.all("admin", "USE WAREHOUSE wh2");
+        let id = wid(&p.account, "WH");
+        let instance = format!("{id}@XSMALL@{id}");
+        p.apply(Entry::InstanceStart {
+            instance: instance.clone(),
+            size: "XSMALL".into(),
+            now: 5,
+            replaces: None,
+        })
+        .unwrap();
+        p.all("admin", "ALTER WAREHOUSE wh RENAME TO retired");
+        p.all(
+            "admin",
+            if replace {
+                "CREATE OR REPLACE WAREHOUSE retired"
+            } else {
+                "DROP WAREHOUSE retired"
+            },
+        );
+        let rows = |a: &Account, table: &str| {
+            let q = format!("SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.{table}");
+            let b = a.bind_at("admin", &q, U128(7), None, Some(500)).unwrap();
+            b["request"]["views"][0]["metadata"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let history = "WAREHOUSE_METERING_HISTORY";
+        let open = rows(&replay(&p.log), history);
+        assert!(
+            open.iter()
+                .any(|r| r[0] == id && r[1] == "RETIRED" && r[4].is_null())
+        );
+        p.apply(if replace {
+            Entry::GateInstanceStop {
+                gate: id.clone(),
+                size: "XSMALL".into(),
+                now: 500,
+            }
+        } else {
+            Entry::InstanceStop { instance, now: 500 }
+        })
+        .unwrap();
+        for account in [&p.account, &replay(&p.log)] {
+            let closed = rows(account, history);
+            assert_eq!(closed.len(), 1);
+            assert_eq!(
+                closed[0],
+                json!([id, "RETIRED", "XSMALL", 5000, 500000, 495])
+            );
+            let events = rows(account, "WAREHOUSE_EVENTS_HISTORY");
+            for event in ["DROP", "STOP"] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|r| r[1] == id && r[2] == "RETIRED" && r[3] == event)
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
