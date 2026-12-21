@@ -33,7 +33,7 @@ fn literal(arg: &FunctionArgExpr) -> Result<&str> {
     Err(invalid())
 }
 fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 }
 fn comment(value: &Option<String>) -> String {
     value
@@ -494,4 +494,18 @@ pub(super) fn policies(
         format!("SHIROKUMA.HISTORY_INTERNAL.POLICIES_{index}"),
         rows,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lexer::{Kind, tokenize};
+
+    #[test]
+    fn ddl_literals_round_trip_through_the_command_lexer() {
+        for value in [r"C:\temp\new", r"it's a \", r"CONCAT('a', '\t')"] {
+            let tokens = tokenize(&super::quote(value)).unwrap();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].kind, Kind::Str(value.into()));
+        }
+    }
 }

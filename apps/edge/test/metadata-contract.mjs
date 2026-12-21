@@ -112,10 +112,11 @@ assert.deepEqual(await admin('SELECT "name" FROM TABLE(RESULT_SCAN(LAST_QUERY_ID
 const marker = await admin("SELECT 99");
 assert.deepEqual(await admin("SELECT LAST_QUERY_ID()"), [[marker.query]]);
 await run(
-  "CREATE TABLE DD (id BIGINT NOT NULL, s VARCHAR(23) COMMENT='don''t',CONSTRAINT pk PRIMARY KEY(id)) COMMENT='example'",
+  "CREATE TABLE DD (id BIGINT NOT NULL, s VARCHAR(23) COMMENT='don''t',CONSTRAINT pk PRIMARY KEY(id)) COMMENT=$$C:\\temp\\new$$",
 );
 const ddl = async (kind, name, query = admin) => (await query("SELECT GET_DDL('" + kind + "','" + name + "')"))[0][0];
 const before = await ddl("TABLE", "DD");
+assert.ok(before.includes("C:\\\\temp\\\\new"));
 await run("DROP TABLE DD", before);
 assert.equal(await ddl("TABLE", "DD"), before);
 console.log(target, "DDL", before);
