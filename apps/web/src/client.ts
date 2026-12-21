@@ -8,6 +8,7 @@ export interface Result {
   operationId?: string;
   route?: string;
   objectId?: string;
+  version?: number;
   first?: string;
   next?: string;
 }
@@ -31,6 +32,18 @@ interface ActiveQuery {
   query_tag: string;
 }
 
+// 同じ 429 でも同時起動・日次・保存量では対処が異なる。既知の理由だけを訳す。
+function limitMessage(message: string): string {
+  const reason = message.replace(/^the warehouse could not start: /, "");
+  if (reason.startsWith("The account has reached its limit on running warehouse instances."))
+    return "ウェアハウスの同時起動数が上限に達しました。ほかのウェアハウスを停止してから再実行してください。";
+  if (reason.startsWith("The account has used up its daily warehouse run time."))
+    return "本日のウェアハウスの実行時間を使い切りました。次の UTC 00:00 以降に再実行してください。";
+  if (reason.startsWith("The account has reached its storage limit."))
+    return "保存量が上限に達したため、書き込めません。管理者に空き容量の確保または上限の変更を依頼してください。";
+  return message;
+}
+
 export class ApiError extends Error {
   operationId?: string;
   queryId?: string;
@@ -40,7 +53,7 @@ export class ApiError extends Error {
     message: string,
     public status = 0,
   ) {
-    super(message);
+    super(code === "RESOURCE_LIMIT_EXCEEDED" ? limitMessage(message) : message);
     this.name = "ApiError";
   }
 }
@@ -57,6 +70,7 @@ export function literal(text: string): string {
 // 初回の受付前に拒否、または確定失敗が明らかなものだけを除外する。
 // 競合や再送での失敗、通信切断については元の操作の決着を台帳で確かめる。
 const rejected = new Set([
+  "STALE_TABLE_SELECTION",
   "OBJECT_ALREADY_EXISTS",
   "ROLE_GRANT_CYCLE",
   "DEPENDENT_GRANTS_EXIST",
@@ -158,7 +172,9 @@ export async function decode(response: Response, path?: string): Promise<Result>
   const route = response.headers.get("x-shirokuma-route");
   const objectId = response.headers.get("x-shirokuma-object-id");
   const operationId = response.headers.get("x-shirokuma-operation-id");
+  const version = response.headers.get("x-shirokuma-authz-version");
   const metadata = {
+    ...(version && /^\d+$/.test(version) && { version: Number(version) }),
     ...(route && { route }),
     ...(queryId && { queryId }),
     ...(objectId && { objectId }),
@@ -382,7 +398,13 @@ export class Client {
 
   async sql(
     sql: string,
-    options: { pageSize?: number; operationId?: string; signal?: AbortSignal; expected?: Session } = {},
+    options: {
+      expectedVersion?: number;
+      pageSize?: number;
+      operationId?: string;
+      signal?: AbortSignal;
+      expected?: Session;
+    } = {},
   ): Promise<Result> {
     options.signal?.throwIfAborted();
     const info = (await (await this.request("/v1/sql/classify", { sql })).json()) as { operation_id_required?: boolean };
@@ -392,6 +414,7 @@ export class Client {
         await this.request("/v1/sql", {
           sql,
           page_size: options.pageSize,
+          expected_version: options.expectedVersion,
           operation_id,
         }),
       );

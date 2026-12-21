@@ -47,7 +47,16 @@ export function bar(...items: Child[]) {
 }
 
 export function details(label: string, ...content: Child[]) {
-  return el("details", "adm-more", el("summary", "", label), ...content);
+  const summary = el("summary", "", label);
+  const section = el("details", "adm-more", summary, ...content);
+  section.addEventListener("keydown", (event) => {
+    // 変換の取り消しや子要素が処理した Esc では、入力中のフォームを閉じない。
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || !section.open) return;
+    event.preventDefault();
+    section.open = false;
+    summary.focus();
+  });
+  return section;
 }
 
 export async function read(v: View, sql: string) {

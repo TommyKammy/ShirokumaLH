@@ -15,7 +15,7 @@ export interface DataIntent {
 }
 
 export interface InsertPin {
-  input?: { request: string; plan: string };
+  input?: { request: string; plan: string; copy?: CopyBatch };
   namespace: string;
   table: string;
   table_uuid: string;
@@ -26,9 +26,9 @@ export interface InsertPin {
 
 export type InsertState = { kind: "insert_state"; mapping_check?: { warehouse: string; plan: string }; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
 /** The lease adds the original target limits without changing the stored pin. */
-type PreparePin = InsertPin & { string_limits?: [number, number][] };
-export type InsertLease = { kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: PreparePin };
-export type InsertTarget = { kind: "inspect_insert"; request?: string; warehouse: string; namespace: string; table: string };
+type PreparePin = InsertPin & { ranges?: SequenceRanges; string_limits?: [number, number][] };
+export type InsertLease = { sequences?: Record<string, number> | null; kind: "prepare_insert"; epoch: number; warehouse: string; request: string; pin: PreparePin };
+export type InsertTarget = { kind: "inspect_insert"; copy?: boolean; request?: string; warehouse: string; namespace: string; table: string };
 
 export type InsertAction =
   | { stage: "prepared"; body: string | null; rows: string }
@@ -48,7 +48,7 @@ export interface InsertExecution {
 }
 
 export interface CtasInput { previous?: InsertPin; target_version?: string; request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
-export type CtasReservation = {previous: InsertPin | null; kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null};
+export type CtasReservation = { sequences?: Record<string, number> | null;previous: InsertPin | null; kind:"ctas_reserved"; plan:string; pending:PendingTable; warehouse:string; pin:InsertPin|null; intent:DataIntent|null};
 export type CtasStep =
   | {stage: "claim_create"}
   | {stage: "created"; pin: InsertPin}
@@ -58,18 +58,22 @@ export type CtasStep =
   | {stage: "abandon"; created_uuid?: string; message: string; code?: string};
 export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
-  | {stage:"prepare_ctas"; operation:string; plan:string; pin:InsertPin}
+  | {stage:"prepare_ctas"; operation:string; plan:string; pin:PreparePin}
   | {stage:"plan_ctas"; request:string}
   | { stage: "inspect"; request?: string; operation: string; namespace: string; table: string }
-  | { stage: "prepare"; operation: string; request: string; pin: PreparePin }
+  | { stage: "prepare"; copy?: CopyRead; operation: string; request: string; pin: PreparePin }
   | ({ stage: "send" } & DataIntent);
 
+export type SequenceRanges = Record<string, [string, string, number]>;
 export type Entry =
+  | { type: "reserve_sequences"; ids: Record<string, number> }
+  | {type:"prepare_clone"; session:string; operation:string; sql:string; seed:string; now:number}
+  | {type:"step_clone"; session:string; operation:string; actor:string|null; action:import("../account/clone").CloneAction; now:number}
   | {type:"step_ctas"; actor?:string; session:string; operation:string; step:CtasStep; now:number}
-  | {type:"admit_ctas"; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
+  | {type:"admit_ctas"; query_id?: string; session:string; operation:string; sql:string; seed:string; now:number; input:CtasInput | null}
   | { type: "insert_step"; session: string; operation: string; epoch: number; action: InsertAction; now: number }
-  | { type: "admit_upload"; operation: string; session: string; sql: string; object_id: string; pin: InsertPin | null; now: number }
-  | { type: "admit_insert"; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
+  | { type: "admit_upload"; query_id?: string; operation: string; session: string; sql: string; object_id: string; pin: InsertPin | null; now: number }
+  | { type: "admit_insert"; query_id?: string; operation: string; session: string; sql: string; pin: InsertPin | null; now: number }
   | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
   | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
   | { type: "data_proof"; session: string; actor: string; operation: string; proof: string; now: number }
@@ -147,6 +151,7 @@ export type Entry =
   | { type: "instance_start"; instance: string; size: string; now: number; replaces?: string }
   | { type: "instance_stop"; instance: string; now: number }
   | { type: "gate_instance_stop"; gate: string; size: string; now: number }
+  | { type: "gc_checkpoint"; generation: number; now: number; roots: string[]; finish: boolean; storage_bytes?:string }
   | { type: "storage_added"; bytes: number };
 
 /** 費用の上限（仕様書 §6.4）。`null` は上限なし。デプロイの設定（limitsFromEnv）から記録する。 */
@@ -253,6 +258,7 @@ export interface ColumnChangeResult {
 }
 
 export type ApplyReply =
+  | { kind: "sequences"; ranges: SequenceRanges }
   | {kind:"column_step"; actor?:string; warehouse:string; pending:PendingColumns; plan?:ColumnPlan|null}
   | {kind:"column_claim"}
   | {kind:"inspect_ctas"; target: {namespace:string; table:string; version:string} | null; request:string; warehouse:string}
@@ -267,6 +273,7 @@ export type ApplyReply =
   | { kind: "bootstrapped" }
   | {
       kind: "done";
+      show?: string;
       rows?: ResultSet;
       recovered?: boolean;
       operation?: string;
@@ -285,6 +292,7 @@ export type ApplyReply =
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
+  | import("../account/clone").CloneReply
   | { kind: "durable_create"; pending: PendingTable; warehouse: string; send: boolean }
   | { kind: "create_table"; pending: PendingTable }
   | { kind: "alter_columns"; pending: PendingColumns }
@@ -336,7 +344,15 @@ export interface WarehouseRequest {
   sql: string;
   bindings: unknown[];
   views: unknown[];
-  security: { user: string; role: string; roles: string[] };
+  security: {
+    user: string;
+    role: string;
+    roles: string[];
+    sequences?: Record<string, number>;
+    ranges?: SequenceRanges;
+    functions?: Record<string, { parameters: string[]; expression: string }>;
+    protected_function?: boolean;
+  };
   operation_id: string | null;
   child_id: number;
   result_authorization?: {
@@ -356,7 +372,7 @@ export interface WarehouseRequest {
   queue_timeout_ms?: number;
 }
 
-export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet };
+export type Bound = { kind: "request"; request: WarehouseRequest } | { kind: "done"; rows: ResultSet; show?: string };
 
 export type CoreRequest =
   | { op: "apply"; entry: Entry }
@@ -364,12 +380,16 @@ export type CoreRequest =
   | { op: "session"; session: string }
   | { op: "workbench_session"; session: string }
   | { op: "analyze"; session: string; sql: string }
-  | { op: "bind"; session: string; sql: string; operation: string; allowed?: Capability[] }
+  | { op: "bind"; started_ms?: number; session: string; sql: string; operation: string; allowed?: Capability[] }
+  | { op: "stage_plan"; session: string; sql: string }
+  | { op: "stage_match"; pattern: string; keys: string[] }
   | { op: "classify_operation"; sql: string }
   | { op: "classify"; sql: string }
   | { op: "query_targets"; session: string }
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; id: string }
+  | { op: "gc_locked" }
+  | { op: "gc_inventory"; now: number }
   | { op: "active_warehouses" }
   | { op: "warehouse_id"; name: string }
   | { op: "instance_renew"; now: number }
@@ -387,6 +407,8 @@ export interface GrantAudit {
 
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
+  : R extends { op: "gc_locked" } ? {locked:boolean}
+  : R extends { op: "gc_inventory" } ? import("../account/gc").Inventory
   : R extends { op: "version" }
     ? { version: number }
     : R extends { op: "workbench_session" } ? WorkbenchSession
@@ -396,9 +418,11 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         ? { route: Route; capabilities: Capability[] }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
+          : R extends { op: "stage_plan" } ? StagePlan
+          : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
           : R extends { op: "classify" }
-            ? { route: Route; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; empty_create?: boolean; ctas?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
@@ -422,4 +446,40 @@ export interface SyncPage {
   head: number;
   /** `after` の次から順に、最大 `limit` 件。 */
   entries: Entry[];
+}
+
+export interface StageCredentials {
+  before: string;
+  after: string;
+  values: {AWS_KEY_ID: string; AWS_SECRET_KEY: string; AWS_TOKEN?: string};
+}
+
+export interface CopyFile {
+  name: string;
+  location: string;
+  etag: string;
+  size: number;
+}
+export interface CopyBatch {
+  stamp: string;
+  files: CopyFile[];
+}
+export interface CopyRead {
+  columns: string[];
+  options: Record<string, string>;
+  on_error: string;
+  match_by: string;
+  sources: { file: CopyFile; url: string }[];
+}
+export interface StagePlan {
+  copy?: Omit<CopyRead, "sources"> & { stamp: string; files: string[] };
+  id: string;
+  version: number;
+  action: "Put" | "Get" | "Remove" | "List";
+  path: string;
+  local: string | null;
+  pattern: string | null;
+  overwrite: boolean;
+  url: string | null;
+  sealed: string | null;
 }

@@ -654,6 +654,37 @@ fn rows(reply: &Json) -> Vec<Vec<Json>> {
 }
 
 #[test]
+fn replaying_a_table_retention_change_preserves_later_inheritance() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "ALTER SCHEMA sales.raw SET DATA_RETENTION_TIME_IN_DAYS = 7",
+    );
+    let now = 1_800_000_000_000_i64;
+    let id = op_id(now as u128, 1);
+    let set = "ALTER TABLE sales.raw.orders SET DATA_RETENTION_TIME_IN_DAYS = 0";
+    let unset = "ALTER TABLE sales.raw.orders UNSET DATA_RETENTION_TIME_IN_DAYS";
+    let show = "SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN TABLE sales.raw.orders";
+    let first = sql_op(&mut p, "admin", set, id, true, now).unwrap();
+    p.account = replay(&p.log);
+    let explicit = rows(&p.sql("admin", show).unwrap());
+    assert_eq!(explicit[0][1], "0");
+    assert_eq!(explicit[0][3], "TABLE");
+
+    sql_op(&mut p, "admin", unset, op_id(now as u128, 2), true, now + 1).unwrap();
+    p.account = replay(&p.log);
+    let before = p.log.len();
+    assert_eq!(
+        sql_op(&mut p, "admin", set, id, true, now + 2).unwrap(),
+        first
+    );
+    assert_eq!(p.log.len(), before);
+    let inherited = rows(&p.sql("admin", show).unwrap());
+    assert_eq!(inherited[0][1], "7");
+    assert_eq!(inherited[0][3], "SCHEMA");
+}
+
+#[test]
 fn control_writes_are_operations_and_resends_return_the_first_result() {
     let mut p = setup();
     let now = 1_800_000_000_000_i64;
@@ -1358,6 +1389,7 @@ fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
     let operation = U128((1000 << 80) | (7 << 76) | (2 << 62) | 18);
     let sql = "INSERT INTO bounded (region) SELECT region FROM regions";
     let admit = |sql: &str, pin| Entry::AdmitInsert {
+        query_id: None,
         operation,
         session: "analyst".into(),
         sql: sql.into(),
@@ -1371,7 +1403,7 @@ fn insert_select_persists_opaque_inputs_and_rechecks_source_grants() {
             None
         ))
         .unwrap_err(),
-        "FEATURE_NOT_SUPPORTED"
+        "INSUFFICIENT_PRIVILEGES"
     );
     p.all(
         "admin",
@@ -1428,7 +1460,10 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     );
     let sql = "INSERT INTO orders (id) VALUES (1)";
     let operation = U128((1000 << 80) | (7 << 76) | (2 << 62) | 17);
-    let admit = |session: &str, sql: &str, pin| Entry::AdmitInsert {
+    let original = p.next();
+    let retry_query = p.next();
+    let admit = |session: &str, sql: &str, pin: Option<InsertPin>| Entry::AdmitInsert {
+        query_id: Some(if pin.is_some() { original } else { retry_query }),
         operation,
         session: session.into(),
         sql: sql.into(),
@@ -1442,7 +1477,7 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
             None
         ))
         .unwrap_err(),
-        "FEATURE_NOT_SUPPORTED"
+        "INSUFFICIENT_PRIVILEGES"
     );
     let target = p.apply(admit("analyst", sql, None)).unwrap();
     let pin = InsertPin {
@@ -1493,7 +1528,8 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
         action,
         now: 1002,
     };
-    let body = json!({"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":42,"schema-id":0,
+    let body = json!({"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":9007199254740995_i64,
+        "parent-snapshot-id":9007199254740993_i64,"schema-id":0,"timestamp-ms":1234,
         "summary":{format!("shirokuma.op.{:032x}.0",operation.0):"insert","added-files-size":"512"}}}]}).to_string();
     let prepared = InsertAction::Prepared {
         body: Some(body.clone()),
@@ -1502,6 +1538,15 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     assert_eq!(
         p.apply(step(1, prepared.clone())).unwrap_err(),
         "OPERATION_ID_CONFLICT"
+    );
+    // Do not dispatch a write whose parent changed or lost integer precision.
+    let wrong_parent = InsertAction::Prepared {
+        body: Some(body.replace("9007199254740993", "9007199254740992")),
+        rows: "1".into(),
+    };
+    assert_eq!(
+        p.apply(step(2, wrong_parent)).unwrap_err(),
+        "INTERNAL_ERROR"
     );
     p.apply(step(2, prepared)).unwrap();
     p.account = replay(&p.log);
@@ -1521,7 +1566,64 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
         ))
         .is_err()
     );
-    let proof=InsertAction::Proof{proof:json!({"kind":"committed","version":{"table_uuid":"table-uuid","schema_id":0,"snapshot_id":42}}).to_string()};
+    let committed = |snapshot_id: i64| {
+        json!({"kind":"committed","version":{
+        "table_uuid":"table-uuid","schema_id":0,"snapshot_id":snapshot_id}})
+        .to_string()
+    };
+    let snapshot_id = 9007199254740995;
+    assert!(
+        p.apply(step(
+            2,
+            InsertAction::Proof {
+                proof: committed(42)
+            }
+        ))
+        .is_err()
+    );
+    assert!(p.account.statement_snapshot(original).is_none());
+
+    // Neither an uncertain commit nor proof of its invalidation creates a mapping.
+    let fork = || Primary {
+        account: replay(&p.log),
+        log: p.log.clone(),
+        n: p.n,
+    };
+    let mut failed = fork();
+    failed
+        .apply(step(
+            2,
+            InsertAction::Proof {
+                proof: json!({"kind":"invalidated","main":1}).to_string(),
+            },
+        ))
+        .unwrap();
+    assert!(replay(&failed.log).statement_snapshot(original).is_none());
+    let mut lost = fork();
+    lost.apply(step(
+        2,
+        InsertAction::Proof {
+            proof: json!({"kind":"unknown"}).to_string(),
+        },
+    ))
+    .unwrap();
+    lost.account = replay(&lost.log);
+    assert!(lost.account.statement_snapshot(original).is_none());
+    let actor =
+        serde_json::from_value(lost.account.session_info("admin").unwrap()["user_id"].clone())
+            .unwrap();
+    lost.apply(Entry::DataProof {
+        session: "admin".into(),
+        actor,
+        operation,
+        proof: committed(snapshot_id),
+        now: 2000,
+    })
+    .unwrap();
+
+    let proof = InsertAction::Proof {
+        proof: committed(snapshot_id),
+    };
     assert_eq!(
         p.apply(step(2, proof.clone())).unwrap()["state"],
         "COMMITTED"
@@ -1531,9 +1633,35 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     assert_eq!(p.apply(step(2, proof)).unwrap()["result"], "1");
     assert_eq!(head, p.log.len());
 
+    let record = p.account.statement_snapshot(original).unwrap();
+    assert_eq!(record.operation, operation);
+    assert_eq!(record.namespace, pin.namespace);
+    assert_eq!(record.table, pin.table);
+    assert_eq!(record.table_uuid, pin.table_uuid);
+    assert_eq!(record.snapshot_id, snapshot_id);
+    assert_eq!(record.parent_snapshot_id, Some(9007199254740993));
+    assert_eq!((record.schema_id, record.timestamp_ms), (0, 1234));
+    assert_eq!(replay(&lost.log).statement_snapshot(original), Some(record));
+    assert!(p.account.statement_snapshot(retry_query).is_none());
+
+    // Legacy journals have no query ID. Do not infer one from the operation ID.
+    let mut legacy = p.log.clone();
+    for entry in &mut legacy {
+        if matches!(entry, Entry::AdmitInsert { .. }) {
+            let mut value = serde_json::to_value(&*entry).unwrap();
+            value.as_object_mut().unwrap().remove("query_id");
+            *entry = serde_json::from_value(value).unwrap();
+        }
+    }
+    let old = replay(&legacy);
+    assert!(old.statement_snapshot(original).is_none());
+    assert!(old.statement_snapshot(operation).is_none());
+
     // A successful zero-row preparation closes the operation without allocating a child.
     let empty = U128(operation.0 + 1);
+    let zero_query = p.next();
     let admit_empty = |pin| Entry::AdmitInsert {
+        query_id: Some(zero_query),
         session: "analyst".into(),
         operation: empty,
         sql: format!("{sql} LIMIT 0"),
@@ -1565,6 +1693,7 @@ fn insert_admission_and_lease_survive_restart_and_fence_preparation() {
     assert_eq!(settled["state"], "COMMITTED");
     assert_eq!(settled["children"], 0);
     assert_eq!(settled["result"], "0");
+    assert!(p.account.statement_snapshot(zero_query).is_none());
     assert_eq!(p.log.len(), head);
 }
 
@@ -2095,6 +2224,7 @@ fn ctas_source_select_must_be_authorized_by_the_primary_role() {
     bind(&p.account, "analyst", "SELECT region FROM orders").unwrap();
     let seed = p.next();
     let result = p.apply(Entry::AdmitCtas {
+        query_id: None,
         session: "analyst".into(),
         operation: U128((10 << 80) | (7 << 76) | (2 << 62) | 21),
         sql: "CREATE TABLE dest AS SELECT region FROM orders".into(),
@@ -2222,4 +2352,240 @@ fn workbench_rechecks_visible_objects_and_creation_scope() {
         revoked,
         replay(&p.log).workbench_session("analyst").unwrap()
     );
+}
+
+#[test]
+fn time_travel_authorizes_the_table_and_binds_the_statement_clock() {
+    let mut p = setup();
+    let read = |p: &Primary, sql: &str| {
+        p.account
+            .bind_at("analyst", sql, U128(1), None, Some(200_000_000))
+            .map(|b| b["request"].clone())
+            .map_err(|e| e.code.as_str().to_string())
+    };
+    let req = read(
+        &p,
+        "SELECT o.id FROM orders AT(OFFSET => -60*5) AS o JOIN orders n ON o.id=n.id",
+    )
+    .unwrap();
+    assert!(!req["sql"].as_str().unwrap().contains("OFFSET"));
+    assert_eq!(req["bindings"].as_array().unwrap().len(), 2);
+    let old = &req["bindings"][0];
+    assert_eq!(old["history"]["point"]["seconds"], -300);
+    assert_eq!(old["history"]["started_ms"], 200_000_000);
+    assert_eq!(old["history"]["earliest_ms"], 113_600_000);
+    assert_eq!(old["table"], req["bindings"][1]["table"]);
+    assert_ne!(old["name"], req["bindings"][1]["name"]);
+    assert!(req["bindings"][1].get("history").is_none());
+    for time in [
+        "'2026-01-02T03:04:05Z'",
+        "TIMESTAMP '2026-01-01 00:00:00'",
+        "TO_TIMESTAMP_TZ('2026-01-01 00:00:00 +0000')",
+        "'2026-01-01'::TIMESTAMP",
+    ] {
+        let req = read(
+            &p,
+            &format!("SELECT id FROM orders AT(TIMESTAMP => {time})"),
+        )
+        .unwrap();
+        assert_eq!(req["bindings"][0]["history"]["point"]["timezone"], "UTC");
+    }
+    let missing = "BEFORE(STATEMENT => '01234567-89ab-cdef-0123-456789abcdef')";
+    for selector in [missing, "AT(OFFSET => -86401)"] {
+        assert_eq!(
+            read(&p, &format!("SELECT * FROM orders {selector}")).unwrap_err(),
+            "TIME_TRAVEL_DATA_NOT_AVAILABLE"
+        );
+    }
+    for selector in [
+        "AT(OFFSET => 1)",
+        "AT(OFFSET => id)",
+        "AT(OFFSET => 0, OFFSET => 1)",
+        "AT(STATEMENT => 'bad')",
+        "AT(OFFSET => -9223372036854775807*2)",
+    ] {
+        assert_eq!(
+            read(&p, &format!("SELECT * FROM orders {selector}")).unwrap_err(),
+            "INVALID_PARAMETER_VALUE"
+        );
+    }
+    assert!(
+        read(
+            &p,
+            "WITH c AS (SELECT * FROM orders) SELECT * FROM c AT(OFFSET => 0)"
+        )
+        .is_err()
+    );
+    assert!(read(&p, "SELECT * FROM orders AT(OFFSET => -86400)").is_ok());
+    p.all(
+        "admin",
+        "ALTER SCHEMA sales.raw SET DATA_RETENTION_TIME_IN_DAYS = 0",
+    );
+    assert_eq!(
+        read(&p, "SELECT * FROM orders AT(OFFSET => 0)").unwrap_err(),
+        "TIME_TRAVEL_DATA_NOT_AVAILABLE"
+    );
+    p.all(
+        "admin",
+        "REVOKE SELECT ON TABLE sales.raw.orders FROM ROLE analyst",
+    );
+    assert_eq!(
+        read(&p, &format!("SELECT * FROM orders {missing}")).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+}
+
+#[test]
+fn sequence_ranges_survive_replay_and_refuse_stale_definitions_and_overflow() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh; USE SCHEMA sales.raw;
+      CREATE SEQUENCE ids START WITH -4 INCREMENT BY 2;
+      CREATE SEQUENCE last_id START=9223372036854775806",
+    );
+    let reserve = |a: &Account, sql: &str| {
+        let ids =
+            serde_json::from_value(bind(a, "admin", sql).unwrap()["security"]["sequences"].clone())
+                .unwrap();
+        Entry::ReserveSequences { ids }
+    };
+    let block = |r: Json| {
+        r["ranges"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone()
+    };
+    let regular = reserve(&p.account, "SELECT ids.nextval");
+    let last = reserve(&p.account, "SELECT last_id.nextval");
+    let both = reserve(&p.account, "SELECT ids.nextval, last_id.nextval");
+    assert_eq!(
+        block(p.apply(regular.clone()).unwrap()),
+        json!(["-4", "2", 65536])
+    );
+    assert_eq!(
+        block(p.apply(last.clone()).unwrap()),
+        json!(["9223372036854775806", "1", 2])
+    );
+    let log: Vec<Entry> = serde_json::from_slice(&serde_json::to_vec(&p.log).unwrap()).unwrap();
+    p.account = replay(&log);
+    assert!(p.apply(last).is_err());
+    assert!(p.apply(both).is_err());
+    assert_eq!(
+        block(p.apply(regular.clone()).unwrap()),
+        json!(["131068", "2", 65536])
+    );
+    p.all("admin", "ALTER SEQUENCE ids SET INCREMENT=5");
+    assert!(p.apply(regular).is_err());
+    let fresh = reserve(&p.account, "SELECT ids.nextval");
+    assert_eq!(
+        block(p.apply(fresh).unwrap()),
+        json!(["262140", "5", 65536])
+    );
+}
+
+#[test]
+fn definer_sequence_usage_still_requires_caller_write_scope() {
+    use shirokuma_contracts::capability::Capabilities;
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh; USE SCHEMA sales.raw;
+        CREATE SEQUENCE ids;
+        CREATE SECURE FUNCTION allocate_id() RETURNS BIGINT AS 'ids.nextval';
+        GRANT USAGE ON FUNCTION allocate_id() TO ROLE analyst;
+        CREATE VIEW issued AS SELECT allocate_id() AS n;
+        GRANT SELECT ON VIEW issued TO ROLE analyst",
+    );
+    assert!(bind(&p.account, "analyst", "SELECT ids.nextval").is_err());
+    for sql in ["SELECT allocate_id()", "SELECT n FROM issued"] {
+        assert!(
+            p.account
+                .bind("analyst", sql, U128(42), Some(Capabilities::READ))
+                .is_err()
+        );
+        let request = bind(&p.account, "analyst", sql).unwrap();
+        assert_eq!(
+            request["security"]["sequences"].as_object().unwrap().len(),
+            1
+        );
+        assert_eq!(request, bind(&replay(&p.log), "analyst", sql).unwrap());
+    }
+    p.all(
+        "admin",
+        "REVOKE USAGE ON FUNCTION allocate_id() FROM ROLE analyst",
+    );
+    assert!(bind(&p.account, "analyst", "SELECT allocate_id()").is_err());
+    assert!(bind(&p.account, "analyst", "SELECT n FROM issued").is_ok());
+}
+
+#[test]
+fn metering_keeps_the_last_interval_across_drop_replacement_and_replay() {
+    for replace in [false, true] {
+        let mut p = setup();
+        p.all("admin", "USE WAREHOUSE wh2");
+        let id = wid(&p.account, "WH");
+        let instance = format!("{id}@XSMALL@{id}");
+        p.apply(Entry::InstanceStart {
+            instance: instance.clone(),
+            size: "XSMALL".into(),
+            now: 5,
+            replaces: None,
+        })
+        .unwrap();
+        p.all("admin", "ALTER WAREHOUSE wh RENAME TO retired");
+        p.all(
+            "admin",
+            if replace {
+                "CREATE OR REPLACE WAREHOUSE retired"
+            } else {
+                "DROP WAREHOUSE retired"
+            },
+        );
+        let rows = |a: &Account, table: &str| {
+            let q = format!("SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.{table}");
+            let b = a.bind_at("admin", &q, U128(7), None, Some(500)).unwrap();
+            b["request"]["views"][0]["metadata"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let history = "WAREHOUSE_METERING_HISTORY";
+        let open = rows(&replay(&p.log), history);
+        assert!(
+            open.iter()
+                .any(|r| r[0] == id && r[1] == "RETIRED" && r[4].is_null())
+        );
+        p.apply(if replace {
+            Entry::GateInstanceStop {
+                gate: id.clone(),
+                size: "XSMALL".into(),
+                now: 500,
+            }
+        } else {
+            Entry::InstanceStop { instance, now: 500 }
+        })
+        .unwrap();
+        for account in [&p.account, &replay(&p.log)] {
+            let closed = rows(account, history);
+            assert_eq!(closed.len(), 1);
+            assert_eq!(
+                closed[0],
+                json!([id, "RETIRED", "XSMALL", 5000, 500000, 495])
+            );
+            let events = rows(account, "WAREHOUSE_EVENTS_HISTORY");
+            for event in ["DROP", "STOP"] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|r| r[1] == id && r[2] == "RETIRED" && r[3] == event)
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 }

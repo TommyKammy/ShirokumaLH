@@ -117,6 +117,10 @@ fn orders_table(visible: bool) -> ResolvedTable {
 
 fn analyst() -> SecurityContext {
     SecurityContext {
+        ranges: Default::default(),
+        sequences: Default::default(),
+        functions: Default::default(),
+        protected_function: false,
         formats: Default::default(),
         user: "ANALYST_U".into(),
         role: "ANALYST".into(),
@@ -126,6 +130,10 @@ fn analyst() -> SecurityContext {
 
 fn owner() -> SecurityContext {
     SecurityContext {
+        ranges: Default::default(),
+        sequences: Default::default(),
+        functions: Default::default(),
+        protected_function: false,
         formats: Default::default(),
         user: "OWNER".into(),
         role: "OWNER_ROLE".into(),

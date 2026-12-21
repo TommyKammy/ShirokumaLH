@@ -110,6 +110,8 @@ export function uuid7(now = Date.now()): string {
 /** エッジ（TS）で作るエラー。SQLSTATEとHTTPステータスは crates/core と crates/contracts の対応と同じにする。 */
 const EDGE_ERRORS = {
   INSUFFICIENT_PRIVILEGES: { sqlstate: "42501", status: 403 },
+  STALE_TABLE_SELECTION: { sqlstate: "40001", status: 412 },
+  CATALOG_VERSION_CHANGED: { sqlstate: "40001", status: 409 },
   AUTHORIZATION_UNAVAILABLE: { sqlstate: "08006", status: 503 },
   NO_CURRENT_WAREHOUSE: { sqlstate: "57P03", status: 400 },
   OPERATION_OUTCOME_UNKNOWN: { sqlstate: "40003", status: 500 },

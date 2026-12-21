@@ -139,12 +139,12 @@ fn quote(ident: &str) -> String {
 }
 
 /// ポリシー本体を1つの式として読み、正規の形に書き戻す（埋め込んだSQLの構造を壊させない）。
-fn canonical_expr(body: &str) -> Result<String> {
+fn canonical_expr(body: &str, security: &SecurityContext) -> Result<String> {
     let dialect = SnowflakeDialect {};
     let mut parser = Parser::new(&dialect)
         .try_with_sql(body)
         .map_err(|e| EngineError::syntax(format!("invalid policy body: {e}")))?;
-    let expr = parser
+    let mut expr = parser
         .parse_expr()
         .map_err(|e| EngineError::syntax(format!("invalid policy body: {e}")))?;
     if parser.peek_token().token != Token::EOF {
@@ -152,6 +152,7 @@ fn canonical_expr(body: &str) -> Result<String> {
             "a policy body must be a single expression",
         ));
     }
+    crate::routine::expand(&mut expr, security)?;
     Ok(expr.to_string())
 }
 
@@ -229,7 +230,7 @@ fn guard_inner(
         // 行アクセスの条件は生の値で評価する（マスクより先）。
         let mut from = RAW.to_string();
         if let Some(ra) = &policies.row_access {
-            let body = canonical_expr(&ra.body)?;
+            let body = canonical_expr(&ra.body, &security)?;
             let args = args_select(&ra.args, &columns)?;
             from = format!(
                 "(SELECT {column_list} FROM (SELECT *, {args} FROM {from}) AS __ra_in WHERE ({body})) AS __ra"
@@ -277,7 +278,7 @@ fn guard_inner(
                     format!("masked column {} does not exist", m.column),
                 ));
             }
-            let body = canonical_expr(&m.body)?;
+            let body = canonical_expr(&m.body, &security)?;
             let args = args_select(&m.args, &columns)?;
             let keep = carried
                 .iter()
@@ -358,7 +359,7 @@ fn view_inner(
         .await?;
         let mut plan = dctx
             .state()
-            .create_logical_plan(&crate::engine::rewrite_sql(&v.sql)?)
+            .create_logical_plan(&crate::engine::parse_bound(&v.sql, &security)?.to_string())
             .await?;
         if v.secure {
             // 利用者の条件をビューの内側へ押し下げさせない（ビュー自身の条件の推測を防ぐ）。

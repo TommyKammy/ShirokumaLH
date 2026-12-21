@@ -6,7 +6,7 @@ export function split(text: string, interactive = false) {
   // 先頭が数字のときは数値として区切る。識別子の続きにある $ は引用の始まりではない。
   const token = /(?:[0-9]|\.(?=[0-9]))(?:[0-9.]|[eE][+-]?)*|[\p{Alphabetic}\p{N}_][\p{Alphabetic}\p{N}_$]*/uy;
   let start = 0;
-  let content = false;
+  let firstToken = "";
   let delimiter = "";
   let i = 0;
   while (i < text.length) {
@@ -17,10 +17,12 @@ export function split(text: string, interactive = false) {
         if ((delimiter === "'" || delimiter === '"') && text[i] === delimiter) i++;
         else delimiter = "";
       } else i += delimiter === "'" && char === "\\" ? 2 : 1;
+    } else if ((firstToken === "PUT" || firstToken === "GET") && text.slice(i, i + 7).toLowerCase() === "file://") {
+      while (i < text.length && !/[\s;]/.test(text[i]!)) i++;
     } else if (char === ";") {
-      if (content) statements.push(text.slice(start, i).trim());
+      if (firstToken) statements.push(text.slice(start, i).trim());
       start = ++i;
-      content = false;
+      firstToken = "";
     } else if (text.startsWith("--", i) || text.startsWith("//", i)) {
       const end = text.indexOf("\n", i + 2);
       i = end === -1 ? text.length : end + 1;
@@ -30,16 +32,18 @@ export function split(text: string, interactive = false) {
     } else if (/\s/.test(char)) {
       i++;
     } else {
-      content = true;
       if (char === "'" || char === '"') delimiter = char;
       if (text.startsWith("$$", i)) delimiter = "$$";
       token.lastIndex = i;
-      i = !delimiter && token.test(text) ? token.lastIndex : i + (delimiter.length || 1);
+      const end = !delimiter && token.test(text) ? token.lastIndex : i + (delimiter.length || 1);
+      // Like the server lexer, ignore leading comments when identifying PUT/GET.
+      firstToken ||= text.slice(i, end).toUpperCase();
+      i = end;
     }
   }
   if (!interactive) {
     if (delimiter) throw new CliError("閉じていない引用符またはコメントがあります。");
-    if (content) statements.push(text.slice(start).trim());
+    if (firstToken) statements.push(text.slice(start).trim());
   }
-  return { statements, rest: interactive && (content || delimiter) ? text.slice(start) : "" };
+  return { statements, rest: interactive && (firstToken || delimiter) ? text.slice(start) : "" };
 }

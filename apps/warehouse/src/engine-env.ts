@@ -59,6 +59,8 @@ export function resourceEnv(type: InstanceType, statements = 1): Record<string, 
 export function engineEnv(type: InstanceType, catalog: Catalog | null, statements = 1): Record<string, string> {
   const env: Record<string, string> = {
     SHIROKUMA_LISTEN: `0.0.0.0:${ENGINE_PORT}`,
+    // scratch には /tmp がない。COPY の一時ファイルもエンジンが作成する退避先に置く。
+    TMPDIR: SPILL_DIR,
     ...resourceEnv(type, statements),
   };
   if (catalog !== null) {

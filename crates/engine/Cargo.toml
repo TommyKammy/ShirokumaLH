@@ -20,6 +20,7 @@ shirokuma-core = { path = "../core" }
 shirokuma-contracts = { path = "../contracts" }
 datafusion = "=54.2.0"
 iceberg = "=0.11.0"
+opendal = { version = "=0.58.2", default-features = false, features = ["services-s3", "layers-retry"] }
 iceberg-catalog-rest = "=0.11.0"
 iceberg-datafusion = "=0.11.0"
 iceberg-storage-opendal = { version = "=0.11.0", default-features = false, features = ["opendal-s3"] }
@@ -27,12 +28,15 @@ async-trait = "0.1"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # Iceberg の Storage・StorageFactory を実装するのに要る（uniform_parts.rs）。iceberg 0.11 と同じ版。
 typetag = "=0.2.23"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 uuid = { version = "1", features = ["v5", "v7"] }
 bytes = "1"
+csv = "1"
+flate2 = "1"
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

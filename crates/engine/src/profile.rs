@@ -22,6 +22,10 @@ struct Node<'a> {
     rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ns: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spill_bytes: Option<usize>,
     owners: &'a [String],
 }
 
@@ -134,7 +138,14 @@ impl Capture<'_> {
                 let (rows, bytes) = measurements(plan, scan);
                 (operator(plan.name()), rows, bytes)
             };
+            let metrics = if barrier.is_none() {
+                plan.metrics()
+            } else {
+                None
+            };
             let node = serde_json::to_string(&Node {
+                elapsed_ns: metrics.as_ref().and_then(|m| m.elapsed_compute()),
+                spill_bytes: metrics.as_ref().and_then(|m| m.spilled_bytes()),
                 op,
                 depth,
                 rows,

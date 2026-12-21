@@ -157,6 +157,8 @@ fn default_true() -> bool {
 /// 文が参照するテーブルの束縛。`snapshot_id`・`schema_id` を省くと、文の開始時の現在の版で固定する。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Binding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<shirokuma_contracts::scope::HistoricalRead>,
     /// Exact version admitted for a durable read, including an explicitly empty snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<PinnedVersion>,
@@ -186,6 +188,7 @@ impl Binding {
         table: impl Into<String>,
     ) -> Binding {
         Binding {
+            history: None,
             frozen: None,
             timestamp_zones: vec![],
             string_limits: vec![],
@@ -213,6 +216,8 @@ pub struct BindingPolicies {
 /// ビューの束縛。`bindings`・`views` はビューの所有者向けに解決したもの（definer）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<crate::metadata::SavedInput>,
     /// システムビューの認可済みの行。SQLへの値の埋め込みを避ける。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<shirokuma_contracts::result::ResultSet>,
@@ -265,11 +270,17 @@ pub struct StatementResult {
     pub committed_snapshot: Option<i64>,
 }
 
+#[path = "copy.rs"]
+mod copy;
 #[path = "ctas.rs"]
 mod ctas;
+#[path = "merge.rs"]
+mod merge;
+pub use copy::CopyRead;
 pub use ctas::CtasPlan;
 
 pub struct Engine {
+    pub(crate) gc_fence: Arc<tokio::sync::RwLock<()>>,
     pub(crate) recovery: shirokuma_core::operation::CatalogRecovery,
     catalog: Arc<RestCatalog>,
     rest: RawRest,
@@ -320,6 +331,7 @@ impl Engine {
         )
         .await?;
         Ok(Engine {
+            gc_fence: Arc::default(),
             recovery: shirokuma_core::operation::CatalogRecovery::for_catalog(
                 cfg.catalog_type.as_deref(),
                 cfg.catalog_version.as_deref(),
@@ -441,7 +453,19 @@ impl Engine {
 
     /// 束縛を固定する（文の開始時に1回だけ読む）。
     pub async fn pin(&self, binding: &Binding) -> Result<PinnedTable> {
-        let table = self.load(&binding.namespace, &binding.table).await?;
+        let lease = self.gc_fence.clone().read_owned().await;
+        let mut pinned = Self::pin_loaded(
+            self.load(&binding.namespace, &binding.table).await?,
+            binding,
+        )?;
+        pinned.lease = Some(Arc::new(lease));
+        Ok(pinned)
+    }
+
+    pub(crate) fn pin_loaded(table: Table, binding: &Binding) -> Result<PinnedTable> {
+        if let Some(read) = &binding.history {
+            return crate::time_travel::pin(table, read);
+        }
         if let Some(version) = &binding.frozen {
             return PinnedTable::reopen(table, version);
         }
@@ -504,7 +528,8 @@ impl Engine {
         // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
         let _ticket = crate::runtime::admit().await;
         crate::cancel::admitted();
-        let stmt = parse_one(sql)?;
+        let _read_lease = self.gc_fence.read().await;
+        let stmt = parse_bound(sql, &scope.security)?;
         let target_name = write_target(&stmt)?;
         if lease.is_some()
             && scope
@@ -517,9 +542,12 @@ impl Engine {
         let mut tables = Vec::with_capacity(scope.bindings.len());
         let mut target = None;
         // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
-        let report = VersionReport::default();
+        let report = VersionReport {
+            tables: crate::time_travel::capture(self, scope).await?,
+            ..Default::default()
+        };
         for b in &scope.bindings {
-            let t = self.pin(b).await?;
+            let t = report.pin(self, b).await?;
             if let Some((version, prefixes)) = lease
                 && target_name.as_deref() == Some(&b.name)
             {
@@ -564,12 +592,16 @@ impl Engine {
                 {
                     return Err(EngineError::unsupported("Invalid system view binding"));
                 }
-                tables.push(crate::metadata::resolve(v.name.clone(), rows)?);
+                tables.push(match &v.saved {
+                    Some(data) => crate::metadata::resolve_saved(v.name.clone(), rows, data)?,
+                    None => crate::metadata::resolve(v.name.clone(), rows)?,
+                });
             } else {
                 views.push(self.resolve_view(v, v.name.clone(), &report).await?);
             }
         }
         let report = report
+            .reads
             .into_inner()
             .map_err(|_| EngineError::internal("invalid version report"))?;
         let resolved = Resolved {
@@ -669,29 +701,34 @@ impl Engine {
     fn resolve_table<'a>(
         &'a self,
         b: &'a Binding,
-        provider: Arc<dyn datafusion::catalog::TableProvider>,
+        provider: Arc<PinnedTable>,
         report: &'a VersionReport,
     ) -> futures::future::BoxFuture<'a, Result<ResolvedTable>> {
         Box::pin(async move {
             let policies = match &b.policies {
                 None => ResolvedPolicies::none(),
                 Some(p) => {
-                    let mut mapping = Vec::with_capacity(p.mapping.len());
+                    let mut policies = ResolvedPolicies {
+                        row_access: p.row_access.clone(),
+                        masks: p.masks.clone(),
+                        mapping: Vec::with_capacity(p.mapping.len()),
+                    };
+                    if b.history.is_some() {
+                        crate::time_travel::bind_policies(&provider, b, &mut policies)?;
+                    }
                     for m in &p.mapping {
-                        let t = self.pin(m).await?;
+                        let t = report.pin(self, m).await?;
                         record_mapping(report, m, t.version())?;
                         push_version(
                             report,
                             format!("{} policy mapping {}", b.name, m.name),
                             t.version(),
                         );
-                        mapping.push(self.resolve_table(m, Arc::new(t), report).await?);
+                        policies
+                            .mapping
+                            .push(self.resolve_table(m, Arc::new(t), report).await?);
                     }
-                    ResolvedPolicies {
-                        row_access: p.row_access.clone(),
-                        masks: p.masks.clone(),
-                        mapping,
-                    }
+                    policies
                 }
             };
             let provider = crate::formats::timestamp_view(provider, &b.timestamp_zones)?;
@@ -716,7 +753,7 @@ impl Engine {
             }
             let mut tables = Vec::with_capacity(v.bindings.len());
             for b in &v.bindings {
-                let t = self.pin(b).await?;
+                let t = report.pin(self, b).await?;
                 push_version(report, format!("{path} > {}", b.name), t.version());
                 tables.push(self.resolve_table(b, Arc::new(t), report).await?);
             }
@@ -732,7 +769,7 @@ impl Engine {
                 Some(spec) => {
                     let mut mapping = Vec::with_capacity(v.row_access_mapping.len());
                     for m in &v.row_access_mapping {
-                        let t = self.pin(m).await?;
+                        let t = report.pin(self, m).await?;
                         record_mapping(report, m, t.version())?;
                         push_version(
                             report,
@@ -1814,10 +1851,24 @@ struct ReadVersions {
     mappings: Vec<MappingPin>,
 }
 
-type VersionReport = std::sync::Mutex<ReadVersions>;
+#[derive(Default)]
+struct VersionReport {
+    reads: std::sync::Mutex<ReadVersions>,
+    tables: Option<crate::time_travel::Tables>,
+}
+
+impl VersionReport {
+    async fn pin(&self, engine: &Engine, binding: &Binding) -> Result<PinnedTable> {
+        match &self.tables {
+            Some(tables) => tables.pin(binding),
+            None => engine.pin(binding).await,
+        }
+    }
+}
 
 fn record_mapping(report: &VersionReport, binding: &Binding, version: PinnedVersion) -> Result<()> {
     report
+        .reads
         .lock()
         .map_err(|_| EngineError::internal("invalid version report"))?
         .mappings
@@ -1830,7 +1881,7 @@ fn record_mapping(report: &VersionReport, binding: &Binding, version: PinnedVers
 }
 
 fn push_version(report: &VersionReport, name: String, version: PinnedVersion) {
-    if let Ok(mut r) = report.lock() {
+    if let Ok(mut r) = report.reads.lock() {
         r.versions.push((name, version));
     }
 }
@@ -1874,36 +1925,48 @@ pub struct PreparedWrite {
     /// 結果の列の名前と、変更した行数（`None` なら状態の文字列を返す）。
     pub label: String,
     pub rows: Option<i64>,
+    /// MERGE reports inserts, updates and deletes separately.
+    pub merge_counts: Option<[i64; 3]>,
     pub pinned: Vec<(String, PinnedVersion)>,
 }
 
 impl PreparedWrite {
     /// 文の結果（変更した行数）。
     pub fn result(&self, committed: Option<i64>) -> StatementResult {
-        let (schema, column): (SchemaRef, ArrayRef) = match self.rows {
-            Some(n) => (
-                Arc::new(ArrowSchema::new(vec![Field::new(
-                    self.label.clone(),
-                    DataType::Int64,
-                    false,
-                )])),
-                Arc::new(Int64Array::from(vec![n])),
-            ),
-            None => (
-                Arc::new(ArrowSchema::new(vec![Field::new(
-                    "status",
-                    DataType::Utf8,
-                    false,
-                )])),
-                Arc::new(StringArray::from(vec![
-                    shirokuma_core::operation::STATEMENT_SUCCEEDED,
-                ])),
-            ),
+        let batch = if let Some(counts) = self.merge_counts {
+            let fields = ["inserted", "updated", "deleted"].map(|action| {
+                Field::new(format!("number of rows {action}"), DataType::Int64, false)
+            });
+            let schema = Arc::new(ArrowSchema::new(fields.to_vec()));
+            let cols = counts.map(|n| Arc::new(Int64Array::from(vec![n])) as ArrayRef);
+            RecordBatch::try_new(schema.clone(), cols.to_vec())
+                .unwrap_or_else(|_| RecordBatch::new_empty(schema))
+        } else {
+            let (schema, column): (SchemaRef, ArrayRef) = match self.rows {
+                Some(n) => (
+                    Arc::new(ArrowSchema::new(vec![Field::new(
+                        self.label.clone(),
+                        DataType::Int64,
+                        false,
+                    )])),
+                    Arc::new(Int64Array::from(vec![n])),
+                ),
+                None => (
+                    Arc::new(ArrowSchema::new(vec![Field::new(
+                        "status",
+                        DataType::Utf8,
+                        false,
+                    )])),
+                    Arc::new(StringArray::from(vec![
+                        shirokuma_core::operation::STATEMENT_SUCCEEDED,
+                    ])),
+                ),
+            };
+            RecordBatch::try_new(Arc::clone(&schema), vec![column])
+                .unwrap_or_else(|_| RecordBatch::new_empty(Arc::clone(&schema)))
         };
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])
-            .unwrap_or_else(|_| RecordBatch::new_empty(Arc::clone(&schema)));
         StatementResult {
-            schema,
+            schema: batch.schema(),
             batches: vec![batch],
             pinned: self.pinned.clone(),
             mapping_pins: Vec::new(),
@@ -2041,6 +2104,14 @@ pub(crate) fn rewrite_sql(sql: &str) -> Result<String> {
         DFStatement::Statement(s) => s.to_string(),
         other => other.to_string(),
     })
+}
+
+pub(crate) fn parse_bound(sql: &str, security: &SecurityContext) -> Result<DFStatement> {
+    let mut stmt = parse_one(sql)?;
+    if let DFStatement::Statement(s) = &mut stmt {
+        crate::routine::expand(s.as_mut(), security)?;
+    }
+    Ok(stmt)
 }
 
 fn parse_one(sql: &str) -> Result<DFStatement> {
@@ -2308,6 +2379,7 @@ fn write_target(stmt: &DFStatement) -> Result<Option<String>> {
     };
     match s.as_ref() {
         Statement::Insert(i) => Ok(Some(insert_target_name(i)?)),
+        Statement::Merge(m) => Ok(Some(object_name_value(merge::target_name(m)?)?)),
         Statement::Delete(d) => Ok(Some(object_name_value(&delete_table(d)?.0)?)),
         Statement::Update(u) => Ok(Some(object_name_value(&update_table(u)?.0)?)),
         Statement::Truncate(t) => match t.table_names.as_slice() {
@@ -2392,6 +2464,12 @@ async fn run_statement(
                 )
                 .await
                 .map(Prepared::Write)
+            }
+            Statement::Merge(m) => {
+                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                merge::prepare(resolved, need_target()?, m, evidence, versions)
+                    .await
+                    .map(Prepared::Write)
             }
             Statement::Delete(d) => {
                 let target = need_target()?;
@@ -2495,6 +2573,7 @@ fn write_result(
         schema_id: metadata.current_schema().schema_id(),
         label: label.to_string(),
         rows,
+        merge_counts: None,
         pinned,
     }
 }
@@ -2577,6 +2656,34 @@ async fn prepare_truncate(
     Ok(write_result(
         target, evidence, built, "status", None, pinned,
     ))
+}
+
+fn physical_projection(target: &WriteTarget) -> Result<Vec<usize>> {
+    let table = target.pinned.table();
+    // A column added after the internal field has different logical and physical
+    // positions. Translate by Iceberg field ID, never by the user's column name.
+    let positions: std::collections::HashMap<_, _> = table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(pos, f)| (f.id, pos))
+        .collect();
+    target
+        .pinned
+        .iceberg_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|field| {
+            positions
+                .get(&field.id)
+                .copied()
+                .ok_or_else(|| EngineError::internal("Missing physical DML column"))
+        })
+        .collect()
 }
 
 /// `DELETE`・`UPDATE` のCopy-on-Write（[`crate::dml`]）。`assignments` が空なら `DELETE`。
@@ -2729,30 +2836,7 @@ async fn prepare_rewrite(
         return Ok(write_result(target, evidence, None, label, Some(0), pinned));
     }
 
-    // A column added after the internal field has different logical and physical
-    // positions. Translate by Iceberg field ID, never by the user's column name.
-    let positions: std::collections::HashMap<_, _> = table
-        .metadata()
-        .current_schema()
-        .as_struct()
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(pos, f)| (f.id, pos))
-        .collect();
-    let projection = target
-        .pinned
-        .iceberg_schema()
-        .as_struct()
-        .fields()
-        .iter()
-        .map(|field| {
-            positions
-                .get(&field.id)
-                .copied()
-                .ok_or_else(|| EngineError::internal("Missing physical DML column"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let projection = physical_projection(target)?;
     let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
     let mut change = SnapshotChange::default();
     let mut updated: Vec<RecordBatch> = Vec::new();

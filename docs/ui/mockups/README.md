@@ -58,7 +58,8 @@
 | クエリ履歴 | 中断 | `SYSTEM$CANCEL_QUERY` | 本人、またはウェアハウスの `OPERATE` | 1A | 起こさない |
 | クエリ履歴 | 結果を開く・プロファイル | `RESULT_SCAN`／`GET_QUERY_OPERATOR_STATS` | 本人（読むたびに再認可） | 1B | 起こす |
 | テーブル詳細 | 列・ポリシー・権限 | `DESCRIBE TABLE`／`SHOW GRANTS ON TABLE` | いずれかの権限 | 0 | 起こさない |
-| テーブル詳細 | Time Travel（明示的な実行） | Time Travelの変更一覧を返す文（仕様書に追加が必要） | `SELECT` | 1B | 未定 |
+| テーブル詳細 | Time Travel（明示的な実行） | `INFORMATION_SCHEMA.TABLE_SNAPSHOTS`／`AT(STATEMENT => …)` | `SELECT` | 1B | 起こす |
+| データ一覧 | 削除済み・UNDROP | `SHOW TABLES HISTORY IN ACCOUNT`／`UNDROP TABLE` | 復元は所有者だけ | 1B | 起こさない |
 | テーブル詳細 | CLONE・DROP・DDLの表示 | `CREATE TABLE ... CLONE`／`DROP TABLE`／`GET_DDL` | 仕様書 §9.6 | 1A〜1B | `GET_DDL` は起こす |
 | ウェアハウス | 一覧と状態 | `SHOW WAREHOUSES` | いずれかの権限 | 0 | 起こさない |
 | ウェアハウス | 作成 | `CREATE WAREHOUSE` | `CREATE WAREHOUSE` | 0 | 起こさない（`INITIALLY_SUSPENDED` でなければ作成後に起動する） |
@@ -110,7 +111,7 @@
 - 権限のエラー、書き込み後の検査、停止中のウェアハウス、セッション切れ、書き込みの結果不明の表示（[errors.html](errors.html)）
 - クエリ履歴と監査ログの照会前の状態（[query-history-empty.html](query-history-empty.html)、[audit-log-empty.html](audit-log-empty.html)）
 
-Time Travel の変更一覧は1Bで仕様書に追加する。
+Time Travel の変更一覧は[互換仕様 §7.1](../../spec/snowflake-compat.md#71-time-travel)に記載。タブを開いた時点では実行せず、「変更を照会」で取得する。
 
 ## 更新の規則
 

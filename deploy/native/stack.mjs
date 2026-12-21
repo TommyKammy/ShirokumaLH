@@ -53,7 +53,7 @@ function init() {
     )
       throw Error("invalid " + key);
   }
-  for (const key of ["OIDC_CLIENT_SECRET", "MAX_RUNNING_INSTANCES", "DAILY_RUN_SECONDS", "STORAGE_LIMIT_BYTES"]) {
+  for (const key of ["OIDC_CLIENT_SECRET", "MAX_RUNNING_INSTANCES", "DAILY_RUN_SECONDS", "STORAGE_LIMIT_BYTES", "LH_GC_ENABLED"]) {
     if (process.env[key]) config[key] = process.env[key];
   }
   mkdirSync(home);
@@ -103,6 +103,7 @@ function compose(...params) {
       DAILY_RUN_SECONDS: "",
       STORAGE_LIMIT_BYTES: "",
       ...c,
+      LH_GC_COMMAND: c.LH_GC_ENABLED === "1" ? "/usr/local/bin/shirokuma-server" : "",
       LH_IMAGE: image,
       LH_HOME: home,
     },

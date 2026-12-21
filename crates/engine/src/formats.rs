@@ -144,6 +144,52 @@ fn parse_timestamp_model(text: &str, model: &str) -> Result<Parsed> {
     Ok(parsed)
 }
 
+pub(crate) fn parse_timestamp(text: &str, model: &str, timezone: &str, ntz: bool) -> Result<i64> {
+    let micros = |dt: DateTime<chrono::FixedOffset>| {
+        if ntz {
+            dt.naive_local().and_utc().timestamp_micros()
+        } else {
+            dt.timestamp_micros()
+        }
+    };
+    let naive = if model.eq_ignore_ascii_case("AUTO") {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
+            return Ok(micros(dt));
+        }
+        if let Ok(dt) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z") {
+            return Ok(micros(dt));
+        }
+        ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+            .iter()
+            .find_map(|fmt| NaiveDateTime::parse_from_str(text, fmt).ok())
+            .or_else(|| {
+                NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    .ok()?
+                    .and_hms_opt(0, 0, 0)
+            })
+    } else {
+        let parsed = parse_timestamp_model(text, model)?;
+        if let Ok(dt) = parsed.to_datetime() {
+            return Ok(micros(dt));
+        }
+        parsed
+            .to_naive_datetime_with_offset(0)
+            .ok()
+            .or_else(|| parsed.to_naive_date().ok()?.and_hms_opt(0, 0, 0))
+    }
+    .ok_or_else(|| invalid("Timestamp does not match input format"))?;
+    if ntz {
+        return Ok(naive.and_utc().timestamp_micros());
+    }
+    timezone
+        .parse::<Tz>()
+        .map_err(|_| invalid("Invalid session TIMEZONE"))?
+        .from_local_datetime(&naive)
+        .single()
+        .map(|d| d.timestamp_micros())
+        .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Conversion {
     name: &'static str,
@@ -163,47 +209,7 @@ impl Conversion {
     }
     fn timestamp(&self, text: &str, model: &str) -> Result<i64> {
         let ntz = matches!(self.name, "to_timestamp" | "to_timestamp_ntz");
-        let micros = |dt: DateTime<chrono::FixedOffset>| {
-            if ntz {
-                dt.naive_local().and_utc().timestamp_micros()
-            } else {
-                dt.timestamp_micros()
-            }
-        };
-        let naive = if model.eq_ignore_ascii_case("AUTO") {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
-                return Ok(micros(dt));
-            }
-            if let Ok(dt) = DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z") {
-                return Ok(micros(dt));
-            }
-            ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
-                .iter()
-                .find_map(|fmt| NaiveDateTime::parse_from_str(text, fmt).ok())
-                .or_else(|| {
-                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                        .ok()?
-                        .and_hms_opt(0, 0, 0)
-                })
-        } else {
-            let parsed = parse_timestamp_model(text, model)?;
-            if let Ok(dt) = parsed.to_datetime() {
-                return Ok(micros(dt));
-            }
-            parsed
-                .to_naive_datetime_with_offset(0)
-                .ok()
-                .or_else(|| parsed.to_naive_date().ok()?.and_hms_opt(0, 0, 0))
-        }
-        .ok_or_else(|| invalid("Timestamp does not match input format"))?;
-        if ntz {
-            return Ok(naive.and_utc().timestamp_micros());
-        }
-        self.zone()?
-            .from_local_datetime(&naive)
-            .single()
-            .map(|d| d.timestamp_micros())
-            .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))
+        parse_timestamp(text, model, self.setting("TIMEZONE", "UTC"), ntz)
     }
     fn output(&self, v: &ScalarValue, explicit: Option<&str>) -> Result<String> {
         match v.data_type() {

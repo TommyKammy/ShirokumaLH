@@ -43,7 +43,7 @@ fn original_parent(body: &CommitBody, uuid: &str, evidence: &Evidence) -> Option
     }
 }
 
-fn inspect(table: &Table, parent: Option<i64>, evidence: &Evidence) -> Proof {
+fn inspect(table: &Table, parent: Option<i64>, evidence: &Evidence, body: &CommitBody) -> Proof {
     let metadata = table.metadata();
     let Some(main) = metadata.current_snapshot_id() else {
         return Proof::Unknown;
@@ -60,11 +60,22 @@ fn inspect(table: &Table, parent: Option<i64>, evidence: &Evidence) -> Proof {
         if !visited.insert(id) {
             return Proof::Unknown;
         }
-        if snapshot
-            .summary()
-            .additional_properties
-            .contains_key(&evidence.key())
-        {
+        let summary = &snapshot.summary().additional_properties;
+        let key = evidence.key();
+        if let Some(marker) = summary.get(&key) {
+            let expected = &body.updates[0]["snapshot"]["summary"];
+            if expected[&key] == "copy"
+                && (marker != "copy"
+                    || ["shirokuma.copy.files", "added-records"]
+                        .iter()
+                        .any(|&field| {
+                            summary
+                                .get(field)
+                                .is_none_or(|v| expected[field].as_str() != Some(v.as_str()))
+                        }))
+            {
+                return Proof::Unknown;
+            }
             let Some(schema_id) = snapshot.schema_id() else {
                 return Proof::Unknown;
             };
@@ -101,7 +112,7 @@ impl Engine {
             return Ok(Proof::Unknown);
         }
         if table.metadata().current_snapshot_id() != parent {
-            return Ok(inspect(&table, parent, evidence));
+            return Ok(inspect(&table, parent, evidence, body));
         }
         let fence = fence_body(&table, evidence).await?;
         // Success, conflict and a lost reply all require the same fresh ancestry check.
@@ -110,6 +121,6 @@ impl Engine {
         if current.metadata().uuid().to_string() != uuid {
             return Ok(Proof::Unknown);
         }
-        Ok(inspect(&current, parent, evidence))
+        Ok(inspect(&current, parent, evidence, body))
     }
 }

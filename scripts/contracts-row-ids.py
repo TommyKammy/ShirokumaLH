@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/idempotency"))
@@ -12,6 +13,43 @@ def operation_entries(db, operation):
     return [json.loads(row[0]) for row in db.execute(
         "SELECT entry FROM authz_log WHERE json_extract(entry,'$.operation')=? COLLATE NOCASE ORDER BY version",
         [operation])]
+
+
+def check_statement_snapshots(db, target, root, catalog, phase):
+    receipts = json.loads((root / f"snapshots-{target}.json").read_text())
+    first = operation_entries(db, receipts["first"]["operation"])
+    pin, = [entry["pin"] for entry in first if entry["type"] == "admit_insert"]
+    meta = catalog.load(pin["namespace"], pin["table"])
+    assert meta["table-uuid"] == pin["table_uuid"]
+    chain = {}
+    for name in ("first", "second", "update", "delete", "truncate"):
+        key = "shirokuma.op." + receipts[name]["operation"].replace("-", "") + ".0"
+        snapshot, = [item for item in meta["snapshots"] if key in item["summary"]]
+        chain[name] = [meta["table-uuid"], snapshot["snapshot-id"], snapshot.get("parent-snapshot-id"),
+                       snapshot["schema-id"], snapshot["timestamp-ms"]]
+    assert len(meta["snapshots"]) == len(chain)
+    assert meta["current-snapshot-id"] == chain["truncate"][1]
+
+    # Publication and reconciliation are pending at the first checkpoint. The
+    # lost replies become visible only after recovery proves the commits.
+    ctas = json.loads((root / f"ctas-{target}.json").read_text())
+    updates = json.loads((root / f"update-{target}.json").read_text())
+    settled = phase == "resume"
+    expected = {ctas["cases"]["CTAS_DATA"]: settled, ctas["cases"]["CTAS_REVOKED"]: False,
+                ctas["conditional"]["CTAS_IF_RACE"]: False}
+    expected.update({case["operation"]: settled and case["point"] in ("sent", "admin")
+                     for case in updates if case["point"] in ("sent", "admin", "claimed", "zero")})
+
+    # No history endpoint or second on-disk copy of the account journal.
+    with subprocess.Popen(["cargo", "test", "-q", "-p", "shirokuma-adapters-cloudflare",
+                           "--test", "statement_snapshots", "--", "--ignored"],
+                          stdin=subprocess.PIPE, text=True) as check:
+        print(json.dumps([receipts, expected, chain]), file=check.stdin)
+        for (entry,) in db.execute("SELECT entry FROM authz_log ORDER BY version"):
+            print(entry, file=check.stdin)
+    if check.returncode:
+        raise AssertionError(f"{target} statement snapshots failed")
+    print(f"OK: {target} {phase} statement IDs, Iceberg history, retry, recovery and unpublished CTAS")
 
 
 def check_creation(db, target, root, catalog, phase):
@@ -243,6 +281,7 @@ for target in ("Wrangler", "native"):
                         assert "VAL" not in current
                 cases.append({"operation": op, "target": target, "pin": pin, "seed": 1, "point": "RID_COL_" + point})
             cases.extend(ctas_cases(db, target, root, catalog, phase))
+            check_statement_snapshots(db, target, root, catalog, phase)
             check_creation(db, target, root, catalog, phase)
             check_admin_creation(db, target, root, catalog, phase)
             for fixture_name in ("like", "replace"):

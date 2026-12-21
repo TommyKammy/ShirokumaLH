@@ -329,6 +329,7 @@ export class AccountLink {
 }
 
 export interface HarnessOptions {
+  stage?: import("../src/account/stage").StageEnv;
   beginAudit?: AccountApi["beginAudit"];
   audit?: AccountApi["audit"];
   insert?: Pick<PhysicalTables, "insertStep" | "reconcileData">;
@@ -437,7 +438,7 @@ export class Harness {
           return capture(() => this.account.sessionInfo(s));
         },
         upload: (s, request) => capture(() => this.account.upload(s, request)),
-        execute: (s, q, allowed, op, actor) => capture(() => this.account.execute(s, q, allowed, op, actor)),
+        execute: (s, q, allowed, op, actor, queryId) => capture(() => this.account.execute(s, q, allowed, op, actor, queryId)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
@@ -488,6 +489,7 @@ export class Harness {
       },
       {
         account: "ACME",
+        ...(this.options.stage && {stage:this.options.stage}),
         adminUser: "ADMIN",
         issuer: authIssuer(BASE_URL),
         setupCredential: this.options.setupCredential ?? false,

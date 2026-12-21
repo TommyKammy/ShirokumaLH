@@ -5,6 +5,9 @@
 //! 呼び出し側が物理的なテーブルを作った後で [`Control::publish_table`]（失敗したら
 //! [`Control::abandon_table`]）を呼ぶ。
 
+mod routine;
+mod stage;
+pub use stage::validate as validate_file_format;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -17,7 +20,7 @@ use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
 use shirokuma_core::catalog::{
     Catalog, Column, ColumnChange, ContainerChange as CoreContainerChange, CreateOutcome,
     DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, KeyDefinition,
-    KeyKind, NameContext, NewObject, Object, PolicyDetail, Principal, PublishOutcome,
+    KeyKind, NameContext, NewObject, Object, ObjectState, PolicyDetail, Principal, PublishOutcome,
     ReferenceReason, RelationChange as CoreRelationChange, TableKey, TargetName,
     UserChange as CoreUserChange, UserDetail, UserExtras, WarehouseChange as CoreWarehouseChange,
 };
@@ -80,6 +83,34 @@ fn table_keys(
             })
         })
         .collect()
+}
+
+/// A column renamed after the selected snapshot may share its old name with
+/// an argument of a policy assigned later. Reject before physical registration.
+pub fn validate_clone_policy_names(catalog: &Catalog, target: ObjectId) -> Result<()> {
+    let o = catalog
+        .object(target)
+        .ok_or_else(|| Error::internal("Missing CLONE table"))?;
+    let src = o
+        .cloned_from
+        .ok_or_else(|| Error::internal("Missing CLONE source"))?;
+    let columns = o.detail.columns().unwrap_or_default();
+    for a in catalog.assignments_on(src) {
+        let detail = catalog
+            .object(a.policy)
+            .and_then(|p| p.detail.policy())
+            .ok_or_else(|| Error::internal("Missing policy"))?;
+        if crate::bind::signature_names(&detail.signature)?
+            .iter()
+            .any(|arg| columns.iter().any(|c| c.name.as_str() == arg))
+        {
+            return Err(Error::new(
+                ErrorCode::PolicyViolation,
+                "Selected schema conflicts with a policy argument.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// テーブルのIcebergのnamespace（`d_<データベースID>`。仕様書 §3.3）。
@@ -449,7 +480,83 @@ impl Control<'_> {
         let p = self.principal();
         let ctx = self.ctx();
         let done = |r: ResultSet| Ok(Outcome::Done(r));
+        if !self.check_signature(cmd, &p, ctx)? {
+            return done(ok());
+        }
         match cmd {
+            Command::Sequence {
+                mode,
+                if_exists,
+                name,
+                start,
+                increment,
+                comment,
+            } => {
+                let target = object_name(name)?;
+                if let Some(mode) = mode {
+                    let first = start.unwrap_or(1);
+                    let mut new = NewObject::new(
+                        ObjectKind::Sequence,
+                        target,
+                        Detail::Sequence {
+                            start: first,
+                            next: Some(first),
+                            increment: increment.unwrap_or(1),
+                        },
+                    )
+                    .mode(names::create_mode(*mode));
+                    new.comment = comment.clone();
+                    self.create_simple(&p, ctx, new)
+                } else {
+                    match self.catalog.resolve(&p, ObjectKind::Sequence, ctx, &target) {
+                        Ok(id) => {
+                            self.catalog
+                                .alter_sequence(&p, id, *increment, comment.clone())?
+                        }
+                        Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                    done(ok())
+                }
+            }
+            Command::CreateFunction {
+                mode,
+                name,
+                args,
+                return_type,
+                body,
+                secure,
+                comment,
+            } => {
+                let target = object_name(name)?;
+                let fctx = self.object_context(ObjectKind::Function, &target)?;
+                let expr = query::parse_expr(body)?;
+                let owner = Principal::role(p.primary_role);
+                let referenced = self.resolve_references(&owner, fctx, &expr)?;
+                routine::validate(self.catalog, &owner, fctx, &target, &expr, args)?;
+                for ty in args.iter().map(|(_, ty)| ty).chain([return_type]) {
+                    if type_family(ty).is_none() {
+                        return Err(Error::new(
+                            ErrorCode::FeatureNotSupported,
+                            "Unsupported SQL function type.",
+                        ));
+                    }
+                }
+                let mut new = NewObject::new(
+                    ObjectKind::Function,
+                    target,
+                    Detail::Function {
+                        args: args.clone(),
+                        return_type: return_type.clone(),
+                        body: body.clone(),
+                        secure: *secure,
+                        referenced,
+                    },
+                )
+                .mode(names::create_mode(*mode));
+                new.comment = comment.clone();
+                self.create_simple(&p, ctx, new)
+            }
             Command::UseRole { name } => {
                 self.catalog.use_role(self.session, &ident(name)?)?;
                 done(ok())
@@ -617,6 +724,16 @@ impl Control<'_> {
                 }
                 Ok(outcome)
             }
+            Command::Storage {
+                object_type,
+                name,
+                mode,
+                if_exists,
+                settings,
+            } => self.storage(*object_type, name, *mode, *if_exists, settings),
+            Command::StageFiles { .. } => Err(Error::internal(
+                "Stage access requires the storage adapter.",
+            )),
             Command::CreateView {
                 mode,
                 secure,
@@ -851,6 +968,7 @@ impl Control<'_> {
                 done(ok())
             }
             Command::Drop {
+                signature: _,
                 object_type,
                 if_exists,
                 name,
@@ -1017,7 +1135,9 @@ impl Control<'_> {
                     }
                 });
                 match on {
-                    GrantOn::Object { object_type, name } => self.catalog.grant_ownership(
+                    GrantOn::Object {
+                        object_type, name, ..
+                    } => self.catalog.grant_ownership(
                         &p,
                         ctx,
                         object_kind(*object_type),
@@ -1307,7 +1427,11 @@ impl Control<'_> {
                 Ok(Outcome::AlterColumns(PendingColumns {
                     operation: op,
                     table: prepared.table,
-                    namespace: physical_namespace(database),
+                    namespace: physical_namespace(
+                        self.catalog
+                            .table_database(prepared.table)
+                            .unwrap_or(database),
+                    ),
                     physical: physical_table(prepared.table),
                     expected_schema: prepared.expected_schema,
                     change: physical_change,
@@ -1320,6 +1444,17 @@ impl Control<'_> {
                 change,
             } => {
                 let change = match change {
+                    RelationChange::RetentionDays(days) => {
+                        self.catalog.set_object_param(
+                            &p,
+                            ctx,
+                            ObjectKind::Table,
+                            &object_name(name)?,
+                            Param::DataRetentionTimeInDays,
+                            days.map(ParamValue::Int),
+                        )?;
+                        return done(ok());
+                    }
                     RelationChange::Comment(v) => CoreRelationChange::Comment(v.clone()),
                     RelationChange::Secure(on) => CoreRelationChange::Secure(*on),
                     RelationChange::ColumnComment { column, comment } => {
@@ -1356,6 +1491,33 @@ impl Control<'_> {
                         done(ok())
                     }
                 }
+            }
+            Command::Clone { .. } => Err(Error::internal(
+                "CLONE requires the account publication journal",
+            )),
+            Command::Swap {
+                object_type,
+                name,
+                other,
+            } => {
+                self.catalog.swap(
+                    &p,
+                    ctx,
+                    object_kind(*object_type),
+                    &object_name(name)?,
+                    &object_name(other)?,
+                )?;
+                done(ResultSet::status("Statement executed successfully."))
+            }
+            Command::Undrop { object_type, name } => {
+                self.catalog.undrop(
+                    &p,
+                    ctx,
+                    object_kind(*object_type),
+                    &object_name(name)?,
+                    self.now,
+                )?;
+                done(ResultSet::status("Statement executed successfully."))
             }
             Command::Rename {
                 object_type,
@@ -1412,21 +1574,48 @@ impl Control<'_> {
             }
             Command::ShowGrants { target } => done(self.show_grants(&p, ctx, target)?),
             Command::Show {
+                history,
                 kind,
                 like,
                 scope,
                 page,
             } => {
-                let r = self.show(&p, *kind, like.as_deref(), scope)?;
-                done(paginate(r, page)?)
+                let r = self.show(&p, *kind, like.as_deref(), scope, *history)?;
+                let mut r = paginate(r, page)?;
+                if page.terse {
+                    let keep: Vec<_> = r
+                        .columns
+                        .iter()
+                        .map(|col| {
+                            matches!(
+                                col.name.as_str(),
+                                "created_on"
+                                    | "name"
+                                    | "database_name"
+                                    | "schema_name"
+                                    | "table_name"
+                                    | "kind"
+                                    | "column_name"
+                                    | "dropped_on"
+                            )
+                        })
+                        .collect();
+                    let mut it = keep.iter();
+                    r.columns.retain(|_| it.next() == Some(&true));
+                    for row in &mut r.rows {
+                        let mut it = keep.iter();
+                        row.retain(|_| it.next() == Some(&true));
+                    }
+                }
+                done(r)
             }
             Command::ShowPolicyReferences { policy } => {
                 done(self.show_policy_references(&p, ctx, &object_name(policy)?)?)
             }
-            Command::Describe { object_type, name } => {
-                done(self.describe(&p, ctx, *object_type, name)?)
-            }
-            Command::Truncate { .. } => Err(Error::internal(
+            Command::Describe {
+                object_type, name, ..
+            } => done(self.describe(&p, ctx, *object_type, name)?),
+            Command::CopyInto { .. } | Command::Truncate { .. } => Err(Error::internal(
                 "TRUNCATE is routed to the warehouse, not the control plane",
             )),
             Command::Begin => Err(unsupported(
@@ -1475,6 +1664,9 @@ impl Control<'_> {
                 ))
             });
             for rf in refs {
+                if rf.releasable_after.is_some_and(|end| end <= self.now) {
+                    continue;
+                }
                 let target = self.catalog.object(rf.target);
                 let visible = rf.target_name.is_some();
                 let column = |field: &u32| {
@@ -1732,7 +1924,7 @@ impl Control<'_> {
         added_field: Option<u32>,
     ) -> Result<ResultSet> {
         self.catalog
-            .publish_column_change(pending.operation, schema_id, added_field)?;
+            .publish_column_change(pending.operation, schema_id, added_field, self.now)?;
         Ok(ok())
     }
 
@@ -1928,9 +2120,8 @@ impl Control<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            if !out.contains(&id) {
-                out.push(id);
-            }
+            // One ID per distinct spelling, in referenced_relations order.
+            out.push(id);
         }
         Ok(out)
     }
@@ -2385,7 +2576,37 @@ impl Control<'_> {
         kind: ShowKind,
         pattern: Option<&str>,
         scope: &ShowIn,
+        history: bool,
     ) -> Result<ResultSet> {
+        let visible = |kind, parent| -> Result<Vec<Object>> {
+            if !history {
+                return self.visible(p, kind, parent);
+            }
+            let mut objects = self.catalog.list_visible(p, kind, parent, true)?;
+            objects.retain(|o| match o.state {
+                ObjectState::Dropped { purge_after, .. } => purge_after > self.now,
+                _ => self.catalog.is_live(o.id),
+            });
+            objects.sort_by_key(|o| (o.name.clone(), o.created_at));
+            Ok(objects)
+        };
+        let add_history = |r: &mut ResultSet| {
+            if history {
+                r.columns.push(shirokuma_contracts::result::ResultColumn {
+                    name: "dropped_on".into(),
+                    column_type: ColumnType::Timestamp,
+                });
+            }
+        };
+        let push = |r: &mut ResultSet, o: &Object, mut row: Vec<Value>| {
+            if history {
+                row.push(match o.state {
+                    ObjectState::Dropped { at, .. } => ts(at),
+                    _ => Value::Null,
+                });
+            }
+            r.push(row);
+        };
         let keep = |o: &Object| pattern.is_none_or(|pat| like(pat, o.name.as_str()));
         match kind {
             ShowKind::Users => {
@@ -2578,21 +2799,26 @@ impl Control<'_> {
                     ("kind", ColumnType::Text),
                 ]);
                 let namespace = self.default_namespace();
-                for o in self.visible(p, ObjectKind::Database, None)? {
+                add_history(&mut r);
+                for o in visible(ObjectKind::Database, None)? {
                     if !keep(&o) {
                         continue;
                     }
-                    r.push(vec![
-                        ts(o.created_at),
-                        Value::Text(o.name.as_str().into()),
-                        yn(namespace.first() == Some(&o.name)),
-                        yn(self.session.database == Some(o.id)),
-                        self.owner_name(&o),
-                        o.comment.clone().into(),
-                        Value::Text(String::new()),
-                        self.retention(o.id),
-                        Value::Text("STANDARD".into()),
-                    ]);
+                    push(
+                        &mut r,
+                        &o,
+                        vec![
+                            ts(o.created_at),
+                            Value::Text(o.name.as_str().into()),
+                            yn(namespace.first() == Some(&o.name)),
+                            yn(self.session.database == Some(o.id)),
+                            self.owner_name(&o),
+                            o.comment.clone().into(),
+                            Value::Text(String::new()),
+                            self.retention(o.id),
+                            Value::Text("STANDARD".into()),
+                        ],
+                    );
                 }
                 Ok(r)
             }
@@ -2618,9 +2844,10 @@ impl Control<'_> {
                     _ => return Err(Error::new(ErrorCode::SyntaxError, "invalid IN clause")),
                 };
                 let namespace = self.default_namespace();
+                add_history(&mut r);
                 for d in databases {
                     let db_name = self.catalog.object(d).map(|o| o.name.clone());
-                    for o in self.visible(p, ObjectKind::Schema, Some(d))? {
+                    for o in visible(ObjectKind::Schema, Some(d))? {
                         if !keep(&o) {
                             continue;
                         }
@@ -2630,28 +2857,40 @@ impl Control<'_> {
                                 managed_access: true
                             }
                         );
-                        r.push(vec![
-                            ts(o.created_at),
-                            Value::Text(o.name.as_str().into()),
-                            yn(namespace.len() == 2
-                                && namespace.first() == db_name.as_ref()
-                                && namespace.get(1) == Some(&o.name)),
-                            yn(self.session.schema == Some(o.id)),
-                            Value::Text(self.name_of(d)),
-                            self.owner_name(&o),
-                            o.comment.clone().into(),
-                            Value::Text(if managed { "MANAGED ACCESS" } else { "" }.into()),
-                            self.retention(o.id),
-                        ]);
+                        push(
+                            &mut r,
+                            &o,
+                            vec![
+                                ts(o.created_at),
+                                Value::Text(o.name.as_str().into()),
+                                yn(namespace.len() == 2
+                                    && namespace.first() == db_name.as_ref()
+                                    && namespace.get(1) == Some(&o.name)),
+                                yn(self.session.schema == Some(o.id)),
+                                Value::Text(self.name_of(d)),
+                                self.owner_name(&o),
+                                o.comment.clone().into(),
+                                Value::Text(if managed { "MANAGED ACCESS" } else { "" }.into()),
+                                self.retention(o.id),
+                            ],
+                        );
                     }
                 }
                 Ok(r)
             }
             ShowKind::Tables
+            | ShowKind::Sequences
+            | ShowKind::Functions
+            | ShowKind::Stages
+            | ShowKind::FileFormats
             | ShowKind::Views
             | ShowKind::MaskingPolicies
             | ShowKind::RowAccessPolicies => {
                 let (okind, label) = match kind {
+                    ShowKind::Sequences => (ObjectKind::Sequence, "SEQUENCE"),
+                    ShowKind::Functions => (ObjectKind::Function, "FUNCTION"),
+                    ShowKind::Stages => (ObjectKind::Stage, "STAGE"),
+                    ShowKind::FileFormats => (ObjectKind::FileFormat, "FILE FORMAT"),
                     ShowKind::Tables => (ObjectKind::Table, "TABLE"),
                     ShowKind::Views => (ObjectKind::View, "VIEW"),
                     ShowKind::MaskingPolicies => (ObjectKind::MaskingPolicy, "MASKING_POLICY"),
@@ -2668,6 +2907,26 @@ impl Control<'_> {
                         ("comment", ColumnType::Text),
                         ("owner", ColumnType::Text),
                         ("retention_time", ColumnType::Int),
+                    ],
+                    ShowKind::Sequences => &[
+                        ("created_on", ColumnType::Timestamp),
+                        ("name", ColumnType::Text),
+                        ("database_name", ColumnType::Text),
+                        ("schema_name", ColumnType::Text),
+                        ("next_value", ColumnType::Int),
+                        ("interval", ColumnType::Int),
+                        ("owner", ColumnType::Text),
+                        ("comment", ColumnType::Text),
+                    ],
+                    ShowKind::Functions => &[
+                        ("created_on", ColumnType::Timestamp),
+                        ("name", ColumnType::Text),
+                        ("database_name", ColumnType::Text),
+                        ("schema_name", ColumnType::Text),
+                        ("arguments", ColumnType::Text),
+                        ("is_secure", ColumnType::Bool),
+                        ("owner", ColumnType::Text),
+                        ("comment", ColumnType::Text),
                     ],
                     ShowKind::Views => &[
                         ("created_on", ColumnType::Timestamp),
@@ -2693,9 +2952,10 @@ impl Control<'_> {
                     ],
                 };
                 let mut r = ResultSet::new(cols);
+                add_history(&mut r);
                 for s in self.schemas_in(p, scope)? {
                     let db = self.catalog.object(s).and_then(|o| o.parent);
-                    for o in self.visible(p, okind, Some(s))? {
+                    for o in visible(okind, Some(s))? {
                         if !keep(&o) {
                             continue;
                         }
@@ -2707,6 +2967,42 @@ impl Control<'_> {
                         let owner = self.owner_name(&o);
                         let comment: Value = o.comment.clone().into();
                         let row = match (&o.detail, kind) {
+                            (
+                                Detail::Sequence {
+                                    next, increment, ..
+                                },
+                                ShowKind::Sequences,
+                            ) => vec![
+                                created,
+                                name,
+                                database,
+                                schema,
+                                next.map_or(Value::Null, Value::Int),
+                                Value::Int(*increment),
+                                owner,
+                                comment,
+                            ],
+                            (
+                                Detail::Function {
+                                    args,
+                                    return_type,
+                                    secure,
+                                    ..
+                                },
+                                ShowKind::Functions,
+                            ) => vec![
+                                created,
+                                name,
+                                database,
+                                schema,
+                                Value::Text(format!(
+                                    "{} RETURN {return_type}",
+                                    routine::signature(args)
+                                )),
+                                Value::Bool(*secure),
+                                owner,
+                                comment,
+                            ],
                             (_, ShowKind::Tables) => vec![
                                 created,
                                 name,
@@ -2739,6 +3035,25 @@ impl Control<'_> {
                                 Value::Bool(false),
                             ],
                             (_, ShowKind::Views) => continue,
+                            (_, ShowKind::Stages | ShowKind::FileFormats) => {
+                                let (kind, props) = self.storage_description(p, &o)?;
+                                vec![
+                                    created,
+                                    name,
+                                    database,
+                                    schema,
+                                    Value::Text(kind),
+                                    owner,
+                                    comment,
+                                    Value::Text(
+                                        props
+                                            .into_iter()
+                                            .map(|(k, v)| format!("{k}={v}"))
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    ),
+                                ]
+                            }
                             _ => vec![
                                 created,
                                 name,
@@ -2750,7 +3065,7 @@ impl Control<'_> {
                                 Value::Text(String::new()),
                             ],
                         };
-                        r.push(row);
+                        push(&mut r, &o, row);
                     }
                 }
                 Ok(r)
@@ -2848,6 +3163,26 @@ impl Control<'_> {
                 .ok_or_else(|| Error::internal("resolved object is missing"))?,
         );
         match &o.detail {
+            Detail::Sequence { .. } | Detail::Function { .. } => {
+                Ok(routine::description(&o.detail))
+            }
+            Detail::Stage { .. } | Detail::FileFormat { .. } => {
+                let (kind, props) = self.storage_description(p, &o)?;
+                let mut rows = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("property_value", ColumnType::Text),
+                ]);
+                for (k, v) in [
+                    ("TYPE".into(), kind),
+                    ("COMMENT".into(), o.comment.clone().unwrap_or_default()),
+                ]
+                .into_iter()
+                .chain(props)
+                {
+                    rows.push(vec![Value::Text(k), Value::Text(v)]);
+                }
+                Ok(rows)
+            }
             Detail::Table { columns, .. } | Detail::View { columns, .. } => {
                 let mut r = ResultSet::new(&[
                     ("name", ColumnType::Text),
@@ -3187,7 +3522,9 @@ fn retention(days: Option<i64>) -> Params {
 fn target_name(on: &GrantOn) -> Result<TargetName> {
     match on {
         GrantOn::Account => Ok(TargetName::Account),
-        GrantOn::Object { object_type, name } => Ok(TargetName::Object {
+        GrantOn::Object {
+            object_type, name, ..
+        } => Ok(TargetName::Object {
             kind: object_kind(*object_type),
             name: object_name(name)?,
         }),
@@ -3350,7 +3687,7 @@ pub(crate) fn type_class(logical: &str) -> TypeClass {
 /// `SHOW ... STARTS WITH '...' LIMIT n FROM '...'` を名前（`name` の列）に当てる。行の順は変えない
 /// （Snowflakeと同じく、`FROM` は名前が辞書順でその文字列より後ろの行だけを返す）。
 fn paginate(mut r: ResultSet, page: &ShowPage) -> Result<ResultSet> {
-    if page == &ShowPage::default() {
+    if page.starts_with.is_none() && page.limit.is_none() && page.from.is_none() {
         return Ok(r);
     }
     let i = r

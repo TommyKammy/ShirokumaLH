@@ -38,6 +38,27 @@ describe("権限の一貫性（計画07）", () => {
     expect(engine.received).toHaveLength(1);
   });
 
+  it("Time Travel の時刻と権限はキューを出た後に確定する", async () => {
+    const h = new Harness();
+    const { admin, alice } = await standardSetup(h);
+    await h.ok(admin, "ALTER WAREHOUSE wh SET MAX_CONCURRENCY_LEVEL = 1");
+    const engine = h.engine("WH");
+    const hold = deferred();
+    engine.execHold = hold.promise;
+    const first = h.sql(alice, SELECT);
+    await until(() => engine.received.length === 1);
+    const second = h.sql(alice, SELECT + " AT(OFFSET => 0)");
+    await tick();
+    await h.ok(admin, "ALTER TABLE sales.raw.orders SET DATA_RETENTION_TIME_IN_DAYS = 2");
+    const release = Date.now();
+    hold.resolve();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    const { history } = engine.received[1]!.bindings[0] as { history: {started_ms: number; earliest_ms: number} };
+    expect(history.started_ms).toBeGreaterThanOrEqual(release);
+    expect(history.started_ms - history.earliest_ms).toBe(2 * 86400000);
+  });
+
   it("Containerの起動を待っている文は、起動の後の版で判定される", async () => {
     const h = new Harness();
     const { admin, alice } = await standardSetup(h);

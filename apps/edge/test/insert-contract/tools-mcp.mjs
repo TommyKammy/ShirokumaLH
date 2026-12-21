@@ -60,6 +60,9 @@ export async function checkMcpTools(command, cookie, adminQuery) {
     const protectedView = await ok("explain", {sql: "SELECT * FROM " + database + ".S.PF_READ"});
     assert.match(JSON.stringify(protectedView.rows), /policy applied/i);
     assert.doesNotMatch(JSON.stringify(protectedView.rows), /private-mask|PF_SOURCE|PF_REDACT|PF_VISIBLE|IcebergTableScan/i);
+    const masked = await run("SELECT ID, PAYLOAD FROM " + database + ".S.PF_READ");
+    assert.deepEqual(masked.rows, [[1, "masked"]]);
+    queries.push(masked.query_id);
     const rows = await run(read);
     assert.equal(rows.truncated, true);
     assert.equal(rows.rows.length, 1000);
@@ -89,6 +92,7 @@ export async function checkMcpTools(command, cookie, adminQuery) {
       assert.equal(row[col("EXECUTION_STATUS")], "SUCCESS");
     }
 
+    console.log("OK:", base, "MCP masked SELECT and matching audit ID");
     // The administrator selected this warehouse for both statements. Only the
     // query actually executed on it becomes visible to the warehouse monitor.
     await command("GRANT MONITOR ON WAREHOUSE INSERT_CONTRACT TO ROLE MCP_WRITER");

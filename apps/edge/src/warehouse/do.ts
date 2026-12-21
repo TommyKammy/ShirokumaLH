@@ -271,6 +271,13 @@ export class WarehouseGateDO extends DurableObject<Env> {
       warehouse,
       {
         auditNamespace: () => accountStub(env).auditNamespace(),
+        ...(env.GC_ENGINE_URL ? {
+          readLease: async (id: string, active: boolean, owner?: string) =>
+            unwrap(await accountStub(env).readLease(id, active, owner)),
+          // The shared development server has no physical stop operation.
+          ...(!dev ? { pendingReads: async (owner: string) => unwrap(await accountStub(env).pendingReads(owner)) } : {}),
+        } : {}),
+        reserveSequences: async ids => unwrap(await accountStub(env).reserveSequences(ids)) as import("../core/types").SequenceRanges,
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
         warehouse: async (id) => unwrap(await accountStub(env).warehouse(id)),
         warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),
@@ -436,7 +443,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       if (body.actor !== undefined && (typeof body.actor?.userId !== "string" || typeof body.actor?.role !== "string")) {
         throw edgeError("AUTHORIZATION_UNAVAILABLE", "Invalid session actor.");
       }
-      const result = await gate.submit(body.session, body.sql, body.redirected === true, allowed, body.actor);
+      const result = await gate.submit(body.session, body.sql, body.redirected === true, allowed, body.actor, objects);
       return await firstPage(objects, gate.warehouse, body.sql, result, body.pageRows);
     } catch (e) {
       return errorResponse(e);

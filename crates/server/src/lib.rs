@@ -258,6 +258,13 @@ async fn reconcile_data(
     Ok(Json(proof).into_response())
 }
 
+async fn clone_step(
+    State(engine): State<Arc<Engine>>,
+    Json(step): Json<shirokuma_contracts::clone::CloneStep>,
+) -> Json<serde_json::Value> {
+    Json(engine.clone_reply(step).await)
+}
+
 async fn create_table(
     State(engine): State<Arc<Engine>>,
     Json(req): Json<CreateTable>,
@@ -493,10 +500,25 @@ async fn prepare_task<T: Send + 'static>(
     }
 }
 
+fn protected_error(mut error: ApiError, hidden: bool) -> ApiError {
+    if hidden {
+        error.0.message = shirokuma_engine::barrier::REDACTED_ERROR.into();
+    }
+    error
+}
+
 async fn execute(
     State(state): State<AppState>,
     Json(req): Json<ExecuteStatement>,
 ) -> ApiResult<Response> {
+    let hidden = req.security.protected_function;
+    execute_bound(state, req)
+        .await
+        .map_err(|e| protected_error(e, hidden))
+}
+
+async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Response> {
+    let hidden = req.security.protected_function;
     let engine = Arc::clone(&state.engine);
     let evidence = match &req.operation_id {
         Some(op) => Some(Evidence {
@@ -552,7 +574,8 @@ async fn execute(
     let body = to_ipc_with_limit(&result, req.rows_per_resultset)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
-    if let Some(profile) = profile
+    if !hidden
+        && let Some(profile) = profile
         && let Ok(value) = HeaderValue::from_str(&profile)
     {
         headers.insert("x-shirokuma-internal-profile", value);
@@ -599,6 +622,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/operations/insert", post(insert::run))
         .route("/v1/operations/reconcile", post(reconcile_data))
         .route("/v1/tables", post(create_table))
+        .route("/v1/clone", post(clone_step))
         .route("/v1/tables/find-created", post(find_created))
         .route("/v1/tables/{namespace}/{table}", get(table_version))
         .route(
@@ -614,7 +638,12 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
             post(change_columns),
         )
         .route("/v1/query-results/check-mappings", post(check_mapping_pins))
-        .route("/v1/statements", post(execute))
+        // A 16 MiB RESULT_SCAN input expands to ~22 MiB as base64 inside the
+        // internal execution request. Keep the default limit on other routes.
+        .route(
+            "/v1/statements",
+            post(execute).layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/v1/statements/{query_id}/cancel", post(cancel_statement))
         .route("/v1/sessions", post(open_session))
         .route("/v1/sql", post(execute_sql))

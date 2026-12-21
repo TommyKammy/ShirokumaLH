@@ -30,7 +30,7 @@ use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
 use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
 use shirokuma_core::warehouse::WarehouseEvent;
-use shirokuma_sql::bind::{Bound, bind_guarded};
+use shirokuma_sql::bind::{Bound, bind_with_history};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{
     Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
@@ -68,6 +68,9 @@ impl<'de> Deserialize<'de> for U128 {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    ReserveSequences {
+        ids: BTreeMap<U128, u64>,
+    },
     /// オフライン復元時に正本の末尾に加える。未確定の操作に固定した実行情報は残す。
     InvalidateSessions,
     ExecuteColumns {
@@ -107,12 +110,28 @@ pub enum Entry {
         now: i64,
     },
     AdmitCtas {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
         session: String,
         operation: U128,
         sql: String,
         seed: U128,
         now: i64,
         input: Option<CtasInput>,
+    },
+    PrepareClone {
+        session: String,
+        operation: U128,
+        sql: String,
+        seed: U128,
+        now: i64,
+    },
+    StepClone {
+        session: String,
+        operation: U128,
+        action: CloneAction,
+        actor: Option<U128>,
+        now: i64,
     },
     PrepareCreate {
         #[serde(default)]
@@ -144,6 +163,8 @@ pub enum Entry {
         now: i64,
     },
     AdmitInsert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
         session: String,
         operation: U128,
         sql: String,
@@ -153,6 +174,8 @@ pub enum Entry {
     // A distinct variant keeps the existing admission journal byte-compatible and prevents
     // an older binary silently discarding the expected object ID on a new upload.
     AdmitUpload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
         session: String,
         operation: U128,
         object_id: U128,
@@ -343,6 +366,14 @@ pub enum Entry {
     StorageAdded {
         bytes: u64,
     },
+    GcCheckpoint {
+        generation: u64,
+        now: i64,
+        roots: BTreeSet<String>,
+        finish: bool,
+        #[serde(default)]
+        storage_bytes: Option<String>,
+    },
 }
 
 /// 記録の適用の結果。
@@ -390,14 +421,22 @@ fn internal(msg: impl Into<String>) -> Error {
 /// バージョンアップの手順で扱う）。
 pub const LOG_FORMAT: u32 = 1;
 
+mod gc;
 mod recovery;
 pub use recovery::DataIntent;
 mod ctas;
 pub use ctas::{CtasInput, CtasStep};
+mod clone;
+mod metering;
+pub use clone::CloneAction;
 mod create;
 pub use create::CreateProof;
 mod columns;
 pub use columns::ColumnPlan;
+mod snapshots;
+pub use snapshots::StatementSnapshot;
+use snapshots::WriteIdentity;
+mod copy;
 mod insert;
 use insert::AdmittedInsert;
 pub use insert::{InsertAction, InsertPin};
@@ -405,6 +444,10 @@ pub use insert::{InsertAction, InsertPin};
 /// アカウントの状態。
 #[derive(Default)]
 pub struct Account {
+    clones: BTreeMap<OperationId, clone::Reservation>,
+    gc_owned: BTreeMap<ObjectId, (String, String)>,
+    gc_at: Option<i64>,
+    gc_roots: BTreeSet<String>,
     catalog: Option<Catalog>,
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
@@ -419,9 +462,11 @@ pub struct Account {
     /// 制御プレーンの操作の台帳（仕様書 §3.6.2、§3.6.7）。
     ledger: Ledger,
     inserts: BTreeMap<OperationId, AdmittedInsert>,
+    statement_snapshots: BTreeMap<U128, StatementSnapshot>,
     data_intents: BTreeMap<OperationId, DataIntent>,
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
+    metering: metering::Metering,
 }
 
 /// 許可の応答（`renew_at` はミリ秒）。
@@ -468,8 +513,34 @@ impl Account {
 
     /// 記録を適用する。エラーのときは状態を変えない。
     pub fn apply(&mut self, entry: &Entry) -> Result<Applied> {
+        if self.gc_at.is_some() && !matches!(entry, Entry::GcCheckpoint { finish: true, .. }) {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "GC publication fence active",
+            ));
+        }
+        let before = metering::Snapshot::before(self, entry);
         let applied = self.apply_inner(entry)?;
         if applied.changed {
+            if let Some(before) = before {
+                before.record(self);
+            }
+            if let Entry::FinishCreate { operation, .. } | Entry::StepCtas { operation, .. } = entry
+                && let Some(op) = self.ledger.operation(OperationId(operation.0))
+            {
+                for child in &op.children {
+                    if let shirokuma_core::operation::ChildTarget::NewTable {
+                        object,
+                        namespace,
+                        ..
+                    } = &child.target
+                        && let Some(proof) = &child.committed
+                    {
+                        self.gc_owned
+                            .insert(*object, (namespace.clone(), proof.table_uuid.clone()));
+                    }
+                }
+            }
             self.version += 1;
         }
         Ok(applied)
@@ -477,6 +548,25 @@ impl Account {
 
     fn apply_inner(&mut self, entry: &Entry) -> Result<Applied> {
         match entry {
+            Entry::ReserveSequences { ids } => {
+                let keys: Vec<_> = ids.iter().map(|(id, v)| (ObjectId(id.0), *v)).collect();
+                let blocks = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| Error::internal("missing catalog"))?
+                    .reserve_sequences(&keys)?;
+                let ranges: BTreeMap<_, _> = ids
+                    .keys()
+                    .zip(blocks)
+                    .map(|(id, (first, step, count))| {
+                        (id, (first.to_string(), step.to_string(), count))
+                    })
+                    .collect();
+                Ok(Applied {
+                    changed: true,
+                    reply: json!({"kind":"sequences","ranges":ranges}),
+                })
+            }
             Entry::StepCtas {
                 actor,
                 session,
@@ -485,13 +575,35 @@ impl Account {
                 now,
             } => self.apply_ctas_step(session, *operation, step, *now, *actor),
             Entry::AdmitCtas {
+                query_id,
                 session,
                 operation,
                 sql,
                 seed,
                 now,
                 input,
-            } => self.admit_ctas(session, *operation, sql, *seed, *now, input.as_ref()),
+            } => self.admit_ctas(
+                session,
+                WriteIdentity::new(*operation, *query_id),
+                sql,
+                *seed,
+                *now,
+                input.as_ref(),
+            ),
+            Entry::PrepareClone {
+                session,
+                operation,
+                sql,
+                seed,
+                now,
+            } => self.prepare_clone(session, *operation, sql, *seed, *now),
+            Entry::StepClone {
+                session,
+                operation,
+                action,
+                actor,
+                now,
+            } => self.step_clone(session, *operation, action, *actor, *now),
             Entry::PrepareCreate {
                 ddl_v2,
                 session,
@@ -521,13 +633,22 @@ impl Account {
                 now,
             } => self.insert_step(session, *operation, *epoch, action, *now),
             Entry::AdmitInsert {
+                query_id,
                 session,
                 operation,
                 sql,
                 pin,
                 now,
-            } => self.admit_insert(session, *operation, sql, pin.as_ref(), *now, None),
+            } => self.admit_insert(
+                session,
+                WriteIdentity::new(*operation, *query_id),
+                sql,
+                pin.as_ref(),
+                *now,
+                None,
+            ),
             Entry::AdmitUpload {
+                query_id,
                 session,
                 operation,
                 object_id,
@@ -536,7 +657,7 @@ impl Account {
                 now,
             } => self.admit_insert(
                 session,
-                *operation,
+                WriteIdentity::new(*operation, *query_id),
                 sql,
                 pin.as_ref(),
                 *now,
@@ -861,7 +982,7 @@ impl Account {
                 // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
                 let ledger_now = Timestamp(now.saturating_mul(1000));
                 if let Command::ReconcileOperation { id } = cmd {
-                    return self.reconcile_operation(session, id);
+                    return self.reconcile_operation(session, id, *now);
                 }
                 if let Command::ShowLimits = cmd {
                     let rows = self.show_limits(session, ledger_now)?;
@@ -961,6 +1082,16 @@ impl Account {
                         id: OperationId(operation.0),
                         principal: principal_key(s.user),
                         request_hash: {
+                            // A newly sealed copy has a fresh nonce. Compare the keyed
+                            // fingerprint of the original SQL on a client retry.
+                            let sql = match cmd {
+                                Command::Storage { settings, .. }
+                                    if let Some(creds) = &settings.credentials =>
+                                {
+                                    &creds.values["AWS_KEY_ID"]
+                                }
+                                _ => sql,
+                            };
                             let mut key = format!(
                                 "{sql}\u{0}{:?}\u{0}{:?}",
                                 s.primary_role, s.secondary_roles
@@ -1080,11 +1211,15 @@ impl Account {
                 match outcome {
                     Outcome::Done(rows) => {
                         let mut reply = json!({ "kind": "done", "rows": rows });
+                        if matches!(cmd, Command::Show { .. }) {
+                            reply["show"] = json!(show_access(catalog, state, &rows)?);
+                        }
                         // Resolve the ID in the same synchronous catalog read as the visible
                         // column list. It is sent as response metadata, not a DESCRIBE column.
                         if let Command::Describe {
                             object_type: shirokuma_contracts::command::ObjectType::Table,
                             name,
+                            ..
                         } = cmd
                         {
                             let table = catalog.resolve(
@@ -1171,6 +1306,13 @@ impl Account {
                             "kind": "create_table",
                             "pending": pending_json(&pending),
                         });
+                        self.gc_owned.insert(
+                            pending.table,
+                            (
+                                pending.namespace.clone(),
+                                format!("shirokuma.op.{:032x}.0", pending.operation.0),
+                            ),
+                        );
                         self.pending.insert(pending.operation.0, pending);
                         Ok(Applied {
                             changed: true,
@@ -1292,6 +1434,13 @@ impl Account {
                     reply: json!({ "kind": "done" }),
                 })
             }
+            Entry::GcCheckpoint {
+                generation,
+                now,
+                roots,
+                finish,
+                storage_bytes,
+            } => self.gc_checkpoint(*generation, *now, roots, *finish, storage_bytes.as_deref()),
             Entry::StorageAdded { bytes } => Ok(Applied {
                 changed: self.usage.add_storage(*bytes),
                 reply: json!({ "kind": "done" }),
@@ -1832,6 +1981,61 @@ impl Account {
         Ok(result)
     }
 
+    /// Resolve and authorize against the live catalog before storage access.
+    pub fn stage_plan(&self, session: &str, sql: &str) -> Result<Json> {
+        use shirokuma_contracts::command::StageAction;
+        use shirokuma_core::privilege::Privilege;
+        let parsed = parse(sql)?;
+        if let Statement::Command(Command::CopyInto { spec }) = &parsed.statement {
+            return self.copy_plan(session, spec);
+        }
+        let Statement::Command(Command::StageFiles {
+            action,
+            name,
+            path,
+            local,
+            pattern,
+            overwrite,
+        }) = parsed.statement
+        else {
+            return Err(internal("Expected a stage operation"));
+        };
+        let s = self.session(session)?;
+        let c = self.catalog()?;
+        let p = c.principal(s);
+        let id = c.resolve(
+            &p,
+            ObjectKind::Stage,
+            s.name_context(),
+            &shirokuma_sql::names::object_name(&name)?,
+        )?;
+        let o = c.object(id).ok_or_else(|| internal("Stage not found"))?;
+        let shirokuma_core::catalog::Detail::Stage {
+            external,
+            url,
+            sealed,
+            ..
+        } = &o.detail
+        else {
+            return Err(internal("Invalid stage object"));
+        };
+        let privilege = match (external, action) {
+            (true, _) => Privilege::Usage,
+            (_, StageAction::Put | StageAction::Remove) => Privilege::Write,
+            _ => Privilege::Read,
+        };
+        c.check_privilege(&p, id, privilege)?;
+        if *external && action != StageAction::List {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "External stages support LIST only.",
+            ));
+        }
+        Ok(
+            json!({"id":U128(id.0),"version":o.version,"action":action,"path":path,"local":local,"pattern":pattern,"overwrite":overwrite,"url":url,"sealed":sealed}),
+        )
+    }
+
     /// 文の振り分け先と、必要な能力（ビュー・ポリシーの本体を展開して合成する）。
     pub fn analyze(&self, session: &str, sql: &str) -> Result<(Route, Capabilities)> {
         let catalog = self.catalog()?;
@@ -1870,9 +2074,41 @@ impl Account {
         operation: U128,
         allowed: Option<Capabilities>,
     ) -> Result<Json> {
+        self.bind_at(session, sql, operation, allowed, None)
+    }
+
+    pub fn bind_at(
+        &self,
+        session: &str,
+        sql: &str,
+        operation: U128,
+        allowed: Option<Capabilities>,
+        started_ms: Option<i64>,
+    ) -> Result<Json> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
         let analysis = parse(sql)?;
+        if let shirokuma_sql::Statement::Command(cmd @ Command::Show { .. }) = &analysis.statement {
+            if let Some(allowed) = allowed {
+                check_scope(Capabilities::READ, allowed)?;
+            }
+            let mut catalog = catalog.clone();
+            let mut state = s.clone();
+            let mut ids = SeededIds { seed: 0, next: 0 };
+            let Outcome::Done(rows) = (Control {
+                catalog: &mut catalog,
+                session: &mut state,
+                now: self.time(started_ms.unwrap_or_default()),
+                ids: &mut ids,
+            })
+            .execute(cmd, OperationId(0))?
+            else {
+                return Err(internal("invalid SHOW outcome"));
+            };
+            return Ok(
+                json!({"kind":"done","rows":rows,"show":show_access(&catalog,&state,&rows)?}),
+            );
+        }
         if analysis.route != Route::Warehouse {
             return Err(internal("control-plane statement passed to the binder"));
         }
@@ -1886,22 +2122,60 @@ impl Account {
             self.usage.check_write().map_err(limit_error)?;
         }
         let op = write.then(|| uuid_string(operation.0));
-        let bound = bind_guarded(catalog, s, &analysis.statement, op, &|id| {
-            if write {
-                let physical = shirokuma_sql::control::physical_table(id);
-                if self.ctas.values().any(|c| c.protects(&physical)) {
-                    return Err(Error::new(
-                        ErrorCode::CatalogVersionChanged,
-                        "A pending CTAS is replacing this table.",
-                    ));
+        let bound = bind_with_history(
+            catalog,
+            s,
+            &analysis.statement,
+            op,
+            &|id| {
+                if write {
+                    let physical = shirokuma_sql::control::physical_table(id);
+                    if self.ctas.values().any(|c| c.protects(&physical)) {
+                        return Err(Error::new(
+                            ErrorCode::CatalogVersionChanged,
+                            "A pending CTAS is replacing this table.",
+                        ));
+                    }
+                    self.check_physical_write(&physical)
+                } else {
+                    Ok(())
                 }
-                self.check_physical_write(&physical)
-            } else {
-                Ok(())
-            }
-        })?;
+            },
+            &|id, selector| {
+                let started_ms = started_ms.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Time Travel requires a read-only statement clock.",
+                    )
+                })?;
+                self.historical_read(s, id, selector, started_ms)
+            },
+            started_ms,
+        )?;
         Ok(match bound {
-            Bound::Request(req) => json!({ "kind": "request", "request": req }),
+            Bound::Request(mut req) => {
+                for v in &mut req.views {
+                    if v.metadata.is_some()
+                        && let Some(suffix) =
+                            v.name.strip_prefix("SHIROKUMA.HISTORY_INTERNAL.SNAPSHOTS_")
+                    {
+                        let id = ObjectId(
+                            u128::from_str_radix(suffix, 16)
+                                .map_err(|_| internal("Invalid snapshot table"))?,
+                        );
+                        v.metadata = Some(self.snapshot_rows(
+                            s,
+                            id,
+                            started_ms.ok_or_else(|| internal("Missing snapshot clock"))?,
+                        )?);
+                    } else if v.metadata.is_some()
+                        && let Some(rows) = self.measurements(&v.name, started_ms)
+                    {
+                        v.metadata = Some(rows);
+                    }
+                }
+                json!({ "kind": "request", "request": req })
+            }
             Bound::Done(rows) => json!({ "kind": "done", "rows": rows }),
         })
     }
@@ -1920,6 +2194,23 @@ pub fn check_scope(required: Capabilities, allowed: Capabilities) -> Result<()> 
             ),
         ))
     }
+}
+
+// SHOW is replayed only as a read. Return a lossless proof for comparison
+// with the original projection, including role changes invisible in the rows.
+fn show_access(c: &Catalog, s: &Session, rows: &ResultSet) -> Result<String> {
+    let roles = c.role_set(&c.principal(s))?;
+    let ids = roles.all().iter().map(|r| U128(r.0)).collect::<Vec<_>>();
+    Ok(json!([
+        U128(s.user.0),
+        U128(roles.primary().0),
+        ids,
+        c.grants_version(),
+        s.database.map(|id| U128(id.0)),
+        s.schema.map(|id| U128(id.0)),
+        rows
+    ])
+    .to_string())
 }
 
 fn name_scope(catalog: &Catalog, session: &Session) -> NameScope {
@@ -2018,7 +2309,8 @@ pub(crate) fn operation_id_required(sql: &str) -> bool {
     };
     match &a.statement {
         Statement::Command(cmd) => {
-            a.is_truncate()
+            a.is_copy()
+                || a.is_truncate()
                 || (cmd.capabilities() == Capabilities::ADMIN
                     && !matches!(cmd, Command::ReconcileOperation { .. })
                     && !warehouse_gates(cmd).1
@@ -2026,6 +2318,8 @@ pub(crate) fn operation_id_required(sql: &str) -> bool {
         }
         Statement::Query(_) => {
             a.is_insert_values()
+                || a.is_merge()
+                || a.is_overwrite()
                 || a.is_insert_select()
                 || a.is_simple_delete()
                 || a.is_simple_update()

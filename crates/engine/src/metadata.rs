@@ -69,6 +69,8 @@ pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineEr
                 for v in values {
                     match v {
                         Value::Int(n) => b.append_value(*n),
+                        // The control plane encodes integers outside JS's exact range as decimal.
+                        Value::Text(s) => b.append_value(s.parse::<i64>().map_err(|_| mismatch())?),
                         Value::Null => b.append_null(),
                         _ => return Err(mismatch()),
                     }
@@ -148,5 +150,61 @@ mod tests {
         assert_eq!(batches[0].column(0).as_string::<i32>().value(0), unusual);
         tables.rows[0].pop();
         assert!(to_statement_result(&tables).is_err());
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedInput {
+    Arrow { pages: Vec<String> },
+    Show { proof: String },
+    Profile { raw: String, id: String },
+}
+
+pub(crate) fn resolve_saved(
+    name: String,
+    rows: &ResultSet,
+    data: &SavedInput,
+) -> Result<ResolvedTable, EngineError> {
+    use base64::Engine as _;
+    use datafusion::arrow::ipc::reader::StreamReader;
+    let missing = || EngineError::new(ErrorCode::ObjectNotFound, "Query result not found.");
+    match data {
+        SavedInput::Profile { raw, id } => resolve(
+            name,
+            &crate::visibility::operator_stats(raw, rows, id).ok_or_else(missing)?,
+        ),
+        SavedInput::Show { proof } => {
+            let mut values: Vec<serde_json::Value> =
+                serde_json::from_str(proof).map_err(|_| missing())?;
+            let rows =
+                serde_json::from_value(values.pop().ok_or_else(missing)?).map_err(|_| missing())?;
+            resolve(name, &rows)
+        }
+        SavedInput::Arrow { pages } => {
+            let mut schema = None;
+            let mut batches = Vec::new();
+            for page in pages {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(page)
+                    .map_err(|_| missing())?;
+                let stream = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
+                if schema.as_ref().is_some_and(|s| s != &stream.schema()) {
+                    return Err(missing());
+                }
+                schema = Some(stream.schema());
+                for batch in stream {
+                    batches.push(batch?)
+                }
+            }
+            Ok(ResolvedTable {
+                name,
+                provider: Arc::new(MemTable::try_new(
+                    schema.ok_or_else(missing)?,
+                    vec![batches],
+                )?),
+                policies: ResolvedPolicies::none(),
+            })
+        }
     }
 }

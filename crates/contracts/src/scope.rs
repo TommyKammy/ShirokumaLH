@@ -44,9 +44,44 @@ pub struct PolicyBindings {
     pub mapping: Vec<TableBinding>,
 }
 
+/// One clock sample and the effective retention boundary for the authorized table.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct HistoricalRead {
+    pub started_ms: i64,
+    pub earliest_ms: i64,
+    pub created_ms: i64,
+    pub before: bool,
+    pub point: HistoryPoint,
+    /// Published (effective millisecond, schema ID), in publication order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_timeline: Vec<(i64, i32)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryPoint {
+    Offset {
+        seconds: i64,
+    },
+    Timestamp {
+        text: String,
+        timezone: String,
+        format: String,
+    },
+    // Decimal strings preserve Iceberg IDs across the JavaScript boundary.
+    Statement {
+        table_uuid: String,
+        snapshot_id: String,
+        parent_snapshot_id: Option<String>,
+        timestamp_ms: i64,
+    },
+}
+
 /// テーブルの束縛。`name` は文の中の名前（`DB.SCHEMA.TABLE`）、`namespace`・`table` はIcebergの物理名。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct TableBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoricalRead>,
     /// Logical character limits keyed by Iceberg field ID (not physical position).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub string_limits: Vec<(u32, u32)>,
@@ -76,9 +111,28 @@ pub struct ViewBinding {
     pub row_access_mapping: Vec<TableBinding>,
 }
 
+/// A single authorized call site, with separate formal names and a bound scalar expression.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SqlFunction {
+    pub parameters: Vec<String>,
+    pub expression: String,
+}
+
 /// 実行者の文脈。
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct SecurityContext {
+    #[serde(
+        default,
+        skip_serializing_if = "alloc::collections::BTreeMap::is_empty"
+    )]
+    pub functions: alloc::collections::BTreeMap<String, SqlFunction>,
+    #[serde(
+        default,
+        skip_serializing_if = "alloc::collections::BTreeMap::is_empty"
+    )]
+    pub sequences: alloc::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub protected_function: bool,
     #[serde(default)]
     pub formats: alloc::collections::BTreeMap<String, String>,
     pub user: String,
@@ -110,7 +164,7 @@ pub struct WarehouseRequest {
     pub sql: String,
     pub bindings: Vec<TableBinding>,
     pub views: Vec<ViewBinding>,
-    pub security: SecurityContext,
+    pub security: Box<SecurityContext>,
     /// 書き込みの文の操作ID（UUIDの文字列）。
     pub operation_id: Option<String>,
     pub child_id: u32,

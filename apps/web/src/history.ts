@@ -1,3 +1,4 @@
+import { historyActions } from "./inspect";
 import { literal, quote } from "./client";
 import { records, type View } from "./shared";
 import { button, el, field, grid, input, select } from "./ui";
@@ -53,7 +54,7 @@ export function stamp(value: unknown) {
   return Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP") : "—";
 }
 
-function details(row: Row) {
+function details(v: View, row: Row, audit: boolean) {
   const list = el("dl", "pairs");
   for (const [key, label] of Object.entries({
     query_id: "クエリ ID",
@@ -79,6 +80,7 @@ function details(row: Row) {
     el("h2", "", "詳細"),
     list,
     row.query_text != null && el("pre", "sql", String(row.query_text)),
+    !audit && historyActions(v, row),
     el("h3", "", "保存したプラン"),
     plan(row.query_plan),
   );
@@ -105,7 +107,8 @@ export async function historyView(v: View, audit: boolean) {
   let rows: Row[] = [];
   const current = () => historySql(audit, source.value, session.user, period.selectedIndex === 1);
   const whInfo = records(await client.sql("SHOW WAREHOUSES")).find((row) => row.name === wh);
-  const stopped = whInfo?.state === "SUSPENDED" && ["false", "no", "n"].includes(String(whInfo.auto_resume).toLowerCase());
+  const stopped =
+    whInfo?.state === "SUSPENDED" && ["false", "no", "n"].includes(String(whInfo.auto_resume).toLowerCase());
   const permissions = session.warehouses.find((w) => w.warehouse_id === session.warehouse_id)?.privileges ?? [];
   let needsStart = stopped;
   const allowed = wh && permissions.includes("USAGE") && (!needsStart || permissions.includes("OPERATE"));
@@ -144,13 +147,25 @@ export async function historyView(v: View, audit: boolean) {
             .includes(tag.value.toLowerCase())),
     );
     const detail = el("aside", "inspector");
-    if (results[0]) detail.append(details(results[0]));
+    if (results[0]) detail.append(details(v, results[0], audit));
     const table = grid(
       audit ? "監査イベント" : "クエリの一覧",
       ["開始", "状態", "利用者", "種類", "タグ", audit ? "対象" : "SQL"],
       results.map((row) => [
-        button(stamp(row.start_time), () => detail.replaceChildren(details(row)), "link"),
-        el("span", "badge " + (row.execution_status === "SUCCESS" ? "b-green" : "b-amber"), String(row.execution_status)),
+        button(
+          stamp(row.start_time),
+          () => {
+            detail.replaceChildren(details(v, row, audit));
+            detail.tabIndex = -1;
+            detail.focus();
+          },
+          "link",
+        ),
+        el(
+          "span",
+          "badge " + (row.execution_status === "SUCCESS" ? "b-green" : "b-amber"),
+          String(row.execution_status),
+        ),
         String(row.user_name ?? "—"),
         String(row.event_type),
         String(row.query_tag ?? "—"),

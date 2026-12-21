@@ -58,6 +58,21 @@ pub fn statement_label(cmd: &Command) -> String {
         PolicyType::RowAccess => "ROW ACCESS POLICY",
     };
     match cmd {
+        Command::Sequence { mode, .. } => if mode.is_some() {
+            "CREATE SEQUENCE"
+        } else {
+            "ALTER SEQUENCE"
+        }
+        .into(),
+        Command::CreateFunction { .. } => "CREATE FUNCTION".into(),
+        Command::Storage {
+            object_type, mode, ..
+        } => format!(
+            "{} {}",
+            if mode.is_some() { "CREATE" } else { "ALTER" },
+            kind_keyword(*object_type)
+        ),
+        Command::StageFiles { action, .. } => format!("{action:?}").to_ascii_uppercase(),
         Command::UseRole { .. } => "USE ROLE".into(),
         Command::UseWarehouse { .. } => "USE WAREHOUSE".into(),
         Command::UseDatabase { .. } => "USE DATABASE".into(),
@@ -70,7 +85,13 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::CreateUserFromRegistration { .. } | Command::CreateUser { .. } => {
             "CREATE USER".into()
         }
-        Command::Rename { object_type, .. } => format!("ALTER {}", kind_keyword(*object_type)),
+        Command::Clone { object_type, .. } => {
+            format!("CREATE {} CLONE", kind_keyword(*object_type))
+        }
+        Command::Undrop { object_type, .. } => format!("UNDROP {}", kind_keyword(*object_type)),
+        Command::Swap { object_type, .. } | Command::Rename { object_type, .. } => {
+            format!("ALTER {}", kind_keyword(*object_type))
+        }
         Command::ShowRegistrations => "SHOW REGISTRATIONS".into(),
         Command::ReconcileOperation { .. } => "ALTER OPERATION".into(),
         Command::ShowLimits => "SHOW LIMITS".into(),
@@ -105,6 +126,7 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::Show { .. } => "SHOW".into(),
         Command::ShowPolicyReferences { .. } => "SHOW POLICY REFERENCES".into(),
         Command::Describe { .. } => "DESCRIBE".into(),
+        Command::CopyInto { .. } => "COPY INTO".into(),
         Command::Truncate { .. } => "TRUNCATE".into(),
         Command::Begin => "BEGIN".into(),
         Command::Commit => "COMMIT".into(),

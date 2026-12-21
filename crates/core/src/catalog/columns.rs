@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use super::{Catalog, Column, Detail, NameContext, Principal};
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{ObjectId, OperationId};
+use crate::id::{ObjectId, OperationId, Timestamp};
 use crate::ident::{Ident, ObjectName};
 use crate::kind::ObjectKind;
 use crate::privilege::Privilege;
@@ -148,6 +148,21 @@ impl Catalog {
     /// 公開済みのIcebergのschema ID（記録がなければ `None`）。
     pub fn published_schema(&self, table: ObjectId) -> Option<i32> {
         self.published_schemas.get(&table).copied()
+    }
+
+    /// Include the last definition in force at the retention boundary. A clone
+    /// starts with its selected schema, even when its data snapshot is older.
+    pub fn schema_timeline(&self, table: ObjectId, earliest_ms: i64) -> Vec<(i64, i32)> {
+        if let Some(changes) = self.schema_timeline.get(&table) {
+            let start = changes
+                .partition_point(|(ms, _)| *ms <= earliest_ms)
+                .saturating_sub(1);
+            return changes[start..].to_vec();
+        }
+        match (self.objects.get(&table), self.published_schema(table)) {
+            (Some(t), Some(id)) => vec![(t.created_at.0.div_euclid(1000), id)],
+            _ => Vec::new(),
+        }
     }
 
     /// テーブルの作成を公開した後で、Iceberg側のschema IDを記録する。
@@ -347,6 +362,7 @@ impl Catalog {
         op: OperationId,
         schema_id: i32,
         added_field: Option<u32>,
+        now: Timestamp,
     ) -> Result<()> {
         self.transact(|c| {
             let pending = c.pending_columns.remove(&op).ok_or_else(|| {
@@ -368,6 +384,16 @@ impl Catalog {
                 return Err(Error::not_found(&c.qualified_name(table)));
             }
             c.check_privilege_with(&rs, table, Privilege::Ownership)?;
+            let base = c.published_schema(table).unwrap_or(0);
+            c.schema_history
+                .insert((table, base), current.detail.clone());
+            let created = current.created_at.0.div_euclid(1000);
+            let timeline = c
+                .schema_timeline
+                .entry(table)
+                .or_insert_with(|| vec![(created, base)]);
+            let ms = now.0.div_euclid(1000).max(timeline.last().unwrap().0);
+            timeline.push((ms, schema_id));
             let Detail::Table { columns, keys } = &mut c.object_mut(table)?.detail else {
                 return Err(Error::internal("not a table"));
             };

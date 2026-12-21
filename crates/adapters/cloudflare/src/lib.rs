@@ -50,11 +50,20 @@ pub enum Request {
         sql: String,
     },
     Bind {
+        started_ms: Option<i64>,
         session: String,
         sql: String,
         operation: U128,
         #[serde(default)]
         allowed: Option<shirokuma_contracts::capability::Capabilities>,
+    },
+    StagePlan {
+        session: String,
+        sql: String,
+    },
+    StageMatch {
+        pattern: String,
+        keys: Vec<String>,
     },
     ClassifyOperation {
         sql: String,
@@ -67,6 +76,10 @@ pub enum Request {
     },
     Warehouse {
         id: String,
+    },
+    GcLocked,
+    GcInventory {
+        now: i64,
     },
     ActiveWarehouses,
     QueryTargets {
@@ -108,12 +121,13 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .analyze(&session, &sql)
             .map(|(route, caps)| json!({ "route": route, "capabilities": caps })),
         Request::Bind {
+            started_ms,
             session,
             sql,
             operation,
             allowed,
         } => account
-            .bind(&session, &sql, operation, allowed)
+            .bind_at(&session, &sql, operation, allowed, started_ms)
             .map(|b| json!({ "version": account.version(), "bound": b })),
         Request::SessionOwner {
             session,
@@ -127,19 +141,37 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .map(|w| json!({ "warehouse": w })),
         Request::Warehouse { id } => account.warehouse_info(&id),
         Request::QueryTargets { session } => account.query_targets(&session),
+        Request::GcLocked => Ok(json!({"locked": account.gc_locked()})),
+        Request::GcInventory {now} => account.gc_inventory(now),
         Request::ActiveWarehouses => account.active_warehouses().map(|ids| json!({ "ids": ids })),
         Request::WarehouseId { name } => account
             .warehouse_ids(&[name])
             .map(|ids| json!({ "id": ids.into_iter().next() })),
         Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
         Request::Limits => Ok(account.limits()),
+        Request::StagePlan{session,sql}=>account.stage_plan(&session,&sql),
+        Request::StageMatch{pattern,keys}=>regex_lite::RegexBuilder::new(&pattern).size_limit(128*1024).build()
+            .map(|r|json!(keys.iter().map(|k|r.is_match(k)).collect::<Vec<_>>()))
+            .map_err(|_|shirokuma_core::error::Error::new(shirokuma_core::error::ErrorCode::InvalidParameterValue,"Invalid stage pattern.")),
         Request::ClassifyOperation { sql } => {
             Ok(json!({"operation_id_required":account::operation_id_required(&sql)}))
         }
         Request::Classify { sql } => shirokuma_sql::parse(&sql).and_then(|a| {
             use shirokuma_sql::lexer::{Kind, tokenize};
+            use shirokuma_contracts::command::Command;
+            if let shirokuma_sql::Statement::Command(cmd)=&a.statement{
+                if let Command::Storage{settings,..}=cmd && let Some(creds)=&settings.credentials{
+                    return Ok(json!({"route":a.route,"credentials":{"values":creds.values,"before":&sql[..creds.start],"after":&sql[creds.end..]}}))
+                }
+                if let Command::StageFiles{action,..}=cmd{
+                    return Ok(json!({"route":a.route,"files":action}))
+                }
+            }
             if let shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::ReconcileOperation { id }) = &a.statement {
                 return Ok(json!({"route":a.route,"reconcile_operation":id}));
+            }
+            if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::Clone{..})) {
+                return Ok(json!({"route":a.route,"clone_object":true}));
             }
             if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::AlterColumns{..})) {
                 return Ok(json!({"route":a.route,"alter_columns":true}));
@@ -162,7 +194,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             {
                 return Ok(json!({"route": "control", "cancel_query": id}));
             }
-            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
+            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
                 .map(|_| json!({"route":"warehouse", "ctas":true}))

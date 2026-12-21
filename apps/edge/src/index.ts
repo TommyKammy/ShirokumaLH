@@ -1,4 +1,6 @@
 // Workersのエントリポイント。
+import { scheduled } from "./gc-workflow";
+export { CollectionWorkflow } from "./gc-workflow";
 import coreModule from "../wasm/core.wasm";
 import { type AccountApi, createApp } from "./app";
 import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
@@ -36,10 +38,17 @@ function authOf(env: Env): Auth {
   return auth;
 }
 
-export default createApp<Env>((env) => {
+const app = createApp<Env>((env) => {
   if (edgeCore === undefined || edgeCore.isBroken) edgeCore = new CoreWasm(coreModule);
   return {
     core: edgeCore,
+    results: {
+      put: async (key: string, bytes: Uint8Array) => { await env.RESULTS.put(key, new Uint8Array(bytes)); },
+      get: async (key: string) => {
+        const object = await env.RESULTS.get(key);
+        return object ? new Uint8Array(await object.arrayBuffer()) : null;
+      },
+    },
     deviceDB: (sql, ...args) => env.DB.prepare(sql).bind(...args).first<Record<string, unknown>>(),
     account: accountStub(env) as unknown as AccountApi,
     activeQueries: async (warehouse, user, operate, cancel) =>
@@ -84,3 +93,5 @@ export default createApp<Env>((env) => {
     ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   };
 });
+
+export default Object.assign(app, {scheduled});

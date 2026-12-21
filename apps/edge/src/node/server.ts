@@ -17,6 +17,7 @@
 // | `SETUP_TOKEN` | なし | セットアップ用の資格情報（一度だけ使える。値を変えると管理者の復旧に使える） |
 // | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
 // | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
+import { stageEnv } from "../account/stage";
 import { readFile } from "node:fs/promises";
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
@@ -56,6 +57,7 @@ const edge = createNodeEdge({
   authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
   ...(env.AUDIT_NAMESPACE ? { auditNamespace: env.AUDIT_NAMESPACE } : {}),
   ...(auditEngineUrl ? { auditEngineUrl } : {}),
+  ...(env.SHIROKUMA_GC_COMMAND ? {gcCommand:env.SHIROKUMA_GC_COMMAND} : {}),
   engineUrl: env.ENGINE_URL ?? "http://127.0.0.1:8080",
   ...(env.ENGINE_COMMAND === undefined || env.ENGINE_COMMAND === "" ? {} : { engineCommand: env.ENGINE_COMMAND }),
   publicUrl: env.PUBLIC_URL ?? `http://localhost:${port}`,
@@ -65,6 +67,7 @@ const edge = createNodeEdge({
   allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
   firstAdmin,
   ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
+  stage: stageEnv(env),
   accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
   adminUser: env.ADMIN_USER ?? "ADMIN",
   limits,

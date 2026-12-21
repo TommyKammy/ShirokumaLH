@@ -1,6 +1,6 @@
 import { makeVector, Table, tableFromArrays, tableToIPC, TimestampMicrosecond, TimestampNanosecond } from "apache-arrow";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Client, literal, quote } from "../src/client";
+import { ApiError, Client, literal, quote } from "../src/client";
 import { csvBlob } from "../src/worksheet";
 import type { Session } from "../src/shared";
 
@@ -371,4 +371,15 @@ it.each([
   fetcher.mockResolvedValueOnce(Response.json({ code }, { status }));
   await expect(client.sql("CREATE ROLE R")).rejects.toMatchObject({ code });
   expect(client.pending()).toEqual([]);
+});
+
+it("上限の種類に応じて対処を案内し、未知の理由は保持する", () => {
+  const error = (msg: string) => new ApiError("RESOURCE_LIMIT_EXCEEDED", msg, 429);
+  expect(error("the warehouse could not start: The account has reached its limit on running warehouse instances.").message)
+    .toContain("同時起動数");
+  expect(error("The account has used up its daily warehouse run time.").message).toContain("UTC 00:00");
+  const storage = "The account has reached its storage limit.";
+  expect(error(storage)).toMatchObject({ code: "RESOURCE_LIMIT_EXCEEDED", status: 429, message: expect.stringContaining("保存量") });
+  expect(new ApiError("OTHER", storage).message).toBe(storage);
+  expect(error("different limit").message).toBe("different limit");
 });

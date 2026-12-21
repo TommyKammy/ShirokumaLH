@@ -72,6 +72,23 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
             continue;
         }
         let start = i;
+        if sql[i..]
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+            && out
+                .first()
+                .is_some_and(|t: &Token| t.is_word("PUT") || t.is_word("GET"))
+        {
+            i += sql[i..]
+                .find(|c: char| c.is_whitespace() || c == ';')
+                .unwrap_or(sql.len() - i);
+            out.push(Token {
+                kind: Kind::Str(sql[start..i].into()),
+                start,
+                end: i,
+            });
+            continue;
+        }
         if c == b'\'' {
             let mut value = String::new();
             i += 1;

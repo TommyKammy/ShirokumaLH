@@ -22,10 +22,12 @@ pub mod functions;
 mod history;
 mod information;
 pub mod lexer;
+mod metadata;
 pub mod names;
 pub mod operations;
 pub mod parser;
 pub mod query;
+pub mod time_travel;
 pub mod viewcols;
 
 pub use analyze::{Analysis, Statement, parse, parse_ddl_version};

@@ -64,6 +64,7 @@ async fn fixture(columns: &[(&str, &str)]) -> Option<Fixture> {
 impl Fixture {
     fn binding(&self, name: &str) -> Binding {
         Binding {
+            history: None,
             frozen: None,
             string_limits: vec![],
             timestamp_zones: vec![],
@@ -136,6 +137,7 @@ async fn create_insert_select_and_read_again_after_restart() {
     drop(f.engine);
     let engine = Engine::connect(&config().unwrap()).await.unwrap();
     let b = Binding {
+        history: None,
         frozen: None,
         string_limits: vec![],
         timestamp_zones: vec![],
@@ -563,6 +565,10 @@ async fn policies_apply_to_pinned_iceberg_tables() {
         bindings: vec![b],
         views: vec![],
         security: SecurityContext {
+            ranges: Default::default(),
+            sequences: Default::default(),
+            functions: Default::default(),
+            protected_function: false,
             formats: Default::default(),
             user: "U".into(),
             role: "ANALYST".into(),
@@ -712,6 +718,7 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
     let scope = StatementScope {
         bindings: vec![],
         views: vec![ViewBinding {
+            saved: None,
             metadata: None,
             name: "DB.S.V".into(),
             sql: "SELECT ID FROM DB.S.T".into(),
@@ -839,5 +846,122 @@ async fn ctas_reopens_an_empty_input_after_a_later_insert() {
     assert_eq!(
         result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
         0
+    );
+}
+
+#[tokio::test]
+async fn time_travel_uses_the_snapshot_instant_and_preserves_an_empty_parent() {
+    use shirokuma_contracts::scope::{HistoricalRead, HistoryPoint};
+    let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let first = f
+        .run("INSERT INTO DB.S.T VALUES (1)")
+        .await
+        .committed_snapshot
+        .unwrap();
+    let second = f
+        .run("INSERT INTO DB.S.T VALUES (2)")
+        .await
+        .committed_snapshot
+        .unwrap();
+    let table = f.engine.load(&f.ns, &f.table).await.unwrap();
+    let at = table
+        .metadata()
+        .snapshot_by_id(first)
+        .unwrap()
+        .timestamp_ms();
+    let later = table
+        .metadata()
+        .snapshot_by_id(second)
+        .unwrap()
+        .timestamp_ms();
+    assert!(later > at);
+    let point = |text: String, zone: &str| HistoryPoint::Timestamp {
+        text,
+        timezone: zone.to_owned(),
+        format: "AUTO".into(),
+    };
+    let request = |point, before| {
+        let mut b = f.binding("DB.S.T");
+        b.history = Some(HistoricalRead {
+            schema_timeline: Vec::new(),
+            started_ms: later + 1000,
+            earliest_ms: at - 1000,
+            created_ms: at - 100,
+            before,
+            point,
+        });
+        b
+    };
+    let stamp = chrono::DateTime::from_timestamp_millis(at).unwrap();
+    let tokyo = stamp
+        .with_timezone(&chrono_tz::Asia::Tokyo)
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
+    let statement = HistoryPoint::Statement {
+        table_uuid: table.metadata().uuid().to_string(),
+        snapshot_id: first.to_string(),
+        parent_snapshot_id: None,
+        timestamp_ms: at,
+    };
+    for (binding, expected) in [
+        (
+            request(point(stamp.to_rfc3339(), "UTC"), false),
+            Some(first),
+        ),
+        (request(point(tokyo, "Asia/Tokyo"), false), Some(first)),
+        (request(point(stamp.to_rfc3339(), "UTC"), true), None),
+        (
+            request(HistoryPoint::Offset { seconds: -1 }, false),
+            Some(second),
+        ),
+        (
+            request(HistoryPoint::Offset { seconds: -1 }, true),
+            Some(first),
+        ),
+        (request(statement.clone(), true), None),
+    ] {
+        let result = f
+            .engine
+            .execute("SELECT ID FROM DB.S.T", &[binding], None)
+            .await
+            .unwrap();
+        assert_eq!(result.pinned[0].1.snapshot_id, expected);
+        let rows = match expected {
+            None => vec![],
+            Some(id) if id == first => vec![1],
+            _ => vec![1, 2],
+        };
+        assert_eq!(ints(&result.batches, 0), rows);
+    }
+    let mut boundary = request(statement, false);
+    boundary.history.as_mut().unwrap().earliest_ms = at;
+    assert_eq!(
+        f.engine.pin(&boundary).await.unwrap().version().snapshot_id,
+        Some(first)
+    );
+    boundary.history.as_mut().unwrap().earliest_ms += 1;
+    assert_eq!(
+        f.engine.pin(&boundary).await.unwrap_err().code,
+        ErrorCode::TimeTravelDataNotAvailable
+    );
+    let mut missing = request(
+        HistoryPoint::Statement {
+            table_uuid: table.metadata().uuid().to_string(),
+            snapshot_id: second.to_string(),
+            parent_snapshot_id: None,
+            timestamp_ms: later,
+        },
+        true,
+    );
+    assert_eq!(
+        f.engine.pin(&missing).await.unwrap_err().code,
+        ErrorCode::TimeTravelDataNotAvailable
+    );
+    missing.history.as_mut().unwrap().point = HistoryPoint::Offset { seconds: -86400 };
+    assert_eq!(
+        f.engine.pin(&missing).await.unwrap_err().code,
+        ErrorCode::TimeTravelDataNotAvailable
     );
 }

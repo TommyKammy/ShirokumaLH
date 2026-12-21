@@ -1,5 +1,8 @@
 // Account DO（段階0の計画07）。アカウントに1つだけ置く、権限の正本。中身は service.ts の AccountService。
 // 記録はDOのSQLiteに置く。`sql.exec` は同期的で、書いた内容は応答より前に永続化される（output gate）。
+import { stageEnv } from "./stage";
+import { Readers } from "./gc";
+import { cloneHttp } from "./clone";
 import { invalidateAfterRestore, migrateAccount } from "./schema";
 import type { AuditEvent } from "../audit";
 import { AuditStore } from "./audit-store";
@@ -85,6 +88,9 @@ export class AccountDO extends DurableObject<Env> {
       coreModule,
       log,
       {
+        ...(env.GC_ENGINE_URL && env.GC_TOKEN
+          ? { clone: cloneHttp(env.GC_ENGINE_URL, env.GC_TOKEN, this.maintenanceFetch) }
+          : env.ENGINE_URL ? { clone: cloneHttp(env.ENGINE_URL) } : {}),
         insertStep: async (warehouse, request, execution) => unwrap(await (await this.gate(warehouse)).insertStep(warehouse, request, execution)),
         reconcileData: async (warehouse, intent) => unwrap(await (await this.gate(warehouse)).reconcileData(warehouse, intent)),
         findCreated: async (warehouse, pending) => unwrap(await (await this.gate(warehouse)).findCreated(warehouse, pending)),
@@ -98,6 +104,7 @@ export class AccountDO extends DurableObject<Env> {
         // 本番の既定はセットアップ用の資格情報（仕様書 §4.1）。FIRST_ADMIN_SUBJECT を与えると、その外部IDの人だけを
         // 最初から管理者にする。開発用（FIRST_ADMIN=dev）は ADMIN_USER の管理者を置く。
         ...firstAdminConfig(firstAdminFromEnv(env)),
+        stage: stageEnv(env),
         // 費用の上限（仕様書 §6.4）。読めない値ならDOの作成が失敗する（黙って上限なしにしない）。
         limits: limitsFromEnv(env),
       },
@@ -112,6 +119,39 @@ export class AccountDO extends DurableObject<Env> {
         },
       },
     );
+    if (env.GC_ENGINE_URL) {
+      this.service.enableCollection(new Readers((sql,...args) => ctx.storage.sql.exec(sql,...args).toArray()));
+    }
+  }
+
+  pendingReads(owner: string) {
+    return capture(() => this.service.pendingReads(owner));
+  }
+
+  readLease(id: string, active: boolean, owner?: string) {
+    return capture(() => this.service.readLease(id, active, owner));
+  }
+
+  private readonly maintenanceFetch: typeof fetch = (input, init) => {
+    const service = this.env.GC_SERVICE;
+    return service ? service.fetch(input, init) : fetch(input, init);
+  };
+
+  async collect() {
+    const endpoint = this.env.GC_ENGINE_URL;
+    const token = this.env.GC_TOKEN;
+    if (!endpoint || !token || token.length < 32) throw Error("Maintenance is disabled");
+    const url = new URL("/gc",endpoint);
+    if (url.protocol !== "https:" && url.hostname !== "127.0.0.1") throw Error("Invalid GC endpoint");
+    const report = await this.service.collect(async input => {
+      const response = await this.maintenanceFetch(url,{method:"POST",redirect:"manual",
+        headers:{"content-type":"application/json",authorization:`Bearer ${token}`},body:JSON.stringify(input)});
+      if (!response.ok) throw Error("GC rescan required");
+      return response.json<import("./gc").GCReport>();
+    });
+    if ("busy" in report) return {busy:true};
+    const {expired,unregistered,deleted,deferred} = report;
+    return {expired,unregistered,deleted,deferred};
   }
 
   /** ウェアハウスのDO（オブジェクトIDで引く）。このDOと同じ地域に置く（placement.ts）。 */
@@ -225,8 +265,10 @@ export class AccountDO extends DurableObject<Env> {
     allowed?: Capability[],
     operationId?: string,
     actor?: import("../core/wasm").StatementActor,
+    queryId?: string,
+    expectedVersion?: number,
   ): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed, operationId, actor));
+    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion));
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {
@@ -245,6 +287,10 @@ export class AccountDO extends DurableObject<Env> {
   /** 測定用（計画07【本番】）: このDOの実際の場所。 */
   async placement(): Promise<{ colo: string | null; loc: string | null }> {
     return whereAmI();
+  }
+
+  async reserveSequences(ids: Record<string, number>) {
+    return capture(() => this.service.reserveSequences(ids));
   }
 
   async sync(after: number, limit: number): Promise<Outcome<SyncPage>> {

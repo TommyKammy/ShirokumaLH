@@ -5,6 +5,7 @@
 // 環境変数（verify-auth.sh が ~/.config/shirokumalh/edge.env から渡す。値は表示しない）:
 //   SHIROKUMA_EDGE_URL           エッジの公開のURL（harness.ts の BASE_URL になる）
 //   SHIROKUMA_ACCESS_TOKEN       Cloudflare Access のトークン（`cf-access-token` で送る。Accessの後ろでなければ空）
+//   CF_ACCESS_CLIENT_ID・CF_ACCESS_CLIENT_SECRET  Access のサービス用資格情報（上記の代わり）
 //   SETUP_TOKEN                  セットアップ用の資格情報（最初の管理者を作るときだけ使う）
 //   SHIROKUMA_ADMIN_EMAIL・SHIROKUMA_ADMIN_PASSWORD  最初の管理者にするBetter Authの利用者
 //   LIVE_REPEAT                  ログインとトークンの発行を順に繰り返す回数（CPU時間の標本。既定3）
@@ -26,10 +27,22 @@ const ADMIN = "ADMIN";
 /** Cloudflare Access のトークンを付けて送る。 */
 const f: Fetch = (r: Request) => {
   const access = env.SHIROKUMA_ACCESS_TOKEN;
-  if (access === undefined || access === "") return fetch(r);
+  const client = env.CF_ACCESS_CLIENT_ID;
+  const secret = env.CF_ACCESS_CLIENT_SECRET;
+  if (!access && !client && !secret) return fetch(r);
+  if (new URL(r.url).origin !== BASE_URL || !BASE_URL.startsWith("https://")) {
+    throw Error("unexpected Access destination");
+  }
   const headers = new Headers(r.headers);
-  headers.set("cf-access-token", access);
-  return fetch(new Request(r, { headers }));
+  // Access が Cookie を付加する構成でも、同一オリジンの POST として送る。
+  if (r.method === "POST" && !headers.has("origin")) headers.set("origin", BASE_URL);
+  if (access) headers.set("cf-access-token", access);
+  else {
+    if (!client || !secret) throw Error("incomplete Access service token");
+    headers.set("CF-Access-Client-Id", client);
+    headers.set("CF-Access-Client-Secret", secret);
+  }
+  return fetch(new Request(r, { headers, redirect: "manual" }));
 };
 
 async function post(path: string, body: unknown, headers: Record<string, string> = {}) {

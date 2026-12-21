@@ -110,6 +110,8 @@ pub enum ObjectState {
     Active,
     /// 削除済み。`purge_after` を過ぎたら完全に消す（仕様書 §7.3）。
     Dropped {
+        // The journal can contain several drops at the same millisecond.
+        order: u64,
         at: Timestamp,
         purge_after: Timestamp,
     },
@@ -162,16 +164,21 @@ pub enum Detail {
     Stage {
         external: bool,
         url: Option<String>,
+        sealed: Option<String>,
+        format: Option<ObjectId>,
+        options: BTreeMap<String, String>,
     },
     FileFormat {
-        format_type: String,
+        options: BTreeMap<String, String>,
     },
     Sequence {
         start: i64,
+        next: Option<i64>,
         increment: i64,
     },
     Function {
-        signature: String,
+        args: Vec<(String, String)>,
+        referenced: Vec<ObjectId>,
         return_type: String,
         body: String,
         secure: bool,
@@ -285,6 +292,27 @@ pub struct NameContext {
 
 type NameKey = (Namespace, Option<ObjectId>, Ident);
 
+/// A file outcome published atomically with the operation decision.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LoadRecord {
+    pub name: String,
+    pub location: String,
+    pub etag: String,
+    pub size: u64,
+    pub at_ms: i64,
+    pub parsed: i64,
+    pub loaded: i64,
+    pub errors: i64,
+    pub status: String,
+    pub query_id: String,
+}
+
+impl LoadRecord {
+    pub fn retained(&self, now_ms: i64) -> bool {
+        self.at_ms > now_ms.saturating_sub(64 * 86_400_000)
+    }
+}
+
 /// カタログ。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Catalog {
@@ -292,6 +320,8 @@ pub struct Catalog {
     version: u64,
     grants_version: u64,
     objects: BTreeMap<ObjectId, Object>,
+    // ACCOUNT_USAGE only. Never part of name resolution, grants, or UNDROP.
+    deleted_views: alloc::collections::VecDeque<Object>,
     /// 公開済み（Active）のオブジェクトの名前の索引。
     names: BTreeMap<NameKey, ObjectId>,
     /// ロールの付与: (付与先, ロール) → 付与者。
@@ -317,9 +347,24 @@ pub struct Catalog {
     pending_columns: BTreeMap<OperationId, columns::PendingColumnChange>,
     /// テーブルごとの公開済みのIcebergのschema ID（仕様書 §3.6.5）。
     published_schemas: BTreeMap<ObjectId, i32>,
+    // A logical move or SWAP never moves an Iceberg table.
+    table_databases: BTreeMap<ObjectId, ObjectId>,
+    // Logical types and keys of superseded Iceberg schemas (for AT/BEFORE CLONE).
+    schema_history: BTreeMap<(ObjectId, i32), Detail>,
+    // Public schema transitions, independent of data snapshot commits.
+    schema_timeline: BTreeMap<ObjectId, Vec<(i64, i32)>>,
+    loads: BTreeMap<ObjectId, Vec<LoadRecord>>,
 }
 
 impl Catalog {
+    pub fn loads(&self, id: ObjectId) -> &[LoadRecord] {
+        self.loads.get(&id).map(Vec::as_slice).unwrap_or_default()
+    }
+    pub fn record_loads(&mut self, id: ObjectId, rows: Vec<LoadRecord>, now_ms: i64) {
+        let history = self.loads.entry(id).or_default();
+        history.retain(|r| r.retained(now_ms));
+        history.extend(rows);
+    }
     /// アカウント名。
     pub fn account_name(&self) -> &Ident {
         &self.account_name
@@ -341,6 +386,10 @@ impl Catalog {
 
     pub fn object(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(&id)
+    }
+
+    pub fn deleted_views(&self) -> impl Iterator<Item = &Object> {
+        self.deleted_views.iter()
     }
 
     pub fn objects(&self) -> impl Iterator<Item = &Object> {
@@ -516,6 +565,13 @@ impl Catalog {
         (o.kind.namespace(), o.parent, o.name.clone())
     }
 
+    pub fn table_database(&self, id: ObjectId) -> Option<ObjectId> {
+        self.table_databases
+            .get(&id)
+            .copied()
+            .or_else(|| self.schema_and_database(id).1)
+    }
+
     pub(crate) fn index_add(&mut self, id: ObjectId) -> Result<()> {
         let o = self
             .objects
@@ -524,6 +580,11 @@ impl Catalog {
         let key = Self::name_key(o);
         if self.names.contains_key(&key) {
             return Err(Error::internal("index_add: name already taken"));
+        }
+        if o.kind == ObjectKind::Table
+            && let Some(db) = self.schema_and_database(id).1
+        {
+            self.table_databases.entry(id).or_insert(db);
         }
         self.names.insert(key, id);
         Ok(())
@@ -554,6 +615,11 @@ impl Catalog {
     pub(crate) fn remove_object_fully(&mut self, id: ObjectId) {
         self.index_remove(id);
         self.objects.remove(&id);
+        self.table_databases.remove(&id);
+        self.published_schemas.remove(&id);
+        self.schema_timeline.remove(&id);
+        self.schema_history.retain(|(t, _), _| *t != id);
+        self.loads.remove(&id);
         self.grants
             .retain(|k, _| k.target != GrantTarget::Object(id) && k.grantee != id);
         self.future_grants

@@ -8,17 +8,20 @@ import { describe, expect, it, vi } from "vitest";
 import { NO_LIMITS } from "../src/account/service";
 import type { Limits } from "../src/core/types";
 import { createNodeEdge } from "../src/node/runtime";
+import * as collector from "../src/node/gc";
+import { HttpEngine } from "../src/engine/http";
 
 const engineServer = new URL("../../../target/debug/shirokuma-server", import.meta.url).pathname;
 
 function edge(
   dataDir: string,
-  extra: { engineUrl?: string; secondMs?: number; engineCommand?: string; limits?: Limits } = {},
+  extra: { engineUrl?: string; secondMs?: number; engineCommand?: string; gcCommand?: string; limits?: Limits } = {},
 ) {
   return createNodeEdge({
     ...(extra.secondMs === undefined ? {} : { gate: { autoSuspendUnitMs: extra.secondMs } }),
     ...(extra.engineCommand === undefined ? {} : { engineCommand: extra.engineCommand }),
     ...(extra.limits === undefined ? {} : { limits: extra.limits }),
+    ...(extra.gcCommand === undefined ? {} : { gcCommand: extra.gcCommand, engineEnv: {} }),
     dataDir,
     coreWasmPath: new URL("../wasm/core.wasm", import.meta.url).pathname,
     authMigrationPath: new URL("../migrations/0001_better_auth.sql", import.meta.url).pathname,
@@ -99,6 +102,36 @@ describe("ネイティブ版のウェアハウスの再起動", () => {
       server.close();
     }
   });
+});
+
+describe.skipIf(!existsSync(engineServer))("読み取り応答の喪失と実体の停止", () => {
+  it.each([true, false])("管理対象の実体の停止だけで回収を再開する (managed=%s)", async (managed) => {
+    // Drive the collector manually, using a real child for the managed case.
+    const timer = vi.spyOn(collector, "startCollector").mockReturnValue(() => {});
+    const lost = vi.spyOn(HttpEngine.prototype, "execute").mockRejectedValueOnce(Error("reply lost"));
+    const health = managed ? undefined : vi.spyOn(HttpEngine.prototype, "ensureRunning").mockResolvedValue(undefined);
+    const a = edge(":memory:", { gcCommand: engineServer, ...(managed ? { engineCommand: engineServer } : {}) });
+    try {
+      const admin = (await json(a.app, "/v1/sessions", { user: "ADMIN" })).body.token;
+      const sql = (q: string) => json(a.app, "/v1/sql", { sql: q }, { authorization: `Bearer ${admin}` });
+      const collect = () => a.account.collect(async () => ({
+        storage_bytes: "0", expired: 0, deleted: 0, unregistered: 0, deferred: 0, roots: [],
+      }));
+      expect((await sql("USE ROLE ACCOUNTADMIN")).status).toBe(200);
+      expect((await sql("CREATE WAREHOUSE w AUTO_SUSPEND = 0")).status).toBe(200);
+      expect((await sql("SELECT 1")).status).toBe(500);
+      expect(lost).toHaveBeenCalledOnce();
+      expect(await collect()).toEqual({ busy: true });
+      expect((await sql("ALTER WAREHOUSE w SUSPEND")).status).toBe(200);
+      if (managed) await vi.waitFor(async () => expect(await collect()).toHaveProperty("deleted", 0), { timeout: 5000 });
+      else expect(await collect()).toEqual({ busy: true });
+    } finally {
+      a.close();
+      health?.mockRestore();
+      lost.mockRestore();
+      timer.mockRestore();
+    }
+  }, 30_000);
 });
 
 describe.skipIf(!existsSync(engineServer))("ネイティブ版の終了と費用の上限", () => {

@@ -459,10 +459,14 @@ impl Catalog {
                         ReferenceReason::Assigned
                     },
                     columns: a.columns.clone(),
-                    releasable_after: match o.state {
+                    releasable_after: core::iter::successors(Some(o), |o| {
+                        o.parent.and_then(|p| self.objects.get(&p))
+                    })
+                    .filter_map(|o| match o.state {
                         ObjectState::Dropped { purge_after, .. } => Some(purge_after),
                         _ => None,
-                    },
+                    })
+                    .min(),
                 }
             })
             .collect())

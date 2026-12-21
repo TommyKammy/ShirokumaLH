@@ -140,3 +140,37 @@
   outline-offset: 2px;
   background: #f3f4fd;
 }
+
+dialog.inspect-dialog {
+  width: min(900px, 94vw);
+  max-height: 90dvh;
+  overflow-wrap: anywhere;
+}
+.inspect-dialog > * {
+  min-width: 0;
+}
+.inspect-dialog .scroll {
+  max-height: 50dvh;
+}
+.inspect-dialog .sql {
+  max-height: 36dvh;
+  overflow: auto;
+}
+.travel {
+  min-width: 0;
+}
+.travel summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+.snapshot-id {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  width: 18ch;
+  font-size: 11px;
+}
+.inspector .pairs dd {
+  margin-inline-start: 0;
+  overflow-wrap: anywhere;
+}

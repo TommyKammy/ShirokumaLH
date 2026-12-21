@@ -12,7 +12,7 @@ pub struct ColumnPlan {
 }
 
 use shirokuma_core::operation::{PublishedColumn, PublishedVersion};
-fn version(c: &Catalog, table: ObjectId, schema_id: i32) -> Result<PublishedVersion> {
+pub(super) fn version(c: &Catalog, table: ObjectId, schema_id: i32) -> Result<PublishedVersion> {
     let columns = c
         .object(table)
         .and_then(|o| o.detail.columns())
@@ -121,7 +121,7 @@ impl Account {
                 ledger.ready_without_children(id, epoch, now)?;
             } else {
                 let mut preview = catalog.clone();
-                preview.publish_column_change(id, p.schema_id, p.added_field_id)?;
+                preview.publish_column_change(id, p.schema_id, p.added_field_id, now)?;
                 ledger.add_child(
                     id,
                     epoch,
@@ -239,10 +239,9 @@ impl Account {
             )?;
             ledger.settle(id, now)?;
         }
-        let reply = match self
-            .session(session)
-            .and_then(|_| catalog.publish_column_change(id, plan.schema_id, plan.added_field_id))
-        {
+        let reply = match self.session(session).and_then(|_| {
+            catalog.publish_column_change(id, plan.schema_id, plan.added_field_id, now)
+        }) {
             Ok(()) => {
                 let reply = json!({"kind":"done","rows":ResultSet::status("Statement executed successfully."),"operation":format_operation_id(id)});
                 ledger.set_result(id, reply.to_string())?;

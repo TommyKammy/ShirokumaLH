@@ -1,3 +1,4 @@
+import { transfer } from "./transfer";
 import { ApiError, decode, executionContext, type Result, uuid7 } from "../../web/src/client";
 import type { Session } from "../../web/src/shared";
 import { CliError, type Options } from "./options";
@@ -48,6 +49,7 @@ export async function execute(
   }
   try {
     const res = await send("/v1/sql", { sql, operation_id, page_size: o.pageSize });
+    if (res.headers.get("x-shirokuma-transfer") === "1") return await transfer(res, sql, signal);
     const result = await decode(res);
     if (operation_id && result.operationId !== operation_id)
       throw new CliError("応答の操作 ID が一致しません。");

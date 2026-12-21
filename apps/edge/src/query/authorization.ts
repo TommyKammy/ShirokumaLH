@@ -13,6 +13,8 @@ export async function resultFingerprint(request: WarehouseRequest): Promise<stri
 
 /** 内部の記録。マッピングテーブルの64ビットの版はエンジンで照合するまで文字列として保つ。 */
 export interface SavedQueryAccess {
+  /** 再認可時も OFFSET と保持期間は結果を作った文の開始時刻を基準にする。 */
+  startedMs?: number;
   sql: string;
   fingerprint: string;
   mappingPins: string | null;
@@ -24,5 +26,13 @@ export async function savedQueryAccess(sql: string, request: WarehouseRequest, r
   if (pins === null || !response.ok) return null;
   const fingerprint = await resultFingerprint(request);
   if (!fingerprint) return null;
-  return { sql, fingerprint, mappingPins: pins === "[]" ? null : pins };
+  const access: SavedQueryAccess = { sql, fingerprint, mappingPins: pins === "[]" ? null : pins };
+  for (const binding of request.bindings) {
+    const started = (binding as {history?: {started_ms: number}}).history?.started_ms;
+    if (started !== undefined) {
+      access.startedMs = started;
+      break;
+    }
+  }
+  return access;
 }

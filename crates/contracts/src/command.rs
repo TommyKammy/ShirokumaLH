@@ -4,6 +4,7 @@
 //! 引用符付きはそのまま。仕様書 §3.4）。式やSELECTの本体（ビューの定義、ポリシーの本体、列の既定値）は、
 //! パーサが切り出した原文を持つ（sqlparserで検査済み）。
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -107,6 +108,8 @@ pub enum Container {
 pub enum GrantOn {
     Account,
     Object {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Vec<String>>,
         object_type: ObjectType,
         name: Name,
     },
@@ -149,6 +152,8 @@ pub enum ShowGrants {
 /// `SHOW ... STARTS WITH '...' LIMIT n FROM '...'`。どれも名前（`name` の列）に当てる。
 #[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ShowPage {
+    #[serde(default)]
+    pub terse: bool,
     /// 名前の先頭（大文字小文字を区別する）。
     pub starts_with: Option<String>,
     /// 返す行の上限（1〜10000）。
@@ -171,6 +176,10 @@ pub enum ShowKind {
     Columns,
     MaskingPolicies,
     RowAccessPolicies,
+    Stages,
+    FileFormats,
+    Sequences,
+    Functions,
 }
 
 /// `SHOW ... IN` の範囲。
@@ -235,6 +244,8 @@ pub enum ContainerChange {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationChange {
+    /// テーブルの保持日数。UNSET は上位の値を継承する。
+    RetentionDays(Option<i64>),
     /// `SET COMMENT = '...'`（`None` は `UNSET COMMENT`）。ビューだけ。
     Comment(Option<String>),
     /// `SET SECURE`・`UNSET SECURE`。ビューだけ。
@@ -407,6 +418,41 @@ pub enum ParamScope {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
+    Sequence {
+        mode: Option<CreateMode>,
+        if_exists: bool,
+        name: Name,
+        start: Option<i64>,
+        increment: Option<i64>,
+        comment: Option<String>,
+    },
+    CreateFunction {
+        mode: CreateMode,
+        name: Name,
+        args: Vec<(String, String)>,
+        return_type: String,
+        body: String,
+        secure: bool,
+        comment: Option<String>,
+    },
+    CopyInto {
+        spec: Box<CopySpec>,
+    },
+    Storage {
+        object_type: ObjectType,
+        name: Name,
+        mode: Option<CreateMode>,
+        if_exists: bool,
+        settings: Box<StorageOptions>,
+    },
+    StageFiles {
+        action: StageAction,
+        name: Name,
+        path: String,
+        pattern: Option<String>,
+        local: Option<String>,
+        overwrite: bool,
+    },
     UseRole {
         name: String,
     },
@@ -584,6 +630,8 @@ pub enum Command {
         columns: Vec<String>,
     },
     Drop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Vec<String>>,
         object_type: ObjectType,
         if_exists: bool,
         name: Name,
@@ -617,8 +665,27 @@ pub enum Command {
     ShowGrants {
         target: ShowGrants,
     },
+    Clone {
+        object_type: ObjectType,
+        mode: CreateMode,
+        name: Name,
+        source: Name,
+        selector: Option<String>,
+        copy_grants: bool,
+    },
+    Undrop {
+        object_type: ObjectType,
+        name: Name,
+    },
+    Swap {
+        object_type: ObjectType,
+        name: Name,
+        other: Name,
+    },
     Show {
         kind: ShowKind,
+        #[serde(default)]
+        history: bool,
         like: Option<String>,
         scope: ShowIn,
         /// `STARTS WITH '...'`・`LIMIT n [FROM '...']`（段階1A）。
@@ -630,6 +697,8 @@ pub enum Command {
         policy: Name,
     },
     Describe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<Vec<String>>,
         object_type: ObjectType,
         name: Name,
     },
@@ -648,7 +717,7 @@ impl Command {
     /// 振り分け先。
     pub const fn route(&self) -> Route {
         match self {
-            Command::Truncate { .. } => Route::Warehouse,
+            Command::CopyInto { .. } | Command::Truncate { .. } => Route::Warehouse,
             _ => Route::Control,
         }
     }
@@ -670,9 +739,79 @@ impl Command {
             | Command::Show { .. }
             | Command::ShowPolicyReferences { .. }
             | Command::Describe { .. } => Capabilities::READ,
-            Command::Truncate { .. } => Capabilities::WRITE,
+            Command::StageFiles {
+                action: StageAction::Get | StageAction::List,
+                ..
+            } => Capabilities::READ,
+            Command::CopyInto { .. } | Command::StageFiles { .. } | Command::Truncate { .. } => {
+                Capabilities::WRITE
+            }
             Command::Begin | Command::Commit | Command::Rollback => Capabilities::NONE,
             _ => Capabilities::ADMIN,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum StageAction {
+    List,
+    Remove,
+    Put,
+    Get,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub struct StorageOptions {
+    pub options: alloc::collections::BTreeMap<String, String>,
+    pub format: Option<Name>,
+    pub comment: Option<String>,
+    pub url: Option<String>,
+    pub credentials: Option<StageCredentials>,
+}
+
+/// Source span is used to replace the entire credential clause before journaling.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StageCredentials {
+    pub start: usize,
+    pub end: usize,
+    pub values: alloc::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CopySpec {
+    pub target: Name,
+    pub columns: Vec<String>,
+    pub stage: Name,
+    pub path: String,
+    pub files: Vec<String>,
+    pub pattern: Option<String>,
+    pub format: Option<Name>,
+    pub options: alloc::collections::BTreeMap<String, String>,
+    pub on_error: String,
+    pub match_by: String,
+    pub force: bool,
+}
+
+/// An immutable selection. Credentials and signed URLs never enter the journal.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CopyFile {
+    pub name: String,
+    pub location: String,
+    pub etag: String,
+    pub size: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CopyBatch {
+    pub stamp: String,
+    pub files: Vec<CopyFile>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CopyResult {
+    pub file: CopyFile,
+    pub parsed: u64,
+    pub loaded: u64,
+    pub errors: u64,
+    pub status: String,
 }

@@ -21,6 +21,14 @@ use serde::{Deserialize, Serialize};
 /// 文の実行者の文脈。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityContext {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub functions: std::collections::BTreeMap<String, shirokuma_contracts::scope::SqlFunction>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ranges: std::collections::BTreeMap<String, SequenceBlock>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sequences: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub protected_function: bool,
     #[serde(default)]
     pub formats: std::collections::BTreeMap<String, String>,
     pub user: String,
@@ -34,6 +42,10 @@ pub struct SecurityContext {
 impl Default for SecurityContext {
     fn default() -> Self {
         SecurityContext {
+            ranges: Default::default(),
+            sequences: Default::default(),
+            functions: Default::default(),
+            protected_function: false,
             formats: Default::default(),
             user: String::new(),
             role: "PUBLIC".into(),
@@ -140,6 +152,13 @@ fn const_string(name: &'static str, value: &str) -> ScalarUDF {
 /// セッションにコンテキスト関数を登録する。
 pub fn register(ctx: &SessionContext, security: &SecurityContext) {
     crate::formats::register(ctx, &security.formats);
+    for id in security.sequences.keys() {
+        ctx.register_udf(ScalarUDF::new_from_impl(NextVal {
+            name: format!("__lh_next_{id}"),
+            block: security.ranges.get(id).cloned(),
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Volatile),
+        }));
+    }
     ctx.register_udf(const_string("current_role", &security.role));
     ctx.register_udf(const_string("current_user", &security.user));
     let mut roles: BTreeSet<String> = security.roles.iter().cloned().collect();
@@ -149,4 +168,81 @@ pub fn register(ctx: &SessionContext, security: &SecurityContext) {
         roles,
         signature: Signature::string(1, Volatility::Stable),
     }));
+}
+
+/// The cursor belongs to the execution, shared by all sessions for its views and policies.
+/// Durable plans contain only sequence identities. A fresh range is attached at execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequenceBlock(
+    String,
+    String,
+    u32,
+    #[serde(skip)] Arc<std::sync::atomic::AtomicU32>,
+);
+
+impl SequenceBlock {
+    pub fn new(first: i64, step: i64, count: u32) -> Self {
+        Self(
+            first.to_string(),
+            step.to_string(),
+            count,
+            Default::default(),
+        )
+    }
+}
+
+impl PartialEq for SequenceBlock {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.0, &self.1, self.2) == (&other.0, &other.1, other.2)
+    }
+}
+impl Eq for SequenceBlock {}
+impl std::hash::Hash for SequenceBlock {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.0, &self.1, self.2).hash(state);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NextVal {
+    name: String,
+    block: Option<SequenceBlock>,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for NextVal {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let exhausted = || {
+            datafusion::common::DataFusionError::Execution("Sequence allocation exhausted.".into())
+        };
+        let SequenceBlock(first, step, count, cursor) =
+            self.block.as_ref().ok_or_else(exhausted)?;
+        let n = u32::try_from(args.number_rows).map_err(|_| exhausted())?;
+        let offset = cursor
+            .try_update(Relaxed, Relaxed, |i| {
+                i.checked_add(n).filter(|end| end <= count)
+            })
+            .map_err(|_| exhausted())?;
+        let first = first.parse::<i64>().map_err(|_| exhausted())?;
+        let step = step.parse::<i64>().map_err(|_| exhausted())?;
+        let values = (offset..offset + n)
+            .map(|i| {
+                i64::try_from(i128::from(first) + i128::from(step) * i128::from(i))
+                    .map_err(|_| exhausted())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ColumnarValue::Array(Arc::new(
+            datafusion::arrow::array::Int64Array::from(values),
+        )))
+    }
 }

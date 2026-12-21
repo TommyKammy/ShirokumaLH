@@ -88,7 +88,7 @@ export function redactSql(sql: string): string {
     }
   }
   // 定義中の参照先や条件は、履歴の閲覧者が所有しているとは限らない。
-  if (/^\s*(?:CREATE|ALTER)\b/i.test(out) && /\b(?:VIEW|POLICY)\b/i.test(out)) return masked;
+  if (/^\s*(?:CREATE|ALTER)\b/i.test(out) && /\b(?:VIEW|POLICY|FUNCTION)\b/i.test(out)) return masked;
   return secret.test(out) ? masked : out.trim().slice(0, 8192);
 }
 

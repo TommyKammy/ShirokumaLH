@@ -7,14 +7,37 @@
 //!
 //! `SHIROKUMA_CATALOG_URI` がなければ、生存確認だけに答える待機の状態で起動する（Containerの起動の確認用）。
 
+mod gc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use shirokuma_engine::{Engine, EngineConfig};
 use shirokuma_server::lifecycle;
 
+async fn clone_once() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = Engine::connect(&EngineConfig::from_env()?).await?;
+    let step = serde_json::from_reader(std::io::stdin())?;
+    println!("{}", engine.clone_reply(step).await);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--clone") {
+        if clone_once().await.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(mode) = std::env::args().nth(1)
+        && matches!(mode.as_str(), "--gc-worker" | "--gc-http")
+    {
+        if let Err(e) = gc::run(mode == "--gc-http").await {
+            eprintln!("Maintenance worker stopped: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let started = Instant::now();
     let opts = match lifecycle::parse_args(std::env::args().skip(1)) {
         Ok(o) => o,

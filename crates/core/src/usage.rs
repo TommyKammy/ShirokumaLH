@@ -349,6 +349,11 @@ impl Usage {
         true
     }
 
+    /// Unique live data and delete files after a completed, fenced sweep.
+    pub fn reconcile_storage(&mut self, bytes: u64) {
+        self.storage_bytes = bytes;
+    }
+
     pub fn storage_bytes(&self) -> u64 {
         self.storage_bytes
     }

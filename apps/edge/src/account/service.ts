@@ -1,3 +1,6 @@
+import { sealCredentials, stageFiles, type StageEnv, type Ticket } from "./stage";
+import { resumeClone, type CloneTransport } from "./clone";
+import { Maintenance, type Readers, type Transport } from "./gc";
 import type { CtasReservation } from "../core/types";
 // アカウントの権限の正本（Account DOの中身。段階0の計画07、ADR-0001 §3、仕様書 §4.3の13）。
 //
@@ -15,6 +18,7 @@ import type {
   Capability,
   ColumnChangeResult,
   ColumnPlan,
+  CopyBatch,
   CoreError,
   CreateProof,
   CtasInput,
@@ -50,6 +54,7 @@ export interface LogStore {
 
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
+  clone?: CloneTransport;
   findCreated?(warehouse: string, pending: PendingTable): Promise<CreateProof | null>;
   insertStep?(warehouse: string, request: InsertEngineRequest, execution?: InsertExecution): Promise<string>;
   reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
@@ -71,6 +76,7 @@ export interface WarehouseInstances {
 }
 
 export interface AccountConfig {
+  stage?: StageEnv;
   account: string;
   adminUser: string;
   /** 外部IDの発行元（認証の発行者。auth.ts の authIssuer）。 */
@@ -199,12 +205,42 @@ export interface UploadResult {
 }
 
 export type WriteOutcome =
-  | { state: "COMMITTED"; rows: string | null }
+  | { state: "COMMITTED"; rows: string | null; merge?: string[]; copy?: ResultSet }
   | { state: "COMMITTED"; status: string; missing: boolean }
   | { state: "FAILED"; error: CoreError }
   | { state: "UNKNOWN" };
 
 export function writeOutcome({ state, result, statement, missing }: Pick<InsertState, "state" | "result" | "statement" | "missing">): WriteOutcome {
+  if (state === "COMMITTED" && statement === "MERGE") {
+    // Keep Int64 counts as decimal strings across the JS boundary.
+    if (!result || !/^\[\d+,\d+,\d+\]$/.test(result))
+      throw edgeError("INTERNAL_ERROR", "The committed MERGE counts are unavailable.");
+    return { state, rows: null, merge: result.slice(1, -1).split(",") };
+  }
+  if (state === "COMMITTED" && statement === "COPY INTO") {
+    if (result === null) throw edgeError("INTERNAL_ERROR", "The committed COPY report is unavailable.");
+    const reports = JSON.parse(result) as {
+      file: { name: string };
+      status: string;
+      parsed: number;
+      loaded: number;
+      errors: number;
+    }[];
+    return {
+      state,
+      rows: null,
+      copy: {
+        columns: [
+          { name: "file", type: "text" },
+          { name: "status", type: "text" },
+          { name: "rows_parsed", type: "int" },
+          { name: "rows_loaded", type: "int" },
+          { name: "errors_seen", type: "int" },
+        ],
+        rows: reports.map((r) => [r.file.name, r.status, r.parsed, r.loaded, r.errors]),
+      },
+    };
+  }
   if (state === "COMMITTED" && statement === "TRUNCATE") {
     if (result === null) throw edgeError("INTERNAL_ERROR", "The committed TRUNCATE status is unavailable.");
     return { state, status: result, missing: missing === true };
@@ -219,7 +255,7 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
         typeof saved.body.sqlstate === "string" && Number.isInteger(saved.status) && saved.status >= 400 && saved.status <= 599) {
       return { state, error: { ...saved.body, status: saved.status } };
     }
-    const message = result && result !== "Statement executed successfully." && !/^\d+$/.test(result) ? result : `The ${statement ?? "INSERT"} did not commit.`;
+    const message = statement !== "COPY INTO" && statement !== "MERGE" && result && result !== "Statement executed successfully." && !/^\d+$/.test(result) ? result : `The ${statement ?? "INSERT"} did not commit.`;
     return { state, error: { code: "COMMIT_CONFLICT", sqlstate: "40001", status: 409, message } };
   }
   if (state === "UNKNOWN") return { state };
@@ -231,8 +267,9 @@ export type ExecuteResult = { executedOn?: string } & (
    * `warehouse` は文の後のセッションのウェアハウスの名前、`warehouse_id` はそのオブジェクトID（利用者が次のウェアハウスの
    * 文で知らせる。ウェアハウスのDOを引く）。
    */
-  | { kind: "rows"; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
+  | { kind: "rows"; show?: string; ticket?: Ticket; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
   | { kind: "truncate"; operation: string; status: string; missing: boolean; version: number; queryTag: string; queryId: string }
+  | { kind: "merge"; counts: string[]; operation: string; version: number; queryTag: string; queryId: string }
   | ({ kind: "insert" } | { kind: "delete" } | { kind: "update" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
 );
@@ -249,6 +286,35 @@ export const LOG_FORMAT = 1;
 export class AccountService {
   private readonly operations = new Map<string, Promise<void>>();
   private core: CoreWasm | undefined;
+  private maintenance?: Maintenance;
+
+  enableCollection(readers: Readers) {
+    this.maintenance = new Maintenance(readers);
+  }
+
+  pendingReads(owner: string) {
+    if (!this.maintenance) throw Error("GC is not configured");
+    return this.maintenance.readers.pending(owner);
+  }
+
+  readLease(id: string, active: boolean, owner?: string) {
+    if (!this.maintenance) throw Error("GC is not configured");
+    if (active && this.gcLocked()) throw edgeError("CATALOG_VERSION_CHANGED", "GC publication fence active");
+    this.maintenance.lease(id, active, owner);
+  }
+
+  private gcLocked() {
+    return this.state().call({op:"gc_locked"}).locked;
+  }
+
+  collect(send: Transport) {
+    if (!this.maintenance) throw Error("GC is not configured");
+    return this.maintenance.collect(
+      () => this.state().call({op:"gc_inventory", now:this.clock()}),
+      (generation,now,roots,finish,storage) => this.apply({type:"gc_checkpoint",generation,now,roots,finish,...(storage===undefined ? {} : {storage_bytes:storage})}),
+      send,
+    );
+  }
 
   constructor(
     private readonly module: WebAssembly.Module,
@@ -292,7 +358,7 @@ export class AccountService {
     }
     // デプロイの設定の上限が記録と違えば、記録する（写しも同じ上限で判定する）。
     const limits = this.config.limits;
-    if (limits !== undefined && !sameLimits(core.call({ op: "limits" }), limits)) {
+    if (limits !== undefined && !this.gcLocked() && !sameLimits(core.call({ op: "limits" }), limits)) {
       this.apply({ type: "set_limits", ...limits });
     }
     return core;
@@ -329,6 +395,17 @@ export class AccountService {
       }
     }
     return r.reply;
+  }
+
+  reserveSequences(ids: Record<string, number>) {
+    const reply = this.apply({ type: "reserve_sequences", ids });
+    if ("error" in reply) throw new CoreFailure(reply.error);
+    if (reply.kind !== "sequences") throw edgeError("INTERNAL_ERROR", "Missing sequence reservation.");
+    return reply.ranges;
+  }
+
+  private withSequences(pin: InsertPin, sequences?: Record<string, number> | null) {
+    return sequences ? { ...pin, ranges: this.reserveSequences(sequences) } : pin;
   }
 
   version(): number {
@@ -508,16 +585,50 @@ export class AccountService {
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
-  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor): Promise<ExecuteResult> {
+  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId: string = crypto.randomUUID(), expectedVersion?: number): Promise<ExecuteResult> {
+    // The comparison and admission must be synchronous inside the operation queue.
+    const checkSelection = () => {
+      if (expectedVersion !== undefined && this.version() !== expectedVersion) {
+        throw edgeError("STALE_TABLE_SELECTION", "The account changed after the table was selected.");
+      }
+    };
     // 操作 ID の順番待ちをする経路では、順番が回ってきた時点でも照合する。
     const run = () => {
       if (actor) checkActor(this.sessionInfo(session), actor);
+      checkSelection();
       return this.executeStatement(session, sql, allowed, operationId);
     };
     const classification = this.state().call({ op: "classify", sql });
+    if (classification.credentials) {
+      // Keep the original SQL out of the durable log and its warehouse replicas.
+      sql = await sealCredentials(this.config.stage, classification.credentials, sql);
+    }
+    if (classification.files) {
+      if (operationId !== undefined) throw operationIdsForWarehouse();
+      this.checkScope(session, sql, allowed);
+      const plan = () => {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        return this.state().call({ op: "stage_plan", session, sql });
+      };
+      const result = await stageFiles(this.config.stage, plan, (pattern, keys) =>
+        this.state().call({ op: "stage_match", pattern, keys }),
+      );
+      return { ...this.rows(session, result.rows), ...(result.ticket && { ticket: result.ticket }) };
+    }
     if (classification.reconcile_operation !== undefined) {
       // Serialize with the original writer, including its network round trip.
       return this.withOperation(classification.reconcile_operation, run);
+    }
+    if (classification.clone_object) {
+      const operation = operationId ?? uuid7(this.clock());
+      return this.withOperation(operation, async () => {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        this.checkScope(session, sql, allowed);
+        checkSelection();
+        const initial = this.apply({ type: "prepare_clone", session, sql, operation, seed: random128(), now: this.clock() });
+        const result = await resumeClone(session, initial, this.physical.clone, e => this.apply(e), this.clock);
+        return { ...this.rows(session, result.rows), operation };
+      });
     }
     if (classification.alter_columns) {
       return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined,actor);
@@ -526,20 +637,24 @@ export class AccountService {
     const audit: { executedOn?: string } = {};
     const recordWarehouse = (id: string) => { audit.executedOn = id; };
     if (classification.ctas) {
-      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor);
+      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor, queryId);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
       return { ...this.rows(session, result.rows), operation: result.operation, ...audit };
     }
+    const requiresJournal = classification.copy_into || classification.merge || classification.overwrite;
+    if (requiresJournal) operationId ??= uuid7(this.clock());
     if (operationId === undefined) return run();
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed, undefined, actor);
-    if (classification.insert_values || classification.insert_select || classification.simple_delete || classification.simple_update || classification.truncate) {
-      const queryId = crypto.randomUUID();
+    if (requiresJournal || classification.insert_values || classification.insert_select ||
+        classification.simple_delete || classification.simple_update || classification.truncate) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
         missing: result.missing, version: this.version(), queryId, queryTag, ...audit };
+      if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit };
+      if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit };
       if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The write committed but its affected row count is unavailable.");
       return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit };
@@ -567,7 +682,7 @@ export class AccountService {
 
   /** Internal admission only. Call under the operation slot shared with reconciliation. */
   private async reserveCtas(session: string, sql: string, operation: string, execution = this.writeExecution(session), actor?: StatementActor) {
-    const entry = {type:"admit_ctas" as const, session, operation, sql, seed:random128(), now:this.clock()};
+    const entry = {type:"admit_ctas" as const, session, operation, query_id:execution.queryId, sql, seed:random128(), now:this.clock()};
     const result = this.apply({...entry, input:null});
     if ("error" in result) throw new CoreFailure(result.error);
     if (result.kind !== "inspect_ctas") return result;
@@ -600,11 +715,12 @@ export class AccountService {
     allowed?: Capability[],
     recordWarehouse?: (id: string) => void,
     actor?: StatementActor,
+    queryId?: string,
   ) {
     return this.withOperation(operation, async () => {
       if (actor) checkActor(this.sessionInfo(session), actor);
       this.checkScope(session, sql, allowed);
-      const execution = this.writeExecution(session);
+      const execution = this.writeExecution(session, queryId);
       const state = await this.reserveCtas(session, sql, operation, execution, actor);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
@@ -671,7 +787,7 @@ export class AccountService {
       let prepared: { body: string };
       try {
         prepared = await this.ctasStage(warehouse,
-          { stage: "prepare_ctas", operation, plan: state.plan, pin }, execution);
+          { stage: "prepare_ctas", operation, plan: state.plan, pin: this.withSequences(pin, state.sequences) }, execution);
       } catch (e) {
         return abandon(e);
       }
@@ -756,12 +872,13 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     uploadTarget?: string,
+    queryId: string = crypto.randomUUID(),
   ): Promise<T> {
     return this.withOperation(operation, async () => {
       const admit = (pin: InsertPin | null) => {
         if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
-        const request = { session, operation, sql, pin, now: this.clock() };
+        const request = { session, operation, query_id: queryId, sql, pin, now: this.clock() };
         return this.apply(uploadTarget === undefined
           ? { type: "admit_insert", ...request }
           : { type: "admit_upload", object_id: uploadTarget, ...request });
@@ -802,15 +919,29 @@ export class AccountService {
     const execution = (): InsertExecution => {
       return { ...this.writeExecution(session, queryId), queuedMs, ranMs };
     };
+    const stage = (reserved?: CopyBatch) => stageFiles(
+      this.config.stage,
+      () => {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        return this.state().call({ op: "stage_plan", session, sql });
+      },
+      (pattern, keys) => this.state().call({ op: "stage_match", pattern, keys }),
+      reserved,
+    );
     return this.withInsertLease(
       session,
       sql,
       operation,
-      async ({ warehouse, namespace, table, request }) => {
+      async ({ warehouse, namespace, table, request, copy }) => {
         const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table, ...(request ? { request } : {}) }, execution()));
         const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
         queuedMs = queueUsedMs;
         ranMs = runUsedMs;
+        if (copy) {
+          if (!pin.input) throw edgeError("INTERNAL_ERROR", "Missing COPY binding.");
+          pin.input.copy = (await stage()).selection;
+          if (!pin.input.copy) throw edgeError("INTERNAL_ERROR", "Missing COPY selection.");
+        }
         return pin as InsertPin;
       },
       async (work) => {
@@ -843,8 +974,11 @@ export class AccountService {
           checkpoint?.("leased");
           let prepared: { body: string | null; rows: string } | { body: string | null; status: string };
           try {
+            const batch = work.pin.input?.copy;
+            const copy = batch && (await stage(batch)).read;
+            if (batch && !copy) throw edgeError("INTERNAL_ERROR", "Missing COPY sources.");
             prepared = JSON.parse(
-              await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: work.pin }, execution()),
+              await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: this.withSequences(work.pin, work.sequences), ...(copy && { copy }) }, execution()),
             );
           } catch (error) {
             // No child exists yet. A failed preparation cannot have sent a commit.
@@ -890,6 +1024,7 @@ export class AccountService {
       allowed,
       actor,
       uploadTarget,
+      queryId,
     );
   }
 
@@ -947,17 +1082,23 @@ export class AccountService {
     if ("error" in reply) throw new CoreFailure(reply.error);
     switch (reply.kind) {
       case "done": {
+        // Keep the version that produced the inspected rows across any awaits.
+        const observed = this.log.head();
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
         for (const id of reply.abort ?? []) await this.instances?.abort(id);
         const r = this.rows(session, reply.rows);
-        return reply.operation === undefined ? r : { ...r, operation: reply.operation };
+        return { ...r, ...((reply.show || reply.rows?.object_id) && { version: observed }), ...(reply.show && { show: reply.show }), ...(reply.operation && { operation: reply.operation }) };
       }
       case "warehouse":
         return { kind: "warehouse", warehouse: reply.warehouse, warehouse_id: reply.warehouse_id };
       case "column_step":
         if (!reply.actor || !reply.plan) throw edgeError("INTERNAL_ERROR","Missing column reconciliation context");
         return this.resumeColumns(session,reply);
+      case "clone_step": {
+        const recorded = await resumeClone(session, reply, this.physical.clone, e => this.apply(e), this.clock);
+        return this.rows(session, recorded.rows);
+      }
       case "reconcile_ctas": {
         const state = { ...reply.reservation, warehouse: reply.warehouse };
         const recorded = await this.resumeCtas(session, state.pending.operation, state, this.writeExecution(session), reply.actor);

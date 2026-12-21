@@ -49,6 +49,12 @@ for (const grant of ["ROLE MCP_WRITER TO USER MCP_USER",
     "USAGE ON WAREHOUSE INSERT_CONTRACT", "INSERT ON TABLE " + dest,
     "UPDATE ON TABLE " + updTable, "SELECT ON TABLE " + updTable,
     "DELETE ON TABLE " + delTable, "SELECT ON TABLE " + delTable, "SELECT ON TABLE " + src].map(g => g + " TO ROLE MCP_WRITER")]) await command("GRANT " + grant);
+const mergeTable = db + ".MCP_MERGE";
+await command(`CREATE TABLE ${mergeTable} (id BIGINT)`);
+for (const priv of ["SELECT","INSERT","UPDATE","DELETE"])
+  await command(`GRANT ${priv} ON TABLE ${mergeTable} TO ROLE MCP_WRITER`);
+const overwrite = `INSERT OVERWRITE INTO ${mergeTable} SELECT 1`;
+const merge = `MERGE INTO ${mergeTable} t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET id=t.id+1`;
 const writer = (await json("/v1/sessions", { user: "MCP_USER" })).token;
 await json("/v1/sql", {sql:"USE ROLE MCP_WRITER"}, writer);
 await json("/v1/sql", {sql:"USE WAREHOUSE INSERT_CONTRACT"}, writer);
@@ -105,11 +111,23 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
     const result = await run({sql:query, operation_id:id});
     if (!scopes.includes("sql:write")) {
       assert.equal(result.body.code, "INSUFFICIENT_PRIVILEGES");
+      for (const sql of [overwrite,merge])
+        assert.equal((await run({sql, operation_id:uuid7()})).body.code, "INSUFFICIENT_PRIVILEGES");
       assert.equal((await run({sql:update, operation_id:updateId})).body.code, "INSUFFICIENT_PRIVILEGES");
       assert.equal((await run({sql:remove, operation_id:removeId})).body.code, "INSUFFICIENT_PRIVILEGES");
       continue;
     }
     assert.deepEqual(result.body.rows, [[3]], JSON.stringify(result.body));
+    const overId = uuid7(), mergeId = uuid7();
+    await affected(overwrite, overId, 1, "inserted");
+    assert.deepEqual((await run({sql:merge, operation_id:mergeId})).body.rows, [[0,1,0]]);
+    assert.deepEqual((await run({sql:overwrite, operation_id:overId})).body.rows, [[1]]);
+    const merged = await insert(mergeId,merge);
+    assert.equal(merged.status,200);
+    const counts = tableFromIPC(new Uint8Array(await merged.arrayBuffer()));
+    assert.equal(counts.getChildAt(1).get(0),1n);
+    assert.deepEqual((await run({sql:`SELECT id FROM ${mergeTable}`})).body.rows,[[2]]);
+    console.log(`OK: ${base} MERGE and INSERT OVERWRITE SQL/MCP cross-replay and scope checks`);
     await count(id);
     const second = uuid7();
     await count(second);
@@ -170,7 +188,7 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
   } finally { await client.close(); }
 }
 assert.equal((await (await insert(crypto.randomUUID())).json()).code, "INVALID_PARAMETER_VALUE");
-assert.equal((await (await insert(uuid7(), query.replace("INSERT INTO","INSERT OVERWRITE INTO"))).json()).code, "FEATURE_NOT_SUPPORTED");
+assert.equal((await (await insert(uuid7(), query.replace("INSERT INTO","INSERT OVERWRITE INTO"))).json()).code, "INSUFFICIENT_PRIVILEGES");
 assert.equal((await (await insert(crypto.randomUUID(), remove)).json()).code, "INVALID_PARAMETER_VALUE");
 assert.equal((await (await insert(uuid7(), `DELETE FROM ${delTable} USING ${src} WHERE ${delTable}.id = ${src}.id`)).json()).code, "FEATURE_NOT_SUPPORTED");
 assert.equal((await (await insert(crypto.randomUUID(), update)).json()).code, "INVALID_PARAMETER_VALUE");
