@@ -159,22 +159,44 @@ impl Decoder<'_> {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let mut valid = vec![true; self.rows.len()];
+        let inputs = (0..self.schema.fields().len())
+            .map(|i| {
+                Arc::new(StringArray::from_iter(
+                    self.rows.iter().map(|r| r[i].as_deref()),
+                )) as ArrayRef
+            })
+            .collect();
+        self.append_batch(inputs, self.rows.len())?;
+        self.rows.clear();
+        Ok(())
+    }
+
+    // CSV and JSON supply text, Parquet supplies native Arrow arrays in target order.
+    fn append_batch(&mut self, inputs: Vec<ArrayRef>, rows: usize) -> Result<()> {
+        let mut valid = vec![true; rows];
         let mut arrays = Vec::new();
-        for (i, field) in self.schema.fields().iter().enumerate() {
-            let input = StringArray::from_iter(self.rows.iter().map(|r| r[i].as_deref()));
-            let col = cast(&input, field.data_type()).map_err(|_| bad())?;
+        for (i, (field, input)) in self.schema.fields().iter().zip(inputs).enumerate() {
+            let col = cast(input.as_ref(), field.data_type()).map_err(|_| bad())?;
             let limit = self
                 .limits
                 .iter()
                 .find(|(p, _)| *p == i)
                 .map(|(_, n)| *n as usize);
             for (j, ok) in valid.iter_mut().enumerate() {
-                if col.is_null(j) && (!field.is_nullable() || !input.is_null(j))
-                    || limit
-                        .is_some_and(|n| input.is_valid(j) && input.value(j).chars().count() > n)
-                {
+                if col.is_null(j) && (!field.is_nullable() || !input.is_null(j)) {
                     *ok = false;
+                }
+            }
+            if let Some(limit) = limit {
+                let text = cast(col.as_ref(), &DataType::Utf8).map_err(|_| bad())?;
+                let strings = text
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(bad)?;
+                for (ok, value) in valid.iter_mut().zip(strings.iter()) {
+                    if value.is_some_and(|s| s.chars().count() > limit) {
+                        *ok = false;
+                    }
                 }
             }
             arrays.push(col);
@@ -190,7 +212,6 @@ impl Decoder<'_> {
         dml::check_required_fields(&self.schema, &arrays)?;
         self.batches
             .push(RecordBatch::try_new(self.schema.clone(), arrays)?);
-        self.rows.clear();
         Ok(())
     }
     fn positions(&self, names: &[String]) -> Result<Vec<Option<usize>>> {
@@ -385,21 +406,16 @@ impl Decoder<'_> {
         }
         for batch in builder.build().map_err(|_| bad())? {
             let batch = batch.map_err(|_| bad())?;
-            let text = batch
-                .columns()
+            let inputs = positions
                 .iter()
-                .map(|c| cast(c, &DataType::Utf8).map_err(|_| bad()))
-                .collect::<Result<Vec<_>>>()?;
-            for i in 0..batch.num_rows() {
-                let row = positions
-                    .iter()
-                    .map(|pos| {
-                        let c = text[(*pos)?].as_any().downcast_ref::<StringArray>()?;
-                        c.is_valid(i).then(|| c.value(i).to_owned())
-                    })
-                    .collect();
-                self.row(Some(row))?;
-            }
+                .zip(self.schema.fields())
+                .map(|(pos, field)| match pos {
+                    Some(i) => batch.column(*i).clone(),
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                })
+                .collect();
+            self.append_batch(inputs, batch.num_rows())?;
+            self.parsed += batch.num_rows() as u64;
         }
         Ok(())
     }
@@ -598,6 +614,60 @@ mod tests {
             values.values().as_ref(),
             &[900719925474099111, -123456789012345678]
         );
+    }
+
+    #[test]
+    fn parquet_binary_is_not_decoded_as_utf8_and_bad_rows_are_filtered() {
+        use datafusion::arrow::array::BinaryArray;
+        let bytes: &[u8] = &[0xff, 0, 0x80];
+        let binary = BinaryArray::from(vec![Some(bytes), None, Some(bytes), Some(bytes)]);
+        let ids = StringArray::from(vec!["1", "2", "invalid", "4"]);
+        let names = StringArray::from(vec!["one", "two", "ok", "long"]);
+        let source = RecordBatch::try_from_iter(vec![
+            ("bytes", Arc::new(binary) as ArrayRef),
+            ("id", Arc::new(ids) as ArrayRef),
+            ("name", Arc::new(names) as ArrayRef),
+        ])
+        .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let mut writer = ArrowWriter::try_new(&mut file, source.schema(), None).unwrap();
+        writer.write(&source).unwrap();
+        writer.close().unwrap();
+        file.rewind().unwrap();
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "PARQUET".into())]),
+            columns: vec![],
+            match_by: "CASE_INSENSITIVE".into(),
+            on_error: "CONTINUE".into(),
+            sources: vec![],
+        };
+        let mut d = Decoder {
+            read: &read,
+            schema: Arc::new(ArrowSchema::new(vec![
+                Field::new("ID", DataType::Int64, false),
+                Field::new("BYTES", DataType::Binary, true),
+                Field::new("NAME", DataType::Utf8, false),
+                Field::new("MISSING", DataType::Int64, true),
+            ])),
+            limits: &[(2, 3)],
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        d.decode(file).unwrap();
+        assert_eq!((d.parsed, d.errors), (4, 2));
+        let batch = &d.batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        let data = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert!(data.is_valid(0));
+        assert_eq!(data.value(0), bytes);
+        assert!(data.is_null(1));
+        assert_eq!(batch.column(3).null_count(), 2);
     }
 
     #[test]
