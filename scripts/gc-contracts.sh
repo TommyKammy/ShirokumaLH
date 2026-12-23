@@ -34,10 +34,26 @@ wait_for() {
   echo "not ready: $1" >&2
   exit 1
 }
-apps/edge/scripts/build-core.sh >/dev/null
-pnpm --dir apps/edge build:node >/dev/null
-cargo build --quiet -p shirokuma-server
+# SHIROKUMA_GC_PREBUILT=1 は用意済みの成果物だけを使い、3つのビルドをすべて省略する。
+prebuilt="${SHIROKUMA_GC_PREBUILT:-0}"
+case "$prebuilt" in
+  0|1) ;;
+  *)
+    echo "NG: invalid SHIROKUMA_GC_PREBUILT: $prebuilt (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
 server="$root/target/debug/shirokuma-server"
+if [[ "$prebuilt" == 1 ]]; then
+  if [[ ! -x "$server" || ! -s "$root/apps/edge/wasm/core.wasm" || ! -s "$root/apps/edge/dist/node-server.mjs" ]]; then
+    echo "NG: SHIROKUMA_GC_PREBUILT=1 requires executable target/debug/shirokuma-server, nonempty apps/edge/wasm/core.wasm and apps/edge/dist/node-server.mjs" >&2
+    exit 1
+  fi
+else
+  apps/edge/scripts/build-core.sh >/dev/null
+  pnpm --dir apps/edge build:node >/dev/null
+  cargo build --quiet -p shirokuma-server
+fi
 secret="$(openssl rand -hex 32)"
 gc_token="$(openssl rand -hex 32)"
 export SHIROKUMA_GC_BUCKET=warehouse
