@@ -35,6 +35,7 @@ impl Snapshot {
             | Entry::InstanceStop { now, .. }
             | Entry::GateInstanceStop { now, .. }
             | Entry::WarehouseEvent { now, .. }
+            | Entry::ResourceTick { now }
             | Entry::Execute { now, .. } => now,
             _ => return None,
         };

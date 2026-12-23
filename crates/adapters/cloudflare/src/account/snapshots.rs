@@ -172,11 +172,34 @@ impl Account {
                     .display(),
             },
         };
+        let statement = matches!(&point, HistoryPoint::Statement { .. });
+        let snapshot_visibility = if statement {
+            Vec::new()
+        } else {
+            self.snapshot_visibility
+                .get(&id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|(_, ms)| **ms >= earliest_ms)
+                        .map(|(snapshot, ms)| (snapshot.to_string(), *ms))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let pending_snapshots = if statement {
+            Vec::new()
+        } else {
+            self.pending_wap_publish_snapshots(id)
+        };
         Ok(HistoricalRead {
-            schema_timeline: match &point {
-                HistoryPoint::Statement { .. } => Vec::new(),
-                _ => catalog.schema_timeline(id, earliest_ms),
+            schema_timeline: if statement {
+                Vec::new()
+            } else {
+                catalog.schema_timeline(id, earliest_ms)
             },
+            snapshot_visibility,
+            pending_snapshots,
             point,
             before: selector.before,
             created_ms,

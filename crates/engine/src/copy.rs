@@ -4,9 +4,11 @@ use super::*;
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::compute::{cast, filter};
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde::de::{Deserializer as _, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use shirokuma_contracts::command::{CopyFile, CopyResult};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 
@@ -68,10 +70,42 @@ async fn download(client: &reqwest::Client, source: &Source) -> Result<File> {
 }
 
 type Row = Vec<Option<String>>;
+
+fn json_object(raw: &str) -> Option<(HashMap<String, &RawValue>, bool)> {
+    struct ObjectVisitor;
+    impl<'de> Visitor<'de> for ObjectVisitor {
+        type Value = (HashMap<String, &'de RawValue>, bool);
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut values = HashMap::new();
+            let mut duplicate = false;
+            while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                if values.insert(key, value).is_some() {
+                    duplicate = true;
+                }
+            }
+            Ok((values, duplicate))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let out = de.deserialize_map(ObjectVisitor).ok()?;
+    de.end().ok()?;
+    Some(out)
+}
+
 struct Decoder<'a> {
     read: &'a CopyRead,
     schema: SchemaRef,
     limits: &'a [(usize, u32)],
+    variants: &'a [(String, String)],
     rows: Vec<Row>,
     batches: Vec<RecordBatch>,
     parsed: u64,
@@ -92,12 +126,21 @@ impl CopyRead {
             s.into()
         }
     }
-    fn validate(&self, schema: &SchemaRef) -> Result<()> {
+    fn validate(&self, schema: &SchemaRef, variants: &[(String, String)]) -> Result<()> {
         let ty = self.opt("TYPE", "");
         if ty == "CSV" && self.match_by != "NONE" && !self.yes("PARSE_HEADER") {
             return Err(EngineError::syntax(
                 "CSV name matching requires PARSE_HEADER=TRUE.",
             ));
+        }
+        if ty == "JSON" && self.match_by == "NONE" {
+            let single = schema.fields().len() == 1
+                && variants.iter().any(|(name, kind)| {
+                    name == schema.field(0).name() && crate::variant::is_variant_type(kind)
+                });
+            if !single {
+                return Err(unsupported());
+            }
         }
         // Reject options that this reader cannot honor, even if the general
         // FILE FORMAT DDL can store them for a different consumer.
@@ -136,6 +179,18 @@ impl CopyRead {
     }
 }
 impl Decoder<'_> {
+    fn variant_kind(&self, name: &str) -> Option<&str> {
+        self.variants
+            .iter()
+            .find(|(column, _)| column == name)
+            .map(|(_, kind)| kind.as_str())
+    }
+    fn single_variant(&self) -> Option<&str> {
+        if self.read.match_by != "NONE" || self.schema.fields().len() != 1 {
+            return None;
+        }
+        self.variant_kind(self.schema.field(0).name())
+    }
     fn reject(&mut self, count: u64) -> Result<()> {
         self.errors += count;
         if count > 0 && self.read.on_error == "ABORT_STATEMENT" {
@@ -176,7 +231,29 @@ impl Decoder<'_> {
         let mut valid = vec![true; rows];
         let mut arrays = Vec::new();
         for (i, (field, input)) in self.schema.fields().iter().zip(inputs).enumerate() {
-            let col = cast(input.as_ref(), field.data_type()).map_err(|_| bad())?;
+            let mut col = cast(input.as_ref(), field.data_type()).map_err(|_| bad())?;
+            if let Some(kind) = self.variant_kind(field.name()) {
+                let text = cast(col.as_ref(), &DataType::Utf8).map_err(|_| bad())?;
+                let strings = text
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(bad)?;
+                let mut out: Vec<Option<String>> = Vec::with_capacity(rows);
+                for (j, ok) in valid.iter_mut().enumerate() {
+                    if !*ok || strings.is_null(j) {
+                        out.push(None);
+                        continue;
+                    }
+                    match crate::variant::canonicalize(kind, strings.value(j)) {
+                        Ok(value) => out.push(Some(value)),
+                        Err(_) => {
+                            *ok = false;
+                            out.push(None);
+                        }
+                    }
+                }
+                col = Arc::new(StringArray::from(out));
+            }
             let limit = self
                 .limits
                 .iter()
@@ -238,57 +315,25 @@ impl Decoder<'_> {
         }
         Ok(positions)
     }
-    fn csv(&mut self, reader: impl Read) -> Result<()> {
+    fn csv(&mut self, mut reader: impl Read) -> Result<()> {
         let config = self.read;
-        let [delimiter] = config.opt("FIELD_DELIMITER", ",").as_bytes() else {
-            return Err(unsupported());
-        };
-        let mut builder = csv::ReaderBuilder::new();
-        builder
-            .has_headers(false)
-            .flexible(true)
-            .delimiter(*delimiter);
-        match config.opt("FIELD_OPTIONALLY_ENCLOSED_BY", "\"").as_bytes() {
-            b"NONE" => {
-                builder.quoting(false);
+        let options =
+            crate::csv::CsvOptions::from_options(&config.options, true).ok_or_else(unsupported)?;
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).map_err(|_| storage())?;
+        let records = crate::csv::parse_records(&data, &options);
+        let mut iter = records.into_iter().skip(options.skip_header);
+        let names: Vec<String> = if options.parse_header {
+            match iter.next() {
+                Some(Ok(record)) => record.into_iter().map(|f| f.text).collect(),
+                Some(Err(())) | None => {
+                    if iter.len() == 0 {
+                        vec![]
+                    } else {
+                        return Err(bad());
+                    }
+                }
             }
-            [quote] => {
-                builder.quote(*quote);
-            }
-            _ => return Err(unsupported()),
-        }
-        let nulls = if let Some(list) = config.options.get("NULL_IF") {
-            let mut parser = csv::ReaderBuilder::new();
-            parser.has_headers(false).quote(b'\'');
-            parser
-                .from_reader(
-                    list.trim_start_matches('(')
-                        .trim_end_matches(')')
-                        .as_bytes(),
-                )
-                .records()
-                .next()
-                .transpose()
-                .map_err(|_| bad())?
-                .unwrap_or_default()
-        } else {
-            csv::StringRecord::from(vec!["\\N"])
-        };
-        let mut rdr = builder.from_reader(reader);
-        let mut iter = rdr.records().skip(
-            config
-                .opt("SKIP_HEADER", "0")
-                .parse()
-                .map_err(|_| unsupported())?,
-        );
-        let names: Vec<String> = if config.yes("PARSE_HEADER") {
-            iter.next()
-                .transpose()
-                .map_err(|_| bad())?
-                .unwrap_or_default()
-                .iter()
-                .map(String::from)
-                .collect()
         } else {
             vec![]
         };
@@ -303,8 +348,7 @@ impl Decoder<'_> {
         for record in iter {
             let record = match record {
                 Ok(record) => record,
-                Err(e) if e.is_io_error() => return Err(storage()),
-                Err(_) => {
+                Err(()) => {
                     self.row(None)?;
                     continue;
                 }
@@ -318,19 +362,16 @@ impl Decoder<'_> {
             let values = positions
                 .iter()
                 .map(|pos| {
-                    let text = record.get((*pos)?)?;
-                    let text = if config.yes("TRIM_SPACE") {
-                        text.trim()
+                    let field = record.get((*pos)?)?;
+                    let text = if options.trim_space {
+                        field.text.trim()
                     } else {
-                        text
+                        field.text.as_str()
                     };
-                    if text.is_empty() && config.opt("EMPTY_FIELD_AS_NULL", "TRUE") == "TRUE"
-                        || nulls.iter().any(|v| v == text)
-                    {
-                        None
-                    } else {
-                        Some(text.to_owned())
-                    }
+                    let null = !field.quoted
+                        && ((text.is_empty() && options.empty_as_null)
+                            || options.nulls.iter().any(|v| v == text));
+                    if null { None } else { Some(text.to_owned()) }
                 })
                 .collect();
             self.row(Some(values))?;
@@ -340,9 +381,12 @@ impl Decoder<'_> {
     fn json_row(&mut self, raw: &RawValue) -> Result<()> {
         // Keep numeric tokens verbatim until the destination type is known.
         // Parsing through Value::Number would round decimals via f64.
-        let Ok(obj) = serde_json::from_str::<HashMap<String, &RawValue>>(raw.get()) else {
+        let Some((obj, duplicate)) = json_object(raw.get()) else {
             return self.row(None);
         };
+        if duplicate && !self.variants.is_empty() {
+            return self.row(None);
+        }
         let mut values = HashMap::new();
         for (k, v) in obj {
             if values.insert(self.read.key(&k), v.get()).is_some() {
@@ -354,20 +398,33 @@ impl Decoder<'_> {
         for field in self.schema.fields() {
             let value = values.get(&self.read.key(field.name()));
             matched |= value.is_some();
-            row.push(match value.copied() {
-                None | Some("null") => None,
-                Some(v) if v.starts_with('"') => Some(serde_json::from_str(v).map_err(|_| bad())?),
-                Some(v) if v.starts_with(['[', '{']) => return self.row(None),
-                Some(v) => Some(v.to_owned()),
-            })
+            if self.variant_kind(field.name()).is_some() {
+                row.push(value.map(|v| (*v).to_owned()));
+            } else {
+                row.push(match value.copied() {
+                    None | Some("null") => None,
+                    Some(v) if v.starts_with('"') => {
+                        Some(serde_json::from_str(v).map_err(|_| bad())?)
+                    }
+                    Some(v) if v.starts_with(['[', '{']) => return self.row(None),
+                    Some(v) => Some(v.to_owned()),
+                });
+            }
         }
         self.row(matched.then_some(row))
+    }
+    fn json_record(&mut self, raw: &RawValue) -> Result<()> {
+        if self.single_variant().is_some() {
+            self.row(Some(vec![Some(raw.get().to_owned())]))
+        } else {
+            self.json_row(raw)
+        }
     }
     fn json(&mut self, reader: impl BufRead) -> Result<()> {
         if self.read.yes("STRIP_OUTER_ARRAY") {
             let array: Vec<Box<RawValue>> = serde_json::from_reader(reader).map_err(|_| bad())?;
             for v in array {
-                self.json_row(&v)?
+                self.json_record(&v)?
             }
         } else {
             // Split before decoding: invalid UTF-8 belongs to a single record.
@@ -378,7 +435,7 @@ impl Decoder<'_> {
                     continue;
                 }
                 match serde_json::from_slice(&line) {
-                    Ok(v) => self.json_row(v)?,
+                    Ok(v) => self.json_record(v)?,
                     Err(_) => self.row(None)?,
                 }
             }
@@ -452,6 +509,8 @@ impl Decoder<'_> {
     }
 }
 
+type CopyPrepared = (Option<CommitBody>, String, Option<String>);
+
 impl Engine {
     pub async fn prepare_copy(
         &self,
@@ -461,115 +520,158 @@ impl Engine {
         prefixes: &[String],
         read: CopyRead,
     ) -> Result<(Option<CommitBody>, String)> {
-        let _ticket = crate::runtime::admit().await;
-        crate::cancel::admitted();
+        let (body, report, _) = self
+            .prepare_copy_with_access(scope, evidence, version, prefixes, read)
+            .await?;
+        Ok((body, report))
+    }
 
-        let [b] = scope.bindings.as_slice() else {
-            return Err(changed());
-        };
-        let pinned = self.pin(b).await?;
-        if pinned.version() != *version
-            || crate::snapshot::write_prefixes(pinned.table(), &evidence) != prefixes
-        {
-            return Err(changed());
-        }
-        let resolved = self
-            .resolve_table(b, Arc::new(pinned.clone()), &VersionReport::default())
-            .await?;
-        let target = WriteTarget {
-            pinned,
-            policies: resolved.policies,
-            string_limits: b.string_limits.clone(),
-            timestamp_zones: b.timestamp_zones.clone(),
-            name: b.name.clone(),
-            table: b.table.clone(),
-            namespace: b.namespace.clone(),
-        };
-        check_current(&target)?;
-        let schema = Arc::new(schema_to_arrow_schema(target.pinned.iceberg_schema())?);
-        let limits = target.bounded_strings()?;
-        read.validate(&schema)?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| storage())?;
-        let table = target.pinned.table();
-        let identity = crate::row_identity::field_id(table.metadata())?;
-        let mut results = vec![];
-        let mut added_data = vec![];
-        for source in &read.sources {
-            let file = download(&client, source).await?;
-            let mut d = Decoder {
-                read: &read,
-                schema: schema.clone(),
-                limits: &limits,
-                parsed: 0,
-                errors: 0,
-                rows: vec![],
-                batches: vec![],
-            };
-            if let Err(e) = d.decode(file) {
-                if e.code != ErrorCode::InvalidValueForType || read.on_error == "ABORT_STATEMENT" {
-                    return Err(e);
+    /// COPY INTO の準備と、更新先の列を記録したアクセス情報を返す。
+    pub fn prepare_copy_with_access<'a>(
+        &'a self,
+        scope: &'a StatementScope,
+        evidence: Evidence,
+        version: &'a PinnedVersion,
+        prefixes: &'a [String],
+        read: CopyRead,
+    ) -> BoxFuture<'a, Result<CopyPrepared>> {
+        Box::pin(async move {
+            let (result, access) = crate::access::scope(async {
+                let _ticket = crate::runtime::admit().await;
+                crate::cancel::admitted();
+
+                let [b] = scope.bindings.as_slice() else {
+                    return Err(changed());
+                };
+                let pinned = self.pin(b).await?;
+                if pinned.version() != *version
+                    || crate::snapshot::write_prefixes(pinned.table(), &evidence) != prefixes
+                {
+                    return Err(changed());
                 }
-                d.batches.clear();
-                d.parsed += 1;
-                d.errors += 1;
-            }
-            // Row policies are statement constraints and are never handled by ON_ERROR.
-            dml::check_row_access(
-                &scope.security,
-                &target.policies,
-                &target.timestamp_zones,
-                &schema,
-                d.batches.clone(),
-            )
-            .await?;
-            if d.errors > 0 && read.on_error == "SKIP_FILE" {
-                d.batches.clear();
-            }
-            let loaded = d.batches.iter().map(|b| b.num_rows() as u64).sum();
-            let status = if d.errors == 0 {
-                "LOADED"
-            } else if loaded > 0 {
-                "PARTIALLY_LOADED"
-            } else {
-                "LOAD_FAILED"
-            };
-            results.push(CopyResult {
-                file: source.file.clone(),
-                parsed: d.parsed,
-                loaded,
-                errors: d.errors,
-                status: status.into(),
-            });
-            if loaded > 0 {
-                if let Some(id) = identity {
-                    d.batches = crate::row_identity::assign(
-                        table.metadata().current_schema(),
-                        id,
-                        d.batches,
-                    )?;
+                let resolved = self
+                    .resolve_table(b, Arc::new(pinned.clone()), &VersionReport::default())
+                    .await?;
+                let target = WriteTarget {
+                    pinned,
+                    policies: resolved.policies,
+                    string_limits: b.string_limits.clone(),
+                    timestamp_zones: b.timestamp_zones.clone(),
+                    variants: b.variant_columns.clone(),
+                    name: b.name.clone(),
+                    table: b.table.clone(),
+                    namespace: b.namespace.clone(),
+                    wap_branch: None,
+                };
+                check_current(&target)?;
+                let schema = Arc::new(schema_to_arrow_schema(target.pinned.iceberg_schema())?);
+                let modified: Vec<String> = if read.columns.is_empty() {
+                    target
+                        .pinned
+                        .iceberg_schema()
+                        .as_struct()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .collect()
+                } else {
+                    read.columns.clone()
+                };
+                let limits = target.bounded_strings()?;
+                read.validate(&schema, &target.variants)?;
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|_| storage())?;
+                let table = target.pinned.table();
+                let identity = crate::row_identity::field_id(table.metadata())?;
+                let mut results = vec![];
+                let mut added_data = vec![];
+                for source in &read.sources {
+                    let file = download(&client, source).await?;
+                    let mut d = Decoder {
+                        read: &read,
+                        schema: schema.clone(),
+                        limits: &limits,
+                        variants: &target.variants,
+                        parsed: 0,
+                        errors: 0,
+                        rows: vec![],
+                        batches: vec![],
+                    };
+                    if let Err(e) = d.decode(file) {
+                        if e.code != ErrorCode::InvalidValueForType
+                            || read.on_error == "ABORT_STATEMENT"
+                        {
+                            return Err(e);
+                        }
+                        d.batches.clear();
+                        d.parsed += 1;
+                        d.errors += 1;
+                    }
+                    // Row policies are statement constraints and are never handled by ON_ERROR.
+                    dml::check_row_access(
+                        &scope.security,
+                        &target.policies,
+                        &target.timestamp_zones,
+                        &schema,
+                        d.batches.clone(),
+                    )
+                    .await?;
+                    if d.errors > 0 && read.on_error == "SKIP_FILE" {
+                        d.batches.clear();
+                    }
+                    let loaded = d.batches.iter().map(|b| b.num_rows() as u64).sum();
+                    let status = if d.errors == 0 {
+                        "LOADED"
+                    } else if loaded > 0 {
+                        "PARTIALLY_LOADED"
+                    } else {
+                        "LOAD_FAILED"
+                    };
+                    results.push(CopyResult {
+                        file: source.file.clone(),
+                        parsed: d.parsed,
+                        loaded,
+                        errors: d.errors,
+                        status: status.into(),
+                    });
+                    if loaded > 0 {
+                        if let Some(id) = identity {
+                            d.batches = crate::row_identity::assign(
+                                table.metadata().current_schema(),
+                                id,
+                                d.batches,
+                            )?;
+                        }
+                        added_data
+                            .extend(dml::write_data_files(table, d.batches, &evidence).await?);
+                    }
                 }
-                added_data.extend(dml::write_data_files(table, d.batches, &evidence).await?);
-            }
-        }
-        let report = serde_json::to_string(&results)?;
-        if added_data.is_empty() {
-            return Ok((None, report));
-        }
-        let mut built = build_commit(
-            table,
-            SnapshotChange {
-                added_data,
-                ..Default::default()
-            },
-            &evidence,
-            "copy",
-        )
-        .await?;
-        built.body.updates[0]["snapshot"]["summary"]["shirokuma.copy.files"] = json!(report);
-        Ok((Some(built.body), report))
+                let report = serde_json::to_string(&results)?;
+                if added_data.is_empty() {
+                    crate::access::record_modified(&target.name, modified);
+                    return Ok((None, report));
+                }
+                let mut built = build_commit(
+                    table,
+                    SnapshotChange {
+                        added_data,
+                        ..Default::default()
+                    },
+                    &evidence,
+                    "copy",
+                )
+                .await?;
+                built.body.updates[0]["snapshot"]["summary"]["shirokuma.copy.files"] =
+                    json!(report);
+                crate::access::record_modified(&target.name, modified);
+                Ok((Some(built.body), report))
+            })
+            .await;
+            let (body, report) = result?;
+            Ok((body, report, access))
+        })
     }
 }
 
@@ -577,6 +679,190 @@ impl Engine {
 mod tests {
     use super::*;
     use datafusion::parquet::arrow::ArrowWriter;
+
+    #[test]
+    fn variant_json_copy_preserves_raw_values_null_and_rejects_duplicates() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "PAYLOAD",
+            DataType::Utf8,
+            true,
+        )]));
+        let variants = vec![("PAYLOAD".to_string(), "VARIANT".to_string())];
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "JSON".into())]),
+            columns: vec![],
+            match_by: "NONE".into(),
+            on_error: "CONTINUE".into(),
+            sources: vec![],
+        };
+        read.validate(&schema, &variants).unwrap();
+        let mut d = Decoder {
+            read: &read,
+            schema: schema.clone(),
+            limits: &[],
+            variants: &variants,
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        let input = b"{\"n\":9007199254740993,\"d\":12345678901234567890.12345678901234567890}\n{\"a\":1,\"a\":2}\nnull\n[1,2]\n";
+        d.json(&input[..]).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (4, 1));
+        let batch = &d.batches[0];
+        assert_eq!(batch.num_rows(), 3);
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            values.value(0),
+            r#"{"n":9007199254740993,"d":12345678901234567890.12345678901234567890}"#
+        );
+        assert_eq!(values.value(1), "null");
+        assert_eq!(values.value(2), "[1,2]");
+
+        // OBJECT and ARRAY reject top-level JSON null and mismatched shapes per row.
+        let obj = vec![("PAYLOAD".to_string(), "OBJECT".to_string())];
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "JSON".into())]),
+            columns: vec![],
+            match_by: "NONE".into(),
+            on_error: "CONTINUE".into(),
+            sources: vec![],
+        };
+        let mut d = Decoder {
+            read: &read,
+            schema,
+            limits: &[],
+            variants: &obj,
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        let input = b"null\n[]\n{\"ok\":1}\n";
+        d.json(&input[..]).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (3, 2));
+        assert_eq!(d.batches[0].num_rows(), 1);
+    }
+
+    #[test]
+    fn variant_json_copy_by_column_name_distinguishes_missing_and_null() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, true),
+            Field::new("PAYLOAD", DataType::Utf8, true),
+        ]));
+        let variants = vec![("PAYLOAD".to_string(), "VARIANT".to_string())];
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "JSON".into())]),
+            columns: vec![],
+            match_by: "CASE_SENSITIVE".into(),
+            on_error: "ABORT_STATEMENT".into(),
+            sources: vec![],
+        };
+        let mut d = Decoder {
+            read: &read,
+            schema,
+            limits: &[],
+            variants: &variants,
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        let input = b"{\"ID\":1,\"PAYLOAD\":null}\n{\"ID\":2}\n{\"ID\":3,\"PAYLOAD\":{\"x\":1}}\n";
+        d.json(&input[..]).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (3, 0));
+        let batch = &d.batches[0];
+        assert_eq!(batch.num_rows(), 3);
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(values.value(0), "null");
+        assert!(values.is_null(1));
+        assert_eq!(values.value(2), r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn variant_json_copy_rejects_top_level_duplicate_keys_only_for_variant_tables() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, true),
+            Field::new("PAYLOAD", DataType::Utf8, true),
+        ]));
+        let variants = vec![("PAYLOAD".to_string(), "VARIANT".to_string())];
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "JSON".into())]),
+            columns: vec![],
+            match_by: "CASE_SENSITIVE".into(),
+            on_error: "CONTINUE".into(),
+            sources: vec![],
+        };
+        let mut d = Decoder {
+            read: &read,
+            schema: schema.clone(),
+            limits: &[],
+            variants: &variants,
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        let input = b"{\"ID\":1,\"PAYLOAD\":{\"a\":1}}\n\
+                      {\"ID\":2,\"ID\":3,\"PAYLOAD\":{\"b\":2}}\n\
+                      {\"ID\":4,\"PAYLOAD\":{\"c\":1},\"PAYLOAD\":{\"d\":2}}\n\
+                      {\"ID\":5,\"PAYLOAD\":{\"a\":1,\"a\":2}}\n\
+                      {\"ID\":6,\"PAYLOAD\":{\"ok\":6}}\n";
+        d.json(&input[..]).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (5, 3));
+        let batch = &d.batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!((ids.value(0), ids.value(1)), (1, 6));
+        let payloads = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(payloads.value(0), r#"{"a":1}"#);
+        assert_eq!(payloads.value(1), r#"{"ok":6}"#);
+
+        // Tables without semi-structured columns keep the existing overwrite behavior.
+        let mut plain = Decoder {
+            read: &read,
+            schema: Arc::new(ArrowSchema::new(vec![Field::new(
+                "ID",
+                DataType::Int64,
+                true,
+            )])),
+            limits: &[],
+            variants: &[],
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        };
+        plain.json(&b"{\"ID\":7,\"ID\":8}\n"[..]).unwrap();
+        plain.flush().unwrap();
+        assert_eq!((plain.parsed, plain.errors), (1, 0));
+        let ids = plain.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.value(0), 8);
+    }
 
     #[test]
     fn ndjson_preserves_decimal_tokens_on_both_sides_of_invalid_utf8() {
@@ -596,6 +882,7 @@ mod tests {
                 false,
             )])),
             limits: &[],
+            variants: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -650,6 +937,7 @@ mod tests {
                 Field::new("MISSING", DataType::Int64, true),
             ])),
             limits: &[(2, 3)],
+            variants: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -699,11 +987,12 @@ mod tests {
             on_error: "ABORT_STATEMENT".into(),
             sources: vec![],
         };
-        read.validate(&schema).unwrap();
+        read.validate(&schema, &[]).unwrap();
         let mut d = Decoder {
             read: &read,
             schema,
             limits: &[],
+            variants: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],

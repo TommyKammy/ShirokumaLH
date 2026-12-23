@@ -2,7 +2,7 @@
 //!
 //! ポリシーの式はコアでは解釈しない。どのテーブル・ビューのどの列に、どのポリシーが掛かるかだけを決める。
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,6 +25,48 @@ pub enum ReferenceReason {
     Assigned,
     /// CLONEで元のテーブルから引き継いだ割り当て。
     InheritedByClone,
+}
+
+/// タグの属性。型（型の系統）ごとに1つのマスキングポリシーを持つ。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TagDetail {
+    pub masking_policies: BTreeMap<String, ObjectId>,
+}
+
+/// 1つのタグの付与。`column` は列のfield ID（`None` なら表全体）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TagAssignment {
+    pub tag: ObjectId,
+    pub target: ObjectId,
+    pub column: Option<u32>,
+    pub value: String,
+}
+
+/// ポリシーと列の型を対応づけるときの型の系統。
+pub fn tag_type_family(ty: &str) -> Option<&'static str> {
+    let base = ty
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    Some(match base.as_str() {
+        "NUMBER" | "DECIMAL" | "NUMERIC" | "INT" | "INTEGER" | "BIGINT" | "SMALLINT"
+        | "TINYINT" | "BYTEINT" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION"
+        | "REAL" => "NUMBER",
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => "TEXT",
+        "BOOLEAN" => "BOOLEAN",
+        "DATE" => "DATE",
+        "TIME" => "TIME",
+        "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" | "DATETIME" => {
+            "TIMESTAMP"
+        }
+        "BINARY" | "VARBINARY" => "BINARY",
+        "VARIANT" => "VARIANT",
+        "OBJECT" => "OBJECT",
+        "ARRAY" => "ARRAY",
+        _ => return None,
+    })
 }
 
 /// `SHOW POLICY REFERENCES` の1行。見えない対象の名前は返さない（`target_name = None`）。
@@ -59,6 +101,395 @@ impl Catalog {
         self.lookup(kind, parent, name.name())
             .filter(|id| self.is_live(*id) && self.parents_usable(roles, *id))
             .ok_or_else(|| Error::not_found(&name.to_sql()))
+    }
+
+    /// タグを名前で特定する。アカウントの `APPLY TAG` があれば、タグ自体の権限がなくても
+    /// 親の `USAGE` で特定できる（割り当てと同じ規則。仕様書 §9.10.1）。
+    fn resolve_tag(
+        &self,
+        roles: &BTreeSet<ObjectId>,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<ObjectId> {
+        if !self.holds(roles, GrantTarget::Account, Privilege::ApplyTag) {
+            return self.resolve_visible(roles, ObjectKind::Tag, ctx, name);
+        }
+        let parent = self.resolve_parent(ObjectKind::Tag, ctx, name)?;
+        self.lookup(ObjectKind::Tag, parent, name.name())
+            .filter(|id| self.is_live(*id) && self.parents_usable(roles, *id))
+            .ok_or_else(|| Error::not_found(&name.to_sql()))
+    }
+
+    fn check_tag_apply(
+        &self,
+        roles: &BTreeSet<ObjectId>,
+        tag: ObjectId,
+        display: &str,
+    ) -> Result<()> {
+        if !self.holds(roles, GrantTarget::Object(tag), Privilege::Apply)
+            && !self.holds(roles, GrantTarget::Account, Privilege::ApplyTag)
+        {
+            return Err(Error::insufficient("apply", display));
+        }
+        Ok(())
+    }
+
+    /// すべてのタグの付与。
+    pub fn tag_assignments_all(&self) -> Vec<TagAssignment> {
+        self.tag_assignments
+            .iter()
+            .map(|((tag, target, column), binding)| TagAssignment {
+                tag: *tag,
+                target: *target,
+                column: *column,
+                value: binding.value.clone(),
+            })
+            .collect()
+    }
+
+    /// 対象（表）に付いたタグの付与。
+    pub fn tag_assignments_on(&self, target: ObjectId) -> Vec<TagAssignment> {
+        self.tag_assignments
+            .iter()
+            .filter(|((_, t, _), _)| *t == target)
+            .map(|((tag, target, column), binding)| TagAssignment {
+                tag: *tag,
+                target: *target,
+                column: *column,
+                value: binding.value.clone(),
+            })
+            .collect()
+    }
+
+    /// タグの型に対応するマスキングポリシー。
+    pub fn tag_masking_policy(&self, tag: ObjectId, type_key: &str) -> Option<ObjectId> {
+        self.objects
+            .get(&tag)
+            .and_then(|o| o.detail.tag())
+            .and_then(|d| d.masking_policies.get(type_key).copied())
+    }
+
+    /// タグのマスキングポリシー（型キー → ポリシー）。
+    pub fn tag_masking_policies(&self, tag: ObjectId) -> &BTreeMap<String, ObjectId> {
+        static EMPTY: BTreeMap<String, ObjectId> = BTreeMap::new();
+        self.objects
+            .get(&tag)
+            .and_then(|o| o.detail.tag())
+            .map_or(&EMPTY, |d| &d.masking_policies)
+    }
+
+    /// タグを表または列に設定する。`column` が `None` なら表全体。
+    pub fn set_tags(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        table: &ObjectName,
+        column: Option<&Ident>,
+        entries: &[(ObjectName, String)],
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let t = c.resolve_visible(roles, ObjectKind::Table, ctx, table)?;
+            c.check_privilege_with(&rs, t, Privilege::Ownership)?;
+            let field = match column {
+                Some(name) => Some(c.resolve_columns(t, core::slice::from_ref(name))?[0]),
+                None => None,
+            };
+            let mut resolved = Vec::with_capacity(entries.len());
+            for (name, value) in entries {
+                let tag = c.resolve_tag(roles, ctx, name)?;
+                c.check_tag_apply(roles, tag, &name.to_sql())?;
+                resolved.push((tag, value.clone()));
+            }
+            for (tag, value) in resolved {
+                let key = (tag, t, field);
+                let inherited = c
+                    .tag_assignments
+                    .get(&key)
+                    .is_some_and(|binding| binding.inherited_from_clone);
+                if inherited && !c.can_override_inherited_tag(roles, tag) {
+                    return Err(Error::insufficient(
+                        "change a tag inherited by CLONE; it requires the masking policy ownership or MANAGE GRANTS for",
+                        &c.qualified_name(tag),
+                    ));
+                }
+                c.tag_assignments.insert(
+                    key,
+                    super::TagBinding {
+                        value,
+                        inherited_from_clone: inherited,
+                    },
+                );
+                c.bump_object_version(tag);
+            }
+            c.validate_tag_masks(t)?;
+            c.bump_object_version(t);
+            Ok(())
+        })
+    }
+
+    /// 表または列のタグを解除する。
+    pub fn unset_tags(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        table: &ObjectName,
+        column: Option<&Ident>,
+        tags: &[ObjectName],
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let t = c.resolve_visible(roles, ObjectKind::Table, ctx, table)?;
+            c.check_privilege_with(&rs, t, Privilege::Ownership)?;
+            let field = match column {
+                Some(name) => Some(c.resolve_columns(t, core::slice::from_ref(name))?[0]),
+                None => None,
+            };
+            let mut resolved = Vec::with_capacity(tags.len());
+            for name in tags {
+                let tag = c.resolve_tag(roles, ctx, name)?;
+                c.check_tag_apply(roles, tag, &name.to_sql())?;
+                resolved.push(tag);
+            }
+            let mut changed = false;
+            for tag in resolved {
+                let key = (tag, t, field);
+                let inherited = c
+                    .tag_assignments
+                    .get(&key)
+                    .is_some_and(|binding| binding.inherited_from_clone);
+                if inherited && !c.can_override_inherited_tag(roles, tag) {
+                    return Err(Error::insufficient(
+                        "remove a tag inherited by CLONE; it requires the masking policy ownership or MANAGE GRANTS for",
+                        &c.qualified_name(tag),
+                    ));
+                }
+                if c.tag_assignments.remove(&key).is_some() {
+                    changed = true;
+                    c.bump_object_version(tag);
+                }
+            }
+            if changed {
+                c.bump_object_version(t);
+            }
+            Ok(())
+        })
+    }
+
+    /// CLONEで引き継いだタグの付与を外す・変えるには、タグに付いたマスキングポリシーの
+    /// `OWNERSHIP` か `MANAGE GRANTS` が要る（仕様書 §4.3の14、§9.10.1）。
+    fn can_override_inherited_tag(&self, roles: &BTreeSet<ObjectId>, tag: ObjectId) -> bool {
+        if self.holds(roles, GrantTarget::Account, Privilege::ManageGrants) {
+            return true;
+        }
+        let policies: Vec<ObjectId> = self.tag_masking_policies(tag).values().copied().collect();
+        policies
+            .iter()
+            .all(|p| self.holds(roles, GrantTarget::Object(*p), Privilege::Ownership))
+    }
+
+    /// タグのマスキングポリシーを設定・解除する対象を解決し、タグの `OWNERSHIP` を確かめる。
+    /// `if_exists` は見つからないタグだけを成功扱いにする（参照先のポリシー不在は握りつぶさない）。
+    pub fn tag_masking_target(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        tag_name: &ObjectName,
+        if_exists: bool,
+    ) -> Result<Option<ObjectId>> {
+        let rs = self.role_set(p)?;
+        let roles = rs.all();
+        let tag = match self.resolve_tag_for_masking(roles, ctx, tag_name) {
+            Ok(tag) => tag,
+            Err(e) if if_exists && e.code == ErrorCode::ObjectNotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !self.holds(roles, GrantTarget::Object(tag), Privilege::Ownership) {
+            return Err(Error::insufficient("manage", &tag_name.to_sql()));
+        }
+        Ok(Some(tag))
+    }
+
+    /// タグに型の合うマスキングポリシーを設定する。同じタグの同じ型には1件。
+    pub fn set_tag_masking_policy(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        tag_name: &ObjectName,
+        policy_name: &ObjectName,
+        type_key: String,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let tag = c.resolve_tag_for_masking(roles, ctx, tag_name)?;
+            if !c.holds(roles, GrantTarget::Object(tag), Privilege::Ownership) {
+                return Err(Error::insufficient("manage", &tag_name.to_sql()));
+            }
+            let pol = c.resolve_policy(roles, ObjectKind::MaskingPolicy, ctx, policy_name)?;
+            if !c.holds(roles, GrantTarget::Object(pol), Privilege::Apply)
+                && !c.holds(roles, GrantTarget::Account, Privilege::ApplyMaskingPolicy)
+            {
+                return Err(Error::insufficient("apply", &policy_name.to_sql()));
+            }
+            let Detail::Tag(detail) = &mut c.object_mut(tag)?.detail else {
+                return Err(Error::internal("tag without tag detail"));
+            };
+            if let Some(existing) = detail.masking_policies.get(&type_key)
+                && *existing != pol
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    format!(
+                        "Tag '{}' already has a masking policy for type {}.",
+                        tag_name.to_sql(),
+                        type_key
+                    ),
+                ));
+            }
+            detail.masking_policies.insert(type_key, pol);
+            let targets: BTreeSet<ObjectId> = c
+                .tag_assignments
+                .keys()
+                .filter(|(t, _, _)| *t == tag)
+                .map(|(_, target, _)| *target)
+                .collect();
+            for target in &targets {
+                c.validate_tag_masks(*target)?;
+            }
+            c.bump_object_version(tag);
+            for target in targets {
+                c.bump_object_version(target);
+            }
+            Ok(())
+        })
+    }
+
+    /// タグのマスキングポリシーを解除する。`policy` が `None` なら全件。
+    pub fn unset_tag_masking_policy(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        tag_name: &ObjectName,
+        policy: Option<&ObjectName>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let roles = rs.all();
+            let tag = c.resolve_tag_for_masking(roles, ctx, tag_name)?;
+            if !c.holds(roles, GrantTarget::Object(tag), Privilege::Ownership) {
+                return Err(Error::insufficient("manage", &tag_name.to_sql()));
+            }
+            let account_apply = c.holds(roles, GrantTarget::Account, Privilege::ApplyMaskingPolicy);
+            let wanted = match policy {
+                Some(name) => {
+                    let pol = c.resolve_policy(roles, ObjectKind::MaskingPolicy, ctx, name)?;
+                    if !account_apply && !c.holds(roles, GrantTarget::Object(pol), Privilege::Apply)
+                    {
+                        return Err(Error::insufficient("apply", &c.qualified_name(pol)));
+                    }
+                    Some(pol)
+                }
+                None => {
+                    for pol in c.tag_masking_policies(tag).values() {
+                        if !account_apply
+                            && !c.holds(roles, GrantTarget::Object(*pol), Privilege::Apply)
+                        {
+                            return Err(Error::insufficient("apply", &c.qualified_name(*pol)));
+                        }
+                    }
+                    None
+                }
+            };
+            let Detail::Tag(detail) = &mut c.object_mut(tag)?.detail else {
+                return Err(Error::internal("tag without tag detail"));
+            };
+            if let Some(pol) = wanted {
+                detail.masking_policies.retain(|_, p| *p != pol);
+            } else {
+                detail.masking_policies.clear();
+            }
+            let targets: BTreeSet<ObjectId> = c
+                .tag_assignments
+                .keys()
+                .filter(|(t, _, _)| *t == tag)
+                .map(|(_, target, _)| *target)
+                .collect();
+            c.bump_object_version(tag);
+            for target in targets {
+                c.bump_object_version(target);
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_tag_for_masking(
+        &self,
+        roles: &BTreeSet<ObjectId>,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<ObjectId> {
+        if self.holds(roles, GrantTarget::Account, Privilege::ApplyMaskingPolicy)
+            || self.holds(roles, GrantTarget::Account, Privilege::ApplyTag)
+        {
+            let parent = self.resolve_parent(ObjectKind::Tag, ctx, name)?;
+            self.lookup(ObjectKind::Tag, parent, name.name())
+                .filter(|id| self.is_live(*id) && self.parents_usable(roles, *id))
+                .ok_or_else(|| Error::not_found(&name.to_sql()))
+        } else {
+            self.resolve_visible(roles, ObjectKind::Tag, ctx, name)
+        }
+    }
+
+    /// 対象の列に、異なるタグ由来の異なるマスキングポリシーが競合していないか、
+    /// 循環していないかを確かめる。
+    fn validate_tag_masks(&self, target: ObjectId) -> Result<()> {
+        let Some(columns) = self.objects.get(&target).and_then(|o| o.detail.columns()) else {
+            return Ok(());
+        };
+        let assigned: Vec<(ObjectId, Option<u32>)> = self
+            .tag_assignments
+            .keys()
+            .filter(|(_, t, _)| *t == target)
+            .map(|(tag, _, column)| (*tag, *column))
+            .collect();
+        for column in columns {
+            let Some(key) = tag_type_family(&column.logical_type) else {
+                continue;
+            };
+            let mut tags = BTreeSet::new();
+            for (tag, assigned_column) in &assigned {
+                if assigned_column.is_none() || *assigned_column == Some(column.field_id) {
+                    tags.insert(*tag);
+                }
+            }
+            let mut policy = None;
+            for tag in tags {
+                if let Some(pol) = self.tag_masking_policy(tag, key) {
+                    if let Some(existing) = policy
+                        && existing != pol
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidState,
+                            format!(
+                                "Different tags apply conflicting masking policies to column '{}'.",
+                                column.name.to_sql()
+                            ),
+                        ));
+                    }
+                    if self.creates_policy_cycle(target, pol) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidState,
+                            "The tag masking policy would create a cycle.",
+                        ));
+                    }
+                    policy = Some(pol);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`Catalog::resolve`] と同じだが、ポリシーをアカウントの `APPLY ... POLICY` でも特定できる
@@ -149,9 +580,46 @@ impl Catalog {
                         .filter(|a| a.target == *t)
                         .map(|a| a.policy),
                 );
+                for tag in self
+                    .tag_assignments
+                    .keys()
+                    .filter(|(_, target, _)| target == t)
+                    .map(|(tag, _, _)| tag)
+                {
+                    stack.extend(self.tag_masking_policies(*tag).values().copied());
+                }
             }
         }
         false
+    }
+
+    /// CLONEで継承したタグのうち、この列に実際に効いているマスキングポリシー。
+    fn inherited_tag_mask_policies(&self, target: ObjectId, column: u32) -> Vec<ObjectId> {
+        let Some(column) = self
+            .objects
+            .get(&target)
+            .and_then(|o| o.detail.columns())
+            .and_then(|columns| columns.iter().find(|c| c.field_id == column))
+        else {
+            return Vec::new();
+        };
+        let Some(type_key) = tag_type_family(&column.logical_type) else {
+            return Vec::new();
+        };
+        let mut policies = BTreeSet::new();
+        for ((tag, object, assigned_column), binding) in &self.tag_assignments {
+            if *object != target || !binding.inherited_from_clone {
+                continue;
+            }
+            let applies = match assigned_column {
+                None => true,
+                Some(field) => *field == column.field_id,
+            };
+            if applies && let Some(policy) = self.tag_masking_policy(*tag, type_key) {
+                policies.insert(policy);
+            }
+        }
+        policies.into_iter().collect()
     }
 
     /// `ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p [USING (c, ...)]`。1つの列に1つ。
@@ -186,6 +654,19 @@ impl Catalog {
                     ErrorCode::InvalidState,
                     format!("Column '{}' already has a masking policy.", column.to_sql()),
                 ));
+            }
+            // 継承されたタグ由来のマスクを直接付与で上書きして外すには、元のポリシーの
+            // OWNERSHIP か MANAGE GRANTS が要る（仕様書 §4.3の14、§9.10.1）。
+            let roles = rs.all();
+            if !c.holds(roles, GrantTarget::Account, Privilege::ManageGrants) {
+                for inherited in c.inherited_tag_mask_policies(t, columns[0]) {
+                    if !c.holds(roles, GrantTarget::Object(inherited), Privilege::Ownership) {
+                        return Err(Error::insufficient(
+                            "override a masking policy inherited by CLONE; it requires OWNERSHIP of",
+                            &c.qualified_name(inherited),
+                        ));
+                    }
+                }
             }
             if c.creates_policy_cycle(t, pol) {
                 return Err(Error::new(
@@ -373,12 +854,27 @@ impl Catalog {
                     return Err(Error::insufficient("select", &name));
                 }
             }
-            let targets: Vec<ObjectId> = c
+            let mut targets: Vec<ObjectId> = c
                 .assignments
                 .values()
                 .filter(|a| a.policy == pol)
                 .map(|a| a.target)
                 .collect();
+            for o in c.objects.values() {
+                let Detail::Tag(detail) = &o.detail else {
+                    continue;
+                };
+                if detail.masking_policies.values().any(|p| *p == pol) {
+                    targets.extend(
+                        c.tag_assignments
+                            .keys()
+                            .filter(|(tag, _, _)| *tag == o.id)
+                            .map(|(_, target, _)| *target),
+                    );
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
             let o = c.object_mut(pol)?;
             match &mut o.detail {
                 Detail::MaskingPolicy(pd) | Detail::RowAccessPolicy(pd) => {
@@ -395,7 +891,28 @@ impl Catalog {
                     ));
                 }
             }
+            let mut affected: Vec<ObjectId> = c
+                .assignments
+                .values()
+                .filter(|a| a.policy == pol)
+                .map(|a| a.target)
+                .collect();
+            for o in c.objects.values() {
+                if let Detail::Tag(detail) = &o.detail
+                    && detail.masking_policies.values().any(|p| *p == pol)
+                {
+                    affected.extend(
+                        c.tag_assignments
+                            .keys()
+                            .filter(|(tag, _, _)| *tag == o.id)
+                            .map(|(_, target, _)| *target),
+                    );
+                }
+            }
             c.bump_object_version(pol);
+            for t in affected {
+                c.bump_object_version(t);
+            }
             Ok(())
         })
     }

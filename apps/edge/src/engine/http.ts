@@ -51,10 +51,19 @@ export class HttpEngine implements EnginePort {
     }));
   }
 
+  async profile(_size: string, queryId: string): Promise<string | null> {
+    const res = await this.fetchImpl(this.url(`v1/profiles/${encodeURIComponent(queryId)}`), { method: "POST" });
+    return res.ok ? await res.text() : null;
+  }
+
   /** 送った文の中断（POST /v1/statements/{query_id}/cancel）。 */
-  async cancel(_size: string, queryId: string): Promise<void> {
-    const res = await this.fetchImpl(this.url(`v1/statements/${encodeURIComponent(queryId)}/cancel`), { method: "POST" });
-    if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await res.text()}`);
+  async cancel(_size: string, queryId: string, reason?: "abort" | "monitor"): Promise<void> {
+    const query = reason === "monitor" ? "?reason=monitor" : "";
+    const res = await this.fetchImpl(this.url(`v1/statements/${encodeURIComponent(queryId)}/cancel${query}`), { method: "POST" });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw edgeError("INTERNAL_ERROR", "The engine could not cancel the statement.");
+    }
   }
 
   async insertStep(request: import("../core/types").InsertEngineRequest): Promise<string> {
@@ -69,8 +78,8 @@ export class HttpEngine implements EnginePort {
     }));
   }
 
-  /** CREATE TABLE のIceberg側の作成（POST /v1/tables）。作ったテーブルのschema IDを返す。 */
-  async createTable(pending: PendingTable): Promise<number | undefined> {
+  /** CREATE TABLE のIceberg側の作成（POST /v1/tables）。作ったテーブルの版を返す。 */
+  async createTable(pending: PendingTable): Promise<CreateProof | number | undefined> {
     const res = await this.fetchImpl(this.url("v1/tables"), {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -83,8 +92,20 @@ export class HttpEngine implements EnginePort {
         child_id: 0,
       }),
     });
-    if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not create the table: ${await res.text()}`);
-    return createdSchemaId(await res.json());
+    if (!res.ok) {
+      const text = await res.text();
+      throw engineFailure(res, text, "The engine could not create the table.");
+    }
+    const body = await res.json() as { table_uuid?: unknown; schema_id?: unknown } | null;
+    if (
+      typeof body?.table_uuid === "string" &&
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(body.table_uuid) &&
+      typeof body.schema_id === "number" &&
+      Number.isInteger(body.schema_id) && body.schema_id >= 0
+    ) {
+      return { table_uuid: body.table_uuid, schema_id: body.schema_id };
+    }
+    return createdSchemaId(body);
   }
 
   async findCreated(pending: PendingTable): Promise<CreateProof | null> {
@@ -102,6 +123,36 @@ export class HttpEngine implements EnginePort {
     });
     return columnsResult(res);
   }
+
+  /** Stream の元表の確定済みの版（POST /v1/streams/inspect）。 */
+  async streamSource(request: { namespace: string; table: string }): Promise<import("../core/types").StreamSourceProof> {
+    const res = await this.fetchImpl(this.url("v1/streams/inspect"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    return streamSourceProof(res);
+  }
+}
+
+export async function streamSourceProof(res: Response): Promise<import("../core/types").StreamSourceProof> {
+  const text = await res.text();
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  if (!res.ok) throw engineFailure(res, text, "The engine could not inspect the stream source.");
+  const r = body as { table_uuid?: unknown; snapshot_id?: unknown; schema_id?: unknown };
+  if (
+    typeof r?.table_uuid !== "string" ||
+    (r.snapshot_id !== null && typeof r.snapshot_id !== "string") ||
+    typeof r?.schema_id !== "number"
+  ) {
+    throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Invalid stream source version.");
+  }
+  return { table_uuid: r.table_uuid, snapshot_id: r.snapshot_id as string | null, schema_id: r.schema_id };
 }
 
 /** エンジンが明示的に照合できたときだけ保存結果を返す。 */
@@ -152,6 +203,32 @@ export function columnsBody(pending: PendingColumns): string {
   });
 }
 
+/** エンジンのエラー本文を、コードと安全な定型文だけにして返す。生の本文や URL は返さない。 */
+export function engineFailure(response: Response, text: string, fallback = "The engine rejected the query."): CoreFailure {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  const e = body as { code?: unknown; sqlstate?: unknown } | undefined;
+  if (
+    typeof e?.code === "string" &&
+    /^[A-Z][A-Z0-9_]{0,63}$/.test(e.code) &&
+    typeof e?.sqlstate === "string" &&
+    /^[0-9A-Z]{5}$/.test(e.sqlstate) &&
+    Number.isInteger(response.status) &&
+    response.status >= 400 &&
+    response.status <= 599
+  ) {
+    const message = e.code === "POLICY_VIOLATION"
+      ? "An error occurred while evaluating a protected object."
+      : `The statement failed (${e.code}).`;
+    return new CoreFailure({ code: e.code, sqlstate: e.sqlstate, message, status: response.status });
+  }
+  return edgeError("INTERNAL_ERROR", fallback);
+}
+
 /** エンジンの応答を結果にする。エンジンのエラー（`{ code, message }`）はそのコードで返す。 */
 export async function columnsResult(res: Response): Promise<ColumnChangeResult> {
   const text = await res.text();
@@ -161,18 +238,7 @@ export async function columnsResult(res: Response): Promise<ColumnChangeResult> 
   } catch {
     body = undefined;
   }
-  if (!res.ok) {
-    const e = body as { code?: unknown; message?: unknown; sqlstate?: unknown } | undefined;
-    if (typeof e?.code === "string" && typeof e.sqlstate === "string") {
-      throw new CoreFailure({
-        code: e.code,
-        sqlstate: e.sqlstate,
-        message: typeof e.message === "string" ? e.message : text,
-        status: res.status,
-      });
-    }
-    throw edgeError("INTERNAL_ERROR", `the engine could not change the columns: ${text}`);
-  }
+  if (!res.ok) throw engineFailure(res, text, "The engine could not change the columns.");
   const r = body as { checked_snapshot?:unknown; table_uuid?:unknown; schema_id?: unknown; added_field_id?: unknown; base_schema_id?: unknown };
   if (typeof r?.schema_id !== "number") throw edgeError("INTERNAL_ERROR", `unexpected engine reply: ${text}`);
   return {
@@ -186,6 +252,6 @@ export async function columnsResult(res: Response): Promise<ColumnChangeResult> 
 
 export async function insertReply(response: Response): Promise<string> {
   if (response.ok) return response.text();
-  const error = await response.json() as { code: string; sqlstate: string; message: string };
-  throw new CoreFailure({ ...error, status: response.status });
+  const text = await response.text();
+  throw engineFailure(response, text, "The engine could not execute the statement.");
 }

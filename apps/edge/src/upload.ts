@@ -94,6 +94,7 @@ export function upload(d: StatementDeps, request: Request, authenticate: () => P
         !Number.isSafeInteger(Number(outcome.rows))) {
       throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Check the upload with the original operation ID.");
     }
+    if (outcome.profile) event.profile = outcome.profile;
     return Response.json({ object_id, operation_id: event.operation_id, rows: Number(outcome.rows) }, {
       headers: { "x-shirokuma-query-id": event.query_id, "x-shirokuma-operation-id": event.operation_id,
         "x-shirokuma-route": "warehouse", "cache-control": "no-store" },

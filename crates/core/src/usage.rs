@@ -14,10 +14,16 @@
 //! 待機プールのインスタンスは、門の名前を空にした名前（`<スロット>@<サイズ>@`）で数える（識別子は空にならないので、
 //! ウェアハウスの門と取り違えない）。ウェアハウスが引き取るときは [`Usage::transfer`] で枠を空けずに付け替える。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec::Vec;
 
-use crate::id::Timestamp;
+use crate::catalog::{Catalog, Detail};
+use crate::id::{ObjectId, Timestamp};
+use crate::resource::{
+    MICROS_PER_UNIT, MonitorNotification, MonitorObservation, ResourceMonitorAction,
+    ResourceMonitorDetail, ResourceMonitorTrigger, strongest_control,
+};
 
 /// 1日（マイクロ秒）。
 const DAY_MICROS: i64 = 86_400 * 1_000_000;
@@ -103,6 +109,33 @@ pub struct Usage {
     storage_bytes: u64,
     /// 結果不明の操作のために回収を止めているバイト数（操作の台帳がAccount DOに入る1A-04で数える）。
     quarantined_bytes: u64,
+    /// Resource Monitor の当日の計測と発火状態（仕様書 §9.13.3）。
+    monitors: MonitorMeters,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ActiveSegment {
+    monitor: ObjectId,
+    start: Timestamp,
+    weight: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct MonitorDay {
+    day: i64,
+    /// 当日止まった稼働の重み付きマイクロ秒。
+    finished: i128,
+    fired: BTreeSet<ResourceMonitorTrigger>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct MonitorMeters {
+    /// ウェアハウスID →Resource Monitor ID。解除したものは含まない。
+    assignments: BTreeMap<ObjectId, ObjectId>,
+    /// 稼働中のインスタンス（`<ウェアハウスID>@<サイズ>@<門>`）→計測中の区間。
+    active: BTreeMap<String, ActiveSegment>,
+    days: BTreeMap<ObjectId, MonitorDay>,
+    notifications: Vec<MonitorNotification>,
 }
 
 fn day_of(t: Timestamp) -> i64 {
@@ -130,6 +163,383 @@ impl Usage {
 
     pub fn is_running(&self, instance: &str) -> bool {
         self.running.contains_key(instance)
+    }
+
+    /// ウェアハウスの Resource Monitor の割り当てを、いまのカタログに合わせる。
+    /// 付け替え・解除の時点までの使用量を元の Monitor に残し、新しい割り当ての計測はその時点から始める。
+    /// 稼働中に割り当てた場合も、その時点から加算する。
+    pub fn sync_resource_monitors(
+        &mut self,
+        assignments: &BTreeMap<ObjectId, Option<ObjectId>>,
+        now: Timestamp,
+    ) -> bool {
+        let next: BTreeMap<ObjectId, ObjectId> = assignments
+            .iter()
+            .filter_map(|(warehouse, monitor)| monitor.map(|m| (*warehouse, m)))
+            .collect();
+        let mut changed = next != self.monitors.assignments;
+        self.monitors.assignments = next;
+        // 稼働中のインスタンスの割り当てを合わせる。割り当てが変わった区間はそこで締める。
+        let running: Vec<(String, ObjectId, Option<String>, String)> = self
+            .running
+            .iter()
+            .filter_map(|(key, run)| {
+                let warehouse = crate::resource::instance_warehouse(key)?;
+                Some((
+                    key.clone(),
+                    warehouse,
+                    crate::resource::instance_size(key),
+                    run.size.clone(),
+                ))
+            })
+            .collect();
+        let active_keys: Vec<String> = self.monitors.active.keys().cloned().collect();
+        let running_map: BTreeMap<&str, (ObjectId, &str)> = running
+            .iter()
+            .map(|(key, w, size, run_size)| {
+                (
+                    key.as_str(),
+                    (*w, size.as_deref().unwrap_or(run_size.as_str())),
+                )
+            })
+            .collect();
+        // 消えた稼働・割り当てが変わった稼働の区間を締める。
+        for key in active_keys {
+            let Some(segment) = self.monitors.active.get(&key).cloned() else {
+                continue;
+            };
+            let desired = running_map
+                .get(key.as_str())
+                .and_then(|(warehouse, _)| self.monitors.assignments.get(warehouse).copied());
+            if desired != Some(segment.monitor)
+                && let Some(old) = self.monitors.active.remove(&key)
+            {
+                changed |= Self::fold_segment(
+                    &mut self.monitors.days,
+                    old.monitor,
+                    old.start,
+                    now,
+                    old.weight,
+                );
+            }
+        }
+        // 新しく割り当てられた稼働（割り当て前に動いていたものを含む）の区間を始める。
+        for (key, warehouse, size, run_size) in running {
+            if self.monitors.active.contains_key(&key) {
+                continue;
+            }
+            let Some(monitor) = self.monitors.assignments.get(&warehouse).copied() else {
+                continue;
+            };
+            let size = size.as_deref().unwrap_or(run_size.as_str());
+            let weight = crate::resource::size_multiplier(size);
+            if weight == 0 {
+                continue;
+            }
+            self.monitors.active.insert(
+                key,
+                ActiveSegment {
+                    monitor,
+                    start: now,
+                    weight,
+                },
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    fn fold_segment(
+        days: &mut BTreeMap<ObjectId, MonitorDay>,
+        monitor: ObjectId,
+        start: Timestamp,
+        end: Timestamp,
+        weight: u64,
+    ) -> bool {
+        if weight == 0 || end.0 <= start.0 {
+            return false;
+        }
+        let day = day_of(end);
+        let day_start = day.saturating_mul(DAY_MICROS);
+        let from = start.0.max(day_start);
+        if end.0 <= from {
+            return false;
+        }
+        let add = i128::from(end.0 - from) * i128::from(weight);
+        let entry = days.entry(monitor).or_insert_with(|| MonitorDay {
+            day,
+            finished: 0,
+            fired: BTreeSet::new(),
+        });
+        let mut changed = false;
+        if entry.day < day {
+            changed = !entry.fired.is_empty() || entry.finished != 0;
+            *entry = MonitorDay {
+                day,
+                finished: 0,
+                fired: BTreeSet::new(),
+            };
+        } else if entry.day > day {
+            return false;
+        }
+        if add > 0 {
+            entry.finished = entry.finished.saturating_add(add);
+            changed = true;
+        }
+        changed
+    }
+
+    fn start_monitor_segment(&mut self, instance: &str, size: &str, now: Timestamp) -> bool {
+        let Some(warehouse) = crate::resource::instance_warehouse(instance) else {
+            return false;
+        };
+        let Some(monitor) = self.monitors.assignments.get(&warehouse).copied() else {
+            return false;
+        };
+        let weight = crate::resource::size_multiplier(size);
+        if weight == 0 {
+            return false;
+        }
+        self.monitors.active.insert(
+            String::from(instance),
+            ActiveSegment {
+                monitor,
+                start: now,
+                weight,
+            },
+        );
+        true
+    }
+
+    fn stop_monitor_segment(&mut self, instance: &str, now: Timestamp) -> bool {
+        let Some(segment) = self.monitors.active.remove(instance) else {
+            return false;
+        };
+        Self::fold_segment(
+            &mut self.monitors.days,
+            segment.monitor,
+            segment.start,
+            now,
+            segment.weight,
+        )
+    }
+
+    /// 当日の使用量（重み付きマイクロ秒）。秒未満の端数を保つ。
+    pub fn monitor_usage_micros(&self, monitor: ObjectId, now: Timestamp) -> i128 {
+        let day = day_of(now);
+        let day_start = day.saturating_mul(DAY_MICROS);
+        let finished = self
+            .monitors
+            .days
+            .get(&monitor)
+            .filter(|d| d.day == day)
+            .map_or(0, |d| d.finished);
+        let active: i128 = self
+            .monitors
+            .active
+            .values()
+            .filter(|segment| segment.monitor == monitor)
+            .map(|segment| {
+                let from = segment.start.0.max(day_start);
+                if now.0 > from {
+                    i128::from(now.0 - from) * i128::from(segment.weight)
+                } else {
+                    0
+                }
+            })
+            .sum();
+        finished.saturating_add(active)
+    }
+
+    /// 当日すでに発火しているトリガー。日付が変わっていれば空。
+    pub fn monitor_fired(&self, monitor: ObjectId, now: Timestamp) -> Vec<ResourceMonitorTrigger> {
+        let day = day_of(now);
+        self.monitors
+            .days
+            .get(&monitor)
+            .filter(|d| d.day == day)
+            .map(|d| d.fired.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// この Monitor の通知の記録（古い順）。
+    pub fn monitor_notifications(&self, monitor: ObjectId) -> Vec<&MonitorNotification> {
+        self.monitors
+            .notifications
+            .iter()
+            .filter(|n| n.monitor == monitor)
+            .collect()
+    }
+
+    /// 稼働中のインスタンスの、この Monitor の毎秒の単位（重みの合計）。
+    pub fn monitor_rate(&self, monitor: ObjectId) -> u64 {
+        self.monitors
+            .active
+            .values()
+            .filter(|segment| segment.monitor == monitor)
+            .fold(0u64, |sum, segment| sum.saturating_add(segment.weight))
+    }
+
+    /// そのウェアハウスの稼働（停止の知らせがまだ閉じていない実体）が残っているか。
+    pub fn has_running_warehouse(&self, warehouse: ObjectId) -> bool {
+        self.running
+            .keys()
+            .any(|key| crate::resource::instance_warehouse(key) == Some(warehouse))
+    }
+
+    /// ある Monitor を、いまの時刻で評価する。日付が変わっていれば使用量と発火状態を戻す。
+    /// 閾値以上で当日1回だけ発火し、NOTIFY は通知の記録を残す。
+    pub fn evaluate_resource_monitor(
+        &mut self,
+        monitor: ObjectId,
+        detail: &ResourceMonitorDetail,
+        now: Timestamp,
+    ) -> MonitorObservation {
+        let day = day_of(now);
+        let mut changed = false;
+        match self.monitors.days.get_mut(&monitor) {
+            None => {
+                self.monitors.days.insert(
+                    monitor,
+                    MonitorDay {
+                        day,
+                        finished: 0,
+                        fired: BTreeSet::new(),
+                    },
+                );
+            }
+            Some(entry) if entry.day < day => {
+                changed |= !entry.fired.is_empty();
+                *entry = MonitorDay {
+                    day,
+                    finished: 0,
+                    fired: BTreeSet::new(),
+                };
+            }
+            _ => {}
+        }
+        let usage = self.monitor_usage_micros(monitor, now);
+        let mut newly = Vec::new();
+        let mut notifications = Vec::new();
+        for trigger in &detail.triggers {
+            let already = self
+                .monitors
+                .days
+                .get(&monitor)
+                .is_some_and(|d| d.day == day && d.fired.contains(trigger));
+            if !already && detail.fires_at(usage, trigger.percent) {
+                if let Some(entry) = self.monitors.days.get_mut(&monitor) {
+                    entry.fired.insert(*trigger);
+                }
+                newly.push(*trigger);
+                if trigger.action == ResourceMonitorAction::Notify {
+                    notifications.push(MonitorNotification {
+                        monitor,
+                        at: now,
+                        percent: trigger.percent,
+                        usage_micros: usage,
+                    });
+                }
+            }
+        }
+        if !newly.is_empty() {
+            changed = true;
+            self.monitors.notifications.extend(notifications);
+        }
+        let fired = self.monitor_fired(monitor, now);
+        MonitorObservation {
+            usage_micros: usage,
+            newly_fired: newly,
+            control: strongest_control(&fired),
+            fired,
+            changed,
+        }
+    }
+
+    /// 次に Resource Monitor を確かめる時刻（UTC の日付変更を含む）。予定がなければ `None`。
+    pub fn resource_deadline(&self, catalog: &Catalog, now: Timestamp) -> Option<Timestamp> {
+        let day = day_of(now);
+        let next_day = Timestamp(day.saturating_add(1).saturating_mul(DAY_MICROS));
+        let monitors: BTreeMap<ObjectId, &ResourceMonitorDetail> = catalog
+            .objects()
+            .filter(|o| o.is_active() && o.kind == crate::kind::ObjectKind::ResourceMonitor)
+            .filter_map(|o| match &o.detail {
+                Detail::ResourceMonitor(detail) => Some((o.id, detail)),
+                _ => None,
+            })
+            .collect();
+        let mut best: Option<Timestamp> = None;
+        let mut consider = |at: Timestamp| {
+            best = Some(match best {
+                Some(cur) if cur <= at => cur,
+                _ => at,
+            });
+        };
+        let mut seen = BTreeSet::new();
+        for o in catalog.objects() {
+            if !o.is_active() || o.kind != crate::kind::ObjectKind::Warehouse {
+                continue;
+            }
+            let Detail::Warehouse(warehouse) = &o.detail else {
+                continue;
+            };
+            let Some(monitor) = warehouse.resource_monitor else {
+                continue;
+            };
+            let Some(detail) = monitors.get(&monitor).copied() else {
+                continue;
+            };
+            let fired = self.monitor_fired(monitor, now);
+            if warehouse.monitor_block.is_some() {
+                // 停止・中断の配送が gate に届いていない間は、対象の全ウェアハウスを確かめて
+                // 短い間隔で知らせ直す。停止済みと確認できたら日付変更まで待つ。
+                let pending = warehouse.state != crate::warehouse::WarehouseState::Suspended
+                    || self.has_running_warehouse(o.id);
+                if pending {
+                    consider(Timestamp(
+                        now.0.saturating_add(crate::resource::MONITOR_RETRY_MICROS),
+                    ));
+                } else if strongest_control(&fired).is_none() {
+                    // 日付が変わって前日の停止 block だけが残った（当日の発火なし・全台停止済み）。
+                    // 直ちに観測して解消する。block が外れれば以降は即時期限を返さない。
+                    consider(now);
+                }
+            }
+            // 閾値の計算は Monitor ごとに一度だけ行う。
+            if !seen.insert(monitor) {
+                continue;
+            }
+            let usage = self.monitor_usage_micros(monitor, now);
+            let rate = self.monitor_rate(monitor);
+            if !fired.is_empty() || rate > 0 {
+                consider(next_day);
+            }
+            for trigger in &detail.triggers {
+                if fired.contains(trigger) {
+                    continue;
+                }
+                let threshold = detail.threshold_micros(trigger.percent);
+                if usage >= threshold {
+                    consider(now);
+                    continue;
+                }
+                if rate == 0 {
+                    continue;
+                }
+                let remaining = threshold.saturating_sub(usage);
+                let r = i128::from(rate);
+                let micros = remaining.saturating_add(r - 1) / r;
+                let delta = i64::try_from(micros).unwrap_or(i64::MAX);
+                let at = Timestamp(now.0.saturating_add(delta));
+                consider(if at.0 > next_day.0 { next_day } else { at });
+            }
+        }
+        best
+    }
+
+    /// 端数のない表示用のクレジット（マイクロ秒を切り捨て）。
+    pub fn monitor_used_credits(usage_micros: i128) -> i64 {
+        i64::try_from(usage_micros / MICROS_PER_UNIT).unwrap_or(i64::MAX)
     }
 
     /// 日が変わっていたら、その日の数え方に切り替える。
@@ -230,6 +640,7 @@ impl Usage {
                     since: now,
                 },
             );
+            self.start_monitor_segment(instance, size, now);
         }
         Ok((
             Grant {
@@ -260,6 +671,7 @@ impl Usage {
         self.roll(now);
         let start = self.day_start(now);
         self.finished_micros += (now.0 - run.since.0.max(start)).max(0);
+        self.stop_monitor_segment(instance, now);
         true
     }
 
@@ -274,7 +686,10 @@ impl Usage {
         if self.running.contains_key(to) {
             self.stop(from, now);
         } else if let Some(run) = self.running.remove(from) {
+            self.stop_monitor_segment(from, now);
+            let size = run.size.clone();
             self.running.insert(String::from(to), run);
+            self.start_monitor_segment(to, &size, now);
         }
         Some((
             Grant {

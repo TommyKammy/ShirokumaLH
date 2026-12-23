@@ -36,6 +36,8 @@ fn every_object_kind_in_the_spec_exists_with_its_scope() {
         ("TAG", Scope::Schema),
         ("STREAM", Scope::Schema),
         ("TASK", Scope::Schema),
+        ("INTEGRATION", Scope::Account),
+        ("PIPE", Scope::Schema),
     ];
     assert_eq!(ObjectKind::ALL.len(), expected.len());
     for (kind, (keyword, scope)) in ObjectKind::ALL.iter().zip(expected) {
@@ -106,6 +108,7 @@ fn privileges_match_spec_section_4_2() {
                 P::CreateTag,
                 P::CreateStream,
                 P::CreateTask,
+                P::CreatePipe,
             ],
         ),
         (
@@ -143,6 +146,16 @@ fn privileges_match_spec_section_4_2() {
             ObjectKind::Task,
             false,
             &[P::Ownership, P::Operate, P::Monitor],
+        ),
+        (
+            ObjectKind::Pipe,
+            false,
+            &[P::Ownership, P::Operate, P::Monitor],
+        ),
+        (
+            ObjectKind::StorageIntegration,
+            false,
+            &[P::Ownership, P::Usage],
         ),
         (
             ObjectKind::ResourceMonitor,

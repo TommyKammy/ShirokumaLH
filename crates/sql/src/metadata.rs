@@ -4,6 +4,7 @@ use shirokuma_contracts::result::{ColumnType::Text, ResultSet, Value};
 use shirokuma_contracts::scope::ViewBinding;
 use shirokuma_core::catalog::{Catalog, Detail, KeyKind, NameContext, Principal, RoleSet};
 use shirokuma_core::error::{Error, ErrorCode, Result};
+use shirokuma_core::id::ObjectId;
 use shirokuma_core::ident::ObjectName;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::param::Param;
@@ -297,6 +298,7 @@ pub(super) fn table(name: String, rows: ResultSet) -> ViewBinding {
         visible: true,
         bindings: vec![],
         views: vec![],
+        column_types: vec![],
         row_access: None,
         row_access_mapping: vec![],
     }
@@ -365,6 +367,237 @@ pub(super) fn snapshots(
     Ok(table(
         format!("SHIROKUMA.HISTORY_INTERNAL.SNAPSHOTS_{:032X}", id.0),
         ResultSet::default(),
+    ))
+}
+
+fn split_name(raw: &str) -> Result<Vec<shirokuma_core::ident::Ident>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in raw.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            '.' if !in_quotes => {
+                parts.push(crate::names::ident(&current)?);
+                current.clear();
+            }
+            _ => current.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            "unterminated quoted identifier",
+        ));
+    }
+    parts.push(crate::names::ident(&current)?);
+    Ok(parts)
+}
+
+fn display_parts(c: &Catalog, id: ObjectId) -> (Value, Value, Value) {
+    let Some(o) = c.object(id) else {
+        return (Value::Null, Value::Null, Value::Null);
+    };
+    let schema = o.parent.and_then(|s| c.object(s));
+    let db = schema.and_then(|s| s.parent).and_then(|d| c.object(d));
+    (
+        db.map_or(Value::Null, |d| Value::from(d.name.as_str())),
+        schema.map_or(Value::Null, |s| Value::from(s.name.as_str())),
+        Value::from(o.name.as_str()),
+    )
+}
+
+/// `TABLE(INFORMATION_SCHEMA.TAG_REFERENCES('<対象名>', 'TABLE' | 'COLUMN'))`。
+pub(super) fn tag_references(
+    c: &Catalog,
+    p: &Principal,
+    ctx: NameContext,
+    f: &Function,
+    index: usize,
+) -> Result<ViewBinding> {
+    let args = crate::query::arguments(f).ok_or_else(invalid)?;
+    let (name, domain) = match args {
+        [FunctionArg::Unnamed(a), FunctionArg::Unnamed(b)] => (literal(a)?, literal(b)?),
+        _ if args.iter().all(|a| {
+            matches!(
+                a,
+                FunctionArg::Named {
+                    operator: FunctionArgOperator::RightArrow,
+                    ..
+                }
+            )
+        }) =>
+        {
+            let mut map = std::collections::BTreeMap::new();
+            for arg in args {
+                let FunctionArg::Named {
+                    name,
+                    arg,
+                    operator: FunctionArgOperator::RightArrow,
+                } = arg
+                else {
+                    return Err(invalid());
+                };
+                if map.insert(normalize_ident(name), literal(arg)?).is_some() {
+                    return Err(invalid());
+                }
+            }
+            let object = map.remove("OBJECT_NAME").ok_or_else(invalid)?;
+            let domain = map.remove("OBJECT_DOMAIN").ok_or_else(invalid)?;
+            if !map.is_empty() {
+                return Err(invalid());
+            }
+            (object, domain)
+        }
+        _ => return Err(invalid()),
+    };
+    let roles = c.role_set(p)?;
+    let visible = |id: ObjectId| c.is_visible(roles.all(), id);
+    let mut rows = ResultSet::new(&[
+        ("TAG_DATABASE", Text),
+        ("TAG_SCHEMA", Text),
+        ("TAG_NAME", Text),
+        ("TAG_VALUE", Text),
+        ("OBJECT_DATABASE", Text),
+        ("OBJECT_SCHEMA", Text),
+        ("OBJECT_NAME", Text),
+        ("OBJECT_DOMAIN", Text),
+        ("COLUMN_NAME", Text),
+    ]);
+    let domain = domain.trim().to_ascii_uppercase();
+    match domain.as_str() {
+        "TABLE" => {
+            let object_name = ObjectName::parse(name, false)?;
+            let id = c.resolve(p, ObjectKind::Table, ctx, &object_name)?;
+            c.check_privilege(p, id, Privilege::Ownership)?;
+            let (od, os, on) = display_parts(c, id);
+            let mut assignments = c
+                .tag_assignments_on(id)
+                .into_iter()
+                .filter(|a| a.column.is_none() && visible(a.tag))
+                .collect::<Vec<_>>();
+            assignments.sort_by_key(|a| c.qualified_name(a.tag));
+            for a in assignments {
+                let (td, ts, tn) = display_parts(c, a.tag);
+                rows.push(vec![
+                    td,
+                    ts,
+                    tn,
+                    Value::from(a.value.clone()),
+                    od.clone(),
+                    os.clone(),
+                    on.clone(),
+                    Value::from("TABLE"),
+                    Value::Null,
+                ]);
+            }
+        }
+        "COLUMN" => {
+            let parts = split_name(name)?;
+            if parts.len() < 2 {
+                return Err(invalid());
+            }
+            let (table_parts, column) = parts.split_at(parts.len() - 1);
+            let table_name = ObjectName::new(table_parts.to_vec())?;
+            let column = column[0].clone();
+            let id = c.resolve(p, ObjectKind::Table, ctx, &table_name)?;
+            c.check_privilege(p, id, Privilege::Ownership)?;
+            let Some(field) = c
+                .object(id)
+                .and_then(|o| o.detail.columns())
+                .and_then(|cols| cols.iter().find(|col| col.name == column))
+                .map(|col| col.field_id)
+            else {
+                return Err(Error::new(
+                    ErrorCode::ObjectNotFound,
+                    format!("Column '{}' does not exist.", column.to_sql()),
+                ));
+            };
+            let (od, os, on) = display_parts(c, id);
+            let assignments = c.tag_assignments_on(id);
+            let mut tags: std::collections::BTreeMap<ObjectId, String> =
+                std::collections::BTreeMap::new();
+            for a in &assignments {
+                if a.column.is_none() {
+                    tags.insert(a.tag, a.value.clone());
+                }
+            }
+            for a in &assignments {
+                if a.column == Some(field) {
+                    tags.insert(a.tag, a.value.clone());
+                }
+            }
+            let mut ordered = tags.into_iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|(tag, _)| c.qualified_name(*tag));
+            for (tag, value) in ordered {
+                if !visible(tag) {
+                    continue;
+                }
+                let (td, ts, tn) = display_parts(c, tag);
+                rows.push(vec![
+                    td,
+                    ts,
+                    tn,
+                    Value::from(value),
+                    od.clone(),
+                    os.clone(),
+                    on.clone(),
+                    Value::from("COLUMN"),
+                    Value::from(column.as_str()),
+                ]);
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(table(
+        format!("SHIROKUMA.HISTORY_INTERNAL.TAG_REFERENCES_{index}"),
+        rows,
+    ))
+}
+
+/// `TABLE(INFORMATION_SCHEMA.TASK_HISTORY())`。見せてよい実行だけを、本文・結果を含めずに返す
+/// （仕様書 §9.13.2）。呼び出し側の権限では、Task の実行権限を付加しない。
+pub(super) fn task_history(
+    c: &Catalog,
+    roles: &RoleSet,
+    f: &Function,
+    index: usize,
+) -> Result<ViewBinding> {
+    if !crate::query::arguments(f).ok_or_else(invalid)?.is_empty() {
+        return Err(invalid());
+    }
+    use shirokuma_contracts::result::ColumnType::{Text, Timestamp};
+    let mut rows = ResultSet::new(&[
+        ("NAME", Text),
+        ("DATABASE_NAME", Text),
+        ("SCHEMA_NAME", Text),
+        ("RUN_ID", Text),
+        ("SCHEDULED_TIME", Timestamp),
+        ("STATE", Text),
+        ("ERROR_CODE", Text),
+    ]);
+    let mut runs: Vec<_> = c
+        .task_runs()
+        .filter(|run| c.task_run_visible(run, roles))
+        .collect();
+    runs.sort_by_key(|run| (run.scheduled_at.0, run.run_id.0));
+    for run in runs {
+        rows.push(vec![
+            Value::Text(run.name.clone()),
+            Value::Text(run.database_name.clone()),
+            Value::Text(run.schema_name.clone()),
+            Value::Text(crate::operations::format_operation_id(run.run_id)),
+            Value::Int(run.scheduled_at.0),
+            Value::Text(run.state.name().to_string()),
+            run.error_code.clone().into(),
+        ]);
+    }
+    Ok(table(
+        format!("SHIROKUMA.HISTORY_INTERNAL.TASK_HISTORY_{index}"),
+        rows,
     ))
 }
 

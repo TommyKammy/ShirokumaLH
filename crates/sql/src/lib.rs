@@ -27,7 +27,9 @@ pub mod names;
 pub mod operations;
 pub mod parser;
 pub mod query;
+pub mod stage;
 pub mod time_travel;
 pub mod viewcols;
+pub mod wap;
 
 pub use analyze::{Analysis, Statement, parse, parse_ddl_version};

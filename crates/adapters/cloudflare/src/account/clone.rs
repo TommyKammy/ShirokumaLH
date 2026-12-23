@@ -395,6 +395,7 @@ impl Account {
                                         p.uuid.clone(),
                                         super::columns::version(&catalog, *target, p.schema_id)?,
                                     );
+                                    catalog.register_table_data(*target, &p.uuid, snapshot(p)?)?;
                                 }
                                 ledger.publish(id, at)?;
                                 success(id)

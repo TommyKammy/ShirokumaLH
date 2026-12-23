@@ -8,12 +8,17 @@ mod routine;
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, ColumnDef, ColumnMasking, Command, Container, ContainerChange,
     CreateMode, CurrentGrants, GrantOn, Grantee, KeyKind, Name, ObjectType, ParamChange,
-    ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges, RelationChange, SecondaryRoles,
-    ShowGrants, ShowIn, ShowKind, ShowPage, TableKey, UserChange, UserSetting, WarehouseChange,
-    WarehouseOptions,
+    ParamLiteral, ParamScope, PolicyArg, PolicyType, Privileges, RelationChange,
+    ResourceMonitorAction as CmdMonitorAction, ResourceMonitorTrigger as CmdMonitorTrigger,
+    SecondaryRoles, ShowGrants, ShowIn, ShowKind, ShowPage, StageKind, TableKey, TagValue,
+    TaskAction, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
-use shirokuma_core::ident::Ident;
+use shirokuma_core::ident::{Ident, ObjectName};
+use shirokuma_core::resource::{
+    ResourceMonitorAction as CoreMonitorAction, ResourceMonitorDetail,
+    ResourceMonitorTrigger as CoreMonitorTrigger,
+};
 
 use crate::lexer::{Kind, Token, tokenize};
 use crate::query;
@@ -22,7 +27,7 @@ use crate::query;
 pub const ADMIN_KEYWORDS: &[&str] = &[
     "USE", "CREATE", "ALTER", "DROP", "UNDROP", "GRANT", "REVOKE", "SHOW", "DESCRIBE", "DESC",
     "TRUNCATE", "BEGIN", "START", "COMMIT", "ROLLBACK", "COPY", "LIST", "LS", "REMOVE", "RM",
-    "PUT", "GET",
+    "PUT", "GET", "EXECUTE", "WRITE", "AUDIT", "PUBLISH", "DISCARD",
 ];
 
 fn syntax(message: impl Into<String>) -> Error {
@@ -112,6 +117,17 @@ const KINDS: &[(&[&str], &[&str], ObjectType)] = &[
     (&["TAG"], &["TAGS"], ObjectType::Tag),
     (&["STREAM"], &["STREAMS"], ObjectType::Stream),
     (&["TASK"], &["TASKS"], ObjectType::Task),
+    (&["PIPE"], &["PIPES"], ObjectType::Pipe),
+    (
+        &["STORAGE", "INTEGRATION"],
+        &["STORAGE", "INTEGRATIONS"],
+        ObjectType::StorageIntegration,
+    ),
+    (
+        &["INTEGRATION"],
+        &["INTEGRATIONS"],
+        ObjectType::StorageIntegration,
+    ),
     (
         &["RESOURCE", "MONITOR"],
         &["RESOURCE", "MONITORS"],
@@ -448,9 +464,17 @@ impl<'a> Parser<'a> {
                 Ok(Command::Rollback)
             }
             "COPY" => self.copy_into(),
+            "EXECUTE" => {
+                self.expect_word("TASK")?;
+                Ok(Command::ExecuteTask { name: self.name()? })
+            }
             "LIST" | "LS" | "REMOVE" | "RM" | "PUT" | "GET" => {
                 self.stage_files(&w.to_ascii_uppercase())
             }
+            "WRITE" => self.wap_write(),
+            "AUDIT" => self.wap_audit(),
+            "PUBLISH" => self.wap_publish_or_discard(true),
+            "DISCARD" => self.wap_publish_or_discard(false),
             _ => Err(self.unexpected("statement")),
         }
     }
@@ -579,6 +603,8 @@ impl<'a> Parser<'a> {
                 })
             }
             ObjectType::Table => self.create_table(or_replace),
+            ObjectType::Stream => self.create_stream(or_replace),
+            ObjectType::Task => self.create_task(or_replace),
             ObjectType::MaskingPolicy => self.create_policy(PolicyType::Masking, or_replace),
             ObjectType::RowAccessPolicy => self.create_policy(PolicyType::RowAccess, or_replace),
             ObjectType::User => {
@@ -642,14 +668,429 @@ impl<'a> Parser<'a> {
                 self.sequence(Some(mode))
             }
             ObjectType::Function => Err(self.unexpected("FUNCTION")),
-            ObjectType::Tag
-            | ObjectType::Stream
-            | ObjectType::Task
-            | ObjectType::ResourceMonitor => {
-                Err(unsupported(&format!("CREATE {}", kind_keyword(kind)), "2"))
+            ObjectType::ResourceMonitor => self.create_resource_monitor(or_replace),
+            ObjectType::StorageIntegration => self.create_storage_integration(or_replace),
+            ObjectType::Pipe => self.create_pipe(or_replace),
+            ObjectType::Tag => {
+                let mode = self.create_mode(or_replace)?;
+                let name = self.name()?;
+                let comment = self.comment_clause()?;
+                Ok(Command::CreateTag {
+                    mode,
+                    name,
+                    comment,
+                })
             }
             ObjectType::View => Err(self.unexpected("object type")),
         }
+    }
+
+    /// `WRITE WAP <候補名> AS INSERT INTO <表> ... VALUES (...)`（仕様書 §9.13.4）。
+    fn wap_write(&mut self) -> Result<Command> {
+        self.expect_word("WAP")?;
+        let name = self.ident()?;
+        self.expect_word("AS")?;
+        let start = self.pos;
+        let sql = self.rest_from(start)?;
+        let stmt = query::parse_statement(&sql)?;
+        let sqlparser::ast::Statement::Insert(insert) = &stmt else {
+            return Err(syntax(
+                "WRITE WAP requires a single INSERT ... VALUES statement",
+            ));
+        };
+        if !insert.into
+            || insert.overwrite
+            || insert.replace_into
+            || insert.on.is_some()
+            || insert.multi_table_insert_type.is_some()
+            || !insert
+                .source
+                .as_ref()
+                .is_some_and(|q| matches!(q.body.as_ref(), sqlparser::ast::SetExpr::Values(_)))
+        {
+            return Err(syntax("WRITE WAP requires INSERT INTO ... VALUES (...)"));
+        }
+        let sqlparser::ast::TableObject::TableName(table_name) = &insert.table else {
+            return Err(syntax("WRITE WAP target must be a table name"));
+        };
+        let parts = crate::classify::normalize_name(table_name)
+            .ok_or_else(|| syntax("invalid table name in WRITE WAP"))?;
+        if parts.is_empty() || parts.len() > 3 {
+            return Err(syntax("a table name has one to three parts"));
+        }
+        Ok(Command::WapWrite {
+            name,
+            table: Name(parts),
+            sql,
+        })
+    }
+
+    fn wap_audit(&mut self) -> Result<Command> {
+        self.expect_word("WAP")?;
+        let name = self.ident()?;
+        self.expect_word("ON")?;
+        let table = self.name()?;
+        self.expect_word("EXPECT")?;
+        self.expect_word("ROWS")?;
+        self.expect_symbol("=")?;
+        if self.eat_symbol("-") {
+            let _ = self.integer()?;
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "AUDIT WAP EXPECT ROWS must be a non-negative integer.",
+            ));
+        }
+        let expected = self.integer()?;
+        if expected < 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "AUDIT WAP EXPECT ROWS must be a non-negative integer.",
+            ));
+        }
+        Ok(Command::WapAudit {
+            name,
+            table,
+            expected_rows: expected as u64,
+        })
+    }
+
+    fn wap_publish_or_discard(&mut self, publish: bool) -> Result<Command> {
+        self.expect_word("WAP")?;
+        let name = self.ident()?;
+        self.expect_word("ON")?;
+        let table = self.name()?;
+        Ok(if publish {
+            Command::WapPublish { name, table }
+        } else {
+            Command::WapDiscard { name, table }
+        })
+    }
+
+    /// `CREATE [OR REPLACE] STREAM [IF NOT EXISTS] s ON TABLE t [APPEND_ONLY = TRUE|FALSE] [COMMENT = '...']`。
+    fn create_stream(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        self.expect_word("ON")?;
+        self.expect_word("TABLE")?;
+        let source = self.name()?;
+        let mut append_only = false;
+        let mut comment = None;
+        loop {
+            if self.eat_word("APPEND_ONLY") {
+                self.equals();
+                append_only = self.boolean()?;
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        Ok(Command::CreateStream {
+            mode,
+            name,
+            source,
+            append_only,
+            comment,
+        })
+    }
+
+    /// `CREATE [OR REPLACE] TASK [IF NOT EXISTS] t WAREHOUSE = w [SCHEDULE = 'n MINUTE[S]' | AFTER p]
+    /// [WHEN SYSTEM$STREAM_HAS_DATA('s')] [COMMENT = '...'] AS <DML>`。
+    fn create_task(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        let mut warehouse = None;
+        let mut schedule_minutes = None;
+        let mut after = None;
+        let mut when_stream = None;
+        let mut comment = None;
+        loop {
+            if self.eat_word("WAREHOUSE") {
+                self.equals();
+                if warehouse.is_some() {
+                    return Err(syntax("WAREHOUSE is given twice in CREATE TASK"));
+                }
+                warehouse = Some(self.name()?);
+            } else if self.eat_word("SCHEDULE") {
+                self.equals();
+                if schedule_minutes.is_some() {
+                    return Err(syntax("SCHEDULE is given twice in CREATE TASK"));
+                }
+                let raw = self.string()?;
+                schedule_minutes = Some(parse_task_schedule(&raw)?);
+            } else if self.eat_word("AFTER") {
+                if after.is_some() {
+                    return Err(syntax("AFTER is given twice in CREATE TASK"));
+                }
+                after = Some(self.name()?);
+            } else if self.eat_word("WHEN") {
+                if when_stream.is_some() {
+                    return Err(syntax("WHEN is given twice in CREATE TASK"));
+                }
+                let function = self.ident()?;
+                if !function.eq_ignore_ascii_case("SYSTEM$STREAM_HAS_DATA") {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Task WHEN supports only SYSTEM$STREAM_HAS_DATA('stream').",
+                    ));
+                }
+                self.expect_symbol("(")?;
+                let raw = self.string()?;
+                self.expect_symbol(")")?;
+                let parsed = ObjectName::parse(&raw, false)?;
+                when_stream = Some(Name(
+                    parsed
+                        .parts()
+                        .iter()
+                        .map(|p| p.as_str().to_string())
+                        .collect(),
+                ));
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        let Some(warehouse) = warehouse else {
+            return Err(syntax("CREATE TASK requires WAREHOUSE = <warehouse>."));
+        };
+        if schedule_minutes.is_some() && after.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "A task cannot have both SCHEDULE and AFTER.",
+            ));
+        }
+        self.expect_word("AS")?;
+        let start = self.pos;
+        let body = self.rest_from(start)?;
+        validate_task_body(&body)?;
+        Ok(Command::CreateTask {
+            mode,
+            name,
+            warehouse,
+            schedule_minutes,
+            after,
+            when_stream,
+            body,
+            comment,
+        })
+    }
+
+    /// `CREATE [OR REPLACE] STORAGE INTEGRATION [IF NOT EXISTS] i
+    /// TYPE = EXTERNAL_STAGE STORAGE_PROVIDER = 'S3' [ENABLED = TRUE|FALSE]
+    /// STORAGE_ALLOWED_LOCATIONS = ('s3://.../' [, ...]) [COMMENT = '...']`.
+    fn create_storage_integration(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.simple_name()?;
+        let mut kind = None;
+        let mut provider = None;
+        let mut enabled = false;
+        let mut locations = None;
+        let mut comment = None;
+        while !self.at_end() {
+            if self.eat_word("TYPE") {
+                self.equals();
+                let value = self.ident()?.to_ascii_uppercase();
+                if value != "EXTERNAL_STAGE" {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "Storage integration TYPE must be EXTERNAL_STAGE.",
+                    ));
+                }
+                kind = Some(value);
+            } else if self.eat_word("STORAGE_PROVIDER") {
+                self.equals();
+                let value = if matches!(self.peek().map(|t| &t.kind), Some(Kind::Str(_))) {
+                    self.string()?
+                } else {
+                    self.ident()?
+                }
+                .to_ascii_uppercase();
+                if value != "S3" {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Only the S3 storage provider is supported.",
+                    ));
+                }
+                provider = Some(value);
+            } else if self.eat_word("ENABLED") {
+                self.equals();
+                enabled = self.boolean()?;
+            } else if self.eat_words(&["STORAGE_ALLOWED_LOCATIONS"]) {
+                self.equals();
+                self.expect_symbol("(")?;
+                let mut values = Vec::new();
+                if self.eat_symbol(")") {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "STORAGE_ALLOWED_LOCATIONS cannot be empty.",
+                    ));
+                }
+                loop {
+                    let value = self.string()?;
+                    crate::stage::parse_s3_location(&value)?;
+                    values.push(value);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+                locations = Some(values);
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        if kind.is_none() {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "CREATE STORAGE INTEGRATION requires TYPE = EXTERNAL_STAGE.",
+            ));
+        }
+        let provider = provider.ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidParameterValue,
+                "CREATE STORAGE INTEGRATION requires STORAGE_PROVIDER = 'S3'.",
+            )
+        })?;
+        let allowed_locations = locations.ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidParameterValue,
+                "CREATE STORAGE INTEGRATION requires STORAGE_ALLOWED_LOCATIONS.",
+            )
+        })?;
+        Ok(Command::CreateStorageIntegration {
+            mode,
+            name,
+            provider,
+            enabled,
+            allowed_locations,
+            comment,
+        })
+    }
+
+    /// `ALTER STORAGE INTEGRATION [IF EXISTS] i SET ENABLED = TRUE|FALSE
+    /// [STORAGE_ALLOWED_LOCATIONS = ('s3://.../' [, ...])] [COMMENT = '...']`.
+    fn alter_storage_integration(&mut self) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.simple_name()?;
+        self.expect_word("SET")?;
+        let mut enabled = None;
+        let mut comment = None;
+        let mut allowed_locations = None;
+        loop {
+            if self.eat_word("ENABLED") {
+                self.equals();
+                enabled = Some(self.boolean()?);
+            } else if self.eat_words(&["STORAGE_ALLOWED_LOCATIONS"]) {
+                self.equals();
+                self.expect_symbol("(")?;
+                let mut values = Vec::new();
+                if self.eat_symbol(")") {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "STORAGE_ALLOWED_LOCATIONS cannot be empty.",
+                    ));
+                }
+                loop {
+                    let value = self.string()?;
+                    crate::stage::parse_s3_location(&value)?;
+                    values.push(value);
+                    if !self.eat_symbol(",") {
+                        break;
+                    }
+                }
+                self.expect_symbol(")")?;
+                allowed_locations = Some(values);
+            } else if self.peek_word("COMMENT") {
+                comment = Some(self.comment_clause()?);
+            } else {
+                break;
+            }
+            self.eat_symbol(",");
+            if self.at_end() {
+                break;
+            }
+            if !self.peek_word("ENABLED")
+                && !self.peek_word("COMMENT")
+                && !self.peek_words(&["STORAGE_ALLOWED_LOCATIONS"])
+            {
+                return Err(self.unexpected("ENABLED, STORAGE_ALLOWED_LOCATIONS or COMMENT"));
+            }
+        }
+        if enabled.is_none() && comment.is_none() && allowed_locations.is_none() {
+            return Err(self.unexpected("ENABLED"));
+        }
+        Ok(Command::AlterStorageIntegration {
+            if_exists,
+            name,
+            enabled,
+            comment,
+            allowed_locations,
+        })
+    }
+
+    /// `CREATE [OR REPLACE] PIPE [IF NOT EXISTS] p [AUTO_INGEST = TRUE] AS COPY INTO ...`.
+    fn create_pipe(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.name()?;
+        let mut auto_ingest = false;
+        let mut comment = None;
+        loop {
+            if self.eat_word("AUTO_INGEST") {
+                self.equals();
+                auto_ingest = self.boolean()?;
+            } else if self.peek_word("COMMENT") {
+                comment = self.comment_clause()?;
+            } else {
+                break;
+            }
+        }
+        self.expect_word("AS")?;
+        let start = self.pos;
+        let body = self.rest_from(start)?;
+        validate_pipe_body(&body)?;
+        Ok(Command::CreatePipe {
+            mode,
+            name,
+            auto_ingest,
+            body,
+            comment,
+        })
+    }
+
+    /// `ALTER PIPE [IF EXISTS] p SET PIPE_EXECUTION_PAUSED = TRUE|FALSE`.
+    fn alter_pipe(&mut self) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.name()?;
+        self.expect_word("SET")?;
+        self.expect_words(&["PIPE_EXECUTION_PAUSED"])?;
+        self.equals();
+        let paused = self.boolean()?;
+        Ok(Command::AlterPipe {
+            if_exists,
+            name,
+            paused,
+        })
+    }
+
+    /// `ALTER TASK [IF EXISTS] t RESUME | SUSPEND`。
+    fn alter_task(&mut self) -> Result<Command> {
+        let if_exists = self.eat_words(&["IF", "EXISTS"]);
+        let name = self.name()?;
+        let action = if self.eat_word("RESUME") {
+            TaskAction::Resume
+        } else if self.eat_word("SUSPEND") {
+            TaskAction::Suspend
+        } else {
+            return Err(self.unexpected("RESUME or SUSPEND"));
+        };
+        Ok(Command::AlterTask {
+            if_exists,
+            name,
+            action,
+        })
     }
 
     /// `DATA_RETENTION_TIME_IN_DAYS = n`、`COMMENT = '...'`（順不同）。
@@ -1261,7 +1702,61 @@ impl<'a> Parser<'a> {
                     body,
                 })
             }
+            ObjectType::ResourceMonitor => {
+                let if_exists = self.eat_words(&["IF", "EXISTS"]);
+                let name = self.simple_name()?;
+                if !self.eat_words(&["RENAME", "TO"]) {
+                    return Err(self.unexpected("RENAME TO"));
+                }
+                let new_name = self.simple_name()?;
+                Ok(Command::Rename {
+                    object_type: ObjectType::ResourceMonitor,
+                    if_exists,
+                    name: Name::simple(name),
+                    new_name: Name::simple(new_name),
+                })
+            }
+            ObjectType::Tag => {
+                let if_exists = self.eat_words(&["IF", "EXISTS"]);
+                let name = self.name()?;
+                if self.eat_words(&["RENAME", "TO"]) {
+                    let new_name = qualify_like(self.name()?, &name);
+                    return Ok(Command::Rename {
+                        object_type: ObjectType::Tag,
+                        if_exists,
+                        name,
+                        new_name,
+                    });
+                }
+                if self.eat_words(&["SET", "MASKING", "POLICY"]) {
+                    self.equals();
+                    let policy = self.name()?;
+                    return Ok(Command::AlterTagMasking {
+                        if_exists,
+                        name,
+                        set: true,
+                        policy: Some(policy),
+                    });
+                }
+                if self.eat_words(&["UNSET", "MASKING", "POLICY"]) {
+                    let policy = if self.at_end() {
+                        None
+                    } else {
+                        Some(self.name()?)
+                    };
+                    return Ok(Command::AlterTagMasking {
+                        if_exists,
+                        name,
+                        set: false,
+                        policy,
+                    });
+                }
+                Err(self.unexpected("RENAME TO, SET MASKING POLICY or UNSET MASKING POLICY"))
+            }
             ObjectType::Warehouse => self.alter_warehouse(),
+            ObjectType::Task => self.alter_task(),
+            ObjectType::StorageIntegration => self.alter_storage_integration(),
+            ObjectType::Pipe => self.alter_pipe(),
             ObjectType::Database | ObjectType::Schema => self.alter_container(kind),
             ObjectType::Table | ObjectType::View => {
                 let if_exists = self.eat_words(&["IF", "EXISTS"]);
@@ -1280,6 +1775,28 @@ impl<'a> Parser<'a> {
                         if_exists,
                         name: target,
                         new_name,
+                    });
+                }
+                if kind == ObjectType::Table && self.eat_words(&["SET", "TAG"]) {
+                    let tags = self.tag_values()?;
+                    if !self.at_end() {
+                        return Err(self.unexpected("end of statement"));
+                    }
+                    return Ok(Command::SetTag {
+                        table: target,
+                        column: None,
+                        tags,
+                    });
+                }
+                if kind == ObjectType::Table && self.eat_words(&["UNSET", "TAG"]) {
+                    let tags = self.tag_names()?;
+                    if !self.at_end() {
+                        return Err(self.unexpected("end of statement"));
+                    }
+                    return Ok(Command::UnsetTag {
+                        table: target,
+                        column: None,
+                        tags,
                     });
                 }
                 if kind == ObjectType::View {
@@ -1310,9 +1827,14 @@ impl<'a> Parser<'a> {
                 }
                 if kind == ObjectType::Table
                     && (self.peek_words(&["SET", "DATA_RETENTION_TIME_IN_DAYS"])
-                        || self.peek_words(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"]))
+                        || self.peek_words(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"])
+                        || self.peek_words(&["SET", "MAX_DATA_EXTENSION_TIME_IN_DAYS"])
+                        || self.peek_words(&["UNSET", "MAX_DATA_EXTENSION_TIME_IN_DAYS"]))
                 {
                     let set = self.peek_word("SET");
+                    let extension = self
+                        .peek_at(1)
+                        .is_some_and(|t| t.is_word("MAX_DATA_EXTENSION_TIME_IN_DAYS"));
                     self.pos += 2;
                     let days = if set {
                         self.expect_symbol("=")?;
@@ -1324,7 +1846,11 @@ impl<'a> Parser<'a> {
                         object_type: kind,
                         if_exists: false,
                         name: target,
-                        change: RelationChange::RetentionDays(days),
+                        change: if extension {
+                            RelationChange::MaxDataExtensionDays(days)
+                        } else {
+                            RelationChange::RetentionDays(days)
+                        },
                     });
                 }
                 if kind == ObjectType::Table
@@ -1395,6 +1921,28 @@ impl<'a> Parser<'a> {
                 {
                     self.eat_word("COLUMN");
                     let column = self.ident()?;
+                    if self.eat_words(&["SET", "TAG"]) {
+                        let tags = self.tag_values()?;
+                        if !self.at_end() {
+                            return Err(self.unexpected("end of statement"));
+                        }
+                        return Ok(Command::SetTag {
+                            table: target,
+                            column: Some(column),
+                            tags,
+                        });
+                    }
+                    if self.eat_words(&["UNSET", "TAG"]) {
+                        let tags = self.tag_names()?;
+                        if !self.at_end() {
+                            return Err(self.unexpected("end of statement"));
+                        }
+                        return Ok(Command::UnsetTag {
+                            table: target,
+                            column: Some(column),
+                            tags,
+                        });
+                    }
                     if self.eat_words(&["SET", "MASKING", "POLICY"]) {
                         let policy = self.name()?;
                         let using = if self.eat_word("USING") {
@@ -1602,6 +2150,80 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `CREATE [OR REPLACE] RESOURCE MONITOR [IF NOT EXISTS] m WITH CREDIT_QUOTA = n
+    /// TRIGGERS ON p PERCENT DO NOTIFY|SUSPEND|SUSPEND_IMMEDIATE [ON ...]`（仕様書 §9.13.3）。
+    fn create_resource_monitor(&mut self, or_replace: bool) -> Result<Command> {
+        let mode = self.create_mode(or_replace)?;
+        let name = self.simple_name()?;
+        self.expect_word("WITH")?;
+        self.expect_word("CREDIT_QUOTA")?;
+        self.equals();
+        let quota = self.signed_integer()?;
+        if quota <= 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "CREDIT_QUOTA must be a positive integer.",
+            ));
+        }
+        let credit_quota = u64::try_from(quota).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidParameterValue,
+                "CREDIT_QUOTA is out of range.",
+            )
+        })?;
+        self.expect_word("TRIGGERS")?;
+        let mut triggers = Vec::new();
+        loop {
+            self.expect_word("ON")?;
+            let percent = self.signed_integer()?;
+            if percent <= 0 || percent > i64::from(u32::MAX) {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "Trigger thresholds must be positive integers.",
+                ));
+            }
+            self.expect_word("PERCENT")?;
+            self.expect_word("DO")?;
+            let action = if self.eat_word("NOTIFY") {
+                CmdMonitorAction::Notify
+            } else if self.eat_word("SUSPEND_IMMEDIATE") {
+                CmdMonitorAction::SuspendImmediate
+            } else if self.eat_word("SUSPEND") {
+                CmdMonitorAction::Suspend
+            } else {
+                return Err(self.unexpected("NOTIFY, SUSPEND or SUSPEND_IMMEDIATE"));
+            };
+            triggers.push(CmdMonitorTrigger {
+                percent: percent as u32,
+                action,
+            });
+            if !self.peek_word("ON") {
+                break;
+            }
+        }
+        ResourceMonitorDetail {
+            credit_quota,
+            triggers: triggers
+                .iter()
+                .map(|t| CoreMonitorTrigger {
+                    percent: t.percent,
+                    action: match t.action {
+                        CmdMonitorAction::Notify => CoreMonitorAction::Notify,
+                        CmdMonitorAction::Suspend => CoreMonitorAction::Suspend,
+                        CmdMonitorAction::SuspendImmediate => CoreMonitorAction::SuspendImmediate,
+                    },
+                })
+                .collect(),
+        }
+        .validate()?;
+        Ok(Command::CreateResourceMonitor {
+            mode,
+            name,
+            credit_quota,
+            triggers,
+        })
+    }
+
     /// `ALTER WAREHOUSE [IF EXISTS] w SET ... | UNSET ... | RENAME TO ... | SUSPEND | RESUME [IF SUSPENDED]
     /// | ABORT ALL QUERIES`。
     fn alter_warehouse(&mut self) -> Result<Command> {
@@ -1635,6 +2257,30 @@ impl<'a> Parser<'a> {
                 if_exists,
                 name,
                 change,
+            });
+        }
+        if self.peek_words(&["SET", "RESOURCE_MONITOR"]) {
+            self.pos += 2;
+            self.expect_symbol("=")?;
+            let monitor = self.simple_name()?;
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Ok(Command::AlterWarehouse {
+                if_exists,
+                name,
+                change: WarehouseChange::SetResourceMonitor { name: monitor },
+            });
+        }
+        if self.peek_words(&["UNSET", "RESOURCE_MONITOR"]) {
+            self.pos += 2;
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Ok(Command::AlterWarehouse {
+                if_exists,
+                name,
+                change: WarehouseChange::UnsetResourceMonitor,
             });
         }
         let change = if self.eat_word("SET") {
@@ -1835,10 +2481,13 @@ impl<'a> Parser<'a> {
             | ObjectType::FileFormat
             | ObjectType::Sequence
             | ObjectType::Function
-            | ObjectType::User => {}
-            other => {
-                return Err(unsupported(&format!("DROP {}", kind_keyword(other)), "1B"));
-            }
+            | ObjectType::User
+            | ObjectType::Stream
+            | ObjectType::Task
+            | ObjectType::Pipe
+            | ObjectType::StorageIntegration
+            | ObjectType::ResourceMonitor
+            | ObjectType::Tag => {}
         }
         // CASCADE・RESTRICT は受け付けて無視する（依存の扱いはコアの規則に従う）。
         let _ = self.eat_word("CASCADE") || self.eat_word("RESTRICT");
@@ -2039,11 +2688,21 @@ impl<'a> Parser<'a> {
     }
 
     fn show(&mut self) -> Result<Command> {
+        if self.eat_word("WAPS") {
+            self.expect_word("ON")?;
+            let table = self.name()?;
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Ok(Command::ShowWaps { table });
+        }
         let terse = self.eat_word("TERSE");
         if terse
             && !KINDS.iter().any(|(_, words, _)| self.peek_words(words))
             && !self.peek_words(&["COLUMNS"])
             && !self.peek_words(&["USER", "FUNCTIONS"])
+            && !self.peek_word("INTEGRATIONS")
+            && !self.peek_word("PIPES")
         {
             return Err(self.unexpected("object type"));
         }
@@ -2156,6 +2815,8 @@ impl<'a> Parser<'a> {
             ShowKind::Roles
         } else if self.eat_word("WAREHOUSES") {
             ShowKind::Warehouses
+        } else if self.eat_words(&["RESOURCE", "MONITORS"]) {
+            ShowKind::ResourceMonitors
         } else if self.eat_word("DATABASES") {
             ShowKind::Databases
         } else if self.eat_word("SCHEMAS") {
@@ -2178,6 +2839,12 @@ impl<'a> Parser<'a> {
             ShowKind::MaskingPolicies
         } else if self.eat_words(&["ROW", "ACCESS", "POLICIES"]) {
             ShowKind::RowAccessPolicies
+        } else if self.eat_word("TAGS") {
+            ShowKind::Tags
+        } else if self.eat_word("PIPES") {
+            ShowKind::Pipes
+        } else if self.eat_words(&["STORAGE", "INTEGRATIONS"]) || self.eat_word("INTEGRATIONS") {
+            ShowKind::Integrations
         } else {
             let what = self
                 .peek()
@@ -2277,7 +2944,10 @@ impl<'a> Parser<'a> {
             | ObjectType::FileFormat
             | ObjectType::Sequence
             | ObjectType::Function
-            | ObjectType::User => {}
+            | ObjectType::User
+            | ObjectType::Tag
+            | ObjectType::Pipe
+            | ObjectType::StorageIntegration => {}
             other => {
                 return Err(unsupported(
                     &format!("DESCRIBE {}", kind_keyword(other)),
@@ -2297,6 +2967,31 @@ impl<'a> Parser<'a> {
             name,
             signature: self.function_types(object_type)?,
         })
+    }
+
+    /// `tag = 'value' [, tag = 'value' ...]`。
+    fn tag_values(&mut self) -> Result<Vec<TagValue>> {
+        let mut out = Vec::new();
+        loop {
+            let name = self.name()?;
+            self.equals();
+            let value = self.string()?;
+            out.push(TagValue { name, value });
+            if self.eat_symbol(",") {
+                continue;
+            }
+            break;
+        }
+        Ok(out)
+    }
+
+    /// `tag [, tag ...]`。
+    fn tag_names(&mut self) -> Result<Vec<Name>> {
+        let mut out = vec![self.name()?];
+        while self.eat_symbol(",") {
+            out.push(self.name()?);
+        }
+        Ok(out)
     }
 
     fn truncate(&mut self) -> Result<Command> {
@@ -2322,4 +3017,91 @@ fn qualify_like(new_name: Name, source: &Name) -> Name {
     let mut parts = source.0[..missing].to_vec();
     parts.extend(new_name.0);
     Name(parts)
+}
+
+/// Task の SCHEDULE は 1 以上の整数の分間隔だけ（独自の cron 式や秒・時間は受け付けない）。
+fn parse_task_schedule(raw: &str) -> Result<u32> {
+    let mut parts = raw.split_whitespace();
+    let number = parts.next().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidParameterValue,
+            "Task SCHEDULE must be '<n> MINUTE[S]' with a positive integer.",
+        )
+    })?;
+    let unit = parts.next().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidParameterValue,
+            "Task SCHEDULE must be '<n> MINUTE[S]' with a positive integer.",
+        )
+    })?;
+    if parts.next().is_some()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || !(unit.eq_ignore_ascii_case("MINUTE") || unit.eq_ignore_ascii_case("MINUTES"))
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            "Task SCHEDULE must be '<n> MINUTE[S]' with a positive integer.",
+        ));
+    }
+    let minutes = number.parse::<u32>().map_err(|_| {
+        Error::new(
+            ErrorCode::InvalidParameterValue,
+            "Task SCHEDULE interval is out of range.",
+        )
+    })?;
+    if minutes == 0 {
+        return Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            "Task SCHEDULE interval must be at least one minute.",
+        ));
+    }
+    Ok(minutes)
+}
+
+/// Pipe の本文は単一の `COPY INTO <table> FROM @<named stage> ...` で FORCE を含まない。
+fn validate_pipe_body(body: &str) -> Result<()> {
+    let analysis = crate::parse(body)?;
+    let crate::analyze::Statement::Command(shirokuma_contracts::command::Command::CopyInto {
+        spec,
+    }) = &analysis.statement
+    else {
+        return Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "A pipe body must be a single COPY INTO table FROM @stage statement.",
+        ));
+    };
+    if spec.stage_kind != StageKind::Named {
+        return Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "A pipe must read from a named stage.",
+        ));
+    }
+    if spec.force {
+        return Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "FORCE is not allowed in a pipe definition.",
+        ));
+    }
+    if spec.format.is_none() && spec.options.is_empty() {
+        // Stage default format is used.
+    }
+    Ok(())
+}
+
+/// Task の本文は単一の INSERT ... SELECT または INSERT ... VALUES だけ。
+fn validate_task_body(body: &str) -> Result<()> {
+    let analysis = crate::parse(body)?;
+    if analysis.route != shirokuma_contracts::capability::Route::Warehouse {
+        return Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "A task body must be a single INSERT statement.",
+        ));
+    }
+    if !analysis.is_insert_select() && !analysis.is_insert_values() {
+        return Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            "A task body must be INSERT INTO ... SELECT or INSERT INTO ... VALUES.",
+        ));
+    }
+    Ok(())
 }

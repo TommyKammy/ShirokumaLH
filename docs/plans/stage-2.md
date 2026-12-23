@@ -2,7 +2,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| 状態 | 草案（2026-11-28） |
+| 状態 | 2026-12-22 に [2-01 Stream の 5 項目](../measurements/2-01-stream.md) と [2-02 Task の 4 項目](../measurements/2-02-task.md) がローカルの受け入れ試験に合格。2026-12-23 に [2-03 Resource Monitor の 2 項目](../measurements/2-03-resource-monitor.md) と [2-04 タグとアクセス履歴の 3 項目](../measurements/2-04-tags-access-history.md) がローカルで合格。同日、[2-05 取り込みの拡充の 2 項目](../measurements/2-05-ingestion.md) が両ローカル環境で合格。Cloudflare 本番の Pipelines から R2 への配信は未検証。2026-12-23 に [2-06 結果キャッシュの 3 項目](../measurements/2-06-result-cache.md) が両ローカル環境で合格。同日、[2-07 WAP の 3 項目](../measurements/2-07-wap.md) が両ローカル環境で合格。同日、[2-08 VARIANT 型の 2 項目](../measurements/2-08-variant.md) が両ローカル環境で合格。2026-12-24 に [独立再レビューと再判定](../measurements/2-01-08-review.md) を実施し、R-01〜R-08 と履歴件数の不具合を修正。2-01〜2-08 の 24 項目が両ローカル環境で合格。次は 2-09 テーブルの拡充。未着手部分は草案。 |
 | 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §5（AIの行）・§9、[Snowflake互換仕様](../spec/snowflake-compat.md)（以下、仕様書） |
 | 前の段階 | [段階1](stage-1.md)。1Bの出口に合格したことが着手の条件 |
 | 次の段階 | 段階3（公開準備） |
@@ -42,10 +42,10 @@ AI・MLの機能は、仕様書とADR-0001の現状ではまだ定義されて�
 | 2-02 Task | 2-01 | `CREATE TASK`（`SCHEDULE`、`AFTER` による依存、`WHEN`）、`ALTER TASK RESUME`／`SUSPEND`、`EXECUTE TASK`、`TASK_HISTORY()`。CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する。Streamの消費は2-01の規則に従う。出力先は1つのテーブルに限り、Taskの実行IDを操作IDとして使う。再開時は出力のコミットと照合して、二重の適用も欠落も起こさない | スケジュールどおりに実行され、依存関係の順序が守られる。`WHEN SYSTEM$STREAM_HAS_DATA(...)` が偽ならウェアハウスを起こさない。所有ロールの権限を取り消すと、次の実行が失敗して記録される。出力のコミットの直後、オフセットを進める前で止めて再開しても、二重に適用されない |
 | 2-03 Resource Monitor | 段階1 | 「ウェアハウスのサイズ×実行時間」の単位の定義（仕様書に追加）、`CREATE RESOURCE MONITOR`、上限に達したときの `NOTIFY`／`SUSPEND`／`SUSPEND_IMMEDIATE`。2-21の後に、AIの利用量も上限の対象に加える | 上限に達したウェアハウスが停止し、新しいクエリが拒否される。`SUSPEND_IMMEDIATE` で実行中のクエリが中断される |
 | 2-04 タグとアクセス履歴 | 段階1 | `CREATE TAG`、オブジェクト・列へのタグの付与、タグベースのマスキング（`ALTER TAG ... SET MASKING POLICY`）、`TAG_REFERENCES`、`ACCOUNT_USAGE.ACCESS_HISTORY`（クエリが実際に読み書きした列）、`POLICY_REFERENCES` のビュー | タグに割り当てたマスキングポリシーが、タグの付いた列すべてに効く。列に直接割り当てたポリシーがタグより優先される。`ACCESS_HISTORY` にビュー経由の読み取りも元の列として記録される |
-| 2-05 取り込みの拡充 | 段階1 | Snowpipe相当（CloudflareはPipelines、ネイティブはステージの監視）、`COPY INTO @stage`（書き出し）、ステージの直接参照（`SELECT ... FROM @st`）、ユーザーステージ（`@~`）とテーブルステージ（`@%t`）、Storage Integration。自動の取り込みも通常の書き込みと同じ認可・書き込み後の検査・監査を通し、Pipelinesから直接書けるのは取り込み専用の着地テーブルだけにする（仕様書 §8.4） | ステージに置いたファイルが自動で取り込まれ、同じファイルを二度読み込まない。書き出したファイルを `COPY INTO` で読み戻すと同じ内容になる |
+| 2-05 取り込みの拡充 | 段階1 | Snowpipe相当（CloudflareはPipelines、ネイティブはステージの監視）、`COPY INTO @stage`（書き出し）、ステージの直接参照（`SELECT ... FROM @st`）、ユーザーステージ（`@~`）とテーブルステージ（`@%t`）、Storage Integration。自動の取り込みも通常の書き込みと同じ認可・書き込み後の検査・監査を通し、Pipelinesの出力先を取り込み専用の着地領域に限定する。初版は R2 ファイルを使い、テーブルへは直接書かない（仕様書 §8.4、§9.8.1） | ステージに置いたファイルが自動で取り込まれ、同じファイルを二度読み込まない。書き出したファイルを `COPY INTO` で読み戻すと同じ内容になる |
 | 2-06 結果キャッシュ | 段階1 | 同じ利用者・同じ主ロールと有効なロールの集合・同じセッションの文脈（タイムゾーンなど）・同じテーブルとマッピングテーブルのスナップショット・同じポリシーの版で、24時間以内の結果を再利用する。利用者をまたいで共有しない。時刻・乱数・シーケンス・AIの関数を含む文は対象にしない（仕様書 §9.12）。`USE_CACHED_RESULT` | キャッシュを使った結果がウェアハウスを起こさずに返る。ロール・ポリシー・テーブル・マッピングテーブルのいずれかが変わると再利用しない。別の利用者の結果が返らない |
-| 2-07 WAP（write-audit-publish） | 段階1 | 仕様書にWAPの文を加える（Snowflakeにない機能なので、文の形はShirokumaLH独自になる）。Icebergのブランチへの書き込み、検査、mainへの公開と破棄。ブランチの状態遷移はコアに段階0で入れたものを使う | ブランチへの書き込みがmainの読み手に見えない。公開が1回のコミットで反映され、破棄でブランチのデータが回収される |
-| 2-08 VARIANT型 | 段階1 | 段階1の終わりの調査に従い、Iceberg v3の `variant` か、JSON文字列での暫定案のどちらかで、`VARIANT`・`OBJECT`・`ARRAY`、パス参照（`col:a.b`）、`FLATTEN`、`PARSE_JSON` などを実装する。JSONの `COPY INTO` を `VARIANT` 列に読み込めるようにする | 仕様書に加えた関数の契約テストが通る。マスキングポリシーが `VARIANT` 列にも効く |
+| 2-07 WAP（write-audit-publish） | 段階1 | 仕様書 §9.13.4 に独自 SQL を定義。Iceberg のブランチへの追記、行数検査、main への公開と破棄。既存の操作台帳を使い、候補の状態遷移をコアに追加 | ブランチへの書き込みがmainの読み手に見えない。公開が1回のコミットで反映され、破棄でブランチのデータが回収される |
+| 2-08 VARIANT型 | 段階1 | 仕様書 §10.1.1。Iceberg v2 の string に検証済み JSON を保存し、論理型 `VARIANT`・`OBJECT`・`ARRAY`、パス参照、`FLATTEN`、`PARSE_JSON` などと JSON の `COPY INTO` を実装 | 仕様書に加えた関数の契約テストが通る。マスキングポリシーが `VARIANT` 列にも効く |
 | 2-09 テーブルの拡充 | 段階1 | `CLUSTER BY`（Icebergのソート順）とコンパクション（新しいファイルを書いてコミットするだけで、古いファイルの削除は回収処理に任せる）、`INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする。`TEMPORARY`／`TRANSIENT` テーブルとデータベースロールは、必要性を検討して仕様書に加えるか見送るかを決める | コンパクションの後もTime TravelとCLONE先が壊れない。検討した項目の結論が仕様書に記録されている |
 
 ## AI・ML

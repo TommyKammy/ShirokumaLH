@@ -5,7 +5,8 @@
 use alloc::format;
 
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::Timestamp;
+use crate::id::{ObjectId, Timestamp};
+use crate::resource::ResourceMonitorBlock;
 
 /// ウェアハウスのサイズ（仕様書 §6.2）。パースはすべて受け付け、使えるかは別に判定する。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -209,6 +210,10 @@ pub struct Warehouse {
     pub overlap_since: Option<Timestamp>,
     /// 最後のサイズの変更で、2つのインスタンスが同時に動いた時間（マイクロ秒）。
     pub last_overlap_micros: Option<i64>,
+    /// 割り当てられた Resource Monitor（オブジェクトID）。名前の変更では変わらない。
+    pub resource_monitor: Option<ObjectId>,
+    /// Resource Monitor の停止動作で止めている（日付が変わるか解除されるまで新規実行・再開を拒否する）。
+    pub monitor_block: Option<ResourceMonitorBlock>,
 }
 
 impl Warehouse {
@@ -248,6 +253,8 @@ impl Warehouse {
             max_concurrency_level,
             overlap_since: None,
             last_overlap_micros: None,
+            resource_monitor: None,
+            monitor_block: None,
         })
     }
 

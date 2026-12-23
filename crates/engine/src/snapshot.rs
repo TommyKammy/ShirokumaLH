@@ -69,6 +69,8 @@ pub struct SnapshotChange {
     pub removed: BTreeSet<String>,
     /// すべてのデータファイルと削除ファイルを取り除く（`TRUNCATE`、`INSERT OVERWRITE`）。
     pub remove_all: bool,
+    /// 消費した Stream の区間（出力コミットの summary に記録する）。
+    pub streams: Vec<crate::stream::StreamEvidence>,
 }
 
 /// 組み立てたコミット。
@@ -104,7 +106,7 @@ pub fn write_prefixes(table: &Table, evidence: &Evidence) -> Vec<String> {
     ]
 }
 
-fn new_snapshot_id() -> i64 {
+pub(crate) fn new_snapshot_id() -> i64 {
     // UUIDv7の下位64ビットは乱数（版とバリアントのビットを含む）。正の値にする。
     let low = uuid::Uuid::now_v7().as_u128() as u64;
     let id = (low & 0x7fff_ffff_ffff_ffff) as i64;
@@ -125,6 +127,30 @@ pub async fn build_commit(
     change: SnapshotChange,
     evidence: &Evidence,
     statement: &str,
+) -> Result<BuiltCommit> {
+    build_commit_inner(table, change, evidence, statement, None).await
+}
+
+/// WAP の監査用ブランチへスナップショットを積む。main は更新しない。
+pub async fn build_branch_commit(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+    branch: &str,
+) -> Result<BuiltCommit> {
+    if branch.is_empty() || branch == "main" {
+        return Err(EngineError::internal("Invalid WAP branch name"));
+    }
+    build_commit_inner(table, change, evidence, statement, Some(branch)).await
+}
+
+async fn build_commit_inner(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+    branch: Option<&str>,
 ) -> Result<BuiltCommit> {
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V2 {
@@ -291,6 +317,22 @@ pub async fn build_commit(
             change.added_deletes.len().to_string(),
         );
     }
+    let boundary =
+        |value: Option<i64>| value.map_or_else(|| "empty".to_string(), |id| id.to_string());
+    for stream in &change.streams {
+        props.insert(
+            format!("shirokuma.stream.{}.operation", stream.stream_id),
+            format!("{:032x}", evidence.operation.0),
+        );
+        props.insert(
+            format!("shirokuma.stream.{}.start", stream.stream_id),
+            boundary(stream.start),
+        );
+        props.insert(
+            format!("shirokuma.stream.{}.end", stream.stream_id),
+            boundary(stream.end),
+        );
+    }
     let snapshot = Snapshot::builder()
         .with_snapshot_id(snapshot_id)
         .with_parent_snapshot_id(parent_id)
@@ -303,7 +345,7 @@ pub async fn build_commit(
         })
         .with_schema_id(schema.schema_id())
         .build();
-    let requirements = vec![
+    let mut requirements = vec![
         TableRequirement::UuidMatch {
             uuid: metadata.uuid(),
         },
@@ -316,16 +358,33 @@ pub async fn build_commit(
             current_schema_id: schema.schema_id(),
         },
     ];
-    let updates = vec![
-        TableUpdate::AddSnapshot { snapshot },
-        TableUpdate::SetSnapshotRef {
-            ref_name: "main".to_string(),
-            reference: SnapshotReference {
-                snapshot_id,
-                retention: SnapshotRetention::branch(None, None, None),
+    let updates = if let Some(branch) = branch {
+        requirements.push(TableRequirement::RefSnapshotIdMatch {
+            r#ref: branch.to_string(),
+            snapshot_id: None,
+        });
+        vec![
+            TableUpdate::AddSnapshot { snapshot },
+            TableUpdate::SetSnapshotRef {
+                ref_name: branch.to_string(),
+                reference: SnapshotReference {
+                    snapshot_id,
+                    retention: SnapshotRetention::branch(None, None, None),
+                },
             },
-        },
-    ];
+        ]
+    } else {
+        vec![
+            TableUpdate::AddSnapshot { snapshot },
+            TableUpdate::SetSnapshotRef {
+                ref_name: "main".to_string(),
+                reference: SnapshotReference {
+                    snapshot_id,
+                    retention: SnapshotRetention::branch(None, None, None),
+                },
+            },
+        ]
+    };
     Ok(BuiltCommit {
         body: CommitBody {
             requirements: serde_json::to_value(requirements)?,

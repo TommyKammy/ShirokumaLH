@@ -57,6 +57,70 @@ fn table_retention() {
 }
 
 #[test]
+fn stream_commands_and_max_extension() {
+    assert_eq!(
+        command("CREATE STREAM sales.raw.s ON TABLE sales.raw.t APPEND_ONLY = TRUE COMMENT = 'x'"),
+        Command::CreateStream {
+            mode: CreateMode::Create,
+            name: name(&["SALES", "RAW", "S"]),
+            source: name(&["SALES", "RAW", "T"]),
+            append_only: true,
+            comment: Some("x".into()),
+        }
+    );
+    assert_eq!(
+        command("CREATE OR REPLACE STREAM s ON TABLE t"),
+        Command::CreateStream {
+            mode: CreateMode::OrReplace,
+            name: name(&["S"]),
+            source: name(&["T"]),
+            append_only: false,
+            comment: None,
+        }
+    );
+    assert_eq!(
+        command("DROP STREAM IF EXISTS sales.raw.s"),
+        Command::Drop {
+            signature: None,
+            object_type: ObjectType::Stream,
+            if_exists: true,
+            name: name(&["SALES", "RAW", "S"]),
+        }
+    );
+    for (clause, days) in [
+        ("SET MAX_DATA_EXTENSION_TIME_IN_DAYS = 0", Some(0)),
+        ("UNSET MAX_DATA_EXTENSION_TIME_IN_DAYS", None),
+    ] {
+        let sql = format!("ALTER TABLE db.s.t {clause}");
+        assert_eq!(route(&sql), Route::Control);
+        assert_eq!(
+            command(&sql),
+            Command::AlterRelation {
+                object_type: ObjectType::Table,
+                if_exists: false,
+                name: name(&["DB", "S", "T"]),
+                change: RelationChange::MaxDataExtensionDays(days),
+            }
+        );
+    }
+    assert_eq!(
+        parse("SELECT ID, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM S")
+            .unwrap()
+            .route,
+        Route::Warehouse
+    );
+    assert_eq!(
+        parse("SELECT SYSTEM$STREAM_HAS_DATA('S')").unwrap().route,
+        Route::Warehouse
+    );
+    assert_eq!(err("CREATE STREAM s t"), ErrorCode::SyntaxError);
+    assert_eq!(
+        err("CREATE STREAM s ON TABLE t APPEND_ONLY = 1"),
+        ErrorCode::SyntaxError
+    );
+}
+
+#[test]
 fn use_statements() {
     assert_eq!(
         command("use role analyst"),
@@ -1625,5 +1689,126 @@ fn copy_into_parses_paths_and_requires_write() {
     ] {
         assert_eq!(err(sql), ErrorCode::SyntaxError, "{sql}");
     }
-    assert_eq!(err("COPY INTO @s FROM t"), ErrorCode::FeatureNotSupported);
+    assert_eq!(
+        command("COPY INTO @s FROM t").capabilities(),
+        shirokuma_contracts::capability::Capabilities::READ
+            .union(shirokuma_contracts::capability::Capabilities::WRITE)
+    );
+    assert!(matches!(
+        command("COPY INTO @s FROM t"),
+        Command::CopyExport { .. }
+    ));
+}
+
+#[test]
+fn task_commands_and_validation() {
+    assert_eq!(
+        command(
+            "CREATE TASK collect WAREHOUSE = wh SCHEDULE = '5 MINUTES' WHEN SYSTEM$STREAM_HAS_DATA('changes') AS INSERT INTO dst SELECT id FROM changes"
+        ),
+        Command::CreateTask {
+            mode: CreateMode::Create,
+            name: name(&["COLLECT"]),
+            warehouse: name(&["WH"]),
+            schedule_minutes: Some(5),
+            after: None,
+            when_stream: Some(name(&["CHANGES"])),
+            body: "INSERT INTO dst SELECT id FROM changes".into(),
+            comment: None,
+        }
+    );
+    assert_eq!(
+        command("CREATE TASK child WAREHOUSE = wh AFTER parent AS INSERT INTO counts VALUES (1)"),
+        Command::CreateTask {
+            mode: CreateMode::Create,
+            name: name(&["CHILD"]),
+            warehouse: name(&["WH"]),
+            schedule_minutes: None,
+            after: Some(name(&["PARENT"])),
+            when_stream: None,
+            body: "INSERT INTO counts VALUES (1)".into(),
+            comment: None,
+        }
+    );
+    assert_eq!(
+        command("ALTER TASK IF EXISTS sales.raw.t RESUME"),
+        Command::AlterTask {
+            if_exists: true,
+            name: name(&["SALES", "RAW", "T"]),
+            action: TaskAction::Resume,
+        }
+    );
+    assert_eq!(
+        command("ALTER TASK t SUSPEND"),
+        Command::AlterTask {
+            if_exists: false,
+            name: name(&["T"]),
+            action: TaskAction::Suspend,
+        }
+    );
+    assert_eq!(
+        command("EXECUTE TASK sales.raw.t"),
+        Command::ExecuteTask {
+            name: name(&["SALES", "RAW", "T"]),
+        }
+    );
+    assert_eq!(
+        command("DROP TASK IF EXISTS sales.raw.t"),
+        Command::Drop {
+            signature: None,
+            object_type: ObjectType::Task,
+            if_exists: true,
+            name: name(&["SALES", "RAW", "T"]),
+        }
+    );
+    for sql in [
+        "EXECUTE TASK t",
+        "ALTER TASK t RESUME",
+        "DROP TASK t",
+        "CREATE TASK t WAREHOUSE = w AS INSERT INTO d SELECT 1",
+    ] {
+        assert_eq!(route(sql), Route::Control, "{sql}");
+    }
+    for (sql, expected) in [
+        (
+            "CREATE TASK t WAREHOUSE = w SCHEDULE = '0 MINUTES' AS INSERT INTO d VALUES (1)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w SCHEDULE = '60 SECONDS' AS INSERT INTO d VALUES (1)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w SCHEDULE = '* * * * *' AS INSERT INTO d VALUES (1)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w SCHEDULE = '1 MINUTES' AFTER p AS INSERT INTO d VALUES (1)",
+            ErrorCode::InvalidParameterValue,
+        ),
+        (
+            "CREATE TASK t AFTER p AS INSERT INTO d VALUES (1)",
+            ErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w WHEN TRUE AS INSERT INTO d VALUES (1)",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w AS SELECT 1",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w AS DELETE FROM d",
+            ErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TASK t WAREHOUSE = w AS INSERT INTO d VALUES (1); INSERT INTO d VALUES (2)",
+            ErrorCode::SyntaxError,
+        ),
+        ("ALTER TASK t SET WAREHOUSE = w", ErrorCode::SyntaxError),
+        ("EXECUTE TASK", ErrorCode::SyntaxError),
+    ] {
+        assert_eq!(err(sql), expected, "{sql}");
+    }
 }

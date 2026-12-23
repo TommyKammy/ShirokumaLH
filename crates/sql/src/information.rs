@@ -9,7 +9,7 @@ use shirokuma_contracts::result::{
 };
 use shirokuma_core::catalog::{
     Catalog, Detail, GrantTarget, Grantee, KeyKind, NameContext, Object, ObjectState, Principal,
-    RoleSet,
+    RoleSet, tag_type_family,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::ObjectId;
@@ -561,6 +561,254 @@ impl<'a> Information<'a> {
     }
 }
 
+fn object_parts(catalog: &Catalog, id: ObjectId) -> (Value, Value, Value) {
+    let Some(o) = catalog.object(id) else {
+        return (Value::Null, Value::Null, Value::Null);
+    };
+    let schema = o.parent.and_then(|s| catalog.object(s));
+    let db = schema
+        .and_then(|s| s.parent)
+        .and_then(|d| catalog.object(d));
+    (
+        db.map_or(Value::Null, |d| Value::from(d.name.as_str())),
+        schema.map_or(Value::Null, |s| Value::from(s.name.as_str())),
+        Value::from(o.name.as_str()),
+    )
+}
+
+fn tag_reference_rows(catalog: &Catalog) -> ResultSet {
+    let mut rows = ResultSet::new(&[
+        ("TAG_DATABASE", Text),
+        ("TAG_SCHEMA", Text),
+        ("TAG_NAME", Text),
+        ("TAG_VALUE", Text),
+        ("OBJECT_DATABASE", Text),
+        ("OBJECT_SCHEMA", Text),
+        ("OBJECT_NAME", Text),
+        ("OBJECT_DOMAIN", Text),
+        ("COLUMN_NAME", Text),
+    ]);
+    let mut assignments = catalog.tag_assignments_all();
+    assignments.sort_by(|a, b| {
+        (
+            catalog.qualified_name(a.tag),
+            catalog.qualified_name(a.target),
+            a.column,
+        )
+            .cmp(&(
+                catalog.qualified_name(b.tag),
+                catalog.qualified_name(b.target),
+                b.column,
+            ))
+    });
+    for a in assignments {
+        let Some(target) = catalog.object(a.target) else {
+            continue;
+        };
+        let Some(tag) = catalog.object(a.tag) else {
+            continue;
+        };
+        if !matches!(target.kind, ObjectKind::Table | ObjectKind::View)
+            || tag.kind != ObjectKind::Tag
+            || !catalog.is_live(a.target)
+            || !catalog.is_live(a.tag)
+        {
+            continue;
+        }
+        let (td, ts, tn) = object_parts(catalog, a.tag);
+        let (od, os, on) = object_parts(catalog, a.target);
+        let column = a.column.and_then(|field| {
+            target
+                .detail
+                .columns()?
+                .iter()
+                .find(|c| c.field_id == field)
+                .map(|c| Value::from(c.name.as_str()))
+        });
+        rows.push(vec![
+            td,
+            ts,
+            tn,
+            Value::from(a.value),
+            od,
+            os,
+            on,
+            Value::from(if a.column.is_some() {
+                "COLUMN"
+            } else {
+                "TABLE"
+            }),
+            column.unwrap_or(Value::Null),
+        ]);
+    }
+    rows
+}
+
+fn policy_reference_rows(catalog: &Catalog) -> ResultSet {
+    let mut rows = ResultSet::new(&[
+        ("POLICY_DB", Text),
+        ("POLICY_SCHEMA", Text),
+        ("POLICY_NAME", Text),
+        ("POLICY_KIND", Text),
+        ("REF_DATABASE_NAME", Text),
+        ("REF_SCHEMA_NAME", Text),
+        ("REF_ENTITY_NAME", Text),
+        ("REF_ENTITY_DOMAIN", Text),
+        ("REF_COLUMN_NAME", Text),
+        ("REF_ARG_COLUMN_NAMES", Text),
+        ("POLICY_STATUS", Text),
+        ("REF_TAG_NAME", Text),
+        ("TAG_NAME", Text),
+        ("ASSIGNMENT_TYPE", Text),
+    ]);
+    let column_names = |target: &Object, field: &u32| {
+        target
+            .detail
+            .columns()
+            .and_then(|cs| cs.iter().find(|c| c.field_id == *field))
+            .map(|c| c.name.as_str().to_string())
+    };
+    let push = |rows: &mut ResultSet,
+                policy: ObjectId,
+                target: ObjectId,
+                column: Option<&str>,
+                args: Option<&str>,
+                tag: Option<ObjectId>,
+                kind: &str| {
+        let Some(pol) = catalog.object(policy) else {
+            return;
+        };
+        let Some(t) = catalog.object(target) else {
+            return;
+        };
+        if !matches!(
+            pol.kind,
+            ObjectKind::MaskingPolicy | ObjectKind::RowAccessPolicy
+        ) || !matches!(t.kind, ObjectKind::Table | ObjectKind::View)
+            || !catalog.is_live(policy)
+            || !catalog.is_live(target)
+            || tag.is_some_and(|tag| !catalog.is_live(tag))
+        {
+            return;
+        }
+        let (pd, ps, pn) = object_parts(catalog, policy);
+        let (td, ts, tn) = object_parts(catalog, target);
+        let tag_name = tag.map_or(Value::Null, |t| Value::from(catalog.qualified_name(t)));
+        rows.push(vec![
+            pd,
+            ps,
+            pn,
+            Value::from(pol.kind.keyword().replace(' ', "_")),
+            td,
+            ts,
+            tn,
+            Value::from(t.kind.keyword()),
+            column.map_or(Value::Null, Value::from),
+            args.map_or(Value::Null, Value::from),
+            Value::from("ACTIVE"),
+            tag_name.clone(),
+            tag_name,
+            Value::from(kind),
+        ]);
+    };
+    let mut objects: Vec<&Object> = catalog.objects().collect();
+    objects.sort_by_key(|o| catalog.qualified_name(o.id));
+    for target in &objects {
+        if !matches!(target.kind, ObjectKind::Table | ObjectKind::View)
+            || !catalog.is_live(target.id)
+        {
+            continue;
+        }
+        let Some(columns) = target.detail.columns() else {
+            continue;
+        };
+        let mut assignments: Vec<_> = catalog.assignments_on(target.id).collect();
+        assignments.sort_by_key(|a| a.policy);
+        for a in assignments {
+            if !catalog.is_live(a.policy) {
+                continue;
+            }
+            let Some(pol) = catalog.object(a.policy) else {
+                continue;
+            };
+            if pol.kind == ObjectKind::MaskingPolicy {
+                let masked = a.columns.first().and_then(|f| column_names(target, f));
+                let rest = a
+                    .columns
+                    .iter()
+                    .skip(1)
+                    .filter_map(|f| column_names(target, f))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                push(
+                    &mut rows,
+                    a.policy,
+                    target.id,
+                    masked.as_deref(),
+                    (!rest.is_empty()).then_some(rest.as_str()),
+                    None,
+                    "DIRECT_MASKING_POLICY",
+                );
+            } else {
+                let args = a
+                    .columns
+                    .iter()
+                    .filter_map(|f| column_names(target, f))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                push(
+                    &mut rows,
+                    a.policy,
+                    target.id,
+                    None,
+                    (!args.is_empty()).then_some(args.as_str()),
+                    None,
+                    "ROW_ACCESS_POLICY",
+                );
+            }
+        }
+        if target.kind != ObjectKind::Table {
+            continue;
+        }
+        let tag_assignments = catalog.tag_assignments_on(target.id);
+        let mut seen = std::collections::BTreeSet::new();
+        for col in columns {
+            let Some(key) = tag_type_family(&col.logical_type) else {
+                continue;
+            };
+            let mut tags = std::collections::BTreeSet::new();
+            for a in &tag_assignments {
+                if !catalog.is_live(a.tag)
+                    || !catalog
+                        .object(a.tag)
+                        .is_some_and(|tag| tag.kind == ObjectKind::Tag)
+                {
+                    continue;
+                }
+                if a.column.is_none() || a.column == Some(col.field_id) {
+                    tags.insert(a.tag);
+                }
+            }
+            for tag in tags {
+                if let Some(pol) = catalog.tag_masking_policy(tag, key)
+                    && seen.insert((pol, target.id, col.field_id, tag))
+                {
+                    push(
+                        &mut rows,
+                        pol,
+                        target.id,
+                        Some(col.name.as_str()),
+                        None,
+                        Some(tag),
+                        "TAG_MASKING_POLICY",
+                    );
+                }
+            }
+        }
+    }
+    rows
+}
+
 // Called only after the ACCOUNTADMIN check. The database filter is disabled in this mode.
 pub(super) fn account_usage(name: &str, catalog: &Catalog, roles: &RoleSet) -> Option<ResultSet> {
     let view = match name {
@@ -569,6 +817,8 @@ pub(super) fn account_usage(name: &str, catalog: &Catalog, roles: &RoleSet) -> O
         "TABLES" => View::Tables,
         "COLUMNS" => View::Columns,
         "VIEWS" => View::Views,
+        "TAG_REFERENCES" => return Some(tag_reference_rows(catalog)),
+        "POLICY_REFERENCES" => return Some(policy_reference_rows(catalog)),
         // The account journal supplies the measurements at bind time.
         "WAREHOUSE_EVENTS_HISTORY" | "WAREHOUSE_METERING_HISTORY" => {
             return Some(ResultSet::default());

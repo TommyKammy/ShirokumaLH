@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::ViewTable;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlanBuilder, cast};
@@ -32,6 +33,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
+use crate::access::{AccessProvider, StreamAccessProvider};
 use crate::barrier::{Barrier, BarrierKind};
 use crate::context::SecurityContext;
 use crate::engine::{base_session, register_provider};
@@ -78,6 +80,8 @@ pub struct ResolvedPolicies {
     pub masks: Vec<MaskSpec>,
     /// 本体が参照するマッピングテーブル（ポリシー専用のセッションにだけ登録する）。
     pub mapping: Vec<ResolvedTable>,
+    /// Declared logical types of the protected relation, carried across every context.
+    pub column_types: Vec<(String, String)>,
 }
 
 impl ResolvedPolicies {
@@ -86,6 +90,7 @@ impl ResolvedPolicies {
             row_access: None,
             masks: Vec::new(),
             mapping: Vec::new(),
+            column_types: Vec::new(),
         }
     }
 
@@ -105,12 +110,24 @@ impl ResolvedPolicies {
     }
 }
 
+/// 解決したオブジェクトの由来。アクセス履歴の対象は名前ではなく由来で決める。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// 利用者が作った管理テーブル・ビュー。
+    Managed,
+    /// Stream。直接参照は STREAM、元表は TABLE として記録する。
+    Stream { source: String, user_columns: usize },
+    /// 監査表・システムビュー・ステージ・内部の隠れた表。
+    Internal,
+}
+
 /// 名前と生のプロバイダと、それに掛かるポリシー。
 #[derive(Clone)]
 pub struct ResolvedTable {
     pub name: String,
     pub provider: Arc<dyn TableProvider>,
     pub policies: ResolvedPolicies,
+    pub origin: Origin,
 }
 
 /// ビュー（仕様書 §3.2、§8.2、§8.3）。`tables`・`views` は、ビューの所有者向けに解決したもの（definer）。
@@ -125,6 +142,9 @@ pub struct ResolvedView {
     pub views: Vec<ResolvedView>,
     /// ビューに割り当てた行アクセスポリシー（ビューの出力に掛ける）。
     pub row_access: Option<(RowAccessSpec, Vec<ResolvedTable>)>,
+    /// Declared logical types of this view's output columns.
+    pub column_types: Vec<(String, String)>,
+    pub origin: Origin,
 }
 
 /// 文が見る表とビュー。
@@ -138,8 +158,73 @@ fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+fn arrow_logical_type(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Boolean => "BOOLEAN",
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "BIGINT",
+        DataType::Float32 | DataType::Float64 => "DOUBLE",
+        DataType::Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
+            return format!("NUMBER({p},{s})");
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BINARY",
+        DataType::Date32 | DataType::Date64 => "DATE",
+        DataType::Null => "NULL",
+        _ => "UNKNOWN",
+    }
+    .into()
+}
+
+fn policy_columns(
+    column_types: &[(String, String)],
+    schema: &SchemaRef,
+    args: &[PolicyArg],
+) -> Vec<(String, String)> {
+    let logical_of = |column: &str| -> String {
+        let field = schema
+            .fields()
+            .iter()
+            .find(|f| f.name() == column || f.name().eq_ignore_ascii_case(column));
+        column_types
+            .iter()
+            .find(|(name, _)| name == column)
+            .or_else(|| {
+                column_types
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            })
+            .map(|(_, ty)| ty.clone())
+            .or_else(|| field.map(|f| arrow_logical_type(f.data_type())))
+            .unwrap_or_else(|| "VARCHAR".into())
+    };
+    let mut out: Vec<(String, String)> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let name = field.name().clone();
+            let ty = logical_of(&name);
+            (name, ty)
+        })
+        .collect();
+    for arg in args {
+        out.push((arg.name.clone(), logical_of(&arg.column)));
+    }
+    out
+}
+
 /// ポリシー本体を1つの式として読み、正規の形に書き戻す（埋め込んだSQLの構造を壊させない）。
-fn canonical_expr(body: &str, security: &SecurityContext) -> Result<String> {
+fn canonical_expr(
+    body: &str,
+    security: &SecurityContext,
+    columns: &[(String, String)],
+) -> Result<String> {
     let dialect = SnowflakeDialect {};
     let mut parser = Parser::new(&dialect)
         .try_with_sql(body)
@@ -153,6 +238,7 @@ fn canonical_expr(body: &str, security: &SecurityContext) -> Result<String> {
         ));
     }
     crate::routine::expand(&mut expr, security)?;
+    crate::variant::rewrite_expr_typed(&mut expr, columns)?;
     Ok(expr.to_string())
 }
 
@@ -209,12 +295,15 @@ fn guard_inner(
             return Ok(table.provider);
         }
         let policies = table.policies.clone();
-        let pctx = build_session(
+        let pctx = build_session_mode(
             security.clone(),
             Scope {
                 tables: policies.mapping.clone(),
                 views: Vec::new(),
             },
+            false,
+            false,
+            false,
         )
         .await?;
         register_provider(&pctx, RAW, Arc::clone(&table.provider))?;
@@ -230,7 +319,8 @@ fn guard_inner(
         // 行アクセスの条件は生の値で評価する（マスクより先）。
         let mut from = RAW.to_string();
         if let Some(ra) = &policies.row_access {
-            let body = canonical_expr(&ra.body, &security)?;
+            let columns_for_policy = policy_columns(&policies.column_types, &schema, &ra.args);
+            let body = canonical_expr(&ra.body, &security, &columns_for_policy)?;
             let args = args_select(&ra.args, &columns)?;
             from = format!(
                 "(SELECT {column_list} FROM (SELECT *, {args} FROM {from}) AS __ra_in WHERE ({body})) AS __ra"
@@ -278,7 +368,8 @@ fn guard_inner(
                     format!("masked column {} does not exist", m.column),
                 ));
             }
-            let body = canonical_expr(&m.body, &security)?;
+            let columns_for_policy = policy_columns(&policies.column_types, &schema, &m.args);
+            let body = canonical_expr(&m.body, &security, &columns_for_policy)?;
             let args = args_select(&m.args, &columns)?;
             let keep = carried
                 .iter()
@@ -338,28 +429,43 @@ pub fn view(
     security: SecurityContext,
     v: ResolvedView,
 ) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
+    let track_base_tables = matches!(v.origin, Origin::Managed);
+    view_with_tracking(security, v, track_base_tables)
+}
+
+fn view_with_tracking(
+    security: SecurityContext,
+    v: ResolvedView,
+    track_base_tables: bool,
+) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
     Box::pin(async move {
         let visible = !v.secure || v.visible;
-        redact_unless(visible, view_inner(security, v).await)
+        redact_unless(visible, view_inner(security, v, track_base_tables).await)
     })
 }
 
 fn view_inner(
     security: SecurityContext,
     v: ResolvedView,
+    track_base_tables: bool,
 ) -> BoxFuture<'static, Result<Arc<dyn TableProvider>>> {
     Box::pin(async move {
-        let dctx = build_session(
+        let dctx = build_session_mode(
             security.clone(),
             Scope {
                 tables: v.tables.clone(),
                 views: v.views.clone(),
             },
+            false,
+            track_base_tables,
+            false,
         )
         .await?;
+        let mut parsed = crate::engine::parse_bound(&v.sql, &security)?;
+        crate::variant::rewrite_statement(&mut parsed, &crate::variant::TypeCatalog::empty())?;
         let mut plan = dctx
             .state()
-            .create_logical_plan(&crate::engine::parse_bound(&v.sql, &security)?.to_string())
+            .create_logical_plan(&parsed.to_string())
             .await?;
         if v.secure {
             // 利用者の条件をビューの内側へ押し下げさせない（ビュー自身の条件の推測を防ぐ）。
@@ -378,7 +484,9 @@ fn view_inner(
                             row_access: Some(spec),
                             masks: Vec::new(),
                             mapping,
+                            column_types: v.column_types.clone(),
                         },
+                        origin: v.origin.clone(),
                     },
                 )
                 .await
@@ -393,16 +501,54 @@ pub fn build_session(
     security: SecurityContext,
     scope: Scope,
 ) -> BoxFuture<'static, Result<SessionContext>> {
+    build_session_mode(security, scope, false, false, false)
+}
+
+pub(crate) fn build_session_mode(
+    security: SecurityContext,
+    scope: Scope,
+    direct_tables: bool,
+    base_tables: bool,
+    direct_views: bool,
+) -> BoxFuture<'static, Result<SessionContext>> {
     Box::pin(async move {
         let ctx = base_session(&security);
         for t in scope.tables {
             let name = t.name.clone();
+            let origin = t.origin.clone();
             let provider = guard(security.clone(), t).await?;
+            let provider = match origin {
+                Origin::Managed if direct_tables || base_tables => AccessProvider::wrap(
+                    provider,
+                    "TABLE",
+                    name.clone(),
+                    direct_tables,
+                    base_tables,
+                ),
+                Origin::Stream {
+                    source,
+                    user_columns,
+                } if direct_tables || base_tables => StreamAccessProvider::wrap(
+                    provider,
+                    name.clone(),
+                    source,
+                    user_columns,
+                    direct_tables,
+                    base_tables,
+                ),
+                _ => provider,
+            };
             register_provider(&ctx, &name, provider)?;
         }
         for v in scope.views {
             let name = v.name.clone();
-            let provider = view(security.clone(), v).await?;
+            let track = matches!(v.origin, Origin::Managed);
+            let provider = view_with_tracking(security.clone(), v, track && base_tables).await?;
+            let provider = if track && direct_views {
+                AccessProvider::wrap(provider, "VIEW", name.clone(), true, false)
+            } else {
+                provider
+            };
             register_provider(&ctx, &name, provider)?;
         }
         Ok(ctx)
@@ -412,4 +558,271 @@ pub fn build_session(
 /// 列の参照（テストで、押し下げた条件が生の列を参照しないことを確かめるのに使う）。
 pub fn column_names(expr: &Expr) -> Vec<String> {
     expr.column_refs().iter().map(|c| c.name.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::datasource::MemTable;
+
+    fn fixture_table() -> Arc<dyn TableProvider> {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "ID",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "VAL",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "PLAIN",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("\"abc\""),
+                    Some("null"),
+                    Some("\"keep\""),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("abc"),
+                    Some("null"),
+                    Some("keep"),
+                    Some("abc"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let provider: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        provider
+    }
+
+    fn fixture_column_types() -> Vec<(String, String)> {
+        vec![
+            ("ID".into(), "BIGINT".into()),
+            ("VAL".into(), "VARIANT".into()),
+            ("PLAIN".into(), "VARCHAR".into()),
+        ]
+    }
+
+    async fn run(sql: &str, policies: ResolvedPolicies) -> Vec<Vec<Option<String>>> {
+        let security = SecurityContext {
+            role: "ANALYST".into(),
+            roles: vec!["ANALYST".into(), "PUBLIC".into()],
+            ..Default::default()
+        };
+        let ctx = build_session(
+            security,
+            Scope {
+                tables: vec![ResolvedTable {
+                    name: "D.S.T".into(),
+                    provider: fixture_table(),
+                    policies,
+                    origin: Origin::Managed,
+                }],
+                views: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|i| {
+                    (0..batch.num_columns())
+                        .map(|c| {
+                            if batch.column(c).is_null(i) {
+                                None
+                            } else {
+                                Some(array_value_to_string(batch.column(c), i).unwrap())
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn row_access_validation_reads_carried_logical_types() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "ID",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            datafusion::arrow::datatypes::Field::new(
+                "VAL",
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]));
+        let policies = ResolvedPolicies {
+            row_access: Some(RowAccessSpec {
+                policy: "RAP".into(),
+                body: "val::VARCHAR <> 'abc'".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "VAL".into(),
+                }],
+                visible: false,
+            }),
+            masks: Vec::new(),
+            mapping: Vec::new(),
+            column_types: vec![
+                ("ID".into(), "BIGINT".into()),
+                ("VAL".into(), "VARIANT".into()),
+            ],
+        };
+        let batch = |value: &str| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec![value])),
+                ],
+            )
+            .unwrap()
+        };
+        let err = crate::dml::check_row_access(
+            &SecurityContext::default(),
+            &policies,
+            &[],
+            &schema,
+            vec![batch("\"abc\"")],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyViolation);
+        crate::dml::check_row_access(
+            &SecurityContext::default(),
+            &policies,
+            &[],
+            &schema,
+            vec![batch("\"keep\"")],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn variant_policy_casts_use_declared_types_and_preserve_varchar() {
+        let row_access_var = ResolvedPolicies {
+            row_access: Some(RowAccessSpec {
+                policy: "RAP".into(),
+                body: "val::VARCHAR <> 'abc'".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "VAL".into(),
+                }],
+                visible: false,
+            }),
+            masks: Vec::new(),
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                row_access_var
+            )
+            .await,
+            vec![vec![Some("3".into())]]
+        );
+
+        let row_access_plain = ResolvedPolicies {
+            row_access: Some(RowAccessSpec {
+                policy: "RAP_PLAIN".into(),
+                body: "val::VARCHAR <> 'abc'".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "PLAIN".into(),
+                }],
+                visible: false,
+            }),
+            masks: Vec::new(),
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                row_access_plain
+            )
+            .await,
+            vec![vec![Some("2".into())], vec![Some("3".into())]]
+        );
+
+        let mask_var = ResolvedPolicies {
+            row_access: None,
+            masks: vec![MaskSpec {
+                policy: "MASK_VAR".into(),
+                column: "VAL".into(),
+                body: "CASE WHEN val::VARCHAR = 'abc' THEN PARSE_JSON('\"masked\"') ELSE val END"
+                    .into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "VAL".into(),
+                }],
+                visible: false,
+            }],
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\", \"VAL\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                mask_var
+            )
+            .await,
+            vec![
+                vec![Some("1".into()), Some("\"masked\"".into())],
+                vec![Some("2".into()), Some("null".into())],
+                vec![Some("3".into()), Some("\"keep\"".into())],
+                vec![Some("4".into()), None],
+            ]
+        );
+
+        let mask_plain = ResolvedPolicies {
+            row_access: None,
+            masks: vec![MaskSpec {
+                policy: "MASK_PLAIN".into(),
+                column: "PLAIN".into(),
+                body: "CASE WHEN val::VARCHAR = 'null' THEN '***' ELSE val END".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "PLAIN".into(),
+                }],
+                visible: false,
+            }],
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\", \"PLAIN\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                mask_plain
+            )
+            .await,
+            vec![
+                vec![Some("1".into()), Some("abc".into())],
+                vec![Some("2".into()), Some("***".into())],
+                vec![Some("3".into()), Some("keep".into())],
+                vec![Some("4".into()), Some("abc".into())],
+            ]
+        );
+    }
 }

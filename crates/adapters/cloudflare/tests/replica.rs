@@ -2589,3 +2589,1327 @@ fn metering_keeps_the_last_interval_across_drop_replacement_and_replay() {
         }
     }
 }
+
+#[test]
+fn stream_create_is_journaled_and_gc_protects_the_consumed_snapshot() {
+    use shirokuma_adapters_cloudflare::account::StreamSource;
+    let mut p = setup();
+    // UUIDv7 with millisecond time 5 (accepted by the fixed now=10 test clock).
+    let operation = U128((5u128 << 80) | (7u128 << 76) | (2u128 << 62) | 1);
+    let seed = p.next();
+    let sql = "CREATE STREAM orders_s ON TABLE sales.raw.orders APPEND_ONLY = TRUE";
+    let reply = p
+        .apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            seed,
+            now: 10,
+        })
+        .unwrap();
+    assert_eq!(reply["kind"], "create_stream");
+    assert_eq!(reply["pending"]["append_only"], true);
+    assert_eq!(p.account.gc_inventory(20).unwrap()["busy"], true);
+    let published = p
+        .apply(Entry::PublishStream {
+            session: "admin".into(),
+            operation,
+            source: StreamSource {
+                table_uuid: "00000000-0000-0000-0000-000000000001".into(),
+                snapshot_id: Some("123".into()),
+                schema_id: 0,
+            },
+            now: 11,
+        })
+        .unwrap();
+    assert_eq!(published["kind"], "done");
+    let q = "SELECT id, METADATA$ACTION FROM sales.raw.orders_s";
+    let request = bind(&p.account, "admin", q).unwrap();
+    assert_eq!(request["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(request["streams"][0]["start_snapshot"], "123");
+    assert_eq!(request["streams"][0]["append_only"], true);
+    assert_eq!(
+        bind(&replay(&p.log), "admin", q).unwrap(),
+        request,
+        "replica applies the same stream journal"
+    );
+    let table = request["streams"][0]["source"]["table"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inventory = p.account.gc_inventory(20).unwrap();
+    let target = inventory["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table"] == table)
+        .unwrap()
+        .clone();
+    let pins = target["pins"].as_array().unwrap();
+    let pin = |days: i64| format!("stream:123:{}:1:latest", 20 - days * 86_400_000);
+    assert!(
+        pins.iter().any(|value| value.as_str() == Some(&pin(14))),
+        "{pins:?}"
+    );
+    // The stream keeps ordinary retention when it is longer than the extension,
+    // and the extension applies when ordinary retention is zero or shorter.
+    p.all(
+        "admin",
+        "ALTER TABLE sales.raw.orders SET MAX_DATA_EXTENSION_TIME_IN_DAYS = 0;
+         ALTER TABLE sales.raw.orders SET DATA_RETENTION_TIME_IN_DAYS = 30",
+    );
+    let inventory = p.account.gc_inventory(20).unwrap();
+    let target = inventory["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table"] == table)
+        .unwrap()
+        .clone();
+    assert!(
+        target["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some(&pin(30))),
+        "{target:?}"
+    );
+    p.all(
+        "admin",
+        "ALTER TABLE sales.raw.orders SET DATA_RETENTION_TIME_IN_DAYS = 0;
+         ALTER TABLE sales.raw.orders SET MAX_DATA_EXTENSION_TIME_IN_DAYS = 5",
+    );
+    let inventory = p.account.gc_inventory(20).unwrap();
+    let target = inventory["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table"] == table)
+        .unwrap()
+        .clone();
+    assert!(
+        target["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some(&pin(5))),
+        "{target:?}"
+    );
+    // DROP removes the protection again.
+    p.sql("admin", "DROP STREAM sales.raw.orders_s").unwrap();
+    let inventory = p.account.gc_inventory(20).unwrap();
+    let target = inventory["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table"] == table)
+        .unwrap()
+        .clone();
+    assert!(target["pins"].as_array().unwrap().is_empty());
+}
+
+fn stream_consume_setup(p: &mut Primary, stream_name: &str) -> String {
+    use shirokuma_adapters_cloudflare::account::StreamSource;
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         USE SCHEMA sales.raw;
+         CREATE TABLE sales.raw.stream_src (id BIGINT NOT NULL, v VARCHAR);
+         CREATE TABLE sales.raw.stream_dst (id BIGINT, v VARCHAR, a VARCHAR, u BOOLEAN, r VARCHAR)",
+    );
+    let stream_op = op_id(10, 1);
+    let sql = format!("CREATE STREAM sales.raw.{stream_name} ON TABLE sales.raw.stream_src");
+    let seed = p.next();
+    p.apply(Entry::PrepareStream {
+        session: "admin".into(),
+        operation: stream_op,
+        sql,
+        seed,
+        now: 10,
+    })
+    .unwrap();
+    p.apply(Entry::PublishStream {
+        session: "admin".into(),
+        operation: stream_op,
+        source: StreamSource {
+            table_uuid: "00000000-0000-0000-0000-000000000005".into(),
+            snapshot_id: Some("5".into()),
+            schema_id: 0,
+        },
+        now: 11,
+    })
+    .unwrap();
+    format!(
+        "INSERT INTO sales.raw.stream_dst SELECT id, v, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM sales.raw.{stream_name}"
+    )
+}
+
+fn stream_insert_pin(
+    p: &mut Primary,
+    sql: &str,
+    operation: U128,
+    end: i64,
+) -> shirokuma_adapters_cloudflare::account::InsertPin {
+    use shirokuma_adapters_cloudflare::account::InsertPin;
+    let inspect = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: None,
+            now: 1000,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "inspect_insert", "{inspect}");
+    let request = inspect["request"].as_str().unwrap().to_string();
+    let bound: Json = serde_json::from_str(&request).unwrap();
+    let mut item = bound["streams"][0].clone();
+    assert_eq!(item["from"], true);
+    let source_uuid = item["source_table_uuid"].as_str().unwrap().to_string();
+    item["end_fixed"] = json!(true);
+    item["end_snapshot"] = json!(end.to_string());
+    item["source"]["frozen"] = json!({
+        "table_uuid": source_uuid,
+        "schema_id": 0,
+        "snapshot_id": end,
+    });
+    let plan = json!({
+        "sql": sql,
+        "scope": { "streams": [item], "bindings": bound["bindings"], "views": [], "security": bound["security"] },
+        "columns": [],
+    });
+    let pin = json!({
+        "namespace": inspect["namespace"],
+        "table": inspect["table"],
+        "table_uuid": "00000000-0000-0000-0000-000000000010",
+        "schema_id": 0,
+        "snapshot_id": null,
+        "prefixes": ["warehouse/data/op-fixture"],
+        "input": { "request": request, "plan": plan.to_string() },
+    });
+    serde_json::from_value::<InsertPin>(pin).unwrap()
+}
+
+fn stream_prepared_body(
+    pin: &shirokuma_adapters_cloudflare::account::InsertPin,
+    operation: U128,
+    end: i64,
+) -> String {
+    let input = pin.input.as_ref().unwrap();
+    let plan: Json = serde_json::from_str(&input.plan).unwrap();
+    let item = &plan["scope"]["streams"][0];
+    let stream_id = item["stream_id"].as_str().unwrap();
+    let start = match &item["start_snapshot"] {
+        Json::Null => "empty".to_string(),
+        Json::String(s) => s.clone(),
+        Json::Number(n) => n.to_string(),
+        other => panic!("unexpected start snapshot {other}"),
+    };
+    let op_hex = format!("{:032x}", operation.0);
+    let mut summary = serde_json::Map::new();
+    summary.insert(format!("shirokuma.op.{op_hex}.0"), json!("insert"));
+    summary.insert("added-files-size".into(), json!("512"));
+    summary.insert(
+        format!("shirokuma.stream.{stream_id}.operation"),
+        json!(op_hex),
+    );
+    summary.insert(format!("shirokuma.stream.{stream_id}.start"), json!(start));
+    summary.insert(
+        format!("shirokuma.stream.{stream_id}.end"),
+        json!(end.to_string()),
+    );
+    json!({
+        "updates": [{
+            "action": "add-snapshot",
+            "snapshot": {
+                "snapshot-id": 9007199254740995_i64,
+                "parent-snapshot-id": null,
+                "schema-id": 0,
+                "timestamp-ms": 1234,
+                "summary": summary,
+            }
+        }]
+    })
+    .to_string()
+}
+
+fn stream_consume_commit(
+    p: &mut Primary,
+    sql: &str,
+    operation: U128,
+    pin: &shirokuma_adapters_cloudflare::account::InsertPin,
+    end: i64,
+) -> u32 {
+    use shirokuma_adapters_cloudflare::account::InsertAction;
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: Some(pin.clone()),
+            now: 1000,
+        })
+        .unwrap();
+    assert_eq!(admitted["state"], "RUNNING", "{admitted}");
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: "admin".into(),
+            operation,
+            epoch: 0,
+            now: 1001,
+        })
+        .unwrap();
+    let epoch = lease["epoch"].as_u64().unwrap() as u32;
+    let body = stream_prepared_body(pin, operation, end);
+    p.apply(Entry::InsertStep {
+        session: "admin".into(),
+        operation,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: "1".into(),
+        },
+        now: 1002,
+    })
+    .unwrap();
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: "admin".into(),
+            operation,
+            epoch,
+            action: InsertAction::Claim,
+            now: 1003,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], true);
+    let proof = json!({
+        "kind": "committed",
+        "version": {
+            "table_uuid": "00000000-0000-0000-0000-000000000010",
+            "schema_id": 0,
+            "snapshot_id": 9007199254740995_i64,
+        }
+    })
+    .to_string();
+    let done = p
+        .apply(Entry::InsertStep {
+            session: "admin".into(),
+            operation,
+            epoch,
+            action: InsertAction::Proof { proof },
+            now: 1004,
+        })
+        .unwrap();
+    assert_eq!(done["state"], "COMMITTED", "{done}");
+    epoch
+}
+
+#[test]
+fn stream_create_reconcile_abandon_and_replay() {
+    use shirokuma_adapters_cloudflare::account::{StreamSource, uuid_string};
+    let mut p = setup();
+    let sql = "CREATE STREAM sales.raw.recon_s ON TABLE sales.raw.orders";
+    let operation = op_id(10, 1);
+    let seed = p.next();
+    let prepared = p
+        .apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            seed,
+            now: 10,
+        })
+        .unwrap();
+    assert_eq!(prepared["kind"], "create_stream");
+    // A wrong principal or an unrelated operation cannot touch the pending name.
+    assert_eq!(
+        p.apply(Entry::AbandonStream {
+            session: "analyst".into(),
+            operation,
+            failure: None,
+            now: 11,
+        })
+        .unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    assert_eq!(
+        p.apply(Entry::AbandonStream {
+            session: "admin".into(),
+            operation: op_id(10, 2),
+            failure: None,
+            now: 11,
+        })
+        .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    // Administrator reconciliation proves the prepared creation was never sent.
+    let reconciled = sql_op(
+        &mut p,
+        "admin",
+        &format!("ALTER OPERATION '{}' RECONCILE", uuid_string(operation.0)),
+        op_id(12, 1),
+        false,
+        12,
+    )
+    .unwrap();
+    let result = rows(&reconciled);
+    assert_eq!(result[0][0], json!(uuid_string(operation.0)));
+    assert_eq!(result[0][1], json!("FAILED"));
+    // A late publication is rejected and does not create the stream.
+    let source = StreamSource {
+        table_uuid: "00000000-0000-0000-0000-000000000005".into(),
+        snapshot_id: Some("1".into()),
+        schema_id: 0,
+    };
+    assert_eq!(
+        p.apply(Entry::PublishStream {
+            session: "admin".into(),
+            operation,
+            source: source.clone(),
+            now: 13,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    assert_eq!(
+        bind(&p.account, "admin", "SELECT * FROM sales.raw.recon_s").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            seed,
+            now: 14,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    // The name is released for a new operation; abandoning with a concrete failure
+    // stores that failure for replay and resend.
+    let next = op_id(10, 3);
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation: next,
+            sql: sql.into(),
+            seed,
+            now: 10,
+        })
+        .unwrap()["kind"],
+        "create_stream"
+    );
+    let failure = json!({
+        "code": "CATALOG_VERSION_CHANGED",
+        "sqlstate": "40001",
+        "message": "source changed",
+        "status": 409,
+    });
+    assert_eq!(
+        p.apply(Entry::AbandonStream {
+            session: "admin".into(),
+            operation: next,
+            failure: Some(failure),
+            now: 11,
+        })
+        .unwrap()["kind"],
+        "abandoned"
+    );
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation: next,
+            sql: sql.into(),
+            seed,
+            now: 12,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    // Legacy abandonment without an explicit failure also replays as a failure.
+    let legacy = op_id(10, 4);
+    let seed = p.next();
+    p.apply(Entry::PrepareStream {
+        session: "admin".into(),
+        operation: legacy,
+        sql: "CREATE STREAM sales.raw.legacy_s ON TABLE sales.raw.orders".into(),
+        seed,
+        now: 10,
+    })
+    .unwrap();
+    p.apply(Entry::AbandonStream {
+        session: "admin".into(),
+        operation: legacy,
+        failure: None,
+        now: 11,
+    })
+    .unwrap();
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation: legacy,
+            sql: "CREATE STREAM sales.raw.legacy_s ON TABLE sales.raw.orders".into(),
+            seed,
+            now: 12,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    let mut replayed = Primary {
+        account: replay(&p.log),
+        log: p.log.clone(),
+        n: p.n,
+    };
+    assert_eq!(replayed.account.version(), p.account.version());
+    let inventory = replayed.account.gc_inventory(20).unwrap();
+    assert!(inventory.get("busy").is_none(), "{inventory}");
+    assert_eq!(
+        bind(
+            &replayed.account,
+            "admin",
+            "SELECT * FROM sales.raw.recon_s"
+        )
+        .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    for (failed, failed_sql) in [
+        (operation, sql),
+        (next, sql),
+        (
+            legacy,
+            "CREATE STREAM sales.raw.legacy_s ON TABLE sales.raw.orders",
+        ),
+    ] {
+        let seed = replayed.next();
+        assert_eq!(
+            replayed
+                .apply(Entry::PrepareStream {
+                    session: "admin".into(),
+                    operation: failed,
+                    sql: failed_sql.into(),
+                    seed,
+                    now: 21,
+                })
+                .unwrap_err(),
+            "CATALOG_VERSION_CHANGED"
+        );
+    }
+}
+
+#[test]
+fn stream_consumption_reconcile_releases_reservation_and_lease() {
+    use shirokuma_adapters_cloudflare::account::{InsertAction, uuid_string};
+    let mut p = setup();
+    let sql = stream_consume_setup(&mut p, "consume_s");
+    let operation = op_id(1000, 1);
+    let pin = stream_insert_pin(&mut p, &sql, operation, 9);
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.clone(),
+            pin: Some(pin.clone()),
+            now: 1000,
+        })
+        .unwrap();
+    assert_eq!(admitted["state"], "RUNNING");
+    // The reservation is exclusive while this operation is undecided.
+    let blocked = op_id(1000, 2);
+    let blocked_pin = stream_insert_pin(&mut p, &sql, blocked, 9);
+    assert_eq!(
+        p.apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation: blocked,
+            sql: sql.clone(),
+            pin: Some(blocked_pin),
+            now: 1000,
+        })
+        .unwrap_err(),
+        "COMMIT_CONFLICT"
+    );
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: "admin".into(),
+            operation,
+            epoch: 0,
+            now: 1001,
+        })
+        .unwrap();
+    let epoch = lease["epoch"].as_u64().unwrap() as u32;
+    let body = stream_prepared_body(&pin, operation, 9);
+    p.apply(Entry::InsertStep {
+        session: "admin".into(),
+        operation,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: "1".into(),
+        },
+        now: 1002,
+    })
+    .unwrap();
+    // No data intent exists: administrator reconciliation can settle it as not sent.
+    let reconciled = sql_op(
+        &mut p,
+        "admin",
+        &format!("ALTER OPERATION '{}' RECONCILE", uuid_string(operation.0)),
+        op_id(1010, 1),
+        false,
+        1010,
+    )
+    .unwrap();
+    let result = rows(&reconciled);
+    assert_eq!(result[0][0], json!(uuid_string(operation.0)));
+    assert_eq!(result[0][1], json!("FAILED"));
+    let late = p
+        .apply(Entry::InsertStep {
+            session: "admin".into(),
+            operation,
+            epoch,
+            action: InsertAction::Claim,
+            now: 1011,
+        })
+        .unwrap();
+    assert_eq!(late["kind"], "insert_result");
+    assert_eq!(late["state"], "FAILED");
+    assert_eq!(
+        p.apply(Entry::LeaseInsert {
+            session: "admin".into(),
+            operation,
+            epoch,
+            now: 1012,
+        })
+        .unwrap_err(),
+        "COMMIT_CONFLICT"
+    );
+    let mut replayed = Primary {
+        account: replay(&p.log),
+        log: p.log.clone(),
+        n: p.n,
+    };
+    let inventory = replayed.account.gc_inventory(1013).unwrap();
+    assert!(inventory.get("busy").is_none(), "{inventory}");
+    assert_eq!(inventory["protected_prefixes"], json!([]));
+    // The released reservation allows a new operation to consume the same interval.
+    let next = op_id(1000, 3);
+    let next_pin = stream_insert_pin(&mut replayed, &sql, next, 9);
+    assert_eq!(
+        replayed
+            .apply(Entry::AdmitInsert {
+                query_id: None,
+                session: "admin".into(),
+                operation: next,
+                sql,
+                pin: Some(next_pin),
+                now: 1020,
+            })
+            .unwrap()["state"],
+        "RUNNING"
+    );
+}
+
+#[test]
+fn stale_stream_plan_cannot_consume_again() {
+    let mut p = setup();
+    let sql = stream_consume_setup(&mut p, "stale_s");
+    let stale_op = op_id(1000, 1);
+    let stale_pin = stream_insert_pin(&mut p, &sql, stale_op, 9);
+    let winner = op_id(1000, 2);
+    let winner_pin = stream_insert_pin(&mut p, &sql, winner, 9);
+    stream_consume_commit(&mut p, &sql, winner, &winner_pin, 9);
+    let bound = bind(&p.account, "admin", "SELECT id FROM sales.raw.stale_s").unwrap();
+    assert_eq!(bound["streams"][0]["start_snapshot"], "9");
+    assert_eq!(
+        p.apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation: stale_op,
+            sql: sql.clone(),
+            pin: Some(stale_pin),
+            now: 1020,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    // The rejected stale plan left no reservation behind.
+    let next = op_id(1000, 3);
+    let next_pin = stream_insert_pin(&mut p, &sql, next, 12);
+    assert_eq!(
+        p.apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation: next,
+            sql,
+            pin: Some(next_pin),
+            now: 1021,
+        })
+        .unwrap()["state"],
+        "RUNNING"
+    );
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+}
+
+fn parse_uuid_u128(text: &str) -> U128 {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    U128(u128::from_str_radix(&hex, 16).unwrap())
+}
+
+#[test]
+fn task_tick_steps_and_manual_run_replay_from_the_journal() {
+    use shirokuma_adapters_cloudflare::account::TaskStepAction;
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         USE SCHEMA sales.raw;
+         CREATE TABLE counts (n BIGINT);
+         CREATE TASK t_sched WAREHOUSE = wh SCHEDULE = '1 MINUTES' AS INSERT INTO counts VALUES (1);
+         CREATE TASK t_child WAREHOUSE = wh AFTER t_sched AS INSERT INTO counts VALUES (2)",
+    );
+    p.apply(Entry::SetTaskTiming {
+        minute_millis: 1000,
+    })
+    .unwrap();
+    p.all(
+        "admin",
+        "ALTER TASK t_sched RESUME; ALTER TASK t_child RESUME",
+    );
+    // RESUME was at now=10ms; the first due time is 1010ms with a shortened minute.
+    let before = p.log.len();
+    p.apply(Entry::TaskTick { now: 500 }).unwrap();
+    assert_eq!(
+        p.log.len(),
+        before,
+        "before due is not recorded as a change"
+    );
+    let tick = p.apply(Entry::TaskTick { now: 1100 }).unwrap();
+    let first = parse_uuid_u128(tick["runs"][0].as_str().unwrap());
+    assert_eq!(
+        p.account.task_pending().unwrap()["runs"],
+        json!([tick["runs"][0]])
+    );
+    assert_eq!(p.account.task_get(&first).unwrap()["state"], "RUNNING");
+    let prepared = p.account.task_prepare(&first).unwrap();
+    assert_eq!(prepared["body"], "INSERT INTO counts VALUES (1)");
+    // An unchanged duplicate notification does not create another run or journal entry.
+    let before_dup = p.log.len();
+    p.apply(Entry::TaskTick { now: 1100 }).unwrap();
+    assert_eq!(p.log.len(), before_dup);
+    p.apply(Entry::TaskStep {
+        run: first,
+        action: TaskStepAction::Skip,
+        now: 1200,
+    })
+    .unwrap();
+    assert_eq!(p.account.task_get(&first).unwrap()["state"], "SKIPPED");
+
+    // Manual root execution creates a durable run; replay reproduces the same ID and binding.
+    let reply = p.sql("admin", "EXECUTE TASK t_sched").unwrap();
+    let manual = parse_uuid_u128(reply["task_runs"][0].as_str().unwrap());
+    assert_eq!(p.account.task_get(&manual).unwrap()["state"], "RUNNING");
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(
+        replayed.task_get(&manual).unwrap(),
+        p.account.task_get(&manual).unwrap()
+    );
+    assert_eq!(
+        replayed.task_prepare(&manual).unwrap(),
+        p.account.task_prepare(&manual).unwrap()
+    );
+    assert_eq!(
+        replayed.task_pending().unwrap(),
+        p.account.task_pending().unwrap()
+    );
+
+    p.apply(Entry::TaskStep {
+        run: manual,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2000,
+    })
+    .unwrap();
+    let failed = p.account.task_get(&manual).unwrap();
+    assert_eq!(failed["state"], "FAILED");
+    assert_eq!(failed["error_code"], "INSUFFICIENT_PRIVILEGES");
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.task_get(&manual).unwrap(), failed);
+    assert_eq!(replayed.version(), p.account.version());
+}
+
+fn commit_values(
+    p: &mut Primary,
+    sql: &str,
+    operation: U128,
+    table_uuid: &str,
+    snapshot: i64,
+    parent: Option<i64>,
+    now: i64,
+) {
+    use shirokuma_adapters_cloudflare::account::InsertAction;
+    let inspect = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: None,
+            now,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "inspect_insert", "{inspect}");
+    let pin = shirokuma_adapters_cloudflare::account::InsertPin {
+        namespace: inspect["namespace"].as_str().unwrap().into(),
+        table: inspect["table"].as_str().unwrap().into(),
+        table_uuid: table_uuid.into(),
+        schema_id: 0,
+        snapshot_id: parent.map(|v| v.to_string()),
+        prefixes: vec!["warehouse/data/op-fixture".into()],
+        input: None,
+    };
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: Some(pin),
+            now: now + 1,
+        })
+        .unwrap();
+    assert_eq!(admitted["state"], "RUNNING", "{admitted}");
+    let epoch = admitted["epoch"].as_u64().unwrap() as u32;
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: "admin".into(),
+            operation,
+            epoch,
+            now: now + 2,
+        })
+        .unwrap();
+    let epoch = lease["epoch"].as_u64().unwrap() as u32;
+    let op_hex = format!("{:032x}", operation.0);
+    let body = json!({
+        "updates": [{
+            "action": "add-snapshot",
+            "snapshot": {
+                "snapshot-id": snapshot,
+                "parent-snapshot-id": parent,
+                "schema-id": 0,
+                "timestamp-ms": now * 1000,
+                "summary": {
+                    format!("shirokuma.op.{op_hex}.0"): "insert",
+                    "added-files-size": "512"
+                }
+            }
+        }]
+    })
+    .to_string();
+    p.apply(Entry::InsertStep {
+        session: "admin".into(),
+        operation,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: "1".into(),
+        },
+        now: now + 3,
+    })
+    .unwrap();
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: "admin".into(),
+            operation,
+            epoch,
+            action: InsertAction::Claim,
+            now: now + 4,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], true, "{dispatch}");
+    let proof = json!({
+        "kind": "committed",
+        "version": {
+            "table_uuid": table_uuid,
+            "schema_id": 0,
+            "snapshot_id": snapshot
+        }
+    })
+    .to_string();
+    let done = p
+        .apply(Entry::InsertStep {
+            session: "admin".into(),
+            operation,
+            epoch,
+            action: InsertAction::Proof { proof },
+            now: now + 5,
+        })
+        .unwrap();
+    assert_eq!(done["state"], "COMMITTED", "{done}");
+}
+
+#[test]
+fn task_when_uses_account_snapshots_for_existing_empty_and_two_streams() {
+    use shirokuma_adapters_cloudflare::account::StreamSource;
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         USE SCHEMA sales.raw;
+         CREATE TABLE stream_src (id BIGINT NOT NULL, v VARCHAR);
+         CREATE TABLE stream_dst (id BIGINT, a VARCHAR, u BOOLEAN, r VARCHAR)",
+    );
+    for (i, name) in ["stream_a", "stream_b"].iter().enumerate() {
+        let op = op_id(10, i as u128 + 1);
+        let seed = p.next();
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation: op,
+            sql: format!("CREATE STREAM sales.raw.{name} ON TABLE sales.raw.stream_src"),
+            seed,
+            now: 10,
+        })
+        .unwrap();
+        p.apply(Entry::PublishStream {
+            session: "admin".into(),
+            operation: op,
+            source: StreamSource {
+                table_uuid: "00000000-0000-0000-0000-000000000005".into(),
+                snapshot_id: Some("5".into()),
+                schema_id: 0,
+            },
+            now: 11,
+        })
+        .unwrap();
+    }
+    // An empty source table records a known empty snapshot, distinct from "not observed yet".
+    let empty_op = op_id(10, 3);
+    let empty_seed = p.next();
+    p.apply(Entry::PrepareStream {
+        session: "admin".into(),
+        operation: empty_op,
+        sql: "CREATE STREAM sales.raw.stream_empty ON TABLE sales.raw.stream_src".into(),
+        seed: empty_seed,
+        now: 10,
+    })
+    .unwrap();
+    p.apply(Entry::PublishStream {
+        session: "admin".into(),
+        operation: empty_op,
+        source: StreamSource {
+            table_uuid: "00000000-0000-0000-0000-000000000006".into(),
+            snapshot_id: None,
+            schema_id: 0,
+        },
+        now: 11,
+    })
+    .unwrap();
+    p.all(
+        "admin",
+        "CREATE TASK t_a WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('sales.raw.stream_a')
+           AS INSERT INTO sales.raw.stream_dst SELECT id, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM sales.raw.stream_a;
+         CREATE TASK t_b WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('sales.raw.stream_b')
+           AS INSERT INTO sales.raw.stream_dst SELECT id, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM sales.raw.stream_b;
+         CREATE TASK t_empty WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('sales.raw.stream_empty')
+           AS INSERT INTO sales.raw.stream_dst SELECT id, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM sales.raw.stream_empty",
+    );
+    let run_a = parse_uuid_u128(
+        p.sql("admin", "EXECUTE TASK t_a").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    let run_b = parse_uuid_u128(
+        p.sql("admin", "EXECUTE TASK t_b").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    let run_empty = parse_uuid_u128(
+        p.sql("admin", "EXECUTE TASK t_empty").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    // Stream creation recorded the existing snapshot (also valid for an empty table snapshot None).
+    for run in [&run_a, &run_b] {
+        let prep = p.account.task_prepare(run).unwrap();
+        assert_eq!(prep["when"]["source_known"], true);
+        assert_eq!(prep["when"]["source_snapshot"], "5");
+        assert_eq!(prep["when"]["has_data"], false);
+    }
+    let prep_empty = p.account.task_prepare(&run_empty).unwrap();
+    assert_eq!(prep_empty["when"]["source_known"], true);
+    assert_eq!(prep_empty["when"]["source_snapshot"], Json::Null);
+    assert_eq!(prep_empty["when"]["has_data"], false);
+    // A commit recorded through the Account updates both Streams' source snapshot.
+    commit_values(
+        &mut p,
+        "INSERT INTO sales.raw.stream_src VALUES (99,'x')",
+        op_id(1000, 40),
+        "00000000-0000-0000-0000-000000000005",
+        7,
+        Some(5),
+        1000,
+    );
+    for run in [&run_a, &run_b] {
+        assert_eq!(
+            p.account.task_prepare(run).unwrap()["when"]["has_data"],
+            true
+        );
+    }
+    assert_eq!(
+        p.account.task_prepare(&run_empty).unwrap()["when"]["has_data"],
+        false,
+        "a different physical table does not affect the empty Stream source"
+    );
+    commit_values(
+        &mut p,
+        "INSERT INTO sales.raw.stream_src VALUES (100,'y')",
+        op_id(1000, 42),
+        "00000000-0000-0000-0000-000000000006",
+        2,
+        None,
+        1010,
+    );
+    let prep_empty = p.account.task_prepare(&run_empty).unwrap();
+    assert_eq!(prep_empty["when"]["source_snapshot"], "2");
+    assert_eq!(prep_empty["when"]["has_data"], true);
+    // Consuming one Stream advances only that Stream; the other still sees changes.
+    let sql_a = "INSERT INTO sales.raw.stream_dst SELECT id, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM sales.raw.stream_a";
+    let consume_op = op_id(1000, 41);
+    let pin = stream_insert_pin(&mut p, sql_a, consume_op, 7);
+    stream_consume_commit(&mut p, sql_a, consume_op, &pin, 7);
+    let prep_a = p.account.task_prepare(&run_a).unwrap();
+    assert_eq!(prep_a["when"]["consumed_snapshot"], "7");
+    assert_eq!(prep_a["when"]["source_snapshot"], "7");
+    assert_eq!(prep_a["when"]["has_data"], false);
+    let prep_b = p.account.task_prepare(&run_b).unwrap();
+    assert_eq!(prep_b["when"]["consumed_snapshot"], "5");
+    assert_eq!(prep_b["when"]["has_data"], true);
+    // Replay preserves the observed source snapshots and both Stream decisions.
+    let replayed = replay(&p.log);
+    assert_eq!(
+        replayed.task_prepare(&run_a).unwrap(),
+        p.account.task_prepare(&run_a).unwrap()
+    );
+    assert_eq!(
+        replayed.task_prepare(&run_b).unwrap(),
+        p.account.task_prepare(&run_b).unwrap()
+    );
+}
+
+fn admit_prepared_task_insert(
+    p: &mut Primary,
+    session: &str,
+    run: U128,
+    sql: &str,
+    table_uuid: &str,
+    snapshot: i64,
+    now: i64,
+) -> u32 {
+    use shirokuma_adapters_cloudflare::account::InsertAction;
+    let inspect = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: session.into(),
+            operation: run,
+            sql: sql.into(),
+            pin: None,
+            now,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "inspect_insert", "{inspect}");
+    let pin = shirokuma_adapters_cloudflare::account::InsertPin {
+        namespace: inspect["namespace"].as_str().unwrap().into(),
+        table: inspect["table"].as_str().unwrap().into(),
+        table_uuid: table_uuid.into(),
+        schema_id: 0,
+        snapshot_id: None,
+        prefixes: vec!["warehouse/data/op-fixture".into()],
+        input: None,
+    };
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: session.into(),
+            operation: run,
+            sql: sql.into(),
+            pin: Some(pin),
+            now: now + 1,
+        })
+        .unwrap();
+    assert_eq!(admitted["state"], "RUNNING", "{admitted}");
+    let epoch = admitted["epoch"].as_u64().unwrap() as u32;
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: session.into(),
+            operation: run,
+            epoch,
+            now: now + 2,
+        })
+        .unwrap();
+    let epoch = lease["epoch"].as_u64().unwrap() as u32;
+    let op_hex = format!("{:032x}", run.0);
+    let body = json!({
+        "updates": [{
+            "action": "add-snapshot",
+            "snapshot": {
+                "snapshot-id": snapshot,
+                "parent-snapshot-id": null,
+                "schema-id": 0,
+                "timestamp-ms": now * 1000,
+                "summary": {
+                    format!("shirokuma.op.{op_hex}.0"): "insert",
+                    "added-files-size": "512"
+                }
+            }
+        }]
+    })
+    .to_string();
+    p.apply(Entry::InsertStep {
+        session: session.into(),
+        operation: run,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: "1".into(),
+        },
+        now: now + 3,
+    })
+    .unwrap();
+    epoch
+}
+
+#[test]
+fn task_recovery_precedes_revoked_authorization_and_unsent_failures() {
+    use shirokuma_adapters_cloudflare::account::{StreamSource, TaskStepAction, uuid_string};
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         USE SCHEMA sales.raw;
+         CREATE TABLE analyst_src (id BIGINT);
+         CREATE TABLE analyst_dst (id BIGINT, a VARCHAR, u BOOLEAN, r VARCHAR)",
+    );
+    let op = op_id(10, 1);
+    let seed = p.next();
+    p.apply(Entry::PrepareStream {
+        session: "admin".into(),
+        operation: op,
+        sql: "CREATE STREAM sales.raw.analyst_stream ON TABLE sales.raw.analyst_src".into(),
+        seed,
+        now: 10,
+    })
+    .unwrap();
+    p.apply(Entry::PublishStream {
+        session: "admin".into(),
+        operation: op,
+        source: StreamSource {
+            table_uuid: "00000000-0000-0000-0000-000000000005".into(),
+            snapshot_id: Some("5".into()),
+            schema_id: 0,
+        },
+        now: 11,
+    })
+    .unwrap();
+    commit_values(
+        &mut p,
+        "INSERT INTO sales.raw.analyst_src VALUES (1)",
+        op_id(1000, 30),
+        "00000000-0000-0000-0000-000000000005",
+        7,
+        Some(5),
+        1000,
+    );
+    p.all(
+        "admin",
+        "GRANT CREATE TASK ON SCHEMA sales.raw TO ROLE analyst;
+         GRANT INSERT ON TABLE sales.raw.analyst_dst TO ROLE analyst;
+         GRANT EXECUTE TASK ON ACCOUNT TO ROLE analyst",
+    );
+    p.all(
+        "analyst",
+        "USE ROLE analyst; USE WAREHOUSE wh; USE SCHEMA sales.raw;
+         CREATE TASK analyst_sent WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('analyst_stream')
+           AS INSERT INTO analyst_dst (id) VALUES (99);
+         CREATE TASK analyst_unsent WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('analyst_stream')
+           AS INSERT INTO analyst_dst (id) VALUES (99);
+         CREATE TASK analyst_revoked WAREHOUSE = wh WHEN SYSTEM$STREAM_HAS_DATA('analyst_stream')
+           AS INSERT INTO analyst_dst (id) VALUES (99)",
+    );
+    let body = "INSERT INTO analyst_dst (id) VALUES (99)";
+
+    // Sent intent: revoke authorization, but reconcile the sent evidence with the same run ID.
+    let run_sent = parse_uuid_u128(
+        p.sql("analyst", "EXECUTE TASK analyst_sent").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    let session = format!("task:{:032x}", run_sent.0);
+    let epoch = admit_prepared_task_insert(
+        &mut p,
+        &session,
+        run_sent,
+        body,
+        "00000000-0000-0000-0000-000000000060",
+        9007199254740996,
+        2000,
+    );
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: session.clone(),
+            operation: run_sent,
+            epoch,
+            action: shirokuma_adapters_cloudflare::account::InsertAction::Claim,
+            now: 2010,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], true, "{dispatch}");
+    p.all("admin", "REVOKE EXECUTE TASK ON ACCOUNT FROM ROLE analyst");
+    let denied = p.account.task_prepare(&run_sent).unwrap_err();
+    assert_eq!(
+        denied.code,
+        shirokuma_core::error::ErrorCode::InsufficientPrivileges
+    );
+    let recovery = p.account.task_recovery(&run_sent).unwrap();
+    assert_eq!(recovery["kind"], "reconcile", "{recovery}");
+    assert_eq!(
+        recovery["intent"]["operation"].as_str().unwrap(),
+        format!("{:032x}", run_sent.0)
+    );
+    let epoch = recovery["epoch"].as_u64().unwrap() as u32;
+    // Neither skip nor fail may bypass an unsettled sent operation.
+    let before = p.log.len();
+    p.apply(Entry::TaskStep {
+        run: run_sent,
+        action: TaskStepAction::Skip,
+        now: 2020,
+    })
+    .unwrap();
+    assert_eq!(
+        p.log.len(),
+        before,
+        "skip must not skip an unsettled operation"
+    );
+    p.apply(Entry::TaskStep {
+        run: run_sent,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2021,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before, "fail must not overwrite a sent intent");
+    assert_eq!(p.account.task_get(&run_sent).unwrap()["state"], "RUNNING");
+    let proof = json!({
+        "kind": "committed",
+        "version": {
+            "table_uuid": "00000000-0000-0000-0000-000000000060",
+            "schema_id": 0,
+            "snapshot_id": 9007199254740996_i64
+        }
+    })
+    .to_string();
+    let recorded = p
+        .apply(Entry::InsertStep {
+            session,
+            operation: run_sent,
+            epoch,
+            action: shirokuma_adapters_cloudflare::account::InsertAction::Proof { proof },
+            now: 2030,
+        })
+        .unwrap();
+    assert_eq!(recorded["state"], "COMMITTED", "{recorded}");
+    assert_eq!(p.account.task_get(&run_sent).unwrap()["state"], "SUCCEEDED");
+    let replayed = replay(&p.log);
+    assert_eq!(
+        replayed.task_get(&run_sent).unwrap(),
+        p.account.task_get(&run_sent).unwrap()
+    );
+
+    // Unsent prepared operation: administrator reconciliation records FAILED in task history.
+    p.all("admin", "GRANT EXECUTE TASK ON ACCOUNT TO ROLE analyst");
+    let run_unsent = parse_uuid_u128(
+        p.sql("analyst", "EXECUTE TASK analyst_unsent").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    let session_unsent = format!("task:{:032x}", run_unsent.0);
+    let _ = admit_prepared_task_insert(
+        &mut p,
+        &session_unsent,
+        run_unsent,
+        body,
+        "00000000-0000-0000-0000-000000000061",
+        9007199254740997,
+        2100,
+    );
+    let reconciled = p
+        .sql(
+            "admin",
+            &format!("ALTER OPERATION '{}' RECONCILE", uuid_string(run_unsent.0)),
+        )
+        .unwrap();
+    assert_eq!(reconciled["rows"]["rows"][0][1], "FAILED");
+    let failed = p.account.task_get(&run_unsent).unwrap();
+    assert_eq!(failed["state"], "FAILED");
+    assert!(failed["error_code"].is_string());
+
+    // Revocation after preparation but before Claim must fail the run without sending.
+    let run_revoked = parse_uuid_u128(
+        p.sql("analyst", "EXECUTE TASK analyst_revoked").unwrap()["task_runs"][0]
+            .as_str()
+            .unwrap(),
+    );
+    let session_revoked = format!("task:{:032x}", run_revoked.0);
+    let epoch = admit_prepared_task_insert(
+        &mut p,
+        &session_revoked,
+        run_revoked,
+        body,
+        "00000000-0000-0000-0000-000000000062",
+        9007199254740998,
+        2200,
+    );
+    p.all("admin", "REVOKE EXECUTE TASK ON ACCOUNT FROM ROLE analyst");
+    assert_eq!(
+        p.account.task_prepare(&run_revoked).unwrap_err().code,
+        shirokuma_core::error::ErrorCode::InsufficientPrivileges
+    );
+    assert_eq!(
+        p.apply(Entry::InsertStep {
+            session: session_revoked.clone(),
+            operation: run_revoked,
+            epoch,
+            action: shirokuma_adapters_cloudflare::account::InsertAction::Claim,
+            now: 2205,
+        })
+        .unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    p.apply(Entry::TaskStep {
+        run: run_revoked,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2210,
+    })
+    .unwrap();
+    assert_eq!(p.account.task_get(&run_revoked).unwrap()["state"], "FAILED");
+    let late = p.apply(Entry::InsertStep {
+        session: session_revoked,
+        operation: run_revoked,
+        epoch,
+        action: shirokuma_adapters_cloudflare::account::InsertAction::Claim,
+        now: 2211,
+    });
+    assert!(late.is_err(), "a failed run must not be sent: {late:?}");
+}

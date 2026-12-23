@@ -56,3 +56,5 @@ pnpm --dir apps/edge exec wrangler deploy --config wrangler.release.json --secre
 ## 名前付きステージ
 
 [ステージの運用設定](../../docs/measurements/1b-04-stages.md#運用設定)に従い、エッジに `STAGE_ENDPOINT`、`STAGE_REGION`、`STAGE_BUCKET` を設定する。内部用の `STAGE_ACCESS_KEY_ID`・`STAGE_SECRET_ACCESS_KEY` と外部用の `STAGE_ENCRYPTION_KEY` はWorkers のシークレットに登録する。暗号鍵は復元用に別途保管する。署名付き URL の接続先には CLI 端末からも到達できる必要がある。ローカルの再現手順は `bash scripts/stage-contracts.sh`。
+
+自動取り込みを使う場合は [パイプと Storage Integration の設定例](../../docs/measurements/2-05-ingestion.md#自動取り込みの運用設定) に従う。

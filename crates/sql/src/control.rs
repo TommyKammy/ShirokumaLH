@@ -13,15 +13,18 @@ use std::ops::ControlFlow;
 
 use shirokuma_contracts::command::{
     AddOrDrop, ColumnAlteration, Command, Container, ContainerChange, GrantOn, Name, ObjectType,
-    ParamChange, ParamLiteral, ParamScope, PolicyType, RelationChange, SecondaryRoles, ShowGrants,
-    ShowIn, ShowKind, ShowPage, UserChange, UserSetting, WarehouseChange, WarehouseOptions,
+    ParamChange, ParamLiteral, ParamScope, PolicyType, RelationChange, ResourceMonitorAction,
+    SecondaryRoles, ShowGrants, ShowIn, ShowKind, ShowPage, TaskAction, UserChange, UserSetting,
+    WarehouseChange, WarehouseOptions,
 };
 use shirokuma_contracts::result::{ColumnType, ResultSet, Value};
+use shirokuma_core::catalog::tag_type_family;
 use shirokuma_core::catalog::{
     Catalog, Column, ColumnChange, ContainerChange as CoreContainerChange, CreateOutcome,
     DefaultSecondaryRoles, Detail, DropOutcome, GrantInfo, GrantTarget, Grantee, KeyDefinition,
-    KeyKind, NameContext, NewObject, Object, ObjectState, PolicyDetail, Principal, PublishOutcome,
-    ReferenceReason, RelationChange as CoreRelationChange, TableKey, TargetName,
+    KeyKind, NameContext, NewObject, Object, ObjectState, PipeDetail, PolicyDetail, Principal,
+    PublishOutcome, ReferenceReason, RelationChange as CoreRelationChange,
+    StorageIntegrationDetail, TableKey, TagDetail, TargetName, TaskDetail, TaskState,
     UserChange as CoreUserChange, UserDetail, UserExtras, WarehouseChange as CoreWarehouseChange,
 };
 use shirokuma_core::error::{Error, ErrorCode, Result};
@@ -32,10 +35,15 @@ use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::param::{Param, ParamValue, Params};
 use shirokuma_core::privilege::Privilege;
+use shirokuma_core::resource::{
+    ResourceMonitorAction as CoreMonitorAction, ResourceMonitorDetail,
+    ResourceMonitorTrigger as CoreMonitorTrigger,
+};
 use shirokuma_core::session::{SecondaryRolesSpec, Session};
 use shirokuma_core::warehouse::{self, Warehouse, WarehouseEvent, WarehouseSize};
 use sqlparser::ast::{ObjectName as SqlObjectName, Query, Visit, Visitor};
 
+use crate::Statement;
 use crate::classify::normalize_name;
 use crate::names::{self, ident, object_kind, object_name};
 use crate::query;
@@ -110,6 +118,25 @@ pub fn validate_clone_policy_names(catalog: &Catalog, target: ObjectId) -> Resul
             ));
         }
     }
+    for assignment in catalog.tag_assignments_on(src) {
+        let Some(detail) = catalog.object(assignment.tag).and_then(|t| t.detail.tag()) else {
+            continue;
+        };
+        for policy in detail.masking_policies.values() {
+            let Some(detail) = catalog.object(*policy).and_then(|p| p.detail.policy()) else {
+                continue;
+            };
+            if crate::bind::signature_names(&detail.signature)?
+                .iter()
+                .any(|arg| columns.iter().any(|c| c.name.as_str() == arg))
+            {
+                return Err(Error::new(
+                    ErrorCode::PolicyViolation,
+                    "Selected schema conflicts with a tag policy argument.",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -142,6 +169,8 @@ pub struct PendingTable {
     pub columns: Vec<PhysicalColumn>,
     /// 利用者に返す名前。
     pub display: String,
+    /// `DB.SCHEMA.NAME` の形の完全な名前（タグ・アクセス履歴の観測名に使う）。
+    pub qualified: String,
     /// 列のマスキングポリシー。公開と同じ変更で割り当てる（保護のない時点を作らない）。
     pub masks: Vec<PendingMask>,
     like_source: Option<Box<LikeSource>>,
@@ -197,6 +226,20 @@ pub enum PhysicalColumnChange {
     SetNotNull(String),
 }
 
+/// 公開前の Stream。呼び出し側が元表の確定済みの版を確かめてから公開する。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PendingStream {
+    pub operation: OperationId,
+    pub stream: ObjectId,
+    pub source: ObjectId,
+    /// 元表の物理的な名前空間と名前。
+    pub namespace: String,
+    pub table: String,
+    /// 利用者に返す名前。
+    pub display: String,
+    pub append_only: bool,
+}
+
 /// 公開前の列の変更。呼び出し側がIcebergにコミットしてから公開する（仕様書 §4.3の13）。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PendingColumns {
@@ -214,7 +257,13 @@ pub struct PendingColumns {
 pub enum Outcome {
     Done(ResultSet),
     CreateTable(PendingTable),
+    CreateStream(PendingStream),
     AlterColumns(PendingColumns),
+    /// `EXECUTE TASK` が作った実行（呼び出し側が所有ロールで実行する）。
+    ExecuteTask {
+        rows: ResultSet,
+        runs: Vec<OperationId>,
+    },
 }
 
 /// 制御プレーンの文の実行。カタログとセッションは呼び出し側が持ち、時刻とIDは外から渡す。
@@ -535,6 +584,7 @@ impl Control<'_> {
                 let referenced = self.resolve_references(&owner, fctx, &expr)?;
                 routine::validate(self.catalog, &owner, fctx, &target, &expr, args)?;
                 for ty in args.iter().map(|(_, ty)| ty).chain([return_type]) {
+                    check_type_parameters(ty)?;
                     if type_family(ty).is_none() {
                         return Err(Error::new(
                             ErrorCode::FeatureNotSupported,
@@ -611,6 +661,36 @@ impl Control<'_> {
                 }
                 Ok(r)
             }
+            Command::CreateResourceMonitor {
+                mode,
+                name,
+                credit_quota,
+                triggers,
+            } => {
+                let detail = ResourceMonitorDetail {
+                    credit_quota: *credit_quota,
+                    triggers: triggers
+                        .iter()
+                        .map(|t| CoreMonitorTrigger {
+                            percent: t.percent,
+                            action: match t.action {
+                                ResourceMonitorAction::Notify => CoreMonitorAction::Notify,
+                                ResourceMonitorAction::Suspend => CoreMonitorAction::Suspend,
+                                ResourceMonitorAction::SuspendImmediate => {
+                                    CoreMonitorAction::SuspendImmediate
+                                }
+                            },
+                        })
+                        .collect(),
+                };
+                let new = NewObject::new(
+                    ObjectKind::ResourceMonitor,
+                    ObjectName::simple(ident(name)?),
+                    Detail::ResourceMonitor(detail),
+                )
+                .mode(names::create_mode(*mode));
+                self.create_simple(&p, ctx, new)
+            }
             Command::CreateDatabase {
                 mode,
                 name,
@@ -667,6 +747,7 @@ impl Control<'_> {
                 let mut cols = Vec::with_capacity(columns.len());
                 let mut masks = Vec::new();
                 for (i, c) in columns.iter().enumerate() {
+                    check_type_parameters(&c.data_type)?;
                     if let Some(m) = &c.masking {
                         masks.push(self.pending_mask(&p, ctx, &c.name, m)?);
                     }
@@ -686,6 +767,386 @@ impl Control<'_> {
                 }
                 let keys = table_keys(&cols, keys)?;
                 self.prepare_table(&p, ctx, op, name, *mode, cols, keys, comment.clone(), masks)
+            }
+            Command::CreateStream {
+                mode,
+                name,
+                source,
+                append_only,
+                comment,
+            } => {
+                let target = object_name(name)?;
+                let source_name = object_name(source)?;
+                let source_id = self
+                    .catalog
+                    .resolve(&p, ObjectKind::Table, ctx, &source_name)?;
+                self.catalog
+                    .check_privilege(&p, source_id, Privilege::Select)?;
+                let target_ctx = self.object_context(ObjectKind::Stream, &target)?;
+                if let Some(schema) = target_ctx.schema
+                    && (self
+                        .catalog
+                        .lookup(ObjectKind::Table, Some(schema), target.name())
+                        .is_some()
+                        || self
+                            .catalog
+                            .lookup(ObjectKind::View, Some(schema), target.name())
+                            .is_some())
+                {
+                    return Err(Error::already_exists(&target.to_sql()));
+                }
+                let new = {
+                    let mut new = NewObject::new(
+                        ObjectKind::Stream,
+                        target.clone(),
+                        Detail::Stream(shirokuma_core::catalog::StreamDetail {
+                            source: source_id,
+                            source_table_uuid: String::new(),
+                            append_only: *append_only,
+                            consumed: None,
+                        }),
+                    )
+                    .mode(names::create_mode(*mode));
+                    new.comment = comment.clone();
+                    new
+                };
+                let id = self.ids.allocate();
+                match self
+                    .catalog
+                    .prepare_create(&p, ctx, op, id, new, self.now)?
+                {
+                    CreateOutcome::Pending(id) => {
+                        let ns = self
+                            .catalog
+                            .table_database(source_id)
+                            .map(physical_namespace)
+                            .ok_or_else(|| Error::internal("source table without database"))?;
+                        Ok(Outcome::CreateStream(PendingStream {
+                            operation: op,
+                            stream: id,
+                            source: source_id,
+                            namespace: ns,
+                            table: physical_table(source_id),
+                            display: target.name().as_str().to_string(),
+                            append_only: *append_only,
+                        }))
+                    }
+                    CreateOutcome::Existing(_) => Ok(Outcome::Done(ResultSet::status(format!(
+                        "{} already exists, statement succeeded.",
+                        target.name().as_str()
+                    )))),
+                    other => Err(Error::internal(format!(
+                        "unexpected outcome of prepare stream: {other:?}"
+                    ))),
+                }
+            }
+            Command::CreateTask {
+                mode,
+                name,
+                warehouse,
+                schedule_minutes,
+                after,
+                when_stream,
+                body,
+                comment,
+            } => {
+                let target = object_name(name)?;
+                let target_ctx = self.object_context(ObjectKind::Task, &target)?;
+                let schema = target_ctx
+                    .schema
+                    .ok_or_else(|| Error::internal("task target without schema"))?;
+                let wh_name = match warehouse.0.as_slice() {
+                    [w] => ident(w)?,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::SyntaxError,
+                            "WAREHOUSE must be a simple name.",
+                        ));
+                    }
+                };
+                let wh_id = self
+                    .catalog
+                    .lookup(ObjectKind::Warehouse, None, &wh_name)
+                    .filter(|id| self.catalog.is_live(*id))
+                    .ok_or_else(|| Error::not_found(&wh_name.to_sql()))?;
+                self.catalog.check_privilege(&p, wh_id, Privilege::Usage)?;
+                let parent = if let Some(after) = after {
+                    let parent_name = object_name(after)?;
+                    let parent_id =
+                        self.catalog
+                            .resolve(&p, ObjectKind::Task, target_ctx, &parent_name)?;
+                    let parent_obj = self
+                        .catalog
+                        .object(parent_id)
+                        .filter(|o| o.is_active() && o.kind == ObjectKind::Task)
+                        .ok_or_else(|| Error::not_found(&parent_name.to_sql()))?;
+                    if parent_obj.parent != Some(schema) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A child task must be in the same schema as its parent.",
+                        ));
+                    }
+                    if parent_obj.owner != p.primary_role {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A child task must have the same owner role as its parent.",
+                        ));
+                    }
+                    let existing_target = self
+                        .catalog
+                        .lookup(ObjectKind::Task, Some(schema), target.name())
+                        .filter(|id| self.catalog.is_live(*id));
+                    if existing_target == Some(parent_id) {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A task cannot depend on itself.",
+                        ));
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut cur = Some(parent_id);
+                    while let Some(id) = cur {
+                        if Some(id) == existing_target || !seen.insert(id) {
+                            return Err(Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "Task dependency cycle.",
+                            ));
+                        }
+                        cur = self.catalog.task_detail(id).and_then(|d| d.parent);
+                    }
+                    Some(parent_id)
+                } else {
+                    None
+                };
+                if schedule_minutes.is_some() && parent.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "A task cannot have both SCHEDULE and AFTER.",
+                    ));
+                }
+                let when_stream = if let Some(stream) = when_stream {
+                    let stream_name = object_name(stream)?;
+                    Some(self.catalog.resolve_existing(
+                        ObjectKind::Stream,
+                        target_ctx,
+                        &stream_name,
+                    )?)
+                } else {
+                    None
+                };
+                let mut new = NewObject::new(
+                    ObjectKind::Task,
+                    target,
+                    Detail::Task(TaskDetail {
+                        warehouse: wh_id,
+                        schedule_minutes: *schedule_minutes,
+                        parent,
+                        when_stream,
+                        body: body.clone(),
+                        state: TaskState::Suspended,
+                        next_run_at: None,
+                    }),
+                )
+                .mode(names::create_mode(*mode));
+                new.comment = comment.clone();
+                self.create_simple(&p, ctx, new)
+            }
+            Command::AlterTask {
+                if_exists,
+                name,
+                action,
+            } => {
+                let target = object_name(name)?;
+                let resume = matches!(action, TaskAction::Resume);
+                let _ = self
+                    .catalog
+                    .alter_task_state(&p, ctx, &target, resume, *if_exists, self.now)?;
+                done(ResultSet::status(format!(
+                    "Task {} {}.",
+                    target.name().as_str(),
+                    if resume { "resumed" } else { "suspended" }
+                )))
+            }
+            Command::ExecuteTask { name } => {
+                let target = object_name(name)?;
+                let run_id = shirokuma_core::operation::derived_operation_id(
+                    self.now,
+                    op.0 ^ 0x6578_6563_7574_655f,
+                    b"task-manual",
+                );
+                let id = self
+                    .catalog
+                    .start_manual_task(&p, ctx, &target, run_id, self.now)?;
+                Ok(Outcome::ExecuteTask {
+                    rows: ResultSet::status(format!("Task {} executed.", target.name().as_str())),
+                    runs: vec![id],
+                })
+            }
+            Command::CreateStorageIntegration {
+                mode,
+                name,
+                provider,
+                enabled,
+                allowed_locations,
+                comment,
+            } => {
+                let target = ObjectName::simple(ident(name)?);
+                let detail = StorageIntegrationDetail {
+                    provider: provider.clone(),
+                    enabled: *enabled,
+                    allowed_locations: allowed_locations.clone(),
+                };
+                for location in allowed_locations {
+                    crate::stage::parse_s3_location(location).map_err(|_| {
+                        Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "Invalid STORAGE_ALLOWED_LOCATIONS entry.",
+                        )
+                    })?;
+                }
+                let mut new = NewObject::new(
+                    ObjectKind::StorageIntegration,
+                    target,
+                    Detail::StorageIntegration(detail),
+                )
+                .mode(names::create_mode(*mode));
+                new.comment = comment.clone();
+                self.create_simple(&p, ctx, new)
+            }
+            Command::AlterStorageIntegration {
+                if_exists,
+                name,
+                enabled,
+                comment,
+                allowed_locations,
+            } => {
+                let target = ident(name)?;
+                if let Some(locations) = allowed_locations {
+                    if locations.is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "STORAGE_ALLOWED_LOCATIONS cannot be empty.",
+                        ));
+                    }
+                    for location in locations {
+                        crate::stage::parse_s3_location(location).map_err(|_| {
+                            Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "Invalid STORAGE_ALLOWED_LOCATIONS entry.",
+                            )
+                        })?;
+                    }
+                }
+                match self.catalog.alter_storage_integration(
+                    &p,
+                    &target,
+                    *enabled,
+                    comment.clone(),
+                    allowed_locations.clone(),
+                ) {
+                    Err(e) if *if_exists && e.code == ErrorCode::ObjectNotFound => {}
+                    result => result?,
+                }
+                done(ok())
+            }
+            Command::CreatePipe {
+                mode,
+                name,
+                auto_ingest,
+                body,
+                comment,
+            } => {
+                if !*auto_ingest {
+                    return Err(unsupported(
+                        "Only pipes with AUTO_INGEST = TRUE are supported.",
+                    ));
+                }
+                let target = object_name(name)?;
+                let target_ctx = self.object_context(ObjectKind::Pipe, &target)?;
+                let roles = self.catalog.role_set(&p)?;
+                let warehouse = self
+                    .session
+                    .warehouse
+                    .filter(|id| {
+                        self.catalog.is_live(*id)
+                            && self.catalog.holds(
+                                roles.all(),
+                                GrantTarget::Object(*id),
+                                Privilege::Usage,
+                            )
+                    })
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NoCurrentWarehouse,
+                            "No active warehouse selected in the current session. Select an active warehouse with the 'use warehouse' command.",
+                        )
+                    })?;
+                let analysis = crate::parse(body)?;
+                let Statement::Command(Command::CopyInto { spec }) = &analysis.statement else {
+                    return Err(unsupported(
+                        "A pipe body must be a single COPY INTO statement.",
+                    ));
+                };
+                if spec.stage_kind != shirokuma_contracts::command::StageKind::Named {
+                    return Err(unsupported("A pipe must read from a named stage."));
+                }
+                if spec.force {
+                    return Err(unsupported("FORCE is not allowed in a pipe definition."));
+                }
+                let mut pipe_session = self.session.clone();
+                pipe_session.database = target_ctx.database;
+                pipe_session.schema = target_ctx.schema;
+                let stage = crate::stage::resolve_stage(
+                    self.catalog,
+                    &pipe_session,
+                    spec.stage_kind,
+                    &spec.stage,
+                    &spec.path,
+                    crate::stage::StagePrivilege::Read,
+                )?;
+                let table = self.catalog.resolve(
+                    &p,
+                    ObjectKind::Table,
+                    target_ctx,
+                    &object_name(&spec.target)?,
+                )?;
+                self.catalog.check_privilege(&p, table, Privilege::Insert)?;
+                let format = crate::stage::resolve_stage_format(
+                    self.catalog,
+                    &pipe_session,
+                    &stage,
+                    spec.format.as_ref(),
+                    Some(&spec.options),
+                )?;
+                let mut new = NewObject::new(
+                    ObjectKind::Pipe,
+                    target,
+                    Detail::Pipe(PipeDetail {
+                        warehouse,
+                        table,
+                        stage: stage.id,
+                        format: format.format,
+                        body: body.clone(),
+                        paused: false,
+                        next_check_at: Some(self.now),
+                    }),
+                )
+                .mode(names::create_mode(*mode));
+                new.comment = comment.clone();
+                self.create_simple(&p, ctx, new)
+            }
+            Command::AlterPipe {
+                if_exists,
+                name,
+                paused,
+            } => {
+                let target = object_name(name)?;
+                self.catalog
+                    .alter_pipe_paused(&p, ctx, &target, *paused, *if_exists, self.now)?;
+                done(ResultSet::status(format!(
+                    "Pipe {} {}.",
+                    target.name().as_str(),
+                    if *paused { "paused" } else { "resumed" }
+                )))
             }
             Command::CreateTableLike { mode, name, source } => {
                 // 列の定義（名前・型・NULLの可否・コメント）だけを写す。データとポリシーは写さない。
@@ -804,6 +1265,10 @@ impl Control<'_> {
             } => {
                 let kind = object_kind(policy_type.object_type());
                 let target = object_name(name)?;
+                check_type_parameters(return_type)?;
+                for arg in args {
+                    check_type_parameters(&arg.data_type)?;
+                }
                 let pctx = self.object_context(kind, &target)?;
                 let expr = query::parse_expr(body)?;
                 let referenced_tables = self.resolve_policy_tables(&p, pctx, &expr)?;
@@ -831,6 +1296,116 @@ impl Control<'_> {
                 let mut new = NewObject::new(kind, target, detail).mode(names::create_mode(*mode));
                 new.comment = comment.clone();
                 self.create_simple(&p, ctx, new)
+            }
+            Command::CreateTag {
+                mode,
+                name,
+                comment,
+            } => {
+                let target = object_name(name)?;
+                let mut new =
+                    NewObject::new(ObjectKind::Tag, target, Detail::Tag(TagDetail::default()))
+                        .mode(names::create_mode(*mode));
+                new.comment = comment.clone();
+                self.create_simple(&p, ctx, new)
+            }
+            Command::AlterTagMasking {
+                if_exists,
+                name,
+                set,
+                policy,
+            } => {
+                let target = object_name(name)?;
+                // IF EXISTS はタグ自体が見つからない場合だけ成功にする。参照先のポリシー不在は
+                // 握りつぶさない（仕様書 §9.10.1）。
+                let Some(_) = self
+                    .catalog
+                    .tag_masking_target(&p, ctx, &target, *if_exists)?
+                else {
+                    return done(ResultSet::status(format!(
+                        "{} does not exist, statement succeeded.",
+                        target.name().as_str()
+                    )));
+                };
+                if *set {
+                    let policy_name = object_name(policy.as_ref().ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SyntaxError,
+                            "SET MASKING POLICY needs a policy name.",
+                        )
+                    })?)?;
+                    let id = self.catalog.resolve_policy_for(
+                        &p,
+                        ObjectKind::MaskingPolicy,
+                        ctx,
+                        &policy_name,
+                    )?;
+                    let detail = self
+                        .catalog
+                        .object(id)
+                        .and_then(|o| o.detail.policy())
+                        .ok_or_else(|| Error::internal("masking policy without detail"))?;
+                    let args = crate::bind::signature_names(&detail.signature)?;
+                    let types = signature_types(&detail.signature);
+                    if args.len() != 1 || types.len() != 1 {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A tag masking policy must take exactly one argument.",
+                        ));
+                    }
+                    let arg_key = tag_type_family(&types[0]);
+                    let ret_key = tag_type_family(&detail.return_type);
+                    if arg_key.is_none() || arg_key != ret_key {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A tag masking policy must have matching argument and return types.",
+                        ));
+                    }
+                    self.catalog.set_tag_masking_policy(
+                        &p,
+                        ctx,
+                        &target,
+                        &policy_name,
+                        arg_key.unwrap_or_default().to_string(),
+                    )?;
+                    done(ok())
+                } else {
+                    let policy_name = policy.as_ref().map(object_name).transpose()?;
+                    self.catalog.unset_tag_masking_policy(
+                        &p,
+                        ctx,
+                        &target,
+                        policy_name.as_ref(),
+                    )?;
+                    done(ok())
+                }
+            }
+            Command::SetTag {
+                table,
+                column,
+                tags,
+            } => {
+                let table_name = object_name(table)?;
+                let column = column.as_deref().map(ident).transpose()?;
+                let entries = tags
+                    .iter()
+                    .map(|t| Ok((object_name(&t.name)?, t.value.clone())))
+                    .collect::<Result<Vec<_>>>()?;
+                self.catalog
+                    .set_tags(&p, ctx, &table_name, column.as_ref(), &entries)?;
+                done(ok())
+            }
+            Command::UnsetTag {
+                table,
+                column,
+                tags,
+            } => {
+                let table_name = object_name(table)?;
+                let column = column.as_deref().map(ident).transpose()?;
+                let tags = tags.iter().map(object_name).collect::<Result<Vec<_>>>()?;
+                self.catalog
+                    .unset_tags(&p, ctx, &table_name, column.as_ref(), &tags)?;
+                done(ok())
             }
             Command::AlterPolicyComment {
                 policy_type,
@@ -1252,6 +1827,46 @@ impl Control<'_> {
                 name,
                 change,
             } => {
+                if let WarehouseChange::SetResourceMonitor { name: monitor } = change {
+                    let warehouse = ident(name)?;
+                    if *if_exists {
+                        // IF EXISTS はウェアハウスの有無だけに掛ける。参照先の Monitor がなければエラーにする。
+                        match self.catalog.resolve(
+                            &p,
+                            ObjectKind::Warehouse,
+                            ctx,
+                            &ObjectName::simple(warehouse.clone()),
+                        ) {
+                            Err(e) if e.code == ErrorCode::ObjectNotFound => return done(ok()),
+                            Err(e) => return Err(e),
+                            Ok(_) => {}
+                        }
+                    }
+                    let result = self.catalog.assign_resource_monitor(
+                        &p,
+                        &warehouse,
+                        Some(&ident(monitor)?),
+                    );
+                    result?;
+                    return done(ok());
+                }
+                if matches!(change, WarehouseChange::UnsetResourceMonitor) {
+                    let warehouse = ident(name)?;
+                    if *if_exists {
+                        match self.catalog.resolve(
+                            &p,
+                            ObjectKind::Warehouse,
+                            ctx,
+                            &ObjectName::simple(warehouse.clone()),
+                        ) {
+                            Err(e) if e.code == ErrorCode::ObjectNotFound => return done(ok()),
+                            Err(e) => return Err(e),
+                            Ok(_) => {}
+                        }
+                    }
+                    self.catalog.assign_resource_monitor(&p, &warehouse, None)?;
+                    return done(ok());
+                }
                 // 起動・停止（仕様書 §6.3）。カタログの状態を変え、実体の起動・停止はウェアハウスのDOが合わせる。
                 let state_event = match change {
                     WarehouseChange::Suspend => Some((WarehouseEvent::Suspend, false)),
@@ -1326,6 +1941,7 @@ impl Control<'_> {
                                 "Masking policies in ADD COLUMN are not supported yet (use ALTER TABLE ... MODIFY COLUMN ... SET MASKING POLICY).",
                             ));
                         }
+                        check_type_parameters(&column.data_type)?;
                         let name = ident(&column.name)?;
                         if *if_not_exists && self.column_of(&p, ctx, &table_name, &name)?.is_some()
                         {
@@ -1357,6 +1973,7 @@ impl Control<'_> {
                         to: ident(to)?,
                     },
                     ColumnAlteration::SetType { column, data_type } => {
+                        check_type_parameters(data_type)?;
                         let column = ident(column)?;
                         if let Some(current) = self.column_of(&p, ctx, &table_name, &column)? {
                             check_widening(&current.logical_type, data_type)?;
@@ -1451,6 +2068,17 @@ impl Control<'_> {
                             ObjectKind::Table,
                             &object_name(name)?,
                             Param::DataRetentionTimeInDays,
+                            days.map(ParamValue::Int),
+                        )?;
+                        return done(ok());
+                    }
+                    RelationChange::MaxDataExtensionDays(days) => {
+                        self.catalog.set_object_param(
+                            &p,
+                            ctx,
+                            ObjectKind::Table,
+                            &object_name(name)?,
+                            Param::MaxDataExtensionTimeInDays,
                             days.map(ParamValue::Int),
                         )?;
                         return done(ok());
@@ -1569,6 +2197,26 @@ impl Control<'_> {
             Command::ShowLimits => Err(Error::internal(
                 "SHOW LIMITS is answered by the account with its usage",
             )),
+            Command::ShowWaps { table } => {
+                let name = object_name(table)?;
+                let id = self.catalog.resolve(&p, ObjectKind::Table, ctx, &name)?;
+                self.catalog.check_privilege(&p, id, Privilege::Ownership)?;
+                let mut r =
+                    ResultSet::new(&[("name", ColumnType::Text), ("state", ColumnType::Text)]);
+                for candidate in self.catalog.wap_candidates_on(id) {
+                    r.push(vec![
+                        Value::Text(candidate.name.clone()),
+                        Value::Text(candidate.state.name().to_string()),
+                    ]);
+                }
+                done(r)
+            }
+            Command::WapWrite { .. }
+            | Command::WapAudit { .. }
+            | Command::WapPublish { .. }
+            | Command::WapDiscard { .. } => Err(Error::internal(
+                "WAP statements are handled by the account journal",
+            )),
             Command::ShowParameters { like, scope } => {
                 done(self.show_parameters(&p, ctx, like.as_deref(), scope)?)
             }
@@ -1615,9 +2263,11 @@ impl Control<'_> {
             Command::Describe {
                 object_type, name, ..
             } => done(self.describe(&p, ctx, *object_type, name)?),
-            Command::CopyInto { .. } | Command::Truncate { .. } => Err(Error::internal(
-                "TRUNCATE is routed to the warehouse, not the control plane",
-            )),
+            Command::CopyInto { .. } | Command::CopyExport { .. } | Command::Truncate { .. } => {
+                Err(Error::internal(
+                    "TRUNCATE and COPY are routed to the warehouse, not the control plane",
+                ))
+            }
             Command::Begin => Err(unsupported(
                 "Multi-statement transactions are not supported (every statement is auto-committed).",
             )),
@@ -1838,6 +2488,7 @@ impl Control<'_> {
                         })
                         .collect(),
                     display: name.last().to_string(),
+                    qualified: self.catalog.qualified_binding_name(id),
                     masks,
                     like_source: None,
                 }))
@@ -1913,6 +2564,35 @@ impl Control<'_> {
                 pending.display
             ))),
         }
+    }
+
+    /// 元表の確定済みの版を起点にして Stream を公開する。
+    pub fn publish_stream(
+        &mut self,
+        pending: &PendingStream,
+        source_table_uuid: &str,
+        source_snapshot: Option<i64>,
+    ) -> Result<ResultSet> {
+        let outcome = self.catalog.publish_stream(
+            pending.operation,
+            source_table_uuid,
+            source_snapshot,
+            self.now,
+        )?;
+        Ok(match outcome {
+            PublishOutcome::Published { .. } => {
+                ResultSet::status(format!("Stream {} successfully created.", pending.display))
+            }
+            PublishOutcome::Existing(_) => ResultSet::status(format!(
+                "{} already exists, statement succeeded.",
+                pending.display
+            )),
+        })
+    }
+
+    /// 公開しない Stream を捨てる。
+    pub fn abandon_stream(&mut self, pending: &PendingStream) -> Result<Vec<ObjectId>> {
+        self.catalog.abandon(pending.operation)
     }
 
     /// Icebergに列の変更をコミットした後で公開する。`schema_id` はコミット後のschema ID、`added_field` は
@@ -2116,7 +2796,21 @@ impl Control<'_> {
             let id = match self.catalog.resolve(p, ObjectKind::Table, ctx, &name) {
                 Ok(id) => id,
                 Err(e) if e.code == ErrorCode::ObjectNotFound => {
-                    self.catalog.resolve(p, ObjectKind::View, ctx, &name)?
+                    match self.catalog.resolve(p, ObjectKind::View, ctx, &name) {
+                        Ok(id) => id,
+                        Err(e) if e.code == ErrorCode::ObjectNotFound => {
+                            match self.catalog.resolve(p, ObjectKind::Stream, ctx, &name) {
+                                Ok(_) => {
+                                    return Err(Error::new(
+                                        ErrorCode::FeatureNotSupported,
+                                        "Definitions cannot reference streams.",
+                                    ));
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) => return Err(e),
             };
@@ -2758,6 +3452,8 @@ impl Control<'_> {
                     // 同時に動いた時間（ミリ秒）。費用を利用者に示す（仕様書 §6.2。独自の列）。
                     ("resize_overlap_since", ColumnType::Timestamp),
                     ("last_resize_overlap_ms", ColumnType::Int),
+                    // 割り当てた Resource Monitor（仕様書 §6.1）。未割り当ては NULL。
+                    ("resource_monitor", ColumnType::Text),
                 ]);
                 for o in self.visible(p, ObjectKind::Warehouse, None)? {
                     let Detail::Warehouse(w) = &o.detail else {
@@ -2766,6 +3462,11 @@ impl Control<'_> {
                     if !keep(&o) {
                         continue;
                     }
+                    let monitor = w
+                        .resource_monitor
+                        .and_then(|id| self.catalog.object(id))
+                        .map(|m| Value::Text(m.name.as_str().into()))
+                        .unwrap_or(Value::Null);
                     r.push(vec![
                         Value::Text(o.name.as_str().into()),
                         Value::Text(warehouse_state(w).into()),
@@ -2782,7 +3483,154 @@ impl Control<'_> {
                         w.overlap_since.map_or(Value::Null, ts),
                         w.last_overlap_micros
                             .map_or(Value::Null, |us| Value::Int(us / 1000)),
+                        monitor,
                     ]);
+                }
+                Ok(r)
+            }
+            ShowKind::ResourceMonitors => {
+                let rs = self.catalog.role_set(p)?;
+                let mut monitors: Vec<&Object> = self
+                    .catalog
+                    .objects()
+                    .filter(|o| o.is_active() && o.kind == ObjectKind::ResourceMonitor)
+                    .filter(|o| self.catalog.can_see_resource_monitor(rs.all(), o.id) && keep(o))
+                    .collect();
+                monitors.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut r = ResultSet::new(&[
+                    ("name", ColumnType::Text),
+                    ("credit_quota", ColumnType::Int),
+                    ("used_credits", ColumnType::Int),
+                    ("remaining_credits", ColumnType::Int),
+                    ("used_micros", ColumnType::Int),
+                    ("comment", ColumnType::Text),
+                    ("owner", ColumnType::Text),
+                    ("created_on", ColumnType::Timestamp),
+                    ("triggers", ColumnType::Text),
+                    ("fired_triggers", ColumnType::Text),
+                    ("notify_fired", ColumnType::Bool),
+                    ("notified", ColumnType::Bool),
+                    ("suspend_fired", ColumnType::Bool),
+                    ("suspend_immediate_fired", ColumnType::Bool),
+                    ("notification_count", ColumnType::Int),
+                    ("last_notified_on", ColumnType::Timestamp),
+                    ("notifications", ColumnType::Text),
+                ]);
+                for o in monitors {
+                    let Detail::ResourceMonitor(detail) = &o.detail else {
+                        continue;
+                    };
+                    let triggers = detail
+                        .triggers
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "{}@{}",
+                                match t.action {
+                                    CoreMonitorAction::Notify => "NOTIFY",
+                                    CoreMonitorAction::Suspend => "SUSPEND",
+                                    CoreMonitorAction::SuspendImmediate => "SUSPEND_IMMEDIATE",
+                                },
+                                t.percent
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let quota = i64::try_from(detail.credit_quota).unwrap_or(i64::MAX);
+                    r.push(vec![
+                        Value::Text(o.name.as_str().into()),
+                        Value::Int(quota),
+                        Value::Int(0),
+                        Value::Int(quota),
+                        Value::Int(0),
+                        o.comment.clone().into(),
+                        self.owner_name(o),
+                        ts(o.created_at),
+                        Value::Text(triggers),
+                        Value::Text(String::new()),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Int(0),
+                        Value::Null,
+                        Value::Text(String::new()),
+                    ]);
+                }
+                Ok(r)
+            }
+            ShowKind::Integrations => {
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("name", ColumnType::Text),
+                    ("type", ColumnType::Text),
+                    ("storage_provider", ColumnType::Text),
+                    ("enabled", ColumnType::Bool),
+                    ("comment", ColumnType::Text),
+                    ("owner", ColumnType::Text),
+                ]);
+                add_history(&mut r);
+                for o in self.visible(p, ObjectKind::StorageIntegration, None)? {
+                    if !keep(&o) {
+                        continue;
+                    }
+                    let Detail::StorageIntegration(detail) = &o.detail else {
+                        continue;
+                    };
+                    push(
+                        &mut r,
+                        &o,
+                        vec![
+                            ts(o.created_at),
+                            Value::Text(o.name.as_str().into()),
+                            Value::Text("EXTERNAL_STAGE".into()),
+                            Value::Text(detail.provider.clone()),
+                            Value::Bool(detail.enabled),
+                            o.comment.clone().into(),
+                            self.owner_name(&o),
+                        ],
+                    );
+                }
+                Ok(r)
+            }
+            ShowKind::Pipes => {
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("name", ColumnType::Text),
+                    ("database_name", ColumnType::Text),
+                    ("schema_name", ColumnType::Text),
+                    ("definition", ColumnType::Text),
+                    ("owner", ColumnType::Text),
+                    ("comment", ColumnType::Text),
+                    ("pipe_execution_paused", ColumnType::Bool),
+                ]);
+                add_history(&mut r);
+                for s in self.schemas_in(p, scope)? {
+                    let db = self.catalog.object(s).and_then(|o| o.parent);
+                    let db_name = Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default());
+                    let schema_name = Value::Text(self.name_of(s));
+                    for o in self.visible(p, ObjectKind::Pipe, Some(s))? {
+                        if !keep(&o) {
+                            continue;
+                        }
+                        let Detail::Pipe(detail) = &o.detail else {
+                            continue;
+                        };
+                        push(
+                            &mut r,
+                            &o,
+                            vec![
+                                ts(o.created_at),
+                                Value::Text(o.name.as_str().into()),
+                                db_name.clone(),
+                                schema_name.clone(),
+                                Value::Text(detail.body.clone()),
+                                self.owner_name(&o),
+                                o.comment.clone().into(),
+                                Value::Bool(detail.paused),
+                            ],
+                        );
+                    }
                 }
                 Ok(r)
             }
@@ -2885,7 +3733,8 @@ impl Control<'_> {
             | ShowKind::FileFormats
             | ShowKind::Views
             | ShowKind::MaskingPolicies
-            | ShowKind::RowAccessPolicies => {
+            | ShowKind::RowAccessPolicies
+            | ShowKind::Tags => {
                 let (okind, label) = match kind {
                     ShowKind::Sequences => (ObjectKind::Sequence, "SEQUENCE"),
                     ShowKind::Functions => (ObjectKind::Function, "FUNCTION"),
@@ -2894,6 +3743,10 @@ impl Control<'_> {
                     ShowKind::Tables => (ObjectKind::Table, "TABLE"),
                     ShowKind::Views => (ObjectKind::View, "VIEW"),
                     ShowKind::MaskingPolicies => (ObjectKind::MaskingPolicy, "MASKING_POLICY"),
+                    ShowKind::RowAccessPolicies => {
+                        (ObjectKind::RowAccessPolicy, "ROW_ACCESS_POLICY")
+                    }
+                    ShowKind::Tags => (ObjectKind::Tag, "TAG"),
                     _ => (ObjectKind::RowAccessPolicy, "ROW_ACCESS_POLICY"),
                 };
                 // 列の順はSnowflakeにそろえる（種類ごとに違う。sql-grammar.md の「結果の列」）。
@@ -3183,6 +4036,54 @@ impl Control<'_> {
                 }
                 Ok(rows)
             }
+            Detail::StorageIntegration(detail) => {
+                let mut rows = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("property_value", ColumnType::Text),
+                ]);
+                let locs = detail
+                    .allowed_locations
+                    .iter()
+                    .map(|s| format!("'{}'", s.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for (k, v) in [
+                    ("TYPE".into(), "EXTERNAL_STAGE".into()),
+                    ("STORAGE_PROVIDER".into(), detail.provider.clone()),
+                    (
+                        "ENABLED".into(),
+                        if detail.enabled { "true" } else { "false" }.into(),
+                    ),
+                    ("STORAGE_ALLOWED_LOCATIONS".into(), format!("({locs})")),
+                    ("COMMENT".into(), o.comment.clone().unwrap_or_default()),
+                ] {
+                    rows.push(vec![Value::Text(k), Value::Text(v)]);
+                }
+                Ok(rows)
+            }
+            Detail::Pipe(detail) => {
+                let mut rows = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("property_value", ColumnType::Text),
+                ]);
+                let name_of = |id: ObjectId| self.catalog.qualified_name(id);
+                for (k, v) in [
+                    ("TYPE".into(), "PIPE".into()),
+                    ("OWNER".into(), self.name_of(o.owner)),
+                    ("WAREHOUSE".into(), name_of(detail.warehouse)),
+                    ("TABLE".into(), name_of(detail.table)),
+                    ("STAGE".into(), name_of(detail.stage)),
+                    (
+                        "PIPE_EXECUTION_PAUSED".into(),
+                        if detail.paused { "true" } else { "false" }.into(),
+                    ),
+                    ("DEFINITION".into(), detail.body.clone()),
+                    ("COMMENT".into(), o.comment.clone().unwrap_or_default()),
+                ] {
+                    rows.push(vec![Value::Text(k), Value::Text(v)]);
+                }
+                Ok(rows)
+            }
             Detail::Table { columns, .. } | Detail::View { columns, .. } => {
                 let mut r = ResultSet::new(&[
                     ("name", ColumnType::Text),
@@ -3279,6 +4180,28 @@ impl Control<'_> {
                     Value::Text(format!("({})", d.signature)),
                     Value::Text(d.return_type.clone()),
                     body,
+                ]);
+                Ok(r)
+            }
+            Detail::Tag(d) => {
+                let mut r = ResultSet::new(&[
+                    ("name", ColumnType::Text),
+                    ("owner", ColumnType::Text),
+                    ("comment", ColumnType::Text),
+                    ("masking_policies", ColumnType::Text),
+                ]);
+                let policies = d
+                    .masking_policies
+                    .iter()
+                    .filter(|(_, id)| self.catalog.is_visible(roles.all(), **id))
+                    .map(|(ty, id)| format!("{ty}={}", self.catalog.qualified_name(*id)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                r.push(vec![
+                    Value::Text(o.name.as_str().into()),
+                    self.owner_name(&o),
+                    o.comment.clone().into(),
+                    Value::Text(policies),
                 ]);
                 Ok(r)
             }
@@ -3447,6 +4370,22 @@ fn signature_types(signature: &str) -> Vec<String> {
         .collect()
 }
 
+/// VARIANT / OBJECT / ARRAY are parameterless logical types.
+fn check_type_parameters(ty: &str) -> Result<()> {
+    let upper = ty.trim().to_ascii_uppercase();
+    let (base, args) = match upper.find('(') {
+        Some(i) => (upper[..i].trim(), Some(&upper[i + 1..])),
+        None => (upper.as_str(), None),
+    };
+    if matches!(base, "VARIANT" | "OBJECT" | "ARRAY") && args.is_some() {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            format!("invalid type: {ty}"),
+        ));
+    }
+    Ok(())
+}
+
 /// 型の系統（比べられない型は `None`）。
 fn type_family(ty: &str) -> Option<&'static str> {
     let base = ty
@@ -3467,6 +4406,9 @@ fn type_family(ty: &str) -> Option<&'static str> {
             "TIMESTAMP"
         }
         "BINARY" | "VARBINARY" => "BINARY",
+        "VARIANT" => "VARIANT",
+        "OBJECT" => "OBJECT",
+        "ARRAY" => "ARRAY",
         _ => return None,
     })
 }
@@ -3600,6 +4542,9 @@ fn warehouse_changes(change: &WarehouseChange) -> Result<Vec<CoreWarehouseChange
         WarehouseChange::Suspend
         | WarehouseChange::Resume { .. }
         | WarehouseChange::AbortAllQueries => Err(Error::internal("not an attribute change")),
+        WarehouseChange::SetResourceMonitor { .. } | WarehouseChange::UnsetResourceMonitor => Err(
+            Error::internal("resource monitor assignment is handled separately"),
+        ),
     }
 }
 
@@ -3686,7 +4631,7 @@ pub(crate) fn type_class(logical: &str) -> TypeClass {
 /// `SET DATA TYPE` は拡大だけ（仕様書 §9.6: 精度を上げる数値、長さを延ばす文字列。尺度は変えない）。
 /// `SHOW ... STARTS WITH '...' LIMIT n FROM '...'` を名前（`name` の列）に当てる。行の順は変えない
 /// （Snowflakeと同じく、`FROM` は名前が辞書順でその文字列より後ろの行だけを返す）。
-fn paginate(mut r: ResultSet, page: &ShowPage) -> Result<ResultSet> {
+pub fn paginate(mut r: ResultSet, page: &ShowPage) -> Result<ResultSet> {
     if page.starts_with.is_none() && page.limit.is_none() && page.from.is_none() {
         return Ok(r);
     }

@@ -1,5 +1,7 @@
 use super::*;
-use shirokuma_core::operation::{ChildSpec, ChildTarget, CommittedVersion, OperationState};
+use shirokuma_core::operation::{
+    ChildSpec, ChildState, ChildTarget, CommittedVersion, OperationState,
+};
 use shirokuma_sql::operations::parse_operation_id;
 
 /// Internal input to the account log. Keep Iceberg JSON opaque across JS (i64 snapshot IDs).
@@ -107,11 +109,13 @@ impl Account {
     }
 
     pub(super) fn check_physical_write(&self, physical: &str) -> Result<()> {
-        if self.column_plans.keys().any(|id| {
-            self.pending_columns
-                .get(&id.0)
-                .is_some_and(|p| p.physical == physical)
-        }) || self.data_intents.values().any(|i| i.table == physical)
+        if self.wap_blocks_physical(physical)
+            || self.column_plans.keys().any(|id| {
+                self.pending_columns
+                    .get(&id.0)
+                    .is_some_and(|p| p.physical == physical)
+            })
+            || self.data_intents.values().any(|i| i.table == physical)
         {
             return Err(Error::new(
                 ErrorCode::OperationOutcomeUnknown,
@@ -119,6 +123,17 @@ impl Account {
             ));
         }
         Ok(())
+    }
+
+    /// Result-cache hits must not cross a write whose commit is not yet proven in the account.
+    pub(super) fn table_has_pending_write(&self, physical: &str) -> bool {
+        self.wap_blocks_physical(physical)
+            || self.data_intents.values().any(|i| i.table == physical)
+            || self
+                .pending_columns
+                .values()
+                .any(|p| p.physical == physical)
+            || self.ctas.values().any(|c| c.protects(physical))
     }
 
     pub(super) fn refresh_quarantine(&mut self) {
@@ -175,23 +190,94 @@ impl Account {
         let actor = self.admin_actor(session)?;
         let id = parse_operation_id(text)
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?;
-        if self
-            .inserts
-            .get(&id)
-            .and_then(AdmittedInsert::batch)
-            .is_some()
-            && !self.data_intents.contains_key(&id)
-            && let Some(op) = self.ledger.operation(id)
-            && !op.state.is_decided()
+        if let Some(applied) = self.reconcile_wap_operation(session, id, now, actor)? {
+            return Ok(applied);
+        }
+        // A prepared CREATE STREAM has not sent anything until it publishes in this same
+        // authoritative account. Once it is decided, a late publication is rejected.
+        if let Some(pending) = self.pending_streams.get(&id.0).cloned()
+            && let Some(op) = self.ledger.operation(id).cloned()
+            && op.state == OperationState::Running
         {
+            if pending.operation != id {
+                return Err(internal("stream reservation does not match the operation"));
+            }
             let time = Timestamp(now.saturating_mul(1000));
-            self.ledger.fail_before_send(
-                id,
-                op.epoch,
-                Some("COPY abandoned before send.".into()),
-                time,
-            )?;
-            self.ledger.release_lease(id, time)?;
+            let failure = error_json(&Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The stream creation was abandoned before send.",
+            ));
+            let mut ledger = self.ledger.clone();
+            let mut catalog = self.catalog()?.clone();
+            ledger.fail_before_send(id, op.epoch, Some(failure.to_string()), time)?;
+            catalog.abandon(pending.operation)?;
+            self.ledger = ledger;
+            self.catalog = Some(catalog);
+            self.pending_streams.remove(&id.0);
+            let mut r = self.operation_rows(session, id)?;
+            r.changed = true;
+            return Ok(r);
+        }
+        if let Some(saved) = self.inserts.get(&id)
+            && !self.data_intents.contains_key(&id)
+            && let Some(op) = self.ledger.operation(id).cloned()
+            && op.state == OperationState::Running
+            && (saved.batch().is_some()
+                || !saved.streams.is_empty()
+                || self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.task_run(id).is_some()))
+            && op
+                .children
+                .iter()
+                .all(|c| matches!(c.state, ChildState::Unsent | ChildState::Cancelled))
+        {
+            let copying = saved.batch().is_some();
+            let streams = saved.streams.clone();
+            let time = Timestamp(now.saturating_mul(1000));
+            let reason = if copying {
+                "COPY abandoned before send.".to_string()
+            } else {
+                json!({
+                    "status": 409,
+                    "body": {
+                        "code": "COMMIT_CONFLICT",
+                        "sqlstate": "40001",
+                        "message": "The stream consumption was abandoned before send.",
+                    }
+                })
+                .to_string()
+            };
+            let mut ledger = self.ledger.clone();
+            ledger.fail_before_send(id, op.epoch, Some(reason), time)?;
+            ledger.release_lease(id, time)?;
+            let is_task = self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.task_run(id).is_some());
+            let is_pipe = self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.pipe_run(id).is_some());
+            let mut catalog_update = None;
+            if !streams.is_empty() || is_task || is_pipe {
+                let mut catalog = self.catalog()?.clone();
+                for spec in &streams {
+                    catalog.release_stream_reservation(spec.id, id)?;
+                }
+                if is_task {
+                    catalog.task_fail(id, "COMMIT_CONFLICT")?;
+                }
+                if is_pipe {
+                    catalog.pipe_fail(id, "COMMIT_CONFLICT")?;
+                }
+                catalog_update = Some(catalog);
+            }
+            self.ledger = ledger;
+            if let Some(catalog) = catalog_update {
+                self.catalog = Some(catalog);
+            }
             let mut r = self.operation_rows(session, id)?;
             r.changed = true;
             return Ok(r);
@@ -293,16 +379,42 @@ impl Account {
         ms: i64,
     ) -> Result<OperationState> {
         let now = Timestamp(ms.saturating_mul(1000));
+        let task_time = self.time(ms);
         let intent = self
             .data_intents
             .get(&id)
             .ok_or_else(|| internal("missing pending data intent"))?;
+        let streams = self
+            .inserts
+            .get(&id)
+            .map(|a| a.streams.clone())
+            .unwrap_or_default();
+        let parse_i64 = |v: &Json| -> Option<i64> {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        };
+        let (observed_parent, observed_time) = serde_json::from_str::<Json>(&intent.body)
+            .ok()
+            .and_then(|body| {
+                let snapshot = &body["updates"][0]["snapshot"];
+                snapshot.is_object().then(|| {
+                    (
+                        parse_i64(&snapshot["parent-snapshot-id"]),
+                        parse_i64(&snapshot["timestamp-ms"]),
+                    )
+                })
+            })
+            .unwrap_or((None, None));
+        type ObservedSource = (String, Option<i64>, Option<i64>, Option<i64>);
+        let mut committed_source: Option<ObservedSource> = None;
         let mut ledger = self.ledger.clone();
         let mut record = None;
         let mut history = None;
+        let mut failure_code = "COMMIT_CONFLICT";
         match serde_json::from_str(proof).map_err(|_| internal("invalid recovery proof"))? {
             CatalogProof::Invalidated { main } if main > 0 => {
                 ledger.record_proven_failure(id, 0, now)?;
+                failure_code = "COMMIT_CONFLICT";
             }
             CatalogProof::Committed { version } if version.table_uuid == intent.table_uuid => {
                 if let Some(admission) = self.inserts.get(&id) {
@@ -316,6 +428,11 @@ impl Account {
                             "catalog proof disagrees with the saved INSERT snapshot",
                         ));
                     }
+                    super::insert::validate_stream_summary(
+                        &snapshot["summary"],
+                        intent.operation,
+                        &streams,
+                    )?;
                     if admission.batch().is_some() {
                         let result = ledger
                             .operation(id)
@@ -331,6 +448,12 @@ impl Account {
                     }
                     record = self.snapshot_record(admission.query_id, intent, snapshot)?;
                 }
+                committed_source = Some((
+                    version.table_uuid.clone(),
+                    Some(version.snapshot_id),
+                    observed_parent,
+                    observed_time,
+                ));
                 ledger.record_committed(
                     id,
                     0,
@@ -350,21 +473,73 @@ impl Account {
             }
         }
         let state = ledger.settle(id, now)?;
+        let is_task = self
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.task_run(id).is_some());
+        let is_pipe = self
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.pipe_run(id).is_some());
+        let mut catalog_update = None;
         if state != OperationState::Unknown {
             ledger.release_lease(id, now)?;
             if state == OperationState::Committed {
-                if let Some((table, rows)) = history {
-                    self.catalog
-                        .as_mut()
-                        .ok_or_else(|| internal("Missing catalog"))?
-                        .record_loads(table, rows, ms);
+                if !streams.is_empty()
+                    || history.is_some()
+                    || is_task
+                    || is_pipe
+                    || committed_source.is_some()
+                {
+                    let mut catalog = self.catalog()?.clone();
+                    for spec in &streams {
+                        catalog.advance_stream(spec.id, id, spec.end)?;
+                    }
+                    if let Some((table, rows)) = history {
+                        catalog.record_loads(table, rows, ms);
+                    }
+                    if let Some((uuid, snapshot, parent, time)) = &committed_source {
+                        catalog.observe_table_commit(
+                            copy::target_id(&intent.table).ok(),
+                            uuid,
+                            *snapshot,
+                            *parent,
+                            *time,
+                        )?;
+                    }
+                    if is_task {
+                        catalog.task_succeed(id, task_time)?;
+                    }
+                    if is_pipe {
+                        catalog.pipe_succeed(id, task_time)?;
+                    }
+                    catalog_update = Some(catalog);
                 }
                 self.usage.add_storage(intent.bytes);
                 if let Some((query, snapshot)) = record {
                     self.statement_snapshots.insert(query, snapshot);
                 }
+            } else if matches!(
+                state,
+                OperationState::Failed | OperationState::EndedUnpublished
+            ) && (!streams.is_empty() || is_task || is_pipe)
+            {
+                let mut catalog = self.catalog()?.clone();
+                for spec in &streams {
+                    catalog.release_stream_reservation(spec.id, id)?;
+                }
+                if is_task {
+                    catalog.task_fail(id, failure_code)?;
+                }
+                if is_pipe {
+                    catalog.pipe_fail(id, failure_code)?;
+                }
+                catalog_update = Some(catalog);
             }
             self.data_intents.remove(&id);
+        }
+        if let Some(catalog) = catalog_update {
+            self.catalog = Some(catalog);
         }
         self.ledger = ledger;
         self.refresh_quarantine();

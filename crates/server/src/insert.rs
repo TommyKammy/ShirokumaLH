@@ -30,12 +30,76 @@ pub(super) enum Insert {
     CheckCtasMappings {
         plan: String,
     },
+    PrepareWapWrite {
+        #[serde(flatten)]
+        execution: Execution,
+        operation: String,
+        request: String,
+        pin: Pin,
+        branch: String,
+    },
+    PrepareWapPublish {
+        #[serde(flatten)]
+        execution: Execution,
+        operation: String,
+        namespace: String,
+        table: String,
+        pin: Pin,
+        branch: String,
+        table_uuid: String,
+        schema_id: i32,
+        candidate_snapshot: String,
+        base_snapshot: Option<String>,
+    },
+    PrepareWapDiscard {
+        #[serde(flatten)]
+        execution: Execution,
+        operation: String,
+        namespace: String,
+        table: String,
+        table_uuid: String,
+        branch: String,
+        candidate_snapshot: String,
+    },
+    AuditWap {
+        #[serde(flatten)]
+        execution: Execution,
+        operation: String,
+        namespace: String,
+        table: String,
+        table_uuid: String,
+        branch: String,
+        snapshot_id: String,
+    },
+    SendWap {
+        operation: String,
+        kind: String,
+        namespace: String,
+        table: String,
+        table_uuid: String,
+        branch: String,
+        body: String,
+    },
+    ReconcileWap {
+        #[serde(flatten)]
+        execution: Execution,
+        kind: String,
+        operation: String,
+        namespace: String,
+        table: String,
+        table_uuid: String,
+        branch: String,
+        base_snapshot: Option<String>,
+        candidate_snapshot: Option<String>,
+    },
     PrepareCtas {
         #[serde(flatten)]
         execution: Execution,
         operation: String,
         plan: String,
         pin: Pin,
+        #[serde(default)]
+        target: Option<String>,
     },
     PlanCtas {
         #[serde(flatten)]
@@ -84,7 +148,12 @@ impl Execution {
         let cancel = self
             .query_id
             .as_ref()
-            .map(|id| state.running.register(id).ok_or_else(cancelled))
+            .map(|id| {
+                state
+                    .running
+                    .register(id)
+                    .map_err(|reason| ApiError(cancelled(reason)))
+            })
             .transpose()?;
         let _finish = Finish(&state.running, self.query_id);
         prepare_task(work, self.queue_timeout_ms, self.timeout_ms, cancel).await
@@ -93,6 +162,25 @@ impl Execution {
 
 fn invalid() -> ApiError {
     ApiError(EngineError::syntax("Invalid durable INSERT request."))
+}
+
+/// 書き込みのアクセスプロファイルから、実際に書いた列名を取り出す。
+fn wap_access_columns(access: Option<&str>) -> Vec<String> {
+    let Some(access) = access else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(access) else {
+        return Vec::new();
+    };
+    value["modified"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|object| object["columns"].as_array())
+        .flatten()
+        .filter_map(|column| column["columnName"].as_str())
+        .map(str::to_string)
+        .collect()
 }
 
 pub(super) async fn run(
@@ -108,6 +196,342 @@ pub(super) async fn run(
 async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResult<Response> {
     let engine = Arc::clone(&state.engine);
     let reply = match input {
+        Insert::PrepareWapWrite {
+            execution,
+            operation,
+            request,
+            pin,
+            branch,
+        } => {
+            let evidence = Evidence {
+                operation: parse_operation(&operation)?,
+                child: 0,
+            };
+            let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
+            *hidden = req.security.protected_function;
+            let mut scope = StatementScope {
+                bindings: req.bindings,
+                streams: req.streams,
+                stages: req.stages,
+                views: req.views,
+                security: req.security,
+            };
+            scope.security.ranges = pin.ranges;
+            let base_snapshot = pin
+                .snapshot_id
+                .as_deref()
+                .map(|s| s.parse::<i64>().map_err(|_| invalid()))
+                .transpose()?;
+            if pin.table_uuid.is_empty()
+                || pin.schema_id < 0
+                || pin.prefixes.is_empty()
+                || pin.prefixes.iter().any(String::is_empty)
+                || pin.input.is_some()
+                || pin.namespace.is_empty()
+                || pin.table.is_empty()
+            {
+                return Err(invalid());
+            }
+            let target = shirokuma_engine::wap::WapWriteTarget {
+                table_uuid: pin.table_uuid.clone(),
+                base_snapshot,
+                schema_id: pin.schema_id,
+                prefixes: pin.prefixes.clone(),
+                branch: branch.clone(),
+            };
+            let engine = Arc::clone(&engine);
+            let (body, snapshot_id, rows, access) = execution
+                .run(&state, async move {
+                    engine
+                        .prepare_wap_write_target(&req.sql, &scope, evidence, &target)
+                        .await
+                })
+                .await?;
+            json!({
+                "body": body.to_json(),
+                "snapshot_id": snapshot_id.to_string(),
+                "rows": rows.to_string(),
+                "columns": wap_access_columns(access.as_deref()),
+            })
+        }
+        Insert::PrepareWapPublish {
+            execution,
+            operation,
+            namespace,
+            table,
+            pin,
+            branch,
+            table_uuid,
+            schema_id,
+            candidate_snapshot,
+            base_snapshot,
+        } => {
+            let evidence = Evidence {
+                operation: parse_operation(&operation)?,
+                child: 0,
+            };
+            let candidate: i64 = candidate_snapshot.parse().map_err(|_| invalid())?;
+            let base = base_snapshot
+                .as_deref()
+                .map(|s| s.parse::<i64>().map_err(|_| invalid()))
+                .transpose()?;
+            if table_uuid.is_empty()
+                || pin.table_uuid != table_uuid
+                || pin.namespace != namespace
+                || pin.table != table
+                || pin.schema_id != schema_id
+                || pin.snapshot_id.as_deref() != base_snapshot.as_deref()
+                || pin.prefixes.is_empty()
+                || pin.prefixes.iter().any(String::is_empty)
+            {
+                return Err(invalid());
+            }
+            let req = shirokuma_engine::wap::WapPublishRequest {
+                table_uuid: table_uuid.clone(),
+                schema_id,
+                branch: branch.clone(),
+                candidate_snapshot: candidate,
+                base_snapshot: base,
+                evidence,
+            };
+            let engine = Arc::clone(&engine);
+            let prepared = execution
+                .run(&state, async move {
+                    engine.prepare_wap_publish(&namespace, &table, &req).await
+                })
+                .await?;
+            json!({
+                "body": prepared.body.to_json(),
+                "snapshot_id": prepared.snapshot_id.to_string(),
+                "timestamp_ms": prepared.timestamp_ms,
+            })
+        }
+        Insert::PrepareWapDiscard {
+            execution,
+            operation,
+            namespace,
+            table,
+            table_uuid,
+            branch,
+            candidate_snapshot,
+        } => {
+            let _ = parse_operation(&operation)?;
+            let candidate: i64 = candidate_snapshot.parse().map_err(|_| invalid())?;
+            let body = execution
+                .run(&state, async move {
+                    engine
+                        .prepare_wap_discard(&namespace, &table, &table_uuid, &branch, candidate)
+                        .await
+                })
+                .await?;
+            json!({"body": body.to_json()})
+        }
+        Insert::AuditWap {
+            execution,
+            operation,
+            namespace,
+            table,
+            table_uuid,
+            branch,
+            snapshot_id,
+        } => {
+            let _ = parse_operation(&operation)?;
+            let snapshot: i64 = snapshot_id.parse().map_err(|_| invalid())?;
+            let rows = execution
+                .run(&state, async move {
+                    engine
+                        .wap_audit_count(&namespace, &table, &table_uuid, &branch, snapshot)
+                        .await
+                })
+                .await?;
+            json!({"rows": rows.to_string()})
+        }
+        Insert::SendWap {
+            operation,
+            kind,
+            namespace,
+            table,
+            table_uuid,
+            branch,
+            body,
+        } => {
+            let evidence = Evidence {
+                operation: parse_operation(&operation)?,
+                child: 0,
+            };
+            let body = CommitBody::from_json(&body)?;
+            let handle = engine.load(&namespace, &table).await?;
+            let metadata = handle.metadata();
+            let reqs = body.requirements.as_array().ok_or_else(invalid)?;
+            let updates = body.updates.as_array().ok_or_else(invalid)?;
+            if metadata.uuid().to_string() != table_uuid
+                || !reqs
+                    .iter()
+                    .any(|r| r["type"] == "assert-table-uuid" && r["uuid"] == table_uuid)
+            {
+                return Err(invalid());
+            }
+            let key = evidence.key();
+            let valid =
+                match kind.as_str() {
+                    "write" => {
+                        let snapshot = updates
+                            .iter()
+                            .find(|u| u["action"] == "add-snapshot")
+                            .map(|u| &u["snapshot"])
+                            .ok_or_else(invalid)?;
+                        let set = updates
+                            .iter()
+                            .find(|u| u["action"] == "set-snapshot-ref")
+                            .ok_or_else(invalid)?;
+                        let snapshot_id = snapshot["snapshot-id"].as_i64().ok_or_else(invalid)?;
+                        snapshot["summary"][&key] == "wap"
+                            && snapshot["summary"]["operation"] == "append"
+                            && set["ref-name"] == branch
+                            && set["type"] == "branch"
+                            && set["snapshot-id"] == snapshot_id
+                            && reqs.iter().any(|r| {
+                                r["type"] == "assert-ref-snapshot-id"
+                                    && r["ref"] == "main"
+                                    && r.get("snapshot-id").is_some()
+                            })
+                            && reqs.iter().any(|r| {
+                                r["type"] == "assert-ref-snapshot-id"
+                                    && r["ref"] == branch
+                                    && r["snapshot-id"].is_null()
+                            })
+                            && !updates.iter().any(|u| {
+                                u["action"] == "set-snapshot-ref" && u["ref-name"] == "main"
+                            })
+                    }
+                    "publish" => {
+                        let snapshot = updates
+                            .iter()
+                            .find(|u| u["action"] == "add-snapshot")
+                            .map(|u| &u["snapshot"])
+                            .ok_or_else(invalid)?;
+                        let snapshot_id = snapshot["snapshot-id"].as_i64().ok_or_else(invalid)?;
+                        let set_main = updates.iter().any(|u| {
+                            u["action"] == "set-snapshot-ref"
+                                && u["ref-name"] == "main"
+                                && u["snapshot-id"] == snapshot_id
+                        });
+                        let remove_branch = updates.iter().any(|u| {
+                            u["action"] == "remove-snapshot-ref" && u["ref-name"] == branch
+                        });
+                        let remove_candidate = updates.iter().any(|u| {
+                            u["action"] == "remove-snapshots"
+                                && u["snapshot-ids"].as_array().is_some_and(|a| !a.is_empty())
+                        });
+                        snapshot["summary"][&key] == "wap-publish"
+                            && snapshot["summary"]["operation"] == "append"
+                            && set_main
+                            && remove_branch
+                            && remove_candidate
+                            && reqs.iter().any(|r| {
+                                r["type"] == "assert-ref-snapshot-id" && r["ref"] == "main"
+                            })
+                            && reqs.iter().any(|r| {
+                                r["type"] == "assert-ref-snapshot-id"
+                                    && r["ref"] == branch
+                                    && r["snapshot-id"].is_i64()
+                            })
+                    }
+                    "discard" => {
+                        updates.iter().any(|u| {
+                            u["action"] == "remove-snapshot-ref" && u["ref-name"] == branch
+                        }) && updates.iter().any(|u| {
+                            u["action"] == "remove-snapshots"
+                                && u["snapshot-ids"].as_array().is_some_and(|a| !a.is_empty())
+                        }) && !updates
+                            .iter()
+                            .any(|u| u["action"] == "set-snapshot-ref" && u["ref-name"] == "main")
+                            && !updates.iter().any(|u| u["action"] == "add-snapshot")
+                    }
+                    _ => false,
+                };
+            if !valid {
+                return Err(invalid());
+            }
+            let outcome = engine.send_wap(&namespace, &table, &body).await?;
+            match outcome {
+                shirokuma_engine::CommitOutcome::Committed => json!({"kind": "committed"}),
+                shirokuma_engine::CommitOutcome::Rejected => json!({"kind": "rejected"}),
+                shirokuma_engine::CommitOutcome::Unknown => json!({"kind": "unknown"}),
+            }
+        }
+        Insert::ReconcileWap {
+            execution,
+            kind,
+            operation,
+            namespace,
+            table,
+            table_uuid,
+            branch,
+            base_snapshot,
+            candidate_snapshot,
+        } => {
+            let evidence = Evidence {
+                operation: parse_operation(&operation)?,
+                child: 0,
+            };
+            let base = base_snapshot
+                .as_deref()
+                .map(|s| s.parse::<i64>().map_err(|_| invalid()))
+                .transpose()?;
+            let candidate = candidate_snapshot
+                .as_deref()
+                .map(|s| s.parse::<i64>().map_err(|_| invalid()))
+                .transpose()?;
+            let proof = execution
+                .run(&state, async move {
+                    let bad =
+                        || shirokuma_engine::EngineError::syntax("Invalid durable INSERT request.");
+                    match kind.as_str() {
+                        "write" => {
+                            engine
+                                .reconcile_wap_write(
+                                    &namespace,
+                                    &table,
+                                    &table_uuid,
+                                    &branch,
+                                    base,
+                                    evidence,
+                                )
+                                .await
+                        }
+                        "publish" => {
+                            let candidate = candidate.ok_or_else(bad)?;
+                            engine
+                                .reconcile_wap_publish(
+                                    &namespace,
+                                    &table,
+                                    &table_uuid,
+                                    &branch,
+                                    candidate,
+                                    base,
+                                    evidence,
+                                )
+                                .await
+                        }
+                        "discard" => {
+                            let candidate = candidate.ok_or_else(bad)?;
+                            engine
+                                .reconcile_wap_discard(
+                                    &namespace,
+                                    &table,
+                                    &table_uuid,
+                                    &branch,
+                                    candidate,
+                                )
+                                .await
+                        }
+                        _ => Err(bad()),
+                    }
+                })
+                .await?;
+            json!({"proof": serde_json::to_string(&proof).map_err(|_| EngineError::internal("Invalid WAP proof"))?})
+        }
         Insert::CheckCtasMappings { plan } => {
             let plan: shirokuma_engine::engine::CtasPlan =
                 serde_json::from_str(&plan).map_err(|_| invalid())?;
@@ -119,6 +543,7 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             operation,
             plan,
             pin,
+            target,
         } => {
             let evidence = Evidence {
                 operation: parse_operation(&operation)?,
@@ -128,27 +553,36 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                 serde_json::from_str(&plan).map_err(|_| invalid())?;
             *hidden = plan.scope.security.protected_function;
             plan.scope.security.ranges = pin.ranges;
-            let body = execution
+            let (body, access) = execution
                 .run(&state, async move {
                     engine
-                        .prepare_ctas_data(
+                        .prepare_ctas_data_with_access(
                             &plan,
                             &pin.namespace,
                             &pin.table,
                             &pin.table_uuid,
                             &pin.prefixes,
+                            target.as_deref(),
                             evidence,
                         )
                         .await
                 })
                 .await?;
-            json!({"body":body.to_json()})
+            let profile = access
+                .and_then(|a| access_profile(Some(r#"{"route":"warehouse"}"#.into()), Some(&a)));
+            let mut reply = json!({"body":body.to_json()});
+            if let Some(profile) = profile {
+                reply["profile"] = json!(profile);
+            }
+            reply
         }
         Insert::PlanCtas { execution, request } => {
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             *hidden = req.security.protected_function;
             let scope = StatementScope {
                 bindings: req.bindings,
+                streams: req.streams,
+                stages: req.stages,
                 views: req.views,
                 security: req.security,
             };
@@ -199,7 +633,13 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                     });
                     if let Some((request,req)) = inspection {
                         let version = PinnedVersion { table_uuid: metadata.uuid().to_string(), schema_id: metadata.current_schema_id(), snapshot_id: metadata.current_snapshot_id() };
-                        let scope = StatementScope { bindings: req.bindings, views: req.views, security: req.security };
+                        let scope = StatementScope {
+                            bindings: req.bindings,
+                            streams: req.streams,
+                            stages: req.stages,
+                            views: req.views,
+                            security: req.security,
+                        };
                         let plan = engine.plan_frozen_dml(req.sql, scope, &version).await?;
                         reply["input"] = json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_| EngineError::internal("Invalid INSERT plan"))?});
                     }
@@ -244,6 +684,8 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             }
             let scope = StatementScope {
                 bindings: req.bindings,
+                streams: req.streams,
+                stages: req.stages,
                 security: req.security,
                 views: req.views,
             };
@@ -275,16 +717,27 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                 if !analysis.is_insert_select() {
                     return Err(invalid());
                 }
-                let (body, report) = execution
+                let (body, report, access) = execution
                     .run(&state, async move {
                         engine
-                            .prepare_copy(&scope, evidence, &version, &pin.prefixes, copy)
+                            .prepare_copy_with_access(
+                                &scope,
+                                evidence,
+                                &version,
+                                &pin.prefixes,
+                                copy,
+                            )
                             .await
                     })
                     .await?;
-                return Ok(
-                    Json(json!({"body":body.map(|b|b.to_json()),"rows":report})).into_response()
-                );
+                let profile = access.and_then(|a| {
+                    access_profile(Some(r#"{"route":"warehouse"}"#.into()), Some(&a))
+                });
+                let mut reply = json!({"body":body.map(|b|b.to_json()),"rows":report});
+                if let Some(profile) = profile {
+                    reply["profile"] = json!(profile);
+                }
+                return Ok(Json(reply).into_response());
             }
             let Prepared::Write(w) = execution
                 .run(&state, async move {
@@ -301,11 +754,18 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             else {
                 return Err(invalid());
             };
+            let access = w.access.clone();
+            let profile = access
+                .and_then(|a| access_profile(Some(r#"{"route":"warehouse"}"#.into()), Some(&a)));
             if analysis.is_truncate() {
                 if w.rows.is_some() {
                     return Err(invalid());
                 }
-                return Ok(Json(json!({"body":w.body.map(|b| b.to_json()), "status":shirokuma_core::operation::STATEMENT_SUCCEEDED})).into_response());
+                let mut reply = json!({"body":w.body.map(|b| b.to_json()), "status":shirokuma_core::operation::STATEMENT_SUCCEEDED});
+                if let Some(profile) = profile {
+                    reply["profile"] = json!(profile);
+                }
+                return Ok(Json(reply).into_response());
             }
             let rows = w.rows.ok_or_else(invalid)?;
             if w.body.is_none() && rows != 0 {
@@ -314,7 +774,11 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             let result = w
                 .merge_counts
                 .map_or_else(|| rows.to_string(), |counts| json!(counts).to_string());
-            json!({"body": w.body.map(|b| b.to_json()), "rows": result})
+            let mut reply = json!({"body": w.body.map(|b| b.to_json()), "rows": result});
+            if let Some(profile) = profile {
+                reply["profile"] = json!(profile);
+            }
+            reply
         }
         Insert::Send {
             statement,
@@ -434,4 +898,120 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
         }
     };
     Ok(Json(reply).into_response())
+}
+
+#[cfg(test)]
+mod wap_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn pin() -> Value {
+        json!({
+            "namespace": "d_00000000000000000000000000000001",
+            "table": "t_00000000000000000000000000000002",
+            "table_uuid": "00000000-0000-4000-8000-000000000003",
+            "snapshot_id": null,
+            "schema_id": 0,
+            "prefixes": ["warehouse/data/x", "warehouse/metadata/x"]
+        })
+    }
+
+    #[test]
+    fn wap_insert_stages_deserialize_from_the_edge_protocol() {
+        let operation = "0192a000-0000-7000-8000-000000000001";
+        let pin = pin();
+        let cases = [
+            (
+                "prepare_wap_write",
+                json!({
+                    "stage": "prepare_wap_write",
+                    "query_id": operation,
+                    "operation": operation,
+                    "request": "{}",
+                    "pin": pin,
+                    "branch": "wap_00000000000000000000000000000001"
+                }),
+            ),
+            (
+                "prepare_wap_publish",
+                json!({
+                    "stage": "prepare_wap_publish",
+                    "operation": operation,
+                    "namespace": "d_1",
+                    "table": "t_2",
+                    "pin": pin,
+                    "branch": "wap_1",
+                    "table_uuid": "00000000-0000-4000-8000-000000000003",
+                    "schema_id": 0,
+                    "candidate_snapshot": "100",
+                    "base_snapshot": null
+                }),
+            ),
+            (
+                "prepare_wap_discard",
+                json!({
+                    "stage": "prepare_wap_discard",
+                    "operation": operation,
+                    "namespace": "d_1",
+                    "table": "t_2",
+                    "table_uuid": "00000000-0000-4000-8000-000000000003",
+                    "branch": "wap_1",
+                    "candidate_snapshot": "100"
+                }),
+            ),
+            (
+                "audit_wap",
+                json!({
+                    "stage": "audit_wap",
+                    "operation": operation,
+                    "namespace": "d_1",
+                    "table": "t_2",
+                    "table_uuid": "00000000-0000-4000-8000-000000000003",
+                    "branch": "wap_1",
+                    "snapshot_id": "100"
+                }),
+            ),
+            (
+                "send_wap",
+                json!({
+                    "stage": "send_wap",
+                    "operation": operation,
+                    "kind": "write",
+                    "namespace": "d_1",
+                    "table": "t_2",
+                    "table_uuid": "00000000-0000-4000-8000-000000000003",
+                    "branch": "wap_1",
+                    "body": "{}"
+                }),
+            ),
+            (
+                "reconcile_wap",
+                json!({
+                    "stage": "reconcile_wap",
+                    "operation": operation,
+                    "kind": "publish",
+                    "namespace": "d_1",
+                    "table": "t_2",
+                    "table_uuid": "00000000-0000-4000-8000-000000000003",
+                    "branch": "wap_1",
+                    "base_snapshot": null,
+                    "candidate_snapshot": "100"
+                }),
+            ),
+        ];
+        for (stage, body) in cases {
+            let input: Insert =
+                serde_json::from_value(body).unwrap_or_else(|e| panic!("{stage}: {e}"));
+            let matched = matches!(
+                input,
+                Insert::PrepareWapWrite { .. }
+                    | Insert::PrepareWapPublish { .. }
+                    | Insert::PrepareWapDiscard { .. }
+                    | Insert::AuditWap { .. }
+                    | Insert::SendWap { .. }
+                    | Insert::ReconcileWap { .. }
+            );
+            assert!(matched, "{stage}");
+        }
+    }
 }

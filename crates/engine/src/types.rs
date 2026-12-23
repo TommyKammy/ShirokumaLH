@@ -54,6 +54,12 @@ pub fn iceberg_type(logical: &str) -> Result<Type> {
             }
             PrimitiveType::String
         }
+        "VARIANT" | "OBJECT" | "ARRAY" => {
+            if args.is_some() {
+                return Err(EngineError::syntax(format!("invalid type: {logical}")));
+            }
+            PrimitiveType::String
+        }
         "BINARY" | "VARBINARY" => PrimitiveType::Binary,
         "BOOLEAN" => PrimitiveType::Boolean,
         "DATE" => PrimitiveType::Date,

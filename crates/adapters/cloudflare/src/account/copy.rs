@@ -1,9 +1,31 @@
 use super::*;
 use shirokuma_contracts::command::{CopyBatch, CopyResult, CopySpec};
-use shirokuma_core::{
-    catalog::{Detail, LoadRecord},
-    privilege::Privilege,
+use shirokuma_core::{catalog::LoadRecord, privilege::Privilege};
+use shirokuma_sql::stage::{
+    StagePrivilege, resolve_stage, resolve_stage_format, revision_with_format,
 };
+
+fn single_variant_columns(columns: &[shirokuma_core::catalog::Column]) -> bool {
+    columns.len() == 1
+        && columns[0]
+            .logical_type
+            .split('(')
+            .next()
+            .is_some_and(|base| {
+                matches!(
+                    base.trim().to_ascii_uppercase().as_str(),
+                    "VARIANT" | "OBJECT" | "ARRAY"
+                )
+            })
+}
+
+fn json_single_variant(catalog: &shirokuma_core::catalog::Catalog, table: ObjectId) -> bool {
+    let columns = catalog
+        .object(table)
+        .and_then(|object| object.detail.columns())
+        .unwrap_or(&[]);
+    single_variant_columns(columns)
+}
 
 fn stale() -> Error {
     Error::new(
@@ -107,59 +129,26 @@ impl Account {
         };
         let target = resolve(ObjectKind::Table, &spec.target)?;
         c.check_privilege(&p, target, Privilege::Insert)?;
-        let id = resolve(ObjectKind::Stage, &spec.stage)?;
-        let stage = c.object(id).ok_or_else(stale)?;
-        let Detail::Stage {
-            external,
-            url,
-            sealed,
-            format,
-            options,
-        } = &stage.detail
-        else {
-            return Err(stale());
-        };
-        c.check_privilege(
-            &p,
-            id,
-            if *external {
-                Privilege::Usage
-            } else {
-                Privilege::Read
-            },
+        let stage = resolve_stage(
+            c,
+            s,
+            spec.stage_kind,
+            &spec.stage,
+            &spec.path,
+            StagePrivilege::Read,
         )?;
-        let mut stamp = format!("{:032x}:{}", id.0, stage.version);
-        let named = if let Some(ff) = &spec.format {
-            Some(resolve(ObjectKind::FileFormat, ff)?)
-        } else if spec.options.is_empty() {
-            *format
-        } else {
-            None
-        };
-        let mut options = if let Some(fid) = named {
-            c.check_privilege(&p, fid, Privilege::Usage)?;
-            let ff = c.object(fid).ok_or_else(stale)?;
-            let Detail::FileFormat { options } = &ff.detail else {
-                return Err(stale());
-            };
-            stamp.push_str(&format!(":{:032x}:{}", fid.0, ff.version));
-            options.clone()
-        } else if !spec.options.is_empty() {
-            spec.options.clone()
-        } else {
-            options.clone()
-        };
-        options.entry("TYPE".into()).or_insert_with(|| "CSV".into());
-        shirokuma_sql::control::validate_file_format(&options)?;
-        if options["TYPE"] == "JSON" && spec.match_by == "NONE" {
+        let format = resolve_stage_format(c, s, &stage, spec.format.as_ref(), Some(&spec.options))?;
+        let stamp = revision_with_format(&stage, &format);
+        let options = format.options;
+        if options["TYPE"] == "JSON" && spec.match_by == "NONE" && !json_single_variant(c, target) {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
                 "JSON COPY requires MATCH_BY_COLUMN_NAME.",
             ));
         }
         Ok(
-            json!({"id":U128(id.0),"version":stage.version,"action":"List","local":null,"path":spec.path,"pattern":spec.pattern,
-            "url":url,"sealed":sealed,"overwrite":false,"copy":{"stamp":stamp,"files":spec.files,"options":options,
+            json!({"id":U128(stage.id.0),"version":stage.version,"revision":stage.revision,"root":stage.root,"integration":stage.integration.is_some(),"action":"List","local":null,"path":spec.path,"pattern":spec.pattern,
+            "url":stage.url,"sealed":stage.sealed,"overwrite":false,"copy":{"stamp":stamp,"files":spec.files,"options":options,
             "columns":spec.columns,"on_error":spec.on_error,"match_by":spec.match_by}}),
         )
     }
@@ -222,5 +211,33 @@ impl Account {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+
+    fn column(name: &str, ty: &str) -> shirokuma_core::catalog::Column {
+        shirokuma_core::catalog::Column {
+            field_id: 1,
+            name: shirokuma_core::ident::Ident::unquoted(name).unwrap(),
+            logical_type: ty.into(),
+            nullable: true,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn variant_json_copy_without_column_matching_requires_single_semi_structured_column() {
+        assert!(single_variant_columns(&[column("PAYLOAD", "VARIANT")]));
+        assert!(single_variant_columns(&[column("PAYLOAD", "OBJECT")]));
+        assert!(single_variant_columns(&[column("PAYLOAD", "ARRAY")]));
+        assert!(!single_variant_columns(&[column("PAYLOAD", "VARCHAR")]));
+        assert!(!single_variant_columns(&[
+            column("ID", "BIGINT"),
+            column("PAYLOAD", "VARIANT")
+        ]));
+        assert!(!single_variant_columns(&[]));
     }
 }

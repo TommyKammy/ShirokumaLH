@@ -94,6 +94,14 @@ impl From<DataFusionError> for EngineError {
             DataFusionError::Execution(m) if is_overflow(m) => {
                 Self::new(ErrorCode::NumericValueOutOfRange, m.clone())
             }
+            DataFusionError::Execution(m)
+                if m.contains("Invalid JSON value") || m.contains("Invalid variant") =>
+            {
+                Self::new(ErrorCode::InvalidValueForType, m.clone())
+            }
+            DataFusionError::Execution(m) if m.contains("FLATTEN result exceeds") => {
+                Self::new(ErrorCode::ResourceLimitExceeded, m.clone())
+            }
             root => Self::internal(root.to_string()),
         }
     }

@@ -292,6 +292,11 @@ impl Account {
             Ok(rows) => {
                 if control.catalog.is_live(pending.table) {
                     ledger.publish(id, at)?;
+                    control.catalog.register_table_data(
+                        pending.table,
+                        &uuid_string(proof.table_uuid.0),
+                        None,
+                    )?;
                 } else {
                     ledger.abandon_publish(id, at)?;
                 }

@@ -42,9 +42,11 @@
 ├── ロール
 ├── ウェアハウス
 ├── Resource Monitor（段階2）
+├── Storage Integration（段階2）
 └── データベース
     └── スキーマ
         ├── テーブル
+        │   └── WAP 候補（段階2、§9.13.4）
         ├── ビュー（Secure Viewを含む）
         ├── ステージ
         ├── File Format
@@ -54,7 +56,8 @@
         ├── 行アクセスポリシー
         ├── タグ（段階2）
         ├── ストリーム（段階2）
-        └── タスク（段階2）
+        ├── タスク（段階2）
+        └── パイプ（段階2）
 ```
 
 ### 3.2 オブジェクトごとの正本
@@ -67,6 +70,7 @@
 | テーブル | 制御プレーン（論理名と物理名の対応、所有権、ポリシーの割り当て、DROPの状態、列の論理型）＋Icebergカタログ（物理的なスキーマ、スナップショット、データファイル） | 列の論理型（`TIMESTAMP_TZ` と `TIMESTAMP_LTZ` の区別、宣言時の型名など）は、Icebergのfield IDをキーにして制御プレーンが持つ |
 | ビュー | 制御プレーン | 定義のSQL、definerのロール、Secureの有無。IcebergのViewは使わない（definer/invokerとSecureの意味を表せないため）。そのため、Icebergカタログを直接読む外部のエンジンからはビューが見えない |
 | ステージ、File Format、シーケンス、関数、ポリシー、タグ | 制御プレーン | 内部ステージの実体はオブジェクトストレージのプレフィックス |
+| Storage Integration、パイプ | 制御プレーン | 接続の許可先、パイプの定義と実行状態を持つ。専用の接続資格情報はエッジで管理する |
 | クエリ履歴、監査ログ | Icebergテーブル | `SHIROKUMA.ACCOUNT_USAGE`（§8.6） |
 
 ### 3.3 論理名と物理名
@@ -100,7 +104,7 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
   - **置換CTAS**: 既存表には主ロール側の OWNERSHIP も必要。計画前に旧表のID・版とIcebergのUUID・スナップショットを固定する。公開まで旧表を読み取れる。予約中の旧表への新規DMLは `CATALOG_VERSION_CHANGED` で拒否する。旧表の変更、作成者の権限取消し、参照ポリシーの変更で公開できない場合は現在の表を保つ。同じ操作IDの再送と管理者の再照合は、保存した証跡から決着させる。
   - [**MCP**](../measurements/1a-09-mcp.md) では `run_sql` の `operation_id` に UUIDv7 を渡す。再接続後は同じ ID で呼び直すか、`run_sql` から `SHOW OPERATIONS ID = '<ID>'` を実行して状態を確かめる。
 - **元の結果を知るために、新しいSQLを送る必要はない**。操作の状態は、操作IDで照会する（`SHOW OPERATIONS`、§3.6.6）。
-- 操作IDは、実行主体（利用者）と要求の内容（文と、結果に影響するパラメータのハッシュ）に結び付ける。同じ操作IDで内容が違う要求は `OPERATION_ID_CONFLICT` で拒否する。
+- 操作IDは、実行主体（利用者）と要求の内容（文と、結果に影響するパラメータのハッシュ）に結び付ける。WAP とステージへの書き出しでは、名前解決に使うデータベース・スキーマ、ウェアハウス、ロール、結果を左右するセッション設定も照合する。同じ操作IDで内容が違う要求は `OPERATION_ID_CONFLICT` で拒否する。
 - 同じ操作IDの再送は、同じ文の再実行ではなく、最初の実行の結果を返すか、続きを完了させる。同じ操作IDの同時の再送は、1つだけが処理を進め、ほかはその結果を待つ。
 
 #### 3.6.2 操作の台帳と、カタログへの子要求
@@ -296,11 +300,13 @@ ACCOUNTADMIN
 | ロール | `OWNERSHIP`、`USAGE`（ロールの付与そのもの） |
 | ウェアハウス | `OWNERSHIP`、`USAGE`（クエリに使う）、`OPERATE`（起動・停止・クエリの中断）、`MODIFY`（サイズなどの変更）、`MONITOR`（実行中のクエリの閲覧） |
 | データベース | `OWNERSHIP`、`USAGE`、`CREATE SCHEMA`、`MODIFY`、`MONITOR` |
-| スキーマ | `OWNERSHIP`、`USAGE`、`MODIFY`、`MONITOR`、`CREATE TABLE`、`CREATE VIEW`、`CREATE STAGE`、`CREATE FILE FORMAT`、`CREATE SEQUENCE`、`CREATE FUNCTION`、`CREATE MASKING POLICY`、`CREATE ROW ACCESS POLICY`、`CREATE TAG`、`CREATE STREAM`、`CREATE TASK` |
-| テーブル | `OWNERSHIP`、`SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`REFERENCES` |
+| スキーマ | `OWNERSHIP`、`USAGE`、`MODIFY`、`MONITOR`、`CREATE TABLE`、`CREATE VIEW`、`CREATE STAGE`、`CREATE FILE FORMAT`、`CREATE SEQUENCE`、`CREATE FUNCTION`、`CREATE MASKING POLICY`、`CREATE ROW ACCESS POLICY`、`CREATE TAG`、`CREATE STREAM`、`CREATE TASK`、`CREATE PIPE` |
+| テーブル | `OWNERSHIP`（§9.13.4 の WAP 候補の管理を含む）、`SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`REFERENCES` |
 | ビュー | `OWNERSHIP`、`SELECT`、`REFERENCES` |
 | 内部ステージ | `OWNERSHIP`、`READ`、`WRITE`（`WRITE` には `READ` が先に必要） |
 | 外部ステージ | `OWNERSHIP`、`USAGE` |
+| Storage Integration（段階2） | `OWNERSHIP`、`USAGE` |
+| パイプ（段階2） | `OWNERSHIP`、`OPERATE`、`MONITOR` |
 | File Format、シーケンス、関数 | `OWNERSHIP`、`USAGE` |
 | マスキングポリシー、行アクセスポリシー | `OWNERSHIP`、`APPLY` |
 | タグ（段階2） | `OWNERSHIP`、`APPLY` |
@@ -409,7 +415,7 @@ Snowflakeのデータベースロール（`CREATE DATABASE ROLE`）は段階2で
 | `TIMESTAMP_INPUT_FORMAT`、`TIMESTAMP_OUTPUT_FORMAT` | セッション | `AUTO`、`YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` | 1A | |
 | `BINARY_INPUT_FORMAT`、`BINARY_OUTPUT_FORMAT` | セッション | `HEX` | 1A | |
 | `ROWS_PER_RESULTSET` | セッション | 0（無制限） | 1A | 結果の行数の上限 |
-| `USE_CACHED_RESULT` | セッション | `TRUE` | 2 | 結果キャッシュを使うか |
+| `USE_CACHED_RESULT` | セッション | `TRUE` | 2 | [結果キャッシュ](../measurements/2-06-result-cache.md)を使うか |
 | `DATA_RETENTION_TIME_IN_DAYS` | オブジェクト（アカウント、データベース、スキーマ、テーブル） | 1 | 1B | Time Travelの保持日数。0〜90 |
 | `MAX_DATA_EXTENSION_TIME_IN_DAYS` | オブジェクト | 14 | 2 | ストリームのために保持を延ばす上限 |
 
@@ -465,7 +471,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 
 - 自動起動の対象はクエリとDMLだけ。制御プレーンの文（§9）では起動しない。
 - `ALTER WAREHOUSE ... ABORT ALL QUERIES` は実行中とキューのクエリをすべて中断する。
-- 停止したウェアハウスにクエリが来て、`AUTO_RESUME = FALSE` の場合は `WAREHOUSE_SUSPENDED` のエラー。
+- 停止中にエンジンを必要とする文が来て、`AUTO_RESUME = FALSE` の場合は `WAREHOUSE_SUSPENDED` のエラー。結果キャッシュのヒットは起動を必要とせず、停止状態を維持する（§9.12.1）。Resource Monitor による実行禁止は維持する。
 
 ### 6.4 費用の上限
 
@@ -475,7 +481,7 @@ Cloudflare Containersでのサイズの指定方法は、計画06bで**1つの�
 |---|---|---|---|
 | 同時に動くインスタンスの数 | `MAX_RUNNING_INSTANCES` | ウェアハウスとサイズの組ごとの実体（サイズの変更中の2つ目と、待機プールを含む） | 新しい起動を断る（`RESOURCE_LIMIT_EXCEEDED`）。サイズの変更なら、前のサイズの実行中のクエリが終わるのを待ち、止めてから起動する（§6.2） |
 | 1日の実行時間 | `DAILY_RUN_SECONDS` | その日（UTC）にインスタンスが動いた時間の合計。日をまたぐ稼働は、その日の分だけ数える | 新しい起動を断る（`RESOURCE_LIMIT_EXCEEDED`）。動いているウェアハウスは `SUSPENDING` にし、実行中のクエリが終わってから止める。0時（UTC）に戻る |
-| 保存量 | `STORAGE_LIMIT_BYTES` | コミットが書いたファイルのバイト数の合計と、結果不明の操作のために回収を止めているバイト数（§3.6.6） | 新しい書き込み（必要な能力に `WRITE` を含む文）を `RESOURCE_LIMIT_EXCEEDED` で止める。読み取りは続ける。回収を再開する理由にはしない |
+| 保存量 | `STORAGE_LIMIT_BYTES` | コミットが書いたファイルのバイト数の合計と、結果不明の操作のために回収を止めているバイト数（§3.6.6） | 新しい書き込み（必要な能力に `WRITE` を含む文）を `RESOURCE_LIMIT_EXCEEDED` で止める。読み取りと回収のための `DISCARD WAP` は続ける。結果不明の操作が止めている回収を再開する理由にはしない |
 
 - 待機プールのインスタンスの数は `WARM_POOL_SIZE`（既定0）。待機させるのは `XSMALL` だけで、どのウェアハウスにも属さない実体を先に起動しておき、停止中のウェアハウスが `XSMALL` を起動する（自動起動・`RESUME`・サイズの変更）ときに1つ引き取って、そのウェアハウスの実体にする（引き取ったら補充する）。待機中の実体も同時に動く数と1日の実行時間に数え、引き取るときは稼働を枠を空けずに付け替える。ほかの起動が同時に動く数の上限（アカウント、Cloudflareでは Budget DO も）で断られたら、待機中の実体を1つ止めて枠を空け、しばらく補充しない（同時に動く数の上限が小さいと、待機プールは何も動いていないときだけ効く）。1日の実行時間を使い切ったら待機中の実体を止める。Cloudflareでは待機プールの Durable Object が待機中のContainerを30秒ごとに確かめる（ContainerのDOのアイドル停止より短い。連続稼働の上限で止まったら補充する）。ネイティブ版は、エンジンのプロセスを起動・停止するとき（`ENGINE_COMMAND`）だけ使う。
 - 判定は両ターゲットで同じ（アカウントの記録。Account DO とネイティブ版の制御プレーン）。ウェアハウスのDOが起動の前に許可を求め、止めたら知らせる。稼働は、実体が止まったと確かめるまで閉じない（起動に失敗しても、止められなければ残し、DOが止め直す）。止めた知らせが届かなければ、DOが alarm で知らせ直す（ウェアハウスが削除された後も）。加えて、DOが実体を止めて `SUSPENDED` になった（`drained`）ら、そのDOの稼働を閉じる（多めに数える側に倒す）。`CREATE OR REPLACE` で置き換えたウェアハウスは別の実体なので、前の実体が実行中のクエリのために残っていれば、新しい実体と別に数える。どの名前で記録したかをDOが覚えていない（作り直された後・ウェアハウスが削除された後）ときは、止めたDOとサイズの稼働を閉じる（DOとサイズが同じなら同じ実体）。費用の上限の知らせも、ほかの Account DO への問い合わせと同じ時間で打ち切る（`AUTHORIZATION_UNAVAILABLE`）。
@@ -618,7 +624,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 - **生の読み込みの定義**: Copy-on-Writeの書き換え（ADR-0001 §8）で使う「生の読み込み」は、**Icebergの削除ファイルを適用した後、製品のポリシーを適用する前**の行とする。Icebergの削除を無視して読むと、削除済みの行が書き戻されて復活する。
 - **値の使い分け**: `UPDATE`・`DELETE`・`MERGE` の利用者の式（`WHERE`、`SET` の右辺、結合条件）には、マスク後の値を渡す。変更しない列を新しいファイルに書き戻すときは、元の値を使う。そのため `UPDATE t SET email = email` は、マスク後の値を書き込む（利用者が読める値しか使えない。Snowflakeと同じ）。
 - **全体の置き換え**: 行アクセスポリシーのあるテーブルに対する `TRUNCATE` と `INSERT OVERWRITE` は、見えない行まで消すので、初版では `FEATURE_NOT_SUPPORTED` で拒否する。見える行を消すには `DELETE` を使う。
-- **取り込みの経路**: ワークベンチからのファイルのアップロード、`COPY INTO`、自動の取り込み（段階2）は、どれも通常の書き込みと同じ認可・書き込み後の検査・監査を通す。Pipelinesから直接書けるのは、取り込み専用の着地テーブルだけにする。
+- **取り込みの経路**: ワークベンチからのファイルのアップロード、`COPY INTO`、自動の取り込み（段階2）は、どれも通常の書き込みと同じ認可・書き込み後の検査・監査を通す。Pipelines の出力は取り込み専用の着地領域に限る。2-05 では R2 のファイルを使い、テーブルへの直接書き込みは許可しない（§9.8.1）。
 
 ### 8.5 表示の可視性
 
@@ -804,16 +810,43 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `REMOVE @st/path` | 1B | 制御 | `WRITE` | 手書き | 可 |
 | `PUT file://... @st`、`GET @st/... file://...` | 1B | 制御（CLIが署名付きURLで直接転送） | `WRITE`／`READ` | 手書き | 可 |
 | `COPY INTO t FROM @st [FILES｜PATTERN] [FILE_FORMAT] [ON_ERROR] [MATCH_BY_COLUMN_NAME] [FORCE]` | 1B | WH | `INSERT`、ステージの `READ`／`USAGE`、名前付き書式の `USAGE` | 手書き | [可](../measurements/1b-05-copy.md) |
-| `COPY INTO @st FROM t｜(SELECT ...)`（書き出し） | 2 | WH | `SELECT`、ステージの `WRITE` | 手書き＋sqlparser | 未確認 |
-| `SELECT ... FROM @st (FILE_FORMAT => ...)`（ステージの直接参照） | 2 | WH | ステージの `READ`／`USAGE` | sqlparser | 可 |
+| `COPY INTO @st FROM t｜(SELECT ...)`（書き出し） | 2 | WH | `SELECT`、ステージの `WRITE`、名前付き書式の `USAGE` | 手書き＋sqlparser | [可](../measurements/2-05-ingestion.md) |
+| `SELECT ... FROM @st (FILE_FORMAT => ...)`（ステージの直接参照） | 2 | WH | ステージの `READ`／`USAGE`、名前付き書式の `USAGE` | sqlparser | [可](../measurements/2-05-ingestion.md) |
+| `CREATE STORAGE INTEGRATION`、`ALTER｜DROP STORAGE INTEGRATION`、`SHOW INTEGRATIONS`、`DESCRIBE STORAGE INTEGRATION` | 2 | 制御 | 作成は ACCOUNTADMIN、変更・削除は `OWNERSHIP` | 手書き | [可](../measurements/2-05-ingestion.md) |
+| `CREATE STAGE st URL='s3://...' STORAGE_INTEGRATION=i` | 2 | 制御 | `CREATE STAGE` と接続定義の `USAGE` | 手書き | [可](../measurements/2-05-ingestion.md) |
+| `CREATE PIPE p AUTO_INGEST=TRUE AS COPY INTO ...` | 2 | 制御、実行時は WH | `CREATE PIPE` と COPY の実行権限 | 手書き | [可](../measurements/2-05-ingestion.md) |
+| `SHOW PIPES`、`ALTER｜DROP PIPE` | 2 | 制御 | 停止・再開は `OPERATE` または `OWNERSHIP`、削除は `OWNERSHIP` | 手書き | [可](../measurements/2-05-ingestion.md) |
 
 - 内部ステージは、オブジェクトストレージの `stages/<stage_id>/` に置く。ユーザーステージ（`@~`）とテーブルステージ（`@%t`）は段階2。
 - 外部ステージの資格情報は制御プレーンに暗号化して保存し、`DESCRIBE` では見せない。クエリ履歴・監査ログには、保存する前に取り除いた文を記録する（§8.5）。Storage Integrationは段階2。
 - `PUT`／`GET` の署名付きURLは、1つのファイル・1つの操作に限り、有効期間は15分とする。発行した後の `REVOKE` は、有効期間が終わるまで効かない（この期間を利用者向けの文書に明記する）。
 - `COPY INTO` は読み込んだファイルの履歴を64日間保持し、同じファイルを二度読み込まない（`FORCE = TRUE` で無視）。履歴は `INFORMATION_SCHEMA.LOAD_HISTORY` で、現在 `INSERT` できる表について見られる。同一の表ID、保存先、ETag、サイズで照合する。`FORCE` でも未確定の入力の予約を奪えない。
 - `ON_ERROR`: `ABORT_STATEMENT`（既定）、`CONTINUE`、`SKIP_FILE`。
-- JSONは、段階1では `MATCH_BY_COLUMN_NAME` で通常の列へ読み込むだけ。VARIANT型（§10.1）は段階2。
+- JSON は通常列への `MATCH_BY_COLUMN_NAME` に加え、段階2では単一 VARIANT 列へのレコード取り込みと、半構造化列への列名照合を扱う（§10.1.1）。
 - 段階1Aの取り込みは、`INSERT ... VALUES`／`INSERT ... SELECT` と、ワークベンチからのファイルのアップロード（内部でステージと `COPY INTO` を使わず、エッジ経由でエンジンのバルク書き込みを呼ぶ）で足りるものとする。
+
+#### 9.8.1 ステージの拡充と自動取り込み（2-05）
+
+[書き出し](https://docs.snowflake.com/en/sql-reference/sql/copy-into-location)、[ステージの照会](https://docs.snowflake.com/en/user-guide/querying-stage)、[Storage Integration](https://docs.snowflake.com/en/sql-reference/sql/create-storage-integration)、[パイプ](https://docs.snowflake.com/en/sql-reference/sql/create-pipe) のうち以下を初版の対象とする。
+
+**ステージと接続先**
+
+- `@~` は認証された利用者本人専用。`@%t` は現在の管理表 t の所有者専用とし、親への USAGE も確認する。通常の同名オブジェクトと別の領域を、利用者・表の不変 ID で区別する。改名後は元の領域、同名で再作成した場合は別領域とする。LIST、PUT、GET、REMOVE、COPY、直接参照に同じ認可を適用する。
+- Storage Integration はアカウントの接続定義。管理者が S3 互換の接続先、許可するバケットと接頭辞、利用可否を管理し、外部ステージを作るロールには USAGE を要求する。利用時も接続定義の有効性と許可範囲を確認する。範囲はパス要素単位で照合し、親への移動や類似の接頭辞を許さない。資格情報の平文を SQL 履歴、台帳、表示、エラーに残さない。内部データ領域にアクセスできる汎用の管理資格情報を流用しない。使用中の定義を削除・差し替えできない。外部ステージへの書き出しは初版の対象外。
+
+**読み取りと書き出し**
+
+- `SELECT $1, $2 FROM @st/path (FILE_FORMAT => 'ff')` は CSV の列を順に文字列として扱う。投影、別名、絞り込み、件数を扱う。1 文で 1 つのステージを参照できる。対象は非圧縮 CSV、入力合計 16 MiB、20 万行、1,024 列、空欄補完後も 100 万セルまで。書式省略時はステージの定義または既定の CSV を使う。内部 READ または外部 USAGE と、指定した名前付き書式の USAGE を確認する。
+- `COPY INTO @st/path FROM t` と `COPY INTO @st/path FROM (SELECT ...)` は、通常のウェアハウスで認可・行制御・マスキング済みの結果を内部ステージに書く。既存のファイルを暗黙に上書きしない。初版は 16 MiB までの非圧縮 CSV の単一ファイル。出力名、行数、バイト数を確認できる。再送で重複したファイルを作らない。NULL と空文字、区切り文字、引用符、改行、UTF-8、64 ビット整数を読み戻せること。結果が上限を超えたら一部だけを書かずに拒否する。対象外の書式・オプションは明示的に拒否する。
+- DECIMAL はスケールを保ち、DATE・TIME・TIMESTAMP は文字列化してマイクロ秒まで保持する。タイムゾーン付きの時刻は UTC で表す。BINARY は直接出力せず、必要なら SELECT で `TO_CHAR` により明示的に文字列化する。NULL 候補と同じ文字列は引用し、区切り文字と引用符が同じなど復元できない書式を拒否する。
+- ステージや接続定義の変更、権限の取り消しは実行時にも確認する。読み書きの SQL は監査対象とする。URL の署名や資格情報は返さない。
+
+**自動取り込み**
+
+- `CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO t FROM @st/in/` を基本とし、作成時のウェアハウスを使用する。名前付きステージを対象にする。`SHOW PIPES`、`ALTER PIPE p SET PIPE_EXECUTION_PAUSED=TRUE|FALSE`、`DROP PIPE p` を扱う。監視間隔は通常 1 分。実行主体は定義を所有するロール。作成時の表、ステージ、書式、ウェアハウスの ID を照合し、同名での再作成を自動追従しない。FORCE による強制再取り込みは許さない。
+- ネイティブ版はステージを定期監視する。Cloudflare では [Pipelines の R2 ファイル出力](https://developers.cloudflare.com/basin-pipelines/sinks/) を専用ステージの入力とし、Workers が予定実行で検出する。Pipelines に本表やそのデータ領域への直接書き込み権限を与えない。初版は着地用のファイルから COPY で反映し、Iceberg テーブルへの直接書き込みは使わない。
+- 実行時にもステージ、書式、ウェアハウス、表への権限を検査し、手動の COPY と同じ行検査・コミット・操作台帳・監査を通す。同じ表 ID・保存先・ETag・サイズの入力は、自動実行の再試行、再起動、手動 COPY をまたいで 64 日間重複させない。未確定の操作が予約した入力は奪わない。失敗を成功として記録せず、原因を解消した後に再試行できるようにする。
+
 
 ### 9.9 シーケンス
 
@@ -833,9 +866,49 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `CREATE [OR REPLACE] ROW ACCESS POLICY ...`、`ALTER｜DROP ROW ACCESS POLICY`、`SHOW ROW ACCESS POLICIES`、`DESCRIBE ROW ACCESS POLICY` | 0 | 制御 | 手書き＋sqlparser（本体） | 可 |
 | `SHOW POLICY REFERENCES FOR POLICY p` | 1A | 制御 | 手書き | 可 |
 | `POLICY_REFERENCES(...)`（表関数） | 1B | WH | sqlparser | 可 |
-| `CREATE TAG`、`ALTER <種類> name SET｜UNSET TAG`、`ALTER TAG t SET MASKING POLICY`、`TAG_REFERENCES(...)` | 2 | 制御／WH | 手書き／sqlparser | 未確認 |
+| `CREATE TAG`、`SHOW TAGS`、`DROP TAG`、`ALTER TABLE ... [MODIFY COLUMN ...] SET｜UNSET TAG`、`ALTER TAG ... SET｜UNSET MASKING POLICY` | 2 | 制御 | 手書き | 可 |
+| `TAG_REFERENCES(...)`、`ACCOUNT_USAGE.TAG_REFERENCES`、`ACCOUNT_USAGE.POLICY_REFERENCES`、`ACCOUNT_USAGE.ACCESS_HISTORY` | 2 | WH | sqlparser | 可 |
 
 ポリシーを割り当て中のままでは `DROP` できない（先に解除する）。ポリシー本体の変更（`ALTER ... SET BODY`）は、次に始まる文から適用する。
+
+#### 9.10.1 タグとアクセス履歴の契約（2-04）
+
+[タグベースのマスキング](https://docs.snowflake.com/en/user-guide/tag-based-masking-policies)、[TAG_REFERENCES](https://docs.snowflake.com/en/sql-reference/functions/tag_references)、[ACCESS_HISTORY](https://docs.snowflake.com/en/sql-reference/account-usage/access_history) のうち、以下を扱う。履歴の格納形式は段階 2 の型と既存の監査経路に合わせる。
+
+```sql
+CREATE TAG sensitivity;
+ALTER TABLE customers SET TAG sensitivity = 'internal';
+ALTER TABLE customers MODIFY COLUMN email SET TAG sensitivity = 'pii';
+ALTER TAG sensitivity SET MASKING POLICY hide_text;
+SELECT * FROM TABLE(INFORMATION_SCHEMA.TAG_REFERENCES('CUSTOMERS.EMAIL', 'COLUMN'));
+SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.TAG_REFERENCES;
+SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.POLICY_REFERENCES;
+SELECT QUERY_ID, DIRECT_OBJECTS_ACCESSED, BASE_OBJECTS_ACCESSED, OBJECTS_MODIFIED
+  FROM SHIROKUMA.ACCOUNT_USAGE.ACCESS_HISTORY;
+ALTER TAG sensitivity UNSET MASKING POLICY hide_text;
+ALTER TABLE customers MODIFY COLUMN email UNSET TAG sensitivity;
+ALTER TABLE customers UNSET TAG sensitivity;
+DROP TAG sensitivity;
+```
+
+**定義と認可**
+
+- タグはスキーマのオブジェクト。CREATE TAG、SHOW TAGS、DROP TAG を扱う。作成はスキーマの CREATE TAG、削除は OWNERSHIP を要する。初版の付与先は管理テーブルとその列。文字列値を SET TAG で設定・更新し、UNSET TAG で解除する。親の USAGE と対象の OWNERSHIP に加えて、アカウントの APPLY TAG またはタグの APPLY を確認する。タグの所有権は APPLY を含む。
+- タグへのマスキングポリシー設定・解除には §4.3 に従い、対象タグの OWNERSHIP に加え、アカウントの APPLY MASKING POLICY または当該ポリシーの APPLY を要する。名前を指定した解除は指定したポリシーだけを外す。使用中のタグ・ポリシーの DROP や置換で保護が外れないよう拒否する。結び付けはオブジェクト ID と列のフィールド ID で保持し、改名後も保つ。同名の別オブジェクトに古い付与を移さない。UNDROP では元の付与を維持する。CLONE は §7.2 と同様に元のタグを参照し、継承した保護の解除・変更や、直接付与で継承元のマスクを上書きする場合は §4.3 の追加条件を適用する。
+
+**適用順位**
+
+- 1 引数で引数型と戻り型が一致するマスキングポリシーをタグに設定する。同じタグの同じ型には 1 件。タグが付いた表の型の合う全列（後で追加した列も含む）と、タグを直接付けた型の合う列に適用する。値の内容でマスクを選ばない。列で同じタグを指定した場合は列の値を用い、列から外すと表の設定に戻る。
+- 列に直接付与したポリシーを最優先し、解除後はタグ由来の保護に戻る。異なるタグから同じ列に異なるマスクが競合する場合、曖昧な適用や平文での通過を許さない。循環も拒否する。変更は次の文から効き、既存のマスキングと同じ経路でビュー、絞り込み、Time Travel、Stream にも適用する。実行の再認可では割り当てとポリシーの変更を考慮する。
+- `TABLE(INFORMATION_SCHEMA.TAG_REFERENCES('<対象名>', 'TABLE' | 'COLUMN'))` で対象のタグ名と値を調べられる。既存の POLICY_REFERENCES と同様に対象の所有権・相手の可視性を確認する。§8.6 の ACCOUNT_USAGE.TAG_REFERENCES はタグと表・列の付与、POLICY_REFERENCES は行ポリシー・直接マスク・タグ経由のマスクの割り当てを区別できる。両ビューは親を含めて現在有効なオブジェクトだけを表示する。削除済みで保持中の付与は UNDROP で再び表示する。従来の POLICY_REFERENCES 表関数を保つ。
+
+**アクセス履歴**
+
+- `SHIROKUMA.ACCOUNT_USAGE.ACCESS_HISTORY` は §8.6 の ACCOUNTADMIN の認可を受けた読み取りに限る。成功したデータ文の QUERY_ID、QUERY_START_TIME、USER_NAME、DIRECT_OBJECTS_ACCESSED、BASE_OBJECTS_ACCESSED、OBJECTS_MODIFIED を返す。後ろの 3 列は 既存の互換性を保つため JSON 配列の文字列とする。各要素は objectDomain、完全修飾の objectName、columns（columnName を持つ要素の配列）を含む。対象がない配列は空にする。
+- 直接指定した表・ビューと、ビューを展開してたどった元表を区別する。実行時の列解決に基づき、投影、式、条件、結合などに必要だった列を重複なく記録する。別名を元の列に対応させる。未参照列を全列として足さない。COUNT(*) は値を必要としない列を列挙しない。書き込みは対象と書き込んだ列を区別し、INSERT ... SELECT と CREATE TABLE ... AS SELECT では読み取り元と書き込み先をともに記録する。DELETE は対象を記録し、変更列は空にする。失敗・拒否された実行を成功したアクセスとして記録しない。
+- Stream を読む文では、直接参照に Stream（`STREAM`）、元表にその管理テーブル（`TABLE`）を記録する。差分のメタデータ列（`METADATA$ACTION` など）は Stream 側だけに記録する。利用者の表やビューは、名前の一部が内部オブジェクト名と一致しても記録する。
+- Task 本文の DML が成功した場合も手動 DML と同じ読み取り元と書き込み先を記録する。起動指示と本文の実行を区別し、再起動後の照合を含めて各実行の成功を一度だけ記録する。
+- 観測時点の名前を残し、照会時のカタログや SQL 原文から過去のアクセスを再構成しない。監査の配信遅延を許容し、同じイベントの再送で重複させない。生データ、SQL リテラル、タグ値、ポリシー本文をアクセス列に保存しない。一般利用者への応答・ヘッダー・QUERY_HISTORY 等に権限外の元表の情報を出さない。通常の EXPLAIN はデータを読まない。ポリシー境界の表示と秘匿は従来の契約を保つ。
 
 ### 9.11 クエリとDML
 
@@ -900,6 +973,14 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 - **時刻に依存する保護**: ポリシー本体が時刻の関数（`CURRENT_TIMESTAMP()` など）を使う場合、読み直しの時点での同等性を証明できない。そこで初版では、**最初の実行の応答として返すArrowのストリームは末尾まで読める**ものとし、切断した後のページの取り直し、`RESULT_SCAN`、結果キャッシュの再利用、MLモデルの利用を拒否する。ワークベンチは、この種類の結果では、最初のストリームから表示とCSVの保存を行い、切断した場合は再実行が必要と表示する。
 - 結果キャッシュ（段階2）は本人の中だけで再利用し、利用者をまたいで共有しない。キャッシュの鍵には、上の依存先と版に加えて、文、バインドした値、結果に影響するセッションの値（`TIMEZONE` など）を含める。時刻・乱数・シーケンス・AIの関数を含む文は、キャッシュの対象にしない。
 
+#### 9.12.1 結果キャッシュ（2-06）
+
+- **入口**。セッションの実効値 `USE_CACHED_RESULT` は既定で TRUE。`ALTER SESSION SET USE_CACHED_RESULT=FALSE` なら自動再利用の検索と登録を止める。明示的なページ取得と `RESULT_SCAN` の保存規則は変えない。TRUE への変更または UNSET で実効値に従う。
+- **対象**。通常のページ指定なしの決定的な SELECT で、最後まで正常に受信して保存できた Arrow IPC（16 MiB 以内）を対象とする。実行結果の有効期間は最初の保存から 24 時間未満。ヒットで延長しない。書き込み、EXPLAIN、管理文、システムメタデータ、履歴関数、ステージ、ストリーム、Time Travel は初版では対象外。時刻・乱数・UUID 生成・シーケンス・AI・その他結果が変動する関数を含む場合は、ビュー・SQL UDF・行アクセス・マスキングの展開先も含めて除外する。判定できない場合は再利用しない。
+- **一致条件**。同じアカウント・ウェアハウス内で、同一利用者 ID、主ロール ID、有効ロール ID 集合、文とバインド値、データベース・スキーマ・タイムゾーン・行数上限など結果に関わる実効値が一致すること。既存の保存結果の認可条件に加え、参照表、ビューの元表、入れ子のポリシーが読むマッピング表も含めて同じスナップショットであること。タグ・ポリシー・関数・ビューの定義変更や権限変更を検出する。64 ビットの版は精度を失わず比較する。
+- **再認可**。ウェアハウスの起動・実行枠の取得より前に候補を探し、保存データの読み出し後に Account の最新状態で本人・権限・依存先・期限を再確認する。管理表に外部の書き手がいない前提（§3.6）で、確定した書き込みを反映する制御プレーンの版を使う。確定待ちの書き込みや証明不足はヒット扱いにしない。保存の失敗・欠損・期限切れ・不一致は通常実行へ戻し、権限がなければ通常どおり拒否する。索引が指す保存元のキー、元の文、認可情報とデータのハッシュを照合する。以前のクエリ ID を指定した読み直しは §9.12 の拒否規則を維持する。
+- **応答と観測**。ヒット時はエンジンを起動せず、新たなクエリ ID で同じ結果を返す。`x-shirokuma-result-cache: HIT` で確認できる。直接参照表の公開済みスナップショット情報（`x-shirokuma-pinned`）を元の精度で返す。元の ID や内部の照合情報は公開しない。LAST_QUERY_ID と監査を更新し、元の読み取り列を引き継ぎ、ヒット時の走査量は 0 とする。新 ID の RESULT_SCAN でも元の有効期限・再認可を維持する。
+
 `SHOW` はSQLの結果セットとして返す。列名はSnowflakeの主要な列（`created_on`、`name`、`database_name`、`schema_name`、`owner`、`comment` など）と同じにする。`RESULT_SCAN(LAST_QUERY_ID())` でオブジェクト一覧を絞り込める。`SHOW TERSE` は名前・種類・所属などの主要列だけを返す。
 
 ### 9.13 段階2の自動化
@@ -907,8 +988,135 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | 機能 | 主なコマンド | 実装の方針 |
 |---|---|---|
 | ストリーム | `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE]`、`SELECT ... FROM s`、`SYSTEM$STREAM_HAS_DATA` | Icebergのスナップショット間の差分を読む。`METADATA$ACTION`・`METADATA$ISUPDATE`・`METADATA$ROW_ID` 列。DMLで読むとオフセットを進める |
-| タスク | `CREATE TASK t WAREHOUSE = w SCHEDULE = '...' ｜ AFTER t0 [WHEN ...] AS <文>`、`ALTER TASK RESUME｜SUSPEND`、`EXECUTE TASK`、`TASK_HISTORY()` | CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する |
-| Resource Monitor | `CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = n TRIGGERS ON p PERCENT DO NOTIFY｜SUSPEND｜SUSPEND_IMMEDIATE` | クレジットの代わりに「ウェアハウスのサイズ×実行時間」の単位で数える。単位の換算はこの文書で別に決める |
+| タスク | `CREATE TASK t WAREHOUSE = w [SCHEDULE = '...' ｜ AFTER t0] [WHEN ...] AS INSERT ...`、`ALTER TASK t RESUME｜SUSPEND`、`EXECUTE TASK t`、`DROP TASK t`、`TASK_HISTORY()` | CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する |
+| Resource Monitor | `CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = n TRIGGERS ON p PERCENT DO NOTIFY｜SUSPEND｜SUSPEND_IMMEDIATE` | クレジットの代わりに§9.13.3 の換算で「ウェアハウスのサイズ×実行時間」を数える |
+| WAP | `WRITE WAP`、`AUDIT WAP`、`PUBLISH WAP`、`DISCARD WAP`、`SHOW WAPS ON` | Iceberg のブランチに追記し、検査後に単一コミットで main へ公開する |
+
+#### 9.13.1 Stream の契約（2-01）
+
+管理テーブルに対する変更を、各 Stream の前回消費位置から読み取る。通常版と APPEND_ONLY の区別は [Snowflake の Stream の種類](https://docs.snowflake.com/en/user-guide/streams-intro#types-of-streams) を参考にした。初版では直接の SELECT と単一出力先への INSERT ... SELECT を対象とする。Stream を入力にした MERGE・CTAS、ビューやポリシーの定義内からの参照は対象外。以下の例では、最初の SELECT の後も同じ 1 行を INSERT で読める。
+
+```sql
+CREATE TABLE src (id BIGINT);
+CREATE TABLE dst (id BIGINT);
+CREATE STREAM changes ON TABLE src;
+INSERT INTO src VALUES (1);
+SELECT id, METADATA$ACTION FROM changes;
+INSERT INTO dst SELECT id FROM changes;
+SELECT SYSTEM$STREAM_HAS_DATA('changes');  -- FALSE
+DROP STREAM changes;
+```
+
+**作成と権限**
+
+- `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE | FALSE]` は、スキーマの `CREATE STREAM` と管理テーブルの `SELECT` を確認し、作成時の確定済みの版を起点とする。空表の起点は明示的な空集合。既存行は初回の差分に含めない。既定は FALSE。作成者の主ロールに所有権を与え、`DROP STREAM [IF EXISTS] s` は所有権を確認して保持を解除する。参照名が表・ビューと衝突して別の対象を読まないようにする。
+- 利用時は現在のロールによる Stream と元表の `SELECT`、親の `USAGE` を確認する。利用者に見せる両時点の行には、現在の行アクセス・マスキングと現在のマッピング表を適用する。安全に評価できない組み合わせは拒否する。差分のフィルターや投影から内部列・保護前の値にはアクセスできない。権限がない場合の扱いは §10 に従う。
+- 元表は名前ではなくオブジェクトと物理表の同一性で追う。改名で別の表に切り替えない。削除・再作成、必要な履歴の消失、非互換なスキーマ変更などで区間を再現できない場合は、該当操作を事前に拒否するか、読み取りをエラーにする。暗黙の再初期化は禁止する。
+
+**差分の内容**
+
+- `SELECT ... FROM s` は未消費の起点を除き、読み取りごとに固定した終点を含む。通常は §7 の行識別子を使った両端の正味差分。元表の利用者列に `METADATA$ACTION`（文字列 INSERT / DELETE）、`METADATA$ISUPDATE`（真偽値）、`METADATA$ROW_ID`（同じ表の同じ行で不変の文字列）を追加する。更新は旧値 DELETE と新値 INSERT の対で両方を TRUE とし、単純な挿入・削除は FALSE。片側だけ見える行から不可視側の存在を知らせない。
+- 区間内の挿入後の削除は相殺し、挿入後の更新は最終値の挿入とする。同じ値の別の行は区別し、ファイルの再配置だけのコミットは差分を生じない。`APPEND_ONLY = TRUE` は区間内で新規に挿入された行を挿入時の値で一度ずつ返す。その後更新・削除された場合も含み、更新・削除自体は返さない。
+- `SELECT SYSTEM$STREAM_HAS_DATA('s')` は認可後に未消費の変更の可能性を真偽値で返す。差分があるときは必ず TRUE、同じ版なら FALSE。版だけが進んだ場合の偽陽性を許す。判定と通常の SELECT はオフセットを進めない。
+
+**消費・復旧・回収**
+
+- 手動の DML と後続の Task は同じ消費規則を使う。基本形は `INSERT INTO dst SELECT ... FROM s`。消費単位は Stream ごとの区間全体で、WHERE で一部だけ出力するときも同じ。出力は単一の表。対応できない文は書き込み前に拒否する。
+- 制御プレーンで Stream の識別子・起点を比較し、固定した終点までを操作 ID に排他的に予約する。別の操作による同一区間の重複消費は禁止する。実行中の元表への後続の変更は次回分とする。出力コミットの summary に操作 ID と区間を記録し、成立を確認した場合だけオフセットをその終点まで進める。出力が 0 行でも成功時の消費を立証できるようにする。
+- 不成立が確定したときは進めずに予約を解放する。結果不明の間は §3.6.6 に従って予約・証跡を保護し、DROP や再送でも迂回させない。出力確定直後に停止しても、再開時に照合し、既に成立した出力を再実行せずに未反映のオフセットだけを補う。
+- §7.4 の回収は Stream ごとに必要な起点と中間履歴を保護する。通常の保持を短縮せず、延長の上限には元表の `MAX_DATA_EXTENSION_TIME_IN_DAYS`（既定 14、0〜90）を適用する。通常の保持日数と延長上限の大きい方を使う。上限は `ALTER TABLE t SET MAX_DATA_EXTENSION_TIME_IN_DAYS = n` で変更し、`ALTER TABLE t UNSET MAX_DATA_EXTENSION_TIME_IN_DAYS` で設定を解除する。複数の Stream、実行中の借用、未決着操作の保護を合成する。保持延長は通常の Time Travel の公開期間を延ばさない。
+
+#### 9.13.2 Task の契約（2-02）
+
+[CREATE TASK](https://docs.snowflake.com/en/sql-reference/sql/create-task) と [EXECUTE TASK](https://docs.snowflake.com/en/sql-reference/sql/execute-task) のうち、初版ではウェアハウスを指定した分単位の定期実行、手動実行、先行 Task 成功後の実行を扱う。
+
+```sql
+CREATE TASK collect_changes WAREHOUSE = wh SCHEDULE = '5 MINUTES'
+  WHEN SYSTEM$STREAM_HAS_DATA('changes')
+  AS INSERT INTO dst SELECT id FROM changes;
+CREATE TASK record_count WAREHOUSE = wh AFTER collect_changes
+  AS INSERT INTO counts SELECT COUNT(*) FROM dst;
+ALTER TASK record_count RESUME;
+EXECUTE TASK collect_changes;
+SELECT NAME, STATE, RUN_ID FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY());
+ALTER TASK collect_changes RESUME;
+ALTER TASK collect_changes SUSPEND;
+DROP TASK record_count;
+DROP TASK collect_changes;
+```
+
+**定義と状態**
+
+- `CREATE TASK name WAREHOUSE = wh [SCHEDULE = 'n MINUTE[S]' | AFTER parent] [WHEN SYSTEM$STREAM_HAS_DATA('stream')] AS <DML>`。1 以上の整数の分間隔を用いる。間隔の指定がない根は手動用。初版の子は同一スキーマ・同一所有ロールの先行 Task を 1 つだけ持つ。子の複数登録と多段の依存は可能。循環・自己依存、SCHEDULE と AFTER の併用、依存先のない子は拒否する。依存はオブジェクト ID で管理し、子の残る親の DROP を拒否する。
+- 本文は単一の管理テーブルへの 1 文。INSERT INTO ... SELECT（§9.13.1 の Stream を含む）と INSERT INTO ... VALUES を基本とする。未対応の文、複文、任意のコード、独自の SQL cron 式は拒否する。未修飾の表は Task 定義のデータベース・スキーマで解決する。
+- 作成直後は SUSPENDED。`ALTER TASK name RESUME` で定期実行または依存実行を有効にし、`ALTER TASK name SUSPEND` は新たな自動起動を止める。処理中の操作の決着は続ける。`EXECUTE TASK name` は根を 1 回起動し、停止中でも定期実行を有効にしない。子の直接起動は拒否する。`DROP TASK [IF EXISTS] name` によって未決着の操作や履歴を消さない。
+- 初回の予定時刻は RESUME から指定間隔後。実行は予定時刻以降の最初のタイマー通知で開始する。通常の通知周期は 1 分で、予定時刻と実際の開始時刻には差が生じる。期限前や同じ時刻の再通知で重複起動しない。遅延時は複数回分をまとめ、次回を未来の予定時刻に進める。実行中の同じ系列は重ねない。先行 Task の成功が確定した後にだけ、その実行に対応する有効な子を一度ずつ起動する。失敗・スキップ・結果不明の間は子を実行しない。
+
+**認可と履歴**
+
+- スキーマの CREATE TASK と指定ウェアハウスの USAGE を確認する。所有者は作成時の主ロール。操作には親の USAGE に加え、RESUME・SUSPEND・EXECUTE には OWNERSHIP または OPERATE、DROP には OWNERSHIP を要する。各実行で所有ロールのアカウント権限 EXECUTE TASK、ウェアハウス USAGE、参照・書き込み権限を現在の状態で再確認する。起動者・作成者の追加ロールを引き継がない。所有ロールの権限取消し後は実行を失敗として記録し、出力や Stream の位置を変えない。
+- WHEN は認可後に制御プレーンの確定情報で判定する。変更がない場合は SKIPPED とし、ウェアハウスを起動せず、Stream を消費しない。変更があり得るときは偽陰性による取りこぼしを避ける。
+- `TABLE(INFORMATION_SCHEMA.TASK_HISTORY())`  は引数なしで呼び出す。列は NAME、DATABASE_NAME、SCHEMA_NAME、RUN_ID、SCHEDULED_TIME、STATE、ERROR_CODE。実行中、成功（SUCCEEDED）、失敗（FAILED）、スキップ（SKIPPED）を区別する。対象の所有者・MONITOR・OPERATE またはアカウントの MONITOR EXECUTION を持つロールに限り表示する。履歴から別ロールの SQL 本文や結果を漏らさない。
+
+**実行と復旧**
+
+- Cloudflare 版は [Cron Triggers から Workflows を起動](https://developers.cloudflare.com/workflows/build/trigger-workflows/)し、ネイティブ版は tokio のタイマーで起動する。どちらも同じアカウント台帳で起動権を確保する。GC の起動周期とは分ける。
+- Task の実行 ID を出力 DML の操作 ID にも使い、送信前に永続化する。再配信・再起動時に同じ実行を特定し、§3.6 と §9.13.1 の予約・確定・失敗処理を共有する。出力コミット直後に停止した場合、結果不明の間は区間を保持し、送信済みの証跡と照合する。成立時は不足している消費位置・履歴・子の起動だけを補い、同じ出力を再度書き込まない。失敗が確定した場合は未消費のまま解放する。
+
+#### 9.13.3 Resource Monitor の契約（2-03）
+
+[CREATE RESOURCE MONITOR](https://docs.snowflake.com/en/sql-reference/sql/create-resource-monitor) と [ALTER WAREHOUSE](https://docs.snowflake.com/en/sql-reference/sql/alter-warehouse) のうち、ウェアハウス単位の割り当てと 3 種類の動作を扱う。費用の単位と通知先は ShirokumaLH 独自のものとする。
+
+```sql
+CREATE RESOURCE MONITOR daily_compute WITH CREDIT_QUOTA = 3600
+  TRIGGERS ON 75 PERCENT DO NOTIFY
+           ON 100 PERCENT DO SUSPEND
+           ON 110 PERCENT DO SUSPEND_IMMEDIATE;
+ALTER WAREHOUSE wh SET RESOURCE_MONITOR = daily_compute;
+SHOW RESOURCE MONITORS;
+ALTER WAREHOUSE wh UNSET RESOURCE_MONITOR;
+DROP RESOURCE MONITOR daily_compute;
+```
+
+**単位と集計期間**
+
+- 1 単位は XSMALL の稼働 1 秒。SMALL は毎秒 2、MEDIUM は毎秒 4 単位。クラウドの請求額とは別に管理する。§6.4 の上限は独立して適用し、どちらかが禁止すれば起動できない。
+- 期間は UTC 日次。稼働中の実体をウェアハウスの ID とサイズで識別し、割り当てと稼働が重なる区間だけを合算する。起動と停止の境界は §6.4 と共通。アイドル中も含め、サイズ変更で重なる 2 台はそれぞれ数える。未割り当ての待機プールは除く。同一実体の再照会や再起動で二重に加算しない。秒未満の端数を保持し、整数の比較で閾値を判定する。
+- 1 台に同時に 1 つの Monitor を割り当てる。複数台で共有でき、名前変更でも割り当てを保持する。付け替え・解除時にはその時点までを元の Monitor に残す。新しいオブジェクト ID に旧割り当てを引き継がない。UTC 0 時で使用量と発火状態を更新し、継続稼働は当日分を数える。日付変更・解除だけでは停止中の実体を起動しない。
+
+**定義・権限・通知**
+
+- 作成と割り当て・解除は ACCOUNTADMIN に限定する。ALTER WAREHOUSE IF EXISTS の省略対象は存在しないウェアハウスだけで、既存のウェアハウスに存在しない Monitor を指定した場合はエラー。割り当て済みの Monitor の DROP・置換を拒否し、DROP には OWNERSHIP を要する。`SHOW RESOURCE MONITORS` は OWNERSHIP、MONITOR または MODIFY があるものについて名前、上限、当日の使用量、通知と停止動作の発火状況を表示する。
+- CREDIT_QUOTA とパーセントは正の整数。トリガーは 1 件以上、全トリガーで閾値は重複不可。NOTIFY は 5 件まで、各停止動作は 1 件まで。100% を超える指定を許す。重複、不正値、未対応の句を黙って無視しない。初版ではアカウントへの一括割り当て、任意の集計期間、外部への通知配信、AI 使用量を含めない。
+- 各閾値以上で当日 1 回発火し、同じ通知を再発行しない。NOTIFY は管理者が SQL で確認できる通知記録を台帳に残し、稼働を続ける。停止の指定がない場合は 100% に達しただけでは停止しない。
+
+**制御と復旧**
+
+- SUSPEND は対象の全ウェアハウスへの新規実行と再開を拒否し、実行中の処理が終わってから停止する。SUSPEND_IMMEDIATE は実行中のクエリも中断する。既に通常停止で完了待ちの間でも即時停止へ移行する。待ち行列からの新規開始は許さない。停止中の新規実行と明示・自動の再開は `RESOURCE_LIMIT_EXCEEDED` で拒否する。制御プレーンの照会・解除経路は残す。
+- 新しい SQL が来なくてもタイマーで閾値を検査する。通知・停止は観測時点で行い、遅延や実行中の処理による超過は起こり得る。Task と手動の実行に同じ制限を適用する。送信済みの書き込みは §3.6 の照合を継続し、中断要求だけで未成立とみなさない。再生後も使用量・発火済みの記録と拒否を維持する。停止指示が届かなかった場合は、発火済みでも未停止の実体に再度指示する。
+
+#### 9.13.4 WAP（Write-Audit-Publish、2-07）
+
+管理テーブルへの追記を [Iceberg の監査用ブランチ](https://iceberg.apache.org/docs/latest/branching/#audit-branch) で隔離し、検査に合格した候補だけを公開する。以下は ShirokumaLH 独自の SQL。例では既存の 2 行に 1 行を足す。
+
+```sql
+WRITE WAP batch1 AS INSERT INTO orders VALUES (3, 'new');
+SHOW WAPS ON orders;
+AUDIT WAP batch1 ON orders EXPECT ROWS = 3;
+PUBLISH WAP batch1 ON orders;
+
+WRITE WAP batch2 AS INSERT INTO orders VALUES (4, 'cancel');
+DISCARD WAP batch2 ON orders;
+```
+
+- **WRITE** は 1 回の INSERT ... VALUES で候補を作る。候補名はテーブル ID 内で解決し、物理ブランチ名は内部で生成する。初版は同一表で同時に開ける候補を 1 件に制限し、候補の上書きや追記は許さない。公開済み・破棄済みの名前も同一表では再利用しない。基点の main と候補のスナップショットを固定し、状態を WRITTEN とする。通常の SELECT、Time Travel、CLONE、Stream には公開前の行を一切含めない。
+- **AUDIT** は固定した候補全体を読み、基点分を含む総行数を非負の整数と比較する。一致で AUDITED、不一致では公開できない。検査のやり直しで不一致になった場合も以前の合格を使わない。検査済みの内容を差し替えられないようにする。
+- **PUBLISH** は AUDITED の候補だけを対象とする。表の同一性、スキーマ、基点の main、候補の参照を照合し、競合時は上書きしない。main への反映と候補参照の解除を単一の Iceberg コミットで行い PUBLISHED とする。公開時点から履歴・Stream・結果キャッシュに通常の追記と同じ変更を反映する。[Iceberg の履歴](https://iceberg.apache.org/spec/#table-metadata) に照らし、公開前の時点への照会は公開後も元の行を返す。時刻・オフセット指定の照会で使う公開時刻は、制御プレーンが公開の成立を確認して台帳に記録した時刻とする。応答喪失時は照合で成立を確認するまで、その候補を時刻指定の履歴に含めない。文の ID による照会には物理スナップショットの証跡を使う。
+- **DISCARD** は未公開の候補を検査結果によらず破棄し DISCARDED とする。main を変えず候補の参照を外す。参照の残るファイルを保護し、不要になったファイルだけを通常の GC で回収する。公開済み候補の破棄や二重公開は認めない。
+- **SHOW WAPS ON** は指定表の候補名と状態を表示する。各文で現在のテーブル OWNERSHIP と親の利用権限を確認する。SHOW は Warehouse を使わない。他の 4 文は Warehouse の USAGE も必要。行アクセス・マスキング適用表への WRITE・AUDIT・PUBLISH は初版では対象外。保護の追加後も破棄経路を残し、未公開候補を残したまま表や親を削除できないようにする。
+- §6.4 の保存上限に達したときは新しい WRITE・AUDIT・PUBLISH を止める。回収を可能にする DISCARD と送信済みの照合は継続する。送信を確定する直前に対象・権限と保護状態を再確認する。
+- §9.10.1 のアクセス履歴に成功した WRITE と PUBLISH の変更対象・書き込み列、AUDIT の読み取り対象（総行数のみのため列は空）を記録する。DISCARD と SHOW はメタデータ操作として扱う。
+- 状態遷移はコアで検証し、§3.6 の操作 ID と永続記録で復旧する。送信結果が不明な間は競合する変更と回収を抑止し、再起動・再送でも追記を重複させない。
 
 ## 10. データ型とエラー
 
@@ -930,8 +1138,30 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `TIMESTAMP_LTZ` | `timestamptz` | 0 | 表示はセッションの `TIMEZONE` に変換する |
 | `TIMESTAMP_TZ` | `timestamptz` | 1A | **差異**: 入力の時差（オフセット）を保持せず、UTCに変換して保存する。表示は常にUTC（`+0000`）。`TIMESTAMP_LTZ` とは論理型で区別し、表示が `TIMEZONE` に従わない点が異なる |
 | `TIMESTAMP` | `TIMESTAMP_NTZ` の別名 | 0 | Snowflakeの既定と同じ |
-| `VARIANT`、`OBJECT`、`ARRAY` | Iceberg v3の `variant` | 2 | iceberg-rustとDataFusionの対応状況を段階1の終わりに調べる。対応が不十分なら、JSON文字列で保存して関数で読む暫定案にする |
+| `VARIANT`、`OBJECT`、`ARRAY` | `string`（JSON） | 2 | 論理型ごとに保存時に検証する。§10.1.1 |
 | `GEOGRAPHY`、`GEOMETRY`、`VECTOR` | ― | 範囲外 | |
+
+#### 10.1.1 半構造化データ（2-08）
+
+既存の書き込みが Iceberg v2 に限定されているため、初版では検証済みの JSON テキストを Iceberg の string と Arrow の UTF-8 で運ぶ。制御プレーンでは無引数の VARIANT（任意の JSON 値）、OBJECT（オブジェクト）、ARRAY（配列）を別の論理型として扱う。長さ等の型引数は指定できない。ビューや CTAS の直接列・パス・PARSE_JSON は、別名を付けても論理型を維持する。TO_JSON は VARCHAR を返す。直接の照会結果も JSON 表現で、文字列には二重引用符が付く。オブジェクトのキー順と空白は保証しない。JSON として有効な整数・小数の桁を浮動小数点変換で失わない。SQL NULL は NULL 許可列でのみ保存できる。JSON null は VARIANT の値であり、OBJECT・ARRAY の最上位には格納できない。JSON の深さは最上位の値を 1 として最大 128。更新・一括取り込みを含む書き込み時に不正な JSON や型不一致を拒否する。
+
+```sql
+CREATE TABLE events (id BIGINT, payload VARIANT);
+INSERT INTO events VALUES (1, PARSE_JSON('{"user":{"name":"Ada"},"items":[10,20]}'));
+SELECT payload:user.name::VARCHAR, payload:items[0]::BIGINT FROM events;
+SELECT e.id, f.index, f.value FROM events e,
+  LATERAL FLATTEN(INPUT => e.payload:items) f ORDER BY f.index;
+
+CREATE TABLE raw_events (payload VARIANT);
+COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON);
+```
+
+- [PARSE_JSON](https://docs.snowflake.com/en/sql-reference/functions/parse_json) は文字列を厳密な JSON として解釈する。SQL NULL、空文字、空白だけの入力は SQL NULL。文字列 `'null'` は JSON null。不正な JSON・重複キーはエラーで、`TRY_PARSE_JSON` はその場合 SQL NULL を返す。`TO_JSON` は JSON 表現を返す。`IS_NULL_VALUE` は JSON null で真、それ以外の値で偽、SQL NULL では SQL NULL。
+- [パス参照](https://docs.snowflake.com/en/user-guide/querying-semistructured) は `[表別名.]列:key.child[0]`、二重引用符で囲んだキー、0 始まりの非負整数添字を扱う。JSON キーは大文字小文字を区別する。欠損、範囲外、構造の不一致は SQL NULL。パスの結果は JSON 表現で、`::VARCHAR` は文字列の引用符とエスケープを外し、`::BIGINT` は整数を返す。JSON null のこれらの変換は SQL NULL。文字列リテラルやコメントをパスとして置換しない。
+- [FLATTEN](https://docs.snowflake.com/en/sql-reference/functions/flatten) は上記の別名付きの相関した LATERAL 形式と `TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` を扱う。1 階層を展開し、SEQ（入力行の識別子）、KEY、PATH、INDEX、VALUE、THIS（展開元）を返す。配列では KEY は NULL、INDEX は 0 始まり。オブジェクトでは KEY がキー名で INDEX は NULL。空の配列・オブジェクト、スカラー、NULL は 0 行。`SELECT *` は元表の列と展開した 6 列、`e.*` は元表の列、`f.*` は展開した 6 列だけを返す。1 入力値につき最大 100 万要素、展開時の推定サイズは 64 MiB まで。超過時は `RESOURCE_LIMIT_EXCEEDED` とする。再帰展開や OUTER・MODE・PATH 引数は初版の対象外。
+- JSON の COPY INTO は、列名照合を指定しない単一の VARIANT・OBJECT・ARRAY 列では 1 レコード全体を読み込む。既定は空行を除く 1 行 1 値。`STRIP_OUTER_ARRAY=TRUE` では外側の配列の各要素を 1 レコードとする。列名照合時は対象の半構造化列に対応する JSON 値を保存し、欠損と明示的な null を区別する。重複取り込み防止、エラー処理、通常列への照合は §9.8 に従う。
+- §8.1 のマスキングは元の列に適用する。パス抽出、展開（THIS を含む）、条件判定、集計のいずれも許可された行とマスキング後の値だけを使う。ロールやポリシーが変わった後に以前のキャッシュを流用しない。
+- ポリシー引数と Stream の元表列でも論理型に従って変換する。`CASE` の結果候補や `COALESCE` の引数が SQL NULL を除いて同じ半構造化型なら、その論理型を維持する。
 
 ### 10.2 数値演算の規則
 

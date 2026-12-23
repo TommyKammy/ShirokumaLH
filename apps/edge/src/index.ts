@@ -1,6 +1,7 @@
 // Workersのエントリポイント。
 import { scheduled } from "./gc-workflow";
 export { CollectionWorkflow } from "./gc-workflow";
+export { TaskWorkflow } from "./task-workflow";
 import coreModule from "../wasm/core.wasm";
 import { type AccountApi, createApp } from "./app";
 import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
@@ -63,6 +64,14 @@ const app = createApp<Env>((env) => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ warehouse: id, session, sql, ...options }),
       }),
+    profile: async (warehouse, queryId) => {
+      const res = await gateStub(env, warehouse, await placementHint(env)).fetch("http://gate/profile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ warehouse, queryId }),
+      });
+      return res.ok ? await res.text() : null;
+    },
     // 使う要求で初めて作る。Better Authは作った時点で初期化の非同期処理を始めるので、使わない要求（/v1/sql など）で
     // 作ると、その要求が先に終わった後に別の要求がその処理を待って失敗する（Workersは、要求をまたいだプロミスの
     // 決着を許さない。2026-12-02、計画07の並行負荷で起きた）。

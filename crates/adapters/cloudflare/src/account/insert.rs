@@ -46,6 +46,15 @@ impl AdmittedInsert {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StreamReservationSpec {
+    pub(super) id: ObjectId,
+    pub(super) source_table_uuid: String,
+    pub(super) start: Option<i64>,
+    pub(super) end: Option<i64>,
+    pub(super) append_only: bool,
+}
+
 pub(super) struct AdmittedInsert {
     pub(super) query_id: Option<U128>,
     upload_target: Option<U128>,
@@ -56,6 +65,187 @@ pub(super) struct AdmittedInsert {
     string_limits: Option<Json>,
     pub warehouse: String,
     pub pin: Option<InsertPin>,
+    pub(super) streams: Vec<StreamReservationSpec>,
+}
+
+fn boundary_value(v: Option<i64>) -> String {
+    match v {
+        Some(id) => id.to_string(),
+        None => "empty".to_string(),
+    }
+}
+
+fn planned_streams(pin: &InsertPin) -> Result<Vec<StreamReservationSpec>> {
+    let Some(input) = &pin.input else {
+        return Ok(Vec::new());
+    };
+    let plan: Json =
+        serde_json::from_str(&input.plan).map_err(|_| internal("invalid frozen DML plan"))?;
+    // Older/opaque plans in existing journals do not have the structured scope. They cannot
+    // contain streams; a structured scope with a malformed stream list is rejected below.
+    let Some(scope) = plan.get("scope") else {
+        return Ok(Vec::new());
+    };
+    let Some(list) = scope.get("streams").and_then(Json::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in list {
+        if !item.get("from").and_then(Json::as_bool).unwrap_or(true) {
+            continue;
+        }
+        let id = item
+            .get("stream_id")
+            .and_then(Json::as_str)
+            .and_then(|s| u128::from_str_radix(s, 16).ok())
+            .map(ObjectId)
+            .ok_or_else(|| internal("invalid stream identifier in plan"))?;
+        let source_table_uuid = item
+            .get("source_table_uuid")
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| internal("invalid stream source identity in plan"))?
+            .to_string();
+        let parse_snapshot = |v: Option<&Json>| -> Result<Option<i64>> {
+            match v {
+                Some(Json::Null) | None => Ok(None),
+                Some(Json::Number(n)) => n
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| internal("invalid stream snapshot in plan")),
+                Some(Json::String(s)) => s
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| internal("invalid stream snapshot in plan")),
+                _ => Err(internal("invalid stream snapshot in plan")),
+            }
+        };
+        let start = parse_snapshot(item.get("start_snapshot"))?;
+        if item.get("end_fixed").and_then(Json::as_bool) != Some(true) {
+            return Err(internal("stream end was not fixed during planning"));
+        }
+        let end = parse_snapshot(item.get("end_snapshot"))?;
+        let frozen_snapshot = item
+            .get("source")
+            .and_then(|s| s.get("frozen"))
+            .and_then(|f| f.get("snapshot_id"));
+        let frozen_snapshot = match frozen_snapshot {
+            Some(Json::Null) | None => None,
+            Some(Json::Number(n)) => Some(
+                n.as_i64()
+                    .ok_or_else(|| internal("invalid frozen stream source snapshot"))?,
+            ),
+            Some(Json::String(s)) => Some(
+                s.parse::<i64>()
+                    .map_err(|_| internal("invalid frozen stream source snapshot"))?,
+            ),
+            _ => return Err(internal("invalid frozen stream source snapshot")),
+        };
+        if frozen_snapshot != end {
+            return Err(internal(
+                "stream end does not match the frozen source snapshot",
+            ));
+        }
+        let append_only = item
+            .get("append_only")
+            .and_then(Json::as_bool)
+            .ok_or_else(|| internal("invalid stream append-only flag in plan"))?;
+        out.push(StreamReservationSpec {
+            id,
+            source_table_uuid,
+            start,
+            end,
+            append_only,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_stream_plan(request: &Json, streams: &[StreamReservationSpec]) -> Result<()> {
+    let request_streams = request
+        .get("streams")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let consumed: Vec<&Json> = request_streams
+        .iter()
+        .filter(|s| s.get("from").and_then(Json::as_bool).unwrap_or(true))
+        .collect();
+    if consumed.len() != streams.len() {
+        return Err(Error::new(
+            ErrorCode::CatalogVersionChanged,
+            "The stream binding changed during planning.",
+        ));
+    }
+    for spec in streams {
+        let id = format!("{:032x}", spec.id.0);
+        let Some(item) = consumed
+            .iter()
+            .find(|s| s.get("stream_id").and_then(Json::as_str) == Some(id.as_str()))
+        else {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The stream binding changed during planning.",
+            ));
+        };
+        let start = match item.get("start_snapshot") {
+            Some(Json::Null) | None => None,
+            Some(Json::Number(n)) => n.as_i64(),
+            Some(Json::String(s)) => s.parse::<i64>().ok(),
+            _ => None,
+        };
+        let append_only = item.get("append_only").and_then(Json::as_bool);
+        let uuid = item.get("source_table_uuid").and_then(Json::as_str);
+        if start != spec.start
+            || append_only != Some(spec.append_only)
+            || uuid != Some(spec.source_table_uuid.as_str())
+        {
+            return Err(Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The stream binding changed during planning.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_stream_summary(
+    summary: &Json,
+    operation: U128,
+    streams: &[StreamReservationSpec],
+) -> Result<()> {
+    let op = format!("{:032x}", operation.0);
+    let mut expected_keys = 0usize;
+    for spec in streams {
+        let id = format!("{:032x}", spec.id.0);
+        let prefix = format!("shirokuma.stream.{id}.");
+        let op_key = format!("{prefix}operation");
+        let start_key = format!("{prefix}start");
+        let end_key = format!("{prefix}end");
+        if summary.get(&op_key).and_then(Json::as_str) != Some(op.as_str())
+            || summary.get(&start_key).and_then(Json::as_str)
+                != Some(boundary_value(spec.start).as_str())
+            || summary.get(&end_key).and_then(Json::as_str)
+                != Some(boundary_value(spec.end).as_str())
+        {
+            return Err(internal(
+                "output commit does not match the reserved stream interval",
+            ));
+        }
+        expected_keys += 3;
+    }
+    let actual_keys = summary
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .filter(|k| k.starts_with("shirokuma.stream."))
+                .count()
+        })
+        .unwrap_or(0);
+    if actual_keys != expected_keys {
+        return Err(internal("unexpected stream evidence in the output commit"));
+    }
+    Ok(())
 }
 
 fn conflict() -> Error {
@@ -63,6 +253,17 @@ fn conflict() -> Error {
         ErrorCode::OperationIdConflict,
         "Operation ID belongs to another request.",
     )
+}
+
+fn insert_failure_code(reason: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Json>(reason) {
+        for path in [&v["body"]["code"], &v["error"]["code"], &v["code"]] {
+            if let Some(code) = path.as_str() {
+                return code.to_string();
+            }
+        }
+    }
+    "COMMIT_CONFLICT".to_string()
 }
 
 impl Account {
@@ -88,7 +289,8 @@ impl Account {
             query_id,
         } = write;
         let id = OperationId(operation.0);
-        let actor = self.session(session)?;
+        self.check_task_execute(session)?;
+        let actor = self.session(session)?.clone();
         let principal = principal_key(actor.user);
         if let Some(op) = self.ledger.operation(id) {
             let saved = self.inserts.get(&id).ok_or_else(conflict)?;
@@ -109,7 +311,7 @@ impl Account {
                 // even if this operation is the reason the table is quarantined.
                 let Bound::Request(bound) = shirokuma_sql::bind::bind(
                     self.catalog()?,
-                    actor,
+                    &actor,
                     &parse(sql)?.statement,
                     Some(uuid_string(operation.0)),
                 )?
@@ -240,6 +442,13 @@ impl Account {
             }
             None
         };
+        let stream_specs = match pin {
+            Some(p) if p.input.is_some() => planned_streams(p)?,
+            _ => Vec::new(),
+        };
+        if pin.is_some() {
+            validate_stream_plan(&req, &stream_specs)?;
+        }
         let now = Timestamp(ms.saturating_mul(1000));
         let request = if missing_status.is_some() {
             sql.to_owned()
@@ -276,6 +485,24 @@ impl Account {
                 .is_some_and(|b| b.files.is_empty())
             {
                 ledger.finish_without_changes(id, epoch, Some("[]".into()), now)?;
+                let is_task = self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.task_run(id).is_some());
+                let is_pipe = self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.pipe_run(id).is_some());
+                if is_task || is_pipe {
+                    let mut catalog = self.catalog()?.clone();
+                    if is_task {
+                        catalog.task_succeed(id, self.time(ms))?;
+                    }
+                    if is_pipe {
+                        catalog.pipe_succeed(id, self.time(ms))?;
+                    }
+                    self.catalog = Some(catalog);
+                }
             }
         } else if selected
             .as_ref()
@@ -283,6 +510,26 @@ impl Account {
             .is_some_and(|i| i.copy.is_some())
         {
             return Err(conflict());
+        }
+        let mut catalog_update = None;
+        if !stream_specs.is_empty() {
+            let mut catalog = self.catalog()?.clone();
+            for spec in &stream_specs {
+                let detail = catalog
+                    .stream_detail(spec.id)
+                    .filter(|_| catalog.is_live(spec.id))
+                    .ok_or_else(|| Error::not_found("STREAM"))?;
+                if detail.source_table_uuid != spec.source_table_uuid
+                    || detail.append_only != spec.append_only
+                {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The stream changed during INSERT admission.",
+                    ));
+                }
+                catalog.reserve_stream(spec.id, id, spec.start, spec.end)?;
+            }
+            catalog_update = Some(catalog);
         }
         self.inserts.insert(
             id,
@@ -296,9 +543,13 @@ impl Account {
                 pin: selected,
                 request: req,
                 string_limits,
+                streams: stream_specs,
             },
         );
         self.ledger = ledger;
+        if let Some(catalog) = catalog_update {
+            self.catalog = Some(catalog);
+        }
         self.write_state(id, true)
     }
 
@@ -326,11 +577,18 @@ impl Account {
         ms: i64,
     ) -> Result<Applied> {
         let id = OperationId(operation.0);
+        self.check_task_execute(session)?;
         let saved = self.inserts.get(&id).ok_or_else(conflict)?;
         let pin = saved.pin.as_ref().ok_or_else(conflict)?;
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
         if op.principal != principal_key(self.session(session)?.user) {
             return Err(conflict());
+        }
+        if op.state.is_decided() {
+            return Err(Error::new(
+                ErrorCode::CommitConflict,
+                "INSERT preparation was already settled.",
+            ));
         }
         if op.epoch != expected || !op.children.is_empty() {
             return Err(Error::new(
@@ -379,6 +637,12 @@ pub enum InsertAction {
     Fail {
         reason: String,
     },
+    /// Task のアクセスプロファイルを送信前に台帳へ残す。
+    TaskProfile {
+        profile: String,
+    },
+    /// Task 実行の監査を記録したことを台帳へ残す。
+    TaskAuditAck,
 }
 
 impl Account {
@@ -392,6 +656,28 @@ impl Account {
     ) -> Result<Applied> {
         use shirokuma_core::operation::{ChildSpec, ChildState, ChildTarget};
         let id = OperationId(operation.0);
+        if let InsertAction::TaskAuditAck = action {
+            let mut catalog = self.catalog()?.clone();
+            let changed = catalog.task_audit_emitted(id)?;
+            if changed {
+                self.catalog = Some(catalog);
+            }
+            return Ok(Applied {
+                changed,
+                reply: json!({"kind": "done"}),
+            });
+        }
+        if let InsertAction::TaskProfile { profile } = action {
+            let mut catalog = self.catalog()?.clone();
+            let changed = catalog.task_set_profile(id, profile)?;
+            if changed {
+                self.catalog = Some(catalog);
+            }
+            return Ok(Applied {
+                changed,
+                reply: json!({"kind": "done"}),
+            });
+        }
         let now = Timestamp(ms.saturating_mul(1000));
         let op = self.ledger.operation(id).ok_or_else(conflict)?;
         let saved = self.inserts.get(&id).ok_or_else(conflict)?;
@@ -442,6 +728,7 @@ impl Account {
                 let Some(body) = body else {
                     if (!truncate && !copying && !merging && result != "0")
                         || (truncate && pin.snapshot_id.is_some())
+                        || !saved.streams.is_empty()
                     {
                         return Err(internal("missing INSERT body for nonzero rows"));
                     }
@@ -456,11 +743,26 @@ impl Account {
                     self.ledger
                         .finish_without_changes(id, epoch, Some(result.clone()), now)?;
                     self.ledger.release_lease(id, now)?;
-                    if let Some((table, rows)) = history {
-                        self.catalog
-                            .as_mut()
-                            .ok_or_else(conflict)?
-                            .record_loads(table, rows, ms);
+                    let is_task = self
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.task_run(id).is_some());
+                    let is_pipe = self
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.pipe_run(id).is_some());
+                    if history.is_some() || is_task || is_pipe {
+                        let mut catalog = self.catalog()?.clone();
+                        if let Some((table, rows)) = history {
+                            catalog.record_loads(table, rows, ms);
+                        }
+                        if is_task {
+                            catalog.task_succeed(id, self.time(ms))?;
+                        }
+                        if is_pipe {
+                            catalog.pipe_succeed(id, self.time(ms))?;
+                        }
+                        self.catalog = Some(catalog);
                     }
                     return self.insert_result(id, true);
                 };
@@ -506,6 +808,7 @@ impl Account {
                 {
                     return Err(internal("invalid DML evidence"));
                 }
+                validate_stream_summary(&snapshot["summary"], operation, &saved.streams)?;
                 self.ledger.add_child(
                     id,
                     epoch,
@@ -530,6 +833,8 @@ impl Account {
                         reply: json!({"kind":"insert_dispatch","send":false,"intent":intent,"warehouse":self.usable_warehouse(session)?}),
                     });
                 }
+                // A task run must not start a new send after the owner role lost EXECUTE TASK.
+                self.check_task_execute(session)?;
                 check_binding()?;
                 let child = op
                     .children
@@ -571,8 +876,143 @@ impl Account {
                 self.ledger
                     .fail_before_send(id, epoch, Some(reason.clone()), now)?;
                 self.ledger.release_lease(id, now)?;
+                let is_task = self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.task_run(id).is_some());
+                let is_pipe = self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|c| c.pipe_run(id).is_some());
+                if !saved.streams.is_empty() || is_task || is_pipe {
+                    let mut catalog = self.catalog()?.clone();
+                    for spec in &saved.streams {
+                        catalog.release_stream_reservation(spec.id, id)?;
+                    }
+                    let code = insert_failure_code(reason);
+                    if is_task {
+                        catalog.task_fail(id, &code)?;
+                    }
+                    if is_pipe {
+                        catalog.pipe_fail(id, &code)?;
+                    }
+                    self.catalog = Some(catalog);
+                }
                 self.insert_result(id, true)
             }
+            InsertAction::TaskProfile { .. } | InsertAction::TaskAuditAck => {
+                unreachable!("task audit actions are handled before insert state checks")
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_audit_actions_use_the_edge_protocol_tags() {
+        let profile = InsertAction::TaskProfile {
+            profile: r#"{"route":"warehouse"}"#.into(),
+        };
+        let value = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            value,
+            json!({"stage": "task_profile", "profile": r#"{"route":"warehouse"}"#})
+        );
+        assert_eq!(
+            serde_json::from_value::<InsertAction>(value).unwrap(),
+            profile
+        );
+        let ack = InsertAction::TaskAuditAck;
+        let value = serde_json::to_value(&ack).unwrap();
+        assert_eq!(value, json!({"stage": "task_audit_ack"}));
+        assert_eq!(serde_json::from_value::<InsertAction>(value).unwrap(), ack);
+    }
+
+    #[test]
+    fn variant_frozen_insert_binding_ignores_type_metadata_but_checks_target_schema() {
+        let request = json!({
+            "sql": "INSERT INTO \"D\".\"S\".\"DST\" (\"ID\") SELECT \"ID\" FROM \"D\".\"S\".\"SRC\"",
+            "bindings": [
+                {
+                    "name": "D.S.DST",
+                    "namespace": "ns",
+                    "table": "dst",
+                    "snapshot_id": null,
+                    "schema_id": 0,
+                    "column_types": [["ID", "BIGINT"]]
+                },
+                {
+                    "name": "D.S.SRC",
+                    "namespace": "ns",
+                    "table": "src",
+                    "snapshot_id": null,
+                    "schema_id": 0,
+                    "column_types": [["ID", "BIGINT"]]
+                }
+            ],
+            "security": {
+                "user": "ALICE",
+                "role": "WRITER",
+                "roles": ["WRITER"]
+            }
+        });
+        let admitted = |pin: Option<InsertPin>, request: Json| AdmittedInsert {
+            query_id: None,
+            upload_target: None,
+            primary_role: ObjectId(1),
+            secondary_roles: shirokuma_core::session::SecondaryRoles::None,
+            sql: "INSERT INTO D.S.DST (ID) SELECT ID FROM D.S.SRC".into(),
+            request,
+            string_limits: None,
+            warehouse: "WH".into(),
+            pin,
+            streams: Vec::new(),
+        };
+        let pin = Some(InsertPin {
+            namespace: "ns".into(),
+            table: "dst".into(),
+            table_uuid: "dst-uuid".into(),
+            schema_id: 0,
+            snapshot_id: None,
+            prefixes: vec!["operation".into()],
+            input: Some(Box::new(InsertInput {
+                copy: None,
+                request: request.to_string(),
+                plan: "{}".into(),
+            })),
+        });
+        let frozen = admitted(pin, request.clone());
+        let mut current = request.clone();
+        current["bindings"][1]["schema_id"] = json!(1);
+        current["bindings"][1]["column_types"] =
+            json!([["ID", "BIGINT"], ["LATER", "BIGINT"], ["EXTRA", "VARIANT"]]);
+        current["bindings"][1]["variant_columns"] = json!([["EXTRA", "VARIANT"]]);
+        assert!(frozen.matches_binding(&current));
+
+        let mut target_schema = current.clone();
+        target_schema["bindings"][0]["schema_id"] = json!(1);
+        assert!(!frozen.matches_binding(&target_schema));
+
+        let mut sql = current.clone();
+        sql["sql"] = json!("SELECT 1");
+        assert!(!frozen.matches_binding(&sql));
+
+        let mut role = current.clone();
+        role["security"]["role"] = json!("OTHER");
+        assert!(!frozen.matches_binding(&role));
+
+        let mut policy = current.clone();
+        policy["bindings"][1]["policies"] = json!({"row_access":null,"masks":[],"mapping":[]});
+        assert!(!frozen.matches_binding(&policy));
+
+        // Non-frozen DML keeps the exact request comparison.
+        let plain = admitted(None, request.clone());
+        let mut normal = request;
+        normal["bindings"][1]["schema_id"] = json!(1);
+        normal["bindings"][1]["column_types"] = json!([["ID", "BIGINT"], ["LATER", "BIGINT"]]);
+        assert!(!plain.matches_binding(&normal));
     }
 }

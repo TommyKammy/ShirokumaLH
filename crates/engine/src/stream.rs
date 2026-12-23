@@ -1,0 +1,507 @@
+//! Stream の差分（仕様書 §9.13.1）。
+//!
+//! 元表の2つのスナップショット（消費済みの起点と、読み取りごとに固定した終点）を、行の内部IDで
+//! 突き合わせる。両時点の利用者列には、現在の行アクセス・マスキングと現在のマッピング表を適用する。
+//! `APPEND_ONLY` は区間の中間スナップショットをたどり、新しく現れた行を最初に現れた時点の値で一度だけ返す。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray};
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+use datafusion::common::ScalarValue;
+use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::sql::parser::Statement as DFStatement;
+use datafusion::sql::sqlparser::ast::VisitMut;
+use datafusion::sql::sqlparser::ast::{
+    self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+};
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::spec::Type;
+use iceberg::table::Table;
+
+use crate::context::SecurityContext;
+use crate::dml;
+use crate::engine::{Binding, StreamBinding, base_session, register_provider};
+use crate::error::{EngineError, ErrorCode, Result};
+
+const FIELD_ID_KEY: &str = "PARQUET:field_id";
+const ACTION: &str = "METADATA$ACTION";
+const ISUPDATE: &str = "METADATA$ISUPDATE";
+const ROW_ID: &str = "METADATA$ROW_ID";
+
+/// 出力コミットの summary に書く、消費した Stream の区間。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamEvidence {
+    pub stream_id: String,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+}
+
+pub(crate) struct StreamOutput {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+    pub end_snapshot: Option<i64>,
+    pub user_columns: usize,
+}
+
+fn unavailable() -> EngineError {
+    EngineError::new(
+        ErrorCode::TimeTravelDataNotAvailable,
+        "The stream history is no longer available.",
+    )
+}
+
+fn is_hidden(field: &Field, hidden_id: i32, hidden_name: &str) -> bool {
+    field
+        .metadata()
+        .get(FIELD_ID_KEY)
+        .and_then(|v| v.parse::<i32>().ok())
+        == Some(hidden_id)
+        || field.name() == hidden_name
+}
+
+fn display_type(
+    data_type: &DataType,
+    field_id: Option<u32>,
+    zones: &BTreeMap<u32, String>,
+) -> DataType {
+    match (data_type, field_id.and_then(|id| zones.get(&id))) {
+        (DataType::Timestamp(unit, _), Some(zone)) => {
+            DataType::Timestamp(*unit, Some(zone.as_str().into()))
+        }
+        _ => data_type.clone(),
+    }
+}
+
+fn user_schema(
+    physical: &SchemaRef,
+    hidden_id: i32,
+    hidden_name: &str,
+    zones: &[(u32, String)],
+) -> Result<SchemaRef> {
+    let zones: BTreeMap<u32, String> = zones.iter().cloned().collect();
+    let mut fields = Vec::new();
+    for field in physical.fields() {
+        if is_hidden(field, hidden_id, hidden_name) {
+            continue;
+        }
+        if matches!(field.name().as_str(), ACTION | ISUPDATE | ROW_ID) {
+            return Err(EngineError::unsupported(
+                "A source column conflicts with a stream metadata column.",
+            ));
+        }
+        let id = field
+            .metadata()
+            .get(FIELD_ID_KEY)
+            .and_then(|v| v.parse::<u32>().ok());
+        let ty = display_type(field.data_type(), id, &zones);
+        fields.push(Arc::new(
+            Field::new(field.name(), ty, field.is_nullable())
+                .with_metadata(field.metadata().clone()),
+        ));
+    }
+    Ok(Arc::new(ArrowSchema::new(fields)))
+}
+
+fn rows_from_batches(
+    batches: &[RecordBatch],
+    hidden_id: i32,
+    hidden_name: &str,
+    user: &SchemaRef,
+) -> Result<BTreeMap<String, Vec<ScalarValue>>> {
+    let mut rows = BTreeMap::new();
+    for batch in batches {
+        let schema = batch.schema();
+        let hidden = schema
+            .fields()
+            .iter()
+            .find(|f| is_hidden(f, hidden_id, hidden_name))
+            .and_then(|f| schema.index_of(f.name()).ok())
+            .ok_or_else(|| EngineError::internal("Missing stream row identity column"))?;
+        let ids = batch
+            .column(hidden)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| EngineError::internal("Invalid stream row identity column"))?;
+        let mut columns = Vec::with_capacity(user.fields().len());
+        for field in user.fields() {
+            let pos = schema.index_of(field.name()).map_err(|_| {
+                EngineError::internal("Stream policy output is missing a source column")
+            })?;
+            let column: ArrayRef = if batch.column(pos).data_type() == field.data_type() {
+                Arc::clone(batch.column(pos))
+            } else {
+                cast_with_options(
+                    batch.column(pos),
+                    field.data_type(),
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?
+            };
+            columns.push(column);
+        }
+        for i in 0..batch.num_rows() {
+            if ids.is_null(i) {
+                return Err(EngineError::internal("Missing stream row identity value"));
+            }
+            let id = ids.value(i).to_string();
+            let values = columns
+                .iter()
+                .map(|c| ScalarValue::try_from_array(c, i))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if rows.insert(id, values).is_some() {
+                return Err(EngineError::internal(
+                    "Duplicate row identity in stream source",
+                ));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+struct SnapshotRows {
+    raw: BTreeMap<String, Vec<ScalarValue>>,
+    visible: BTreeMap<String, Vec<ScalarValue>>,
+}
+
+struct SnapshotRead<'a> {
+    table: &'a Table,
+    physical_schema: &'a SchemaRef,
+    hidden_id: i32,
+    hidden_name: &'a str,
+    user: &'a SchemaRef,
+    policies: &'a crate::policy::ResolvedPolicies,
+    security: &'a SecurityContext,
+    zones: &'a [(u32, String)],
+}
+
+impl SnapshotRead<'_> {
+    async fn read(&self, snapshot: Option<i64>) -> Result<SnapshotRows> {
+        let batches = dml::read_snapshot(self.table, snapshot, self.physical_schema).await?;
+        let raw_rows = rows_from_batches(&batches, self.hidden_id, self.hidden_name, self.user)?;
+        let mem = MemTable::try_new(Arc::clone(self.physical_schema), vec![batches])?;
+        let raw: Arc<dyn TableProvider> = Arc::new(mem);
+        let timed = crate::formats::timestamp_view(raw, self.zones)?;
+        let guarded = crate::policy::guard(
+            self.security.clone(),
+            crate::policy::ResolvedTable {
+                name: "__shirokuma_stream_source".into(),
+                provider: timed,
+                policies: self.policies.clone(),
+                origin: crate::policy::Origin::Internal,
+            },
+        )
+        .await?;
+        let ctx = base_session(self.security);
+        register_provider(&ctx, "__shirokuma_stream_rows", guarded)?;
+        let batches = ctx
+            .sql("SELECT * FROM __shirokuma_stream_rows")
+            .await?
+            .collect()
+            .await?;
+        let visible = rows_from_batches(&batches, self.hidden_id, self.hidden_name, self.user)?;
+        Ok(SnapshotRows {
+            raw: raw_rows,
+            visible,
+        })
+    }
+}
+
+fn snapshot_chain(
+    metadata: &iceberg::spec::TableMetadata,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Result<Vec<i64>> {
+    if start == end {
+        return Ok(Vec::new());
+    }
+    if start.is_some() && end.is_none() {
+        return Err(unavailable());
+    }
+    if let Some(id) = start
+        && metadata.snapshot_by_id(id).is_none()
+    {
+        return Err(unavailable());
+    }
+    if let Some(id) = end
+        && metadata.snapshot_by_id(id).is_none()
+    {
+        return Err(unavailable());
+    }
+    let mut chain = Vec::new();
+    let mut current = end;
+    let mut seen = BTreeSet::new();
+    while current != start {
+        let id = current.ok_or_else(unavailable)?;
+        if !seen.insert(id) {
+            return Err(unavailable());
+        }
+        let snapshot = metadata.snapshot_by_id(id).ok_or_else(unavailable)?;
+        chain.push(id);
+        current = snapshot.parent_snapshot_id();
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+struct OutputRow {
+    values: Vec<ScalarValue>,
+    action: &'static str,
+    is_update: bool,
+    row_id: String,
+}
+
+pub(crate) async fn evaluate(
+    table: Table,
+    source: &Binding,
+    stream: &StreamBinding,
+    policies: &crate::policy::ResolvedPolicies,
+    security: &SecurityContext,
+) -> Result<StreamOutput> {
+    let metadata = table.metadata();
+    if metadata.uuid().to_string() != stream.source_table_uuid {
+        return Err(EngineError::new(
+            ErrorCode::CatalogVersionChanged,
+            "The stream source table was replaced.",
+        ));
+    }
+    let hidden_id = crate::row_identity::field_id(metadata)?.ok_or_else(|| {
+        EngineError::unsupported(
+            "Streams require a managed table with row identity (the 1A-05 row identifier).",
+        )
+    })?;
+    let schema_id = source
+        .schema_id
+        .unwrap_or_else(|| metadata.current_schema_id());
+    let iceberg_schema = metadata
+        .schema_by_id(schema_id)
+        .ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "The published schema for the stream source is unavailable.",
+            )
+        })?
+        .clone();
+    let hidden_field = iceberg_schema
+        .as_struct()
+        .fields()
+        .iter()
+        .find(|f| {
+            f.id == hidden_id
+                && *f.field_type == Type::Primitive(iceberg::spec::PrimitiveType::String)
+        })
+        .ok_or_else(|| EngineError::internal("Missing stream row identity field"))?;
+    let hidden_name = hidden_field.name.clone();
+    let physical_schema = Arc::new(schema_to_arrow_schema(&iceberg_schema)?);
+    let user = user_schema(
+        &physical_schema,
+        hidden_id,
+        &hidden_name,
+        &source.timestamp_zones,
+    )?;
+
+    let start = stream.start_snapshot;
+    let end = if stream.end_fixed {
+        stream.end_snapshot
+    } else {
+        metadata.current_snapshot_id()
+    };
+    let chain = snapshot_chain(metadata, start, end)?;
+
+    let reader = SnapshotRead {
+        table: &table,
+        physical_schema: &physical_schema,
+        hidden_id,
+        hidden_name: &hidden_name,
+        user: &user,
+        policies,
+        security,
+        zones: &source.timestamp_zones,
+    };
+    let initial = reader.read(start).await?;
+
+    let mut out = Vec::new();
+    if stream.append_only {
+        let initial_ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
+        let mut emitted = BTreeSet::new();
+        for id in chain {
+            let snapshot = reader.read(Some(id)).await?;
+            for (row_id, _) in snapshot.raw {
+                if !initial_ids.contains(&row_id)
+                    && emitted.insert(row_id.clone())
+                    && let Some(values) = snapshot.visible.get(&row_id)
+                {
+                    out.push(OutputRow {
+                        values: values.clone(),
+                        action: "INSERT",
+                        is_update: false,
+                        row_id,
+                    });
+                }
+            }
+        }
+    } else {
+        let end_rows = reader.read(end).await?;
+        let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
+        ids.extend(end_rows.raw.keys().cloned());
+        for row_id in ids {
+            match (
+                initial.raw.get(&row_id),
+                end_rows.raw.get(&row_id),
+                initial.visible.get(&row_id),
+                end_rows.visible.get(&row_id),
+            ) {
+                (None, Some(_), _, Some(new)) => out.push(OutputRow {
+                    values: new.clone(),
+                    action: "INSERT",
+                    is_update: false,
+                    row_id,
+                }),
+                (Some(_), None, Some(old), _) => out.push(OutputRow {
+                    values: old.clone(),
+                    action: "DELETE",
+                    is_update: false,
+                    row_id,
+                }),
+                (Some(old_raw), Some(new_raw), Some(old), Some(new)) if old_raw != new_raw => {
+                    out.push(OutputRow {
+                        values: old.clone(),
+                        action: "DELETE",
+                        is_update: true,
+                        row_id: row_id.clone(),
+                    });
+                    out.push(OutputRow {
+                        values: new.clone(),
+                        action: "INSERT",
+                        is_update: true,
+                        row_id,
+                    });
+                }
+                // Only one side is visible: do not reveal the invisible side's existence.
+                (Some(_), Some(_), Some(old), None) => out.push(OutputRow {
+                    values: old.clone(),
+                    action: "DELETE",
+                    is_update: false,
+                    row_id,
+                }),
+                (Some(_), Some(_), None, Some(new)) => out.push(OutputRow {
+                    values: new.clone(),
+                    action: "INSERT",
+                    is_update: false,
+                    row_id,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    let mut fields: Vec<Arc<Field>> = user.fields().iter().cloned().collect();
+    let user_columns = fields.len();
+    fields.push(Arc::new(Field::new(ACTION, DataType::Utf8, false)));
+    fields.push(Arc::new(Field::new(ISUPDATE, DataType::Boolean, false)));
+    fields.push(Arc::new(Field::new(ROW_ID, DataType::Utf8, false)));
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let batch = if out.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&schema))
+    } else {
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(user.fields().len() + 3);
+        for (i, field) in user.fields().iter().enumerate() {
+            let array = ScalarValue::iter_to_array(out.iter().map(|r| r.values[i].clone()))?;
+            let array = if array.data_type() == field.data_type() {
+                array
+            } else {
+                cast_with_options(
+                    &array,
+                    field.data_type(),
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?
+            };
+            columns.push(array);
+        }
+        columns.push(Arc::new(StringArray::from(
+            out.iter().map(|r| r.action).collect::<Vec<_>>(),
+        )));
+        columns.push(Arc::new(BooleanArray::from(
+            out.iter().map(|r| r.is_update).collect::<Vec<_>>(),
+        )));
+        columns.push(Arc::new(StringArray::from(
+            out.iter().map(|r| r.row_id.clone()).collect::<Vec<_>>(),
+        )));
+        RecordBatch::try_new(Arc::clone(&schema), columns)?
+    };
+    Ok(StreamOutput {
+        schema,
+        batches: vec![batch],
+        end_snapshot: end,
+        user_columns,
+    })
+}
+
+struct RewriteHasData<'a> {
+    values: &'a BTreeMap<String, bool>,
+}
+
+fn has_data_literal(args: &FunctionArguments) -> Option<String> {
+    let FunctionArguments::List(list) = args else {
+        return None;
+    };
+    if list.args.len() != 1 {
+        return None;
+    }
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) = &list.args[0] else {
+        return None;
+    };
+    match &v.value {
+        ast::Value::SingleQuotedString(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+impl datafusion::sql::sqlparser::ast::VisitorMut for RewriteHasData<'_> {
+    type Break = EngineError;
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(f) = expr {
+            let name = match f.name.0.as_slice() {
+                [ast::ObjectNamePart::Identifier(i)] => i.value.as_str(),
+                _ => return ControlFlow::Continue(()),
+            };
+            if name.eq_ignore_ascii_case("SYSTEM$STREAM_HAS_DATA") {
+                let Some(arg) = has_data_literal(&f.args) else {
+                    return ControlFlow::Break(EngineError::syntax(
+                        "SYSTEM$STREAM_HAS_DATA expects a stream name string",
+                    ));
+                };
+                let Some(value) = self.values.get(&arg) else {
+                    return ControlFlow::Break(EngineError::internal(
+                        "Unbound stream in SYSTEM$STREAM_HAS_DATA",
+                    ));
+                };
+                *expr = Expr::value(ast::Value::Boolean(*value));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+pub(crate) fn rewrite_has_data(
+    stmt: &mut DFStatement,
+    values: &BTreeMap<String, bool>,
+) -> Result<()> {
+    if let DFStatement::Statement(s) = stmt {
+        let mut v = RewriteHasData { values };
+        match s.visit(&mut v) {
+            ControlFlow::Continue(()) => {}
+            ControlFlow::Break(e) => return Err(e),
+        }
+    }
+    Ok(())
+}

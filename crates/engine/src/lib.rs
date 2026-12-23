@@ -16,11 +16,13 @@
 //! - [`runtime`](mod@runtime): メモリの上限、ディスクへの退避、その最大値、文の待ち行列（計画06c）
 //! - [`uniform_parts`](mod@uniform_parts): R2のマルチパートのために、書き込みを同じ大きさのパートに分ける（計画06c）
 
+pub mod access;
 pub mod audit;
 pub mod barrier;
 pub mod cancel;
 pub mod clone;
 pub mod context;
+pub(crate) mod csv;
 pub mod dml;
 pub mod engine;
 pub mod error;
@@ -41,16 +43,20 @@ mod routine;
 pub mod row_identity;
 pub mod runtime;
 pub mod snapshot;
+pub mod stream;
 mod time_travel;
 pub mod types;
 pub mod uniform_parts;
+pub mod variant;
 mod visibility;
+pub mod wap;
 
 pub use context::SecurityContext;
 pub use engine::{
     Binding, BindingPolicies, ColumnChangeResult, ColumnChangeSpec, ColumnMode, ColumnSpec,
     CommitOutcome, Engine, EngineConfig, MappingPin, Prepared, PreparedSchemaChange, PreparedWrite,
-    StatementResult, StatementScope, ViewBinding, commit_outcome,
+    StageBinding, StageSource, StatementResult, StatementScope, StreamBinding, ViewBinding,
+    commit_outcome,
 };
 pub use error::{EngineError, Result};
 pub use physical::Evidence;

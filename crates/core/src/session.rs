@@ -43,6 +43,8 @@ pub struct Session {
     pub schema: Option<ObjectId>,
     /// `ALTER SESSION` で設定したパラメータ。
     pub params: Params,
+    /// ロールだけの主体（Task の実行）。利用者のロールの付与・パラメータを引き継がない。
+    pub role_only: bool,
 }
 
 impl Session {
@@ -121,6 +123,7 @@ impl Catalog {
             database: None,
             schema: None,
             params: Params::new(),
+            role_only: false,
         };
         let rs = self.role_set(&self.principal(&session))?;
         let usable = |id: ObjectId| {
@@ -149,6 +152,9 @@ impl Catalog {
 
     /// 文を実行する主体。`SECONDARY ROLES ALL` はユーザーに直接付与されているロールへ展開する。
     pub fn principal(&self, s: &Session) -> Principal {
+        if s.role_only {
+            return Principal::role(s.primary_role);
+        }
         Principal {
             user: Some(s.user),
             primary_role: s.primary_role,
@@ -227,6 +233,19 @@ impl Catalog {
         let rs = self.role_set(&self.principal(s))?;
         let name = |id: ObjectId| self.object(id).map(|o| o.name.clone());
         let live_name = |id: Option<ObjectId>| id.filter(|i| self.is_live(*i)).and_then(name);
+        if s.role_only {
+            let role = name(rs.primary()).ok_or_else(|| Error::internal("unknown role"))?;
+            return Ok(SessionContext {
+                account: self.account_name().clone(),
+                user: role.clone(),
+                role: role.clone(),
+                secondary_roles: Vec::new(),
+                available_roles: alloc::vec![role],
+                warehouse: live_name(s.warehouse),
+                database: live_name(s.database),
+                schema: live_name(s.schema),
+            });
+        }
         let mut available: Vec<Ident> = self
             .available_roles(s.user)
             .into_iter()
@@ -412,7 +431,11 @@ impl Catalog {
     /// セッションのパラメータの値: セッション > ユーザー > アカウント > 既定値（仕様書 §5.2）。
     pub fn session_param(&self, s: &Session, param: Param) -> ParamValue {
         let empty = Params::new();
-        let user = self.user_params(s.user).unwrap_or(&empty);
+        let user = if s.role_only {
+            &empty
+        } else {
+            self.user_params(s.user).unwrap_or(&empty)
+        };
         resolve_session(param, &s.params, user, self.account_params())
     }
 

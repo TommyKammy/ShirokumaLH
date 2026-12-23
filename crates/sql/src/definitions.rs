@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use shirokuma_core::catalog::{Catalog, Detail};
+use shirokuma_core::catalog::{Catalog, Detail, tag_type_family};
 use shirokuma_core::id::ObjectId;
 use shirokuma_core::ident::Ident;
 use shirokuma_core::kind::ObjectKind;
@@ -77,19 +77,48 @@ pub fn table_policies(
     table: ObjectId,
     hidden: impl Fn(ObjectId) -> bool,
 ) -> Vec<Definition> {
-    catalog
-        .assignments_on(table)
-        .filter_map(|a| {
-            let policy = catalog.object(a.policy)?;
-            let detail = policy.detail.policy()?;
-            Some(Definition {
-                key: format!("{:x}", a.policy.0),
-                text: detail.body.clone(),
-                scope: scope_of(catalog, a.policy),
-                redact: hidden(policy.owner),
-            })
-        })
-        .collect()
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push = |policy_id: ObjectId, out: &mut Vec<Definition>| {
+        if !seen.insert(policy_id) {
+            return;
+        }
+        let Some(policy) = catalog.object(policy_id) else {
+            return;
+        };
+        let Some(detail) = policy.detail.policy() else {
+            return;
+        };
+        out.push(Definition {
+            key: format!("{:x}", policy_id.0),
+            text: detail.body.clone(),
+            scope: scope_of(catalog, policy_id),
+            redact: hidden(policy.owner),
+        });
+    };
+    for a in catalog.assignments_on(table) {
+        push(a.policy, &mut out);
+    }
+    if let Some(columns) = catalog.object(table).and_then(|o| o.detail.columns()) {
+        let assignments = catalog.tag_assignments_on(table);
+        for column in columns {
+            let Some(key) = tag_type_family(&column.logical_type) else {
+                continue;
+            };
+            let mut tags = BTreeSet::new();
+            for a in &assignments {
+                if a.column.is_none() || a.column == Some(column.field_id) {
+                    tags.insert(a.tag);
+                }
+            }
+            for tag in tags {
+                if let Some(policy) = catalog.tag_masking_policy(tag, key) {
+                    push(policy, &mut out);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Definitions for CatalogDefinitions<'_> {
@@ -97,7 +126,7 @@ impl Definitions for CatalogDefinitions<'_> {
         let Some(id) = lookup_in_schema(
             self.catalog,
             scope,
-            &[ObjectKind::Table, ObjectKind::View],
+            &[ObjectKind::Table, ObjectKind::View, ObjectKind::Stream],
             name,
         ) else {
             return Relation::Unknown;
@@ -108,6 +137,9 @@ impl Definitions for CatalogDefinitions<'_> {
         match &o.detail {
             Detail::Table { .. } => Relation::Table {
                 policies: table_policies(self.catalog, id, |o| self.hidden(o)),
+            },
+            Detail::Stream(stream) => Relation::Table {
+                policies: table_policies(self.catalog, stream.source, |o| self.hidden(o)),
             },
             Detail::View {
                 definition, secure, ..

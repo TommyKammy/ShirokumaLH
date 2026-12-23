@@ -18,8 +18,8 @@ use shirokuma_engine::barrier::Barrier;
 use shirokuma_engine::error::{EngineError, ErrorCode};
 use shirokuma_engine::explain::explain;
 use shirokuma_engine::policy::{
-    MaskSpec, PolicyArg, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec, Scope,
-    build_session,
+    MaskSpec, Origin, PolicyArg, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec,
+    Scope, build_session,
 };
 
 fn orders_provider() -> Arc<MemTable> {
@@ -100,6 +100,7 @@ fn region_map_table() -> ResolvedTable {
         name: "SALES.SEC.REGION_MAP".into(),
         provider: region_map_provider(),
         policies: ResolvedPolicies::none(),
+        origin: Origin::Managed,
     }
 }
 
@@ -111,7 +112,9 @@ fn orders_table(visible: bool) -> ResolvedTable {
             row_access: Some(region_policy(visible)),
             masks: masks(visible),
             mapping: vec![region_map_table()],
+            column_types: Vec::new(),
         },
+        origin: Origin::Managed,
     }
 }
 
@@ -260,6 +263,8 @@ fn plain_view(name: &str, sql: &str, secure: bool) -> ResolvedView {
         tables: vec![orders_table(false)],
         views: vec![],
         row_access: None,
+        column_types: Vec::new(),
+        origin: Origin::Managed,
     }
 }
 
@@ -550,6 +555,7 @@ async fn policies_on_mapping_tables_are_also_evaluated_as_the_invoker() {
         }),
         masks: vec![],
         mapping: vec![],
+        column_types: Vec::new(),
     };
     let mut orders = orders_table(false);
     orders.policies.mapping = vec![map];
@@ -834,7 +840,9 @@ async fn internal_mask_aliases_do_not_collide_with_real_columns() {
                 visible: false,
             }],
             mapping: vec![],
+            column_types: Vec::new(),
         },
+        origin: Origin::Managed,
     };
     let ctx = build_session(
         analyst(),

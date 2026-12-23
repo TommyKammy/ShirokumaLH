@@ -205,10 +205,18 @@ export class EngineProcesses implements EnginePort {
     return this.engine(size).checkMappingPins(size, pins);
   }
 
-  async cancel(size: string, queryId: string): Promise<void> {
+  profile(size: string, queryId: string): Promise<string | null> {
+    try {
+      return this.engine(size).profile(size, queryId);
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+
+  async cancel(size: string, queryId: string, reason?: "abort" | "monitor"): Promise<void> {
     // 動いていなければ、実行中の文はない。
     const r = this.running.get(size);
-    if (r !== undefined) await r.engine.cancel(size, queryId);
+    if (r !== undefined) await r.engine.cancel(size, queryId, reason);
   }
 
   /** そのサイズのプロセスが動いているか。 */

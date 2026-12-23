@@ -42,6 +42,10 @@ impl Timestamp {
                 .saturating_add(seconds.saturating_mul(Self::MICROS_PER_SECOND)),
         )
     }
+
+    pub const fn saturating_add(self, micros: i64) -> Timestamp {
+        Timestamp(self.0.saturating_add(micros))
+    }
 }
 
 /// IDプロバイダが発行する検証済みの `(iss, sub)` の組。組に一意の制約を掛ける（仕様書 §4.1）。

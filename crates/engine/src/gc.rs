@@ -67,6 +67,70 @@ fn physical(name: &str, prefix: &str) -> bool {
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn stream_pin(pin: &str) -> Option<(Option<i64>, i64, bool)> {
+    let rest = pin.strip_prefix("stream:")?;
+    let mut parts = rest.split(':');
+    let start = match parts.next()? {
+        "empty" => None,
+        v => Some(v.parse::<i64>().ok()?),
+    };
+    let cutoff = parts.next()?.parse::<i64>().ok()?;
+    let append_only = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    // The trailing token is reserved for a fixed end; currently always "latest".
+    let _ = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((start, cutoff, append_only))
+}
+
+fn stream_protected(t: &Table, pins: &BTreeSet<String>) -> Result<BTreeSet<i64>> {
+    let m = t.metadata();
+    let mut protected = BTreeSet::new();
+    let mut chain: Vec<(i64, i64)> = Vec::new();
+    let mut cursor = m.current_snapshot_id();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            return Err(changed());
+        }
+        let Some(s) = m.snapshot_by_id(id) else { break };
+        chain.push((id, s.timestamp_ms()));
+        cursor = s.parent_snapshot_id();
+    }
+    for pin in pins {
+        let Some((start, cutoff, _append_only)) = stream_pin(pin) else {
+            return Err(changed());
+        };
+        // Stream の読み取りは起点から現在までの親チェーンをたどる。通常版も
+        // 中間の版が消えるとチェーンが切れるため、有効期限内の連続区間を保護する。
+        if let Some(start) = start {
+            if let Some(pos) = chain.iter().position(|(id, _)| *id == start) {
+                for &(id, ts) in &chain[..=pos] {
+                    if ts >= cutoff {
+                        protected.insert(id);
+                    }
+                }
+            } else if let Some(s) = m.snapshot_by_id(start)
+                && s.timestamp_ms() >= cutoff
+            {
+                protected.insert(start);
+            }
+        } else {
+            for &(id, ts) in &chain {
+                if ts >= cutoff {
+                    protected.insert(id);
+                }
+            }
+        }
+    }
+    Ok(protected)
+}
+
 /// Keep the last commit before the window: it is visible at the left
 /// boundary and is the parent of the first in-window STATEMENT.
 fn expirable(t: &Table, target: &Target) -> Result<Vec<i64>> {
@@ -74,9 +138,11 @@ fn expirable(t: &Table, target: &Target) -> Result<Vec<i64>> {
         return Ok(vec![]);
     };
     // registerTable copies the entire ancestry, not just the chosen manifest.
-    if !target.pins.is_empty() {
+    // Numeric snapshot pins keep the historical "no expiration" behavior.
+    if !target.pins.is_empty() && !target.pins.iter().all(|p| p.starts_with("stream:")) {
         return Ok(vec![]);
     }
+    let protected = stream_protected(t, &target.pins)?;
     let m = t.metadata();
     let mut cursor = m.current_snapshot_id();
     let mut visited = BTreeSet::new();
@@ -88,7 +154,7 @@ fn expirable(t: &Table, target: &Target) -> Result<Vec<i64>> {
         }
         let Some(s) = m.snapshot_by_id(id) else { break };
         if target.retain_zero || s.timestamp_ms() < cutoff {
-            if boundary {
+            if boundary && !protected.contains(&id) {
                 expired.push(id);
             }
             boundary = true;

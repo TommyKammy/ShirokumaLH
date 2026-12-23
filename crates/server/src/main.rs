@@ -30,9 +30,14 @@ async fn main() {
         return;
     }
     if let Some(mode) = std::env::args().nth(1)
-        && matches!(mode.as_str(), "--gc-worker" | "--gc-http")
+        && matches!(mode.as_str(), "--gc-worker" | "--gc-http" | "--task-worker")
     {
-        if let Err(e) = gc::run(mode == "--gc-http").await {
+        let result = if mode == "--task-worker" {
+            gc::task_worker().await
+        } else {
+            gc::run(mode == "--gc-http").await
+        };
+        if let Err(e) = result {
             eprintln!("Maintenance worker stopped: {e}");
             std::process::exit(1);
         }

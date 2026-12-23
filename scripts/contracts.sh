@@ -160,6 +160,9 @@ for target in workers:$workers_port native:$node_port; do
     pnpm --filter @shirokumalh/contracts test; then
     status=1
   fi
+  if ! node apps/edge/test/tag-contract.mjs "$port" "$name"; then
+    status=1
+  fi
 done
 
 if [[ $status -eq 0 ]]; then
@@ -211,6 +214,24 @@ if [[ $status -eq 0 ]]; then
   done
   stop_edges
   check_row_ids resume
+fi
+if [[ $status -eq 0 ]]; then
+  echo "== stream contracts on Workers and native edges (gc pipeline)"
+  if ! LH_TEST=stream bash scripts/gc-contracts.sh; then
+    status=1
+  fi
+fi
+if [[ $status -eq 0 ]]; then
+  echo "== task contracts on Workers and native edges (schedule, history, restart)"
+  if ! LH_TEST=task bash scripts/gc-contracts.sh; then
+    status=1
+  fi
+fi
+if [[ $status -eq 0 ]]; then
+  echo "== resource monitor contracts on Workers and native edges (notify, two-stage suspend, unassign)"
+  if ! LH_TEST=resource-monitor bash scripts/gc-contracts.sh; then
+    status=1
+  fi
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"

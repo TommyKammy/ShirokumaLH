@@ -121,6 +121,7 @@ const EDGE_ERRORS = {
   INVALID_PARAMETER_VALUE: { sqlstate: "22023", status: 400 },
   FEATURE_NOT_SUPPORTED: { sqlstate: "0A000", status: 501 },
   OBJECT_NOT_FOUND: { sqlstate: "42S02", status: 404 },
+  OBJECT_ALREADY_EXISTS: { sqlstate: "42710", status: 409 },
   INTERNAL_ERROR: { sqlstate: "XX000", status: 500 },
   STATEMENT_TIMEOUT: { sqlstate: "57014", status: 504 },
   QUEUE_TIMEOUT: { sqlstate: "57014", status: 504 },

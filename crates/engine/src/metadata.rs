@@ -17,6 +17,7 @@ pub(crate) fn resolve(name: String, rows: &ResultSet) -> Result<ResolvedTable, E
         name,
         provider: Arc::new(MemTable::try_new(data.schema, vec![data.batches])?),
         policies: ResolvedPolicies::none(),
+        origin: crate::policy::Origin::Internal,
     })
 }
 
@@ -109,6 +110,7 @@ pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineEr
         pinned: Vec::new(),
         mapping_pins: Vec::new(),
         committed_snapshot: None,
+        access: None,
     })
 }
 
@@ -204,6 +206,7 @@ pub(crate) fn resolve_saved(
                     vec![batches],
                 )?),
                 policies: ResolvedPolicies::none(),
+                origin: crate::policy::Origin::Internal,
             })
         }
     }

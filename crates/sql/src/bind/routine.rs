@@ -92,6 +92,7 @@ impl Rewriter<'_, '_> {
         if let Expr::CompoundIdentifier(ids) = e
             && ids.last().is_some_and(|i| i.value == "NEXTVAL")
         {
+            self.binder.cache_volatile.set(true);
             self.binder.spend()?;
             let parts = ids[..ids.len() - 1]
                 .iter()
@@ -242,6 +243,7 @@ impl Rewriter<'_, '_> {
                 visible,
                 bindings: r.tables,
                 views: r.views,
+                column_types: vec![],
                 metadata: None,
                 row_access: None,
                 row_access_mapping: Vec::new(),

@@ -298,3 +298,4 @@ const finalRun = await admin(
 );
 assert.deepEqual(finalRun, started);
 console.log(target, "dropped warehouse retains its final interval and stop event");
+await import("./result-cache-contract.mjs");

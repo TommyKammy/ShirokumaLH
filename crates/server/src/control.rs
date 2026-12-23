@@ -26,7 +26,7 @@ use shirokuma_engine::{
 use shirokuma_sql::bind::{Bound, bind};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{
-    Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
+    Control, Outcome, PendingColumns, PendingStream, PendingTable, PhysicalColumnChange,
 };
 use shirokuma_sql::definitions::CatalogDefinitions;
 use shirokuma_sql::{Statement, parse};
@@ -251,9 +251,13 @@ impl ControlPlane {
                     Outcome::CreateTable(pending) => {
                         self.create_table(engine, session, &pending).await?
                     }
+                    Outcome::CreateStream(pending) => {
+                        self.create_stream(engine, session, &pending).await?
+                    }
                     Outcome::AlterColumns(pending) => {
                         self.alter_columns(engine, session, &pending).await?
                     }
+                    Outcome::ExecuteTask { rows, .. } => rows,
                 };
                 to_statement_result(&rows)?
             }
@@ -310,16 +314,23 @@ impl ControlPlane {
                             operation: OperationId(op.as_u128()),
                             child: req.child_id,
                         });
-                        engine
-                            .execute_scoped(&req.sql, &scope, evidence)
-                            .await
-                            .map_err(|e| {
-                                crate::protected_error(
-                                    crate::ApiError(e),
-                                    scope.security.protected_function,
-                                )
-                                .0
-                            })?
+                        if write && !scope.streams.is_empty() {
+                            let hidden = scope.security.protected_function;
+                            self.execute_stream_write(engine, &req.sql, scope, evidence.unwrap())
+                                .await
+                                .map_err(|e| crate::protected_error(crate::ApiError(e), hidden).0)?
+                        } else {
+                            engine
+                                .execute_scoped(&req.sql, &scope, evidence)
+                                .await
+                                .map_err(|e| {
+                                    crate::protected_error(
+                                        crate::ApiError(e),
+                                        scope.security.protected_function,
+                                    )
+                                    .0
+                                })?
+                        }
                     }
                 }
             }
@@ -396,7 +407,7 @@ impl ControlPlane {
                 shirokuma_engine::types::iceberg_type(&c.logical_type)?;
             }
             engine
-                .create_table(
+                .create_table_with_row_identity(
                     &pending.namespace,
                     &pending.physical,
                     &columns,
@@ -404,6 +415,7 @@ impl ControlPlane {
                         operation: pending.operation,
                         child: 0,
                     },
+                    true,
                 )
                 .await
         }
@@ -427,6 +439,157 @@ impl ControlPlane {
             },
             Err(e) => {
                 let _ = c.abandon_table(pending);
+                Err(e)
+            }
+        }
+    }
+
+    /// ネイティブ版の開発用 SQL 入口でも、Stream を消費する INSERT は区間を予約し、
+    /// 出力コミットが成功したときだけオフセットを進める。
+    async fn execute_stream_write(
+        &self,
+        engine: &Engine,
+        sql: &str,
+        scope: StatementScope,
+        evidence: Evidence,
+    ) -> Result<StatementResult, EngineError> {
+        let first = scope
+            .bindings
+            .first()
+            .ok_or_else(|| EngineError::syntax("Missing DML target"))?;
+        let target = engine
+            .current_version(&first.namespace, &first.table)
+            .await?;
+        let plan = engine
+            .plan_frozen_dml(sql.to_string(), scope, &target)
+            .await?;
+        type StreamWrite = (ObjectId, String, bool, Option<i64>, Option<i64>);
+        let streams: Vec<StreamWrite> = plan
+            .scope
+            .streams
+            .iter()
+            .filter(|s| s.from)
+            .map(|s| {
+                let id = u128::from_str_radix(&s.stream_id, 16)
+                    .map(ObjectId)
+                    .map_err(|_| EngineError::internal("Invalid stream identifier"))?;
+                Ok((
+                    id,
+                    s.source_table_uuid.clone(),
+                    s.append_only,
+                    s.start_snapshot,
+                    s.end_snapshot,
+                ))
+            })
+            .collect::<Result<_, EngineError>>()?;
+        let reserve = |advance: bool| -> Result<(), shirokuma_core::Error> {
+            let mut catalog = self.catalog();
+            let mut next = catalog.clone();
+            if advance {
+                for (id, _, _, _, end) in &streams {
+                    next.advance_stream(*id, evidence.operation, *end)?;
+                }
+            } else {
+                for (id, uuid, append_only, start, end) in &streams {
+                    let detail = next
+                        .stream_detail(*id)
+                        .filter(|_| next.is_live(*id))
+                        .ok_or_else(|| {
+                            shirokuma_core::Error::new(ErrorCode::ObjectNotFound, "STREAM")
+                        })?;
+                    if &detail.source_table_uuid != uuid || detail.append_only != *append_only {
+                        return Err(shirokuma_core::Error::new(
+                            ErrorCode::CatalogVersionChanged,
+                            "The stream source table was replaced.",
+                        ));
+                    }
+                    next.reserve_stream(*id, evidence.operation, *start, *end)?;
+                }
+            }
+            *catalog = next;
+            Ok(())
+        };
+        let release = || {
+            let mut catalog = self.catalog();
+            let mut next = catalog.clone();
+            for (id, _, _, _, _) in &streams {
+                let _ = next.release_stream_reservation(*id, evidence.operation);
+            }
+            *catalog = next;
+        };
+        if !streams.is_empty() {
+            reserve(false).map_err(core_err)?;
+        }
+        let prepared = engine
+            .prepare_scoped(&plan.sql, &plan.scope, Some(evidence))
+            .await;
+        let write = match prepared {
+            Ok(shirokuma_engine::Prepared::Write(w)) => w,
+            Ok(shirokuma_engine::Prepared::Done(_)) => {
+                release();
+                return Err(EngineError::syntax("Expected a write statement"));
+            }
+            Err(e) => {
+                release();
+                return Err(e);
+            }
+        };
+        match engine.commit_prepared(&write, None).await {
+            Ok(result) => {
+                if !streams.is_empty() {
+                    reserve(true).map_err(core_err)?;
+                }
+                Ok(result)
+            }
+            Err(e) => {
+                if e.code == ErrorCode::CommitConflict {
+                    release();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 元表の確定済みの版を確かめてから Stream を公開する（仕様書 §9.13.1）。
+    async fn create_stream(
+        &self,
+        engine: &Engine,
+        session: &mut Session,
+        pending: &PendingStream,
+    ) -> Result<ResultSet, EngineError> {
+        let inspected = async {
+            let version = engine
+                .stream_source_version(&pending.namespace, &pending.table)
+                .await?;
+            let mut catalog = self.catalog();
+            let mut ids = UuidIds;
+            let mut c = Control {
+                catalog: &mut catalog,
+                session,
+                now: now(),
+                ids: &mut ids,
+            };
+            match c.publish_stream(pending, &version.table_uuid, version.snapshot_id) {
+                Ok(rows) => Ok(rows),
+                Err(e) => {
+                    let _ = c.abandon_stream(pending);
+                    Err(core_err(e))
+                }
+            }
+        }
+        .await;
+        match inspected {
+            Ok(rows) => Ok(rows),
+            Err(e) => {
+                let mut catalog = self.catalog();
+                let mut ids = UuidIds;
+                let mut c = Control {
+                    catalog: &mut catalog,
+                    session,
+                    now: now(),
+                    ids: &mut ids,
+                };
+                let _ = c.abandon_stream(pending);
                 Err(e)
             }
         }
@@ -517,5 +680,90 @@ pub fn column_change_spec(change: &PhysicalColumnChange) -> ColumnChangeSpec {
         PhysicalColumnChange::SetNotNull(column) => ColumnChangeSpec::SetNotNull {
             column: column.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_count(result: &StatementResult) -> usize {
+        result.batches.iter().map(|b| b.num_rows()).sum()
+    }
+
+    #[tokio::test]
+    async fn native_stream_write_rejects_a_stale_start() {
+        if std::env::var("SHIROKUMA_CATALOG_URI").is_err() {
+            return;
+        }
+        let engine = Engine::connect(&shirokuma_engine::EngineConfig::from_env().unwrap())
+            .await
+            .unwrap();
+        let control = ControlPlane::bootstrap(&ControlConfig {
+            account: "TEST".into(),
+            admin_user: "ADMIN".into(),
+        })
+        .unwrap();
+        let key = control.open_session("ADMIN").unwrap();
+        for sql in [
+            "USE ROLE ACCOUNTADMIN",
+            "CREATE WAREHOUSE wh",
+            "USE WAREHOUSE wh",
+            "CREATE DATABASE test_db",
+            "CREATE SCHEMA test_db.s",
+            "USE SCHEMA test_db.s",
+            "CREATE TABLE src (id BIGINT, v VARCHAR)",
+            "INSERT INTO src VALUES (1, 'a')",
+            "CREATE TABLE dst (id BIGINT, action VARCHAR, is_update BOOLEAN, row_id VARCHAR)",
+            "CREATE STREAM s ON TABLE src",
+            "INSERT INTO src VALUES (2, 'b')",
+        ] {
+            control.execute(&engine, &key, sql, None).await.unwrap();
+        }
+        let sql =
+            "INSERT INTO dst SELECT id, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM s";
+        let stale_op = uuid::Uuid::now_v7();
+        let analysis = parse(sql).unwrap();
+        let handle = control.session(&key).unwrap();
+        let guard = handle.lock().await;
+        let (stale_scope, stale_sql) = {
+            let catalog = control.catalog();
+            let Bound::Request(req) = bind(
+                &catalog,
+                &guard,
+                &analysis.statement,
+                Some(stale_op.to_string()),
+            )
+            .map_err(core_err)
+            .unwrap() else {
+                panic!("expected a warehouse request");
+            };
+            let scope: StatementScope =
+                serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+            (scope, req.sql)
+        };
+        drop(guard);
+        // Another write consumes the interval while the old plan is held.
+        let consumed = control.execute(&engine, &key, sql, None).await.unwrap();
+        assert_eq!(row_count(&consumed.result), 1);
+        let stale = Evidence {
+            operation: OperationId(stale_op.as_u128()),
+            child: 0,
+        };
+        let error = control
+            .execute_stream_write(&engine, &stale_sql, stale_scope, stale)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CatalogVersionChanged);
+        let dst = control
+            .execute(&engine, &key, "SELECT id FROM dst", None)
+            .await
+            .unwrap();
+        assert_eq!(row_count(&dst.result), 1);
+        let stream = control
+            .execute(&engine, &key, "SELECT id FROM s", None)
+            .await
+            .unwrap();
+        assert_eq!(row_count(&stream.result), 0);
     }
 }

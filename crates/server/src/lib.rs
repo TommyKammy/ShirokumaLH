@@ -29,7 +29,7 @@ pub mod running;
 
 use std::sync::Arc;
 
-use axum::extract::{FromRef, Path, State};
+use axum::extract::{FromRef, Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,7 +41,7 @@ use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{
     Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, MappingPin, Prepared,
-    SecurityContext, StatementResult, StatementScope, ViewBinding,
+    SecurityContext, StageBinding, StatementResult, StatementScope, StreamBinding, ViewBinding,
 };
 
 pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
@@ -125,6 +125,12 @@ struct ExecuteStatement {
     sql: String,
     #[serde(default)]
     bindings: Vec<Binding>,
+    /// Stream の束縛（仕様書 §9.13.1）。
+    #[serde(default)]
+    streams: Vec<StreamBinding>,
+    /// Stage の束縛（直接参照）。
+    #[serde(default)]
+    stages: Vec<StageBinding>,
     /// ビュー（所有者向けに解決した束縛を含む。計画04）。
     #[serde(default)]
     views: Vec<ViewBinding>,
@@ -155,6 +161,47 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub control: Arc<control::ControlPlane>,
     pub running: Arc<running::Running>,
+    pub profiles: Arc<Profiles>,
+}
+
+/// 大きすぎて応答ヘッダーに載らない内部プロファイルの一時置き場。
+/// エッジが直後に内部エンドポイントから取り出す（通常の応答本文・ヘッダーには出さない）。
+#[derive(Default)]
+pub struct Profiles {
+    entries: std::sync::Mutex<std::collections::VecDeque<(String, String, std::time::Instant)>>,
+}
+
+const PROFILE_CACHE_LIMIT: usize = 128;
+const PROFILE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl Profiles {
+    pub fn insert(&self, profile: String) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        entries.retain(|(_, _, at)| now.duration_since(*at) < PROFILE_CACHE_TTL);
+        while entries.len() >= PROFILE_CACHE_LIMIT {
+            entries.pop_front();
+        }
+        entries.push_back((id.clone(), profile, now));
+        id
+    }
+
+    pub fn get(&self, id: &str) -> Option<String> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        entries.retain(|(_, _, at)| now.duration_since(*at) < PROFILE_CACHE_TTL);
+        entries
+            .iter()
+            .find(|(entry, _, _)| entry == id)
+            .map(|(_, profile, _)| profile.clone())
+    }
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -318,6 +365,27 @@ async fn table_version(
     Ok(Json(engine.current_version(&namespace, &table).await?).into_response())
 }
 
+#[derive(Deserialize)]
+struct StreamInspect {
+    namespace: String,
+    table: String,
+}
+
+async fn inspect_stream_source(
+    State(engine): State<Arc<Engine>>,
+    Json(req): Json<StreamInspect>,
+) -> ApiResult<Response> {
+    let version = engine
+        .stream_source_version(&req.namespace, &req.table)
+        .await?;
+    Ok(Json(json!({
+        "table_uuid": version.table_uuid,
+        "snapshot_id": version.snapshot_id.map(|id| id.to_string()),
+        "schema_id": version.schema_id,
+    }))
+    .into_response())
+}
+
 /// 結果ページの再認可。snapshot IDはRust側で64ビットのまま比較する。
 async fn check_mapping_pins(
     State(engine): State<Arc<Engine>>,
@@ -435,20 +503,45 @@ fn to_ipc_with_limit(result: &StatementResult, limit: u64) -> Result<Vec<u8>, En
     Ok(buf)
 }
 
-/// 中断の要求（`ABORT ALL QUERIES`）。
+/// 中断の要求（`ABORT ALL QUERIES` または Resource Monitor の `SUSPEND_IMMEDIATE`）。
+async fn profile_cache(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.profiles.get(&id) {
+        Some(profile) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            profile,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn cancel_statement(
     State(state): State<AppState>,
     Path(query_id): Path<String>,
+    RawQuery(raw): RawQuery,
 ) -> Json<serde_json::Value> {
-    Json(json!({ "cancelled": state.running.cancel(&query_id) }))
+    let reason = if raw
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|p| p == "reason=monitor"))
+    {
+        running::CancelReason::Monitor
+    } else {
+        running::CancelReason::Abort
+    };
+    Json(json!({ "cancelled": state.running.cancel(&query_id, reason) }))
 }
 
 /// 中断した文のエラー。
-fn cancelled() -> EngineError {
-    EngineError::new(
-        ErrorCode::QueryCancelled,
-        "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).".to_string(),
-    )
+fn cancelled(reason: running::CancelReason) -> EngineError {
+    EngineError::new(ErrorCode::QueryCancelled, reason.message().to_string())
 }
 
 /// 登録した文を、応答の後に中断の対象から外す。
@@ -466,7 +559,7 @@ async fn prepare_task<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, EngineError>> + Send + 'static,
     queue_ms: Option<u64>,
     run_ms: Option<u64>,
-    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    cancel: Option<tokio::sync::oneshot::Receiver<running::CancelReason>>,
 ) -> ApiResult<T> {
     let stop = Arc::new(shirokuma_engine::cancel::Cancel::default());
     let task =
@@ -481,9 +574,7 @@ async fn prepare_task<T: Send + 'static>(
     let limits = running::limits(Arc::clone(&stop), queue_ms, run_ms);
     let cancelled_by_request = async {
         match cancel {
-            Some(rx) => {
-                let _ = rx.await;
-            }
+            Some(rx) => rx.await.unwrap_or(running::CancelReason::Abort),
             None => std::future::pending().await,
         }
     };
@@ -493,9 +584,9 @@ async fn prepare_task<T: Send + 'static>(
             halt();
             Err(ApiError(e))
         }
-        () = cancelled_by_request => {
+        reason = cancelled_by_request => {
             halt();
-            Err(ApiError(cancelled()))
+            Err(ApiError(cancelled(reason)))
         }
     }
 }
@@ -517,6 +608,45 @@ async fn execute(
         .map_err(|e| protected_error(e, hidden))
 }
 
+/// JSON を ASCII だけの HTTP ヘッダー値にする。非 ASCII は `\uXXXX` に逃がし、
+/// ヘッダーを通る途中のバイト列解釈でオブジェクト名や列名が化けないようにする。
+fn ascii_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
+/// 大きすぎるヘッダーで通常のクエリを失敗させないための基準（ASCII 化後の長さ）。
+const PROFILE_HEADER_LIMIT: usize = 6000;
+
+/// 内部ヘッダーのプロファイルに、データ文の参照・変更情報を加える。
+/// `access` が `None` のときは既存のプロファイルを消さずにそのまま返す。
+pub(crate) fn access_profile(profile: Option<String>, access: Option<&str>) -> Option<String> {
+    let Some(access) = access else {
+        return profile;
+    };
+    let Ok(access_value) = serde_json::from_str::<serde_json::Value>(access) else {
+        return profile;
+    };
+    let mut value = profile
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    value["access"] = access_value;
+    Some(ascii_json(&value))
+}
+
 async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Response> {
     let hidden = req.security.protected_function;
     let engine = Arc::clone(&state.engine);
@@ -533,11 +663,18 @@ async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Resp
         req.bindings.iter().map(|b| b.name.clone()).collect();
     let scope = StatementScope {
         bindings: req.bindings,
+        streams: req.streams,
+        stages: req.stages,
         views: req.views,
         security: req.security,
     };
     let cancel = match &req.query_id {
-        Some(id) => Some(state.running.register(id).ok_or_else(cancelled)?),
+        Some(id) => Some(
+            state
+                .running
+                .register(id)
+                .map_err(|reason| ApiError(cancelled(reason)))?,
+        ),
         None => None,
     };
     let _finish = Finish(&state.running, req.query_id.clone());
@@ -572,13 +709,20 @@ async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Resp
         }
     };
     let body = to_ipc_with_limit(&result, req.rows_per_resultset)?;
+    let profile = access_profile(profile, result.access.as_deref());
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
-    if !hidden
-        && let Some(profile) = profile
-        && let Ok(value) = HeaderValue::from_str(&profile)
-    {
-        headers.insert("x-shirokuma-internal-profile", value);
+    if !hidden && let Some(profile) = profile {
+        if profile.len() <= PROFILE_HEADER_LIMIT
+            && let Ok(value) = HeaderValue::from_str(&profile)
+        {
+            headers.insert("x-shirokuma-internal-profile", value);
+        } else {
+            let id = state.profiles.insert(profile);
+            if let Ok(value) = HeaderValue::from_str(&id) {
+                headers.insert("x-shirokuma-profile-ref", value);
+            }
+        }
     }
     let pinned: Vec<_> = result
         .pinned
@@ -624,6 +768,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
         .route("/v1/tables", post(create_table))
         .route("/v1/clone", post(clone_step))
         .route("/v1/tables/find-created", post(find_created))
+        .route("/v1/streams/inspect", post(inspect_stream_source))
         .route("/v1/tables/{namespace}/{table}", get(table_version))
         .route(
             "/v1/tables/{namespace}/{table}/rename-column",
@@ -638,6 +783,7 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
             post(change_columns),
         )
         .route("/v1/query-results/check-mappings", post(check_mapping_pins))
+        .route("/v1/profiles/{id}", get(profile_cache).post(profile_cache))
         // A 16 MiB RESULT_SCAN input expands to ~22 MiB as base64 inside the
         // internal execution request. Keep the default limit on other routes.
         .route(
@@ -651,5 +797,32 @@ pub fn router_with(engine: Arc<Engine>, control: Arc<control::ControlPlane>) -> 
             engine,
             control,
             running: Arc::new(running::Running::default()),
+            profiles: Arc::new(Profiles::default()),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_profile_preserves_existing_profile_and_ascii_escapes_unicode() {
+        let existing = r#"{"route":"warehouse","nodes":[]}"#.to_string();
+        assert_eq!(access_profile(Some(existing.clone()), None), Some(existing));
+        let merged = access_profile(
+            Some(r#"{"route":"warehouse"}"#.into()),
+            Some(
+                r#"{"direct":[{"objectDomain":"TABLE","objectName":"DB.S.顧客","columns":[{"columnName":"名"}]}],"base":[],"modified":[]}"#,
+            ),
+        )
+        .unwrap();
+        assert!(merged.is_ascii(), "header profile must be ASCII: {merged}");
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value["route"], "warehouse");
+        assert_eq!(value["access"]["direct"][0]["objectName"], "DB.S.顧客");
+        assert_eq!(
+            value["access"]["direct"][0]["columns"][0]["columnName"],
+            "名"
+        );
+    }
 }

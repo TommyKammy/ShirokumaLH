@@ -22,6 +22,8 @@ pub enum ObjectKind {
     Tag,
     Stream,
     Task,
+    StorageIntegration,
+    Pipe,
 }
 
 /// オブジェクトが属する場所。
@@ -54,6 +56,8 @@ pub enum Namespace {
     Tags,
     Streams,
     Tasks,
+    Integrations,
+    Pipes,
 }
 
 /// 機能を提供する段階（仕様書 §9）。コアは段階にかかわらずすべての種類を持つ（仕様書 §1の2）。
@@ -84,6 +88,8 @@ impl ObjectKind {
         ObjectKind::Tag,
         ObjectKind::Stream,
         ObjectKind::Task,
+        ObjectKind::StorageIntegration,
+        ObjectKind::Pipe,
     ];
 
     pub const fn scope(self) -> Scope {
@@ -92,7 +98,8 @@ impl ObjectKind {
             | ObjectKind::Role
             | ObjectKind::Warehouse
             | ObjectKind::ResourceMonitor
-            | ObjectKind::Database => Scope::Account,
+            | ObjectKind::Database
+            | ObjectKind::StorageIntegration => Scope::Account,
             ObjectKind::Schema => Scope::Database,
             _ => Scope::Schema,
         }
@@ -116,6 +123,8 @@ impl ObjectKind {
             ObjectKind::Tag => Namespace::Tags,
             ObjectKind::Stream => Namespace::Streams,
             ObjectKind::Task => Namespace::Tasks,
+            ObjectKind::StorageIntegration => Namespace::Integrations,
+            ObjectKind::Pipe => Namespace::Pipes,
         }
     }
 
@@ -155,6 +164,8 @@ impl ObjectKind {
             ObjectKind::Tag => "TAG",
             ObjectKind::Stream => "STREAM",
             ObjectKind::Task => "TASK",
+            ObjectKind::StorageIntegration => "INTEGRATION",
+            ObjectKind::Pipe => "PIPE",
         }
     }
 
@@ -179,6 +190,8 @@ impl ObjectKind {
             ObjectKind::Tag => Some(Privilege::CreateTag),
             ObjectKind::Stream => Some(Privilege::CreateStream),
             ObjectKind::Task => Some(Privilege::CreateTask),
+            ObjectKind::StorageIntegration => None,
+            ObjectKind::Pipe => Some(Privilege::CreatePipe),
         }
     }
 
@@ -201,7 +214,9 @@ impl ObjectKind {
             ObjectKind::ResourceMonitor
             | ObjectKind::Tag
             | ObjectKind::Stream
-            | ObjectKind::Task => StageLevel::Stage2,
+            | ObjectKind::Task
+            | ObjectKind::StorageIntegration
+            | ObjectKind::Pipe => StageLevel::Stage2,
         }
     }
 }

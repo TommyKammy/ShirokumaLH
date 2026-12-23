@@ -223,16 +223,25 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("CURRENT_WAREHOUSE", R),
     ("IS_ROLE_IN_SESSION", R),
     ("LAST_QUERY_ID", R),
+    // 半構造化データ（仕様書 §10.1.1）
+    ("PARSE_JSON", R),
+    ("TRY_PARSE_JSON", R),
+    ("TO_JSON", R),
+    ("IS_NULL_VALUE", R),
     // 表関数
     ("FLATTEN", R),
     ("TABLE_SNAPSHOTS", R),
+    ("TASK_HISTORY", R),
     ("RESULT_SCAN", R),
     ("GET_QUERY_OPERATOR_STATS", R),
     ("GET_DDL", R),
     ("POLICY_REFERENCES", R),
+    ("TAG_REFERENCES", R),
     ("SPLIT_TO_TABLE", R),
     // 管理（仕様書 §9.12）
     ("SYSTEM$CANCEL_QUERY", A),
+    // Stream（仕様書 §9.13.1）
+    ("SYSTEM$STREAM_HAS_DATA", R),
     // 外部送信（AIの関数）
     ("AI_AGG", E),
     ("AI_CLASSIFY", E),
@@ -277,4 +286,48 @@ pub fn builtin(name: &str) -> Option<Capabilities> {
 /// 書込の疑似関数（表には載せず、`seq.NEXTVAL` の形で検出する）。
 pub const fn nextval() -> Capabilities {
     W
+}
+
+/// SQLparserが括弧なしの関数として識別子に残す時刻キーワード。
+pub fn nondeterministic_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "SYSDATE"
+    )
+}
+
+/// 結果が実行のたびに変わり得る組み込み関数とスキーマ付き関数（結果キャッシュから除外する）。
+/// 文字列の部分一致ではなく、展開後のASTにある関数名で判定する。
+pub fn nondeterministic(parts: &[String]) -> bool {
+    if parts.len() == 3 && parts[..2] == CORTEX_SCHEMA {
+        return true;
+    }
+    let [name] = parts else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "RANDOM"
+            | "UNIFORM"
+            | "UUID_STRING"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "SYSDATE"
+            | "GETDATE"
+            | "NOW"
+            | "CURRENT_SESSION"
+            | "CURRENT_STATEMENT"
+            | "LAST_QUERY_ID"
+            | NEXTVAL
+    ) || name.starts_with("AI_")
+        || builtin(name)
+            .is_some_and(|c| c.contains(shirokuma_contracts::capability::Capability::Egress))
 }

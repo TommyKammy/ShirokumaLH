@@ -112,6 +112,7 @@ services:
       SHIROKUMA_EDGE_LISTEN: 0.0.0.0:8798
       ENGINE_COMMAND: /usr/local/bin/shirokuma-server
       SHIROKUMA_GC_COMMAND: ${LH_GC_COMMAND:-}
+      SHIROKUMA_TASK_COMMAND: /usr/local/bin/shirokuma-server
       SHIROKUMA_GC_BUCKET: warehouse
       AUDIT_ENGINE_URL: http://audit:8080
       PUBLIC_URL: ${PUBLIC_URL:?}

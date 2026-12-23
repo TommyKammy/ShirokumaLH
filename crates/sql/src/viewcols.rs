@@ -407,6 +407,32 @@ impl Deriver<'_> {
         let typed = |e: &Expr| -> Result<(String, bool)> {
             let col = match e {
                 Expr::Identifier(i) => find(&[], &normalize_ident(i))?,
+                Expr::JsonAccess { .. } => return Ok(("VARIANT".into(), true)),
+                Expr::Cast { data_type, .. } => {
+                    return Ok((cast_type_name(&data_type.to_string())?, true));
+                }
+                Expr::Function(f)
+                    if normalize_name(&f.name).is_some_and(|parts| {
+                        matches!(
+                            parts.as_slice(),
+                            [name] if matches!(name.as_str(), "PARSE_JSON" | "TRY_PARSE_JSON")
+                        )
+                    }) =>
+                {
+                    return Ok(("VARIANT".into(), true));
+                }
+                Expr::Function(f)
+                    if normalize_name(&f.name).is_some_and(
+                        |parts| matches!(parts.as_slice(), [name] if name == "TO_JSON"),
+                    ) =>
+                {
+                    return Ok(("VARCHAR".into(), true));
+                }
+                Expr::Function(f)
+                    if normalize_name(&f.name).is_some_and(|parts| parts == ["IS_NULL_VALUE"]) =>
+                {
+                    return Ok(("BOOLEAN".into(), true));
+                }
                 Expr::CompoundIdentifier(parts)
                     if parts
                         .last()
@@ -487,6 +513,28 @@ impl Deriver<'_> {
         }
         Ok(out)
     }
+}
+
+fn cast_type_name(text: &str) -> Result<String> {
+    let upper = text.trim().to_ascii_uppercase();
+    let (base, has_args) = match upper.split_once('(') {
+        Some((base, _)) => (base.trim(), true),
+        None => (upper.as_str(), false),
+    };
+    if has_args && matches!(base, "VARIANT" | "OBJECT" | "ARRAY") {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            format!("invalid type: {text}"),
+        ));
+    }
+    Ok(match base {
+        "VARIANT" | "OBJECT" | "ARRAY" => base.to_string(),
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => {
+            "VARCHAR".into()
+        }
+        "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => "BIGINT".into(),
+        _ => upper,
+    })
 }
 
 /// 集合演算で対応する列の型を合わせる。型が違えば（エンジンが共通の型に強制するので）型は分からないとする。

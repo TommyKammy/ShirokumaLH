@@ -68,6 +68,8 @@ impl Fixture {
             frozen: None,
             string_limits: vec![],
             timestamp_zones: vec![],
+            variant_columns: vec![],
+            column_types: vec![],
             name: name.to_string(),
             namespace: self.ns.clone(),
             table: self.table.clone(),
@@ -141,6 +143,8 @@ async fn create_insert_select_and_read_again_after_restart() {
         frozen: None,
         string_limits: vec![],
         timestamp_zones: vec![],
+        variant_columns: vec![],
+        column_types: vec![],
         name: "DB.S.T".into(),
         namespace: f.ns.clone(),
         table: f.table.clone(),
@@ -563,6 +567,8 @@ async fn policies_apply_to_pinned_iceberg_tables() {
     });
     let scope = StatementScope {
         bindings: vec![b],
+        streams: vec![],
+        stages: vec![],
         views: vec![],
         security: SecurityContext {
             ranges: Default::default(),
@@ -717,6 +723,8 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
     });
     let scope = StatementScope {
         bindings: vec![],
+        streams: vec![],
+        stages: vec![],
         views: vec![ViewBinding {
             saved: None,
             metadata: None,
@@ -726,6 +734,7 @@ async fn pinned_versions_include_view_and_mapping_dependencies() {
             visible: false,
             bindings: vec![inner],
             views: vec![],
+            column_types: vec![],
             row_access: None,
             row_access_mapping: vec![],
         }],
@@ -886,6 +895,8 @@ async fn time_travel_uses_the_snapshot_instant_and_preserves_an_empty_parent() {
         let mut b = f.binding("DB.S.T");
         b.history = Some(HistoricalRead {
             schema_timeline: Vec::new(),
+            snapshot_visibility: Vec::new(),
+            pending_snapshots: Vec::new(),
             started_ms: later + 1000,
             earliest_ms: at - 1000,
             created_ms: at - 100,

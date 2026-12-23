@@ -935,6 +935,7 @@ fn future_write_on_stages_needs_future_read() {
             sealed: None,
             format: None,
             options: Default::default(),
+            integration: None,
         },
     );
     let analyst = g.fx.p("ANALYST_U", "ANALYST");
@@ -1026,6 +1027,7 @@ fn revoking_read_cannot_leave_write_on_a_stage() {
             sealed: None,
             format: None,
             options: Default::default(),
+            integration: None,
         },
     );
     g.fx.grant(
@@ -1100,6 +1102,7 @@ fn ownership_transfer_cannot_leave_write_without_read_on_a_stage() {
             sealed: None,
             format: None,
             options: Default::default(),
+            integration: None,
         },
     );
     // SYSADMIN は所有ロールを継承するので READ を持つ。そこへ WRITE を直接付与する。

@@ -30,7 +30,7 @@ use shirokuma_core::param::Param;
 use shirokuma_core::session::Session;
 use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
 use shirokuma_core::warehouse::WarehouseEvent;
-use shirokuma_sql::bind::{Bound, bind_with_history};
+use shirokuma_sql::bind::{Bound, bind_with_history_stage};
 use shirokuma_sql::classify::NameScope;
 use shirokuma_sql::control::{
     Control, Outcome, PendingColumns, PendingTable, PhysicalColumnChange,
@@ -142,6 +142,80 @@ pub enum Entry {
         seed: U128,
         now: i64,
     },
+    PrepareStream {
+        session: String,
+        operation: U128,
+        sql: String,
+        seed: U128,
+        now: i64,
+    },
+    PublishStream {
+        session: String,
+        operation: U128,
+        source: StreamSource,
+        now: i64,
+    },
+    AbandonStream {
+        session: String,
+        operation: U128,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<Json>,
+        now: i64,
+    },
+    /// Task の予定を確かめ、期限の来た根を起動する。
+    TaskTick {
+        now: i64,
+    },
+    /// Resource Monitor の閾値を確かめ、通知・停止を記録する（仕様書 §9.13.3）。
+    ResourceTick {
+        now: i64,
+    },
+    /// Task 実行の条件判定・認可の失敗・スキップを記録する。
+    TaskStep {
+        run: U128,
+        action: TaskStepAction,
+        now: i64,
+    },
+    /// Pipe の予定確認。
+    PipeTick {
+        now: i64,
+    },
+    /// Pipe 実行の失敗を記録する。
+    PipeStep {
+        run: U128,
+        action: TaskStepAction,
+        now: i64,
+    },
+    /// Stage 書き出しの予約（認可と出力計画を保存）。
+    PrepareExport {
+        session: String,
+        operation: U128,
+        sql: String,
+        now: i64,
+    },
+    /// Stage 書き出しの内容を確定（ファイル送信前）。
+    ExportReady {
+        operation: U128,
+        result: ExportResult,
+        now: i64,
+    },
+    /// Stage 書き出しの完了。
+    FinishExport {
+        session: String,
+        operation: U128,
+        now: i64,
+    },
+    /// Stage 書き出しの失敗。
+    FailExport {
+        session: String,
+        operation: U128,
+        error: Json,
+        now: i64,
+    },
+    /// Task の予定の1分の長さ（開発・試験用。既定 60 秒）。
+    SetTaskTiming {
+        minute_millis: i64,
+    },
     AdminCreateProof {
         session: String,
         actor: U128,
@@ -201,6 +275,98 @@ pub enum Entry {
         actor: U128,
         operation: U128,
         proof: String,
+        now: i64,
+    },
+    /// WAP（仕様書 §9.13.4）の受付・ピン・準備・結果・照合。
+    WapWriteAdmit {
+        session: String,
+        operation: U128,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
+        sql: String,
+        now: i64,
+    },
+    WapWritePin {
+        session: String,
+        operation: U128,
+        pin: WapEnginePin,
+        now: i64,
+    },
+    WapWritePrepared {
+        session: String,
+        operation: U128,
+        body: String,
+        snapshot_id: String,
+        rows: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        columns: Vec<String>,
+        now: i64,
+    },
+    WapAuditAdmit {
+        session: String,
+        operation: U128,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
+        sql: String,
+        now: i64,
+    },
+    WapAuditResult {
+        session: String,
+        operation: U128,
+        epoch: u32,
+        rows: String,
+        now: i64,
+    },
+    WapPublishAdmit {
+        session: String,
+        operation: U128,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
+        sql: String,
+        now: i64,
+    },
+    WapPublishPin {
+        session: String,
+        operation: U128,
+        pin: WapEnginePin,
+        now: i64,
+    },
+    WapPublishPrepared {
+        session: String,
+        operation: U128,
+        body: String,
+        snapshot_id: String,
+        timestamp_ms: i64,
+        now: i64,
+    },
+    WapDiscardAdmit {
+        session: String,
+        operation: U128,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<U128>,
+        sql: String,
+        now: i64,
+    },
+    WapDiscardPrepared {
+        session: String,
+        operation: U128,
+        body: String,
+        now: i64,
+    },
+    WapProof {
+        session: String,
+        operation: U128,
+        epoch: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<U128>,
+        proof: String,
+        now: i64,
+    },
+    WapFail {
+        session: String,
+        operation: U128,
+        epoch: u32,
+        error: Json,
         now: i64,
     },
     /// アカウントを作る（最初の記録）。
@@ -290,6 +456,11 @@ pub enum Entry {
         now: i64,
         #[serde(default)]
         schema_id: Option<i32>,
+    },
+    /// 旧い公開経路（操作IDなしの CREATE TABLE）で作った空表の物理UUIDを記録する。
+    RegisterTableData {
+        table: U128,
+        table_uuid: String,
     },
     /// 公開しない（Iceberg側のテーブルは回収に回す）。
     AbandonTable {
@@ -410,6 +581,37 @@ fn internal(msg: impl Into<String>) -> Error {
     Error::new(ErrorCode::InternalError, msg)
 }
 
+fn request_context(catalog: &Catalog, session: &Session) -> String {
+    let id = |id: Option<ObjectId>| id.map(|id| format!("{:032x}", id.0)).unwrap_or_default();
+    let params = [
+        Param::Timezone,
+        Param::QuotedIdentifiersIgnoreCase,
+        Param::DateInputFormat,
+        Param::DateOutputFormat,
+        Param::TimestampInputFormat,
+        Param::TimestampOutputFormat,
+        Param::BinaryInputFormat,
+        Param::BinaryOutputFormat,
+        Param::RowsPerResultset,
+    ]
+    .into_iter()
+    .map(|p| {
+        format!(
+            "{}={}",
+            p.name(),
+            catalog.session_param(session, p).display()
+        )
+    })
+    .collect::<Vec<_>>()
+    .join("\u{0}");
+    format!(
+        "db={}\u{0}schema={}\u{0}warehouse={}\u{0}{params}",
+        id(session.database),
+        id(session.schema),
+        id(session.warehouse)
+    )
+}
+
 /// 新しく作るアカウントの記録の形式。形式はアカウントを作る記録（[`Entry::Bootstrap`]）に残し、
 /// 記録をすべて適用し直したときに、受け付けたときと同じ判定になるようにする。
 ///
@@ -426,6 +628,11 @@ mod recovery;
 pub use recovery::DataIntent;
 mod ctas;
 pub use ctas::{CtasInput, CtasStep};
+mod stream;
+pub use stream::StreamSource;
+mod resource;
+mod task;
+pub use task::TaskStepAction;
 mod clone;
 mod metering;
 pub use clone::CloneAction;
@@ -437,9 +644,14 @@ mod snapshots;
 pub use snapshots::StatementSnapshot;
 use snapshots::WriteIdentity;
 mod copy;
+mod export;
 mod insert;
+mod pipe;
+mod wap;
+pub use export::{ExportOptions, ExportPlan, ExportResult, PendingExport};
 use insert::AdmittedInsert;
 pub use insert::{InsertAction, InsertPin};
+pub use wap::WapEnginePin;
 
 /// アカウントの状態。
 #[derive(Default)]
@@ -450,7 +662,10 @@ pub struct Account {
     gc_roots: BTreeSet<String>,
     catalog: Option<Catalog>,
     sessions: BTreeMap<String, Session>,
+    /// Task 実行のロールだけのセッション（記録の適用でカタログから作り直す）。
+    task_sessions: BTreeMap<String, Session>,
     pending: BTreeMap<u128, PendingTable>,
+    pending_streams: BTreeMap<u128, shirokuma_sql::control::PendingStream>,
     ctas: BTreeMap<OperationId, ctas::CtasIntent>,
     create_sessions: BTreeMap<OperationId, (Session, ExternalId)>,
     column_plans: BTreeMap<OperationId, ColumnPlan>,
@@ -463,7 +678,14 @@ pub struct Account {
     ledger: Ledger,
     inserts: BTreeMap<OperationId, AdmittedInsert>,
     statement_snapshots: BTreeMap<U128, StatementSnapshot>,
+    /// WAP publish snapshots proven by the Account, keyed by table and snapshot ID.
+    /// The visibility boundary is the journal millisecond of the successful proof.
+    snapshot_visibility: BTreeMap<ObjectId, BTreeMap<i64, i64>>,
     data_intents: BTreeMap<OperationId, DataIntent>,
+    /// WAP 候補の処理中の意図（仕様書 §9.13.4）。未決着の間は書き込み・回収を止める。
+    wap: BTreeMap<OperationId, wap::WapPending>,
+    /// 実行中の Stage 書き出しの計画と結果。
+    exports: BTreeMap<OperationId, PendingExport>,
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
     metering: metering::Metering,
@@ -508,7 +730,32 @@ impl Account {
     fn session(&self, key: &str) -> Result<&Session> {
         self.sessions
             .get(key)
+            .or_else(|| self.task_sessions.get(key))
             .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Session does not exist."))
+    }
+
+    fn refresh_task_sessions(&mut self) {
+        self.task_sessions.clear();
+        if let Some(catalog) = &self.catalog {
+            for run in catalog
+                .task_runs()
+                .filter(|r| r.state == shirokuma_core::catalog::TaskRunState::Running)
+            {
+                self.task_sessions.insert(
+                    format!("task:{:032x}", run.run_id.0),
+                    catalog.task_session(run),
+                );
+            }
+            for run in catalog
+                .pipe_runs()
+                .filter(|r| r.state == shirokuma_core::catalog::PipeRunState::Running)
+            {
+                self.task_sessions.insert(
+                    format!("pipe:{:032x}", run.run_id.0),
+                    catalog.pipe_session(run),
+                );
+            }
+        }
     }
 
     /// 記録を適用する。エラーのときは状態を変えない。
@@ -520,7 +767,31 @@ impl Account {
             ));
         }
         let before = metering::Snapshot::before(self, entry);
-        let applied = self.apply_inner(entry)?;
+        // 起動の直前にも期限を確かめ、閾値に達していれば起動を拒否する。
+        let mut effects = if let Entry::InstanceStart { now, .. } = entry {
+            let at = self.time(*now);
+            self.reconcile_resource_monitors(at)?
+        } else {
+            resource::MonitorEffects::default()
+        };
+        let mut applied = self.apply_inner(entry)?;
+        if let Some(now) = resource::entry_time_ms(entry) {
+            let at = self.time(now);
+            let post = self.reconcile_resource_monitors(at)?;
+            effects.changed |= post.changed;
+            effects.reconcile.extend(post.reconcile);
+            effects.abort.extend(post.abort);
+            if effects.changed {
+                applied.changed = true;
+            }
+            Self::merge_monitor_effects(&mut applied.reply, &effects);
+            if let Entry::WarehouseEvent { warehouse, .. } = entry
+                && let Ok(state) = self.warehouse_state(ObjectId(warehouse.0))
+            {
+                applied.reply["warehouse"] = state;
+            }
+        }
+        self.refresh_task_sessions();
         if applied.changed {
             if let Some(before) = before {
                 before.record(self);
@@ -612,6 +883,63 @@ impl Account {
                 seed,
                 now,
             } => self.prepare_create(session, *operation, sql, *seed, *now, *ddl_v2),
+            Entry::PrepareStream {
+                session,
+                operation,
+                sql,
+                seed,
+                now,
+            } => self.prepare_stream(session, *operation, sql, *seed, *now),
+            Entry::PublishStream {
+                session,
+                operation,
+                source,
+                now,
+            } => self.publish_stream(session, *operation, source, *now),
+            Entry::AbandonStream {
+                session,
+                operation,
+                failure,
+                now,
+            } => self.abandon_stream(session, *operation, failure.as_ref(), *now),
+            Entry::TaskTick { now } => self.task_tick(*now),
+            Entry::PipeTick { now } => self.pipe_tick(*now),
+            Entry::ResourceTick { now } => self.resource_tick(*now),
+            Entry::TaskStep { run, action, now } => self.task_step(*run, action, *now),
+            Entry::PipeStep { run, action, now } => self.pipe_step(*run, action, *now),
+            Entry::PrepareExport {
+                session,
+                operation,
+                sql,
+                now,
+            } => self.prepare_export(session, *operation, sql, *now),
+            Entry::ExportReady {
+                operation,
+                result,
+                now: _,
+            } => self.export_ready(*operation, result),
+            Entry::FinishExport {
+                session,
+                operation,
+                now,
+            } => self.finish_export(session, *operation, *now),
+            Entry::FailExport {
+                session,
+                operation,
+                error,
+                now,
+            } => self.fail_export(session, *operation, error, *now),
+            Entry::SetTaskTiming { minute_millis } => {
+                let changed = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?
+                    .set_task_minute_millis(*minute_millis)?;
+                Ok(Applied {
+                    changed,
+                    reply: json!({"kind": "done"}),
+                })
+            }
             Entry::AdminCreateProof {
                 session,
                 actor,
@@ -681,6 +1009,100 @@ impl Account {
                 proof,
                 now,
             } => self.apply_data_proof(session, *actor, OperationId(operation.0), proof, *now),
+            Entry::WapWriteAdmit {
+                session,
+                operation,
+                query_id,
+                sql,
+                now,
+            } => self.wap_write_admit(session, *operation, *query_id, sql, *now),
+            Entry::WapWritePin {
+                session,
+                operation,
+                pin,
+                now,
+            } => self.wap_write_pin(session, *operation, pin, *now),
+            Entry::WapWritePrepared {
+                session,
+                operation,
+                body,
+                snapshot_id,
+                rows,
+                columns,
+                now,
+            } => {
+                self.wap_write_prepared(session, *operation, body, snapshot_id, rows, columns, *now)
+            }
+            Entry::WapAuditAdmit {
+                session,
+                operation,
+                query_id,
+                sql,
+                now,
+            } => self.wap_audit_admit(session, *operation, *query_id, sql, *now),
+            Entry::WapAuditResult {
+                session,
+                operation,
+                epoch,
+                rows,
+                now,
+            } => self.wap_audit_result(session, *operation, *epoch, rows, *now),
+            Entry::WapPublishAdmit {
+                session,
+                operation,
+                query_id,
+                sql,
+                now,
+            } => self.wap_publish_admit(session, *operation, *query_id, sql, *now),
+            Entry::WapPublishPin {
+                session,
+                operation,
+                pin,
+                now,
+            } => self.wap_publish_pin(session, *operation, pin, *now),
+            Entry::WapPublishPrepared {
+                session,
+                operation,
+                body,
+                snapshot_id,
+                timestamp_ms,
+                now,
+            } => self.wap_publish_prepared(
+                session,
+                *operation,
+                body,
+                snapshot_id,
+                *timestamp_ms,
+                *now,
+            ),
+            Entry::WapDiscardAdmit {
+                session,
+                operation,
+                query_id,
+                sql,
+                now,
+            } => self.wap_discard_admit(session, *operation, *query_id, sql, *now),
+            Entry::WapDiscardPrepared {
+                session,
+                operation,
+                body,
+                now,
+            } => self.wap_discard_prepared(session, *operation, body, *now),
+            Entry::WapProof {
+                session,
+                operation,
+                epoch,
+                actor,
+                proof,
+                now,
+            } => self.wap_proof(session, *operation, *epoch, *actor, proof, *now),
+            Entry::WapFail {
+                session,
+                operation,
+                epoch,
+                error,
+                now,
+            } => self.wap_fail(session, *operation, *epoch, error, *now),
             Entry::Bootstrap {
                 account,
                 admin_user,
@@ -979,6 +1401,9 @@ impl Account {
                 let Statement::Command(cmd) = &analysis.statement else {
                     return Err(internal("invalid route"));
                 };
+                if matches!(cmd, Command::CreateStream { .. }) {
+                    return self.prepare_stream(session, *operation, sql, *seed, *now);
+                }
                 // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
                 let ledger_now = Timestamp(now.saturating_mul(1000));
                 if let Command::ReconcileOperation { id } = cmd {
@@ -1209,7 +1634,21 @@ impl Account {
                 };
                 let changed = catalog.version() != before_version || *state != before_session;
                 match outcome {
-                    Outcome::Done(rows) => {
+                    Outcome::Done(mut rows) => {
+                        if matches!(
+                            cmd,
+                            Command::Show {
+                                kind: shirokuma_contracts::command::ShowKind::ResourceMonitors,
+                                ..
+                            }
+                        ) {
+                            Self::fill_resource_monitor_rows(
+                                catalog,
+                                &self.usage,
+                                &mut rows,
+                                time_in(self.format, *now),
+                            )?;
+                        }
                         let mut reply = json!({ "kind": "done", "rows": rows });
                         if matches!(cmd, Command::Show { .. }) {
                             reply["show"] = json!(show_access(catalog, state, &rows)?);
@@ -1301,6 +1740,31 @@ impl Account {
                         }
                         Ok(Applied { changed, reply })
                     }
+                    Outcome::ExecuteTask { rows, runs } => {
+                        let mut reply = json!({ "kind": "done", "rows": rows });
+                        if !runs.is_empty() {
+                            reply["task_runs"] = json!(
+                                runs.iter()
+                                    .map(|id| format_operation_id(*id))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        let mut changed = changed || !runs.is_empty();
+                        if let Some((mut working, epoch)) = ledger {
+                            let id = OperationId(operation.0);
+                            reply["operation"] = json!(format_operation_id(id));
+                            working.finish_without_changes(
+                                id,
+                                epoch,
+                                Some(reply.to_string()),
+                                ledger_now,
+                            )?;
+                            working.purge(ledger_now);
+                            self.ledger = working;
+                            changed = true;
+                        }
+                        Ok(Applied { changed, reply })
+                    }
                     Outcome::CreateTable(pending) => {
                         let reply = json!({
                             "kind": "create_table",
@@ -1314,6 +1778,19 @@ impl Account {
                             ),
                         );
                         self.pending.insert(pending.operation.0, pending);
+                        Ok(Applied {
+                            changed: true,
+                            reply,
+                        })
+                    }
+                    Outcome::CreateStream(pending) => {
+                        let reply = json!({
+                            "kind": "create_stream",
+                            "send": false,
+                            "pending": stream_pending_json(&pending),
+                            "warehouse": self.usable_warehouse(session)?,
+                        });
+                        self.pending_streams.insert(pending.operation.0, pending);
                         Ok(Applied {
                             changed: true,
                             reply,
@@ -1401,6 +1878,23 @@ impl Account {
                 now,
                 replaces,
             } => {
+                let blocked =
+                    shirokuma_core::resource::instance_warehouse(instance).and_then(|warehouse| {
+                        self.catalog.as_ref().and_then(|catalog| {
+                            catalog.warehouse_monitor_block(ObjectId(warehouse.0))
+                        })
+                    });
+                if let Some(block) = blocked {
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({
+                            "kind": "instance",
+                            "granted": false,
+                            "limit": "resource_monitor",
+                            "message": block.message(),
+                        }),
+                    });
+                }
                 let now = Timestamp(now.saturating_mul(1000));
                 let transferred = replaces
                     .as_deref()
@@ -1445,6 +1939,17 @@ impl Account {
                 changed: self.usage.add_storage(*bytes),
                 reply: json!({ "kind": "done" }),
             }),
+            Entry::RegisterTableData { table, table_uuid } => {
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .ok_or_else(|| internal("the account is not bootstrapped"))?;
+                let changed = catalog.register_table_data(ObjectId(table.0), table_uuid, None)?;
+                Ok(Applied {
+                    changed,
+                    reply: json!({"kind": "done"}),
+                })
+            }
             Entry::PublishColumns {
                 session,
                 operation,
@@ -1615,6 +2120,11 @@ impl Account {
         let shirokuma_core::catalog::Detail::Warehouse(w) = &o.detail else {
             return Err(internal("not a warehouse"));
         };
+        let monitor = w
+            .resource_monitor
+            .and_then(|id| catalog.object(id))
+            .map(|m| m.name.as_str().to_string());
+        let block = w.monitor_block.map(|b| b.name());
         Ok(json!({
             "id": format!("{:032x}", id.0),
             "name": o.name.as_str(),
@@ -1625,6 +2135,8 @@ impl Account {
             "auto_suspend": w.auto_suspend,
             "auto_resume": w.auto_resume,
             "max_concurrency_level": w.max_concurrency_level,
+            "resource_monitor": monitor,
+            "resource_monitor_block": block,
         }))
     }
 
@@ -1637,6 +2149,12 @@ impl Account {
     }
 
     /// 費用の上限（デプロイの設定）。ホストが設定と比べて、違えば [`Entry::SetLimits`] を記録する。
+    pub fn task_timing(&self) -> Result<Json> {
+        Ok(json!({
+            "minute_millis": self.catalog()?.task_minute_micros() / 1000,
+        }))
+    }
+
     pub fn limits(&self) -> Json {
         let l = self.usage.limits();
         json!({
@@ -1853,6 +2371,21 @@ impl Account {
                 .and_then(|i| catalog.object(i))
                 .map(|o| o.name.as_str().to_string())
         };
+        if s.role_only {
+            return Ok(json!({
+                "user": name(Some(s.primary_role)),
+                "user_id": format!("{:032x}", s.primary_role.0),
+                "query_tag": catalog.session_param(s, Param::QueryTag).display(),
+                "role": name(Some(s.primary_role)),
+                "warehouse": name(s.warehouse),
+                "warehouse_id": s.warehouse.filter(|i| catalog.is_live(*i)).map(|i| format!("{:032x}", i.0)),
+                "database": name(s.database),
+                "schema": name(s.schema),
+                "statement_timeout_in_seconds": catalog.effective_timeout(s, Param::StatementTimeoutInSeconds),
+                "statement_queued_timeout_in_seconds":
+                    catalog.effective_timeout(s, Param::StatementQueuedTimeoutInSeconds),
+            }));
+        }
         Ok(json!({
             "user": name(Some(s.user)),
             "user_id": format!("{:032x}", s.user.0),
@@ -1981,10 +2514,34 @@ impl Account {
         Ok(result)
     }
 
+    /// Resolve and authorize a direct stage query before listing and signing stage files.
+    pub fn stage_query_plan(&self, session: &str, sql: &str) -> Result<Json> {
+        let s = self.session(session)?;
+        let c = self.catalog()?;
+        let parsed = parse(sql)?;
+        let Statement::Query(stmt) = &parsed.statement else {
+            return Err(internal("Expected a stage query"));
+        };
+        let spec = shirokuma_sql::stage::inspect_stage_query(stmt)?
+            .ok_or_else(|| internal("Expected a stage reference"))?;
+        let resolved = shirokuma_sql::stage::resolve_stage_query(c, s, &spec)?;
+        Ok(json!({
+            "id": format!("{:032x}", resolved.stage.id.0),
+            "version": resolved.stage.version,
+            "revision": resolved.revision,
+            "root": resolved.stage.root,
+            "url": resolved.stage.url,
+            "sealed": resolved.stage.sealed,
+            "integration": resolved.stage.integration.is_some(),
+            "external": resolved.stage.external,
+            "path": resolved.spec.path,
+            "options": resolved.format.options,
+        }))
+    }
+
     /// Resolve and authorize against the live catalog before storage access.
     pub fn stage_plan(&self, session: &str, sql: &str) -> Result<Json> {
         use shirokuma_contracts::command::StageAction;
-        use shirokuma_core::privilege::Privilege;
         let parsed = parse(sql)?;
         if let Statement::Command(Command::CopyInto { spec }) = &parsed.statement {
             return self.copy_plan(session, spec);
@@ -1992,6 +2549,7 @@ impl Account {
         let Statement::Command(Command::StageFiles {
             action,
             name,
+            stage_kind,
             path,
             local,
             pattern,
@@ -2002,38 +2560,31 @@ impl Account {
         };
         let s = self.session(session)?;
         let c = self.catalog()?;
-        let p = c.principal(s);
-        let id = c.resolve(
-            &p,
-            ObjectKind::Stage,
-            s.name_context(),
-            &shirokuma_sql::names::object_name(&name)?,
-        )?;
-        let o = c.object(id).ok_or_else(|| internal("Stage not found"))?;
-        let shirokuma_core::catalog::Detail::Stage {
-            external,
-            url,
-            sealed,
-            ..
-        } = &o.detail
-        else {
-            return Err(internal("Invalid stage object"));
+        let need = match action {
+            StageAction::Put | StageAction::Remove => shirokuma_sql::stage::StagePrivilege::Write,
+            _ => shirokuma_sql::stage::StagePrivilege::Read,
         };
-        let privilege = match (external, action) {
-            (true, _) => Privilege::Usage,
-            (_, StageAction::Put | StageAction::Remove) => Privilege::Write,
-            _ => Privilege::Read,
-        };
-        c.check_privilege(&p, id, privilege)?;
-        if *external && action != StageAction::List {
+        let stage = shirokuma_sql::stage::resolve_stage(c, s, stage_kind, &name, &path, need)?;
+        if stage.external && action != StageAction::List {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
                 "External stages support LIST only.",
             ));
         }
-        Ok(
-            json!({"id":U128(id.0),"version":o.version,"action":action,"path":path,"local":local,"pattern":pattern,"overwrite":overwrite,"url":url,"sealed":sealed}),
-        )
+        Ok(json!({
+            "id": U128(stage.id.0),
+            "version": stage.version,
+            "revision": stage.revision,
+            "root": stage.root,
+            "integration": stage.integration.is_some(),
+            "action": action,
+            "path": path,
+            "local": local,
+            "pattern": pattern,
+            "overwrite": overwrite,
+            "url": stage.url,
+            "sealed": stage.sealed,
+        }))
     }
 
     /// 文の振り分け先と、必要な能力（ビュー・ポリシーの本体を展開して合成する）。
@@ -2085,6 +2636,18 @@ impl Account {
         allowed: Option<Capabilities>,
         started_ms: Option<i64>,
     ) -> Result<Json> {
+        self.bind_at_stage(session, sql, operation, allowed, started_ms, None)
+    }
+
+    pub fn bind_at_stage(
+        &self,
+        session: &str,
+        sql: &str,
+        operation: U128,
+        allowed: Option<Capabilities>,
+        started_ms: Option<i64>,
+        stage_access: Option<&shirokuma_contracts::scope::StageAccess>,
+    ) -> Result<Json> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
         let analysis = parse(sql)?;
@@ -2095,7 +2658,7 @@ impl Account {
             let mut catalog = catalog.clone();
             let mut state = s.clone();
             let mut ids = SeededIds { seed: 0, next: 0 };
-            let Outcome::Done(rows) = (Control {
+            let Outcome::Done(mut rows) = (Control {
                 catalog: &mut catalog,
                 session: &mut state,
                 now: self.time(started_ms.unwrap_or_default()),
@@ -2105,6 +2668,20 @@ impl Account {
             else {
                 return Err(internal("invalid SHOW outcome"));
             };
+            if matches!(
+                cmd,
+                Command::Show {
+                    kind: shirokuma_contracts::command::ShowKind::ResourceMonitors,
+                    ..
+                }
+            ) {
+                Self::fill_resource_monitor_rows(
+                    &catalog,
+                    &self.usage,
+                    &mut rows,
+                    self.time(started_ms.unwrap_or_default()),
+                )?;
+            }
             return Ok(
                 json!({"kind":"done","rows":rows,"show":show_access(&catalog,&state,&rows)?}),
             );
@@ -2122,7 +2699,7 @@ impl Account {
             self.usage.check_write().map_err(limit_error)?;
         }
         let op = write.then(|| uuid_string(operation.0));
-        let bound = bind_with_history(
+        let bound = bind_with_history_stage(
             catalog,
             s,
             &analysis.statement,
@@ -2151,9 +2728,19 @@ impl Account {
                 self.historical_read(s, id, selector, started_ms)
             },
             started_ms,
+            stage_access,
         )?;
         Ok(match bound {
             Bound::Request(mut req) => {
+                if let Some(cache) = req.result_cache.as_mut()
+                    && cache.eligible
+                    && cache
+                        .tables
+                        .iter()
+                        .any(|pin| self.table_has_pending_write(&pin.table))
+                {
+                    cache.eligible = false;
+                }
                 for v in &mut req.views {
                     if v.metadata.is_some()
                         && let Some(suffix) =
@@ -2237,6 +2824,18 @@ pub fn uuid_string(v: u128) -> String {
     )
 }
 
+fn stream_pending_json(p: &shirokuma_sql::control::PendingStream) -> Json {
+    json!({
+        "operation": format_operation_id(p.operation),
+        "stream": format!("{:032x}", p.stream.0),
+        "source": format!("{:032x}", p.source.0),
+        "namespace": p.namespace,
+        "table": p.table,
+        "display": p.display,
+        "append_only": p.append_only,
+    })
+}
+
 fn pending_columns_json(p: &PendingColumns) -> Json {
     let change = match &p.change {
         PhysicalColumnChange::Add(c) => json!({
@@ -2276,6 +2875,7 @@ fn pending_json(p: &PendingTable) -> Json {
         "namespace": p.namespace,
         "physical": p.physical,
         "display": p.display,
+        "qualified": p.qualified,
         "columns": p.columns.iter().map(|c| json!({
             "name": c.name,
             "logical_type": c.logical_type,
@@ -2310,7 +2910,15 @@ pub(crate) fn operation_id_required(sql: &str) -> bool {
     match &a.statement {
         Statement::Command(cmd) => {
             a.is_copy()
+                || a.is_copy_export()
                 || a.is_truncate()
+                || matches!(
+                    cmd,
+                    Command::WapWrite { .. }
+                        | Command::WapAudit { .. }
+                        | Command::WapPublish { .. }
+                        | Command::WapDiscard { .. }
+                )
                 || (cmd.capabilities() == Capabilities::ADMIN
                     && !matches!(cmd, Command::ReconcileOperation { .. })
                     && !warehouse_gates(cmd).1

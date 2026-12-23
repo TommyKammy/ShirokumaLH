@@ -1,7 +1,10 @@
 import { sealCredentials, stageFiles, type StageEnv, type Ticket } from "./stage";
 import { resumeClone, type CloneTransport } from "./clone";
 import { Maintenance, type Readers, type Transport } from "./gc";
-import type { CtasReservation } from "../core/types";
+import type { BoundQuery, CtasReservation, QueryResult, StageAccess, StageQueryPlan, WarehouseRequest } from "../core/types";
+import { arrowToCsv, base64ToBytes, sha256Hex } from "./export";
+import { stageSelectSources, stageWriteExport } from "./stage";
+import { redactSql, type AuditEvent } from "../audit";
 // アカウントの権限の正本（Account DOの中身。段階0の計画07、ADR-0001 §3、仕様書 §4.3の13）。
 //
 // - 状態はcore.wasmの中にあり、状態を変えた記録（Entry）だけを順に永続化する。記録の数が権限の版。
@@ -37,7 +40,10 @@ import type {
   PendingTable,
   ResultSet,
   SessionInfo,
+  StreamSourceProof,
   SyncPage,
+  WapEnginePin,
+  WapReply,
   WarehouseInfo,
   WarehouseReport,
 } from "../core/types";
@@ -52,16 +58,26 @@ export interface LogStore {
   read(after: number, limit: number): Entry[];
 }
 
+/** Resource Monitor の期限を確かめるタイマー（Account DOのalarm、NodeのsetTimeout）。 */
+export interface ResourceTimer {
+  set(at: number): void;
+  clear(): void;
+}
+
 /** Iceberg側のテーブルを作る（`warehouse`（オブジェクトID）のエンジンの POST /v1/tables）。 */
 export interface PhysicalTables {
   clone?: CloneTransport;
   findCreated?(warehouse: string, pending: PendingTable): Promise<CreateProof | null>;
   insertStep?(warehouse: string, request: InsertEngineRequest, execution?: InsertExecution): Promise<string>;
   reconcileData?(warehouse: string, intent: import("../core/types").DataIntent): Promise<string>;
-  /** Iceberg側のテーブルを作り、そのschema IDを返す（分からなければ undefined）。 */
-  create(warehouse: string, pending: PendingTable): Promise<number | undefined>;
+  /** Execute a fully bound read statement and return Arrow IPC bytes as base64. */
+  executeQuery?(warehouse: string, query: BoundQuery, execution?: InsertExecution): Promise<QueryResult>;
+  /** Iceberg側のテーブルを作り、そのschema ID（または固定した版）を返す（分からなければ undefined）。 */
+  create(warehouse: string, pending: PendingTable): Promise<number | CreateProof | undefined>;
   /** Icebergに列の変更をコミットする（メタデータだけ）。 */
   alterColumns(warehouse: string, pending: PendingColumns): Promise<ColumnChangeResult>;
+  /** Stream の元表の現在の版を確かめる（行識別子を持つ管理テーブルだけ）。 */
+  streamSource?(warehouse: string, request: { namespace: string; table: string }): Promise<StreamSourceProof>;
 }
 
 /**
@@ -71,8 +87,8 @@ export interface PhysicalTables {
  */
 export interface WarehouseInstances {
   reconcile(warehouse: string): Promise<void>;
-  /** 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES`）。 */
-  abort(warehouse: string): Promise<void>;
+  /** 実行中とキューの文をすべて中断する（`ALTER WAREHOUSE ... ABORT ALL QUERIES` か Monitor の即時停止）。 */
+  abort(warehouse: string, reason?: "abort" | "monitor"): Promise<void>;
 }
 
 export interface AccountConfig {
@@ -90,6 +106,8 @@ export interface AccountConfig {
   firstAdmin?: ExternalId;
   /** 費用の上限（デプロイの設定。仕様書 §6.4）。省くと記録してある上限を変えない。 */
   limits?: Limits;
+  /** 開発・試験用の Task の1分（ミリ秒）。省くと既定の60秒。 */
+  taskMinuteMs?: number;
 }
 
 /** 上限なし（既定）。 */
@@ -106,6 +124,16 @@ export const NO_LIMITS: Limits = { max_instances: null, daily_run_seconds: null,
  * | `STORAGE_LIMIT_BYTES` | 保存量（コミットが書いたバイト数と、結果不明の操作が回収を止めているバイト数） |
  * | `WARM_POOL_SIZE` | 待機プールのインスタンスの数（既定0） |
  */
+/** 開発用: Task の SCHEDULE の1分の長さ（ミリ秒）。未設定なら undefined。 */
+export function taskMinuteMsFromEnv(env: { DEV_TASK_MINUTE_MS?: string | undefined }): number | undefined {
+  const v = (env.DEV_TASK_MINUTE_MS ?? "").trim();
+  if (v === "") return undefined;
+  if (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 86_400_000) {
+    throw new Error(`DEV_TASK_MINUTE_MS must be an integer from 1 to 86400000 (got ${JSON.stringify(v)})`);
+  }
+  return Number(v);
+}
+
 export function limitsFromEnv(env: {
   MAX_RUNNING_INSTANCES?: string | undefined;
   DAILY_RUN_SECONDS?: string | undefined;
@@ -175,6 +203,27 @@ export function operationIdsForWarehouse(): CoreFailure {
   );
 }
 
+/** Task 実行 ID の32桁小文字16進（セッションの鍵と wasm の U128 に使う）。 */
+function normalizeRunId(id: string): string {
+  const hex = id.replaceAll("-", "").toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(hex)) throw edgeError("INTERNAL_ERROR", "Invalid task run ID.");
+  return hex;
+}
+
+/** 同じ実行の監査イベントは、再送・再起動でも同じ event_id で一つに畳まれる。 */
+function pipeAuditEventId(runId: string): string {
+  const hex = normalizeRunId(runId);
+  const mixed = [...hex].map((c) => ((parseInt(c, 16) ^ 0x5) & 0xf).toString(16)).join("");
+  return `${mixed.slice(0, 8)}-${mixed.slice(8, 12)}-${mixed.slice(12, 16)}-${mixed.slice(16, 20)}-${mixed.slice(20)}`;
+}
+
+/** Task 実行の監査イベントID（Pipe と混ざらないよう別の変換を使う）。 */
+function taskAuditEventId(runId: string): string {
+  const hex = normalizeRunId(runId);
+  const mixed = [...hex].map((c) => ((parseInt(c, 16) ^ 0x6) & 0xf).toString(16)).join("");
+  return `${mixed.slice(0, 8)}-${mixed.slice(8, 12)}-${mixed.slice(12, 16)}-${mixed.slice(16, 20)}-${mixed.slice(20)}`;
+}
+
 /** クライアントの操作IDの形（UUID）。版（UUIDv7）と時刻は Account DO の台帳で確かめる。 */
 export function isOperationId(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -205,17 +254,17 @@ export interface UploadResult {
 }
 
 export type WriteOutcome =
-  | { state: "COMMITTED"; rows: string | null; merge?: string[]; copy?: ResultSet }
-  | { state: "COMMITTED"; status: string; missing: boolean }
+  | { state: "COMMITTED"; rows: string | null; merge?: string[]; copy?: ResultSet; profile?: string }
+  | { state: "COMMITTED"; status: string; missing: boolean; profile?: string }
   | { state: "FAILED"; error: CoreError }
   | { state: "UNKNOWN" };
 
-export function writeOutcome({ state, result, statement, missing }: Pick<InsertState, "state" | "result" | "statement" | "missing">): WriteOutcome {
+export function writeOutcome({ state, result, statement, missing }: Pick<InsertState, "state" | "result" | "statement" | "missing">, profile?: string): WriteOutcome {
   if (state === "COMMITTED" && statement === "MERGE") {
     // Keep Int64 counts as decimal strings across the JS boundary.
     if (!result || !/^\[\d+,\d+,\d+\]$/.test(result))
       throw edgeError("INTERNAL_ERROR", "The committed MERGE counts are unavailable.");
-    return { state, rows: null, merge: result.slice(1, -1).split(",") };
+    return { state, rows: null, merge: result.slice(1, -1).split(","), ...(profile ? { profile } : {}) };
   }
   if (state === "COMMITTED" && statement === "COPY INTO") {
     if (result === null) throw edgeError("INTERNAL_ERROR", "The committed COPY report is unavailable.");
@@ -229,6 +278,7 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
     return {
       state,
       rows: null,
+      ...(profile ? { profile } : {}),
       copy: {
         columns: [
           { name: "file", type: "text" },
@@ -243,9 +293,9 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
   }
   if (state === "COMMITTED" && statement === "TRUNCATE") {
     if (result === null) throw edgeError("INTERNAL_ERROR", "The committed TRUNCATE status is unavailable.");
-    return { state, status: result, missing: missing === true };
+    return { state, status: result, missing: missing === true, ...(profile ? { profile } : {}) };
   }
-  if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null };
+  if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null, ...(profile ? { profile } : {}) };
   if (state === "FAILED") {
     // Preparation failures retain their SQL error. Older journals store plain text,
     // or the prepared row count when the catalog proves the child did not commit.
@@ -262,7 +312,7 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
   throw edgeError("INTERNAL_ERROR", `Unexpected INSERT outcome: ${state}`);
 }
 
-export type ExecuteResult = { executedOn?: string } & (
+export type ExecuteResult = { executedOn?: string; profile?: string } & (
   /**
    * `warehouse` は文の後のセッションのウェアハウスの名前、`warehouse_id` はそのオブジェクトID（利用者が次のウェアハウスの
    * 文で知らせる。ウェアハウスのDOを引く）。
@@ -272,6 +322,7 @@ export type ExecuteResult = { executedOn?: string } & (
   | { kind: "merge"; counts: string[]; operation: string; version: number; queryTag: string; queryId: string }
   | ({ kind: "insert" } | { kind: "delete" } | { kind: "update" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
+  | { kind: "stage_arrow"; arrow: string; version: number; warehouse: string | null; warehouse_id: string | null }
 );
 
 const SYNC_LIMIT_MAX = 1000;
@@ -287,6 +338,13 @@ export class AccountService {
   private readonly operations = new Map<string, Promise<void>>();
   private core: CoreWasm | undefined;
   private maintenance?: Maintenance;
+  private resourceBusy = false;
+  private monitorEffectsBusy = false;
+  private monitorEffectsAgain = false;
+  private resourceTimerAt: number | null = null;
+  /** 同じ実行の終端監査を、同時・再送のティックで重ねて出さない。 */
+  private readonly pipeAuditRanks = new Map<string, number>();
+  private taskAuditsInitialized = false;
 
   enableCollection(readers: Readers) {
     this.maintenance = new Maintenance(readers);
@@ -316,6 +374,441 @@ export class AccountService {
     );
   }
 
+  /** Pipe の予定を確かめ、期限の来た実行と未決着の実行を進める。 */
+  async taskTick(): Promise<void> {
+    this.apply({ type: "task_tick", now: this.clock() });
+    await this.runPendingTasks();
+    this.apply({ type: "pipe_tick", now: this.clock() });
+    await this.runPendingPipes();
+  }
+
+  private async runPendingPipes(): Promise<void> {
+    const seen = new Set<string>();
+    for (;;) {
+      const pending = this.state().call({ op: "pipe_pending" }).runs as string[];
+      const next = pending.find((id) => !seen.has(normalizeRunId(id)));
+      if (next === undefined) return;
+      seen.add(normalizeRunId(next));
+      await this.runPipe(next);
+    }
+  }
+
+  private pipeStep(run: string, action: { stage: "skip" } | { stage: "fail"; code: string }): void {
+    try {
+      const reply = this.apply({ type: "pipe_step", run, action, now: this.clock() });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch (e) {
+      if (e instanceof CoreFailure && e.code === "OBJECT_NOT_FOUND") return;
+      throw e;
+    }
+  }
+
+  private emitPipeAudit(
+    info: {
+      runId: string;
+      queryId: string;
+      body: string;
+      owner: string;
+      ownerName: string;
+      warehouse: string;
+      warehouseName: string;
+    },
+    status: "SUCCESS" | "FAIL" | "UNKNOWN",
+    code = "",
+    started = Date.now(),
+    profile?: string,
+  ): void {
+    if (!this.auditPipe) return;
+    const rank = status === "UNKNOWN" ? 0 : 1;
+    if ((this.pipeAuditRanks.get(info.runId) ?? -1) >= rank) return;
+    this.pipeAuditRanks.set(info.runId, rank);
+    const now = Date.now();
+    this.auditPipe({
+      event_id: pipeAuditEventId(info.runId),
+      event_type: "QUERY",
+      route: "SQL",
+      query_id: info.queryId,
+      operation_id: info.runId,
+      user_id: info.owner,
+      user_name: info.ownerName,
+      role_name: info.ownerName,
+      warehouse_id: info.warehouse,
+      warehouse_name: info.warehouseName,
+      query_tag: "",
+      query_text: redactSql(info.body).slice(0, 8192),
+      execution_status: status,
+      error_code: code,
+      object_name: "",
+      grantee_name: "",
+      privilege: "",
+      profile: profile || JSON.stringify({ route: "warehouse" }),
+      start_time: started,
+      end_time: now,
+      bytes_scanned: -1,
+    });
+  }
+
+  /** 1つの Pipe 実行を、所有ロールの権限と固定した実行 ID で進める。 */
+  private async runPipe(run: string): Promise<void> {
+    const hex = normalizeRunId(run);
+    let info: {
+      run_id: string;
+      query_id: string;
+      state: string;
+      error_code: string | null;
+      body?: string;
+      owner?: string;
+      owner_name?: string;
+      warehouse?: string;
+      warehouse_name?: string;
+    };
+    try {
+      info = this.state().call({ op: "pipe_get", run: hex });
+    } catch {
+      return;
+    }
+    if (info.state !== "RUNNING") return;
+    const started = Date.now();
+    const metadata = {
+      runId: info.run_id,
+      queryId: info.query_id,
+      body: info.body ?? "",
+      owner: info.owner ?? "",
+      ownerName: info.owner_name ?? info.owner ?? "",
+      warehouse: info.warehouse ?? "",
+      warehouseName: info.warehouse_name ?? "",
+    };
+    let recovery: { kind: "none" } | { kind: "continue" } | { kind: "unknown" } |
+      { kind: "reconcile"; warehouse: string; intent: import("../core/types").DataIntent; epoch: number };
+    try {
+      recovery = this.state().call({ op: "pipe_recovery", run: hex });
+    } catch {
+      return;
+    }
+    if (recovery.kind === "unknown") return;
+    if (recovery.kind === "reconcile") {
+      const reconcile = this.physical.reconcileData?.bind(this.physical);
+      if (!reconcile) return;
+      let proof = '{"kind":"unknown"}';
+      try {
+        proof = await reconcile(recovery.warehouse, recovery.intent);
+      } catch {
+        proof = '{"kind":"unknown"}';
+      }
+      try {
+        this.apply({
+          type: "insert_step",
+          session: `pipe:${hex}`,
+          operation: info.run_id,
+          epoch: recovery.epoch,
+          action: { stage: "proof", proof },
+          now: this.clock(),
+        });
+      } catch (e) {
+        if (e instanceof CoreFailure && e.code !== "OBJECT_NOT_FOUND") throw e;
+      }
+      try {
+        const settled = this.state().call({ op: "pipe_get", run: hex });
+        if (settled.state === "SUCCEEDED") {
+          this.emitPipeAudit(metadata, "SUCCESS", "", started);
+        } else if (settled.state === "FAILED") {
+          this.emitPipeAudit(metadata, "FAIL", settled.error_code ?? "COMMIT_CONFLICT", started);
+        }
+      } catch {
+        /* A removed run has nothing to audit. */
+      }
+      return;
+    }
+    let prepared: { warehouse: string; body: string; owner: string; owner_name: string; warehouse_name: string };
+    try {
+      prepared = this.state().call({ op: "pipe_prepare", run: hex });
+    } catch (e) {
+      const code = e instanceof CoreFailure ? e.code : errorBody(e).body.code;
+      this.pipeStep(hex, { stage: "fail", code });
+      this.emitPipeAudit(metadata, "FAIL", code, started);
+      return;
+    }
+    metadata.body = prepared.body;
+    metadata.owner = prepared.owner;
+    metadata.ownerName = prepared.owner_name;
+    metadata.warehouse = prepared.warehouse;
+    metadata.warehouseName = prepared.warehouse_name;
+    const session = `pipe:${hex}`;
+    try {
+      const outcome = await this.durableWrite(
+        session,
+        prepared.body,
+        info.run_id,
+        undefined,
+        undefined,
+        metadata.queryId,
+      );
+      if (outcome.state === "FAILED") {
+        this.pipeStep(hex, { stage: "fail", code: outcome.error.code });
+        this.emitPipeAudit(metadata, "FAIL", outcome.error.code, started);
+      } else if (outcome.state === "UNKNOWN") {
+        this.emitPipeAudit(metadata, "UNKNOWN", "OPERATION_OUTCOME_UNKNOWN", started);
+      } else {
+        const copy = "copy" in outcome ? outcome.copy : undefined;
+        // 新しい入力のない定期確認は、同じ成功監査を何度も増やさない。
+        if (copy?.rows.length !== 0) {
+          this.emitPipeAudit(metadata, "SUCCESS", "", started, outcome.profile);
+        }
+      }
+    } catch (e) {
+      if (e instanceof CoreFailure) {
+        if (e.code === "OPERATION_OUTCOME_UNKNOWN") {
+          this.emitPipeAudit(metadata, "UNKNOWN", e.code, started);
+          return;
+        }
+        this.pipeStep(hex, { stage: "fail", code: e.code });
+        this.emitPipeAudit(metadata, "FAIL", e.code, started);
+      } else {
+        const code = errorBody(e).body.code;
+        this.pipeStep(hex, { stage: "fail", code });
+        this.emitPipeAudit(metadata, "FAIL", code, started);
+      }
+    }
+  }
+
+  /** 実行中の Task 実行（子の起動を含む）と未配信の終端監査を、この呼び出しで一度ずつ進める。 */
+  private async runPendingTasks(initial: string[] = []): Promise<void> {
+    const seen = new Set<string>();
+    const seenAudits = new Set<string>();
+    for (const id of initial) {
+      const key = normalizeRunId(id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await this.runTask(key);
+    }
+    for (;;) {
+      const pending = this.state().call({ op: "task_pending" });
+      let progressed = false;
+      for (const id of pending.runs) {
+        const key = normalizeRunId(id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        await this.runTask(key);
+        progressed = true;
+      }
+      for (const id of pending.audits ?? []) {
+        const key = normalizeRunId(id);
+        if (seenAudits.has(key)) continue;
+        seenAudits.add(key);
+        this.emitTaskAudit(key);
+        progressed = true;
+      }
+      if (!progressed) return;
+    }
+  }
+
+  private taskStep(run: string, action: { stage: "skip" } | { stage: "fail"; code: string }): void {
+    try {
+      const reply = this.apply({ type: "task_step", run, action, now: this.clock() });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch (e) {
+      if (e instanceof CoreFailure && e.code === "OBJECT_NOT_FOUND") return;
+      throw e;
+    }
+  }
+
+  /** 送信前にアクセスプロファイルを台帳へ残す。失敗の記録には経路だけの印を付ける。 */
+  private ensureTaskAuditProfile(run: string): void {
+    const hex = normalizeRunId(run);
+    try {
+      const info = this.state().call({ op: "task_get", run: hex });
+      if (info.state !== "RUNNING" && info.state !== "FAILED") return;
+      if (typeof info.profile === "string" && info.profile !== "") return;
+      const reply = this.apply({
+        type: "insert_step",
+        session: `task:${hex}`,
+        operation: info.run_id,
+        epoch: info.epoch ?? 0,
+        action: { stage: "task_profile", profile: JSON.stringify({ route: "warehouse" }) },
+        now: this.clock(),
+      });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch (e) {
+      if (e instanceof CoreFailure && e.code === "OBJECT_NOT_FOUND") return;
+      console.warn(JSON.stringify({ event: "task_audit_profile_failed", run: hex, error: String(e) }));
+    }
+  }
+
+  /** 終端の Task 実行の監査を一度だけ記録する。event_id は実行 ID から固定する。 */
+  private emitTaskAudit(run: string): void {
+    const hex = normalizeRunId(run);
+    let info: {
+      run_id: string;
+      query_id?: string;
+      state: string;
+      error_code: string | null;
+      body?: string;
+      owner?: string;
+      owner_name?: string;
+      warehouse?: string;
+      warehouse_name?: string;
+      profile?: string | null;
+      start_time_ms?: number;
+      audit_emitted?: boolean;
+      epoch?: number;
+    };
+    try {
+      info = this.state().call({ op: "task_get", run: hex });
+    } catch {
+      return;
+    }
+    if (info.audit_emitted) return;
+    if (info.state !== "SUCCEEDED" && info.state !== "FAILED") return;
+    if (typeof info.profile !== "string" || info.profile === "") return;
+    const now = this.clock();
+    const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
+      ? info.start_time_ms
+      : now;
+    const status = info.state === "SUCCEEDED" ? "SUCCESS" : "FAIL";
+    const code = status === "FAIL"
+      ? (typeof info.error_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(info.error_code)
+        ? info.error_code : "COMMIT_CONFLICT")
+      : "";
+    const event: AuditEvent = {
+      event_id: taskAuditEventId(info.run_id ?? hex),
+      event_type: "QUERY",
+      route: "SQL",
+      query_id: typeof info.query_id === "string" ? info.query_id : "",
+      operation_id: info.run_id ?? hex,
+      user_id: info.owner ?? "",
+      user_name: info.owner_name ?? "",
+      role_name: info.owner_name ?? "",
+      warehouse_id: info.warehouse ?? "",
+      warehouse_name: info.warehouse_name ?? "",
+      query_tag: "",
+      query_text: redactSql(info.body ?? ""),
+      execution_status: status,
+      error_code: code,
+      object_name: "",
+      grantee_name: "",
+      privilege: "",
+      profile: typeof info.profile === "string" ? info.profile : JSON.stringify({ route: "warehouse" }),
+      start_time: start,
+      end_time: Math.max(start, now),
+      bytes_scanned: -1,
+    };
+    if (this.auditPipe) {
+      try {
+        this.auditPipe(event);
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "task_audit_deferred", run: hex, error: String(e) }));
+        return;
+      }
+    }
+    try {
+      const reply = this.apply({
+        type: "insert_step",
+        session: `task:${hex}`,
+        operation: info.run_id ?? hex,
+        epoch: info.epoch ?? 0,
+        action: { stage: "task_audit_ack" },
+        now: this.clock(),
+      });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch (e) {
+      // 同じ event_id で再試行するため、履歴側で一件に畳まれる。
+      console.warn(JSON.stringify({ event: "task_audit_ack_failed", run: hex, error: String(e) }));
+    }
+  }
+
+  private failTask(run: string, code: string): void {
+    const hex = normalizeRunId(run);
+    this.ensureTaskAuditProfile(hex);
+    this.taskStep(hex, { stage: "fail", code });
+  }
+
+  /** 1つの Task 実行を、所有ロールの権限と固定した実行 ID で進める。 */
+  private async runTask(run: string): Promise<void> {
+    const hex = normalizeRunId(run);
+    let info: { run_id: string; state: string; query_id?: string };
+    try {
+      info = this.state().call({ op: "task_get", run: hex });
+    } catch {
+      return;
+    }
+    if (info.state !== "RUNNING") return;
+    // Sent intents are reconciled with their stored operation ID before any new authorization or WHEN.
+    // This also settles committed evidence after the owner role lost EXECUTE TASK.
+    let recovery: { kind: "none" } | { kind: "continue" } | { kind: "unknown" } | { kind: "reconcile"; warehouse: string; intent: import("../core/types").DataIntent; epoch: number };
+    try {
+      recovery = this.state().call({ op: "task_recovery", run: hex });
+    } catch {
+      return;
+    }
+    if (recovery.kind === "unknown") return;
+    if (recovery.kind === "reconcile") {
+      const reconcile = this.physical.reconcileData?.bind(this.physical);
+      if (!reconcile) return;
+      let proof = '{"kind":"unknown"}';
+      try {
+        proof = await reconcile(recovery.warehouse, recovery.intent);
+      } catch {
+        proof = '{"kind":"unknown"}';
+      }
+      try {
+        const recorded = this.apply({
+          type: "insert_step",
+          session: `task:${hex}`,
+          operation: info.run_id,
+          epoch: recovery.epoch,
+          action: { stage: "proof", proof },
+          now: this.clock(),
+        });
+        if ("error" in recorded) throw new CoreFailure(recorded.error);
+      } catch (e) {
+        if (e instanceof CoreFailure && e.code !== "OBJECT_NOT_FOUND") throw e;
+      }
+      return;
+    }
+    let prepared: {
+      warehouse: string;
+      body: string;
+      when: null | {
+        stream_id: string;
+        consumed_snapshot: string | null;
+        source_known: boolean;
+        source_snapshot: string | null;
+        has_data: boolean;
+      };
+    };
+    try {
+      prepared = this.state().call({ op: "task_prepare", run: hex });
+    } catch (e) {
+      if (e instanceof CoreFailure) this.failTask(hex, e.code);
+      return;
+    }
+    if (recovery.kind === "none" && prepared.when !== null && !prepared.when.has_data) {
+      this.taskStep(hex, { stage: "skip" });
+      return;
+    }
+    const session = `task:${hex}`;
+    try {
+      const outcome = await this.durableWrite(
+        session,
+        prepared.body,
+        info.run_id,
+        undefined,
+        undefined,
+        typeof info.query_id === "string" ? info.query_id : crypto.randomUUID(),
+      );
+      if (outcome.state === "FAILED") {
+        this.failTask(hex, outcome.error.code);
+      }
+    } catch (e) {
+      if (e instanceof CoreFailure) {
+        if (e.code === "OPERATION_OUTCOME_UNKNOWN") return;
+        this.failTask(hex, e.code);
+      } else {
+        this.failTask(hex, errorBody(e).body.code);
+      }
+    }
+  }
+
   constructor(
     private readonly module: WebAssembly.Module,
     private readonly log: LogStore,
@@ -323,7 +816,25 @@ export class AccountService {
     private readonly config: AccountConfig,
     private readonly clock: () => number = Date.now,
     private readonly instances?: WarehouseInstances,
+    private readonly resourceTimer?: ResourceTimer,
+    private readonly auditPipe?: (event: AuditEvent) => void,
   ) {}
+
+  /** Resource Monitor の次の期限でタイマーを予約し直す（上限が未設定でも常に行う）。 */
+  refreshResourceTimer(): void {
+    if (this.resourceTimer === undefined) return;
+    const core = this.state();
+    const next = core.call({ op: "resource_deadline", now: this.clock() });
+    if (next.next_at === null) {
+      this.resourceTimer.clear();
+      this.resourceTimerAt = null;
+      return;
+    }
+    // 観測のたびに期限を先へ延ばさない（待っている再配送の時刻を逃さない）。
+    if (this.resourceTimerAt !== null && this.resourceTimerAt <= next.next_at) return;
+    this.resourceTimerAt = next.next_at;
+    this.resourceTimer.set(next.next_at);
+  }
 
   /** 記録をすべて適用した状態。初回は作る（Bootstrapを記録する）。 */
   private state(): CoreWasm {
@@ -361,6 +872,25 @@ export class AccountService {
     if (limits !== undefined && !this.gcLocked() && !sameLimits(core.call({ op: "limits" }), limits)) {
       this.apply({ type: "set_limits", ...limits });
     }
+    if (
+      this.config.taskMinuteMs !== undefined &&
+      !this.gcLocked() &&
+      core.call({ op: "task_timing" }).minute_millis !== this.config.taskMinuteMs
+    ) {
+      this.apply({ type: "set_task_timing", minute_millis: this.config.taskMinuteMs });
+    }
+    this.refreshResourceTimer();
+    if (!this.taskAuditsInitialized) {
+      this.taskAuditsInitialized = true;
+      // 再起動前に確定した実行の監査も、次のティックを待たずに送信待ちへ積む。
+      let pending: { audits?: string[] };
+      try {
+        pending = this.state().call({ op: "task_pending" });
+      } catch {
+        pending = {};
+      }
+      for (const id of pending.audits ?? []) this.emitTaskAudit(normalizeRunId(id));
+    }
     return core;
   }
 
@@ -394,7 +924,86 @@ export class AccountService {
         throw e;
       }
     }
+    this.refreshResourceTimer();
     return r.reply;
+  }
+
+  private monitorActions(reply: unknown): { aborts: string[]; reconciles: string[] } {
+    if (reply === null || typeof reply !== "object") return { aborts: [], reconciles: [] };
+    const actions = reply as { monitor_abort?: unknown; abort?: unknown; reconcile?: unknown };
+    const aborts = Array.isArray(actions.monitor_abort)
+      ? actions.monitor_abort
+      : Array.isArray(actions.abort)
+        ? actions.abort
+        : [];
+    const reconciles = Array.isArray(actions.reconcile) ? actions.reconcile : [];
+    return {
+      aborts: aborts.filter((id): id is string => typeof id === "string"),
+      reconciles: reconciles.filter((id): id is string => typeof id === "string"),
+    };
+  }
+
+  private async deliverMonitorActions(actions: { aborts: string[]; reconciles: string[] }): Promise<void> {
+    for (const id of actions.aborts) {
+      try {
+        await this.instances?.abort(id, "monitor");
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "resource_monitor_abort_failed", warehouse: id, error: String(e) }));
+      }
+    }
+    for (const id of actions.reconciles) {
+      try {
+        await this.instances?.reconcile(id);
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "resource_monitor_reconcile_failed", warehouse: id, error: String(e) }));
+      }
+    }
+  }
+
+  private async handleMonitorEffects(reply: unknown, recheckWhenBusy = false): Promise<void> {
+    let actions = this.monitorActions(reply);
+    if (actions.aborts.length === 0 && actions.reconciles.length === 0) return;
+    if (this.monitorEffectsBusy) {
+      // 配送中の観測（門からの状態問い合わせなど）で再入しない。明示的な tick の間だけ、
+      // 終わった後に現在のカタログから配送対象を取り直す。
+      if (recheckWhenBusy) this.monitorEffectsAgain = true;
+      return;
+    }
+    this.monitorEffectsBusy = true;
+    try {
+      for (;;) {
+        await this.deliverMonitorActions(actions);
+        if (!this.monitorEffectsAgain) break;
+        this.monitorEffectsAgain = false;
+        const fresh = this.apply({ type: "resource_tick", now: this.clock() });
+        if (typeof fresh === "object" && fresh !== null && "error" in fresh) {
+          throw new CoreFailure((fresh as { error: CoreError }).error);
+        }
+        actions = this.monitorActions(fresh);
+        if (actions.aborts.length === 0 && actions.reconciles.length === 0) break;
+      }
+    } finally {
+      this.monitorEffectsBusy = false;
+      this.monitorEffectsAgain = false;
+    }
+  }
+
+  /** 期限の来た Resource Monitor を評価し、停止・中断をウェアハウスのDOへ伝える。 */
+  async resourceTick(): Promise<void> {
+    // タイマーが鳴った（または明示的に観測した）ので、次の予約は適用処理で決め直す。
+    this.resourceTimerAt = null;
+    if (this.resourceBusy) return;
+    this.resourceBusy = true;
+    try {
+      const reply = this.apply({ type: "resource_tick", now: this.clock() });
+      if (typeof reply === "object" && reply !== null && "error" in reply) {
+        throw new CoreFailure((reply as { error: CoreError }).error);
+      }
+      await this.handleMonitorEffects(reply, true);
+    } finally {
+      this.resourceBusy = false;
+      this.refreshResourceTimer();
+    }
   }
 
   reserveSequences(ids: Record<string, number>) {
@@ -519,6 +1128,10 @@ export class AccountService {
 
   /** オブジェクトIDのウェアハウスの状態（ウェアハウスのDOが実体を合わせるのに使う。なければ null）。 */
   warehouse(id: string): WarehouseInfo | null {
+    // 観測のたびに期限を確かめ、日付変更や閾値の到達をカタログへ反映する。
+    // 配送はタイマー／呼び出し元の経路で行い、ここでの観測が配送を再入させないようにする。
+    const reply = this.apply({ type: "resource_tick", now: this.clock() });
+    if ("error" in reply) throw new CoreFailure(reply.error);
     return this.state().call({ op: "warehouse", id });
   }
 
@@ -541,6 +1154,7 @@ export class AccountService {
     const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock(), gate });
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "warehouse_state") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
+    void this.handleMonitorEffects(r);
     return r.warehouse;
   }
 
@@ -553,6 +1167,7 @@ export class AccountService {
     const r = this.apply({ type: "instance_start", instance, size, now: this.clock(), ...(replaces === undefined ? {} : { replaces }) });
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "instance") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
+    void this.handleMonitorEffects(r);
     const { kind: _kind, ...grant } = r;
     return grant;
   }
@@ -561,12 +1176,14 @@ export class AccountService {
   instanceStop(instance: string): void {
     const r = this.apply({ type: "instance_stop", instance, now: this.clock() });
     if ("error" in r) throw new CoreFailure(r.error);
+    void this.handleMonitorEffects(r);
   }
 
   /** 門 `gate` のサイズ `size` の実体を止めた（どの名前で記録したか門が分からない）。その門とサイズの稼働を閉じる。 */
   gateInstanceStop(gate: string, size: string): void {
     const r = this.apply({ type: "gate_instance_stop", gate, size, now: this.clock() });
     if ("error" in r) throw new CoreFailure(r.error);
+    void this.handleMonitorEffects(r);
   }
 
   /** 動いているインスタンスが、1日の実行時間の上限の中で続けてよいか。 */
@@ -603,6 +1220,13 @@ export class AccountService {
       // Keep the original SQL out of the durable log and its warehouse replicas.
       sql = await sealCredentials(this.config.stage, classification.credentials, sql);
     }
+    if (classification.stage_select) {
+      return this.stageQuery(session, sql, allowed, actor, queryId);
+    }
+    if (classification.copy_export) {
+      const operation = operationId ?? uuid7(this.clock());
+      return this.durableCopyExport(session, sql, operation, allowed, actor, queryId);
+    }
     if (classification.files) {
       if (operationId !== undefined) throw operationIdsForWarehouse();
       this.checkScope(session, sql, allowed);
@@ -633,13 +1257,29 @@ export class AccountService {
     if (classification.alter_columns) {
       return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined,actor);
     }
+    if (classification.stream_create) {
+      return this.durableStreamCreate(session, sql, operationId ?? uuid7(this.clock()), allowed, actor);
+    }
+    if (classification.wap_write) {
+      return this.durableWapWrite(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+    }
+    if (classification.wap_audit) {
+      return this.durableWapAudit(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+    }
+    if (classification.wap_publish) {
+      return this.durableWapPublish(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+    }
+    if (classification.wap_discard) {
+      return this.durableWapDiscard(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+    }
     // 操作の確定結果を返すだけの再送は、選択中のウェアハウスの履歴に加えない。
     const audit: { executedOn?: string } = {};
     const recordWarehouse = (id: string) => { audit.executedOn = id; };
     if (classification.ctas) {
       const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor, queryId);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
-      return { ...this.rows(session, result.rows), operation: result.operation, ...audit };
+      return { ...this.rows(session, result.rows), operation: result.operation, ...audit,
+        ...(result.profile ? { profile: result.profile } : {}) };
     }
     const requiresJournal = classification.copy_into || classification.merge || classification.overwrite;
     if (requiresJournal) operationId ??= uuid7(this.clock());
@@ -652,12 +1292,16 @@ export class AccountService {
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
-        missing: result.missing, version: this.version(), queryId, queryTag, ...audit };
-      if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit };
-      if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit };
+        missing: result.missing, version: this.version(), queryId, queryTag, ...audit,
+        ...(result.profile ? { profile: result.profile } : {}) };
+      if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit,
+        ...(result.profile ? { profile: result.profile } : {}) };
+      if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit,
+        ...(result.profile ? { profile: result.profile } : {}) };
       if (result.rows === null || BigInt(result.rows) > 0x7fffffffffffffffn)
         throw edgeError("INTERNAL_ERROR", "The write committed but its affected row count is unavailable.");
-      return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit };
+      return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit,
+        ...(result.profile ? { profile: result.profile } : {}) };
     }
     return this.withOperation(operationId, run);
   }
@@ -784,14 +1428,16 @@ export class AccountService {
       step({ stage: "created", pin });
     }
     if (!intent) {
-      let prepared: { body: string };
+      let prepared: { body: string; profile?: string };
       try {
         prepared = await this.ctasStage(warehouse,
-          { stage: "prepare_ctas", operation, plan: state.plan, pin: this.withSequences(pin, state.sequences) }, execution);
+          { stage: "prepare_ctas", operation, plan: state.plan, pin: this.withSequences(pin, state.sequences),
+            ...(state.pending.qualified ? { target: state.pending.qualified } : {}) }, execution);
       } catch (e) {
         return abandon(e);
       }
-      const claimed = step({ stage: "prepared", body: prepared.body });
+      const claimed = step({ stage: "prepared", body: prepared.body,
+        ...(typeof prepared.profile === "string" ? { profile: prepared.profile } : {}) });
       if (claimed.kind !== "ctas_reserved" || !claimed.intent)
         throw edgeError("INTERNAL_ERROR", "Missing CTAS data claim.");
       intent = claimed.intent;
@@ -822,6 +1468,567 @@ export class AccountService {
 
   }
 
+  private wapStatusRows(): ResultSet {
+    return { columns: [{ name: "status", type: "text" }], rows: [["Statement executed successfully."]] };
+  }
+
+  private wapResult(session: string, reply: ApplyReply, operation?: string) {
+    const replyRows = (reply as { rows?: unknown }).rows;
+    const rows =
+      replyRows !== undefined && replyRows !== null && typeof replyRows === "object"
+        ? (replyRows as ResultSet)
+        : this.wapStatusRows();
+    const profile = (reply as { profile?: unknown }).profile;
+    return {
+      ...this.rows(session, rows),
+      ...(operation ? { operation } : {}),
+      ...(typeof profile === "string" ? { profile } : {}),
+    };
+  }
+
+  private wapApply(entry: Entry): ApplyReply {
+    const reply = this.apply(entry);
+    if ("error" in reply) throw new CoreFailure(reply.error);
+    return reply;
+  }
+
+  private async wapEngine<T>(warehouse: string, request: InsertEngineRequest, execution: InsertExecution): Promise<T> {
+    if (!this.physical.insertStep) throw edgeError("INTERNAL_ERROR", "Missing WAP engine transport.");
+    const raw = await this.physical.insertStep(warehouse, request, execution);
+    return JSON.parse(raw) as T;
+  }
+
+  private wapPin(raw: Record<string, unknown>): WapEnginePin {
+    const namespace = raw.namespace;
+    const table = raw.table;
+    const table_uuid = raw.table_uuid;
+    const schema_id = raw.schema_id;
+    const snapshot = raw.snapshot_id;
+    const prefixes = raw.prefixes;
+    if (
+      typeof namespace !== "string" ||
+      typeof table !== "string" ||
+      typeof table_uuid !== "string" ||
+      typeof schema_id !== "number" ||
+      (snapshot !== null && typeof snapshot !== "string") ||
+      !Array.isArray(prefixes) ||
+      !prefixes.every((p) => typeof p === "string" && p.length > 0)
+    ) {
+      throw edgeError("INTERNAL_ERROR", "Invalid WAP table pin.");
+    }
+    return {
+      namespace,
+      table,
+      table_uuid,
+      schema_id,
+      snapshot_id: snapshot as string | null,
+      prefixes: prefixes as string[],
+    };
+  }
+
+  private wapProofText(result: { proof?: unknown }): string {
+    if (typeof result.proof === "string") return result.proof;
+    if (result.proof && typeof result.proof === "object") return JSON.stringify(result.proof);
+    throw edgeError("INTERNAL_ERROR", "Invalid WAP proof.");
+  }
+
+  private async wapEngineFailure(session: string, operation: string, epoch: number, error: unknown): Promise<never> {
+    const { body } = errorBody(error);
+    try {
+      this.apply({
+        type: "wap_fail",
+        session,
+        operation,
+        epoch,
+        error: { code: body.code, sqlstate: body.sqlstate, message: body.message },
+        now: this.clock(),
+      });
+    } catch (inner) {
+      if (!(inner instanceof CoreFailure && inner.code === "OBJECT_NOT_FOUND")) {
+        console.warn(JSON.stringify({ event: "wap_fail_record_failed", error: String(inner) }));
+      }
+    }
+    throw error;
+  }
+
+  async durableWapWrite(
+    session: string,
+    sql: string,
+    operation: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId: string = crypto.randomUUID(),
+  ): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.assertOperationActor(session, allowed, actor, sql);
+      const execution = this.writeExecution(session, queryId);
+      const admission = this.apply({
+        type: "wap_write_admit",
+        session,
+        operation,
+        query_id: queryId,
+        sql,
+        now: this.clock(),
+      });
+      if ("error" in admission) throw new CoreFailure(admission.error);
+      let reply: ApplyReply = admission;
+      for (let guard = 0; guard < 16; guard++) {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        if (reply.kind === "done") return this.wapResult(session, reply, operation);
+        const r = reply as WapReply;
+        const epoch = r.epoch ?? 0;
+        if (r.kind === "wap_write_inspect") {
+          let raw: Record<string, unknown>;
+          try {
+            raw = await this.wapEngine<Record<string, unknown>>(r.warehouse!, {
+              stage: "inspect",
+              operation: r.operation!,
+              namespace: r.namespace!,
+              table: r.table!,
+            }, execution);
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          const pin = this.wapPin({ ...raw, namespace: r.namespace, table: r.table });
+          reply = this.wapApply({ type: "wap_write_pin", session, operation, pin, now: this.clock() });
+          continue;
+        }
+        if (r.kind === "wap_write_prepare") {
+          let prepared: { body: string; snapshot_id: string; rows: string; columns?: unknown };
+          try {
+            const pin = r.sequences && Object.keys(r.sequences).length > 0
+              ? this.withSequences(r.pin!, r.sequences)
+              : r.pin!;
+            prepared = await this.wapEngine<{ body: string; snapshot_id: string; rows: string; columns?: unknown }>(r.warehouse!, {
+              stage: "prepare_wap_write",
+              operation: r.operation!,
+              request: r.request!,
+              pin,
+              branch: r.branch!,
+            }, execution);
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          const columns = Array.isArray(prepared.columns)
+            ? prepared.columns.filter((column): column is string => typeof column === "string")
+            : [];
+          reply = this.wapApply({
+            type: "wap_write_prepared",
+            session,
+            operation,
+            body: prepared.body,
+            snapshot_id: prepared.snapshot_id,
+            rows: prepared.rows,
+            columns,
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_write_send") {
+          let kind = "unknown";
+          try {
+            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
+              stage: "send_wap",
+              operation,
+              kind: "write",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              body: r.body!,
+            }, execution);
+            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
+              kind = sent.kind;
+            }
+          } catch {
+            kind = "unknown";
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof: JSON.stringify({ kind }),
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_write_reconcile") {
+          let proof = JSON.stringify({ kind: "unknown" });
+          try {
+            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
+              stage: "reconcile_wap",
+              operation,
+              kind: "write",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              base_snapshot: r.base_snapshot ?? null,
+            }, execution);
+            proof = this.wapProofText(result);
+          } catch {
+            // Remain unknown until the catalog can be inspected.
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof,
+            now: this.clock(),
+          });
+          continue;
+        }
+        throw edgeError("INTERNAL_ERROR", `Unexpected WRITE WAP reply: ${r.kind}`);
+      }
+      throw edgeError("INTERNAL_ERROR", "WRITE WAP did not settle.");
+    });
+  }
+
+  async durableWapAudit(
+    session: string,
+    sql: string,
+    operation: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId: string = crypto.randomUUID(),
+  ): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.assertOperationActor(session, allowed, actor, sql);
+      const execution = this.writeExecution(session, queryId);
+      const admission = this.apply({
+        type: "wap_audit_admit",
+        session,
+        operation,
+        query_id: queryId,
+        sql,
+        now: this.clock(),
+      });
+      if ("error" in admission) throw new CoreFailure(admission.error);
+      let reply: ApplyReply = admission;
+      for (let guard = 0; guard < 8; guard++) {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        if (reply.kind === "done") return this.wapResult(session, reply, operation);
+        const r = reply as WapReply;
+        const epoch = r.epoch ?? 0;
+        if (r.kind === "wap_audit_read") {
+          let rows: string;
+          try {
+            const result = await this.wapEngine<{ rows?: unknown }>(r.warehouse!, {
+              stage: "audit_wap",
+              operation: r.operation!,
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              snapshot_id: r.snapshot_id!,
+            }, execution);
+            if (typeof result.rows !== "string") throw edgeError("INTERNAL_ERROR", "Invalid WAP audit count.");
+            rows = result.rows;
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          reply = this.wapApply({
+            type: "wap_audit_result",
+            session,
+            operation,
+            epoch,
+            rows,
+            now: this.clock(),
+          });
+          continue;
+        }
+        throw edgeError("INTERNAL_ERROR", `Unexpected AUDIT WAP reply: ${r.kind}`);
+      }
+      throw edgeError("INTERNAL_ERROR", "AUDIT WAP did not settle.");
+    });
+  }
+
+  async durableWapPublish(
+    session: string,
+    sql: string,
+    operation: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId: string = crypto.randomUUID(),
+  ): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.assertOperationActor(session, allowed, actor, sql);
+      const execution = this.writeExecution(session, queryId);
+      const admission = this.apply({
+        type: "wap_publish_admit",
+        session,
+        operation,
+        query_id: queryId,
+        sql,
+        now: this.clock(),
+      });
+      if ("error" in admission) throw new CoreFailure(admission.error);
+      let reply: ApplyReply = admission;
+      for (let guard = 0; guard < 16; guard++) {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        if (reply.kind === "done") return this.wapResult(session, reply, operation);
+        const r = reply as WapReply;
+        const epoch = r.epoch ?? 0;
+        if (r.kind === "wap_publish_inspect") {
+          let raw: Record<string, unknown>;
+          try {
+            raw = await this.wapEngine<Record<string, unknown>>(r.warehouse!, {
+              stage: "inspect",
+              operation: r.operation!,
+              namespace: r.namespace!,
+              table: r.table!,
+            }, execution);
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          const pin = this.wapPin({ ...raw, namespace: r.namespace, table: r.table });
+          reply = this.wapApply({ type: "wap_publish_pin", session, operation, pin, now: this.clock() });
+          continue;
+        }
+        if (r.kind === "wap_publish_prepare") {
+          let prepared: { body: string; snapshot_id: string; timestamp_ms: number };
+          try {
+            prepared = await this.wapEngine<{ body: string; snapshot_id: string; timestamp_ms: number }>(r.warehouse!, {
+              stage: "prepare_wap_publish",
+              operation: r.operation!,
+              namespace: r.namespace!,
+              table: r.table!,
+              pin: r.pin!,
+              branch: r.branch!,
+              table_uuid: r.table_uuid!,
+              schema_id: r.schema_id!,
+              candidate_snapshot: r.candidate_snapshot!,
+              base_snapshot: r.base_snapshot ?? null,
+            }, execution);
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          reply = this.wapApply({
+            type: "wap_publish_prepared",
+            session,
+            operation,
+            body: prepared.body,
+            snapshot_id: prepared.snapshot_id,
+            timestamp_ms: prepared.timestamp_ms,
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_publish_send") {
+          let kind = "unknown";
+          try {
+            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
+              stage: "send_wap",
+              operation,
+              kind: "publish",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              body: r.body!,
+            }, execution);
+            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
+              kind = sent.kind;
+            }
+          } catch {
+            kind = "unknown";
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof: JSON.stringify({ kind }),
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_publish_reconcile") {
+          let proof = JSON.stringify({ kind: "unknown" });
+          try {
+            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
+              stage: "reconcile_wap",
+              operation,
+              kind: "publish",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              base_snapshot: r.base_snapshot ?? null,
+              candidate_snapshot: r.candidate_snapshot!,
+            }, execution);
+            proof = this.wapProofText(result);
+          } catch {
+            // Remain unknown until the catalog can be inspected.
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof,
+            now: this.clock(),
+          });
+          continue;
+        }
+        throw edgeError("INTERNAL_ERROR", `Unexpected PUBLISH WAP reply: ${r.kind}`);
+      }
+      throw edgeError("INTERNAL_ERROR", "PUBLISH WAP did not settle.");
+    });
+  }
+
+  async durableWapDiscard(
+    session: string,
+    sql: string,
+    operation: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId: string = crypto.randomUUID(),
+  ): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      this.assertOperationActor(session, allowed, actor, sql);
+      const execution = this.writeExecution(session, queryId);
+      const admission = this.apply({
+        type: "wap_discard_admit",
+        session,
+        operation,
+        query_id: queryId,
+        sql,
+        now: this.clock(),
+      });
+      if ("error" in admission) throw new CoreFailure(admission.error);
+      let reply: ApplyReply = admission;
+      for (let guard = 0; guard < 16; guard++) {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        if (reply.kind === "done") return this.wapResult(session, reply, operation);
+        const r = reply as WapReply;
+        const epoch = r.epoch ?? 0;
+        if (r.kind === "wap_discard_prepare") {
+          let prepared: { body: string };
+          try {
+            prepared = await this.wapEngine<{ body: string }>(r.warehouse!, {
+              stage: "prepare_wap_discard",
+              operation: r.operation!,
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              candidate_snapshot: r.candidate_snapshot!,
+            }, execution);
+          } catch (e) {
+            return this.wapEngineFailure(session, operation, epoch, e);
+          }
+          reply = this.wapApply({
+            type: "wap_discard_prepared",
+            session,
+            operation,
+            body: prepared.body,
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_discard_send") {
+          let kind = "unknown";
+          try {
+            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
+              stage: "send_wap",
+              operation,
+              kind: "discard",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              body: r.body!,
+            }, execution);
+            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
+              kind = sent.kind;
+            }
+          } catch {
+            kind = "unknown";
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof: JSON.stringify({ kind }),
+            now: this.clock(),
+          });
+          continue;
+        }
+        if (r.kind === "wap_discard_reconcile") {
+          let proof = JSON.stringify({ kind: "unknown" });
+          try {
+            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
+              stage: "reconcile_wap",
+              operation,
+              kind: "discard",
+              namespace: r.namespace!,
+              table: r.table!,
+              table_uuid: r.table_uuid!,
+              branch: r.branch!,
+              candidate_snapshot: r.candidate_snapshot!,
+            }, execution);
+            proof = this.wapProofText(result);
+          } catch {
+            // Remain unknown until the catalog can be inspected.
+          }
+          reply = this.wapApply({
+            type: "wap_proof",
+            session,
+            operation,
+            epoch,
+            proof,
+            now: this.clock(),
+          });
+          continue;
+        }
+        throw edgeError("INTERNAL_ERROR", `Unexpected DISCARD WAP reply: ${r.kind}`);
+      }
+      throw edgeError("INTERNAL_ERROR", "DISCARD WAP did not settle.");
+    });
+  }
+
+  async durableStreamCreate(session: string, sql: string, operation: string, allowed?: Capability[], actor?: StatementActor): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
+      this.checkScope(session, sql, allowed);
+      const inspect = this.physical.streamSource?.bind(this.physical);
+      if (!inspect) throw edgeError("INTERNAL_ERROR", "Stream inspection is unavailable.");
+      let reply = this.apply({ type: "prepare_stream", session, sql, operation, seed: random128(), now: this.clock() });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+      if (reply.kind === "done") {
+        return { ...this.rows(session, reply.rows), ...(reply.operation && { operation: reply.operation }) };
+      }
+      if (reply.kind !== "create_stream") throw edgeError("INTERNAL_ERROR", "Unexpected CREATE STREAM result.");
+      const pending = reply.pending;
+      let source: StreamSourceProof;
+      try {
+        source = await inspect(reply.warehouse, { namespace: pending.namespace, table: pending.table });
+      } catch (e) {
+        const failure = errorBody(e);
+        this.apply({
+          type: "abandon_stream",
+          session,
+          operation,
+          failure: { ...failure.body, status: failure.status },
+          now: this.clock(),
+        });
+        throw e;
+      }
+      reply = this.apply({ type: "publish_stream", session, operation, source, now: this.clock() });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+      if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected CREATE STREAM publication.");
+      return { ...this.rows(session, reply.rows), ...(reply.operation && { operation: reply.operation }) };
+    });
+  }
+
   async durableCreate(session: string, sql: string, operation: string, allowed?: Capability[], checkpoint?: (stage: "claimed" | "sent") => void, actor?: StatementActor): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       if (actor) checkActor(this.sessionInfo(session), actor);
@@ -849,6 +2056,209 @@ export class AccountService {
     if (!this.physical.findCreated) throw edgeError("INTERNAL_ERROR", "Creation recovery is unavailable.");
     try { return await this.physical.findCreated(warehouse, pending); }
     catch { return null; } // An unavailable catalog cannot establish whether the send committed.
+  }
+
+  /** 実行中の主体が変わっていないことと、トークンの範囲を現在も満たすことを確かめる。 */
+  private assertOperationActor(session: string, allowed: Capability[] | undefined, actor: StatementActor | undefined, sql?: string): void {
+    if (actor) checkActor(this.sessionInfo(session), actor);
+    if (sql !== undefined) this.checkScope(session, sql, allowed);
+  }
+
+  /** 正本のカタログで得たウェアハウスIDの門へ、内部の読み取りを送る（移った場合は追随する）。 */
+  private async executeOnWarehouse(
+    session: string,
+    sql: string,
+    queryId: string,
+    warehouse: string,
+    options: { allowed?: Capability[] | undefined; actor?: StatementActor | undefined; startedMs: number; stageAccess?: StageAccess | undefined },
+  ): Promise<{ result: Extract<QueryResult, { kind: "arrow" }>; warehouse: string }> {
+    let target = warehouse;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!this.physical.executeQuery) throw edgeError("INTERNAL_ERROR", "Query execution is unavailable.");
+      const result = await this.physical.executeQuery(
+        target,
+        {
+          session,
+          sql,
+          ...(options.allowed === undefined ? {} : { allowed: options.allowed }),
+          ...(options.actor === undefined ? {} : { actor: options.actor }),
+          startedMs: options.startedMs,
+          ...(options.stageAccess === undefined ? {} : { stageAccess: options.stageAccess }),
+        },
+        this.writeExecution(session, queryId),
+      );
+      if (result.kind !== "redirect") return { result, warehouse: target };
+      target = result.warehouse;
+    }
+    throw edgeError("CATALOG_VERSION_CHANGED", "The session warehouse changed during the query.");
+  }
+
+  private async stageQuery(
+    session: string,
+    sql: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId: string = crypto.randomUUID(),
+  ): Promise<ExecuteResult> {
+    this.assertOperationActor(session, allowed, actor, sql);
+    const startedMs = this.clock();
+    const { plan, sources } = await stageSelectSources(this.config.stage, () => {
+      if (actor) checkActor(this.sessionInfo(session), actor);
+      return this.state().call({ op: "stage_query_plan", session, sql });
+    });
+    const access: StageAccess = { id: plan.id, revision: plan.revision, root: plan.root, sources };
+    const warehouse = this.state().call({ op: "usable_warehouse", session }).warehouse as string;
+    const executed = await this.executeOnWarehouse(session, sql, queryId, warehouse, {
+      allowed,
+      actor,
+      startedMs,
+      stageAccess: access,
+    });
+    const info = this.sessionInfo(session);
+    return {
+      kind: "stage_arrow",
+      arrow: executed.result.arrow,
+      version: this.version(),
+      warehouse: info.warehouse,
+      warehouse_id: info.warehouse_id,
+      executedOn: executed.warehouse,
+      ...(executed.result.profile ? { profile: executed.result.profile } : {}),
+    };
+  }
+
+  /** Durable `COPY INTO @stage FROM table | (SELECT ...)`. */
+  private async durableCopyExport(
+    session: string,
+    sql: string,
+    operation: string,
+    allowed?: Capability[],
+    actor?: StatementActor,
+    queryId?: string,
+  ): Promise<ExecuteResult> {
+    return this.withOperation(operation, async () => {
+      const auditQueryId = queryId ?? crypto.randomUUID();
+      this.assertOperationActor(session, allowed, actor, sql);
+      const fail = (e: unknown): never => {
+        const err = errorBody(e);
+        // A denied revalidation must leave an existing reservation/result intact
+        // so the operation can complete after the permission is restored.
+        const keep = err.body.code === "INSUFFICIENT_PRIVILEGES" ||
+          err.body.code === "OBJECT_NOT_FOUND" ||
+          err.body.code === "AUTHORIZATION_UNAVAILABLE";
+        if (err.body.code !== "OPERATION_ID_CONFLICT" && !keep) {
+          try {
+            const applied = this.apply({ type: "fail_export", session, operation, error: { ...err.body, status: err.status }, now: this.clock() });
+            if ("error" in applied) throw new CoreFailure(applied.error);
+          } catch (inner) {
+            if (inner instanceof CoreFailure && inner.code === "OBJECT_NOT_FOUND") throw inner;
+          }
+        }
+        throw e;
+      };
+      let reply;
+      try {
+        reply = this.apply({ type: "prepare_export", session, operation, sql, now: this.clock() });
+        if ("error" in reply) throw new CoreFailure(reply.error);
+      } catch (e) {
+        // prepare_export has not mutated the journal on refusal; do not fail a
+        // prior reservation when revalidation rejects a replay.
+        throw e;
+      }
+      if (reply.kind === "done" && reply.rows) {
+        return { ...this.rows(session, reply.rows), operation: reply.operation ?? operation };
+      }
+      if (typeof reply === "object" && reply !== null && "error" in reply) {
+        throw new CoreFailure((reply as { error: import("../core/types").CoreError }).error);
+      }
+      if (reply.kind !== "export_state") throw edgeError("INTERNAL_ERROR", "Unexpected export reply.");
+      const plan = reply.plan;
+      const existing = reply.result;
+      const startedMs = this.clock();
+      let out: { csv: Uint8Array; rows: number; bytes: number; sha256: string };
+      let executedOn: string | undefined;
+      let profile: string | undefined;
+      let authorization: string | null = null;
+      try {
+        const warehouse = this.state().call({ op: "usable_warehouse", session }).warehouse as string;
+        const executed = await this.executeOnWarehouse(session, plan.select_sql, auditQueryId, warehouse, {
+          allowed,
+          actor,
+          startedMs,
+        });
+        executedOn = executed.warehouse;
+        profile = executed.result.profile;
+        authorization = executed.result.authorization ?? null;
+        const arrow = base64ToBytes(executed.result.arrow);
+        const converted = arrowToCsv(arrow, plan.options);
+        out = { ...converted, sha256: await sha256Hex(converted.csv) };
+      } catch (e) {
+        if (existing && e instanceof CoreFailure && e.code === "RESOURCE_LIMIT_EXCEEDED") throw e;
+        return fail(e);
+      }
+      if (existing && (
+        existing.file !== plan.file ||
+        existing.rows !== out.rows ||
+        existing.bytes !== out.bytes ||
+        existing.sha256 !== out.sha256
+      )) {
+        return fail(edgeError("CATALOG_VERSION_CHANGED", "The export result changed before upload."));
+      }
+      if (!existing) {
+        try {
+          const ready = this.apply({
+            type: "export_ready",
+            operation,
+            result: { file: plan.file, rows: out.rows, bytes: out.bytes, sha256: out.sha256 },
+            now: this.clock(),
+          });
+          if ("error" in ready) throw new CoreFailure(ready.error);
+        } catch (e) {
+          return fail(e);
+        }
+      }
+      try {
+        await stageWriteExport(this.config.stage, plan, out.csv, () => {
+          this.assertOperationActor(session, allowed, actor, sql);
+          const check = this.apply({ type: "prepare_export", session, operation, sql, now: this.clock() });
+          if ("error" in check) throw new CoreFailure(check.error);
+          if (check.kind !== "export_state") throw edgeError("CATALOG_VERSION_CHANGED", "Export plan changed.");
+          const rebound = this.state().call({
+            op: "bind",
+            started_ms: startedMs,
+            session,
+            sql: plan.select_sql,
+            operation: random128(),
+            ...(allowed === undefined ? {} : { allowed }),
+          });
+          if (rebound.bound.kind !== "request") {
+            throw edgeError("CATALOG_VERSION_CHANGED", "The export source authorization changed.");
+          }
+          const current = rebound.bound.request.result_authorization;
+          const currentAuthorization = current ? JSON.stringify(current) : null;
+          if (currentAuthorization !== authorization) {
+            throw edgeError("CATALOG_VERSION_CHANGED", "The export source authorization changed.");
+          }
+          return check.plan;
+        });
+      } catch (e) {
+        if (e instanceof CoreFailure && e.code === "OPERATION_OUTCOME_UNKNOWN") throw e;
+        return fail(e);
+      }
+      let done;
+      try {
+        done = this.apply({ type: "finish_export", session, operation, now: this.clock() });
+        if ("error" in done) throw new CoreFailure(done.error);
+      } catch (e) {
+        return fail(e);
+      }
+      if (done.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected export completion.");
+      return {
+        ...this.rows(session, done.rows),
+        operation: done.operation ?? operation,
+        ...(executedOn ? { executedOn } : {}),
+        ...(profile ? { profile } : {}),
+      };
+    });
   }
 
   /** 表示済みの表 ID を要求する入口。通常の SQL と同じキューと台帳を通る。 */
@@ -916,6 +2326,7 @@ export class AccountService {
     const reconcile = physical.reconcileData.bind(physical);
     let queuedMs = 0;
     let ranMs = 0;
+    let profile: string | undefined;
     const execution = (): InsertExecution => {
       return { ...this.writeExecution(session, queryId), queuedMs, ranMs };
     };
@@ -972,7 +2383,7 @@ export class AccountService {
         };
         if (work.kind === "prepare_insert") {
           checkpoint?.("leased");
-          let prepared: { body: string | null; rows: string } | { body: string | null; status: string };
+          let prepared: { body: string | null; rows: string; profile?: string } | { body: string | null; status: string; profile?: string };
           try {
             const batch = work.pin.input?.copy;
             const copy = batch && (await stage(batch)).read;
@@ -980,6 +2391,11 @@ export class AccountService {
             prepared = JSON.parse(
               await engine(work.warehouse, { stage: "prepare", operation, request: work.request, pin: this.withSequences(work.pin, work.sequences), ...(copy && { copy }) }, execution()),
             );
+            if (typeof prepared.profile === "string") {
+              profile = prepared.profile;
+              // Persist before the prepared child is recorded and before any catalog send.
+              if (session.startsWith("task:")) apply({ stage: "task_profile", profile });
+            }
           } catch (error) {
             // No child exists yet. A failed preparation cannot have sent a commit.
             const failed = apply({ stage: "fail", reason: JSON.stringify(errorBody(error)) });
@@ -994,7 +2410,7 @@ export class AccountService {
           }
           const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
-          if (saved.state === "COMMITTED") return writeOutcome(saved);
+          if (saved.state === "COMMITTED") return writeOutcome(saved, profile);
           checkpoint?.("child");
         }
         // Once claimed, reconcile only. Before the first send recheck policy data,
@@ -1018,7 +2434,7 @@ export class AccountService {
         if (dispatch.send) checkpoint?.("sent");
         const result = apply({ stage: "proof", proof });
         if (result.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT outcome.");
-        return writeOutcome(result);
+        return writeOutcome(result, profile);
       },
       () => checkpoint?.("admitted"),
       allowed,
@@ -1084,10 +2500,20 @@ export class AccountService {
       case "done": {
         // Keep the version that produced the inspected rows across any awaits.
         const observed = this.log.head();
+        for (const id of reply.monitor_abort ?? []) {
+          try {
+            await this.instances?.abort(id, "monitor");
+          } catch (e) {
+            console.warn(JSON.stringify({ event: "resource_monitor_abort_failed", warehouse: id, error: String(e) }));
+          }
+        }
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
         for (const id of reply.abort ?? []) await this.instances?.abort(id);
         const r = this.rows(session, reply.rows);
+        if (reply.task_runs && reply.task_runs.length > 0) {
+          await this.runPendingTasks(reply.task_runs);
+        }
         return { ...r, ...((reply.show || reply.rows?.object_id) && { version: observed }), ...(reply.show && { show: reply.show }), ...(reply.operation && { operation: reply.operation }) };
       }
       case "warehouse":
@@ -1111,6 +2537,31 @@ export class AccountService {
           operation: reply.pending.operation, proof, now: this.clock() });
         if ("error" in recorded) throw new CoreFailure(recorded.error);
         if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected CREATE recovery reply.");
+        return this.rows(session, recorded.rows);
+      }
+      case "reconcile_wap": {
+        const proof = await this.wapEngine<{ proof?: unknown }>(reply.warehouse, {
+          stage: "reconcile_wap",
+          operation: reply.operation,
+          kind: reply.wap_kind,
+          namespace: reply.namespace,
+          table: reply.table,
+          table_uuid: reply.table_uuid,
+          branch: reply.branch,
+          base_snapshot: reply.base_snapshot,
+          ...(reply.candidate_snapshot === null ? {} : { candidate_snapshot: reply.candidate_snapshot }),
+        }, this.writeExecution(session));
+        const recorded = this.apply({
+          type: "wap_proof",
+          session,
+          operation: reply.operation,
+          epoch: reply.epoch,
+          actor: reply.actor,
+          proof: this.wapProofText(proof),
+          now: this.clock(),
+        });
+        if ("error" in recorded) throw new CoreFailure(recorded.error);
+        if (recorded.kind !== "done") throw edgeError("INTERNAL_ERROR", "Unexpected WAP recovery reply.");
         return this.rows(session, recorded.rows);
       }
       case "reconcile_data": {
@@ -1149,11 +2600,18 @@ export class AccountService {
   private async createTable(session: string, pending: PendingTable): Promise<ExecuteResult> {
     let created = false;
     let schemaId: number | undefined;
+    let proof: CreateProof | undefined;
+    let warehouse = "";
     let failure: unknown;
     try {
       // Containerを起こす前に、セッションのウェアハウスを使えるか確かめる（ウェアハウスの文と同じ判定）。
-      const { warehouse } = this.state().call({ op: "usable_warehouse", session });
-      schemaId = await this.physical.create(warehouse, pending);
+      ({ warehouse } = this.state().call({ op: "usable_warehouse", session }));
+      const result = await this.physical.create(warehouse, pending);
+      if (typeof result === "number") schemaId = result;
+      else if (result !== undefined) {
+        schemaId = result.schema_id;
+        proof = result;
+      }
       created = true;
     } catch (e) {
       failure = e;
@@ -1162,6 +2620,14 @@ export class AccountService {
       // 作れなかった。公開しない（作りかけのIceberg側のテーブルは回収の手順に任せる。仕様書 §7.4）。
       this.apply({ type: "abandon_table", session, operation: pending.operation, now: this.clock() });
       throw failure;
+    }
+    // 旧い CREATE TABLE 経路でも、結果キャッシュが使えるよう物理テーブルUUIDを記録する。
+    if (proof === undefined && this.physical.findCreated) {
+      try {
+        proof = await this.inspectCreate(warehouse, pending) ?? undefined;
+      } catch {
+        // 物理テーブルは作れている。版が分からなければキャッシュだけを無効のままにする。
+      }
     }
     const reply = this.apply({
       type: "publish_table",
@@ -1172,6 +2638,17 @@ export class AccountService {
     });
     if ("error" in reply) throw new CoreFailure(reply.error);
     if (reply.kind !== "done") throw edgeError("INTERNAL_ERROR", "unexpected reply");
+    if (proof !== undefined) {
+      try {
+        this.apply({
+          type: "register_table_data",
+          table: pending.table,
+          table_uuid: proof.table_uuid,
+        });
+      } catch {
+        // 作成自体は成功している。記録できなければキャッシュを使わないだけにする。
+      }
+    }
     return this.rows(session, reply.rows);
   }
 

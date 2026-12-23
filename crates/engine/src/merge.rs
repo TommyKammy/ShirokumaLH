@@ -142,20 +142,25 @@ impl Arm {
         rows: &RecordBatch,
         base: &SchemaRef,
         limits: &[(usize, u32)],
+        variants: &[(String, String)],
     ) -> Result<Vec<ArrayRef>> {
         let mut cols = vec![];
         for (expr, &pos) in self.expressions.iter().zip(&self.columns) {
             let value = expr.evaluate(rows)?.into_array(rows.num_rows())?;
-            let col = cast_with_options(
+            let field = base.field(pos);
+            let mut col = cast_with_options(
                 &value,
-                base.field(pos).data_type(),
+                field.data_type(),
                 &CastOptions {
                     safe: false,
                     ..Default::default()
                 },
             )?;
+            if let Some((_, kind)) = variants.iter().find(|(n, _)| n == field.name()) {
+                col = crate::variant::canonicalize_array(kind, &col)?;
+            }
             if let Some((_, limit)) = limits.iter().find(|(i, _)| *i == pos) {
-                dml::check_string_length(base.field(pos).name(), &col, *limit)?;
+                dml::check_string_length(field.name(), &col, *limit)?;
             }
             cols.push(col);
         }
@@ -163,252 +168,274 @@ impl Arm {
     }
 }
 
-pub(super) async fn prepare(
-    resolved: &Resolved,
-    target: &WriteTarget,
+pub(super) fn prepare<'a>(
+    resolved: &'a Resolved,
+    target: &'a WriteTarget,
     mut m: Merge,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
-) -> Result<PreparedWrite> {
-    check_current(target)?;
-    if !m.into
-        || m.output.is_some()
-        || m.clauses.is_empty()
-        || !matches!(
-            m.source,
-            TableFactor::Table { args: None, .. } | TableFactor::Derived { lateral: false, .. }
-        )
-    {
-        return Err(EngineError::unsupported(
-            "Expected MERGE INTO table USING table or subquery with WHEN clauses",
-        ));
-    }
-    let name = target_name(&m)?;
-    let alias = if let TableFactor::Table { alias: Some(a), .. } = &m.table {
-        a.name.value.clone()
-    } else {
-        let mut parts = Vec::new();
-        for p in &name.0 {
-            if let ObjectNamePart::Identifier(i) = p {
-                parts.push(i.value.clone());
-            }
+) -> BoxFuture<'a, Result<PreparedWrite>> {
+    Box::pin(async move {
+        check_current(target)?;
+        if !m.into
+            || m.output.is_some()
+            || m.clauses.is_empty()
+            || !matches!(
+                m.source,
+                TableFactor::Table { args: None, .. } | TableFactor::Derived { lateral: false, .. }
+            )
+        {
+            return Err(EngineError::unsupported(
+                "Expected MERGE INTO table USING table or subquery with WHEN clauses",
+            ));
         }
-        let alias = parts
-            .last()
-            .cloned()
-            .ok_or_else(|| EngineError::syntax("Invalid MERGE target"))?;
-        let mut v = Requalify {
-            target: parts,
-            alias: Ident::with_quote('"', alias.clone()),
-            depth: 0,
-        };
-        let _ = m.on.visit(&mut v);
-        let _ = m.clauses.visit(&mut v);
-        alias
-    };
-    let table = target.pinned.table();
-    let base = datafusion::catalog::TableProvider::schema(&target.pinned);
-    let limits = target.bounded_strings()?;
-    let tasks = dml::file_tasks(table).await?;
-    let tag = uuid::Uuid::now_v7().simple().to_string();
-    let hidden = dml::Hidden {
-        file: format!("file_{tag}"),
-        row: format!("row_{tag}"),
-    };
-    let scan = format!("target_{tag}");
-    let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
-    let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
-    let ctx = resolved
-        .session_with_target(&target.name, &scan, provider)
-        .await?;
-    let mut cases = String::new();
-    let mut unconditional = [false; 2];
-    for (idx, c) in m.clauses.iter().enumerate() {
-        let matched = match (&c.clause_kind, &c.action) {
-            (MergeClauseKind::Matched, MergeAction::Update(_) | MergeAction::Delete { .. }) => true,
-            (
-                MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
-                MergeAction::Insert(_),
-            ) => false,
-            _ => return Err(EngineError::unsupported("Unsupported MERGE clause")),
-        };
-        if unconditional[matched as usize] {
-            return Err(EngineError::syntax("Unreachable MERGE clause"));
-        }
-        unconditional[matched as usize] = c.predicate.is_none();
-        let pred = c
-            .predicate
-            .as_ref()
-            .map(|p| format!(" AND ({p})"))
-            .unwrap_or_default();
-        cases.push_str(&format!(
-            " WHEN {}.{} IS {}NULL{pred} THEN {idx}",
-            quote_ident(&alias),
-            quote_ident(&hidden.file),
-            if matched { "NOT " } else { "" }
-        ));
-    }
-    let sql = format!(
-        "SELECT *, CAST(CASE {cases} ELSE -1 END AS BIGINT) AS {} FROM {} LEFT JOIN {} AS {} ON ({})",
-        quote_ident(&format!("action_{tag}")),
-        m.source,
-        quote_ident(&scan),
-        quote_ident(&alias),
-        m.on
-    );
-    let df = ctx.sql(&sql).await?;
-    let mut arms = m
-        .clauses
-        .iter()
-        .map(|c| arm(&ctx, &df, &base, &alias, &c.action))
-        .collect::<Result<Vec<_>>>()?;
-    let index = |key: &str| {
-        df.schema()
-            .index_of_column_by_name(None, key)
-            .ok_or_else(|| EngineError::internal("Missing MERGE position"))
-    };
-    let (file, row) = (index(&hidden.file)?, index(&hidden.row)?);
-    let mut seen = BTreeSet::new();
-    let mut affected = BTreeSet::new();
-    let mut inserted = vec![];
-    let mut counts = [0i64; 3];
-    for batch in df.collect().await? {
-        let actions = batch
-            .column(batch.num_columns() - 1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| EngineError::internal("Invalid MERGE action"))?;
-        for (idx, arm) in arms.iter_mut().enumerate() {
-            let mask = BooleanArray::from_iter(actions.iter().map(|v| v.map(|n| n == idx as i64)));
-            if mask.true_count() == 0 {
-                continue;
-            }
-            let rows = filter_record_batch(&batch, &mask)?;
-            let n = rows.num_rows();
-            let values = arm.evaluate(&rows, &base, &limits)?;
-            if matches!(arm.action, Action::Insert) {
-                let cols = base
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        arm.columns
-                            .iter()
-                            .position(|&p| p == i)
-                            .map_or_else(|| new_null_array(f.data_type(), n), |k| values[k].clone())
-                    })
-                    .collect::<Vec<_>>();
-                dml::check_required_fields(&base, &cols)?;
-                inserted.push(RecordBatch::try_new(base.clone(), cols)?);
-                counts[0] += n as i64;
-                continue;
-            }
-            let files = rows
-                .column(file)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| EngineError::internal("Invalid MERGE file"))?;
-            let offsets = rows
-                .column(row)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| EngineError::internal("Invalid MERGE offset"))?;
-            for i in 0..n {
-                if files.is_null(i) || offsets.is_null(i) {
-                    return Err(EngineError::internal("Missing matched MERGE row"));
+        let name = target_name(&m)?;
+        let alias = if let TableFactor::Table { alias: Some(a), .. } = &m.table {
+            a.name.value.clone()
+        } else {
+            let mut parts = Vec::new();
+            for p in &name.0 {
+                if let ObjectNamePart::Identifier(i) = p {
+                    parts.push(i.value.clone());
                 }
-                let key = (files.value(i), offsets.value(i));
-                if !seen.insert(key) {
-                    return Err(EngineError::new(
-                        ErrorCode::InvalidParameterValue,
-                        "More than one source row changes the same MERGE target row",
-                    ));
-                }
-                affected.insert(key.0);
-                arm.hits
-                    .rows
-                    .entry(key.0)
-                    .or_default()
-                    .insert(key.1, (arm.hits.values.len(), i));
             }
-            arm.hits.values.push(values);
-            counts[if matches!(arm.action, Action::Update) {
-                1
-            } else {
-                2
-            }] += n as i64;
-        }
-    }
-    let total = counts.iter().sum();
-    let mut change = SnapshotChange::default();
-    let physical = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
-    let projection = physical_projection(target)?;
-    let mut changed = inserted.clone();
-    for file in affected {
-        let task = tasks
-            .get(file as usize)
-            .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
-        let mut batches = dml::read_file(task, table.file_io(), &physical).await?;
-        let mut deleted = std::collections::BTreeMap::new();
-        // Keep offsets stable across arms: apply disjoint updates first, then
-        // remove all deleted rows together. Row IDs stay in the physical batch.
-        for arm in &arms {
-            let Some(hits) = arm.hits.rows.get(&file) else {
-                continue;
+            let alias = parts
+                .last()
+                .cloned()
+                .ok_or_else(|| EngineError::syntax("Invalid MERGE target"))?;
+            let mut v = Requalify {
+                target: parts,
+                alias: Ident::with_quote('"', alias.clone()),
+                depth: 0,
             };
-            if matches!(arm.action, Action::Delete) {
-                deleted.extend(hits);
-                continue;
+            let _ = m.on.visit(&mut v);
+            let _ = m.clauses.visit(&mut v);
+            alias
+        };
+        let table = target.pinned.table();
+        let base = datafusion::catalog::TableProvider::schema(&target.pinned);
+        let limits = target.bounded_strings()?;
+        let tasks = dml::file_tasks(table).await?;
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        let hidden = dml::Hidden {
+            file: format!("file_{tag}"),
+            row: format!("row_{tag}"),
+        };
+        let scan = format!("target_{tag}");
+        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        let provider = crate::access::AccessProvider::with_skip(
+            provider,
+            "TABLE",
+            target.name.clone(),
+            true,
+            true,
+            vec![hidden.file.clone(), hidden.row.clone()],
+        );
+        let ctx = resolved
+            .session_with_target(&target.name, &scan, provider)
+            .await?;
+        let mut cases = String::new();
+        let mut unconditional = [false; 2];
+        for (idx, c) in m.clauses.iter().enumerate() {
+            let matched = match (&c.clause_kind, &c.action) {
+                (MergeClauseKind::Matched, MergeAction::Update(_) | MergeAction::Delete { .. }) => {
+                    true
+                }
+                (
+                    MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
+                    MergeAction::Insert(_),
+                ) => false,
+                _ => return Err(EngineError::unsupported("Unsupported MERGE clause")),
+            };
+            if unconditional[matched as usize] {
+                return Err(EngineError::syntax("Unreachable MERGE clause"));
             }
-            let cols = arm
-                .columns
-                .iter()
-                .map(|&i| projection[i])
-                .collect::<Vec<_>>();
-            let rewritten = dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
-            for b in rewritten.updated {
-                changed.push(b.project(&projection)?);
+            unconditional[matched as usize] = c.predicate.is_none();
+            let pred = c
+                .predicate
+                .as_ref()
+                .map(|p| format!(" AND ({p})"))
+                .unwrap_or_default();
+            cases.push_str(&format!(
+                " WHEN {}.{} IS {}NULL{pred} THEN {idx}",
+                quote_ident(&alias),
+                quote_ident(&hidden.file),
+                if matched { "NOT " } else { "" }
+            ));
+        }
+        let sql = format!(
+            "SELECT *, CAST(CASE {cases} ELSE -1 END AS BIGINT) AS {} FROM {} LEFT JOIN {} AS {} ON ({})",
+            quote_ident(&format!("action_{tag}")),
+            m.source,
+            quote_ident(&scan),
+            quote_ident(&alias),
+            m.on
+        );
+        let df = ctx.sql(&sql).await?;
+        let mut arms = m
+            .clauses
+            .iter()
+            .map(|c| arm(&ctx, &df, &base, &alias, &c.action))
+            .collect::<Result<Vec<_>>>()?;
+        let mut modified = std::collections::BTreeSet::new();
+        for arm in &arms {
+            for pos in &arm.columns {
+                if let Some(field) = base.fields().get(*pos) {
+                    modified.insert(field.name().clone());
+                }
             }
-            batches = rewritten.kept;
         }
-        if !deleted.is_empty() {
-            batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
+        crate::access::record_modified(&target.name, modified);
+        let index = |key: &str| {
+            df.schema()
+                .index_of_column_by_name(None, key)
+                .ok_or_else(|| EngineError::internal("Missing MERGE position"))
+        };
+        let (file, row) = (index(&hidden.file)?, index(&hidden.row)?);
+        let mut seen = BTreeSet::new();
+        let mut affected = BTreeSet::new();
+        let mut inserted = vec![];
+        let mut counts = [0i64; 3];
+        for batch in df.collect().await? {
+            let actions = batch
+                .column(batch.num_columns() - 1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| EngineError::internal("Invalid MERGE action"))?;
+            for (idx, arm) in arms.iter_mut().enumerate() {
+                let mask =
+                    BooleanArray::from_iter(actions.iter().map(|v| v.map(|n| n == idx as i64)));
+                if mask.true_count() == 0 {
+                    continue;
+                }
+                let rows = filter_record_batch(&batch, &mask)?;
+                let n = rows.num_rows();
+                let values = arm.evaluate(&rows, &base, &limits, &target.variants)?;
+                if matches!(arm.action, Action::Insert) {
+                    let cols = base
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            arm.columns.iter().position(|&p| p == i).map_or_else(
+                                || new_null_array(f.data_type(), n),
+                                |k| values[k].clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    dml::check_required_fields(&base, &cols)?;
+                    inserted.push(RecordBatch::try_new(base.clone(), cols)?);
+                    counts[0] += n as i64;
+                    continue;
+                }
+                let files = rows
+                    .column(file)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .ok_or_else(|| EngineError::internal("Invalid MERGE file"))?;
+                let offsets = rows
+                    .column(row)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| EngineError::internal("Invalid MERGE offset"))?;
+                for i in 0..n {
+                    if files.is_null(i) || offsets.is_null(i) {
+                        return Err(EngineError::internal("Missing matched MERGE row"));
+                    }
+                    let key = (files.value(i), offsets.value(i));
+                    if !seen.insert(key) {
+                        return Err(EngineError::new(
+                            ErrorCode::InvalidParameterValue,
+                            "More than one source row changes the same MERGE target row",
+                        ));
+                    }
+                    affected.insert(key.0);
+                    arm.hits
+                        .rows
+                        .entry(key.0)
+                        .or_default()
+                        .insert(key.1, (arm.hits.values.len(), i));
+                }
+                arm.hits.values.push(values);
+                counts[if matches!(arm.action, Action::Update) {
+                    1
+                } else {
+                    2
+                }] += n as i64;
+            }
         }
-        change
-            .added_data
-            .extend(dml::write_data_files(table, batches, &evidence).await?);
-        change.removed.insert(task.data_file_path().to_string());
-    }
-    dml::check_row_access(
-        &resolved.security,
-        &target.policies,
-        &target.timestamp_zones,
-        &base,
-        changed,
-    )
-    .await?;
-    if !inserted.is_empty() {
-        if let Some(id) = crate::row_identity::field_id(table.metadata())? {
-            inserted =
-                crate::row_identity::assign(table.metadata().current_schema(), id, inserted)?;
+        let total = counts.iter().sum();
+        let mut change = SnapshotChange::default();
+        let physical = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+        let projection = physical_projection(target)?;
+        let mut changed = inserted.clone();
+        for file in affected {
+            let task = tasks
+                .get(file as usize)
+                .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
+            let mut batches = dml::read_file(task, table.file_io(), &physical).await?;
+            let mut deleted = std::collections::BTreeMap::new();
+            // Keep offsets stable across arms: apply disjoint updates first, then
+            // remove all deleted rows together. Row IDs stay in the physical batch.
+            for arm in &arms {
+                let Some(hits) = arm.hits.rows.get(&file) else {
+                    continue;
+                };
+                if matches!(arm.action, Action::Delete) {
+                    deleted.extend(hits);
+                    continue;
+                }
+                let cols = arm
+                    .columns
+                    .iter()
+                    .map(|&i| projection[i])
+                    .collect::<Vec<_>>();
+                let rewritten = dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
+                for b in rewritten.updated {
+                    changed.push(b.project(&projection)?);
+                }
+                batches = rewritten.kept;
+            }
+            if !deleted.is_empty() {
+                batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
+            }
+            change
+                .added_data
+                .extend(dml::write_data_files(table, batches, &evidence).await?);
+            change.removed.insert(task.data_file_path().to_string());
         }
-        change
-            .added_data
-            .extend(dml::write_data_files(table, inserted, &evidence).await?);
-    }
-    let built = if total == 0 {
-        None
-    } else {
-        Some(build_commit(table, change, &evidence, "merge").await?)
-    };
-    let mut w = write_result(
-        target,
-        evidence,
-        built,
-        "number of rows affected",
-        Some(total),
-        pinned,
-    );
-    w.merge_counts = Some(counts);
-    Ok(w)
+        dml::check_row_access(
+            &resolved.security,
+            &target.policies,
+            &target.timestamp_zones,
+            &base,
+            changed,
+        )
+        .await?;
+        if !inserted.is_empty() {
+            if let Some(id) = crate::row_identity::field_id(table.metadata())? {
+                inserted =
+                    crate::row_identity::assign(table.metadata().current_schema(), id, inserted)?;
+            }
+            change
+                .added_data
+                .extend(dml::write_data_files(table, inserted, &evidence).await?);
+        }
+        let built = if total == 0 {
+            None
+        } else {
+            Some(build_commit(table, change, &evidence, "merge").await?)
+        };
+        let mut w = write_result(
+            target,
+            evidence,
+            built,
+            "number of rows affected",
+            Some(total),
+            pinned,
+        );
+        w.merge_counts = Some(counts);
+        Ok(w)
+    })
 }
