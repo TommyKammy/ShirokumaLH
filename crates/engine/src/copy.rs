@@ -41,6 +41,12 @@ fn unsupported() -> EngineError {
 fn storage() -> EngineError {
     EngineError::internal("Cannot read the staged file.")
 }
+fn csv_parse_error(error: crate::csv::ParseError<EngineError>) -> EngineError {
+    match error {
+        crate::csv::ParseError::Limit(_) => storage(),
+        crate::csv::ParseError::Callback(error) => error,
+    }
+}
 async fn download(client: &reqwest::Client, source: &Source) -> Result<File> {
     let mut r = client
         .get(&source.url)
@@ -110,6 +116,76 @@ struct Decoder<'a> {
     batches: Vec<RecordBatch>,
     parsed: u64,
     errors: u64,
+}
+
+struct CsvStream<'a> {
+    read: &'a CopyRead,
+    options: &'a crate::csv::CsvOptions,
+    skipped: usize,
+    resolved: bool,
+    header_error: bool,
+    positions: Vec<Option<usize>>,
+    width: usize,
+}
+
+impl<'a> CsvStream<'a> {
+    fn new(read: &'a CopyRead, options: &'a crate::csv::CsvOptions) -> Self {
+        Self {
+            read,
+            options,
+            skipped: options.skip_header,
+            resolved: false,
+            header_error: false,
+            positions: Vec::new(),
+            width: 0,
+        }
+    }
+
+    fn resolve(&mut self, decoder: &mut Decoder<'_>, names: &[String]) -> Result<()> {
+        if self.resolved {
+            return Ok(());
+        }
+        let positions = decoder.positions(names)?;
+        let width = if !names.is_empty() {
+            names.len()
+        } else if self.read.columns.is_empty() {
+            positions.len()
+        } else {
+            self.read.columns.len()
+        };
+        self.positions = positions;
+        self.width = width;
+        self.resolved = true;
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        decoder: &mut Decoder<'_>,
+        record: std::result::Result<Vec<crate::csv::Field>, ()>,
+    ) -> Result<()> {
+        if self.skipped > 0 {
+            self.skipped -= 1;
+            return Ok(());
+        }
+        if self.options.parse_header && !self.resolved {
+            if self.header_error {
+                return Err(bad());
+            }
+            match record {
+                Ok(fields) => {
+                    let names: Vec<String> = fields.into_iter().map(|field| field.text).collect();
+                    self.resolve(decoder, &names)?;
+                    return Ok(());
+                }
+                Err(()) => {
+                    self.header_error = true;
+                    return Ok(());
+                }
+            }
+        }
+        decoder.csv_row(record, self)
+    }
 }
 
 impl CopyRead {
@@ -315,66 +391,63 @@ impl Decoder<'_> {
         }
         Ok(positions)
     }
+    fn csv_row(
+        &mut self,
+        record: std::result::Result<Vec<crate::csv::Field>, ()>,
+        stream: &CsvStream<'_>,
+    ) -> Result<()> {
+        let record = match record {
+            Ok(record) => record,
+            Err(()) => return self.row(None),
+        };
+        if record.len() != stream.width
+            && self.read.opt("ERROR_ON_COLUMN_COUNT_MISMATCH", "TRUE") == "TRUE"
+        {
+            return self.row(None);
+        }
+        let values = stream
+            .positions
+            .iter()
+            .map(|pos| {
+                let field = record.get((*pos)?)?;
+                let text = if stream.options.trim_space {
+                    field.text.trim()
+                } else {
+                    field.text.as_str()
+                };
+                let null = !field.quoted
+                    && ((text.is_empty() && stream.options.empty_as_null)
+                        || stream.options.nulls.iter().any(|v| v == text));
+                if null { None } else { Some(text.to_owned()) }
+            })
+            .collect();
+        self.row(Some(values))
+    }
     fn csv(&mut self, mut reader: impl Read) -> Result<()> {
         let config = self.read;
         let options =
             crate::csv::CsvOptions::from_options(&config.options, true).ok_or_else(unsupported)?;
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data).map_err(|_| storage())?;
-        let records = crate::csv::parse_records(&data, &options);
-        let mut iter = records.into_iter().skip(options.skip_header);
-        let names: Vec<String> = if options.parse_header {
-            match iter.next() {
-                Some(Ok(record)) => record.into_iter().map(|f| f.text).collect(),
-                Some(Err(())) | None => {
-                    if iter.len() == 0 {
-                        vec![]
-                    } else {
-                        return Err(bad());
-                    }
-                }
+        let mut stream = CsvStream::new(config, &options);
+        if !options.parse_header {
+            stream.resolve(self, &[])?;
+        }
+        let mut parser = crate::csv::CsvParser::new(&options, None);
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => parser
+                    .feed(&buf[..n], &mut |record| stream.record(self, record))
+                    .map_err(csv_parse_error)?,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(storage()),
             }
-        } else {
-            vec![]
-        };
-        let positions = self.positions(&names)?;
-        let width = if !names.is_empty() {
-            names.len()
-        } else if config.columns.is_empty() {
-            positions.len()
-        } else {
-            config.columns.len()
-        };
-        for record in iter {
-            let record = match record {
-                Ok(record) => record,
-                Err(()) => {
-                    self.row(None)?;
-                    continue;
-                }
-            };
-            if record.len() != width
-                && config.opt("ERROR_ON_COLUMN_COUNT_MISMATCH", "TRUE") == "TRUE"
-            {
-                self.row(None)?;
-                continue;
-            }
-            let values = positions
-                .iter()
-                .map(|pos| {
-                    let field = record.get((*pos)?)?;
-                    let text = if options.trim_space {
-                        field.text.trim()
-                    } else {
-                        field.text.as_str()
-                    };
-                    let null = !field.quoted
-                        && ((text.is_empty() && options.empty_as_null)
-                            || options.nulls.iter().any(|v| v == text));
-                    if null { None } else { Some(text.to_owned()) }
-                })
-                .collect();
-            self.row(Some(values))?;
+        }
+        parser
+            .finish(&mut |record| stream.record(self, record))
+            .map_err(csv_parse_error)?;
+        if options.parse_header && !stream.resolved {
+            stream.resolve(self, &[])?;
         }
         Ok(())
     }
@@ -494,7 +567,7 @@ impl Decoder<'_> {
             if self.read.opt("SKIP_BYTE_ORDER_MARK", "TRUE") == "TRUE"
                 && reader
                     .fill_buf()
-                    .map_err(|_| bad())?
+                    .map_err(|_| storage())?
                     .starts_with(&[239, 187, 191])
             {
                 reader.consume(3);
@@ -1008,5 +1081,275 @@ mod tests {
             .unwrap();
         assert_eq!(id.value(0), 9007199254740993);
         assert!(batch.column(1).is_null(1));
+    }
+
+    struct ShortReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+        reads: usize,
+        tail_error: bool,
+    }
+
+    impl ShortReader {
+        fn new(data: impl Into<Vec<u8>>, chunk: usize) -> Self {
+            Self {
+                data: data.into(),
+                pos: 0,
+                chunk: chunk.max(1),
+                reads: 0,
+                tail_error: false,
+            }
+        }
+
+        fn with_tail_error(mut self) -> Self {
+            self.tail_error = true;
+            self
+        }
+    }
+
+    impl Read for ShortReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.pos >= self.data.len() {
+                if self.tail_error {
+                    return Err(std::io::Error::other("trailing read error"));
+                }
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(buf.len()).min(self.chunk);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn utf8_schema(names: &[&str]) -> SchemaRef {
+        Arc::new(ArrowSchema::new(
+            names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Utf8, true))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn csv_read(options: &[(&str, &str)], on_error: &str, match_by: &str) -> CopyRead {
+        CopyRead {
+            options: options
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+            columns: vec![],
+            match_by: match_by.to_string(),
+            on_error: on_error.to_string(),
+            sources: vec![],
+        }
+    }
+
+    fn csv_decoder<'a>(read: &'a CopyRead, schema: SchemaRef) -> Decoder<'a> {
+        Decoder {
+            read,
+            schema,
+            limits: &[],
+            variants: &[],
+            parsed: 0,
+            errors: 0,
+            rows: vec![],
+            batches: vec![],
+        }
+    }
+
+    fn string_values(batch: &RecordBatch, column: usize) -> &StringArray {
+        batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+    }
+
+    #[test]
+    fn csv_copy_streams_records_across_short_and_boundary_reads() {
+        let read = csv_read(
+            &[("TYPE", "CSV"), ("SKIP_HEADER", "1")],
+            "ABORT_STATEMENT",
+            "NONE",
+        );
+        let input = b"id,note,extra\r\n1,\"\",\"a\"\"b\"\r\n2,,\"line1\r\nline2\"\r\n3,\"caf\xc3\xa9\",\"x\"y\r\n";
+        for chunk in [1, 2, 3, 4, 5, 7, 16, input.len()] {
+            let mut d = csv_decoder(&read, utf8_schema(&["ID", "NOTE", "EXTRA"]));
+            d.csv(ShortReader::new(input.to_vec(), chunk)).unwrap();
+            d.flush().unwrap();
+            assert_eq!((d.parsed, d.errors), (3, 0), "chunk size {chunk}");
+            let batch = &d.batches[0];
+            assert_eq!(batch.num_rows(), 3);
+            let ids = string_values(batch, 0);
+            let notes = string_values(batch, 1);
+            let extras = string_values(batch, 2);
+            assert_eq!(ids.value(0), "1");
+            assert_eq!(ids.value(1), "2");
+            assert_eq!(ids.value(2), "3");
+            assert!(!notes.is_null(0));
+            assert_eq!(notes.value(0), "");
+            assert!(notes.is_null(1));
+            assert_eq!(notes.value(2), "café");
+            assert_eq!(extras.value(0), "a\"b");
+            assert_eq!(extras.value(1), "line1\r\nline2");
+            assert_eq!(extras.value(2), "xy");
+        }
+    }
+
+    #[test]
+    fn csv_copy_streaming_honors_skip_header_and_parse_header() {
+        let read = csv_read(
+            &[
+                ("TYPE", "CSV"),
+                ("SKIP_HEADER", "1"),
+                ("PARSE_HEADER", "TRUE"),
+            ],
+            "ABORT_STATEMENT",
+            "CASE_INSENSITIVE",
+        );
+        let schema = utf8_schema(&["A", "B"]);
+        let input = b"\xff,bad\r\nb,a\r\nvalb,vala\r\n\"\",\r\n";
+        for chunk in [1, 3, input.len()] {
+            let mut d = csv_decoder(&read, schema.clone());
+            d.csv(ShortReader::new(input.to_vec(), chunk)).unwrap();
+            d.flush().unwrap();
+            assert_eq!((d.parsed, d.errors), (2, 0), "chunk size {chunk}");
+            let batch = &d.batches[0];
+            assert_eq!(batch.num_rows(), 2);
+            let a = string_values(batch, 0);
+            let b = string_values(batch, 1);
+            assert_eq!(a.value(0), "vala");
+            assert!(a.is_null(1));
+            assert_eq!(b.value(0), "valb");
+            assert!(!b.is_null(1));
+            assert_eq!(b.value(1), "");
+        }
+    }
+
+    #[test]
+    fn csv_copy_continue_processes_records_after_invalid_utf8() {
+        let read = csv_read(&[("TYPE", "CSV")], "CONTINUE", "NONE");
+        let mut d = csv_decoder(&read, utf8_schema(&["A"]));
+        d.csv(ShortReader::new(b"ok\n\xff\nnext\n".to_vec(), 2))
+            .unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (3, 1));
+        let batch = &d.batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        let a = string_values(batch, 0);
+        assert_eq!(a.value(0), "ok");
+        assert_eq!(a.value(1), "next");
+    }
+
+    #[test]
+    fn csv_copy_flushes_before_trailing_read_error() {
+        let read = csv_read(&[("TYPE", "CSV")], "ABORT_STATEMENT", "NONE");
+        let mut input = Vec::with_capacity(8192 * 2);
+        for _ in 0..8192 {
+            input.extend_from_slice(b"1\n");
+        }
+        let mut d = csv_decoder(&read, utf8_schema(&["A"]));
+        let mut reader = ShortReader::new(input, 1024).with_tail_error();
+        let err = d.csv(&mut reader).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert_eq!((d.parsed, d.errors), (8192, 0));
+        assert!(d.rows.is_empty());
+        assert_eq!(d.batches.len(), 1);
+        assert_eq!(d.batches[0].num_rows(), 8192);
+        assert!(reader.reads > 1);
+    }
+
+    #[test]
+    fn csv_copy_abort_stops_before_trailing_read_error_and_input() {
+        let read = csv_read(&[("TYPE", "CSV")], "ABORT_STATEMENT", "NONE");
+        let mut d = csv_decoder(&read, utf8_schema(&["A"]));
+        let mut reader = ShortReader::new(b"\xff\n1\n2\n".to_vec(), 4).with_tail_error();
+        let err = d.csv(&mut reader).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValueForType);
+        assert_eq!(reader.reads, 1);
+        assert_eq!((d.parsed, d.errors), (1, 1));
+        assert!(d.rows.is_empty());
+    }
+
+    #[test]
+    fn csv_copy_io_error_is_storage_even_when_skipping() {
+        for (skip, input, parsed) in [
+            ("0", b"a,b\nc,d\n".to_vec(), 2),
+            ("1", b"skip,me\nc,d\n".to_vec(), 1),
+            ("0", b"a,b\nc,part".to_vec(), 1),
+        ] {
+            let read = csv_read(
+                &[("TYPE", "CSV"), ("SKIP_HEADER", skip)],
+                "SKIP_FILE",
+                "NONE",
+            );
+            let mut d = csv_decoder(&read, utf8_schema(&["A", "B"]));
+            let mut reader = ShortReader::new(input, 4).with_tail_error();
+            let err = d.csv(&mut reader).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InternalError, "skip={skip}");
+            assert_eq!((d.parsed, d.errors), (parsed, 0), "skip={skip}");
+            assert_eq!(d.rows.len(), parsed as usize, "skip={skip}");
+        }
+    }
+
+    #[test]
+    fn csv_copy_corrupt_gzip_is_storage_even_when_skipping() {
+        let read = csv_read(&[("TYPE", "CSV")], "SKIP_FILE", "NONE");
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[31, 139, 0]).unwrap();
+        file.rewind().unwrap();
+        let mut d = csv_decoder(&read, utf8_schema(&["A"]));
+        let err = d.decode(file).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn csv_copy_decode_reads_plain_and_gzip_csv() {
+        let read = csv_read(
+            &[("TYPE", "CSV"), ("SKIP_HEADER", "1")],
+            "ABORT_STATEMENT",
+            "NONE",
+        );
+        let schema = utf8_schema(&["A", "B"]);
+        let input = b"\xef\xbb\xbfid,val\r\n1,\"x\"\"y\"\r\n2,\"line\r\nbreak\"\r\n";
+        for plain in [true, false] {
+            let bytes = if plain {
+                input.to_vec()
+            } else {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(input).unwrap();
+                encoder.finish().unwrap()
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            file.rewind().unwrap();
+            let mut d = csv_decoder(&read, schema.clone());
+            d.decode(file).unwrap();
+            assert_eq!((d.parsed, d.errors), (2, 0), "plain={plain}");
+            let batch = &d.batches[0];
+            assert_eq!(batch.num_rows(), 2);
+            let a = string_values(batch, 0);
+            let b = string_values(batch, 1);
+            assert_eq!((a.value(0), a.value(1)), ("1", "2"));
+            assert_eq!(b.value(0), "x\"y");
+            assert_eq!(b.value(1), "line\r\nbreak");
+        }
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(b"id,val\r\n1,\"x\"\"y\"\r\n2,\"line\r\nbreak\"\r\n")
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut d = csv_decoder(&read, schema);
+        let decoder = flate2::read::MultiGzDecoder::new(ShortReader::new(compressed, 1));
+        d.csv(decoder).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (2, 0));
+        let batch = &d.batches[0];
+        assert_eq!(string_values(batch, 0).value(1), "2");
+        assert_eq!(string_values(batch, 1).value(1), "line\r\nbreak");
     }
 }
