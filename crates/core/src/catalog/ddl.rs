@@ -1017,6 +1017,10 @@ impl Catalog {
                         if let Detail::Stream(stream) = &mut detail {
                             stream.source = map(stream.source).unwrap_or(stream.source);
                         }
+                        if let Detail::Task(task) = &mut detail {
+                            task.parent = task.parent.map(|id| map(id).unwrap_or(id));
+                            task.when_stream = task.when_stream.map(|id| map(id).unwrap_or(id));
+                        }
                         detail
                     },
                     cloned_from: Some(*src),

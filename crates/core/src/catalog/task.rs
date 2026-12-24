@@ -266,7 +266,7 @@ impl Catalog {
             let candidates: Vec<(ObjectId, TaskDetail)> = c
                 .objects
                 .values()
-                .filter(|o| o.is_active() && o.kind == ObjectKind::Task)
+                .filter(|o| o.kind == ObjectKind::Task && c.is_live(o.id))
                 .filter_map(|o| match &o.detail {
                     Detail::Task(d) => Some((o.id, d.clone())),
                     _ => None,
@@ -567,7 +567,7 @@ impl Catalog {
             let children: Vec<(ObjectId, TaskDetail)> = c
                 .objects
                 .values()
-                .filter(|o| o.is_active() && o.kind == ObjectKind::Task)
+                .filter(|o| o.kind == ObjectKind::Task && c.is_live(o.id))
                 .filter_map(|o| match &o.detail {
                     Detail::Task(d)
                         if d.parent == Some(run.task) && d.state == TaskState::Resumed =>

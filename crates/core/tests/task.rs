@@ -2,19 +2,33 @@
 mod common;
 
 use common::*;
-use shirokuma_core::catalog::{Detail, TaskDetail, TaskRunState, TaskState};
+use shirokuma_core::catalog::{
+    CreateOutcome, Detail, StreamDetail, TaskDetail, TaskRunState, TaskState,
+};
 use shirokuma_core::error::ErrorCode;
-use shirokuma_core::id::{OperationId, Timestamp};
+use shirokuma_core::id::{ObjectId, OperationId, Timestamp};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::privilege::Privilege;
 
-fn task_detail(warehouse: shirokuma_core::id::ObjectId, schedule: Option<u32>) -> Detail {
+fn task_detail(warehouse: ObjectId, schedule: Option<u32>) -> Detail {
     Detail::Task(TaskDetail {
         warehouse,
         schedule_minutes: schedule,
         parent: None,
         when_stream: None,
         body: "INSERT INTO SALES.CORE.DST VALUES (1)".into(),
+        state: TaskState::Suspended,
+        next_run_at: None,
+    })
+}
+
+fn child_task_detail(warehouse: ObjectId, parent: ObjectId) -> Detail {
+    Detail::Task(TaskDetail {
+        warehouse,
+        schedule_minutes: None,
+        parent: Some(parent),
+        when_stream: None,
+        body: "INSERT INTO SALES.CORE.DST VALUES (2)".into(),
         state: TaskState::Suspended,
         next_run_at: None,
     })
@@ -533,6 +547,208 @@ fn task_series_blocks_parent_overlap_and_noop_tick_does_not_change_version() {
         fx.cat
             .start_manual_task(&admin, ctx(), &name("SALES.CORE.ROOT"), OperationId(4), now)
             .is_ok()
+    );
+}
+
+#[test]
+fn task_tick_ignores_tasks_under_dropped_schema_and_database() {
+    for (container_kind, container_name, dropped_task_name) in [
+        (ObjectKind::Schema, "GONE_DB.GONE", "GONE_DB.GONE.T"),
+        (ObjectKind::Database, "GONE_DB", "GONE_DB.GONE.T"),
+    ] {
+        let mut fx = Fx::new();
+        fx.cat.set_task_minute_millis(1000).unwrap();
+        let admin = fx.admin("ACCOUNTADMIN");
+        let wh = fx.warehouse(&admin, "WH");
+        let now = fx.now;
+        fx.database(&admin, "GONE_DB");
+        fx.database(&admin, "KEEP_DB");
+        fx.schema(&admin, "GONE_DB.GONE", false);
+        fx.schema(&admin, "KEEP_DB.CORE", false);
+        let dropped_task = fx.ok(
+            &admin,
+            ObjectKind::Task,
+            dropped_task_name,
+            task_detail(wh, Some(1)),
+        );
+        let valid_task = fx.ok(
+            &admin,
+            ObjectKind::Task,
+            "KEEP_DB.CORE.T",
+            task_detail(wh, Some(1)),
+        );
+        for task in [dropped_task_name, "KEEP_DB.CORE.T"] {
+            fx.cat
+                .alter_task_state(&admin, ctx(), &name(task), true, false, now)
+                .unwrap();
+        }
+        fx.cat
+            .drop(
+                &admin,
+                ctx(),
+                container_kind,
+                &name(container_name),
+                false,
+                now,
+            )
+            .unwrap();
+        assert!(fx.cat.object(dropped_task).unwrap().is_active());
+        assert!(!fx.cat.is_live(dropped_task));
+        let launched = fx
+            .cat
+            .task_tick(now.saturating_add(Timestamp::MICROS_PER_SECOND))
+            .unwrap();
+        assert_eq!(launched.len(), 1);
+        assert_eq!(fx.cat.task_run(launched[0]).unwrap().task, valid_task);
+        assert_eq!(
+            fx.cat
+                .task_runs()
+                .filter(|r| r.task == dropped_task)
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn task_succeed_ignores_child_under_dropped_container() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "SALES");
+    fx.schema(&admin, "SALES.CORE", false);
+    let wh = fx.warehouse(&admin, "WH");
+    let root = fx.ok(
+        &admin,
+        ObjectKind::Task,
+        "SALES.CORE.ROOT",
+        task_detail(wh, None),
+    );
+    let child = fx.ok(
+        &admin,
+        ObjectKind::Task,
+        "SALES.CORE.CHILD",
+        child_task_detail(wh, root),
+    );
+    let now = fx.now;
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CORE.CHILD"), true, false, now)
+        .unwrap();
+    let run_id = OperationId(12_345);
+    fx.cat
+        .start_manual_task(&admin, ctx(), &name("SALES.CORE.ROOT"), run_id, now)
+        .unwrap();
+    fx.cat
+        .drop(
+            &admin,
+            ctx(),
+            ObjectKind::Schema,
+            &name("SALES.CORE"),
+            false,
+            now,
+        )
+        .unwrap();
+    assert!(fx.cat.object(child).unwrap().is_active());
+    assert!(!fx.cat.is_live(child));
+    assert!(fx.cat.task_succeed(run_id, now).unwrap().is_empty());
+    assert_eq!(
+        fx.cat.task_run(run_id).unwrap().state,
+        TaskRunState::Succeeded
+    );
+    assert_eq!(fx.cat.task_runs().filter(|r| r.task == child).count(), 0);
+}
+
+#[test]
+fn schema_clone_remaps_task_parent_and_isolates_child_runs() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "SALES");
+    fx.schema(&admin, "SALES.CORE", false);
+    let wh = fx.warehouse(&admin, "WH");
+    let source_table = fx.table(&admin, "SALES.CORE.SRC", &["ID"]);
+    let stream = fx.ok(
+        &admin,
+        ObjectKind::Stream,
+        "SALES.CORE.S",
+        Detail::Stream(StreamDetail {
+            source: source_table,
+            source_table_uuid: "00000000-0000-0000-0000-000000000001".into(),
+            append_only: false,
+            consumed: None,
+        }),
+    );
+    let mut root_detail = task_detail(wh, Some(1));
+    if let Detail::Task(task) = &mut root_detail {
+        task.when_stream = Some(stream);
+    }
+    let root = fx.ok(&admin, ObjectKind::Task, "SALES.CORE.ROOT", root_detail);
+    let child = fx.ok(
+        &admin,
+        ObjectKind::Task,
+        "SALES.CORE.CHILD",
+        child_task_detail(wh, root),
+    );
+    let now = fx.now;
+    for task in ["SALES.CORE.ROOT", "SALES.CORE.CHILD"] {
+        fx.cat
+            .alter_task_state(&admin, ctx(), &name(task), true, false, now)
+            .unwrap();
+    }
+    let mut ids = Ids(90_000);
+    let CreateOutcome::Created(cloned_schema) = fx
+        .cat
+        .clone_object(
+            &admin,
+            ctx(),
+            None,
+            &Fx::clone_spec(ObjectKind::Schema, "SALES.CORE", "SALES.CLONE"),
+            &mut ids,
+            now,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let cloned_root = fx
+        .cat
+        .lookup(ObjectKind::Task, Some(cloned_schema), &n("ROOT"))
+        .unwrap();
+    let cloned_child = fx
+        .cat
+        .lookup(ObjectKind::Task, Some(cloned_schema), &n("CHILD"))
+        .unwrap();
+    let cloned_stream = fx
+        .cat
+        .lookup(ObjectKind::Stream, Some(cloned_schema), &n("S"))
+        .unwrap();
+    assert_ne!(cloned_root, root);
+    assert_ne!(cloned_child, child);
+    assert_ne!(cloned_stream, stream);
+    let cloned_root_detail = fx.cat.task_detail(cloned_root).unwrap();
+    let cloned_child_detail = fx.cat.task_detail(cloned_child).unwrap();
+    assert_eq!(cloned_root_detail.parent, None);
+    assert_eq!(cloned_child_detail.parent, Some(cloned_root));
+    assert_eq!(cloned_root_detail.when_stream, Some(cloned_stream));
+    assert_eq!(cloned_root_detail.warehouse, wh);
+    assert_eq!(cloned_child_detail.warehouse, wh);
+    assert_eq!(cloned_child_detail.state, TaskState::Resumed);
+
+    let source_run = OperationId(20_001);
+    fx.cat
+        .start_manual_task(&admin, ctx(), &name("SALES.CORE.ROOT"), source_run, now)
+        .unwrap();
+    let launched = fx.cat.task_succeed(source_run, now).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.task_run(launched[0]).unwrap().task, child);
+
+    let clone_run = OperationId(20_002);
+    fx.cat
+        .start_manual_task(&admin, ctx(), &name("SALES.CLONE.ROOT"), clone_run, now)
+        .unwrap();
+    let cloned_launched = fx.cat.task_succeed(clone_run, now).unwrap();
+    assert_eq!(cloned_launched.len(), 1);
+    assert_eq!(
+        fx.cat.task_run(cloned_launched[0]).unwrap().task,
+        cloned_child
     );
 }
 
