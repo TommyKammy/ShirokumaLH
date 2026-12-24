@@ -185,17 +185,23 @@ fn vector_cast_call(inner: Expr, dimension: u32) -> Result<Expr> {
     Ok(call)
 }
 
+fn rewrite_node<T: VisitMut>(node: &mut T) -> Result<()> {
+    if let ControlFlow::Break(err) = node.visit(&mut RejectInternal) {
+        return Err(err);
+    }
+    if let ControlFlow::Break(err) = node.visit(&mut VectorCastRewriter) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn rewrite_expr(expr: &mut Expr) -> Result<()> {
+    rewrite_node(expr)
+}
+
 pub(crate) fn rewrite_statement(stmt: &mut DFStatement) -> Result<()> {
     match stmt {
-        DFStatement::Statement(statement) => {
-            if let ControlFlow::Break(err) = statement.visit(&mut RejectInternal) {
-                return Err(err);
-            }
-            if let ControlFlow::Break(err) = statement.visit(&mut VectorCastRewriter) {
-                return Err(err);
-            }
-            Ok(())
-        }
+        DFStatement::Statement(statement) => rewrite_node(statement),
         // `explain::explain` rewrites the inner query once. Here only reject
         // direct calls to the generated functions.
         DFStatement::Explain(explain) => {
