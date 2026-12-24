@@ -114,47 +114,6 @@ pub fn to_statement_result(rows: &ResultSet) -> Result<StatementResult, EngineEr
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::{Scope, build_session};
-    use datafusion::arrow::array::AsArray;
-
-    #[tokio::test]
-    async fn metadata_is_typed_even_with_empty_tables_and_sql_like_names() {
-        let mut tables = ResultSet::new(&[
-            ("TABLE_NAME", ColumnType::Text),
-            ("CREATED", ColumnType::Timestamp),
-        ]);
-        let views = resolve("D.INFORMATION_SCHEMA.VIEWS".into(), &tables).unwrap();
-        let unusual = "品名 '); SELECT 42; --\\";
-        tables.push(vec![unusual.into(), Value::Int(1_800_000_000_000_000)]);
-        let scope = Scope {
-            tables: vec![
-                views,
-                resolve("D.INFORMATION_SCHEMA.TABLES".into(), &tables).unwrap(),
-            ],
-            views: vec![],
-        };
-        let ctx = build_session(Default::default(), scope).await.unwrap();
-        let batches = ctx
-            .sql(
-                r#"SELECT T."TABLE_NAME" FROM "D"."INFORMATION_SCHEMA"."TABLES" T
-            LEFT JOIN "D"."INFORMATION_SCHEMA"."VIEWS" V ON T."TABLE_NAME" = V."TABLE_NAME"
-            WHERE T."CREATED" IS NOT NULL AND V."TABLE_NAME" IS NULL"#,
-            )
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        assert_eq!(batches[0].column(0).as_string::<i32>().value(0), unusual);
-        tables.rows[0].pop();
-        assert!(to_statement_result(&tables).is_err());
-    }
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedInput {
@@ -209,5 +168,46 @@ pub(crate) fn resolve_saved(
                 origin: crate::policy::Origin::Internal,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Scope, build_session};
+    use datafusion::arrow::array::AsArray;
+
+    #[tokio::test]
+    async fn metadata_is_typed_even_with_empty_tables_and_sql_like_names() {
+        let mut tables = ResultSet::new(&[
+            ("TABLE_NAME", ColumnType::Text),
+            ("CREATED", ColumnType::Timestamp),
+        ]);
+        let views = resolve("D.INFORMATION_SCHEMA.VIEWS".into(), &tables).unwrap();
+        let unusual = "品名 '); SELECT 42; --\\";
+        tables.push(vec![unusual.into(), Value::Int(1_800_000_000_000_000)]);
+        let scope = Scope {
+            tables: vec![
+                views,
+                resolve("D.INFORMATION_SCHEMA.TABLES".into(), &tables).unwrap(),
+            ],
+            views: vec![],
+        };
+        let ctx = build_session(Default::default(), scope).await.unwrap();
+        let batches = ctx
+            .sql(
+                r#"SELECT T."TABLE_NAME" FROM "D"."INFORMATION_SCHEMA"."TABLES" T
+            LEFT JOIN "D"."INFORMATION_SCHEMA"."VIEWS" V ON T."TABLE_NAME" = V."TABLE_NAME"
+            WHERE T."CREATED" IS NOT NULL AND V."TABLE_NAME" IS NULL"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(batches[0].column(0).as_string::<i32>().value(0), unusual);
+        tables.rows[0].pop();
+        assert!(to_statement_result(&tables).is_err());
     }
 }
