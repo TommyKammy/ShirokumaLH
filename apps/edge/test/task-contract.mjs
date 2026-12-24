@@ -400,6 +400,13 @@ await admin("EXECUTE TASK T_SKIP");
 assert.equal((await history("T_SKIP"))[2][1], "SKIPPED", "WHEN false after consumption");
 
 // ---- SCHEDULE: first at RESUME + interval, duplicate suppressed, late coalesced ----
+// The contract runner sets DEV_TASK_MINUTE_MS=3000; SCHEDULED_TIME arrives as Apache Arrow epoch ms.
+const scheduleInterval = 3000;
+const scheduledHistory = async () =>
+  (
+    await admin("SELECT NAME, STATE, RUN_ID, SCHEDULED_TIME FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())")
+  ).filter((r) => r[0] === "T_SCHED");
+const scheduledDueMs = (row) => Number(row[3]);
 await run(
   "CREATE TASK T_SCHED WAREHOUSE = " + wh + " SCHEDULE = '1 MINUTES' AS INSERT INTO COUNTS VALUES (500)",
 );
@@ -411,30 +418,54 @@ const resumedAt = Date.now();
 await triggerTaskTick();
 await sleep(700);
 assert.equal((await history("T_SCHED")).length, 0, "before the first due time");
-await waitFor(async () => Date.now() - resumedAt > 3300, "schedule due");
+await waitFor(async () => Date.now() - resumedAt > scheduleInterval + 300, "schedule due");
 await triggerTaskTick();
 await waitFor(async () => {
   const h = await history("T_SCHED");
   return h.length === 1 && h[0][1] === "SUCCEEDED";
 }, "first scheduled run");
-const scheduledRunId = (await history("T_SCHED"))[0][2];
+const [firstRun] = await scheduledHistory();
+const scheduledRunId = firstRun[2];
+const firstDue = scheduledDueMs(firstRun);
+const secondDue = firstDue + scheduleInterval;
+const missedDue = firstDue + 2 * scheduleInterval;
+const nextDue = firstDue + 3 * scheduleInterval;
 await triggerTaskTick();
 await triggerTaskTick();
 await sleep(250);
 assert.equal((await history("T_SCHED")).length, 1, "duplicate notification at the same time");
 if (target === "workers") {
-  await sleep(7000);
+  // secondDue and missedDue are both overdue; one tick must coalesce them into a run at secondDue.
+  const coalesceAt = missedDue + 200;
+  if (Date.now() < coalesceAt) await sleep(coalesceAt - Date.now());
+  await triggerTaskTick();
+  await triggerTaskTick();
   await triggerTaskTick();
   await waitFor(async () => {
-    const h = await history("T_SCHED");
-    return h.length === 2 && h.every((r) => r[1] === "SUCCEEDED");
+    const rows = await scheduledHistory();
+    return rows.length >= 2 && rows.every((r) => r[1] === "SUCCEEDED");
   }, "coalesced scheduled run");
-  await triggerTaskTick();
-  await triggerTaskTick();
   await sleep(250);
-  assert.equal((await history("T_SCHED")).length, 2, "missed intervals are coalesced into one run");
+  const coalesced = (await scheduledHistory()).map(scheduledDueMs);
+  assert.deepEqual(coalesced.filter((t) => t !== nextDue), [firstDue, secondDue],
+    "missed intervals are coalesced into one run at the first unprocessed due");
+  assert.equal(coalesced.includes(missedDue), false,
+    "missed interval does not launch a separate run");
+  assert.equal(coalesced.filter((t) => t === nextDue).length <= 1, true,
+    "a slow duplicate notification only launches the next legitimate due once");
+  const nextAt = nextDue + 200;
+  if (Date.now() < nextAt) await sleep(nextAt - Date.now());
+  await triggerTaskTick();
+  await waitFor(async () => {
+    const rows = await scheduledHistory();
+    return rows.filter((r) => scheduledDueMs(r) === nextDue).length === 1 &&
+      rows.every((r) => r[1] === "SUCCEEDED");
+  }, "next scheduled run after coalescing");
+  assert.deepEqual((await scheduledHistory()).map(scheduledDueMs), [firstDue, secondDue, nextDue],
+    "next legitimate due runs once with no skipped or repeated due");
 } else {
-  await sleep(7000);
+  const nativeWaitUntil = missedDue + 1500;
+  if (Date.now() < nativeWaitUntil) await sleep(nativeWaitUntil - Date.now());
   await waitFor(async () => {
     const h = await history("T_SCHED");
     return h.length >= 2 && h.every((r) => r[1] === "SUCCEEDED");
@@ -442,9 +473,7 @@ if (target === "workers") {
 }
 let scheduledRuns = [];
 await waitFor(async () => {
-  scheduledRuns = (
-    await admin("SELECT NAME, STATE, RUN_ID, SCHEDULED_TIME FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())")
-  ).filter((r) => r[0] === "T_SCHED");
+  scheduledRuns = await scheduledHistory();
   return scheduledRuns.length >= 2 && scheduledRuns.every((r) => r[1] === "SUCCEEDED");
 }, "scheduled runs settled");
 const scheduledDue = scheduledRuns.map((r) => String(r[3]));
