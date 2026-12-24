@@ -333,8 +333,9 @@ export class AccountDO extends DurableObject<Env> {
     queryId?: string,
     expectedVersion?: number,
     caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP",
+    deadlineMs?: number,
   ): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion, caller));
+    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion, caller, deadlineMs));
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {

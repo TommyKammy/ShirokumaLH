@@ -245,6 +245,7 @@ function makeFixture(options: {
     read: 0,
     prepare: 0,
     send: 0,
+    sendTimeouts: [] as number[],
   };
 
   const adapter: AiAdapter = {
@@ -256,8 +257,9 @@ function makeFixture(options: {
       calls.prepare++;
       return {
         reservedMicros: 1000,
-        async send() {
+        async send(timeoutMs) {
           calls.send++;
+          calls.sendTimeouts.push(timeoutMs);
           state.sendHook?.();
           return state.reply;
         },
@@ -889,6 +891,41 @@ describe("runAiSql orchestration", () => {
     f.state.sendHook = () => { f.state.now += 1000; };
     await expectCode(run(f), "STATEMENT_TIMEOUT");
     expect(f.calls.send).toBe(1);
+  });
+
+  it("propagates an internal MCP deadline to the read and provider call, and rejects an expired one before read", async () => {
+    const f = makeFixture({ timeoutSeconds: 30 });
+    const deadlineMs = f.state.now + 500;
+    const originalRead = f.host.executeRead;
+    let readDeadline: number | undefined;
+    f.host.executeRead = async (session, sql, queryId, warehouse, options) => {
+      readDeadline = options.deadlineMs;
+      return originalRead(session, sql, queryId, warehouse, options);
+    };
+    await run(f, { deadlineMs });
+    expect(readDeadline).toBe(deadlineMs);
+    expect(f.calls.sendTimeouts).toEqual([500]);
+
+    const normal = makeFixture({ timeoutSeconds: 30 });
+    const originalNormalRead = normal.host.executeRead;
+    let normalReadDeadline: number | undefined;
+    normal.host.executeRead = async (session, sql, queryId, warehouse, options) => {
+      normalReadDeadline = options.deadlineMs;
+      return originalNormalRead(session, sql, queryId, warehouse, options);
+    };
+    await run(normal);
+    expect(normalReadDeadline).toBeUndefined();
+
+    const expired = makeFixture({ timeoutSeconds: 30 });
+    await expectCode(run(expired, { deadlineMs: expired.state.now }), "STATEMENT_TIMEOUT");
+    expect(expired.calls.bind).toBe(0);
+    expect(expired.calls.read).toBe(0);
+    expect(expired.calls.send).toBe(0);
+
+    const late = makeFixture({ timeoutSeconds: 30 });
+    late.state.sendHook = () => { late.state.now += 500; };
+    await expectCode(run(late, { deadlineMs: late.state.now + 500 }), "STATEMENT_TIMEOUT");
+    expect(late.calls.send).toBe(1);
   });
 
   it("propagates cancellation during in-flight fetch and streaming reads as QUERY_CANCELLED in NULL mode", async () => {

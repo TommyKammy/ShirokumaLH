@@ -27,6 +27,7 @@ import {
   type AiLedgerLike,
 } from "../ai/governance";
 import { runAiSql, type AiSqlHost } from "../ai/sql-service";
+import { checkDeadline } from "../mcp/deadline";
 import type { AiSqlPlan } from "../ai/sql-batch";
 import {
   ASSISTANT_DEADLINE_MS,
@@ -1417,6 +1418,7 @@ export class AccountService {
     queryId: string,
     caller: "SQL" | "WORKBENCH" | "CLI" | "MCP",
     checkSelection: () => void,
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     const checked = actor ? this.sessionInfo(session) : undefined;
     if (actor) checkActor(checked!, actor);
@@ -1465,6 +1467,7 @@ export class AccountService {
           queryId,
           caller,
           signal: abort.signal,
+          ...(deadlineMs === undefined ? {} : { deadlineMs }),
         });
       } catch (error) {
         if (abort.signal.aborted && abort.signal.reason instanceof CoreFailure) throw abort.signal.reason;
@@ -1523,7 +1526,8 @@ export class AccountService {
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
-  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId: string = crypto.randomUUID(), expectedVersion?: number, caller: "SQL" | "WORKBENCH" | "CLI" | "MCP" = "SQL"): Promise<ExecuteResult> {
+  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId: string = crypto.randomUUID(), expectedVersion?: number, caller: "SQL" | "WORKBENCH" | "CLI" | "MCP" = "SQL", deadlineMs?: number): Promise<ExecuteResult> {
+    checkDeadline(deadlineMs);
     // The comparison and admission must be synchronous inside the operation queue.
     const checkSelection = () => {
       if (expectedVersion !== undefined && this.version() !== expectedVersion) {
@@ -1532,6 +1536,7 @@ export class AccountService {
     };
     // 操作 ID の順番待ちをする経路では、順番が回ってきた時点でも照合する。
     const run = () => {
+      checkDeadline(deadlineMs);
       if (actor) checkActor(this.sessionInfo(session), actor);
       checkSelection();
       return this.executeStatement(session, sql, allowed, operationId);
@@ -1539,15 +1544,17 @@ export class AccountService {
     const classification = this.state().call({ op: "classify", sql });
     if (classification.ai_sql !== undefined) {
       if (operationId !== undefined) throw operationIdsForWarehouse();
-      return this.executeAiSql(session, sql, classification.ai_sql, allowed, actor, queryId, caller, checkSelection);
+      return this.executeAiSql(session, sql, classification.ai_sql, allowed, actor, queryId, caller, checkSelection, deadlineMs);
     }
     if (classification.ai_history === true) {
       if (classification.route !== "control") {
         throw edgeError("INTERNAL_ERROR", "AI usage history requires the control route.");
       }
-      const work = async () =>
-        this.executeAiHistory(session, sql, allowed, actor, expectedVersion);
-      return operationId === undefined ? work() : this.withOperation(operationId, work);
+      const work = async () => {
+        checkDeadline(deadlineMs);
+        return this.executeAiHistory(session, sql, allowed, actor, expectedVersion);
+      };
+      return operationId === undefined ? work() : this.withOperation(operationId, work, deadlineMs);
     }
     if (classification.ai_model !== undefined) {
       const validate = () => {
@@ -1567,18 +1574,19 @@ export class AccountService {
       return this.withOperation(operationId, async () => {
         validate();
         return this.executeStatement(session, sql, allowed, operationId);
-      });
+      }, deadlineMs);
     }
     if (classification.credentials) {
       // Keep the original SQL out of the durable log and its warehouse replicas.
       sql = await sealCredentials(this.config.stage, classification.credentials, sql);
+      checkDeadline(deadlineMs);
     }
     if (classification.stage_select) {
-      return this.stageQuery(session, sql, allowed, actor, queryId);
+      return this.stageQuery(session, sql, allowed, actor, queryId, deadlineMs);
     }
     if (classification.copy_export) {
       const operation = operationId ?? uuid7(this.clock());
-      return this.durableCopyExport(session, sql, operation, allowed, actor, queryId);
+      return this.durableCopyExport(session, sql, operation, allowed, actor, queryId, deadlineMs);
     }
     if (classification.files) {
       if (operationId !== undefined) throw operationIdsForWarehouse();
@@ -1590,11 +1598,12 @@ export class AccountService {
       const result = await stageFiles(this.config.stage, plan, (pattern, keys) =>
         this.state().call({ op: "stage_match", pattern, keys }),
       );
+      checkDeadline(deadlineMs);
       return { ...this.rows(session, result.rows), ...(result.ticket && { ticket: result.ticket }) };
     }
     if (classification.reconcile_operation !== undefined) {
       // Serialize with the original writer, including its network round trip.
-      return this.withOperation(classification.reconcile_operation, run);
+      return this.withOperation(classification.reconcile_operation, run, deadlineMs);
     }
     if (classification.clone_object) {
       const operation = operationId ?? uuid7(this.clock());
@@ -1602,10 +1611,11 @@ export class AccountService {
         if (actor) checkActor(this.sessionInfo(session), actor);
         this.checkScope(session, sql, allowed);
         checkSelection();
+        checkDeadline(deadlineMs);
         const initial = this.apply({ type: "prepare_clone", session, sql, operation, seed: random128(), now: this.clock() });
         const result = await resumeClone(session, initial, this.physical.clone, e => this.apply(e), this.clock);
         return { ...this.rows(session, result.rows), operation };
-      });
+      }, deadlineMs);
     }
     if (classification.alter_columns) {
       return this.durableColumns(session,sql,operationId ?? uuid7(this.clock()),undefined,allowed,operationId !== undefined,actor);
@@ -1614,22 +1624,22 @@ export class AccountService {
       return this.durableStreamCreate(session, sql, operationId ?? uuid7(this.clock()), allowed, actor);
     }
     if (classification.wap_write) {
-      return this.durableWapWrite(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapWrite(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_audit) {
-      return this.durableWapAudit(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapAudit(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_publish) {
-      return this.durableWapPublish(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapPublish(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_discard) {
-      return this.durableWapDiscard(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapDiscard(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     // 操作の確定結果を返すだけの再送は、選択中のウェアハウスの履歴に加えない。
     const audit: { executedOn?: string } = {};
     const recordWarehouse = (id: string) => { audit.executedOn = id; };
     if (classification.ctas) {
-      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor, queryId);
+      const result = await this.durableCtas(session, sql, operationId ?? uuid7(this.clock()), undefined, allowed, recordWarehouse, actor, queryId, deadlineMs);
       if (!result.operation) throw edgeError("INTERNAL_ERROR", "Missing CTAS operation.");
       return { ...this.rows(session, result.rows), operation: result.operation, ...audit,
         ...(result.profile ? { profile: result.profile } : {}) };
@@ -1642,7 +1652,7 @@ export class AccountService {
     if (requiresJournal || classification.insert_values || classification.insert_select ||
         classification.simple_delete || classification.simple_update || classification.truncate || maintenance) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) {
@@ -1660,14 +1670,14 @@ export class AccountService {
       return { kind: classification.simple_delete ? "delete" : classification.simple_update ? "update" : "insert", operation: operationId, rows: result.rows, version: this.version(), queryId, queryTag, ...audit,
         ...(result.profile ? { profile: result.profile } : {}) };
     }
-    return this.withOperation(operationId, run);
+    return this.withOperation(operationId, run, deadlineMs);
   }
 
-  private writeExecution(session: string, queryId: string = crypto.randomUUID()): InsertExecution {
+  private writeExecution(session: string, queryId: string = crypto.randomUUID(), deadlineMs?: number): InsertExecution {
     const info = this.sessionInfo(session);
     return { queryId, user: info.user_id ?? "", tag: info.query_tag ?? "",
       queueSeconds: info.statement_queued_timeout_in_seconds, runSeconds: info.statement_timeout_in_seconds,
-      queuedMs: 0, ranMs: 0 };
+      queuedMs: 0, ranMs: 0, ...(deadlineMs === undefined ? {} : { deadlineMs }) };
   }
 
   /** Charge each pre-commit stage against the same statement budget. */
@@ -1717,11 +1727,12 @@ export class AccountService {
     recordWarehouse?: (id: string) => void,
     actor?: StatementActor,
     queryId?: string,
+    deadlineMs?: number,
   ) {
     return this.withOperation(operation, async () => {
       if (actor) checkActor(this.sessionInfo(session), actor);
       this.checkScope(session, sql, allowed);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const state = await this.reserveCtas(session, sql, operation, execution, actor);
       if (state.kind === "done") return state;
       if (state.kind !== "ctas_reserved") throw edgeError("INTERNAL_ERROR", "Missing CTAS reservation.");
@@ -1729,7 +1740,7 @@ export class AccountService {
       const result = await this.resumeCtas(session, operation, state, execution, undefined, checkpoint);
       if (result.kind !== "done") throw edgeError("INTERNAL_ERROR", "Expected CTAS result.");
       return result;
-    });
+    }, deadlineMs);
   }
 
   private async resumeCtas(
@@ -1918,10 +1929,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_write_admit",
         session,
@@ -2044,7 +2056,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected WRITE WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "WRITE WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapAudit(
@@ -2054,10 +2066,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_audit_admit",
         session,
@@ -2104,7 +2117,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected AUDIT WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "AUDIT WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapPublish(
@@ -2114,10 +2127,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_publish_admit",
         session,
@@ -2239,7 +2253,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected PUBLISH WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "PUBLISH WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapDiscard(
@@ -2249,10 +2263,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_discard_admit",
         session,
@@ -2352,7 +2367,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected DISCARD WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "DISCARD WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableStreamCreate(session: string, sql: string, operation: string, allowed?: Capability[], actor?: StatementActor): Promise<ExecuteResult> {
@@ -2430,11 +2445,18 @@ export class AccountService {
     sql: string,
     queryId: string,
     warehouse: string,
-    options: { allowed?: Capability[] | undefined; actor?: StatementActor | undefined; startedMs: number; stageAccess?: StageAccess | undefined },
+    options: {
+      allowed?: Capability[] | undefined;
+      actor?: StatementActor | undefined;
+      startedMs: number;
+      stageAccess?: StageAccess | undefined;
+      deadlineMs?: number | undefined;
+    },
   ): Promise<{ result: Extract<QueryResult, { kind: "arrow" }>; warehouse: string }> {
     let target = warehouse;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (!this.physical.executeQuery) throw edgeError("INTERNAL_ERROR", "Query execution is unavailable.");
+      checkDeadline(options.deadlineMs);
       const result = await this.physical.executeQuery(
         target,
         {
@@ -2444,8 +2466,9 @@ export class AccountService {
           ...(options.actor === undefined ? {} : { actor: options.actor }),
           startedMs: options.startedMs,
           ...(options.stageAccess === undefined ? {} : { stageAccess: options.stageAccess }),
+          ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
         },
-        this.writeExecution(session, queryId),
+        this.writeExecution(session, queryId, options.deadlineMs),
       );
       if (result.kind !== "redirect") return { result, warehouse: target };
       target = result.warehouse;
@@ -2459,10 +2482,12 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     this.assertOperationActor(session, allowed, actor, sql);
     const startedMs = this.clock();
     const { plan, sources } = await stageSelectSources(this.config.stage, () => {
+      checkDeadline(deadlineMs);
       if (actor) checkActor(this.sessionInfo(session), actor);
       return this.state().call({ op: "stage_query_plan", session, sql });
     });
@@ -2473,6 +2498,7 @@ export class AccountService {
       actor,
       startedMs,
       stageAccess: access,
+      deadlineMs,
     });
     const info = this.sessionInfo(session);
     return {
@@ -2494,6 +2520,7 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId?: string,
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       const auditQueryId = queryId ?? crypto.randomUUID();
@@ -2544,7 +2571,9 @@ export class AccountService {
           allowed,
           actor,
           startedMs,
+          deadlineMs,
         });
+        checkDeadline(deadlineMs);
         executedOn = executed.warehouse;
         profile = executed.result.profile;
         authorization = executed.result.authorization ?? null;
@@ -2643,6 +2672,7 @@ export class AccountService {
     actor?: StatementActor,
     uploadTarget?: string,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
       const admit = (pin: InsertPin | null) => {
@@ -2664,7 +2694,7 @@ export class AccountService {
       if ("error" in lease) throw new CoreFailure(lease.error);
       if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
       return work(lease);
-    });
+    }, deadlineMs);
   }
 
   /** Internal INSERT driver. The account log is authoritative across edge and engine restarts. */
@@ -2678,6 +2708,7 @@ export class AccountService {
     recordWarehouse?: (id: string) => void,
     actor?: StatementActor,
     uploadTarget?: string,
+    deadlineMs?: number,
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -2688,7 +2719,7 @@ export class AccountService {
     let ranMs = 0;
     let profile: string | undefined;
     const execution = (): InsertExecution => {
-      return { ...this.writeExecution(session, queryId), queuedMs, ranMs };
+      return { ...this.writeExecution(session, queryId, deadlineMs), queuedMs, ranMs };
     };
     const stage = (reserved?: CopyBatch) => stageFiles(
       this.config.stage,
@@ -2801,10 +2832,11 @@ export class AccountService {
       actor,
       uploadTarget,
       queryId,
+      deadlineMs,
     );
   }
 
-  private async withOperation<T>(operationId: string, work: () => Promise<T>): Promise<T> {
+  private async withOperation<T>(operationId: string, work: () => Promise<T>, deadlineMs?: number): Promise<T> {
     const key = operationId.replaceAll("-", "").toLowerCase();
     const previous = this.operations.get(key);
     let release!: () => void;
@@ -2812,6 +2844,7 @@ export class AccountService {
     this.operations.set(key, current);
     try {
       if (previous) await previous;
+      checkDeadline(deadlineMs);
       return await work();
     } finally {
       release();

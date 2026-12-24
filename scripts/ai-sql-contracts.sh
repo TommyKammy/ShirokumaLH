@@ -92,6 +92,9 @@ else
   pnpm --dir apps/edge build:node >/dev/null
   cargo build --quiet -p shirokuma-server
 fi
+pnpm --dir apps/edge exec esbuild test/mcp-safeguards-contract.mjs \
+  --bundle --platform=node --format=esm --packages=external \
+  --outfile=dist/mcp-safeguards-contract.mjs >/dev/null
 
 secret="$(openssl rand -hex 32)"
 dummy_token="local-ai-sql-contract-$(openssl rand -hex 18)"
@@ -165,6 +168,7 @@ start_workers() {
       --var "ENGINE_URL:http://127.0.0.1:$engine_port" \
       --var "PUBLIC_URL:http://127.0.0.1:$workers_port" \
       --var "BETTER_AUTH_SECRET:$secret" \
+      --var "ALLOW_SIGNUP:1" \
       --var "ALLOW_DEV_SESSIONS:1" \
       --var "FIRST_ADMIN:dev" \
       --var "ACCOUNT_NAME:SHIROKUMA" \
@@ -188,6 +192,7 @@ start_native() {
       ENGINE_URL="http://127.0.0.1:$engine_port" \
       PUBLIC_URL="http://127.0.0.1:$native_port" \
       BETTER_AUTH_SECRET="$secret" \
+      ALLOW_SIGNUP=1 \
       ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev ACCOUNT_NAME=SHIROKUMA ADMIN_USER=ADMIN \
       AI_ROUTE_JSON="$route_native" AI_API_TOKEN="$dummy_token" \
       AI_DAILY_BUDGET_MICROS=1000000 AI_DEFAULT_MODELS_JSON="$defaults_json" \
@@ -206,13 +211,23 @@ run_probe() {
     --target "$target" --port "$port" --mock-port "$mock_port"
 }
 
+run_mcp_safeguards() {
+  local target="$1" port="$2" mock_port="$3"
+  env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
+    SHIROKUMA_EDGE_URL="http://127.0.0.1:$port" \
+    node "$root/apps/edge/dist/mcp-safeguards-contract.mjs" \
+    --target "$target" --port "$port" --mock-port "$mock_port"
+}
+
 start_workers
 run_probe workers "$workers_port" "$mock_workers_port"
+run_mcp_safeguards workers "$workers_port" "$mock_workers_port"
 stop_pid "$workers_pid"
 workers_pid=""
 
 start_native
 run_probe native "$native_port" "$mock_native_port"
+run_mcp_safeguards native "$native_port" "$mock_native_port"
 stop_pid "$native_pid"
 native_pid=""
 

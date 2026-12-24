@@ -57,6 +57,8 @@ export interface InsertExecution {
   runSeconds: number;
   queuedMs: number;
   ranMs: number;
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。 */
+  deadlineMs?: number;
 }
 
 export interface CtasInput { previous?: InsertPin; target_version?: string; request: string; plan: string; columns: {name:string; logical_type:string; nullable:boolean}[] }
@@ -588,6 +590,8 @@ export interface BoundQuery {
   actor?: { userId: string; role: string };
   startedMs?: number;
   stageAccess?: StageAccess;
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。 */
+  deadlineMs?: number;
 }
 
 export type QueryResult =

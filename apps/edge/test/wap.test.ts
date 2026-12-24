@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEvent } from "../src/audit";
+import { sessionKey } from "../src/auth/token";
 import type { InsertEngineRequest, InsertExecution } from "../src/core/types";
 import { CoreFailure, uuid7 } from "../src/core/wasm";
 import { deferred, errorCode, Harness, standardSetup } from "./harness";
@@ -34,6 +35,7 @@ function wapMock() {
   let sendUnknown = false;
   let prepareHold: Promise<void> | null = null;
   let auditHold: Promise<void> | null = null;
+  let hold: { stage: string; promise: Promise<void> } | null = null;
   let pendingPublish: { candidate: number; snapshot: number; timestamp_ms: number } | null = null;
   let lastPublished: { candidate: number; snapshot: number; timestamp_ms: number } | null = null;
   let pendingDiscard: { candidate: number } | null = null;
@@ -41,7 +43,7 @@ function wapMock() {
   const requests: InsertEngineRequest[] = [];
   const warehouses: string[] = [];
   const sendKinds: string[] = [];
-  const executions: { stage: string; queryId: string; queuedMs: number; ranMs: number }[] = [];
+  const executions: { stage: string; queryId: string; queuedMs: number; ranMs: number; deadlineMs: number | undefined }[] = [];
   const usage = new Map<string, { queueUsedMs?: number; runUsedMs?: number }>();
 
   const prefixes = (operation: string) => [
@@ -52,6 +54,7 @@ function wapMock() {
   const insertStep = async (warehouse: string, request: InsertEngineRequest): Promise<string> => {
     requests.push(request);
     warehouses.push(warehouse);
+    if (hold !== null && hold.stage === request.stage) await hold.promise;
     switch (request.stage) {
       case "inspect":
         return JSON.stringify({
@@ -238,6 +241,7 @@ function wapMock() {
           queryId: execution.queryId,
           queuedMs: execution.queuedMs,
           ranMs: execution.ranMs,
+          deadlineMs: execution.deadlineMs,
         });
       }
       const raw = await insertStep(warehouse, request);
@@ -266,6 +270,7 @@ function wapMock() {
       set sendUnknown(value: boolean) { sendUnknown = value; },
       set prepareHold(value: Promise<void> | null) { prepareHold = value; },
       set auditHold(value: Promise<void> | null) { auditHold = value; },
+      set hold(value: { stage: string; promise: Promise<void> } | null) { hold = value; },
     },
   };
 }
@@ -313,6 +318,10 @@ function access(profile: string) {
   };
   if (parsed.access === undefined) throw new Error(`missing access profile: ${profile}`);
   return parsed;
+}
+
+function executeWap(h: Harness, session: string, sql: string, operation: string, deadlineMs?: number) {
+  return h.account.execute(session, sql, undefined, operation, undefined, undefined, undefined, undefined, deadlineMs);
 }
 
 describe("WAP", () => {
@@ -632,4 +641,86 @@ describe("WAP", () => {
     h.restartAccount();
     expect(await waps(h, admin)).toEqual({ BATCH1: "DISCARDED" });
   });
+
+  it("passes execute deadlineMs unchanged to all four WAP engine paths", async () => {
+    const { mock, h, admin } = await setupWap();
+    const session = await sessionKey(admin);
+    const writeSql = "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')";
+    const auditSql = "AUDIT WAP batch1 ON sales.raw.orders EXPECT ROWS = 3";
+    const publishSql = "PUBLISH WAP batch1 ON sales.raw.orders";
+    const base = Date.now() + 60_000;
+
+    let start = mock.executions.length;
+    await executeWap(h, session, writeSql, uuid7(), base);
+    const writeExecutions = mock.executions.slice(start);
+    expect(writeExecutions.some((execution) => execution.stage === "prepare_wap_write")).toBe(true);
+    expect(writeExecutions.every((execution) => execution.deadlineMs === base)).toBe(true);
+
+    start = mock.executions.length;
+    await executeWap(h, session, auditSql, uuid7(), base + 1);
+    const auditExecutions = mock.executions.slice(start);
+    expect(auditExecutions.some((execution) => execution.stage === "audit_wap")).toBe(true);
+    expect(auditExecutions.every((execution) => execution.deadlineMs === base + 1)).toBe(true);
+
+    start = mock.executions.length;
+    await executeWap(h, session, publishSql, uuid7(), base + 2);
+    const publishExecutions = mock.executions.slice(start);
+    expect(publishExecutions.some((execution) => execution.stage === "prepare_wap_publish")).toBe(true);
+    expect(publishExecutions.every((execution) => execution.deadlineMs === base + 2)).toBe(true);
+
+    await executeWap(
+      h,
+      session,
+      "WRITE WAP batch2 AS INSERT INTO sales.raw.orders VALUES (4, 'eu', 'd@x')",
+      uuid7(),
+      base + 3,
+    );
+    start = mock.executions.length;
+    await executeWap(h, session, "DISCARD WAP batch2 ON sales.raw.orders", uuid7(), base + 4);
+    const discardExecutions = mock.executions.slice(start);
+    expect(discardExecutions.some((execution) => execution.stage === "prepare_wap_discard")).toBe(true);
+    expect(discardExecutions.every((execution) => execution.deadlineMs === base + 4)).toBe(true);
+  });
+
+  it.each([
+    ["write", "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')", "prepare_wap_write"],
+    ["audit", "AUDIT WAP batch1 ON sales.raw.orders EXPECT ROWS = 3", "audit_wap"],
+    ["publish", "PUBLISH WAP batch1 ON sales.raw.orders", "prepare_wap_publish"],
+    ["discard", "DISCARD WAP batch1 ON sales.raw.orders", "prepare_wap_discard"],
+  ] as const)(
+    "does not start %s after deadline expires while waiting for the same operation",
+    async (route, sql, holdStage) => {
+      const { mock, h, admin } = await setupWap();
+      const session = await sessionKey(admin);
+      if (route === "audit" || route === "publish" || route === "discard") {
+        await executeWap(
+          h,
+          session,
+          "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')",
+          uuid7(),
+        );
+      }
+      if (route === "publish") {
+        await executeWap(h, session, "AUDIT WAP batch1 ON sales.raw.orders EXPECT ROWS = 3", uuid7());
+      }
+      const operation = uuid7();
+      const gate = deferred();
+      mock.state.hold = { stage: holdStage, promise: gate.promise };
+      const first = executeWap(h, session, sql, operation);
+      await eventually(() => mock.requests.some((request) => request.stage === holdStage));
+
+      const deadlineMs = Date.now() + 20;
+      const waiting = executeWap(h, session, sql, operation, deadlineMs);
+      const rejection = expect(waiting).rejects.toMatchObject({ code: "STATEMENT_TIMEOUT" });
+      while (Date.now() < deadlineMs) await new Promise((resolve) => setTimeout(resolve, 1));
+      mock.state.hold = null;
+      gate.resolve();
+      await first;
+      const requestsAfterFirst = mock.requests.length;
+      const sendsAfterFirst = mock.sendKinds.length;
+      await rejection;
+      expect(mock.requests.length).toBe(requestsAfterFirst);
+      expect(mock.sendKinds.length).toBe(sendsAfterFirst);
+    },
+  );
 });

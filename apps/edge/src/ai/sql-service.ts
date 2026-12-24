@@ -21,7 +21,12 @@ export interface AiSqlHost {
     sql: string,
     queryId: string,
     warehouse: string,
-    options: { allowed?: Capability[] | undefined; actor?: StatementActor | undefined; startedMs: number },
+    options: {
+      allowed?: Capability[] | undefined;
+      actor?: StatementActor | undefined;
+      startedMs: number;
+      deadlineMs?: number | undefined;
+    },
   ): Promise<{ result: Extract<QueryResult, { kind: "arrow" }>; warehouse: string }>;
 }
 
@@ -34,6 +39,8 @@ export interface AiSqlRunInput {
   queryId: string;
   caller: "SQL" | "WORKBENCH" | "CLI" | "MCP";
   signal?: AbortSignal | undefined;
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。文の制限より短ければ優先する。 */
+  deadlineMs?: number | undefined;
 }
 
 export interface AiSqlRunResult {
@@ -529,11 +536,21 @@ export async function runAiSql(
   if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 0) {
     throw edgeError("INTERNAL_ERROR", "Invalid statement timeout.");
   }
-  const deadlineMs = timeoutSeconds === 0 ? Number.MAX_SAFE_INTEGER : startedMs + timeoutSeconds * 1000;
+  const statementDeadlineMs = timeoutSeconds === 0 ? undefined : startedMs + timeoutSeconds * 1000;
+  if (statementDeadlineMs !== undefined && (!Number.isSafeInteger(statementDeadlineMs) || statementDeadlineMs < 0)) {
+    throw edgeError("INTERNAL_ERROR", "Invalid statement timeout.");
+  }
+  const toolDeadlineMs = input.deadlineMs;
+  if (toolDeadlineMs !== undefined && (!Number.isSafeInteger(toolDeadlineMs) || toolDeadlineMs < 0)) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid statement deadline.");
+  }
+  const deadlineMs = statementDeadlineMs === undefined
+    ? (toolDeadlineMs ?? Number.MAX_SAFE_INTEGER)
+    : (toolDeadlineMs === undefined ? statementDeadlineMs : Math.min(statementDeadlineMs, toolDeadlineMs));
   if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0) {
     throw edgeError("INTERNAL_ERROR", "Invalid statement timeout.");
   }
-  const hasDeadline = timeoutSeconds > 0;
+  const hasDeadline = statementDeadlineMs !== undefined || toolDeadlineMs !== undefined;
   const checkDeadline = (): void => {
     const now = host.clock();
     if (!Number.isSafeInteger(now) || now < 0) {
@@ -543,6 +560,8 @@ export async function runAiSql(
       throw edgeError("STATEMENT_TIMEOUT", "The AI request exceeded its deadline.");
     }
   };
+  // 期限切れのまま受付や読み取り、AI呼び出しを始めない。
+  checkDeadline();
 
   const baseContext = host.context({ session });
   const baseSnapshot = captureBase(baseContext);
@@ -585,6 +604,7 @@ export async function runAiSql(
 
   for (const pair of resolved.pairs) {
     throwIfCancelled();
+    checkDeadline();
     preflightAiSql(
       deps,
       session,
@@ -713,6 +733,7 @@ export async function runAiSql(
       ...(allowed === undefined ? {} : { allowed }),
       ...(actor === undefined ? {} : { actor }),
       startedMs,
+      ...(toolDeadlineMs !== undefined ? { deadlineMs } : {}),
     });
   } catch (error) {
     if (signal?.aborted) throw cancelled();

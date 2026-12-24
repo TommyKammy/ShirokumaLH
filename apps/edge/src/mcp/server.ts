@@ -18,11 +18,13 @@ import { type AuthInfo, McpServer, createMcpHandler } from "@modelcontextprotoco
 import { z } from "zod";
 import { type Auth, OidcIdentityError, externalIdOf } from "../auth/auth";
 import { auditEvent, auditFailure, auditSession, audited } from "../audit";
+import { isOperationId } from "../account/service";
 import { capabilitiesOf, scopeList } from "../auth/scopes";
 import type { Capability } from "../core/types";
 import { CoreFailure } from "../core/wasm";
 import { type StatementDeps, fromAccount, runStatement } from "../statement";
-import { decodeResult, MCP_MAX_COLUMNS, MCP_MAX_ROWS } from "./result";
+import { MCP_DEADLINE_MS, checkDeadline, withDeadline } from "./deadline";
+import { decodeResult, encodeMcpText, MCP_MAX_BYTES, MCP_MAX_COLUMNS, MCP_MAX_ROWS } from "./result";
 import { describeInput, describeSql, explainInput, explainSql, historyInput, historySql, listInput, listSql } from "./tools";
 
 export interface McpDeps extends StatementDeps {
@@ -58,28 +60,39 @@ function callerOf(authInfo: AuthInfo | undefined): Caller {
 
 function text(value: unknown, isError = false) {
   return {
-    content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }],
+    content: [{ type: "text" as const, text: encodeMcpText(value) }],
     ...(isError ? { isError: true } : {}),
   };
 }
 
-function failure(e: unknown) {
-  if (e instanceof CoreFailure) return text({ code: e.code, sqlstate: e.sqlstate, message: e.message }, true);
+function failure(e: unknown, operationId?: string) {
+  if (e instanceof CoreFailure) {
+    const timeoutOperation = e.code === "STATEMENT_TIMEOUT" && operationId !== undefined && isOperationId(operationId)
+      ? operationId : undefined;
+    return text({
+      code: e.code,
+      sqlstate: e.sqlstate,
+      message: e.message,
+      ...(timeoutOperation === undefined ? {} : { operation_id: timeoutOperation }),
+    }, true);
+  }
   return text({ code: "INTERNAL_ERROR", message: e instanceof Error ? e.message : String(e) }, true);
 }
 
 /** 利用者のセッションを開く（登録待ちなら、その旨を返す）。 */
-async function openFor(d: McpDeps, caller: Caller) {
+async function openFor(d: McpDeps, caller: Caller, deadlineMs: number) {
   const event = auditEvent("LOGIN", "MCP");
   return audited(d.account, event, async () => {
-    const result = await loginFor(d, caller);
+    // 遅い監査開始から戻っても、期限切れならログインを始めない。
+    checkDeadline(deadlineMs);
+    const result = await loginFor(d, caller, deadlineMs);
     if (result.login.kind === "session") auditSession(event, result.login.session);
     else auditFailure(event, result.login.kind === "registration" ? "REGISTRATION_PENDING" : "LOGIN_REJECTED");
     return result;
   });
 }
 
-async function loginFor(d: McpDeps, caller: Caller) {
+async function loginFor(d: McpDeps, caller: Caller, deadlineMs: number) {
   const key = await mcpSessionKey(caller.subject, caller.clientId);
   // アクセストークンの sub は Better Auth の利用者のID。外部ID（OIDCなら IdP の (iss, sub)）に読み替える。
   let id;
@@ -89,6 +102,7 @@ async function loginFor(d: McpDeps, caller: Caller) {
     if (!(e instanceof OidcIdentityError)) throw e;
     return { key, login: { kind: "rejected" as const, reason: "OIDC_ISSUER_MISMATCH" } };
   }
+  checkDeadline(deadlineMs);
   const r = await fromAccount(() => d.account.login(key, id, caller.name));
   return { key, login: r };
 }
@@ -96,35 +110,48 @@ async function loginFor(d: McpDeps, caller: Caller) {
 function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
   const server = new McpServer({ name: "shirokumalh", version: "0.0.0" });
 
+  async function timedTool(
+    operationId: string | undefined,
+    work: (deadlineMs: number) => Promise<ReturnType<typeof text>>,
+  ) {
+    try {
+      return await withDeadline(work, MCP_DEADLINE_MS);
+    } catch (e) {
+      return failure(e, operationId);
+    }
+  }
+
+  const limits = ` Results are limited to ${MCP_MAX_ROWS} rows, ${MCP_MAX_COLUMNS} columns, ${MCP_MAX_BYTES} bytes of text and ${MCP_DEADLINE_MS} ms per tool call. Check truncated for omissions.`;
   server.registerTool(
     "whoami",
     {
       title: "Who am I",
-      description: "Show the ShirokumaLH user, role, warehouse and token scopes of this connection.",
+      description: "Show the ShirokumaLH user, role, warehouse and token scopes of this connection." + limits,
       inputSchema: z.object({}),
     },
-    async () => {
-      try {
-        const caller = callerOf(authInfo);
-        const { login } = await openFor(d, caller);
-        const base = { client_id: caller.clientId, scopes: caller.scopes, capabilities: caller.allowed };
-        if (login.kind === "session") return text({ ...login.session, ...base });
-        if (login.kind === "registration") {
-          return text({ registration: login.registration, ...base, message: "Registration is pending. Ask an administrator." });
-        }
-        return text({ code: "LOGIN_REJECTED", reason: login.reason }, true);
-      } catch (e) {
-        return failure(e);
+    () => timedTool(undefined, async deadlineMs => {
+      const caller = callerOf(authInfo);
+      checkDeadline(deadlineMs);
+      const { login } = await openFor(d, caller, deadlineMs);
+      checkDeadline(deadlineMs);
+      const base = { client_id: caller.clientId, scopes: caller.scopes, capabilities: caller.allowed };
+      if (login.kind === "session") return text({ ...login.session, ...base });
+      if (login.kind === "registration") {
+        return text({ registration: login.registration, ...base, message: "Registration is pending. Ask an administrator." });
       }
-    },
+      return text({ code: "LOGIN_REJECTED", reason: login.reason }, true);
+    }),
   );
 
-  async function execute({ sql, warehouse_id, operation_id }: {
-    sql: string; warehouse_id?: string | undefined; operation_id?: string | undefined;
+  async function execute({ sql, warehouse_id, operation_id, deadlineMs }: {
+    sql: string; warehouse_id?: string | undefined; operation_id?: string | undefined; deadlineMs: number;
   }) {
     try {
       const caller = callerOf(authInfo);
-      const { key, login } = await openFor(d, caller);
+      checkDeadline(deadlineMs);
+      const { key, login } = await openFor(d, caller, deadlineMs);
+      // 遅いログインから復帰しても、期限切れなら SQL を始めない。
+      checkDeadline(deadlineMs);
       if (login.kind !== "session") {
         return text({ code: "OBJECT_NOT_FOUND", message: "User does not exist (registration may be pending)." }, true);
       }
@@ -132,37 +159,45 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         route: "MCP",
         session: login.session,
         allowed: caller.allowed,
+        deadlineMs,
         ...(warehouse_id === undefined ? {} : { warehouseId: warehouse_id }),
         ...(operation_id === undefined ? {} : { operationId: operation_id }),
       });
+      checkDeadline(deadlineMs);
       const result = await decodeResult(res);
-      return text(result, !res.ok);
+      checkDeadline(deadlineMs);
+      const body = result.code === "STATEMENT_TIMEOUT" && operation_id !== undefined && isOperationId(operation_id)
+        ? { ...result, operation_id }
+        : result;
+      const response = text(body, !res.ok);
+      checkDeadline(deadlineMs);
+      return response;
     } catch (e) {
-      return failure(e);
+      return failure(e, operation_id);
     }
   }
 
-  const limits = ` Results are limited to ${MCP_MAX_ROWS} rows and ${MCP_MAX_COLUMNS} columns. Check truncated for omissions.`;
+  const egress = " Stage 2 SQL (streams, tasks, tags and AI functions) uses the same single-statement path and normal permissions; AI functions in SELECT additionally require the sql:egress scope and the model and table privileges. Scope denials return INSUFFICIENT_PRIVILEGES and are not sent to a model.";
   server.registerTool("describe_object", {
     title: "Describe object",
     description: "Run DESCRIBE on one visible object. Supply exact name parts in catalog case." + limits,
     inputSchema: describeInput,
-  }, args => execute({ sql: describeSql(args) }));
+  }, args => timedTool(undefined, deadlineMs => execute({ sql: describeSql(args), deadlineMs })));
   server.registerTool("list_objects", {
     title: "List objects",
     description: "Run SHOW for objects visible to the current role. Uses the current context unless scoped." + limits,
     inputSchema: listInput,
-  }, args => execute({ sql: listSql(args) }));
+  }, args => timedTool(undefined, deadlineMs => execute({ sql: listSql(args), deadlineMs })));
   server.registerTool("explain", {
     title: "Explain query",
-    description: "Show the permitted plan for a query in text (default) or JSON. Requires a warehouse." + limits,
+    description: "Show the permitted plan for a query in text (default) or JSON. Requires a warehouse. AI functions in the query also require the sql:egress scope." + limits,
     inputSchema: explainInput,
-  }, args => execute({ sql: explainSql(args) }));
+  }, args => timedTool(undefined, deadlineMs => execute({ sql: explainSql(args), deadlineMs })));
   server.registerTool("query_history", {
     title: "Query history",
     description: "Show recent queries visible to the current role over the last seven days. Requires a warehouse." + limits,
     inputSchema: historyInput,
-  }, args => execute({ sql: historySql(args) }));
+  }, args => timedTool(undefined, deadlineMs => execute({ sql: historySql(args), deadlineMs })));
 
   server.registerTool(
     "run_sql",
@@ -171,7 +206,9 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
       description:
         "Run one SQL statement. Statements that need more than the token scope allows (read/write/admin/egress) are rejected. " +
         "For ALTER TABLE column changes (ADD, DROP, RENAME, widening types, SET/DROP NOT NULL), column-defined CREATE TABLE and CREATE TABLE LIKE (both including OR REPLACE), CREATE TABLE ... AS SELECT (also with OR REPLACE or IF NOT EXISTS), TRUNCATE TABLE, single-table DELETE FROM ... [WHERE ...] without USING, single-table UPDATE ... SET ... [WHERE ...] without FROM, INSERT INTO ... VALUES, INSERT INTO ... SELECT and control-plane writes (GRANT, CREATE USER, DROP, ...), pass a UUIDv7 operation_id you keep: calling again with the same " +
-        "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state." + limits,
+        "operation_id returns the first result instead of running the statement twice, and SHOW OPERATIONS ID = '<id>' reports its state. " +
+        "On STATEMENT_TIMEOUT, keep the same operation_id and check SHOW OPERATIONS ID = '<id>' instead of resending with a different operation_id." +
+        egress + limits,
       inputSchema: z.object({
         sql: z.string().min(1).max(100_000),
         warehouse_id: z
@@ -182,7 +219,7 @@ function buildServer(d: McpDeps, authInfo: AuthInfo | undefined): McpServer {
         operation_id: z.string().uuid().optional(),
       }),
     },
-    execute,
+    args => timedTool(args.operation_id, deadlineMs => execute({ ...args, deadlineMs })),
   );
 
   return server;

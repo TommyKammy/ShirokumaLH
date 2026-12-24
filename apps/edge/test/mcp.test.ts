@@ -379,10 +379,33 @@ describe("スコープと文の能力（計画08、仕様書 §9）", () => {
     expect(h.engine("WH").received).toHaveLength(1);
   });
 
-  // CREATE SEQUENCE は段階1Bで、ビューの定義は存在しないシーケンスを拒否する（invalid identifier）ので、
-  // NEXTVAL を使うビューはまだ作れない。ビューを展開して能力を合成する判定は crates/sql/tests/classify.rs で確かめ、
-  // MCPを通したこのテストはシーケンスが入ったら有効にする。
-  it.todo("定義の中で NEXTVAL を使うビュー越しの読み取りも、読取だけのスコープでは拒否する（CREATE SEQUENCE の後）");
+  it("定義の中で NEXTVAL を使うビュー越しの読み取りも、読取だけのスコープでは拒否する", async () => {
+    const unexpected = async () => { throw new Error("Read-only scope reached write transport"); };
+    const h = new Harness({ insert: { insertStep: unexpected, reconcileData: unexpected } });
+    const { admin, mcp } = await readOnly(h);
+    await h.all(
+      admin,
+      `USE SCHEMA sales.raw;
+       CREATE SEQUENCE mcp_seq;
+       CREATE VIEW mcp_nextval_view AS SELECT mcp_seq.NEXTVAL AS n;
+       CREATE VIEW mcp_plain_view AS SELECT id FROM orders;
+       GRANT SELECT ON VIEW mcp_nextval_view TO ROLE analyst;
+       GRANT USAGE ON SEQUENCE mcp_seq TO ROLE analyst;
+       GRANT SELECT ON VIEW mcp_plain_view TO ROLE analyst`,
+    );
+    const run = async (sql: string) => toolJson(await mcp.callTool({ name: "run_sql", arguments: { sql } }));
+    expect((await run("USE WAREHOUSE wh")).isError).toBe(false);
+    const denied = await run("SELECT n FROM sales.raw.mcp_nextval_view");
+    expect(denied.isError, JSON.stringify(denied.body)).toBe(true);
+    expect(denied.body.code, JSON.stringify(denied.body)).toBe("INSUFFICIENT_PRIVILEGES");
+    // 拒否した文はエンジンに届かない。
+    expect(h.engine("WH").received).toHaveLength(0);
+    // 対照: 通常のビューは読取だけのスコープでも読める。
+    const control = await run("SELECT id FROM sales.raw.mcp_plain_view");
+    expect(control.isError, JSON.stringify(control.body)).toBe(false);
+    expect(control.body).toMatchObject({ route: "warehouse", rows: [[1], [2]] });
+    expect(h.engine("WH").received).toHaveLength(1);
+  });
 });
 
 describe("最初の管理者とログイン（仕様書 §4.1）", () => {
