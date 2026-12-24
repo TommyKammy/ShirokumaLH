@@ -2708,6 +2708,86 @@ fn stream_create_is_journaled_and_gc_protects_the_consumed_snapshot() {
     assert!(target["pins"].as_array().unwrap().is_empty());
 }
 
+#[test]
+fn stream_create_reservation_identity_includes_the_name_context() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         CREATE SCHEMA sales.other;
+         USE SCHEMA sales.raw",
+    );
+    let prepare = |p: &mut Primary, operation: U128, sql: &str| {
+        let seed = p.next();
+        p.apply(Entry::PrepareStream {
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            seed,
+            now: 10,
+        })
+    };
+    // Either an unqualified target or an unqualified source depends on the session schema.
+    for (serial, sql) in [
+        (1, "CREATE STREAM ns_s ON TABLE orders"),
+        (2, "CREATE STREAM ns_src ON TABLE sales.raw.orders"),
+        (3, "CREATE STREAM sales.raw.ns_tgt ON TABLE orders"),
+    ] {
+        let operation = op_id(10, serial);
+        let first = prepare(&mut p, operation, sql).unwrap();
+        assert_eq!(first["send"], true, "{sql}");
+        let head = p.log.len();
+        let again = prepare(&mut p, operation, sql).unwrap();
+        assert_eq!(again["send"], false, "{sql}");
+        assert_eq!(again["pending"], first["pending"], "{sql}");
+        assert_eq!(p.log.len(), head, "{sql}");
+        p.all("admin", "USE SCHEMA sales.other");
+        assert_eq!(
+            prepare(&mut p, operation, sql).unwrap_err(),
+            "OPERATION_ID_CONFLICT",
+            "{sql}"
+        );
+        p.all("admin", "USE SCHEMA sales.raw");
+        p.apply(Entry::AbandonStream {
+            session: "admin".into(),
+            operation,
+            failure: None,
+            now: 11,
+        })
+        .unwrap();
+        p.all("admin", "USE SCHEMA sales.other");
+        assert_eq!(
+            prepare(&mut p, operation, sql).unwrap_err(),
+            "OPERATION_ID_CONFLICT",
+            "{sql}"
+        );
+        p.all("admin", "USE SCHEMA sales.raw");
+    }
+    // Fully qualified target and source ignore the current schema.
+    let operation = op_id(10, 4);
+    let sql = "CREATE STREAM sales.raw.qualified_s ON TABLE sales.raw.orders";
+    let first = prepare(&mut p, operation, sql).unwrap();
+    assert_eq!(first["send"], true);
+    p.all("admin", "USE SCHEMA sales.other");
+    let head = p.log.len();
+    let again = prepare(&mut p, operation, sql).unwrap();
+    assert_eq!(again["send"], false);
+    assert_eq!(again["pending"], first["pending"]);
+    assert_eq!(p.log.len(), head);
+    p.apply(Entry::AbandonStream {
+        session: "admin".into(),
+        operation,
+        failure: None,
+        now: 11,
+    })
+    .unwrap();
+    assert_eq!(
+        prepare(&mut p, operation, sql).unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    assert_eq!(replay(&p.log).version(), p.account.version());
+}
+
 fn stream_consume_setup(p: &mut Primary, stream_name: &str) -> String {
     use shirokuma_adapters_cloudflare::account::StreamSource;
     p.all(

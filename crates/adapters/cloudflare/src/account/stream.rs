@@ -61,19 +61,34 @@ impl Account {
         let at = Timestamp(now.saturating_mul(1000));
         let original = self.session(session)?.clone();
         let analysis = parse(sql)?;
-        let Statement::Command(cmd @ Command::CreateStream { .. }) = &analysis.statement else {
+        let Statement::Command(cmd @ Command::CreateStream { name, source, .. }) =
+            &analysis.statement
+        else {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
                 "Expected CREATE STREAM.",
             ));
         };
+        let context_parts = name.0.len().min(source.0.len());
+        let context = (
+            if context_parts < 3 {
+                original.database
+            } else {
+                None
+            },
+            if context_parts == 1 {
+                original.schema
+            } else {
+                None
+            },
+        );
         let request = OperationRequest {
             id,
             principal: principal_key(original.user),
             kind: OperationKind::Control,
             request_hash: request_hash(
                 format!(
-                    "{sql}\0{:?}\0{:?}",
+                    "{sql}\0{:?}\0{:?}\0{context:?}",
                     original.primary_role, original.secondary_roles
                 )
                 .as_bytes(),
