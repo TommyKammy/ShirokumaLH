@@ -38,6 +38,8 @@ fn every_object_kind_in_the_spec_exists_with_its_scope() {
         ("TASK", Scope::Schema),
         ("INTEGRATION", Scope::Account),
         ("PIPE", Scope::Schema),
+        ("AI MODEL", Scope::Account),
+        ("ML MODEL", Scope::Schema),
     ];
     assert_eq!(ObjectKind::ALL.len(), expected.len());
     for (kind, (keyword, scope)) in ObjectKind::ALL.iter().zip(expected) {
@@ -67,7 +69,8 @@ fn privileges_match_spec_section_4_2() {
             P::ApplyTag,
             P::ExecuteTask,
             P::MonitorExecution,
-            P::MonitorUsage
+            P::MonitorUsage,
+            P::CreateAiModel
         ])
     );
     let table: &[(ObjectKind, bool, &[P])] = &[
@@ -109,6 +112,7 @@ fn privileges_match_spec_section_4_2() {
                 P::CreateStream,
                 P::CreateTask,
                 P::CreatePipe,
+                P::CreateMlModel,
             ],
         ),
         (
@@ -162,6 +166,8 @@ fn privileges_match_spec_section_4_2() {
             false,
             &[P::Ownership, P::Monitor, P::Modify],
         ),
+        (ObjectKind::AiModel, false, &[P::Ownership, P::Usage]),
+        (ObjectKind::MlModel, false, &[P::Ownership, P::Usage]),
     ];
     for (kind, external, expected) in table {
         assert_eq!(
@@ -221,6 +227,9 @@ fn parameters_match_spec_section_5_3() {
             "BINARY_INPUT_FORMAT",
             "BINARY_OUTPUT_FORMAT",
             "ROWS_PER_RESULTSET",
+            "AI_ENABLED",
+            "AI_DATA_SCOPE",
+            "AI_ROW_ERROR_MODE",
             "USE_CACHED_RESULT",
             "DATA_RETENTION_TIME_IN_DAYS",
             "MAX_DATA_EXTENSION_TIME_IN_DAYS",
@@ -268,6 +277,10 @@ fn error_codes_are_unique_and_have_sqlstates() {
         "OPERATION_ID_CLOCK_SKEW",
         "FEATURE_NOT_SUPPORTED",
         "CATALOG_VERSION_CHANGED",
+        "AI_UNAVAILABLE",
+        "AI_DATA_SCOPE_VIOLATION",
+        "AI_RESPONSE_INVALID",
+        "VECTOR_DIMENSION_MISMATCH",
     ] {
         assert!(names.contains(listed), "{listed}");
     }
@@ -278,6 +291,10 @@ fn error_codes_are_unique_and_have_sqlstates() {
         Error::not_found("DB.SCHEMA.T").message,
         "Object 'DB.SCHEMA.T' does not exist or not authorized."
     );
+    assert_eq!(ErrorCode::AiUnavailable.sqlstate(), "08006");
+    assert_eq!(ErrorCode::AiDataScopeViolation.sqlstate(), "42501");
+    assert_eq!(ErrorCode::AiResponseInvalid.sqlstate(), "22000");
+    assert_eq!(ErrorCode::VectorDimensionMismatch.sqlstate(), "22023");
 }
 
 // ---- 仕様書 §3.4 ----

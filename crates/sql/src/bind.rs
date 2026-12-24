@@ -216,6 +216,86 @@ pub fn bind_with_history_stage(
                 Vec::new(),
             )
         }
+        analyze::Statement::Command(
+            cmd @ (Command::ClusterBy { .. }
+            | Command::DropClusteringKey { .. }
+            | Command::Compact { .. }),
+        ) => {
+            let (name, action, columns) = match cmd {
+                Command::ClusterBy { table, columns } => {
+                    (table, "cluster", Some(columns.as_slice()))
+                }
+                Command::DropClusteringKey { table } => (table, "uncluster", None),
+                Command::Compact { table } => (table, "compact", None),
+                _ => unreachable!(),
+            };
+            let name = crate::names::object_name(name)?;
+            let id = catalog.resolve(&principal, ObjectKind::Table, ctx, &name)?;
+            catalog.check_privilege(&principal, id, Privilege::Ownership)?;
+            check_write(id)?;
+            let (canonical, _) = binder.canonical(id)?;
+            let fields = match columns {
+                None => Vec::new(),
+                Some(columns) => {
+                    if columns.is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::SyntaxError,
+                            "A clustering key needs at least one column.",
+                        ));
+                    }
+                    let table = catalog
+                        .object(id)
+                        .and_then(|o| o.detail.columns())
+                        .ok_or_else(|| Error::internal("table columns are missing"))?;
+                    let mut seen = BTreeSet::new();
+                    let mut fields = Vec::with_capacity(columns.len());
+                    for column in columns {
+                        if !seen.insert(column.as_str()) {
+                            return Err(Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "A clustering key must refer to distinct columns of this table.",
+                            ));
+                        }
+                        let field = table
+                            .iter()
+                            .find(|c| c.name.as_str() == column)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::ObjectNotFound,
+                                    format!("Column '{column}' does not exist."),
+                                )
+                            })?;
+                        if matches!(
+                            tag_type_family(&field.logical_type),
+                            Some("VARIANT" | "OBJECT" | "ARRAY")
+                        ) {
+                            return Err(Error::new(
+                                ErrorCode::FeatureNotSupported,
+                                format!(
+                                    "Clustering on semi-structured column '{column}' is not supported."
+                                ),
+                            ));
+                        }
+                        if field.field_id == 0 {
+                            return Err(Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "A clustering key column has an invalid field ID.",
+                            ));
+                        }
+                        fields.push(field.field_id);
+                    }
+                    fields
+                }
+            };
+            let binding = binder.table_binding(id, canonical.clone(), 0)?;
+            (
+                maintenance_sql(&canonical, action, &fields)?,
+                vec![binding],
+                vec![],
+                vec![],
+                Vec::new(),
+            )
+        }
         analyze::Statement::Command(_) => {
             return Err(Error::internal(
                 "control-plane statement passed to the binder",
@@ -575,6 +655,19 @@ fn write_target(stmt: &Statement) -> Result<Option<(Vec<String>, Vec<Privilege>)
         Statement::Explain { statement, .. } => write_target(statement)?,
         _ => None,
     })
+}
+
+/// 内部の手動保守要求（`SHIROKUMA_MAINTAIN <JSON>`）。クライアントのSQLからは作れない。
+fn maintenance_sql(table: &str, action: &str, fields: &[u32]) -> Result<String> {
+    let table = serde_json::to_string(table)
+        .map_err(|_| Error::internal("could not serialize maintenance request"))?;
+    let action = serde_json::to_string(action)
+        .map_err(|_| Error::internal("could not serialize maintenance request"))?;
+    let fields = serde_json::to_string(fields)
+        .map_err(|_| Error::internal("could not serialize maintenance request"))?;
+    Ok(format!(
+        "SHIROKUMA_MAINTAIN {{\"table\":{table},\"action\":{action},\"fields\":{fields}}}"
+    ))
 }
 
 /// 式が列を読むか。

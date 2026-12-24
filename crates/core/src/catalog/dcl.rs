@@ -176,12 +176,16 @@ impl Catalog {
         set: &PrivilegeSet,
         valid: &[Privilege],
         what: &str,
+        for_revoke: bool,
     ) -> Result<Vec<Privilege>> {
         let list: Vec<Privilege> = match set {
             PrivilegeSet::All => valid
                 .iter()
                 .copied()
                 .filter(|p| *p != Privilege::Ownership)
+                .filter(|p| {
+                    for_revoke || !matches!(p, Privilege::CreateAiModel | Privilege::CreateMlModel)
+                })
                 .collect(),
             PrivilegeSet::List(l) => l.clone(),
         };
@@ -426,7 +430,7 @@ impl Catalog {
         with_grant_option: bool,
     ) -> Result<()> {
         let display = self.target_display(target);
-        let list = self.expand(privileges, self.valid_privileges(target), &display)?;
+        let list = self.expand(privileges, self.valid_privileges(target), &display, false)?;
         let g = self.resolve_role(grantee)?;
         for privilege in &list {
             if *privilege == Privilege::Write
@@ -757,7 +761,7 @@ impl Catalog {
     ) -> Result<()> {
         let c = self;
         let display = c.target_display(t);
-        let list = c.expand(privileges, c.valid_privileges(t), &display)?;
+        let list = c.expand(privileges, c.valid_privileges(t), &display, true)?;
         let any = c.can_revoke_any(roles, t);
         // 管理アクセススキーマの中では、自分が付与した分でも取り消せるのはスキーマの所有者と
         // MANAGE GRANTS だけ（仕様書 §4.3の5。管理アクセスにする前の付与も含む）。
@@ -876,6 +880,7 @@ impl Catalog {
         kind: ObjectKind,
         scope: ObjectId,
         set: &PrivilegeSet,
+        for_revoke: bool,
     ) -> Result<Vec<Privilege>> {
         let scope_kind = self.objects[&scope].kind;
         let ok_kind = match scope_kind {
@@ -897,7 +902,7 @@ impl Catalog {
                 }
             }
         }
-        self.expand(set, &valid, kind.keyword())
+        self.expand(set, &valid, kind.keyword(), for_revoke)
     }
 
     /// `GRANT priv ON FUTURE <種類>S IN DATABASE|SCHEMA name TO ROLE r`（仕様書 §4.3の8）。
@@ -915,7 +920,7 @@ impl Catalog {
         self.transact(|c| {
             let rs = c.role_set(p)?;
             let s = c.resolve_future_scope(rs.all(), ctx, scope)?;
-            let list = c.future_privileges(kind, s, privileges)?;
+            let list = c.future_privileges(kind, s, privileges, false)?;
             let g0 = c.resolve_role(grantee)?;
             if kind == ObjectKind::Stage
                 && list.contains(&Privilege::Write)
@@ -969,7 +974,7 @@ impl Catalog {
         self.transact(|c| {
             let rs = c.role_set(p)?;
             let s = c.resolve_future_scope(rs.all(), ctx, scope)?;
-            let list = c.future_privileges(kind, s, privileges)?;
+            let list = c.future_privileges(kind, s, privileges, true)?;
             let g = c.resolve_role(grantee)?;
             if !c.can_define_future(rs.all(), s) {
                 return Err(Error::insufficient(

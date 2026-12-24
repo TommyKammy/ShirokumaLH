@@ -228,6 +228,10 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("TRY_PARSE_JSON", R),
     ("TO_JSON", R),
     ("IS_NULL_VALUE", R),
+    // ベクトル演算（仕様書 §9.14.2、§10.1。外部送信なし）
+    ("VECTOR_COSINE_SIMILARITY", R),
+    ("VECTOR_INNER_PRODUCT", R),
+    ("VECTOR_L2_DISTANCE", R),
     // 表関数
     ("FLATTEN", R),
     ("TABLE_SNAPSHOTS", R),
@@ -254,6 +258,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("AI_REDACT", E),
     ("AI_SENTIMENT", E),
     ("AI_SIMILARITY", E),
+    ("AI_SUMMARIZE", E),
     ("AI_SUMMARIZE_AGG", E),
     ("AI_TRANSCRIBE", E),
     ("AI_TRANSLATE", E),

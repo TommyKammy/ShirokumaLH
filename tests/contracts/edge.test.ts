@@ -497,6 +497,23 @@ describe.skipIf(BASE === undefined)("エッジの契約（計画09）", () => {
     }
     expect((await admin("drop column table", `DROP TABLE ${cols}`)).status).toBe(200);
 
+    // 手動のテーブル保守（段階2-09）: クラスタリングキーの設定・解除とコンパクションの小さな確認。
+    const maint = `db_${RUN}.s.maint`;
+    expect((await admin("create maintenance table", `CREATE TABLE ${maint} (id BIGINT NOT NULL, grp VARCHAR)`)).status).toBe(200);
+    expect((await admin("insert maintenance table", `INSERT INTO ${maint} VALUES (2, 'b'), (1, 'a'), (3, 'a')`)).status).toBe(200);
+    const badCluster = await admin("reject unknown clustering column", `ALTER TABLE ${maint} CLUSTER BY (missing)`);
+    expect(badCluster.status).toBe(404);
+    expect(badCluster.code).toBe("OBJECT_NOT_FOUND");
+    expect((await admin("cluster maintenance table", `ALTER TABLE ${maint} CLUSTER BY (grp, id)`)).status).toBe(200);
+    const keyDrop = await admin("reject clustered key column drop", `ALTER TABLE ${maint} DROP COLUMN id`);
+    expect(keyDrop.status).toBe(501);
+    expect(keyDrop.code).toBe("FEATURE_NOT_SUPPORTED");
+    expect((await admin("compact maintenance table", `ALTER TABLE ${maint} COMPACT`)).status).toBe(200);
+    expect((await admin("uncluster maintenance table", `ALTER TABLE ${maint} DROP CLUSTERING KEY`)).status).toBe(200);
+    expect((await admin("drop unclustered key column", `ALTER TABLE ${maint} DROP COLUMN id`)).status).toBe(200);
+    expect((await admin("read maintenance table", `SELECT grp FROM ${maint} ORDER BY grp`)).rows).toEqual([["a"], ["a"], ["b"]]);
+    expect((await admin("drop maintenance table", `DROP TABLE ${maint}`)).status).toBe(200);
+
     // CREATE TABLE の列のマスキングポリシー: 公開と同時に割り当てる。
     expect((await admin("create table with masking", `CREATE TABLE db_${RUN}.s.masked (id INT, secret VARCHAR WITH MASKING POLICY db_${RUN}.s.hide)`)).status).toBe(200);
     expect((await admin("insert masked", `INSERT INTO db_${RUN}.s.masked VALUES (1, 's')`)).rows).toEqual([[1]]);

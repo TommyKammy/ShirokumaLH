@@ -22,11 +22,15 @@ use datafusion::sql::sqlparser::ast::{
     TableAlias, TableFactor, TableObject, TableWithJoins, Update,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{NestedField, Schema};
+use iceberg::spec::{
+    NullOrder, SortDirection, SortField, SortOrder, TableMetadata, Transform, Type,
+};
 use iceberg::table::Table;
-use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent, TableUpdate};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use serde::{Deserialize, Serialize};
@@ -45,7 +49,9 @@ use crate::policy::{
     build_session_mode,
 };
 use crate::rest::{CommitResponse, RawRest};
-use crate::snapshot::{BuiltCommit, CommitBody, SnapshotChange, build_commit};
+use crate::snapshot::{
+    BuiltCommit, CommitBody, SnapshotChange, build_commit, build_replace_commit,
+};
 use crate::types::iceberg_type;
 
 /// 接続先の設定。カタログとS3の接続先は設定で切り替える（R2 Data CatalogとR2にも同じ形で向ける）。
@@ -657,16 +663,55 @@ impl Engine {
             let _ticket = crate::runtime::admit().await;
             crate::cancel::admitted();
             let _read_lease = self.gc_fence.read().await;
-            let mut stmt = parse_bound(sql, &scope.security)?;
-            let types = crate::variant::TypeCatalog::from_scope_with_streams(
-                &scope.bindings,
-                &scope.views,
-                &scope.streams,
-            );
-            crate::variant::rewrite_statement(&mut stmt, &types)?;
-            if wap_branch.is_some()
+            let maintain = parse_maintain(sql)?;
+            if let Some(req) = &maintain {
+                if wap_branch.is_some() {
+                    return Err(EngineError::unsupported(
+                        "WRITE WAP does not support table maintenance",
+                    ));
+                }
+                if lease.is_none() {
+                    return Err(EngineError::syntax("Invalid maintenance request."));
+                }
+                if scope.bindings.len() != 1
+                    || !scope.views.is_empty()
+                    || !scope.streams.is_empty()
+                    || !scope.stages.is_empty()
+                {
+                    return Err(EngineError::syntax("Invalid maintenance request."));
+                }
+                let binding = &scope.bindings[0];
+                if binding.name != req.table
+                    || binding.history.is_some()
+                    || binding.frozen.is_some()
+                    || binding.snapshot_id.is_some()
+                {
+                    return Err(EngineError::syntax("Invalid maintenance request."));
+                }
+            }
+            let (stmt, query_types) = match &maintain {
+                Some(_) => (None, None),
+                None => {
+                    let mut stmt = parse_bound(sql, &scope.security)?;
+                    let types = crate::variant::TypeCatalog::from_scope_with_streams(
+                        &scope.bindings,
+                        &scope.views,
+                        &scope.streams,
+                    );
+                    crate::variant::rewrite_statement(&mut stmt, &types)?;
+                    let ai_types = crate::variant::TypeCatalog::from_scope_with_streams_ai(
+                        &scope.bindings,
+                        &scope.views,
+                        &scope.streams,
+                    );
+                    let query_types = infer_query_logical_types(&stmt, &ai_types)?;
+                    (Some(stmt), query_types)
+                }
+            };
+            if let Some(stmt) = &stmt
+                && wap_branch.is_some()
                 && !matches!(
-                    &stmt,
+                    stmt,
                     DFStatement::Statement(s)
                         if matches!(
                             s.as_ref(),
@@ -683,7 +728,13 @@ impl Engine {
                     "WRITE WAP requires INSERT INTO ... VALUES (...)",
                 ));
             }
-            let target_name = write_target(&stmt)?;
+            let target_name = match &maintain {
+                Some(req) => Some(req.table.clone()),
+                None => write_target(
+                    stmt.as_ref()
+                        .ok_or_else(|| EngineError::internal("missing statement"))?,
+                )?,
+            };
             if lease.is_some()
                 && scope
                     .bindings
@@ -790,8 +841,10 @@ impl Engine {
             let mut views = Vec::with_capacity(scope.views.len());
             for v in &scope.views {
                 if let Some(rows) = &v.metadata {
-                    if !matches!(&stmt, DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
-                        || !v.sql.is_empty()
+                    if !matches!(
+                        stmt.as_ref(),
+                        Some(DFStatement::Statement(s)) if matches!(s.as_ref(), Statement::Query(_))
+                    ) || !v.sql.is_empty()
                         || v.secure
                         || v.row_access.is_some()
                         || !v.bindings.is_empty()
@@ -827,16 +880,29 @@ impl Engine {
                 views,
                 security: scope.security.clone(),
             };
-            crate::stream::rewrite_has_data(&mut stmt, &has_data)?;
-            let mut prepared = run_statement(
-                stmt,
-                &resolved,
-                target_name.as_deref(),
-                target.as_ref(),
-                report.versions,
-                evidence,
-            )
-            .await?;
+            let mut prepared = if let Some(req) = maintain {
+                let target = target
+                    .as_ref()
+                    .ok_or_else(|| EngineError::internal("missing maintenance target"))?;
+                let evidence =
+                    evidence.ok_or_else(|| EngineError::internal("missing INSERT evidence"))?;
+                prepare_maintain(target, &req, evidence, report.versions)
+                    .await
+                    .map(Prepared::Write)?
+            } else {
+                let mut stmt = stmt.ok_or_else(|| EngineError::internal("missing statement"))?;
+                crate::stream::rewrite_has_data(&mut stmt, &has_data)?;
+                run_statement(
+                    stmt,
+                    &resolved,
+                    target_name.as_deref(),
+                    target.as_ref(),
+                    report.versions,
+                    evidence,
+                    query_types,
+                )
+                .await?
+            };
             if let Prepared::Done(result) = &mut prepared {
                 result.mapping_pins = report.mappings;
             }
@@ -1066,7 +1132,9 @@ impl Engine {
     ) -> Result<StatementResult> {
         let _ticket = crate::runtime::admit().await;
         let mut stmt = parse_one(sql)?;
-        crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())?;
+        let types = crate::variant::TypeCatalog::empty();
+        crate::variant::rewrite_statement(&mut stmt, &types)?;
+        let query_types = infer_query_logical_types(&stmt, &types)?;
         let target_name = write_target(&stmt)?;
         let tables = pinned
             .iter()
@@ -1110,6 +1178,7 @@ impl Engine {
             target.as_ref(),
             versions,
             evidence,
+            query_types,
         )
         .await?
         {
@@ -1334,6 +1403,16 @@ impl Engine {
         if schema.identifier_field_ids().any(|id| id == field.id) {
             return Err(EngineError::unsupported(
                 "an identifier column cannot be dropped",
+            ));
+        }
+        if metadata
+            .default_sort_order()
+            .fields
+            .iter()
+            .any(|sort| sort.source_id == field.id)
+        {
+            return Err(EngineError::unsupported(
+                "a clustering key column cannot be dropped; drop the clustering key first",
             ));
         }
         if schema.as_struct().fields().len() == 1 + usize::from(hidden.is_some()) {
@@ -1772,6 +1851,16 @@ impl Engine {
                     if schema.identifier_field_ids().any(|id| id == f.id) {
                         return Err(EngineError::unsupported(
                             "an identifier column cannot be dropped",
+                        ));
+                    }
+                    if metadata
+                        .default_sort_order()
+                        .fields
+                        .iter()
+                        .any(|sort| sort.source_id == f.id)
+                    {
+                        return Err(EngineError::unsupported(
+                            "a clustering key column cannot be dropped; drop the clustering key first",
                         ));
                     }
                     ids.push(f.id);
@@ -2968,6 +3057,77 @@ fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+const LOGICAL_TYPE_METADATA_KEY: &str = "shirokuma.logical_type";
+
+/// Logical output types inferred from the bound SELECT's AST. The engine delivers
+/// semi-structured columns as Arrow UTF-8, so callers need this type information
+/// to distinguish them from ordinary strings.
+fn infer_query_logical_types(
+    stmt: &DFStatement,
+    types: &crate::variant::TypeCatalog,
+) -> Result<Option<Vec<String>>> {
+    let DFStatement::Statement(s) = stmt else {
+        return Ok(None);
+    };
+    let Statement::Query(q) = s.as_ref() else {
+        return Ok(None);
+    };
+    let mut query = q.clone();
+    let columns = crate::variant::query_columns_for_ai(&mut query, types)?;
+    Ok(Some(
+        columns
+            .into_iter()
+            .map(|column| column.logical_type)
+            .collect(),
+    ))
+}
+
+fn annotate_logical_types(
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    logical_types: Option<&[String]>,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let Some(logical_types) = logical_types else {
+        return Ok((schema, batches));
+    };
+    if logical_types.len() != schema.fields().len() {
+        return Ok((schema, batches));
+    }
+    let mut changed = false;
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .zip(logical_types)
+        .map(|(field, logical_type)| {
+            let Some(kind) = crate::variant::variant_kind_of(logical_type) else {
+                return Arc::clone(field);
+            };
+            let mut metadata = field.metadata().clone();
+            if metadata
+                .get(LOGICAL_TYPE_METADATA_KEY)
+                .is_some_and(|value| value == kind)
+            {
+                return Arc::clone(field);
+            }
+            metadata.insert(LOGICAL_TYPE_METADATA_KEY.to_string(), kind.to_string());
+            changed = true;
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect();
+    if !changed {
+        return Ok((schema, batches));
+    }
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let batches = batches
+        .into_iter()
+        .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((schema, batches))
+}
+
 fn run_query(
     ctx: SessionContext,
     sql: String,
@@ -2992,6 +3152,7 @@ fn run_statement<'a>(
     target: Option<&'a WriteTarget>,
     versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
+    query_types: Option<Vec<String>>,
 ) -> BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let is_write = target_name.is_some();
@@ -3015,6 +3176,8 @@ fn run_statement<'a>(
                 Statement::Query(q) => {
                     let ctx = resolved.session().await?;
                     let (schema, batches) = run_query(ctx, q.to_string()).await?;
+                    let (schema, batches) =
+                        annotate_logical_types(schema, batches, query_types.as_deref())?;
                     Ok(Prepared::Done(StatementResult {
                         schema,
                         batches,
@@ -3209,6 +3372,410 @@ impl datafusion::sql::sqlparser::ast::VisitorMut for Requalify {
         }
         std::ops::ControlFlow::Continue(())
     }
+}
+
+/// 手動の表保守（2-09）の信頼された内部の要求。通常のSQLとしては受理しない。
+pub const MAINTAIN_PREFIX: &str = "SHIROKUMA_MAINTAIN ";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintainWire {
+    table: String,
+    action: String,
+    fields: Vec<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaintainAction {
+    Cluster,
+    Uncluster,
+    Compact,
+}
+
+impl MaintainAction {
+    fn marker(self) -> &'static str {
+        match self {
+            MaintainAction::Cluster => "cluster",
+            MaintainAction::Uncluster => "uncluster",
+            MaintainAction::Compact => "compact",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MaintainRequest {
+    table: String,
+    action: MaintainAction,
+    fields: Vec<i32>,
+}
+
+fn invalid_maintenance() -> EngineError {
+    EngineError::syntax("Invalid maintenance request.")
+}
+
+fn parse_maintain(sql: &str) -> Result<Option<MaintainRequest>> {
+    let Some(payload) = sql.strip_prefix(MAINTAIN_PREFIX) else {
+        return Ok(None);
+    };
+    let wire: MaintainWire = serde_json::from_str(payload).map_err(|_| invalid_maintenance())?;
+    let action = match wire.action.as_str() {
+        "cluster" => MaintainAction::Cluster,
+        "uncluster" => MaintainAction::Uncluster,
+        "compact" => MaintainAction::Compact,
+        _ => return Err(invalid_maintenance()),
+    };
+    if wire.table.is_empty() {
+        return Err(invalid_maintenance());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for &id in &wire.fields {
+        if id <= 0 || !seen.insert(id) {
+            return Err(invalid_maintenance());
+        }
+    }
+    match action {
+        MaintainAction::Cluster if wire.fields.is_empty() => {
+            return Err(invalid_maintenance());
+        }
+        MaintainAction::Uncluster | MaintainAction::Compact if !wire.fields.is_empty() => {
+            return Err(invalid_maintenance());
+        }
+        _ => {}
+    }
+    Ok(Some(MaintainRequest {
+        table: wire.table,
+        action,
+        fields: wire.fields,
+    }))
+}
+
+fn arrow_field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(dml::FIELD_ID_KEY)
+        .and_then(|v| v.parse::<i32>().ok())
+}
+
+fn validate_maintain_fields(
+    metadata: &TableMetadata,
+    variants: &[(String, String)],
+    request: &MaintainRequest,
+) -> Result<Vec<i32>> {
+    if request.action != MaintainAction::Cluster {
+        if !request.fields.is_empty() {
+            return Err(invalid_maintenance());
+        }
+        return Ok(Vec::new());
+    }
+    if request.fields.is_empty() {
+        return Err(invalid_maintenance());
+    }
+    let schema = metadata.current_schema();
+    let hidden = crate::row_identity::field_id(metadata)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(request.fields.len());
+    for &id in &request.fields {
+        if id <= 0 || !seen.insert(id) {
+            return Err(invalid_maintenance());
+        }
+        if Some(id) == hidden {
+            return Err(EngineError::unsupported(
+                "a hidden column cannot be a clustering key",
+            ));
+        }
+        let field = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or_else(invalid_maintenance)?;
+        if !matches!(field.field_type.as_ref(), Type::Primitive(_)) {
+            return Err(EngineError::unsupported(
+                "a clustering key column must be a primitive column",
+            ));
+        }
+        if variants
+            .iter()
+            .any(|(name, kind)| name == &field.name && crate::variant::is_variant_type(kind))
+        {
+            return Err(EngineError::unsupported(
+                "a semi-structured column cannot be a clustering key",
+            ));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn cluster_sort_order(
+    metadata: &TableMetadata,
+    fields: &[i32],
+) -> Result<(SortOrder, Vec<TableUpdate>)> {
+    let sort_fields: Vec<SortField> = fields
+        .iter()
+        .map(|&source_id| SortField {
+            source_id,
+            transform: Transform::Identity,
+            direction: SortDirection::Ascending,
+            null_order: NullOrder::First,
+        })
+        .collect();
+    let schema = metadata.current_schema();
+    if let Some(existing) = metadata
+        .sort_orders_iter()
+        .find(|order| order.fields == sort_fields)
+    {
+        let order = SortOrder::builder()
+            .with_order_id(existing.order_id)
+            .with_fields(sort_fields)
+            .build(schema)?;
+        let updates = vec![TableUpdate::SetDefaultSortOrder {
+            sort_order_id: existing.order_id,
+        }];
+        return Ok((order, updates));
+    }
+    let highest = metadata
+        .sort_orders_iter()
+        .map(|order| order.order_id)
+        .max()
+        .unwrap_or(0);
+    let order_id = highest
+        .checked_add(1)
+        .ok_or_else(|| EngineError::internal("sort order id overflow"))?;
+    let order = SortOrder::builder()
+        .with_order_id(order_id)
+        .with_fields(sort_fields)
+        .build(schema)?;
+    let updates = vec![
+        TableUpdate::AddSortOrder {
+            sort_order: order.clone(),
+        },
+        TableUpdate::SetDefaultSortOrder { sort_order_id: -1 },
+    ];
+    Ok((order, updates))
+}
+
+fn maintain_read_schema(metadata: &TableMetadata) -> Result<SchemaRef> {
+    let base = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
+    let Some(hidden) = crate::row_identity::field_id(metadata)? else {
+        return Ok(base);
+    };
+    let fields: Vec<Arc<Field>> = base
+        .fields()
+        .iter()
+        .map(|field| {
+            if arrow_field_id(field) == Some(hidden) {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    Ok(Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        base.metadata().clone(),
+    )))
+}
+
+fn maintain_write_batches(
+    metadata: &TableMetadata,
+    batches: Vec<RecordBatch>,
+) -> Result<(Option<Schema>, Vec<RecordBatch>)> {
+    let current = metadata.current_schema();
+    let current_arrow = Arc::new(schema_to_arrow_schema(current)?);
+    let hidden = crate::row_identity::field_id(metadata)?;
+    let needs_relax = hidden.is_some_and(|id| {
+        batches.iter().any(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .position(|field| arrow_field_id(field) == Some(id))
+                .is_some_and(|pos| batch.column(pos).null_count() > 0)
+        })
+    });
+    if needs_relax {
+        let id = hidden.ok_or_else(|| EngineError::internal("missing row identity field"))?;
+        let fields: Vec<Arc<NestedField>> = current
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.id == id {
+                    let mut relaxed = (**field).clone();
+                    relaxed.required = false;
+                    Arc::new(relaxed)
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        let relaxed = Schema::builder()
+            .with_schema_id(current.schema_id())
+            .with_fields(fields)
+            .with_identifier_field_ids(current.identifier_field_ids())
+            .build()?;
+        let arrow = Arc::new(schema_to_arrow_schema(&relaxed)?);
+        let batches = batches
+            .into_iter()
+            .map(|batch| {
+                if batch.schema() == arrow {
+                    Ok(batch)
+                } else {
+                    Ok(RecordBatch::try_new(
+                        Arc::clone(&arrow),
+                        batch.columns().to_vec(),
+                    )?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Some(relaxed), batches))
+    } else {
+        let batches = batches
+            .into_iter()
+            .map(|batch| {
+                if batch.schema() == current_arrow {
+                    Ok(batch)
+                } else {
+                    Ok(RecordBatch::try_new(
+                        Arc::clone(&current_arrow),
+                        batch.columns().to_vec(),
+                    )?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((None, batches))
+    }
+}
+
+async fn maintain_rewrite(
+    table: &Table,
+    evidence: &Evidence,
+    order_override: Option<&SortOrder>,
+) -> Result<Vec<iceberg::spec::DataFile>> {
+    maintain_rewrite_with_budget(
+        table,
+        evidence,
+        order_override,
+        dml::WRITE_GROUP_TARGET_BYTES,
+    )
+    .await
+}
+
+async fn flush_maintain_group(
+    table: &Table,
+    evidence: &Evidence,
+    order_override: Option<&SortOrder>,
+    group: &mut dml::BatchGroup,
+    files: &mut Vec<iceberg::spec::DataFile>,
+) -> Result<()> {
+    let batches = group.take();
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let (write_schema, batches) = maintain_write_batches(table.metadata(), batches)?;
+    files.extend(
+        dml::write_data_files_ordered(
+            table,
+            batches,
+            evidence,
+            order_override,
+            write_schema.as_ref(),
+        )
+        .await?,
+    );
+    Ok(())
+}
+
+async fn maintain_rewrite_with_budget(
+    table: &Table,
+    evidence: &Evidence,
+    order_override: Option<&SortOrder>,
+    budget: usize,
+) -> Result<Vec<iceberg::spec::DataFile>> {
+    let tasks = dml::file_tasks(table).await?;
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read_schema = maintain_read_schema(table.metadata())?;
+    let mut group = dml::BatchGroup::new();
+    let mut files = Vec::new();
+    for task in &tasks {
+        let mut stream = dml::read_task(task.clone(), table.file_io().clone())?;
+        while let Some(batch) = stream.next().await {
+            let batch = dml::align(&batch?, &read_schema)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if group.would_exceed(&batch, budget) {
+                flush_maintain_group(table, evidence, order_override, &mut group, &mut files)
+                    .await?;
+            }
+            group.push(batch);
+            if group.oversized_single(budget) {
+                flush_maintain_group(table, evidence, order_override, &mut group, &mut files)
+                    .await?;
+            }
+        }
+    }
+    if !group.is_empty() {
+        flush_maintain_group(table, evidence, order_override, &mut group, &mut files).await?;
+    }
+    Ok(files)
+}
+
+fn prepare_maintain<'a>(
+    target: &'a WriteTarget,
+    request: &'a MaintainRequest,
+    evidence: Evidence,
+    pinned: Vec<(String, PinnedVersion)>,
+) -> BoxFuture<'a, Result<PreparedWrite>> {
+    Box::pin(async move {
+        check_current(target)?;
+        crate::access::record_modified(&target.name, core::iter::empty::<String>());
+        let table = target.pinned.table();
+        let metadata = table.metadata();
+        let fields = validate_maintain_fields(metadata, &target.variants, request)?;
+        let (change, extras) = match request.action {
+            MaintainAction::Cluster => {
+                let (order, extras) = cluster_sort_order(metadata, &fields)?;
+                let files = maintain_rewrite(table, &evidence, Some(&order)).await?;
+                (
+                    SnapshotChange {
+                        remove_all: true,
+                        added_data: files,
+                        ..Default::default()
+                    },
+                    extras,
+                )
+            }
+            MaintainAction::Uncluster => (
+                SnapshotChange::default(),
+                vec![TableUpdate::SetDefaultSortOrder { sort_order_id: 0 }],
+            ),
+            MaintainAction::Compact => {
+                let files = maintain_rewrite(table, &evidence, None).await?;
+                (
+                    SnapshotChange {
+                        remove_all: true,
+                        added_data: files,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            }
+        };
+        let built =
+            build_replace_commit(table, change, &evidence, request.action.marker(), extras).await?;
+        Ok(write_result(
+            target,
+            evidence,
+            Some(built),
+            "status",
+            None,
+            pinned,
+        ))
+    })
 }
 
 /// `TRUNCATE`。行アクセスポリシーのある表では、見えない行まで消すので拒否する（仕様書 §8.4）。
@@ -3737,6 +4304,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn logical_type_metadata_tracks_inference_without_changing_passed_types() {
+        use datafusion::arrow::array::Array;
+
+        let binding = Binding {
+            column_types: vec![
+                ("PAYLOAD".into(), "VARIANT".into()),
+                ("OBJ".into(), "OBJECT".into()),
+                ("ARR".into(), "ARRAY".into()),
+                ("TEXT".into(), "VARCHAR".into()),
+                ("ID".into(), "BIGINT".into()),
+            ],
+            ..Binding::table("T", "DB", "S")
+        };
+        let types = crate::variant::TypeCatalog::from_scope(&[binding], &[]);
+        let mut stmt = parse_one(
+            "SELECT PAYLOAD AS P, PAYLOAD:user.name AS PATH, CAST(PAYLOAD AS VARCHAR) AS V, \
+             TO_JSON(OBJ) AS J, NULL AS N, ARR AS A, TEXT AS TXT, ID AS ID FROM T",
+        )
+        .unwrap();
+        crate::variant::rewrite_statement(&mut stmt, &types).unwrap();
+        let logical_types = infer_query_logical_types(&stmt, &types).unwrap().unwrap();
+        assert_eq!(
+            logical_types,
+            vec![
+                "VARIANT", "VARIANT", "VARCHAR", "VARCHAR", "NULL", "ARRAY", "VARCHAR", "BIGINT"
+            ]
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("P", DataType::Utf8, true).with_metadata(std::collections::HashMap::from([
+                ("PARQUET:field_id".to_string(), "1".to_string()),
+            ])),
+            Field::new("PATH", DataType::Utf8, true),
+            Field::new("V", DataType::Utf8, true),
+            Field::new("J", DataType::Utf8, true),
+            Field::new("N", DataType::Null, true),
+            Field::new("A", DataType::Utf8, true),
+            Field::new("TXT", DataType::Utf8, true),
+            Field::new("ID", DataType::Int64, true),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["{\"a\":1}"])),
+            Arc::new(StringArray::from(vec!["Ada"])),
+            Arc::new(StringArray::from(vec!["{\"a\":1}"])),
+            Arc::new(StringArray::from(vec!["{\"a\":1}"])),
+            new_null_array(&DataType::Null, 1),
+            Arc::new(StringArray::from(vec!["[1,2]"])),
+            Arc::new(StringArray::from(vec!["text"])),
+            Arc::new(Int64Array::from(vec![7])),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let (annotated, batches) =
+            annotate_logical_types(Arc::clone(&schema), vec![batch], Some(&logical_types)).unwrap();
+        let fields = annotated.fields();
+        assert_eq!(
+            fields[0]
+                .metadata()
+                .get(LOGICAL_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("VARIANT")
+        );
+        assert_eq!(
+            fields[0]
+                .metadata()
+                .get("PARQUET:field_id")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            fields[1]
+                .metadata()
+                .get(LOGICAL_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("VARIANT")
+        );
+        assert_eq!(fields[2].metadata().get(LOGICAL_TYPE_METADATA_KEY), None);
+        assert_eq!(fields[3].metadata().get(LOGICAL_TYPE_METADATA_KEY), None);
+        assert_eq!(fields[4].metadata().get(LOGICAL_TYPE_METADATA_KEY), None);
+        assert_eq!(
+            fields[5]
+                .metadata()
+                .get(LOGICAL_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("ARRAY")
+        );
+        assert_eq!(fields[6].metadata().get(LOGICAL_TYPE_METADATA_KEY), None);
+        assert_eq!(fields[7].metadata().get(LOGICAL_TYPE_METADATA_KEY), None);
+        assert_eq!(fields[0].data_type(), &DataType::Utf8);
+        assert_eq!(fields[4].data_type(), &DataType::Null);
+        assert_eq!(fields[7].data_type(), &DataType::Int64);
+        assert_eq!(batches[0].schema(), annotated);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "{\"a\":1}"
+        );
+        assert_eq!(batches[0].column(4).data_type(), &DataType::Null);
+        assert_eq!(
+            batches[0]
+                .column(7)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            7
+        );
+
+        let mut plain = parse_one("SELECT TEXT AS ALIAS FROM T").unwrap();
+        crate::variant::rewrite_statement(&mut plain, &types).unwrap();
+        let plain_types = infer_query_logical_types(&plain, &types).unwrap().unwrap();
+        assert_eq!(plain_types, vec!["VARCHAR"]);
+        let plain_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "ALIAS",
+            DataType::Utf8,
+            true,
+        )]));
+        let plain_batch = RecordBatch::try_new(
+            Arc::clone(&plain_schema),
+            vec![Arc::new(StringArray::from(vec!["text"]))],
+        )
+        .unwrap();
+        let (plain_annotated, plain_batches) = annotate_logical_types(
+            Arc::clone(&plain_schema),
+            vec![plain_batch],
+            Some(&plain_types),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&plain_schema, &plain_annotated));
+        assert_eq!(plain_batches[0].schema(), plain_annotated);
+        assert!(
+            plain_annotated
+                .fields()
+                .iter()
+                .all(|field| field.metadata().is_empty())
+        );
+    }
+
     #[tokio::test]
     async fn stage_query_rejects_unsupported_options_before_reads() {
         let unsupported = [
@@ -3854,5 +4562,741 @@ mod tests {
             panic!("unsupported options must be rejected first");
         };
         assert_eq!(error.code, ErrorCode::FeatureNotSupported);
+    }
+
+    fn maintenance_test_metadata(
+        location: &str,
+        sort_fields: &[i32],
+        hidden: bool,
+        nested: bool,
+    ) -> TableMetadata {
+        use iceberg::spec::{
+            FormatVersion, PrimitiveType, StructType, TableMetadataBuilder, UnboundPartitionSpec,
+        };
+        let mut fields: Vec<Arc<NestedField>> = vec![
+            Arc::new(NestedField::optional(
+                1,
+                "K",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "S",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "V",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+        ];
+        if hidden {
+            fields.push(Arc::new(NestedField::required(
+                4,
+                "HIDDEN",
+                Type::Primitive(PrimitiveType::String),
+            )));
+        }
+        if nested {
+            fields.push(Arc::new(NestedField::optional(
+                5,
+                "NEST",
+                Type::Struct(StructType::new(vec![])),
+            )));
+        }
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let sort_order = if sort_fields.is_empty() {
+            SortOrder::unsorted_order()
+        } else {
+            SortOrder::builder()
+                .with_fields(
+                    sort_fields
+                        .iter()
+                        .map(|&source_id| SortField {
+                            source_id,
+                            transform: Transform::Identity,
+                            direction: SortDirection::Ascending,
+                            null_order: NullOrder::First,
+                        })
+                        .collect(),
+                )
+                .build(&schema)
+                .unwrap()
+        };
+        let mut props = HashMap::new();
+        if hidden {
+            props.insert(
+                crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
+                "4".to_owned(),
+            );
+        }
+        TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::builder().build(),
+            sort_order,
+            location.to_owned(),
+            FormatVersion::V2,
+            props,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata
+    }
+
+    fn maintenance_test_table_on(metadata: TableMetadata, file_io: iceberg::io::FileIO) -> Table {
+        Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::new(
+                NamespaceIdent::new("ns".to_owned()),
+                "t".to_owned(),
+            ))
+            .file_io(file_io)
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .unwrap()
+    }
+
+    fn maintenance_test_table(metadata: TableMetadata) -> Table {
+        maintenance_test_table_on(metadata, iceberg::io::FileIO::new_with_memory())
+    }
+
+    type MaintenanceRow<'a> = (Option<i64>, Option<&'a str>, Option<i64>, Option<&'a str>);
+
+    fn maintenance_test_batch(schema: &SchemaRef, rows: &[MaintenanceRow<'_>]) -> RecordBatch {
+        let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+        for field in &fields {
+            columns.push(match field.name().as_str() {
+                "K" => Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )),
+                "S" => Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )),
+                "V" => Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                )),
+                "HIDDEN" => Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+                )),
+                other => panic!("unexpected test column {other}"),
+            });
+        }
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn maintenance_wire_and_key_validation_is_strict() {
+        let valid = parse_maintain(
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[1,3]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(valid.table, "DB.S.T");
+        assert_eq!(valid.action, MaintainAction::Cluster);
+        assert_eq!(valid.fields, vec![1, 3]);
+        for action in ["uncluster", "compact"] {
+            let wire = format!(
+                r#"SHIROKUMA_MAINTAIN {{"table":"DB.S.T","action":"{action}","fields":[]}}"#
+            );
+            let request = parse_maintain(&wire).unwrap().unwrap();
+            assert_eq!(request.action.marker(), action);
+            assert!(request.fields.is_empty());
+        }
+        assert!(parse_maintain("SELECT 1").unwrap().is_none());
+        let prefix = r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact","fields":[]}"#;
+        assert!(
+            parse_one(prefix).is_err(),
+            "public SQL parser must reject the wire"
+        );
+        let invalid_wires = [
+            r#"SHIROKUMA_MAINTAIN {"table":"","action":"compact","fields":[]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"uncluster","fields":[1]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact","fields":[1]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[1,1]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[0]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[-1]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":[1.0]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"cluster","fields":["1"]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"unknown","fields":[]}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact","fields":[],"extra":1}"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact"}"#,
+            r#"SHIROKUMA_MAINTAIN not-json"#,
+            r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact","fields":[]} trailing"#,
+        ];
+        for wire in invalid_wires {
+            assert!(parse_maintain(wire).is_err(), "{wire}");
+        }
+
+        let metadata = maintenance_test_metadata("/tmp/test-table", &[], true, true);
+        let variants = vec![("S".to_owned(), "VARIANT".to_owned())];
+        let cluster = |fields: Vec<i32>| MaintainRequest {
+            table: "DB.S.T".into(),
+            action: MaintainAction::Cluster,
+            fields,
+        };
+        assert_eq!(
+            validate_maintain_fields(&metadata, &variants, &cluster(vec![1, 3])).unwrap(),
+            vec![1, 3]
+        );
+        for fields in [
+            vec![],
+            vec![2],
+            vec![4],
+            vec![5],
+            vec![99],
+            vec![1, 1],
+            vec![0],
+        ] {
+            assert!(
+                validate_maintain_fields(&metadata, &variants, &cluster(fields.clone())).is_err(),
+                "{fields:?}"
+            );
+        }
+        let compact = MaintainRequest {
+            table: "DB.S.T".into(),
+            action: MaintainAction::Compact,
+            fields: vec![1],
+        };
+        assert!(validate_maintain_fields(&metadata, &variants, &compact).is_err());
+        let uncluster = MaintainRequest {
+            table: "DB.S.T".into(),
+            action: MaintainAction::Uncluster,
+            fields: vec![],
+        };
+        assert!(
+            validate_maintain_fields(&metadata, &variants, &uncluster)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cluster_sort_order_reuses_identical_orders_and_allocates_new_ids() {
+        let metadata = maintenance_test_metadata("/tmp/test-table", &[1], false, false);
+        let (order, updates) = cluster_sort_order(&metadata, &[1]).unwrap();
+        assert_eq!(order.order_id, 1);
+        assert_eq!(order.fields.len(), 1);
+        let updates = serde_json::to_value(updates).unwrap();
+        assert_eq!(updates.as_array().unwrap().len(), 1);
+        assert_eq!(updates[0]["action"], "set-default-sort-order");
+        assert_eq!(updates[0]["sort-order-id"], 1);
+
+        let (order, updates) = cluster_sort_order(&metadata, &[3, 1]).unwrap();
+        assert_eq!(order.order_id, 2);
+        assert_eq!(order.fields[0].source_id, 3);
+        assert_eq!(order.fields[1].source_id, 1);
+        assert!(order.fields.iter().all(|field| {
+            field.transform == Transform::Identity
+                && field.direction == SortDirection::Ascending
+                && field.null_order == NullOrder::First
+        }));
+        let updates = serde_json::to_value(updates).unwrap();
+        assert_eq!(updates.as_array().unwrap().len(), 2);
+        assert_eq!(updates[0]["action"], "add-sort-order");
+        assert_eq!(updates[0]["sort-order"]["order-id"], 2);
+        assert_eq!(updates[1]["action"], "set-default-sort-order");
+        assert_eq!(updates[1]["sort-order-id"], -1);
+    }
+
+    #[tokio::test]
+    async fn replace_commit_has_expected_requirements_updates_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("{}/table", dir.path().display());
+        let metadata = maintenance_test_metadata(&location, &[], true, false);
+        let table = maintenance_test_table(metadata);
+        let evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(7),
+            child: 0,
+        };
+        let (_, extras) = cluster_sort_order(table.metadata(), &[1]).unwrap();
+        let built = build_replace_commit(
+            &table,
+            SnapshotChange::default(),
+            &evidence,
+            "cluster",
+            extras,
+        )
+        .await
+        .unwrap();
+        let requirements = built.body.requirements.as_array().unwrap();
+        assert_eq!(requirements.len(), 3);
+        assert!(requirements.iter().any(|r| {
+            r["type"] == "assert-table-uuid" && r["uuid"] == table.metadata().uuid().to_string()
+        }));
+        assert!(requirements.iter().any(|r| {
+            r["type"] == "assert-ref-snapshot-id"
+                && r["ref"] == "main"
+                && r["snapshot-id"].is_null()
+        }));
+        assert!(requirements.iter().any(|r| {
+            r["type"] == "assert-current-schema-id"
+                && r["current-schema-id"] == table.metadata().current_schema_id()
+        }));
+        let updates = built.body.updates.as_array().unwrap();
+        let actions: Vec<_> = updates
+            .iter()
+            .map(|u| u["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                "add-snapshot",
+                "set-snapshot-ref",
+                "add-sort-order",
+                "set-default-sort-order"
+            ]
+        );
+        assert_eq!(updates[1]["ref-name"], "main");
+        assert_eq!(updates[2]["sort-order"]["fields"][0]["source-id"], 1);
+        assert_eq!(updates[3]["sort-order-id"], -1);
+        let snapshot = &updates[0]["snapshot"];
+        assert_eq!(snapshot["summary"]["operation"], "replace");
+        assert_eq!(snapshot["summary"][evidence.key()], "cluster");
+
+        let built = build_replace_commit(
+            &table,
+            SnapshotChange::default(),
+            &evidence,
+            "uncluster",
+            vec![TableUpdate::SetDefaultSortOrder { sort_order_id: 0 }],
+        )
+        .await
+        .unwrap();
+        let updates = built.body.updates.as_array().unwrap();
+        let actions: Vec<_> = updates
+            .iter()
+            .map(|u| u["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            vec!["add-snapshot", "set-snapshot-ref", "set-default-sort-order"]
+        );
+        assert_eq!(updates[2]["sort-order-id"], 0);
+        assert_eq!(updates[0]["snapshot"]["summary"]["operation"], "replace");
+        assert_eq!(
+            updates[0]["snapshot"]["summary"][evidence.key()],
+            "uncluster"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_data_files_sorts_physically_and_records_sort_order_metadata() {
+        use datafusion::arrow::array::Array;
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("{}/table", dir.path().display());
+        let metadata = maintenance_test_metadata(&location, &[1], true, false);
+        let table = maintenance_test_table(metadata);
+        let schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+        let first = maintenance_test_batch(
+            &schema,
+            &[
+                (Some(5), Some("e"), Some(50), Some("id-5")),
+                (None, Some("n"), Some(0), Some("id-null")),
+            ],
+        );
+        let second = maintenance_test_batch(
+            &schema,
+            &[
+                (Some(2), Some("b"), Some(20), Some("id-2")),
+                (Some(1), Some("a"), Some(10), Some("id-1")),
+            ],
+        );
+        let evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(11),
+            child: 0,
+        };
+        let files = dml::write_data_files(&table, vec![first.clone(), second.clone()], &evidence)
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].sort_order_id(), Some(1));
+        assert_eq!(files[0].record_count(), 4);
+        let bytes = table
+            .file_io()
+            .new_input(files[0].file_path())
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut keys = Vec::new();
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let key = batch
+                .column_by_name("K")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let hidden = batch
+                .column_by_name("HIDDEN")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                keys.push((!key.is_null(i)).then(|| key.value(i)));
+                ids.push(hidden.value(i).to_string());
+            }
+        }
+        assert_eq!(keys, vec![None, Some(1), Some(2), Some(5)]);
+        assert_eq!(
+            ids,
+            vec![
+                "id-null".to_string(),
+                "id-1".to_string(),
+                "id-2".to_string(),
+                "id-5".to_string()
+            ]
+        );
+
+        let override_order = SortOrder::builder()
+            .with_order_id(7)
+            .with_fields(vec![SortField {
+                source_id: 3,
+                transform: Transform::Identity,
+                direction: SortDirection::Ascending,
+                null_order: NullOrder::First,
+            }])
+            .build(table.metadata().current_schema())
+            .unwrap();
+        let evidence2 = Evidence {
+            operation: shirokuma_core::id::OperationId(12),
+            child: 0,
+        };
+        let files = dml::write_data_files_ordered(
+            &table,
+            vec![first.clone(), second.clone()],
+            &evidence2,
+            Some(&override_order),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(files[0].sort_order_id(), Some(7));
+        let bytes = table
+            .file_io()
+            .new_input(files[0].file_path())
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let value = batch
+                .column_by_name("V")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                if !value.is_null(i) {
+                    values.push(value.value(i));
+                }
+            }
+        }
+        assert_eq!(values, vec![0, 10, 20, 50]);
+
+        let unsorted_metadata = maintenance_test_metadata(&location, &[], false, false);
+        let unsorted_table = maintenance_test_table(unsorted_metadata);
+        let unsorted_schema =
+            Arc::new(schema_to_arrow_schema(unsorted_table.metadata().current_schema()).unwrap());
+        let batch =
+            maintenance_test_batch(&unsorted_schema, &[(Some(2), Some("b"), Some(20), None)]);
+        let files = dml::write_data_files(&unsorted_table, vec![batch], &evidence)
+            .await
+            .unwrap();
+        assert_eq!(files[0].sort_order_id(), None);
+    }
+
+    async fn maintenance_file_rows(
+        table: &Table,
+        file: &iceberg::spec::DataFile,
+    ) -> Vec<(Option<i64>, String)> {
+        use datafusion::arrow::array::Array;
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let bytes = table
+            .file_io()
+            .new_input(file.file_path())
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let key = batch
+                .column_by_name("K")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let hidden = batch
+                .column_by_name("HIDDEN")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                let key = (!key.is_null(i)).then(|| key.value(i));
+                rows.push((key, hidden.value(i).to_string()));
+            }
+        }
+        rows
+    }
+
+    fn assert_sorted_keys(rows: &[(Option<i64>, String)]) {
+        for pair in rows.windows(2) {
+            let ordered = match (pair[0].0, pair[1].0) {
+                (None, _) | (Some(_), Some(_)) => true,
+                (Some(_), None) => false,
+            };
+            if let (Some(left), Some(right)) = (pair[0].0, pair[1].0) {
+                assert!(left <= right, "keys out of order: {left} > {right}");
+            } else {
+                assert!(ordered, "NULL keys must sort first");
+            }
+        }
+    }
+
+    async fn all_ids(table: &Table, files: &[iceberg::spec::DataFile]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for file in files {
+            ids.extend(
+                maintenance_file_rows(table, file)
+                    .await
+                    .into_iter()
+                    .map(|(_, id)| id),
+            );
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn maintenance_forced_small_budget_flushes_sorted_groups_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("{}/table", dir.path().display());
+        let metadata = maintenance_test_metadata(&location, &[1], true, false);
+        let file_io = iceberg::io::FileIO::new_with_memory();
+        let table = maintenance_test_table_on(metadata, file_io.clone());
+        let schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+        let batches = vec![
+            maintenance_test_batch(
+                &schema,
+                &[
+                    (Some(5), Some("e"), Some(50), Some("id-5")),
+                    (Some(1), Some("a"), Some(10), Some("id-1")),
+                ],
+            ),
+            maintenance_test_batch(
+                &schema,
+                &[
+                    (Some(4), Some("d"), Some(40), Some("id-4")),
+                    (Some(2), Some("b"), Some(20), Some("id-2")),
+                ],
+            ),
+            maintenance_test_batch(
+                &schema,
+                &[
+                    (None, Some("n"), Some(0), Some("id-null")),
+                    (Some(3), Some("c"), Some(30), Some("id-3")),
+                ],
+            ),
+        ];
+        let source_ids: std::collections::BTreeSet<String> =
+            ["id-5", "id-1", "id-4", "id-2", "id-null", "id-3"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+
+        // Sorted DML grouping: forced budget=1 flushes every batch into a separate
+        // ordered output writer.
+        let dml_evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(21),
+            child: 0,
+        };
+        let dml_files = dml::write_data_files_ordered_with_budget(
+            &table,
+            batches.clone(),
+            &dml_evidence,
+            None,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(
+            dml_files.len() >= 2,
+            "small budget must create multiple files"
+        );
+        for file in &dml_files {
+            assert_eq!(file.sort_order_id(), Some(1));
+            let rows = maintenance_file_rows(&table, file).await;
+            assert_sorted_keys(&rows);
+        }
+        let dml_ids: std::collections::BTreeSet<String> =
+            all_ids(&table, &dml_files).await.into_iter().collect();
+        assert_eq!(dml_ids.len(), 6);
+        assert_eq!(dml_ids, source_ids);
+
+        // Publish three unsorted source files, then stream-rewrite with a forced
+        // small maintenance budget so each stream batch is flushed as its own group.
+        let mut source_files = Vec::new();
+        let source_evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(22),
+            child: 0,
+        };
+        let unsorted = SortOrder::unsorted_order();
+        for batch in batches {
+            source_files.extend(
+                dml::write_data_files_ordered(
+                    &table,
+                    vec![batch],
+                    &source_evidence,
+                    Some(&unsorted),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(source_files.len(), 3);
+        let commit = build_commit(
+            &table,
+            SnapshotChange {
+                added_data: source_files,
+                ..Default::default()
+            },
+            &source_evidence,
+            "insert",
+        )
+        .await
+        .unwrap();
+        let updates: Vec<TableUpdate> = serde_json::from_value(commit.body.updates).unwrap();
+        let mut builder =
+            iceberg::spec::TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None);
+        for update in updates {
+            builder = update.apply(builder).unwrap();
+        }
+        let published = maintenance_test_table_on(builder.build().unwrap().metadata, file_io);
+
+        let rewrite_evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(23),
+            child: 0,
+        };
+        let rewritten = maintain_rewrite_with_budget(&published, &rewrite_evidence, None, 1)
+            .await
+            .unwrap();
+        assert!(
+            rewritten.len() >= 2,
+            "small budget must flush multiple maintenance groups"
+        );
+        let paths: std::collections::BTreeSet<_> = rewritten
+            .iter()
+            .map(|file| file.file_path().to_string())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            rewritten.len(),
+            "output file names must be unique"
+        );
+        for file in &rewritten {
+            assert_eq!(file.sort_order_id(), Some(1));
+            let rows = maintenance_file_rows(&published, file).await;
+            assert_sorted_keys(&rows);
+        }
+        let rewritten_ids = all_ids(&published, &rewritten).await;
+        assert_eq!(rewritten_ids.len(), 6);
+        let unique: std::collections::BTreeSet<String> = rewritten_ids.into_iter().collect();
+        assert_eq!(unique.len(), 6, "rows must not be duplicated across groups");
+        assert_eq!(unique, source_ids);
+    }
+
+    #[tokio::test]
+    async fn maintenance_rewrite_preserves_legacy_null_row_ids() {
+        use datafusion::arrow::array::Array;
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("{}/table", dir.path().display());
+        let metadata = maintenance_test_metadata(&location, &[1], true, false);
+        let table = maintenance_test_table(metadata);
+        let read_schema = maintain_read_schema(table.metadata()).unwrap();
+        assert!(read_schema.field_with_name("HIDDEN").unwrap().is_nullable());
+        let batch = maintenance_test_batch(
+            &read_schema,
+            &[
+                (Some(2), Some("b"), Some(20), Some("id-2")),
+                (Some(1), Some("a"), Some(10), None),
+            ],
+        );
+        let (write_schema, batches) =
+            maintain_write_batches(table.metadata(), vec![batch]).unwrap();
+        let write_schema = write_schema.expect("nullable row identity needs a relaxed file schema");
+        let hidden = write_schema
+            .as_struct()
+            .fields()
+            .iter()
+            .find(|field| field.name == "HIDDEN")
+            .unwrap();
+        assert!(!hidden.required);
+        assert_eq!(
+            write_schema.schema_id(),
+            table.metadata().current_schema_id()
+        );
+        let evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(13),
+            child: 0,
+        };
+        let files =
+            dml::write_data_files_ordered(&table, batches, &evidence, None, Some(&write_schema))
+                .await
+                .unwrap();
+        assert_eq!(files[0].sort_order_id(), Some(1));
+        let bytes = table
+            .file_io()
+            .new_input(files[0].file_path())
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let reader =
+            datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                bytes,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let hidden = batch
+                .column_by_name("HIDDEN")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                ids.push((!hidden.is_null(i)).then(|| hidden.value(i).to_string()));
+            }
+        }
+        assert_eq!(ids, vec![None, Some("id-2".to_string())]);
     }
 }

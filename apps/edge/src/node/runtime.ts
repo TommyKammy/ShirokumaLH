@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
+import type { AiEnvSettings } from "../ai/governance";
 import type { BoundQuery, InsertExecution, Limits, QueryResult } from "../core/types";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
@@ -27,6 +28,7 @@ import { CoreFailure, CoreWasm, edgeError } from "../core/wasm";
 import { cloneProcess } from "./clone";
 import { cloneHttp } from "../account/clone";
 import { engineFailure, HttpEngine } from "../engine/http";
+import { aiSourceProof } from "../ai/source-proof";
 import { AuditStore } from "../account/audit-store";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
 import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
@@ -72,6 +74,8 @@ export interface NodeEdgeConfig {
   limits?: Limits;
   /** 開発用の Task の1分（ミリ秒）。 */
   taskMinuteMs?: number;
+  /** AI の配備設定（初回利用時に読む）。省略時は process.env の AI_* を読む。 */
+  aiEnv?: () => AiEnvSettings;
   gate?: Partial<GateOptions>;
   /** 待機プールの間隔（テスト用）。 */
   pool?: Partial<PoolOptions>;
@@ -214,6 +218,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           arrow: Buffer.from(bytes).toString("base64"),
           ...(r.profile ? { profile: r.profile } : {}),
           authorization: r.request.result_authorization ? JSON.stringify(r.request.result_authorization) : null,
+          aiProof: aiSourceProof(r.request),
+          mappingPins: res.headers.get("x-shirokuma-internal-mapping-pins"),
         };
       },
     },
@@ -225,6 +231,34 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...(config.stage && {stage: config.stage}),
       ...(config.limits === undefined ? {} : { limits: config.limits }),
       ...(config.taskMinuteMs === undefined ? {} : { taskMinuteMs: config.taskMinuteMs }),
+      ai: {
+        env:
+          config.aiEnv ??
+          (() => ({
+            AI_ROUTE_JSON: process.env.AI_ROUTE_JSON,
+            AI_DEFAULT_MODELS_JSON: process.env.AI_DEFAULT_MODELS_JSON,
+            AI_API_TOKEN: process.env.AI_API_TOKEN,
+            AI_DAILY_BUDGET_MICROS: process.env.AI_DAILY_BUDGET_MICROS,
+          })),
+        storage: {
+          sql: (sql, ...args) => accountDb.prepare(sql).all(...args) as Record<string, unknown>[],
+          transaction: <T>(work: () => T): T => {
+            accountDb.exec("BEGIN IMMEDIATE");
+            try {
+              const result = work();
+              accountDb.exec("COMMIT");
+              return result;
+            } catch (error) {
+              try {
+                accountDb.exec("ROLLBACK");
+              } catch {
+                // 元の失敗を返す。
+              }
+              throw error;
+            }
+          },
+        },
+      },
     },
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, reason) => gate(warehouse).abortAll(undefined, reason) },
@@ -361,7 +395,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     upload: (s, request) => capture(() => account.upload(s, request)),
-    execute: (s, q, allowed, op, actor, queryId, version) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version)),
+    execute: (s, q, allowed, op, actor, queryId, version, caller) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version, caller)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),

@@ -62,6 +62,30 @@ impl Analysis {
         )
     }
 
+    pub fn is_maintenance(&self) -> bool {
+        self.maintenance_statement().is_some()
+    }
+
+    /// The internal action name and snapshot summary marker for manual table maintenance.
+    pub fn maintenance_action(&self) -> Option<&'static str> {
+        match &self.statement {
+            Statement::Command(Command::ClusterBy { .. }) => Some("cluster"),
+            Statement::Command(Command::DropClusteringKey { .. }) => Some("uncluster"),
+            Statement::Command(Command::Compact { .. }) => Some("compact"),
+            _ => None,
+        }
+    }
+
+    /// The operation ledger statement label for manual table maintenance.
+    pub fn maintenance_statement(&self) -> Option<&'static str> {
+        match &self.statement {
+            Statement::Command(Command::ClusterBy { .. }) => Some("CLUSTER BY"),
+            Statement::Command(Command::DropClusteringKey { .. }) => Some("DROP CLUSTERING KEY"),
+            Statement::Command(Command::Compact { .. }) => Some("COMPACT"),
+            _ => None,
+        }
+    }
+
     /// Single-target UPDATE eligible for the operation-ID route.
     pub fn is_simple_update(&self) -> bool {
         use sqlparser::ast::{AssignmentTarget, Statement as Ast, TableFactor};
@@ -142,6 +166,12 @@ pub fn parse_ddl_version(sql: &str, ddl_v2: bool) -> Result<Analysis> {
     let first = tokens
         .first()
         .ok_or_else(|| Error::new(ErrorCode::SyntaxError, "empty statement"))?;
+    if first.is_word("SHIROKUMA_MAINTAIN") {
+        return Err(Error::new(
+            ErrorCode::SyntaxError,
+            "syntax error at position 1: expected statement",
+        ));
+    }
     if let Kind::Word(w) = &first.kind
         && ADMIN_KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k))
     {
@@ -171,9 +201,14 @@ pub fn parse_ddl_version(sql: &str, ddl_v2: bool) -> Result<Analysis> {
     };
     let stmt = query::parse_statement(sql)?;
     check_supported(&stmt)?;
+    let route = if classify::is_ai_usage_history(sql) {
+        Route::Control
+    } else {
+        Route::Warehouse
+    };
     Ok(Analysis {
         statement: Statement::Query(Box::new(stmt)),
-        route: Route::Warehouse,
+        route,
     })
 }
 

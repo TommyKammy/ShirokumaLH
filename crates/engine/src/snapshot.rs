@@ -128,7 +128,7 @@ pub async fn build_commit(
     evidence: &Evidence,
     statement: &str,
 ) -> Result<BuiltCommit> {
-    build_commit_inner(table, change, evidence, statement, None).await
+    build_commit_inner(table, change, evidence, statement, None, None, Vec::new()).await
 }
 
 /// WAP の監査用ブランチへスナップショットを積む。main は更新しない。
@@ -142,7 +142,37 @@ pub async fn build_branch_commit(
     if branch.is_empty() || branch == "main" {
         return Err(EngineError::internal("Invalid WAP branch name"));
     }
-    build_commit_inner(table, change, evidence, statement, Some(branch)).await
+    build_commit_inner(
+        table,
+        change,
+        evidence,
+        statement,
+        Some(branch),
+        None,
+        Vec::new(),
+    )
+    .await
+}
+
+/// 保守（CLUSTER BY / DROP CLUSTERING KEY / COMPACT）の `replace` スナップショットを組み立てる。
+/// 要件は通常の書き込みと同じ3つで、追加のソート順の更新をスナップショットの更新の後ろに置く。
+pub(crate) async fn build_replace_commit(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+    extra_updates: Vec<TableUpdate>,
+) -> Result<BuiltCommit> {
+    build_commit_inner(
+        table,
+        change,
+        evidence,
+        statement,
+        None,
+        Some(Operation::Replace),
+        extra_updates,
+    )
+    .await
 }
 
 async fn build_commit_inner(
@@ -151,6 +181,8 @@ async fn build_commit_inner(
     evidence: &Evidence,
     statement: &str,
     branch: Option<&str>,
+    operation_override: Option<Operation>,
+    extra_updates: Vec<TableUpdate>,
 ) -> Result<BuiltCommit> {
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V2 {
@@ -278,16 +310,19 @@ async fn build_commit_inner(
     list_writer.add_manifests(manifests.into_iter())?;
     list_writer.close().await?;
 
-    let operation = if change.added_data.is_empty() && change.added_deletes.is_empty() {
-        if deleted_files == 0 && removed_deletes == 0 {
-            Operation::Append
-        } else {
-            Operation::Delete
+    let operation = match operation_override {
+        Some(operation) => operation,
+        None if change.added_data.is_empty() && change.added_deletes.is_empty() => {
+            if deleted_files == 0 && removed_deletes == 0 {
+                Operation::Append
+            } else {
+                Operation::Delete
+            }
         }
-    } else if deleted_files == 0 && change.added_deletes.is_empty() && !change.remove_all {
-        Operation::Append
-    } else {
-        Operation::Overwrite
+        None if deleted_files == 0 && change.added_deletes.is_empty() && !change.remove_all => {
+            Operation::Append
+        }
+        None => Operation::Overwrite,
     };
     let mut props = HashMap::from([
         (evidence.key(), statement.to_string()),
@@ -358,7 +393,12 @@ async fn build_commit_inner(
             current_schema_id: schema.schema_id(),
         },
     ];
-    let updates = if let Some(branch) = branch {
+    let mut updates = if let Some(branch) = branch {
+        if !extra_updates.is_empty() {
+            return Err(EngineError::internal(
+                "WAP branch commits cannot carry table maintenance updates",
+            ));
+        }
         requirements.push(TableRequirement::RefSnapshotIdMatch {
             r#ref: branch.to_string(),
             snapshot_id: None,
@@ -385,6 +425,7 @@ async fn build_commit_inner(
             },
         ]
     };
+    updates.extend(extra_updates);
     Ok(BuiltCommit {
         body: CommitBody {
             requirements: serde_json::to_value(requirements)?,

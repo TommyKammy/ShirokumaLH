@@ -49,6 +49,11 @@ pub enum ErrorCode {
     // 計画1A-03で加えたもの
     ResourceLimitExceeded,
     InternalError,
+    // 計画2-20で加えたもの（AI・ML・ベクトル）
+    AiUnavailable,
+    AiDataScopeViolation,
+    AiResponseInvalid,
+    VectorDimensionMismatch,
 }
 
 impl ErrorCode {
@@ -90,6 +95,10 @@ impl ErrorCode {
         ErrorCode::AuthorizationUnavailable,
         ErrorCode::ResourceLimitExceeded,
         ErrorCode::InternalError,
+        ErrorCode::AiUnavailable,
+        ErrorCode::AiDataScopeViolation,
+        ErrorCode::AiResponseInvalid,
+        ErrorCode::VectorDimensionMismatch,
     ];
 
     /// 応答の `code` に入れる名前。
@@ -131,6 +140,10 @@ impl ErrorCode {
             ErrorCode::AuthorizationUnavailable => "AUTHORIZATION_UNAVAILABLE",
             ErrorCode::ResourceLimitExceeded => "RESOURCE_LIMIT_EXCEEDED",
             ErrorCode::InternalError => "INTERNAL_ERROR",
+            ErrorCode::AiUnavailable => "AI_UNAVAILABLE",
+            ErrorCode::AiDataScopeViolation => "AI_DATA_SCOPE_VIOLATION",
+            ErrorCode::AiResponseInvalid => "AI_RESPONSE_INVALID",
+            ErrorCode::VectorDimensionMismatch => "VECTOR_DIMENSION_MISMATCH",
         }
     }
 
@@ -169,6 +182,10 @@ impl ErrorCode {
             // 資源の不足（費用の上限。仕様書 §6.4）
             ErrorCode::ResourceLimitExceeded => "53000",
             ErrorCode::InternalError => "XX000",
+            ErrorCode::AiUnavailable => "08006",
+            ErrorCode::AiDataScopeViolation => "42501",
+            ErrorCode::AiResponseInvalid => "22000",
+            ErrorCode::VectorDimensionMismatch => "22023",
         }
     }
 

@@ -48,6 +48,12 @@ pub fn parse_command(sql: &str) -> Result<Command> {
 
 pub(crate) fn parse_command_version(sql: &str, ddl_v2: bool) -> Result<Command> {
     let tokens = tokenize(sql)?;
+    if tokens
+        .first()
+        .is_some_and(|t| t.is_word("SHIROKUMA_MAINTAIN"))
+    {
+        return Err(syntax("syntax error at position 1: expected statement"));
+    }
     let mut p = Parser {
         sql,
         tokens,
@@ -545,6 +551,17 @@ impl<'a> Parser<'a> {
                 "Materialized views are not supported.",
             ));
         }
+        if self.peek_words(&["AI", "MODEL"]) {
+            self.pos += 2;
+            if or_replace {
+                return Err(syntax("OR REPLACE is not supported for CREATE AI MODEL"));
+            }
+            return self.create_ai_model();
+        }
+        if self.peek_words(&["ML", "MODEL"]) {
+            self.pos += 2;
+            return self.create_ml_model();
+        }
         let Some(kind) = self.kind() else {
             return Err(self.unexpected("object type"));
         };
@@ -682,7 +699,85 @@ impl<'a> Parser<'a> {
                 })
             }
             ObjectType::View => Err(self.unexpected("object type")),
+            ObjectType::AiModel => Err(self.unexpected("MODEL_NAME")),
         }
+    }
+
+    /// `CREATE AI MODEL <name> MODEL_NAME = '<adapter-model>' PURPOSES = (<purpose> [, ...])
+    /// [ DIMENSION = <n> ]`（仕様書 §9.14.1）。
+    fn create_ai_model(&mut self) -> Result<Command> {
+        let name = Name::simple(self.simple_name()?);
+        self.expect_word("MODEL_NAME")?;
+        self.equals();
+        let model_name = self.string()?;
+        self.expect_word("PURPOSES")?;
+        self.equals();
+        let raw_purposes = self.ident_list()?;
+        let mut purposes = Vec::with_capacity(raw_purposes.len());
+        for raw in &raw_purposes {
+            let purpose = shirokuma_core::ai::AiPurpose::from_name(raw).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    format!("Unknown AI model purpose {raw}."),
+                )
+            })?;
+            purposes.push(purpose);
+        }
+        let dimension = if self.eat_word("DIMENSION") {
+            self.equals();
+            let n = self.integer()?;
+            Some(u32::try_from(n).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "AI model DIMENSION is out of range.",
+                )
+            })?)
+        } else {
+            None
+        };
+        let detail = shirokuma_core::ai::AiModelDetail::new(model_name, purposes, dimension)?;
+        self.finish()?;
+        Ok(Command::CreateAiModel {
+            name,
+            model_name: detail.model_name,
+            purposes: detail
+                .purposes
+                .iter()
+                .map(|purpose| purpose.name().to_string())
+                .collect(),
+            dimension: detail.dimension,
+        })
+    }
+
+    /// `CREATE ML MODEL <db.schema.name> TYPE = <kind> AS <select>`（仕様書 §9.14.1）。
+    fn create_ml_model(&mut self) -> Result<Command> {
+        let _ = self.name()?;
+        self.expect_word("TYPE")?;
+        self.equals();
+        let _ = self.ident()?;
+        self.expect_word("AS")?;
+        let start = self.pos;
+        if self.tokens[start..]
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.is_symbol(";") && start + i + 1 != self.tokens.len())
+        {
+            return Err(syntax(
+                "multiple statements are not supported in one request",
+            ));
+        }
+        let select = self.rest_from(start)?;
+        query::check_query(&select)?;
+        self.model_unsupported("CREATE ML MODEL")
+    }
+
+    /// モデルの管理文は 2-20 で種類だけを先に識別し、実行は未対応にする。
+    fn model_unsupported(&mut self, what: &str) -> Result<Command> {
+        self.finish()?;
+        Err(Error::new(
+            ErrorCode::FeatureNotSupported,
+            format!("{what} is not supported yet."),
+        ))
     }
 
     /// `WRITE WAP <候補名> AS INSERT INTO <表> ... VALUES (...)`（仕様書 §9.13.4）。
@@ -1243,7 +1338,7 @@ impl<'a> Parser<'a> {
             if self.peek_word("COMMENT") {
                 comment = self.comment_clause()?;
             } else if self.peek_words(&["CLUSTER", "BY"]) {
-                return Err(unsupported("CLUSTER BY", "2"));
+                return Err(unsupported("CREATE TABLE ... CLUSTER BY", "future"));
             } else if self.peek_word("DATA_RETENTION_TIME_IN_DAYS") {
                 return Err(unsupported("DATA_RETENTION_TIME_IN_DAYS on tables", "1B"));
             } else {
@@ -1629,6 +1724,12 @@ impl<'a> Parser<'a> {
                 change: self.param_change()?,
             });
         }
+        if self.peek_words(&["ML", "MODEL"]) {
+            self.pos += 2;
+            let _ = self.name()?;
+            self.expect_word("RETRAIN")?;
+            return self.model_unsupported("ALTER ML MODEL");
+        }
         let Some(kind) = self.kind() else {
             return Err(self.unexpected("object type"));
         };
@@ -1824,6 +1925,20 @@ impl<'a> Parser<'a> {
                 if if_exists {
                     // テーブルの IF EXISTS は改名だけ（文法書）。
                     return Err(self.unexpected("RENAME TO"));
+                }
+                if kind == ObjectType::Table && self.eat_words(&["CLUSTER", "BY"]) {
+                    let columns = self.ident_list()?;
+                    return Ok(Command::ClusterBy {
+                        table: target,
+                        columns,
+                    });
+                }
+                if kind == ObjectType::Table && self.peek_words(&["DROP", "CLUSTERING", "KEY"]) {
+                    self.pos += 3;
+                    return Ok(Command::DropClusteringKey { table: target });
+                }
+                if kind == ObjectType::Table && self.eat_word("COMPACT") {
+                    return Ok(Command::Compact { table: target });
                 }
                 if kind == ObjectType::Table
                     && (self.peek_words(&["SET", "DATA_RETENTION_TIME_IN_DAYS"])
@@ -2465,6 +2580,23 @@ impl<'a> Parser<'a> {
     }
 
     fn drop_stmt(&mut self) -> Result<Command> {
+        if self.peek_words(&["AI", "MODEL"]) {
+            self.pos += 2;
+            let if_exists = self.eat_words(&["IF", "EXISTS"]);
+            let name = Name::simple(self.simple_name()?);
+            return Ok(Command::Drop {
+                signature: None,
+                object_type: ObjectType::AiModel,
+                if_exists,
+                name,
+            });
+        }
+        if self.peek_words(&["ML", "MODEL"]) {
+            self.pos += 2;
+            let _ = self.eat_words(&["IF", "EXISTS"]);
+            let _ = self.name()?;
+            return self.model_unsupported("DROP MODEL");
+        }
         let kind = self.expect_kind()?;
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
         let name = self.name()?;
@@ -2487,7 +2619,8 @@ impl<'a> Parser<'a> {
             | ObjectType::Pipe
             | ObjectType::StorageIntegration
             | ObjectType::ResourceMonitor
-            | ObjectType::Tag => {}
+            | ObjectType::Tag
+            | ObjectType::AiModel => {}
         }
         // CASCADE・RESTRICT は受け付けて無視する（依存の扱いはコアの規則に従う）。
         let _ = self.eat_word("CASCADE") || self.eat_word("RESTRICT");
@@ -2610,6 +2743,29 @@ impl<'a> Parser<'a> {
     }
 
     fn grant(&mut self) -> Result<Command> {
+        if self.peek_words(&["USAGE", "ON", "AI", "MODEL"]) {
+            self.pos += 4;
+            let name = Name::simple(self.simple_name()?);
+            self.expect_word("TO")?;
+            let to = self.role_grantee()?;
+            return Ok(Command::Grant {
+                privileges: Privileges::List(vec!["USAGE".into()]),
+                on: GrantOn::Object {
+                    signature: None,
+                    object_type: ObjectType::AiModel,
+                    name,
+                },
+                to,
+                with_grant_option: false,
+            });
+        }
+        if self.peek_words(&["USAGE", "ON", "ML", "MODEL"]) {
+            self.pos += 4;
+            let _ = self.name()?;
+            self.expect_word("TO")?;
+            let _ = self.role_grantee()?;
+            return self.model_unsupported("GRANT USAGE ON MODEL");
+        }
         if self.eat_word("ROLE") {
             let role = self.simple_name()?;
             self.expect_word("TO")?;
@@ -2657,6 +2813,30 @@ impl<'a> Parser<'a> {
     }
 
     fn revoke(&mut self) -> Result<Command> {
+        if self.peek_words(&["USAGE", "ON", "AI", "MODEL"]) {
+            self.pos += 4;
+            let name = Name::simple(self.simple_name()?);
+            self.expect_word("FROM")?;
+            let from = self.role_grantee()?;
+            return Ok(Command::Revoke {
+                grant_option_for: false,
+                privileges: Privileges::List(vec!["USAGE".into()]),
+                on: GrantOn::Object {
+                    signature: None,
+                    object_type: ObjectType::AiModel,
+                    name,
+                },
+                from,
+                cascade: false,
+            });
+        }
+        if self.peek_words(&["USAGE", "ON", "ML", "MODEL"]) {
+            self.pos += 4;
+            let _ = self.name()?;
+            self.expect_word("FROM")?;
+            let _ = self.role_grantee()?;
+            return self.model_unsupported("REVOKE USAGE ON MODEL");
+        }
         if self.eat_word("ROLE") {
             let role = self.simple_name()?;
             self.expect_word("FROM")?;
@@ -2688,6 +2868,27 @@ impl<'a> Parser<'a> {
     }
 
     fn show(&mut self) -> Result<Command> {
+        if self.peek_words(&["AI", "MODELS"]) {
+            self.pos += 2;
+            return Ok(Command::Show {
+                kind: ShowKind::AiModels,
+                history: false,
+                like: None,
+                scope: ShowIn::Current,
+                page: ShowPage::default(),
+            });
+        }
+        if self.peek_words(&["ML", "MODELS"]) {
+            self.pos += 2;
+            if self.eat_word("IN") {
+                self.expect_word("SCHEMA")?;
+                let name = self.name()?;
+                if name.0.len() > 2 {
+                    return Err(syntax("a schema name has one or two parts"));
+                }
+            }
+            return self.model_unsupported("SHOW ML MODELS");
+        }
         if self.eat_word("WAPS") {
             self.expect_word("ON")?;
             let table = self.name()?;
@@ -2931,6 +3132,20 @@ impl<'a> Parser<'a> {
     }
 
     fn describe(&mut self) -> Result<Command> {
+        if self.peek_words(&["AI", "MODEL"]) {
+            self.pos += 2;
+            let name = Name::simple(self.simple_name()?);
+            return Ok(Command::Describe {
+                signature: None,
+                object_type: ObjectType::AiModel,
+                name,
+            });
+        }
+        if self.peek_words(&["ML", "MODEL"]) {
+            self.pos += 2;
+            let _ = self.name()?;
+            return self.model_unsupported("DESCRIBE MODEL");
+        }
         let object_type = self.expect_kind()?;
         match object_type {
             ObjectType::Warehouse

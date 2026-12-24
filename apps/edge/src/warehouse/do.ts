@@ -15,6 +15,7 @@ import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, engineFailure, mappingPinsMatch, streamSourceProof } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
+import { aiSourceProof } from "../ai/source-proof";
 import { bytesToBase64 } from "../account/export";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
 import { POOL_SIZE, type PoolEngine, type PoolPort, type PoolSlot, type PoolState, WarmPool } from "./pool";
@@ -443,6 +444,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
         arrow: bytesToBase64(bytes),
         ...(r.profile ? { profile: r.profile } : {}),
         authorization: r.request.result_authorization ? JSON.stringify(r.request.result_authorization) : null,
+        aiProof: aiSourceProof(r.request),
+        mappingPins: res.headers.get("x-shirokuma-internal-mapping-pins"),
       };
     });
   }

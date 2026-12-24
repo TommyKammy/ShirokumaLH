@@ -223,6 +223,9 @@ impl Engine {
         obj.insert("location".into(), Value::String(location.clone()));
         obj.insert("last-updated-ms".into(), json!(now_millis()));
         obj.insert("current-schema-id".into(), json!(schema_id));
+        if !default_sort_order_fits(source.metadata(), schema_id) {
+            obj.insert("default-sort-order-id".into(), json!(0));
+        }
         let mut props = clone_properties(obj.get("properties"), &req.evidence, &[], CLONE_DONE);
         if let Some(id) = row_id {
             props[crate::row_identity::FIELD_ID_PROPERTY] = json!(id.to_string());
@@ -376,10 +379,42 @@ impl Engine {
             updates.push(json!({ "action": "set-current-schema", "schema-id": holder }));
             updates.push(json!({ "action": "add-spec", "spec": spec }));
         }
+        let mut sort_orders: Vec<_> = src
+            .sort_orders_iter()
+            .filter(|order| !order.fields.is_empty())
+            .map(|order| order.as_ref().clone())
+            .collect();
+        sort_orders.sort_by_key(|order| order.order_id);
+        for order in sort_orders {
+            let sources: Vec<i64> = order
+                .fields
+                .iter()
+                .map(|field| i64::from(field.source_id))
+                .collect();
+            let holder = schemas
+                .iter()
+                .rev()
+                .find(|schema| sources.iter().all(|id| has_field(schema, *id)))
+                .and_then(|schema| schema.get("schema-id").and_then(Value::as_i64))
+                .ok_or_else(|| {
+                    EngineError::unsupported("no schema has the source columns of a sort order")
+                })?;
+            updates.push(json!({ "action": "set-current-schema", "schema-id": holder }));
+            updates.push(json!({
+                "action": "add-sort-order",
+                "sort-order": serde_json::to_value(&order)?,
+            }));
+        }
         updates.push(json!({ "action": "set-current-schema", "schema-id": current_schema_id }));
         updates.push(
             json!({ "action": "set-default-spec", "spec-id": src.default_partition_spec_id() }),
         );
+        if default_sort_order_fits(src, current_schema_id) && src.default_sort_order_id() != 0 {
+            updates.push(json!({
+                "action": "set-default-sort-order",
+                "sort-order-id": src.default_sort_order_id(),
+            }));
+        }
         // 追加するファイルがなければ、この積み直しのコミットで終える。
         if chosen.is_none() {
             updates.push(mark_done(&req.evidence));
@@ -570,21 +605,24 @@ impl Engine {
             .rest()
             .load_table(&req.source_namespace, &req.source_table)
             .await?;
+        let mut create = json!({
+            "name": req.target_table,
+            "schema": serde_json::to_value(schema.as_ref())?,
+            "properties": clone_properties(
+                raw.get("metadata").and_then(|m| m.get("properties")),
+                &req.evidence,
+                &[("format-version", "2")],
+                CLONE_PENDING,
+            ),
+        });
+        if default_sort_order_fits(src, schema.schema_id())
+            && !src.default_sort_order().fields.is_empty()
+        {
+            create["write-order"] = serde_json::to_value(src.default_sort_order().as_ref())?;
+        }
         let created = self
             .rest()
-            .create_table(
-                &req.target_namespace,
-                &json!({
-                    "name": req.target_table,
-                    "schema": serde_json::to_value(schema.as_ref())?,
-                    "properties": clone_properties(
-                        raw.get("metadata").and_then(|m| m.get("properties")),
-                        &req.evidence,
-                        &[("format-version", "2")],
-                        CLONE_PENDING,
-                    ),
-                }),
-            )
+            .create_table(&req.target_namespace, &create)
             .await?;
         if !(200..300).contains(&created.status) {
             return Err(catalog_error("create table", created.status, &created.body));
@@ -915,6 +953,17 @@ fn max_field_id(schema: &Value) -> i64 {
     max
 }
 
+fn default_sort_order_fits(source: &iceberg::spec::TableMetadata, schema_id: i32) -> bool {
+    let order = source.default_sort_order();
+    order.fields.is_empty()
+        || source.schema_by_id(schema_id).is_some_and(|schema| {
+            order
+                .fields
+                .iter()
+                .all(|field| schema.field_by_id(field.source_id).is_some())
+        })
+}
+
 /// 複製先のスキーマと仕様が、IDごとに複製元と一致するか。一致しなければ、ファイルを追加する方式は使えない。
 fn same_ids(
     source: &iceberg::spec::TableMetadata,
@@ -938,10 +987,22 @@ fn same_ids(
             _ => return mismatch(format!("partition spec {}", s.spec_id())),
         }
     }
+    for order in source.sort_orders_iter() {
+        match target.sort_order_by_id(order.order_id) {
+            Some(target) if target.fields == order.fields => {}
+            _ => return mismatch(format!("sort order {}", order.order_id)),
+        }
+    }
+    let expected_default = if default_sort_order_fits(source, current_schema_id) {
+        source.default_sort_order_id()
+    } else {
+        0
+    };
     if target.current_schema_id() != current_schema_id
         || target.default_partition_spec_id() != source.default_partition_spec_id()
+        || target.default_sort_order_id() != expected_default
     {
-        return mismatch("current schema or default spec".into());
+        return mismatch("current schema or default spec or sort order".into());
     }
     Ok(())
 }

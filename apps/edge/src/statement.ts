@@ -39,7 +39,7 @@ export interface AccountApi {
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
-  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number, caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP"): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -188,10 +188,12 @@ async function executeStatement(
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const command = d.core.call({ op: "classify", sql });
-  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas, ai_sql } = command;
+  const aiSql = ai_sql !== undefined && ai_sql !== null;
+  const maintenance = command.maintenance === true;
   // An omitted operation ID still needs durable admission: without the original
   // query ID in the journal a lost commit reply cannot be indexed on recovery.
-  const dataWrite = command.merge || command.overwrite || command.copy_into || command.copy_export || insert_values || insert_select || simple_delete || simple_update || truncate || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard;
+  const dataWrite = command.merge || command.overwrite || command.copy_into || command.copy_export || insert_values || insert_select || simple_delete || simple_update || truncate || maintenance || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard;
   const operation = operationId ?? (dataWrite || ctas ? uuid7() : undefined);
   if (event) {
     if (operation) event.operation_id = operation.toLowerCase();
@@ -204,15 +206,18 @@ async function executeStatement(
   if ((command.files === "Put" || command.files === "Get") && options.route !== "CLI") {
     throw edgeError("FEATURE_NOT_SUPPORTED", "PUT and GET require the CLI.");
   }
-  if (command.stage_select && operationId !== undefined) throw operationIdsForWarehouse();
+  if ((command.stage_select || aiSql) && operationId !== undefined) throw operationIdsForWarehouse();
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query, auditActor(event));
   }
-  if (ctas || route === "control" || dataWrite || command.stage_select) {
+  if (ctas || route === "control" || dataWrite || command.stage_select || aiSql) {
     const queryId = event?.query_id ?? crypto.randomUUID();
-    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
+    const caller = options.route === "WEB" ? "WORKBENCH" : options.route ?? "SQL";
+    const r = await fromAccount(() => aiSql
+      ? d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, caller)
+      : d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
     if (event && r.profile) event.profile = r.profile;
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
@@ -220,6 +225,7 @@ async function executeStatement(
     }
     if (r.kind === "stage_arrow") {
       const headers = new Headers({
+        "cache-control": "no-store",
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
         "x-shirokuma-authz-version": String(r.version),
@@ -227,7 +233,7 @@ async function executeStatement(
       });
       return new Response(base64ToBytes(r.arrow) as unknown as BodyInit, { headers });
     }
-    if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
+    if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate" || r.kind === "maintenance") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
@@ -240,7 +246,7 @@ async function executeStatement(
         headers.set("content-type", "application/json");
         return Response.json({route: "warehouse", version: r.version, columns: [{name: "status", type: "text"}], rows: [[r.status]]}, {headers});
       }
-      const table = r.kind === "truncate" ? statusTable(r.status)
+      const table = r.kind === "truncate" || r.kind === "maintenance" ? statusTable(r.status)
         : r.kind === "merge" ? tableFromArrays({
           "number of rows inserted": BigInt64Array.of(BigInt(r.counts[0]!)),
           "number of rows updated": BigInt64Array.of(BigInt(r.counts[1]!)),

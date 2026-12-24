@@ -28,6 +28,7 @@ pub fn object_kind(t: ObjectType) -> ObjectKind {
         ObjectType::Task => ObjectKind::Task,
         ObjectType::StorageIntegration => ObjectKind::StorageIntegration,
         ObjectType::Pipe => ObjectKind::Pipe,
+        ObjectType::AiModel => ObjectKind::AiModel,
     }
 }
 

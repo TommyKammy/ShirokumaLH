@@ -127,10 +127,19 @@ const EDGE_ERRORS = {
   QUEUE_TIMEOUT: { sqlstate: "57014", status: 504 },
   QUERY_CANCELLED: { sqlstate: "57014", status: 499 },
   RESOURCE_LIMIT_EXCEEDED: { sqlstate: "53000", status: 429 },
+  AI_UNAVAILABLE: { sqlstate: "08006", status: 503 },
+  AI_DATA_SCOPE_VIOLATION: { sqlstate: "42501", status: 403 },
+  AI_RESPONSE_INVALID: { sqlstate: "22000", status: 502 },
 } as const;
 
 export function edgeError(code: keyof typeof EDGE_ERRORS, message: string): CoreFailure {
   return new CoreFailure({ code, message, ...EDGE_ERRORS[code] });
+}
+
+/** コア・アダプターのコードを、既知の対応表のエラーにする（未知は fallback）。 */
+export function codedFailure(code: string, message: string, fallback = "INTERNAL_ERROR"): CoreFailure {
+  const key = (Object.hasOwn(EDGE_ERRORS, code) ? code : fallback) as keyof typeof EDGE_ERRORS;
+  return new CoreFailure({ code: key, message, ...EDGE_ERRORS[key] });
 }
 
 /** 応答の本文（仕様書 §10.3）。 */

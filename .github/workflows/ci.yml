@@ -99,6 +99,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+      - name: 復元アカウントとAI契約（モック使用・外部AIなし）
+        run: |
+          node deploy/cloudflare/test-restore-account.mjs
+          bash scripts/ai-contracts.sh
 
   contracts-base:
     name: 契約テスト（ブラウザ・両環境の比較・復旧・MCP）
@@ -133,7 +137,7 @@ jobs:
         run: scripts/contracts.sh
 
   contracts-automation:
-    name: 契約テスト（Stream・Task・Resource Monitor）
+    name: 契約テスト（Stream・Task・Resource Monitor・AI SQL）
     needs: [rust, typescript]
     runs-on: ubuntu-latest
     env:
@@ -174,6 +178,8 @@ jobs:
         env:
           LH_TEST: resource-monitor
         run: bash scripts/gc-contracts.sh
+      - name: AI SQL契約（両ターゲット・ローカルモック）
+        run: bash scripts/ai-sql-contracts.sh
 
   contracts:
     name: 契約テスト（Workers版とネイティブ版のエッジ）

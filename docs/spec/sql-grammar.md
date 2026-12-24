@@ -8,6 +8,7 @@
 
 仕様書 §9 で「手書き」とした管理系の文の文法を定める。手書きパーサは文から `contracts` のコマンド型を直接作る。式やSELECTの本体は原文を切り出し、sqlparser-rs（`SnowflakeDialect`、版は `=0.62.0` に固定）で構文を確かめてから持たせる。
 
+- **2-20** で [互換仕様 §9.14.1](snowflake-compat.md#9141-モデルと送信) の AI MODEL・ML MODEL の文法を定めた。2-21 で AI MODEL の管理文に対応する。ML MODEL は種類を識別し、実行対応まで `FEATURE_NOT_SUPPORTED` を返す。アカウントとスキーマへの作成権限の付与・取り消しは既存の権限構文を使う。
 - **段階0**の文はパースと実行を実装した。
 - **段階1A・1B**の文は、この文書で文法だけを定める。パーサは文を見分けて `FEATURE_NOT_SUPPORTED`（「段階Xで対応予定」）を返し、`SYNTAX_ERROR` にはしない。実装するときは、この文法に沿ってコマンド型を足す。
 - 段階0の実装のうち、仕様書で段階1Aとした文（`DROP`、`GRANT ... ON ALL`、`SHOW FUTURE GRANTS`、`TRUNCATE`）もパースと実行を入れた。表では「実装」の列に示す。

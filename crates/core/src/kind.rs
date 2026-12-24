@@ -24,6 +24,8 @@ pub enum ObjectKind {
     Task,
     StorageIntegration,
     Pipe,
+    AiModel,
+    MlModel,
 }
 
 /// オブジェクトが属する場所。
@@ -58,6 +60,8 @@ pub enum Namespace {
     Tasks,
     Integrations,
     Pipes,
+    AiModels,
+    MlModels,
 }
 
 /// 機能を提供する段階（仕様書 §9）。コアは段階にかかわらずすべての種類を持つ（仕様書 §1の2）。
@@ -90,6 +94,8 @@ impl ObjectKind {
         ObjectKind::Task,
         ObjectKind::StorageIntegration,
         ObjectKind::Pipe,
+        ObjectKind::AiModel,
+        ObjectKind::MlModel,
     ];
 
     pub const fn scope(self) -> Scope {
@@ -99,7 +105,8 @@ impl ObjectKind {
             | ObjectKind::Warehouse
             | ObjectKind::ResourceMonitor
             | ObjectKind::Database
-            | ObjectKind::StorageIntegration => Scope::Account,
+            | ObjectKind::StorageIntegration
+            | ObjectKind::AiModel => Scope::Account,
             ObjectKind::Schema => Scope::Database,
             _ => Scope::Schema,
         }
@@ -125,6 +132,8 @@ impl ObjectKind {
             ObjectKind::Task => Namespace::Tasks,
             ObjectKind::StorageIntegration => Namespace::Integrations,
             ObjectKind::Pipe => Namespace::Pipes,
+            ObjectKind::AiModel => Namespace::AiModels,
+            ObjectKind::MlModel => Namespace::MlModels,
         }
     }
 
@@ -166,6 +175,8 @@ impl ObjectKind {
             ObjectKind::Task => "TASK",
             ObjectKind::StorageIntegration => "INTEGRATION",
             ObjectKind::Pipe => "PIPE",
+            ObjectKind::AiModel => "AI MODEL",
+            ObjectKind::MlModel => "ML MODEL",
         }
     }
 
@@ -192,6 +203,8 @@ impl ObjectKind {
             ObjectKind::Task => Some(Privilege::CreateTask),
             ObjectKind::StorageIntegration => None,
             ObjectKind::Pipe => Some(Privilege::CreatePipe),
+            ObjectKind::AiModel => Some(Privilege::CreateAiModel),
+            ObjectKind::MlModel => Some(Privilege::CreateMlModel),
         }
     }
 
@@ -216,7 +229,9 @@ impl ObjectKind {
             | ObjectKind::Stream
             | ObjectKind::Task
             | ObjectKind::StorageIntegration
-            | ObjectKind::Pipe => StageLevel::Stage2,
+            | ObjectKind::Pipe
+            | ObjectKind::AiModel
+            | ObjectKind::MlModel => StageLevel::Stage2,
         }
     }
 }

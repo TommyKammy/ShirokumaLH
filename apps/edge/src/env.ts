@@ -50,6 +50,11 @@ export interface Env extends StageEnv {
   DAILY_RUN_SECONDS?: string;
   STORAGE_LIMIT_BYTES?: string;
   WARM_POOL_SIZE?: string;
+  /** AI の配備設定（初回利用時に検証する）。AI_API_TOKEN はアダプターだけが読む。 */
+  AI_ROUTE_JSON?: string;
+  AI_DEFAULT_MODELS_JSON?: string;
+  AI_API_TOKEN?: string;
+  AI_DAILY_BUDGET_MICROS?: string;
   /**
    * 開発用: ネイティブ版のエンジンサーバー（crates/server）のURL。与えると、ContainerのDOを通らずにこのエンジンへ送る
    * （計画09の両ターゲットの契約テスト）。本番では空のまま。

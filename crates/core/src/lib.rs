@@ -25,17 +25,20 @@
 
 extern crate alloc;
 
+pub mod ai;
 pub mod catalog;
 pub mod error;
 pub mod id;
 pub mod ident;
 pub mod kind;
+pub mod ml;
 pub mod operation;
 pub mod param;
 pub mod privilege;
 pub mod resource;
 pub mod session;
 pub mod usage;
+pub mod vector;
 pub mod wap;
 pub mod warehouse;
 

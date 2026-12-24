@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 状態 | 確定（段階0 計画02、2026-11-29）。以後の変更は下の「更新の規則」に従い、コアの型・判定・テストと同じPRで直す |
-| 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §3（コア）、§8（エンジン内のポリシー強制）、§9（Snowflake互換の範囲） |
+| 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md) §3（コア）、§8（エンジン内のポリシー強制）、§9（Snowflake互換の範囲）、[ADR-0002](../adr/0002-ai-and-ml.md)（AI・ML） |
 | UIモックアップ | [docs/ui/mockups](../ui/mockups/README.md)（2026-11-28に13画面を採用、2026-12-13に操作の確認を追加。ワークベンチの実装は段階1A） |
 | 更新の規則 | 新しい管理機能は、実装より先にこの文書のコマンド一覧に追加する。Snowflakeと違う振る舞いは「Snowflakeとの差異」に必ず書く |
 
@@ -42,6 +42,7 @@
 ├── ロール
 ├── ウェアハウス
 ├── Resource Monitor（段階2）
+├── AIモデル（段階2）
 ├── Storage Integration（段階2）
 └── データベース
     └── スキーマ
@@ -57,6 +58,7 @@
         ├── タグ（段階2）
         ├── ストリーム（段階2）
         ├── タスク（段階2）
+        ├── MLモデル（段階2）
         └── パイプ（段階2）
 ```
 
@@ -70,6 +72,7 @@
 | テーブル | 制御プレーン（論理名と物理名の対応、所有権、ポリシーの割り当て、DROPの状態、列の論理型）＋Icebergカタログ（物理的なスキーマ、スナップショット、データファイル） | 列の論理型（`TIMESTAMP_TZ` と `TIMESTAMP_LTZ` の区別、宣言時の型名など）は、Icebergのfield IDをキーにして制御プレーンが持つ |
 | ビュー | 制御プレーン | 定義のSQL、definerのロール、Secureの有無。IcebergのViewは使わない（definer/invokerとSecureの意味を表せないため）。そのため、Icebergカタログを直接読む外部のエンジンからはビューが見えない |
 | ステージ、File Format、シーケンス、関数、ポリシー、タグ | 制御プレーン | 内部ステージの実体はオブジェクトストレージのプレフィックス |
+| AIモデル、MLモデル | 制御プレーン | モデルの定義と権限、学習時の可視範囲。ML の学習成果物はエンジン専用の保存領域で管理する |
 | Storage Integration、パイプ | 制御プレーン | 接続の許可先、パイプの定義と実行状態を持つ。専用の接続資格情報はエッジで管理する |
 | クエリ履歴、監査ログ | Icebergテーブル | `SHIROKUMA.ACCOUNT_USAGE`（§8.6） |
 
@@ -295,16 +298,17 @@ ACCOUNTADMIN
 
 | 対象 | 権限 |
 |---|---|
-| アカウント | `CREATE USER`、`CREATE ROLE`、`CREATE WAREHOUSE`、`CREATE DATABASE`、`MANAGE GRANTS`、`APPLY MASKING POLICY`、`APPLY ROW ACCESS POLICY`、`APPLY TAG`（段階2）、`EXECUTE TASK`（段階2）、`MONITOR EXECUTION`、`MONITOR USAGE` |
+| アカウント | `CREATE USER`、`CREATE ROLE`、`CREATE WAREHOUSE`、`CREATE DATABASE`、`MANAGE GRANTS`、`APPLY MASKING POLICY`、`APPLY ROW ACCESS POLICY`、`APPLY TAG`（段階2）、`EXECUTE TASK`（段階2）、`MONITOR EXECUTION`、`MONITOR USAGE`、`CREATE AI MODEL`（段階2） |
 | ユーザー | `OWNERSHIP`、`MONITOR` |
 | ロール | `OWNERSHIP`、`USAGE`（ロールの付与そのもの） |
 | ウェアハウス | `OWNERSHIP`、`USAGE`（クエリに使う）、`OPERATE`（起動・停止・クエリの中断）、`MODIFY`（サイズなどの変更）、`MONITOR`（実行中のクエリの閲覧） |
 | データベース | `OWNERSHIP`、`USAGE`、`CREATE SCHEMA`、`MODIFY`、`MONITOR` |
-| スキーマ | `OWNERSHIP`、`USAGE`、`MODIFY`、`MONITOR`、`CREATE TABLE`、`CREATE VIEW`、`CREATE STAGE`、`CREATE FILE FORMAT`、`CREATE SEQUENCE`、`CREATE FUNCTION`、`CREATE MASKING POLICY`、`CREATE ROW ACCESS POLICY`、`CREATE TAG`、`CREATE STREAM`、`CREATE TASK`、`CREATE PIPE` |
+| スキーマ | `OWNERSHIP`、`USAGE`、`MODIFY`、`MONITOR`、`CREATE TABLE`、`CREATE VIEW`、`CREATE STAGE`、`CREATE FILE FORMAT`、`CREATE SEQUENCE`、`CREATE FUNCTION`、`CREATE MASKING POLICY`、`CREATE ROW ACCESS POLICY`、`CREATE TAG`、`CREATE STREAM`、`CREATE TASK`、`CREATE PIPE`、`CREATE ML MODEL`（段階2） |
 | テーブル | `OWNERSHIP`（§9.13.4 の WAP 候補の管理を含む）、`SELECT`、`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`REFERENCES` |
 | ビュー | `OWNERSHIP`、`SELECT`、`REFERENCES` |
 | 内部ステージ | `OWNERSHIP`、`READ`、`WRITE`（`WRITE` には `READ` が先に必要） |
 | 外部ステージ | `OWNERSHIP`、`USAGE` |
+| AIモデル、MLモデル（段階2） | `OWNERSHIP`、`USAGE`（§9.14） |
 | Storage Integration（段階2） | `OWNERSHIP`、`USAGE` |
 | パイプ（段階2） | `OWNERSHIP`、`OPERATE`、`MONITOR` |
 | File Format、シーケンス、関数 | `OWNERSHIP`、`USAGE` |
@@ -314,7 +318,7 @@ ACCOUNTADMIN
 | タスク（段階2） | `OWNERSHIP`、`OPERATE`、`MONITOR` |
 | Resource Monitor（段階2） | `OWNERSHIP`、`MONITOR`、`MODIFY` |
 
-`ALL [PRIVILEGES]` は、その対象の `OWNERSHIP` 以外のすべての権限を表す。
+`ALL [PRIVILEGES]` は、その対象の `OWNERSHIP` 以外のすべての権限を表す。ただし過去の付与記録を再生しても権限が増えないよう、`GRANT ALL`（一括・将来分を含む）から `CREATE AI MODEL` と `CREATE ML MODEL` を除く。これらは明示して付与する。`REVOKE ALL` は明示付与分も取り消す。
 
 ### 4.3 判定の規則
 
@@ -379,7 +383,7 @@ ACCOUNTADMIN
 
 ### 4.5 データベースロール
 
-Snowflakeのデータベースロール（`CREATE DATABASE ROLE`）は段階2で検討する。段階0〜1では、アカウントのロールだけを持つ。
+2-09 でデータベースロール（`CREATE DATABASE ROLE`）を見送った。現在の利用例はアカウントロールとオブジェクトごとの付与で対応できる。データベース単位の権限管理を委任する要件が出た時点で、ロール階層の境界、別データベースへの付与制限、CLONE 時の継承規則を合わせて定める。
 
 ## 5. セッションとパラメータ
 
@@ -415,6 +419,9 @@ Snowflakeのデータベースロール（`CREATE DATABASE ROLE`）は段階2で
 | `TIMESTAMP_INPUT_FORMAT`、`TIMESTAMP_OUTPUT_FORMAT` | セッション | `AUTO`、`YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM` | 1A | |
 | `BINARY_INPUT_FORMAT`、`BINARY_OUTPUT_FORMAT` | セッション | `HEX` | 1A | |
 | `ROWS_PER_RESULTSET` | セッション | 0（無制限） | 1A | 結果の行数の上限 |
+| `AI_ENABLED` | アカウント限定 | `FALSE` | 2 | AI の送信を有効化する |
+| `AI_DATA_SCOPE` | アカウント限定 | `METADATA_ONLY` | 2 | `METADATA_ONLY` または `MASKED_DATA`。送信可能な範囲の上限 |
+| `AI_ROW_ERROR_MODE` | セッション | `ERROR` | 2 | `ERROR` または `NULL`。個別の応答不正時の動作 |
 | `USE_CACHED_RESULT` | セッション | `TRUE` | 2 | [結果キャッシュ](../measurements/2-06-result-cache.md)を使うか |
 | `DATA_RETENTION_TIME_IN_DAYS` | オブジェクト（アカウント、データベース、スキーマ、テーブル） | 1 | 1B | Time Travelの保持日数。0〜90 |
 | `MAX_DATA_EXTENSION_TIME_IN_DAYS` | オブジェクト | 14 | 2 | ストリームのために保持を延ばす上限 |
@@ -638,7 +645,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 ### 8.6 監査とアカウントの利用状況
 
-`SHIROKUMA` データベースの `ACCOUNT_USAGE` スキーマに、次のビューを置く。既定ではACCOUNTADMINだけが読める。SnowflakeのSNOWFLAKEデータベースに当たるが、名前は変える。
+`SHIROKUMA` データベースの `ACCOUNT_USAGE` スキーマに、次のビューを置く。個別に明記した例外を除き、既定ではACCOUNTADMINだけが読める。SnowflakeのSNOWFLAKEデータベースに当たるが、名前は変える。
 
 | ビュー | 段階 | 内容 |
 |---|---|---|
@@ -647,6 +654,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 | `GRANTS_TO_ROLES`、`GRANTS_TO_USERS` | 1A | 付与と取り消しの履歴 |
 | `WAREHOUSE_EVENTS_HISTORY`、`WAREHOUSE_METERING_HISTORY` | 1B | 起動・停止・サイズ変更、実行時間 |
 | `DATABASES`、`SCHEMATA`、`TABLES`、`COLUMNS`、`VIEWS` | 1B | 削除済みを含むオブジェクトの一覧 |
+| `AI_USAGE_HISTORY` | 2 | 本人の AI 呼び出し。アカウントの MONITOR USAGE で全員分を閲覧できる（§9.14.3） |
 | `ACCESS_HISTORY` | 2 | クエリが実際に読み書きした列 |
 | `POLICY_REFERENCES`、`TAG_REFERENCES` | 2 | ポリシー・タグの割り当て |
 
@@ -770,15 +778,21 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `UNDROP TABLE t`、`SHOW TABLES HISTORY` | 1B | 制御 | `OWNERSHIP`／いずれかの権限 | 手書き | 可 |
 | `TRUNCATE [TABLE] [IF EXISTS] t` | 1A | WH | `TRUNCATE` | 手書き | 可 |
 | `SHOW TABLES [LIKE] [IN ...]`、`SHOW COLUMNS [IN TABLE t]`、`DESCRIBE TABLE t` | 0 | 制御 | いずれかの権限のあるものだけ表示 | 手書き | 可 |
-| `ALTER TABLE t CLUSTER BY (...)` | 2 | 制御 | `OWNERSHIP` | 手書き | 未確認 |
+| `ALTER TABLE t CLUSTER BY (列 [, ...])`、`ALTER TABLE t DROP CLUSTERING KEY` | 2 | WH | `OWNERSHIP` | 手書き | 可 |
+| `ALTER TABLE t COMPACT`（独自） | 2 | WH | `OWNERSHIP` | 手書き | 可 |
 
 - `PRIMARY KEY`・`UNIQUE`・`FOREIGN KEY` は宣言情報として保持し、行の一意性や参照整合性は強制しない。主キーだけではNULLを拒否しない。`NOT NULL` は強制する。
   - 制約名と対象列の順序を記録し、対象列は表内のfield IDで追跡する。列の改名後も保持し、構成列を1つでも削除するとそのキーを公開時に丸ごと除く。同名列の再追加で復元しない。`DESCRIBE TABLE` の `primary key` と `unique key` は構成列ごとにY/Nを返す。
   - 外部キーは宣言上の参照先名と指定した参照列の順序を保持する。参照先の表や行を検索せず、参照先の存在確認や改名の追跡はしない。LIKE・CTASは元表のキーを継承しない。
   - キー情報の記録開始前のログは当時の構文規則で再生する。当時読み飛ばしたキーの遡及的な適用は行わない。
-- `CLUSTER BY` はIcebergのソート順に対応させる（段階2）。
+- **手動のテーブル保守（2-09）**。いずれも現在の管理テーブルが対象。管理スコープとウェアハウスの利用権限が必要。成功時は status を返す。操作 ID と書き込みの借用を使い、同じ ID の再送で重複して公開しない。物理スキーマが確定していない表は §3 の制約に従う。
+  - `CLUSTER BY` は指定順に、現行スキーマの列を Iceberg の field ID に解決する。重複、空リスト、式、方向指定、隠し列、半構造化型は対象外。Identity 変換、昇順、NULL 先頭の既定ソート順を記録し、既存データの並べ替えも同じコミットで行う。以後の書き込みも新規データファイル内で既定順に整列する。問い合わせ結果の順序を保証するには `ORDER BY` が必要。作成時の指定、自動再配置は対象外。キー列の削除前に `DROP CLUSTERING KEY` で既定順を解除するか、別のキーを指定する。
+  - `COMPACT` は現在有効な行を読み、既定順があればそれに従って小さなファイルをまとめ直す。行の増減を伴わない。削除済みの行を復活させず、行識別子を保持し、Stream に論理変更を生じさせない。行アクセス・マスキングによって格納値を変更せず、利用者へ行の内容を返さない。
+  - 保守時は Arrow のバッチを推定 64 MiB を目安にまとめて順次書き出す。単一のバッチだけで目安を超える場合は単独で処理する。複数ファイルにまたがる全行の整列や、常に 1 ファイルへの集約を保証しない。ソートや圧縮に使う作業領域は別途必要になる。
+  - ソート順の変更とファイルの置換は、元の UUID・スキーマ・main を条件に原子的に公開する。空表も含め、保守の成功ごとに `replace` スナップショットを 1 件記録する。キー解除では既存のデータファイルをそのまま引き継ぐ。失敗時に途中の版を見せない。過去のスナップショット・CLONE・WAP の参照先を移動せず、古いファイルの削除は §7.4 の回収処理だけが行う。
+  - main が進むので、以前の結果キャッシュを再利用せず、保守前を基点とする WAP 候補の公開は競合する。Stream の差分が空でも `SYSTEM$STREAM_HAS_DATA` が真を返す場合がある（§9.13.1）。過去版の CLONE で現在のソートキー列が存在しない場合、複製先の既定順は未指定とする。
 - 列の型の変更は、Icebergのスキーマ進化で許される拡大（`INT` → `BIGINT`、decimalの精度の拡大など）だけ。
-- `TEMPORARY`・`TRANSIENT` テーブルは段階2で検討する。
+- 2-09 で `TEMPORARY` と `TRANSIENT` を見送った。一時的な中間結果には CTE や保存済みの結果を利用できる。セッション内で複数の文から更新する表が必要になれば、同名表の解決とセッション終了・障害復旧時の回収を定義する。短期保持は既存の保持期間設定を使う。Fail-safe の有無で永続表と区別する要件が生じた時点で、CLONE 先と共有するファイルの保護を含めて再検討する。
 
 ### 9.7 ビューと関数
 
@@ -1118,6 +1132,67 @@ DISCARD WAP batch2 ON orders;
 - §9.10.1 のアクセス履歴に成功した WRITE と PUBLISH の変更対象・書き込み列、AUDIT の読み取り対象（総行数のみのため列は空）を記録する。DISCARD と SHOW はメタデータ操作として扱う。
 - 状態遷移はコアで検証し、§3.6 の操作 ID と永続記録で復旧する。送信結果が不明な間は競合する変更と回収を抑止し、再起動・再送でも追記を重複させない。
 
+### 9.14 AIとML
+
+[ADR-0002](../adr/0002-ai-and-ml.md) に従う。2-20 ではコアの型までを定義する。[2-21 の送信と予算の仕様](ai-governance.md) で AI モデルの管理と履歴を定める。ML モデル管理は実装まで FEATURE_NOT_SUPPORTED を返す。[2-22 の SQL 関数](ai-sql.md) で最外層の SELECT とバッチの契約を定める。
+
+#### 9.14.1 モデルと送信
+
+```sql
+CREATE AI MODEL <name> MODEL_NAME = '<adapter-model>' PURPOSES = (<purpose> [, ...])
+  [ DIMENSION = <n> ]
+CREATE ML MODEL <db.schema.name> TYPE = <kind> AS <select>
+ALTER ML MODEL <db.schema.name> RETRAIN
+SHOW AI MODELS
+SHOW ML MODELS [ IN SCHEMA <db.schema> ]
+DESCRIBE { AI | ML } MODEL <name>
+DROP { AI | ML } MODEL <name>
+GRANT USAGE ON { AI | ML } MODEL <name> TO ROLE <role>
+REVOKE USAGE ON { AI | ML } MODEL <name> FROM ROLE <role>
+```
+
+- AI モデルはアカウント内で一意。アカウントの CREATE AI MODEL で作成する。アダプター上のモデル名は 1〜255 バイトの英数字と `@._/-` の ASCII 文字だけを許す。URL、資格情報、空のパス要素と `.`、`..` 要素を許さない。用途は COMPLETE、CLASSIFY、EXTRACT、SUMMARIZE、SENTIMENT、TRANSLATE、EMBED、ASSISTANT の空でない集合。EMBED を含む場合は次元が必須。それ以外では指定できない。作成・利用時に配備側の許可リストと照合する。
+- 作成者の主ロールが所有し、削除は所有者だけが行う。利用には対応モデルの USAGE が必要。SHOW／DESCRIBE は所有または利用できる対象に限り、接続設定、学習データ、成果物を返さない。暗黙の公開はしない。
+- AI_ENABLED と AI_DATA_SCOPE は管理者だけがアカウントで設定し、下位設定で上書きできない。停止時は AI_UNAVAILABLE。有効でも METADATA_ONLY は許可済みのオブジェクト名・列名・型だけ。全 AI SQL 関数、自由文、説明用の定型エラーコードには MASKED_DATA と項目ごとの明示許可を要求する。コメント、SQL 本文、エラー本文、結果行をアシスタントへ自動送信しない。
+- CLI・MCP のトークンには基の文の能力に加えて外部送信の Egress が必要。管理能力やモデルの USAGE の代用にはならない。MCP はツール単位に時間・行数・列数・バイト数を制限し、結果の切り詰めを明示する。
+
+| 管理文・履歴 | 経路 | 段階・確認 |
+|---|---|---|
+| CREATE、SHOW、DESCRIBE、DROP、GRANT USAGE、REVOKE USAGE（AI MODEL） | 制御 | 2-21 可（ローカル） |
+| `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` | 制御、本人分または MONITOR USAGE、最新 1,000 件 | 2-21 可（ローカル） |
+
+#### 9.14.2 関数
+
+| 式 | 結果 | 段階・確認 |
+|---|---|---|
+| `AI_COMPLETE(model, prompt)` | VARCHAR の生成文 | 2-22 可（ローカル） |
+| `AI_CLASSIFY(text, labels)` | 重複のない空でない文字列配列の候補から 1 件の VARCHAR | 2-22 可（ローカル） |
+| `AI_EXTRACT(text, question)`、`AI_SUMMARIZE(text)` | VARCHAR の抽出結果、要約 | 2-22 可（ローカル） |
+| `AI_SENTIMENT(text)` | FLOAT（−1〜1） | 2-22 可（ローカル） |
+| `AI_TRANSLATE(text, from_lang, to_lang)` | VARCHAR の訳文 | 2-22 可（ローカル） |
+| `AI_EMBED(model, text)` | モデルに登録した次元の VECTOR(FLOAT, n) | 2-23 未確認 |
+| `VECTOR_COSINE_SIMILARITY(a,b)`、`VECTOR_L2_DISTANCE(a,b)`、`VECTOR_INNER_PRODUCT(a,b)` | 同一次元の 2 値から FLOAT の余弦類似度、距離、内積 | 2-23 未確認 |
+
+model は登録した SQL 名を表す文字列リテラル。省略形の関数は対応する用途ごとの既定モデルを文開始時に解決する。未設定なら AI_UNAVAILABLE。各用途は関数名の AI_ を除いた名前に対応する。入力の SQL NULL は送信せず NULL を返す。認可と送信範囲は行評価前に検査し、送信時にも再確認する。
+
+行アクセスとマスキングを適用した後でまとめて送り、文内でモデルと版、用途、全引数、可視範囲が一致する場合だけ再利用する。文をまたぐキャッシュは使わない。応答形式が不正な行は ERROR で文を失敗させ、NULL でその行の値だけを NULL にする。権限、送信範囲、予算、通信障害、次元の違反は常にエラー。ベクトル演算は外部送信を伴わない。余弦類似度でゼロベクトルは INVALID_VALUE_FOR_TYPE とする。
+
+#### 9.14.3 監査と費用
+
+`SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` は試行ごとに 1 行。MONITOR USAGE は全件、それ以外は本人分のみ。試行 ID、要求 ID、クエリ ID（SQL 以外は省略可）、利用者 ID、主ロール ID、呼び出し元（SQL・ワークベンチ・CLI・MCP）、モデル ID、用途、経路の識別子、時刻、状態（拒否・予約・成功・失敗・精算待ち）、入出力トークン数、Neuron 使用量、予約額、推定額、料金表の版、エラーコードを記録する。送信前の拒否で未確定のモデル ID・経路や不明な使用量は NULL。経路と料金表の版は配備設定に登録した識別子（1〜128 バイト、ASCII 英数字と `._-`）で表す。入力、応答、秘密、エラー本文を保存しない。金額は百万分の一米ドルの非負整数。Resource Monitor の日次 AI 予算の予約・精算は ADR-0002 §3 に従う。
+
+#### 9.14.4 ML モデル
+
+スキーマの CREATE ML MODEL、親の USAGE、入力の SELECT を要求する。学習は現在の行アクセスとマスキングを適用した SELECT で行う。初版の学習入力には 1 件以上の表またはビューを指定し、すべての入力 ID と版を認可依存先に含める。作成予約時と公開時に、学習時の利用者・主ロール・継承分を含む有効ロール集合を実行主体と突き合わせる。利用者のない実行主体からの学習を許さない。RETRAIN は所有者に限り、入力を再認可する。成功時だけ成果物と可視範囲を一緒に差し替える。
+
+| 種類と呼び出し | 結果 | 段階・確認 |
+|---|---|---|
+| `FORECAST(model, periods)` | 正の指定期数について時刻、予測値、95% 予測区間の下限・上限 | 2-26 未確認 |
+| `ANOMALY_DETECTION(model, timestamp, value)` | 予測値、上下限、区間外かどうか | 2-26 未確認 |
+| `CLASSIFICATION(model, features)` | 予測クラス、各クラスの確率、特徴量ごとの重要度 | 2-27 未確認 |
+
+推論には種類が一致するモデルの USAGE、親の USAGE、現在も有効な入力の読取権限を要求する。学習時と現在の利用者 ID、主ロール ID、有効ロール ID 集合、ポリシーが参照したセッション値、§9.12 の認可依存先 ID と版（ポリシー・マッピング表を含む）がすべて一致する場合だけ許可する。照合に渡す依存先の版は、§4.3 の13 の組が変わるたび更新する識別子とする。カタログ上の版だけでマッピング表の変更を見落としてはならない。現在値は制御プレーンが取得し、クライアントからの申告を使わない。不明・欠落・時刻依存は拒否する。権限の付与や所有権の移転で可視範囲を更新しない。データベース・スキーマの CLONE から ML モデルを除外する。
+
 ## 10. データ型とエラー
 
 ### 10.1 データ型の対応
@@ -1139,7 +1214,8 @@ DISCARD WAP batch2 ON orders;
 | `TIMESTAMP_TZ` | `timestamptz` | 1A | **差異**: 入力の時差（オフセット）を保持せず、UTCに変換して保存する。表示は常にUTC（`+0000`）。`TIMESTAMP_LTZ` とは論理型で区別し、表示が `TIMEZONE` に従わない点が異なる |
 | `TIMESTAMP` | `TIMESTAMP_NTZ` の別名 | 0 | Snowflakeの既定と同じ |
 | `VARIANT`、`OBJECT`、`ARRAY` | `string`（JSON） | 2 | 論理型ごとに保存時に検証する。§10.1.1 |
-| `GEOGRAPHY`、`GEOMETRY`、`VECTOR` | ― | 範囲外 | |
+| `GEOGRAPHY`、`GEOMETRY` | ― | 範囲外 | |
+| `VECTOR(FLOAT, n)` | `list<float>` | 2 | n は 1〜4096。要素は有限の単精度、NULL 不可。列全体は NULL 可。カタログに次元を保持し、読み書き時に長さを検査する。Arrow は FixedSizeList |
 
 #### 10.1.1 半構造化データ（2-08）
 
@@ -1156,9 +1232,9 @@ CREATE TABLE raw_events (payload VARIANT);
 COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON);
 ```
 
-- [PARSE_JSON](https://docs.snowflake.com/en/sql-reference/functions/parse_json) は文字列を厳密な JSON として解釈する。SQL NULL、空文字、空白だけの入力は SQL NULL。文字列 `'null'` は JSON null。不正な JSON・重複キーはエラーで、`TRY_PARSE_JSON` はその場合 SQL NULL を返す。`TO_JSON` は JSON 表現を返す。`IS_NULL_VALUE` は JSON null で真、それ以外の値で偽、SQL NULL では SQL NULL。
+- [PARSE_JSON](https://docs.snowflake.com/en/sql-reference/functions/parse_json) は文字列を厳密な JSON として解釈する。SQL NULL、空文字、空白だけの入力は SQL NULL。`PARSE_JSON('null')` は JSON null。不正な JSON・重複キーはエラーで、`TRY_PARSE_JSON` はその場合 SQL NULL を返す。`TO_JSON` は JSON 表現を返す。`IS_NULL_VALUE` は JSON null で真、それ以外の値で偽、SQL NULL では SQL NULL。 VARCHAR の `'null'` は通常の文字列なので、`IS_NULL_VALUE('null'::VARCHAR)` は偽となる。
 - [パス参照](https://docs.snowflake.com/en/user-guide/querying-semistructured) は `[表別名.]列:key.child[0]`、二重引用符で囲んだキー、0 始まりの非負整数添字を扱う。JSON キーは大文字小文字を区別する。欠損、範囲外、構造の不一致は SQL NULL。パスの結果は JSON 表現で、`::VARCHAR` は文字列の引用符とエスケープを外し、`::BIGINT` は整数を返す。JSON null のこれらの変換は SQL NULL。文字列リテラルやコメントをパスとして置換しない。
-- [FLATTEN](https://docs.snowflake.com/en/sql-reference/functions/flatten) は上記の別名付きの相関した LATERAL 形式と `TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` を扱う。1 階層を展開し、SEQ（入力行の識別子）、KEY、PATH、INDEX、VALUE、THIS（展開元）を返す。配列では KEY は NULL、INDEX は 0 始まり。オブジェクトでは KEY がキー名で INDEX は NULL。空の配列・オブジェクト、スカラー、NULL は 0 行。`SELECT *` は元表の列と展開した 6 列、`e.*` は元表の列、`f.*` は展開した 6 列だけを返す。1 入力値につき最大 100 万要素、展開時の推定サイズは 64 MiB まで。超過時は `RESOURCE_LIMIT_EXCEEDED` とする。再帰展開や OUTER・MODE・PATH 引数は初版の対象外。
+- [FLATTEN](https://docs.snowflake.com/en/sql-reference/functions/flatten) は上記の別名付きの相関した LATERAL 形式と `TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` を扱う。1 階層を展開し、SEQ（入力行の識別子）、KEY、PATH、INDEX、VALUE、THIS（展開元）を返す。配列では KEY は NULL、INDEX は 0 始まり。オブジェクトでは KEY がキー名で INDEX は NULL。空の配列・オブジェクト、スカラー、NULL は 0 行。`SELECT *` は元表の列と展開した 6 列、`e.*` は元表の列、`f.*` は展開した 6 列だけを返す。入力式は元の行ごとに一度だけ評価し、同じ展開元から VALUE と THIS を得る。1 入力値につき最大 100 万要素、展開時の推定サイズは 64 MiB まで。THIS を参照する場合は展開元の JSON のバイト数を要素数分、その推定に含める。超過時は `RESOURCE_LIMIT_EXCEEDED` とする。再帰展開や OUTER・MODE・PATH 引数は初版の対象外。
 - JSON の COPY INTO は、列名照合を指定しない単一の VARIANT・OBJECT・ARRAY 列では 1 レコード全体を読み込む。既定は空行を除く 1 行 1 値。`STRIP_OUTER_ARRAY=TRUE` では外側の配列の各要素を 1 レコードとする。列名照合時は対象の半構造化列に対応する JSON 値を保存し、欠損と明示的な null を区別する。重複取り込み防止、エラー処理、通常列への照合は §9.8 に従う。
 - §8.1 のマスキングは元の列に適用する。パス抽出、展開（THIS を含む）、条件判定、集計のいずれも許可された行とマスキング後の値だけを使う。ロールやポリシーが変わった後に以前のキャッシュを流用しない。
 - ポリシー引数と Stream の元表列でも論理型に従って変換する。`CASE` の結果候補や `COALESCE` の引数が SQL NULL を除いて同じ半構造化型なら、その論理型を維持する。
@@ -1185,6 +1261,16 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
   ```
 
 - 主なエラーコード: `SYNTAX_ERROR`、`OBJECT_NOT_FOUND`、`OBJECT_ALREADY_EXISTS`、`INSUFFICIENT_PRIVILEGES`（存在を知っているオブジェクトへの操作が足りない場合だけ）、`NO_CURRENT_DATABASE`、`NO_CURRENT_SCHEMA`、`NO_CURRENT_WAREHOUSE`、`WAREHOUSE_SUSPENDED`、`WAREHOUSE_SIZE_NOT_AVAILABLE`、`STATEMENT_TIMEOUT`、`QUEUE_TIMEOUT`、`QUERY_CANCELLED`、`TIME_TRAVEL_DATA_NOT_AVAILABLE`、`NUMERIC_VALUE_OUT_OF_RANGE`、`POLICY_VIOLATION`（書き込み後の検査）、`COMMIT_CONFLICT`、`OPERATION_ID_CONFLICT`、`OPERATION_OUTCOME_UNKNOWN`（結果不明の操作に依存する処理を止めている）、`OPERATION_ID_EXPIRED`（重複防止の期間を過ぎた操作ID）、`OPERATION_ID_CLOCK_SKEW`（端末の時計が進みすぎた操作ID）、`FEATURE_NOT_SUPPORTED`、`CATALOG_VERSION_CHANGED`（再試行可能）。
+
+| 2-20 のエラー | SQLSTATE | HTTP | 意味 |
+|---|---|---|---|
+| AI_UNAVAILABLE | 08006 | 503 | 停止、経路未設定、通信不能 |
+| AI_DATA_SCOPE_VIOLATION | 42501 | 403 | 送信先、用途、項目の許可なし |
+| AI_RESPONSE_INVALID | 22000 | 502 | AI の応答形式が不正 |
+| VECTOR_DIMENSION_MISMATCH | 22023 | 400 | 宣言・値・演算の次元不一致 |
+
+予算超過は RESOURCE_LIMIT_EXCEEDED、可視範囲の不一致は §9.12 と同じ OBJECT_NOT_FOUND を使う。
+
 - 計画02で加えたエラーコード: `INVALID_PRIVILEGE`（対象に付けられない権限、`OWNERSHIP` の通常の付与、`READ` のない `WRITE` など）、`ROLE_GRANT_CYCLE`、`DEPENDENT_GRANTS_EXIST`、`CURRENT_GRANTS_EXIST`、`LAST_ACCOUNTADMIN`、`SYSTEM_OBJECT_PROTECTED`、`OBJECT_HAS_DEPENDENTS`、`INVALID_STATE`（ウェアハウスの状態の遷移、1つの列に2つ目のマスキングポリシーなど）、`INVALID_PARAMETER_VALUE`、`REGISTRATION_LIMIT_REACHED`、`INTERNAL_ERROR`。計画03で `INVALID_VALUE_FOR_TYPE`（列の型に変換できない値。`INSERT` の `'abc'` → `BIGINT` など）を加えた。計画07で `AUTHORIZATION_UNAVAILABLE`（権限の正本（Account DO）と通信できず、文の認可を確定できない。§4.3の13により推測で許可せず拒否する。SQLSTATE `08006`、HTTP 503）を加えた。計画1A-03で `RESOURCE_LIMIT_EXCEEDED`（費用の上限に達した。§6.4。SQLSTATE `53000`、HTTP 429）を加えた。SQLSTATEとの対応はコア（`crates/core/src/error.rs`）が持つ。
 
 ## 11. Snowflakeとの差異
@@ -1209,8 +1295,10 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | CLONEとポリシー | テーブル単体のCLONEは元のポリシーを参照する。スキーマ・データベースのCLONEでは、中のポリシーも複製され、複製先を指す | どのCLONEでも、ポリシーとマッピングテーブルは複製せず、複製先は元のポリシーを参照し続ける。継承した割り当ての解除には§4.3の14の権限が要り、参照されている元のポリシーは削除できない | 複製した人が保護を緩められないようにするため（§7.2） |
 | 保存した結果の再利用 | 結果キャッシュは条件を満たせば利用者をまたぐ | 本人だけ、読むたびに認可をやり直す | 降格後の再読を防ぐため（§9.12） |
 | 照合順序 | `COLLATE` を指定できる | なし（バイト順） | |
-| データベースロール | あり | 段階2で検討 | |
+| データベースロール | あり | 2-09 で見送り | §4.5 |
 | UDF・ストアドプロシージャ | SQL・JavaScript・Python・Java・Scala、Snowflake Scripting | スカラーのSQL UDFだけ | エンジンのContainerが信頼境界のため（ADR-0001 帰結） |
+| モデル作成権限 | 独自のモデル作成権限に対応なし | GRANT ALL の対象外（§4.2） | 過去の記録の再生による暗黙の権限拡大を防ぐ |
+| AI・ML・ベクトル | Cortex、VECTOR | 自前のモデル名と権限・許可経路で §9.14 の関数を提供。Cortex のサービス、名前空間、全シグネチャとの互換性は保証しない。VECTOR は FLOAT のみ | [ADR-0002](../adr/0002-ai-and-ml.md) |
 | 範囲外 | Secure Data Sharing、Marketplace、レプリケーションとフェイルオーバー、Cortex、Hybrid Tables、Snowpark、マテリアライズドビュー | ― | ADR-0001 §9 |
 
 ## 12. 計画との対応
@@ -1224,3 +1312,4 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | 06 Containers | §6.2のサイズごとのContainerクラス、§7.2のCLONEの作り方、§7.4の自動メンテナンスの無効化 |
 | 07 エッジ | §9で「制御」の段階0の文、§5.1のセッション |
 | 11 SQL面 | §9の全コマンドのパーサの実装と確認（確認欄を埋める）、振り分け、必要な能力の分類。出口の条件は、段階0の文のパース・振り分け・実行結果が通ること。段階1の文は、手書きの文の文法を定義し、sqlparserに任せる文のパースの可否を版を固定して記録する（段階0の出口の条件にはしない） |
+| 2-20 ADR-0002 と仕様書 | §3、§4.2、§5.3、§8.6、§9.14、§10、§11 の AI・ML とベクトルの型と権限 |

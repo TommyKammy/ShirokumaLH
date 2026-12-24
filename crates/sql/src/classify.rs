@@ -10,7 +10,8 @@ use std::ops::ControlFlow;
 use shirokuma_contracts::capability::Capabilities;
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use sqlparser::ast::{
-    AccessExpr, Expr, Ident, ObjectName, ObjectNamePart, Statement, TableFactor, Visit, Visitor,
+    AccessExpr, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, ObjectNamePart, Statement,
+    TableFactor, Visit, Visitor,
 };
 
 use crate::functions;
@@ -159,6 +160,8 @@ impl CteScopes {
 struct Walker<'d> {
     // AT and BEFORE are represented as functions in the AST, not scalar UDFs.
     versions: BTreeSet<*const Expr>,
+    // AI_CLASSIFY の第2引数の `ARRAY_CONSTRUCT(...)` は配列構文であり、UDF ではない。
+    classify_arrays: BTreeSet<*const Expr>,
     defs: &'d dyn Definitions,
     scope: NameScope,
     stack: Vec<String>,
@@ -270,6 +273,25 @@ impl Walker<'_> {
         Ok(())
     }
 
+    fn mark_classify_array(&mut self, f: &sqlparser::ast::Function) {
+        let is_unqualified = |name: &ObjectName, expected: &str| matches!(normalize_name(name).as_deref(), Some([part]) if part == expected);
+        if !is_unqualified(&f.name, "AI_CLASSIFY") {
+            return;
+        }
+        let Some(args) = query::arguments(f) else {
+            return;
+        };
+        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))) = args.get(1) else {
+            return;
+        };
+        let Expr::Function(array) = arg else {
+            return;
+        };
+        if is_unqualified(&array.name, "ARRAY_CONSTRUCT") {
+            self.classify_arrays.insert(std::ptr::from_ref(arg));
+        }
+    }
+
     fn function(&mut self, name: &ObjectName) -> Result<()> {
         let Some(parts) = normalize_name(name) else {
             return Err(Error::new(
@@ -357,8 +379,12 @@ impl Visitor for Walker<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Error> {
+        if let Expr::Function(f) = expr {
+            self.mark_classify_array(f);
+        }
         let r = match expr {
             Expr::Function(_) if self.versions.remove(&std::ptr::from_ref(expr)) => Ok(()),
+            Expr::Function(_) if self.classify_arrays.remove(&std::ptr::from_ref(expr)) => Ok(()),
             Expr::Function(f) => self.function(&f.name),
             // `seq.NEXTVAL`（列名と区別できない場合も書込として扱う。広く分類する側に倒す）。
             Expr::CompoundIdentifier(parts)
@@ -388,6 +414,39 @@ impl Visitor for Walker<'_> {
     }
 }
 
+/// 単独の `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` か（仕様書 §9.14.3、ai-governance §1）。
+///
+/// トークン単位で厳密に照合する。引用符なしの識別子は大文字・小文字を区別せず大文字に正規化し、
+/// 引用符付きの識別子はそのまま（大文字・小文字を区別して）照合する。末尾の `;` は1つだけ許す。
+pub fn is_ai_usage_history(sql: &str) -> bool {
+    use crate::lexer::{Kind, Token, tokenize};
+
+    let Ok(tokens) = tokenize(sql) else {
+        return false;
+    };
+    let tokens: &[Token] = if tokens.last().is_some_and(|t| t.is_symbol(";")) {
+        &tokens[..tokens.len() - 1]
+    } else {
+        &tokens
+    };
+    let matches_ident = |token: &Token, expected: &str| match &token.kind {
+        Kind::Word(word) => word.eq_ignore_ascii_case(expected),
+        Kind::Quoted(quoted) => quoted == expected,
+        _ => false,
+    };
+    let [select, star, from, database, dot1, schema, dot2, view] = tokens else {
+        return false;
+    };
+    select.is_word("SELECT")
+        && star.is_symbol("*")
+        && from.is_word("FROM")
+        && matches_ident(database, "SHIROKUMA")
+        && dot1.is_symbol(".")
+        && matches_ident(schema, "ACCOUNT_USAGE")
+        && dot2.is_symbol(".")
+        && matches_ident(view, "AI_USAGE_HISTORY")
+}
+
 /// sqlparserで読んだ文の必要な能力。
 pub fn statement_capabilities(
     stmt: &Statement,
@@ -396,6 +455,7 @@ pub fn statement_capabilities(
 ) -> Result<Capabilities> {
     let mut w = Walker {
         versions: BTreeSet::new(),
+        classify_arrays: BTreeSet::new(),
         defs,
         scope: scope.clone(),
         stack: Vec::new(),

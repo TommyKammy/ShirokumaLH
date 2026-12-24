@@ -325,6 +325,7 @@ impl Catalog {
     fn validate_detail(
         &self,
         rs: &RoleSet,
+        user: Option<ObjectId>,
         detail: &Detail,
         replacing: Option<ObjectId>,
     ) -> Result<()> {
@@ -377,6 +378,34 @@ impl Catalog {
                 Ok(())
             }
             Detail::ResourceMonitor(detail) => detail.validate(),
+            Detail::AiModel(detail) => detail.validate(),
+            Detail::MlModel(detail) => {
+                detail.validate()?;
+                let Some(user) = user else {
+                    return Err(Error::not_found("ML MODEL"));
+                };
+                if detail.training_scope.user != Some(user)
+                    || detail.training_scope.primary_role != Some(rs.primary())
+                    || detail.training_scope.active_roles.as_ref() != Some(rs.all())
+                {
+                    return Err(Error::not_found("ML MODEL"));
+                }
+                for r in &detail.referenced {
+                    let Some(referenced) = self.objects.get(r) else {
+                        return Err(Error::not_found("referenced object"));
+                    };
+                    let name = self.qualified_name(*r);
+                    if !self.is_visible(roles, *r)
+                        || !matches!(referenced.kind, ObjectKind::Table | ObjectKind::View)
+                    {
+                        return Err(Error::not_found(&name));
+                    }
+                    if !self.holds(roles, GrantTarget::Object(*r), Privilege::Select) {
+                        return Err(Error::insufficient(Privilege::Select.name(), &name));
+                    }
+                }
+                Ok(())
+            }
             Detail::StorageIntegration(detail) => {
                 if detail.provider != "S3" || detail.allowed_locations.is_empty() {
                     return Err(Error::new(
@@ -588,7 +617,7 @@ impl Catalog {
                 CreatePlan::Replace(old) => Some(old),
                 CreatePlan::New => None,
             };
-        self.validate_detail(&rs, &new.detail, replacing)?;
+        self.validate_detail(&rs, p.user, &new.detail, replacing)?;
         self.objects.insert(
             id,
             Object {
@@ -798,7 +827,7 @@ impl Catalog {
             {
                 return Err(Error::internal("stream source version is missing"));
             }
-            self.validate_detail(&rs, &detail, replaced)?;
+            self.validate_detail(&rs, pending.principal.user, &detail, replaced)?;
         }
         if let Some(old) = replaced {
             if self.objects[&old].kind == ObjectKind::Role {
@@ -998,7 +1027,10 @@ impl Catalog {
                 .values()
                 .filter(|o| o.parent == Some(parent_id) && o.is_active())
                 .filter(|o| {
-                    o.kind != ObjectKind::Tag && !o.kind.is_policy() && !mapping.contains(&o.id)
+                    o.kind != ObjectKind::Tag
+                        && o.kind != ObjectKind::MlModel
+                        && !o.kind.is_policy()
+                        && !mapping.contains(&o.id)
                 })
                 .map(|o| o.id)
                 .collect();
