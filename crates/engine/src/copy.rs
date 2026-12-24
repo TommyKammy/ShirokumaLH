@@ -112,6 +112,7 @@ struct Decoder<'a> {
     schema: SchemaRef,
     limits: &'a [(usize, u32)],
     variants: &'a [(String, String)],
+    vectors: &'a [crate::vector_storage::VectorColumn],
     rows: Vec<Row>,
     batches: Vec<RecordBatch>,
     parsed: u64,
@@ -307,7 +308,16 @@ impl Decoder<'_> {
         let mut valid = vec![true; rows];
         let mut arrays = Vec::new();
         for (i, (field, input)) in self.schema.fields().iter().zip(inputs).enumerate() {
-            let mut col = cast(input.as_ref(), field.data_type()).map_err(|_| bad())?;
+            let mut col = if let Some(vector) = self
+                .vectors
+                .iter()
+                .find(|vector| vector.name == field.name().as_str())
+            {
+                let _ = vector;
+                crate::vector_storage::coerce_vector_array(&input, field)?
+            } else {
+                cast(input.as_ref(), field.data_type()).map_err(|_| bad())?
+            };
             if let Some(kind) = self.variant_kind(field.name()) {
                 let text = cast(col.as_ref(), &DataType::Utf8).map_err(|_| bad())?;
                 let strings = text
@@ -636,8 +646,12 @@ impl Engine {
                     namespace: b.namespace.clone(),
                     wap_branch: None,
                 };
+                let vectors = target.pinned.vectors().to_vec();
                 check_current(&target)?;
-                let schema = Arc::new(schema_to_arrow_schema(target.pinned.iceberg_schema())?);
+                let schema = crate::vector_storage::arrow_schema_with_vectors(
+                    target.pinned.iceberg_schema(),
+                    target.pinned.vectors(),
+                )?;
                 let modified: Vec<String> = if read.columns.is_empty() {
                     target
                         .pinned
@@ -667,6 +681,7 @@ impl Engine {
                         schema: schema.clone(),
                         limits: &limits,
                         variants: &target.variants,
+                        vectors: &vectors,
                         parsed: 0,
                         errors: 0,
                         rows: vec![],
@@ -774,6 +789,7 @@ mod tests {
             schema: schema.clone(),
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -811,6 +827,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &obj,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -842,6 +859,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -882,6 +900,7 @@ mod tests {
             schema: schema.clone(),
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -921,6 +940,7 @@ mod tests {
             )])),
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -956,6 +976,7 @@ mod tests {
             )])),
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1011,6 +1032,7 @@ mod tests {
             ])),
             limits: &[(2, 3)],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1066,6 +1088,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1152,6 +1175,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],

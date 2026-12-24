@@ -18,7 +18,6 @@ use datafusion::sql::sqlparser::ast::VisitMut;
 use datafusion::sql::sqlparser::ast::{
     self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
 };
-use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::Type;
 use iceberg::table::Table;
 
@@ -297,7 +296,12 @@ pub(crate) async fn evaluate(
         })
         .ok_or_else(|| EngineError::internal("Missing stream row identity field"))?;
     let hidden_name = hidden_field.name.clone();
-    let physical_schema = Arc::new(schema_to_arrow_schema(&iceberg_schema)?);
+    let vectors = crate::vector_storage::vectors_from_schema_and_types(
+        &iceberg_schema,
+        &source.column_types,
+    )?;
+    let physical_schema =
+        crate::vector_storage::arrow_schema_with_vectors(&iceberg_schema, &vectors)?;
     let user = user_schema(
         &physical_schema,
         hidden_id,

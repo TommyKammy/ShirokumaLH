@@ -462,6 +462,7 @@ fn view_inner(
         )
         .await?;
         let mut parsed = crate::engine::parse_bound(&v.sql, &security)?;
+        crate::vector::rewrite_statement(&mut parsed)?;
         crate::variant::rewrite_statement(&mut parsed, &crate::variant::TypeCatalog::empty())?;
         let mut plan = dctx
             .state()

@@ -1,11 +1,75 @@
 //! 論理型とIcebergの型の対応（仕様書 §10.1）。段階0で使う型だけを扱う。
 
-use iceberg::spec::{PrimitiveType, Type};
+use std::sync::Arc;
 
-use crate::error::{EngineError, Result};
+use iceberg::spec::{ListType, NestedField, PrimitiveType, Type};
+use shirokuma_core::vector::{VECTOR_ELEMENT_TYPE, VectorType};
+
+use crate::error::{EngineError, ErrorCode, Result};
+
+/// `VECTOR(FLOAT, n)` の次元を返す。別の型なら `None`。
+/// 不正な `VECTOR` 宣言は仕様のとおり構文エラーまたは引数エラーにする。
+pub(crate) fn vector_dimension(logical: &str) -> Result<Option<u32>> {
+    let upper = logical.trim().to_ascii_uppercase();
+    let base = upper
+        .split_once('(')
+        .map_or(upper.as_str(), |(b, _)| b.trim());
+    if base != "VECTOR" {
+        return Ok(None);
+    }
+    let invalid = || EngineError::syntax(format!("invalid type: {logical}"));
+    let Some(open) = upper.find('(') else {
+        return Err(invalid());
+    };
+    let inner = upper[open + 1..].strip_suffix(')').ok_or_else(invalid)?;
+    let mut parts = inner.split(',').map(str::trim);
+    let element = parts.next().ok_or_else(invalid)?;
+    let dimension = parts.next().ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    if element != VECTOR_ELEMENT_TYPE {
+        return Err(EngineError::new(
+            ErrorCode::InvalidParameterValue,
+            format!("VECTOR element type must be {VECTOR_ELEMENT_TYPE}."),
+        ));
+    }
+    if dimension.is_empty() || !dimension.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let dimension: u32 = dimension.parse().map_err(|_| invalid())?;
+    let vector_type =
+        VectorType::new(dimension).map_err(|err| EngineError::new(err.code, err.message))?;
+    Ok(Some(vector_type.dimension()))
+}
+
+/// VECTORのIceberg型。要素は必須の単精度浮動小数点で、一意な要素フィールドIDを持つ。
+pub(crate) fn vector_iceberg_type(element_id: i32) -> Type {
+    Type::List(ListType::new(Arc::new(NestedField::list_element(
+        element_id,
+        Type::Primitive(PrimitiveType::Float),
+        true,
+    ))))
+}
+
+/// 新しく割り当てるフィールドIDを使ってIceberg型を作る。
+/// `next_id` はVECTORの要素フィールドIDの割り当てにだけ進める。
+pub(crate) fn iceberg_type_with_next_id(logical: &str, next_id: &mut i32) -> Result<Type> {
+    if vector_dimension(logical)?.is_some() {
+        let id = *next_id;
+        *next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| EngineError::internal("field id overflow"))?;
+        return Ok(vector_iceberg_type(id));
+    }
+    iceberg_type(logical)
+}
 
 /// 論理型の名前（`BIGINT`、`NUMBER(10,2)`、`VARCHAR(20)` など）からIcebergの型を決める。
 pub fn iceberg_type(logical: &str) -> Result<Type> {
+    if vector_dimension(logical)?.is_some() {
+        return Ok(vector_iceberg_type(1));
+    }
     let upper = logical.trim().to_ascii_uppercase();
     let (base, args) = match upper.find('(') {
         Some(i) => {

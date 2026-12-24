@@ -376,15 +376,69 @@ fn ordinary_ai_prefix_udf_is_preserved_for_normal_binding() {
 }
 
 #[test]
-fn ai_embed_and_malformed_calls_are_rejected() {
+fn ai_embed_plans_like_complete() {
+    let p = plan(
+        "SELECT id, AI_EMBED('my_model', note) AS embedding, \
+                ai_embed('\"Mixed_Case\"', note) FROM t",
+    );
+    assert_eq!(
+        p["columns"],
+        json!([
+            {"kind":"pass","index":0},
+            {"kind":"ai","name":"EMBEDDING","purpose":"EMBED","model":"MY_MODEL","args":[1]},
+            {"kind":"ai","name":"AI_EMBED","purpose":"EMBED","model":"Mixed_Case","args":[2]}
+        ])
+    );
+    let stmt = parse_plan(&p);
+    assert_no_ai(&stmt);
+    let proj = projection(&stmt);
+    assert_eq!(proj.len(), 3);
+    let sql = p["sql"].as_str().unwrap();
+    assert!(sql.contains(" AS \"__SHIROKUMA_ARG_0\""), "{sql}");
+    assert!(sql.contains(" AS \"__SHIROKUMA_ARG_1\""), "{sql}");
+    assert!(!sql.to_uppercase().contains("AI_EMBED"), "{sql}");
+
+    assert_eq!(
+        plan("SELECT AI_EMBED('lowercase', 'x')")["columns"][0]["model"],
+        "LOWERCASE"
+    );
+    assert_eq!(
+        plan("SELECT AI_EMBED('\"A\"\"B\"', note) FROM t")["columns"][0]["model"],
+        "A\"B"
+    );
+    let null = plan("SELECT AI_EMBED('m', NULL)");
+    let stmt = parse_plan(&null);
+    let proj = projection(&stmt);
+    let SelectItem::ExprWithAlias { expr, .. } = &proj[0] else {
+        panic!("expected arg alias");
+    };
+    assert!(matches!(expr, Expr::Value(v) if matches!(v.value, AstValue::Null)));
+}
+
+#[test]
+fn ai_embed_rejects_nested_non_select_and_malformed_calls() {
+    let feature = ErrorCode::FeatureNotSupported;
     for sql in [
-        "SELECT AI_EMBED('m', note) FROM t",
         "SELECT upper(AI_EMBED('m', note)) FROM t",
-        "SELECT AI_EMBED('m', note) FROM t WHERE x = 1",
+        "SELECT AI_EXTRACT(AI_EMBED('m', note), 'q') FROM t",
+        "SELECT AI_EMBED('m', AI_SUMMARIZE(note)) FROM t",
+        "SELECT AI_EMBED('m', AI_EMBED('m', note)) FROM t",
+        "SELECT id FROM t WHERE AI_EMBED('m', note) IS NOT NULL",
+        "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE AI_EMBED('m', u.note) IS NOT NULL)",
+        "SELECT id FROM t GROUP BY AI_EMBED('m', note)",
+        "SELECT id FROM t ORDER BY AI_EMBED('m', note)",
+        "SELECT id FROM (SELECT AI_EMBED('m', note) FROM t) s",
+        "WITH x AS (SELECT AI_EMBED('m', note) AS e FROM t) SELECT e FROM x",
+        "SELECT AI_EMBED('m', note) FROM t UNION ALL SELECT 'x'",
+        "SELECT DISTINCT AI_EMBED('m', note) FROM t",
+        "SELECT *, AI_EMBED('m', note) FROM t",
+        "INSERT INTO u SELECT AI_EMBED('m', note) FROM t",
+        "INSERT INTO u VALUES (AI_EMBED('m', note))",
+        "UPDATE t SET a = AI_EMBED('m', b)",
+        "DELETE FROM t WHERE AI_EMBED('m', note) IS NOT NULL",
+        "EXPLAIN SELECT AI_EMBED('m', note) FROM t",
     ] {
-        let error = plan_sql(sql).expect_err(sql);
-        assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{sql}");
-        assert!(error.message.contains("2-23"), "{sql}: {error:?}");
+        assert_eq!(err(sql), feature, "{sql}");
     }
     let syntax = ErrorCode::SyntaxError;
     for sql in [
@@ -393,6 +447,13 @@ fn ai_embed_and_malformed_calls_are_rejected() {
         "SELECT AI_COMPLETE(123, 'p')",
         "SELECT AI_COMPLETE('bad-name', 'p')",
         "SELECT AI_COMPLETE('a.b', 'p')",
+        "SELECT AI_EMBED(note) FROM t",
+        "SELECT AI_EMBED('m', note, 'x') FROM t",
+        "SELECT AI_EMBED(NULL, note) FROM t",
+        "SELECT AI_EMBED(123, note) FROM t",
+        "SELECT AI_EMBED('bad-name', note) FROM t",
+        "SELECT AI_EMBED('a.b', note) FROM t",
+        "SELECT AI_EMBED(model => 'm', text => note) FROM t",
         "SELECT AI_SUMMARIZE()",
         "SELECT AI_TRANSLATE(note, 'en')",
         "SELECT AI_COMPLETE(model => 'm', prompt => 'p')",
@@ -402,8 +463,10 @@ fn ai_embed_and_malformed_calls_are_rejected() {
     for sql in [
         "SELECT AI_CLASSIFY(DISTINCT note, ['a']) FROM t",
         "SELECT AI_SUMMARIZE(note) OVER () FROM t",
+        "SELECT AI_EMBED(DISTINCT 'm', note) FROM t",
+        "SELECT AI_EMBED('m', note) OVER () FROM t",
     ] {
-        assert_eq!(err(sql), ErrorCode::FeatureNotSupported, "{sql}");
+        assert_eq!(err(sql), feature, "{sql}");
     }
     assert_eq!(
         err("SELECT AI_SUMMARIZE(note) FROM t; SELECT 1"),

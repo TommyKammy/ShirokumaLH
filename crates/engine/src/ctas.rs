@@ -106,6 +106,7 @@ impl Engine {
             ));
         }
         let mut parsed = parse_bound(&sql, &scope.security)?;
+        crate::vector::rewrite_statement(&mut parsed)?;
         let types = crate::variant::TypeCatalog::from_scope_with_streams(
             &scope.bindings,
             &scope.views,
@@ -179,6 +180,17 @@ impl Engine {
                         Binary | LargeBinary | BinaryView => "BINARY".into(),
                         Boolean => "BOOLEAN".into(),
                         Date32 => "DATE".into(),
+                        FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
+                            let dimension = u32::try_from(*size).map_err(|_| {
+                                EngineError::new(
+                                    ErrorCode::InvalidParameterValue,
+                                    "VECTOR dimension must be between 1 and 4096.",
+                                )
+                            })?;
+                            let vector = shirokuma_core::vector::VectorType::new(dimension)
+                                .map_err(|err| EngineError::new(err.code, err.message))?;
+                            format!("VECTOR(FLOAT,{})", vector.dimension())
+                        }
                         other => {
                             return Err(EngineError::unsupported(format!(
                                 "Unsupported CTAS output type {other}"
@@ -254,7 +266,19 @@ impl Engine {
                 .ok_or_else(|| EngineError::internal("Missing CTAS row identity"))?;
             let schema =
                 crate::row_identity::logical_schema(metadata, metadata.current_schema().clone())?;
-            let target = Arc::new(schema_to_arrow_schema(&schema)?);
+            let declared: Vec<(String, String)> = schema
+                .as_struct()
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| {
+                    plan.columns
+                        .get(i)
+                        .map(|column| (field.name.clone(), column.logical_type.clone()))
+                })
+                .collect();
+            let vectors = crate::vector_storage::vectors_from_schema_and_types(&schema, &declared)?;
+            let target = crate::vector_storage::arrow_schema_with_vectors(&schema, &vectors)?;
             let modified: Vec<String> = target
                 .fields()
                 .iter()
@@ -287,14 +311,18 @@ impl Engine {
                 let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
                 for (i, (column, field)) in batch.columns().iter().zip(target.fields()).enumerate()
                 {
-                    let mut col = cast_with_options(
-                        column,
-                        field.data_type(),
-                        &CastOptions {
-                            safe: false,
-                            ..Default::default()
-                        },
-                    )?;
+                    let mut col = if vectors.iter().any(|v| v.name == field.name().as_str()) {
+                        crate::vector_storage::coerce_vector_array(column, field)?
+                    } else {
+                        cast_with_options(
+                            column,
+                            field.data_type(),
+                            &CastOptions {
+                                safe: false,
+                                ..Default::default()
+                            },
+                        )?
+                    };
                     if let Some(kind) = plan
                         .columns
                         .get(i)

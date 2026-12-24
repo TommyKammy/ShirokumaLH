@@ -148,14 +148,18 @@ impl Arm {
         for (expr, &pos) in self.expressions.iter().zip(&self.columns) {
             let value = expr.evaluate(rows)?.into_array(rows.num_rows())?;
             let field = base.field(pos);
-            let mut col = cast_with_options(
-                &value,
-                field.data_type(),
-                &CastOptions {
-                    safe: false,
-                    ..Default::default()
-                },
-            )?;
+            let mut col = if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
+                crate::vector_storage::coerce_vector_array(&value, field)?
+            } else {
+                cast_with_options(
+                    &value,
+                    field.data_type(),
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?
+            };
             if let Some((_, kind)) = variants.iter().find(|(n, _)| n == field.name()) {
                 col = crate::variant::canonicalize_array(kind, &col)?;
             }
@@ -367,7 +371,10 @@ pub(super) fn prepare<'a>(
         }
         let total = counts.iter().sum();
         let mut change = SnapshotChange::default();
-        let physical = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+        let physical = Arc::new(crate::vector_storage::arrow_schema_with_vectors(
+            table.metadata().current_schema().as_ref(),
+            target.pinned.vectors(),
+        )?);
         let projection = physical_projection(target)?;
         let mut changed = inserted.clone();
         for file in affected {

@@ -1170,8 +1170,8 @@ REVOKE USAGE ON { AI | ML } MODEL <name> FROM ROLE <role>
 | `AI_EXTRACT(text, question)`、`AI_SUMMARIZE(text)` | VARCHAR の抽出結果、要約 | 2-22 可（ローカル） |
 | `AI_SENTIMENT(text)` | FLOAT（−1〜1） | 2-22 可（ローカル） |
 | `AI_TRANSLATE(text, from_lang, to_lang)` | VARCHAR の訳文 | 2-22 可（ローカル） |
-| `AI_EMBED(model, text)` | モデルに登録した次元の VECTOR(FLOAT, n) | 2-23 未確認 |
-| `VECTOR_COSINE_SIMILARITY(a,b)`、`VECTOR_L2_DISTANCE(a,b)`、`VECTOR_INNER_PRODUCT(a,b)` | 同一次元の 2 値から FLOAT の余弦類似度、距離、内積 | 2-23 未確認 |
+| `AI_EMBED(model, text)` | モデルに登録した次元の VECTOR(FLOAT, n) | [2-23 可（ローカル、模擬モデル）](../measurements/2-23-vector-search.md) |
+| `VECTOR_COSINE_SIMILARITY(a,b)`、`VECTOR_L2_DISTANCE(a,b)`、`VECTOR_INNER_PRODUCT(a,b)` | 同一次元の 2 値から FLOAT の余弦類似度、距離、内積 | [2-23 可（ローカル）](../measurements/2-23-vector-search.md) |
 
 model は登録した SQL 名を表す文字列リテラル。省略形の関数は対応する用途ごとの既定モデルを文開始時に解決する。未設定なら AI_UNAVAILABLE。各用途は関数名の AI_ を除いた名前に対応する。入力の SQL NULL は送信せず NULL を返す。認可と送信範囲は行評価前に検査し、送信時にも再確認する。
 

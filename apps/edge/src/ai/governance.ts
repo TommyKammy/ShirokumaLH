@@ -190,7 +190,13 @@ const FAILURE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["STATEMENT_TIMEOUT", "The AI request exceeded its deadline."],
   ["OPERATION_OUTCOME_UNKNOWN", "The AI request outcome is unknown."],
   ["QUERY_CANCELLED", "The query was cancelled."],
+  ["VECTOR_DIMENSION_MISMATCH", "The embedding dimension does not match the registered model."],
+  ["INVALID_VALUE_FOR_TYPE", "The AI value does not match the expected type."],
 ]);
+const EXTRA_CORE_ERRORS: Readonly<Record<string, { sqlstate: string; status: number }>> = {
+  VECTOR_DIMENSION_MISMATCH: { sqlstate: "22023", status: 400 },
+  INVALID_VALUE_FOR_TYPE: { sqlstate: "22018", status: 400 },
+};
 const HISTORY_COLUMNS: ResultSet["columns"] = [
   { name: "ATTEMPT_ID", type: "text" },
   { name: "REQUEST_ID", type: "text" },
@@ -221,14 +227,18 @@ function normalizeCode(code: string, fallback: string): string {
 
 function fail(code: string, fallback = "AI_UNAVAILABLE", message?: string): CoreFailure {
   const selected = normalizeCode(code, normalizeCode(fallback, "INTERNAL_ERROR"));
-  return codedFailure(
-    selected,
-    message ?? FAILURE_MESSAGES.get(selected) ?? "The AI request could not be completed.",
-    "INTERNAL_ERROR",
-  );
+  const text = message ?? FAILURE_MESSAGES.get(selected) ?? "The AI request could not be completed.";
+  const extra = EXTRA_CORE_ERRORS[selected];
+  if (extra !== undefined) {
+    return new CoreFailure({ code: selected, message: text, ...extra });
+  }
+  return codedFailure(selected, text, "INTERNAL_ERROR");
 }
 
 function ledgerCode(code: string): AiErrorCode {
+  if (code === "VECTOR_DIMENSION_MISMATCH" || code === "INVALID_VALUE_FOR_TYPE") {
+    return "AI_RESPONSE_INVALID";
+  }
   return LEDGER_ERRORS.has(code) ? (code as AiErrorCode) : "AI_UNAVAILABLE";
 }
 

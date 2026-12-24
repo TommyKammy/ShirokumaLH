@@ -108,6 +108,22 @@ function planFor(
   };
 }
 
+function embedPlan(model: string | null = "EMBED_MODEL"): AiSqlPlan {
+  return {
+    sql: "SELECT ID, AI_EMBED('EMBED_MODEL', INPUT) AS EMBEDDING FROM T",
+    columns: [
+      { kind: "pass", index: 0 },
+      {
+        kind: "ai",
+        name: "EMBEDDING",
+        purpose: "EMBED",
+        model,
+        args: [1],
+      },
+    ],
+  };
+}
+
 function makeLedger(): {
   ledger: AiLedger;
   sql: AiLedgerSql;
@@ -974,6 +990,103 @@ describe("runAiSql orchestration", () => {
       outputTokens: null,
     });
     expect(f.sql("SELECT held_micros FROM ai_ledger_day")[0]?.["held_micros"]).toBe(0);
+  });
+
+  it("runs AI_EMBED with the registered model dimension, fixed output type, and EMBED ledger accounting", async () => {
+    const f = makeFixture({
+      context: { purposes: ["EMBED"], dimension: 3 },
+      inputValues: ["hello"],
+    });
+    f.state.reply = {
+      status: "ok",
+      text: JSON.stringify({ rows: [{ id: 0, value: [1, 0, 0] }] }),
+      inputTokens: 4,
+      outputTokens: 0,
+      estimatedMicros: 4,
+    };
+    const result = await run(f, { plan: embedPlan() });
+    const decoded = decoderTable(base64ToBytes(result.arrow));
+    expect(decoded.schema.fields[1]!.type.toString()).toBe("FixedSizeList[3]<Float32>");
+    const vector = decoded.getChildAt(1).get(0) as unknown as ArrayLike<number>;
+    expect(Array.from(vector)).toEqual([1, 0, 0]);
+    expect(decoded.getChildAt(0).get(0)).toBe("r0");
+    expect(f.calls.send).toBe(1);
+    expect(history(f)).toMatchObject([
+      {
+        state: "SUCCEEDED",
+        purpose: "EMBED",
+        modelId: MODEL,
+        inputTokens: 4,
+        outputTokens: 0,
+        estimatedMicros: 4,
+        errorCode: null,
+      },
+    ]);
+  });
+
+  it("rejects an EMBED model without a valid registered dimension before reading or sending", async () => {
+    const cases: { dimension: number | null; code: string }[] = [
+      { dimension: null, code: "AI_DATA_SCOPE_VIOLATION" },
+      { dimension: 0, code: "AUTHORIZATION_UNAVAILABLE" },
+      { dimension: 4097, code: "AUTHORIZATION_UNAVAILABLE" },
+    ];
+    for (const testCase of cases) {
+      const f = makeFixture({
+        context: { purposes: ["EMBED"], dimension: testCase.dimension },
+      });
+      await expectCode(run(f, { plan: embedPlan() }), testCase.code);
+      expect(f.calls.read, String(testCase.dimension)).toBe(0);
+      expect(f.calls.send, String(testCase.dimension)).toBe(0);
+    }
+  });
+
+  it("fails the whole EMBED statement on a wrong dimension response even in NULL row mode", async () => {
+    const f = makeFixture({
+      context: { purposes: ["EMBED"], dimension: 3, row_error_mode: "NULL" },
+      inputValues: ["hello"],
+    });
+    f.state.reply = {
+      status: "ok",
+      text: JSON.stringify({ rows: [{ id: 0, value: [1, 0] }] }),
+      inputTokens: 4,
+      outputTokens: 0,
+      estimatedMicros: 4,
+    };
+    await expectCode(run(f, { plan: embedPlan() }), "VECTOR_DIMENSION_MISMATCH");
+    expect(f.calls.send).toBe(1);
+    expect(history(f)).toMatchObject([
+      {
+        state: "FAILED",
+        purpose: "EMBED",
+        errorCode: "AI_RESPONSE_INVALID",
+        inputTokens: 4,
+        outputTokens: 0,
+        estimatedMicros: 4,
+      },
+    ]);
+  });
+
+  it("keeps the EMBED output type known for all-null inputs without sending", async () => {
+    const f = makeFixture({
+      context: { purposes: ["EMBED"], dimension: 3 },
+      inputValues: [null],
+    });
+    const result = await run(f, { plan: embedPlan() });
+    const decoded = decoderTable(base64ToBytes(result.arrow));
+    expect(decoded.schema.fields[1]!.type.toString()).toBe("FixedSizeList[3]<Float32>");
+    expect(decoded.getChildAt(1).get(0)).toBeNull();
+    expect(f.calls.send).toBe(0);
+    expect(history(f)).toEqual([]);
+  });
+
+  it("rejects an EMBED plan without an explicit model name before warehouse access", async () => {
+    const f = makeFixture({
+      context: { purposes: ["EMBED"], dimension: 3 },
+    });
+    await expectCode(run(f, { plan: embedPlan(null) }), "INVALID_PARAMETER_VALUE");
+    expect(f.calls.bind).toBe(0);
+    expect(f.calls.read).toBe(0);
+    expect(f.calls.send).toBe(0);
   });
 
   it("checks cancellation before returning the final result after settlement", async () => {

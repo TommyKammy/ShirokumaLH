@@ -6,10 +6,13 @@
 // No external calls, no request/body logging, synthetic inputs only.
 import http from "node:http";
 import { randomBytes } from "node:crypto";
-import { tableFromIPC } from "apache-arrow";
+import { Precision, Type, tableFromIPC } from "apache-arrow";
 
 const ROUTE_MODEL = "sql-chat";
 const SQL_MODEL = "CHAT";
+const ROUTE_EMBED_MODEL = "sql-embed";
+const SQL_EMBED_MODEL = "EMBED";
+const EMBED_DIMENSION = 3;
 const ROUTE_ID = "ai-sql-route";
 const ROUTE_VERSION = "ai-sql-v1";
 const PURPOSES = ["COMPLETE", "CLASSIFY", "EXTRACT", "SUMMARIZE", "SENTIMENT", "TRANSLATE"];
@@ -18,6 +21,10 @@ const SLOW_MARKER = "__AI_SQL_SLOW_SEND__";
 const SLOW_DELAY_MS = 5000;
 const HISTORY_SENTINEL = "HIST_SENTINEL_7d2c";
 const UNIQUE_INPUT_PATTERN = /^r[0-9]r[0-9]r[0-9]r[0-9]r[0-9]$/;
+const EMBED_DUP_MARKER = "__AI_EMBED_FORCE_DUP__";
+const EMBED_MISSING_MARKER = "__AI_EMBED_FORCE_MISSING__";
+const EMBED_BAD_VALUE_MARKER = "__AI_EMBED_FORCE_BAD_VALUE__";
+const EMBED_BAD_DIM_MARKER = "__AI_EMBED_FORCE_BAD_DIM__";
 
 function parseArgs(argv) {
   const out = {};
@@ -40,14 +47,22 @@ function plain(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function check(condition, message) {
-  if (!condition) throw new Error(message);
+function syntheticJson(value) {
+  return JSON.stringify(value, (_key, item) => (typeof item === "bigint" ? Number(item) : item));
 }
 
-function fail(label, code, queryId) {
-  const error = new Error(`${label}: ${code}`);
+function check(condition, message, detail) {
+  if (!condition) {
+    throw new Error(detail === undefined ? message : `${message} detail=${syntheticJson(detail)}`);
+  }
+}
+
+function fail(label, code, queryId, detail) {
+  const suffix = detail === undefined ? "" : ` detail=${syntheticJson(detail)}`;
+  const error = new Error(`${label}: ${code}${suffix}`);
   error.code = code;
   if (typeof queryId === "string" && queryId.length > 0) error.queryId = queryId;
+  if (detail !== undefined) error.detail = detail;
   return error;
 }
 
@@ -98,6 +113,16 @@ function replyValue(purpose, args) {
   }
 }
 
+function embeddingFor(text) {
+  let hash = 2166136261;
+  for (const char of text) {
+    hash ^= char.codePointAt(0) ?? 0;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const component = (shift) => (((hash >>> shift) % 15) + 1) / 8;
+  return [component(0), component(4), component(8)];
+}
+
 function parseBatchRequest(raw) {
   let body;
   try {
@@ -137,6 +162,21 @@ function parseBatchRequest(raw) {
   return { purpose: batch.purpose, rows };
 }
 
+function parseEmbeddingRequest(raw) {
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!plain(body) || body.model !== ROUTE_EMBED_MODEL || !Array.isArray(body.input)) return null;
+  const keys = Object.getOwnPropertyNames(body);
+  if (keys.length !== 2 || !Object.hasOwn(body, "model") || !Object.hasOwn(body, "input")) return null;
+  if (body.input.length === 0 || body.input.length > 128) return null;
+  if (!body.input.every((entry) => typeof entry === "string")) return null;
+  return body;
+}
+
 function startMock(args) {
   const port = Number(args.port);
   const token = typeof args.token === "string" ? args.token : "";
@@ -154,6 +194,10 @@ function startMock(args) {
     uniqueRows: 0,
     batchSizes: [],
     payloads: [],
+    embeddingRequests: 0,
+    embeddingRows: 0,
+    embeddingBatchSizes: [],
+    embeddingPayloads: [],
   };
   const seenRowArgs = new Set();
   const server = http.createServer((req, res) => {
@@ -166,6 +210,65 @@ function startMock(args) {
         connection: "close",
       });
       res.end(JSON.stringify(state));
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/embeddings") {
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        state.unauthorized++;
+        res.writeHead(401).end();
+        return;
+      }
+      state.requests++;
+      let raw = "";
+      let tooLarge = false;
+      req.on("data", (chunk) => {
+        raw += chunk;
+        if (Buffer.byteLength(raw, "utf8") > 256 * 1024) {
+          tooLarge = true;
+          req.destroy();
+        }
+      });
+      req.on("end", () => {
+        if (tooLarge) return;
+        const body = parseEmbeddingRequest(raw);
+        if (body === null) {
+          state.bad++;
+          res.writeHead(400).end();
+          return;
+        }
+        state.valid++;
+        state.embeddingRequests++;
+        state.totalRows += body.input.length;
+        state.embeddingRows += body.input.length;
+        state.embeddingBatchSizes.push(body.input.length);
+        if (body.input.length <= 64 && state.embeddingPayloads.length < 128) {
+          state.embeddingPayloads.push({ model: body.model, input: body.input.slice() });
+        }
+        let data = body.input.map((text, index) => ({ index, embedding: embeddingFor(text) }));
+        data.reverse();
+        if (body.input.some((text) => text.includes(EMBED_DUP_MARKER))) {
+          data.push({ ...data[data.length - 1] });
+        } else if (body.input.some((text) => text.includes(EMBED_MISSING_MARKER))) {
+          data.shift();
+        } else if (body.input.some((text) => text.includes(EMBED_BAD_VALUE_MARKER))) {
+          data[0] = { ...data[0], embedding: ["not-a-number", 0, 0] };
+        } else if (body.input.some((text) => text.includes(EMBED_BAD_DIM_MARKER))) {
+          data[0] = { ...data[0], embedding: [1, 0] };
+        }
+        const payload = JSON.stringify({
+          object: "list",
+          model: ROUTE_EMBED_MODEL,
+          data,
+          usage: { prompt_tokens: 10, total_tokens: 10 },
+        });
+        if (res.destroyed || res.writableEnded) return;
+        try {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(payload);
+        } catch {
+          // Client cancelled while reading the response.
+        }
+      });
       return;
     }
     if (req.method !== "POST" || path !== "/v1/chat/completions") {
@@ -256,15 +359,63 @@ function startMock(args) {
   process.on("SIGINT", shutdown);
 }
 
+function vectorToArray(value) {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map((item) => Number(item));
+  if (ArrayBuffer.isView(value)) return Array.from(value, (item) => Number(item));
+  if (typeof value?.length === "number" && typeof value?.get === "function") {
+    const out = new Array(value.length);
+    for (let index = 0; index < value.length; index++) out[index] = Number(value.get(index));
+    return out;
+  }
+  if (typeof value?.toArray === "function") return Array.from(value.toArray(), (item) => Number(item));
+  return value;
+}
+
 function tableRows(table) {
   const fields = table.schema.fields;
   const columns = fields.map((_, columnIndex) => table.getChildAt(columnIndex));
   return Array.from({ length: table.numRows }, (_, rowIndex) =>
-    columns.map((column) => {
+    columns.map((column, columnIndex) => {
       const value = column.get(rowIndex);
+      if (fields[columnIndex]?.type.typeId === Type.FixedSizeList) return vectorToArray(value);
       return typeof value === "bigint" ? Number(value) : value;
     }),
   );
+}
+
+function checkVectorField(result, columnIndex, dimension, label) {
+  const field = result.fields?.[columnIndex];
+  check(field !== undefined, `${label}: missing Arrow field metadata`, { columns: result.columns });
+  check(field.fixedSizeList !== null, `${label}: expected Arrow FixedSizeList<Float32>`, { field });
+  check(field.fixedSizeList.listSize === dimension, `${label}: vector dimension mismatch`, { field, dimension });
+  check(field.fixedSizeList.childIsFloat32, `${label}: expected Float32 vector child`, { field });
+  check(field.fixedSizeList.childNullable === false, `${label}: vector child must be non-nullable`, { field });
+}
+
+function checkVectorArray(actual, expected, label, tolerance = 1e-6) {
+  check(Array.isArray(actual), `${label}: expected vector array`, { actual });
+  check(actual.length === expected.length, `${label}: vector length mismatch`, { expected, actual });
+  for (let index = 0; index < expected.length; index++) {
+    const value = actual[index];
+    check(typeof value === "number" && Number.isFinite(value), `${label}: non-finite vector element`, {
+      index,
+      actual: value,
+    });
+    check(Math.abs(value - expected[index]) <= tolerance, `${label}: vector value mismatch`, {
+      index,
+      expected: expected[index],
+      actual: value,
+    });
+  }
+}
+
+function checkNumberClose(actual, expected, label, tolerance = 1e-6) {
+  check(typeof actual === "number" && Number.isFinite(actual), `${label}: expected finite number`, {
+    expected,
+    actual,
+  });
+  check(Math.abs(actual - expected) <= tolerance, `${label}: number mismatch`, { expected, actual, tolerance });
 }
 
 async function runSuite(args) {
@@ -305,7 +456,7 @@ async function runSuite(args) {
         // Keep the generic status code.
       }
       const queryId = response.headers.get("x-shirokuma-query-id");
-      throw fail(label, code, queryId ?? undefined);
+      throw fail(label, code, queryId ?? undefined, { status: response.status, queryId: queryId ?? null });
     }
     return response;
   }
@@ -340,7 +491,7 @@ async function runSuite(args) {
       const columns = Array.isArray(payload.columns)
         ? payload.columns.map((column) => (typeof column === "string" ? column : String(column?.name ?? "")))
         : [];
-      return { columns, rows: payload.rows, queryId, cacheControl, numRows: payload.rows.length };
+      return { columns, rows: payload.rows, queryId, cacheControl, numRows: payload.rows.length, fields: [] };
     }
     let table;
     try {
@@ -349,8 +500,34 @@ async function runSuite(args) {
       throw fail(label, "INVALID_ARROW_RESPONSE");
     }
     const columns = table.schema.fields.map((field) => String(field.name));
+    const fields = table.schema.fields.map((field) => {
+      const fixed = field.type.typeId === Type.FixedSizeList ? field.type : null;
+      const child = fixed?.children?.[0];
+      const childType = child?.type;
+      return {
+        name: String(field.name),
+        type: String(field.type),
+        typeId: field.type.typeId,
+        precision: field.type.precision ?? null,
+        isFloat32: field.type.typeId === Type.Float && field.type.precision === Precision.SINGLE,
+        isFloat64: field.type.typeId === Type.Float && field.type.precision === Precision.DOUBLE,
+        fixedSizeList:
+          fixed === null
+            ? null
+            : {
+                listSize: fixed.listSize,
+                childType: String(childType ?? ""),
+                childTypeId: childType?.typeId ?? null,
+                childPrecision: childType?.precision ?? null,
+                childIsFloat32:
+                  childType?.typeId === Type.Float && childType?.precision === Precision.SINGLE,
+                childNullable: child?.nullable ?? null,
+              },
+      };
+    });
     return {
       columns,
+      fields,
       rows: tableRows(table),
       queryId,
       cacheControl,
@@ -395,15 +572,22 @@ async function runSuite(args) {
     check(value.requests === value.valid, `${target}: mock request accounting mismatch`);
   }
 
-  async function expectReject(label, work, pattern) {
+  async function expectReject(label, work, pattern, detail) {
     try {
       await work;
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "UNKNOWN";
-      if (!pattern.test(code)) throw new Error(`${label}: unexpected error code ${code}`);
+      if (!pattern.test(code)) {
+        throw new Error(
+          `${label}: unexpected error code ${code} expected=${String(pattern)} detail=${syntheticJson({
+            ...(detail ?? {}),
+            queryId: typeof error?.queryId === "string" ? error.queryId : null,
+          })}`,
+        );
+      }
       return { code, queryId: typeof error?.queryId === "string" ? error.queryId : undefined };
     }
-    throw new Error(`${label}: expected rejection`);
+    throw new Error(`${label}: expected rejection detail=${syntheticJson(detail ?? {})}`);
   }
 
   async function activeQueries(token, label) {
@@ -475,8 +659,45 @@ async function runSuite(args) {
   const adminToken = await login("ADMIN");
   const admin = (statement, label = "admin") => sql(adminToken, statement, label);
 
+  let setupCallCount = 0;
+  let setupOrdinal = 0;
+  function setupObjectName(statement) {
+    const patterns = [
+      /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:WAREHOUSE|DATABASE|SCHEMA|TABLE|VIEW|FUNCTION|ROLE|USER|RESOURCE\s+MONITOR|ROW\s+ACCESS\s+POLICY|MASKING\s+POLICY|AI\s+MODEL)\s+([A-Za-z_][A-Za-z0-9_$.]*)/i,
+      /^\s*(?:ALTER|DROP)\s+(?:WAREHOUSE|DATABASE|SCHEMA|TABLE|VIEW|FUNCTION|ROLE|USER|RESOURCE\s+MONITOR|AI\s+MODEL)\s+([A-Za-z_][A-Za-z0-9_$.]*)/i,
+      /^\s*INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_$.]*)/i,
+      /^\s*GRANT\s+.+?\s+ON\s+(?:TABLE|VIEW|FUNCTION|AI\s+MODEL|WAREHOUSE|DATABASE|SCHEMA)\s+([A-Za-z_][A-Za-z0-9_$.]*)/i,
+    ];
+    for (const pattern of patterns) {
+      const match = pattern.exec(statement);
+      if (match !== null) return match[1];
+    }
+    return null;
+  }
+
   async function setup(statements) {
-    for (const statement of statements) await admin(statement, "setup");
+    setupCallCount++;
+    const call = setupCallCount;
+    for (let index = 0; index < statements.length; index++) {
+      setupOrdinal++;
+      const ordinal = setupOrdinal;
+      const objectName = setupObjectName(statements[index]);
+      const label = `setup#${call}.${index + 1}${objectName === null ? "" : `(${objectName})`}`;
+      try {
+        await admin(statements[index], label);
+      } catch (error) {
+        const code = typeof error?.code === "string" ? error.code : "UNKNOWN";
+        const queryId = typeof error?.queryId === "string" ? error.queryId : undefined;
+        const detail = {
+          setupCall: call,
+          setupIndex: index + 1,
+          setupOrdinal: ordinal,
+          ...(objectName === null ? {} : { objectName }),
+          ...(typeof error?.detail?.status === "number" ? { httpStatus: error.detail.status } : {}),
+        };
+        throw fail(label, code, queryId, detail);
+      }
+    }
   }
 
   async function waitForFailedQueryId(errorCode, label) {
@@ -520,6 +741,7 @@ async function runSuite(args) {
     `USE SCHEMA ${DB}.${SCHEMA}`,
     "GRANT CREATE AI MODEL ON ACCOUNT TO ROLE ACCOUNTADMIN",
     `CREATE AI MODEL ${SQL_MODEL} MODEL_NAME = '${ROUTE_MODEL}' PURPOSES = (COMPLETE, CLASSIFY, EXTRACT, SUMMARIZE, SENTIMENT, TRANSLATE)`,
+    `CREATE AI MODEL ${SQL_EMBED_MODEL} MODEL_NAME = '${ROUTE_EMBED_MODEL}' PURPOSES = (EMBED) DIMENSION = ${EMBED_DIMENSION}`,
     "ALTER ACCOUNT SET AI_ENABLED=TRUE",
     "ALTER ACCOUNT SET AI_DATA_SCOPE='METADATA_ONLY'",
     "CREATE TABLE PT (id BIGINT, region VARCHAR, secret VARCHAR, note VARCHAR)",
@@ -540,6 +762,7 @@ async function runSuite(args) {
     "GRANT SELECT ON VIEW PT_VIEW TO ROLE AI_SQL_READER",
     "GRANT USAGE ON FUNCTION SQL_IDENTITY(VARCHAR) TO ROLE AI_SQL_READER",
     `GRANT USAGE ON AI MODEL ${SQL_MODEL} TO ROLE AI_SQL_READER`,
+    `GRANT USAGE ON AI MODEL ${SQL_EMBED_MODEL} TO ROLE AI_SQL_READER`,
     "CREATE ROLE AI_SQL_MON",
     "GRANT MONITOR USAGE ON ACCOUNT TO ROLE AI_SQL_MON",
     "CREATE USER AI_SQL_MON_U EXTERNAL_ID=(ISSUER='https://ai-sql.test' SUBJECT='monitor') DEFAULT_ROLE=AI_SQL_MON DEFAULT_SECONDARY_ROLES=()",
@@ -551,6 +774,10 @@ async function runSuite(args) {
     `INSERT INTO INV_T VALUES (1,'normal text'),(2,'${INVALID_MARKER}')`,
     "CREATE TABLE TEN (v VARCHAR)",
     "INSERT INTO TEN VALUES ('r0'),('r1'),('r2'),('r3'),('r4'),('r5'),('r6'),('r7'),('r8'),('r9')",
+    "CREATE TABLE VEC_DOCS (id BIGINT, embedding VECTOR(FLOAT,3), alt_embedding VECTOR(FLOAT,3), note VARCHAR)",
+    "CREATE TABLE VEC_NULL_T (v VARCHAR)",
+    "INSERT INTO VEC_NULL_T VALUES (NULL)",
+    "CREATE TABLE VEC_EMPTY_T (v VARCHAR)",
   ]);
 
   // METADATA_ONLY refusal: no request may reach the provider.
@@ -1241,11 +1468,628 @@ async function runSuite(args) {
     "query-control-recovered: unexpected result",
   );
 
+  // 2-23 vector operations, Arrow FixedSizeList, AI_EMBED and optional 1M benchmark.
+  async function expectVectorReject(label, statement, pattern, detail) {
+    const before = await stats();
+    const rejected = await expectReject(label, admin(statement, label), pattern, detail);
+    const after = await stats();
+    checkStatsClean(after);
+    check(after.requests === before.requests, `${label}: provider request was sent`, {
+      before: before.requests,
+      after: after.requests,
+    });
+    return rejected;
+  }
+
+  async function expectEmbeddingFailure(label, statement, pattern, detail) {
+    const before = await stats();
+    const rejected = await expectReject(label, admin(statement, label), pattern, detail);
+    const after = await stats();
+    checkStatsClean(after);
+    check(after.requests - before.requests === 1, `${label}: expected one embedding request`, {
+      before: before.requests,
+      after: after.requests,
+    });
+    check(after.embeddingRequests - before.embeddingRequests === 1, `${label}: expected one embeddings call`, {
+      before: before.embeddingRequests,
+      after: after.embeddingRequests,
+    });
+    return { before, after, rejected };
+  }
+
+  // Vector arithmetic works while AI is disabled and never sends a request.
+  await admin("ALTER ACCOUNT SET AI_ENABLED=FALSE", "vector-ai-disabled");
+  const beforeDisabledOps = await stats();
+  const disabledOps = await admin(
+    "SELECT VECTOR_INNER_PRODUCT(CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[0,1,0]' AS VECTOR(FLOAT,3))) AS ip, " +
+      "VECTOR_L2_DISTANCE(CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[0,1,0]' AS VECTOR(FLOAT,3))) AS l2, " +
+      "VECTOR_COSINE_SIMILARITY(CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS cos",
+    "vector-ops-ai-disabled",
+  );
+  const afterDisabledOps = await stats();
+  checkStatsClean(afterDisabledOps);
+  check(afterDisabledOps.requests === beforeDisabledOps.requests, "vector-ops-ai-disabled: provider request was sent");
+  check(disabledOps.rows.length === 1 && disabledOps.rows[0].length === 3, "vector-ops-ai-disabled: result shape", {
+    rows: disabledOps.rows,
+  });
+  checkNumberClose(disabledOps.rows[0][0], 0, "vector-ops-ai-disabled: inner product");
+  checkNumberClose(disabledOps.rows[0][1], Math.SQRT2, "vector-ops-ai-disabled: l2 distance");
+  checkNumberClose(disabledOps.rows[0][2], 1, "vector-ops-ai-disabled: cosine similarity");
+  await expectReject(
+    "vector-ai-disabled-embed",
+    admin(`SELECT AI_EMBED('${SQL_EMBED_MODEL}', 'disabled_sentinel') AS embedding`, "vector-ai-disabled-embed"),
+    /^AI_UNAVAILABLE$/,
+    { model: SQL_EMBED_MODEL, marker: "disabled_sentinel" },
+  );
+  const afterDisabledEmbed = await stats();
+  checkStatsClean(afterDisabledEmbed);
+  check(afterDisabledEmbed.requests === afterDisabledOps.requests, "vector-ai-disabled-embed: request was sent");
+  check(
+    afterDisabledEmbed.embeddingPayloads.length === afterDisabledOps.embeddingPayloads.length,
+    "vector-ai-disabled-embed: payload was logged",
+  );
+  await admin("ALTER ACCOUNT SET AI_ENABLED=TRUE", "vector-ai-enabled");
+
+  // METADATA_ONLY also refuses AI_EMBED without contacting the provider.
+  await admin("ALTER ACCOUNT SET AI_DATA_SCOPE='METADATA_ONLY'", "vector-scope-metadata");
+  const beforeScopeEmbed = await stats();
+  await expectReject(
+    "vector-scope-embed",
+    admin(`SELECT AI_EMBED('${SQL_EMBED_MODEL}', 'scope_sentinel') AS embedding`, "vector-scope-embed"),
+    /^AI_DATA_SCOPE_VIOLATION$/,
+    { model: SQL_EMBED_MODEL },
+  );
+  const afterScopeEmbed = await stats();
+  checkStatsClean(afterScopeEmbed);
+  check(afterScopeEmbed.requests === beforeScopeEmbed.requests, "vector-scope-embed: request was sent");
+  await admin("ALTER ACCOUNT SET AI_DATA_SCOPE='MASKED_DATA'", "vector-scope-restore");
+
+  // AI_EMBED: 3 inputs, reversed data order, index mapping and Arrow type.
+  const alphaText = "embed-alpha";
+  const betaText = "embed-beta";
+  const gammaText = "embed-gamma";
+  const expectedAlpha = embeddingFor(alphaText);
+  const expectedBeta = embeddingFor(betaText);
+  const expectedGamma = embeddingFor(gammaText);
+  check(
+    JSON.stringify(expectedAlpha) !== JSON.stringify(expectedBeta) &&
+      JSON.stringify(expectedBeta) !== JSON.stringify(expectedGamma) &&
+      JSON.stringify(expectedAlpha) !== JSON.stringify(expectedGamma),
+    "vector-embed-generate: synthetic embeddings must be distinct",
+  );
+  const beforeGen = await stats();
+  const generated = await admin(
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', '${alphaText}') AS e_alpha, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${betaText}') AS e_beta, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${gammaText}') AS e_gamma`,
+    "vector-embed-generate",
+  );
+  const afterGen = await stats();
+  checkStatsClean(afterGen);
+  check(hasNoStore(generated.cacheControl), "vector-embed-generate: cache-control must include no-store");
+  check(afterGen.requests - beforeGen.requests === 1, "vector-embed-generate: expected one embedding request", {
+    before: beforeGen.requests,
+    after: afterGen.requests,
+  });
+  check(afterGen.embeddingRequests - beforeGen.embeddingRequests === 1, "vector-embed-generate: expected one call", {
+    before: beforeGen.embeddingRequests,
+    after: afterGen.embeddingRequests,
+  });
+  check(afterGen.embeddingRows - beforeGen.embeddingRows === 3, "vector-embed-generate: expected three sent inputs", {
+    before: beforeGen.embeddingRows,
+    after: afterGen.embeddingRows,
+  });
+  const genPayloads = afterGen.embeddingPayloads.slice(beforeGen.embeddingPayloads.length);
+  check(genPayloads.length === 1, "vector-embed-generate: expected one payload", { genPayloads });
+  check(genPayloads[0].model === ROUTE_EMBED_MODEL, "vector-embed-generate: unexpected model", { payload: genPayloads[0] });
+  check(
+    JSON.stringify([...genPayloads[0].input].sort()) ===
+      JSON.stringify([alphaText, betaText, gammaText].sort()),
+    "vector-embed-generate: unexpected input set",
+    { input: genPayloads[0].input },
+  );
+  check(generated.rows.length === 1 && generated.rows[0].length === 3, "vector-embed-generate: result shape", {
+    rows: generated.rows,
+  });
+  for (const [index, expected] of [[0, expectedAlpha], [1, expectedBeta], [2, expectedGamma]]) {
+    checkVectorField(generated, index, EMBED_DIMENSION, `vector-embed-generate[${index}]`);
+    checkVectorArray(generated.rows[0][index], expected, `vector-embed-generate[${index}]`);
+  }
+
+  // Duplicate inputs are deduplicated within a statement and restored per row.
+  const beforeDedupe = await stats();
+  const dedupe = await admin(
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', v) AS embedding FROM DUP_T ORDER BY v`,
+    "vector-embed-dedupe",
+  );
+  const afterDedupe = await stats();
+  checkStatsClean(afterDedupe);
+  check(afterDedupe.requests - beforeDedupe.requests === 1, "vector-embed-dedupe: expected one embedding request");
+  check(afterDedupe.embeddingRows - beforeDedupe.embeddingRows === 2, "vector-embed-dedupe: duplicate inputs were sent");
+  const dedupePayloads = afterDedupe.embeddingPayloads.slice(beforeDedupe.embeddingPayloads.length);
+  check(dedupePayloads.length === 1, "vector-embed-dedupe: expected one payload", { dedupePayloads });
+  check(
+    JSON.stringify([...dedupePayloads[0].input].sort()) === JSON.stringify(["dup", "other"].sort()),
+    "vector-embed-dedupe: unexpected unique inputs",
+    { input: dedupePayloads[0].input },
+  );
+  check(dedupe.numRows === 3, "vector-embed-dedupe: expected three rows", { rows: dedupe.rows });
+  checkVectorField(dedupe, 0, EMBED_DIMENSION, "vector-embed-dedupe");
+  checkVectorArray(dedupe.rows[0][0], embeddingFor("dup"), "vector-embed-dedupe row 0");
+  checkVectorArray(dedupe.rows[1][0], embeddingFor("dup"), "vector-embed-dedupe row 1");
+  checkVectorArray(dedupe.rows[2][0], embeddingFor("other"), "vector-embed-dedupe row 2");
+
+  // SQL NULL is not sent; empty string is sent; all-NULL and 0-row types are known.
+  const beforeNullEmbed = await stats();
+  const nullEmbed = await admin(
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', NULL) AS n, AI_EMBED('${SQL_EMBED_MODEL}', '') AS e`,
+    "vector-embed-null",
+  );
+  const afterNullEmbed = await stats();
+  checkStatsClean(afterNullEmbed);
+  check(afterNullEmbed.requests - beforeNullEmbed.requests === 1, "vector-embed-null: expected one embedding request");
+  check(afterNullEmbed.embeddingRows - beforeNullEmbed.embeddingRows === 1, "vector-embed-null: NULL row was sent");
+  const nullPayloads = afterNullEmbed.embeddingPayloads.slice(beforeNullEmbed.embeddingPayloads.length);
+  check(nullPayloads.length === 1, "vector-embed-null: expected one payload", { nullPayloads });
+  check(JSON.stringify(nullPayloads[0].input) === JSON.stringify([""]), "vector-embed-null: empty string payload mismatch", {
+    input: nullPayloads[0].input,
+  });
+  checkVectorField(nullEmbed, 0, EMBED_DIMENSION, "vector-embed-null.n");
+  checkVectorField(nullEmbed, 1, EMBED_DIMENSION, "vector-embed-null.e");
+  check(nullEmbed.numRows === 1 && nullEmbed.rows[0][0] === null, "vector-embed-null: expected NULL row");
+  checkVectorArray(nullEmbed.rows[0][1], embeddingFor(""), "vector-embed-null: empty string result");
+
+  const beforeAllNull = await stats();
+  const allNull = await admin(
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', v) AS embedding FROM VEC_NULL_T`,
+    "vector-embed-all-null",
+  );
+  const afterAllNull = await stats();
+  checkStatsClean(afterAllNull);
+  check(afterAllNull.requests === beforeAllNull.requests, "vector-embed-all-null: request was sent");
+  check(
+    afterAllNull.embeddingPayloads.length === beforeAllNull.embeddingPayloads.length,
+    "vector-embed-all-null: payload was logged",
+  );
+  check(allNull.numRows === 1 && allNull.rows[0][0] === null, "vector-embed-all-null: expected NULL row", {
+    rows: allNull.rows,
+  });
+  checkVectorField(allNull, 0, EMBED_DIMENSION, "vector-embed-all-null");
+
+  const beforeEmpty = await stats();
+  const empty = await admin(
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', v) AS embedding FROM VEC_EMPTY_T`,
+    "vector-embed-empty",
+  );
+  const afterEmpty = await stats();
+  checkStatsClean(afterEmpty);
+  check(afterEmpty.requests === beforeEmpty.requests, "vector-embed-empty: request was sent");
+  check(empty.numRows === 0 && empty.rows.length === 0, "vector-embed-empty: expected zero rows", { rows: empty.rows });
+  checkVectorField(empty, 0, EMBED_DIMENSION, "vector-embed-empty");
+
+  // Generated Arrow vectors -> JSON string -> explicit CAST -> 2-column INSERT VALUES.
+  const alphaJson = JSON.stringify(generated.rows[0][0]);
+  const betaJson = JSON.stringify(generated.rows[0][1]);
+  const gammaJson = JSON.stringify(generated.rows[0][2]);
+  await admin(
+    `INSERT INTO VEC_DOCS VALUES ` +
+      `(1, CAST('${alphaJson}' AS VECTOR(FLOAT,3)), CAST('${betaJson}' AS VECTOR(FLOAT,3)), 'alpha-beta'), ` +
+      `(2, CAST('${gammaJson}' AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3)), 'gamma-unit'), ` +
+      `(3, CAST('[1,1,0]' AS VECTOR(FLOAT,3)), CAST('[0,1,0]' AS VECTOR(FLOAT,3)), 'diag'), ` +
+      `(4, CAST('[-1,0,0]' AS VECTOR(FLOAT,3)), CAST('[0,0,1]' AS VECTOR(FLOAT,3)), 'neg'), ` +
+      `(5, CAST('[0,0,1]' AS VECTOR(FLOAT,3)), CAST('[0,1,0]' AS VECTOR(FLOAT,3)), 'z'), ` +
+      `(6, CAST('[0,1,0]' AS VECTOR(FLOAT,3)), CAST('[0,0,1]' AS VECTOR(FLOAT,3)), 'y'), ` +
+      `(7, NULL, NULL, 'null-row')`,
+    "vector-insert-values",
+  );
+  const reread = await admin(
+    "SELECT id, embedding, alt_embedding FROM VEC_DOCS ORDER BY id",
+    "vector-reread",
+  );
+  const expectedDocs = [
+    [1, expectedAlpha, expectedBeta],
+    [2, expectedGamma, [1, 0, 0]],
+    [3, [1, 1, 0], [0, 1, 0]],
+    [4, [-1, 0, 0], [0, 0, 1]],
+    [5, [0, 0, 1], [0, 1, 0]],
+    [6, [0, 1, 0], [0, 0, 1]],
+    [7, null, null],
+  ];
+  check(reread.numRows === expectedDocs.length, "vector-reread: unexpected row count", {
+    expected: expectedDocs.length,
+    actual: reread.numRows,
+  });
+  checkVectorField(reread, 1, EMBED_DIMENSION, "vector-reread.embedding");
+  checkVectorField(reread, 2, EMBED_DIMENSION, "vector-reread.alt_embedding");
+  for (let index = 0; index < expectedDocs.length; index++) {
+    const [expectedId, expectedEmbedding, expectedAlt] = expectedDocs[index];
+    const row = reread.rows[index];
+    check(Array.isArray(row) && Number(row[0]) === expectedId, "vector-reread: id mismatch", {
+      index,
+      expected: expectedId,
+      actual: row?.[0],
+    });
+    if (expectedEmbedding === null) {
+      check(row[1] === null, "vector-reread: expected NULL embedding", { index, actual: row[1] });
+    } else {
+      checkVectorArray(row[1], expectedEmbedding, `vector-reread embedding id=${expectedId}`);
+    }
+    if (expectedAlt === null) {
+      check(row[2] === null, "vector-reread: expected NULL alt_embedding", { index, actual: row[2] });
+    } else {
+      checkVectorArray(row[2], expectedAlt, `vector-reread alt_embedding id=${expectedId}`);
+    }
+  }
+
+  // A failed multi-row INSERT must not commit the valid row.
+  await expectReject(
+    "vector-insert-partial",
+    admin(
+      `INSERT INTO VEC_DOCS VALUES ` +
+        `(20, CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3)), 'good'), ` +
+        `(21, CAST('[1,0]' AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3)), 'bad')`,
+      "vector-insert-partial",
+    ),
+    /^VECTOR_DIMENSION_MISMATCH$/,
+    { goodId: 20, badId: 21, badVector: "[1,0]" },
+  );
+  const afterPartial = await admin("SELECT COUNT(*) AS n FROM VEC_DOCS WHERE id >= 20", "vector-insert-partial-check");
+  check(Number(afterPartial.rows[0]?.[0]) === 0, "vector-insert-partial: partial row committed", {
+    rows: afterPartial.rows,
+  });
+
+  // Three operations on stored vectors, NULL operands, and deterministic Top 5.
+  const ops = await admin(
+    "SELECT id, VECTOR_INNER_PRODUCT(embedding, CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS ip, " +
+      "VECTOR_L2_DISTANCE(embedding, CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS l2, " +
+      "VECTOR_COSINE_SIMILARITY(embedding, CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS cos " +
+      "FROM VEC_DOCS ORDER BY id",
+    "vector-ops",
+  );
+  check(ops.numRows === expectedDocs.length, "vector-ops: unexpected row count", { rows: ops.rows });
+  for (const [column, name] of [[1, "ip"], [2, "l2"], [3, "cos"]]) {
+    check(ops.fields[column]?.isFloat64 === true, `vector-ops: expected Float64 ${name}`, {
+      field: ops.fields[column],
+    });
+  }
+  const docById = new Map(reread.rows.map((row) => [Number(row[0]), row[1]]));
+  for (let index = 0; index < expectedDocs.length; index++) {
+    const id = expectedDocs[index][0];
+    const row = ops.rows[index];
+    check(Number(row[0]) === id, "vector-ops: id mismatch", { index, expected: id, actual: row[0] });
+    if (id === 7) {
+      for (const column of [1, 2, 3]) {
+        check(row[column] === null, "vector-ops: NULL row operation must be NULL", { id, column, actual: row[column] });
+      }
+      continue;
+    }
+    const vector = docById.get(id);
+    const norm = Math.sqrt(vector[0] ** 2 + vector[1] ** 2 + vector[2] ** 2);
+    checkNumberClose(row[1], vector[0], `vector-ops: inner product id=${id}`);
+    checkNumberClose(
+      row[2],
+      Math.sqrt((vector[0] - 1) ** 2 + vector[1] ** 2 + vector[2] ** 2),
+      `vector-ops: l2 distance id=${id}`,
+    );
+    checkNumberClose(row[3], vector[0] / norm, `vector-ops: cosine similarity id=${id}`);
+  }
+  const top = await admin(
+    "SELECT id, VECTOR_COSINE_SIMILARITY(embedding, '[1,0,0]'::VECTOR(FLOAT,3)) AS score " +
+      "FROM VEC_DOCS WHERE embedding IS NOT NULL ORDER BY score DESC, id LIMIT 5",
+    "vector-top",
+  );
+  const expectedTop = expectedDocs
+    .filter(([, embedding]) => embedding !== null)
+    .map(([id, embedding]) => {
+      const norm = Math.sqrt(embedding[0] ** 2 + embedding[1] ** 2 + embedding[2] ** 2);
+      return { id, score: embedding[0] / norm };
+    })
+    .sort((left, right) => right.score - left.score || left.id - right.id)
+    .slice(0, 5);
+  check(top.numRows === expectedTop.length, "vector-top: unexpected top count", {
+    expected: expectedTop,
+    actual: top.rows,
+  });
+  for (let index = 0; index < expectedTop.length; index++) {
+    const row = top.rows[index];
+    check(Number(row[0]) === expectedTop[index].id, "vector-top: id order mismatch", {
+      index,
+      expected: expectedTop,
+      actual: top.rows.map((entry) => [Number(entry[0]), entry[1]]),
+    });
+    checkNumberClose(row[1], expectedTop[index].score, `vector-top: score mismatch index=${index}`);
+  }
+
+  // NULL operands and error cases: zero norm, dimension mismatch, invalid elements.
+  const nullOps = await admin(
+    "SELECT VECTOR_INNER_PRODUCT(CAST(NULL AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS a, " +
+      "VECTOR_L2_DISTANCE(CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST(NULL AS VECTOR(FLOAT,3))) AS b, " +
+      "VECTOR_COSINE_SIMILARITY(CAST(NULL AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS c, " +
+      "CAST(NULL AS VECTOR(FLOAT,3)) AS d",
+    "vector-null-ops",
+  );
+  check(
+    nullOps.rows.length === 1 && nullOps.rows[0].every((value) => value === null),
+    "vector-null-ops: expected NULL results",
+    { rows: nullOps.rows },
+  );
+  checkVectorField(nullOps, 3, EMBED_DIMENSION, "vector-null-ops.cast-null");
+  await expectVectorReject(
+    "vector-cosine-zero",
+    "SELECT VECTOR_COSINE_SIMILARITY(CAST('[0,0,0]' AS VECTOR(FLOAT,3)), CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS cos",
+    /^INVALID_VALUE_FOR_TYPE$/,
+    { vector: "[0,0,0]" },
+  );
+  for (const [label, statement, pattern] of [
+    ["vector-cast-short", "SELECT CAST('[1,0]' AS VECTOR(FLOAT,3)) AS v", /^VECTOR_DIMENSION_MISMATCH$/],
+    ["vector-cast-long", "SELECT CAST('[1,0,0,0]' AS VECTOR(FLOAT,3)) AS v", /^VECTOR_DIMENSION_MISMATCH$/],
+    ["vector-cast-null-element", "SELECT CAST('[null,0,0]' AS VECTOR(FLOAT,3)) AS v", /^INVALID_VALUE_FOR_TYPE$/],
+    ["vector-cast-overflow", "SELECT CAST('[1e39,0,0]' AS VECTOR(FLOAT,3)) AS v", /^INVALID_VALUE_FOR_TYPE$/],
+    ["vector-cast-nonnumeric", 'SELECT CAST(\'["x",0,0]\' AS VECTOR(FLOAT,3)) AS v', /^INVALID_VALUE_FOR_TYPE$/],
+  ]) {
+    await expectVectorReject(label, statement, pattern, { case: label });
+  }
+  for (const fn of ["VECTOR_INNER_PRODUCT", "VECTOR_L2_DISTANCE", "VECTOR_COSINE_SIMILARITY"]) {
+    await expectVectorReject(
+      `vector-op-dim-${fn}`,
+      `SELECT ${fn}(CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[1,0]' AS VECTOR(FLOAT,2))) AS v`,
+      /^VECTOR_DIMENSION_MISMATCH$/,
+      { function: fn, left: 3, right: 2 },
+    );
+  }
+  for (const [label, statement] of [
+    ["vector-decl-zero", "CREATE TABLE VEC_BAD_ZERO (v VECTOR(FLOAT,0))"],
+    ["vector-decl-large", "CREATE TABLE VEC_BAD_LARGE (v VECTOR(FLOAT,4097))"],
+  ]) {
+    await expectVectorReject(
+      label,
+      statement,
+      /^(SYNTAX_ERROR|INVALID_PARAMETER_VALUE)$/,
+      { declaration: label },
+    );
+  }
+
+  // Malformed embeddings responses: duplicate/missing index, bad value, bad dimension.
+  await expectEmbeddingFailure(
+    "vector-embed-response-dup",
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', '${EMBED_DUP_MARKER}') AS a, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${betaText}') AS b`,
+    /^AI_RESPONSE_INVALID$/,
+    { fault: "duplicate_index", inputs: [EMBED_DUP_MARKER, betaText] },
+  );
+  await expectEmbeddingFailure(
+    "vector-embed-response-missing",
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', '${EMBED_MISSING_MARKER}') AS a, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${betaText}') AS b`,
+    /^AI_RESPONSE_INVALID$/,
+    { fault: "missing_index", inputs: [EMBED_MISSING_MARKER, betaText] },
+  );
+  await expectEmbeddingFailure(
+    "vector-embed-response-bad-value",
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', '${EMBED_BAD_VALUE_MARKER}') AS a, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${betaText}') AS b`,
+    /^AI_RESPONSE_INVALID$/,
+    { fault: "bad_value", inputs: [EMBED_BAD_VALUE_MARKER, betaText] },
+  );
+  await admin("ALTER SESSION SET AI_ROW_ERROR_MODE='NULL'", "vector-embed-null-mode");
+  await expectEmbeddingFailure(
+    "vector-embed-response-bad-dim-null-mode",
+    `SELECT AI_EMBED('${SQL_EMBED_MODEL}', '${EMBED_BAD_DIM_MARKER}') AS a, ` +
+      `AI_EMBED('${SQL_EMBED_MODEL}', '${betaText}') AS b`,
+    /^VECTOR_DIMENSION_MISMATCH$/,
+    { fault: "bad_dimension", mode: "NULL", inputs: [EMBED_BAD_DIM_MARKER, betaText] },
+  );
+  await admin("ALTER SESSION SET AI_ROW_ERROR_MODE='ERROR'", "vector-embed-error-mode");
+
+  // Masking, hidden rows, and model USAGE under the restricted reader role.
+  const beforeEmbedPolicy = await stats();
+  const embedPolicy = await reader(
+    `SELECT id, AI_EMBED('${SQL_EMBED_MODEL}', secret) AS embedding FROM PT ORDER BY id`,
+    "vector-policy-ai",
+  );
+  const afterEmbedPolicy = await stats();
+  checkStatsClean(afterEmbedPolicy);
+  check(afterEmbedPolicy.requests - beforeEmbedPolicy.requests === 1, "vector-policy-ai: expected one embedding request");
+  check(hasNoStore(embedPolicy.cacheControl), "vector-policy-ai: cache-control must include no-store");
+  const embedPolicyPayloads = afterEmbedPolicy.embeddingPayloads.slice(beforeEmbedPolicy.embeddingPayloads.length);
+  check(embedPolicyPayloads.length === 1, "vector-policy-ai: expected one payload", { embedPolicyPayloads });
+  check(embedPolicyPayloads[0].model === ROUTE_EMBED_MODEL, "vector-policy-ai: unexpected model", {
+    payload: embedPolicyPayloads[0],
+  });
+  check(
+    JSON.stringify(embedPolicyPayloads[0].input) === JSON.stringify(["***"]),
+    "vector-policy-ai: masked inputs were not deduplicated",
+    { input: embedPolicyPayloads[0].input },
+  );
+  const policyInputText = JSON.stringify(embedPolicyPayloads[0].input);
+  for (const forbidden of ["secret1", "secret2", "secret3", "noteA", "noteB", "noteC", "west", "east"]) {
+    check(!policyInputText.includes(forbidden), "vector-policy-ai: forbidden payload content", { forbidden });
+  }
+  check(embedPolicy.numRows === 2, "vector-policy-ai: unexpected visible row count", { rows: embedPolicy.rows });
+  checkVectorField(embedPolicy, 1, EMBED_DIMENSION, "vector-policy-ai");
+  for (const [index, expectedId] of [[0, 1], [1, 3]]) {
+    const row = embedPolicy.rows[index];
+    check(Number(row[0]) === expectedId, "vector-policy-ai: unexpected visible id", {
+      index,
+      expected: expectedId,
+      actual: row[0],
+    });
+    checkVectorArray(row[1], embeddingFor("***"), `vector-policy-ai id=${expectedId}`);
+  }
+  check(!JSON.stringify(embedPolicy.rows).includes("secret"), "vector-policy-ai: original value leaked in output");
+
+  const beforeEmbedHidden = await stats();
+  const embedHidden = await reader(
+    `SELECT id, AI_EMBED('${SQL_EMBED_MODEL}', note) AS embedding FROM (SELECT id, note FROM PT) nested ORDER BY id`,
+    "vector-policy-nested",
+  );
+  const afterEmbedHidden = await stats();
+  checkStatsClean(afterEmbedHidden);
+  check(afterEmbedHidden.requests - beforeEmbedHidden.requests === 1, "vector-policy-nested: expected one embedding request");
+  check(hasNoStore(embedHidden.cacheControl), "vector-policy-nested: cache-control must include no-store");
+  const hiddenPayloads = afterEmbedHidden.embeddingPayloads.slice(beforeEmbedHidden.embeddingPayloads.length);
+  check(hiddenPayloads.length === 1, "vector-policy-nested: expected one payload", { hiddenPayloads });
+  check(
+    JSON.stringify([...hiddenPayloads[0].input].sort()) === JSON.stringify(["noteA", "noteC"].sort()),
+    "vector-policy-nested: unexpected note payload",
+    { input: hiddenPayloads[0].input },
+  );
+  const hiddenInputText = JSON.stringify(hiddenPayloads[0].input);
+  for (const forbidden of ["noteB", "secret1", "secret2", "secret3", "west", "east"]) {
+    check(!hiddenInputText.includes(forbidden), "vector-policy-nested: forbidden payload content", { forbidden });
+  }
+  check(embedHidden.numRows === 2, "vector-policy-nested: unexpected visible row count", { rows: embedHidden.rows });
+  checkVectorField(embedHidden, 1, EMBED_DIMENSION, "vector-policy-nested");
+  checkVectorArray(embedHidden.rows[0][1], embeddingFor("noteA"), "vector-policy-nested row 0");
+  checkVectorArray(embedHidden.rows[1][1], embeddingFor("noteC"), "vector-policy-nested row 1");
+
+  await admin(`REVOKE USAGE ON AI MODEL ${SQL_EMBED_MODEL} FROM ROLE AI_SQL_READER`, "vector-revoke-usage");
+  const beforeEmbedRevoke = await stats();
+  await expectReject(
+    "vector-usage-revoked",
+    reader(`SELECT AI_EMBED('${SQL_EMBED_MODEL}', 'revoked_sentinel') AS embedding`, "vector-usage-revoked"),
+    /^(OBJECT_NOT_FOUND|INSUFFICIENT_PRIVILEGES)$/,
+    { model: SQL_EMBED_MODEL, role: "AI_SQL_READER" },
+  );
+  const afterEmbedRevoke = await stats();
+  checkStatsClean(afterEmbedRevoke);
+  check(afterEmbedRevoke.requests === beforeEmbedRevoke.requests, "vector-usage-revoked: request was sent");
+  check(
+    afterEmbedRevoke.embeddingPayloads.length === beforeEmbedRevoke.embeddingPayloads.length,
+    "vector-usage-revoked: payload was logged",
+  );
+
+  if (process.env.LH_VECTOR_BENCH === "1") {
+    const benchDimension = 8;
+    const benchRows = 1000000;
+    const benchQuery = [4, 4, 4, 4, 4, 4, 0, 0];
+    const benchQueryJson = JSON.stringify(benchQuery);
+    const benchVector = (id) => {
+      const digits = [];
+      for (let divisor = 100000; divisor >= 1; divisor /= 10) digits.push(Math.floor(id / divisor) % 10);
+      return [...digits, digits[0] - digits[4], digits[1] - digits[5]];
+    };
+    await setup([
+      "CREATE TABLE BENCH_DIGITS (d BIGINT)",
+      "INSERT INTO BENCH_DIGITS VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+      `CREATE TABLE VEC_BENCH (id BIGINT, embedding VECTOR(FLOAT,${benchDimension}))`,
+    ]);
+    await admin("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 300", "vector-bench-timeout");
+    await admin("ALTER SESSION SET USE_CACHED_RESULT = FALSE", "vector-bench-cache-off");
+    const idExpr = "a.d*100000 + b.d*10000 + c.d*1000 + d.d*100 + e.d*10 + f.d";
+    const jsonExpr =
+      "'[' || CAST(a.d AS VARCHAR) || ',' || CAST(b.d AS VARCHAR) || ',' || CAST(c.d AS VARCHAR) || ',' || " +
+      "CAST(d.d AS VARCHAR) || ',' || CAST(e.d AS VARCHAR) || ',' || CAST(f.d AS VARCHAR) || ',' || " +
+      "CAST(a.d - e.d AS VARCHAR) || ',' || CAST(b.d - f.d AS VARCHAR) || ']'";
+    const insertStarted = process.hrtime.bigint();
+    for (let chunk = 0; chunk < 10; chunk++) {
+      await admin(
+        `INSERT INTO VEC_BENCH SELECT ${idExpr}, CAST(${jsonExpr} AS VECTOR(FLOAT,${benchDimension})) ` +
+          "FROM BENCH_DIGITS a CROSS JOIN BENCH_DIGITS b CROSS JOIN BENCH_DIGITS c " +
+          "CROSS JOIN BENCH_DIGITS d CROSS JOIN BENCH_DIGITS e CROSS JOIN BENCH_DIGITS f " +
+          `WHERE a.d = ${chunk}`,
+        `vector-bench-insert-${chunk}`,
+      );
+    }
+    const insertMs = Number(process.hrtime.bigint() - insertStarted) / 1e6;
+    const count = await admin("SELECT COUNT(*) AS n FROM VEC_BENCH", "vector-bench-count");
+    check(Number(count.rows[0]?.[0]) === benchRows, "vector-bench: unexpected persisted row count", {
+      expected: benchRows,
+      actual: count.rows,
+    });
+    const sample = await admin(
+      "SELECT id, embedding FROM VEC_BENCH WHERE id IN (0, 999999) ORDER BY id",
+      "vector-bench-sample",
+    );
+    check(
+      sample.numRows === 2 && Number(sample.rows[0][0]) === 0 && Number(sample.rows[1][0]) === 999999,
+      "vector-bench: sample ids mismatch",
+      { rows: sample.rows.map((row) => row[0]) },
+    );
+    checkVectorField(sample, 1, benchDimension, "vector-bench-sample");
+    checkVectorArray(sample.rows[0][1], benchVector(0), "vector-bench-sample id=0");
+    checkVectorArray(sample.rows[1][1], benchVector(999999), "vector-bench-sample id=999999");
+
+    const best = [];
+    for (let id = 0; id < benchRows; id++) {
+      const vector = benchVector(id);
+      let squared = 0;
+      for (let index = 0; index < benchDimension; index++) {
+        const diff = vector[index] - benchQuery[index];
+        squared += diff * diff;
+      }
+      if (
+        best.length < 5 ||
+        squared < best[best.length - 1].squared ||
+        (squared === best[best.length - 1].squared && id < best[best.length - 1].id)
+      ) {
+        let position = best.length;
+        while (
+          position > 0 &&
+          (squared < best[position - 1].squared ||
+            (squared === best[position - 1].squared && id < best[position - 1].id))
+        ) {
+          position--;
+        }
+        best.splice(position, 0, { id, squared });
+        if (best.length > 5) best.pop();
+      }
+    }
+    const expectedBenchTop = best.map(({ id, squared }) => ({ id, distance: Math.sqrt(squared) }));
+    const beforeBench = await stats();
+    const benchRuns = [];
+    let actualBenchTop = null;
+    for (let run = 0; run < 3; run++) {
+      const started = process.hrtime.bigint();
+      const result = await admin(
+        `SELECT id, VECTOR_L2_DISTANCE(embedding, CAST('${benchQueryJson}' AS VECTOR(FLOAT,${benchDimension}))) AS distance ` +
+          "FROM VEC_BENCH ORDER BY distance ASC, id ASC LIMIT 5",
+        `vector-bench-search-${run + 1}`,
+      );
+      benchRuns.push(Number(process.hrtime.bigint() - started) / 1e6);
+      check(result.numRows === expectedBenchTop.length, "vector-bench: unexpected top count", {
+        run: run + 1,
+        expected: expectedBenchTop,
+        actual: result.rows,
+      });
+      for (let index = 0; index < expectedBenchTop.length; index++) {
+        const row = result.rows[index];
+        check(Number(row[0]) === expectedBenchTop[index].id, "vector-bench: top id mismatch", {
+          run: run + 1,
+          index,
+          expected: expectedBenchTop,
+          actual: result.rows.map((entry) => [Number(entry[0]), entry[1]]),
+        });
+        checkNumberClose(
+          row[1],
+          expectedBenchTop[index].distance,
+          `vector-bench: distance mismatch run=${run + 1} index=${index}`,
+          1e-5,
+        );
+      }
+      actualBenchTop = result.rows.map((row) => [Number(row[0]), Number(row[1])]);
+    }
+    const afterBench = await stats();
+    checkStatsClean(afterBench);
+    check(afterBench.requests === beforeBench.requests, "vector-bench: external AI request was sent");
+    check(
+      afterBench.embeddingPayloads.length === beforeBench.embeddingPayloads.length,
+      "vector-bench: embedding payload was logged",
+    );
+    await admin("ALTER SESSION UNSET USE_CACHED_RESULT", "vector-bench-cache-reset");
+    await admin("ALTER SESSION UNSET STATEMENT_TIMEOUT_IN_SECONDS", "vector-bench-timeout-reset");
+    console.log(
+      `VECTOR_BENCH target=${target} dim=${benchDimension} rows=${benchRows} scope=full-scan-l2-top5 cache=off ` +
+        `insert=${insertMs.toFixed(0)}ms run1=${benchRuns[0].toFixed(0)}ms run2=${benchRuns[1].toFixed(0)}ms ` +
+        `run3=${benchRuns[2].toFixed(0)}ms top=${JSON.stringify(actualBenchTop)}`,
+    );
+  }
+
   const finalStats = await stats();
   checkStatsClean(finalStats);
   console.log(
     `OK ${target}: AI SQL contracts all 6, NULL, reuse, error modes, policies, history, revoke, unsupported, ` +
-      `query-control, 100k=${bigMs.toFixed(0)}ms unique100k=${uniqueMs.toFixed(0)}ms batches=782`,
+      `query-control, vector/embed, 100k=${bigMs.toFixed(0)}ms unique100k=${uniqueMs.toFixed(0)}ms batches=782`,
   );
 }
 

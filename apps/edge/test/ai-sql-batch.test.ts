@@ -154,7 +154,10 @@ function parseRequest(text: string): { purpose: AiSqlPurpose; rows: RequestRow[]
   return JSON.parse(text) as { purpose: AiSqlPurpose; rows: RequestRow[] };
 }
 
-function defaultValue(purpose: AiSqlPurpose, args: (string | string[])[]): string | number {
+function defaultValue(
+  purpose: AiSqlPurpose,
+  args: (string | string[])[],
+): string | number | number[] {
   switch (purpose) {
     case "SENTIMENT": {
       const text = args[0] as string;
@@ -173,6 +176,8 @@ function defaultValue(purpose: AiSqlPurpose, args: (string | string[])[]): strin
       return `sum:${args[0] as string}`;
     case "TRANSLATE":
       return `tr:${(args as string[]).join("|")}`;
+    case "EMBED":
+      return [1, 0, 0];
   }
 }
 
@@ -1430,6 +1435,341 @@ describe("evaluateAiSql", () => {
       "RESOURCE_LIMIT_EXCEEDED",
     );
     expect(calls).toBe(0);
+  });
+
+  it("evaluates AI_EMBED as FixedSizeList<Float32> with fixed dimension, nulls, reuse, zero rows, and all-null inputs", async () => {
+    const embedValue = (text: string): number[] => [
+      text === "" ? 0 : text.length,
+      text === "" ? 0 : 1,
+      0.5,
+    ];
+    const data = input(
+      [
+        new Field("ID", new Int64(), true),
+        new Field("TEXT", new Utf8(), true),
+      ],
+      [
+        [int64Data([1n, 2n]), utf8Data(["a", null])],
+        [int64Data([3n, 4n]), utf8Data(["", "a"])],
+      ],
+    );
+    const columns: AiSqlPlan = {
+      sql: "SELECT ...",
+      columns: [
+        pass(0),
+        { kind: "ai", name: "EMBEDDING", purpose: "EMBED", model: "M", args: [1], dimension: 3 },
+        { kind: "ai", name: "EMBEDDING_AGAIN", purpose: "EMBED", model: "M", args: [1], dimension: 3 },
+      ],
+    };
+    const calls: CapturedCall[] = [];
+    const invoke: AiBatchInvoke = async (model, purpose, text, valid) => {
+      const request = parseRequest(text) as unknown as {
+        purpose: AiSqlPurpose;
+        rows: RequestRow[];
+      };
+      calls.push({
+        model,
+        purpose,
+        text,
+        request: request as unknown as CapturedCall["request"],
+      });
+      const rows = request.rows.map((row) => ({
+        id: row.id,
+        value: embedValue(row.args[0] as string),
+      }));
+      const reply = JSON.stringify({ rows: rows.reverse() });
+      expect(valid(reply)).toBe(true);
+      return reply;
+    };
+    const output = decode(
+      await evaluateAiSql(columns, data, "ERROR", invoke),
+    );
+    expect(output.schema.fields.map((field) => field.name)).toEqual([
+      "ID",
+      "EMBEDDING",
+      "EMBEDDING_AGAIN",
+    ]);
+    expect(output.schema.fields[1]!.type.toString()).toBe("FixedSizeList[3]<Float32>");
+    expect(output.schema.fields[1]!.type.typeId).toBe(Type.FixedSizeList);
+    expect((output.schema.fields[1]!.type as unknown as { listSize: number }).listSize).toBe(3);
+    expect(output.batches.map((batch) => batch.numRows)).toEqual([2, 2]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.purpose).toBe("EMBED");
+    expect(calls[0]!.model).toBe("M");
+    expect(calls[0]!.request.rows).toEqual([
+      { id: 0, args: ["a"] },
+      { id: 1, args: [""] },
+    ]);
+    const first = output.getChildAt(1);
+    const second = output.getChildAt(2);
+    expect(Array.from(first.get(0) as unknown as ArrayLike<number>)).toEqual([1, 1, 0.5]);
+    expect(first.get(1)).toBeNull();
+    expect(Array.from(first.get(2) as unknown as ArrayLike<number>)).toEqual([0, 0, 0.5]);
+    expect(Array.from(first.get(3) as unknown as ArrayLike<number>)).toEqual([1, 1, 0.5]);
+    expect(Array.from(second.get(0) as unknown as ArrayLike<number>)).toEqual([1, 1, 0.5]);
+    expect(second.get(1)).toBeNull();
+    expect([...output.getChildAt(0)]).toEqual([1n, 2n, 3n, 4n]);
+
+    const emptyData = input(
+      [new Field("ID", new Int64(), true), new Field("TEXT", new Utf8(), true)],
+      [[int64Data([]), utf8Data([])]],
+    );
+    let noCalls = 0;
+    const emptyPlan: AiSqlPlan = {
+      sql: "SELECT ...",
+      columns: [
+        pass(0),
+        { kind: "ai", name: "EMBEDDING", purpose: "EMBED", model: "M", args: [1], dimension: 4 },
+      ],
+    };
+    const emptyOutput = decode(
+      await evaluateAiSql(emptyPlan, emptyData, "ERROR", async () => {
+        noCalls++;
+        return '{"rows":[]}';
+      }),
+    );
+    expect(emptyOutput.numRows).toBe(0);
+    expect(emptyOutput.schema.fields[1]!.type.toString()).toBe("FixedSizeList[4]<Float32>");
+    const allNullData = input(
+      [new Field("ID", new Int64(), true), new Field("TEXT", new Utf8(), true)],
+      [[int64Data([1n, 2n]), utf8Data([null, null])]],
+    );
+    const allNullOutput = decode(
+      await evaluateAiSql(emptyPlan, allNullData, "NULL", async () => {
+        noCalls++;
+        return '{"rows":[]}';
+      }),
+    );
+    expect(noCalls).toBe(0);
+    expect(allNullOutput.schema.fields[1]!.type.toString()).toBe("FixedSizeList[4]<Float32>");
+    expect([...allNullOutput.getChildAt(1)]).toEqual([null, null]);
+    expect([...allNullOutput.getChildAt(0)]).toEqual([1n, 2n]);
+  });
+
+  it("splits AI_EMBED batches by dimension and rejects pre-known oversized output before sending", async () => {
+    const dimension = 4096;
+    const values = Array.from({ length: 8 }, (_, index) => `v${index}`);
+    const data = singleTextInput(values);
+    const plan: AiSqlPlan = {
+      sql: "SELECT ...",
+      columns: [
+        {
+          kind: "ai",
+          name: "EMBEDDING",
+          purpose: "EMBED",
+          model: "M",
+          args: [0],
+          dimension,
+        },
+      ],
+    };
+    const batchRows: number[] = [];
+    const vector = (value: number): number[] => Array.from({ length: dimension }, () => value);
+    const output = decode(
+      await evaluateAiSql(plan, data, "ERROR", async (_model, purpose, text, valid) => {
+        expect(purpose).toBe("EMBED");
+        const request = parseRequest(text) as unknown as {
+          purpose: AiSqlPurpose;
+          rows: RequestRow[];
+        };
+        batchRows.push(request.rows.length);
+        expect(request.rows.length).toBeLessThanOrEqual(128);
+        const reply = JSON.stringify({
+          rows: request.rows.map((row) => ({
+            id: row.id,
+            value: vector(row.args[0] === "v0" ? 1 : 2),
+          })),
+        });
+        expect(byteLength(reply)).toBeLessThanOrEqual(1024 * 1024);
+        expect(valid(reply)).toBe(true);
+        return reply;
+      }),
+    );
+    expect(batchRows.length).toBeGreaterThan(1);
+    expect(batchRows.every((count) => count <= 128 && count > 0)).toBe(true);
+    expect(output.numRows).toBe(8);
+    expect(
+      Array.from(output.getChildAt(0)!.get(0) as unknown as ArrayLike<number>).slice(0, 3),
+    ).toEqual([1, 1, 1]);
+    expect(output.schema.fields[0]!.type.toString()).toBe(
+      `FixedSizeList[${dimension}]<Float32>`,
+    );
+
+    const tooMany = singleTextInput(
+      Array.from({ length: 1024 }, (_, index) => `row${index}`),
+    );
+    let calls = 0;
+    await expectFailure(
+      evaluateAiSql(plan, tooMany, "ERROR", async () => {
+        calls++;
+        return '{"rows":[]}';
+      }),
+      "RESOURCE_LIMIT_EXCEEDED",
+    );
+    expect(calls).toBe(0);
+  });
+
+  it("treats embedding dimension violations as fatal in ERROR and NULL modes while keeping row-level response errors", async () => {
+    const data = singleTextInput(["a", "b", "c"]);
+    const plan: AiSqlPlan = {
+      sql: "SELECT ...",
+      columns: [
+        {
+          kind: "ai",
+          name: "EMBEDDING",
+          purpose: "EMBED",
+          model: "M",
+          args: [0],
+          dimension: 3,
+        },
+      ],
+    };
+    const wrongDimension = JSON.stringify({
+      rows: [
+        { id: 0, value: [1, 2, 3] },
+        { id: 1, value: [1, 2] },
+        { id: 2, value: [1, 2, 3] },
+      ],
+    });
+    for (const mode of ["ERROR", "NULL"] as const) {
+      let calls = 0;
+      await expectFailure(
+        evaluateAiSql(plan, data, mode, async (_model, _purpose, _text, valid) => {
+          calls++;
+          expect(valid(wrongDimension)).toBe(false);
+          return wrongDimension;
+        }),
+        "VECTOR_DIMENSION_MISMATCH",
+      );
+      expect(calls, mode).toBe(1);
+    }
+    for (const mode of ["ERROR", "NULL"] as const) {
+      await expectFailure(
+        evaluateAiSql(plan, data, mode, async () => {
+          throw new CoreFailure({
+            code: "VECTOR_DIMENSION_MISMATCH",
+            sqlstate: "22023",
+            status: 400,
+            message: "bad",
+          });
+        }),
+        "VECTOR_DIMENSION_MISMATCH",
+      );
+    }
+
+    const rowInvalid = JSON.stringify({
+      rows: [
+        { id: 0, value: [1, 2, 3] },
+        { id: 0, value: [1, 2, 3] },
+        { id: 1, value: [1, 2, 3] },
+        { id: 2, value: [1, "2", 3] },
+      ],
+    });
+    await expectFailure(
+      evaluateAiSql(plan, data, "ERROR", async () => rowInvalid),
+      "AI_RESPONSE_INVALID",
+    );
+    const nullOutput = decode(
+      await evaluateAiSql(plan, data, "NULL", async () => rowInvalid),
+    );
+    const nullVector = nullOutput.getChildAt(0)!;
+    expect(nullVector.get(0)).toBeNull();
+    expect(Array.from(nullVector.get(1) as unknown as ArrayLike<number>)).toEqual([1, 2, 3]);
+    expect(nullVector.get(2)).toBeNull();
+
+    const missingAndBad = JSON.stringify({
+      rows: [
+        { id: 0, value: [1, 2, 3] },
+        { id: 2, value: null },
+      ],
+    });
+    const nullMissing = decode(
+      await evaluateAiSql(plan, data, "NULL", async () => missingAndBad),
+    );
+    const missingVector = nullMissing.getChildAt(0)!;
+    expect(Array.from(missingVector.get(0) as unknown as ArrayLike<number>)).toEqual([1, 2, 3]);
+    expect(missingVector.get(1)).toBeNull();
+    expect(missingVector.get(2)).toBeNull();
+  });
+
+  it("rejects invalid AI_EMBED plans and dimensions before sending", async () => {
+    const data = singleTextInput(["a"]);
+    const bad: [AiSqlPlan, string][] = [
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: "M", args: [0] },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: "M", args: [0], dimension: 0 },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: "M", args: [0], dimension: 4097 },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: null, args: [0], dimension: 3 },
+          ],
+        },
+        "AI_UNAVAILABLE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: "M", args: [0, 0], dimension: 3 },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "EMBED", model: "M", args: [0], dimension: 3, labels: ["x"] },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+      [
+        {
+          sql: "x",
+          columns: [
+            { kind: "ai", name: "E", purpose: "SUMMARIZE", model: "M", args: [0], dimension: 3 },
+          ],
+        },
+        "INVALID_PARAMETER_VALUE",
+      ],
+    ];
+    for (const [badPlan, code] of bad) {
+      let calls = 0;
+      await expectFailure(
+        evaluateAiSql(badPlan, data, "ERROR", async () => {
+          calls++;
+          return '{"rows":[]}';
+        }),
+        code,
+      );
+      expect(calls).toBe(0);
+    }
   });
 
   it("handles 100,000 repeated rows with 100 distinct inputs in one batch call", async () => {

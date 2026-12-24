@@ -15,6 +15,7 @@ use shirokuma_core::catalog::{Catalog, NameContext, Principal};
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::ident::ObjectName;
 use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::vector::{VECTOR_ELEMENT_TYPE, VectorType};
 use sqlparser::ast::{
     Expr, Ident as SqlIdent, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
     Statement, TableAlias, TableFactor, WildcardAdditionalOptions,
@@ -521,6 +522,43 @@ fn cast_type_name(text: &str) -> Result<String> {
         Some((base, _)) => (base.trim(), true),
         None => (upper.as_str(), false),
     };
+    if base == "VECTOR" {
+        let Some(inner) = upper
+            .find('(')
+            .and_then(|i| upper[i + 1..].strip_suffix(')'))
+        else {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                format!("invalid type: {text}"),
+            ));
+        };
+        let mut parts = inner.split(',').map(str::trim);
+        let element = parts.next();
+        let dimension = parts.next();
+        if parts.next().is_some() {
+            return Err(Error::new(
+                ErrorCode::SyntaxError,
+                format!("invalid type: {text}"),
+            ));
+        }
+        if element != Some(VECTOR_ELEMENT_TYPE) {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                format!("VECTOR element type must be {VECTOR_ELEMENT_TYPE}."),
+            ));
+        }
+        let dimension = dimension
+            .ok_or_else(|| Error::new(ErrorCode::SyntaxError, format!("invalid type: {text}")))?;
+        let dimension = dimension
+            .parse::<u32>()
+            .map_err(|_| Error::new(ErrorCode::SyntaxError, format!("invalid type: {text}")))?;
+        let ty = VectorType::new(dimension)?;
+        return Ok(format!(
+            "VECTOR({},{})",
+            VECTOR_ELEMENT_TYPE,
+            ty.dimension()
+        ));
+    }
     if has_args && matches!(base, "VARIANT" | "OBJECT" | "ARRAY") {
         return Err(Error::new(
             ErrorCode::SyntaxError,

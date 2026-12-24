@@ -28,10 +28,6 @@ fn syntax(message: impl Into<String>) -> Error {
     )
 }
 
-fn ai_embed_error() -> Error {
-    unsupported("AI_EMBED is not supported yet (planned for stage 2-23).")
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AiKind {
     Complete,
@@ -79,20 +75,16 @@ fn parts_are_ai_ish(parts: &[String]) -> bool {
 
 fn ai_ish_error(parts: &[String]) -> Error {
     if let [name] = parts {
-        if ai_kind(name) == Some(AiKind::Embed) {
-            return ai_embed_error();
-        }
         unsupported(format!("Unsupported AI function {name}."))
     } else {
         unsupported("Snowflake Cortex AI functions are not supported in AI SQL queries.")
     }
 }
 
-/// 文全体で AI 関数（とくに AI_EMBED）の存在を調べる。
+/// 文全体で AI 関数の存在を調べる。
 #[derive(Default)]
 struct AiScan {
     target: bool,
-    embed: bool,
 }
 
 impl AiScan {
@@ -100,12 +92,10 @@ impl AiScan {
         let Some(parts) = parts else {
             return;
         };
-        if let [name] = parts.as_slice() {
-            match ai_kind(name) {
-                Some(AiKind::Embed) => self.embed = true,
-                Some(_) => self.target = true,
-                None => {}
-            }
+        if let [name] = parts.as_slice()
+            && ai_kind(name).is_some()
+        {
+            self.target = true;
         }
     }
 }
@@ -179,14 +169,14 @@ fn string_literal(expr: &Expr) -> Option<String> {
     literal_value(expr)?.clone().into_string()
 }
 
-fn parse_model(expr: &Expr) -> Result<String> {
+fn parse_model(function: &str, expr: &Expr) -> Result<String> {
     let Some(raw) = string_literal(expr) else {
-        return Err(syntax(
-            "AI_COMPLETE model must be a string literal naming a single SQL identifier.",
-        ));
+        return Err(syntax(format!(
+            "{function} model must be a string literal naming a single SQL identifier."
+        )));
     };
     let ident = shirokuma_core::ident::Ident::parse(&raw, false)
-        .map_err(|_| syntax("AI_COMPLETE model must be a single SQL identifier."))?;
+        .map_err(|_| syntax(format!("{function} model must be a single SQL identifier.")))?;
     Ok(ident.as_str().to_string())
 }
 
@@ -313,8 +303,8 @@ fn build_draft(f: &Function, kind: AiKind, normalized_name: String) -> Result<Dr
     let mut labels = None;
     let mut dynamic = Vec::new();
     match kind {
-        AiKind::Complete => {
-            model = Some(parse_model(positional[0])?);
+        AiKind::Complete | AiKind::Embed => {
+            model = Some(parse_model(&normalized_name, positional[0])?);
             dynamic.push(positional[1].clone());
         }
         AiKind::Classify => {
@@ -347,7 +337,6 @@ fn build_draft(f: &Function, kind: AiKind, normalized_name: String) -> Result<Dr
             dynamic.push(positional[1].clone());
             dynamic.push(positional[2].clone());
         }
-        AiKind::Embed => return Err(ai_embed_error()),
     }
     Ok(Draft {
         kind,
@@ -368,9 +357,6 @@ fn ai_root_draft(expr: &Expr, alias: Option<String>) -> Result<Option<Draft>> {
     let Some(kind) = ai_kind(&name) else {
         return Ok(None);
     };
-    if kind == AiKind::Embed {
-        return Err(ai_embed_error());
-    }
     let mut draft = build_draft(f, kind, name)?;
     if let Some(alias) = alias {
         draft.name = alias;
@@ -392,18 +378,15 @@ impl Visitor for Placement<'_> {
         let Some(parts) = crate::classify::normalize_name(&f.name) else {
             return ControlFlow::Continue(());
         };
-        if let [name] = parts.as_slice() {
-            if ai_kind(name) == Some(AiKind::Embed) {
-                return ControlFlow::Break(ai_embed_error());
+        if let [name] = parts.as_slice()
+            && ai_kind(name).is_some()
+        {
+            if !self.allowed.contains(&(std::ptr::from_ref(expr) as usize)) {
+                return ControlFlow::Break(unsupported(format!(
+                    "AI function {name} is only supported as a top-level SELECT expression."
+                )));
             }
-            if ai_kind(name).is_some() {
-                if !self.allowed.contains(&(std::ptr::from_ref(expr) as usize)) {
-                    return ControlFlow::Break(unsupported(format!(
-                        "AI function {name} is only supported as a top-level SELECT expression."
-                    )));
-                }
-                return ControlFlow::Continue(());
-            }
+            return ControlFlow::Continue(());
         }
         if parts_are_ai_ish(&parts) {
             return ControlFlow::Break(ai_ish_error(&parts));
@@ -851,7 +834,7 @@ fn purpose_name(kind: AiKind) -> &'static str {
         AiKind::Summarize => "SUMMARIZE",
         AiKind::Sentiment => "SENTIMENT",
         AiKind::Translate => "TRANSLATE",
-        AiKind::Embed => unreachable!("AI_EMBED is rejected"),
+        AiKind::Embed => "EMBED",
     }
 }
 
@@ -860,9 +843,6 @@ fn purpose_name(kind: AiKind) -> &'static str {
 pub fn plan_statement(stmt: &Statement) -> Result<Option<Json>> {
     let mut scan = AiScan::default();
     let _ = Visit::visit(stmt, &mut scan);
-    if scan.embed {
-        return Err(ai_embed_error());
-    }
     if !scan.target {
         return Ok(None);
     }

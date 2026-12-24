@@ -3,11 +3,14 @@ use std::sync::Arc;
 
 use crate::error::{EngineError, Result};
 use datafusion::arrow::array::{RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
 use iceberg::spec::{NestedField, PrimitiveType, Schema, SchemaRef, TableMetadata, Type};
 
 pub const FIELD_ID_PROPERTY: &str = "shirokuma.row-id.field-id";
 
 pub(crate) fn add_field(fields: &mut Vec<Arc<NestedField>>) -> i32 {
+    // Icebergはトップレベル列のIDを先に割り当てる。要素IDはトップレベル列
+    // （必要なら行ID）の後ろから始まるので、行IDはトップレベルの位置を使う。
     let id = fields.len() as i32 + 1;
     let mut name = "SHIROKUMA_ROW_ID".to_owned();
     while fields.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
@@ -83,15 +86,29 @@ pub(crate) fn assign(
         .position(|f| f.id == id)
         .ok_or_else(|| EngineError::internal("Missing row identity field"))?;
     let physical = Arc::new(iceberg::arrow::schema_to_arrow_schema(schema)?);
+    let hidden_field = Arc::new(physical.field(position).clone());
     batches
         .into_iter()
         .map(|batch| {
             let ids = StringArray::from_iter_values(
                 (0..batch.num_rows()).map(|_| uuid::Uuid::now_v7().to_string()),
             );
+            // 入力バッチは論理列のArrowスキーマを持つ（VECTORはFixedSizeListのこともある）。
+            // 内部行IDだけを物理スキーマから足し、ベクトル列の型とフィールドメタデータを保つ。
+            let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
+            if fields.len() + 1 != physical.fields().len() {
+                return Err(EngineError::internal(
+                    "row identity batch has an unexpected schema",
+                ));
+            }
+            fields.insert(position, Arc::clone(&hidden_field));
+            let output_schema = Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                batch.schema().metadata().clone(),
+            ));
             let mut columns = batch.columns().to_vec();
             columns.insert(position, Arc::new(ids));
-            Ok(RecordBatch::try_new(physical.clone(), columns)?)
+            Ok(RecordBatch::try_new(output_schema, columns)?)
         })
         .collect()
 }

@@ -281,11 +281,341 @@ describe("AI adapter configuration", () => {
       "AI_DATA_SCOPE_VIOLATION",
     );
 
+    const batchText = JSON.stringify({
+      purpose: "EMBED",
+      rows: [{ id: 0, args: ["hello"] }],
+    });
+    const prepared = adapter.prepare(
+      "@cf/test/embed-model",
+      "EMBED",
+      { text: batchText },
+      "MASKED_DATA",
+      true,
+    );
+    expect(prepared.reservedMicros).toBeGreaterThan(0);
     expectCode(
-      () => adapter.prepare("@cf/test/embed-model", "EMBED", { text: "hello" }, "MASKED_DATA"),
-      "FEATURE_NOT_SUPPORTED",
+      () =>
+        adapter.prepare(
+          "@cf/test/embed-model",
+          "EMBED",
+          { text: batchText },
+          "METADATA_ONLY",
+          true,
+        ),
+      "AI_DATA_SCOPE_VIOLATION",
     );
     expect(calls).toHaveLength(0);
+  });
+
+  it("sends OpenAI-compatible embedding requests with fixed input arrays on both providers", async () => {
+    const batchText = JSON.stringify({
+      purpose: "EMBED",
+      rows: [
+        { id: 0, args: ["first"] },
+        { id: 1, args: ["second"] },
+      ],
+    });
+    const openaiRoute = routeJson({
+      provider: "openai",
+      origin: "http://127.0.0.1:11434",
+      models: [
+        chatModel({
+          name: "local-embed",
+          purposes: ["EMBED"],
+          dimension: 3,
+          fields: ["text"],
+          inputTokenLimit: 10,
+          maxTokens: 1,
+          inputMicrosPerMillion: 1_000_000,
+          outputMicrosPerMillion: 1_000_000,
+        }),
+      ],
+    });
+    const openai = fakeFetch(() =>
+      new Response(
+        JSON.stringify({
+          object: "list",
+          data: [
+            { index: 1, embedding: [0, 1, 0] },
+            { index: 0, embedding: [1, 0, 0] },
+          ],
+          usage: { prompt_tokens: 4, total_tokens: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const adapter = createAiAdapter(envFor(openaiRoute, undefined), openai.fetcher);
+    const result = await adapter
+      .prepare("local-embed", "EMBED", { text: batchText }, "MASKED_DATA", true)
+      .send(100);
+    expect(openai.calls).toHaveLength(1);
+    expect(openai.calls[0]!.url).toBe("http://127.0.0.1:11434/v1/embeddings");
+    const sent = JSON.parse(String(openai.calls[0]!.init.body)) as Record<string, unknown>;
+    expect(sent).toEqual({ model: "local-embed", input: ["first", "second"] });
+    expect(sent["messages"]).toBeUndefined();
+    expect(result).toEqual({
+      status: "ok",
+      text: JSON.stringify({
+        rows: [
+          { id: 1, value: [0, 1, 0] },
+          { id: 0, value: [1, 0, 0] },
+        ],
+      }),
+      inputTokens: 4,
+      outputTokens: 0,
+      estimatedMicros: 4,
+    });
+
+    const workersRoute = routeJson({
+      models: [
+        chatModel({
+          name: "@cf/test/embed-model",
+          purposes: ["EMBED"],
+          dimension: 3,
+          fields: ["text"],
+          inputTokenLimit: 10,
+          maxTokens: 1,
+        }),
+      ],
+    });
+    const workers = fakeFetch(() =>
+      new Response(
+        JSON.stringify({
+          data: [{ index: 0, embedding: [1, 0, 0] }],
+          usage: { prompt_tokens: 2, completion_tokens: 0, total_tokens: 2 },
+        }),
+        { status: 200 },
+      ),
+    );
+    const workersAdapter = createAiAdapter(envFor(workersRoute), workers.fetcher);
+    const plain = await workersAdapter
+      .prepare("@cf/test/embed-model", "EMBED", { text: "hello" }, "MASKED_DATA")
+      .send(100);
+    expect(workers.calls).toHaveLength(1);
+    expect(workers.calls[0]!.url).toBe(
+      "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1/embeddings",
+    );
+    const headers = new Headers(workers.calls[0]!.init.headers);
+    expect(headers.get("cf-aig-gateway-id")).toBe("gw-main");
+    expect(headers.get("cf-aig-collect-log")).toBe("false");
+    expect(JSON.parse(String(workers.calls[0]!.init.body))).toEqual({
+      model: "@cf/test/embed-model",
+      input: ["hello"],
+    });
+    expect(plain.status).toBe("ok");
+    expect(plain.inputTokens).toBe(2);
+    expect(plain.outputTokens).toBe(0);
+    expect(plain.estimatedMicros).toBe(3);
+
+    const empty = fakeFetch(() =>
+      new Response(
+        JSON.stringify({
+          data: [{ index: 0, embedding: [1, 0, 0] }],
+          usage: { prompt_tokens: 1, total_tokens: 1 },
+        }),
+        { status: 200 },
+      ),
+    );
+    const emptyAdapter = createAiAdapter(envFor(openaiRoute, undefined), empty.fetcher);
+    const emptyInput = await emptyAdapter
+      .prepare("local-embed", "EMBED", { text: "" }, "MASKED_DATA")
+      .send(100);
+    expect(JSON.parse(String(empty.calls[0]!.init.body))).toEqual({
+      model: "local-embed",
+      input: [""],
+    });
+    expect(emptyInput.status).toBe("ok");
+
+    const rawBatchLikeText = batchText;
+    const direct = fakeFetch(() =>
+      new Response(
+        JSON.stringify({
+          data: [{ index: 0, embedding: [1, 0, 0] }],
+          usage: { prompt_tokens: 1, total_tokens: 1 },
+        }),
+        { status: 200 },
+      ),
+    );
+    const directAdapter = createAiAdapter(envFor(openaiRoute, undefined), direct.fetcher);
+    const directResult = await directAdapter
+      .prepare("local-embed", "EMBED", { text: rawBatchLikeText }, "MASKED_DATA")
+      .send(100);
+    expect(JSON.parse(String(direct.calls[0]!.init.body))).toEqual({
+      model: "local-embed",
+      input: [rawBatchLikeText],
+    });
+    expect(directResult.status).toBe("ok");
+
+    const strict = fakeFetch(() =>
+      new Response(JSON.stringify({ data: [] }), { status: 200 }),
+    );
+    const strictAdapter = createAiAdapter(envFor(openaiRoute, undefined), strict.fetcher);
+    const preflight = strictAdapter.prepare(
+      "local-embed",
+      "EMBED",
+      { text: "" },
+      "MASKED_DATA",
+      true,
+    );
+    expect(preflight.reservedMicros).toBeGreaterThan(0);
+    for (const invalid of [
+      "hello",
+      "not json",
+      JSON.stringify({ purpose: "COMPLETE", rows: [] }),
+      JSON.stringify({ purpose: "EMBED", rows: [{ id: 1, args: ["x"] }] }),
+      JSON.stringify({ purpose: "EMBED", rows: [{ id: 0, args: ["x"] }], extra: true }),
+      JSON.stringify({ purpose: "EMBED", rows: [{ id: 0, args: ["x", "y"] }] }),
+    ]) {
+      expectCode(
+        () =>
+          strictAdapter.prepare(
+            "local-embed",
+            "EMBED",
+            { text: invalid },
+            "MASKED_DATA",
+            true,
+          ),
+        "AI_DATA_SCOPE_VIOLATION",
+      );
+    }
+    expect(strict.calls).toHaveLength(0);
+  });
+
+  it("maps embedding response errors, dimensions, element validity, and usage strictly", async () => {
+    const route = routeJson({
+      provider: "openai",
+      origin: "http://127.0.0.1:11434",
+      models: [
+        chatModel({
+          name: "local-embed",
+          purposes: ["EMBED"],
+          dimension: 3,
+          fields: ["text"],
+          inputTokenLimit: 10,
+          maxTokens: 1,
+          inputMicrosPerMillion: 1_000_000,
+          outputMicrosPerMillion: 1_000_000,
+        }),
+      ],
+    });
+    const batchText = JSON.stringify({
+      purpose: "EMBED",
+      rows: [
+        { id: 0, args: ["a"] },
+        { id: 1, args: ["b"] },
+        { id: 2, args: ["c"] },
+      ],
+    });
+    const run = async (payload: unknown) => {
+      const fake = fakeFetch(() => new Response(JSON.stringify(payload), { status: 200 }));
+      const adapter = createAiAdapter(envFor(route, undefined), fake.fetcher);
+      return adapter
+        .prepare("local-embed", "EMBED", { text: batchText }, "MASKED_DATA", true)
+        .send(100);
+    };
+
+    const duplicateAndMissing = await run({
+      data: [
+        { index: 0, embedding: [1, 0, 0] },
+        { index: 0, embedding: [1, 0, 0] },
+      ],
+      usage: { prompt_tokens: 3, total_tokens: 3 },
+    });
+    expect(duplicateAndMissing.status).toBe("ok");
+    expect(JSON.parse(duplicateAndMissing.text!)).toEqual({
+      rows: [
+        { id: 0, value: [1, 0, 0] },
+        { id: 0, value: [1, 0, 0] },
+      ],
+    });
+
+    for (const badData of [
+      [{ index: 3, embedding: [1, 0, 0] }],
+      [{ index: "0", embedding: [1, 0, 0] }],
+      ["not an object"],
+    ]) {
+      const result = await run({ data: badData });
+      expect(result).toEqual({ status: "failed", code: "AI_RESPONSE_INVALID" });
+    }
+
+    for (const data of [
+      [
+        { index: 3, embedding: [1, 0, 0] },
+        { index: 0, embedding: [1, 0] },
+      ],
+      [{ index: 99, embedding: [1, 0] }],
+      ["not an object", { index: 0, embedding: [1, 0] }],
+      [
+        { index: 0, embedding: [1, 0, 0] },
+        { index: "bad", embedding: [1, 0, 0] },
+        { index: 1, embedding: [1, 0] },
+      ],
+      [
+        { index: 0, embedding: [1, 0] },
+        { index: 3, embedding: [1, 0, 0] },
+      ],
+    ]) {
+      expect(
+        await run({
+          data,
+          usage: { prompt_tokens: 2, completion_tokens: 0, total_tokens: 2 },
+        }),
+      ).toEqual({
+        status: "failed",
+        code: "VECTOR_DIMENSION_MISMATCH",
+        inputTokens: 2,
+        outputTokens: 0,
+        estimatedMicros: 2,
+      });
+    }
+
+    expect(
+      await run({
+        data: [{ index: 0, embedding: [1, 0] }],
+        usage: { prompt_tokens: 2, completion_tokens: 0, total_tokens: 2 },
+      }),
+    ).toEqual({
+      status: "failed",
+      code: "VECTOR_DIMENSION_MISMATCH",
+      inputTokens: 2,
+      outputTokens: 0,
+      estimatedMicros: 2,
+    });
+
+    const invalidElement = await run({
+      data: [
+        { index: 0, embedding: [1, 0, 0] },
+        { index: 1, embedding: [1, "0", 0] },
+        { index: 2, embedding: [1, 0, 1e39] },
+      ],
+      usage: { prompt_tokens: 3, total_tokens: 3 },
+    });
+    expect(invalidElement.status).toBe("ok");
+    expect(JSON.parse(invalidElement.text!)).toEqual({
+      rows: [
+        { id: 0, value: [1, 0, 0] },
+        { id: 1, value: null },
+        { id: 2, value: null },
+      ],
+    });
+
+    const noUsage = await run({ data: [{ index: 0, embedding: [1, 0, 0] }] });
+    expect(noUsage).toEqual({
+      status: "ok",
+      text: JSON.stringify({ rows: [{ id: 0, value: [1, 0, 0] }] }),
+    });
+
+    for (const usage of [
+      { prompt_tokens: 11, total_tokens: 11 },
+      { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+      { prompt_tokens: 2, total_tokens: 3 },
+      { prompt_tokens: -1 },
+      { prompt_tokens: 1.5 },
+    ]) {
+      expect(
+        await run({ data: [{ index: 0, embedding: [1, 0, 0] }], usage }),
+      ).toEqual({ status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" });
+    }
   });
 });
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Local-only Stage 2-22 AI SQL contract integration on both local targets.
+# Local-only Stage 2-22/2-23 AI SQL and vector contract integration on both local targets.
+# Opt-in 1M vector benchmark: LH_VECTOR_BENCH=1 (passed to the run side).
 # Uses deploy/native/env.sh local S3+catalog, prebuilt or newly built local
 # artifacts, private temp dirs, fixed loopback 127.0.0.1 ports distinct from
 # contracts.sh/gc-contracts.sh, a shared engine, and inline local OpenAI mocks.
@@ -115,6 +116,15 @@ route_json_for() {
         maxTokens: 4096,
         inputMicrosPerMillion: 1000,
         outputMicrosPerMillion: 1000,
+      }, {
+        name: "sql-embed",
+        purposes: ["EMBED"],
+        fields: ["text"],
+        inputTokenLimit: 65536,
+        maxTokens: 4096,
+        dimension: 3,
+        inputMicrosPerMillion: 1000,
+        outputMicrosPerMillion: 1000,
       }],
     }));
   ' "$1"
@@ -191,6 +201,7 @@ start_native() {
 run_probe() {
   local target="$1" port="$2" mock_port="$3"
   env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
+    LH_VECTOR_BENCH="${LH_VECTOR_BENCH:-0}" \
     node "$root/apps/edge/test/ai-sql-contract.mjs" run \
     --target "$target" --port "$port" --mock-port "$mock_port"
 }

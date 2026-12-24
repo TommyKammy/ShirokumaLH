@@ -161,6 +161,15 @@ pub(crate) fn align(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBat
             Some(p) if batch.column(p).data_type() == field.data_type() => {
                 Arc::clone(batch.column(p))
             }
+            Some(p) if matches!(field.data_type(), DataType::FixedSizeList(_, _)) => {
+                crate::vector_storage::align_read_column(batch.column(p), field)?
+            }
+            Some(p)
+                if matches!(field.data_type(), DataType::List(child) if child.data_type() == &DataType::Float32 && !child.is_nullable())
+                    && matches!(batch.column(p).data_type(), DataType::FixedSizeList(_, _)) =>
+            {
+                crate::vector_storage::to_storage_list(batch.column(p), field, None)?
+            }
             Some(p) => cast_with_options(
                 batch.column(p),
                 field.data_type(),
@@ -356,14 +365,19 @@ pub async fn collect_hits(ctx: &SessionContext, sql: &str, targets: &[Arc<Field>
         let mut values = Vec::with_capacity(targets.len());
         for (k, field) in targets.iter().enumerate() {
             // 代入できない値をNULLにしない（安全でない変換はエラー）。
-            values.push(cast_with_options(
-                b.column(2 + k),
-                field.data_type(),
-                &CastOptions {
-                    safe: false,
-                    ..Default::default()
-                },
-            )?);
+            let value = if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
+                crate::vector_storage::coerce_vector_array(b.column(2 + k), field)?
+            } else {
+                cast_with_options(
+                    b.column(2 + k),
+                    field.data_type(),
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?
+            };
+            values.push(value);
         }
         hits.values.push(values);
         for i in 0..b.num_rows() {
@@ -626,6 +640,13 @@ pub(crate) async fn write_data_files_ordered_with_budget(
     if batches.is_empty() {
         return Ok(Vec::new());
     }
+    let schema = Arc::new(
+        write_schema
+            .cloned()
+            .unwrap_or_else(|| table.metadata().current_schema().as_ref().clone()),
+    );
+    // VECTORの値をIcebergのlist<float>に変換し、有限性・要素のNULLを書き込み前に検査する。
+    let batches = crate::vector_storage::normalize_write_batches(&schema, batches)?;
     let order = match order_override {
         Some(order) if !order.fields.is_empty() => Some(order.clone()),
         Some(_) => None,
@@ -634,11 +655,6 @@ pub(crate) async fn write_data_files_ordered_with_budget(
             (!default.fields.is_empty()).then(|| default.as_ref().clone())
         }
     };
-    let schema = Arc::new(
-        write_schema
-            .cloned()
-            .unwrap_or_else(|| table.metadata().current_schema().as_ref().clone()),
-    );
     let Some(order) = order else {
         return write_parquet_files(table, batches, evidence, schema).await;
     };
