@@ -8,12 +8,14 @@
 //   `jwt()` の鍵で署名したJWTで、audienceはMCPの保護リソース（`resource`）に固定される。
 // - スコープ: `sql:read`・`sql:write`・`sql:admin`・`sql:egress` が文の能力（仕様書 §9）に対応する。
 //   文の必要な能力がトークンのスコープにすべて含まれなければ拒否する（scopes.ts）。
+//   認可要求でscopeを省略した場合はsql:readだけを既定にし、登録scope全体へはフォールバックしない。
 // - 保存先: CloudflareではD1、NodeではSQLite（`node:sqlite`）。どちらもBetter AuthのSQLiteの方言で扱う。
 //   DPoPの使用済みの記録は、`requireMcpAuth` の既定どおり同じ認証DBに置く（強整合。メモリには置かない）。
 // - クライアントの登録: MCPのクライアントは動的に登録する（DCR。`allowUnauthenticatedClientRegistration`）。
 //   登録したクライアントはMCPの保護リソースに結び付き、PKCE（S256）が必須。
 import { mcp } from "@better-auth/mcp";
 import { betterAuth } from "better-auth";
+import { createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, jwt } from "better-auth/plugins";
 import { SQL_SCOPES } from "./scopes";
 
@@ -146,6 +148,21 @@ function buildAuth(config: AuthConfig) {
     telemetry: { enabled: false },
     // 外部IDは `(iss, sub)`。メールが同じでも別の人として扱う。
     account: { accountLinking: { enabled: false } },
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path !== "/oauth2/authorize") return;
+        // scopeを省略した認可要求を、登録済みクライアントの全scopeへフォールバックさせない。
+        // MCPの入口に必要なsql:readだけを既定にし、明示したscopeは従来どおり検証・同意させる。
+        const settings = (ctx as { authorizeSettings?: { isAuthorize?: boolean } }).authorizeSettings ?? { isAuthorize: true };
+        const fromBody = ctx.method === "POST" && settings.isAuthorize === true;
+        const source = fromBody ? ctx.body : ctx.query;
+        if (typeof source !== "object" || source === null || Array.isArray(source)) return;
+        const params = source as Record<string, unknown>;
+        if (params.scope !== undefined) return;
+        const scoped = { ...params, scope: "sql:read" };
+        return { context: fromBody ? { body: scoped } : { query: scoped } };
+      }),
+    },
     plugins: [
       ...(oidc === undefined
         ? []

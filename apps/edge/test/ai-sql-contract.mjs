@@ -25,6 +25,9 @@ const EMBED_DUP_MARKER = "__AI_EMBED_FORCE_DUP__";
 const EMBED_MISSING_MARKER = "__AI_EMBED_FORCE_MISSING__";
 const EMBED_BAD_VALUE_MARKER = "__AI_EMBED_FORCE_BAD_VALUE__";
 const EMBED_BAD_DIM_MARKER = "__AI_EMBED_FORCE_BAD_DIM__";
+// Large synthetic UTF-8 response used by test/mcp-safeguards-contract.mjs.
+const HUGE_UTF8_MARKER = "__AI_SQL_HUGE_UTF8__";
+const HUGE_UTF8_TEXT = "あ".repeat(100_000);
 
 function parseArgs(argv) {
   const out = {};
@@ -316,6 +319,7 @@ function startMock(args) {
           state.uniqueRows++;
         }
         if (row.args[0].includes(INVALID_MARKER)) return { id: row.id };
+        if (row.args[0].includes(HUGE_UTF8_MARKER)) return { id: row.id, value: HUGE_UTF8_TEXT };
         return { id: row.id, value: replyValue(batch.purpose, row.args) };
       });
       out.reverse();

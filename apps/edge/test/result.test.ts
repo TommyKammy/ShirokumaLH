@@ -1,7 +1,7 @@
 // run_sql の結果の変換（Arrow IPC → JSONの行）。
 import { Field, Int32, Schema, Table, Type, Decimal, makeData, makeVector, tableToIPC, RecordBatch, Struct } from "apache-arrow";
 import { describe, expect, it } from "vitest";
-import { decimalString, decodeResult } from "../src/mcp/result";
+import { decimalString, decodeResult, MCP_MAX_BYTES } from "../src/mcp/result";
 import { ARROW_STREAM } from "../src/wire";
 
 function ipc(table: Table): Response {
@@ -41,7 +41,7 @@ describe("MCP の応答上限", () => {
     "制御プレーンの %i 行 %i 列で行・列定義・値を一緒に制限する",
     async (height, width, truncated) => {
       const columns = Array.from({ length: width }, (_, i) => ({ name: "N" + i }));
-      const rows = Array.from({ length: height }, (_, i) => columns.map((_, j) => i * width + j));
+      const rows = Array.from({ length: height }, (_, i) => columns.map((_, j) => (i * width + j) % 100));
       const r = await decodeResult(Response.json({ columns, rows, warehouse_id: "wh", operation: "op" },
         { headers: { "x-shirokuma-query-id": "qid" } }));
       expect(r).toMatchObject({ warehouse_id: "wh", operation: "op", query_id: "qid" });
@@ -50,6 +50,31 @@ describe("MCP の応答上限", () => {
       expect(r.rows).toEqual(rows.slice(0, 1000).map(row => row.slice(0, 64)));
     },
   );
+
+  it("1000行64列の大きな連番は、UTF-8のJSONで収まる最大の先頭行数だけ返す", async () => {
+    const columns = Array.from({ length: 64 }, (_, i) => ({ name: "N" + i }));
+    const rows = Array.from({ length: 1000 }, (_, i) => columns.map((_, j) => i * 64 + j));
+    const r = await decodeResult(Response.json({ columns, rows, warehouse_id: "wh", operation: "op" },
+      { headers: { "x-shirokuma-query-id": "qid" } }));
+    const skeleton = { columns, rows: [] as unknown[][], warehouse_id: "wh", operation: "op", query_id: "qid", truncated: true };
+    const encoder = new TextEncoder();
+    let used = encoder.encode(JSON.stringify(skeleton)).length;
+    let expected = 0;
+    for (const row of rows) {
+      const rowSize = encoder.encode(JSON.stringify(row)).length;
+      const separator = expected === 0 ? 0 : 1;
+      if (used + separator + rowSize > MCP_MAX_BYTES) break;
+      used += separator + rowSize;
+      expected++;
+    }
+    expect(r).toMatchObject({ warehouse_id: "wh", operation: "op", query_id: "qid", truncated: true });
+    expect(r.columns).toEqual(columns);
+    expect(expected).toBeGreaterThan(0);
+    expect(expected).toBeLessThan(rows.length);
+    expect(r.rows).toHaveLength(expected);
+    expect(r.rows).toEqual(rows.slice(0, expected));
+    expect(encoder.encode(JSON.stringify(r)).length).toBeLessThanOrEqual(MCP_MAX_BYTES);
+  });
 
   it("列定義がなくても JSON の行と値に上限を適用する", async () => {
     const r = await decodeResult(Response.json({ rows: Array(1001).fill(Array(65).fill(1)) }));

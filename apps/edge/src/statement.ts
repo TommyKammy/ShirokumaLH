@@ -13,6 +13,7 @@ import type { ExternalId } from "./auth/auth";
 import type { AssistantRequest, AssistantStatus } from "./ai/assistant";
 import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
 import { type CoreWasm, type StatementActor, edgeError, uuid7 } from "./core/wasm";
+import { checkDeadline, deadlineError, expiredDeadline } from "./mcp/deadline";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
 
 /** Construct the single non-null UTF-8 status without Arrow's dynamic builder on Workers. */
@@ -40,7 +41,7 @@ export interface AccountApi {
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
-  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number, caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP"): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number, caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP", deadlineMs?: number): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -69,6 +70,8 @@ export interface WarehouseOptions {
   redirected?: boolean;
   probe?: "with" | "without";
   allowed?: Capability[];
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。 */
+  deadlineMs?: number;
 }
 
 /** 文を実行するのに要るもの。 */
@@ -90,21 +93,40 @@ export interface StatementDeps {
  * Account DOの応答を値にする。通信に失敗したら AUTHORIZATION_UNAVAILABLE（推測で進めない。仕様書 §4.3の13）。
  * `timeoutMs` は読むだけの問い合わせにだけ付ける（状態を変える文は、打ち切っても結果が分からなくなるだけなので待つ）。
  */
-export async function fromAccount<T>(call: () => Promise<Outcome<T>>, timeoutMs?: number): Promise<T> {
+export async function fromAccount<T>(
+  call: () => Promise<Outcome<T>>,
+  timeoutMs?: number,
+  deadlineMs?: number,
+): Promise<T> {
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) throw deadlineError();
   let outcome: Outcome<T>;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let byDeadline = false;
+  let deadlineTimedOut = false;
+  let waitMs = timeoutMs;
+  if (deadlineMs !== undefined) {
+    const left = deadlineMs - Date.now();
+    if (waitMs === undefined || left < waitMs) {
+      waitMs = left;
+      byDeadline = true;
+    }
+  }
   try {
     const p = call();
     outcome =
-      timeoutMs === undefined
+      waitMs === undefined
         ? await p
         : await Promise.race([
             p,
             new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error(`no answer in ${timeoutMs} ms`)), timeoutMs);
+              timer = setTimeout(() => {
+                if (byDeadline) deadlineTimedOut = true;
+                reject(new Error(byDeadline ? "MCP deadline reached" : `no answer in ${waitMs} ms`));
+              }, waitMs);
             }),
           ]);
   } catch (e) {
+    if (deadlineTimedOut) throw deadlineError();
     throw edgeError(
       "AUTHORIZATION_UNAVAILABLE",
       `The authorization source (Account DO) is unavailable: ${e instanceof Error ? e.message : String(e)}`,
@@ -129,6 +151,8 @@ interface StatementOptions {
   route?: AuditRoute;
   /** MCPの認証直後は取得済みのセッションを使う。 */
   session?: SessionInfo;
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。通常のHTTP SQLでは未指定。 */
+  deadlineMs?: number;
 }
 
 /**
@@ -146,12 +170,12 @@ export async function runStatement(
   return audited(d.account, event, async () => {
     // USE ROLE や ALTER SESSION による変更の前に、実行者とセッションの文脈を確定する。
     const session = options.session ?? await fromAccount(
-      () => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS,
+      () => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS, options.deadlineMs,
     );
     auditSession(event, session);
     auditStatement(event, sql, options.operationId);
     const res = stripProfile(await executeStatement(d, key, sql, { ...options, session }, event), event);
-    if (d.results && res.ok) {
+    if (d.results && res.ok && !expiredDeadline(options.deadlineMs)) {
       // A failed session bookmark must not turn a committed DML into a retry.
       try {
         await rememberQuery(d.results, key, res.headers.get("x-shirokuma-query-id") ?? event.query_id);
@@ -188,6 +212,7 @@ async function executeStatement(
   d: StatementDeps, key: string, sql: string, options: StatementOptions, event?: AuditEvent,
 ): Promise<Response> {
   const { operationId } = options;
+  checkDeadline(options.deadlineMs);
   if (operationId !== undefined && !isOperationId(operationId)) {
     throw edgeError("INVALID_PARAMETER_VALUE", "The operation ID must be a UUID (UUIDv7).");
   }
@@ -204,6 +229,8 @@ async function executeStatement(
     if (operation) event.operation_id = operation.toLowerCase();
     auditCommand(event, command);
     await beginAudit(d.account, event);
+    // 遅い監査開始から戻っても、期限切れなら新しい実行を始めない。
+    checkDeadline(options.deadlineMs);
   }
   if (options.expectedVersion !== undefined && !command.clone_object && !/^\s*(?:UN)?DROP\s+TABLE\s/i.test(sql)) {
     throw edgeError("INVALID_PARAMETER_VALUE", "expected_version is only supported for CLONE, DROP TABLE and UNDROP TABLE.");
@@ -215,14 +242,16 @@ async function executeStatement(
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
+    checkDeadline(options.deadlineMs);
     return queryControl(d, key, cancel_query, auditActor(event));
   }
   if (ctas || route === "control" || dataWrite || command.stage_select || aiSql) {
+    checkDeadline(options.deadlineMs);
     const queryId = event?.query_id ?? crypto.randomUUID();
     const caller = options.route === "WEB" ? "WORKBENCH" : options.route ?? "SQL";
     const r = await fromAccount(() => aiSql
-      ? d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, caller)
-      : d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
+      ? d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, caller, options.deadlineMs)
+      : d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, undefined, options.deadlineMs));
     if (event && r.profile) event.profile = r.profile;
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
@@ -278,15 +307,19 @@ async function executeStatement(
       return response;
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
-    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows, event, options.session);
+    checkDeadline(options.deadlineMs);
+    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows, event, options.session, options.deadlineMs);
   }
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
   let warehouse = isWarehouseId(options.warehouseId) ? options.warehouseId : null;
   warehouse ??= (options.session ??
-    await fromAccount(() => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS)
+    await fromAccount(
+      () => d.account.sessionInfo(key), d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS, options.deadlineMs,
+    )
   ).warehouse_id;
-  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows, event, options.session);
+  checkDeadline(options.deadlineMs);
+  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows, event, options.session, options.deadlineMs);
 }
 
 /** Resolve the active ID across warehouses; visibility and cancellation use the same current actor. */
@@ -347,19 +380,28 @@ async function runOnWarehouse(
   pageRows?: number,
   event?: AuditEvent,
   session?: SessionInfo,
+  deadlineMs?: number,
 ): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
   const actor = auditActor(event);
-  const base = { ...(actor && { actor }), ...(allowed === undefined ? {} : { allowed }), ...(pageRows === undefined ? {} : { pageRows }) };
+  const base = {
+    ...(actor && { actor }),
+    ...(allowed === undefined ? {} : { allowed }),
+    ...(pageRows === undefined ? {} : { pageRows }),
+    ...(deadlineMs === undefined ? {} : { deadlineMs }),
+  };
   // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
+  checkDeadline(deadlineMs);
   let res = await d.warehouse(warehouse, key, sql, base);
   for (let i = 0; i < 2; i++) {
     const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
     if (res.status !== 307 || !isWarehouseId(redirect)) break;
+    // 期限切れの後に、送り直し先で新しい実行を始めない。
+    checkDeadline(deadlineMs);
     warehouse = redirect;
     res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
   }
-  if (event && warehouse !== null && res.headers.get("x-shirokuma-internal-profile") === null && d.profile) {
+  if (event && warehouse !== null && res.headers.get("x-shirokuma-internal-profile") === null && d.profile && !expiredDeadline(deadlineMs)) {
     const queryId = res.headers.get("x-shirokuma-query-id");
     if (queryId) {
       try {

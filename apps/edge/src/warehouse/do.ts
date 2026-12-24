@@ -15,6 +15,7 @@ import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, engineFailure, mappingPinsMatch, streamSourceProof } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
+import { isDeadline } from "../mcp/deadline";
 import { aiSourceProof } from "../ai/source-proof";
 import { bytesToBase64 } from "../account/export";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
@@ -430,6 +431,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
         ...(query.actor ? { actor: query.actor } : {}),
         ...(query.startedMs !== undefined ? { startedMs: query.startedMs } : {}),
         ...(query.stageAccess ? { stageAccess: query.stageAccess } : {}),
+        ...(query.deadlineMs !== undefined ? { deadlineMs: query.deadlineMs } : {}),
       });
       if (r.kind === "redirect") return r;
       if (r.kind !== "engine") throw edgeError("INTERNAL_ERROR", "Unexpected query result.");
@@ -491,6 +493,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
       allowed?: unknown;
       actor?: StatementActor;
       queryId?: unknown;
+      deadlineMs?: unknown;
     } | null;
     if (body === null || typeof body.warehouse !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
@@ -521,7 +524,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
       if (body.actor !== undefined && (typeof body.actor?.userId !== "string" || typeof body.actor?.role !== "string")) {
         throw edgeError("AUTHORIZATION_UNAVAILABLE", "Invalid session actor.");
       }
-      const result = await gate.submit(session, body.sql, body.redirected === true, allowed, body.actor, objects, body.pageRows);
+      const deadlineMs = isDeadline(body.deadlineMs) ? body.deadlineMs : undefined;
+      const result = await gate.submit(session, body.sql, body.redirected === true, allowed, body.actor, objects, body.pageRows, deadlineMs);
       return await firstPage(objects, gate.warehouse, body.sql, result, body.pageRows);
     } catch (e) {
       return errorResponse(e);

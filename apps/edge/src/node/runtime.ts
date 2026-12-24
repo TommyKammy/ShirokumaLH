@@ -204,6 +204,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           ...(query.actor ? { actor: query.actor } : {}),
           ...(query.startedMs !== undefined ? { startedMs: query.startedMs } : {}),
           ...(query.stageAccess ? { stageAccess: query.stageAccess } : {}),
+          ...(query.deadlineMs !== undefined ? { deadlineMs: query.deadlineMs } : {}),
         });
         if (r.kind === "redirect") return r;
         if (r.kind !== "engine") throw edgeError("INTERNAL_ERROR", "Unexpected query result.");
@@ -397,7 +398,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     invokeAssistant: (s, request) => capture(() => account.invokeAssistant(s, request)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     upload: (s, request) => capture(() => account.upload(s, request)),
-    execute: (s, q, allowed, op, actor, queryId, version, caller) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version, caller)),
+    execute: (s, q, allowed, op, actor, queryId, version, caller, deadlineMs) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version, caller, deadlineMs)),
     login: (s, id, name) => capture(() => account.login(s, id, name)),
     completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
     ping: async () => ({ ok: null }),
@@ -429,7 +430,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
-        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows), options?.pageRows);
+        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows, options?.deadlineMs), options?.pageRows);
       } catch (e) {
         return errorResponse(e);
       }

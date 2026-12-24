@@ -475,7 +475,8 @@ export class Harness {
           return capture(() => this.account.sessionInfo(s));
         },
         upload: (s, request) => capture(() => this.account.upload(s, request)),
-        execute: (s, q, allowed, op, actor, queryId) => capture(() => this.account.execute(s, q, allowed, op, actor, queryId)),
+        execute: (s, q, allowed, op, actor, queryId, _version, _caller, deadlineMs) =>
+          capture(() => this.account.execute(s, q, allowed, op, actor, queryId, undefined, undefined, deadlineMs)),
         login: (s, subject, name) => capture(() => this.account.login(s, subject, name)),
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
@@ -486,7 +487,7 @@ export class Harness {
         try {
           const probe = options?.probe;
           if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
-          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, undefined, options?.pageRows));
+          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, undefined, options?.pageRows, options?.deadlineMs));
         } catch (e) {
           return errorResponse(e);
         }

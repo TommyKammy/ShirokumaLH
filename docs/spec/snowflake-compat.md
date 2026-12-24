@@ -672,7 +672,7 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 **必要な能力**: すべての文と関数に、必要な能力を「読取」「書込」「管理」「外部送信」の組み合わせで割り当てる。分類は文の先頭の語ではなく、パースした結果（呼び出す関数を含む）で決め、さらに**参照するビュー・SQL UDF・ポリシー本体を、固定した定義（§4.3の13）で展開した後の依存先まで合成する**。たとえばビューの定義の中の `NEXTVAL` やAIの関数も、そのビューを読む文の必要な能力に含める。たとえば `SELECT` でも、`NEXTVAL`（書込）、`SYSTEM$CANCEL_QUERY`（管理）、AIの関数（外部送信）を含めばその能力が要る。実行時は、ロールの権限とトークンのスコープ（MCP・CLI）の両方で判定する。分類のない文と関数は拒否する。分類は段階0の計画11で `crates/sql` に入れ、計画08のMCPのトークンから使う。直接の呼び出しと、ビュー・UDF越しの呼び出しに、同じスコープの判定が効くことを確かめる。
 
-[MCP の SQL ツール](../measurements/1a-09-mcp.md)は `run_sql` と同じ認可、監査、結果の制限を使う。`list_objects` は `SHOW`、`describe_object` は `DESCRIBE`、`explain` は `EXPLAIN USING TEXT` または `EXPLAIN USING JSON`、`query_history` は `INFORMATION_SCHEMA.QUERY_HISTORY` を参照する。応答は先頭1,000行・64列までとし、行または列を省略した場合は `truncated: true` を返す。
+[MCP の SQL ツール](../measurements/1a-09-mcp.md)は `run_sql` と同じ認可、監査、結果の制限を使う。`list_objects` は `SHOW`、`describe_object` は `DESCRIBE`、`explain` は `EXPLAIN USING TEXT` または `EXPLAIN USING JSON`、`query_history` は `INFORMATION_SCHEMA.QUERY_HISTORY` を参照する。[MCP の安全装置](mcp-safeguards.md)に従い、ツールの本文は先頭1,000行・64列かつ UTF-8 で 256 KiB までとし、省略した場合は `truncated: true` を返す。本人確認を含む6ツールの処理期限は呼び出しごとに30秒で、時間切れは `STATEMENT_TIMEOUT` とする。
 
 **パーサ**: 「手書き」は `crates/sql` の手書きパーサで `contracts` のコマンド型に直接変換する（管理系の文）。「sqlparser」はsqlparser-rsの `SnowflakeDialect` に任せる（クエリ、DML、ビューの本体、ポリシーと関数の本体の式）。手書きの文に含まれる式やSELECT（`CREATE VIEW ... AS` の本体、ポリシーの本体、`CTAS` の `SELECT`）は、手書きパーサが切り出してsqlparserに渡す。手書きの文の文法は [手書きの文の文法](sql-grammar.md) に定める。**確認**欄は、計画11でパースの確認が済んだかを書く（未確認、可）。手書きの文は `crates/sql/tests/parse.rs`、sqlparserに任せる文は `crates/sql/tests/sqlparser_coverage.rs`（版は `=0.62.0`）で確かめた。
 

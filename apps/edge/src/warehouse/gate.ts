@@ -47,6 +47,7 @@
 //   - `ABORT ALL QUERIES` は、キューの文と、認可の確定を待つ文を QUERY_CANCELLED にし、エンジンに送った文は
 //     エンジンに中断を頼む。エンジンを使う処理（`use`。CREATE TABLE のIceberg側の作成など）は中断しない。
 import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, random128 } from "../core/wasm";
+import { checkDeadline, deadlineError, expiredDeadline, minDeadline, scheduleDeadline } from "../mcp/deadline";
 import type {
   Capability,
   InstanceGrant,
@@ -236,6 +237,10 @@ interface Run {
   queuedSince?: number;
   /** 文を送ったインスタンスのサイズ。 */
   size?: string | undefined;
+  /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。 */
+  deadlineMs?: number;
+  /** 期限到来でこの文のエンジン中断を一度だけ依頼した。 */
+  deadlineCancelSent?: boolean;
 }
 
 interface Waiting {
@@ -411,6 +416,51 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
+interface GateWait {
+  deadline?: number;
+  signal?: AbortSignal;
+  timeoutError?: () => unknown;
+}
+
+/** ウェアハウスのキューの上限とツールの期限の早い方に、対応するエラーを返す。 */
+function waitLimit(
+  queueDeadline: number | undefined,
+  toolDeadline: number | undefined,
+  queueError: () => unknown,
+): { deadline: number | undefined; timeoutError: () => unknown } {
+  const deadline = minDeadline(queueDeadline, toolDeadline);
+  const queueFirst = queueDeadline !== undefined && (toolDeadline === undefined || queueDeadline <= toolDeadline);
+  return { deadline, timeoutError: queueFirst ? queueError : deadlineError };
+}
+
+function throwIfAborted(run: Run | undefined): void {
+  if (run?.abort.signal.aborted === true) throw run.abort.signal.reason;
+}
+
+/** エンジンに渡す実行・待ち行列の上限。期限があれば送信時点の残り時間で切り直す。 */
+function engineTimeLimits(
+  statementTimeoutSeconds: number,
+  queuedTimeoutSeconds: number,
+  secondMs: number,
+  run: Run | undefined,
+  toolDeadline: number | undefined,
+  now: number,
+): { timeoutMs: number; queueTimeoutMs: number } {
+  let timeoutMs = statementTimeoutSeconds * secondMs;
+  let queueTimeoutMs = queuedTimeoutSeconds > 0
+    ? Math.max(1, queuedTimeoutSeconds * secondMs - (now - (run?.queuedSince ?? now)))
+    : 0;
+  if (run !== undefined && toolDeadline !== undefined) {
+    const left = toolDeadline - now;
+    if (left <= 0) throw deadlineError();
+    timeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, left) : left;
+    queueTimeoutMs = queueTimeoutMs > 0 ? Math.min(queueTimeoutMs, left) : left;
+  }
+  if (timeoutMs > 0) timeoutMs = Math.max(1, Math.floor(timeoutMs));
+  if (queueTimeoutMs > 0) queueTimeoutMs = Math.max(1, Math.floor(queueTimeoutMs));
+  return { timeoutMs, queueTimeoutMs };
+}
+
 export class WarehouseGate {
   private replica: CoreWasm | undefined;
   private version = 0;
@@ -524,15 +574,39 @@ export class WarehouseGate {
    * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
-  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects, pageRows?: number): Promise<GateResult> {
+  private armRunDeadline(run: Run): (() => void) | undefined {
+    if (run.deadlineMs === undefined) return undefined;
+    return scheduleDeadline(run.deadlineMs, this.now, () => {
+      if (run.abort.signal.aborted) return;
+      run.abort.abort(deadlineError());
+      // エンジンの待ち行列と実行の時計は別なので、timeout_ms が残り時間を2度使う
+      // 可能性がある。送信済みのこの文だけを ID で中断する（失敗しても待機は打ち切る）。
+      if (run.deadlineCancelSent === true) return;
+      if (!this.runs.has(run) || !run.sent || run.size === undefined) return;
+      run.deadlineCancelSent = true;
+      void this.engine.cancel(run.size, run.id).catch((e: unknown) => {
+        console.warn(JSON.stringify({
+          event: "deadline_cancel_failed",
+          warehouse: this.warehouse,
+          query_id: run.id,
+          error: String(e),
+        }));
+      });
+    });
+  }
+
+  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects, pageRows?: number, deadlineMs?: number): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
     if (actor) run.actor = actor;
     if (objects) run.objects = objects;
+    if (deadlineMs !== undefined) run.deadlineMs = deadlineMs;
+    const clearDeadline = this.armRunDeadline(run);
     this.runs.add(run);
     try {
       return await this.runStatement(session, sql, redirected, allowed, ticket, run, pageRows);
     } finally {
+      clearDeadline?.();
       this.runs.delete(run);
     }
   }
@@ -546,11 +620,17 @@ export class WarehouseGate {
     run: Run,
     pageRows?: number,
   ): Promise<GateResult> {
+    checkDeadline(run.deadlineMs, this.now);
+    throwIfAborted(run);
     // 結果キャッシュはウェアハウスの起動・実行枠の前に、最新のAccount状態で候補を照合する。
     // ページ指定の結果は既存の保存規則だけを使い、自動再利用の対象にしない。
     if (pageRows === undefined && run.objects) {
       const hit = await this.resultCacheHit(session, sql, allowed, run);
-      if (hit) return hit;
+      if (hit) {
+        checkDeadline(run.deadlineMs, this.now);
+        throwIfAborted(run);
+        return hit;
+      }
     }
     // 起動の前の確認（Containerを起こすかどうかだけを決める。最終的な許可は、キューを出て起動した後の照合）。
     // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
@@ -565,9 +645,18 @@ export class WarehouseGate {
     }
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
     if (!this.limitKnown) await this.loadLimit();
+    throwIfAborted(run);
+    checkDeadline(run.deadlineMs, this.now);
     run.queuedSince = this.now();
     const queuedMs = this.queuedTimeoutMs(session);
-    await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
+    const queueDeadline = queuedMs > 0 ? run.queuedSince + queuedMs : undefined;
+    const limit = waitLimit(queueDeadline, run.deadlineMs, queueTimeout);
+    if (limit.deadline !== undefined && this.now() >= limit.deadline) throw limit.timeoutError();
+    await this.slots.acquire({
+      timeoutMs: limit.deadline === undefined ? 0 : Math.max(1, limit.deadline - this.now()),
+      timeoutError: limit.timeoutError,
+      signal: run.abort.signal,
+    });
     let released = false;
     let leased = false;
     let completed = false;
@@ -584,13 +673,15 @@ export class WarehouseGate {
       try {
         // サイズの切り替えを待つ間も、キューで待てる時間の上限と中断を守る。
         size = await this.ensureStarted(ticket, {
-          ...(queuedMs > 0 ? { deadline: run.queuedSince + queuedMs } : {}),
+          ...(limit.deadline === undefined ? {} : { deadline: limit.deadline }),
+          timeoutError: limit.timeoutError,
           signal: run.abort.signal,
         });
       } catch (e) {
         // このウェアハウスがもうない（削除・置き換え）。手元の写しが古いと、セッションの新しいウェアハウスに送り直せ
         // ないので、照合した版で確かめてから拒否する。
         if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
+        checkDeadline(run.deadlineMs, this.now);
         const fresh = await this.admit(session, sql, true, allowed, run);
         if (fresh.kind === "rows" || fresh.kind === "redirect") {
           release();
@@ -598,15 +689,20 @@ export class WarehouseGate {
         }
         throw e;
       }
-      if (run.abort.signal.aborted) throw run.abort.signal.reason;
+      throwIfAborted(run);
+      checkDeadline(run.deadlineMs, this.now);
       if (this.account.readLease) {
         await this.account.readLease(run.id, true, JSON.stringify([this.warehouse, size]));
         leased = true;
       }
+      throwIfAborted(run);
+      checkDeadline(run.deadlineMs, this.now);
       let admitted = await this.admit(session, sql, false, allowed, run, size);
       if (admitted.kind === "probe" && this.account.auditNamespace) {
         // 監査の書き出しを待った後に権限を取り直す。古い束縛では送信しない。
         run.auditNamespace = await this.account.auditNamespace();
+        throwIfAborted(run);
+        checkDeadline(run.deadlineMs, this.now);
         admitted = await this.admit(session, sql, false, allowed, run, size);
       }
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
@@ -618,7 +714,7 @@ export class WarehouseGate {
       // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
       // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
-      const resultProfile = await this.profileFromResponse(response, size, run.id);
+      const resultProfile = await this.profileFromResponse(response, size, run.id, run.deadlineMs);
       completed = true;
       const held = size;
       size = undefined;
@@ -680,7 +776,7 @@ export class WarehouseGate {
     if (!current?.enabled || !current.eligible || !currentAuth || currentAuth.time_dependent_policy) return null;
     if (await resultCacheKey(this.warehouse, sql, after.request) !== key) return null;
     if (cached.expires <= Date.now()) return null;
-    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    throwIfAborted(run);
     const hitProfile = cacheHitProfile(cached.profile);
     // 確定前の候補は通常実行の問い合わせID（run.id）と分ける。失敗した候補が通常実行の
     // 問い合わせIDに古い参照として残らないようにする。
@@ -696,7 +792,7 @@ export class WarehouseGate {
       // 新しいIDを保存できないときは通常の実行へ戻す。
       return null;
     }
-    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    throwIfAborted(run);
     const limit = await this.ask(() => this.account.warehouse(this.warehouse));
     if (limit === null) throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.label}' does not exist or not authorized.`);
     if (limit.resource_monitor_block !== null) throw monitorLimit(limit.resource_monitor_block);
@@ -710,7 +806,7 @@ export class WarehouseGate {
     if (await resultCacheKey(this.warehouse, sql, final.request) !== key) return null;
     if (cached.access.sql !== sql || cached.access.fingerprint !== fingerprint) return null;
     if (cached.expires <= Date.now()) return null;
-    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    throwIfAborted(run);
     const headers = new Headers({
       "content-type": ARROW_STREAM,
       "cache-control": "private, no-store",
@@ -741,10 +837,12 @@ export class WarehouseGate {
     response: Response,
     size: string | undefined,
     queryId: string,
+    deadlineMs?: number,
   ): Promise<string | null> {
     const profile = response.headers.get("x-shirokuma-internal-profile");
     const profileRef = response.headers.get("x-shirokuma-profile-ref");
     if (profileRef === null) return profile;
+    if (expiredDeadline(deadlineMs, this.now)) return null;
     let fetched: string | null = null;
     if (size !== undefined && this.engine.profile) {
       try {
@@ -770,21 +868,34 @@ export class WarehouseGate {
     session: string,
     sql: string,
     queryId: string,
-    options: { allowed?: Capability[]; actor?: StatementActor; startedMs?: number; stageAccess?: StageAccess } = {},
+    options: { allowed?: Capability[]; actor?: StatementActor; startedMs?: number; stageAccess?: StageAccess; deadlineMs?: number } = {},
   ): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: queryId, abort: new AbortController(), sent: false };
     if (options.actor) run.actor = options.actor;
+    if (options.deadlineMs !== undefined) run.deadlineMs = options.deadlineMs;
+    const clearDeadline = this.armRunDeadline(run);
     this.runs.add(run);
     try {
+      checkDeadline(run.deadlineMs, this.now);
+      throwIfAborted(run);
       const pre = await this.admit(
         session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
       );
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
       if (!this.limitKnown) await this.loadLimit();
+      throwIfAborted(run);
+      checkDeadline(run.deadlineMs, this.now);
       run.queuedSince = this.now();
       const queuedMs = this.queuedTimeoutMs(session);
-      await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
+      const queueDeadline = queuedMs > 0 ? run.queuedSince + queuedMs : undefined;
+      const limit = waitLimit(queueDeadline, run.deadlineMs, queueTimeout);
+      if (limit.deadline !== undefined && this.now() >= limit.deadline) throw limit.timeoutError();
+      await this.slots.acquire({
+        timeoutMs: limit.deadline === undefined ? 0 : Math.max(1, limit.deadline - this.now()),
+        timeoutError: limit.timeoutError,
+        signal: run.abort.signal,
+      });
       let released = false;
       let leased = false;
       let completed = false;
@@ -800,11 +911,13 @@ export class WarehouseGate {
       try {
         try {
           size = await this.ensureStarted(ticket, {
-            ...(queuedMs > 0 ? { deadline: run.queuedSince + queuedMs } : {}),
+            ...(limit.deadline === undefined ? {} : { deadline: limit.deadline }),
+            timeoutError: limit.timeoutError,
             signal: run.abort.signal,
           });
         } catch (e) {
           if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
+          checkDeadline(run.deadlineMs, this.now);
           const fresh = await this.admit(
             session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
           );
@@ -814,11 +927,14 @@ export class WarehouseGate {
           }
           throw e;
         }
-        if (run.abort.signal.aborted) throw run.abort.signal.reason;
+        throwIfAborted(run);
+        checkDeadline(run.deadlineMs, this.now);
         if (this.account.readLease) {
           await this.account.readLease(run.id, true, JSON.stringify([this.warehouse, size]));
           leased = true;
         }
+        throwIfAborted(run);
+        checkDeadline(run.deadlineMs, this.now);
         const admitted = await this.admit(
           session, sql, false, options.allowed, run, size, options.startedMs, options.stageAccess,
         );
@@ -828,7 +944,7 @@ export class WarehouseGate {
           return admitted;
         }
         const response = await admitted.response;
-        const resultProfile = await this.profileFromResponse(response, size, run.id);
+        const resultProfile = await this.profileFromResponse(response, size, run.id, run.deadlineMs);
         completed = true;
         const held = size;
         size = undefined;
@@ -857,6 +973,7 @@ export class WarehouseGate {
       if (e instanceof CoreFailure || e instanceof CoreTrap) throw e;
       throw edgeError("INTERNAL_ERROR", "The query could not be executed.");
     } finally {
+      clearDeadline?.();
       this.runs.delete(run);
     }
   }
@@ -957,7 +1074,7 @@ export class WarehouseGate {
    * 止める前に流し切る（新しく着いたものとして扱わない）。文を送るインスタンスのサイズを返す。そのサイズは、awaitの前に
    * 使用中として数える（起動の確認を待つ間に切り替えが起きても、前のサイズを止めさせない）。呼んだ側は終わったら leave する。
    */
-  async ensureStarted(ticket?: number, wait: { deadline?: number; signal?: AbortSignal } = {}): Promise<string> {
+  async ensureStarted(ticket?: number, wait: GateWait = {}): Promise<string> {
     for (;;) {
       if (this.monitorBlock !== null) {
         // 日付が変わっている／解除された可能性があるので、最新のカタログで確かめ直す。
@@ -998,10 +1115,11 @@ export class WarehouseGate {
    * サイズの切り替えを待つ。キューで待てる時間の上限（`deadline`）を過ぎたら QUEUE_TIMEOUT、中断されたらその理由で
    * 失敗する。setTimeout の上限より遠い期限は、上限で起きて呼んだ側がもう一度待つ。
    */
-  private async waitForSwitch(done: Promise<void>, wait: { deadline?: number; signal?: AbortSignal }): Promise<void> {
+  private async waitForSwitch(done: Promise<void>, wait: GateWait): Promise<void> {
     const { deadline, signal } = wait;
+    const timeout = wait.timeoutError ?? queueTimeout;
     if (signal?.aborted === true) throw signal.reason;
-    if (deadline !== undefined && this.now() >= deadline) throw queueTimeout();
+    if (deadline !== undefined && this.now() >= deadline) throw timeout();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     try {
@@ -1010,7 +1128,7 @@ export class WarehouseGate {
         new Promise<void>((resolve, reject) => {
           if (deadline !== undefined) {
             const left = deadline - this.now();
-            timer = setTimeout(() => (this.now() >= deadline ? reject(queueTimeout()) : resolve()), Math.min(MAX_TIMEOUT_MS, left));
+            timer = setTimeout(() => (this.now() >= deadline ? reject(timeout()) : resolve()), Math.min(MAX_TIMEOUT_MS, left));
           }
           if (signal !== undefined) {
             onAbort = () => reject(signal.reason);
@@ -1054,25 +1172,45 @@ export class WarehouseGate {
   ): Promise<string> {
     if (!execution || request.stage === "send") return this.use(size => send(size, request));
     const started = this.now();
-    const deadline = execution.queueSeconds > 0
+    const queueDeadline = execution.queueSeconds > 0
       ? started + execution.queueSeconds * this.secondMs - execution.queuedMs : undefined;
+    const toolDeadline = execution.deadlineMs;
+    const limit = waitLimit(queueDeadline, toolDeadline, queueTimeout);
     const run: Run = {id: execution.queryId, user: execution.user, tag: execution.tag, sent: false, abort: new AbortController()};
+    if (toolDeadline !== undefined) run.deadlineMs = toolDeadline;
+    const clearDeadline = this.armRunDeadline(run);
     this.runs.add(run);
     try {
+      checkDeadline(run.deadlineMs, this.now);
       return await this.use(async size => {
+        throwIfAborted(run);
+        checkDeadline(run.deadlineMs, this.now);
         const admitted = this.now();
-        const timeout = execution.runSeconds * this.secondMs - execution.ranMs;
-        if (execution.runSeconds > 0 && timeout <= 0)
+        const existingTimeout = execution.runSeconds > 0
+          ? execution.runSeconds * this.secondMs - execution.ranMs : undefined;
+        if (existingTimeout !== undefined && existingTimeout <= 0)
           throw edgeError("STATEMENT_TIMEOUT", "The statement reached STATEMENT_TIMEOUT_IN_SECONDS.");
+        const toolRemaining = toolDeadline === undefined ? undefined : toolDeadline - admitted;
+        if (toolRemaining !== undefined && toolRemaining <= 0) throw deadlineError();
+        const timeout = existingTimeout !== undefined && toolRemaining !== undefined
+          ? Math.min(existingTimeout, toolRemaining)
+          : existingTimeout ?? toolRemaining ?? 0;
         run.sent = true;
         run.size = size;
-        const input = {...request, query_id: run.id, timeout_ms: execution.runSeconds > 0 ? timeout : 0,
-          queue_timeout_ms: deadline === undefined ? 0 : Math.max(1, deadline - admitted)};
+        const input = {...request, query_id: run.id, timeout_ms: timeout <= 0 ? 0 : Math.max(1, Math.floor(timeout)),
+          queue_timeout_ms: limit.deadline === undefined ? 0 : Math.max(1, limit.deadline - admitted)};
         const result = await send(size, input);
+        throwIfAborted(run);
+        checkDeadline(run.deadlineMs, this.now);
         if (request.stage === "prepare") return result;
         return JSON.stringify({...JSON.parse(result), queueUsedMs: admitted - started, runUsedMs: this.now() - admitted});
-      }, { ...(deadline === undefined ? {} : {deadline}), signal: run.abort.signal });
+      }, {
+        ...(limit.deadline === undefined ? {} : {deadline: limit.deadline}),
+        timeoutError: limit.timeoutError,
+        signal: run.abort.signal,
+      });
     } finally {
+      clearDeadline?.();
       this.runs.delete(run);
     }
   }
@@ -1081,17 +1219,23 @@ export class WarehouseGate {
    * ウェアハウスのエンジンを、文ではない処理（CREATE TABLE のIceberg側の作成など）に使う。文と同じく、終わるまで枠を
    * 持ち（その間は SUSPEND も自動停止も実体を止めない）、自動起動し、終わった時刻から自動停止を数える。
    */
-  async use<T>(f: (size: string) => Promise<T>, wait: {deadline?: number; signal?: AbortSignal} = {}): Promise<T> {
+  async use<T>(f: (size: string) => Promise<T>, wait: GateWait = {}): Promise<T> {
     const ticket = ++this.arrivals;
+    const timeout = wait.timeoutError ?? queueTimeout;
     if (!this.limitKnown) await this.loadLimit();
+    if (wait.signal?.aborted) throw wait.signal.reason;
     const timeoutMs = wait.deadline === undefined ? 0 : wait.deadline - this.now();
-    if (wait.deadline !== undefined && timeoutMs <= 0) throw queueTimeout();
-    await this.slots.acquire({timeoutMs, timeoutError: queueTimeout, ...wait});
+    if (wait.deadline !== undefined && timeoutMs <= 0) throw timeout();
+    await this.slots.acquire({
+      timeoutMs,
+      timeoutError: timeout,
+      ...(wait.signal === undefined ? {} : { signal: wait.signal }),
+    });
     let size: string | undefined;
     try {
       size = await this.ensureStarted(ticket, wait);
       if (wait.signal?.aborted) throw wait.signal.reason;
-      if (wait.deadline !== undefined && this.now() >= wait.deadline) throw queueTimeout();
+      if (wait.deadline !== undefined && this.now() >= wait.deadline) throw timeout();
       return await f(size);
     } finally {
       if (size !== undefined) this.leave(size);
@@ -1629,6 +1773,9 @@ export class WarehouseGate {
   }
 
   private bindAndStart(replica: CoreWasm, w: Waiting): Admitted {
+    const toolDeadline = w.run?.deadlineMs;
+    checkDeadline(toolDeadline, this.now);
+    throwIfAborted(w.run);
     const info = replica.call({ op: "session", session: w.session });
     // キューや監査の配信を待つ間に主体が変わったら、受付時と異なる権限で実行しない。
     const actor = w.run?.actor;
@@ -1659,7 +1806,8 @@ export class WarehouseGate {
       }
     }
     // ABORT ALL QUERIES の後なら送らない。送ったら、中断はエンジンに頼む（ここから送るまでawaitを挟まない）。
-    if (w.run?.abort.signal.aborted === true) throw w.run.abort.signal.reason;
+    throwIfAborted(w.run);
+    checkDeadline(toolDeadline, this.now);
     // 門を通った時点のサイズのインスタンスに送る（サイズの変更の後も、前のサイズで最後まで実行する）。
     const size = w.size;
     if (size === undefined) throw edgeError("INTERNAL_ERROR", "the statement has no instance to run on");
@@ -1671,7 +1819,14 @@ export class WarehouseGate {
     }
     // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り
     // （実行の時間の上限には数えない）。
-    const queued = info.statement_queued_timeout_in_seconds * this.secondMs;
+    const times = engineTimeLimits(
+      info.statement_timeout_in_seconds,
+      info.statement_queued_timeout_in_seconds,
+      this.secondMs,
+      w.run,
+      toolDeadline,
+      this.now(),
+    );
     const request =
       w.run === undefined
         ? bound.request
@@ -1679,8 +1834,8 @@ export class WarehouseGate {
             ...bound.request,
             query_id: w.run.id,
             query_tag: w.run.tag ?? "",
-            timeout_ms: info.statement_timeout_in_seconds * this.secondMs,
-            queue_timeout_ms: queued > 0 ? Math.max(1, queued - (this.now() - (w.run.queuedSince ?? this.now()))) : 0,
+            timeout_ms: times.timeoutMs,
+            queue_timeout_ms: times.queueTimeoutMs,
           };
     if (request.views.some(savedView)) {
       const run = w.run;
@@ -1701,15 +1856,29 @@ export class WarehouseGate {
             throw missingPage();
           }
         },
-      ).then(async deadline => {
+      ).then(async pageDeadline => {
         // A query may join a saved result to a live table. Rebind that table
         // after all storage reads, without sending the stored data to the binder.
         const check = await this.admit(w.session, w.sql, true, w.allowed, run, undefined, startedMs);
         if (check.kind !== "probe" || JSON.stringify(check.request) !== JSON.stringify(bound.request)
-            || deadline <= Date.now()) throw missingPage();
-        if (run.abort.signal.aborted) throw run.abort.signal.reason;
+            || pageDeadline <= Date.now()) throw missingPage();
+        throwIfAborted(run);
+        checkDeadline(toolDeadline, this.now);
+        const remaining = engineTimeLimits(
+          info.statement_timeout_in_seconds,
+          info.statement_queued_timeout_in_seconds,
+          this.secondMs,
+          run,
+          toolDeadline,
+          this.now(),
+        );
         run.sent = true;
-        return this.engine.execute(size, { ...request, views });
+        return this.engine.execute(size, {
+          ...request,
+          timeout_ms: remaining.timeoutMs,
+          queue_timeout_ms: remaining.queueTimeoutMs,
+          views,
+        });
       });
       return { kind: "started", response, request, version };
     }
@@ -1717,9 +1886,27 @@ export class WarehouseGate {
     if (ids) {
       if (!this.account.reserveSequences) throw edgeError("INTERNAL_ERROR", "Missing sequence allocator.");
       const response = withTimeout(this.account.reserveSequences(ids), this.options.syncTimeoutMs).then(ranges => {
-        if (w.run?.abort.signal.aborted) throw w.run.abort.signal.reason;
+        throwIfAborted(w.run);
+        checkDeadline(toolDeadline, this.now);
+        const remaining = w.run === undefined
+          ? undefined
+          : engineTimeLimits(
+              info.statement_timeout_in_seconds,
+              info.statement_queued_timeout_in_seconds,
+              this.secondMs,
+              w.run,
+              toolDeadline,
+              this.now(),
+            );
         if (w.run) w.run.sent = true;
-        return this.engine.execute(size, { ...request, security: { ...request.security, ranges } });
+        return this.engine.execute(size, {
+          ...request,
+          ...(remaining === undefined ? {} : {
+            timeout_ms: remaining.timeoutMs,
+            queue_timeout_ms: remaining.queueTimeoutMs,
+          }),
+          security: { ...request.security, ranges },
+        });
       });
       return { kind: "started", response, request, version };
     }
