@@ -4,7 +4,7 @@
 //! the engine receives their column names in the table binding, validates every
 //! write, and rewrites JSON paths, casts and FLATTEN into checked scalar UDFs.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -1279,25 +1279,50 @@ fn qualifier_matches(relation: &[String], wanted: &[String]) -> bool {
             .all(|(a, b)| a == b)
 }
 
-fn find_column(
-    relations: &[RelationSchema],
-    qualifier: Option<&[String]>,
-    name: &str,
-) -> Option<ColumnInfo> {
-    let mut hit: Option<ColumnInfo> = None;
-    let mut count = 0usize;
-    for relation in relations {
-        if qualifier.is_some_and(|q| !qualifier_matches(&relation.qualifier, q)) {
-            continue;
-        }
-        for column in &relation.columns {
-            if column.name == name {
-                hit = Some(column.clone());
-                count += 1;
+#[derive(Clone, Default)]
+struct ScopeStack<'a> {
+    /// Relation scopes from innermost to outermost.
+    levels: Vec<&'a [RelationSchema]>,
+}
+
+impl<'a> ScopeStack<'a> {
+    fn from_relations(relations: &'a [RelationSchema], outer: &ScopeStack<'a>) -> Self {
+        let mut levels = Vec::with_capacity(outer.levels.len() + 1);
+        levels.push(relations);
+        levels.extend_from_slice(&outer.levels);
+        Self { levels }
+    }
+
+    fn find_column(&self, qualifier: Option<&[String]>, name: &str) -> Option<ColumnInfo> {
+        for level in &self.levels {
+            let mut hit: Option<ColumnInfo> = None;
+            let mut count = 0usize;
+            let mut matched_qualifier = qualifier.is_none();
+            for relation in *level {
+                if qualifier.is_some_and(|q| !qualifier_matches(&relation.qualifier, q)) {
+                    continue;
+                }
+                if qualifier.is_some() {
+                    matched_qualifier = true;
+                }
+                for column in &relation.columns {
+                    if column.name == name {
+                        hit = Some(column.clone());
+                        count += 1;
+                    }
+                }
+            }
+            if qualifier.is_some() && !matched_qualifier {
+                continue;
+            }
+            match count {
+                0 if qualifier.is_none() => continue,
+                1 => return hit,
+                _ => return None,
             }
         }
+        None
     }
-    if count == 1 { hit } else { None }
 }
 
 fn object_name_parts(name: &ObjectName) -> Vec<String> {
@@ -1403,10 +1428,52 @@ fn cast_function_name(target: &CastTarget, try_cast: bool) -> Option<String> {
 }
 
 struct ScopeCastPass<'a> {
-    relations: &'a [RelationSchema],
+    scopes: ScopeStack<'a>,
+    ctes: &'a BTreeMap<String, Vec<ColumnInfo>>,
+    catalog: &'a TypeCatalog,
+    skip_query_depth: usize,
+    subquery_types: HashMap<String, String>,
 }
 
-impl ScopeCastPass<'_> {
+impl<'a> ScopeCastPass<'a> {
+    fn new(
+        scopes: ScopeStack<'a>,
+        ctes: &'a BTreeMap<String, Vec<ColumnInfo>>,
+        catalog: &'a TypeCatalog,
+    ) -> Self {
+        Self {
+            scopes,
+            ctes,
+            catalog,
+            skip_query_depth: 0,
+            subquery_types: HashMap::new(),
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr) -> Result<()> {
+        match expr.visit(self) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(e) => Err(e),
+        }
+    }
+
+    fn rewrite_values(&mut self, values: &mut ast::Values) -> Result<Vec<ColumnInfo>> {
+        let mut cols = Vec::new();
+        for (row_index, row) in values.rows.iter_mut().enumerate() {
+            for expr in &mut row.content {
+                self.rewrite_expr(expr)?;
+                if row_index == 0 {
+                    let (ty, _) = self.expr_type(expr);
+                    cols.push(ColumnInfo {
+                        name: String::new(),
+                        logical_type: ty,
+                    });
+                }
+            }
+        }
+        Ok(cols)
+    }
+
     fn rewrite(&self, expr: &mut Expr) -> Result<()> {
         match expr {
             Expr::Cast {
@@ -1420,7 +1487,7 @@ impl ScopeCastPass<'_> {
                 let replacement = match &target {
                     CastTarget::Variant(_) => cast_function_name(&target, try_cast),
                     CastTarget::Varchar | CastTarget::Bigint => matches!(
-                        self.expr_type(inner, self.relations).0.as_str(),
+                        self.expr_type(inner).0.as_str(),
                         "VARIANT" | "OBJECT" | "ARRAY"
                     )
                     .then(|| cast_function_name(&target, try_cast))
@@ -1437,7 +1504,7 @@ impl ScopeCastPass<'_> {
                 if function_parts(&f.name).is_some_and(|parts| parts == ["TO_JSON"])
                     && let Some(arg) = single_function_arg(f)
                     && matches!(
-                        self.expr_type(arg, self.relations).0.as_str(),
+                        self.expr_type(arg).0.as_str(),
                         "VARIANT" | "OBJECT" | "ARRAY"
                     )
                 {
@@ -1450,9 +1517,11 @@ impl ScopeCastPass<'_> {
         }
     }
 
-    fn expr_type(&self, expr: &Expr, relations: &[RelationSchema]) -> (String, bool) {
+    fn expr_type(&self, expr: &Expr) -> (String, bool) {
         match expr {
-            Expr::Identifier(i) => find_column(relations, None, &i.value)
+            Expr::Identifier(i) => self
+                .scopes
+                .find_column(None, &i.value)
                 .map(|c| (c.logical_type, true))
                 .unwrap_or_else(|| ("UNKNOWN".into(), true)),
             Expr::CompoundIdentifier(parts) => {
@@ -1463,7 +1532,9 @@ impl ScopeCastPass<'_> {
                     return ("BIGINT".into(), false);
                 }
                 if parts.len() < 2 {
-                    return find_column(relations, None, &last.value)
+                    return self
+                        .scopes
+                        .find_column(None, &last.value)
                         .map(|c| (c.logical_type, true))
                         .unwrap_or_else(|| ("UNKNOWN".into(), true));
                 }
@@ -1471,13 +1542,23 @@ impl ScopeCastPass<'_> {
                     .iter()
                     .map(|p| p.value.clone())
                     .collect();
-                find_column(relations, Some(&qualifier), &last.value)
+                self.scopes
+                    .find_column(Some(&qualifier), &last.value)
                     .map(|c| (c.logical_type, true))
                     .unwrap_or_else(|| ("UNKNOWN".into(), true))
             }
             Expr::JsonAccess { .. } => ("VARIANT".into(), true),
-            Expr::Nested(e) => self.expr_type(e, relations),
+            Expr::Nested(e) => self.expr_type(e),
             Expr::Cast { data_type, .. } => (cast_type_name(&data_type.to_string()), true),
+            Expr::Subquery(query) => {
+                let ty = self
+                    .subquery_types
+                    .get(&query.to_string())
+                    .cloned()
+                    .unwrap_or_else(|| "UNKNOWN".into());
+                (ty, true)
+            }
+            Expr::Exists { .. } | Expr::InSubquery { .. } => ("BOOLEAN".into(), true),
             Expr::Case {
                 conditions,
                 else_result,
@@ -1485,8 +1566,8 @@ impl ScopeCastPass<'_> {
             } => {
                 let types = conditions
                     .iter()
-                    .map(|c| self.expr_type(&c.result, relations).0)
-                    .chain(else_result.iter().map(|e| self.expr_type(e, relations).0));
+                    .map(|c| self.expr_type(&c.result).0)
+                    .chain(else_result.iter().map(|e| self.expr_type(e).0));
                 (common_logical_type(types), true)
             }
             Expr::Value(value) => {
@@ -1555,7 +1636,7 @@ impl ScopeCastPass<'_> {
                         for arg in &list.args {
                             match arg {
                                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
-                                    types.push(self.expr_type(expr, relations).0);
+                                    types.push(self.expr_type(expr).0);
                                 }
                                 _ => return ("UNKNOWN".into(), true),
                             }
@@ -1575,7 +1656,38 @@ impl ScopeCastPass<'_> {
 impl VisitorMut for ScopeCastPass<'_> {
     type Break = EngineError;
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<EngineError> {
+        if self.skip_query_depth > 0 {
+            self.skip_query_depth += 1;
+            return ControlFlow::Continue(());
+        }
+        let mut analyzer = Analyzer::new(self.catalog);
+        match analyzer.rewrite_query_scoped(query, self.ctes, &self.scopes) {
+            Ok(cols) => {
+                let ty = if cols.len() == 1 {
+                    cols[0].logical_type.clone()
+                } else {
+                    "UNKNOWN".into()
+                };
+                self.subquery_types.insert(query.to_string(), ty);
+                self.skip_query_depth = 1;
+                ControlFlow::Continue(())
+            }
+            Err(e) => ControlFlow::Break(e),
+        }
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<EngineError> {
+        if self.skip_query_depth > 0 {
+            self.skip_query_depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EngineError> {
+        if self.skip_query_depth > 0 {
+            return ControlFlow::Continue(());
+        }
         if let Err(e) = self.rewrite(expr) {
             return ControlFlow::Break(e);
         }
@@ -1592,18 +1704,26 @@ impl<'a> Analyzer<'a> {
         Self { catalog }
     }
 
-    fn rewrite_expr_casts(&self, expr: &mut Expr, relations: &[RelationSchema]) -> Result<()> {
-        let mut pass = ScopeCastPass { relations };
-        match expr.visit(&mut pass) {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(e) => Err(e),
-        }
+    fn rewrite_expr_casts(
+        &self,
+        expr: &mut Expr,
+        relations: &[RelationSchema],
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
+    ) -> Result<()> {
+        let mut pass = ScopeCastPass::new(
+            ScopeStack::from_relations(relations, outer_scopes),
+            ctes,
+            self.catalog,
+        );
+        pass.rewrite_expr(expr)
     }
 
     fn table_factor_columns(
         &mut self,
         factor: &mut TableFactor,
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<RelationSchema>> {
         match factor {
             TableFactor::Table {
@@ -1646,7 +1766,7 @@ impl<'a> Analyzer<'a> {
             TableFactor::Derived {
                 subquery, alias, ..
             } => {
-                let mut columns = self.rewrite_query(subquery, ctes)?;
+                let mut columns = self.rewrite_query_scoped(subquery, ctes, outer_scopes)?;
                 if let Some(alias) = alias
                     && !alias.columns.is_empty()
                     && alias.columns.len() == columns.len()
@@ -1691,12 +1811,17 @@ impl<'a> Analyzer<'a> {
         &mut self,
         from: &mut [TableWithJoins],
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<RelationSchema>> {
         let mut relations = Vec::new();
         for item in from {
-            relations.extend(self.table_factor_columns(&mut item.relation, ctes)?);
+            relations.extend(self.table_factor_columns(&mut item.relation, ctes, outer_scopes)?);
             for join in &mut item.joins {
-                relations.extend(self.table_factor_columns(&mut join.relation, ctes)?);
+                relations.extend(self.table_factor_columns(
+                    &mut join.relation,
+                    ctes,
+                    outer_scopes,
+                )?);
             }
         }
         Ok(relations)
@@ -1706,12 +1831,19 @@ impl<'a> Analyzer<'a> {
         &mut self,
         order_by: &mut Option<ast::OrderBy>,
         relations: &[RelationSchema],
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
     ) -> Result<()> {
         if let Some(order_by) = order_by
             && let ast::OrderByKind::Expressions(exprs) = &mut order_by.kind
         {
+            let mut pass = ScopeCastPass::new(
+                ScopeStack::from_relations(relations, outer_scopes),
+                ctes,
+                self.catalog,
+            );
             for item in exprs {
-                self.rewrite_expr_casts(&mut item.expr, relations)?;
+                pass.rewrite_expr(&mut item.expr)?;
             }
         }
         Ok(())
@@ -1722,6 +1854,16 @@ impl<'a> Analyzer<'a> {
         q: &mut Query,
         outer_ctes: &BTreeMap<String, Vec<ColumnInfo>>,
     ) -> Result<Vec<ColumnInfo>> {
+        let outer_scopes = ScopeStack::default();
+        self.rewrite_query_scoped(q, outer_ctes, &outer_scopes)
+    }
+
+    fn rewrite_query_scoped(
+        &mut self,
+        q: &mut Query,
+        outer_ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
+    ) -> Result<Vec<ColumnInfo>> {
         let Query {
             with,
             body,
@@ -1731,7 +1873,7 @@ impl<'a> Analyzer<'a> {
         let mut ctes = outer_ctes.clone();
         if let Some(with) = with {
             for cte in &mut with.cte_tables {
-                let mut cols = self.rewrite_query(&mut cte.query, &ctes)?;
+                let mut cols = self.rewrite_query_scoped(&mut cte.query, &ctes, outer_scopes)?;
                 if !cte.alias.columns.is_empty() && cte.alias.columns.len() == cols.len() {
                     for (col, new_name) in cols.iter_mut().zip(&cte.alias.columns) {
                         col.name = new_name.name.value.clone();
@@ -1741,19 +1883,19 @@ impl<'a> Analyzer<'a> {
             }
         }
         match body.as_mut() {
-            SetExpr::Select(select) => self.rewrite_select(select, &ctes, order_by),
+            SetExpr::Select(select) => self.rewrite_select(select, &ctes, order_by, outer_scopes),
             SetExpr::Query(inner) => {
-                let cols = self.rewrite_query(inner, &ctes)?;
+                let cols = self.rewrite_query_scoped(inner, &ctes, outer_scopes)?;
                 let relations = vec![RelationSchema {
                     qualifier: Vec::new(),
                     columns: cols.clone(),
                 }];
-                self.rewrite_order_by(order_by, &relations)?;
+                self.rewrite_order_by(order_by, &relations, &ctes, outer_scopes)?;
                 Ok(cols)
             }
             SetExpr::SetOperation { left, right, .. } => {
-                let mut left_cols = self.rewrite_set_expr(left, &ctes)?;
-                let right_cols = self.rewrite_set_expr(right, &ctes)?;
+                let mut left_cols = self.rewrite_set_expr(left, &ctes, outer_scopes)?;
+                let right_cols = self.rewrite_set_expr(right, &ctes, outer_scopes)?;
                 for (l, r) in left_cols.iter_mut().zip(&right_cols) {
                     l.logical_type =
                         common_logical_type([l.logical_type.clone(), r.logical_type.clone()]);
@@ -1762,26 +1904,23 @@ impl<'a> Analyzer<'a> {
                     qualifier: Vec::new(),
                     columns: left_cols.clone(),
                 }];
-                self.rewrite_order_by(order_by, &relations)?;
+                self.rewrite_order_by(order_by, &relations, &ctes, outer_scopes)?;
                 Ok(left_cols)
             }
             SetExpr::Values(values) => {
-                let mut cols = Vec::new();
-                if let Some(row) = values.rows.first_mut() {
-                    for expr in &mut row.content {
-                        self.rewrite_expr_casts(expr, &[])?;
-                        let (ty, _) = ScopeCastPass { relations: &[] }.expr_type(expr, &[]);
-                        cols.push(ColumnInfo {
-                            name: String::new(),
-                            logical_type: ty,
-                        });
-                    }
-                }
+                let cols = {
+                    let mut pass = ScopeCastPass::new(
+                        ScopeStack::from_relations(&[], outer_scopes),
+                        &ctes,
+                        self.catalog,
+                    );
+                    pass.rewrite_values(values)?
+                };
                 let relations = vec![RelationSchema {
                     qualifier: Vec::new(),
                     columns: cols.clone(),
                 }];
-                self.rewrite_order_by(order_by, &relations)?;
+                self.rewrite_order_by(order_by, &relations, &ctes, outer_scopes)?;
                 Ok(cols)
             }
             _ => Ok(Vec::new()),
@@ -1792,16 +1931,17 @@ impl<'a> Analyzer<'a> {
         &mut self,
         body: &mut SetExpr,
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<ColumnInfo>> {
         match body {
             SetExpr::Select(select) => {
                 let mut no_order = None;
-                self.rewrite_select(select, ctes, &mut no_order)
+                self.rewrite_select(select, ctes, &mut no_order, outer_scopes)
             }
-            SetExpr::Query(q) => self.rewrite_query(q, ctes),
+            SetExpr::Query(q) => self.rewrite_query_scoped(q, ctes, outer_scopes),
             SetExpr::SetOperation { left, right, .. } => {
-                let mut left_cols = self.rewrite_set_expr(left, ctes)?;
-                let right_cols = self.rewrite_set_expr(right, ctes)?;
+                let mut left_cols = self.rewrite_set_expr(left, ctes, outer_scopes)?;
+                let right_cols = self.rewrite_set_expr(right, ctes, outer_scopes)?;
                 for (l, r) in left_cols.iter_mut().zip(&right_cols) {
                     l.logical_type =
                         common_logical_type([l.logical_type.clone(), r.logical_type.clone()]);
@@ -1809,19 +1949,12 @@ impl<'a> Analyzer<'a> {
                 Ok(left_cols)
             }
             SetExpr::Values(values) => {
-                let mut cols = Vec::new();
-                if let Some(row) = values.rows.first_mut() {
-                    for expr in &mut row.content {
-                        self.rewrite_expr_casts(expr, &[])?;
-                        let pass = ScopeCastPass { relations: &[] };
-                        let (ty, _) = pass.expr_type(expr, &[]);
-                        cols.push(ColumnInfo {
-                            name: String::new(),
-                            logical_type: ty,
-                        });
-                    }
-                }
-                Ok(cols)
+                let mut pass = ScopeCastPass::new(
+                    ScopeStack::from_relations(&[], outer_scopes),
+                    ctes,
+                    self.catalog,
+                );
+                pass.rewrite_values(values)
             }
             _ => Ok(Vec::new()),
         }
@@ -1832,103 +1965,109 @@ impl<'a> Analyzer<'a> {
         s: &mut ast::Select,
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
         order_by: &mut Option<ast::OrderBy>,
+        outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<ColumnInfo>> {
-        let relations = self.relations_from(&mut s.from, ctes)?;
-        for item in &mut s.from {
-            for join in &mut item.joins {
-                if let Some(expr) = join_on_mut(&mut join.join_operator) {
-                    self.rewrite_expr_casts(expr, &relations)?;
+        let relations = self.relations_from(&mut s.from, ctes, outer_scopes)?;
+        let out = {
+            let mut pass = ScopeCastPass::new(
+                ScopeStack::from_relations(&relations, outer_scopes),
+                ctes,
+                self.catalog,
+            );
+            for item in &mut s.from {
+                for join in &mut item.joins {
+                    if let Some(expr) = join_on_mut(&mut join.join_operator) {
+                        pass.rewrite_expr(expr)?;
+                    }
                 }
             }
-        }
-        if let Some(expr) = &mut s.selection {
-            self.rewrite_expr_casts(expr, &relations)?;
-        }
-        if let Some(expr) = &mut s.having {
-            self.rewrite_expr_casts(expr, &relations)?;
-        }
-        if let Some(expr) = &mut s.qualify {
-            self.rewrite_expr_casts(expr, &relations)?;
-        }
-        if let ast::GroupByExpr::Expressions(exprs, _) = &mut s.group_by {
-            for expr in exprs {
-                self.rewrite_expr_casts(expr, &relations)?;
+            if let Some(expr) = &mut s.selection {
+                pass.rewrite_expr(expr)?;
             }
-        }
-        let star: Vec<ColumnInfo> = relations
-            .iter()
-            .flat_map(|r| r.columns.iter().cloned())
-            .collect();
-        let pass = ScopeCastPass {
-            relations: &relations,
+            if let Some(expr) = &mut s.having {
+                pass.rewrite_expr(expr)?;
+            }
+            if let Some(expr) = &mut s.qualify {
+                pass.rewrite_expr(expr)?;
+            }
+            if let ast::GroupByExpr::Expressions(exprs, _) = &mut s.group_by {
+                for expr in exprs {
+                    pass.rewrite_expr(expr)?;
+                }
+            }
+            let star: Vec<ColumnInfo> = relations
+                .iter()
+                .flat_map(|r| r.columns.iter().cloned())
+                .collect();
+            let originals: Vec<Option<(String, Ident)>> = s
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => {
+                        Some((expr.to_string(), unnamed_projection_alias(expr)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut out = Vec::new();
+            for (item, original) in s.projection.iter_mut().zip(originals) {
+                match item {
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        pass.rewrite_expr(expr)?;
+                        let (ty, _) = pass.expr_type(expr);
+                        out.push(ColumnInfo {
+                            name: alias.value.clone(),
+                            logical_type: ty,
+                        });
+                    }
+                    SelectItem::UnnamedExpr(expr) => {
+                        pass.rewrite_expr(expr)?;
+                        let (ty, _) = pass.expr_type(expr);
+                        let changed = original
+                            .filter(|(before, _)| expr.to_string() != *before)
+                            .map(|(_, alias)| alias);
+                        if let Some(alias) = changed {
+                            *item = SelectItem::ExprWithAlias {
+                                expr: expr.clone(),
+                                alias: alias.clone(),
+                            };
+                            out.push(ColumnInfo {
+                                name: alias.value,
+                                logical_type: ty,
+                            });
+                        } else {
+                            let name = match expr {
+                                Expr::Identifier(i) => i.value.clone(),
+                                Expr::CompoundIdentifier(parts) => {
+                                    parts.last().map(|i| i.value.clone()).unwrap_or_default()
+                                }
+                                _ => expr.to_string(),
+                            };
+                            out.push(ColumnInfo {
+                                name,
+                                logical_type: ty,
+                            });
+                        }
+                    }
+                    SelectItem::Wildcard(opts) => {
+                        out.extend(apply_wildcard_options(star.clone(), opts)?);
+                    }
+                    SelectItem::QualifiedWildcard(kind, opts) => {
+                        if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
+                            let wanted = object_name_parts(name);
+                            let cols: Vec<ColumnInfo> = relations
+                                .iter()
+                                .filter(|r| qualifier_matches(&r.qualifier, &wanted))
+                                .flat_map(|r| r.columns.iter().cloned())
+                                .collect();
+                            out.extend(apply_wildcard_options(cols, opts)?);
+                        }
+                    }
+                    SelectItem::ExprWithAliases { .. } => {}
+                }
+            }
+            out
         };
-        let originals: Vec<Option<(String, Ident)>> = s
-            .projection
-            .iter()
-            .map(|item| match item {
-                SelectItem::UnnamedExpr(expr) => {
-                    Some((expr.to_string(), unnamed_projection_alias(expr)))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut out = Vec::new();
-        for (item, original) in s.projection.iter_mut().zip(originals) {
-            match item {
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    self.rewrite_expr_casts(expr, &relations)?;
-                    let (ty, _) = pass.expr_type(expr, &relations);
-                    out.push(ColumnInfo {
-                        name: alias.value.clone(),
-                        logical_type: ty,
-                    });
-                }
-                SelectItem::UnnamedExpr(expr) => {
-                    self.rewrite_expr_casts(expr, &relations)?;
-                    let (ty, _) = pass.expr_type(expr, &relations);
-                    let changed = original
-                        .filter(|(before, _)| expr.to_string() != *before)
-                        .map(|(_, alias)| alias);
-                    if let Some(alias) = changed {
-                        *item = SelectItem::ExprWithAlias {
-                            expr: expr.clone(),
-                            alias: alias.clone(),
-                        };
-                        out.push(ColumnInfo {
-                            name: alias.value,
-                            logical_type: ty,
-                        });
-                    } else {
-                        let name = match expr {
-                            Expr::Identifier(i) => i.value.clone(),
-                            Expr::CompoundIdentifier(parts) => {
-                                parts.last().map(|i| i.value.clone()).unwrap_or_default()
-                            }
-                            _ => expr.to_string(),
-                        };
-                        out.push(ColumnInfo {
-                            name,
-                            logical_type: ty,
-                        });
-                    }
-                }
-                SelectItem::Wildcard(opts) => {
-                    out.extend(apply_wildcard_options(star.clone(), opts)?);
-                }
-                SelectItem::QualifiedWildcard(kind, opts) => {
-                    if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
-                        let wanted = object_name_parts(name);
-                        let cols: Vec<ColumnInfo> = relations
-                            .iter()
-                            .filter(|r| qualifier_matches(&r.qualifier, &wanted))
-                            .flat_map(|r| r.columns.iter().cloned())
-                            .collect();
-                        out.extend(apply_wildcard_options(cols, opts)?);
-                    }
-                }
-                SelectItem::ExprWithAliases { .. } => {}
-            }
-        }
         let mut order_relations = relations;
         let aliases: Vec<ColumnInfo> = out
             .iter()
@@ -1945,7 +2084,7 @@ impl<'a> Analyzer<'a> {
                 columns: aliases,
             });
         }
-        self.rewrite_order_by(order_by, &order_relations)?;
+        self.rewrite_order_by(order_by, &order_relations, ctes, outer_scopes)?;
         Ok(out)
     }
 }
@@ -2134,6 +2273,7 @@ fn rewrite_statement_analyzer(
     analyzer: &mut Analyzer<'_>,
 ) -> Result<()> {
     let empty = BTreeMap::new();
+    let no_scopes = ScopeStack::default();
     match stmt {
         ast::Statement::Query(q) => {
             analyzer.rewrite_query(q, &empty)?;
@@ -2145,15 +2285,24 @@ fn rewrite_statement_analyzer(
         }
         ast::Statement::Update(update) => {
             let mut relations =
-                analyzer.table_factor_columns(&mut update.table.relation, &empty)?;
+                analyzer.table_factor_columns(&mut update.table.relation, &empty, &no_scopes)?;
             for join in &mut update.table.joins {
-                relations.extend(analyzer.table_factor_columns(&mut join.relation, &empty)?);
+                relations.extend(analyzer.table_factor_columns(
+                    &mut join.relation,
+                    &empty,
+                    &no_scopes,
+                )?);
             }
             for assignment in &mut update.assignments {
-                analyzer.rewrite_expr_casts(&mut assignment.value, &relations)?;
+                analyzer.rewrite_expr_casts(
+                    &mut assignment.value,
+                    &relations,
+                    &empty,
+                    &no_scopes,
+                )?;
             }
             if let Some(selection) = &mut update.selection {
-                analyzer.rewrite_expr_casts(selection, &relations)?;
+                analyzer.rewrite_expr_casts(selection, &relations, &empty, &no_scopes)?;
             }
         }
         ast::Statement::Delete(delete) => {
@@ -2162,53 +2311,77 @@ fn rewrite_statement_analyzer(
                 ast::FromTable::WithFromKeyword(tables)
                 | ast::FromTable::WithoutKeyword(tables) => {
                     for item in tables {
-                        relations
-                            .extend(analyzer.table_factor_columns(&mut item.relation, &empty)?);
+                        relations.extend(analyzer.table_factor_columns(
+                            &mut item.relation,
+                            &empty,
+                            &no_scopes,
+                        )?);
                         for join in &mut item.joins {
-                            relations
-                                .extend(analyzer.table_factor_columns(&mut join.relation, &empty)?);
+                            relations.extend(analyzer.table_factor_columns(
+                                &mut join.relation,
+                                &empty,
+                                &no_scopes,
+                            )?);
                         }
                     }
                 }
             }
             if let Some(using) = &mut delete.using {
                 for item in using {
-                    relations.extend(analyzer.table_factor_columns(&mut item.relation, &empty)?);
+                    relations.extend(analyzer.table_factor_columns(
+                        &mut item.relation,
+                        &empty,
+                        &no_scopes,
+                    )?);
                     for join in &mut item.joins {
-                        relations
-                            .extend(analyzer.table_factor_columns(&mut join.relation, &empty)?);
+                        relations.extend(analyzer.table_factor_columns(
+                            &mut join.relation,
+                            &empty,
+                            &no_scopes,
+                        )?);
                     }
                 }
             }
             if let Some(selection) = &mut delete.selection {
-                analyzer.rewrite_expr_casts(selection, &relations)?;
+                analyzer.rewrite_expr_casts(selection, &relations, &empty, &no_scopes)?;
             }
         }
         ast::Statement::Merge(merge) => {
-            let mut relations = analyzer.table_factor_columns(&mut merge.table, &empty)?;
-            relations.extend(analyzer.table_factor_columns(&mut merge.source, &empty)?);
-            analyzer.rewrite_expr_casts(&mut merge.on, &relations)?;
+            let mut relations =
+                analyzer.table_factor_columns(&mut merge.table, &empty, &no_scopes)?;
+            relations.extend(analyzer.table_factor_columns(
+                &mut merge.source,
+                &empty,
+                &no_scopes,
+            )?);
+            analyzer.rewrite_expr_casts(&mut merge.on, &relations, &empty, &no_scopes)?;
             for clause in &mut merge.clauses {
                 if let Some(predicate) = &mut clause.predicate {
-                    analyzer.rewrite_expr_casts(predicate, &relations)?;
+                    analyzer.rewrite_expr_casts(predicate, &relations, &empty, &no_scopes)?;
                 }
                 match &mut clause.action {
                     ast::MergeAction::Update(update) => {
                         for assignment in &mut update.assignments {
-                            analyzer.rewrite_expr_casts(&mut assignment.value, &relations)?;
+                            analyzer.rewrite_expr_casts(
+                                &mut assignment.value,
+                                &relations,
+                                &empty,
+                                &no_scopes,
+                            )?;
                         }
                         if let Some(pred) = &mut update.update_predicate {
-                            analyzer.rewrite_expr_casts(pred, &relations)?;
+                            analyzer.rewrite_expr_casts(pred, &relations, &empty, &no_scopes)?;
                         }
                         if let Some(pred) = &mut update.delete_predicate {
-                            analyzer.rewrite_expr_casts(pred, &relations)?;
+                            analyzer.rewrite_expr_casts(pred, &relations, &empty, &no_scopes)?;
                         }
                     }
                     ast::MergeAction::Insert(insert) => {
                         if let ast::MergeInsertKind::Values(values) = &mut insert.kind {
                             for row in &mut values.rows {
                                 for expr in &mut row.content {
-                                    analyzer.rewrite_expr_casts(expr, &relations)?;
+                                    analyzer
+                                        .rewrite_expr_casts(expr, &relations, &empty, &no_scopes)?;
                                 }
                             }
                         }
@@ -2504,9 +2677,14 @@ pub(crate) fn rewrite_expr_typed(expr: &mut Expr, columns: &[(String, String)]) 
             })
             .collect(),
     }];
-    let mut pass = ScopeCastPass {
-        relations: &relations,
-    };
+    let empty_ctes = BTreeMap::new();
+    let empty_scopes = ScopeStack::default();
+    let empty_catalog = TypeCatalog::empty();
+    let mut pass = ScopeCastPass::new(
+        ScopeStack::from_relations(&relations, &empty_scopes),
+        &empty_ctes,
+        &empty_catalog,
+    );
     match expr.visit(&mut pass) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(e) => Err(e),
@@ -2900,8 +3078,11 @@ fn correlated_flatten_query(
             TableFactor::Table { name, .. } => object_name_parts(name),
             _ => Vec::new(),
         });
-    let base_schema =
-        Analyzer::new(catalog).table_factor_columns(&mut select.from[0].relation, ctes)?;
+    let base_schema = Analyzer::new(catalog).table_factor_columns(
+        &mut select.from[0].relation,
+        ctes,
+        &ScopeStack::default(),
+    )?;
     let base_columns: Vec<ColumnInfo> = base_schema
         .into_iter()
         .flat_map(|relation| relation.columns)
@@ -4332,7 +4513,13 @@ mod tests {
                             {
                                 Some(a.value(i).to_string())
                             } else {
-                                Some("?".into())
+                                Some(
+                                    datafusion::arrow::util::display::array_value_to_string(
+                                        batch.column(c),
+                                        i,
+                                    )
+                                    .unwrap(),
+                                )
                             }
                         })
                         .collect()
@@ -4875,6 +5062,161 @@ mod tests {
             !varchar_expr.to_string().contains("__lh_variant_to_json"),
             "{varchar_expr}"
         );
+    }
+
+    fn session_with_typed_tables() -> (SessionContext, TypeCatalog) {
+        use crate::context::SecurityContext;
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let a_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, false),
+            Field::new("N", DataType::Int64, true),
+            Field::new("V", DataType::Utf8, true),
+        ]));
+        let a_batch = RecordBatch::try_new(
+            Arc::clone(&a_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+                Arc::new(StringArray::from(vec![Some("\"abc\""), Some("null")])),
+            ],
+        )
+        .unwrap();
+        let b_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("N", DataType::Int64, false),
+            Field::new("V", DataType::Utf8, true),
+            Field::new("TXT", DataType::Utf8, true),
+        ]));
+        let b_batch = RecordBatch::try_new(
+            Arc::clone(&b_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some("null")])),
+                Arc::new(StringArray::from(vec![Some("x")])),
+            ],
+        )
+        .unwrap();
+        let ctx = crate::engine::base_session(&SecurityContext::default());
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.A",
+            Arc::new(MemTable::try_new(a_schema, vec![vec![a_batch]]).unwrap()),
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.B",
+            Arc::new(MemTable::try_new(b_schema, vec![vec![b_batch]]).unwrap()),
+        )
+        .unwrap();
+        (ctx, typed_catalog())
+    }
+
+    #[tokio::test]
+    async fn subqueries_analyze_with_inner_scopes_and_correlated_fallbacks() {
+        let (ctx, catalog) = session_with_typed_tables();
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"SELECT (SELECT "V"::VARCHAR FROM "D"."S"."A" WHERE "ID" = 1) AS "J",
+                      (SELECT "V" FROM "D"."S"."A" WHERE "ID" = 1)::VARCHAR AS "SCALAR_CAST",
+                      (SELECT "V"::BIGINT FROM "D"."S"."A" WHERE "ID" = 2) AS "N",
+                      (SELECT "TXT"::VARCHAR FROM "D"."S"."B" WHERE "N" = 1) AS "PLAIN",
+                      (SELECT "V"::VARCHAR FROM "D"."S"."B" WHERE "N" = 1) AS "SHADOW_U",
+                      (SELECT "E"."V"::VARCHAR FROM "D"."S"."B" AS "E" WHERE "E"."N" = 1) AS "SHADOW_Q",
+                      (WITH c AS (SELECT "V" FROM "D"."S"."A" WHERE "ID" = 1)
+                       SELECT "V"::VARCHAR FROM c) AS "CTE"
+               FROM "D"."S"."A" AS "E" WHERE "E"."ID" = 1"#,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![expected_row(&[
+                Some("abc"),
+                Some("abc"),
+                None,
+                Some("x"),
+                Some("null"),
+                Some("null"),
+                Some("abc"),
+            ])]
+        );
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"SELECT "E"."ID"
+               FROM "D"."S"."A" AS "E"
+               WHERE EXISTS (
+                   SELECT 1 FROM "D"."S"."B"
+                   WHERE "N" = 1 AND "E"."V"::VARCHAR = 'abc'
+               )"#,
+        )
+        .await;
+        assert_eq!(rows, vec![expected_row(&[Some("1")])]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"SELECT (SELECT (SELECT "V" FROM "D"."S"."A" WHERE "ID" = 1)::VARCHAR) AS "NESTED""#,
+        )
+        .await;
+        assert_eq!(rows, vec![expected_row(&[Some("abc")])]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"WITH "TXT_C" AS (SELECT "TXT" FROM "D"."S"."B" WHERE "N" = 1),
+                      "V_C" AS (SELECT "V" FROM "D"."S"."A" WHERE "ID" = 1)
+               SELECT (SELECT * FROM "TXT_C") AS "STAR",
+                      (SELECT "V"::VARCHAR FROM "V_C") AS "CTE_OUT"
+               FROM "D"."S"."A" WHERE "ID" = 1"#,
+        )
+        .await;
+        assert_eq!(rows, vec![expected_row(&[Some("x"), Some("abc")])]);
+    }
+
+    #[tokio::test]
+    async fn values_rewrites_every_row_for_to_json_and_try_cast() {
+        let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"items":[10]}"#))]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"VALUES (TO_JSON(PARSE_JSON('1'))), (TO_JSON(PARSE_JSON('2')))"#,
+        )
+        .await;
+        assert_eq!(rows, vec![vec![Some("1".into())], vec![Some("2".into())]]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"VALUES (TO_JSON(PARSE_JSON('1'))), (TO_JSON(PARSE_JSON('2')))
+               UNION ALL
+               VALUES (TO_JSON(PARSE_JSON('3'))), (TO_JSON(PARSE_JSON('4')))"#,
+        )
+        .await;
+        let mut got: Vec<_> = rows
+            .iter()
+            .map(|row| row[0].clone().expect("non-null JSON text"))
+            .collect();
+        got.sort();
+        assert_eq!(got, ["1", "2", "3", "4"]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"VALUES (TRY_CAST(PARSE_JSON('[1]') AS ARRAY)),
+                      (TRY_CAST(PARSE_JSON('{"a":1}') AS OBJECT))"#,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![vec![Some("[1]".into())], vec![Some(r#"{"a":1}"#.into())]]
+        );
+        let sql = rewrite_sql_typed(
+            r#"INSERT INTO "D"."S"."A"
+               VALUES (1, 2, TO_JSON(PARSE_JSON('1'))), (3, 4, TO_JSON(PARSE_JSON('2')))"#,
+            &typed_catalog(),
+        )
+        .unwrap();
+        assert_eq!(sql.matches("__lh_variant_to_json").count(), 2, "{sql}");
     }
 
     #[tokio::test]
