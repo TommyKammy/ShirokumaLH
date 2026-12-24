@@ -1,4 +1,5 @@
 // core.wasm との受け渡しの型（crates/adapters/cloudflare の lib.rs と account.rs に合わせる）。
+import type { AiSqlPlan } from "../ai/sql-batch";
 
 /** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
 export interface DataIntent {
@@ -472,6 +473,10 @@ export type ApplyReply =
 export interface QueryTargets {
   user: string;
   targets: { warehouse: string; operate: boolean }[];
+  /** AccountService が実行中の AI SQL のうち、この利用者が照会・中止できるもの。 */
+  ai?: { query_id: string; query_tag: string; warehouse_id: string }[];
+  /** `cancel` で認可済みの AI SQL を中止した。 */
+  cancelled?: boolean;
 }
 
 /** 表示に使う時点の権限。操作は必ず通常の SQL の認可を通す。 */
@@ -591,6 +596,8 @@ export type QueryResult =
       arrow: string;
       profile?: string;
       authorization?: string | null;
+      aiProof?: string | null;
+      mappingPins?: string | null;
     }
   | { kind: "redirect"; warehouse: string };
 
@@ -639,6 +646,7 @@ export type CoreRequest =
   | { op: "stage_match"; pattern: string; keys: string[] }
   | { op: "classify_operation"; sql: string }
   | { op: "classify"; sql: string }
+  | { op: "ai_context"; session: string; model?: string; table?: string }
   | { op: "query_targets"; session: string }
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; id: string }
@@ -669,6 +677,37 @@ export interface GrantAudit {
   privilege: string;
 }
 
+/** AI モデル作成時のアダプター登録内容（ai-governance §4.3）。 */
+export interface AiModelRegistration {
+  name: string;
+  purposes: string[];
+  dimension: number | null;
+}
+
+/** `ai_context` が返すカタログ由来の表メタデータ。クライアント申告は使わない。 */
+export interface AiTableMetadata {
+  objectName: string;
+  columnNames: string[];
+  columnTypes: string[];
+}
+
+/** AI 呼び出しの現在の認可・設定の文脈（ai-governance §4.3）。 */
+export interface AiContext {
+  user_id: string;
+  primary_role_id: string;
+  roles: string[];
+  monitor_usage: boolean;
+  enabled: boolean;
+  scope: string;
+  model_id?: string;
+  name?: string;
+  purposes?: string[];
+  dimension?: number | null;
+  table_id?: string;
+  metadata?: AiTableMetadata;
+  row_error_mode?: "ERROR" | "NULL";
+}
+
 export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
   ? { changed: boolean; version: number; reply: ApplyReply }
   : R extends { op: "gc_locked" } ? {locked:boolean}
@@ -687,7 +726,8 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
           : R extends { op: "classify" }
-            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan }
+            : R extends { op: "ai_context" } ? AiContext
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

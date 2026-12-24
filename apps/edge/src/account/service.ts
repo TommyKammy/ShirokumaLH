@@ -15,8 +15,23 @@ import { redactSql, type AuditEvent } from "../audit";
 //   （publish。認可と期待する版を確かめ直す）に分ける。作成を待つ間に別の要求が進んでよい。
 // - ウェアハウスのDOは sync で記録を取り、写しを追いつかせる。
 import type { ExternalId } from "../auth/auth";
+import {
+  createAiAdapterFromConfig,
+  createDefaultAiLedger,
+  invokeGovernedAi,
+  readGovernedAiHistory,
+  validateAiModelRegistration,
+  type AiAccountConfig,
+  type AiGovernanceDeps,
+  type AiInvokeRequest,
+  type AiLedgerLike,
+} from "../ai/governance";
+import { runAiSql, type AiSqlHost } from "../ai/sql-service";
+import type { AiSqlPlan } from "../ai/sql-batch";
 import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
 import type {
+  AiContext,
+  AiModelRegistration,
   ApplyReply,
   Capability,
   ColumnChangeResult,
@@ -38,6 +53,7 @@ import type {
   Limits,
   PendingColumns,
   PendingTable,
+  QueryTargets,
   ResultSet,
   SessionInfo,
   StreamSourceProof,
@@ -108,7 +124,11 @@ export interface AccountConfig {
   limits?: Limits;
   /** 開発・試験用の Task の1分（ミリ秒）。省くと既定の60秒。 */
   taskMinuteMs?: number;
+  /** AI の配備設定と正本の台帳（未設定でも起動できる。設定は初回利用時に検証する）。 */
+  ai?: AiAccountConfig;
 }
+
+export type { AiInvokeRequest } from "../ai/governance";
 
 /** 上限なし（既定）。 */
 export const NO_LIMITS: Limits = { max_instances: null, daily_run_seconds: null, storage_bytes: null, warm_pool: 0 };
@@ -291,8 +311,8 @@ export function writeOutcome({ state, result, statement, missing }: Pick<InsertS
       },
     };
   }
-  if (state === "COMMITTED" && statement === "TRUNCATE") {
-    if (result === null) throw edgeError("INTERNAL_ERROR", "The committed TRUNCATE status is unavailable.");
+  if (state === "COMMITTED" && (statement === "TRUNCATE" || statement === "CLUSTER BY" || statement === "DROP CLUSTERING KEY" || statement === "COMPACT")) {
+    if (result === null) throw edgeError("INTERNAL_ERROR", `The committed ${statement} status is unavailable.`);
     return { state, status: result, missing: missing === true, ...(profile ? { profile } : {}) };
   }
   if (state === "COMMITTED") return { state, rows: result !== null && /^\d+$/.test(result) ? result : null, ...(profile ? { profile } : {}) };
@@ -319,6 +339,7 @@ export type ExecuteResult = { executedOn?: string; profile?: string } & (
    */
   | { kind: "rows"; show?: string; ticket?: Ticket; rows: ResultSet; version: number; warehouse: string | null; warehouse_id: string | null; operation?: string }
   | { kind: "truncate"; operation: string; status: string; missing: boolean; version: number; queryTag: string; queryId: string }
+  | { kind: "maintenance"; operation: string; status: string; version: number; queryTag: string; queryId: string }
   | { kind: "merge"; counts: string[]; operation: string; version: number; queryTag: string; queryId: string }
   | ({ kind: "insert" } | { kind: "delete" } | { kind: "update" }) & { operation: string; rows: string; version: number; queryTag: string; queryId: string }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
@@ -334,9 +355,19 @@ const SYNC_LIMIT_MAX = 1000;
  */
 export const LOG_FORMAT = 1;
 
+interface ActiveAiQuery {
+  queryId: string;
+  userId: string;
+  warehouseId: string;
+  tag: string;
+  abort: AbortController;
+}
+
 export class AccountService {
   private readonly operations = new Map<string, Promise<void>>();
+  private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
   private core: CoreWasm | undefined;
+  private aiLedger: AiLedgerLike | undefined;
   private maintenance?: Maintenance;
   private resourceBusy = false;
   private monitorEffectsBusy = false;
@@ -945,6 +976,7 @@ export class AccountService {
 
   private async deliverMonitorActions(actions: { aborts: string[]; reconciles: string[] }): Promise<void> {
     for (const id of actions.aborts) {
+      this.abortActiveAi(id, "monitor");
       try {
         await this.instances?.abort(id, "monitor");
       } catch (e) {
@@ -1106,9 +1138,38 @@ export class AccountService {
     if ("error" in r) throw new CoreFailure(r.error);
   }
 
-  queryTargets(session: string, actor?: StatementActor) {
+  queryTargets(session: string, actor?: StatementActor, cancel?: string): QueryTargets {
     if (actor) checkActor(this.sessionInfo(session), actor);
-    return this.state().call({op: "query_targets", session});
+    const base = this.state().call({op: "query_targets", session}) as QueryTargets;
+    const operate = new Map(base.targets.map((target) => [target.warehouse.toLowerCase(), target.operate]));
+    const ai: NonNullable<QueryTargets["ai"]> = [];
+    let cancelled = false;
+    for (const active of this.activeAiQueries.values()) {
+      if (active.userId.toLowerCase() !== base.user.toLowerCase() && operate.get(active.warehouseId.toLowerCase()) !== true) continue;
+      ai.push({ query_id: active.queryId, query_tag: active.tag, warehouse_id: active.warehouseId });
+      if (cancel !== undefined && active.queryId.toLowerCase() === cancel.toLowerCase()) {
+        if (!active.abort.signal.aborted) {
+          active.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled."));
+        }
+        cancelled = true;
+      }
+    }
+    return {
+      ...base,
+      ...(ai.length > 0 ? { ai } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+    };
+  }
+
+  private abortActiveAi(warehouse: string, reason?: "abort" | "monitor"): void {
+    const message = reason === "monitor"
+      ? "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."
+      : "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).";
+    const id = warehouse.toLowerCase();
+    for (const active of this.activeAiQueries.values()) {
+      if (active.warehouseId.toLowerCase() !== id || active.abort.signal.aborted) continue;
+      active.abort.abort(edgeError("QUERY_CANCELLED", message));
+    }
   }
 
   // CLI の許可を別の利用者に引き継がない。login と違い、古い鍵での開き直しは行わない。
@@ -1199,10 +1260,178 @@ export class AccountService {
   }
 
   /**
+   * 内部の AI 呼び出し（ai-governance §4.4）。認証済みセッションからだけ使う。
+   * 設定と台帳は初回利用時にだけ作り、送らない場合は拒否を記録する。
+   */
+  async invokeAi(session: string, request: AiInvokeRequest): Promise<string> {
+    const deps = this.aiRuntime();
+    if (deps === undefined) throw edgeError("AI_UNAVAILABLE", "AI is unavailable.");
+    return invokeGovernedAi(deps, session, request);
+  }
+
+  private checkedState(): CoreWasm {
+    const core = this.state();
+    if (core.call({ op: "version" }).version !== this.log.head()) {
+      throw edgeError("AUTHORIZATION_UNAVAILABLE", "The authorization state is stale.");
+    }
+    return core;
+  }
+
+  private aiContext(query: { session: string; model?: string; table?: string }): AiContext {
+    return this.checkedState().call({ op: "ai_context", ...query });
+  }
+
+  private getAiLedger(): AiLedgerLike {
+    const config = this.config.ai;
+    if (config?.storage === undefined) {
+      throw edgeError("AI_UNAVAILABLE", "AI storage is unavailable.");
+    }
+    if (this.aiLedger === undefined) {
+      const factory = config.ledgerFactory ?? createDefaultAiLedger;
+      this.aiLedger = factory(config.storage.sql, config.storage.transaction);
+    }
+    return this.aiLedger;
+  }
+
+  private aiRuntime(): AiGovernanceDeps | undefined {
+    const config = this.config.ai;
+    if (config === undefined) return undefined;
+    const adapter = createAiAdapterFromConfig(config);
+    return {
+      env: config.env,
+      context: (query) => this.aiContext(query),
+      adapter: (env) => adapter(env),
+      ledger: () => this.getAiLedger(),
+      ...(config.storage?.sync === undefined ? {} : { sync: config.storage.sync }),
+      now: () => this.clock(),
+      newId: () => uuid7(this.clock()),
+    };
+  }
+
+  private validateAiRegistration(model: AiModelRegistration): void {
+    const config = this.config.ai;
+    if (config === undefined) throw edgeError("AI_UNAVAILABLE", "AI is unavailable.");
+    this.checkedState();
+    const adapter = createAiAdapterFromConfig(config);
+    validateAiModelRegistration({ env: config.env, adapter: (env) => adapter(env) }, model);
+  }
+
+  private async executeAiSql(
+    session: string,
+    sql: string,
+    plan: AiSqlPlan,
+    allowed: Capability[] | undefined,
+    actor: StatementActor | undefined,
+    queryId: string,
+    caller: "SQL" | "WORKBENCH" | "CLI" | "MCP",
+    checkSelection: () => void,
+  ): Promise<ExecuteResult> {
+    const checked = actor ? this.sessionInfo(session) : undefined;
+    if (actor) checkActor(checked!, actor);
+    checkSelection();
+    const initial = checked ?? this.sessionInfo(session);
+    const abort = new AbortController();
+    const active: ActiveAiQuery = {
+      queryId,
+      userId: initial.user_id ?? "",
+      warehouseId: initial.warehouse_id ?? "",
+      tag: initial.query_tag ?? "",
+      abort,
+    };
+    const activeKey = queryId.toLowerCase();
+    this.activeAiQueries.set(activeKey, active);
+    try {
+      const host: AiSqlHost = {
+        clock: () => this.clock(),
+        verifyState: () => { this.checkedState(); },
+        sessionInfo: (s) => this.sessionInfo(s),
+        assertActor: (s, a) => { if (a) checkActor(this.sessionInfo(s), a); },
+        checkScope: (s, q, a) => this.checkScope(s, q, a),
+        context: (query) => this.aiContext(query),
+        usableWarehouse: (s) => this.checkedState().call({ op: "usable_warehouse", session: s }).warehouse,
+        bind: (s, q, startedMs, a) => {
+          const reply = this.checkedState().call({
+            op: "bind",
+            started_ms: startedMs,
+            session: s,
+            sql: q,
+            operation: random128(),
+            ...(a === undefined ? {} : { allowed: a }),
+          });
+          return reply.bound.kind === "request" ? reply.bound.request : null;
+        },
+        executeRead: (s, q, id, warehouse, options) => this.executeOnWarehouse(s, q, id, warehouse, options),
+      };
+      let result;
+      try {
+        result = await runAiSql(host, this.aiRuntime(), {
+          session,
+          sql,
+          plan,
+          allowed,
+          actor,
+          queryId,
+          caller,
+          signal: abort.signal,
+        });
+      } catch (error) {
+        if (abort.signal.aborted && abort.signal.reason instanceof CoreFailure) throw abort.signal.reason;
+        throw error;
+      }
+      const info = this.sessionInfo(session);
+      return {
+        kind: "stage_arrow",
+        arrow: result.arrow,
+        version: this.version(),
+        warehouse: info.warehouse,
+        warehouse_id: info.warehouse_id,
+        executedOn: result.executedOn,
+        ...(result.profile === undefined ? {} : { profile: result.profile }),
+      };
+    } finally {
+      if (this.activeAiQueries.get(activeKey) === active) this.activeAiQueries.delete(activeKey);
+    }
+  }
+
+  private executeAiHistory(
+    session: string,
+    sql: string,
+    allowed: Capability[] | undefined,
+    actor: StatementActor | undefined,
+    expectedVersion: number | undefined,
+  ): ExecuteResult {
+    if (expectedVersion !== undefined && this.version() !== expectedVersion) {
+      throw edgeError("STALE_TABLE_SELECTION", "The account changed after the table was selected.");
+    }
+    this.checkedState();
+    if (actor) checkActor(this.sessionInfo(session), actor);
+    const analysis = this.checkScope(session, sql, allowed);
+    if (analysis.route !== "control") {
+      throw edgeError("INTERNAL_ERROR", "AI usage history must use the control route.");
+    }
+    if (
+      !analysis.capabilities.includes("read") ||
+      (allowed !== undefined && !allowed.includes("read"))
+    ) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "Read capability is required.");
+    }
+    const config = this.config.ai;
+    this.checkedState();
+    const rows = readGovernedAiHistory(
+      {
+        context: (query) => this.aiContext(query),
+        ledger: config?.storage === undefined ? null : () => this.getAiLedger(),
+      },
+      session,
+    );
+    return this.rows(session, rows);
+  }
+
+  /**
    * 制御プレーンの文を実行する。`allowed` はトークンのスコープ（計画08）。
    * ウェアハウスの文なら実行せずに、セッションのウェアハウスを返す。
    */
-  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId: string = crypto.randomUUID(), expectedVersion?: number): Promise<ExecuteResult> {
+  async execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId: string = crypto.randomUUID(), expectedVersion?: number, caller: "SQL" | "WORKBENCH" | "CLI" | "MCP" = "SQL"): Promise<ExecuteResult> {
     // The comparison and admission must be synchronous inside the operation queue.
     const checkSelection = () => {
       if (expectedVersion !== undefined && this.version() !== expectedVersion) {
@@ -1216,6 +1445,38 @@ export class AccountService {
       return this.executeStatement(session, sql, allowed, operationId);
     };
     const classification = this.state().call({ op: "classify", sql });
+    if (classification.ai_sql !== undefined) {
+      if (operationId !== undefined) throw operationIdsForWarehouse();
+      return this.executeAiSql(session, sql, classification.ai_sql, allowed, actor, queryId, caller, checkSelection);
+    }
+    if (classification.ai_history === true) {
+      if (classification.route !== "control") {
+        throw edgeError("INTERNAL_ERROR", "AI usage history requires the control route.");
+      }
+      const work = async () =>
+        this.executeAiHistory(session, sql, allowed, actor, expectedVersion);
+      return operationId === undefined ? work() : this.withOperation(operationId, work);
+    }
+    if (classification.ai_model !== undefined) {
+      const validate = () => {
+        if (actor) checkActor(this.sessionInfo(session), actor);
+        checkSelection();
+        this.checkedState();
+        const analysis = this.checkScope(session, sql, allowed);
+        if (analysis.route !== "control") {
+          throw edgeError("INTERNAL_ERROR", "AI model management requires the control route.");
+        }
+        this.validateAiRegistration(classification.ai_model as AiModelRegistration);
+      };
+      if (operationId === undefined) {
+        validate();
+        return this.executeStatement(session, sql, allowed, operationId);
+      }
+      return this.withOperation(operationId, async () => {
+        validate();
+        return this.executeStatement(session, sql, allowed, operationId);
+      });
+    }
     if (classification.credentials) {
       // Keep the original SQL out of the durable log and its warehouse replicas.
       sql = await sealCredentials(this.config.stage, classification.credentials, sql);
@@ -1282,18 +1543,22 @@ export class AccountService {
         ...(result.profile ? { profile: result.profile } : {}) };
     }
     const requiresJournal = classification.copy_into || classification.merge || classification.overwrite;
-    if (requiresJournal) operationId ??= uuid7(this.clock());
+    const maintenance = classification.maintenance === true;
+    if (requiresJournal || maintenance) operationId ??= uuid7(this.clock());
     if (operationId === undefined) return run();
     if (classification.empty_create) return this.durableCreate(session, sql, operationId, allowed, undefined, actor);
     if (requiresJournal || classification.insert_values || classification.insert_select ||
-        classification.simple_delete || classification.simple_update || classification.truncate) {
+        classification.simple_delete || classification.simple_update || classification.truncate || maintenance) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
-      if ("status" in result) return { kind: "truncate", operation: operationId, status: result.status,
-        missing: result.missing, version: this.version(), queryId, queryTag, ...audit,
-        ...(result.profile ? { profile: result.profile } : {}) };
+      if ("status" in result) {
+        const base = { operation: operationId, status: result.status, version: this.version(), queryId, queryTag, ...audit,
+          ...(result.profile ? { profile: result.profile } : {}) };
+        return maintenance ? { kind: "maintenance", ...base }
+          : { kind: "truncate", ...base, missing: result.missing };
+      }
       if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit,
         ...(result.profile ? { profile: result.profile } : {}) };
       if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit,
@@ -2504,6 +2769,7 @@ export class AccountService {
         // Keep the version that produced the inspected rows across any awaits.
         const observed = this.log.head();
         for (const id of reply.monitor_abort ?? []) {
+          this.abortActiveAi(id, "monitor");
           try {
             await this.instances?.abort(id, "monitor");
           } catch (e) {
@@ -2512,7 +2778,10 @@ export class AccountService {
         }
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
-        for (const id of reply.abort ?? []) await this.instances?.abort(id);
+        for (const id of reply.abort ?? []) {
+          this.abortActiveAi(id, "abort");
+          await this.instances?.abort(id);
+        }
         const r = this.rows(session, reply.rows);
         if (reply.task_runs && reply.task_runs.length > 0) {
           await this.runPendingTasks(reply.task_runs);

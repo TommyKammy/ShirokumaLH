@@ -981,6 +981,32 @@ impl Control<'_> {
                     runs: vec![id],
                 })
             }
+            Command::CreateAiModel {
+                name,
+                model_name,
+                purposes,
+                dimension,
+            } => {
+                let mut parsed = Vec::with_capacity(purposes.len());
+                for purpose in purposes {
+                    parsed.push(
+                        shirokuma_core::ai::AiPurpose::from_name(purpose).ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                format!("Unknown AI model purpose {purpose}."),
+                            )
+                        })?,
+                    );
+                }
+                let detail =
+                    shirokuma_core::ai::AiModelDetail::new(model_name.clone(), parsed, *dimension)?;
+                let new = NewObject::new(
+                    ObjectKind::AiModel,
+                    object_name(name)?,
+                    Detail::AiModel(detail),
+                );
+                self.create_simple(&p, ctx, new)
+            }
             Command::CreateStorageIntegration {
                 mode,
                 name,
@@ -2263,11 +2289,14 @@ impl Control<'_> {
             Command::Describe {
                 object_type, name, ..
             } => done(self.describe(&p, ctx, *object_type, name)?),
-            Command::CopyInto { .. } | Command::CopyExport { .. } | Command::Truncate { .. } => {
-                Err(Error::internal(
-                    "TRUNCATE and COPY are routed to the warehouse, not the control plane",
-                ))
-            }
+            Command::CopyInto { .. }
+            | Command::CopyExport { .. }
+            | Command::Truncate { .. }
+            | Command::ClusterBy { .. }
+            | Command::DropClusteringKey { .. }
+            | Command::Compact { .. } => Err(Error::internal(
+                "TRUNCATE, COPY and table maintenance are routed to the warehouse, not the control plane",
+            )),
             Command::Begin => Err(unsupported(
                 "Multi-statement transactions are not supported (every statement is auto-committed).",
             )),
@@ -3593,6 +3622,41 @@ impl Control<'_> {
                 }
                 Ok(r)
             }
+            ShowKind::AiModels => {
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("name", ColumnType::Text),
+                    ("model_name", ColumnType::Text),
+                    ("purposes", ColumnType::Text),
+                    ("dimension", ColumnType::Int),
+                    ("owner", ColumnType::Text),
+                ]);
+                for o in self.visible(p, ObjectKind::AiModel, None)? {
+                    if !keep(&o) {
+                        continue;
+                    }
+                    let Detail::AiModel(detail) = &o.detail else {
+                        continue;
+                    };
+                    let purposes = detail
+                        .purposes
+                        .iter()
+                        .map(|purpose| purpose.name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    r.push(vec![
+                        ts(o.created_at),
+                        Value::Text(o.name.as_str().into()),
+                        Value::Text(detail.model_name.clone()),
+                        Value::Text(purposes),
+                        detail
+                            .dimension
+                            .map_or(Value::Null, |n| Value::Int(i64::from(n))),
+                        self.owner_name(&o),
+                    ]);
+                }
+                Ok(r)
+            }
             ShowKind::Pipes => {
                 let mut r = ResultSet::new(&[
                     ("created_on", ColumnType::Timestamp),
@@ -4056,6 +4120,28 @@ impl Control<'_> {
                     ),
                     ("STORAGE_ALLOWED_LOCATIONS".into(), format!("({locs})")),
                     ("COMMENT".into(), o.comment.clone().unwrap_or_default()),
+                ] {
+                    rows.push(vec![Value::Text(k), Value::Text(v)]);
+                }
+                Ok(rows)
+            }
+            Detail::AiModel(detail) => {
+                let mut rows = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("property_value", ColumnType::Text),
+                ]);
+                let purposes = detail
+                    .purposes
+                    .iter()
+                    .map(|purpose| purpose.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let dimension = detail.dimension.map(|n| n.to_string()).unwrap_or_default();
+                for (k, v) in [
+                    ("MODEL_NAME".into(), detail.model_name.clone()),
+                    ("PURPOSES".into(), purposes),
+                    ("DIMENSION".into(), dimension),
+                    ("OWNER".into(), self.name_of(o.owner)),
                 ] {
                     rows.push(vec![Value::Text(k), Value::Text(v)]);
                 }

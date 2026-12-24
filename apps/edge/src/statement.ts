@@ -29,7 +29,7 @@ export interface AccountApi {
   /** テスト用の簡易アダプタだけが省略する。 */
   beginAudit?(event: AuditEvent): Promise<Outcome<null>>;
   audit?(events: AuditEvent[]): Promise<Outcome<null>>;
-  queryTargets?(session: string, actor?: StatementActor): Promise<Outcome<import("./core/types").QueryTargets>>;
+  queryTargets?(session: string, actor?: StatementActor, cancel?: string): Promise<Outcome<import("./core/types").QueryTargets>>;
   openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
   devCreateUser(
     session: string,
@@ -39,7 +39,7 @@ export interface AccountApi {
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
-  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number): Promise<Outcome<ExecuteResult>>;
+  execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number, caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP"): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */
   login(
     session: string,
@@ -188,10 +188,12 @@ async function executeStatement(
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const command = d.core.call({ op: "classify", sql });
-  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas, ai_sql } = command;
+  const aiSql = ai_sql !== undefined && ai_sql !== null;
+  const maintenance = command.maintenance === true;
   // An omitted operation ID still needs durable admission: without the original
   // query ID in the journal a lost commit reply cannot be indexed on recovery.
-  const dataWrite = command.merge || command.overwrite || command.copy_into || command.copy_export || insert_values || insert_select || simple_delete || simple_update || truncate || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard;
+  const dataWrite = command.merge || command.overwrite || command.copy_into || command.copy_export || insert_values || insert_select || simple_delete || simple_update || truncate || maintenance || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard;
   const operation = operationId ?? (dataWrite || ctas ? uuid7() : undefined);
   if (event) {
     if (operation) event.operation_id = operation.toLowerCase();
@@ -204,15 +206,18 @@ async function executeStatement(
   if ((command.files === "Put" || command.files === "Get") && options.route !== "CLI") {
     throw edgeError("FEATURE_NOT_SUPPORTED", "PUT and GET require the CLI.");
   }
-  if (command.stage_select && operationId !== undefined) throw operationIdsForWarehouse();
+  if ((command.stage_select || aiSql) && operationId !== undefined) throw operationIdsForWarehouse();
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query, auditActor(event));
   }
-  if (ctas || route === "control" || dataWrite || command.stage_select) {
+  if (ctas || route === "control" || dataWrite || command.stage_select || aiSql) {
     const queryId = event?.query_id ?? crypto.randomUUID();
-    const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
+    const caller = options.route === "WEB" ? "WORKBENCH" : options.route ?? "SQL";
+    const r = await fromAccount(() => aiSql
+      ? d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, caller)
+      : d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
     if (event && r.profile) event.profile = r.profile;
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
@@ -220,6 +225,7 @@ async function executeStatement(
     }
     if (r.kind === "stage_arrow") {
       const headers = new Headers({
+        "cache-control": "no-store",
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
         "x-shirokuma-authz-version": String(r.version),
@@ -227,7 +233,7 @@ async function executeStatement(
       });
       return new Response(base64ToBytes(r.arrow) as unknown as BodyInit, { headers });
     }
-    if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
+    if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate" || r.kind === "maintenance") {
       const headers = new Headers({
         "content-type": ARROW_STREAM,
         "x-shirokuma-route": "warehouse",
@@ -240,7 +246,7 @@ async function executeStatement(
         headers.set("content-type", "application/json");
         return Response.json({route: "warehouse", version: r.version, columns: [{name: "status", type: "text"}], rows: [[r.status]]}, {headers});
       }
-      const table = r.kind === "truncate" ? statusTable(r.status)
+      const table = r.kind === "truncate" || r.kind === "maintenance" ? statusTable(r.status)
         : r.kind === "merge" ? tableFromArrays({
           "number of rows inserted": BigInt64Array.of(BigInt(r.counts[0]!)),
           "number of rows updated": BigInt64Array.of(BigInt(r.counts[1]!)),
@@ -282,15 +288,48 @@ async function executeStatement(
 export async function queryControl(d: StatementDeps, session: string, cancel?: string, expected?: StatementActor): Promise<Response> {
   if (!d.account.queryTargets || !d.activeQueries) throw edgeError("INTERNAL_ERROR", "Query control unavailable.");
   if (cancel !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
-  const actor = await fromAccount(() => d.account.queryTargets!(session, expected), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const actor = await fromAccount(() => d.account.queryTargets!(session, expected, cancel), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const targets = [...actor.targets];
+  const aiQueries = actor.ai ?? [];
+  if (cancel !== undefined) {
+    // The AI query may still be reading on a warehouse not listed for this actor; cancel the gate read as well.
+    for (const query of aiQueries) {
+      if (query.query_id.toLowerCase() !== cancel.toLowerCase()) continue;
+      if (!targets.some((target) => target.warehouse.toLowerCase() === query.warehouse_id.toLowerCase())) {
+        targets.push({ warehouse: query.warehouse_id, operate: false });
+      }
+    }
+  }
   const queries: unknown[] = [];
-  for (const {warehouse, operate} of actor.targets) {
+  const seen = new Set<string>();
+  const add = (query: unknown): void => {
+    const id = typeof query === "object" && query !== null && typeof (query as { query_id?: unknown }).query_id === "string"
+      ? (query as { query_id: string }).query_id.toLowerCase()
+      : null;
+    if (id !== null) {
+      if (seen.has(id)) return;
+      seen.add(id);
+    }
+    queries.push(query);
+  };
+  for (const {warehouse, operate} of targets) {
     const response = await d.activeQueries(warehouse, actor.user, operate, cancel);
     if (cancel !== undefined && response.status === 404) continue;
     if (cancel !== undefined || !response.ok) return response;
-    queries.push(...(await response.json() as {queries: unknown[]}).queries);
+    const body = await response.json() as {queries?: unknown[]};
+    for (const query of body.queries ?? []) add(query);
   }
-  if (cancel !== undefined) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  if (cancel !== undefined) {
+    if (actor.cancelled === true) {
+      return Response.json({
+        route: "control",
+        columns: [{ name: "SYSTEM$CANCEL_QUERY", type: "VARCHAR" }],
+        rows: [[cancel]],
+      });
+    }
+    throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  }
+  for (const query of aiQueries) add(query);
   return Response.json({queries}, {headers: {"cache-control": "no-store"}});
 }
 

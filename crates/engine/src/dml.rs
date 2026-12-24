@@ -20,7 +20,10 @@ use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
     new_null_array,
 };
-use datafusion::arrow::compute::{CastOptions, cast_with_options, filter_record_batch, interleave};
+use datafusion::arrow::compute::{
+    CastOptions, SortColumn, SortOptions, cast_with_options, concat_batches, filter_record_batch,
+    interleave, lexsort_to_indices, take,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::{MemTable, TableProvider, TableType};
@@ -36,7 +39,10 @@ use iceberg::Runtime;
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataFile, DataFileFormat};
+use iceberg::spec::{
+    DataFile, DataFileBuilder, DataFileFormat, NullOrder, Schema, SortDirection, SortOrder,
+    Transform,
+};
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
@@ -53,7 +59,7 @@ use crate::physical::Evidence;
 use crate::policy::{ResolvedPolicies, ResolvedTable, guard};
 use crate::snapshot::operation_tag;
 
-const FIELD_ID_KEY: &str = "PARQUET:field_id";
+pub(crate) const FIELD_ID_KEY: &str = "PARQUET:field_id";
 
 /// 生の読み込みに付ける隠れた列の名前。表の列とポリシーの引数の名前と重ならないものを選ぶ。
 #[derive(Clone, Debug)]
@@ -142,7 +148,7 @@ pub(crate) async fn read_snapshot(
 }
 
 /// 読んだバッチを、書き込みの対象のスキーマにfield IDで合わせる（後から追加した列はNULL、型の拡大は変換）。
-fn align(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+pub(crate) fn align(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     let source = batch.schema();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
@@ -171,7 +177,10 @@ fn align(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
 }
 
 /// 1つのファイルを、削除ファイルを適用して読む（ポリシーは掛けない）。
-fn read_task(task: FileScanTask, file_io: FileIO) -> Result<iceberg::scan::ArrowRecordBatchStream> {
+pub(crate) fn read_task(
+    task: FileScanTask,
+    file_io: FileIO,
+) -> Result<iceberg::scan::ArrowRecordBatchStream> {
     let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
         .with_data_file_concurrency_limit(1)
         .build();
@@ -526,16 +535,136 @@ pub async fn check_row_access(
     Ok(())
 }
 
+pub(crate) const WRITE_GROUP_TARGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Accumulates batches up to an estimated Arrow payload budget. A single batch
+/// larger than the budget is emitted on its own.
+#[derive(Default)]
+pub(crate) struct BatchGroup {
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl BatchGroup {
+    pub(crate) fn new() -> Self {
+        Self {
+            batches: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    pub(crate) fn would_exceed(&self, batch: &RecordBatch, budget: usize) -> bool {
+        !self.batches.is_empty()
+            && self.bytes.saturating_add(batch.get_array_memory_size()) > budget
+    }
+
+    pub(crate) fn push(&mut self, batch: RecordBatch) {
+        self.bytes = self.bytes.saturating_add(batch.get_array_memory_size());
+        self.batches.push(batch);
+    }
+
+    pub(crate) fn oversized_single(&self, budget: usize) -> bool {
+        self.batches.len() == 1 && self.bytes > budget
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<RecordBatch> {
+        self.bytes = 0;
+        std::mem::take(&mut self.batches)
+    }
+}
+
+fn field_id_of(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(FIELD_ID_KEY)
+        .and_then(|v| v.parse::<i32>().ok())
+}
+
 /// 行をParquetのデータファイルに書く。ファイルの名前は操作IDで始める（借用のプレフィックス）。
+/// 既定のソート順があれば、新しいファイルの行をその順に物理的に並べ、ファイルのソート順IDを記録する。
 pub async fn write_data_files(
     table: &Table,
     batches: Vec<RecordBatch>,
     evidence: &Evidence,
 ) -> Result<Vec<DataFile>> {
-    if batches.iter().all(|b| b.num_rows() == 0) {
+    write_data_files_ordered(table, batches, evidence, None, None).await
+}
+
+/// 明示したソート順（`CLUSTER BY` の新しい順序など）または表の既定のソート順で並べ替えて書く。
+/// `write_schema` は、古い行の欠けた内部行IDを保つときだけ物理ファイルのスキーマに使う。
+pub(crate) async fn write_data_files_ordered(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+    order_override: Option<&SortOrder>,
+    write_schema: Option<&Schema>,
+) -> Result<Vec<DataFile>> {
+    write_data_files_ordered_with_budget(
+        table,
+        batches,
+        evidence,
+        order_override,
+        write_schema,
+        WRITE_GROUP_TARGET_BYTES,
+    )
+    .await
+}
+
+pub(crate) async fn write_data_files_ordered_with_budget(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+    order_override: Option<&SortOrder>,
+    write_schema: Option<&Schema>,
+    budget: usize,
+) -> Result<Vec<DataFile>> {
+    let batches: Vec<RecordBatch> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+    if batches.is_empty() {
         return Ok(Vec::new());
     }
-    let schema = table.metadata().current_schema().clone();
+    let order = match order_override {
+        Some(order) if !order.fields.is_empty() => Some(order.clone()),
+        Some(_) => None,
+        None => {
+            let default = table.metadata().default_sort_order();
+            (!default.fields.is_empty()).then(|| default.as_ref().clone())
+        }
+    };
+    let schema = Arc::new(
+        write_schema
+            .cloned()
+            .unwrap_or_else(|| table.metadata().current_schema().as_ref().clone()),
+    );
+    let Some(order) = order else {
+        return write_parquet_files(table, batches, evidence, schema).await;
+    };
+    let mut files = Vec::new();
+    let mut group = BatchGroup::new();
+    for batch in batches {
+        if group.would_exceed(&batch, budget) {
+            flush_sorted_group(table, evidence, &order, &schema, &mut group, &mut files).await?;
+        }
+        group.push(batch);
+        if group.oversized_single(budget) {
+            flush_sorted_group(table, evidence, &order, &schema, &mut group, &mut files).await?;
+        }
+    }
+    if !group.is_empty() {
+        flush_sorted_group(table, evidence, &order, &schema, &mut group, &mut files).await?;
+    }
+    Ok(files)
+}
+
+async fn write_parquet_files(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+    schema: Arc<Schema>,
+) -> Result<Vec<DataFile>> {
     let parquet = ParquetWriterBuilder::new(Default::default(), schema);
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let file_name = DefaultFileNameGenerator::new(
@@ -550,10 +679,119 @@ pub async fn write_data_files(
         file_name,
     );
     let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-    for b in batches {
-        if b.num_rows() > 0 {
-            writer.write(b).await?;
+    for batch in batches {
+        if batch.num_rows() > 0 {
+            writer.write(batch).await?;
         }
     }
     Ok(writer.close().await?)
+}
+
+async fn flush_sorted_group(
+    table: &Table,
+    evidence: &Evidence,
+    order: &SortOrder,
+    schema: &Arc<Schema>,
+    group: &mut BatchGroup,
+    files: &mut Vec<DataFile>,
+) -> Result<()> {
+    let batches = group.take();
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let sorted = sort_batches(batches, order)?;
+    let sort_order_id = i32::try_from(order.order_id).ok();
+    for file in write_parquet_files(table, sorted, evidence, Arc::clone(schema)).await? {
+        files.push(file_with_metadata(table, file, sort_order_id)?);
+    }
+    Ok(())
+}
+
+fn sort_batches(batches: Vec<RecordBatch>, order: &SortOrder) -> Result<Vec<RecordBatch>> {
+    for field in &order.fields {
+        if !matches!(field.transform, Transform::Identity) {
+            return Err(EngineError::unsupported(
+                "only identity sort orders can be used to write data files",
+            ));
+        }
+    }
+    let schema = batches[0].schema();
+    if batches.iter().any(|b| b.schema() != schema) {
+        return Err(EngineError::internal(
+            "data file batches have different schemas",
+        ));
+    }
+    let all = if batches.len() == 1 {
+        batches
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| RecordBatch::new_empty(schema.clone()))
+    } else {
+        concat_batches(&schema, &batches)?
+    };
+    if all.num_rows() == 0 {
+        return Ok(vec![all]);
+    }
+    let columns: Vec<SortColumn> = order
+        .fields
+        .iter()
+        .map(|field| {
+            let pos = schema
+                .fields()
+                .iter()
+                .position(|f| field_id_of(f) == Some(field.source_id))
+                .ok_or_else(|| {
+                    EngineError::unsupported("a sort key column is not in the table schema")
+                })?;
+            Ok(SortColumn {
+                values: Arc::clone(all.column(pos)),
+                options: Some(SortOptions {
+                    descending: matches!(field.direction, SortDirection::Descending),
+                    nulls_first: matches!(field.null_order, NullOrder::First),
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let indices = lexsort_to_indices(&columns, None)?;
+    let sorted: Vec<ArrayRef> = all
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(vec![RecordBatch::try_new(schema, sorted)?])
+}
+
+fn file_with_metadata(
+    table: &Table,
+    file: DataFile,
+    sort_order_id: Option<i32>,
+) -> Result<DataFile> {
+    let mut builder = DataFileBuilder::default();
+    builder
+        .content(file.content_type())
+        .file_path(file.file_path().to_string())
+        .file_format(file.file_format())
+        .partition(file.partition().clone())
+        .record_count(file.record_count())
+        .file_size_in_bytes(file.file_size_in_bytes())
+        .column_sizes(file.column_sizes().clone())
+        .value_counts(file.value_counts().clone())
+        .null_value_counts(file.null_value_counts().clone())
+        .nan_value_counts(file.nan_value_counts().clone())
+        .lower_bounds(file.lower_bounds().clone())
+        .upper_bounds(file.upper_bounds().clone())
+        .key_metadata(file.key_metadata().map(|v| v.to_vec()))
+        .split_offsets(file.split_offsets().map(|v| v.to_vec()))
+        .equality_ids(file.equality_ids())
+        .first_row_id(file.first_row_id())
+        .partition_spec_id(table.metadata().default_partition_spec().spec_id())
+        .referenced_data_file(file.referenced_data_file())
+        .content_offset(file.content_offset())
+        .content_size_in_bytes(file.content_size_in_bytes());
+    if let Some(id) = sort_order_id {
+        builder.sort_order_id(id);
+    }
+    builder
+        .build()
+        .map_err(|e| EngineError::internal(format!("Invalid data file metadata: {e}")))
 }

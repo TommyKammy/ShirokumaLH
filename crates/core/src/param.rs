@@ -24,6 +24,9 @@ pub enum Param {
     UseCachedResult,
     DataRetentionTimeInDays,
     MaxDataExtensionTimeInDays,
+    AiEnabled,
+    AiDataScope,
+    AiRowErrorMode,
 }
 
 /// パラメータの値。
@@ -55,6 +58,8 @@ pub enum ParamClass {
     SessionAndWarehouse,
     /// テーブル > スキーマ > データベース > アカウント > 既定値。
     Object,
+    /// アカウント限定。下位（ユーザー・セッション）の値で上書きできない。
+    Account,
 }
 
 /// パラメータを持つ場所の値の集まり。
@@ -74,6 +79,9 @@ impl Param {
         Param::BinaryInputFormat,
         Param::BinaryOutputFormat,
         Param::RowsPerResultset,
+        Param::AiEnabled,
+        Param::AiDataScope,
+        Param::AiRowErrorMode,
         Param::UseCachedResult,
         Param::DataRetentionTimeInDays,
         Param::MaxDataExtensionTimeInDays,
@@ -96,6 +104,9 @@ impl Param {
             Param::UseCachedResult => "USE_CACHED_RESULT",
             Param::DataRetentionTimeInDays => "DATA_RETENTION_TIME_IN_DAYS",
             Param::MaxDataExtensionTimeInDays => "MAX_DATA_EXTENSION_TIME_IN_DAYS",
+            Param::AiEnabled => "AI_ENABLED",
+            Param::AiDataScope => "AI_DATA_SCOPE",
+            Param::AiRowErrorMode => "AI_ROW_ERROR_MODE",
         }
     }
 
@@ -115,6 +126,7 @@ impl Param {
             Param::DataRetentionTimeInDays | Param::MaxDataExtensionTimeInDays => {
                 ParamClass::Object
             }
+            Param::AiEnabled | Param::AiDataScope => ParamClass::Account,
             _ => ParamClass::Session,
         }
     }
@@ -141,6 +153,9 @@ impl Param {
             Param::UseCachedResult => ParamValue::Bool(true),
             Param::DataRetentionTimeInDays => ParamValue::Int(1),
             Param::MaxDataExtensionTimeInDays => ParamValue::Int(14),
+            Param::AiEnabled => ParamValue::Bool(false),
+            Param::AiDataScope => ParamValue::Str("METADATA_ONLY".to_string()),
+            Param::AiRowErrorMode => ParamValue::Str("ERROR".to_string()),
         }
     }
 
@@ -162,6 +177,7 @@ impl Param {
                 level,
                 ParamLevel::Account | ParamLevel::Database | ParamLevel::Schema | ParamLevel::Table
             ),
+            ParamClass::Account => matches!(level, ParamLevel::Account),
         }
     }
 
@@ -181,7 +197,15 @@ impl Param {
         }
         match (self.default_value(), value) {
             (ParamValue::Bool(_), ParamValue::Bool(_)) => Ok(()),
-            (ParamValue::Str(_), ParamValue::Str(_)) => Ok(()),
+            (ParamValue::Str(_), ParamValue::Str(s)) => match self {
+                Param::AiDataScope if !matches!(s.as_str(), "METADATA_ONLY" | "MASKED_DATA") => {
+                    invalid("must be METADATA_ONLY or MASKED_DATA")
+                }
+                Param::AiRowErrorMode if !matches!(s.as_str(), "ERROR" | "NULL") => {
+                    invalid("must be ERROR or NULL")
+                }
+                _ => Ok(()),
+            },
             (ParamValue::Int(_), ParamValue::Int(n)) => {
                 let n = *n;
                 match self {
@@ -207,6 +231,12 @@ pub fn resolve_session(
     user: &Params,
     account: &Params,
 ) -> ParamValue {
+    if param.class() == ParamClass::Account {
+        return account
+            .get(&param)
+            .cloned()
+            .unwrap_or_else(|| param.default_value());
+    }
     session
         .get(&param)
         .or_else(|| user.get(&param))
@@ -222,6 +252,12 @@ pub fn resolve_session_entry(
     user: &Params,
     account: &Params,
 ) -> (ParamValue, Option<ParamLevel>) {
+    if param.class() == ParamClass::Account {
+        return account
+            .get(&param)
+            .map(|v| (v.clone(), Some(ParamLevel::Account)))
+            .unwrap_or_else(|| (param.default_value(), None));
+    }
     [
         (session, ParamLevel::Session),
         (user, ParamLevel::User),
@@ -239,6 +275,12 @@ pub fn resolve_object_entry(
     chain: &[(&Params, ParamLevel)],
     account: &Params,
 ) -> (ParamValue, Option<ParamLevel>) {
+    if param.class() == ParamClass::Account {
+        return account
+            .get(&param)
+            .map(|v| (v.clone(), Some(ParamLevel::Account)))
+            .unwrap_or_else(|| (param.default_value(), None));
+    }
     chain
         .iter()
         .copied()
@@ -284,6 +326,12 @@ impl ParamValue {
 
 /// オブジェクトのパラメータの値を決める。`chain` は近い順（テーブル、スキーマ、データベース）。
 pub fn resolve_object(param: Param, chain: &[&Params], account: &Params) -> ParamValue {
+    if param.class() == ParamClass::Account {
+        return account
+            .get(&param)
+            .cloned()
+            .unwrap_or_else(|| param.default_value());
+    }
     chain
         .iter()
         .find_map(|p| p.get(&param))

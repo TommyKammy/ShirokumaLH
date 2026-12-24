@@ -2,6 +2,7 @@
 //!
 //! | モジュール | 内容 |
 //! |---|---|
+//! | [`ai_sql`] | AI SQL 関数の AST 書き換え計画 |
 //! | [`analyze`] | 文をパースして振り分け先を決める入口 |
 //! | [`parser`]・[`lexer`] | 管理系の文の手書きパーサ（文法は docs/spec/sql-grammar.md） |
 //! | [`query`] | sqlparser-rs（`SnowflakeDialect`、版を固定）に任せる文と式 |
@@ -13,6 +14,7 @@
 //!
 //! wasm（エッジ）とネイティブ（サーバー）の両方でビルドする。I/O・時刻・ID生成は外から渡す。
 
+pub mod ai_sql;
 pub mod analyze;
 pub mod bind;
 pub mod classify;

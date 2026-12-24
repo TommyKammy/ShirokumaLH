@@ -45,6 +45,8 @@ pub enum Privilege {
     CreateStream,
     CreateTask,
     CreatePipe,
+    CreateAiModel,
+    CreateMlModel,
 }
 
 use Privilege as P;
@@ -61,6 +63,7 @@ const ACCOUNT: &[Privilege] = &[
     P::ExecuteTask,
     P::MonitorExecution,
     P::MonitorUsage,
+    P::CreateAiModel,
 ];
 const USER: &[Privilege] = &[P::Ownership, P::Monitor];
 const ROLE: &[Privilege] = &[P::Ownership, P::Usage];
@@ -89,6 +92,7 @@ const SCHEMA: &[Privilege] = &[
     P::CreateStream,
     P::CreateTask,
     P::CreatePipe,
+    P::CreateMlModel,
 ];
 const TABLE: &[Privilege] = &[
     P::Ownership,
@@ -150,11 +154,13 @@ impl Privilege {
         P::CreateStream,
         P::CreateTask,
         P::CreatePipe,
+        P::CreateAiModel,
+        P::CreateMlModel,
     ];
 
     /// 順序の最小と最大（範囲の検索に使う）。
     pub const FIRST: Privilege = P::Ownership;
-    pub const LAST: Privilege = P::CreatePipe;
+    pub const LAST: Privilege = P::CreateMlModel;
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -196,6 +202,8 @@ impl Privilege {
             P::CreateStream => "CREATE STREAM",
             P::CreateTask => "CREATE TASK",
             P::CreatePipe => "CREATE PIPE",
+            P::CreateAiModel => "CREATE AI MODEL",
+            P::CreateMlModel => "CREATE ML MODEL",
         }
     }
 
@@ -244,6 +252,7 @@ pub fn object_privileges(kind: ObjectKind, external_stage: bool) -> &'static [Pr
         ObjectKind::Task => TASK,
         ObjectKind::Pipe => PIPE,
         ObjectKind::StorageIntegration => INTEGRATION,
+        ObjectKind::AiModel | ObjectKind::MlModel => USAGE_ONLY,
     }
 }
 
@@ -255,6 +264,7 @@ pub fn read_privilege(kind: ObjectKind, external_stage: bool) -> Privilege {
         ObjectKind::Task | ObjectKind::User | ObjectKind::ResourceMonitor | ObjectKind::Pipe => {
             P::Monitor
         }
+        ObjectKind::AiModel | ObjectKind::MlModel => P::Usage,
         ObjectKind::MaskingPolicy | ObjectKind::RowAccessPolicy | ObjectKind::Tag => P::Apply,
         _ => P::Usage,
     }

@@ -2591,6 +2591,9 @@ impl Account {
     pub fn analyze(&self, session: &str, sql: &str) -> Result<(Route, Capabilities)> {
         let catalog = self.catalog()?;
         let s = self.session(session)?;
+        if shirokuma_sql::classify::is_ai_usage_history(sql) {
+            return Ok((Route::Control, Capabilities::READ));
+        }
         let analysis = match parse(sql) {
             Ok(analysis) => analysis,
             Err(error) => {
@@ -2614,6 +2617,135 @@ impl Account {
             &scope,
         )?;
         Ok((analysis.route, caps))
+    }
+
+    /// AI の文脈（仕様書 ai-governance §4.3）。読み取り専用で、現在のカタログとセッションから作る。
+    pub fn ai_context(
+        &self,
+        session_key: &str,
+        model: Option<&str>,
+        table: Option<&str>,
+    ) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let session = self.session(session_key)?;
+        let principal = catalog.principal(session);
+        let Some(user) = principal.user else {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "AI context requires a user session.",
+            ));
+        };
+        let roles = catalog.role_set(&principal)?;
+        let enabled = matches!(
+            catalog.session_param(session, Param::AiEnabled),
+            shirokuma_core::param::ParamValue::Bool(true)
+        );
+        let scope = match catalog.session_param(session, Param::AiDataScope) {
+            shirokuma_core::param::ParamValue::Str(scope) => scope,
+            _ => "METADATA_ONLY".to_string(),
+        };
+        let row_error_mode = catalog
+            .session_param(session, Param::AiRowErrorMode)
+            .display();
+        let mut out = json!({
+            "user_id": format!("{:032x}", user.0),
+            "primary_role_id": format!("{:032x}", roles.primary().0),
+            "roles": roles
+                .all()
+                .iter()
+                .map(|role| format!("{:032x}", role.0))
+                .collect::<Vec<_>>(),
+            "monitor_usage": catalog.has_account_privilege(
+                &roles,
+                shirokuma_core::privilege::Privilege::MonitorUsage,
+            ),
+            "enabled": enabled,
+            "scope": scope,
+            "row_error_mode": row_error_mode,
+        });
+        if let Some(model) = model {
+            let ident = shirokuma_core::ident::Ident::quoted(model, false).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "AI model must be a normalized single identifier.",
+                )
+            })?;
+            let id = catalog
+                .lookup(ObjectKind::AiModel, None, &ident)
+                .filter(|id| catalog.is_live(*id))
+                .filter(|id| {
+                    catalog.is_visible(roles.all(), *id)
+                        && catalog.holds(
+                            roles.all(),
+                            shirokuma_core::catalog::GrantTarget::Object(*id),
+                            shirokuma_core::privilege::Privilege::Usage,
+                        )
+                })
+                .ok_or_else(|| Error::not_found("AI MODEL"))?;
+            let detail = catalog
+                .ai_model_detail(id)
+                .ok_or_else(|| Error::not_found("AI MODEL"))?;
+            out["model_id"] = json!(format!("{:032x}", id.0));
+            out["name"] = json!(detail.model_name);
+            out["purposes"] = json!(
+                detail
+                    .purposes
+                    .iter()
+                    .map(|purpose| purpose.name())
+                    .collect::<Vec<_>>()
+            );
+            out["dimension"] = match detail.dimension {
+                Some(dimension) => json!(dimension),
+                None => Json::Null,
+            };
+        }
+        if let Some(table) = table {
+            let object = shirokuma_core::ident::ObjectName::parse(table, false).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "AI context table must be a fully qualified three-part name.",
+                )
+            })?;
+            let parts = object.parts();
+            if parts.len() != 3 {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "AI context table must be a fully qualified three-part name.",
+                ));
+            }
+            let database = catalog
+                .lookup(ObjectKind::Database, None, &parts[0])
+                .filter(|id| catalog.is_live(*id))
+                .ok_or_else(|| Error::not_found(table))?;
+            let schema = catalog
+                .lookup(ObjectKind::Schema, Some(database), &parts[1])
+                .filter(|id| catalog.is_live(*id))
+                .ok_or_else(|| Error::not_found(table))?;
+            let id = catalog
+                .lookup(ObjectKind::Table, Some(schema), &parts[2])
+                .filter(|id| catalog.is_live(*id))
+                .ok_or_else(|| Error::not_found(table))?;
+            if !catalog.parents_usable(roles.all(), id) || !catalog.is_visible(roles.all(), id) {
+                return Err(Error::not_found(table));
+            }
+            let columns = catalog
+                .object(id)
+                .and_then(|object| object.detail.columns())
+                .unwrap_or_default();
+            let column_names: Vec<&str> =
+                columns.iter().map(|column| column.name.as_str()).collect();
+            let column_types: Vec<&str> = columns
+                .iter()
+                .map(|column| column.logical_type.as_str())
+                .collect();
+            out["table_id"] = json!(format!("{:032x}", id.0));
+            out["metadata"] = json!({
+                "objectName": catalog.qualified_binding_name(id),
+                "columnNames": column_names,
+                "columnTypes": column_types,
+            });
+        }
+        Ok(out)
     }
 
     /// ウェアハウスの文を、この版の状態で束縛する（名前の解決と認可の確定。仕様書 §4.3の13）。
@@ -2693,7 +2825,9 @@ impl Account {
         if let Some(allowed) = allowed {
             check_scope(caps, allowed)?;
         }
-        let write = caps.contains(shirokuma_contracts::capability::Capability::Write);
+        let maintenance = analysis.is_maintenance();
+        let write =
+            caps.contains(shirokuma_contracts::capability::Capability::Write) || maintenance;
         // 保存量の上限に達したら、新しい書き込みを止める（仕様書 §6.4、§3.6.6）。
         if write {
             self.usage.check_write().map_err(limit_error)?;
@@ -2912,6 +3046,7 @@ pub(crate) fn operation_id_required(sql: &str) -> bool {
             a.is_copy()
                 || a.is_copy_export()
                 || a.is_truncate()
+                || a.is_maintenance()
                 || matches!(
                     cmd,
                     Command::WapWrite { .. }

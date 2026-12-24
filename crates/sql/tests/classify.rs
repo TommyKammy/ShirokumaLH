@@ -169,6 +169,68 @@ fn functions_decide_capabilities() {
 }
 
 #[test]
+fn ai_classify_array_construct_is_array_syntax() {
+    assert_eq!(
+        caps("SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT('a', 'b')) FROM t"),
+        R.union(E)
+    );
+    assert_eq!(
+        caps("SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT('a', NULL)) FROM t"),
+        R.union(E)
+    );
+    assert_eq!(
+        caps("SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT(NULL)) FROM t"),
+        R.union(E)
+    );
+    // 子要素の能力・拒否は失わない。
+    assert_eq!(
+        caps("SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT('a', s.nextval)) FROM t"),
+        R.union(E).union(W)
+    );
+    assert_eq!(
+        rejected(
+            "SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT('a', mystery(x))) FROM t",
+            &NoDefinitions
+        ),
+        ErrorCode::ObjectNotFound
+    );
+    // AI_CLASSIFY の第2引数以外では通常の UDF のまま。
+    assert_eq!(
+        rejected("SELECT ARRAY_CONSTRUCT('a')", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected(
+            "SELECT AI_CLASSIFY(ARRAY_CONSTRUCT('a'), ARRAY_CONSTRUCT('b')) FROM t",
+            &NoDefinitions
+        ),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected(
+            "SELECT AI_CLASSIFY(note, upper(ARRAY_CONSTRUCT('a'))) FROM t",
+            &NoDefinitions
+        ),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        rejected(
+            "SELECT AI_CLASSIFY(note, db.s.ARRAY_CONSTRUCT('a')) FROM t",
+            &NoDefinitions
+        ),
+        ErrorCode::ObjectNotFound
+    );
+    let mut d = Defs::default();
+    d.functions
+        .insert("DB.S.ARRAY_CONSTRUCT".into(), "s.nextval".into());
+    assert_eq!(caps_with("SELECT ARRAY_CONSTRUCT('a')", &d), R.union(W));
+    assert_eq!(
+        caps_with("SELECT AI_CLASSIFY(note, ARRAY_CONSTRUCT('a')) FROM t", &d),
+        R.union(E)
+    );
+}
+
+#[test]
 fn views_udfs_and_policies_are_expanded() {
     let mut d = Defs::default();
     d.views
@@ -218,6 +280,45 @@ fn views_udfs_and_policies_are_expanded() {
     );
     // 循環する定義は拒否する。
     assert_eq!(rejected("SELECT * FROM loop_a", &d), ErrorCode::SyntaxError);
+}
+
+#[test]
+fn ai_and_vector_functions_are_classified_conservatively() {
+    use shirokuma_core::ai::AiFunction;
+    use shirokuma_core::vector::VectorFunction;
+
+    // 仕様書 §9.14.2 の AI 関数はすべて外部送信。AI_SUMMARIZE も含む。
+    assert_eq!(caps("SELECT AI_SUMMARIZE(note) FROM t"), R.union(E));
+    for f in AiFunction::ALL {
+        assert_eq!(
+            caps(&format!("SELECT {}(x) FROM t", f.name())),
+            R.union(E),
+            "{}",
+            f.name()
+        );
+    }
+    // 分類のない AI_ 関数を読み取り扱いにしない（拒否する）。
+    assert_eq!(
+        rejected("SELECT AI_UNKNOWN_FUNCTION(x) FROM t", &NoDefinitions),
+        ErrorCode::ObjectNotFound
+    );
+    // 純粋なベクトル演算は外部送信を伴わない読み取り。
+    for f in VectorFunction::ALL {
+        assert_eq!(
+            caps(&format!("SELECT {}(a, b) FROM t", f.name())),
+            R,
+            "{}",
+            f.name()
+        );
+    }
+    // ML 関数は 2-26/2-27 まで分類に載せない（未対応として拒否する）。
+    for f in ["FORECAST", "ANOMALY_DETECTION", "CLASSIFICATION"] {
+        assert_eq!(
+            rejected(&format!("SELECT {f}(m, x) FROM t"), &NoDefinitions),
+            ErrorCode::ObjectNotFound,
+            "{f}"
+        );
+    }
 }
 
 #[test]

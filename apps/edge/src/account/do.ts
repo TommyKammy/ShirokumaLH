@@ -126,6 +126,19 @@ export class AccountDO extends DurableObject<Env> {
           const taskMinuteMs = taskMinuteMsFromEnv(env);
           return taskMinuteMs === undefined ? {} : { taskMinuteMs };
         })(),
+        ai: {
+          env: () => ({
+            AI_ROUTE_JSON: env.AI_ROUTE_JSON,
+            AI_DEFAULT_MODELS_JSON: env.AI_DEFAULT_MODELS_JSON,
+            AI_API_TOKEN: env.AI_API_TOKEN,
+            AI_DAILY_BUDGET_MICROS: env.AI_DAILY_BUDGET_MICROS,
+          }),
+          storage: {
+            sql: (sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray() as Record<string, unknown>[],
+            transaction: <T>(work: () => T): T => ctx.storage.transactionSync(work),
+            sync: () => ctx.storage.sync(),
+          },
+        },
       },
       Date.now,
       // 実体の起動・停止はウェアハウスのDO（門）が行う（計画1A-03）。
@@ -283,8 +296,8 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  async queryTargets(session: string, actor?: import("../core/wasm").StatementActor) {
-    return capture(() => this.service.queryTargets(session, actor));
+  async queryTargets(session: string, actor?: import("../core/wasm").StatementActor, cancel?: string) {
+    return capture(() => this.service.queryTargets(session, actor, cancel));
   }
 
   async ownsSession(session: string, id: ExternalId, userId: string) {
@@ -311,8 +324,9 @@ export class AccountDO extends DurableObject<Env> {
     actor?: import("../core/wasm").StatementActor,
     queryId?: string,
     expectedVersion?: number,
+    caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP",
   ): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion));
+    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion, caller));
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {

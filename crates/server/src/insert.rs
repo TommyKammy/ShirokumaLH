@@ -164,6 +164,72 @@ fn invalid() -> ApiError {
     ApiError(EngineError::syntax("Invalid durable INSERT request."))
 }
 
+fn set_default_sort_order_id(update: &serde_json::Value) -> Option<i64> {
+    let object = update.as_object()?;
+    (object.len() == 2 && update["action"] == "set-default-sort-order")
+        .then(|| update["sort-order-id"].as_i64())
+        .flatten()
+}
+
+fn valid_add_sort_order(update: &serde_json::Value) -> bool {
+    let Some(object) = update.as_object() else {
+        return false;
+    };
+    if object.len() != 2 || update["action"] != "add-sort-order" {
+        return false;
+    }
+    let Some(order) = update
+        .get("sort-order")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if order.len() != 2
+        || !order
+            .get("order-id")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|id| id > 0)
+    {
+        return false;
+    }
+    let Some(fields) = order.get("fields").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    !fields.is_empty()
+        && fields.iter().all(|field| {
+            let Some(field) = field.as_object() else {
+                return false;
+            };
+            field.len() == 4
+                && field
+                    .get("source-id")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|id| id > 0)
+                && field.get("transform").and_then(serde_json::Value::as_str) == Some("identity")
+                && field.get("direction").and_then(serde_json::Value::as_str) == Some("asc")
+                && field.get("null-order").and_then(serde_json::Value::as_str)
+                    == Some("nulls-first")
+        })
+}
+
+fn valid_maintenance_updates(statement: &str, updates: &[serde_json::Value]) -> bool {
+    match statement {
+        "COMPACT" => updates.len() == 2,
+        "DROP CLUSTERING KEY" => {
+            updates.len() == 3 && set_default_sort_order_id(&updates[2]) == Some(0)
+        }
+        "CLUSTER BY" => match updates.len() {
+            3 => set_default_sort_order_id(&updates[2]).is_some_and(|id| id > 0),
+            4 => {
+                valid_add_sort_order(&updates[2])
+                    && set_default_sort_order_id(&updates[3]) == Some(-1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// 書き込みのアクセスプロファイルから、実際に書いた列名を取り出す。
 fn wap_access_columns(access: Option<&str>) -> Vec<String> {
     let Some(access) = access else {
@@ -660,13 +726,26 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             };
             let req: ExecuteStatement = serde_json::from_str(&request).map_err(|_| invalid())?;
             *hidden = req.security.protected_function;
-            let analysis = shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?;
-            let frozen = analysis.is_merge()
-                || analysis.is_overwrite()
-                || analysis.is_insert_select()
-                || analysis.is_simple_delete()
-                || analysis.is_simple_update();
-            if !(analysis.is_insert_values() || analysis.is_truncate() || frozen)
+            let maintaining = req
+                .sql
+                .strip_prefix(shirokuma_engine::engine::MAINTAIN_PREFIX)
+                .is_some();
+            let analysis = if maintaining {
+                None
+            } else {
+                Some(shirokuma_sql::parse(&req.sql).map_err(|_| invalid())?)
+            };
+            let frozen = analysis.as_ref().is_some_and(|analysis| {
+                analysis.is_merge()
+                    || analysis.is_overwrite()
+                    || analysis.is_insert_select()
+                    || analysis.is_simple_delete()
+                    || analysis.is_simple_update()
+            });
+            if !(maintaining
+                || analysis.as_ref().is_some_and(|analysis| {
+                    analysis.is_insert_values() || analysis.is_truncate() || frozen
+                }))
                 || frozen != pin.input.is_some()
                 || req.child_id != 0
                 || req
@@ -714,7 +793,10 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                     .map_err(|_| invalid())?,
             };
             if let Some(copy) = copy {
-                if !analysis.is_insert_select() {
+                if !analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.is_insert_select())
+                {
                     return Err(invalid());
                 }
                 let (body, report, access) = execution
@@ -757,8 +839,12 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             let access = w.access.clone();
             let profile = access
                 .and_then(|a| access_profile(Some(r#"{"route":"warehouse"}"#.into()), Some(&a)));
-            if analysis.is_truncate() {
-                if w.rows.is_some() {
+            if maintaining
+                || analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.is_truncate())
+            {
+                if w.rows.is_some() || (maintaining && w.body.is_none()) {
                     return Err(invalid());
                 }
                 let mut reply = json!({"body":w.body.map(|b| b.to_json()), "status":shirokuma_core::operation::STATEMENT_SUCCEEDED});
@@ -794,9 +880,20 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             };
             let body = CommitBody::from_json(&body)?;
             let updates = body.updates.as_array().ok_or_else(invalid)?;
-            let [add, set] = updates.as_slice() else {
+            let maintenance = matches!(
+                statement.as_deref(),
+                Some("CLUSTER BY" | "DROP CLUSTERING KEY" | "COMPACT")
+            );
+            if updates.len() < 2 || (!maintenance && updates.len() != 2) {
                 return Err(invalid());
-            };
+            }
+            if maintenance
+                && !valid_maintenance_updates(statement.as_deref().unwrap_or_default(), updates)
+            {
+                return Err(invalid());
+            }
+            let add = &updates[0];
+            let set = &updates[1];
             let snap = &add["snapshot"];
             let snapshot_id = snap["snapshot-id"].as_i64().ok_or_else(invalid)?;
             let schema_id = snap["schema-id"].as_i64().ok_or_else(invalid)?;
@@ -861,6 +958,15 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                         && summary["added-data-files"] == "0"
                         && summary["added-records"] == "0"
                         && summary["added-files-size"] == "0"
+                }
+                "CLUSTER BY" => {
+                    summary[evidence.key()] == "cluster" && summary["operation"] == "replace"
+                }
+                "DROP CLUSTERING KEY" => {
+                    summary[evidence.key()] == "uncluster" && summary["operation"] == "replace"
+                }
+                "COMPACT" => {
+                    summary[evidence.key()] == "compact" && summary["operation"] == "replace"
                 }
                 _ => false,
             };
@@ -1013,5 +1119,97 @@ mod wap_tests {
             );
             assert!(matched, "{stage}");
         }
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot_updates(extras: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        let mut updates = vec![
+            json!({"action": "add-snapshot", "snapshot": {}}),
+            json!({"action": "set-snapshot-ref", "ref-name": "main"}),
+        ];
+        updates.extend(extras);
+        updates
+    }
+
+    #[test]
+    fn maintenance_commit_updates_only_accept_the_fixed_shapes() {
+        let compact = snapshot_updates(vec![]);
+        assert!(valid_maintenance_updates("COMPACT", &compact));
+        assert!(!valid_maintenance_updates(
+            "COMPACT",
+            &snapshot_updates(vec![
+                json!({"action": "set-default-sort-order", "sort-order-id": 0})
+            ])
+        ));
+        let uncluster = snapshot_updates(vec![
+            json!({"action": "set-default-sort-order", "sort-order-id": 0}),
+        ]);
+        assert!(valid_maintenance_updates("DROP CLUSTERING KEY", &uncluster));
+        assert!(!valid_maintenance_updates(
+            "DROP CLUSTERING KEY",
+            &snapshot_updates(vec![
+                json!({"action": "set-default-sort-order", "sort-order-id": 1})
+            ])
+        ));
+        assert!(!valid_maintenance_updates(
+            "DROP CLUSTERING KEY",
+            &snapshot_updates(vec![
+                json!({"action": "add-sort-order", "sort-order": {"order-id": 1}}),
+                json!({"action": "set-default-sort-order", "sort-order-id": 0}),
+            ])
+        ));
+
+        let add = json!({
+            "action": "add-sort-order",
+            "sort-order": {
+                "order-id": 2,
+                "fields": [{
+                    "source-id": 1,
+                    "transform": "identity",
+                    "direction": "asc",
+                    "null-order": "nulls-first"
+                }]
+            }
+        });
+        let cluster_new = snapshot_updates(vec![
+            add.clone(),
+            json!({"action": "set-default-sort-order", "sort-order-id": -1}),
+        ]);
+        assert!(valid_maintenance_updates("CLUSTER BY", &cluster_new));
+        let cluster_existing = snapshot_updates(vec![
+            json!({"action": "set-default-sort-order", "sort-order-id": 2}),
+        ]);
+        assert!(valid_maintenance_updates("CLUSTER BY", &cluster_existing));
+
+        let bad_direction = snapshot_updates(vec![
+            json!({
+                "action": "add-sort-order",
+                "sort-order": {
+                    "order-id": 2,
+                    "fields": [{
+                        "source-id": 1,
+                        "transform": "identity",
+                        "direction": "desc",
+                        "null-order": "nulls-first"
+                    }]
+                }
+            }),
+            json!({"action": "set-default-sort-order", "sort-order-id": -1}),
+        ]);
+        assert!(!valid_maintenance_updates("CLUSTER BY", &bad_direction));
+        let bad_existing = snapshot_updates(vec![
+            json!({"action": "set-default-sort-order", "sort-order-id": 0}),
+        ]);
+        assert!(!valid_maintenance_updates("CLUSTER BY", &bad_existing));
+        let wrong_default_id = snapshot_updates(vec![
+            add,
+            json!({"action": "set-default-sort-order", "sort-order-id": 2}),
+        ]);
+        assert!(!valid_maintenance_updates("CLUSTER BY", &wrong_default_id));
     }
 }

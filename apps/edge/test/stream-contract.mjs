@@ -746,6 +746,23 @@ assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_DST.T ORDER BY ID`), [[1],
 assert.deepEqual(await admin("DROP STREAM IF EXISTS MISSING"), [
   ["Drop statement executed successfully (MISSING already dropped)."],
 ]);
+
+// 2-09: a lost COMPACT acknowledgement reconciles on retry without a second snapshot or stream change.
+await run(
+  `USE SCHEMA ${db}.S`,
+  "CREATE TABLE MC_SRC (ID BIGINT, V VARCHAR)",
+  "INSERT INTO MC_SRC VALUES (1,'a'),(2,'b'),(3,'c')",
+  "CREATE STREAM MC_S ON TABLE MC_SRC",
+);
+const mcBefore = (await admin(`SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('${db}.S.MC_SRC'))`)).length;
+const compactOp = operation();
+dropOperation = compactOp;
+await assert.rejects(admin("ALTER TABLE MC_SRC COMPACT", compactOp), /OPERATION_OUTCOME_UNKNOWN/);
+await admin("ALTER TABLE MC_SRC COMPACT", compactOp);
+await admin("ALTER TABLE MC_SRC COMPACT", compactOp);
+const mcAfter = (await admin(`SELECT QUERY_ID AS Q FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('${db}.S.MC_SRC'))`)).length;
+assert.equal(mcAfter, mcBefore + 1, "COMPACT retry must publish exactly one snapshot");
+assert.deepEqual(await admin("SELECT ID, V FROM MC_S ORDER BY ID"), []);
 proxy.close();
 console.log(
   "OK",

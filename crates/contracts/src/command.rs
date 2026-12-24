@@ -50,6 +50,7 @@ pub enum ObjectType {
     Task,
     StorageIntegration,
     Pipe,
+    AiModel,
 }
 
 /// 作成の方法。
@@ -194,6 +195,7 @@ pub enum ShowKind {
     Functions,
     Integrations,
     Pipes,
+    AiModels,
 }
 
 /// `SHOW ... IN` の範囲。
@@ -494,6 +496,12 @@ pub enum Command {
         enabled: bool,
         allowed_locations: Vec<String>,
         comment: Option<String>,
+    },
+    CreateAiModel {
+        name: Name,
+        model_name: String,
+        purposes: Vec<String>,
+        dimension: Option<u32>,
     },
     AlterStorageIntegration {
         if_exists: bool,
@@ -875,6 +883,19 @@ pub enum Command {
         if_exists: bool,
         name: Name,
     },
+    /// `ALTER TABLE t CLUSTER BY (col [, ...])`（ウェアハウスで実行する手動の保守）。
+    ClusterBy {
+        table: Name,
+        columns: Vec<String>,
+    },
+    /// `ALTER TABLE t DROP CLUSTERING KEY`（ウェアハウスで実行する手動の保守）。
+    DropClusteringKey {
+        table: Name,
+    },
+    /// `ALTER TABLE t COMPACT`（ウェアハウスで実行する手動の保守）。
+    Compact {
+        table: Name,
+    },
     /// `BEGIN`・`START TRANSACTION`（`FEATURE_NOT_SUPPORTED`。仕様書 §9.11）。
     Begin,
     Commit,
@@ -885,9 +906,12 @@ impl Command {
     /// 振り分け先。
     pub const fn route(&self) -> Route {
         match self {
-            Command::CopyInto { .. } | Command::CopyExport { .. } | Command::Truncate { .. } => {
-                Route::Warehouse
-            }
+            Command::CopyInto { .. }
+            | Command::CopyExport { .. }
+            | Command::Truncate { .. }
+            | Command::ClusterBy { .. }
+            | Command::DropClusteringKey { .. }
+            | Command::Compact { .. } => Route::Warehouse,
             _ => Route::Control,
         }
     }
@@ -922,6 +946,9 @@ impl Command {
                 Capabilities::WRITE
             }
             Command::CopyExport { .. } => Capabilities::READ.union(Capabilities::WRITE),
+            Command::ClusterBy { .. }
+            | Command::DropClusteringKey { .. }
+            | Command::Compact { .. } => Capabilities::ADMIN,
             Command::Begin | Command::Commit | Command::Rollback => Capabilities::NONE,
             _ => Capabilities::ADMIN,
         }

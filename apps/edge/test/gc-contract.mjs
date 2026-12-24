@@ -1,4 +1,5 @@
 import { historicalClone } from "./historical-clone.mjs";
+import { maintenanceContract } from "./maintenance-contract.mjs";
 import { wapContract } from "./wap-contract.mjs";
 import assert from "node:assert/strict";
 import { tableFromIPC } from "apache-arrow";
@@ -40,7 +41,7 @@ await historicalClone(async (text) => {
   if (!text.startsWith("SELECT")) return { queryId };
   const rows = Array.from(tableFromIPC(new Uint8Array(data)).getChildAt(0), (id) => [String(id)]);
   return { rows, queryId };
-});
+}, { compact: true });
 for (const s of [
   "CREATE TABLE keep_me (id BIGINT)",
   "ALTER TABLE keep_me SET DATA_RETENTION_TIME_IN_DAYS = 0",
@@ -67,12 +68,13 @@ for (let attempt = 0; attempt < 100; attempt++) {
   if (reports.some((m) => +m[1] > 0) && reports.some((m) => +m[2] > 0) && reports.some((m) => +m[3] > 0)) {
     const result = await sql("SELECT id FROM keep_me");
     assert.deepEqual(Array.from(tableFromIPC(new Uint8Array(await result.arrayBuffer())).getChildAt(0)), [2n]);
-    const clone = await sql("SELECT id FROM shared_dst");
+    const clone = await sql("SELECT id AS clone_id FROM shared_dst");
     assert.deepEqual(Array.from(tableFromIPC(new Uint8Array(await clone.arrayBuffer())).getChildAt(0)), [8n]);
     const after = await storage();
     assert.ok(after > 0 && after < before, `storage ${before} -> ${after}`);
     await wapContract({ origin, token, log, mode, schema: name + ".S" });
-    console.log("OK", mode, `storage ${before} -> ${after}`, "expired, unregistered, reclaimed, live row 2", "wap");
+    await maintenanceContract({ origin, token, schema: name + ".S" });
+    console.log("OK", mode, `storage ${before} -> ${after}`, "expired, unregistered, reclaimed, live row 2", "wap", "maintenance");
     process.exit(0);
   }
   await sleep(250);

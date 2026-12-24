@@ -255,6 +255,160 @@ fn conflict() -> Error {
     )
 }
 
+fn maintenance_marker(statement: Option<&str>) -> Option<&'static str> {
+    match statement {
+        Some("CLUSTER BY") => Some("cluster"),
+        Some("DROP CLUSTERING KEY") => Some("uncluster"),
+        Some("COMPACT") => Some("compact"),
+        _ => None,
+    }
+}
+
+fn maintenance_default_sort_order(update: &Json) -> Option<i64> {
+    let object = update.as_object()?;
+    (object.len() == 2 && update["action"] == "set-default-sort-order")
+        .then(|| update["sort-order-id"].as_i64())
+        .flatten()
+}
+
+fn valid_maintenance_add_sort_order(update: &Json) -> bool {
+    let Some(object) = update.as_object() else {
+        return false;
+    };
+    if object.len() != 2 || update["action"] != "add-sort-order" {
+        return false;
+    }
+    let Some(order) = update.get("sort-order").and_then(Json::as_object) else {
+        return false;
+    };
+    if order.len() != 2
+        || !order
+            .get("order-id")
+            .and_then(Json::as_i64)
+            .is_some_and(|id| id > 0)
+    {
+        return false;
+    }
+    let Some(fields) = order.get("fields").and_then(Json::as_array) else {
+        return false;
+    };
+    !fields.is_empty()
+        && fields.iter().all(|field| {
+            let Some(field) = field.as_object() else {
+                return false;
+            };
+            field.len() == 4
+                && field
+                    .get("source-id")
+                    .and_then(Json::as_i64)
+                    .is_some_and(|id| id > 0)
+                && field.get("transform").and_then(Json::as_str) == Some("identity")
+                && field.get("direction").and_then(Json::as_str) == Some("asc")
+                && field.get("null-order").and_then(Json::as_str) == Some("nulls-first")
+        })
+}
+
+fn validate_maintenance_commit(statement: &str, pin: &InsertPin, parsed: &Json) -> Result<()> {
+    let invalid = || internal("invalid maintenance commit");
+    let marker = maintenance_marker(Some(statement)).ok_or_else(invalid)?;
+    let snapshot = &parsed["updates"][0]["snapshot"];
+    if snapshot["summary"]["operation"] != "replace" {
+        return Err(internal("maintenance snapshot must be a replace operation"));
+    }
+    let snapshot_id = snapshot["snapshot-id"].as_i64().ok_or_else(invalid)?;
+    let schema_id = snapshot["schema-id"].as_i64().ok_or_else(invalid)?;
+    if schema_id != i64::from(pin.schema_id) {
+        return Err(invalid());
+    }
+    let parent = match &snapshot["parent-snapshot-id"] {
+        Json::Null => None,
+        Json::Number(n) => Some(n.as_i64().ok_or_else(invalid)?),
+        _ => return Err(invalid()),
+    };
+    let expected_parent = match &pin.snapshot_id {
+        None => None,
+        Some(value) => Some(value.parse::<i64>().map_err(|_| invalid())?),
+    };
+    if parent != expected_parent {
+        return Err(invalid());
+    }
+    let reqs = parsed["requirements"]
+        .as_array()
+        .filter(|reqs| reqs.len() == 3)
+        .ok_or_else(invalid)?;
+    let (mut uuid, mut schema_req, mut main) = (0u8, 0u8, 0u8);
+    for req in reqs {
+        match req["type"].as_str() {
+            Some("assert-table-uuid") => {
+                if req["uuid"].as_str() != Some(pin.table_uuid.as_str()) {
+                    return Err(invalid());
+                }
+                uuid += 1;
+            }
+            Some("assert-current-schema-id") => {
+                if req["current-schema-id"].as_i64() != Some(schema_id) {
+                    return Err(invalid());
+                }
+                schema_req += 1;
+            }
+            Some("assert-ref-snapshot-id") => {
+                if req["ref"] != "main" {
+                    return Err(invalid());
+                }
+                let ok = match expected_parent {
+                    Some(id) => req["snapshot-id"].as_i64() == Some(id),
+                    None => req.get("snapshot-id").is_some_and(Json::is_null),
+                };
+                if !ok {
+                    return Err(invalid());
+                }
+                main += 1;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if (uuid, schema_req, main) != (1, 1, 1) {
+        return Err(invalid());
+    }
+    let updates = parsed["updates"].as_array().ok_or_else(invalid)?;
+    if updates.len() < 2 {
+        return Err(invalid());
+    }
+    if updates[0]["action"] != "add-snapshot" || !snapshot.is_object() {
+        return Err(invalid());
+    }
+    let set = &updates[1];
+    if set["action"] != "set-snapshot-ref"
+        || set["ref-name"] != "main"
+        || set["type"] != "branch"
+        || set["snapshot-id"].as_i64() != Some(snapshot_id)
+    {
+        return Err(invalid());
+    }
+    let extras = &updates[2..];
+    match marker {
+        "compact" => {
+            if !extras.is_empty() {
+                return Err(invalid());
+            }
+        }
+        "uncluster" => {
+            if extras.len() != 1 || maintenance_default_sort_order(&extras[0]) != Some(0) {
+                return Err(invalid());
+            }
+        }
+        "cluster" => match extras {
+            [add, default]
+                if valid_maintenance_add_sort_order(add)
+                    && maintenance_default_sort_order(default) == Some(-1) => {}
+            [default] if maintenance_default_sort_order(default).is_some_and(|id| id > 0) => {}
+            _ => return Err(invalid()),
+        },
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
 fn insert_failure_code(reason: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Json>(reason) {
         for path in [&v["body"]["code"], &v["error"]["code"], &v["code"]] {
@@ -344,6 +498,7 @@ impl Account {
             || analysis.is_insert_select()
             || analysis.is_simple_delete()
             || analysis.is_simple_update();
+        let maintenance_statement = analysis.maintenance_statement();
         let statement = if analysis.is_merge() {
             "MERGE"
         } else if analysis.is_overwrite() {
@@ -357,12 +512,16 @@ impl Account {
         } else if analysis.is_truncate() {
             "TRUNCATE"
         } else {
-            "INSERT"
+            maintenance_statement.unwrap_or("INSERT")
         };
-        if !analysis.is_truncate() && !analysis.is_insert_values() && !frozen {
+        if !analysis.is_truncate()
+            && maintenance_statement.is_none()
+            && !analysis.is_insert_values()
+            && !frozen
+        {
             return Err(Error::new(
                 ErrorCode::FeatureNotSupported,
-                "Expected INSERT, COPY INTO, MERGE, DELETE, UPDATE or TRUNCATE.",
+                "Expected INSERT, COPY INTO, MERGE, DELETE, UPDATE, TRUNCATE or table maintenance.",
             ));
         }
         let bound = self.bind(session, sql, operation, None)?;
@@ -715,9 +874,11 @@ impl Account {
                     }
                 }
                 let truncate = op.statement.as_deref() == Some("TRUNCATE");
-                if truncate != matches!(action, InsertAction::PreparedStatus { .. })
-                    || (truncate && result != shirokuma_core::operation::STATEMENT_SUCCEEDED)
-                    || (!truncate && !copying && !merging && result.parse::<u64>().is_err())
+                let maintenance = maintenance_marker(op.statement.as_deref()).is_some();
+                let status_only = truncate || maintenance;
+                if status_only != matches!(action, InsertAction::PreparedStatus { .. })
+                    || (status_only && result != shirokuma_core::operation::STATEMENT_SUCCEEDED)
+                    || (!status_only && !copying && !merging && result.parse::<u64>().is_err())
                 {
                     return Err(conflict());
                 }
@@ -726,6 +887,9 @@ impl Account {
                     return Err(conflict());
                 }
                 let Some(body) = body else {
+                    if maintenance {
+                        return Err(internal("missing maintenance commit body"));
+                    }
                     if (!truncate && !copying && !merging && result != "0")
                         || (truncate && pin.snapshot_id.is_some())
                         || !saved.streams.is_empty()
@@ -770,35 +934,39 @@ impl Account {
                     serde_json::from_str(body).map_err(|_| internal("invalid prepared INSERT"))?;
                 let snapshot = &parsed["updates"][0]["snapshot"];
                 self.check_prepared_snapshot(saved.query_id, pin, snapshot)?;
-                let marker = match op.statement.as_deref() {
-                    Some(statement @ ("DELETE" | "UPDATE")) => {
-                        if result == "0"
-                            || pin.snapshot_id.is_none()
-                            || snapshot["parent-snapshot-id"]
-                                .as_i64()
-                                .map(|v| v.to_string())
-                                != pin.snapshot_id
-                            || snapshot["schema-id"].as_i64() != Some(i64::from(pin.schema_id))
-                        {
-                            return Err(internal(
-                                "Rewrite does not match the admitted table version",
-                            ));
+                let marker = if let Some(marker) = maintenance_marker(op.statement.as_deref()) {
+                    marker
+                } else {
+                    match op.statement.as_deref() {
+                        Some(statement @ ("DELETE" | "UPDATE")) => {
+                            if result == "0"
+                                || pin.snapshot_id.is_none()
+                                || snapshot["parent-snapshot-id"]
+                                    .as_i64()
+                                    .map(|v| v.to_string())
+                                    != pin.snapshot_id
+                                || snapshot["schema-id"].as_i64() != Some(i64::from(pin.schema_id))
+                            {
+                                return Err(internal(
+                                    "Rewrite does not match the admitted table version",
+                                ));
+                            }
+                            if statement == "UPDATE" {
+                                "update"
+                            } else {
+                                "delete"
+                            }
                         }
-                        if statement == "UPDATE" {
-                            "update"
-                        } else {
-                            "delete"
+                        Some("TRUNCATE") => "truncate",
+                        Some("COPY INTO") if copying => {
+                            saved.outcomes(result, ms, Some(snapshot))?;
+                            "copy"
                         }
+                        Some("MERGE") => "merge",
+                        Some("INSERT OVERWRITE") => "insert-overwrite",
+                        Some("INSERT") => "insert",
+                        _ => return Err(conflict()),
                     }
-                    Some("TRUNCATE") => "truncate",
-                    Some("COPY INTO") if copying => {
-                        saved.outcomes(result, ms, Some(snapshot))?;
-                        "copy"
-                    }
-                    Some("MERGE") => "merge",
-                    Some("INSERT OVERWRITE") => "insert-overwrite",
-                    Some("INSERT") => "insert",
-                    _ => return Err(conflict()),
                 };
                 if snapshot["summary"][format!("shirokuma.op.{:032x}.0", operation.0)] != marker
                     || snapshot["summary"]["added-files-size"]
@@ -807,6 +975,13 @@ impl Account {
                         .is_none()
                 {
                     return Err(internal("invalid DML evidence"));
+                }
+                if maintenance {
+                    validate_maintenance_commit(
+                        op.statement.as_deref().unwrap_or_default(),
+                        pin,
+                        &parsed,
+                    )?;
                 }
                 validate_stream_summary(&snapshot["summary"], operation, &saved.streams)?;
                 self.ledger.add_child(
@@ -1014,5 +1189,225 @@ mod tests {
         normal["bindings"][1]["schema_id"] = json!(1);
         normal["bindings"][1]["column_types"] = json!([["ID", "BIGINT"], ["LATER", "BIGINT"]]);
         assert!(!plain.matches_binding(&normal));
+    }
+
+    fn maintenance_pin(snapshot_id: Option<&str>) -> InsertPin {
+        InsertPin {
+            namespace: "ns".into(),
+            table: "t_1".into(),
+            table_uuid: "uuid-1".into(),
+            schema_id: 3,
+            snapshot_id: snapshot_id.map(str::to_string),
+            prefixes: vec!["op".into()],
+            input: None,
+        }
+    }
+
+    fn maintenance_body(parent: Option<i64>, extras: Json, summary_operation: &str) -> Json {
+        let parent_json = parent.map_or(Json::Null, Json::from);
+        let mut updates = vec![
+            json!({
+                "action": "add-snapshot",
+                "snapshot": {
+                    "snapshot-id": 20,
+                    "parent-snapshot-id": parent_json,
+                    "schema-id": 3,
+                    "summary": {
+                        "operation": summary_operation,
+                        "added-files-size": "0"
+                    }
+                }
+            }),
+            json!({
+                "action": "set-snapshot-ref",
+                "ref-name": "main",
+                "snapshot-id": 20,
+                "type": "branch"
+            }),
+        ];
+        if let Json::Array(items) = extras {
+            updates.extend(items);
+        }
+        json!({
+            "requirements": [
+                {"type": "assert-table-uuid", "uuid": "uuid-1"},
+                {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_json},
+                {"type": "assert-current-schema-id", "current-schema-id": 3}
+            ],
+            "updates": updates
+        })
+    }
+
+    #[test]
+    fn maintenance_commit_validation_accepts_contract_shapes() {
+        let pin = maintenance_pin(Some("10"));
+        let add_order = json!({
+            "action": "add-sort-order",
+            "sort-order": {
+                "order-id": 1,
+                "fields": [{
+                    "transform": "identity",
+                    "source-id": 1,
+                    "direction": "asc",
+                    "null-order": "nulls-first"
+                }]
+            }
+        });
+        let cluster_new = maintenance_body(
+            Some(10),
+            json!([add_order, {"action": "set-default-sort-order", "sort-order-id": -1}]),
+            "replace",
+        );
+        validate_maintenance_commit("CLUSTER BY", &pin, &cluster_new).unwrap();
+
+        let cluster_existing = maintenance_body(
+            Some(10),
+            json!([{"action": "set-default-sort-order", "sort-order-id": 7}]),
+            "replace",
+        );
+        validate_maintenance_commit("CLUSTER BY", &pin, &cluster_existing).unwrap();
+
+        let uncluster = maintenance_body(
+            Some(10),
+            json!([{"action": "set-default-sort-order", "sort-order-id": 0}]),
+            "replace",
+        );
+        validate_maintenance_commit("DROP CLUSTERING KEY", &pin, &uncluster).unwrap();
+
+        let compact = maintenance_body(Some(10), json!([]), "replace");
+        validate_maintenance_commit("COMPACT", &pin, &compact).unwrap();
+        assert_eq!(maintenance_marker(Some("CLUSTER BY")), Some("cluster"));
+        assert_eq!(
+            maintenance_marker(Some("DROP CLUSTERING KEY")),
+            Some("uncluster")
+        );
+        assert_eq!(maintenance_marker(Some("COMPACT")), Some("compact"));
+        assert_eq!(maintenance_marker(Some("TRUNCATE")), None);
+    }
+
+    #[test]
+    fn maintenance_commit_validation_rejects_invalid_bodies() {
+        let pin = maintenance_pin(Some("10"));
+        let old_pin = maintenance_pin(Some("11"));
+        let empty_pin = maintenance_pin(None);
+        let default_order =
+            |id: i64| json!([{"action": "set-default-sort-order", "sort-order-id": id}]);
+        let add_order = json!([{
+            "action": "add-sort-order",
+            "sort-order": {
+                "order-id": 1,
+                "fields": [{
+                    "transform": "identity",
+                    "source-id": 1,
+                    "direction": "asc",
+                    "null-order": "nulls-first"
+                }]
+            }
+        }, {"action": "set-default-sort-order", "sort-order-id": -1}]);
+
+        // Wrong operation or target version.
+        let append = maintenance_body(Some(10), add_order.clone(), "append");
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &append).is_err());
+        let compact_append = maintenance_body(Some(10), json!([]), "append");
+        assert!(validate_maintenance_commit("COMPACT", &pin, &compact_append).is_err());
+        assert!(
+            validate_maintenance_commit(
+                "CLUSTER BY",
+                &old_pin,
+                &maintenance_body(Some(10), add_order.clone(), "replace")
+            )
+            .is_err()
+        );
+        let empty_compact = maintenance_body(None, json!([]), "replace");
+        validate_maintenance_commit("COMPACT", &empty_pin, &empty_compact).unwrap();
+        assert!(
+            validate_maintenance_commit(
+                "COMPACT",
+                &empty_pin,
+                &maintenance_body(Some(10), json!([]), "replace")
+            )
+            .is_err()
+        );
+
+        // Wrong requirements.
+        let mut bad_uuid = maintenance_body(Some(10), add_order.clone(), "replace");
+        bad_uuid["requirements"][0]["uuid"] = json!("other");
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &bad_uuid).is_err());
+        let mut bad_schema = maintenance_body(Some(10), add_order.clone(), "replace");
+        bad_schema["requirements"][2]["current-schema-id"] = json!(4);
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &bad_schema).is_err());
+        let mut bad_ref = maintenance_body(Some(10), add_order.clone(), "replace");
+        bad_ref["requirements"][1]["snapshot-id"] = json!(11);
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &bad_ref).is_err());
+        let mut extra_req = maintenance_body(Some(10), add_order.clone(), "replace");
+        extra_req["requirements"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "assert-default-sort-order-id", "default-sort-order-id": 0}));
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &extra_req).is_err());
+
+        // Wrong extra updates.
+        assert!(
+            validate_maintenance_commit(
+                "CLUSTER BY",
+                &pin,
+                &maintenance_body(Some(10), json!([]), "replace")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_maintenance_commit(
+                "CLUSTER BY",
+                &pin,
+                &maintenance_body(Some(10), default_order(-1), "replace")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_maintenance_commit(
+                "CLUSTER BY",
+                &pin,
+                &maintenance_body(Some(10), default_order(0), "replace")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_maintenance_commit(
+                "DROP CLUSTERING KEY",
+                &pin,
+                &maintenance_body(Some(10), json!([]), "replace")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_maintenance_commit(
+                "DROP CLUSTERING KEY",
+                &pin,
+                &maintenance_body(Some(10), default_order(1), "replace")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_maintenance_commit(
+                "COMPACT",
+                &pin,
+                &maintenance_body(Some(10), default_order(0), "replace")
+            )
+            .is_err()
+        );
+        let mut remove = maintenance_body(Some(10), json!([]), "replace");
+        remove["updates"].as_array_mut().unwrap().push(json!({
+            "action": "remove-snapshots",
+            "snapshot-ids": [20]
+        }));
+        assert!(validate_maintenance_commit("COMPACT", &pin, &remove).is_err());
+
+        // Reordered updates or a wrong main ref.
+        let mut wrong_set = maintenance_body(Some(10), add_order, "replace");
+        wrong_set["updates"][1]["snapshot-id"] = json!(21);
+        assert!(validate_maintenance_commit("CLUSTER BY", &pin, &wrong_set).is_err());
+        let mut wrong_add = maintenance_body(Some(10), default_order(0), "replace");
+        wrong_add["updates"][0]["snapshot"]["snapshot-id"] = json!(21);
+        assert!(validate_maintenance_commit("DROP CLUSTERING KEY", &pin, &wrong_add).is_err());
     }
 }

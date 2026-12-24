@@ -77,6 +77,13 @@ pub enum Request {
     Classify {
         sql: String,
     },
+    AiContext {
+        session: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        table: Option<String>,
+    },
     UsableWarehouse {
         session: String,
     },
@@ -150,6 +157,11 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::Analyze { session, sql } => account
             .analyze(&session, &sql)
             .map(|(route, caps)| json!({ "route": route, "capabilities": caps })),
+        Request::AiContext {
+            session,
+            model,
+            table,
+        } => account.ai_context(&session, model.as_deref(), table.as_deref()),
         Request::Bind {
             started_ms,
             session,
@@ -180,7 +192,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::Warehouse { id } => account.warehouse_info(&id),
         Request::QueryTargets { session } => account.query_targets(&session),
         Request::GcLocked => Ok(json!({"locked": account.gc_locked()})),
-        Request::GcInventory {now} => account.gc_inventory(now),
+        Request::GcInventory { now } => account.gc_inventory(now),
         Request::ActiveWarehouses => account.active_warehouses().map(|ids| json!({ "ids": ids })),
         Request::WarehouseId { name } => account
             .warehouse_ids(&[name])
@@ -197,17 +209,50 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         Request::PipeGet { run } => account.pipe_get(&run),
         Request::PipePrepare { run } => account.pipe_prepare(&run),
         Request::PipeRecovery { run } => account.pipe_recovery(&run),
-        Request::StagePlan{session,sql}=>account.stage_plan(&session,&sql),
+        Request::StagePlan { session, sql } => account.stage_plan(&session, &sql),
         Request::StageQueryPlan { session, sql } => account.stage_query_plan(&session, &sql),
-        Request::StageMatch{pattern,keys}=>regex_lite::RegexBuilder::new(&pattern).size_limit(128*1024).build()
-            .map(|r|json!(keys.iter().map(|k|r.is_match(k)).collect::<Vec<_>>()))
-            .map_err(|_|shirokuma_core::error::Error::new(shirokuma_core::error::ErrorCode::InvalidParameterValue,"Invalid stage pattern.")),
+        Request::StageMatch { pattern, keys } => regex_lite::RegexBuilder::new(&pattern)
+            .size_limit(128 * 1024)
+            .build()
+            .map(|r| json!(keys.iter().map(|k| r.is_match(k)).collect::<Vec<_>>()))
+            .map_err(|_| {
+                shirokuma_core::error::Error::new(
+                    shirokuma_core::error::ErrorCode::InvalidParameterValue,
+                    "Invalid stage pattern.",
+                )
+            }),
         Request::ClassifyOperation { sql } => {
             Ok(json!({"operation_id_required":account::operation_id_required(&sql)}))
         }
-        Request::Classify { sql } => shirokuma_sql::parse(&sql).and_then(|a| {
+        Request::Classify { sql } => {
+            if shirokuma_sql::classify::is_ai_usage_history(&sql) {
+                Ok(json!({"route": "control", "ai_history": true}))
+            } else {
+                shirokuma_sql::parse(&sql).and_then(|a| {
+            if let shirokuma_sql::Statement::Query(stmt) = &a.statement
+                && let Some(plan) = shirokuma_sql::ai_sql::plan_statement(stmt)?
+            {
+                return Ok(json!({"route": a.route, "ai_sql": plan}));
+            }
             use shirokuma_sql::lexer::{Kind, tokenize};
             use shirokuma_contracts::command::Command;
+            if let shirokuma_sql::Statement::Command(cmd) = &a.statement
+                && let Command::CreateAiModel {
+                    model_name,
+                    purposes,
+                    dimension,
+                    ..
+                } = cmd
+            {
+                return Ok(json!({
+                    "route": a.route,
+                    "ai_model": {
+                        "name": model_name,
+                        "purposes": purposes,
+                        "dimension": dimension,
+                    },
+                }));
+            }
             if let shirokuma_sql::Statement::Command(cmd)=&a.statement{
                 if let Command::Storage{settings,..}=cmd && let Some(creds)=&settings.credentials{
                     return Ok(json!({"route":a.route,"credentials":{"values":creds.values,"before":&sql[..creds.start],"after":&sql[creds.end..]}}))
@@ -279,12 +324,14 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
                     "copy_export": a.is_copy_export(),
                 }));
             }
-            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"copy_export":a.is_copy_export(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
+            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"copy_export":a.is_copy_export(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create(), "maintenance": a.is_maintenance()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
                 .map(|_| json!({"route":"warehouse", "ctas":true}))
                 .map_err(|_| error)
-        }),
+        })
+            }
+        }
     };
     match result {
         Ok(v) => json!({ "ok": v }),
@@ -368,5 +415,358 @@ mod audit_tests {
             "DB.S"
         );
         assert_eq!(classify("SELECT 'private'"), Json::Null);
+    }
+
+    #[test]
+    fn classify_identifies_maintenance_and_rejects_internal_sql() {
+        let classify = |sql: &str| {
+            let input = json!({"op":"classify", "sql":sql}).to_string();
+            call(&mut Account::new(), input.as_bytes())
+        };
+        let cluster = classify("ALTER TABLE db.s.t CLUSTER BY (id)");
+        assert_eq!(cluster["ok"]["route"], "warehouse");
+        assert_eq!(cluster["ok"]["maintenance"], true);
+        assert!(cluster["ok"].get("cluster_by").is_none());
+
+        let drop = classify("ALTER TABLE t DROP CLUSTERING KEY");
+        assert_eq!(drop["ok"]["maintenance"], true);
+        let compact = classify("ALTER TABLE t COMPACT");
+        assert_eq!(compact["ok"]["maintenance"], true);
+        assert_eq!(classify("SELECT 1")["ok"]["maintenance"], false);
+
+        let raw =
+            classify(r#"SHIROKUMA_MAINTAIN {"table":"DB.S.T","action":"compact","fields":[]}"#);
+        assert_eq!(raw["error"]["code"], "SYNTAX_ERROR");
+    }
+}
+
+#[cfg(test)]
+mod ai_tests {
+    use super::*;
+    use crate::account::{Account, Entry, LOG_FORMAT, U128};
+
+    struct Primary {
+        account: Account,
+        n: u128,
+    }
+
+    impl Primary {
+        fn new() -> Primary {
+            let mut p = Primary {
+                account: Account::new(),
+                n: 1,
+            };
+            p.apply(Entry::Bootstrap {
+                account: "ACME".into(),
+                admin_user: "ADMIN".into(),
+                issuer: "test".into(),
+                seed: U128(0xabc << 64),
+                now: 1,
+                setup_credential: false,
+                format: LOG_FORMAT,
+                admin_subject: None,
+            })
+            .unwrap();
+            p.apply(Entry::OpenSession {
+                key: "admin".into(),
+                user: "ADMIN".into(),
+            })
+            .unwrap();
+            p
+        }
+
+        fn next(&mut self) -> U128 {
+            self.n += 1;
+            U128((self.n << 96) | self.n)
+        }
+
+        fn apply(&mut self, entry: Entry) -> Result<Json, String> {
+            let applied = self
+                .account
+                .apply(&entry)
+                .map_err(|e| e.code.as_str().to_string())?;
+            if let Some(err) = applied.reply.get("error") {
+                return Err(err["code"].as_str().unwrap().to_string());
+            }
+            Ok(applied.reply)
+        }
+
+        fn sql(&mut self, session: &str, sql: &str) -> Result<Json, String> {
+            let (operation, seed) = (self.next(), self.next());
+            let reply = self.apply(Entry::Execute {
+                ddl_v2: true,
+                session: session.into(),
+                sql: sql.into(),
+                operation,
+                seed,
+                now: 10,
+                client_operation: false,
+            })?;
+            if reply["kind"] == "create_table" {
+                return self.apply(Entry::PublishTable {
+                    session: session.into(),
+                    operation,
+                    now: 11,
+                    schema_id: Some(0),
+                });
+            }
+            Ok(reply)
+        }
+
+        fn all(&mut self, session: &str, sql: &str) {
+            for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                self.sql(session, statement)
+                    .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            }
+        }
+
+        fn create_user(&mut self, name: &str) {
+            let seed = self.next();
+            self.apply(Entry::DevCreateUser {
+                session: "admin".into(),
+                name: name.into(),
+                issuer: "test".into(),
+                subject: name.to_ascii_lowercase(),
+                default_role: None,
+                no_secondary_roles: true,
+                seed,
+                now: 5,
+            })
+            .unwrap();
+        }
+
+        fn open(&mut self, key: &str, user: &str) {
+            self.apply(Entry::OpenSession {
+                key: key.into(),
+                user: user.into(),
+            })
+            .unwrap();
+        }
+    }
+
+    fn request(account: &mut Account, value: Json) -> Json {
+        crate::call(account, value.to_string().as_bytes())
+    }
+
+    #[test]
+    fn classify_ai_model_and_exact_ai_history() {
+        let classify = |sql: &str| {
+            let mut account = Account::new();
+            request(&mut account, json!({"op": "classify", "sql": sql}))
+        };
+        let model = classify(
+            "CREATE AI MODEL MY_AI MODEL_NAME = 'org/model@v1' PURPOSES = (COMPLETE, EMBED) DIMENSION = 8",
+        );
+        assert_eq!(model["ok"]["route"], "control");
+        assert_eq!(
+            model["ok"]["ai_model"],
+            json!({"name": "org/model@v1", "purposes": ["COMPLETE", "EMBED"], "dimension": 8})
+        );
+        assert!(model["ok"].get("ai_history").is_none());
+        let no_dim = classify("CREATE AI MODEL m MODEL_NAME = 'gpt-4' PURPOSES = (COMPLETE)");
+        assert_eq!(
+            no_dim["ok"]["ai_model"],
+            json!({"name": "gpt-4", "purposes": ["COMPLETE"], "dimension": null})
+        );
+        let show = classify("SHOW AI MODELS");
+        assert_eq!(show["ok"]["route"], "control");
+        assert!(show["ok"].get("ai_model").is_none());
+        assert!(show["ok"].get("ai_history").is_none());
+
+        for sql in [
+            "SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY",
+            "select * from shirokuma.account_usage.ai_usage_history;",
+            r#"SELECT * FROM "SHIROKUMA"."ACCOUNT_USAGE"."AI_USAGE_HISTORY";"#,
+        ] {
+            let history = classify(sql);
+            assert_eq!(history["ok"]["route"], "control", "{sql}");
+            assert_eq!(history["ok"]["ai_history"], true, "{sql}");
+            assert!(history["ok"].get("ai_model").is_none(), "{sql}");
+        }
+        for sql in [
+            r#"SELECT * FROM "shirokuma"."ACCOUNT_USAGE"."AI_USAGE_HISTORY""#,
+            "SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY WHERE 1 = 1",
+            "SELECT 1 FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY",
+            "SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY;;",
+            "SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY; SELECT 1",
+        ] {
+            let result = classify(sql);
+            assert!(
+                result.get("error").is_some() || result["ok"].get("ai_history").is_none(),
+                "{sql}: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_context_uses_live_roles_params_and_visible_metadata() {
+        let mut p = Primary::new();
+        p.all(
+            "admin",
+            "GRANT CREATE AI MODEL ON ACCOUNT TO ROLE ACCOUNTADMIN;
+             CREATE AI MODEL MY_AI MODEL_NAME = 'org/model@v1' PURPOSES = (COMPLETE, EMBED) DIMENSION = 8;
+             CREATE DATABASE DB;
+             CREATE SCHEMA DB.S;
+             CREATE TABLE DB.S.T (ID BIGINT, NAME VARCHAR);
+             CREATE ROLE ANALYST;
+             ALTER ACCOUNT SET AI_ENABLED = TRUE AI_DATA_SCOPE = 'MASKED_DATA'",
+        );
+        p.create_user("BOB");
+        p.all("admin", "GRANT ROLE ANALYST TO USER BOB");
+        p.open("bob", "BOB");
+        p.all("bob", "USE ROLE ANALYST");
+
+        let missing = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","model":"MY_AI","table":"DB.S.T"}),
+        );
+        assert_eq!(missing["error"]["code"], "OBJECT_NOT_FOUND");
+
+        let missing_table = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","table":"DB.S.T"}),
+        );
+        assert_eq!(missing_table["error"]["code"], "OBJECT_NOT_FOUND");
+
+        p.all(
+            "admin",
+            "GRANT USAGE ON AI MODEL MY_AI TO ROLE ANALYST;
+             GRANT USAGE ON DATABASE DB TO ROLE ANALYST;
+             GRANT USAGE ON SCHEMA DB.S TO ROLE ANALYST;
+             GRANT SELECT ON TABLE DB.S.T TO ROLE ANALYST",
+        );
+        let context = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","model":"MY_AI","table":"DB.S.T"}),
+        );
+        assert_eq!(context["ok"]["enabled"], true);
+        assert_eq!(context["ok"]["scope"], "MASKED_DATA");
+        assert_eq!(context["ok"]["row_error_mode"], "ERROR");
+        assert_eq!(context["ok"]["monitor_usage"], false);
+        assert_eq!(context["ok"]["name"], "org/model@v1");
+        assert_eq!(context["ok"]["purposes"], json!(["COMPLETE", "EMBED"]));
+        assert_eq!(context["ok"]["dimension"], 8);
+        assert!(
+            context["ok"]["model_id"]
+                .as_str()
+                .is_some_and(|s| s.len() == 32)
+        );
+        assert_eq!(context["ok"]["metadata"]["objectName"], "DB.S.T");
+        assert_eq!(
+            context["ok"]["metadata"]["columnNames"],
+            json!(["ID", "NAME"])
+        );
+        assert_eq!(
+            context["ok"]["metadata"]["columnTypes"],
+            json!(["BIGINT", "VARCHAR"])
+        );
+        assert!(
+            context["ok"]["table_id"]
+                .as_str()
+                .is_some_and(|s| s.len() == 32)
+        );
+
+        let table_only = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","table":"DB.S.T"}),
+        );
+        assert!(table_only["ok"].get("model_id").is_none());
+        assert_eq!(
+            table_only["ok"]["metadata"]["columnNames"],
+            json!(["ID", "NAME"])
+        );
+        let model_only = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","model":"MY_AI"}),
+        );
+        assert!(model_only["ok"].get("table_id").is_none());
+        assert_eq!(model_only["ok"]["name"], "org/model@v1");
+
+        p.all("admin", "GRANT MONITOR USAGE ON ACCOUNT TO ROLE ANALYST");
+        let monitored = request(&mut p.account, json!({"op":"ai_context","session":"bob"}));
+        assert_eq!(monitored["ok"]["monitor_usage"], true);
+
+        p.all("bob", "ALTER SESSION SET AI_ROW_ERROR_MODE = 'NULL'");
+        let row_null = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","model":"MY_AI"}),
+        );
+        assert_eq!(row_null["ok"]["row_error_mode"], "NULL");
+
+        p.all(
+            "admin",
+            "REVOKE USAGE ON AI MODEL MY_AI FROM ROLE ANALYST;
+             REVOKE SELECT ON TABLE DB.S.T FROM ROLE ANALYST",
+        );
+        let model_hidden = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","model":"MY_AI"}),
+        );
+        assert_eq!(model_hidden["error"]["code"], "OBJECT_NOT_FOUND");
+        let table_hidden = request(
+            &mut p.account,
+            json!({"op":"ai_context","session":"bob","table":"DB.S.T"}),
+        );
+        assert_eq!(table_hidden["error"]["code"], "OBJECT_NOT_FOUND");
+
+        let analysis = request(
+            &mut p.account,
+            json!({
+                "op": "analyze",
+                "session": "admin",
+                "sql": "SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY",
+            }),
+        );
+        assert_eq!(analysis["ok"]["route"], "control");
+        assert_eq!(analysis["ok"]["capabilities"], json!(["read"]));
+        let created = p.sql("admin", "SHOW AI MODELS").unwrap();
+        assert_eq!(created["rows"]["rows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn classify_ai_sql_plan_only_for_ai_statements() {
+        let mut account = Account::new();
+        let ai = request(
+            &mut account,
+            json!({
+                "op": "classify",
+                "sql": "SELECT id, AI_SUMMARIZE(note) AS summary FROM t WHERE id > 0 ORDER BY id LIMIT 5",
+            }),
+        );
+        assert_eq!(ai["ok"]["route"], "warehouse");
+        assert_eq!(
+            ai["ok"]["ai_sql"]["columns"],
+            json!([
+                {"kind": "pass", "index": 0},
+                {"kind": "ai", "name": "SUMMARY", "purpose": "SUMMARIZE", "model": null, "args": [1]}
+            ])
+        );
+        let rewritten = ai["ok"]["ai_sql"]["sql"].as_str().unwrap();
+        assert!(
+            !rewritten.to_uppercase().contains("AI_SUMMARIZE"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("AS \"__SHIROKUMA_ARG_0\""),
+            "{rewritten}"
+        );
+
+        let normal = request(
+            &mut account,
+            json!({"op": "classify", "sql": "SELECT id FROM t WHERE id > 0"}),
+        );
+        assert_eq!(normal["ok"]["route"], "warehouse");
+        assert!(normal["ok"].get("ai_sql").is_none());
+
+        let embed = request(
+            &mut account,
+            json!({"op": "classify", "sql": "SELECT AI_EMBED('m', note) FROM t"}),
+        );
+        assert_eq!(embed["error"]["code"], "FEATURE_NOT_SUPPORTED");
+        let nested = request(
+            &mut account,
+            json!({"op": "classify", "sql": "SELECT upper(AI_SUMMARIZE(note)) FROM t"}),
+        );
+        assert_eq!(nested["error"]["code"], "FEATURE_NOT_SUPPORTED");
     }
 }

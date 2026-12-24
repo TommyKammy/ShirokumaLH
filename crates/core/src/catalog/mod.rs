@@ -17,6 +17,9 @@ use crate::param::{Param, ParamValue, Params};
 use crate::privilege::Privilege;
 use crate::warehouse::Warehouse;
 
+pub use crate::ai::AiModelDetail;
+pub use crate::ml::MlModelDetail;
+
 mod authz;
 mod columns;
 mod dcl;
@@ -303,6 +306,8 @@ pub enum Detail {
     Task(TaskDetail),
     StorageIntegration(StorageIntegrationDetail),
     Pipe(PipeDetail),
+    AiModel(AiModelDetail),
+    MlModel(MlModelDetail),
 }
 
 /// Storage Integration の接続定義（資格情報はここに置かない）。
@@ -340,6 +345,8 @@ impl Detail {
                     ObjectKind::StorageIntegration
                 )
                 | (Detail::Pipe(_), ObjectKind::Pipe)
+                | (Detail::AiModel(_), ObjectKind::AiModel)
+                | (Detail::MlModel(_), ObjectKind::MlModel)
         )
     }
 
@@ -587,6 +594,69 @@ impl Catalog {
             Detail::Stream(detail) => Some(detail),
             _ => None,
         }
+    }
+
+    pub fn ai_model_detail(&self, id: ObjectId) -> Option<&AiModelDetail> {
+        match &self.objects.get(&id)?.detail {
+            Detail::AiModel(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    pub fn ml_model_detail(&self, id: ObjectId) -> Option<&MlModelDetail> {
+        match &self.objects.get(&id)?.detail {
+            Detail::MlModel(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    /// ML モデルの推論を認可する（仕様書 §9.14.4）。可視範囲の不一致や権限不足は
+    /// 存在しないモデルと同じ `OBJECT_NOT_FOUND` にする。
+    pub fn authorize_ml_inference(
+        &self,
+        p: &Principal,
+        model: ObjectId,
+        current: &crate::ml::VisibilityScope,
+    ) -> Result<()> {
+        let not_found = || Error::not_found("ML MODEL");
+        let Some(user) = p.user else {
+            return Err(not_found());
+        };
+        let rs = self.role_set(p).map_err(|_| not_found())?;
+        let roles = rs.all();
+        if current.user != Some(user)
+            || current.primary_role != Some(rs.primary())
+            || current.active_roles.as_ref() != Some(roles)
+            || !current.has_all_fields()
+        {
+            return Err(not_found());
+        }
+        let detail = self
+            .objects
+            .get(&model)
+            .filter(|o| o.kind == ObjectKind::MlModel && self.is_live(model))
+            .and_then(|o| match &o.detail {
+                Detail::MlModel(detail) => Some(detail),
+                _ => None,
+            })
+            .ok_or_else(not_found)?;
+        detail.validate().map_err(|_| not_found())?;
+        if !crate::ml::visibility_matches(&detail.training_scope, current)
+            || !self.parents_usable(roles, model)
+            || !self.holds(roles, GrantTarget::Object(model), Privilege::Usage)
+        {
+            return Err(not_found());
+        }
+        for r in &detail.referenced {
+            let ok = self.objects.get(r).is_some_and(|o| {
+                matches!(o.kind, ObjectKind::Table | ObjectKind::View) && self.is_live(*r)
+            }) && self.parents_usable(roles, *r)
+                && self.holds(roles, GrantTarget::Object(*r), Privilege::Select);
+            if !ok {
+                return Err(not_found());
+            }
+        }
+        Ok(())
     }
 
     /// 物理テーブルUUIDの確定済み最新スナップショット。`None` は未観測、`Some(None)` は空表として確定。

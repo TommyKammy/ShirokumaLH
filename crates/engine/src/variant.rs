@@ -24,7 +24,8 @@ use datafusion::sql::parser::Statement as DFStatement;
 use datafusion::sql::sqlparser::ast::{
     self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, JsonPathElem, ObjectName,
     ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -489,7 +490,7 @@ struct FlatRow {
     value: String,
 }
 
-fn flatten_rows(text: &str, seq: i64) -> Result<Vec<FlatRow>> {
+fn flatten_rows(text: &str, seq: i64, use_this: bool) -> Result<Vec<FlatRow>> {
     let value = parse(text)
         .map_err(|_| EngineError::new(ErrorCode::InvalidValueForType, "Invalid JSON value."))?;
     let count = match &value {
@@ -505,12 +506,14 @@ fn flatten_rows(text: &str, seq: i64) -> Result<Vec<FlatRow>> {
     }
     let mut rows = Vec::with_capacity(count);
     let mut bytes = 0usize;
+    let this_bytes = if use_this { text.len() } else { 0 };
     let mut charge = |row: &FlatRow| -> Result<()> {
         bytes = bytes
             .saturating_add(row.path.len())
             .saturating_add(row.key.as_ref().map_or(0, String::len))
             .saturating_add(row.value.len())
-            .saturating_add(64);
+            .saturating_add(64)
+            .saturating_add(this_bytes);
         if bytes > FLATTEN_MAX_BYTES {
             return Err(EngineError::new(
                 ErrorCode::ResourceLimitExceeded,
@@ -659,7 +662,7 @@ impl ScalarUDFImpl for VariantFn {
     fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
         Ok(match self.name {
             "parse_json" | "try_parse_json" | "to_json" | "__lh_variant_to_json" => DataType::Utf8,
-            "is_null_value" => DataType::Boolean,
+            "is_null_value" | "__lh_value_is_null_value" => DataType::Boolean,
             "__lh_variant_get"
             | "__lh_variant_cast_varchar"
             | "__lh_variant_try_cast_varchar"
@@ -802,6 +805,22 @@ impl ScalarUDFImpl for VariantFn {
                     .collect();
                 finish(Arc::new(BooleanArray::from(out)), scalar)
             }
+            "__lh_value_is_null_value" => {
+                if let [ColumnarValue::Scalar(value)] = args.args.as_slice() {
+                    let result = if value.is_null() { None } else { Some(false) };
+                    return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(result)));
+                }
+                let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+                let input = &arrays[0];
+                let out: Vec<Option<bool>> = if matches!(input.data_type(), DataType::Null) {
+                    vec![None; input.len()]
+                } else {
+                    (0..input.len())
+                        .map(|i| if input.is_null(i) { None } else { Some(false) })
+                        .collect()
+                };
+                finish(Arc::new(BooleanArray::from(out)), scalar)
+            }
             "__lh_variant_get" => {
                 let cols = utf8_column(&args)?;
                 let values = cols[0]
@@ -909,16 +928,22 @@ impl ScalarUDFImpl for VariantFn {
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
             "__lh_flatten_rows" => {
-                let cols = utf8_column(&args)?;
-                let inputs = cols[0]
+                let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+                let inputs = cast(&arrays[0], &DataType::Utf8)?;
+                let inputs = inputs
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .ok_or_else(|| udf_error("Expected a string"))?;
-                let seqs = cast(&cols[1], &DataType::Int64)?;
+                let seqs = cast(&arrays[1], &DataType::Int64)?;
                 let seqs = seqs
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .ok_or_else(|| udf_error("Expected an integer"))?;
+                let flags = cast(&arrays[2], &DataType::Boolean)?;
+                let flags = flags
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| udf_error("Expected a boolean"))?;
                 let mut builder = ListBuilder::new(StringBuilder::new());
                 for i in 0..inputs.len() {
                     if !inputs.is_null(i) {
@@ -927,7 +952,8 @@ impl ScalarUDFImpl for VariantFn {
                         } else {
                             seqs.value(i).saturating_sub(1)
                         };
-                        let rows = flatten_rows(inputs.value(i), seq)
+                        let use_this = !flags.is_null(i) && flags.value(i);
+                        let rows = flatten_rows(inputs.value(i), seq, use_this)
                             .map_err(|e| udf_error(&e.message))?;
                         for row in rows {
                             builder.values().append_value(encode_flat(&row));
@@ -1014,6 +1040,7 @@ pub fn register(ctx: &SessionContext) {
         "to_json",
         "__lh_variant_to_json",
         "is_null_value",
+        "__lh_value_is_null_value",
     ] {
         ctx.register_udf(udf(name, any()));
     }
@@ -1040,7 +1067,7 @@ pub fn register(ctx: &SessionContext) {
     ] {
         let types = match name {
             "__lh_variant_get" => vec![DataType::Utf8, DataType::Utf8],
-            "__lh_flatten_rows" => vec![DataType::Utf8, DataType::Int64],
+            "__lh_flatten_rows" => vec![DataType::Utf8, DataType::Int64, DataType::Boolean],
             _ => vec![DataType::Utf8],
         };
         ctx.register_udf(udf(name, Signature::exact(types, Volatility::Immutable)));
@@ -1172,6 +1199,7 @@ pub(crate) struct TypeCatalog {
     tables: BTreeMap<String, Vec<ColumnInfo>>,
     views: BTreeMap<String, Vec<ColumnInfo>>,
     streams: BTreeMap<String, Vec<ColumnInfo>>,
+    ai_semi: bool,
 }
 
 impl TypeCatalog {
@@ -1188,7 +1216,27 @@ impl TypeCatalog {
         views: &[EngineViewBinding],
         streams: &[EngineStreamBinding],
     ) -> Self {
-        let mut catalog = Self::default();
+        Self::from_scope_with_streams_mode(bindings, views, streams, false)
+    }
+
+    pub(crate) fn from_scope_with_streams_ai(
+        bindings: &[EngineBinding],
+        views: &[EngineViewBinding],
+        streams: &[EngineStreamBinding],
+    ) -> Self {
+        Self::from_scope_with_streams_mode(bindings, views, streams, true)
+    }
+
+    fn from_scope_with_streams_mode(
+        bindings: &[EngineBinding],
+        views: &[EngineViewBinding],
+        streams: &[EngineStreamBinding],
+        ai_semi: bool,
+    ) -> Self {
+        let mut catalog = Self {
+            ai_semi,
+            ..Self::default()
+        };
         catalog.collect(bindings, views);
         for stream in streams {
             catalog
@@ -1442,6 +1490,13 @@ fn cast_type_name(text: &str) -> String {
     }
 }
 
+fn is_semi_structured_type(ty: &str) -> bool {
+    matches!(
+        ty.trim().to_ascii_uppercase().as_str(),
+        "VARIANT" | "OBJECT" | "ARRAY"
+    )
+}
+
 /// The common logical type of result candidates (CASE) or COALESCE arguments.
 /// SQL NULL is neutral; every other branch must agree, so mixed VARCHAR and
 /// semi-structured branches stay UNKNOWN rather than being misclassified.
@@ -1469,6 +1524,32 @@ fn common_logical_type(types: impl IntoIterator<Item = String>) -> String {
             "UNKNOWN".into()
         }
     })
+}
+
+fn common_logical_type_ai(types: impl IntoIterator<Item = String>) -> String {
+    let all: Vec<String> = types.into_iter().collect();
+    let mut semi: Option<&'static str> = None;
+    for ty in &all {
+        if let Some(kind) = variant_kind_of(ty) {
+            semi = Some(match semi {
+                None => kind,
+                Some(existing) if existing == kind => existing,
+                Some(_) => "VARIANT",
+            });
+        }
+    }
+    if let Some(kind) = semi {
+        return kind.to_string();
+    }
+    common_logical_type(all)
+}
+
+fn merge_logical_types(types: impl IntoIterator<Item = String>, ai_semi: bool) -> String {
+    if ai_semi {
+        common_logical_type_ai(types)
+    } else {
+        common_logical_type(types)
+    }
 }
 
 enum CastTarget {
@@ -1561,7 +1642,7 @@ impl<'a> ScopeCastPass<'a> {
                     types.resize_with(index + 1, || None);
                 }
                 types[index] = Some(match types[index].take() {
-                    Some(existing) => common_logical_type([existing, ty]),
+                    Some(existing) => merge_logical_types([existing, ty], self.catalog.ai_semi),
                     None => ty,
                 });
             }
@@ -1602,12 +1683,19 @@ impl<'a> ScopeCastPass<'a> {
                 Ok(())
             }
             Expr::Function(f) => {
+                if function_parts(&f.name).is_some_and(|parts| parts == ["IS_NULL_VALUE"])
+                    && let Some(arg) = single_function_arg(f)
+                {
+                    if !is_semi_structured_type(&self.expr_type(arg).0) {
+                        let arg = arg.clone();
+                        let call = make_call("__lh_value_is_null_value", &[arg])?;
+                        *expr = call;
+                    }
+                    return Ok(());
+                }
                 if function_parts(&f.name).is_some_and(|parts| parts == ["TO_JSON"])
                     && let Some(arg) = single_function_arg(f)
-                    && matches!(
-                        self.expr_type(arg).0.as_str(),
-                        "VARIANT" | "OBJECT" | "ARRAY"
-                    )
+                    && is_semi_structured_type(&self.expr_type(arg).0)
                 {
                     let call = make_call("__lh_variant_to_json", std::slice::from_ref(arg))?;
                     *expr = call;
@@ -1669,7 +1757,7 @@ impl<'a> ScopeCastPass<'a> {
                     .iter()
                     .map(|c| self.expr_type(&c.result).0)
                     .chain(else_result.iter().map(|e| self.expr_type(e).0));
-                (common_logical_type(types), true)
+                (merge_logical_types(types, self.catalog.ai_semi), true)
             }
             Expr::Value(value) => {
                 let ty = match &value.value {
@@ -1706,7 +1794,7 @@ impl<'a> ScopeCastPass<'a> {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
                         "TO_JSON" | "__LH_VARIANT_TO_JSON" => Some("VARCHAR"),
-                        "IS_NULL_VALUE" => Some("BOOLEAN"),
+                        "IS_NULL_VALUE" | "__LH_VALUE_IS_NULL_VALUE" => Some("BOOLEAN"),
                         "__LH_VARIANT_GET" => Some("VARIANT"),
                         "__LH_VARIANT_CAST_VARIANT" | "__LH_VARIANT_TRY_CAST_VARIANT" => {
                             Some("VARIANT")
@@ -1730,6 +1818,12 @@ impl<'a> ScopeCastPass<'a> {
                     if let Some(ty) = ty {
                         return (ty.to_string(), true);
                     }
+                    if name.as_str() == "NULLIF"
+                        && let FunctionArguments::List(list) = &f.args
+                        && let Some(first) = list.args.first().and_then(unnamed_function_arg)
+                    {
+                        return (self.expr_type(first).0, true);
+                    }
                     if matches!(name.as_str(), "COALESCE" | "IFNULL" | "NVL")
                         && let FunctionArguments::List(list) = &f.args
                     {
@@ -1743,17 +1837,27 @@ impl<'a> ScopeCastPass<'a> {
                             }
                         }
                         if !types.is_empty() {
-                            return (common_logical_type(types), true);
+                            return (merge_logical_types(types, self.catalog.ai_semi), true);
                         }
                     }
                     if let Some(arg) = type_preserving_function_arg(f, name) {
                         let (ty, _) = self.expr_type(arg);
                         if matches!(name.as_str(), "LAG" | "LEAD")
-                            && ty.eq_ignore_ascii_case("NULL")
                             && let FunctionArguments::List(list) = &f.args
-                            && let Some(default) = list.args.get(2).and_then(unnamed_function_arg)
                         {
-                            return (self.expr_type(default).0, true);
+                            let default = list.args.get(2).and_then(unnamed_function_arg);
+                            if self.catalog.ai_semi {
+                                if let Some(default) = default {
+                                    return (
+                                        merge_logical_types([ty, self.expr_type(default).0], true),
+                                        true,
+                                    );
+                                }
+                            } else if ty.eq_ignore_ascii_case("NULL")
+                                && let Some(default) = default
+                            {
+                                return (self.expr_type(default).0, true);
+                            }
                         }
                         return (ty, true);
                     }
@@ -2094,8 +2198,10 @@ impl<'a> Analyzer<'a> {
                 let mut left_cols = self.rewrite_set_expr(left, &ctes, outer_scopes)?;
                 let right_cols = self.rewrite_set_expr(right, &ctes, outer_scopes)?;
                 for (l, r) in left_cols.iter_mut().zip(&right_cols) {
-                    l.logical_type =
-                        common_logical_type([l.logical_type.clone(), r.logical_type.clone()]);
+                    l.logical_type = merge_logical_types(
+                        [l.logical_type.clone(), r.logical_type.clone()],
+                        self.catalog.ai_semi,
+                    );
                 }
                 let relations = vec![RelationSchema {
                     qualifier: Vec::new(),
@@ -2140,8 +2246,10 @@ impl<'a> Analyzer<'a> {
                 let mut left_cols = self.rewrite_set_expr(left, ctes, outer_scopes)?;
                 let right_cols = self.rewrite_set_expr(right, ctes, outer_scopes)?;
                 for (l, r) in left_cols.iter_mut().zip(&right_cols) {
-                    l.logical_type =
-                        common_logical_type([l.logical_type.clone(), r.logical_type.clone()]);
+                    l.logical_type = merge_logical_types(
+                        [l.logical_type.clone(), r.logical_type.clone()],
+                        self.catalog.ai_semi,
+                    );
                 }
                 Ok(left_cols)
             }
@@ -2685,6 +2793,19 @@ pub(crate) fn query_columns(query: &mut Query, catalog: &TypeCatalog) -> Result<
     analyzer.rewrite_query(query, &BTreeMap::new())
 }
 
+/// Output logical types for AI SQL argument metadata. Mixed expressions that
+/// retain a possible semi-structured branch keep that branch instead of being
+/// widened to UNKNOWN; normal SQL inference still uses [`query_columns`].
+pub(crate) fn query_columns_for_ai(
+    query: &mut Query,
+    catalog: &TypeCatalog,
+) -> Result<Vec<ColumnInfo>> {
+    let mut ai_catalog = catalog.clone();
+    ai_catalog.ai_semi = true;
+    let mut analyzer = Analyzer::new(&ai_catalog);
+    analyzer.rewrite_query(query, &BTreeMap::new())
+}
+
 pub(crate) fn rewrite_statement(stmt: &mut DFStatement, catalog: &TypeCatalog) -> Result<()> {
     match stmt {
         DFStatement::Statement(s) => {
@@ -3065,7 +3186,7 @@ struct FlatRefs<'a> {
     alias: &'a str,
     base_alias: &'a Ident,
     hidden: &'a str,
-    input: &'a Expr,
+    input_hidden: &'a str,
 }
 
 impl FlatRefs<'_> {
@@ -3074,7 +3195,11 @@ impl FlatRefs<'_> {
             return Ok(None);
         };
         if column.eq_ignore_ascii_case("THIS") {
-            return Ok(Some(make_call(func, std::slice::from_ref(self.input))?));
+            let input = Expr::CompoundIdentifier(vec![
+                self.base_alias.clone(),
+                Ident::with_quote('"', self.input_hidden.to_string()),
+            ]);
+            return Ok(Some(make_call(func, &[input])?));
         }
         let base = Expr::CompoundIdentifier(vec![
             self.base_alias.clone(),
@@ -3117,13 +3242,13 @@ fn rewrite_flat_refs<T: VisitMut>(
     alias: &str,
     base_alias: &Ident,
     hidden: &str,
-    input: &Expr,
+    input_hidden: &str,
 ) -> Result<()> {
     let mut v = FlatRefs {
         alias,
         base_alias,
         hidden,
-        input,
+        input_hidden,
     };
     match node.visit(&mut v) {
         ControlFlow::Continue(()) => Ok(()),
@@ -3180,18 +3305,379 @@ fn set_alias(factor: &mut TableFactor, alias: Ident) {
     }
 }
 
-fn table_function_derived(func: &ast::Function, alias: Option<TableAlias>) -> Result<TableFactor> {
+fn bool_expr(value: bool) -> Result<Expr> {
+    parse_expr_sql(if value { "TRUE" } else { "FALSE" })
+}
+
+fn expr_references_this(expr: &Expr, alias: &str, unqualified: bool) -> bool {
+    struct Checker<'a> {
+        alias: &'a str,
+        unqualified: bool,
+        found: bool,
+    }
+    impl Visitor for Checker<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let column = &parts[parts.len() - 1].value;
+                    let qualifier = &parts[parts.len() - 2].value;
+                    if column.eq_ignore_ascii_case("THIS")
+                        && qualifier.eq_ignore_ascii_case(self.alias)
+                    {
+                        self.found = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+                Expr::Identifier(i) if self.unqualified && i.value.eq_ignore_ascii_case("THIS") => {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut checker = Checker {
+        alias,
+        unqualified,
+        found: false,
+    };
+    let _ = Visit::visit(expr, &mut checker);
+    checker.found
+}
+
+fn wildcard_keeps_this(opts: &WildcardAdditionalOptions) -> bool {
+    WildcardSelection::parse(opts, false)
+        .map(|selection| selection.keep("THIS"))
+        .unwrap_or(true)
+}
+
+#[derive(Default)]
+struct JoinThisRefs {
+    on_exprs: Vec<Expr>,
+    using_this_relations: HashSet<String>,
+    natural_this_relations: HashSet<String>,
+}
+
+impl JoinThisRefs {
+    fn collect(
+        from: &[TableWithJoins],
+        catalog: &TypeCatalog,
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+    ) -> Self {
+        let mut refs = Self::default();
+        for item in from {
+            refs.collect_table_with_joins(item, catalog, ctes);
+        }
+        refs
+    }
+
+    fn collect_table_with_joins(
+        &mut self,
+        item: &TableWithJoins,
+        catalog: &TypeCatalog,
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+    ) {
+        self.collect_nested_factor(&item.relation, catalog, ctes);
+        let mut left = factor_this_info(&item.relation, catalog, ctes);
+        for join in &item.joins {
+            self.collect_nested_factor(&join.relation, catalog, ctes);
+            let right = factor_this_info(&join.relation, catalog, ctes);
+            match join_constraint_ref(&join.join_operator) {
+                Some(ast::JoinConstraint::On(expr)) => self.on_exprs.push(expr.clone()),
+                Some(ast::JoinConstraint::Using(names)) => {
+                    if names.iter().any(|name| {
+                        object_name_parts(name)
+                            .last()
+                            .is_some_and(|part| part.eq_ignore_ascii_case("THIS"))
+                    }) {
+                        for (name, _) in left.iter().chain(&right) {
+                            self.using_this_relations.insert(name.to_ascii_uppercase());
+                        }
+                    }
+                }
+                Some(ast::JoinConstraint::Natural) => {
+                    let left_has = left.iter().any(|(_, has)| *has);
+                    let right_has = right.iter().any(|(_, has)| *has);
+                    if left_has && right_has {
+                        for (name, has) in left.iter().chain(&right) {
+                            if *has {
+                                self.natural_this_relations
+                                    .insert(name.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            left.extend(right);
+        }
+    }
+
+    fn collect_nested_factor(
+        &mut self,
+        factor: &TableFactor,
+        catalog: &TypeCatalog,
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+    ) {
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            self.collect_table_with_joins(table_with_joins, catalog, ctes);
+        }
+    }
+
+    fn references_this(&self, alias: &str, unqualified: bool) -> bool {
+        let key = alias.to_ascii_uppercase();
+        self.on_exprs
+            .iter()
+            .any(|expr| expr_references_this(expr, alias, unqualified))
+            || self.using_this_relations.contains(&key)
+            || self.natural_this_relations.contains(&key)
+    }
+}
+
+fn factor_this_info(
+    factor: &TableFactor,
+    catalog: &TypeCatalog,
+    ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+) -> Vec<(String, bool)> {
+    match factor {
+        TableFactor::TableFunction {
+            expr: Expr::Function(func),
+            alias,
+        } if is_flatten(&func.name) => {
+            let name = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_else(|| "__SHIROKUMA_FLATTEN".to_string());
+            vec![(name, true)]
+        }
+        TableFactor::Function { name, alias, .. } if is_flatten(name) => {
+            let name = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_default();
+            vec![(name, true)]
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let name = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_default();
+            let exposed = match alias {
+                Some(alias) if !alias.columns.is_empty() => alias_has_this_column(alias),
+                _ => query_exposes_this(subquery),
+            };
+            vec![(name, exposed)]
+        }
+        TableFactor::Table { name, alias, .. } => {
+            let relation = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .or_else(|| {
+                    name.0.last().and_then(|part| match part {
+                        ObjectNamePart::Identifier(ident) => Some(ident.value.clone()),
+                        ObjectNamePart::Function(_) => None,
+                    })
+                })
+                .unwrap_or_default();
+            vec![(
+                relation,
+                table_exposes_this(name, alias.as_ref(), catalog, ctes),
+            )]
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            if let Some(alias) = alias {
+                let exposed = if !alias.columns.is_empty() {
+                    alias_has_this_column(alias)
+                } else {
+                    factor_this_info(&table_with_joins.relation, catalog, ctes)
+                        .iter()
+                        .any(|(_, has)| *has)
+                        || table_with_joins.joins.iter().any(|join| {
+                            factor_this_info(&join.relation, catalog, ctes)
+                                .iter()
+                                .any(|(_, has)| *has)
+                        })
+                };
+                vec![(alias.name.value.clone(), exposed)]
+            } else {
+                let mut infos = factor_this_info(&table_with_joins.relation, catalog, ctes);
+                for join in &table_with_joins.joins {
+                    infos.extend(factor_this_info(&join.relation, catalog, ctes));
+                }
+                infos
+            }
+        }
+        _ => {
+            let name = table_alias(factor)
+                .map(|a| a.name.value.clone())
+                .unwrap_or_default();
+            if name.is_empty() {
+                Vec::new()
+            } else {
+                vec![(name, false)]
+            }
+        }
+    }
+}
+
+fn table_exposes_this(
+    name: &ObjectName,
+    alias: Option<&TableAlias>,
+    catalog: &TypeCatalog,
+    ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+) -> bool {
+    let parts = object_name_parts(name);
+    let from_cte = if parts.len() == 1 {
+        ctes.get(&parts[0]).cloned().or_else(|| {
+            ctes.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&parts[0]))
+                .map(|(_, columns)| columns.clone())
+        })
+    } else {
+        None
+    };
+    let Some(columns) = from_cte.or_else(|| catalog.lookup(&parts)) else {
+        return true;
+    };
+    match alias {
+        Some(alias) if !alias.columns.is_empty() => {
+            if alias.columns.len() == columns.len() {
+                alias_has_this_column(alias)
+            } else {
+                true
+            }
+        }
+        _ => columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case("THIS")),
+    }
+}
+
+fn alias_has_this_column(alias: &TableAlias) -> bool {
+    alias
+        .columns
+        .iter()
+        .any(|column| column.name.value.eq_ignore_ascii_case("THIS"))
+}
+
+fn query_exposes_this(query: &Query) -> bool {
+    set_expr_exposes_this(&query.body)
+}
+
+fn set_expr_exposes_this(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value.eq_ignore_ascii_case("THIS"),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
+                .last()
+                .is_some_and(|i| i.value.eq_ignore_ascii_case("THIS")),
+            SelectItem::ExprWithAlias { alias, .. } => alias.value.eq_ignore_ascii_case("THIS"),
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
+            _ => false,
+        }),
+        SetExpr::Query(query) => query_exposes_this(query),
+        SetExpr::SetOperation { left, .. } => set_expr_exposes_this(left),
+        _ => false,
+    }
+}
+
+struct ThisRefs<'a> {
+    projection: &'a [SelectItem],
+    selection: &'a Option<Expr>,
+    group_by: &'a ast::GroupByExpr,
+    having: &'a Option<Expr>,
+    qualify: &'a Option<Expr>,
+    order_by: &'a Option<ast::OrderBy>,
+    joins: &'a JoinThisRefs,
+}
+
+impl ThisRefs<'_> {
+    fn references_this(&self, alias: &str, unqualified: bool) -> bool {
+        for item in self.projection {
+            let hit = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    expr_references_this(expr, alias, unqualified)
+                }
+                SelectItem::Wildcard(opts) => wildcard_keeps_this(opts),
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    opts,
+                ) => {
+                    let parts = object_name_parts(name);
+                    parts
+                        .last()
+                        .is_some_and(|part| part.eq_ignore_ascii_case(alias))
+                        && wildcard_keeps_this(opts)
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|expr| expr_references_this(expr, alias, unqualified))
+        {
+            return true;
+        }
+        if let ast::GroupByExpr::Expressions(exprs, _) = self.group_by
+            && exprs
+                .iter()
+                .any(|expr| expr_references_this(expr, alias, unqualified))
+        {
+            return true;
+        }
+        if let Some(expr) = self.having
+            && expr_references_this(expr, alias, unqualified)
+        {
+            return true;
+        }
+        if let Some(expr) = self.qualify
+            && expr_references_this(expr, alias, unqualified)
+        {
+            return true;
+        }
+        if let Some(order_by) = self.order_by
+            && let ast::OrderByKind::Expressions(exprs) = &order_by.kind
+            && exprs
+                .iter()
+                .any(|item| expr_references_this(&item.expr, alias, unqualified))
+        {
+            return true;
+        }
+        self.joins.references_this(alias, unqualified)
+    }
+}
+
+fn table_function_derived(
+    func: &ast::Function,
+    alias: Option<TableAlias>,
+    this_used: bool,
+) -> Result<TableFactor> {
     let input = flatten_input(&func.args)?;
     let alias_name = alias
         .as_ref()
         .map(|a| a.name.value.clone())
         .unwrap_or_else(|| "__SHIROKUMA_FLATTEN".to_string());
     let input = input.to_string();
+    let use_this = if this_used { "true" } else { "false" };
     let cols = flat_columns()
         .iter()
         .map(|name| {
             if *name == "THIS" {
-                format!("__lh_flat_this(({input})) AS \"THIS\"")
+                "__lh_flat_this(\"__SHIROKUMA_FLAT_INPUT\") AS \"THIS\"".to_string()
             } else {
                 format!(
                     "__lh_flat_{}(\"__SHIROKUMA_FLAT\") AS \"{}\"",
@@ -3203,7 +3689,7 @@ fn table_function_derived(func: &ast::Function, alias: Option<TableAlias>) -> Re
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {cols} FROM (SELECT UNNEST(__lh_flatten_rows(({input}), 1)) AS \"__SHIROKUMA_FLAT\") AS \"__SHIROKUMA_FLAT_SRC\""
+        "SELECT {cols} FROM (SELECT UNNEST(__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, {use_this})) AS \"__SHIROKUMA_FLAT\", \"__SHIROKUMA_FLAT_INPUT\" FROM (SELECT ({input}) AS \"__SHIROKUMA_FLAT_INPUT\") AS \"__SHIROKUMA_FLAT_SRC\") AS \"__SHIROKUMA_FLAT_ROWS\""
     );
     let mut query = parse_query_sql(&sql)?;
     query.order_by = None;
@@ -3227,18 +3713,26 @@ struct FlattenTables {
     unaliased: bool,
 }
 
-fn rewrite_relation_flatten(factor: &mut TableFactor, tables: &mut FlattenTables) -> Result<()> {
+fn rewrite_relation_flatten(
+    factor: &mut TableFactor,
+    tables: &mut FlattenTables,
+    this_refs: &ThisRefs<'_>,
+) -> Result<()> {
     if let TableFactor::TableFunction {
         expr: Expr::Function(func),
         alias,
     } = factor
         && is_flatten(&func.name)
     {
+        let this_used = match alias.as_ref() {
+            Some(alias) => this_refs.references_this(&alias.name.value, true),
+            None => this_refs.references_this("__SHIROKUMA_FLATTEN", true),
+        };
         match alias.as_ref() {
             Some(alias) => tables.aliases.push(alias.name.value.clone()),
             None => tables.unaliased = true,
         }
-        let replacement = table_function_derived(func, alias.clone())?;
+        let replacement = table_function_derived(func, alias.clone(), this_used)?;
         *factor = replacement;
     }
     Ok(())
@@ -3247,11 +3741,12 @@ fn rewrite_relation_flatten(factor: &mut TableFactor, tables: &mut FlattenTables
 fn rewrite_from_table_functions(
     from: &mut [TableWithJoins],
     tables: &mut FlattenTables,
+    this_refs: &ThisRefs<'_>,
 ) -> Result<()> {
     for item in from {
-        rewrite_relation_flatten(&mut item.relation, tables)?;
+        rewrite_relation_flatten(&mut item.relation, tables, this_refs)?;
         for join in &mut item.joins {
-            rewrite_relation_flatten(&mut join.relation, tables)?;
+            rewrite_relation_flatten(&mut join.relation, tables, this_refs)?;
         }
     }
     Ok(())
@@ -3298,17 +3793,21 @@ fn rewrite_flat_variant_casts<T: VisitMut>(node: &mut T, tables: &FlattenTables)
 fn flat_extract_items(
     base_ident: &Ident,
     alias_hidden: &str,
-    input: &Expr,
+    input_hidden: &str,
 ) -> Result<Vec<(String, SelectItem)>> {
     let base = Expr::CompoundIdentifier(vec![
         base_ident.clone(),
         Ident::with_quote('"', alias_hidden.to_string()),
     ]);
+    let input = Expr::CompoundIdentifier(vec![
+        base_ident.clone(),
+        Ident::with_quote('"', input_hidden.to_string()),
+    ]);
     let mut items = Vec::with_capacity(6);
     for column in flat_columns() {
         let func = flat_function(column).unwrap_or("__lh_flat_value");
         let expr = if column == "THIS" {
-            make_call(func, std::slice::from_ref(input))?
+            make_call(func, std::slice::from_ref(&input))?
         } else {
             make_call(func, std::slice::from_ref(&base))?
         };
@@ -3344,8 +3843,20 @@ fn correlated_flatten_query(
     catalog: &TypeCatalog,
     ctes: &BTreeMap<String, Vec<ColumnInfo>>,
 ) -> Result<()> {
+    let join_this = JoinThisRefs::collect(&select.from, catalog, ctes);
     let mut flat_tables = FlattenTables::default();
-    rewrite_from_table_functions(&mut select.from, &mut flat_tables)?;
+    {
+        let this_refs = ThisRefs {
+            projection: &select.projection,
+            selection: &select.selection,
+            group_by: &select.group_by,
+            having: &select.having,
+            qualify: &select.qualify,
+            order_by,
+            joins: &join_this,
+        };
+        rewrite_from_table_functions(&mut select.from, &mut flat_tables, &this_refs)?;
+    }
     if !flat_tables.aliases.is_empty() || flat_tables.unaliased {
         rewrite_flat_variant_casts(&mut select.projection, &flat_tables)?;
         rewrite_flat_variant_casts(&mut select.selection, &flat_tables)?;
@@ -3425,7 +3936,7 @@ fn correlated_flatten_query(
         joins: select.from[0].joins.clone(),
     };
     set_alias(&mut current.relation, base_ident.clone());
-    let mut aliases: Vec<(String, String, Expr)> = Vec::new();
+    let mut aliases: Vec<(String, String, String)> = Vec::new();
     let flatten_specs: Vec<_> = flatten_indices
         .iter()
         .map(|idx| match &select.from[*idx].relation {
@@ -3444,21 +3955,45 @@ fn correlated_flatten_query(
             )),
         })
         .collect::<Result<Vec<_>>>()?;
+    let this_used = {
+        let this_refs = ThisRefs {
+            projection: &select.projection,
+            selection: &select.selection,
+            group_by: &select.group_by,
+            having: &select.having,
+            qualify: &select.qualify,
+            order_by,
+            joins: &join_this,
+        };
+        flatten_specs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, alias))| {
+                this_refs.references_this(alias, false)
+                    || flatten_specs
+                        .iter()
+                        .enumerate()
+                        .any(|(j, (input, _))| j != i && expr_references_this(input, alias, false))
+            })
+            .collect::<Vec<_>>()
+    };
     for (n, (input, alias)) in flatten_specs.into_iter().enumerate() {
         let mut input = input;
-        for (prior_alias, prior_hidden, prior_input) in &aliases {
+        for (prior_alias, prior_hidden, prior_input_hidden) in &aliases {
             rewrite_flat_refs(
                 &mut input,
                 prior_alias,
                 &base_ident,
                 prior_hidden,
-                prior_input,
+                prior_input_hidden,
             )?;
         }
         let hidden = format!("__shirokuma_flatten_{n}");
         let hidden_ident = Ident::with_quote('"', hidden.clone());
         let seq_hidden = format!("__shirokuma_seq_{n}");
         let seq_ident = Ident::with_quote('"', seq_hidden.clone());
+        let input_hidden = format!("__shirokuma_input_{n}");
+        let input_hidden_ident = Ident::with_quote('"', input_hidden.clone());
         let base_wildcard = SelectItem::QualifiedWildcard(
             SelectItemQualifiedWildcardKind::ObjectName(ObjectName(vec![
                 ObjectNamePart::Identifier(base_ident.clone()),
@@ -3472,6 +4007,10 @@ fn correlated_flatten_query(
         };
         seq_select.projection = vec![
             base_wildcard.clone(),
+            SelectItem::ExprWithAlias {
+                expr: input.clone(),
+                alias: input_hidden_ident.clone(),
+            },
             SelectItem::ExprWithAlias {
                 expr: seq_expr,
                 alias: seq_ident.clone(),
@@ -3493,8 +4032,10 @@ fn correlated_flatten_query(
             },
             joins: Vec::new(),
         };
+        let input_ref = Expr::CompoundIdentifier(vec![base_ident.clone(), input_hidden_ident]);
         let seq_ref = Expr::CompoundIdentifier(vec![base_ident.clone(), seq_ident]);
-        let rows = make_call("__lh_flatten_rows", &[input.clone(), seq_ref])?;
+        let use_this = bool_expr(this_used[n])?;
+        let rows = make_call("__lh_flatten_rows", &[input_ref, seq_ref, use_this])?;
         let unnested = make_call("UNNEST", &[rows])?;
         let mut inner = parse_query_sql("SELECT 1")?;
         let SetExpr::Select(inner_select) = inner.body.as_mut() else {
@@ -3523,7 +4064,7 @@ fn correlated_flatten_query(
             },
             joins: Vec::new(),
         };
-        aliases.push((alias, hidden, input));
+        aliases.push((alias, hidden, input_hidden));
     }
     select.from = vec![current];
     // Expand wildcards before replacing alias references: bare `*` is the
@@ -3538,8 +4079,8 @@ fn correlated_flatten_query(
                     ));
                 }
                 let mut expanded = base_column_items(&base_ident, &base_columns);
-                for (_, hidden, input) in &aliases {
-                    expanded.extend(flat_extract_items(&base_ident, hidden, input)?);
+                for (_, hidden, input_hidden) in &aliases {
+                    expanded.extend(flat_extract_items(&base_ident, hidden, input_hidden)?);
                 }
                 projection.extend(apply_wildcard_selection(expanded, &opts)?);
             }
@@ -3548,12 +4089,12 @@ fn correlated_flatten_query(
                 opts,
             ) => {
                 let parts = object_name_parts(&name);
-                if let Some((_, hidden, input)) = aliases.iter().find(|(alias, _, _)| {
+                if let Some((_, hidden, input_hidden)) = aliases.iter().find(|(alias, _, _)| {
                     parts
                         .last()
                         .is_some_and(|part| part.eq_ignore_ascii_case(alias))
                 }) {
-                    let expanded = flat_extract_items(&base_ident, hidden, input)?;
+                    let expanded = flat_extract_items(&base_ident, hidden, input_hidden)?;
                     projection.extend(apply_wildcard_selection(expanded, &opts)?);
                 } else if matches_base(&parts) {
                     if base_columns.is_empty() {
@@ -3590,13 +4131,37 @@ fn correlated_flatten_query(
         })
         .collect();
     // Rewrite references to each FLATTEN alias in the outer query.
-    for (alias, hidden, input) in &aliases {
-        rewrite_flat_refs(&mut select.projection, alias, &base_ident, hidden, input)?;
-        rewrite_flat_refs(&mut select.selection, alias, &base_ident, hidden, input)?;
-        rewrite_flat_refs(&mut select.having, alias, &base_ident, hidden, input)?;
-        rewrite_flat_refs(&mut select.qualify, alias, &base_ident, hidden, input)?;
-        rewrite_flat_refs(&mut select.group_by, alias, &base_ident, hidden, input)?;
-        rewrite_flat_refs(order_by, alias, &base_ident, hidden, input)?;
+    for (alias, hidden, input_hidden) in &aliases {
+        rewrite_flat_refs(
+            &mut select.projection,
+            alias,
+            &base_ident,
+            hidden,
+            input_hidden,
+        )?;
+        rewrite_flat_refs(
+            &mut select.selection,
+            alias,
+            &base_ident,
+            hidden,
+            input_hidden,
+        )?;
+        rewrite_flat_refs(&mut select.having, alias, &base_ident, hidden, input_hidden)?;
+        rewrite_flat_refs(
+            &mut select.qualify,
+            alias,
+            &base_ident,
+            hidden,
+            input_hidden,
+        )?;
+        rewrite_flat_refs(
+            &mut select.group_by,
+            alias,
+            &base_ident,
+            hidden,
+            input_hidden,
+        )?;
+        rewrite_flat_refs(order_by, alias, &base_ident, hidden, input_hidden)?;
     }
     for (item, original) in select.projection.iter_mut().zip(original) {
         if let Some((before, alias_name)) = original
@@ -3683,18 +4248,18 @@ mod tests {
         assert_eq!(get(r#"["MIXED"]"#), None);
         assert_eq!(get(r#"["items",5]"#), None);
         assert_eq!(get(r#"["user","name",0]"#), None);
-        let rows = flatten_rows(r#"[10,20]"#, 0).unwrap();
+        let rows = flatten_rows(r#"[10,20]"#, 0, false).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].index, Some(1));
         assert_eq!(rows[1].key, None);
         assert_eq!(rows[1].value, "20");
-        let rows = flatten_rows(r#"{"a":1}"#, 3).unwrap();
+        let rows = flatten_rows(r#"{"a":1}"#, 3, false).unwrap();
         assert_eq!(rows[0].key.as_deref(), Some("a"));
         assert_eq!(rows[0].path, "['a']");
         assert_eq!(rows[0].index, None);
         assert_eq!(rows[0].seq, 3);
         for scalar in ["1", "\"x\"", "null", "[]", "{}"] {
-            assert!(flatten_rows(scalar, 0).unwrap().is_empty());
+            assert!(flatten_rows(scalar, 0, false).unwrap().is_empty());
         }
     }
 
@@ -5545,6 +6110,88 @@ mod tests {
         assert_eq!(sql.matches("__lh_variant_to_json").count(), 1, "{sql}");
     }
 
+    #[test]
+    fn lag_lead_default_types_merge_only_for_ai_inference() {
+        let catalog = typed_catalog();
+        let column_types = |sql: &str, ai: bool| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(query) = s.as_mut() else {
+                panic!("expected query");
+            };
+            let cols = if ai {
+                query_columns_for_ai(query, &catalog).unwrap()
+            } else {
+                query_columns(query, &catalog).unwrap()
+            };
+            cols.into_iter().map(|c| c.logical_type).collect::<Vec<_>>()
+        };
+
+        for func in ["LAG", "LEAD"] {
+            let default_semi = format!(
+                r#"SELECT {func}('safe', 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&default_semi, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&default_semi, false), ["VARCHAR"], "{func}");
+
+            let value_semi = format!(
+                r#"SELECT {func}(PARSE_JSON('"safe"'), 1, 'fallback') OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&value_semi, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&value_semi, false), ["VARIANT"], "{func}");
+
+            let null_value = format!(
+                r#"SELECT {func}(NULL, 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&null_value, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&null_value, false), ["VARIANT"], "{func}");
+
+            let null_default = format!(
+                r#"SELECT {func}('safe', 1, NULL) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&null_default, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&null_default, false), ["VARCHAR"], "{func}");
+
+            let all_null = format!(
+                r#"SELECT {func}(NULL, 1, NULL) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&all_null, true), ["NULL"], "{func}");
+            assert_eq!(column_types(&all_null, false), ["NULL"], "{func}");
+
+            let explicit_default = format!(
+                r#"SELECT {func}('safe', 1, PARSE_JSON('{{"x":1}}')::VARCHAR) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_default, true), ["VARCHAR"], "{func}");
+            assert_eq!(
+                column_types(&explicit_default, false),
+                ["VARCHAR"],
+                "{func}"
+            );
+
+            let explicit_value = format!(
+                r#"SELECT {func}(PARSE_JSON('"safe"')::VARCHAR, 1, 'fallback') OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_value, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&explicit_value, false), ["VARCHAR"], "{func}");
+
+            let explicit_outer = format!(
+                r#"SELECT CAST({func}('safe', 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS VARCHAR) AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_outer, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&explicit_outer, false), ["VARCHAR"], "{func}");
+        }
+    }
+
     #[tokio::test]
     async fn having_and_qualify_aliases_use_post_projection_types() {
         let (ctx, catalog) =
@@ -6557,5 +7204,493 @@ mod tests {
                 expected_row(&[Some("1"), Some("1"), Some("0"), Some("3"), Some("[3]")]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn flatten_table_and_lateral_evaluate_input_once_per_row_and_match_this() {
+        let ctx = SessionContext::new();
+        register(&ctx);
+        let table_sql = r#"SELECT "F"."VALUE", "F"."THIS" FROM TABLE(FLATTEN(INPUT => PARSE_JSON(CONCAT('[', random()::VARCHAR, ',1]')))) AS "F""#;
+        let rewritten = rewrite_sql_typed(table_sql, &TypeCatalog::empty()).unwrap();
+        assert_eq!(rewritten.matches("random()").count(), 1, "{rewritten}");
+        let rows = run_rewritten(&ctx, table_sql).await;
+        assert_eq!(rows.len(), 2, "{rewritten}");
+        let this = rows[0][1].clone().expect("THIS");
+        assert_eq!(rows[1][1].as_deref(), Some(this.as_str()), "{rewritten}");
+        let Json::Array(items) = parse(&this).unwrap() else {
+            panic!("THIS is not an array: {this}");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].to_text(), "1");
+        let mut values: Vec<String> = rows.iter().map(|row| row[0].clone().unwrap()).collect();
+        values.sort();
+        let mut expected: Vec<String> = items.iter().map(Json::to_text).collect();
+        expected.sort();
+        assert_eq!(values, expected);
+
+        let (ctx, catalog) = session_with_payload_rows(vec![(1, Some("[0]")), (2, Some("[0]"))]);
+        let lateral_sql = r#"SELECT "E"."ID", "F"."INDEX", "F"."VALUE", "F"."THIS"
+                   FROM "D"."S"."T" AS "E",
+                        LATERAL FLATTEN(INPUT => PARSE_JSON(CONCAT('[', "E"."ID"::VARCHAR, ',', random()::VARCHAR, ',1]'))) AS "F"
+                   ORDER BY "E"."ID", "F"."INDEX""#;
+        let (rewritten, _, rows) = run_catalog(&ctx, &catalog, lateral_sql).await;
+        assert_eq!(rewritten.matches("random()").count(), 1, "{rewritten}");
+        assert_eq!(rows.len(), 6);
+        for chunk in rows.chunks(3) {
+            let id = chunk[0][0].clone().expect("ID");
+            let this = chunk[0][3].clone().expect("THIS");
+            assert_eq!(chunk[1][3].as_deref(), Some(this.as_str()));
+            assert_eq!(chunk[2][3].as_deref(), Some(this.as_str()));
+            let Json::Array(items) = parse(&this).unwrap() else {
+                panic!("THIS is not an array: {this}");
+            };
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].to_text(), id);
+            assert_eq!(items[2].to_text(), "1");
+            for (index, row) in chunk.iter().enumerate() {
+                assert_eq!(row[1].as_deref(), Some(index.to_string().as_str()));
+                assert_eq!(row[2].as_deref(), Some(items[index].to_text().as_str()));
+            }
+        }
+
+        let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"items":[10,20]}"#))]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"SELECT "E"."ID", "F"."INDEX" AS "F_INDEX", "F"."THIS",
+                      "G"."INDEX" AS "G_INDEX", "G"."VALUE"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F",
+                    LATERAL FLATTEN(INPUT => "F"."THIS") AS "G"
+               ORDER BY "F"."INDEX", "G"."INDEX""#,
+        )
+        .await;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(row[0].as_deref(), Some("1"));
+            assert_eq!(row[2].as_deref(), Some("[10,20]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn is_null_value_uses_logical_type_for_rows_paths_views_and_flatten() {
+        let rows = vec![
+            (1, Some("null")),
+            (2, Some("\"null\"")),
+            (3, Some(r#"{"a":null,"b":"null","c":1}"#)),
+            (4, None),
+            (5, Some(r#"[null,"null",1]"#)),
+        ];
+        let (ctx, catalog) = session_with_payload_rows(rows);
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT
+                   IS_NULL_VALUE('null') AS "VARCHAR_NULL",
+                   IS_NULL_VALUE(PARSE_JSON('"null"')::VARCHAR) AS "CAST_STRING_NULL",
+                   IS_NULL_VALUE(PARSE_JSON('null')) AS "JSON_NULL",
+                   IS_NULL_VALUE(PARSE_JSON('"null"')) AS "JSON_STRING",
+                   IS_NULL_VALUE(TO_JSON(PARSE_JSON('null'))) AS "TO_JSON_NULL",
+                   IS_NULL_VALUE(TO_JSON(PARSE_JSON('"null"'))) AS "TO_JSON_STRING",
+                   IS_NULL_VALUE(NULL) AS "SQL_NULL",
+                   IS_NULL_VALUE(NULLIF(PARSE_JSON('null'),'x')) AS "NULLIF_JSON_NULL",
+                   IS_NULL_VALUE(NULLIF(PARSE_JSON('"null"'),'x')) AS "NULLIF_JSON_STRING",
+                   IS_NULL_VALUE(NULLIF('null','x')) AS "NULLIF_VARCHAR",
+                   IS_NULL_VALUE(CASE WHEN TRUE THEN PARSE_JSON('null') ELSE NULL END) AS "CASE_JSON_NULL",
+                   IS_NULL_VALUE(CASE WHEN TRUE THEN 'null' ELSE NULL END) AS "CASE_VARCHAR_NULL"
+               FROM "D"."S"."T" WHERE "ID" = 1"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            [
+                "VARCHAR_NULL",
+                "CAST_STRING_NULL",
+                "JSON_NULL",
+                "JSON_STRING",
+                "TO_JSON_NULL",
+                "TO_JSON_STRING",
+                "SQL_NULL",
+                "NULLIF_JSON_NULL",
+                "NULLIF_JSON_STRING",
+                "NULLIF_VARCHAR",
+                "CASE_JSON_NULL",
+                "CASE_VARCHAR_NULL",
+            ]
+        );
+        assert_eq!(
+            actual,
+            vec![expected_row(&[
+                Some("false"),
+                Some("false"),
+                Some("true"),
+                Some("false"),
+                Some("false"),
+                Some("false"),
+                None,
+                Some("true"),
+                Some("false"),
+                Some("false"),
+                Some("true"),
+                Some("false"),
+            ])]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT IS_NULL_VALUE("V") AS "N"
+               FROM (VALUES (NULL), (NULL)) AS "A"("V")"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["N"]);
+        assert_eq!(actual, vec![expected_row(&[None]), expected_row(&[None])]);
+
+        let (_, _, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID",
+                      IS_NULL_VALUE("PAYLOAD") AS "COL",
+                      IS_NULL_VALUE("PAYLOAD":a) AS "PATH_A",
+                      IS_NULL_VALUE("PAYLOAD":b) AS "PATH_B",
+                      IS_NULL_VALUE("PAYLOAD":c) AS "PATH_C"
+               FROM "D"."S"."T" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some("true"), None, None, None]),
+                expected_row(&[Some("2"), Some("false"), None, None, None]),
+                expected_row(&[
+                    Some("3"),
+                    Some("false"),
+                    Some("true"),
+                    Some("false"),
+                    Some("false")
+                ]),
+                expected_row(&[Some("4"), None, None, None, None]),
+                expected_row(&[Some("5"), Some("false"), None, None, None]),
+            ]
+        );
+
+        let (_, _, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "F"."INDEX",
+                      IS_NULL_VALUE("F"."VALUE") AS "VAL",
+                      IS_NULL_VALUE("F"."THIS") AS "THIS"
+               FROM TABLE(FLATTEN(INPUT => PARSE_JSON('["null",null,1]'))) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("0"), Some("false"), Some("false")]),
+                expected_row(&[Some("1"), Some("true"), Some("false")]),
+                expected_row(&[Some("2"), Some("false"), Some("false")]),
+            ]
+        );
+        let (_, _, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "F"."INDEX",
+                      IS_NULL_VALUE("F"."VALUE") AS "VAL",
+                      IS_NULL_VALUE("F"."THIS") AS "THIS"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD") AS "F"
+               WHERE "E"."ID" = 5 ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("0"), Some("true"), Some("false")]),
+                expected_row(&[Some("1"), Some("false"), Some("false")]),
+                expected_row(&[Some("2"), Some("false"), Some("false")]),
+            ]
+        );
+
+        let (ctx, catalog) = session_with_to_json_fixture();
+        let (_, _, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", IS_NULL_VALUE("V") AS "V", IS_NULL_VALUE("TXT") AS "TXT"
+               FROM "D"."S"."J" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some("true"), Some("false")]),
+                expected_row(&[Some("2"), Some("false"), Some("false")]),
+            ]
+        );
+
+        let base = test_binding(
+            "D.S.T",
+            &[("ID", "BIGINT"), ("PAYLOAD", "VARIANT"), ("TXT", "VARCHAR")],
+        );
+        let view = test_view(
+            "D.S.VW",
+            r#"SELECT "PAYLOAD" AS "P", "TXT" AS "T" FROM "D"."S"."T""#,
+            &[("P", "UNKNOWN"), ("T", "UNKNOWN")],
+        );
+        let view_catalog = TypeCatalog::from_scope(&[base], &[view]);
+        let sql = rewrite_sql_typed(
+            r#"SELECT IS_NULL_VALUE("P") AS "P", IS_NULL_VALUE("T") AS "T" FROM "D"."S"."VW""#,
+            &view_catalog,
+        )
+        .unwrap();
+        assert!(sql.contains(r#"IS_NULL_VALUE("P")"#), "{sql}");
+        assert!(sql.contains(r#"__lh_value_is_null_value("T")"#), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn flatten_this_reference_counts_repeated_input_size_against_limit() {
+        let input = format!("[{}]", vec!["0"; 5800].join(","));
+        assert_eq!(input.len(), 11601);
+        assert!(flatten_rows(&input, 0, false).is_ok());
+        let error = flatten_rows(&input, 0, true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+        assert!(error.message.contains("FLATTEN result exceeds"));
+
+        let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(input.as_str()))]);
+        let lateral = |projection: &str| {
+            format!(
+                r#"SELECT {projection}
+                   FROM "D"."S"."T" AS "E",
+                        LATERAL FLATTEN(INPUT => "E"."PAYLOAD") AS "F""#
+            )
+        };
+        for sql in [
+            lateral(r#"COUNT(*)"#),
+            lateral(r#"COUNT("F"."VALUE")"#),
+            lateral(r#"COUNT("E"."ID")"#),
+        ] {
+            let (_, _, rows) = run_catalog(&ctx, &catalog, &sql).await;
+            assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+        }
+        for sql in [
+            lateral(r#"COUNT("F"."THIS")"#),
+            lateral("*"),
+            lateral(r#""F".*"#),
+        ] {
+            let err = catalog_error(&ctx, &catalog, &sql).await;
+            assert!(err.contains("FLATTEN result exceeds"), "{sql}: {err}");
+        }
+        for sql in [
+            r#"SELECT COUNT(*) FROM (
+                   SELECT "E".* FROM "D"."S"."T" AS "E",
+                   LATERAL FLATTEN(INPUT => "E"."PAYLOAD") AS "F"
+               ) AS "X""#,
+            r#"SELECT COUNT(*) FROM (
+                   SELECT "F".* EXCLUDE ("THIS") FROM "D"."S"."T" AS "E",
+                   LATERAL FLATTEN(INPUT => "E"."PAYLOAD") AS "F"
+               ) AS "X""#,
+        ] {
+            let (_, _, rows) = run_catalog(&ctx, &catalog, sql).await;
+            assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+        }
+
+        let table = |projection: &str| {
+            format!(
+                r#"SELECT {projection}
+                   FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F""#
+            )
+        };
+        for sql in [table(r#"COUNT(*)"#), table(r#"COUNT("F"."VALUE")"#)] {
+            let (_, _, rows) = run_catalog(&ctx, &catalog, &sql).await;
+            assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+        }
+        for sql in [table(r#"COUNT("F"."THIS")"#), table("*"), table(r#""F".*"#)] {
+            let err = catalog_error(&ctx, &catalog, &sql).await;
+            assert!(err.contains("FLATTEN result exceeds"), "{sql}: {err}");
+        }
+        let sql = format!(
+            r#"SELECT COUNT(*) FROM (
+                   SELECT "F".* EXCLUDE ("THIS")
+                   FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               ) AS "X""#
+        );
+        let (_, _, rows) = run_catalog(&ctx, &catalog, &sql).await;
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+
+        let join_on_this = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               JOIN (SELECT 1 AS "K") AS "X" ON LENGTH("F"."THIS") > "X"."K""#
+        );
+        let err = catalog_error(&ctx, &catalog, &join_on_this).await;
+        assert!(
+            err.contains("FLATTEN result exceeds"),
+            "{join_on_this}: {err}"
+        );
+        let join_on_value = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               JOIN (SELECT 1 AS "K") AS "X" ON LENGTH("F"."VALUE") >= "X"."K""#
+        );
+        let (_, _, rows) = run_catalog(&ctx, &catalog, &join_on_value).await;
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{join_on_value}");
+        let using_this = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               JOIN (SELECT 'x' AS "THIS") AS "X" USING ("THIS")"#
+        );
+        let err = catalog_error(&ctx, &catalog, &using_this).await;
+        assert!(
+            err.contains("FLATTEN result exceeds"),
+            "{using_this}: {err}"
+        );
+        let using_seq = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               JOIN (SELECT CAST(0 AS BIGINT) AS "SEQ") AS "X" USING ("SEQ")"#
+        );
+        let (_, _, rows) = run_catalog(&ctx, &catalog, &using_seq).await;
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{using_seq}");
+        let natural_this = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               NATURAL JOIN (SELECT 'x' AS "THIS") AS "X""#
+        );
+        let err = catalog_error(&ctx, &catalog, &natural_this).await;
+        assert!(
+            err.contains("FLATTEN result exceeds"),
+            "{natural_this}: {err}"
+        );
+        let natural_seq = format!(
+            r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               NATURAL JOIN (SELECT CAST(0 AS BIGINT) AS "SEQ") AS "X""#
+        );
+        let (_, _, rows) = run_catalog(&ctx, &catalog, &natural_seq).await;
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{natural_seq}");
+    }
+
+    #[tokio::test]
+    async fn flatten_natural_join_uses_known_table_schema_for_this() {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let input = format!("[{}]", vec!["0"; 5800].join(","));
+        let (ctx, mut catalog) = session_with_payload_rows(vec![(1, Some(input.as_str()))]);
+
+        let seq_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "SEQ",
+            DataType::Int64,
+            false,
+        )]));
+        let seq_batch = RecordBatch::try_new(
+            Arc::clone(&seq_schema),
+            vec![Arc::new(Int64Array::from(vec![0]))],
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.JOIN_SEQ",
+            Arc::new(MemTable::try_new(seq_schema, vec![vec![seq_batch]]).unwrap()),
+        )
+        .unwrap();
+        catalog
+            .tables
+            .insert("D.S.JOIN_SEQ".into(), vec![column("SEQ", "BIGINT")]);
+
+        let this_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "THIS",
+            DataType::Utf8,
+            true,
+        )]));
+        let this_batch = RecordBatch::try_new(
+            Arc::clone(&this_schema),
+            vec![Arc::new(StringArray::from(vec![Some("0")]))],
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.JOIN_THIS",
+            Arc::new(MemTable::try_new(this_schema, vec![vec![this_batch]]).unwrap()),
+        )
+        .unwrap();
+        catalog
+            .tables
+            .insert("D.S.JOIN_THIS".into(), vec![column("THIS", "VARCHAR")]);
+
+        let alias_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "K",
+            DataType::Utf8,
+            false,
+        )]));
+        let alias_batch = RecordBatch::try_new(
+            Arc::clone(&alias_schema),
+            vec![Arc::new(StringArray::from(vec![Some("x")]))],
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.JOIN_ALIAS",
+            Arc::new(MemTable::try_new(alias_schema, vec![vec![alias_batch]]).unwrap()),
+        )
+        .unwrap();
+        catalog
+            .tables
+            .insert("D.S.JOIN_ALIAS".into(), vec![column("K", "VARCHAR")]);
+
+        let flatten = |join: &str| {
+            format!(
+                r#"SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F" {join}"#
+            )
+        };
+
+        let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_SEQ" AS "J""#);
+        let (_, _, rows) = run_catalog_result(&ctx, &catalog, &sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+
+        let sql = flatten(r#"JOIN "D"."S"."JOIN_SEQ" AS "J" USING ("SEQ")"#);
+        let (_, _, rows) = run_catalog_result(&ctx, &catalog, &sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{sql}");
+
+        let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_THIS" AS "J""#);
+        let err = catalog_error(&ctx, &catalog, &sql).await;
+        assert!(err.contains("FLATTEN result exceeds"), "{sql}: {err}");
+
+        let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_THIS" AS "J" ("VALUE")"#);
+        let rewritten = rewrite_sql_typed(&sql, &catalog).unwrap();
+        assert!(
+            rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, false)"),
+            "{sql}: {rewritten}"
+        );
+
+        let sql = flatten(r#"NATURAL JOIN "D"."S"."JOIN_ALIAS" AS "J" ("THIS")"#);
+        let rewritten = rewrite_sql_typed(&sql, &catalog).unwrap();
+        assert!(
+            rewritten.contains("__lh_flatten_rows(\"__SHIROKUMA_FLAT_INPUT\", 1, true)"),
+            "{sql}: {rewritten}"
+        );
+
+        let cte_seq = format!(
+            r#"WITH "J" AS (SELECT CAST(0 AS BIGINT) AS "SEQ")
+               SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               NATURAL JOIN "J""#
+        );
+        let (_, _, rows) = run_catalog_result(&ctx, &catalog, &cte_seq)
+            .await
+            .unwrap_or_else(|e| panic!("{cte_seq}: {e}"));
+        assert_eq!(rows, vec![vec![Some("5800".into())]], "{cte_seq}");
+
+        let cte_this = format!(
+            r#"WITH "J" AS (SELECT 'x' AS "THIS")
+               SELECT COUNT(*) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{input}'))) AS "F"
+               NATURAL JOIN "J""#
+        );
+        let err = catalog_error(&ctx, &catalog, &cte_this).await;
+        assert!(err.contains("FLATTEN result exceeds"), "{cte_this}: {err}");
     }
 }
