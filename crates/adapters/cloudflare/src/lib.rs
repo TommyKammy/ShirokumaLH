@@ -760,13 +760,54 @@ mod ai_tests {
 
         let embed = request(
             &mut account,
-            json!({"op": "classify", "sql": "SELECT AI_EMBED('m', note) FROM t"}),
+            json!({"op": "classify", "sql": "SELECT AI_EMBED('my_model', note) AS embedding FROM t"}),
         );
-        assert_eq!(embed["error"]["code"], "FEATURE_NOT_SUPPORTED");
+        assert_eq!(embed["ok"]["route"], "warehouse");
+        assert_eq!(
+            embed["ok"]["ai_sql"]["columns"],
+            json!([
+                {"kind": "ai", "name": "EMBEDDING", "purpose": "EMBED", "model": "MY_MODEL", "args": [0]}
+            ])
+        );
+        let rewritten = embed["ok"]["ai_sql"]["sql"].as_str().unwrap();
+        assert!(
+            !rewritten.to_uppercase().contains("AI_EMBED"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("AS \"__SHIROKUMA_ARG_0\""),
+            "{rewritten}"
+        );
+        let vector = request(
+            &mut account,
+            json!({
+                "op": "classify",
+                "sql": "CREATE TABLE docs (id BIGINT, embedding VECTOR(FLOAT,3))",
+            }),
+        );
+        assert_eq!(vector["ok"]["route"], "control");
+        let bad_vector = request(
+            &mut account,
+            json!({
+                "op": "classify",
+                "sql": "CREATE TABLE docs (embedding VECTOR(FLOAT,4097))",
+            }),
+        );
+        assert_eq!(bad_vector["error"]["code"], "INVALID_PARAMETER_VALUE");
         let nested = request(
             &mut account,
             json!({"op": "classify", "sql": "SELECT upper(AI_SUMMARIZE(note)) FROM t"}),
         );
         assert_eq!(nested["error"]["code"], "FEATURE_NOT_SUPPORTED");
+        let nested_embed = request(
+            &mut account,
+            json!({"op": "classify", "sql": "SELECT upper(AI_EMBED('m', note)) FROM t"}),
+        );
+        assert_eq!(nested_embed["error"]["code"], "FEATURE_NOT_SUPPORTED");
+        let dml_embed = request(
+            &mut account,
+            json!({"op": "classify", "sql": "INSERT INTO t VALUES (AI_EMBED('m', note))"}),
+        );
+        assert_eq!(dml_embed["error"]["code"], "FEATURE_NOT_SUPPORTED");
     }
 }

@@ -135,6 +135,10 @@ jobs:
           SHIROKUMA_BROWSER_TEST: "1"
           SHIROKUMA_CONTRACT_SUITE: base
         run: scripts/contracts.sh
+      - name: AIアシスタント契約（両ターゲット・ローカルモック）
+        env:
+          SHIROKUMA_GC_PREBUILT: "1"
+        run: bash scripts/assistant-contracts.sh
 
   contracts-automation:
     name: 契約テスト（Stream・Task・Resource Monitor・AI SQL）

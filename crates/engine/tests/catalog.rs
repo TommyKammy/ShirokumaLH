@@ -976,3 +976,34 @@ async fn time_travel_uses_the_snapshot_instant_and_preserves_an_empty_parent() {
         ErrorCode::TimeTravelDataNotAvailable
     );
 }
+
+#[tokio::test]
+async fn explain_rewrites_vector_casts_once_and_rejects_direct_internal_calls() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "VECTOR(FLOAT,3)")]).await else {
+        return;
+    };
+    for sql in [
+        "EXPLAIN SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
+        "EXPLAIN ANALYZE SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
+        "EXPLAIN SELECT 1 + 1",
+    ] {
+        let result = f
+            .engine
+            .execute(sql, &[f.binding("DB.S.T")], None)
+            .await
+            .unwrap();
+        let rows: usize = result.batches.iter().map(|batch| batch.num_rows()).sum();
+        assert!(rows > 0, "{sql}");
+    }
+    for sql in [
+        "EXPLAIN SELECT __lh_vector_cast('[1,0,0]', 3)",
+        "EXPLAIN ANALYZE SELECT __lh_vector_cast('[1,0,0]', 3)",
+    ] {
+        let err = f
+            .engine
+            .execute(sql, &[f.binding("DB.S.T")], None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{sql}: {err}");
+    }
+}

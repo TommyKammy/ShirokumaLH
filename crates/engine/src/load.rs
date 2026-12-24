@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::DataFileFormat;
@@ -98,7 +99,14 @@ impl Engine {
                 .columns()
                 .iter()
                 .zip(arrow.fields())
-                .map(|(c, f)| cast_with_options(c, f.data_type(), &options).map_err(Into::into))
+                .map(|(c, f)| {
+                    if matches!(f.data_type(), DataType::List(child) if child.data_type() == &DataType::Float32 && !child.is_nullable())
+                    {
+                        crate::vector_storage::to_storage_list(c, f, None)
+                    } else {
+                        cast_with_options(c, f.data_type(), &options).map_err(Into::into)
+                    }
+                })
                 .collect::<Result<_>>()?;
             rows += batch.num_rows() as u64;
             writer

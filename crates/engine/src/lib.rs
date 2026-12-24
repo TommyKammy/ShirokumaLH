@@ -48,6 +48,8 @@ mod time_travel;
 pub mod types;
 pub mod uniform_parts;
 pub mod variant;
+pub mod vector;
+mod vector_storage;
 mod visibility;
 pub mod wap;
 

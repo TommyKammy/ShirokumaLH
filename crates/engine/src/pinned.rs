@@ -28,6 +28,7 @@ use iceberg_datafusion::IcebergStaticTableProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
+use crate::vector_storage::{VectorColumn, VectorReadExec, arrow_schema_with_vectors};
 
 /// 文が固定したテーブルの版。結果と一緒に返し、制御プレーンの照合に使う。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub struct PinnedTable {
     snapshot_id: Option<i64>,
     schema: IcebergSchemaRef,
     arrow_schema: SchemaRef,
+    vectors: Vec<VectorColumn>,
 }
 
 /// 固定したスキーマのArrowの形。field IDのメタデータ（`PARQUET:field_id`）を付けたままにする。
@@ -91,7 +93,25 @@ impl PinnedTable {
             snapshot_id,
             schema,
             arrow_schema,
+            vectors: Vec::new(),
         })
+    }
+
+    /// 束縛の論理型からVECTOR列を解決し、読み出しを FixedSizeList<Float32> にする。
+    pub(crate) fn attach_vectors(&mut self, column_types: &[(String, String)]) -> Result<()> {
+        let vectors =
+            crate::vector_storage::vectors_from_schema_and_types(&self.schema, column_types)?;
+        self.arrow_schema = if vectors.is_empty() {
+            pinned_arrow_schema(&self.schema)?
+        } else {
+            arrow_schema_with_vectors(&self.schema, &vectors)?
+        };
+        self.vectors = vectors;
+        Ok(())
+    }
+
+    pub(crate) fn vectors(&self) -> &[VectorColumn] {
+        &self.vectors
     }
 
     pub(super) fn reopen(table: Table, expected: &PinnedVersion) -> Result<Self> {
@@ -214,11 +234,18 @@ impl TableProvider for PinnedTable {
         let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(wanted.len());
         for (k, source) in sources.iter().enumerate() {
             let target = out_schema.field(k);
+            let is_vector_target = matches!(
+                target.data_type(),
+                datafusion::arrow::datatypes::DataType::FixedSizeList(_, _)
+            );
             let expr: Arc<dyn PhysicalExpr> = match source {
                 Some(j) => {
                     let col: Arc<dyn PhysicalExpr> =
                         Arc::new(Column::new(inner_schema.field(*j).name(), *j));
                     if inner_schema.field(*j).data_type() == target.data_type() {
+                        col
+                    } else if is_vector_target {
+                        // VectorReadExec が List<Float32> を FixedSizeList に変換し、値を検査する。
                         col
                     } else {
                         // 型の拡大（int → long など）。
@@ -232,6 +259,17 @@ impl TableProvider for PinnedTable {
             };
             exprs.push((expr, target.name().clone()));
         }
-        Ok(Arc::new(ProjectionExec::try_new(exprs, inner_plan)?))
+        let projected: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(exprs, inner_plan)?);
+        if out_schema.fields().iter().any(|field| {
+            matches!(
+                field.data_type(),
+                datafusion::arrow::datatypes::DataType::FixedSizeList(_, _)
+            )
+        }) {
+            Ok(Arc::new(VectorReadExec::new(projected, out_schema)))
+        } else {
+            Ok(projected)
+        }
     }
 }

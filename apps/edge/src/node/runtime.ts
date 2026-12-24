@@ -393,6 +393,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     queryTargets: (s, actor, cancel) => capture(() => account.queryTargets(s, actor, cancel)),
     ownsSession: (s, id, user) => capture(() => account.ownsSession(s, id, user)),
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
+    assistantStatus: (s) => capture(() => account.assistantStatus(s)),
+    invokeAssistant: (s, request) => capture(() => account.invokeAssistant(s, request)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
     upload: (s, request) => capture(() => account.upload(s, request)),
     execute: (s, q, allowed, op, actor, queryId, version, caller) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version, caller)),

@@ -19,6 +19,7 @@ use shirokuma_core::resource::{
     ResourceMonitorAction as CoreMonitorAction, ResourceMonitorDetail,
     ResourceMonitorTrigger as CoreMonitorTrigger,
 };
+use shirokuma_core::vector::{VECTOR_ELEMENT_TYPE, VectorType};
 
 use crate::lexer::{Kind, Token, tokenize};
 use crate::query;
@@ -1427,6 +1428,41 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.unexpected("data type")),
         };
+        if out == "VECTOR" {
+            if !self.eat_symbol("(") {
+                return Err(syntax("VECTOR requires (FLOAT, n)."));
+            }
+            let element = match self.peek().map(|t| t.kind.clone()) {
+                Some(Kind::Word(w)) => {
+                    self.pos += 1;
+                    w.to_ascii_uppercase()
+                }
+                _ => return Err(self.unexpected("VECTOR element type")),
+            };
+            if element != VECTOR_ELEMENT_TYPE {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    format!("VECTOR element type must be {VECTOR_ELEMENT_TYPE}."),
+                ));
+            }
+            self.expect_symbol(",")?;
+            let dimension = match self.peek().map(|t| t.kind.clone()) {
+                Some(Kind::Number(n)) => {
+                    self.pos += 1;
+                    n.parse::<u32>().map_err(|_| {
+                        syntax(format!("VECTOR dimension must be an integer, got '{n}'."))
+                    })?
+                }
+                _ => return Err(self.unexpected("VECTOR dimension")),
+            };
+            self.expect_symbol(")")?;
+            let ty = VectorType::new(dimension)?;
+            return Ok(format!(
+                "VECTOR({},{})",
+                VECTOR_ELEMENT_TYPE,
+                ty.dimension()
+            ));
+        }
         for second in ["PRECISION", "VARYING"] {
             if self.eat_word(second) {
                 out.push(' ');

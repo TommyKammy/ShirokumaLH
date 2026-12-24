@@ -367,6 +367,8 @@ export interface HarnessOptions {
   warmPool?: number;
   /** Resource Monitor のタイマーを実時間で動かす（既定は真。仮想時刻の試験では偽にする）。 */
   resourceTimer?: boolean;
+  /** AI の配備設定と台帳（アシスタントの試験用）。 */
+  ai?: import("../src/ai/governance").AiAccountConfig;
 }
 
 export class Harness {
@@ -465,6 +467,8 @@ export class Harness {
         queryTargets: (s, actor, cancel) => capture(() => this.account.queryTargets(s, actor, cancel)),
         ownsSession: (s, id, user) => capture(() => this.account.ownsSession(s, id, user)),
         workbenchSession: (s) => capture(() => this.account.workbenchSession(s)),
+        assistantStatus: (s) => capture(() => this.account.assistantStatus(s)),
+        invokeAssistant: (s, request) => capture(() => this.account.invokeAssistant(s, request)),
         sessionInfo: (s) => {
           if (this.accountFault === "down") return Promise.reject(new Error("connection refused"));
           if (this.accountFault === "hang") return new Promise(() => {});
@@ -529,6 +533,7 @@ export class Harness {
         setupCredential: this.options.setupCredential ?? false,
         ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
         ...(this.options.limits === undefined ? {} : { limits: this.options.limits }),
+        ...(this.options.ai === undefined ? {} : { ai: this.options.ai }),
       },
       () => (this.options.clock ?? Date.now)(),
       this.options.reconcile === true

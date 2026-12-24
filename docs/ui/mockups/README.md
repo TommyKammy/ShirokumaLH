@@ -2,11 +2,12 @@
 
 2026-11-28に採用したワークベンチのUIモックアップに、2026-12-13に「操作の確認」を追加して採用した。ワークベンチ（`apps/web`）は、[段階1](../../plans/stage-1.md)の計画1A-07と1B-09で、この画面のとおりに実装する。
 
-ブラウザで [index.html](index.html) を開くと、14画面と、ユーザー画面の別の状態（外部IDの直接入力）の一覧が表示される。各画面は単独で開けるHTMLで、ビルドは要らない（フォントだけGoogle Fontsから読み込む）。サイドバーのメニューから画面同士を行き来できる。
+ブラウザで [index.html](index.html) を開くと、15画面と、ユーザー画面の別の状態（外部IDの直接入力）の一覧が表示される。各画面は単独で開けるHTMLで、ビルドは要らない（一部の画面はフォントだけGoogle Fontsから読み込む）。サイドバーのメニューから画面同士を行き来できる。
 
 | ファイル | 画面 | 対象 |
 |---|---|---|
 | [worksheet.html](worksheet.html) | ワークシート | 利用者 |
+| [worksheet-assistant.html](worksheet-assistant.html) | AIアシスタント（[停止時](worksheet-assistant.html#disabled)） | 利用者 |
 | [query-history.html](query-history.html) | クエリ履歴 | 利用者 |
 | [operations.html](operations.html) | 操作の確認と再照合 | 本人・監視者・管理者 |
 | [table-detail.html](table-detail.html) | テーブル詳細 | 利用者 |
@@ -43,6 +44,7 @@
 |---|---|---|---|---|---|
 | 共通 | セッションの確認とメニューの絞り込み | `GET /v1/session`（認証済みセッションの状態） | 本人 | 1A | 起こさない |
 | ワークシート | 文の事前判定 | `POST /v1/sql/classify`（操作 ID の要否だけを判定） | 本人 | 1A | 起こさない |
+| ワークシート | AIアシスタント | SHOW による表選択と提案の取得、コピー | 表の可視性と親権限、モデル USAGE、用途別送信範囲 | 2-24 | 起こさない |
 | ワークシート | 実行計画 | `EXPLAIN` | 対象の照会権限 | 1A | 起こす |
 | 操作の確認 | 未決着の一覧・個別照会 | `SHOW OPERATIONS`／`SHOW OPERATIONS ID = '…'` | 本人、他人の操作には MONITOR EXECUTION | 1A | 起こさない |
 | 操作の確認 | 保護中のバイト数・最古の経過秒数 | `SHOW LIMITS` | ACCOUNTADMIN | 1A | 起こさない |
@@ -112,6 +114,10 @@
 - クエリ履歴と監査ログの照会前の状態（[query-history-empty.html](query-history-empty.html)、[audit-log-empty.html](audit-log-empty.html)）
 
 Time Travel の変更一覧は[互換仕様 §7.1](../../spec/snowflake-compat.md#71-time-travel)に記載。タブを開いた時点では実行せず、「変更を照会」で取得する。
+
+## 2-24 の採用記録
+
+2026-12-25（日本時間）に [AIアシスタント](worksheet-assistant.html) を実装の基準として採用。通常幅の右ペイン、狭幅の縦積み、4 用途、送信範囲、コピー専用の提案、Esc とフォーカス復帰、[停止時の表示](worksheet-assistant.html#disabled) を確認した。開いた状態を示す見本であり、実装では初期状態を閉じ、質問は空欄にする。見本のエラーコード切替と固定の構造表示は、実装で直前のエラーと現在のエディターから [許可した項目](../../spec/workbench-assistant.md) に置き換える。設計レビューでの採用であり、利用者による最終受け入れは別に扱う。
 
 ## 更新の規則
 

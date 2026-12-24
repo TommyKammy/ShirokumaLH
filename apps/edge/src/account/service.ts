@@ -28,6 +28,14 @@ import {
 } from "../ai/governance";
 import { runAiSql, type AiSqlHost } from "../ai/sql-service";
 import type { AiSqlPlan } from "../ai/sql-batch";
+import {
+  ASSISTANT_DEADLINE_MS,
+  type AssistantRequest,
+  type AssistantScope,
+  type AssistantStatus,
+  isValidAssistantSuggestion,
+  parseAssistantRequest,
+} from "../ai/assistant";
 import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
 import type {
   AiContext,
@@ -1262,11 +1270,95 @@ export class AccountService {
   /**
    * 内部の AI 呼び出し（ai-governance §4.4）。認証済みセッションからだけ使う。
    * 設定と台帳は初回利用時にだけ作り、送らない場合は拒否を記録する。
+   * 公開の HTTP / DO RPC からは呼ばず、用途ごとの専用メソッドを通す。
    */
   async invokeAi(session: string, request: AiInvokeRequest): Promise<string> {
     const deps = this.aiRuntime();
     if (deps === undefined) throw edgeError("AI_UNAVAILABLE", "AI is unavailable.");
     return invokeGovernedAi(deps, session, request);
+  }
+
+  /**
+   * ワークベンチのアシスタント状態（2-24）。セッションとカタログの有効状態・範囲を確かめ、
+   * 経路設定が使える形で存在するときだけ有効とする。送信・予約・ウェアハウス起動は行わない。
+   */
+  assistantStatus(session: string): AssistantStatus {
+    const context = this.aiContext({ session });
+    const known = context.scope === "METADATA_ONLY" || context.scope === "MASKED_DATA";
+    const scope: AssistantScope = context.scope === "MASKED_DATA" ? "MASKED_DATA" : "METADATA_ONLY";
+    if (context.enabled !== true || !known) return { enabled: false, scope };
+    const config = this.config.ai;
+    if (config === undefined) return { enabled: false, scope };
+    let rawEnv: unknown;
+    try {
+      rawEnv = config.env();
+    } catch {
+      return { enabled: false, scope };
+    }
+    if (typeof rawEnv !== "object" || rawEnv === null || Array.isArray(rawEnv)) {
+      return { enabled: false, scope };
+    }
+    const routeRaw = Object.hasOwn(rawEnv, "AI_ROUTE_JSON")
+      ? (rawEnv as Record<string, unknown>)["AI_ROUTE_JSON"]
+      : undefined;
+    if (typeof routeRaw !== "string" || routeRaw.length === 0) return { enabled: false, scope };
+    try {
+      const adapter = createAiAdapterFromConfig(config)(rawEnv);
+      if (
+        typeof adapter !== "object" || adapter === null ||
+        typeof adapter.id !== "string" || adapter.id.length === 0 ||
+        typeof adapter.version !== "string" || adapter.version.length === 0 ||
+        typeof adapter.timeoutMs !== "number" || !Number.isSafeInteger(adapter.timeoutMs) ||
+        adapter.timeoutMs < 1 || adapter.timeoutMs > 30_000 ||
+        typeof adapter.checkModel !== "function" || typeof adapter.prepare !== "function"
+      ) {
+        return { enabled: false, scope };
+      }
+    } catch {
+      return { enabled: false, scope };
+    }
+    return { enabled: true, scope };
+  }
+
+  /**
+   * ワークベンチのアシスタント呼び出し（2-24）。固定用途の入力だけを検査し、
+   * モデル・表・用途・呼び出し元・期限はサーバー側で組み立てて invokeAi に渡す。
+   */
+  async invokeAssistant(session: string, request: AssistantRequest): Promise<string> {
+    const parsed = parseAssistantRequest(request);
+    if (parsed === null) throw edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid.");
+    const now = this.clock();
+    if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - ASSISTANT_DEADLINE_MS) {
+      throw edgeError("INTERNAL_ERROR", "The AI request could not be completed.");
+    }
+    const deadlineMs = now + ASSISTANT_DEADLINE_MS;
+    const common = {
+      model: parsed.model,
+      purpose: "ASSISTANT" as const,
+      caller: "WORKBENCH" as const,
+      table: parsed.table,
+      deadlineMs,
+    };
+    let invoke: AiInvokeRequest;
+    switch (parsed.action) {
+      case "generate":
+        invoke = { ...common, text: parsed.question };
+        break;
+      case "diagnose":
+        invoke = { ...common, errorCode: parsed.errorCode };
+        break;
+      case "explain":
+        invoke = { ...common, queryShape: [...parsed.shape] };
+        break;
+      case "comment":
+        invoke = common;
+        break;
+    }
+    const suggestion = await this.invokeAi(session, invoke);
+    if (!isValidAssistantSuggestion(suggestion)) {
+      throw edgeError("AI_RESPONSE_INVALID", "The AI response is invalid.");
+    }
+    return suggestion;
   }
 
   private checkedState(): CoreWasm {

@@ -1,6 +1,7 @@
 // AI 呼び出しの境界（ai-governance §4.4）。認可・予算・送信・監査を一つの流れにまとめる。
 // 設定と台帳は初回利用時にだけ作り、本文・秘密・生の例外文を記録や応答へ出さない。
 import { createAiAdapter, type AiAdapter, type AiFetcher, type AiPreparedRequest } from "./adapter";
+import { isAssistantErrorCode, isAssistantShape } from "./assistant-fields";
 import {
   AiLedger,
   type AiCaller,
@@ -63,6 +64,8 @@ export interface AiInvokeRequest {
   allowed?: Capability[] | undefined;
   table?: string | undefined;
   text?: string | undefined;
+  errorCode?: string | undefined;
+  queryShape?: string[] | undefined;
   deadlineMs: number;
   signal?: AbortSignal | undefined;
 }
@@ -75,6 +78,8 @@ interface FrozenRequest {
   allowed: Capability[] | undefined;
   table: string | undefined;
   text: string | undefined;
+  errorCode: string | undefined;
+  queryShape: readonly string[] | undefined;
   deadlineMs: number;
   signal: AbortSignal | undefined;
 }
@@ -164,8 +169,12 @@ const HEX32 = /^[0-9a-f]{32}$/;
 const DEPLOY_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const DAY_MS = 86_400_000;
 const REQUEST_KEYS: ReadonlySet<string> = new Set([
-  "model", "purpose", "caller", "queryId", "allowed", "table", "text", "deadlineMs", "signal",
+  "model", "purpose", "caller", "queryId", "allowed", "table", "text", "errorCode",
+  "queryShape", "deadlineMs", "signal",
 ]);
+const ASSISTANT_QUESTION_MAX_CHARS = 1000;
+const ASSISTANT_RESPONSE_MAX_BYTES = 32 * 1024;
+const ASSISTANT_MAX_DEADLINE_MS = 30_000;
 const CAPABILITIES: ReadonlySet<string> = new Set(["read", "write", "admin", "egress"]);
 const PURPOSES: ReadonlySet<string> = new Set([
   "COMPLETE", "CLASSIFY", "EXTRACT", "SUMMARIZE", "SENTIMENT", "TRANSLATE", "EMBED", "ASSISTANT",
@@ -190,7 +199,13 @@ const FAILURE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["STATEMENT_TIMEOUT", "The AI request exceeded its deadline."],
   ["OPERATION_OUTCOME_UNKNOWN", "The AI request outcome is unknown."],
   ["QUERY_CANCELLED", "The query was cancelled."],
+  ["VECTOR_DIMENSION_MISMATCH", "The embedding dimension does not match the registered model."],
+  ["INVALID_VALUE_FOR_TYPE", "The AI value does not match the expected type."],
 ]);
+const EXTRA_CORE_ERRORS: Readonly<Record<string, { sqlstate: string; status: number }>> = {
+  VECTOR_DIMENSION_MISMATCH: { sqlstate: "22023", status: 400 },
+  INVALID_VALUE_FOR_TYPE: { sqlstate: "22018", status: 400 },
+};
 const HISTORY_COLUMNS: ResultSet["columns"] = [
   { name: "ATTEMPT_ID", type: "text" },
   { name: "REQUEST_ID", type: "text" },
@@ -221,14 +236,18 @@ function normalizeCode(code: string, fallback: string): string {
 
 function fail(code: string, fallback = "AI_UNAVAILABLE", message?: string): CoreFailure {
   const selected = normalizeCode(code, normalizeCode(fallback, "INTERNAL_ERROR"));
-  return codedFailure(
-    selected,
-    message ?? FAILURE_MESSAGES.get(selected) ?? "The AI request could not be completed.",
-    "INTERNAL_ERROR",
-  );
+  const text = message ?? FAILURE_MESSAGES.get(selected) ?? "The AI request could not be completed.";
+  const extra = EXTRA_CORE_ERRORS[selected];
+  if (extra !== undefined) {
+    return new CoreFailure({ code: selected, message: text, ...extra });
+  }
+  return codedFailure(selected, text, "INTERNAL_ERROR");
 }
 
 function ledgerCode(code: string): AiErrorCode {
+  if (code === "VECTOR_DIMENSION_MISMATCH" || code === "INVALID_VALUE_FOR_TYPE") {
+    return "AI_RESPONSE_INVALID";
+  }
   return LEDGER_ERRORS.has(code) ? (code as AiErrorCode) : "AI_UNAVAILABLE";
 }
 
@@ -330,6 +349,18 @@ function freezeRequest(input: unknown): { ok: true; request: FrozenRequest } | {
     if (typeof value !== "string") return { ok: false };
     text = value;
   }
+  let errorCode: string | undefined;
+  if (Object.hasOwn(input, "errorCode") && input["errorCode"] !== undefined) {
+    const value = input["errorCode"];
+    if (!isAssistantErrorCode(value)) return { ok: false };
+    errorCode = value;
+  }
+  let queryShape: readonly string[] | undefined;
+  if (Object.hasOwn(input, "queryShape") && input["queryShape"] !== undefined) {
+    const value = input["queryShape"];
+    if (!isAssistantShape(value)) return { ok: false };
+    queryShape = Object.freeze([...value]);
+  }
   const deadlineMs = input["deadlineMs"];
   if (typeof deadlineMs !== "number" || !Number.isSafeInteger(deadlineMs) || deadlineMs < 0) {
     return { ok: false };
@@ -357,6 +388,8 @@ function freezeRequest(input: unknown): { ok: true; request: FrozenRequest } | {
       allowed,
       table,
       text,
+      errorCode,
+      queryShape,
       deadlineMs,
       signal,
     },
@@ -586,8 +619,40 @@ function contextDifferenceCode(previous: NormalizedContext, current: NormalizedC
   return "AUTHORIZATION_UNAVAILABLE";
 }
 
+function isWorkbenchAssistantRequest(
+  request: Pick<FrozenRequest, "purpose" | "caller">,
+): boolean {
+  return request.purpose === "ASSISTANT" && request.caller === "WORKBENCH";
+}
+
 function buildFields(request: FrozenRequest, context: NormalizedContext): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
+  const hasText = request.text !== undefined;
+  const hasErrorCode = request.errorCode !== undefined;
+  const hasQueryShape = request.queryShape !== undefined;
+  const extraCount = Number(hasText) + Number(hasErrorCode) + Number(hasQueryShape);
+  if (extraCount > 1) {
+    throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
+  }
+  if ((hasErrorCode || hasQueryShape) && (
+    request.purpose !== "ASSISTANT" || context.scope !== "MASKED_DATA"
+  )) {
+    throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
+  }
+  if (hasText && context.scope !== "MASKED_DATA") {
+    throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
+  }
+  if (isWorkbenchAssistantRequest(request)) {
+    if (request.table === undefined || context.table === null) {
+      throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
+    }
+    if (hasText) {
+      const question = request.text as string;
+      if (question.trim().length === 0 || question.length > ASSISTANT_QUESTION_MAX_CHARS) {
+        throw fail("INVALID_PARAMETER_VALUE", "INVALID_PARAMETER_VALUE");
+      }
+    }
+  }
   if (context.table !== null) {
     if (request.purpose !== "ASSISTANT") {
       throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
@@ -596,11 +661,14 @@ function buildFields(request: FrozenRequest, context: NormalizedContext): Record
     fields["columnNames"] = [...context.table.metadata.columnNames];
     fields["columnTypes"] = [...context.table.metadata.columnTypes];
   }
-  if (request.text !== undefined) {
-    if (context.scope !== "MASKED_DATA") {
-      throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
-    }
+  if (hasText) {
     fields["text"] = request.text;
+  }
+  if (hasErrorCode) {
+    fields["errorCode"] = request.errorCode;
+  }
+  if (hasQueryShape) {
+    fields["queryShape"] = Object.freeze([...(request.queryShape as readonly string[])]);
   }
   if (Object.keys(fields).length === 0) {
     throw fail("AI_DATA_SCOPE_VIOLATION", "AI_DATA_SCOPE_VIOLATION");
@@ -788,6 +856,8 @@ function auditMalformed(
       allowed: undefined,
       table: undefined,
       text: undefined,
+      errorCode: undefined,
+      queryShape: undefined,
       deadlineMs: 0,
       signal: undefined,
     };
@@ -1059,6 +1129,35 @@ function validateResult(raw: unknown): ValidatedResult {
   };
 }
 
+function validAssistantReply(text: string): boolean {
+  return text.trim().length > 0 &&
+    new TextEncoder().encode(text).length <= ASSISTANT_RESPONSE_MAX_BYTES;
+}
+
+function verifyAssistantReturn(
+  deps: Pick<AiGovernanceDeps, "context" | "now">,
+  session: string,
+  request: FrozenRequest,
+  previous: NormalizedContext,
+): void {
+  if (safeNow(deps) >= request.deadlineMs) {
+    throw fail("STATEMENT_TIMEOUT", "AI_UNAVAILABLE");
+  }
+  let current: NormalizedContext;
+  try {
+    current = getContext(deps, session, request.model, request.table);
+  } catch (error) {
+    const code = normalizeCode(
+      errorCodeOf(error, "AUTHORIZATION_UNAVAILABLE"),
+      "AUTHORIZATION_UNAVAILABLE",
+    );
+    throw fail(code, "AUTHORIZATION_UNAVAILABLE");
+  }
+  if (contextKey(previous) !== contextKey(current)) {
+    throw fail(contextDifferenceCode(previous, current), "AUTHORIZATION_UNAVAILABLE");
+  }
+}
+
 function queryCancelled(): CoreFailure {
   return fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
 }
@@ -1318,7 +1417,33 @@ async function runAttempt(
   }
 
   if (result.status === "ok") {
-    if (sqlBatch !== null && !sqlBatchReplyValid(sqlBatch.valid, result.text as string)) {
+    const text = result.text as string;
+    if (isWorkbenchAssistantRequest(request)) {
+      let failureCode: string | null = null;
+      if (!validAssistantReply(text)) {
+        failureCode = "AI_RESPONSE_INVALID";
+      } else {
+        try {
+          verifyAssistantReturn(deps, session, request, plan.context);
+        } catch (error) {
+          failureCode = error instanceof CoreFailure ? error.code : "INTERNAL_ERROR";
+        }
+      }
+      if (failureCode !== null) {
+        settleResult(ledger, attemptId, {
+          status: "failed",
+          text: undefined,
+          code: failureCode,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          neurons: result.neurons,
+          estimatedMicros: result.estimatedMicros,
+        }, false);
+        if (request.signal?.aborted) throw fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
+        throw fail(failureCode, failureCode === "INTERNAL_ERROR" ? "INTERNAL_ERROR" : "AI_UNAVAILABLE");
+      }
+      settleResult(ledger, attemptId, result, true);
+    } else if (sqlBatch !== null && !sqlBatchReplyValid(sqlBatch.valid, text)) {
       settleResult(ledger, attemptId, {
         status: "failed",
         text: undefined,
@@ -1332,7 +1457,7 @@ async function runAttempt(
       settleResult(ledger, attemptId, result, true);
     }
     if (request.signal?.aborted) throw fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
-    return { kind: "ok", text: result.text as string };
+    return { kind: "ok", text };
   }
   const code = normalizeCode(result.code ?? "AI_UNAVAILABLE", "AI_UNAVAILABLE");
   settleResult(ledger, attemptId, result, false);
@@ -1366,15 +1491,22 @@ async function invokeGovernedInternal(
     checkCancelled(request.signal);
     const now = safeNow(deps);
     const requestId = freshId(deps, now);
-    const first = await runAttempt(deps, session, request, requestId, null, true, sqlBatch);
-    checkCancelled(request.signal);
+    const effective = isWorkbenchAssistantRequest(request) &&
+        request.deadlineMs > now + ASSISTANT_MAX_DEADLINE_MS
+      ? {
+          ...request,
+          deadlineMs: Math.min(request.deadlineMs, now + ASSISTANT_MAX_DEADLINE_MS),
+        }
+      : request;
+    const first = await runAttempt(deps, session, effective, requestId, null, true, sqlBatch);
+    checkCancelled(effective.signal);
     if (first.kind === "ok") return first.text;
-    checkCancelled(request.signal);
-    if (safeNow(deps) >= request.deadlineMs) {
+    checkCancelled(effective.signal);
+    if (safeNow(deps) >= effective.deadlineMs) {
       throw fail("STATEMENT_TIMEOUT", "AI_UNAVAILABLE");
     }
-    const second = await runAttempt(deps, session, request, requestId, first.baseline, false, sqlBatch);
-    checkCancelled(request.signal);
+    const second = await runAttempt(deps, session, effective, requestId, first.baseline, false, sqlBatch);
+    checkCancelled(effective.signal);
     if (second.kind === "ok") return second.text;
     throw fail("AI_UNAVAILABLE", "AI_UNAVAILABLE");
   } catch (error) {

@@ -1,13 +1,13 @@
 # 2-21　AI アダプターとガバナンス
 
-[ADR-0002](../adr/0002-ai-and-ml.md) と [互換仕様 §9.14](snowflake-compat.md#914-aiとml) を実行経路に適用する。対象はモデル管理、送信前の認可、共通 HTTP アダプター、日次予算、監査。SQL の行評価とエンジンからの接続は [2-22](ai-sql.md)、埋め込みの実行は 2-23、アシスタントは 2-24 で接続する。任意の本文を送れる公開 API は設けない。
+[ADR-0002](../adr/0002-ai-and-ml.md) と [互換仕様 §9.14](snowflake-compat.md#914-aiとml) を実行経路に適用する。対象はモデル管理、送信前の認可、共通 HTTP アダプター、日次予算、監査。SQL の行評価とエンジンからの接続は [2-22](ai-sql.md)、埋め込みの実行は [2-23](vector-search.md)、アシスタントは [2-24](workbench-assistant.md) で接続する。任意の本文を送れる公開 API は設けない。
 
 ## 1. 制御プレーン
 
 - AI MODEL の CREATE、SHOW、DESCRIBE、DROP、GRANT USAGE、REVOKE USAGE は制御文。ML は未対応のまま。作成権限は明示付与する。作成時はアダプター上の名前、用途、次元を配備設定の許可リストと照合し、履歴の再生では当時の登録内容を復元する。利用時に現行の設定でも再認可する。資格情報はモデル定義に含めない。
 - `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` は制御プレーンで読む。初版はこの単独の形のみで、ウェアハウスを起動しない。本人の行に限定しアカウントの MONITOR USAGE で全件を許す。フィルターは件数制限より先。新しい順で最大 1,000 件。表示するのは §9.14.3 の列だけ。履歴経路には read が必要。
 - 内部呼び出しは認証済みセッションの AccountService からのみ開始する。各試行で現在の利用者・主ロール・有効ロール・対象 ID と定義・参照元・設定を確認し、変更や不明点があれば中止する。能力を指定した要求には read と egress の両方を要求する。CLI と MCP は能力の指定を必須とする。AI_ENABLED が偽、経路未設定、停止、通信不能なら AI_UNAVAILABLE。モデルが不可視なら OBJECT_NOT_FOUND。送信条件に違反すれば AI_DATA_SCOPE_VIOLATION。拒否の入力をエラーに含めない。
-- 初版のメタデータ入力は ASSISTANT 用途で、指定した可視の表からカタログが組み立てるオブジェクト名、列名、型に限定する。クライアント提供のメタデータを信用しない。その他の用途と自由文は MASKED_DATA が必要。データ入力は内部でポリシー適用済みと確認した文字列のみ。2-22 では認可済みの内部 SELECT の結果から引数列だけを取り出す。コメント、SQL 本文、エラー、結果セットを経路に追加しない。未知の項目を拒否する。
+- 初版のメタデータ入力は ASSISTANT 用途で、指定した可視の表からカタログが組み立てるオブジェクト名、列名、型に限定する。クライアント提供のメタデータを信用しない。その他の用途と自由文は MASKED_DATA が必要。データ入力は内部でポリシー適用済みと確認した文字列のみ。2-22 では認可済みの内部 SELECT の結果から引数列だけを取り出す。コメント、SQL 本文、エラー本文、結果セットを経路に追加しない。未知の項目を拒否する。
 
 ## 2. 配備と送信
 
@@ -34,9 +34,11 @@ AI は設定なしで起動できる。AI の設定不備が通常操作に波�
 
 `apps/edge/src/ai/adapter.ts` から次を公開する。失敗は code のある例外で返し、本文を含めない。1 回の send は HTTP 1 回だけ。再認可・再試行は呼び出し側で行う。
 
-- `createAiAdapter(env, fetcher = fetch)` は環境変数 AI_ROUTE_JSON と AI_API_TOKEN を読む。経路 JSON の必須キーは id、version、provider（workers-ai または openai）、logsDisabled、cacheDisabled、retriesDisabled（3 個とも true）、models（配列）、timeoutMs（1〜30000）。workers-ai は accountId と gatewayId、openai は origin を指定する。モデルごとのキーは name、purposes（大文字の配列）、fields（許可する objectName、columnNames、columnTypes、text の配列）、inputTokenLimit、maxTokens、inputMicrosPerMillion、outputMicrosPerMillion。EMBED の場合だけ dimension。任意の Neuron 換算用に inputNeuronsPerMillion と outputNeuronsPerMillion の組を指定できる。既知の単価と有限の上限を要求する。
-- 戻り値は id、version、timeoutMs、`checkModel(name: string, purposes: string[], dimension: number | null): void`、`prepare(name: string, purpose: string, fields: Record<string, unknown>, scope: string)` を持つ。text は単一の文字列、objectName は文字列、columnNames と columnTypes は文字列配列。ASSISTANT のみメタデータ可。その他は text のみ。未許可キーが一つでもあれば拒否する。
+- `createAiAdapter(env, fetcher = fetch)` は環境変数 AI_ROUTE_JSON と AI_API_TOKEN を読む。経路 JSON の必須キーは id、version、provider（workers-ai または openai）、logsDisabled、cacheDisabled、retriesDisabled（3 個とも true）、models（配列）、timeoutMs（1〜30000）。workers-ai は accountId と gatewayId、openai は origin を指定する。モデルごとのキーは name、purposes（大文字の配列）、fields（許可する objectName、columnNames、columnTypes、text、errorCode、queryShape の配列）、inputTokenLimit、maxTokens、inputMicrosPerMillion、outputMicrosPerMillion。EMBED の場合だけ dimension。任意の Neuron 換算用に inputNeuronsPerMillion と outputNeuronsPerMillion の組を指定できる。既知の単価と有限の上限を要求する。
+- 戻り値は id、version、timeoutMs、`checkModel(name: string, purposes: string[], dimension: number | null): void`、`prepare(name: string, purpose: string, fields: Record<string, unknown>, scope: string, sqlBatch?: boolean)` を持つ。text は単一の文字列、objectName は文字列、columnNames と columnTypes は文字列配列。ASSISTANT のみメタデータ可。2-24 は追加で定型コード errorCode または構造の列挙 queryShape を許可できる。いずれも MASKED_DATA と項目別の許可が必要。その他の用途の入力は text のみ。未許可キーが一つでもあれば拒否する。
 - prepare は同期検査し、`{reservedMicros: number, send(timeoutMs: number, signal?: AbortSignal): Promise<AiResult>}` を返す。入力はこの時点で直列化・固定する。AiResult は `{status: "ok" | "retry" | "failed" | "unknown", text?: string, code?: string, inputTokens?: number, outputTokens?: number, neurons?: number, estimatedMicros?: number}`。使用量が確定したときだけ金額を返す。正しい出力でも使用量不明なら予約額を保持する。非成功時は本文を含めない。上限超過は unknown。応答上限 1 MiB、入力項目の JSON は 64 KiB まで。
+
+EMBED は明示したモデルに登録した次元と経路の dimension が一致する場合に限る。SQL の実行経路だけが sqlBatch に true を渡す。通常の単一入力はバッチと同じ JSON 形式でも分割しない。認可済みの本文を embeddings の input にまとめ、応答の index と次元を検証する。SQL 文内での対応付けと制限は [2-23 §3](vector-search.md#3-ai_embed) に従う。
 
 ### 4.2 台帳
 
@@ -53,6 +55,6 @@ AI は設定なしで起動できる。AI の設定不備が通常操作に波�
 
 ### 4.4 呼び出し境界
 
-- AccountService の内部メソッド `invokeAi(session, request): Promise<string>` を使う。request は model、purpose、caller、任意の queryId、allowed、table、text、deadlineMs（UTC の絶対時刻）を持つ。要求 ID は要求ごとに、試行 ID は試行ごとにサーバーが発行する。SQL のクエリ ID が未指定の場合はサーバーで補う。table があるときはカタログからのみメタデータを構成する。text は将来のポリシー評価器からの入力であり、任意の HTTP・DO RPC・SQL 引数から渡せる経路は作らない。呼び出し元が渡した文字列をポリシー適用済みと判定する仕組みは設けない。
+- AccountService の内部メソッド `invokeAi(session, request): Promise<string>` を使う。request は model、purpose、caller、任意の queryId、allowed、table、text、[ワークベンチ専用の errorCode または queryShape](workbench-assistant.md)、deadlineMs（UTC の絶対時刻）を持つ。要求 ID は要求ごとに、試行 ID は試行ごとにサーバーが発行する。SQL のクエリ ID が未指定の場合はサーバーで補う。table があるときはカタログからのみメタデータを構成する。text は将来のポリシー評価器からの入力であり、任意の HTTP・DO RPC・SQL 引数から渡せる経路は作らない。呼び出し元が渡した文字列をポリシー適用済みと判定する仕組みは設けない。
 - Wasm 要求の結果を初回と送信直前に照合する。再試行では初回の主体、モデル、テーブル、経路、予算と同一であることを確認する。アカウント正本が同期されていなければ送らない。SQLite の永続化確認後、送信までの間に非同期処理を挟まない。期限切れや認可変更で未送信が確実なら失敗を記録し 0 で精算する。確認できない試行は保留する。記録不能のときは結果も返さない。
 - 送信先不明の拒否を含め、本人を確定できた要求は監査する。認証失敗は通常の認証監査に従う。履歴は SQL で大文字のスネークケース列名を返す。内部 ID の形式を保ち、費用は整数のまま表示する。AT は UTC の Unix 時刻をマイクロ秒で、NEURONS_USED はトークンから換算して試行ごとに切り上げた整数を返す。換算の設定や実績がなければ NULL。

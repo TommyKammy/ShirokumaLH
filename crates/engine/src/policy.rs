@@ -238,6 +238,7 @@ fn canonical_expr(
         ));
     }
     crate::routine::expand(&mut expr, security)?;
+    crate::vector::rewrite_expr(&mut expr)?;
     crate::variant::rewrite_expr_typed(&mut expr, columns)?;
     Ok(expr.to_string())
 }
@@ -462,6 +463,7 @@ fn view_inner(
         )
         .await?;
         let mut parsed = crate::engine::parse_bound(&v.sql, &security)?;
+        crate::vector::rewrite_statement(&mut parsed)?;
         crate::variant::rewrite_statement(&mut parsed, &crate::variant::TypeCatalog::empty())?;
         let mut plan = dctx
             .state()
@@ -824,5 +826,125 @@ mod tests {
                 vec![Some("4".into()), Some("abc".into())],
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn vector_cast_row_access_policy_filters_with_cosine_similarity() {
+        let policies = ResolvedPolicies {
+            row_access: Some(RowAccessSpec {
+                policy: "RAP_VECTOR".into(),
+                body: "VECTOR_COSINE_SIMILARITY('[1,0]'::VECTOR(FLOAT,2), CAST('[1,0]' AS VECTOR(FLOAT,2))) = 1.0 AND id <= 2".into(),
+                args: vec![PolicyArg {
+                    name: "id".into(),
+                    column: "ID".into(),
+                }],
+                visible: false,
+            }),
+            masks: Vec::new(),
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                policies
+            )
+            .await,
+            vec![vec![Some("1".into())], vec![Some("2".into())]]
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_cast_mask_policy_uses_cast_and_double_colon() {
+        let policies = ResolvedPolicies {
+            row_access: None,
+            masks: vec![MaskSpec {
+                policy: "MASK_VECTOR".into(),
+                column: "PLAIN".into(),
+                body: "CASE WHEN VECTOR_INNER_PRODUCT(CAST('[1,0]' AS VECTOR(FLOAT,2)), '[1,0]'::VECTOR(FLOAT,2)) = 1.0 AND val = 'null' THEN '***' ELSE val END".into(),
+                args: vec![PolicyArg {
+                    name: "val".into(),
+                    column: "PLAIN".into(),
+                }],
+                visible: false,
+            }],
+            mapping: Vec::new(),
+            column_types: fixture_column_types(),
+        };
+        assert_eq!(
+            run(
+                "SELECT \"ID\", \"PLAIN\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"",
+                policies
+            )
+            .await,
+            vec![
+                vec![Some("1".into()), Some("abc".into())],
+                vec![Some("2".into()), Some("***".into())],
+                vec![Some("3".into()), Some("keep".into())],
+                vec![Some("4".into()), Some("abc".into())],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_expressions_reject_direct_internal_vector_function_calls() {
+        let cases = [
+            ResolvedPolicies {
+                row_access: Some(RowAccessSpec {
+                    policy: "RAP_INTERNAL".into(),
+                    body: "__lh_vector_cast(pl, 2) IS NOT NULL".into(),
+                    args: vec![PolicyArg {
+                        name: "pl".into(),
+                        column: "PLAIN".into(),
+                    }],
+                    visible: true,
+                }),
+                masks: Vec::new(),
+                mapping: Vec::new(),
+                column_types: fixture_column_types(),
+            },
+            ResolvedPolicies {
+                row_access: None,
+                masks: vec![MaskSpec {
+                    policy: "MASK_INTERNAL".into(),
+                    column: "PLAIN".into(),
+                    body: "\"__LH_VECTOR_CAST\"(val, 2) IS NOT NULL".into(),
+                    args: vec![PolicyArg {
+                        name: "val".into(),
+                        column: "PLAIN".into(),
+                    }],
+                    visible: true,
+                }],
+                mapping: Vec::new(),
+                column_types: fixture_column_types(),
+            },
+        ];
+        for policies in cases {
+            let err = build_session(
+                SecurityContext {
+                    role: "ANALYST".into(),
+                    roles: vec!["ANALYST".into(), "PUBLIC".into()],
+                    ..Default::default()
+                },
+                Scope {
+                    tables: vec![ResolvedTable {
+                        name: "D.S.T".into(),
+                        provider: fixture_table(),
+                        policies,
+                        origin: Origin::Managed,
+                    }],
+                    views: Vec::new(),
+                },
+            )
+            .await
+            .err()
+            .expect("direct internal VECTOR call should be rejected");
+            assert_eq!(err.code, ErrorCode::SyntaxError);
+            assert!(
+                err.message
+                    .contains("Internal VECTOR function cannot be called directly."),
+                "{err}"
+            );
+        }
     }
 }

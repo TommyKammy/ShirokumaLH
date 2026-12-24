@@ -1,6 +1,8 @@
 // AI SQL 関数の行評価（仕様書 ai-sql.md §3.2）。純粋で、外部送信は invoke にだけ行う。
 import {
   Field,
+  FixedSizeList,
+  Float32,
   Float64,
   RecordBatch,
   Schema,
@@ -17,7 +19,14 @@ import {
 } from "apache-arrow";
 import { CoreFailure, edgeError } from "../core/wasm";
 
-export type AiSqlPurpose = "COMPLETE" | "CLASSIFY" | "EXTRACT" | "SUMMARIZE" | "SENTIMENT" | "TRANSLATE";
+export type AiSqlPurpose =
+  | "COMPLETE"
+  | "CLASSIFY"
+  | "EXTRACT"
+  | "SUMMARIZE"
+  | "SENTIMENT"
+  | "TRANSLATE"
+  | "EMBED";
 
 export interface AiSqlPlan {
   sql: string;
@@ -30,6 +39,7 @@ export interface AiSqlPlan {
         model: string | null;
         args: number[];
         labels?: string[];
+        dimension?: number;
       }
   )[];
 }
@@ -42,6 +52,10 @@ export type AiBatchInvoke = (
 ) => Promise<string>;
 
 const MAX_BATCH_ROWS = 128;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const EMBED_ENVELOPE_BYTES = 4096;
+const EMBED_ROW_OVERHEAD_BYTES = 64;
+const EMBED_NUMBER_JSON_BYTES = 32;
 const MAX_ROWS = 100_000;
 const MAX_BATCHES = 1_024;
 const MAX_BATCH_JSON_BYTES = 48 * 1_024;
@@ -59,6 +73,7 @@ const ARITY: Record<AiSqlPurpose, number> = {
   SUMMARIZE: 1,
   SENTIMENT: 1,
   TRANSLATE: 3,
+  EMBED: 1,
 };
 
 const LOGICAL_TYPE_METADATA_KEY = "shirokuma.logical_type";
@@ -118,11 +133,14 @@ function digitCount(value: number): number {
   return value < 10 ? 1 : value < 100 ? 2 : 3;
 }
 
+type AiValue = string | number | number[];
+
 interface Entry {
   index: number;
   model: string;
   purpose: AiSqlPurpose;
   labelsSet: Set<string> | undefined;
+  dimension: number | null;
   argsJson: string;
   innerArgsBytes: number;
   outerArgsBytes: number;
@@ -132,6 +150,7 @@ interface Entry {
 interface Group {
   model: string;
   purpose: AiSqlPurpose;
+  dimension: number | null;
   entries: Entry[];
   byArgs: Map<string, Entry>;
 }
@@ -143,6 +162,8 @@ interface AiColumn {
   argIndices: number[];
   labels: string[] | undefined;
   labelsSet: Set<string> | undefined;
+  dimension: number | null;
+  listType: FixedSizeList<Float32> | null;
   groupKey: string;
   group: Group | undefined;
   mapping: Int32Array;
@@ -163,7 +184,8 @@ interface Batch {
 interface ReplyAnalysis {
   valid: boolean;
   fatal: boolean;
-  values: (string | number | null)[];
+  dimensionMismatch: boolean;
+  values: (AiValue | null)[];
 }
 
 function invalidPlan(message = "Invalid AI SQL plan."): never {
@@ -188,7 +210,25 @@ function isSemiStructuredField(field: Field): boolean {
   return SEMI_STRUCTURED_LOGICAL_TYPES.has(logicalType.trim().toUpperCase());
 }
 
+function embeddingStatus(value: unknown, dimension: number): "ok" | "invalid" | "mismatch" {
+  if (!Array.isArray(value)) return "invalid";
+  if (value.length !== dimension) return "mismatch";
+  for (const element of value) {
+    if (
+      typeof element !== "number" ||
+      !Number.isFinite(element) ||
+      !Number.isFinite(Math.fround(element))
+    ) {
+      return "invalid";
+    }
+  }
+  return "ok";
+}
+
 function validReplyValue(value: unknown, purpose: AiSqlPurpose, entry: Entry): boolean {
+  if (purpose === "EMBED") {
+    return entry.dimension !== null && embeddingStatus(value, entry.dimension) === "ok";
+  }
   if (purpose === "SENTIMENT") {
     return typeof value === "number" && Number.isFinite(value) && value >= -1 && value <= 1;
   }
@@ -197,40 +237,71 @@ function validReplyValue(value: unknown, purpose: AiSqlPurpose, entry: Entry): b
   return true;
 }
 
+function vectorDimensionMismatch(): CoreFailure {
+  return new CoreFailure({
+    code: "VECTOR_DIMENSION_MISMATCH",
+    sqlstate: "22023",
+    status: 400,
+    message: "The embedding dimension does not match the registered model.",
+  });
+}
+
 /** 応答を検査する。ERROR では valid=false を失敗に、NULL では fatal/行単位の値を返す。 */
 function analyzeReply(raw: unknown, purpose: AiSqlPurpose, entries: Entry[]): ReplyAnalysis {
   const count = entries.length;
-  const values: (string | number | null)[] = new Array<string | number | null>(count).fill(null);
-  if (typeof raw !== "string") return { valid: false, fatal: true, values };
+  const values: (AiValue | null)[] = new Array<AiValue | null>(count).fill(null);
+  if (typeof raw !== "string") {
+    return { valid: false, fatal: true, dimensionMismatch: false, values };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { valid: false, fatal: true, values };
+    return { valid: false, fatal: true, dimensionMismatch: false, values };
   }
-  if (!isPlainObject(parsed)) return { valid: false, fatal: true, values };
+  if (!isPlainObject(parsed)) {
+    return { valid: false, fatal: true, dimensionMismatch: false, values };
+  }
   const keys = Object.keys(parsed);
   if (keys.length !== 1 || !Object.hasOwn(parsed, "rows")) {
-    return { valid: false, fatal: true, values };
+    return { valid: false, fatal: true, dimensionMismatch: false, values };
   }
   const rows = parsed["rows"];
-  if (!Array.isArray(rows)) return { valid: false, fatal: true, values };
+  if (!Array.isArray(rows)) {
+    return { valid: false, fatal: true, dimensionMismatch: false, values };
+  }
 
   const seen = new Uint8Array(count);
   const bad = new Uint8Array(count);
   let invalid = false;
+  let dimensionMismatch = false;
 
   for (const row of rows) {
-    if (!isPlainObject(row)) return { valid: false, fatal: true, values };
+    if (!isPlainObject(row)) {
+      return { valid: false, fatal: true, dimensionMismatch: false, values };
+    }
     const id = row["id"];
     if (typeof id !== "number" || !Number.isInteger(id) || id < 0 || id >= count) {
-      return { valid: false, fatal: true, values };
+      return { valid: false, fatal: true, dimensionMismatch: false, values };
     }
     const rowKeys = Object.keys(row);
     let rowBad =
       rowKeys.length !== 2 || !Object.hasOwn(row, "id") || !Object.hasOwn(row, "value");
     const value = row["value"];
-    if (!rowBad && !validReplyValue(value, purpose, entries[id]!)) rowBad = true;
+    let embedValue: number[] | null = null;
+    if (!rowBad && purpose === "EMBED") {
+      const status = embeddingStatus(value, entries[id]!.dimension!);
+      if (status === "mismatch") {
+        dimensionMismatch = true;
+        rowBad = true;
+      } else if (status === "invalid") {
+        rowBad = true;
+      } else {
+        embedValue = (value as number[]).map((element) => Math.fround(element));
+      }
+    } else if (!rowBad && !validReplyValue(value, purpose, entries[id]!)) {
+      rowBad = true;
+    }
     if (seen[id] === 1) {
       bad[id] = 1;
       values[id] = null;
@@ -243,7 +314,7 @@ function analyzeReply(raw: unknown, purpose: AiSqlPurpose, entries: Entry[]): Re
       values[id] = null;
       invalid = true;
     } else {
-      values[id] = value as string | number;
+      values[id] = purpose === "EMBED" ? embedValue! : (value as string | number);
     }
   }
 
@@ -258,7 +329,12 @@ function analyzeReply(raw: unknown, purpose: AiSqlPurpose, entries: Entry[]): Re
     }
   }
 
-  return { valid: !invalid, fatal: false, values };
+  return {
+    valid: !invalid && !dimensionMismatch,
+    fatal: false,
+    dimensionMismatch,
+    values,
+  };
 }
 
 function makeUtf8Data(
@@ -309,7 +385,7 @@ function makeFloat64Data(
   mapping: Int32Array,
   offset: number,
   count: number,
-  results: readonly (string | number | null)[],
+  results: readonly (AiValue | null)[],
 ): Data<Float64> {
   const data = new Float64Array(count);
   const bitmap = new Uint8Array((count + 7) >> 3);
@@ -337,6 +413,61 @@ function makeFloat64Data(
     });
   }
   return makeData<Float64>({ type: new Float64(), length: count, data });
+}
+
+function maxEmbeddingBatchRows(dimension: number): number {
+  const perRow = dimension * EMBED_NUMBER_JSON_BYTES + EMBED_ROW_OVERHEAD_BYTES;
+  const fit = Math.floor((MAX_RESPONSE_BYTES - EMBED_ENVELOPE_BYTES) / perRow);
+  return Math.max(1, Math.min(MAX_BATCH_ROWS, fit));
+}
+
+function makeEmbeddingData(
+  mapping: Int32Array,
+  offset: number,
+  count: number,
+  results: readonly (AiValue | null)[],
+  dimension: number,
+  listType: FixedSizeList<Float32>,
+): Data<FixedSizeList<Float32>> {
+  const childValues = new Float32Array(count * dimension);
+  const bitmap = new Uint8Array((count + 7) >> 3);
+  let nullCount = 0;
+  for (let i = 0; i < count; i++) {
+    const index = mapping[offset + i]!;
+    const value = index < 0 ? null : results[index]!;
+    if (!Array.isArray(value) || value.length !== dimension) {
+      nullCount++;
+      continue;
+    }
+    const base = i * dimension;
+    for (let j = 0; j < dimension; j++) {
+      const element = value[j]!;
+      if (typeof element !== "number" || !Number.isFinite(element)) {
+        throw edgeError("INTERNAL_ERROR", "Invalid AI SQL result value.");
+      }
+      childValues[base + j] = Math.fround(element);
+    }
+    bitmap[i >> 3]! |= 1 << (i & 7);
+  }
+  const child = makeData<Float32>({
+    type: new Float32(),
+    length: count * dimension,
+    data: childValues,
+  });
+  if (nullCount > 0) {
+    return makeData<FixedSizeList<Float32>>({
+      type: listType,
+      length: count,
+      nullBitmap: bitmap,
+      nullCount,
+      child,
+    });
+  }
+  return makeData<FixedSizeList<Float32>>({
+    type: listType,
+    length: count,
+    child,
+  });
 }
 
 function batchText(purpose: AiSqlPurpose, entries: Entry[]): string {
@@ -427,6 +558,21 @@ export async function evaluateAiSql(
     } else if (raw.labels !== undefined) {
       invalidPlan();
     }
+    let dimension: number | null = null;
+    if (purpose === "EMBED") {
+      const rawDimension: unknown = raw.dimension;
+      if (
+        typeof rawDimension !== "number" ||
+        !Number.isSafeInteger(rawDimension) ||
+        rawDimension < 1 ||
+        rawDimension > 4096
+      ) {
+        invalidPlan("Invalid embedding dimension.");
+      }
+      dimension = rawDimension;
+    } else if (raw.dimension !== undefined) {
+      invalidPlan();
+    }
     const mappingSize = totalRows * Int32Array.BYTES_PER_ELEMENT;
     if (mappingSize > MAX_MAPPING_BYTES - mappingBytes) {
       throw edgeError("RESOURCE_LIMIT_EXCEEDED", "AI SQL plan exceeds the row mapping limit.");
@@ -434,6 +580,9 @@ export async function evaluateAiSql(
     mappingBytes += mappingSize;
     const mapping = new Int32Array(totalRows);
     mapping.fill(-1);
+    const listType = purpose === "EMBED"
+      ? new FixedSizeList(dimension!, new Field("item", new Float32(), false))
+      : null;
     const column: AiColumn = {
       kind: "ai",
       purpose,
@@ -441,11 +590,19 @@ export async function evaluateAiSql(
       argIndices,
       labels,
       labelsSet,
-      groupKey: JSON.stringify([raw.model, purpose]),
+      dimension,
+      listType,
+      groupKey: JSON.stringify([raw.model, purpose, dimension]),
       group: undefined,
       mapping,
     };
-    fields.push(new Field(raw.name, purpose === "SENTIMENT" ? new Float64() : new Utf8(), true));
+    fields.push(
+      new Field(
+        raw.name,
+        listType ?? (purpose === "SENTIMENT" ? new Float64() : new Utf8()),
+        true,
+      ),
+    );
     outputs.push(column);
     aiColumns.push(column);
   }
@@ -492,7 +649,13 @@ export async function evaluateAiSql(
         if (group === undefined) {
           group = groups.get(column.groupKey);
           if (group === undefined) {
-            group = { model: column.model, purpose: column.purpose, entries: [], byArgs: new Map() };
+            group = {
+              model: column.model,
+              purpose: column.purpose,
+              dimension: column.dimension,
+              entries: [],
+              byArgs: new Map(),
+            };
             groups.set(column.groupKey, group);
           }
           column.group = group;
@@ -518,6 +681,7 @@ export async function evaluateAiSql(
             model: column.model,
             purpose: column.purpose,
             labelsSet: column.labelsSet,
+            dimension: column.dimension,
             argsJson,
             innerArgsBytes,
             outerArgsBytes: jsonStringContentBytes(argsJson),
@@ -556,8 +720,11 @@ export async function evaluateAiSql(
       currentOuter = 0;
     };
 
+    const rowLimit = group.purpose === "EMBED"
+      ? maxEmbeddingBatchRows(group.dimension!)
+      : MAX_BATCH_ROWS;
     for (const entry of group.entries) {
-      if (currentEntries.length >= MAX_BATCH_ROWS) finalize();
+      if (currentEntries.length >= rowLimit) finalize();
       if (currentEntries.length > 0) {
         const id = currentEntries.length;
         const digits = digitCount(id);
@@ -589,10 +756,35 @@ export async function evaluateAiSql(
     finalize();
   }
 
-  const results: (string | number | null)[] = new Array<string | number | null>(entries.length).fill(null);
+  let embeddingOutputBytes = 0;
+  for (const entry of entries) {
+    if (entry.purpose !== "EMBED") continue;
+    const byteCost = entry.dimension! * 4;
+    const remaining = MAX_AI_OUTPUT_BYTES - embeddingOutputBytes;
+    if (entry.multiplicity > Math.floor(remaining / byteCost)) {
+      throw edgeError("RESOURCE_LIMIT_EXCEEDED", "AI SQL output exceeds the value size limit.");
+    }
+    embeddingOutputBytes += byteCost * entry.multiplicity;
+  }
+  let embeddingIpcBytes = 0;
+  for (const column of aiColumns) {
+    if (column.purpose !== "EMBED") continue;
+    embeddingIpcBytes += totalRows * column.dimension! * 4;
+    if (embeddingIpcBytes > MAX_OUTPUT_IPC_BYTES) {
+      throw edgeError("RESOURCE_LIMIT_EXCEEDED", "AI SQL output exceeds the IPC size limit.");
+    }
+  }
+  if (
+    embeddingIpcBytes > 0 &&
+    embeddingIpcBytes + totalRows * 16 + 4096 > MAX_OUTPUT_IPC_BYTES
+  ) {
+    throw edgeError("RESOURCE_LIMIT_EXCEEDED", "AI SQL output exceeds the IPC size limit.");
+  }
+
+  const results: (AiValue | null)[] = new Array<AiValue | null>(entries.length).fill(null);
   const encodedResults: (Uint8Array | null)[] = new Array<Uint8Array | null>(entries.length).fill(null);
   let aiOutputBytes = 0;
-  const recordResult = (index: number, value: string | number | null): void => {
+  const recordResult = (index: number, value: AiValue | null): void => {
     const entry = entries[index]!;
     results[index] = value;
     encodedResults[index] = null;
@@ -602,11 +794,21 @@ export async function evaluateAiSql(
     if (typeof value === "string") {
       bytes = encoder.encode(value);
       byteCost = bytes.byteLength;
-    } else {
+    } else if (typeof value === "number") {
       if (!Number.isFinite(value)) {
         throw edgeError("INTERNAL_ERROR", "Invalid AI SQL result value.");
       }
       byteCost = 8;
+    } else {
+      if (entry.purpose !== "EMBED" || value.length !== entry.dimension) {
+        throw edgeError("INTERNAL_ERROR", "Invalid AI SQL result value.");
+      }
+      for (const element of value) {
+        if (typeof element !== "number" || !Number.isFinite(element)) {
+          throw edgeError("INTERNAL_ERROR", "Invalid AI SQL result value.");
+        }
+      }
+      byteCost = value.length * 4;
     }
     if (byteCost > 0) {
       const remaining = MAX_AI_OUTPUT_BYTES - aiOutputBytes;
@@ -635,6 +837,9 @@ export async function evaluateAiSql(
       throw error;
     }
     const analysis = analyzeReply(reply, batch.purpose, batch.entries);
+    if (analysis.dimensionMismatch) {
+      throw vectorDimensionMismatch();
+    }
     if (!analysis.valid && mode === "ERROR") {
       throw edgeError("AI_RESPONSE_INVALID", "The AI response is invalid.");
     }
@@ -665,6 +870,17 @@ export async function evaluateAiSql(
         children.push(child);
       } else if (column.purpose === "SENTIMENT") {
         children.push(makeFloat64Data(column.mapping, rowOffset, count, results));
+      } else if (column.purpose === "EMBED") {
+        children.push(
+          makeEmbeddingData(
+            column.mapping,
+            rowOffset,
+            count,
+            results,
+            column.dimension!,
+            column.listType!,
+          ),
+        );
       } else {
         children.push(makeUtf8Data(column.mapping, rowOffset, count, encodedResults));
       }

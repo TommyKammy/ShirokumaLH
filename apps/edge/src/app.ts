@@ -30,6 +30,14 @@ import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
 import { ACCOUNT_LOOKUP_TIMEOUT_MS, type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
+import {
+  ASSISTANT_MAX_BODY_BYTES,
+  assistantFailureResponse,
+  isValidAssistantSuggestion,
+  normalizeAssistantStatus,
+  parseAssistantRequest,
+  withNoStore,
+} from "./ai/assistant";
 import { upload } from "./upload";
 import { errorResponse } from "./wire";
 
@@ -56,6 +64,43 @@ function bearer(header: string | undefined): string {
   const m = header?.match(/^Bearer\s+(\S+)$/i);
   if (m === null || m === undefined) throw edgeError("OBJECT_NOT_FOUND", "Session does not exist.");
   return m[1]!;
+}
+
+async function assistantAuthFailure(d: EdgeDeps, error: unknown): Promise<Response> {
+  let failure = error;
+  try {
+    await audited(d.account, auditEvent("LOGIN", "WEB"), async () => {
+      throw error;
+    });
+  } catch (recorded) {
+    failure = recorded;
+  }
+  return assistantFailureResponse(failure);
+}
+
+async function assistantAccess(d: EdgeDeps, request: Request): Promise<{ key: string } | { response: Response }> {
+  let access;
+  try {
+    access = await sqlAccess(d, bearer(request.headers.get("authorization") ?? undefined));
+  } catch (error) {
+    return { response: await assistantAuthFailure(d, error) };
+  }
+  if (access instanceof Response) {
+    try {
+      return { response: withNoStore(await audited(d.account, auditEvent("LOGIN", "WEB"), async () => access)) };
+    } catch (error) {
+      return { response: assistantFailureResponse(error) };
+    }
+  }
+  if (access.allowed !== undefined || access.key.startsWith("cli:")) {
+    return {
+      response: await assistantAuthFailure(
+        d,
+        edgeError("INSUFFICIENT_PRIVILEGES", "The request is not allowed."),
+      ),
+    };
+  }
+  return { key: access.key };
 }
 
 const OIDC_MISMATCH = "OIDC_ISSUER_MISMATCH";
@@ -276,6 +321,76 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const session = await fromAccount(() => d.account.workbenchSession(key),
       d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS);
     return Response.json(session, { headers: { "cache-control": "no-store" } });
+  });
+
+  app.use("/v1/assistant", bodyLimit({
+    maxSize: ASSISTANT_MAX_BODY_BYTES,
+    onError: () =>
+      assistantFailureResponse(
+        edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid."),
+        413,
+      ),
+  }));
+
+  app.get("/v1/assistant", async (c) => {
+    const d = deps(c.env);
+    try {
+      const access = await assistantAccess(d, c.req.raw);
+      if ("response" in access) return access.response;
+      if (d.account.assistantStatus === undefined) {
+        return assistantFailureResponse(edgeError("AI_UNAVAILABLE", "The AI service is unavailable."));
+      }
+      const status = await fromAccount(
+        () => d.account.assistantStatus!(access.key),
+        d.accountLookupTimeoutMs ?? ACCOUNT_LOOKUP_TIMEOUT_MS,
+      );
+      const normalized = normalizeAssistantStatus(status);
+      if (normalized === null) {
+        return assistantFailureResponse(edgeError("INTERNAL_ERROR", "The AI request could not be completed."));
+      }
+      return Response.json(normalized, {
+        headers: { "cache-control": "no-store", pragma: "no-cache" },
+      });
+    } catch (error) {
+      return assistantFailureResponse(error);
+    }
+  });
+
+  app.post("/v1/assistant", async (c) => {
+    const d = deps(c.env);
+    try {
+      const access = await assistantAccess(d, c.req.raw);
+      if ("response" in access) return access.response;
+      let body: unknown;
+      try {
+        const text = await c.req.text();
+        if (new TextEncoder().encode(text).byteLength > ASSISTANT_MAX_BODY_BYTES) {
+          return assistantFailureResponse(
+            edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid."),
+            413,
+          );
+        }
+        body = JSON.parse(text);
+      } catch {
+        return assistantFailureResponse(edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid."));
+      }
+      const request = parseAssistantRequest(body);
+      if (request === null) {
+        return assistantFailureResponse(edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid."));
+      }
+      if (d.account.invokeAssistant === undefined) {
+        return assistantFailureResponse(edgeError("AI_UNAVAILABLE", "The AI service is unavailable."));
+      }
+      const suggestion = await fromAccount(() => d.account.invokeAssistant!(access.key, request));
+      if (!isValidAssistantSuggestion(suggestion)) {
+        return assistantFailureResponse(edgeError("AI_RESPONSE_INVALID", "The AI response is invalid."));
+      }
+      return Response.json({ suggestion }, {
+        headers: { "cache-control": "no-store", pragma: "no-cache" },
+      });
+    } catch (error) {
+      return assistantFailureResponse(error);
+    }
   });
 
   app.get("/v1/queries/active", async (c) =>

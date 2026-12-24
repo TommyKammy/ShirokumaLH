@@ -10,6 +10,7 @@ import { type ExecuteResult, type UploadAdmission, type UploadResult, isOperatio
 import { base64ToBytes } from "./account/export";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
+import type { AssistantRequest, AssistantStatus } from "./ai/assistant";
 import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
 import { type CoreWasm, type StatementActor, edgeError, uuid7 } from "./core/wasm";
 import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
@@ -56,6 +57,10 @@ export interface AccountApi {
   completeSetup(name: string, id: ExternalId, credential: string): Promise<Outcome<{ recovered: boolean }>>;
   /** 測定用。何もせずに返す。 */
   ping(): Promise<Outcome<null>>;
+  /** ワークベンチのアシスタント状態（テスト用の簡易アダプタだけが省略する）。 */
+  assistantStatus?(session: string): Promise<Outcome<AssistantStatus>>;
+  /** ワークベンチのアシスタント呼び出し。汎用 invokeAi は公開せず、固定機能の専用入口にする。 */
+  invokeAssistant?(session: string, request: AssistantRequest): Promise<Outcome<string>>;
 }
 
 export interface WarehouseOptions {

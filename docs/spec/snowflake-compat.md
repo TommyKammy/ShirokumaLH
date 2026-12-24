@@ -1153,7 +1153,7 @@ REVOKE USAGE ON { AI | ML } MODEL <name> FROM ROLE <role>
 
 - AI モデルはアカウント内で一意。アカウントの CREATE AI MODEL で作成する。アダプター上のモデル名は 1〜255 バイトの英数字と `@._/-` の ASCII 文字だけを許す。URL、資格情報、空のパス要素と `.`、`..` 要素を許さない。用途は COMPLETE、CLASSIFY、EXTRACT、SUMMARIZE、SENTIMENT、TRANSLATE、EMBED、ASSISTANT の空でない集合。EMBED を含む場合は次元が必須。それ以外では指定できない。作成・利用時に配備側の許可リストと照合する。
 - 作成者の主ロールが所有し、削除は所有者だけが行う。利用には対応モデルの USAGE が必要。SHOW／DESCRIBE は所有または利用できる対象に限り、接続設定、学習データ、成果物を返さない。暗黙の公開はしない。
-- AI_ENABLED と AI_DATA_SCOPE は管理者だけがアカウントで設定し、下位設定で上書きできない。停止時は AI_UNAVAILABLE。有効でも METADATA_ONLY は許可済みのオブジェクト名・列名・型だけ。全 AI SQL 関数、自由文、説明用の定型エラーコードには MASKED_DATA と項目ごとの明示許可を要求する。コメント、SQL 本文、エラー本文、結果行をアシスタントへ自動送信しない。
+- AI_ENABLED と AI_DATA_SCOPE は管理者だけがアカウントで設定し、下位設定で上書きできない。停止時は AI_UNAVAILABLE。有効でも METADATA_ONLY は許可済みのオブジェクト名・列名・型だけ。全 AI SQL 関数、自由文、説明用の定型エラーコードとクエリ構造には MASKED_DATA と項目ごとの明示許可を要求する。コメント、SQL 本文、エラー本文、結果行を[アシスタント](workbench-assistant.md)へ自動送信しない。
 - CLI・MCP のトークンには基の文の能力に加えて外部送信の Egress が必要。管理能力やモデルの USAGE の代用にはならない。MCP はツール単位に時間・行数・列数・バイト数を制限し、結果の切り詰めを明示する。
 
 | 管理文・履歴 | 経路 | 段階・確認 |
@@ -1170,8 +1170,8 @@ REVOKE USAGE ON { AI | ML } MODEL <name> FROM ROLE <role>
 | `AI_EXTRACT(text, question)`、`AI_SUMMARIZE(text)` | VARCHAR の抽出結果、要約 | 2-22 可（ローカル） |
 | `AI_SENTIMENT(text)` | FLOAT（−1〜1） | 2-22 可（ローカル） |
 | `AI_TRANSLATE(text, from_lang, to_lang)` | VARCHAR の訳文 | 2-22 可（ローカル） |
-| `AI_EMBED(model, text)` | モデルに登録した次元の VECTOR(FLOAT, n) | 2-23 未確認 |
-| `VECTOR_COSINE_SIMILARITY(a,b)`、`VECTOR_L2_DISTANCE(a,b)`、`VECTOR_INNER_PRODUCT(a,b)` | 同一次元の 2 値から FLOAT の余弦類似度、距離、内積 | 2-23 未確認 |
+| `AI_EMBED(model, text)` | モデルに登録した次元の VECTOR(FLOAT, n) | [2-23 可（ローカル、模擬モデル）](../measurements/2-23-vector-search.md) |
+| `VECTOR_COSINE_SIMILARITY(a,b)`、`VECTOR_L2_DISTANCE(a,b)`、`VECTOR_INNER_PRODUCT(a,b)` | 同一次元の 2 値から FLOAT の余弦類似度、距離、内積 | [2-23 可（ローカル）](../measurements/2-23-vector-search.md) |
 
 model は登録した SQL 名を表す文字列リテラル。省略形の関数は対応する用途ごとの既定モデルを文開始時に解決する。未設定なら AI_UNAVAILABLE。各用途は関数名の AI_ を除いた名前に対応する。入力の SQL NULL は送信せず NULL を返す。認可と送信範囲は行評価前に検査し、送信時にも再確認する。
 

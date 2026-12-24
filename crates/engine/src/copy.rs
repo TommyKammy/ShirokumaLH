@@ -112,6 +112,7 @@ struct Decoder<'a> {
     schema: SchemaRef,
     limits: &'a [(usize, u32)],
     variants: &'a [(String, String)],
+    vectors: &'a [crate::vector_storage::VectorColumn],
     rows: Vec<Row>,
     batches: Vec<RecordBatch>,
     parsed: u64,
@@ -307,7 +308,25 @@ impl Decoder<'_> {
         let mut valid = vec![true; rows];
         let mut arrays = Vec::new();
         for (i, (field, input)) in self.schema.fields().iter().zip(inputs).enumerate() {
-            let mut col = cast(input.as_ref(), field.data_type()).map_err(|_| bad())?;
+            let mut col = if self
+                .vectors
+                .iter()
+                .any(|vector| vector.name == field.name().as_str())
+            {
+                // CSV/JSON supply text. An omitted nullable VECTOR column (or an
+                // all-null column) is an all-null StringArray; turn only that
+                // into a typed NULL. Non-null text is still rejected by the
+                // normal VECTOR validation path.
+                let vector_input =
+                    if input.data_type() == &DataType::Utf8 && input.null_count() == input.len() {
+                        new_null_array(&DataType::Null, input.len())
+                    } else {
+                        Arc::clone(&input)
+                    };
+                crate::vector_storage::coerce_vector_array(&vector_input, field)?
+            } else {
+                cast(input.as_ref(), field.data_type()).map_err(|_| bad())?
+            };
             if let Some(kind) = self.variant_kind(field.name()) {
                 let text = cast(col.as_ref(), &DataType::Utf8).map_err(|_| bad())?;
                 let strings = text
@@ -636,8 +655,12 @@ impl Engine {
                     namespace: b.namespace.clone(),
                     wap_branch: None,
                 };
+                let vectors = target.pinned.vectors().to_vec();
                 check_current(&target)?;
-                let schema = Arc::new(schema_to_arrow_schema(target.pinned.iceberg_schema())?);
+                let schema = crate::vector_storage::arrow_schema_with_vectors(
+                    target.pinned.iceberg_schema(),
+                    target.pinned.vectors(),
+                )?;
                 let modified: Vec<String> = if read.columns.is_empty() {
                     target
                         .pinned
@@ -667,6 +690,7 @@ impl Engine {
                         schema: schema.clone(),
                         limits: &limits,
                         variants: &target.variants,
+                        vectors: &vectors,
                         parsed: 0,
                         errors: 0,
                         rows: vec![],
@@ -774,6 +798,7 @@ mod tests {
             schema: schema.clone(),
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -811,6 +836,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &obj,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -842,6 +868,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -882,6 +909,7 @@ mod tests {
             schema: schema.clone(),
             limits: &[],
             variants: &variants,
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -921,6 +949,7 @@ mod tests {
             )])),
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -956,6 +985,7 @@ mod tests {
             )])),
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1011,6 +1041,7 @@ mod tests {
             ])),
             limits: &[(2, 3)],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1066,6 +1097,7 @@ mod tests {
             schema,
             limits: &[],
             variants: &[],
+            vectors: &[],
             parsed: 0,
             errors: 0,
             rows: vec![],
@@ -1146,17 +1178,26 @@ mod tests {
         }
     }
 
-    fn csv_decoder<'a>(read: &'a CopyRead, schema: SchemaRef) -> Decoder<'a> {
+    fn decoder<'a>(
+        read: &'a CopyRead,
+        schema: SchemaRef,
+        vectors: &'a [crate::vector_storage::VectorColumn],
+    ) -> Decoder<'a> {
         Decoder {
             read,
             schema,
             limits: &[],
             variants: &[],
+            vectors,
             parsed: 0,
             errors: 0,
             rows: vec![],
             batches: vec![],
         }
+    }
+
+    fn csv_decoder<'a>(read: &'a CopyRead, schema: SchemaRef) -> Decoder<'a> {
+        decoder(read, schema, &[])
     }
 
     fn string_values(batch: &RecordBatch, column: usize) -> &StringArray {
@@ -1351,5 +1392,143 @@ mod tests {
         let batch = &d.batches[0];
         assert_eq!(string_values(batch, 0).value(1), "2");
         assert_eq!(string_values(batch, 1).value(1), "line\r\nbreak");
+    }
+
+    fn vector_copy_fixture() -> (SchemaRef, Vec<crate::vector_storage::VectorColumn>) {
+        let vector = Field::new(
+            "V",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 3),
+            true,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, true),
+            vector,
+        ]));
+        let vectors = vec![crate::vector_storage::VectorColumn::new(
+            "V".to_string(),
+            3,
+            2,
+            3,
+        )];
+        (schema, vectors)
+    }
+
+    #[test]
+    fn copy_csv_and_json_turn_omitted_or_all_null_vector_columns_into_typed_nulls() {
+        use datafusion::arrow::array::FixedSizeListArray;
+        let (schema, vectors) = vector_copy_fixture();
+        let read = |kind: &str, columns: &[&str], match_by: &str| CopyRead {
+            options: BTreeMap::from([("TYPE".into(), kind.into())]),
+            columns: columns.iter().map(|name| (*name).to_string()).collect(),
+            match_by: match_by.into(),
+            on_error: "ABORT_STATEMENT".into(),
+            sources: vec![],
+        };
+        let check = |batch: &RecordBatch, expected_ids: &[i64]| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(ids.values(), expected_ids);
+            let column = batch.column(1);
+            assert!(matches!(
+                column.data_type(),
+                DataType::FixedSizeList(child, 3) if child.data_type() == &DataType::Float32
+            ));
+            assert_eq!(column.null_count(), expected_ids.len());
+            let list = column
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            for i in 0..expected_ids.len() {
+                assert!(list.is_null(i));
+            }
+        };
+
+        let csv = read("CSV", &["ID"], "NONE");
+        let mut d = decoder(&csv, schema.clone(), &vectors);
+        d.csv(ShortReader::new(b"1\n2\n".to_vec(), 1)).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (2, 0));
+        check(&d.batches[0], &[1, 2]);
+
+        let csv = read("CSV", &[], "NONE");
+        let mut d = decoder(&csv, schema.clone(), &vectors);
+        d.csv(ShortReader::new(b"3,\n4,\\N\n".to_vec(), 2)).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (2, 0));
+        check(&d.batches[0], &[3, 4]);
+
+        let json = read("JSON", &[], "CASE_SENSITIVE");
+        let mut d = decoder(&json, schema, &vectors);
+        d.json(&b"{\"ID\":5}\n{\"ID\":6,\"V\":null}\n"[..]).unwrap();
+        d.flush().unwrap();
+        assert_eq!((d.parsed, d.errors), (2, 0));
+        check(&d.batches[0], &[5, 6]);
+    }
+
+    #[test]
+    fn copy_still_rejects_non_null_vector_text_and_invalid_vector_inputs() {
+        use datafusion::arrow::array::{FixedSizeListArray, Float32Array, Float64Array};
+        let (schema, vectors) = vector_copy_fixture();
+        let csv = csv_read(&[("TYPE", "CSV")], "ABORT_STATEMENT", "NONE");
+        let mut d = decoder(&csv, schema.clone(), &vectors);
+        d.csv(ShortReader::new(b"1,\"[1,0,0]\"\n".to_vec(), 1))
+            .unwrap();
+        assert_eq!(d.flush().unwrap_err().code, ErrorCode::InvalidValueForType);
+
+        let json = csv_read(&[("TYPE", "JSON")], "ABORT_STATEMENT", "CASE_SENSITIVE");
+        let mut d = decoder(&json, schema.clone(), &vectors);
+        d.json(&b"{\"ID\":1,\"V\":\"[1,0,0]\"}\n"[..]).unwrap();
+        assert_eq!(d.flush().unwrap_err().code, ErrorCode::InvalidValueForType);
+
+        let wrong_dimension = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, false)),
+                2,
+                Arc::new(Float32Array::from(vec![1.0, 2.0])),
+                None,
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let wrong_type = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float64, true)),
+                3,
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+                None,
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        for (input, code) in [
+            (wrong_dimension, ErrorCode::VectorDimensionMismatch),
+            (wrong_type, ErrorCode::InvalidValueForType),
+        ] {
+            let mut d = decoder(&csv, schema.clone(), &vectors);
+            let err = d
+                .append_batch(vec![Arc::new(Int64Array::from(vec![1])), input], 1)
+                .unwrap_err();
+            assert_eq!(err.code, code);
+        }
+
+        let non_nullable = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, true),
+            Field::new(
+                "V",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 3),
+                false,
+            ),
+        ]));
+        let read = CopyRead {
+            options: BTreeMap::from([("TYPE".into(), "CSV".into())]),
+            columns: vec!["ID".into()],
+            match_by: "NONE".into(),
+            on_error: "ABORT_STATEMENT".into(),
+            sources: vec![],
+        };
+        let mut d = decoder(&read, non_nullable, &vectors);
+        d.csv(ShortReader::new(b"1\n".to_vec(), 1)).unwrap();
+        assert_eq!(d.flush().unwrap_err().code, ErrorCode::InvalidValueForType);
     }
 }

@@ -52,7 +52,7 @@ use crate::rest::{CommitResponse, RawRest};
 use crate::snapshot::{
     BuiltCommit, CommitBody, SnapshotChange, build_commit, build_replace_commit,
 };
-use crate::types::iceberg_type;
+use crate::types::{iceberg_type, iceberg_type_with_next_id};
 
 /// 接続先の設定。カタログとS3の接続先は設定で切り替える（R2 Data CatalogとR2にも同じ形で向ける）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -442,19 +442,9 @@ impl Engine {
         row_identity: bool,
     ) -> Result<PinnedVersion> {
         let ns = self.ensure_namespace(namespace).await?;
-        let mut fields = Vec::with_capacity(columns.len());
-        for (i, c) in columns.iter().enumerate() {
-            let ty = iceberg_type(&c.logical_type)?;
-            let id = i as i32 + 1;
-            fields.push(Arc::new(if c.nullable {
-                NestedField::optional(id, &c.name, ty)
-            } else {
-                NestedField::required(id, &c.name, ty)
-            }));
-        }
+        let (fields, row_id) = initial_table_fields(columns, row_identity)?;
         let mut properties = HashMap::from([(evidence.key(), "create".to_owned())]);
-        if row_identity {
-            let id = crate::row_identity::add_field(&mut fields);
+        if let Some(id) = row_id {
             properties.insert(
                 crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
                 id.to_string(),
@@ -525,13 +515,58 @@ impl Engine {
     }
 
     pub(crate) fn pin_loaded(table: Table, binding: &Binding) -> Result<PinnedTable> {
-        if let Some(read) = &binding.history {
-            return crate::time_travel::pin(table, read);
+        let current_schema = table.metadata().current_schema().clone();
+        let mut pinned = if let Some(read) = &binding.history {
+            crate::time_travel::pin(table, read)?
+        } else if let Some(version) = &binding.frozen {
+            PinnedTable::reopen(table, version)?
+        } else {
+            PinnedTable::pin(table, binding.snapshot_id, binding.schema_id)?
+        };
+        // 列改名や履歴スキーマでも、論理型の名前を現在のフィールドIDから固定したスキーマへ移す。
+        // 固定したスキーマに存在しない現在のフィールドID（履歴より後に追加したVECTOR列など）は
+        // 履歴の束縛に含めない。
+        if current_schema.schema_id() == pinned.iceberg_schema().schema_id() {
+            pinned.attach_vectors(&binding.column_types)?;
+            return Ok(pinned);
         }
-        if let Some(version) = &binding.frozen {
-            return PinnedTable::reopen(table, version);
+        let vectors = crate::vector_storage::vectors_from_schema_and_types(
+            &current_schema,
+            &binding.column_types,
+        )?;
+        let pinned_schema = pinned.iceberg_schema();
+        let mut mapped = Vec::with_capacity(vectors.len());
+        let mut mapped_ids = Vec::with_capacity(vectors.len());
+        for vector in &vectors {
+            if let Some(field) = pinned_schema.field_by_id(vector.field_id) {
+                mapped.push((
+                    field.name.clone(),
+                    format!("VECTOR(FLOAT,{})", vector.dimension),
+                ));
+                mapped_ids.push(field.id);
+            }
         }
-        PinnedTable::pin(table, binding.snapshot_id, binding.schema_id)
+        for vector in &vectors {
+            if pinned_schema.field_by_id(vector.field_id).is_some() {
+                continue;
+            }
+            if let Some(field) = pinned_schema
+                .field_by_name(&vector.name)
+                .or_else(|| pinned_schema.field_by_name_case_insensitive(&vector.name))
+                && crate::vector_storage::is_vector_iceberg_type(&field.field_type)
+                && !mapped_ids.contains(&field.id)
+            {
+                return Err(EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    format!(
+                        "Column {} refers to a different field in the pinned schema.",
+                        vector.name
+                    ),
+                ));
+            }
+        }
+        pinned.attach_vectors(&mapped)?;
+        Ok(pinned)
     }
 
     /// 現在の版。
@@ -693,6 +728,7 @@ impl Engine {
                 Some(_) => (None, None),
                 None => {
                     let mut stmt = parse_bound(sql, &scope.security)?;
+                    crate::vector::rewrite_statement(&mut stmt)?;
                     let types = crate::variant::TypeCatalog::from_scope_with_streams(
                         &scope.bindings,
                         &scope.views,
@@ -1133,6 +1169,7 @@ impl Engine {
         let _ticket = crate::runtime::admit().await;
         let mut stmt = parse_one(sql)?;
         let types = crate::variant::TypeCatalog::empty();
+        crate::vector::rewrite_statement(&mut stmt)?;
         crate::variant::rewrite_statement(&mut stmt, &types)?;
         let query_types = infer_query_logical_types(&stmt, &types)?;
         let target_name = write_target(&stmt)?;
@@ -1351,11 +1388,15 @@ impl Engine {
             ));
         }
         let field_id = metadata.last_column_id() + 1;
+        let mut next_element_id = field_id
+            .checked_add(1)
+            .ok_or_else(|| EngineError::internal("field id overflow"))?;
+        let field_type = iceberg_type_with_next_id(&column.logical_type, &mut next_element_id)?;
         let mut fields: Vec<_> = schema.as_struct().fields().to_vec();
         fields.push(Arc::new(NestedField::optional(
             field_id,
             &column.name,
-            iceberg_type(&column.logical_type)?,
+            field_type,
         )));
         self.schema_change(
             namespace,
@@ -1491,7 +1532,11 @@ impl Engine {
         let mut add_schema =
             json!({ "action": "add-schema", "schema": serde_json::to_value(&new_schema)? });
         if let Some((field_id, _)) = &added {
-            add_schema["last-column-id"] = json!(field_id);
+            let highest = metadata
+                .last_column_id()
+                .max(new_schema.highest_field_id())
+                .max(*field_id);
+            add_schema["last-column-id"] = json!(highest);
         }
         let mut updates = Vec::new();
         if existing.is_none() {
@@ -1836,11 +1881,16 @@ impl Engine {
                 absent(&column.name)?;
                 let field_id = metadata.last_column_id() + 1;
                 added = Some((field_id, column.name.clone()));
+                let mut next_element_id = field_id
+                    .checked_add(1)
+                    .ok_or_else(|| EngineError::internal("field id overflow"))?;
+                let field_type =
+                    iceberg_type_with_next_id(&column.logical_type, &mut next_element_id)?;
                 let mut out = fields.to_vec();
                 out.push(Arc::new(NestedField::optional(
                     field_id,
                     &column.name,
-                    iceberg_type(&column.logical_type)?,
+                    field_type,
                 )));
                 ("add-column", Some(out))
             }
@@ -1900,8 +1950,11 @@ impl Engine {
             } => {
                 let f = find(column)?;
                 let new_type = iceberg_type(logical_type)?;
-                if *f.field_type == new_type {
-                    // 論理型だけの変更（文字列の長さなど）。Iceberg側は変えない。
+                let same_logical_vector =
+                    crate::vector_storage::is_vector_iceberg_type(&f.field_type)
+                        && crate::vector_storage::is_vector_iceberg_type(&new_type);
+                if *f.field_type == new_type || same_logical_vector {
+                    // 論理型だけの変更（文字列の長さ、VECTORの次元など）。Iceberg側は変えない。
                     ("set-type", None)
                 } else {
                     use iceberg::spec::{PrimitiveType, Type};
@@ -2168,6 +2221,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     crate::visibility::register(&ctx);
     crate::context::register(&ctx, security);
     crate::variant::register(&ctx);
+    crate::vector::register(&ctx);
     ctx
 }
 
@@ -2497,6 +2551,7 @@ impl Resolved {
 /// 計画に渡す前の書き換え（[`ColumnAliases`]）を済ませたSQL。ビューの定義など、文字列のまま計画する箇所で使う。
 pub(crate) fn rewrite_sql(sql: &str) -> Result<String> {
     let mut stmt = parse_one(sql)?;
+    crate::vector::rewrite_statement(&mut stmt)?;
     crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())?;
     Ok(match stmt {
         DFStatement::Statement(s) => s.to_string(),
@@ -2936,6 +2991,31 @@ impl datafusion::sql::sqlparser::ast::VisitorMut for ColumnAliases {
         }
         std::ops::ControlFlow::Continue(())
     }
+}
+
+/// 初期スキーマのフィールドを、Icebergがトップレベル列を先に割り当てる順序で作る。
+/// VECTORの要素フィールドIDはトップレベル列（行IDを含む）の後ろから一意に割り当てる。
+fn initial_table_fields(
+    columns: &[ColumnSpec],
+    row_identity: bool,
+) -> Result<(Vec<Arc<NestedField>>, Option<i32>)> {
+    let mut fields = Vec::with_capacity(columns.len() + usize::from(row_identity));
+    let mut next_element_id = i32::try_from(columns.len())
+        .map_err(|_| EngineError::internal("too many columns"))?
+        .checked_add(1)
+        .and_then(|id| id.checked_add(i32::from(row_identity)))
+        .ok_or_else(|| EngineError::internal("field id overflow"))?;
+    for (i, c) in columns.iter().enumerate() {
+        let ty = iceberg_type_with_next_id(&c.logical_type, &mut next_element_id)?;
+        let id = i as i32 + 1;
+        fields.push(Arc::new(if c.nullable {
+            NestedField::optional(id, &c.name, ty)
+        } else {
+            NestedField::required(id, &c.name, ty)
+        }));
+    }
+    let row_id = row_identity.then(|| crate::row_identity::add_field(&mut fields));
+    Ok((fields, row_id))
 }
 
 /// 名前の各部分の値（引用符を外したもの）を `.` でつないだもの。保護の判定と書き込みで同じ関数を使う。
@@ -3555,8 +3635,12 @@ fn cluster_sort_order(
     Ok((order, updates))
 }
 
-fn maintain_read_schema(metadata: &TableMetadata) -> Result<SchemaRef> {
-    let base = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
+fn maintain_read_schema(
+    metadata: &TableMetadata,
+    vectors: &[crate::vector_storage::VectorColumn],
+) -> Result<SchemaRef> {
+    let base =
+        crate::vector_storage::arrow_schema_with_vectors(metadata.current_schema(), vectors)?;
     let Some(hidden) = crate::row_identity::field_id(metadata)? else {
         return Ok(base);
     };
@@ -3579,10 +3663,11 @@ fn maintain_read_schema(metadata: &TableMetadata) -> Result<SchemaRef> {
 
 fn maintain_write_batches(
     metadata: &TableMetadata,
+    vectors: &[crate::vector_storage::VectorColumn],
     batches: Vec<RecordBatch>,
 ) -> Result<(Option<Schema>, Vec<RecordBatch>)> {
     let current = metadata.current_schema();
-    let current_arrow = Arc::new(schema_to_arrow_schema(current)?);
+    let current_arrow = crate::vector_storage::arrow_schema_with_vectors(current, vectors)?;
     let hidden = crate::row_identity::field_id(metadata)?;
     let needs_relax = hidden.is_some_and(|id| {
         batches.iter().any(|batch| {
@@ -3615,7 +3700,7 @@ fn maintain_write_batches(
             .with_fields(fields)
             .with_identifier_field_ids(current.identifier_field_ids())
             .build()?;
-        let arrow = Arc::new(schema_to_arrow_schema(&relaxed)?);
+        let arrow = crate::vector_storage::arrow_schema_with_vectors(&relaxed, vectors)?;
         let batches = batches
             .into_iter()
             .map(|batch| {
@@ -3652,11 +3737,13 @@ async fn maintain_rewrite(
     table: &Table,
     evidence: &Evidence,
     order_override: Option<&SortOrder>,
+    vectors: &[crate::vector_storage::VectorColumn],
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     maintain_rewrite_with_budget(
         table,
         evidence,
         order_override,
+        vectors,
         dml::WRITE_GROUP_TARGET_BYTES,
     )
     .await
@@ -3666,6 +3753,7 @@ async fn flush_maintain_group(
     table: &Table,
     evidence: &Evidence,
     order_override: Option<&SortOrder>,
+    vectors: &[crate::vector_storage::VectorColumn],
     group: &mut dml::BatchGroup,
     files: &mut Vec<iceberg::spec::DataFile>,
 ) -> Result<()> {
@@ -3673,7 +3761,7 @@ async fn flush_maintain_group(
     if batches.is_empty() {
         return Ok(());
     }
-    let (write_schema, batches) = maintain_write_batches(table.metadata(), batches)?;
+    let (write_schema, batches) = maintain_write_batches(table.metadata(), vectors, batches)?;
     files.extend(
         dml::write_data_files_ordered(
             table,
@@ -3691,13 +3779,14 @@ async fn maintain_rewrite_with_budget(
     table: &Table,
     evidence: &Evidence,
     order_override: Option<&SortOrder>,
+    vectors: &[crate::vector_storage::VectorColumn],
     budget: usize,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let tasks = dml::file_tasks(table).await?;
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
-    let read_schema = maintain_read_schema(table.metadata())?;
+    let read_schema = maintain_read_schema(table.metadata(), vectors)?;
     let mut group = dml::BatchGroup::new();
     let mut files = Vec::new();
     for task in &tasks {
@@ -3708,18 +3797,40 @@ async fn maintain_rewrite_with_budget(
                 continue;
             }
             if group.would_exceed(&batch, budget) {
-                flush_maintain_group(table, evidence, order_override, &mut group, &mut files)
-                    .await?;
+                flush_maintain_group(
+                    table,
+                    evidence,
+                    order_override,
+                    vectors,
+                    &mut group,
+                    &mut files,
+                )
+                .await?;
             }
             group.push(batch);
             if group.oversized_single(budget) {
-                flush_maintain_group(table, evidence, order_override, &mut group, &mut files)
-                    .await?;
+                flush_maintain_group(
+                    table,
+                    evidence,
+                    order_override,
+                    vectors,
+                    &mut group,
+                    &mut files,
+                )
+                .await?;
             }
         }
     }
     if !group.is_empty() {
-        flush_maintain_group(table, evidence, order_override, &mut group, &mut files).await?;
+        flush_maintain_group(
+            table,
+            evidence,
+            order_override,
+            vectors,
+            &mut group,
+            &mut files,
+        )
+        .await?;
     }
     Ok(files)
 }
@@ -3739,7 +3850,9 @@ fn prepare_maintain<'a>(
         let (change, extras) = match request.action {
             MaintainAction::Cluster => {
                 let (order, extras) = cluster_sort_order(metadata, &fields)?;
-                let files = maintain_rewrite(table, &evidence, Some(&order)).await?;
+                let files =
+                    maintain_rewrite(table, &evidence, Some(&order), target.pinned.vectors())
+                        .await?;
                 (
                     SnapshotChange {
                         remove_all: true,
@@ -3754,7 +3867,8 @@ fn prepare_maintain<'a>(
                 vec![TableUpdate::SetDefaultSortOrder { sort_order_id: 0 }],
             ),
             MaintainAction::Compact => {
-                let files = maintain_rewrite(table, &evidence, None).await?;
+                let files =
+                    maintain_rewrite(table, &evidence, None, target.pinned.vectors()).await?;
                 (
                     SnapshotChange {
                         remove_all: true,
@@ -3863,7 +3977,10 @@ fn prepare_rewrite<'a>(
         // Evaluate predicates, assignments and policies on logical columns only.
         // Rewrite whole physical records so that the original UUID stays with each row.
         let rewrite_schema = if crate::row_identity::field_id(table.metadata())?.is_some() {
-            Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?)
+            crate::vector_storage::arrow_schema_with_vectors(
+                table.metadata().current_schema().as_ref(),
+                target.pinned.vectors(),
+            )?
         } else {
             Arc::clone(&base)
         };
@@ -4130,7 +4247,9 @@ fn prepare_insert<'a>(
         check_current(target)?;
         let table = target.pinned.table();
         let current_schema = pinned_schema;
-        let arrow_target = Arc::new(schema_to_arrow_schema(current_schema)?);
+        let vectors = target.pinned.vectors().to_vec();
+        let arrow_target =
+            crate::vector_storage::arrow_schema_with_vectors(current_schema.as_ref(), &vectors)?;
         let target_fields = current_schema.as_struct().fields();
         let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
             (0..target_fields.len()).map(Some).collect()
@@ -4193,16 +4312,19 @@ fn prepare_insert<'a>(
             }
             let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
             for (i, field) in arrow_target.fields().iter().enumerate() {
+                let vector = vectors.iter().find(|v| v.name == field.name().as_str());
                 let mut col = match positions[i] {
-                    // 変換できない値をNULLにしない（安全でない変換はエラー）。
-                    Some(p) => cast_with_options(
-                        b.column(p),
-                        field.data_type(),
-                        &CastOptions {
-                            safe: false,
-                            ..Default::default()
-                        },
-                    )?,
+                    Some(p) => match vector {
+                        Some(_) => crate::vector_storage::coerce_vector_array(b.column(p), field)?,
+                        None => cast_with_options(
+                            b.column(p),
+                            field.data_type(),
+                            &CastOptions {
+                                safe: false,
+                                ..Default::default()
+                            },
+                        )?,
+                    },
                     None => new_null_array(field.data_type(), b.num_rows()),
                 };
                 if let Some((_, kind)) = target.variants.iter().find(|(n, _)| n == field.name()) {
@@ -4684,6 +4806,418 @@ mod tests {
             });
         }
         RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+    }
+
+    async fn vector_test_fixed(rows: &[Option<&[f32]>], size: usize, target: &Field) -> ArrayRef {
+        use datafusion::arrow::array::{FixedSizeListBuilder, Float32Builder};
+        let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), size as i32);
+        for row in rows {
+            match row {
+                Some(values) => {
+                    for &value in *values {
+                        builder.values().append_value(value);
+                    }
+                    builder.append(true);
+                }
+                None => {
+                    for _ in 0..size {
+                        builder.values().append_value(0.0);
+                    }
+                    builder.append(false);
+                }
+            }
+        }
+        let raw: ArrayRef = Arc::new(builder.finish());
+        crate::vector_storage::coerce_vector_array(&raw, target).unwrap()
+    }
+
+    #[tokio::test]
+    async fn vector_iceberg_write_and_fixed_size_read_round_trip() {
+        use datafusion::arrow::array::{Array, Float64Array};
+        use datafusion::catalog::TableProvider;
+        use iceberg::spec::{
+            FormatVersion, PrimitiveType, TableMetadataBuilder, UnboundPartitionSpec,
+        };
+        let location = "/tmp/vector-test-table";
+        let schema = Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "A",
+                    crate::types::vector_iceberg_type(3),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "B",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            location.to_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let file_io = iceberg::io::FileIO::new_with_memory();
+        let table = maintenance_test_table_on(metadata, file_io.clone());
+        let column_types = vec![
+            ("ID".to_string(), "BIGINT".to_string()),
+            ("A".to_string(), "VECTOR(FLOAT,3)".to_string()),
+            ("B".to_string(), "VECTOR(FLOAT,5)".to_string()),
+        ];
+        let vectors = crate::vector_storage::vectors_from_schema_and_types(
+            table.metadata().current_schema(),
+            &column_types,
+        )
+        .unwrap();
+        let arrow = crate::vector_storage::arrow_schema_with_vectors(
+            table.metadata().current_schema(),
+            &vectors,
+        )
+        .unwrap();
+        let a = vector_test_fixed(
+            &[Some(&[1.0, 0.0, 0.0]), Some(&[0.0, 1.0, 0.0])],
+            3,
+            arrow.field(1),
+        )
+        .await;
+        let b =
+            vector_test_fixed(&[Some(&[1.0, 2.0, 3.0, 4.0, 5.0]), None], 5, arrow.field(2)).await;
+        let batch =
+            RecordBatch::try_new(arrow, vec![Arc::new(Int64Array::from(vec![10, 20])), a, b])
+                .unwrap();
+        let evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(31),
+            child: 0,
+        };
+        let files = dml::write_data_files(&table, vec![batch], &evidence)
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let commit = build_commit(
+            &table,
+            SnapshotChange {
+                added_data: files,
+                ..Default::default()
+            },
+            &evidence,
+            "insert",
+        )
+        .await
+        .unwrap();
+        let updates: Vec<TableUpdate> = serde_json::from_value(commit.body.updates).unwrap();
+        let mut builder = TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None);
+        for update in updates {
+            builder = update.apply(builder).unwrap();
+        }
+        let published = maintenance_test_table_on(builder.build().unwrap().metadata, file_io);
+
+        let mut pinned = PinnedTable::pin(published, None, None).unwrap();
+        pinned.attach_vectors(&column_types).unwrap();
+        assert!(matches!(
+            pinned.schema().field(1).data_type(),
+            DataType::FixedSizeList(_, 3)
+        ));
+        assert!(matches!(
+            pinned.schema().field(2).data_type(),
+            DataType::FixedSizeList(_, 5)
+        ));
+        let ctx = base_session(&SecurityContext::default());
+        register_provider(&ctx, "DB.S.T", Arc::new(pinned)).unwrap();
+        let mut stmt = parse_one(
+            "SELECT ID, A, B, \
+             VECTOR_INNER_PRODUCT(A, CAST('[1,0,0]' AS VECTOR(FLOAT,3))) AS DOT \
+             FROM DB.S.T ORDER BY ID",
+        )
+        .unwrap();
+        crate::vector::rewrite_statement(&mut stmt).unwrap();
+        crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())
+            .unwrap();
+        let batches = ctx
+            .sql(&stmt.to_string())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        assert!(matches!(
+            batch.column(1).data_type(),
+            DataType::FixedSizeList(child, 3) if child.data_type() == &DataType::Float32
+        ));
+        assert!(matches!(
+            batch.column(2).data_type(),
+            DataType::FixedSizeList(_, 5)
+        ));
+        let a = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::FixedSizeListArray>()
+            .unwrap();
+        let a_values = a
+            .values()
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Float32Array>()
+            .unwrap();
+        assert_eq!(a_values.values(), &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let b = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::FixedSizeListArray>()
+            .unwrap();
+        assert!(!b.is_null(0));
+        assert!(b.is_null(1));
+        let dot = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(dot.values(), &[1.0, 0.0]);
+    }
+
+    fn vector_row_identity_metadata() -> TableMetadata {
+        use iceberg::spec::{FormatVersion, TableMetadataBuilder, UnboundPartitionSpec};
+        let columns = vec![
+            ColumnSpec {
+                name: "ID".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            },
+            ColumnSpec {
+                name: "A".into(),
+                logical_type: "VECTOR(FLOAT,3)".into(),
+                nullable: true,
+            },
+            ColumnSpec {
+                name: "B".into(),
+                logical_type: "VECTOR(FLOAT,5)".into(),
+                nullable: true,
+            },
+        ];
+        let (fields, row_id) = initial_table_fields(&columns, true).unwrap();
+        let row_id = row_id.unwrap();
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let properties = HashMap::from([(
+            crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
+            row_id.to_string(),
+        )]);
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "/tmp/vector-insert-table".to_owned(),
+            FormatVersion::V2,
+            properties,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        // カタログがトップレベルを先に振り直しても、記録した行IDと一致する。
+        assert_eq!(
+            crate::row_identity::field_id(&metadata).unwrap(),
+            Some(row_id)
+        );
+        metadata
+    }
+
+    #[test]
+    fn vector_row_identity_field_ids_match_catalog_reassignment() {
+        let columns = vec![
+            ColumnSpec {
+                name: "ID".into(),
+                logical_type: "BIGINT".into(),
+                nullable: true,
+            },
+            ColumnSpec {
+                name: "X".into(),
+                logical_type: "VECTOR(FLOAT,2)".into(),
+                nullable: true,
+            },
+            ColumnSpec {
+                name: "Y".into(),
+                logical_type: "VECTOR(FLOAT,3)".into(),
+                nullable: true,
+            },
+        ];
+        let (fields, row_id) = initial_table_fields(&columns, true).unwrap();
+        let row_id = row_id.unwrap();
+        assert_eq!(row_id, 4);
+        let ids: Vec<(String, i32, Option<i32>)> = fields
+            .iter()
+            .map(|field| {
+                let element = match field.field_type.as_ref() {
+                    Type::List(list) => Some(list.element_field.id),
+                    _ => None,
+                };
+                (field.name.clone(), field.id, element)
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("ID".into(), 1, None),
+                ("X".into(), 2, Some(5)),
+                ("Y".into(), 3, Some(6)),
+                ("SHIROKUMA_ROW_ID".into(), 4, None),
+            ]
+        );
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let properties = HashMap::from([(
+            crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
+            row_id.to_string(),
+        )]);
+        let metadata = iceberg::spec::TableMetadataBuilder::new(
+            schema,
+            iceberg::spec::UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "/tmp/vector-id-test-table".to_owned(),
+            iceberg::spec::FormatVersion::V2,
+            properties,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        assert_eq!(crate::row_identity::field_id(&metadata).unwrap(), Some(4));
+    }
+
+    async fn vector_insert_statement(sql: &str) -> Insert {
+        let mut stmt = parse_one(sql).unwrap();
+        crate::vector::rewrite_statement(&mut stmt).unwrap();
+        match stmt {
+            DFStatement::Statement(statement) => match *statement {
+                Statement::Insert(insert) => insert,
+                other => panic!("expected INSERT, got {other}"),
+            },
+            other => panic!("expected INSERT, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_insert_values_and_select_are_validated_before_write() {
+        use datafusion::arrow::array::FixedSizeListBuilder;
+        let metadata = vector_row_identity_metadata();
+        let file_io = iceberg::io::FileIO::new_with_memory();
+        let table = maintenance_test_table_on(metadata, file_io);
+        let column_types = vec![
+            ("ID".to_string(), "BIGINT".to_string()),
+            ("A".to_string(), "VECTOR(FLOAT,3)".to_string()),
+            ("B".to_string(), "VECTOR(FLOAT,5)".to_string()),
+        ];
+        let mut pinned = PinnedTable::pin(table, None, None).unwrap();
+        pinned.attach_vectors(&column_types).unwrap();
+        let target = WriteTarget {
+            string_limits: vec![],
+            timestamp_zones: vec![],
+            variants: vec![],
+            name: "DB.S.T".into(),
+            namespace: "ns".into(),
+            table: "t".into(),
+            pinned,
+            policies: ResolvedPolicies::none(),
+            wap_branch: None,
+        };
+        let ctx = base_session(&SecurityContext::default());
+        let security = SecurityContext::default();
+        let insert = vector_insert_statement(
+            "INSERT INTO DB.S.T VALUES \
+             (1, CAST('[1,0,0]' AS VECTOR(FLOAT,3)), CAST('[1,2,3,4,5]' AS VECTOR(FLOAT,5))), \
+             (2, NULL, NULL)",
+        )
+        .await;
+        let prepared = prepare_insert(
+            &ctx,
+            &target,
+            &insert,
+            Evidence {
+                operation: shirokuma_core::id::OperationId(41),
+                child: 0,
+            },
+            &security,
+            &[],
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.rows, Some(2));
+        assert!(prepared.body.is_some());
+
+        // INSERT SELECT: 束縛の次元と違うVECTORは書き込む前に拒否する。
+        let source_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, true),
+            Field::new(
+                "A",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+            Field::new(
+                "B",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 5),
+                true,
+            ),
+        ]));
+        let mut a_builder =
+            FixedSizeListBuilder::new(datafusion::arrow::array::Float32Builder::new(), 2);
+        for value in [1.0f32, 0.0] {
+            a_builder.values().append_value(value);
+        }
+        a_builder.append(true);
+        let mut b_builder =
+            FixedSizeListBuilder::new(datafusion::arrow::array::Float32Builder::new(), 5);
+        for value in [1.0f32, 2.0, 3.0, 4.0, 5.0] {
+            b_builder.values().append_value(value);
+        }
+        b_builder.append(true);
+        let source_batch = RecordBatch::try_new(
+            Arc::clone(&source_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(a_builder.finish()),
+                Arc::new(b_builder.finish()),
+            ],
+        )
+        .unwrap();
+        ctx.register_table(
+            datafusion::sql::TableReference::bare("SRC"),
+            Arc::new(
+                datafusion::datasource::MemTable::try_new(source_schema, vec![vec![source_batch]])
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        let select_insert =
+            vector_insert_statement("INSERT INTO DB.S.T SELECT ID, A, B FROM SRC").await;
+        let error = prepare_insert(
+            &ctx,
+            &target,
+            &select_insert,
+            Evidence {
+                operation: shirokuma_core::id::OperationId(42),
+                child: 0,
+            },
+            &security,
+            &[],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::VectorDimensionMismatch);
     }
 
     #[test]
@@ -5203,7 +5737,7 @@ mod tests {
             operation: shirokuma_core::id::OperationId(23),
             child: 0,
         };
-        let rewritten = maintain_rewrite_with_budget(&published, &rewrite_evidence, None, 1)
+        let rewritten = maintain_rewrite_with_budget(&published, &rewrite_evidence, None, &[], 1)
             .await
             .unwrap();
         assert!(
@@ -5238,7 +5772,7 @@ mod tests {
         let location = format!("{}/table", dir.path().display());
         let metadata = maintenance_test_metadata(&location, &[1], true, false);
         let table = maintenance_test_table(metadata);
-        let read_schema = maintain_read_schema(table.metadata()).unwrap();
+        let read_schema = maintain_read_schema(table.metadata(), &[]).unwrap();
         assert!(read_schema.field_with_name("HIDDEN").unwrap().is_nullable());
         let batch = maintenance_test_batch(
             &read_schema,
@@ -5248,7 +5782,7 @@ mod tests {
             ],
         );
         let (write_schema, batches) =
-            maintain_write_batches(table.metadata(), vec![batch]).unwrap();
+            maintain_write_batches(table.metadata(), &[], vec![batch]).unwrap();
         let write_schema = write_schema.expect("nullable row identity needs a relaxed file schema");
         let hidden = write_schema
             .as_struct()
@@ -5298,5 +5832,234 @@ mod tests {
             }
         }
         assert_eq!(ids, vec![None, Some("id-2".to_string())]);
+    }
+
+    fn vector_history_table(
+        old_fields: Vec<Arc<NestedField>>,
+        current_fields: Vec<Arc<NestedField>>,
+    ) -> Table {
+        use iceberg::spec::{FormatVersion, TableMetadataBuilder, UnboundPartitionSpec};
+        let old_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(old_fields)
+            .build()
+            .unwrap();
+        let current_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(current_fields)
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            old_schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "/tmp/vector-history-test".to_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .add_schema(current_schema)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        maintenance_test_table(metadata)
+    }
+
+    fn vector_history_binding(columns: &[(&str, &str)]) -> Binding {
+        let mut binding = Binding::table("DB.S.T", "ns", "t");
+        binding.column_types = columns
+            .iter()
+            .map(|(name, ty)| ((*name).to_string(), (*ty).to_string()))
+            .collect();
+        binding.history = Some(shirokuma_contracts::scope::HistoricalRead {
+            started_ms: 1_000,
+            earliest_ms: 0,
+            created_ms: 0,
+            before: false,
+            point: shirokuma_contracts::scope::HistoryPoint::Offset { seconds: 0 },
+            schema_timeline: vec![(0, 0)],
+            snapshot_visibility: vec![],
+            pending_snapshots: vec![],
+        });
+        binding
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_follows_rename_and_ignores_reused_new_vector_name() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::catalog::TableProvider;
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "V",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ],
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "W",
+                    crate::types::vector_iceberg_type(3),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "V",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[
+            ("ID", "BIGINT"),
+            ("W", "VECTOR(FLOAT,3)"),
+            ("V", "VECTOR(FLOAT,2)"),
+        ]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert_eq!(pinned.vectors().len(), 1);
+        assert_eq!(pinned.vectors()[0].name, "V");
+        assert_eq!(pinned.vectors()[0].dimension, 3);
+        assert_eq!(pinned.schema().fields().len(), 2);
+        assert_eq!(pinned.schema().field(1).name(), "V");
+        assert!(matches!(
+            pinned.schema().field(1).data_type(),
+            DataType::FixedSizeList(_, 3)
+        ));
+    }
+
+    #[tokio::test]
+    async fn time_travel_binding_ignores_reused_non_vector_column_name() {
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let text = || Type::Primitive(PrimitiveType::String);
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(2, "NOTE", text())),
+            ],
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(4, "NOTE", text())),
+            ],
+        );
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("NOTE", "VARCHAR")]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert!(pinned.vectors().is_empty());
+    }
+
+    #[tokio::test]
+    async fn time_travel_binding_ignores_new_vectors_after_renaming_historical_plain_column() {
+        use datafusion::catalog::TableProvider;
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let table = vector_history_table(
+            vec![Arc::new(NestedField::optional(1, "ID", long()))],
+            vec![
+                Arc::new(NestedField::optional(1, "NEW_ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "ID",
+                    crate::types::vector_iceberg_type(3),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "EXTRA",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[
+            ("NEW_ID", "BIGINT"),
+            ("ID", "VECTOR(FLOAT,3)"),
+            ("EXTRA", "VECTOR(FLOAT,2)"),
+        ]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert!(pinned.vectors().is_empty());
+        assert_eq!(pinned.schema().fields().len(), 1);
+        assert_eq!(pinned.schema().field(0).name(), "ID");
+        assert_eq!(pinned.schema().field(0).data_type(), &DataType::Int64);
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_rejects_reused_column_name() {
+        use iceberg::spec::PrimitiveType;
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "X",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ],
+            vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "X",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("X", "VECTOR(FLOAT,2)")]);
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_rejects_current_schema_mismatch() {
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let old = || {
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "A",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ]
+        };
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("A", "VECTOR(FLOAT,3)")]);
+
+        // Current schema dropped A while the historical schema still has it.
+        let table = vector_history_table(
+            old(),
+            vec![Arc::new(NestedField::optional(1, "ID", long()))],
+        );
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+
+        // Current schema reuses A's field ID for a non-VECTOR column.
+        let table = vector_history_table(
+            old(),
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(2, "A", long())),
+            ],
+        );
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
     }
 }

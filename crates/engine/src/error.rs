@@ -82,6 +82,10 @@ impl From<ArrowError> for EngineError {
 impl From<DataFusionError> for EngineError {
     fn from(e: DataFusionError) -> Self {
         match e.find_root() {
+            DataFusionError::External(e) => match e.downcast_ref::<EngineError>() {
+                Some(engine) => engine.clone(),
+                None => Self::internal(e.to_string()),
+            },
             DataFusionError::ArrowError(a, _) => EngineError::from(clone_arrow(a)),
             DataFusionError::SQL(p, _) => Self::syntax(p.to_string()),
             DataFusionError::Plan(m) if m.contains("not found") || m.contains("No field named") => {

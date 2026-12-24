@@ -125,6 +125,7 @@ function parsePurpose(value: unknown): AiSqlPurpose | null {
     case "SUMMARIZE":
     case "SENTIMENT":
     case "TRANSLATE":
+    case "EMBED":
       return value;
     default:
       return null;
@@ -224,7 +225,7 @@ function resolvePlan(
     const purpose = parsePurpose(rawColumn.purpose);
     if (typeof name !== "string" || name.length === 0 || purpose === null) invalidPlan();
     let model: string;
-    if (purpose === "COMPLETE") {
+    if (purpose === "COMPLETE" || purpose === "EMBED") {
       const rawModel = rawColumn.model;
       if (
         typeof rawModel !== "string" || rawModel.length === 0 || rawModel.length > 1024 || rawModel.includes("\0")
@@ -261,6 +262,23 @@ function resolvePlan(
     } else if (rawColumn.labels !== undefined) {
       invalidPlan();
     }
+    let dimension: number | undefined;
+    if (purpose === "EMBED") {
+      if (Object.hasOwn(rawColumn, "dimension") && rawColumn.dimension !== undefined) {
+        const rawDimension = rawColumn.dimension;
+        if (
+          typeof rawDimension !== "number" ||
+          !Number.isSafeInteger(rawDimension) ||
+          rawDimension < 1 ||
+          rawDimension > 4096
+        ) {
+          invalidPlan();
+        }
+        dimension = rawDimension;
+      }
+    } else if (rawColumn.dimension !== undefined) {
+      invalidPlan();
+    }
     columns.push({
       kind: "ai",
       name,
@@ -268,6 +286,7 @@ function resolvePlan(
       model,
       args,
       ...(labels === undefined ? {} : { labels }),
+      ...(dimension === undefined ? {} : { dimension }),
     });
     aiColumns++;
     if (!models.includes(model)) models.push(model);
@@ -558,7 +577,7 @@ export async function runAiSql(
     }
     throw error;
   }
-  const resolvedPlan = resolved.plan;
+  let resolvedPlan = resolved.plan;
 
   const preRequest = host.bind(session, resolvedPlan.sql, startedMs, allowed);
   if (preRequest === null) throw unsupported();
@@ -578,6 +597,43 @@ export async function runAiSql(
     const snapshot = captureModel(host.context({ session, model }));
     compareBase(baseSnapshot, snapshot.base);
     models.set(model, snapshot);
+  }
+  const embeddingDimensions = new Map<string, number>();
+  for (const pair of resolved.pairs) {
+    if (pair.purpose !== "EMBED") continue;
+    const snapshot = models.get(pair.model);
+    const dimension = snapshot?.dimension;
+    if (
+      snapshot === undefined ||
+      typeof dimension !== "number" ||
+      !Number.isSafeInteger(dimension) ||
+      dimension < 1 ||
+      dimension > 4096
+    ) {
+      throw edgeError("AI_DATA_SCOPE_VIOLATION", "The embedding model dimension is invalid.");
+    }
+    embeddingDimensions.set(pair.model, dimension);
+  }
+  if (embeddingDimensions.size > 0) {
+    resolvedPlan = {
+      sql: resolvedPlan.sql,
+      columns: resolvedPlan.columns.map((column) => {
+        if (column.kind !== "ai" || column.purpose !== "EMBED") return column;
+        const dimension = embeddingDimensions.get(column.model as string);
+        if (dimension === undefined) {
+          throw edgeError("AI_DATA_SCOPE_VIOLATION", "The embedding model dimension is invalid.");
+        }
+        if (column.dimension !== undefined && column.dimension !== dimension) {
+          throw new CoreFailure({
+            code: "VECTOR_DIMENSION_MISMATCH",
+            sqlstate: "22023",
+            status: 400,
+            message: "The embedding dimension does not match the registered model.",
+          });
+        }
+        return { ...column, dimension };
+      }),
+    };
   }
 
   let originalWarehouse: string;
