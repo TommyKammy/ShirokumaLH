@@ -170,6 +170,30 @@ pub fn operation_id_millis(id: OperationId) -> Option<i64> {
     Some((id.0 >> 80) as i64)
 }
 
+/// 決まった入力から、時系列に並ぶUUIDv7の操作IDを作る（Taskの子実行など、記録の再生で同じIDにする）。
+/// 時刻は `now`（UNIXエポックからのマイクロ秒）のミリ秒部分を使う。
+pub fn derived_operation_id(now: Timestamp, salt: u128, label: &[u8]) -> OperationId {
+    let millis = millis(now).max(0) as u128 & 0xffff_ffff_ffff;
+    let mut seed = alloc::vec::Vec::with_capacity(16 + label.len() + 1);
+    seed.extend_from_slice(&salt.to_be_bytes());
+    seed.extend_from_slice(label);
+    seed.push(0);
+    let mut other = alloc::vec::Vec::with_capacity(seed.len() + 1);
+    other.extend_from_slice(&seed);
+    other.push(1);
+    let a = request_hash(&seed);
+    let b = request_hash(&other);
+    let mut value = (millis << 80) | (0b10u128 << 62) | (7u128 << 76);
+    value |= a & ((1u128 << 62) - 1);
+    value |= ((((a >> 62) & 0xfff) ^ (b & 0xfff)) & 0xfff) << 64;
+    // The version nibble (bits 76..80) and variant bits (62..64) stay fixed.
+    value &= !(0xfu128 << 76);
+    value |= 7u128 << 76;
+    value &= !(0b11u128 << 62);
+    value |= 0b10u128 << 62;
+    OperationId(value)
+}
+
 /// 要求の内容のハッシュ（FNV-1a 128ビット）。同じ操作IDで内容が違う要求を見分けるのに使う（§3.6.1）。
 /// 暗号学的なハッシュではない（衝突させて得をするのは、自分の操作IDを使う本人だけ）。
 pub fn request_hash(bytes: &[u8]) -> u128 {
@@ -199,6 +223,9 @@ pub enum OperationKind {
     /// 制御プレーンだけで完結する変更（`GRANT`、`CREATE USER` など。子要求を持たない）。変更と操作の終端の
     /// 記録を、Account DOの同じ記録で確定する（§3.6.2）。結果不明にはならない。
     Control,
+    /// WAP の操作（仕様書 §9.13.4）。候補のブランチへのコミット・検査・公開・破棄。
+    /// 未決着の間は対象テーブルの競合する変更と回収を止める。
+    Wap,
 }
 
 impl OperationKind {
@@ -209,6 +236,7 @@ impl OperationKind {
             OperationKind::SchemaChange => "SCHEMA_CHANGE",
             OperationKind::CreateTable => "CREATE_TABLE",
             OperationKind::Control => "CONTROL",
+            OperationKind::Wap => "WAP",
         }
     }
 }
@@ -724,13 +752,16 @@ impl Ledger {
                 | OperationState::PhysicallyChangedUnpublished => true,
                 // 実行中の列の変更は、送信した可能性のある時点から隔離する（物理的に変わったかもしれない）。
                 OperationState::Running => {
-                    op.kind == OperationKind::SchemaChange
-                        && op.children.iter().any(|c| {
-                            matches!(
-                                c.state,
-                                ChildState::MaybeSent | ChildState::Unknown | ChildState::Committed
-                            )
-                        })
+                    op.kind == OperationKind::Wap
+                        || (op.kind == OperationKind::SchemaChange
+                            && op.children.iter().any(|c| {
+                                matches!(
+                                    c.state,
+                                    ChildState::MaybeSent
+                                        | ChildState::Unknown
+                                        | ChildState::Committed
+                                )
+                            }))
                 }
                 _ => false,
             };
@@ -753,6 +784,52 @@ impl Ledger {
         op.epoch = op.epoch.wrapping_add(1);
         op.updated_at = now;
         Ok(op.epoch)
+    }
+
+    /// 結果不明の WAP 操作に、確認した物理テーブル UUID を結び付ける。
+    pub fn pin_wap_table(
+        &mut self,
+        id: OperationId,
+        epoch: u32,
+        table_uuid: &str,
+        expected_version: i64,
+    ) -> Result<()> {
+        if table_uuid.is_empty() {
+            return Err(invalid_state(
+                "Missing table identity for the WAP operation.",
+            ));
+        }
+        let (kind, state, existing) = {
+            let op = self.operations.get(&id).ok_or_else(|| {
+                Error::new(ErrorCode::ObjectNotFound, "Operation does not exist.")
+            })?;
+            if op.epoch != epoch {
+                return Err(invalid_state(
+                    "Another worker has taken over the operation.",
+                ));
+            }
+            (op.kind, op.state, op.target_table.clone())
+        };
+        if kind != OperationKind::Wap || state != OperationState::Running {
+            return Err(invalid_state(
+                "Only a running WAP operation can pin a table.",
+            ));
+        }
+        if let Some(existing) = existing.as_deref() {
+            if existing != table_uuid {
+                return Err(Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The WAP target table changed.",
+                ));
+            }
+        } else {
+            self.check_writable(table_uuid)?;
+            let op = self.op_epoch_mut(id, epoch)?;
+            op.target_table = Some(table_uuid.into());
+        }
+        let op = self.op_epoch_mut(id, epoch)?;
+        op.expected_version = expected_version;
+        Ok(())
     }
 
     /// 書き込みの借用を登録する（ファイルを書く前）。
@@ -1134,7 +1211,9 @@ impl Ledger {
             OperationState::Failed
         } else if committed == op.children.len() {
             match op.kind {
-                OperationKind::Data | OperationKind::Control => OperationState::Committed,
+                OperationKind::Data | OperationKind::Control | OperationKind::Wap => {
+                    OperationState::Committed
+                }
                 OperationKind::SchemaChange | OperationKind::CreateTable => {
                     OperationState::PublishPending
                 }

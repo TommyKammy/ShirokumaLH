@@ -80,6 +80,7 @@ impl Control<'_> {
                 sealed: None,
                 format: None,
                 options: Options::new(),
+                integration: None,
             }
         };
         match &mut detail {
@@ -96,15 +97,74 @@ impl Control<'_> {
                 sealed,
                 format,
                 options,
+                integration,
             } => {
+                if s.credentials.is_some() && s.integration.is_some() {
+                    return Err(invalid("Choose credentials or a storage integration."));
+                }
+                if let Some(location) = &s.url {
+                    *url = Some(location.clone())
+                }
+                if let Some(integ) = &s.integration {
+                    if !*external {
+                        return Err(invalid("Internal stages cannot use a storage integration."));
+                    }
+                    let iid = self.catalog.resolve(
+                        &p,
+                        ObjectKind::StorageIntegration,
+                        ctx,
+                        &object_name(integ)?,
+                    )?;
+                    self.catalog.check_privilege(&p, iid, Privilege::Usage)?;
+                    let location = url.as_deref().ok_or_else(|| {
+                        invalid("External stages require URL and storage integration.")
+                    })?;
+                    let (enabled, allowed) = match self.catalog.object(iid).map(|o| &o.detail) {
+                        Some(Detail::StorageIntegration(detail)) => {
+                            (detail.enabled, detail.allowed_locations.clone())
+                        }
+                        _ => return Err(invalid("Invalid storage integration.")),
+                    };
+                    if !enabled {
+                        return Err(Error::new(
+                            ErrorCode::InsufficientPrivileges,
+                            "The storage integration is disabled.",
+                        ));
+                    }
+                    if !crate::stage::integration_allows(&allowed, location) {
+                        return Err(invalid(
+                            "The stage location is outside the storage integration's allowed locations.",
+                        ));
+                    }
+                    *integration = Some(iid);
+                    *sealed = None;
+                } else if *external && integration.is_some() && s.url.is_some() {
+                    let iid = integration.unwrap();
+                    let location = url.as_deref().unwrap_or_default();
+                    let (enabled, allowed) = match self.catalog.object(iid).map(|o| &o.detail) {
+                        Some(Detail::StorageIntegration(detail)) => {
+                            (detail.enabled, detail.allowed_locations.clone())
+                        }
+                        _ => return Err(invalid("Invalid storage integration.")),
+                    };
+                    if !enabled {
+                        return Err(Error::new(
+                            ErrorCode::InsufficientPrivileges,
+                            "The storage integration is disabled.",
+                        ));
+                    }
+                    if !crate::stage::integration_allows(&allowed, location) {
+                        return Err(invalid(
+                            "The stage location is outside the storage integration's allowed locations.",
+                        ));
+                    }
+                }
                 if let Some(creds) = &s.credentials {
                     if !*external {
                         return Err(invalid("Internal stages cannot use credentials."));
                     }
                     *sealed = Some(creds.values["AWS_SECRET_KEY"].clone());
-                }
-                if let Some(location) = &s.url {
-                    *url = Some(location.clone())
+                    *integration = None;
                 }
                 if let Some(ff) = &s.format {
                     let ff =
@@ -148,11 +208,21 @@ impl Control<'_> {
                 url,
                 format,
                 options,
+                integration,
                 ..
             } => {
                 let mut props = Options::new();
                 if let Some(url) = url {
                     props.insert("URL".into(), url.clone());
+                }
+                if let Some(iid) = integration {
+                    let roles = self.catalog.role_set(p)?;
+                    let shown = if self.catalog.is_visible(roles.all(), *iid) {
+                        self.catalog.qualified_name(*iid)
+                    } else {
+                        "[REDACTED]".to_string()
+                    };
+                    props.insert("STORAGE_INTEGRATION".into(), shown);
                 }
                 if let Some(fid) = format
                     && self

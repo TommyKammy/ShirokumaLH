@@ -53,14 +53,23 @@ import type {
   InsertEngineRequest,
   InsertExecution,
   ResultSet,
+  StageAccess,
   SyncPage,
   WarehouseInfo,
   WarehouseReport,
   WarehouseRequest,
 } from "../core/types";
 import { type MeteredEngine, type UsagePort, meteredEngine } from "./metered";
-import { attachResults, missingPage, savedView, type PageObjects } from "../query/store";
-import { resultFingerprint, type SavedQueryAccess } from "../query/authorization";
+import {
+  attachResults,
+  loadCachedResult,
+  missingPage,
+  publishCacheHit,
+  savedView,
+  type PageObjects,
+} from "../query/store";
+import { resultCacheKey, resultFingerprint, type SavedQueryAccess } from "../query/authorization";
+import { ARROW_STREAM } from "../wire";
 import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
@@ -90,9 +99,11 @@ export interface EnginePort {
   stop(size: string): Promise<void>;
   /** 束縛した文を、そのサイズのインスタンスに送る。呼んだ時点で送り始める（実行の開始）。 */
   execute(size: string, request: WarehouseRequest): Promise<Response>;
+  /** 応答ヘッダーに載らない大きさの内部プロファイルを、同じ実体から取り出す。 */
+  profile?(size: string, queryId: string): Promise<string | null>;
   checkMappingPins(size: string, pins: string): Promise<boolean>;
   /** 送った文（`request.query_id`）を中断する。文より先に着いても、後から着いた文を中断する。 */
-  cancel(size: string, queryId: string): Promise<void>;
+  cancel(size: string, queryId: string, reason?: "abort" | "monitor"): Promise<void>;
   /**
    * 待機プールの実体 `slot`（pool.ts）を、このサイズの実体にする。以後そのサイズの要求はその実体へ送り、止めたら元に
    * 戻す。待機プールを使わない実体は持たない。
@@ -171,9 +182,42 @@ export function timeoutTimer(fire: () => void, now: () => number = Date.now): Ga
 type Cause = "query" | "reconcile" | "alarm" | "switch";
 
 export type GateResult =
-  | { kind: "engine"; queryId: string; request: WarehouseRequest; response: Response; version: number }
+  | {
+      kind: "engine";
+      queryId: string;
+      request: WarehouseRequest;
+      response: Response;
+      version: number;
+      profile?: string;
+      /** 結果キャッシュのヒット。新しいIDの保存に使う内部情報で、公開応答には出さない。 */
+      cache?: {
+        access: SavedQueryAccess;
+        expires: number;
+        dataId: string;
+        profile?: string;
+      };
+    }
   | { kind: "rows"; rows: ResultSet; version: number; show?:string }
   | { kind: "redirect"; warehouse: string };
+
+/** ヒット時に元の読み取り列だけを残し、走査量の計測値は再計上しない。 */
+function cacheHitProfile(original?: string): string | undefined {
+  if (!original) return undefined;
+  try {
+    const value = JSON.parse(original) as { access?: unknown };
+    if (value && typeof value === "object" && value.access !== undefined) {
+      return JSON.stringify({ nodes: [], truncated: false, access: value.access });
+    }
+  } catch {
+    // 旧い内部プロファイルは再利用しない。
+  }
+  return undefined;
+}
+
+/** ヘッダーの値は ByteString でなければならないため、非ASCIIや長い値は内部経路で渡す。 */
+function profileHeaderSafe(profile: string): boolean {
+  return profile.length <= 6000 && /^[\x20-\x7E]*$/.test(profile);
+}
 
 /** 門に着いた文（中断の対象）。 */
 interface Run {
@@ -205,6 +249,8 @@ interface Waiting {
   run: Run | undefined;
   /** トークンのスコープが許す能力（なければ制限しない）。 */
   allowed: Capability[] | undefined;
+  /** 直接参照ステージの一時的な束縛（ステージSELECTのみ）。 */
+  stageAccess: StageAccess | undefined;
   /** 測定用: 認可の確定まで行い、エンジンには送らない。 */
   probe: boolean;
   resolve(r: Admitted): void;
@@ -333,6 +379,15 @@ function untilBodyDone(response: Response, done: () => void): Response {
 }
 
 /** キューで待てる時間の上限を超えた。 */
+function monitorLimit(block: "SUSPEND" | "SUSPEND_IMMEDIATE"): CoreFailure {
+  return edgeError(
+    "RESOURCE_LIMIT_EXCEEDED",
+    block === "SUSPEND_IMMEDIATE"
+      ? "The warehouse is suspended because its resource monitor reached the SUSPEND_IMMEDIATE threshold."
+      : "The warehouse is suspended because its resource monitor reached the SUSPEND threshold.",
+  );
+}
+
 function queueTimeout(): CoreFailure {
   return edgeError(
     "QUEUE_TIMEOUT",
@@ -394,6 +449,21 @@ export class WarehouseGate {
   private retryAt: number | null = null;
   /** 門に着いて、まだ終わっていない文（`ABORT ALL QUERIES` の対象）。 */
   private readonly runs = new Set<Run>();
+  /** 文の後にエッジが内部プロファイルを取り出す。取り出したら消す。 */
+  private readonly profiles = new Map<string, string>();
+  takeProfile(queryId: string): string | null {
+    const profile = this.profiles.get(queryId) ?? null;
+    this.profiles.delete(queryId);
+    return profile;
+  }
+  private rememberProfile(queryId: string, profile: string): void {
+    this.profiles.set(queryId, profile);
+    while (this.profiles.size > 128) {
+      const first = this.profiles.keys().next().value;
+      if (first === undefined) break;
+      this.profiles.delete(first);
+    }
+  }
   /** メッセージに出すウェアハウスの名前（最後に知った名前。知るまではオブジェクトID）。 */
   private label: string;
   /** カタログの `MAX_CONCURRENCY_LEVEL` を読んだ（読むまでは枠を渡さない）。 */
@@ -412,6 +482,8 @@ export class WarehouseGate {
   private readonly engine: MeteredEngine;
   /** 1日の実行時間を使い切って止めた（止める途中）。新しいクエリで起動し直さない（日が変われば戻る）。 */
   private exhausted = false;
+  /** Resource Monitor の停止動作（新規実行・再開を拒否し、必要なら実行中の文を中断する）。 */
+  private monitorBlock: "SUSPEND" | "SUSPEND_IMMEDIATE" | null = null;
 
   constructor(
     private readonly module: WebAssembly.Module,
@@ -452,14 +524,14 @@ export class WarehouseGate {
    * 文を実行する。エンジンが応答するまで枠を使う。`redirected` は、ほかのウェアハウスのDOから送り直された文
    * （手元の写しでの早い送り直しをしない。古い写しどうしで送り合わないように）。
    */
-  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects): Promise<GateResult> {
+  async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects, pageRows?: number): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
     if (actor) run.actor = actor;
     if (objects) run.objects = objects;
     this.runs.add(run);
     try {
-      return await this.runStatement(session, sql, redirected, allowed, ticket, run);
+      return await this.runStatement(session, sql, redirected, allowed, ticket, run, pageRows);
     } finally {
       this.runs.delete(run);
     }
@@ -472,7 +544,14 @@ export class WarehouseGate {
     allowed: Capability[] | undefined,
     ticket: number,
     run: Run,
+    pageRows?: number,
   ): Promise<GateResult> {
+    // 結果キャッシュはウェアハウスの起動・実行枠の前に、最新のAccount状態で候補を照合する。
+    // ページ指定の結果は既存の保存規則だけを使い、自動再利用の対象にしない。
+    if (pageRows === undefined && run.objects) {
+      const hit = await this.resultCacheHit(session, sql, allowed, run);
+      if (hit) return hit;
+    }
     // 起動の前の確認（Containerを起こすかどうかだけを決める。最終的な許可は、キューを出て起動した後の照合）。
     // まず手元の写しで、照合もawaitもせずに束縛を試す。通れば起動する（写しが古いと、取り消された直後の
     // 文で一度起こしてしまうことがあるが、起動の後の照合で拒否する）。通らない・写しがない場合は、照合した
@@ -539,6 +618,7 @@ export class WarehouseGate {
       // インスタンスは、本文を送り終えるまで使用中として残す（Workersでは本文がContainerから流れてくるので、サイズの
       // 変更で前のサイズを止めると結果が途中で切れる）。
       const response = await admitted.response;
+      const resultProfile = await this.profileFromResponse(response, size, run.id);
       completed = true;
       const held = size;
       size = undefined;
@@ -549,6 +629,7 @@ export class WarehouseGate {
         request: admitted.request,
         response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
         version: admitted.version,
+        ...(resultProfile !== null ? { profile: resultProfile } : {}),
       };
     } catch (e) {
       release();
@@ -566,7 +647,221 @@ export class WarehouseGate {
     }
   }
 
-  /** 保存結果の再取得も、実行と同じキューでAccount DOの版を確かめて束縛する。 */
+  /**
+   * 結果キャッシュの候補を探す。保存データを読む前と後に最新のAccount状態を束縛し、
+   * 本人・ロール・権限・依存先（ポリシーとマッピング表を含む）・期限を照合する。
+   * ウェアハウスの起動・実行枠・エンジンの照合は使わない。
+   */
+  private async resultCacheHit(
+    session: string,
+    sql: string,
+    allowed: Capability[] | undefined,
+    run: Run,
+  ): Promise<GateResult | null> {
+    const objects = run.objects;
+    if (!objects) return null;
+    const before = await this.admit(session, sql, true, allowed, run);
+    if (before.kind === "redirect") return before;
+    if (before.kind !== "probe") return null;
+    const cache = before.request.result_cache;
+    const auth = before.request.result_authorization;
+    if (!cache?.enabled || !cache.eligible || !auth || auth.time_dependent_policy) return null;
+    const key = await resultCacheKey(this.warehouse, sql, before.request);
+    if (!key) return null;
+    const fingerprint = await resultFingerprint(before.request);
+    if (!fingerprint) return null;
+    const cached = await loadCachedResult(objects, this.warehouse, key, { sql, fingerprint }, Date.now());
+    if (!cached || cached.expires <= Date.now()) return null;
+    const after = await this.admit(session, sql, true, allowed, run);
+    if (after.kind === "redirect") return after;
+    if (after.kind !== "probe") return null;
+    const current = after.request.result_cache;
+    const currentAuth = after.request.result_authorization;
+    if (!current?.enabled || !current.eligible || !currentAuth || currentAuth.time_dependent_policy) return null;
+    if (await resultCacheKey(this.warehouse, sql, after.request) !== key) return null;
+    if (cached.expires <= Date.now()) return null;
+    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    const hitProfile = cacheHitProfile(cached.profile);
+    // 確定前の候補は通常実行の問い合わせID（run.id）と分ける。失敗した候補が通常実行の
+    // 問い合わせIDに古い参照として残らないようにする。
+    const candidateId = crypto.randomUUID();
+    try {
+      await publishCacheHit(objects, this.warehouse, candidateId, {
+        access: cached.access,
+        expires: cached.expires,
+        dataId: cached.resultId,
+        ...(hitProfile === undefined ? {} : { profile: hitProfile }),
+      });
+    } catch {
+      // 新しいIDを保存できないときは通常の実行へ戻す。
+      return null;
+    }
+    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    const limit = await this.ask(() => this.account.warehouse(this.warehouse));
+    if (limit === null) throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.label}' does not exist or not authorized.`);
+    if (limit.resource_monitor_block !== null) throw monitorLimit(limit.resource_monitor_block);
+    // 読み取りと公開の待ちの間に変わった権限・依存データの版・期限を、返す直前に最新のAccountで確かめる。
+    const final = await this.admit(session, sql, true, allowed, run);
+    if (final.kind === "redirect") return final;
+    if (final.kind !== "probe") return null;
+    const finalCache = final.request.result_cache;
+    const finalAuth = final.request.result_authorization;
+    if (!finalCache?.enabled || !finalCache.eligible || !finalAuth || finalAuth.time_dependent_policy) return null;
+    if (await resultCacheKey(this.warehouse, sql, final.request) !== key) return null;
+    if (cached.access.sql !== sql || cached.access.fingerprint !== fingerprint) return null;
+    if (cached.expires <= Date.now()) return null;
+    if (run.abort.signal.aborted) throw run.abort.signal.reason;
+    const headers = new Headers({
+      "content-type": ARROW_STREAM,
+      "cache-control": "private, no-store",
+      "x-shirokuma-result-cache": "HIT",
+    });
+    // 検証済みの文字列をそのまま返す。最終的な公開可否は wire.ts が現在の直接参照表で再検証する。
+    if (cached.pinned !== undefined) headers.set("x-shirokuma-pinned", cached.pinned);
+    if (hitProfile !== undefined) {
+      if (profileHeaderSafe(hitProfile)) headers.set("x-shirokuma-internal-profile", hitProfile);
+      else this.rememberProfile(candidateId, hitProfile);
+    }
+    return {
+      kind: "engine",
+      queryId: candidateId,
+      request: final.request,
+      response: new Response(cached.bytes as unknown as BodyInit, { status: 200, headers }),
+      version: final.version,
+      cache: {
+        access: cached.access,
+        expires: cached.expires,
+        dataId: cached.resultId,
+        ...(hitProfile === undefined ? {} : { profile: hitProfile }),
+      },
+    };
+  }
+
+  private async profileFromResponse(
+    response: Response,
+    size: string | undefined,
+    queryId: string,
+  ): Promise<string | null> {
+    const profile = response.headers.get("x-shirokuma-internal-profile");
+    const profileRef = response.headers.get("x-shirokuma-profile-ref");
+    if (profileRef === null) return profile;
+    let fetched: string | null = null;
+    if (size !== undefined && this.engine.profile) {
+      try {
+        fetched = await this.engine.profile(size, profileRef);
+      } catch {
+        fetched = null;
+      }
+    }
+    if (fetched === null) {
+      // クエリ結果・プロファイル・元データを警告に含めない。
+      console.warn(JSON.stringify({ event: "profile_fetch_failed", query_id: queryId }));
+      return null;
+    }
+    this.rememberProfile(queryId, fetched);
+    return fetched;
+  }
+
+  /**
+   * 内部の読み取り（書き出し元のSELECT・ステージSELECT）を、通常の文と同じキュー・照合・
+   * 時間の上限・中断・監視の経路で実行する。待ち行列を出た後に必ず写しを照合して再束縛する。
+   */
+  async executeBoundQuery(
+    session: string,
+    sql: string,
+    queryId: string,
+    options: { allowed?: Capability[]; actor?: StatementActor; startedMs?: number; stageAccess?: StageAccess } = {},
+  ): Promise<GateResult> {
+    const ticket = ++this.arrivals;
+    const run: Run = { id: queryId, abort: new AbortController(), sent: false };
+    if (options.actor) run.actor = options.actor;
+    this.runs.add(run);
+    try {
+      const pre = await this.admit(
+        session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
+      );
+      if (pre.kind === "rows" || pre.kind === "redirect") return pre;
+      if (!this.limitKnown) await this.loadLimit();
+      run.queuedSince = this.now();
+      const queuedMs = this.queuedTimeoutMs(session);
+      await this.slots.acquire({ timeoutMs: queuedMs, timeoutError: queueTimeout, signal: run.abort.signal });
+      let released = false;
+      let leased = false;
+      let completed = false;
+      let size: string | undefined;
+      const release = () => {
+        if (!released) {
+          released = true;
+          if (size !== undefined) this.leave(size);
+          this.slots.release();
+          this.finished();
+        }
+      };
+      try {
+        try {
+          size = await this.ensureStarted(ticket, {
+            ...(queuedMs > 0 ? { deadline: run.queuedSince + queuedMs } : {}),
+            signal: run.abort.signal,
+          });
+        } catch (e) {
+          if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
+          const fresh = await this.admit(
+            session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
+          );
+          if (fresh.kind === "rows" || fresh.kind === "redirect") {
+            release();
+            return fresh;
+          }
+          throw e;
+        }
+        if (run.abort.signal.aborted) throw run.abort.signal.reason;
+        if (this.account.readLease) {
+          await this.account.readLease(run.id, true, JSON.stringify([this.warehouse, size]));
+          leased = true;
+        }
+        const admitted = await this.admit(
+          session, sql, false, options.allowed, run, size, options.startedMs, options.stageAccess,
+        );
+        if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
+        if (admitted.kind !== "started") {
+          release();
+          return admitted;
+        }
+        const response = await admitted.response;
+        const resultProfile = await this.profileFromResponse(response, size, run.id);
+        completed = true;
+        const held = size;
+        size = undefined;
+        release();
+        return {
+          kind: "engine",
+          queryId: run.id,
+          request: admitted.request,
+          response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
+          version: admitted.version,
+          ...(resultProfile !== null ? { profile: resultProfile } : {}),
+        };
+      } catch (e) {
+        release();
+        throw e;
+      } finally {
+        if (leased && (completed || !run.sent)) {
+          try {
+            await this.ask(() => this.account.readLease!(run.id, false));
+          } catch {
+            console.warn(JSON.stringify({ event: "gc_read_release_unconfirmed", warehouse: this.warehouse, query_id: run.id }));
+          }
+        }
+      }
+    } catch (e) {
+      if (e instanceof CoreFailure || e instanceof CoreTrap) throw e;
+      throw edgeError("INTERNAL_ERROR", "The query could not be executed.");
+    } finally {
+      this.runs.delete(run);
+    }
+  }
+
+  /** 記録の再認可（保存結果の再取得と同じ経路）。 */
   async authorizePage(session: string, saved: SavedQueryAccess, activeSize?: string): Promise<void> {
     const missing = () => edgeError("OBJECT_NOT_FOUND", "Query result not found.");
     const check = async () => {
@@ -592,6 +887,7 @@ export class WarehouseGate {
   /**
    * `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文をすべて中断する（仕様書 §6.3）。門はオブジェクトIDで
    * 引くので、この門の文はすべてこのウェアハウスの文。`id` を与えたら、それがこの門のときだけ。
+   * `reason` が `"monitor"` なら Resource Monitor の `SUSPEND_IMMEDIATE` による中断。
    */
   async activeQueries(user: string, operate: boolean, cancel?: string): Promise<Response> {
     const visible = Array.from(this.runs).filter(run => run.sent && (run.user === user || operate));
@@ -605,15 +901,18 @@ export class WarehouseGate {
     return Response.json({route: "control", columns: [{name: "SYSTEM$CANCEL_QUERY", type: "VARCHAR"}], rows: [[run.id]]});
   }
 
-  async abortAll(id?: string): Promise<void> {
+  async abortAll(id?: string, reason?: "abort" | "monitor"): Promise<void> {
     if (id !== undefined && id !== this.warehouse) return;
+    const message = reason === "monitor"
+      ? "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."
+      : "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).";
     const sent: [string, string][] = [];
     for (const run of this.runs) {
       // キューと認可の確定を待つ文は、ここで QUERY_CANCELLED になる。エンジンに送った文は、エンジンが中断する。
-      run.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."));
+      run.abort.abort(edgeError("QUERY_CANCELLED", message));
       if (run.sent && run.size !== undefined) sent.push([run.size, run.id]);
     }
-    await Promise.all(sent.map(([size, id]) => this.engine.cancel(size, id)));
+    await Promise.all(sent.map(([size, id]) => this.engine.cancel(size, id, reason)));
   }
 
   /** カタログの `MAX_CONCURRENCY_LEVEL` を読む（同時に着いた文は1回の問い合わせを待つ）。 */
@@ -660,6 +959,13 @@ export class WarehouseGate {
    */
   async ensureStarted(ticket?: number, wait: { deadline?: number; signal?: AbortSignal } = {}): Promise<string> {
     for (;;) {
+      if (this.monitorBlock !== null) {
+        // 日付が変わっている／解除された可能性があるので、最新のカタログで確かめ直す。
+        const info = await this.ask(() => this.account.warehouse(this.warehouse));
+        const block = info?.resource_monitor_block ?? null;
+        this.applyMonitorBlock(block);
+        if (block !== null) throw monitorLimit(block);
+      }
       // 費用の上限でサイズの切り替えを待っている間は、新しい文を前のサイズに送らない。
       if (this.switchWait !== undefined) {
         await this.waitForSwitch(this.switchWait.promise, wait);
@@ -896,6 +1202,26 @@ export class WarehouseGate {
     }
   }
 
+  /** Resource Monitor の停止状態を反映する。通常停止は待ち行列を断り、即時停止は実行中の文も中断する。 */
+  private applyMonitorBlock(block: "SUSPEND" | "SUSPEND_IMMEDIATE" | null): void {
+    this.monitorBlock = block;
+    if (block === null) return;
+    for (const run of this.runs) {
+      if (!run.sent) {
+        if (!run.abort.signal.aborted) run.abort.abort(monitorLimit(block));
+      } else if (block === "SUSPEND_IMMEDIATE" && !run.abort.signal.aborted) {
+        run.abort.abort(
+          edgeError("QUERY_CANCELLED", "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."),
+        );
+        if (run.size !== undefined) {
+          void this.engine.cancel(run.size, run.id, "monitor").catch((e: unknown) => {
+            console.warn(JSON.stringify({ event: "resource_monitor_cancel_failed", warehouse: this.warehouse, query_id: run.id, error: String(e) }));
+          });
+        }
+      }
+    }
+  }
+
   /** 今の状態に実体を合わせる。費用の上限でサイズの切り替えを待つことにしたら `true`。 */
   private async decide(cause: Cause): Promise<boolean> {
     let info = await this.ask(() => this.account.warehouse(this.warehouse));
@@ -908,6 +1234,7 @@ export class WarehouseGate {
       else if (info === null) this.draining = true;
     }
     if (info === null) {
+      this.applyMonitorBlock(null);
       if (cause === "query") {
         throw edgeError("OBJECT_NOT_FOUND", `Warehouse '${this.label}' does not exist or not authorized.`);
       }
@@ -916,6 +1243,10 @@ export class WarehouseGate {
     this.autoSuspendSec = info.auto_suspend;
     this.label = info.name;
     this.setLimit(info.max_concurrency_level);
+    this.applyMonitorBlock(info.resource_monitor_block ?? null);
+    if (cause === "query" && this.monitorBlock !== null) {
+      throw monitorLimit(this.monitorBlock);
+    }
     // 前のサイズのインスタンスで、空いたものを止める（止められなかったときのやり直しを含む）。止められなくても、この判断
     // （SUSPEND で新しいクエリを受けなくするなど）は続け、少し後にもう一度止める。
     try {
@@ -1253,9 +1584,10 @@ export class WarehouseGate {
     run?: Run,
     size?: string,
     startedMs?: number,
+    stageAccess?: StageAccess,
   ): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, allowed, run, size, startedMs, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, run, size, startedMs, stageAccess, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -1314,6 +1646,7 @@ export class WarehouseGate {
       sql: w.sql,
       operation: random128(),
       ...(w.allowed ? { allowed: w.allowed } : {}),
+      ...(w.stageAccess ? { stage_access: w.stageAccess } : {}),
     });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version, ...(bound.show && {show:bound.show}) };
     if (w.probe) return { kind: "probe", version, request: bound.request };

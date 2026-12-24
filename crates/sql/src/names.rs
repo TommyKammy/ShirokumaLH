@@ -26,6 +26,8 @@ pub fn object_kind(t: ObjectType) -> ObjectKind {
         ObjectType::Tag => ObjectKind::Tag,
         ObjectType::Stream => ObjectKind::Stream,
         ObjectType::Task => ObjectKind::Task,
+        ObjectType::StorageIntegration => ObjectKind::StorageIntegration,
+        ObjectType::Pipe => ObjectKind::Pipe,
     }
 }
 

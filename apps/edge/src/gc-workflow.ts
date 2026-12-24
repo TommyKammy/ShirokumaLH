@@ -18,6 +18,11 @@ export class CollectionWorkflow extends WorkflowEntrypoint<Env, unknown> {
   }
 }
 
-export async function scheduled(_event: ScheduledController, env: Env) {
-  if (env.GC_ENGINE_URL && env.GC_WORKFLOW) await env.GC_WORKFLOW.create();
+export async function scheduled(event: ScheduledController, env: Env) {
+  // GC の起動周期と Task の起動周期を分ける（仕様書 §9.13.2）。GC の cron は従来のまま。
+  if ((event as { cron?: string }).cron === "17 18 * * *") {
+    if (env.GC_ENGINE_URL && env.GC_WORKFLOW) await env.GC_WORKFLOW.create();
+    return;
+  }
+  if (env.TASK_WORKFLOW) await env.TASK_WORKFLOW.create();
 }

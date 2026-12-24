@@ -111,6 +111,8 @@ impl Fixture {
         });
         StatementScope {
             bindings: vec![b],
+            streams: vec![],
+            stages: vec![],
             views: vec![],
             security: SecurityContext {
                 ranges: Default::default(),

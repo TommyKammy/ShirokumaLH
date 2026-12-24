@@ -18,7 +18,7 @@ use crate::names::ident;
 pub fn is_function(parts: &[String]) -> bool {
     matches!(parts,[name] if matches!(name.as_str(),"RESULT_SCAN"|"GET_QUERY_OPERATOR_STATS"|"POLICY_REFERENCES"))
         || matches!(parts, [schema, name] | [_, schema, name] if schema=="INFORMATION_SCHEMA" &&
-        matches!(name.as_str(),"TABLE_SNAPSHOTS"|"POLICY_REFERENCES"|"QUERY_HISTORY"|"QUERY_HISTORY_BY_USER"|"QUERY_HISTORY_BY_WAREHOUSE"))
+        matches!(name.as_str(),"TABLE_SNAPSHOTS"|"POLICY_REFERENCES"|"TAG_REFERENCES"|"QUERY_HISTORY"|"QUERY_HISTORY_BY_USER"|"QUERY_HISTORY_BY_WAREHOUSE"|"TASK_HISTORY"))
 }
 
 pub fn denied() -> Error {
@@ -86,8 +86,54 @@ fn view(name: String, filter: &str, tail: &str, catalog: &Catalog, roles: &RoleS
             schema_id: None,
             string_limits: vec![],
             timestamp_zones: vec![],
+            variant_columns: vec![],
+            column_types: vec![],
         }],
         views: vec![],
+        column_types: vec![],
+        row_access: None,
+        row_access_mapping: vec![],
+    }
+}
+
+fn access_history_view(name: String, _catalog: &Catalog, _roles: &RoleSet) -> ViewBinding {
+    let sql = r#"SELECT
+        "query_id" AS "QUERY_ID",
+        to_timestamp_millis("start_time") AS "QUERY_START_TIME",
+        "user_name" AS "USER_NAME",
+        __shirokuma_access("profile",'direct') AS "DIRECT_OBJECTS_ACCESSED",
+        __shirokuma_access("profile",'base') AS "BASE_OBJECTS_ACCESSED",
+        __shirokuma_access("profile",'modified') AS "OBJECTS_MODIFIED"
+        FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY "event_id"
+                ORDER BY CASE WHEN "error_code" = 'AUDIT_RESULT_PENDING' THEN 1 ELSE 0 END, "end_time" DESC
+            ) AS "delivery_rank" FROM "AUDIT_EVENTS"
+        ) AS "delivery"
+        WHERE "delivery_rank" = 1 AND "query_id" <> '' AND "execution_status" = 'SUCCESS'
+          AND __shirokuma_access("profile",'has') = '1'"#
+        .to_string();
+    ViewBinding {
+        name,
+        sql,
+        secure: true,
+        visible: false,
+        metadata: None,
+        bindings: vec![TableBinding {
+            history: None,
+            name: "AUDIT_EVENTS".into(),
+            namespace: "__audit__".into(),
+            table: "events".into(),
+            policies: None,
+            snapshot_id: None,
+            schema_id: None,
+            string_limits: vec![],
+            timestamp_zones: vec![],
+            variant_columns: vec![],
+            column_types: vec![],
+        }],
+        views: vec![],
+        column_types: vec![],
         row_access: None,
         row_access_mapping: vec![],
     }
@@ -110,6 +156,9 @@ pub fn usage(
     }
     if let Some(rows) = crate::information::account_usage(name, catalog, roles) {
         return Ok(Some(crate::metadata::table(parts.join("."), rows)));
+    }
+    if name == "ACCESS_HISTORY" {
+        return Ok(Some(access_history_view(parts.join("."), catalog, roles)));
     }
     let filter = match name.as_str() {
         "QUERY_HISTORY" => r#""query_id" <> ''"#,
@@ -213,6 +262,12 @@ pub fn history(
         Some("POLICY_REFERENCES") => {
             return crate::metadata::policies(catalog, principal, ctx, f, index);
         }
+        Some("TAG_REFERENCES") => {
+            return crate::metadata::tag_references(catalog, principal, ctx, f, index);
+        }
+        Some("TASK_HISTORY") => {
+            return crate::metadata::task_history(catalog, roles, f, index);
+        }
         Some(kind @ ("RESULT_SCAN" | "GET_QUERY_OPERATOR_STATS")) => {
             return crate::metadata::saved(f, kind, roles, catalog);
         }
@@ -241,7 +296,9 @@ pub fn history(
     Ok(view(
         format!("SHIROKUMA.HISTORY_INTERNAL.QUERY_{index}"),
         &filter,
-        &format!(r#"ORDER BY "end_time" DESC,"EVENT_ID" DESC LIMIT {limit}"#),
+        &format!(
+            r#"QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC,"event_id" DESC) <= {limit} ORDER BY "end_time" DESC,"EVENT_ID" DESC LIMIT {limit}"#
+        ),
         catalog,
         roles,
     ))

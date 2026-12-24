@@ -12,6 +12,8 @@ impl Account {
     fn gc_ready(&self) -> bool {
         self.pending.is_empty()
             && self.pending_columns.is_empty()
+            && self.pending_streams.is_empty()
+            && self.wap.is_empty()
             && self.ledger.operations().all(|op| op.state.is_decided())
     }
 
@@ -43,9 +45,49 @@ impl Account {
             } else {
                 None
             };
+            // Stream が参照する起点・中間履歴と、未決着の予約を保護する。延長の上限は
+            // 通常の保持と MAX_DATA_EXTENSION_TIME_IN_DAYS の大きい方（短縮しない）。
+            let mut pins = BTreeSet::new();
+            let mut protect = |start: Option<i64>, append_only: bool| -> Result<()> {
+                let max_days = match catalog.object_param(id, Param::MaxDataExtensionTimeInDays) {
+                    ParamValue::Int(days) => days,
+                    _ => return Err(internal("Missing extension retention for GC")),
+                };
+                let effective = days.unwrap_or(0).max(max_days);
+                let cutoff = now.saturating_sub(effective * 86_400_000);
+                pins.insert(format!(
+                    "stream:{}:{}:{}:{}",
+                    start.map_or_else(|| "empty".into(), |v| v.to_string()),
+                    cutoff,
+                    if append_only { 1 } else { 0 },
+                    "latest"
+                ));
+                Ok(())
+            };
+            if !retired {
+                for o in catalog.objects() {
+                    if let shirokuma_core::catalog::Detail::Stream(detail) = &o.detail
+                        && detail.source == id
+                        && o.is_active()
+                    {
+                        protect(
+                            catalog
+                                .stream_reservation(o.id)
+                                .and_then(|r| r.start)
+                                .or(detail.consumed),
+                            detail.append_only,
+                        )?;
+                    }
+                }
+            }
+            for reservation in catalog.stream_reservations().filter(|r| r.source == id) {
+                // 予約が残っている間は、DROP された Stream の区間も保護する。
+                protect(reservation.start, reservation.append_only)?;
+            }
             targets.push(json!({"namespace":ns,"identity":identity, "table":physical_table(id), "retired":retired,
                 "cutoff_ms":days.map(|d| now.saturating_sub(d * 86_400_000)),
-                "retain_zero":days == Some(0)}));
+                "retain_zero":days == Some(0),
+                "pins":pins}));
         }
         let prefixes: Vec<_> = self
             .ledger

@@ -2163,6 +2163,7 @@ fn rule_06_cascading_manage_grants_cannot_leave_write_without_read() {
             sealed: None,
             format: None,
             options: Default::default(),
+            integration: None,
         },
     );
     g.fx.grant_account(&[Privilege::ManageGrants], "ANALYST");

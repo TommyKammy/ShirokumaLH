@@ -96,6 +96,11 @@ impl Fx {
                 };
                 match c.execute(cmd, OperationId(self.ops))? {
                     Outcome::Done(r) => Ok(Out::Rows(r)),
+                    Outcome::CreateStream(p) => {
+                        let rows =
+                            c.publish_stream(&p, "00000000-0000-0000-0000-000000000042", Some(42))?;
+                        Ok(Out::Rows(rows))
+                    }
                     // Iceberg側のテーブルを作ったものとして公開する。
                     Outcome::CreateTable(p) => {
                         assert!(p.namespace.starts_with("d_"));
@@ -104,6 +109,7 @@ impl Fx {
                         Ok(Out::Rows(c.publish_table(&p, schema)?))
                     }
                     // Icebergに列の変更をコミットしたものとして公開する（schema IDを1つ進める）。
+                    Outcome::ExecuteTask { rows, .. } => Ok(Out::Rows(rows)),
                     Outcome::AlterColumns(p) => {
                         if self.hold_columns {
                             self.held = Some(p);
@@ -2825,6 +2831,7 @@ fn show_and_describe_columns_follow_snowflake() {
                 "max_concurrency_level",
                 "resize_overlap_since",
                 "last_resize_overlap_ms",
+                "resource_monitor",
             ],
         ),
         (
@@ -3380,11 +3387,68 @@ fn audit_history_filters_escaped_usernames_before_limiting_even_for_admins() {
         let view = &request.views[0];
         assert!(view.secure && !view.visible);
         let expected = format!(
-            r#" AND "user_name" = CAST(decode('{hex}', 'hex') AS VARCHAR) ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#
+            r#" AND "user_name" = CAST(decode('{hex}', 'hex') AS VARCHAR) QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC, "event_id" DESC) <= 1 ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#
         );
         let rendered = parse_statement(&view.sql).unwrap().to_string();
         assert!(rendered.ends_with(&expected), "{rendered}");
         assert_eq!(parse_statement(&rendered).unwrap().to_string(), rendered);
+    }
+}
+
+#[test]
+fn audit_history_limits_rows_after_auth_for_every_query_history_consumer() {
+    use shirokuma_sql::query::parse_statement;
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all("GRANT MONITOR ON WAREHOUSE wh TO ROLE analyst; USE ROLE analyst");
+    for (kind, args, extra) in [
+        ("QUERY_HISTORY", "", None),
+        (
+            "QUERY_HISTORY_BY_USER",
+            "USER_NAME => 'ADMIN', ",
+            Some(r#""user_name" = 'ADMIN'"#),
+        ),
+        (
+            "QUERY_HISTORY_BY_WAREHOUSE",
+            "WAREHOUSE_NAME => 'WH', ",
+            Some(r#""warehouse_name" = 'WH'"#),
+        ),
+    ] {
+        for limit in [1_u32, 2] {
+            let request = fx.request(&format!(
+                "SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.{kind}({args}RESULT_LIMIT => {limit}))"
+            ));
+            let view = &request.views[0];
+            assert!(view.secure && !view.visible);
+            let rendered = parse_statement(&view.sql).unwrap().to_string();
+            assert_eq!(parse_statement(&rendered).unwrap().to_string(), rendered);
+            let auth =
+                r#"AND ("user_id" = '0000000000000000000000000000000a' OR "warehouse_id" = '"#;
+            let where_pos = rendered.find(r#"WHERE "delivery_rank" = 1"#).unwrap();
+            let filter_pos = rendered.find(auth).unwrap();
+            let qualify = format!(
+                r#"QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC, "event_id" DESC) <= {limit}"#
+            );
+            let qualify_pos = rendered.find(&qualify).unwrap();
+            let order = format!(r#"ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT {limit}"#);
+            let order_pos = rendered.find(&order).unwrap();
+            assert!(where_pos < filter_pos, "{rendered}");
+            assert!(filter_pos < qualify_pos, "{rendered}");
+            assert!(qualify_pos < order_pos, "{rendered}");
+            assert_eq!(rendered.matches(&order).count(), 1, "{rendered}");
+            if let Some(extra) = extra {
+                let extra_pos = rendered.find(extra).unwrap();
+                assert!(
+                    filter_pos < extra_pos && extra_pos < qualify_pos,
+                    "{rendered}"
+                );
+                assert_eq!(rendered.matches(extra).count(), 1, "{rendered}");
+            }
+            let select_list = rendered.split(" FROM (").next().unwrap();
+            assert!(!select_list.contains("ROW_NUMBER"), "{rendered}");
+            assert!(!select_list.contains("delivery_rank"), "{rendered}");
+            assert!(select_list.ends_with(r#"AS "END_TIME""#), "{rendered}");
+        }
     }
 }
 
@@ -3474,4 +3538,183 @@ fn routine_ddl_and_definer_checks() {
     ] {
         f.err(sql);
     }
+}
+
+#[test]
+fn stream_binding_permissions_and_reads() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.rows("CREATE STREAM s_orders ON TABLE orders APPEND_ONLY = TRUE");
+    let req =
+        fx.request("SELECT ID, METADATA$ACTION, METADATA$ISUPDATE, METADATA$ROW_ID FROM s_orders");
+    assert_eq!(req.streams.len(), 1);
+    let stream = &req.streams[0];
+    assert_eq!(stream.name, "SALES.RAW.S_ORDERS");
+    assert_eq!(stream.source.name, "SALES.RAW.ORDERS");
+    assert_eq!(
+        stream.source_table_uuid,
+        "00000000-0000-0000-0000-000000000042"
+    );
+    assert_eq!(stream.start_snapshot, Some(42));
+    assert!(stream.append_only);
+    assert!(stream.from);
+    assert!(stream.source.namespace.starts_with("d_"));
+    assert!(stream.source.table.starts_with("t_"));
+    assert!(req.sql.contains("\"SALES\".\"RAW\".\"S_ORDERS\""));
+
+    let has = fx.request("SELECT SYSTEM$STREAM_HAS_DATA('s_orders')");
+    assert_eq!(has.streams.len(), 1);
+    assert!(!has.streams[0].from);
+    assert!(has.sql.contains("'SALES.RAW.S_ORDERS'"), "{}", has.sql);
+
+    assert_eq!(
+        fx.err("CREATE TABLE s_orders (id BIGINT)"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(
+        fx.err("CREATE STREAM orders ON TABLE orders"),
+        ErrorCode::ObjectAlreadyExists
+    );
+    assert_eq!(
+        fx.err("CREATE VIEW stream_view AS SELECT ID FROM s_orders"),
+        ErrorCode::FeatureNotSupported
+    );
+    fx.all(
+        "GRANT SELECT ON STREAM s_orders TO ROLE analyst;
+         GRANT SELECT ON TABLE orders TO ROLE analyst;
+         USE ROLE analyst",
+    );
+    let reader = fx.request("SELECT ID FROM s_orders");
+    assert_eq!(reader.streams.len(), 1);
+    fx.err("DROP STREAM s_orders");
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         REVOKE SELECT ON TABLE orders FROM ROLE analyst;
+         USE ROLE analyst",
+    );
+    assert_eq!(fx.err("SELECT ID FROM s_orders"), ErrorCode::ObjectNotFound);
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         GRANT SELECT ON TABLE orders TO ROLE analyst;
+         REVOKE SELECT ON STREAM s_orders FROM ROLE analyst;
+         USE ROLE analyst",
+    );
+    assert_eq!(fx.err("SELECT ID FROM s_orders"), ErrorCode::ObjectNotFound);
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         GRANT SELECT ON STREAM s_orders TO ROLE analyst;
+         ALTER TABLE orders SET MAX_DATA_EXTENSION_TIME_IN_DAYS = 3",
+    );
+    let params = fx.rows("SHOW PARAMETERS LIKE 'MAX_DATA_EXTENSION_TIME_IN_DAYS' IN TABLE orders");
+    assert_eq!(texts(&params, "value"), ["3"]);
+    assert_eq!(
+        fx.err("ALTER TABLE orders SET MAX_DATA_EXTENSION_TIME_IN_DAYS = 91"),
+        ErrorCode::InvalidParameterValue
+    );
+    fx.rows("DROP STREAM s_orders");
+    assert_eq!(fx.err("SELECT ID FROM s_orders"), ErrorCode::ObjectNotFound);
+    fx.rows("DROP STREAM IF EXISTS s_orders");
+    fx.all("ALTER TABLE orders UNSET MAX_DATA_EXTENSION_TIME_IN_DAYS");
+}
+
+#[test]
+fn task_control_plane_state_history_and_dependencies() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE dst (id BIGINT);
+         CREATE STREAM changes ON TABLE orders;
+         CREATE TASK parent WAREHOUSE = wh SCHEDULE = '5 MINUTES'
+           WHEN SYSTEM$STREAM_HAS_DATA('changes')
+           AS INSERT INTO dst SELECT id FROM changes",
+    );
+    let task = fx
+        .cat
+        .objects()
+        .find(|o| o.kind == ObjectKind::Task && o.name.as_str() == "PARENT")
+        .unwrap()
+        .id;
+    let detail = fx.cat.task_detail(task).unwrap();
+    assert_eq!(detail.schedule_minutes, Some(5));
+    assert!(detail.when_stream.is_some());
+    assert_eq!(detail.state, shirokuma_core::catalog::TaskState::Suspended);
+    assert_eq!(
+        detail.warehouse,
+        fx.cat
+            .lookup(
+                ObjectKind::Warehouse,
+                None,
+                &Ident::parse("WH", false).unwrap()
+            )
+            .unwrap()
+    );
+
+    // State transitions and permissions.
+    fx.rows("ALTER TASK parent RESUME");
+    assert_eq!(
+        fx.cat.task_detail(task).unwrap().state,
+        shirokuma_core::catalog::TaskState::Resumed
+    );
+    assert!(fx.cat.task_detail(task).unwrap().next_run_at.is_some());
+    fx.rows("ALTER TASK parent SUSPEND");
+    assert_eq!(
+        fx.cat.task_detail(task).unwrap().state,
+        shirokuma_core::catalog::TaskState::Suspended
+    );
+    assert!(fx.cat.task_detail(task).unwrap().next_run_at.is_none());
+
+    // Child tasks require the same schema/owner; parents with children cannot be dropped.
+    fx.rows("CREATE TASK child WAREHOUSE = wh AFTER parent AS INSERT INTO dst VALUES (1)");
+    assert_eq!(
+        fx.err(
+            "CREATE OR REPLACE TASK parent WAREHOUSE = wh AFTER child AS INSERT INTO dst VALUES (1)"
+        ),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(fx.err("DROP TASK parent"), ErrorCode::ObjectHasDependents);
+    assert_eq!(
+        fx.err("EXECUTE TASK child"),
+        ErrorCode::InvalidParameterValue
+    );
+    fx.all("USE ROLE analyst; USE WAREHOUSE wh; USE SCHEMA sales.raw");
+    assert_eq!(
+        fx.err("ALTER TASK parent RESUME"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(fx.err("EXECUTE TASK parent"), ErrorCode::ObjectNotFound);
+    fx.all("USE ROLE ACCOUNTADMIN; USE WAREHOUSE wh; USE SCHEMA sales.raw");
+
+    // EXECUTE TASK creates one run record; TASK_HISTORY is metadata with no SQL body.
+    fx.rows("EXECUTE TASK parent");
+    assert_eq!(fx.cat.task_runs().count(), 1);
+    let req = fx.request(
+        "SELECT NAME, STATE, RUN_ID, ERROR_CODE FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())",
+    );
+    let rows = req.views[0].metadata.as_ref().unwrap();
+    assert_eq!(
+        rows.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "NAME",
+            "DATABASE_NAME",
+            "SCHEMA_NAME",
+            "RUN_ID",
+            "SCHEDULED_TIME",
+            "STATE",
+            "ERROR_CODE"
+        ]
+    );
+    assert!(rows.columns.iter().all(|c| !c.name.contains("QUERY_TEXT")));
+    assert!(
+        rows.rows
+            .iter()
+            .any(|r| r.contains(&Value::Text("PARENT".into())))
+    );
+    assert!(
+        rows.rows
+            .iter()
+            .any(|r| r.contains(&Value::Text("RUNNING".into())))
+    );
 }

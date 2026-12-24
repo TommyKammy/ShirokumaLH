@@ -10,6 +10,7 @@ import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
 import type {
   ColumnChangeResult,
+  CreateProof,
   Entry,
   InstanceGrant,
   PendingColumns,
@@ -33,6 +34,7 @@ import {
   firstAdminConfig,
   firstAdminFromEnv,
   limitsFromEnv,
+  taskMinuteMsFromEnv,
 } from "./service";
 
 /** Account DOの名前（idFromName）。 */
@@ -64,6 +66,8 @@ export class AccountDO extends DurableObject<Env> {
   protected readonly service: AccountService;
   /** このインスタンスで知った地域（region()。undefined はまだ調べていない）。 */
   private regionSeen: string | null | undefined;
+  /** Resource Monitor の次の確認時刻（Account DOのalarmで実現する）。 */
+  private resourceDueAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -83,7 +87,15 @@ export class AccountDO extends DurableObject<Env> {
       },
     );
     // 再起動や送信先の設定後は、次のログインを待たず残っているイベントの送信を再開する。
-    ctx.blockConcurrencyWhile(() => this.scheduleAudit(5000));
+    const resourceTimer = {
+      set: (at: number) => {
+        this.resourceDueAt = at;
+        void this.armResourceAlarm();
+      },
+      clear: () => {
+        this.resourceDueAt = null;
+      },
+    };
     this.service = new AccountService(
       coreModule,
       log,
@@ -96,6 +108,9 @@ export class AccountDO extends DurableObject<Env> {
         findCreated: async (warehouse, pending) => unwrap(await (await this.gate(warehouse)).findCreated(warehouse, pending)),
         create: (warehouse, pending) => this.createPhysical(warehouse, pending),
         alterColumns: (warehouse, pending) => this.alterPhysical(warehouse, pending),
+        streamSource: async (warehouse, request) => unwrap(await (await this.gate(warehouse)).streamSource(warehouse, request)),
+        executeQuery: async (warehouse, request, execution) =>
+          unwrap(await (await this.gate(warehouse)).executeQuery(warehouse, request, execution)),
       },
       {
         account: env.ACCOUNT_NAME ?? "SHIROKUMA",
@@ -107,6 +122,10 @@ export class AccountDO extends DurableObject<Env> {
         stage: stageEnv(env),
         // 費用の上限（仕様書 §6.4）。読めない値ならDOの作成が失敗する（黙って上限なしにしない）。
         limits: limitsFromEnv(env),
+        ...(() => {
+          const taskMinuteMs = taskMinuteMsFromEnv(env);
+          return taskMinuteMs === undefined ? {} : { taskMinuteMs };
+        })(),
       },
       Date.now,
       // 実体の起動・停止はウェアハウスのDO（門）が行う（計画1A-03）。
@@ -114,11 +133,22 @@ export class AccountDO extends DurableObject<Env> {
         reconcile: async (warehouse) => {
           unwrap(await (await this.gate(warehouse)).reconcile(warehouse));
         },
-        abort: async (warehouse) => {
-          unwrap(await (await this.gate(warehouse)).abort(warehouse));
+        abort: async (warehouse, reason) => {
+          unwrap(await (await this.gate(warehouse)).abort(warehouse, reason));
         },
       },
+      resourceTimer,
+      (event) => {
+        this.outbox.enqueue([event]);
+        void this.scheduleAudit(5000).catch(() => {});
+      },
     );
+    // 再起動後も、Resource Monitor の期限と監査の送信をalarmで予約する。
+    ctx.blockConcurrencyWhile(async () => {
+      this.service.refreshResourceTimer();
+      await this.scheduleAudit(5000);
+      await this.armResourceAlarm();
+    });
     if (env.GC_ENGINE_URL) {
       this.service.enableCollection(new Readers((sql,...args) => ctx.storage.sql.exec(sql,...args).toArray()));
     }
@@ -160,7 +190,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** CREATE TABLE のIceberg側の作成。ウェアハウスのDOが自動起動し、終わるまで枠を持って行う（計画1A-03）。 */
-  protected async createPhysical(warehouse: string, pending: PendingTable): Promise<number | undefined> {
+  protected async createPhysical(warehouse: string, pending: PendingTable): Promise<CreateProof | number | undefined> {
     return unwrap(await (await this.gate(warehouse)).createTable(warehouse, pending));
   }
 
@@ -213,11 +243,25 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
+  private async armResourceAlarm(): Promise<void> {
+    const at = this.resourceDueAt;
+    if (at === null) return;
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || existing > at) await this.ctx.storage.setAlarm(at);
+  }
+
   override async alarm(): Promise<void> {
+    this.resourceDueAt = null;
     try {
+      try {
+        await this.service.resourceTick();
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "resource_monitor_tick_failed", error: String(e) }));
+      }
       if (this.outbox.pending()) await this.outbox.flush();
     } finally {
       await this.scheduleAudit(30000);
+      await this.armResourceAlarm();
     }
   }
 
@@ -280,6 +324,14 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */
+  /** Task の予定・未決着の実行を進める（Workflow から呼ぶ）。 */
+  async taskTick(): Promise<Outcome<null>> {
+    return capture(async () => {
+      await this.service.taskTick();
+      return null;
+    });
+  }
+
   async ping(): Promise<Outcome<null>> {
     return { ok: null };
   }

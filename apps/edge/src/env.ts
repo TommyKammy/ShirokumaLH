@@ -8,6 +8,7 @@ export interface Env extends StageEnv {
   GC_SERVICE?: Fetcher;
   GC_TOKEN?: string;
   GC_WORKFLOW?: Workflow;
+  TASK_WORKFLOW?: Workflow;
   /** 復元した正本でだけ使用する一回限りの失効記録のID。 */
   ACCOUNT_RESTORE_ID?: string;
   /** アカウント専用の監査用ストリームと、書き込み先の Iceberg 名前空間。 */
@@ -58,6 +59,8 @@ export interface Env extends StageEnv {
    * 開発用: ウェアハウスの `AUTO_SUSPEND` の1秒の長さ（ミリ秒）。契約テストで自動停止を待つ時間を縮める。本番では空のまま。
    */
   DEV_WAREHOUSE_SECOND_MS?: string;
+  /** 開発用: Task の SCHEDULE の1分の長さ（ミリ秒）。契約試験で縮める。本番では空のまま。 */
+  DEV_TASK_MINUTE_MS?: string;
   /** "1" で開発用のセッションと利用者の作成を許す。 */
   ALLOW_DEV_SESSIONS?: string;
   ACCOUNT_NAME?: string;

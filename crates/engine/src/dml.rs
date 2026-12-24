@@ -99,7 +99,15 @@ pub fn reserved_names(schema: &ArrowSchema, policies: &ResolvedPolicies) -> BTre
 
 /// 書き込みの対象のファイル（現在のスナップショットの、削除ファイル付きの読み込みの単位）。
 pub async fn file_tasks(table: &Table) -> Result<Vec<FileScanTask>> {
-    let Some(snapshot) = table.metadata().current_snapshot_id() else {
+    file_tasks_at(table, table.metadata().current_snapshot_id(), "rewritten").await
+}
+
+pub(crate) async fn file_tasks_at(
+    table: &Table,
+    snapshot: Option<i64>,
+    operation: &str,
+) -> Result<Vec<FileScanTask>> {
+    let Some(snapshot) = snapshot else {
         return Ok(Vec::new());
     };
     let scan = table.scan().snapshot_id(snapshot).select_all().build()?;
@@ -110,13 +118,27 @@ pub async fn file_tasks(table: &Table) -> Result<Vec<FileScanTask>> {
         let t = t?;
         if !seen.insert(t.data_file_path().to_string()) {
             // 1つのファイルを複数の読み込みに分けた場合は、位置を数え直せないので書き換えない。
-            return Err(EngineError::unsupported(
-                "a data file split into several scan tasks cannot be rewritten yet",
-            ));
+            return Err(EngineError::unsupported(format!(
+                "a data file split into several scan tasks cannot be {operation} yet"
+            )));
         }
         tasks.push(t);
     }
     Ok(tasks)
+}
+
+/// 指定したスナップショットの生の行（削除ファイルを適用し、指定の物理スキーマにfield IDで揃える）。
+pub(crate) async fn read_snapshot(
+    table: &Table,
+    snapshot: Option<i64>,
+    schema: &SchemaRef,
+) -> Result<Vec<RecordBatch>> {
+    let tasks = file_tasks_at(table, snapshot, "read as a stream").await?;
+    let mut out = Vec::new();
+    for task in &tasks {
+        out.extend(read_file(task, table.file_io(), schema).await?);
+    }
+    Ok(out)
 }
 
 /// 読んだバッチを、書き込みの対象のスキーマにfield IDで合わせる（後から追加した列はNULL、型の拡大は変換）。
@@ -477,7 +499,9 @@ pub async fn check_row_access(
                 row_access: Some(row_access.clone()),
                 masks: Vec::new(),
                 mapping: policies.mapping.clone(),
+                column_types: policies.column_types.clone(),
             },
+            origin: crate::policy::Origin::Internal,
         },
     )
     .await?;

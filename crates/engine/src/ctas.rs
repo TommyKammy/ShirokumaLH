@@ -71,6 +71,11 @@ impl Engine {
         for b in &mut scope.bindings {
             self.freeze_table(b, &mut versions).await?;
         }
+        for stream in &mut scope.streams {
+            self.freeze_table(&mut stream.source, &mut versions).await?;
+            stream.end_fixed = true;
+            stream.end_snapshot = stream.source.frozen.as_ref().and_then(|v| v.snapshot_id);
+        }
         for v in &mut scope.views {
             self.freeze_view(v, &mut versions).await?;
         }
@@ -95,12 +100,25 @@ impl Engine {
     pub async fn plan_ctas(&self, sql: String, mut scope: StatementScope) -> Result<CtasPlan> {
         let _ticket = crate::runtime::admit().await;
         crate::cancel::admitted();
-        let DFStatement::Statement(stmt) = parse_bound(&sql, &scope.security)? else {
+        if !scope.streams.is_empty() {
+            return Err(EngineError::unsupported(
+                "Streams cannot be read by CTAS yet.",
+            ));
+        }
+        let mut parsed = parse_bound(&sql, &scope.security)?;
+        let types = crate::variant::TypeCatalog::from_scope_with_streams(
+            &scope.bindings,
+            &scope.views,
+            &scope.streams,
+        );
+        crate::variant::rewrite_statement(&mut parsed, &types)?;
+        let DFStatement::Statement(stmt) = parsed else {
             return Err(EngineError::syntax("Expected SELECT"));
         };
-        let Statement::Query(query) = *stmt else {
+        let Statement::Query(mut query) = *stmt else {
             return Err(EngineError::syntax("Expected SELECT"));
         };
+        let inferred = crate::variant::query_columns(&mut query, &types)?;
         let mut versions = Versions::new();
         let report = VersionReport::default();
         let mut tables = Vec::new();
@@ -118,6 +136,7 @@ impl Engine {
         }
         let ctx = Resolved {
             tables,
+            streams: Vec::new(),
             views,
             security: scope.security.clone(),
         }
@@ -128,26 +147,43 @@ impl Engine {
             .await?
             .create_physical_plan()
             .await?;
-        let columns = physical
+        let physical_fields = physical
             .schema()
             .fields()
             .iter()
-            .map(|f| {
+            .cloned()
+            .collect::<Vec<_>>();
+        let inferred_variants: Vec<Option<String>> = if inferred.len() == physical_fields.len() {
+            inferred
+                .iter()
+                .map(|c| crate::variant::variant_kind_of(&c.logical_type).map(str::to_string))
+                .collect()
+        } else {
+            vec![None; physical_fields.len()]
+        };
+        let columns = physical_fields
+            .iter()
+            .zip(inferred_variants)
+            .map(|(f, variant)| {
                 use DataType::*;
-                let logical_type = match f.data_type() {
-                    Int8 | Int16 | Int32 | Int64 => "BIGINT".into(),
-                    Float32 | Float64 => "DOUBLE".into(),
-                    Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
-                        format!("NUMBER({p},{s})")
-                    }
-                    Utf8 | LargeUtf8 | Utf8View => "VARCHAR".into(),
-                    Binary | LargeBinary | BinaryView => "BINARY".into(),
-                    Boolean => "BOOLEAN".into(),
-                    Date32 => "DATE".into(),
-                    other => {
-                        return Err(EngineError::unsupported(format!(
-                            "Unsupported CTAS output type {other}"
-                        )));
+                let logical_type = if let Some(kind) = variant {
+                    kind
+                } else {
+                    match f.data_type() {
+                        Int8 | Int16 | Int32 | Int64 => "BIGINT".into(),
+                        Float32 | Float64 => "DOUBLE".into(),
+                        Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
+                            format!("NUMBER({p},{s})")
+                        }
+                        Utf8 | LargeUtf8 | Utf8View => "VARCHAR".into(),
+                        Binary | LargeBinary | BinaryView => "BINARY".into(),
+                        Boolean => "BOOLEAN".into(),
+                        Date32 => "DATE".into(),
+                        other => {
+                            return Err(EngineError::unsupported(format!(
+                                "Unsupported CTAS output type {other}"
+                            )));
+                        }
                     }
                 };
                 Ok(ColumnSpec {
@@ -176,76 +212,117 @@ impl Engine {
         prefixes: &[String],
         evidence: Evidence,
     ) -> Result<CommitBody> {
-        let table = self.load(namespace, name).await?;
-        let metadata = table.metadata();
-        let create = Evidence {
-            operation: evidence.operation,
-            child: 0,
-        };
-        if evidence.child != 1
-            || metadata.uuid().to_string() != uuid
-            || metadata.current_snapshot_id().is_some()
-            || metadata.current_schema_id() != 0
-            || !metadata.properties().contains_key(&create.key())
-            || crate::snapshot::write_prefixes(&table, &evidence) != prefixes
-        {
-            return Err(EngineError::new(
-                ErrorCode::CatalogVersionChanged,
-                "The CTAS destination or lease changed.",
-            ));
-        }
-        let identity = crate::row_identity::field_id(metadata)?
-            .ok_or_else(|| EngineError::internal("Missing CTAS row identity"))?;
-        let schema =
-            crate::row_identity::logical_schema(metadata, metadata.current_schema().clone())?;
-        let target = Arc::new(schema_to_arrow_schema(&schema)?);
-        let result = self.execute_scoped(&plan.sql, &plan.scope, None).await?;
-        if result.schema.fields().len() != target.fields().len()
-            || !result
-                .schema
+        self.prepare_ctas_data_with_access(plan, namespace, name, uuid, prefixes, None, evidence)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    /// Build CTAS data and return the source access profile as well. `target_name` is the
+    /// observed fully qualified destination name; the new table's output columns are recorded
+    /// as modified only after the source query produced the expected schema.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_ctas_data_with_access<'a>(
+        &'a self,
+        plan: &'a CtasPlan,
+        namespace: &'a str,
+        name: &'a str,
+        uuid: &'a str,
+        prefixes: &'a [String],
+        target_name: Option<&'a str>,
+        evidence: Evidence,
+    ) -> BoxFuture<'a, Result<(CommitBody, Option<String>)>> {
+        Box::pin(async move {
+            let table = self.load(namespace, name).await?;
+            let metadata = table.metadata();
+            let create = Evidence {
+                operation: evidence.operation,
+                child: 0,
+            };
+            if evidence.child != 1
+                || metadata.uuid().to_string() != uuid
+                || metadata.current_snapshot_id().is_some()
+                || metadata.current_schema_id() != 0
+                || !metadata.properties().contains_key(&create.key())
+                || crate::snapshot::write_prefixes(&table, &evidence) != prefixes
+            {
+                return Err(EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The CTAS destination or lease changed.",
+                ));
+            }
+            let identity = crate::row_identity::field_id(metadata)?
+                .ok_or_else(|| EngineError::internal("Missing CTAS row identity"))?;
+            let schema =
+                crate::row_identity::logical_schema(metadata, metadata.current_schema().clone())?;
+            let target = Arc::new(schema_to_arrow_schema(&schema)?);
+            let modified: Vec<String> = target
                 .fields()
                 .iter()
-                .zip(target.fields())
-                .all(|(a, b)| a.name() == b.name())
-        {
-            return Err(EngineError::new(
-                ErrorCode::CatalogVersionChanged,
-                "The CTAS output schema changed.",
-            ));
-        }
-        let mut batches = Vec::new();
-        for batch in result.batches {
-            let cols = batch
-                .columns()
-                .iter()
-                .zip(target.fields())
-                .map(|(column, field)| {
-                    cast_with_options(
+                .map(|field| field.name().clone())
+                .collect();
+            let (result, access) = crate::access::scope(async {
+                let result = self.execute_scoped(&plan.sql, &plan.scope, None).await?;
+                if result.schema.fields().len() != target.fields().len()
+                    || !result
+                        .schema
+                        .fields()
+                        .iter()
+                        .zip(target.fields())
+                        .all(|(a, b)| a.name() == b.name())
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The CTAS output schema changed.",
+                    ));
+                }
+                if let Some(target_name) = target_name {
+                    crate::access::record_modified(target_name, modified);
+                }
+                Ok(result)
+            })
+            .await;
+            let result = result?;
+            let mut batches = Vec::new();
+            for batch in result.batches {
+                let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+                for (i, (column, field)) in batch.columns().iter().zip(target.fields()).enumerate()
+                {
+                    let mut col = cast_with_options(
                         column,
                         field.data_type(),
                         &CastOptions {
                             safe: false,
                             ..Default::default()
                         },
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            batches.push(RecordBatch::try_new(target.clone(), cols)?);
-        }
-        dml::check_not_null(&batches)?;
-        let physical = crate::row_identity::assign(metadata.current_schema(), identity, batches)?;
-        let added_data = dml::write_data_files(&table, physical, &evidence).await?;
-        Ok(build_commit(
-            &table,
-            SnapshotChange {
-                added_data,
-                ..Default::default()
-            },
-            &evidence,
-            "ctas",
-        )
-        .await?
-        .body)
+                    )?;
+                    if let Some(kind) = plan
+                        .columns
+                        .get(i)
+                        .and_then(|c| crate::variant::variant_kind_of(&c.logical_type))
+                    {
+                        col = crate::variant::canonicalize_array(kind, &col)?;
+                    }
+                    cols.push(col);
+                }
+                batches.push(RecordBatch::try_new(target.clone(), cols)?);
+            }
+            dml::check_not_null(&batches)?;
+            let physical =
+                crate::row_identity::assign(metadata.current_schema(), identity, batches)?;
+            let added_data = dml::write_data_files(&table, physical, &evidence).await?;
+            let body = build_commit(
+                &table,
+                SnapshotChange {
+                    added_data,
+                    ..Default::default()
+                },
+                &evidence,
+                "ctas",
+            )
+            .await?
+            .body;
+            Ok((body, access))
+        })
     }
 }
 
@@ -267,6 +344,11 @@ impl CtasPlan {
         }
         let mut scope = self.scope.clone();
         scope.bindings.iter_mut().all(clear_table)
+            && scope.streams.iter_mut().all(|s| {
+                s.end_fixed = false;
+                s.end_snapshot = None;
+                clear_table(&mut s.source)
+            })
             && scope.views.iter_mut().all(clear_view)
             && serde_json::to_value(scope)
                 .is_ok_and(|s| serde_json::to_value(expected).is_ok_and(|e| s == e))
@@ -299,6 +381,9 @@ impl CtasPlan {
         let mut mappings = Vec::new();
         for b in &self.scope.bindings {
             table_mappings(b, false, &mut mappings);
+        }
+        for stream in &self.scope.streams {
+            table_mappings(&stream.source, false, &mut mappings);
         }
         for v in &self.scope.views {
             view_mappings(v, &mut mappings);

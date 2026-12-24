@@ -450,4 +450,19 @@ impl Catalog {
         let rs = self.role_set(p)?;
         self.resolve_visible(rs.all(), kind, ctx, name)
     }
+
+    /// 名前と親の存在だけを確かめて解決する（Task の WHEN の Stream など、作成時の権限と別に
+    /// 参照先の同一性を固定するため）。見つからない場合は存在を明かさない同じエラーにする。
+    pub fn resolve_existing(
+        &self,
+        kind: ObjectKind,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<ObjectId> {
+        let display = Self::display(name);
+        let parent = self.resolve_parent(kind, ctx, name)?;
+        self.lookup(kind, parent, name.name())
+            .filter(|id| self.is_live(*id))
+            .ok_or_else(|| Error::not_found(&display))
+    }
 }

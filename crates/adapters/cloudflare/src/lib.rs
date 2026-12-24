@@ -56,8 +56,14 @@ pub enum Request {
         operation: U128,
         #[serde(default)]
         allowed: Option<shirokuma_contracts::capability::Capabilities>,
+        #[serde(default)]
+        stage_access: Option<shirokuma_contracts::scope::StageAccess>,
     },
     StagePlan {
+        session: String,
+        sql: String,
+    },
+    StageQueryPlan {
         session: String,
         sql: String,
     },
@@ -91,11 +97,35 @@ pub enum Request {
     InstanceRenew {
         now: i64,
     },
+    ResourceDeadline {
+        now: i64,
+    },
     Limits,
     SessionOwner {
         session: String,
         issuer: String,
         subject: String,
+    },
+    TaskPending,
+    TaskGet {
+        run: U128,
+    },
+    TaskPrepare {
+        run: U128,
+    },
+    TaskRecovery {
+        run: U128,
+    },
+    TaskTiming,
+    PipePending,
+    PipeGet {
+        run: U128,
+    },
+    PipePrepare {
+        run: U128,
+    },
+    PipeRecovery {
+        run: U128,
     },
 }
 
@@ -126,8 +156,16 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             sql,
             operation,
             allowed,
+            stage_access,
         } => account
-            .bind_at(&session, &sql, operation, allowed, started_ms)
+            .bind_at_stage(
+                &session,
+                &sql,
+                operation,
+                allowed,
+                started_ms,
+                stage_access.as_ref(),
+            )
             .map(|b| json!({ "version": account.version(), "bound": b })),
         Request::SessionOwner {
             session,
@@ -148,8 +186,19 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             .warehouse_ids(&[name])
             .map(|ids| json!({ "id": ids.into_iter().next() })),
         Request::InstanceRenew { now } => Ok(account.instance_renew(now)),
+        Request::ResourceDeadline { now } => Ok(account.resource_deadline(now)),
         Request::Limits => Ok(account.limits()),
+        Request::TaskPending => account.task_pending(),
+        Request::TaskGet { run } => account.task_get(&run),
+        Request::TaskPrepare { run } => account.task_prepare(&run),
+        Request::TaskRecovery { run } => account.task_recovery(&run),
+        Request::TaskTiming => account.task_timing(),
+        Request::PipePending => account.pipe_pending(),
+        Request::PipeGet { run } => account.pipe_get(&run),
+        Request::PipePrepare { run } => account.pipe_prepare(&run),
+        Request::PipeRecovery { run } => account.pipe_recovery(&run),
         Request::StagePlan{session,sql}=>account.stage_plan(&session,&sql),
+        Request::StageQueryPlan { session, sql } => account.stage_query_plan(&session, &sql),
         Request::StageMatch{pattern,keys}=>regex_lite::RegexBuilder::new(&pattern).size_limit(128*1024).build()
             .map(|r|json!(keys.iter().map(|k|r.is_match(k)).collect::<Vec<_>>()))
             .map_err(|_|shirokuma_core::error::Error::new(shirokuma_core::error::ErrorCode::InvalidParameterValue,"Invalid stage pattern.")),
@@ -176,6 +225,26 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::AlterColumns{..})) {
                 return Ok(json!({"route":a.route,"alter_columns":true}));
             }
+            if matches!(&a.statement,shirokuma_sql::Statement::Command(shirokuma_contracts::command::Command::CreateStream{..})) {
+                return Ok(json!({"route":a.route,"stream_create":true}));
+            }
+            if let shirokuma_sql::Statement::Command(cmd) = &a.statement {
+                match cmd {
+                    shirokuma_contracts::command::Command::WapWrite { .. } => {
+                        return Ok(json!({"route":a.route,"wap_write":true}))
+                    }
+                    shirokuma_contracts::command::Command::WapAudit { .. } => {
+                        return Ok(json!({"route":a.route,"wap_audit":true}))
+                    }
+                    shirokuma_contracts::command::Command::WapPublish { .. } => {
+                        return Ok(json!({"route":a.route,"wap_publish":true}))
+                    }
+                    shirokuma_contracts::command::Command::WapDiscard { .. } => {
+                        return Ok(json!({"route":a.route,"wap_discard":true}))
+                    }
+                    _ => {}
+                }
+            }
             if let shirokuma_sql::Statement::Command(cmd) = &a.statement
                 && let Some(grant) = grant_audit(cmd)
             {
@@ -194,7 +263,23 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             {
                 return Ok(json!({"route": "control", "cancel_query": id}));
             }
-            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
+            let stage_select = match &a.statement {
+                shirokuma_sql::Statement::Query(stmt) => {
+                    shirokuma_sql::stage::inspect_stage_query(stmt)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                }
+                _ => false,
+            };
+            if stage_select {
+                return Ok(json!({
+                    "route": a.route,
+                    "stage_select": true,
+                    "copy_export": a.is_copy_export(),
+                }));
+            }
+            Ok(json!({"route": a.route, "insert_values": a.is_insert_values(), "insert_select": a.is_insert_select(), "simple_delete": a.is_simple_delete(), "simple_update": a.is_simple_update(), "merge":a.is_merge(),"overwrite":a.is_overwrite(),"copy_into":a.is_copy(),"copy_export":a.is_copy_export(),"truncate":a.is_truncate(), "empty_create":a.is_empty_create()}))
         }).or_else(|error| {
             shirokuma_sql::parser::parse_ctas(&sql)
                 .map(|_| json!({"route":"warehouse", "ctas":true}))

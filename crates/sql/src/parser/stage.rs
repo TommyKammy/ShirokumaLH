@@ -1,5 +1,5 @@
 use super::*;
-use shirokuma_contracts::command::{StageAction, StageCredentials, StorageOptions};
+use shirokuma_contracts::command::{StageAction, StageCredentials, StageKind, StorageOptions};
 use std::collections::BTreeMap;
 
 impl Parser<'_> {
@@ -92,6 +92,9 @@ impl Parser<'_> {
                 "FILE_FORMAT" => {
                     self.file_format(&mut settings)?;
                 }
+                "STORAGE_INTEGRATION" if object_type == ObjectType::Stage => {
+                    settings.integration = Some(self.name()?);
+                }
                 _ => return Err(syntax("unknown stage setting")),
             }
         }
@@ -101,10 +104,18 @@ impl Parser<'_> {
         {
             return Err(syntax("file format needs TYPE"));
         }
-        if (settings.url.is_some() && settings.credentials.is_none())
-            || (mode.is_some() && settings.credentials.is_some() && settings.url.is_none())
+        if object_type == ObjectType::Stage
+            && (settings.credentials.is_some() && settings.integration.is_some())
         {
-            return Err(syntax("external stages require URL and CREDENTIALS"));
+            return Err(syntax("choose CREDENTIALS or STORAGE_INTEGRATION"));
+        }
+        let external_auth = settings.credentials.is_some() || settings.integration.is_some();
+        if (settings.url.is_some() && !external_auth)
+            || (mode.is_some() && external_auth && settings.url.is_none())
+        {
+            return Err(syntax(
+                "external stages require URL and credentials or integration",
+            ));
         }
         Ok(Command::Storage {
             object_type,
@@ -244,7 +255,7 @@ impl Parser<'_> {
         if action == StageAction::Put {
             local = Some(self.local_file()?)
         }
-        let (name, path) = self.stage_location()?;
+        let (name, stage_kind, path) = self.stage_location()?;
         if action == StageAction::Put {
             let file = local
                 .as_deref()
@@ -287,6 +298,7 @@ impl Parser<'_> {
         Ok(Command::StageFiles {
             action,
             name,
+            stage_kind,
             path,
             local,
             pattern,
@@ -303,9 +315,28 @@ fn safe_path(path: &str) -> bool {
 }
 
 impl Parser<'_> {
-    fn stage_location(&mut self) -> Result<(Name, String)> {
+    fn stage_location(&mut self) -> Result<(Name, StageKind, String)> {
         self.expect_symbol("@")?;
-        let name = self.name()?;
+        let kind = if self.eat_symbol("~") {
+            StageKind::User
+        } else if self.eat_symbol("%") {
+            StageKind::Table
+        } else {
+            StageKind::Named
+        };
+        let name = if kind == StageKind::User {
+            let tilde_end = self.tokens[self.pos - 1].end;
+            if let Some(next) = self.peek()
+                && next.start == tilde_end
+                && !next.is_symbol("/")
+                && !next.is_symbol(";")
+            {
+                return Err(syntax("invalid user stage"));
+            }
+            Name(Vec::new())
+        } else {
+            self.name()?
+        };
         // Never let a comment delimiter truncate a key into a broader REMOVE prefix.
         let name_end = self.tokens[self.pos - 1].end;
         let mut path = String::new();
@@ -339,7 +370,7 @@ impl Parser<'_> {
             return Err(syntax("ambiguous stage path"));
         }
 
-        Ok((name, path))
+        Ok((name, kind, path))
     }
     fn file_format(&mut self, settings: &mut StorageOptions) -> Result<()> {
         if self.eat_symbol("(") {
@@ -378,7 +409,7 @@ impl Parser<'_> {
         use shirokuma_contracts::command::CopySpec;
         self.expect_word("INTO")?;
         if self.peek_symbol("@") {
-            return Err(unsupported("COPY INTO @stage", "2"));
+            return self.copy_export_after_into();
         }
         let target = self.name()?;
         let columns = if self.peek_symbol("(") {
@@ -387,7 +418,7 @@ impl Parser<'_> {
             vec![]
         };
         self.expect_word("FROM")?;
-        let (stage, path) = self.stage_location()?;
+        let (stage, stage_kind, path) = self.stage_location()?;
         let mut files = Vec::new();
         let mut pattern = None;
         let mut settings = StorageOptions::default();
@@ -443,6 +474,7 @@ impl Parser<'_> {
                 target,
                 columns,
                 stage,
+                stage_kind,
                 path,
                 files,
                 pattern,
@@ -451,6 +483,74 @@ impl Parser<'_> {
                 on_error,
                 match_by,
                 force,
+            }),
+        })
+    }
+
+    /// `COPY INTO @stage/path FROM table | (SELECT ...) [FILE_FORMAT = ...]`.
+    fn copy_export_after_into(&mut self) -> Result<Command> {
+        use shirokuma_contracts::command::CopyExportSpec;
+        let (stage, stage_kind, path) = self.stage_location()?;
+        self.expect_word("FROM")?;
+        let (from_table, query) = if self.peek_symbol("(") {
+            self.expect_symbol("(")?;
+            let start = self.tokens[self.pos - 1].end;
+            let mut depth = 1usize;
+            let mut end = start;
+            while let Some(t) = self.peek() {
+                if t.is_symbol("(") {
+                    depth += 1;
+                } else if t.is_symbol(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end_pos = t.start;
+                        let close = self.peek().cloned().unwrap_or(t.clone());
+                        let _ = close;
+                        end = end_pos;
+                        self.pos += 1;
+                        break;
+                    }
+                } else if t.is_symbol(";") {
+                    break;
+                }
+                end = t.end;
+                self.pos += 1;
+            }
+            if depth != 0 {
+                return Err(syntax("unterminated query in COPY INTO @stage"));
+            }
+            let text = self.sql[start..end].trim().to_string();
+            if text.is_empty() {
+                return Err(syntax("COPY INTO @stage needs a query"));
+            }
+            query::check_query(&text)?;
+            (None, Some(text))
+        } else {
+            (Some(self.name()?), None)
+        };
+        let mut settings = StorageOptions::default();
+        while !self.at_end() {
+            let key = self.ident()?;
+            self.expect_symbol("=")?;
+            match key.as_str() {
+                "FILE_FORMAT" => self.file_format(&mut settings)?,
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        format!("COPY INTO @stage option {key} is not supported."),
+                    ));
+                }
+            }
+        }
+        Ok(Command::CopyExport {
+            spec: Box::new(CopyExportSpec {
+                stage,
+                stage_kind,
+                path,
+                from_table,
+                query,
+                format: settings.format,
+                options: settings.options,
             }),
         })
     }

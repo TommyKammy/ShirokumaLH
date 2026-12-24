@@ -8,13 +8,14 @@ import type { DataIntent } from "../core/types";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
-import type { Capability, ColumnChangeResult, PendingColumns, PendingTable, WarehouseRequest } from "../core/types";
-import { type StatementActor, edgeError } from "../core/wasm";
+import type { BoundQuery, Capability, ColumnChangeResult, CreateProof, InsertExecution, PendingColumns, PendingTable, QueryResult, WarehouseRequest } from "../core/types";
+import { type StatementActor, CoreFailure, edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
-import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, mappingPinsMatch } from "../engine/http";
+import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, engineFailure, mappingPinsMatch, streamSourceProof } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
+import { bytesToBase64 } from "../account/export";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, InstanceLimit, WarehouseGate, autoSuspendUnitMs } from "./gate";
 import { POOL_SIZE, type PoolEngine, type PoolPort, type PoolSlot, type PoolState, WarmPool } from "./pool";
 
@@ -109,8 +110,13 @@ export function containerEngine(
       if (routes.delete(size)) await save();
     },
     checkMappingPins: async (size, pins) => mappingPinsMatch(await call(size, "/engine/v1/query-results/check-mappings", pins)),
-    cancel: async (size, queryId) => {
-      const r = await call(size, `/engine/v1/statements/${encodeURIComponent(queryId)}/cancel`);
+    profile: async (size, queryId) => {
+      const r = await call(size, `/engine/v1/profiles/${encodeURIComponent(queryId)}`);
+      return r.ok ? await r.text() : null;
+    },
+    cancel: async (size, queryId, reason) => {
+      const query = reason === "monitor" ? "?reason=monitor" : "";
+      const r = await call(size, `/engine/v1/statements/${encodeURIComponent(queryId)}/cancel${query}`);
       // 409はContainerが動いていない（実行中の文はない）。
       if (!r.ok && r.status !== 409) {
         throw edgeError("INTERNAL_ERROR", `the engine could not cancel the statement: ${await r.text()}`);
@@ -323,16 +329,16 @@ export class WarehouseGateDO extends DurableObject<Env> {
     });
   }
 
-  /** `ALTER WAREHOUSE ... ABORT ALL QUERIES`: 実行中とキューの文を中断する（Account DO が呼ぶ）。 */
-  async abort(warehouse: string): Promise<Outcome<null>> {
+  /** `ALTER WAREHOUSE ... ABORT ALL QUERIES` と Resource Monitor の即時停止（Account DO が呼ぶ）。 */
+  async abort(warehouse: string, reason?: "abort" | "monitor"): Promise<Outcome<null>> {
     return capture(async () => {
-      await (await this.open(warehouse)).abortAll();
+      await (await this.open(warehouse)).abortAll(undefined, reason);
       return null;
     });
   }
 
   /** CREATE TABLE のIceberg側の作成。文と同じく、自動起動し、終わるまで枠を持つ（Account DO から呼ぶ）。 */
-  async createTable(warehouse: string, pending: PendingTable): Promise<Outcome<number | undefined>> {
+  async createTable(warehouse: string, pending: PendingTable): Promise<Outcome<CreateProof | number | undefined>> {
     return capture(async () =>
       (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
@@ -345,8 +351,20 @@ export class WarehouseGateDO extends DurableObject<Env> {
           operation_id: pending.operation,
           child_id: 0,
         });
-        if (!res.ok) throw edgeError("INTERNAL_ERROR", `the engine could not create the table: ${await res.text()}`);
-        return createdSchemaId(await res.json());
+        if (!res.ok) {
+          const text = await res.text();
+          throw engineFailure(res, text, "The engine could not create the table.");
+        }
+        const body = await res.json() as { table_uuid?: unknown; schema_id?: unknown } | null;
+        if (
+          typeof body?.table_uuid === "string" &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(body.table_uuid) &&
+          typeof body.schema_id === "number" &&
+          Number.isInteger(body.schema_id) && body.schema_id >= 0
+        ) {
+          return { table_uuid: body.table_uuid, schema_id: body.schema_id };
+        }
+        return createdSchemaId(body);
       }),
     );
   }
@@ -370,6 +388,17 @@ export class WarehouseGateDO extends DurableObject<Env> {
     );
   }
 
+  /** Stream の元表の確定済みの版（CREATE STREAM の公開前）。 */
+  async streamSource(warehouse: string, request: { namespace: string; table: string }) {
+    return capture(async () =>
+      (await this.open(warehouse)).use(async (size) => {
+        const dev = this.devEngine();
+        if (dev !== undefined) return dev.streamSource(request);
+        return streamSourceProof(await this.engineFetch(size, "v1/streams/inspect", request));
+      }),
+    );
+  }
+
   async insertStep(warehouse: string, request: import("../core/types").InsertEngineRequest, execution?: import("../core/types").InsertExecution): Promise<Outcome<string>> {
     return capture(async () => (await this.open(warehouse)).useInsert(request, execution, async (size, input) => {
       const dev = this.devEngine();
@@ -384,6 +413,38 @@ export class WarehouseGateDO extends DurableObject<Env> {
       if (dev) return dev.reconcileData(intent);
       return recoveryProof(await this.engineFetch(size, "v1/operations/reconcile", intent));
     }));
+  }
+
+  /** Execute a fully bound read statement for COPY INTO @stage / direct stage SELECT. */
+  async executeQuery(
+    warehouse: string,
+    query: BoundQuery,
+    execution?: InsertExecution,
+  ): Promise<Outcome<QueryResult>> {
+    return capture(async () => {
+      if (!execution) throw edgeError("INTERNAL_ERROR", "Missing query execution context.");
+      const gate = await this.open(warehouse);
+      const r = await gate.executeBoundQuery(query.session, query.sql, execution.queryId, {
+        ...(query.allowed ? { allowed: query.allowed } : {}),
+        ...(query.actor ? { actor: query.actor } : {}),
+        ...(query.startedMs !== undefined ? { startedMs: query.startedMs } : {}),
+        ...(query.stageAccess ? { stageAccess: query.stageAccess } : {}),
+      });
+      if (r.kind === "redirect") return r;
+      if (r.kind !== "engine") throw edgeError("INTERNAL_ERROR", "Unexpected query result.");
+      const res = r.response;
+      if (!res.ok) {
+        const text = await res.text();
+        throw engineFailure(res, text);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return {
+        kind: "arrow" as const,
+        arrow: bytesToBase64(bytes),
+        ...(r.profile ? { profile: r.profile } : {}),
+        authorization: r.request.result_authorization ? JSON.stringify(r.request.result_authorization) : null,
+      };
+    });
   }
 
   /** 開発用の共有のエンジン（ENGINE_URL）。 */
@@ -406,7 +467,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     // 測定用（計画07【本番】）: このDOの実際の場所。エッジが開発用のときだけ呼ぶ。
-    if (new URL(request.url).pathname === "/placement") return Response.json(await whereAmI());
+    const path = new URL(request.url).pathname;
+    if (path === "/placement") return Response.json(await whereAmI());
     const objects: PageObjects = {
       put: async (key, bytes) => { await this.env.RESULTS.put(key, new Uint8Array(bytes)); },
       get: async (key) => {
@@ -425,25 +487,38 @@ export class WarehouseGateDO extends DurableObject<Env> {
       redirected?: unknown;
       allowed?: unknown;
       actor?: StatementActor;
+      queryId?: unknown;
     } | null;
-    if (typeof body?.warehouse !== "string" || typeof body.session !== "string") {
+    if (body === null || typeof body.warehouse !== "string") {
       return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
     }
     try {
       const gate = await this.open(body.warehouse);
-      if (new URL(request.url).pathname === "/page" && body.id !== undefined && body.index !== undefined) {
-        return await readPage(objects, gate, body.session, body.id, body.index);
+      if (path === "/profile") {
+        if (typeof body.queryId !== "string") {
+          return Response.json({ error: "queryId is required" }, { status: 400 });
+        }
+        const profile = gate.takeProfile(body.queryId);
+        if (profile === null) return Response.json({ error: "profile not found" }, { status: 404 });
+        return new Response(profile, { headers: { "content-type": "application/json" } });
+      }
+      if (typeof body.session !== "string") {
+        return Response.json({ error: "warehouse, session and sql are required" }, { status: 400 });
+      }
+      const session = body.session;
+      if (path === "/page" && body.id !== undefined && body.index !== undefined) {
+        return await readPage(objects, gate, session, body.id, body.index);
       }
       if (typeof body.sql !== "string") return Response.json({ error: "sql is required" }, { status: 400 });
       if (body.probe === "with" || body.probe === "without") {
         // 測定用（計画07の測定方法）。エッジが開発用のときだけ送る。
-        return Response.json({ version: await gate.probe(body.session, body.sql, body.probe === "with") });
+        return Response.json({ version: await gate.probe(session, body.sql, body.probe === "with") });
       }
       const allowed = Array.isArray(body.allowed) ? (body.allowed as Capability[]) : undefined;
       if (body.actor !== undefined && (typeof body.actor?.userId !== "string" || typeof body.actor?.role !== "string")) {
         throw edgeError("AUTHORIZATION_UNAVAILABLE", "Invalid session actor.");
       }
-      const result = await gate.submit(body.session, body.sql, body.redirected === true, allowed, body.actor, objects);
+      const result = await gate.submit(session, body.sql, body.redirected === true, allowed, body.actor, objects, body.pageRows);
       return await firstPage(objects, gate.warehouse, body.sql, result, body.pageRows);
     } catch (e) {
       return errorResponse(e);

@@ -20,7 +20,7 @@ import type {
   WarehouseRequest,
 } from "../src/core/types";
 import { CoreWasm, edgeError } from "../src/core/wasm";
-import { type EnginePort, type GateOptions, InstanceLimit, WarehouseGate } from "../src/warehouse/gate";
+import { type EnginePort, type GateOptions, InstanceLimit, timeoutTimer, WarehouseGate } from "../src/warehouse/gate";
 import { type PoolState, WarmPool } from "../src/warehouse/pool";
 import { ARROW_STREAM, capture, errorResponse, gateResponse } from "../src/wire";
 
@@ -168,7 +168,23 @@ export class FakeEngine implements EnginePort {
 
   /** 中断を頼まれた問い合わせID。 */
   readonly cancelled: string[] = [];
+  private readonly cancelReasons = new Map<string, "abort" | "monitor">();
   private readonly inFlight = new Map<string, () => void>();
+
+  private cancelledResponse(queryId: string): Response {
+    const monitor = this.cancelReasons.get(queryId) === "monitor";
+    return Response.json(
+      {
+        code: "QUERY_CANCELLED",
+        sqlstate: "57014",
+        message: monitor
+          ? "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."
+          : "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).",
+        query_id: queryId,
+      },
+      { status: 499 },
+    );
+  }
 
   execute(size: string, request: WarehouseRequest): Promise<Response> {
     const this_ = this;
@@ -179,13 +195,13 @@ export class FakeEngine implements EnginePort {
     const id = request.query_id;
     // エンジンと同じく、中断の要求か時間の上限（timeout_ms）で QUERY_CANCELLED・STATEMENT_TIMEOUT を返す。
     const stopped = new Promise<Response>((resolve) => {
-      if (id !== undefined && this.cancelled.includes(id)) resolve(engineError("QUERY_CANCELLED", 499));
-      if (id !== undefined) this.inFlight.set(id, () => resolve(engineError("QUERY_CANCELLED", 499)));
+      if (id !== undefined && this.cancelled.includes(id)) resolve(this.cancelledResponse(id));
+      if (id !== undefined) this.inFlight.set(id, () => resolve(this.cancelledResponse(id)));
       const ms = request.timeout_ms ?? 0;
       if (ms > 0) setTimeout(() => resolve(engineError("STATEMENT_TIMEOUT", 504)), ms);
     });
     const bodyHold = this.bodyHold;
-    const headers: Record<string, string> = { "content-type": ARROW_STREAM };
+    const headers: Record<string, string> = { "content-type": ARROW_STREAM, "x-shirokuma-internal-mapping-pins": "[]" };
     if (this.addedBytes > 0) headers["x-shirokuma-added-bytes"] = String(this.addedBytes);
     const done = (this.execHold ?? Promise.resolve()).then(() => {
       const bytes = new Uint8Array(tableToIPC(tableFromArrays({ X: Int32Array.from([1, 2]) }), "stream"));
@@ -215,8 +231,9 @@ export class FakeEngine implements EnginePort {
     throw new Error("mapping version verification requires the engine");
   }
 
-  async cancel(_size: string, queryId: string): Promise<void> {
+  async cancel(_size: string, queryId: string, reason?: "abort" | "monitor"): Promise<void> {
     this.cancelled.push(queryId);
+    this.cancelReasons.set(queryId, reason === "monitor" ? "monitor" : "abort");
     this.inFlight.get(queryId)?.();
   }
 }
@@ -348,6 +365,8 @@ export interface HarnessOptions {
   clock?: () => number;
   /** 待機プールの実体の数（仕様書 §6.3）。与えると門が待機プールを使う。判断はテストが tick で進める。 */
   warmPool?: number;
+  /** Resource Monitor のタイマーを実時間で動かす（既定は真。仮想時刻の試験では偽にする）。 */
+  resourceTimer?: boolean;
 }
 
 export class Harness {
@@ -365,6 +384,11 @@ export class Harness {
   accountFault: "down" | "hang" | undefined;
   /** ウェアハウスのDOに届いた文の数（制御プレーンの文で0のままか）。 */
   warehouseCalls = 0;
+  /** Resource Monitor の配送の試験用: 呼び出し回数と失敗注入。 */
+  reconcileCalls = 0;
+  reconcileFailures = 0;
+  abortFailures = 0;
+  readonly abortCalls: { warehouse: string; reason?: "abort" | "monitor" | undefined }[] = [];
   /** 待機プール（options.warmPool を与えたとき）。 */
   readonly pool: WarmPool | undefined;
   /** 待機プールの、動いているスロット。 */
@@ -373,6 +397,8 @@ export class Harness {
   readonly poolStarted: string[] = [];
   /** 待機プールの次の判断の時刻（null は予定なし）。 */
   poolAlarm: number | null = null;
+  /** Resource Monitor の期限タイマー（resourceTimer: false のときは undefined）。 */
+  private readonly resourceTimer: ReturnType<typeof timeoutTimer> | undefined;
   readonly app;
   readonly db = new DatabaseSync(":memory:");
   readonly auth: Auth;
@@ -380,6 +406,12 @@ export class Harness {
   constructor(private readonly options: HarnessOptions = {}) {
     this.db.exec(AUTH_SCHEMA_SQL);
     this.auth = newAuth(this.db, options.accessTokenExpiresIn === undefined ? {} : { accessTokenExpiresIn: options.accessTokenExpiresIn });
+    const clock = () => (options.clock ?? Date.now)();
+    this.resourceTimer = options.resourceTimer === false
+      ? undefined
+      : timeoutTimer(() => {
+          void this.account.resourceTick().catch((e: unknown) => console.warn(JSON.stringify({ event: "resource_monitor_tick_failed", error: String(e) })));
+        }, clock);
     this.account = this.newAccount();
     if (options.warmPool !== undefined) {
       let state: PoolState | undefined;
@@ -448,7 +480,7 @@ export class Harness {
         try {
           const probe = options?.probe;
           if (probe !== undefined) return Response.json({ version: await this.gate(name).probe(session, sql, probe === "with") });
-          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor));
+          return gateResponse(await this.gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, undefined, options?.pageRows));
         } catch (e) {
           return errorResponse(e);
         }
@@ -498,8 +530,35 @@ export class Harness {
       },
       () => (this.options.clock ?? Date.now)(),
       this.options.reconcile === true
-        ? { reconcile: (id) => this.gate(id).reconcile(), abort: (id) => this.gate(id).abortAll() }
+        ? {
+            reconcile: async (id) => {
+              this.reconcileCalls++;
+              if (this.reconcileFailures > 0) {
+                this.reconcileFailures--;
+                throw new Error("reconcile failed");
+              }
+              await this.gate(id).reconcile();
+            },
+            abort: async (id, reason) => {
+              this.abortCalls.push(reason === undefined ? { warehouse: id } : { warehouse: id, reason });
+              if (this.abortFailures > 0) {
+                this.abortFailures--;
+                throw new Error("abort failed");
+              }
+              await this.gate(id).abortAll(undefined, reason);
+            },
+          }
         : undefined,
+      this.resourceTimer,
+      (event) => {
+        const audit = this.options.audit;
+        if (!audit) return;
+        try {
+          void Promise.resolve(audit([event])).catch(() => {});
+        } catch {
+          /* test sink */
+        }
+      },
     );
   }
 
@@ -518,6 +577,7 @@ export class Harness {
   /** Account DOの再起動（メモリの状態を捨てて、記録から作り直す）。 */
   restartAccount(): void {
     this.account = this.newAccount();
+    this.account.refreshResourceTimer();
   }
 
   /**

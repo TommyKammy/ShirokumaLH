@@ -329,3 +329,92 @@ async fn policies_views_and_token_scope_over_http() {
     let r = c.sql_with("CALL p()", None).await;
     assert_eq!(r.status, 501);
 }
+
+#[tokio::test]
+async fn stream_sql_over_http() {
+    let Some(base) = start().await else {
+        return;
+    };
+    let c = Client::new(&base).await;
+    for sql in [
+        "USE ROLE ACCOUNTADMIN",
+        "CREATE WAREHOUSE wh",
+        "CREATE DATABASE d",
+        "CREATE SCHEMA d.s",
+        "CREATE TABLE src (id BIGINT, v VARCHAR)",
+        "CREATE TABLE dst (id BIGINT, v VARCHAR)",
+        "INSERT INTO src VALUES (1, 'a')",
+        "CREATE STREAM s ON TABLE src APPEND_ONLY = TRUE",
+    ] {
+        c.sql(sql).await;
+    }
+    let r = c.sql("SELECT SYSTEM$STREAM_HAS_DATA('s')").await;
+    assert_eq!(r.rows(), 1);
+    assert!(!r.batches[0].column(0).as_boolean().value(0));
+    assert_eq!(c.sql("SELECT v FROM s").await.rows(), 0);
+
+    c.sql("INSERT INTO src VALUES (2, 'b')").await;
+    c.sql("UPDATE src SET v = 'bb' WHERE id = 2").await;
+    let r = c
+        .sql("SELECT v, METADATA$ACTION, METADATA$ISUPDATE FROM s")
+        .await;
+    assert_eq!(r.texts("V"), [Some("b".into())]);
+    assert_eq!(r.texts("METADATA$ACTION"), [Some("INSERT".into())]);
+    assert!(!r.batches[0].column(2).as_boolean().value(0));
+    let r = c.sql("SELECT SYSTEM$STREAM_HAS_DATA('s')").await;
+    assert!(r.batches[0].column(0).as_boolean().value(0));
+
+    let r = c.sql("INSERT INTO dst SELECT id, v FROM s").await;
+    assert_eq!(r.route.as_deref(), Some("warehouse"));
+    let r = c.sql("SELECT v FROM dst").await;
+    assert_eq!(r.texts("V"), [Some("b".into())]);
+    assert_eq!(c.sql("SELECT v FROM s").await.rows(), 0);
+    let r = c.sql("SELECT SYSTEM$STREAM_HAS_DATA('s')").await;
+    assert!(!r.batches[0].column(0).as_boolean().value(0));
+}
+
+#[tokio::test]
+async fn variant_sql_over_http() {
+    let Some(base) = start().await else {
+        return;
+    };
+    let c = Client::new(&base).await;
+    for sql in [
+        "USE ROLE ACCOUNTADMIN",
+        "USE SECONDARY ROLES NONE",
+        "CREATE WAREHOUSE vwh",
+        "USE WAREHOUSE vwh",
+        "CREATE DATABASE vdb",
+        "CREATE SCHEMA vdb.s",
+        "USE SCHEMA vdb.s",
+        "CREATE TABLE events (id BIGINT, payload VARIANT)",
+        "INSERT INTO events VALUES (1, PARSE_JSON('{\"user\":{\"name\":\"Ada\"},\"items\":[10,20]}'))",
+    ] {
+        c.sql(sql).await.ok(sql);
+    }
+    let r = c
+        .sql("SELECT payload:user.name::VARCHAR AS name, payload:items[0]::BIGINT AS first FROM events")
+        .await
+        .ok("variant path");
+    assert_eq!(r.texts("NAME"), [Some("Ada".into())]);
+    assert_eq!(
+        r.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0),
+        10
+    );
+    let r = c
+        .sql("SELECT f.index, f.value FROM events e, LATERAL FLATTEN(INPUT => e.payload:items) f ORDER BY f.index")
+        .await
+        .ok("variant flatten");
+    assert_eq!(r.rows(), 2);
+    assert_eq!(r.texts("VALUE"), [Some("10".into()), Some("20".into())]);
+    let r = c
+        .sql("SELECT TRY_PARSE_JSON('{bad') AS x, IS_NULL_VALUE(PARSE_JSON('null')) AS n")
+        .await
+        .ok("variant functions");
+    assert!(r.batches[0].column(1).as_boolean().value(0));
+}

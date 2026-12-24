@@ -348,6 +348,7 @@ try {
   await query("GRANT READ ON STAGE ST TO ROLE LOADER");
   assert.equal((await restricted(internal + " FORCE=TRUE")).rows.length, 1);
   console.log("OK", target, "external alias dedup, INSERT/READ/USAGE, restricted history, revoke");
+  await import("./variant-contract.mjs");
 } finally {
   server.close();
   // Cleanup is independent of the journal and of the failure point.

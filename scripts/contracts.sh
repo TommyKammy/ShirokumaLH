@@ -17,6 +17,16 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# all は全部、base は最後の GC 契約3本だけを省略する。未知の値は誤実行を避けるため失敗させる。
+suite="${SHIROKUMA_CONTRACT_SUITE:-all}"
+case "$suite" in
+  all|base) ;;
+  *)
+    echo "NG: unknown SHIROKUMA_CONTRACT_SUITE: $suite (expected all or base)" >&2
+    exit 2
+    ;;
+esac
+
 engine_port="${SHIROKUMA_ENGINE_PORT:-18080}"
 workers_port="${SHIROKUMA_WORKERS_PORT:-8799}"
 node_port="${SHIROKUMA_NODE_PORT:-8798}"
@@ -160,6 +170,9 @@ for target in workers:$workers_port native:$node_port; do
     pnpm --filter @shirokumalh/contracts test; then
     status=1
   fi
+  if ! node apps/edge/test/tag-contract.mjs "$port" "$name"; then
+    status=1
+  fi
 done
 
 if [[ $status -eq 0 ]]; then
@@ -211,6 +224,26 @@ if [[ $status -eq 0 ]]; then
   done
   stop_edges
   check_row_ids resume
+fi
+if [[ "$suite" == all ]]; then
+  if [[ $status -eq 0 ]]; then
+    echo "== stream contracts on Workers and native edges (gc pipeline)"
+    if ! LH_TEST=stream bash scripts/gc-contracts.sh; then
+      status=1
+    fi
+  fi
+  if [[ $status -eq 0 ]]; then
+    echo "== task contracts on Workers and native edges (schedule, history, restart)"
+    if ! LH_TEST=task bash scripts/gc-contracts.sh; then
+      status=1
+    fi
+  fi
+  if [[ $status -eq 0 ]]; then
+    echo "== resource monitor contracts on Workers and native edges (notify, two-stage suspend, unassign)"
+    if ! LH_TEST=resource-monitor bash scripts/gc-contracts.sh; then
+      status=1
+    fi
+  fi
 fi
 if [[ -n "${SHIROKUMA_CONTRACT_SAVE:-}" ]]; then
   mkdir -p "$SHIROKUMA_CONTRACT_SAVE"

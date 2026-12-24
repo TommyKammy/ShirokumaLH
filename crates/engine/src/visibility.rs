@@ -18,11 +18,15 @@ enum Profile {
         nodes: Vec<Node>,
         #[serde(skip_serializing)]
         truncated: bool,
+        #[serde(default, skip_serializing)]
+        access: Option<serde_json::Value>,
     },
     Legacy {
         route: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         operation_state: Option<String>,
+        #[serde(default, skip_serializing)]
+        access: Option<serde_json::Value>,
     },
 }
 
@@ -66,6 +70,7 @@ fn visible(raw: &str, roles: &Roles<'_>) -> Option<(Profile, Option<i64>)> {
         Profile::Legacy {
             route,
             operation_state,
+            ..
         } => {
             match (route.as_str(), operation_state.as_deref()) {
                 ("control" | "warehouse", None) => {}
@@ -85,7 +90,10 @@ fn visible(raw: &str, roles: &Roles<'_>) -> Option<(Profile, Option<i64>)> {
             }
             None
         }
-        Profile::Plan { nodes, truncated } => {
+        Profile::Plan {
+            nodes, truncated, ..
+        } => {
+            let empty = nodes.is_empty();
             let mut complete = !*truncated;
             let mut hidden = None;
             let mut previous = 0;
@@ -113,7 +121,11 @@ fn visible(raw: &str, roles: &Roles<'_>) -> Option<(Profile, Option<i64>)> {
                 }
                 nodes.push(node);
             }
-            if complete && measured { sum } else { None }
+            if complete && (measured || empty) {
+                sum
+            } else {
+                None
+            }
         }
     };
     Some((profile, total))
@@ -264,6 +276,50 @@ fn invoke(args: &[ColumnarValue], output: Output) -> Result<ColumnarValue> {
     }
 }
 
+fn access_field(raw: &str, field: &str) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let access = parsed.as_ref().and_then(|v| v.get("access"));
+    if field == "has" {
+        return if access.is_some() { "1" } else { "0" }.to_string();
+    }
+    match access.and_then(|a| a.get(field)) {
+        Some(v @ serde_json::Value::Array(_)) => {
+            serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
+        }
+        _ => "[]".to_string(),
+    }
+}
+
+fn invoke_access(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    let [profiles, fields] = args else {
+        return exec_err!("Expected a profile and a field");
+    };
+    let field = match fields {
+        ColumnarValue::Scalar(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::Utf8View(Some(s))
+            | ScalarValue::LargeUtf8(Some(s)),
+        ) => s.clone(),
+        _ => return exec_err!("Expected a text field"),
+    };
+    let array = profiles.to_array(1)?;
+    let input = array.as_string_opt::<i32>().ok_or_else(|| {
+        datafusion::common::DataFusionError::Execution("Expected a text profile".into())
+    })?;
+    let result: ArrayRef = Arc::new(StringArray::from_iter(
+        input
+            .iter()
+            .map(|raw| raw.map(|text| access_field(text, &field))),
+    ));
+    if matches!(profiles, ColumnarValue::Scalar(_)) {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &result, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(result))
+    }
+}
+
 pub fn register(ctx: &SessionContext) {
     for (name, ty, output) in [
         ("__shirokuma_profile", DataType::Utf8, Output::Profile),
@@ -279,6 +335,13 @@ pub fn register(ctx: &SessionContext) {
             Arc::new(move |args| invoke(args, output)),
         ));
     }
+    ctx.register_udf(create_udf(
+        "__shirokuma_access",
+        vec![DataType::Utf8, DataType::Utf8],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(invoke_access),
+    ));
 }
 
 #[cfg(test)]
@@ -295,6 +358,129 @@ mod tests {
     fn read(raw: &Value, roles: &str) -> Option<(Value, Option<i64>)> {
         let (p, bytes) = visible(&raw.to_string(), &role_ids(roles)?)?;
         Some((serde_json::to_value(p).unwrap(), bytes))
+    }
+
+    #[tokio::test]
+    async fn access_history_query_executes_with_access_udf() {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        let schema = Arc::new(Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("event_id", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("query_id", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("profile", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("execution_status", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("error_code", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("user_name", DataType::Utf8, false),
+            datafusion::arrow::datatypes::Field::new("start_time", DataType::Int64, false),
+            datafusion::arrow::datatypes::Field::new("end_time", DataType::Int64, false),
+        ]));
+        let access = r#"{"route":"warehouse","access":{"direct":[{"objectDomain":"VIEW","objectName":"DB.S.V","columns":[{"columnName":"X"}]}],"base":[{"objectDomain":"TABLE","objectName":"DB.S.T","columns":[{"columnName":"A"}]}],"modified":[]}}"#;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["e1", "e2", "e3"])),
+                Arc::new(StringArray::from(vec!["q1", "q2", "q3"])),
+                Arc::new(StringArray::from(vec![
+                    access,
+                    r#"{"route":"warehouse"}"#,
+                    access,
+                ])),
+                Arc::new(StringArray::from(vec!["SUCCESS", "SUCCESS", "FAIL"])),
+                Arc::new(StringArray::from(vec!["", "", "SYNTAX_ERROR"])),
+                Arc::new(StringArray::from(vec!["U1", "U2", "U3"])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    1000_i64, 2000, 3000,
+                ])),
+                Arc::new(datafusion::arrow::array::Int64Array::from(vec![
+                    1100_i64, 2100, 3100,
+                ])),
+            ],
+        )
+        .unwrap();
+        let ctx = crate::engine::base_session(&Default::default());
+        crate::engine::register_provider(
+            &ctx,
+            "AUDIT_EVENTS",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+        let batches = ctx
+            .sql(
+                r#"SELECT
+                    "query_id" AS "QUERY_ID",
+                    to_timestamp_millis("start_time") AS "QUERY_START_TIME",
+                    "user_name" AS "USER_NAME",
+                    __shirokuma_access("profile",'direct') AS "DIRECT_OBJECTS_ACCESSED",
+                    __shirokuma_access("profile",'base') AS "BASE_OBJECTS_ACCESSED",
+                    __shirokuma_access("profile",'modified') AS "OBJECTS_MODIFIED"
+                    FROM (
+                        SELECT *, ROW_NUMBER() OVER (
+                            PARTITION BY "event_id"
+                            ORDER BY CASE WHEN "error_code" = 'AUDIT_RESULT_PENDING' THEN 1 ELSE 0 END, "end_time" DESC
+                        ) AS "delivery_rank" FROM "AUDIT_EVENTS"
+                    ) AS "delivery"
+                    WHERE "delivery_rank" = 1 AND "query_id" <> '' AND "execution_status" = 'SUCCESS'
+                      AND __shirokuma_access("profile",'has') = '1'"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 1);
+        let batch = &batches[0];
+        let direct = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+        assert!(direct.contains("DB.S.V"));
+        let modified = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(modified, "[]");
+    }
+
+    #[test]
+    fn access_history_profile_fields_are_hidden_and_extractable() {
+        let roles = role_ids(OUTER).unwrap();
+        let raw = json!({
+            "nodes": [{"op":"ProjectionExec","depth":0,"rows":1,"owners":[]}],
+            "truncated": false,
+            "access": {
+                "direct": [{"objectDomain":"VIEW","objectName":"SECRET.S.V","columns":[{"columnName":"X"}]}],
+                "base": [{"objectDomain":"TABLE","objectName":"SECRET.S.T","columns":[{"columnName":"A"}]}],
+                "modified": []
+            }
+        })
+        .to_string();
+        assert_eq!(access_field(&raw, "has"), "1");
+        assert!(access_field(&raw, "direct").contains("SECRET.S.V"));
+        assert!(access_field(&raw, "base").contains("SECRET.S.T"));
+        assert_eq!(access_field(&raw, "modified"), "[]");
+        assert_eq!(access_field("not json", "has"), "0");
+        assert_eq!(access_field("not json", "base"), "[]");
+        let public = text(&raw, Some(&roles), Output::Profile).unwrap();
+        assert!(!public.contains("access") && !public.contains("SECRET.S.V"));
+        assert_eq!(
+            public,
+            r#"{"nodes":[{"op":"ProjectionExec","depth":0,"rows":1}]}"#
+        );
+
+        // ヘッダーで ASCII の Unicode エスケープになった名前も、解析後は元の文字列に戻る。
+        let escaped = r#"{"route":"warehouse","access":{"direct":[{"objectDomain":"TABLE","objectName":"DB.S.\u9867\u5ba2","columns":[{"columnName":"\u540d"}]}],"base":[],"modified":[]}}"#;
+        let parsed: Value = serde_json::from_str(&access_field(escaped, "direct")).unwrap();
+        assert_eq!(
+            parsed,
+            json!([{"objectDomain":"TABLE","objectName":"DB.S.顧客","columns":[{"columnName":"名"}]}])
+        );
     }
 
     #[test]
@@ -386,6 +572,20 @@ mod tests {
         ] {
             assert_eq!(error_text(invalid, Some(&full)), Some(REDACTED));
         }
+    }
+
+    #[test]
+    fn complete_empty_plan_scans_zero_bytes() {
+        let roles = role_ids(OUTER).unwrap();
+        let raw = json!({
+            "nodes": [],
+            "truncated": false,
+            "access": {"direct": [], "base": [], "modified": []}
+        })
+        .to_string();
+        let (profile, bytes) = visible(&raw, &roles).unwrap();
+        assert_eq!(serde_json::to_value(profile).unwrap(), json!({"nodes": []}));
+        assert_eq!(bytes, Some(0));
     }
 
     #[tokio::test]

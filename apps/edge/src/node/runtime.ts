@@ -12,20 +12,21 @@
 // 動かす（複数のプロセスで同じ記録のファイルを書かない。複数台にする方法は段階1）。
 import { Readers } from "../account/gc";
 import { startCollector } from "./gc";
+import { startTaskScheduler } from "./task";
 import { migrateAccount } from "../account/schema";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
-import type { Limits } from "../core/types";
+import type { BoundQuery, InsertExecution, Limits, QueryResult } from "../core/types";
 import { type AccountApi, createApp } from "../app";
 import { type OidcConfig, authIssuer, createAuth, mcpResource } from "../auth/auth";
 import type { Entry } from "../core/types";
-import { CoreWasm, edgeError } from "../core/wasm";
+import { CoreFailure, CoreWasm, edgeError } from "../core/wasm";
 import { cloneProcess } from "./clone";
 import { cloneHttp } from "../account/clone";
-import { HttpEngine } from "../engine/http";
+import { engineFailure, HttpEngine } from "../engine/http";
 import { AuditStore } from "../account/audit-store";
 import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate, timeoutTimer } from "../warehouse/gate";
 import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
@@ -50,6 +51,8 @@ export interface NodeEdgeConfig {
    */
   engineCommand?: string;
   gcCommand?: string;
+  /** Task の tokio タイマー（shirokuma-server --task-worker）。GC の周期とは分ける。 */
+  taskCommand?: string;
   /** エンジンのプロセスに渡す環境変数（カタログの接続など）。既定はこのプロセスの `SHIROKUMA_` の変数（processes.ts）。 */
   engineEnv?: NodeJS.ProcessEnv;
   publicUrl: string;
@@ -67,6 +70,8 @@ export interface NodeEdgeConfig {
   adminUser: string;
   /** 費用の上限（仕様書 §6.4。service.ts の limitsFromEnv）。 */
   limits?: Limits;
+  /** 開発用の Task の1分（ミリ秒）。 */
+  taskMinuteMs?: number;
   gate?: Partial<GateOptions>;
   /** 待機プールの間隔（テスト用）。 */
   pool?: Partial<PoolOptions>;
@@ -171,6 +176,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     }
     return p;
   }
+  const resourceTimer = timeoutTimer(() => {
+    if (!closed) void account.resourceTick().catch((e: unknown) => console.warn(JSON.stringify({ event: "resource_monitor_tick_failed", error: String(e) })));
+  }, Date.now);
   const account: AccountService = new AccountService(
     coreModule,
     log,
@@ -183,6 +191,31 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       create: (warehouse, pending) => gate(warehouse).use((size) => engineFor(warehouse).engine(size).createTable(pending)),
       alterColumns: (warehouse, pending) =>
         gate(warehouse).use((size) => engineFor(warehouse).engine(size).alterColumns(pending)),
+      streamSource: (warehouse, request) =>
+        gate(warehouse).use((size) => engineFor(warehouse).engine(size).streamSource(request)),
+      executeQuery: async (warehouse: string, query: BoundQuery, execution?: InsertExecution): Promise<QueryResult> => {
+        if (!execution) throw edgeError("INTERNAL_ERROR", "Missing query execution context.");
+        const r = await gate(warehouse).executeBoundQuery(query.session, query.sql, execution.queryId, {
+          ...(query.allowed ? { allowed: query.allowed } : {}),
+          ...(query.actor ? { actor: query.actor } : {}),
+          ...(query.startedMs !== undefined ? { startedMs: query.startedMs } : {}),
+          ...(query.stageAccess ? { stageAccess: query.stageAccess } : {}),
+        });
+        if (r.kind === "redirect") return r;
+        if (r.kind !== "engine") throw edgeError("INTERNAL_ERROR", "Unexpected query result.");
+        const res = r.response;
+        if (!res.ok) {
+          const text = await res.text();
+          throw engineFailure(res, text);
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        return {
+          kind: "arrow" as const,
+          arrow: Buffer.from(bytes).toString("base64"),
+          ...(r.profile ? { profile: r.profile } : {}),
+          authorization: r.request.result_authorization ? JSON.stringify(r.request.result_authorization) : null,
+        };
+      },
     },
     {
       account: config.accountName,
@@ -191,14 +224,21 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...firstAdminConfig(config.firstAdmin),
       ...(config.stage && {stage: config.stage}),
       ...(config.limits === undefined ? {} : { limits: config.limits }),
+      ...(config.taskMinuteMs === undefined ? {} : { taskMinuteMs: config.taskMinuteMs }),
     },
     Date.now,
-    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse) => gate(warehouse).abortAll() },
+    { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, reason) => gate(warehouse).abortAll(undefined, reason) },
+    resourceTimer,
+    (event) => outbox.enqueue([event]),
   );
+  account.refreshResourceTimer();
   if (config.gcCommand) {
     account.enableCollection(new Readers((sql,...args) => accountDb.prepare(sql).all(...args)));
   }
   const stopCollector = config.gcCommand ? startCollector(account,config.gcCommand,engineEnv) : undefined;
+  const stopTaskScheduler = config.taskCommand
+    ? startTaskScheduler(account, config.taskCommand, engineEnv)
+    : undefined;
   // 待機プール（`WARM_POOL_SIZE`）。プロセスを起動・停止するとき（engineCommand）だけ。共有のエンジンには実体がない。
   const poolEngine: PoolEngine = {
     start: async (slot) => {
@@ -333,6 +373,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     deviceDB: deviceDB(authDb, config.authMigrationPath),
     activeQueries: (warehouse: string, user: string, operate: boolean, cancel?: string) => gate(warehouse).activeQueries(user, operate, cancel),
     resultPage: (warehouse: string, session: string, id: string, index: number) => readPage(pages, gate(warehouse), session, id, index),
+    profile: async (warehouse: string, queryId: string) => gate(warehouse).takeProfile(queryId),
     warehouse: async (
       name: string,
       session: string,
@@ -352,7 +393,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         if (options?.probe !== undefined) {
           return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
         }
-        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages), options?.pageRows);
+        return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows), options?.pageRows);
       } catch (e) {
         return errorResponse(e);
       }
@@ -375,7 +416,9 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     pool,
     close() {
       closed = true;
+      resourceTimer.clear();
       stopCollector?.();
+      stopTaskScheduler?.();
       clearInterval(auditTimer);
       for (const g of gates.values()) g.dispose();
       pool?.dispose();

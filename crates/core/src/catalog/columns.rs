@@ -397,7 +397,13 @@ impl Catalog {
             let Detail::Table { columns, keys } = &mut c.object_mut(table)?.detail else {
                 return Err(Error::internal("not a table"));
             };
+            let before: BTreeSet<u32> = columns.iter().map(|col| col.field_id).collect();
             apply(columns, keys, pending.change, added_field)?;
+            let after: BTreeSet<u32> = columns.iter().map(|col| col.field_id).collect();
+            c.tag_assignments.retain(|(_, target, column), _| {
+                *target != table
+                    || column.is_none_or(|field| !before.contains(&field) || after.contains(&field))
+            });
             c.published_schemas.insert(table, schema_id);
             c.bump_object_version(table);
             Ok(())

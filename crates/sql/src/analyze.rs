@@ -48,6 +48,13 @@ impl Analysis {
         matches!(self.statement, Statement::Command(Command::CopyInto { .. }))
     }
 
+    pub fn is_copy_export(&self) -> bool {
+        matches!(
+            self.statement,
+            Statement::Command(Command::CopyExport { .. })
+        )
+    }
+
     pub fn is_truncate(&self) -> bool {
         matches!(
             &self.statement,

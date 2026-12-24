@@ -21,7 +21,7 @@ import { stageEnv } from "../account/stage";
 import { readFile } from "node:fs/promises";
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
-import { type FirstAdminMode, firstAdminFromEnv, limitsFromEnv } from "../account/service";
+import { type FirstAdminMode, firstAdminFromEnv, limitsFromEnv, taskMinuteMsFromEnv } from "../account/service";
 import type { Limits } from "../core/types";
 import { autoSuspendUnitMs } from "../warehouse/gate";
 import { createNodeEdge } from "./runtime";
@@ -49,6 +49,7 @@ try {
 }
 
 const unit = autoSuspendUnitMs(env.DEV_WAREHOUSE_SECOND_MS);
+const taskMinuteMs = taskMinuteMsFromEnv(env);
 const auditEngineUrl = env.AUDIT_ENGINE_URL || env.ENGINE_URL;
 const edge = createNodeEdge({
   dataDir: env.SHIROKUMA_EDGE_DATA ?? "./data",
@@ -58,6 +59,7 @@ const edge = createNodeEdge({
   ...(env.AUDIT_NAMESPACE ? { auditNamespace: env.AUDIT_NAMESPACE } : {}),
   ...(auditEngineUrl ? { auditEngineUrl } : {}),
   ...(env.SHIROKUMA_GC_COMMAND ? {gcCommand:env.SHIROKUMA_GC_COMMAND} : {}),
+  ...(env.SHIROKUMA_TASK_COMMAND ? {taskCommand:env.SHIROKUMA_TASK_COMMAND} : {}),
   engineUrl: env.ENGINE_URL ?? "http://127.0.0.1:8080",
   ...(env.ENGINE_COMMAND === undefined || env.ENGINE_COMMAND === "" ? {} : { engineCommand: env.ENGINE_COMMAND }),
   publicUrl: env.PUBLIC_URL ?? `http://localhost:${port}`,
@@ -71,6 +73,7 @@ const edge = createNodeEdge({
   accountName: env.ACCOUNT_NAME ?? "SHIROKUMA",
   adminUser: env.ADMIN_USER ?? "ADMIN",
   limits,
+  ...(taskMinuteMs === undefined ? {} : { taskMinuteMs }),
   ...(unit === undefined ? {} : { gate: { autoSuspendUnitMs: unit } }),
 });
 

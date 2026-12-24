@@ -26,13 +26,17 @@ pnpm --dir apps/cli build >/dev/null
 pnpm --dir apps/edge build:node >/dev/null
 export STAGE_ENDPOINT="$SHIROKUMA_S3_ENDPOINT" STAGE_REGION="$SHIROKUMA_S3_REGION"
 export STAGE_ACCESS_KEY_ID="$SHIROKUMA_S3_ACCESS_KEY_ID" STAGE_SECRET_ACCESS_KEY="$SHIROKUMA_S3_SECRET_ACCESS_KEY"
+export STORAGE_INTEGRATION_ENDPOINT="$SHIROKUMA_S3_ENDPOINT" STORAGE_INTEGRATION_REGION="$SHIROKUMA_S3_REGION"
+export STORAGE_INTEGRATION_ACCESS_KEY_ID="$SHIROKUMA_S3_ACCESS_KEY_ID" STORAGE_INTEGRATION_SECRET_ACCESS_KEY="$SHIROKUMA_S3_SECRET_ACCESS_KEY"
 export STAGE_ENCRYPTION_KEY="$(openssl rand -hex 32)" BETTER_AUTH_SECRET="$(openssl rand -hex 32)"
 export STAGE_BUCKET="stage-test-$(openssl rand -hex 10)"
 probe=stage
+server=""
 engine=http://127.0.0.1:18388
-if [[ "${LH_TEST:-}" == copy || "${LH_TEST:-}" == sf1 ]]; then
+if [[ "${LH_TEST:-}" == copy || "${LH_TEST:-}" == sf1 || "${LH_TEST:-}" == ingest ]]; then
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:* ]]
   cargo build --quiet -p shirokuma-server
+  server="$PWD/target/debug/shirokuma-server"
   SHIROKUMA_LISTEN=127.0.0.1:18388 target/debug/shirokuma-server >"$work/engine" 2>&1 &
   pids+=($!)
   ready 18388
@@ -42,8 +46,13 @@ fi
 cd apps/edge
 node_modules/.bin/esbuild ../cli/src/state.ts --platform=node --bundle --format=esm --outfile="$work/state.mjs"
 start_native() {
-  SHIROKUMA_EDGE_DATA="$work/db" SHIROKUMA_EDGE_LISTEN=127.0.0.1:8938 PUBLIC_URL=http://localhost:8938 \
-    ENGINE_URL="$engine" ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev node dist/node-server.mjs >>"$work/native" 2>&1 &
+  local task_env=()
+  if [[ "$probe" == ingest ]]; then
+    task_env=(SHIROKUMA_TASK_COMMAND="$server" SHIROKUMA_TASK_INTERVAL_SECONDS=1 DEV_TASK_MINUTE_MS=1000)
+  fi
+  env SHIROKUMA_EDGE_DATA="$work/db" SHIROKUMA_EDGE_LISTEN=127.0.0.1:8938 PUBLIC_URL=http://localhost:8938 \
+    ENGINE_URL="$engine" ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev ${task_env[@]+"${task_env[@]}"} \
+    node dist/node-server.mjs >>"$work/native" 2>&1 &
   native=$!
   pids+=("$native")
   ready 8938
@@ -68,11 +77,17 @@ wait "$test_pid"
 (
   node node_modules/wrangler/bin/wrangler.js d1 migrations apply shirokumalh-auth-dev --local --env dev --persist-to "$work/wrangler" >/dev/null
   vars=()
-  for key in STAGE_ENDPOINT STAGE_REGION STAGE_BUCKET STAGE_ACCESS_KEY_ID STAGE_SECRET_ACCESS_KEY STAGE_ENCRYPTION_KEY BETTER_AUTH_SECRET; do
+  for key in STAGE_ENDPOINT STAGE_REGION STAGE_BUCKET STAGE_ACCESS_KEY_ID STAGE_SECRET_ACCESS_KEY STAGE_ENCRYPTION_KEY BETTER_AUTH_SECRET \
+    STORAGE_INTEGRATION_ENDPOINT STORAGE_INTEGRATION_REGION STORAGE_INTEGRATION_ACCESS_KEY_ID STORAGE_INTEGRATION_SECRET_ACCESS_KEY; do
     vars+=(--var "$key:${!key}")
   done
+  worker_flags=()
+  if [[ "$probe" == ingest ]]; then
+    worker_flags+=(--test-scheduled --var DEV_TASK_MINUTE_MS:1000)
+  fi
   exec node node_modules/wrangler/bin/wrangler.js dev --env dev --port 8939 --persist-to "$work/wrangler" \
-    --var "ENGINE_URL:$engine" --var "PUBLIC_URL:http://localhost:8939" "${vars[@]}"
+    --var "ENGINE_URL:$engine" --var "PUBLIC_URL:http://localhost:8939" \
+    ${worker_flags[@]+"${worker_flags[@]}"} "${vars[@]}"
 ) >"$work/workers" 2>&1 &
 pids+=($!)
 ready 8939

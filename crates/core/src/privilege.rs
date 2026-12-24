@@ -44,6 +44,7 @@ pub enum Privilege {
     CreateTag,
     CreateStream,
     CreateTask,
+    CreatePipe,
 }
 
 use Privilege as P;
@@ -87,6 +88,7 @@ const SCHEMA: &[Privilege] = &[
     P::CreateTag,
     P::CreateStream,
     P::CreateTask,
+    P::CreatePipe,
 ];
 const TABLE: &[Privilege] = &[
     P::Ownership,
@@ -104,6 +106,8 @@ const USAGE_ONLY: &[Privilege] = &[P::Ownership, P::Usage];
 const APPLY_ONLY: &[Privilege] = &[P::Ownership, P::Apply];
 const STREAM: &[Privilege] = &[P::Ownership, P::Select];
 const TASK: &[Privilege] = &[P::Ownership, P::Operate, P::Monitor];
+const PIPE: &[Privilege] = &[P::Ownership, P::Operate, P::Monitor];
+const INTEGRATION: &[Privilege] = &[P::Ownership, P::Usage];
 const RESOURCE_MONITOR: &[Privilege] = &[P::Ownership, P::Monitor, P::Modify];
 
 impl Privilege {
@@ -145,11 +149,12 @@ impl Privilege {
         P::CreateTag,
         P::CreateStream,
         P::CreateTask,
+        P::CreatePipe,
     ];
 
     /// 順序の最小と最大（範囲の検索に使う）。
     pub const FIRST: Privilege = P::Ownership;
-    pub const LAST: Privilege = P::CreateTask;
+    pub const LAST: Privilege = P::CreatePipe;
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -190,6 +195,7 @@ impl Privilege {
             P::CreateTag => "CREATE TAG",
             P::CreateStream => "CREATE STREAM",
             P::CreateTask => "CREATE TASK",
+            P::CreatePipe => "CREATE PIPE",
         }
     }
 
@@ -236,6 +242,8 @@ pub fn object_privileges(kind: ObjectKind, external_stage: bool) -> &'static [Pr
         ObjectKind::MaskingPolicy | ObjectKind::RowAccessPolicy | ObjectKind::Tag => APPLY_ONLY,
         ObjectKind::Stream => STREAM,
         ObjectKind::Task => TASK,
+        ObjectKind::Pipe => PIPE,
+        ObjectKind::StorageIntegration => INTEGRATION,
     }
 }
 
@@ -244,7 +252,9 @@ pub fn read_privilege(kind: ObjectKind, external_stage: bool) -> Privilege {
     match kind {
         ObjectKind::Table | ObjectKind::View | ObjectKind::Stream => P::Select,
         ObjectKind::Stage if !external_stage => P::Read,
-        ObjectKind::Task | ObjectKind::User | ObjectKind::ResourceMonitor => P::Monitor,
+        ObjectKind::Task | ObjectKind::User | ObjectKind::ResourceMonitor | ObjectKind::Pipe => {
+            P::Monitor
+        }
         ObjectKind::MaskingPolicy | ObjectKind::RowAccessPolicy | ObjectKind::Tag => P::Apply,
         _ => P::Usage,
     }

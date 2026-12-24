@@ -42,14 +42,17 @@ if (gcService) {
     throw Error("Invalid GC VPC service configuration");
   edge.vpc_services = [{ binding: "GC_SERVICE", service_id: gcService }];
 }
+// Task の定期実行は独立した Workflow と cron（毎分）で起動する。GC の Workflow と周期は分ける。
+edge.workflows = [{binding:"TASK_WORKFLOW", name:c.prefix + "-task", class_name:"TaskWorkflow"}];
+edge.triggers = {crons:["* * * * *"]};
 if (process.env.SHIROKUMA_GC_ENGINE_URL) {
   const endpoint = new URL(process.env.SHIROKUMA_GC_ENGINE_URL);
   const loopback = gcService && endpoint.hostname === "127.0.0.1" && endpoint.protocol === "http:";
   if ((!loopback && endpoint.protocol !== "https:") || endpoint.username || endpoint.password)
     throw Error("Invalid maintenance endpoint");
   edge.vars.GC_ENGINE_URL = endpoint.origin;
-  edge.workflows = [{binding:"GC_WORKFLOW", name:c.prefix + "-gc", class_name:"CollectionWorkflow"}];
-  edge.triggers = {crons:["17 18 * * *"]};
+  edge.workflows.push({binding:"GC_WORKFLOW", name:c.prefix + "-gc", class_name:"CollectionWorkflow"});
+  edge.triggers.crons.push("17 18 * * *");
 }
 edge.workers_dev = false;
 edge.routes = [{ pattern: new URL(c.origin).hostname, custom_domain: true }];

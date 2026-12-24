@@ -17,14 +17,18 @@ use std::ops::ControlFlow;
 use shirokuma_contracts::command::Command;
 use shirokuma_contracts::result::ResultSet;
 use shirokuma_contracts::scope::{
-    MaskBinding, PolicyArgBinding, PolicyBindings, RowAccessBinding, SecurityContext, TableBinding,
+    MaskBinding, PolicyArgBinding, PolicyBindings, ResultCacheInfo, ResultCacheTable,
+    RowAccessBinding, SecurityContext, StageAccess, StageBinding, StreamBinding, TableBinding,
     ViewBinding, WarehouseRequest,
 };
-use shirokuma_core::catalog::{Catalog, Detail, GrantTarget, NameContext, Principal, RoleSet};
+use shirokuma_core::catalog::{
+    Catalog, Column, Detail, GrantTarget, NameContext, Object, Principal, RoleSet, tag_type_family,
+};
 use shirokuma_core::error::{Error, ErrorCode, Result};
 use shirokuma_core::id::ObjectId;
 use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::param::{Param, ParamValue};
 use shirokuma_core::privilege::Privilege;
 use shirokuma_core::session::Session;
 use sqlparser::ast::{
@@ -103,6 +107,30 @@ pub fn bind_with_history(
     history: &HistoryResolver<'_>,
     started_ms: Option<i64>,
 ) -> Result<Bound> {
+    bind_with_history_stage(
+        catalog,
+        session,
+        statement,
+        operation_id,
+        check_write,
+        history,
+        started_ms,
+        None,
+    )
+}
+
+/// Bind a statement that may read one stage with ephemeral signed sources.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_with_history_stage(
+    catalog: &Catalog,
+    session: &Session,
+    statement: &analyze::Statement,
+    operation_id: Option<String>,
+    check_write: &dyn Fn(ObjectId) -> Result<()>,
+    history: &HistoryResolver<'_>,
+    started_ms: Option<i64>,
+    stage_access: Option<&StageAccess>,
+) -> Result<Bound> {
     let principal = catalog.principal(session);
     let roles = catalog.role_set(&principal)?;
     check_warehouse(catalog, session, &roles)?;
@@ -127,6 +155,9 @@ pub fn bind_with_history(
         profile_owners: RefCell::default(),
         object_versions: RefCell::default(),
         time_dependent_policy: Cell::new(false),
+        cache_volatile: Cell::new(false),
+        cache_unsupported: Cell::new(false),
+        cache_pins: RefCell::default(),
         // 文の開始時のセッションの文脈。ビュー・ポリシーの中でも実行者のセッションの値を使う（Snowflakeと同じ）。
         context: vec![
             ("CURRENT_DATABASE", name_of(session.database)),
@@ -139,7 +170,7 @@ pub fn bind_with_history(
         ],
     };
     let ctx = session.name_context();
-    let (sql, tables, views) = match statement {
+    let (sql, tables, streams, stages, views) = match statement {
         analyze::Statement::Command(Command::CopyInto { spec }) => {
             let id = catalog.resolve(
                 &principal,
@@ -156,6 +187,8 @@ pub fn bind_with_history(
             (
                 format!("INSERT INTO {quoted} SELECT NULL WHERE FALSE"),
                 vec![binding],
+                vec![],
+                vec![],
                 vec![],
             )
         }
@@ -178,6 +211,8 @@ pub fn bind_with_history(
             (
                 format!("TRUNCATE TABLE {quoted}"),
                 vec![binding],
+                vec![],
+                vec![],
                 Vec::new(),
             )
         }
@@ -188,15 +223,70 @@ pub fn bind_with_history(
         }
         analyze::Statement::Query(stmt) => {
             let mut stmt = stmt.as_ref().clone();
+            let stage_spec = crate::stage::inspect_stage_query(&stmt)?;
+            let mut stage_stages: Vec<StageBinding> = Vec::new();
+            let mut stage_canonical = None;
+            if let Some(spec) = &stage_spec {
+                binder.cache_unsupported.set(true);
+                let resolved = crate::stage::resolve_stage_query(catalog, session, spec)?;
+                let access = stage_access.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Reading a stage requires authorized stage access.",
+                    )
+                })?;
+                let expected_id = format!("{:032x}", resolved.stage.id.0);
+                if access.id != expected_id
+                    || access.revision != resolved.revision
+                    || access.root != resolved.stage.root
+                {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The stage changed before the query was executed.",
+                    ));
+                }
+                let stage_obj = catalog
+                    .object(resolved.stage.id)
+                    .ok_or_else(|| Error::not_found("STAGE"))?;
+                binder
+                    .object_versions
+                    .borrow_mut()
+                    .insert(resolved.stage.id, stage_obj.version);
+                if let Some(format) = resolved.format.format
+                    && let Some(o) = catalog.object(format)
+                {
+                    binder
+                        .object_versions
+                        .borrow_mut()
+                        .insert(format, o.version);
+                }
+                if let Some(integration) = resolved.stage.integration
+                    && let Some(o) = catalog.object(integration)
+                {
+                    binder
+                        .object_versions
+                        .borrow_mut()
+                        .insert(integration, o.version);
+                }
+                let name = "__SHIROKUMA_STAGE_0".to_string();
+                stage_canonical = Some(name.clone());
+                stage_stages.push(StageBinding {
+                    name,
+                    options: resolved.format.options.clone(),
+                    min_columns: spec.max_column,
+                    sources: access.sources.clone(),
+                });
+            }
             let target = write_target(&stmt)?;
             let mut r = Rewriter::new(&binder, principal.clone(), ctx, 0);
             r.system_read = matches!(stmt, Statement::Query(_));
             r.target = target;
+            r.stage_canonical = stage_canonical;
             r.rewrite(&mut stmt)?;
             if binder.protected_function.get() && matches!(stmt, Statement::Explain { .. }) {
                 return Err(Error::new(ErrorCode::PolicyViolation, REDACTED_ERROR));
             }
-            (stmt.to_string(), r.tables, r.views)
+            (stmt.to_string(), r.tables, r.streams, stage_stages, r.views)
         }
     };
     // 過去の台帳は保存済みの束縛と同一でなければ再生できない。書き込みに表示用データを足さない。
@@ -213,6 +303,29 @@ pub fn bind_with_history(
             }
         }
     }
+    let cache_enabled = matches!(
+        catalog.session_param(session, Param::UseCachedResult),
+        ParamValue::Bool(true)
+    );
+    let cache_params = cache_session_params(catalog, session);
+    let cache_system_view = views.iter().any(system_view);
+    let mut cache_tables: Vec<ResultCacheTable> =
+        binder.cache_pins.borrow().values().cloned().collect();
+    cache_tables.sort_by(|a, b| {
+        (a.namespace.as_str(), a.table.as_str()).cmp(&(b.namespace.as_str(), b.table.as_str()))
+    });
+    let cache_eligible = read
+        && operation_id.is_none()
+        && !binder.cache_volatile.get()
+        && !binder.cache_unsupported.get()
+        && !binder.time_dependent_policy.get()
+        && !cache_system_view
+        && streams.is_empty()
+        && stages.is_empty();
+    let rows_per_resultset = match catalog.session_param(session, Param::RowsPerResultset) {
+        ParamValue::Int(n) => n as u64,
+        _ => return Err(Error::internal("ROWS_PER_RESULTSET must be an integer")),
+    };
     Ok(Bound::Request(WarehouseRequest {
         profile_owners: binder
             .profile_owners
@@ -222,6 +335,8 @@ pub fn bind_with_history(
             .collect(),
         sql,
         bindings: tables,
+        streams,
+        stages,
         views,
         security: Box::new(SecurityContext {
             sequences: binder.sequences.into_inner(),
@@ -233,7 +348,14 @@ pub fn bind_with_history(
         child_id: 0,
         result_authorization: if read {
             Some(Box::new(shirokuma_contracts::scope::ResultAuthorization {
-                user_id: format!("{:032x}", session.user.0),
+                user_id: format!(
+                    "{:032x}",
+                    if session.role_only {
+                        roles.primary().0
+                    } else {
+                        session.user.0
+                    }
+                ),
                 primary_role_id: format!("{:032x}", roles.primary().0),
                 effective_role_ids: roles
                     .all()
@@ -243,22 +365,62 @@ pub fn bind_with_history(
                 grants_version: catalog.grants_version(),
                 object_versions: binder
                     .object_versions
-                    .into_inner()
-                    .into_iter()
-                    .map(|(id, v)| (format!("{:032x}", id.0), v))
+                    .borrow()
+                    .iter()
+                    .map(|(id, v)| (format!("{:032x}", id.0), *v))
                     .collect(),
                 time_dependent_policy: binder.time_dependent_policy.get(),
             }))
         } else {
             None
         },
-        rows_per_resultset: match catalog
-            .session_param(session, shirokuma_core::param::Param::RowsPerResultset)
-        {
-            shirokuma_core::param::ParamValue::Int(n) => n as u64,
-            _ => return Err(Error::internal("ROWS_PER_RESULTSET must be an integer")),
+        result_cache: if read {
+            Some(Box::new(ResultCacheInfo {
+                enabled: cache_enabled,
+                eligible: cache_eligible,
+                tables: cache_tables,
+                params: cache_params,
+                database_id: session.database.map(|id| format!("{:032x}", id.0)),
+                schema_id: session.schema.map(|id| format!("{:032x}", id.0)),
+            }))
+        } else {
+            None
         },
+        rows_per_resultset,
     }))
+}
+
+fn cache_session_params(catalog: &Catalog, session: &Session) -> BTreeMap<String, String> {
+    [
+        Param::Timezone,
+        Param::QuotedIdentifiersIgnoreCase,
+        Param::DateInputFormat,
+        Param::DateOutputFormat,
+        Param::TimestampInputFormat,
+        Param::TimestampOutputFormat,
+        Param::BinaryInputFormat,
+        Param::BinaryOutputFormat,
+        Param::RowsPerResultset,
+    ]
+    .into_iter()
+    .map(|p| {
+        (
+            p.name().to_string(),
+            catalog.session_param(session, p).display(),
+        )
+    })
+    .collect()
+}
+
+fn system_view(v: &ViewBinding) -> bool {
+    let isolated_function = v
+        .name
+        .strip_prefix("SHIROKUMA.FUNCTION_INTERNAL.F")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
+    v.metadata.is_some()
+        || (!isolated_function && v.name.starts_with("SHIROKUMA."))
+        || v.bindings.iter().any(|b| b.namespace == "__audit__")
+        || v.views.iter().any(system_view)
 }
 
 /// 実行者の文脈（`CURRENT_ROLE()`・`IS_ROLE_IN_SESSION()` とポリシーの評価に使う）。
@@ -292,7 +454,11 @@ pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -
         functions: Default::default(),
         protected_function: false,
         formats,
-        user: name(session.user),
+        user: if session.role_only {
+            name(roles.primary())
+        } else {
+            name(session.user)
+        },
         role: name(roles.primary()),
         roles: roles.all().iter().map(|r| name(*r)).collect(),
     }
@@ -452,6 +618,9 @@ struct Binder<'a> {
     profile_owners: RefCell<BTreeMap<String, BTreeSet<String>>>,
     object_versions: RefCell<BTreeMap<ObjectId, u64>>,
     time_dependent_policy: Cell<bool>,
+    cache_volatile: Cell<bool>,
+    cache_unsupported: Cell<bool>,
+    cache_pins: RefCell<BTreeMap<ObjectId, ResultCacheTable>>,
 }
 
 fn quoted_ident(v: &str) -> SqlIdent {
@@ -647,6 +816,21 @@ impl Binder<'_> {
             .database
             .ok_or_else(|| Error::internal("table without a database"))?;
         self.object_versions.borrow_mut().insert(id, o.version);
+        if let Some(pin) = self.catalog.table_data_pin(id) {
+            let namespace = physical_namespace(self.catalog.table_database(id).unwrap_or(database));
+            self.cache_pins.borrow_mut().insert(
+                id,
+                ResultCacheTable {
+                    namespace,
+                    table: physical_table(id),
+                    table_uuid: pin.table_uuid,
+                    snapshot_id: pin.snapshot_id,
+                    generation: pin.generation,
+                },
+            );
+        } else {
+            self.cache_unsupported.set(true);
+        }
         let policies = self.policies(id, o.detail.columns().unwrap_or(&[]), depth)?;
         let timestamp_zones = o
             .detail
@@ -662,10 +846,35 @@ impl Binder<'_> {
                 Some((c.field_id, zone.to_string()))
             })
             .collect();
+        let variant_columns = o
+            .detail
+            .columns()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| {
+                let kind = c
+                    .logical_type
+                    .split('(')
+                    .next()?
+                    .trim()
+                    .to_ascii_uppercase();
+                matches!(kind.as_str(), "VARIANT" | "OBJECT" | "ARRAY")
+                    .then(|| (c.name.as_str().to_string(), kind))
+            })
+            .collect();
+        let column_types = o
+            .detail
+            .columns()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| (c.name.as_str().to_string(), c.logical_type.clone()))
+            .collect();
         Ok(TableBinding {
             history: None,
             string_limits: Vec::new(),
             timestamp_zones,
+            variant_columns,
+            column_types,
             name,
             namespace: physical_namespace(self.catalog.table_database(id).unwrap_or(database)),
             table: physical_table(id),
@@ -680,6 +889,98 @@ impl Binder<'_> {
         })
     }
 
+    /// Stream の束縛。元表の束縛（現在のポリシーとマッピングを含む）と、固定した起点・終点を持つ。
+    fn stream_binding(
+        &self,
+        id: ObjectId,
+        name: String,
+        from: bool,
+        depth: usize,
+    ) -> Result<StreamBinding> {
+        self.spend()?;
+        let o = self
+            .catalog
+            .object(id)
+            .ok_or_else(|| Error::internal("stream is missing"))?;
+        let Detail::Stream(stream) = &o.detail else {
+            return Err(Error::internal("not a stream"));
+        };
+        self.object_versions.borrow_mut().insert(id, o.version);
+        let (source_name, _) = self.canonical(stream.source)?;
+        let source = self.table_binding(stream.source, source_name, depth)?;
+        Ok(StreamBinding {
+            name,
+            stream_id: format!("{:032x}", id.0),
+            source: Box::new(source),
+            source_table_uuid: stream.source_table_uuid.clone(),
+            start_snapshot: stream.consumed,
+            end_fixed: false,
+            end_snapshot: None,
+            append_only: stream.append_only,
+            from,
+        })
+    }
+
+    /// タグ由来のマスキングポリシーを1つ束縛する。引数はマスク対象の列1つだけ。
+    fn add_tag_mask_policy(
+        &self,
+        policy: &Object,
+        column_field: u32,
+        columns: &[Column],
+        depth: usize,
+        out: &mut PolicyBindings,
+        owners: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let detail = policy
+            .detail
+            .policy()
+            .ok_or_else(|| Error::internal("not a policy"))?;
+        let arg_names = signature_names(&detail.signature)?;
+        if arg_names.len() != 1 {
+            return Err(Error::internal(
+                "a tag masking policy must have exactly one argument",
+            ));
+        }
+        let column = columns
+            .iter()
+            .find(|c| c.field_id == column_field)
+            .ok_or_else(|| Error::internal("policy column is missing"))?;
+        let args = vec![PolicyArgBinding {
+            name: arg_names[0].clone(),
+            column: column.name.as_str().to_string(),
+        }];
+        let mut expr = query::parse_expr(&detail.body)?;
+        let mut r = Rewriter::new(
+            self,
+            Principal::role(policy.owner),
+            self.context_of(policy.id),
+            depth + 1,
+        );
+        r.policy_body = true;
+        r.bind_ids(&expr, &detail.referenced_tables)?;
+        redact_unless(
+            self.invoker.all().contains(&policy.owner),
+            r.rewrite(&mut expr),
+        )?;
+        for t in r.tables {
+            if !out.mapping.iter().any(|m| m.name == t.name) {
+                out.mapping.push(t);
+            }
+        }
+        owners.insert(crate::history::ownership(policy));
+        self.object_versions
+            .borrow_mut()
+            .insert(policy.id, policy.version);
+        out.masks.push(MaskBinding {
+            policy: self.catalog.qualified_name(policy.id),
+            column: column.name.as_str().to_string(),
+            body: expr.to_string(),
+            args,
+            visible: self.invoker.all().contains(&policy.owner),
+        });
+        Ok(())
+    }
+
     /// 表・ビューに掛かったポリシー。本体の中の名前は、ポリシーの所有ロールの権限で解決する。
     fn policies(
         &self,
@@ -689,7 +990,11 @@ impl Binder<'_> {
     ) -> Result<PolicyBindings> {
         let mut out = PolicyBindings::default();
         let mut owners = BTreeSet::new();
-        if depth >= MAX_DEPTH && self.catalog.assignments_on(target).next().is_some() {
+        let mut direct_masked = BTreeSet::new();
+        if depth >= MAX_DEPTH
+            && (self.catalog.assignments_on(target).next().is_some()
+                || !self.catalog.tag_assignments_on(target).is_empty())
+        {
             // マッピングテーブルのポリシーが元のテーブルを参照する循環など。
             return Err(Error::new(
                 ErrorCode::SyntaxError,
@@ -761,17 +1066,93 @@ impl Binder<'_> {
                         visible,
                     });
                 }
-                ObjectKind::MaskingPolicy => out.masks.push(MaskBinding {
-                    policy: name,
-                    column: args
-                        .first()
-                        .map(|a| a.column.clone())
-                        .ok_or_else(|| Error::internal("masking policy without arguments"))?,
-                    body: expr.to_string(),
-                    args,
-                    visible,
-                }),
+                ObjectKind::MaskingPolicy => {
+                    if let Some(a) = args.first()
+                        && let Some(field) = columns
+                            .iter()
+                            .find(|c| c.name.as_str() == a.column)
+                            .map(|c| c.field_id)
+                    {
+                        direct_masked.insert(field);
+                    }
+                    if !out.masks.iter().any(|m| {
+                        m.column == args.first().map(|a| a.column.clone()).unwrap_or_default()
+                    }) {
+                        out.masks.push(MaskBinding {
+                            policy: name,
+                            column: args.first().map(|a| a.column.clone()).ok_or_else(|| {
+                                Error::internal("masking policy without arguments")
+                            })?,
+                            body: expr.to_string(),
+                            args,
+                            visible,
+                        });
+                    }
+                }
                 _ => return Err(Error::internal("not a policy")),
+            }
+        }
+        // タグに設定されたマスキングポリシー。直接付けた列のポリシーを最優先し、
+        // それ以外の型の合う列に適用する。異なるタグから異なるポリシーが競合したら拒否する。
+        if !self.catalog.tag_assignments_on(target).is_empty() {
+            let assignments = self.catalog.tag_assignments_on(target);
+            let mut tag_versions = BTreeSet::new();
+            for column in columns {
+                if direct_masked.contains(&column.field_id) {
+                    continue;
+                }
+                let Some(key) = tag_type_family(&column.logical_type) else {
+                    continue;
+                };
+                let mut tags = BTreeSet::new();
+                for a in &assignments {
+                    if a.column.is_none() || a.column == Some(column.field_id) {
+                        tags.insert(a.tag);
+                    }
+                }
+                let mut policies = BTreeSet::new();
+                for tag in tags {
+                    tag_versions.insert(tag);
+                    if let Some(policy) = self.catalog.tag_masking_policy(tag, key) {
+                        policies.insert(policy);
+                    }
+                }
+                if policies.len() > 1 {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "Different tags apply conflicting masking policies to the same column.",
+                    ));
+                }
+                if let Some(policy_id) = policies.into_iter().next() {
+                    let policy = self
+                        .catalog
+                        .object(policy_id)
+                        .filter(|o| o.is_active() && o.kind == ObjectKind::MaskingPolicy)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::InvalidState,
+                                "A tag masking policy is no longer available.",
+                            )
+                        })?;
+                    if !out.masks.iter().any(|m| {
+                        m.column == column.name.as_str()
+                            && m.policy == self.catalog.qualified_name(policy_id)
+                    }) {
+                        self.add_tag_mask_policy(
+                            policy,
+                            column.field_id,
+                            columns,
+                            depth,
+                            &mut out,
+                            &mut owners,
+                        )?;
+                    }
+                }
+            }
+            for tag in tag_versions {
+                if let Some(o) = self.catalog.object(tag) {
+                    self.object_versions.borrow_mut().insert(o.id, o.version);
+                }
             }
         }
         if !owners.is_empty() {
@@ -835,6 +1216,10 @@ impl Binder<'_> {
         }
         redact_unless(visible, r.rewrite(&mut stmt))?;
         let policies = self.policies(id, columns, depth)?;
+        let column_types = columns
+            .iter()
+            .map(|c| (c.name.as_str().to_string(), c.logical_type.clone()))
+            .collect();
         Ok(ViewBinding {
             metadata: None,
             name,
@@ -843,6 +1228,7 @@ impl Binder<'_> {
             visible: self.invoker.all().contains(&o.owner),
             bindings: r.tables,
             views: r.views,
+            column_types,
             row_access: policies.row_access,
             row_access_mapping: policies.mapping,
         })
@@ -902,7 +1288,9 @@ struct Rewriter<'b, 'a> {
     version: Option<(crate::time_travel::Selector, bool)>,
     seen: BTreeSet<ObjectId>,
     tables: Vec<TableBinding>,
+    streams: Vec<StreamBinding>,
     views: Vec<ViewBinding>,
+    stage_canonical: Option<String>,
 }
 
 impl<'b, 'a> Rewriter<'b, 'a> {
@@ -920,7 +1308,9 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             version: None,
             seen: BTreeSet::new(),
             tables: Vec::new(),
+            streams: Vec::new(),
             views: Vec::new(),
+            stage_canonical: None,
         }
     }
 
@@ -949,6 +1339,10 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 format!("invalid table name '{relation}'"),
             )
         })?;
+        if parts.len() == 1 && parts[0].starts_with("__SHIROKUMA_STAGE_") {
+            normalize_object_name(relation);
+            return Ok(());
+        }
         let version = self.version.take();
         if version.is_some()
             && ((parts.len() == 1 && self.ctes.contains(&parts[0]))
@@ -1021,6 +1415,7 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 visible: true,
                 bindings: Vec::new(),
                 views: Vec::new(),
+                column_types: Vec::new(),
                 row_access: None,
                 row_access_mapping: Vec::new(),
             });
@@ -1034,13 +1429,23 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 .ok_or_else(|| Error::not_found(&name.to_sql()))?;
             (object.id, object.kind)
         } else {
-            match catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name) {
-                Ok(id) => (id, ObjectKind::Table),
-                Err(e) if e.code == ErrorCode::ObjectNotFound => (
-                    catalog.resolve(&self.principal, ObjectKind::View, self.ctx, &name)?,
-                    ObjectKind::View,
-                ),
-                Err(e) => return Err(e),
+            let table = catalog.resolve(&self.principal, ObjectKind::Table, self.ctx, &name);
+            let view = catalog.resolve(&self.principal, ObjectKind::View, self.ctx, &name);
+            let stream = catalog.resolve(&self.principal, ObjectKind::Stream, self.ctx, &name);
+            match (table, view, stream) {
+                (Ok(_), _, Ok(_)) | (_, Ok(_), Ok(_)) | (Ok(_), Ok(_), _) => {
+                    return Err(Error::new(
+                        ErrorCode::ObjectAlreadyExists,
+                        format!("{} collides with another relation.", name.to_sql()),
+                    ));
+                }
+                (Ok(id), _, _) => (id, ObjectKind::Table),
+                (_, Ok(id), _) => (id, ObjectKind::View),
+                (_, _, Ok(id)) => (id, ObjectKind::Stream),
+                (Err(e), _, _) if e.code != ErrorCode::ObjectNotFound => return Err(e),
+                (_, Err(e), _) if e.code != ErrorCode::ObjectNotFound => return Err(e),
+                (_, _, Err(e)) if e.code != ErrorCode::ObjectNotFound => return Err(e),
+                _ => return Err(Error::not_found(&name.to_sql())),
             }
         };
         let privileges = if is_target {
@@ -1057,6 +1462,11 @@ impl<'b, 'a> Rewriter<'b, 'a> {
         };
         for p in privileges {
             catalog.check_privilege(&self.principal, id, p)?;
+        }
+        if kind == ObjectKind::Stream
+            && let Some(stream) = catalog.stream_detail(id)
+        {
+            catalog.check_privilege(&self.principal, stream.source, Privilege::Select)?;
         }
         if is_target {
             (self.binder.check_write)(id)?;
@@ -1084,6 +1494,11 @@ impl<'b, 'a> Rewriter<'b, 'a> {
                 .collect(),
         );
         if !aliased && !self.seen.insert(id) {
+            if kind == ObjectKind::Stream
+                && let Some(b) = self.streams.iter_mut().find(|b| b.name == canonical)
+            {
+                b.from = true;
+            }
             if self
                 .tables
                 .iter()
@@ -1098,6 +1513,7 @@ impl<'b, 'a> Rewriter<'b, 'a> {
         }
         if self.tables.iter().any(|b| b.name == canonical)
             || self.views.iter().any(|v| v.name == canonical)
+            || self.streams.iter().any(|b| b.name == canonical)
         {
             return Err(Error::new(
                 ErrorCode::SyntaxError,
@@ -1105,6 +1521,29 @@ impl<'b, 'a> Rewriter<'b, 'a> {
             ));
         }
         match kind {
+            ObjectKind::Stream => {
+                if self.policy_body {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "A policy body can reference tables only.",
+                    ));
+                }
+                if self.depth > 0 {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "Streams can only be referenced directly in queries.",
+                    ));
+                }
+                let b = self
+                    .binder
+                    .stream_binding(id, canonical, true, self.depth)?;
+                if let Some(existing) = self.streams.iter_mut().find(|s| s.stream_id == b.stream_id)
+                {
+                    existing.from |= b.from;
+                } else {
+                    self.streams.push(b);
+                }
+            }
             ObjectKind::Table => {
                 let mut b = self.binder.table_binding(id, canonical, self.depth)?;
                 b.history = history;
@@ -1238,6 +1677,24 @@ impl VisitorMut for Rewriter<'_, '_> {
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
         if let TableFactor::Table {
+            version: Some(_), ..
+        } = f
+        {
+            self.binder.cache_unsupported.set(true);
+        }
+        if let TableFactor::Table { name, args, .. } = f
+            && crate::stage::is_stage_name(name).is_some()
+        {
+            let Some(canonical) = self.stage_canonical.clone() else {
+                return ControlFlow::Break(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "A stage can only be read directly by a top-level query.",
+                ));
+            };
+            *name = SqlObjectName(vec![ObjectNamePart::Identifier(quoted_ident(&canonical))]);
+            *args = None;
+        }
+        if let TableFactor::Table {
             version,
             alias,
             args,
@@ -1325,6 +1782,34 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
+        if let Expr::Function(f) = e
+            && let Some(parts) = normalize_name(&f.name)
+            && crate::functions::nondeterministic(&parts)
+        {
+            self.binder.cache_volatile.set(true);
+        }
+        if let Expr::Identifier(ident) = e
+            && crate::functions::nondeterministic_keyword(&normalize_ident(ident))
+        {
+            self.binder.cache_volatile.set(true);
+        }
+        if let Expr::CompoundIdentifier(parts) = e
+            && parts
+                .last()
+                .is_some_and(|p| normalize_ident(p) == crate::functions::NEXTVAL)
+        {
+            self.binder.cache_volatile.set(true);
+        }
+        if self.stage_canonical.is_some()
+            && let Expr::Value(value) = e
+            && let sqlparser::ast::Value::Placeholder(p) = &value.value
+            && p.starts_with('$')
+            && p.len() > 1
+            && p[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            *e = Expr::Identifier(quoted_ident(p));
+            return ControlFlow::Continue(());
+        }
         if let Expr::Function(f) = e {
             if self.policy_body
                 && normalize_name(&f.name).is_some_and(|parts| {
@@ -1357,6 +1842,98 @@ impl VisitorMut for Rewriter<'_, '_> {
                 };
                 return ControlFlow::Continue(());
             }
+            if normalize_name(&f.name).is_some_and(|p| p == ["SYSTEM$STREAM_HAS_DATA"]) {
+                self.binder.cache_unsupported.set(true);
+                if self.policy_body || self.depth > 0 {
+                    return ControlFlow::Break(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "SYSTEM$STREAM_HAS_DATA is only supported directly in queries.",
+                    ));
+                }
+                let raw = match &f.args {
+                    sqlparser::ast::FunctionArguments::List(list) if list.args.len() == 1 => {
+                        match &list.args[0] {
+                            sqlparser::ast::FunctionArg::Unnamed(
+                                sqlparser::ast::FunctionArgExpr::Expr(Expr::Value(v)),
+                            ) => match &v.value {
+                                sqlparser::ast::Value::SingleQuotedString(s) => s.clone(),
+                                _ => {
+                                    return ControlFlow::Break(Error::new(
+                                        ErrorCode::InvalidParameterValue,
+                                        "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return ControlFlow::Break(Error::new(
+                                    ErrorCode::InvalidParameterValue,
+                                    "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return ControlFlow::Break(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "SYSTEM$STREAM_HAS_DATA expects a stream name string.",
+                        ));
+                    }
+                };
+                let stream_name = match ObjectName::parse(&raw, false) {
+                    Ok(name) => name,
+                    Err(e) => return ControlFlow::Break(e),
+                };
+                let id = match self.binder.catalog.resolve(
+                    &self.principal,
+                    ObjectKind::Stream,
+                    self.ctx,
+                    &stream_name,
+                ) {
+                    Ok(id) => id,
+                    Err(e) => return ControlFlow::Break(e),
+                };
+                if let Err(e) =
+                    self.binder
+                        .catalog
+                        .check_privilege(&self.principal, id, Privilege::Select)
+                {
+                    return ControlFlow::Break(e);
+                }
+                if let Some(stream) = self.binder.catalog.stream_detail(id)
+                    && let Err(e) = self.binder.catalog.check_privilege(
+                        &self.principal,
+                        stream.source,
+                        Privilege::Select,
+                    )
+                {
+                    return ControlFlow::Break(e);
+                }
+                let canonical = match self.binder.canonical(id) {
+                    Ok((name, _)) => name,
+                    Err(e) => return ControlFlow::Break(e),
+                };
+                let binding = match self.binder.stream_binding(id, canonical.clone(), false, 0) {
+                    Ok(b) => b,
+                    Err(e) => return ControlFlow::Break(e),
+                };
+                if let Some(existing) = self
+                    .streams
+                    .iter_mut()
+                    .find(|s| s.stream_id == binding.stream_id)
+                {
+                    existing.from |= binding.from;
+                } else {
+                    self.streams.push(binding);
+                }
+                if let sqlparser::ast::FunctionArguments::List(list) = &mut f.args {
+                    list.args[0] = sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(Expr::value(
+                            sqlparser::ast::Value::SingleQuotedString(canonical),
+                        )),
+                    );
+                }
+                return ControlFlow::Continue(());
+            }
             if let Some(over) = &mut f.over {
                 normalize_window_type(over);
             }
@@ -1374,7 +1951,25 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Error> {
-        brk(self.expand_routine(e))
+        if let Err(err) = self.expand_routine(e) {
+            return ControlFlow::Break(err);
+        }
+        // SQL string literals use backslash escapes in Snowflake. AST re-output
+        // does not escape backslashes, so carry such values as exact bytes.
+        if let Expr::Value(v) = e
+            && let sqlparser::ast::Value::SingleQuotedString(s) = &v.value
+            && s.contains('\\')
+        {
+            let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
+            return match query::parse_expr(&format!("__lh_text_from_hex('{hex}')")) {
+                Ok(f) => {
+                    *e = f;
+                    ControlFlow::Continue(())
+                }
+                Err(err) => ControlFlow::Break(err),
+            };
+        }
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Error> {

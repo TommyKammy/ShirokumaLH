@@ -24,6 +24,15 @@ export interface InsertPin {
   prefixes: string[];
 }
 
+export interface WapEnginePin {
+  namespace: string;
+  table: string;
+  table_uuid: string;
+  schema_id: number;
+  snapshot_id: string | null;
+  prefixes: string[];
+}
+
 export type InsertState = { kind: "insert_state"; mapping_check?: { warehouse: string; plan: string }; epoch: number; state: string; statement?: string; missing?: boolean; children: number; result: string | null };
 /** The lease adds the original target limits without changing the stored pin. */
 type PreparePin = InsertPin & { ranges?: SequenceRanges; string_limits?: [number, number][] };
@@ -35,7 +44,9 @@ export type InsertAction =
   | { stage: "prepared_status"; body: string | null; status: string }
   | { stage: "claim" }
   | { stage: "fail"; reason: string }
-  | { stage: "proof"; proof: string };
+  | { stage: "proof"; proof: string }
+  | { stage: "task_profile"; profile: string }
+  | { stage: "task_audit_ack" };
 
 export interface InsertExecution {
   queryId: string;
@@ -52,16 +63,74 @@ export type CtasReservation = { sequences?: Record<string, number> | null;previo
 export type CtasStep =
   | {stage: "claim_create"}
   | {stage: "created"; pin: InsertPin}
-  | {stage: "prepared"; body: string}
+  | {stage: "prepared"; body: string; profile?: string}
   | {stage: "unknown"; child: number}
   | {stage: "finish"; proof: string; mapping_access:boolean; previous?: InsertPin}
   | {stage: "abandon"; created_uuid?: string; message: string; code?: string};
 export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
-  | {stage:"prepare_ctas"; operation:string; plan:string; pin:PreparePin}
+  | {stage:"prepare_ctas"; operation:string; plan:string; pin:PreparePin; target?:string}
   | {stage:"plan_ctas"; request:string}
   | { stage: "inspect"; request?: string; operation: string; namespace: string; table: string }
   | { stage: "prepare"; copy?: CopyRead; operation: string; request: string; pin: PreparePin }
+  | {
+      stage: "prepare_wap_write";
+      operation: string;
+      request: string;
+      pin: PreparePin;
+      branch: string;
+    }
+  | {
+      stage: "prepare_wap_publish";
+      operation: string;
+      namespace: string;
+      table: string;
+      pin: PreparePin;
+      branch: string;
+      table_uuid: string;
+      schema_id: number;
+      candidate_snapshot: string;
+      base_snapshot: string | null;
+    }
+  | {
+      stage: "prepare_wap_discard";
+      operation: string;
+      namespace: string;
+      table: string;
+      table_uuid: string;
+      branch: string;
+      candidate_snapshot: string;
+    }
+  | {
+      stage: "audit_wap";
+      operation: string;
+      namespace: string;
+      table: string;
+      table_uuid: string;
+      branch: string;
+      snapshot_id: string;
+    }
+  | {
+      stage: "send_wap";
+      operation: string;
+      kind: "write" | "publish" | "discard";
+      namespace: string;
+      table: string;
+      table_uuid: string;
+      branch: string;
+      body: string;
+    }
+  | {
+      stage: "reconcile_wap";
+      operation: string;
+      kind: "write" | "publish" | "discard";
+      namespace: string;
+      table: string;
+      table_uuid: string;
+      branch: string;
+      base_snapshot?: string | null;
+      candidate_snapshot?: string;
+    }
   | ({ stage: "send" } & DataIntent);
 
 export type SequenceRanges = Record<string, [string, string, number]>;
@@ -77,6 +146,18 @@ export type Entry =
   | { type: "lease_insert"; operation: string; session: string; epoch: number; now: number }
   | { type: "claim_data_intent"; session: string; intent: DataIntent; now: number }
   | { type: "data_proof"; session: string; actor: string; operation: string; proof: string; now: number }
+  | { type: "wap_write_admit"; session: string; operation: string; query_id?: string; sql: string; now: number }
+  | { type: "wap_write_pin"; session: string; operation: string; pin: WapEnginePin; now: number }
+  | { type: "wap_write_prepared"; session: string; operation: string; body: string; snapshot_id: string; rows: string; columns?: string[]; now: number }
+  | { type: "wap_audit_admit"; session: string; operation: string; query_id?: string; sql: string; now: number }
+  | { type: "wap_audit_result"; session: string; operation: string; epoch: number; rows: string; now: number }
+  | { type: "wap_publish_admit"; session: string; operation: string; query_id?: string; sql: string; now: number }
+  | { type: "wap_publish_pin"; session: string; operation: string; pin: WapEnginePin; now: number }
+  | { type: "wap_publish_prepared"; session: string; operation: string; body: string; snapshot_id: string; timestamp_ms: number; now: number }
+  | { type: "wap_discard_admit"; session: string; operation: string; query_id?: string; sql: string; now: number }
+  | { type: "wap_discard_prepared"; session: string; operation: string; body: string; now: number }
+  | { type: "wap_proof"; session: string; operation: string; epoch: number; actor?: string; proof: string; now: number }
+  | { type: "wap_fail"; session: string; operation: string; epoch: number; error: { code: string; sqlstate: string; message: string }; now: number }
   | {
       type: "bootstrap";
       account: string;
@@ -139,9 +220,23 @@ export type Entry =
   | { type:"reject_columns";operation:string;now:number }
   | { type: "column_proof"; actor?:string; session:string; operation:string; proof:ColumnPlan|null; now:number }
   | { type: "prepare_create"; ddl_v2?: boolean; session: string; sql: string; seed: string; operation: string; now: number }
+  | { type: "prepare_stream"; session: string; sql: string; seed: string; operation: string; now: number }
+  | { type: "publish_stream"; session: string; operation: string; source: StreamSourceProof; now: number }
+  | { type: "abandon_stream"; session: string; operation: string; failure?: CoreError; now: number }
+  | { type: "task_tick"; now: number }
+  | { type: "pipe_tick"; now: number }
+  | { type: "resource_tick"; now: number }
+  | { type: "task_step"; run: string; action: { stage: "skip" } | { stage: "fail"; code: string }; now: number }
+  | { type: "pipe_step"; run: string; action: { stage: "skip" } | { stage: "fail"; code: string }; now: number }
+  | { type: "prepare_export"; session: string; operation: string; sql: string; now: number }
+  | { type: "export_ready"; operation: string; result: ExportResult; now: number }
+  | { type: "finish_export"; session: string; operation: string; now: number }
+  | { type: "fail_export"; session: string; operation: string; error: CoreError; now: number }
+  | { type: "set_task_timing"; minute_millis: number }
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
+  | { type: "register_table_data"; table: string; table_uuid: string }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }
   | { type: "abandon_columns"; session: string; operation: string; now: number }
@@ -165,7 +260,7 @@ export interface Limits {
 /** インスタンスの起動・続行の許可（費用の上限）。`renew_at` は1日の実行時間を確かめ直す時刻（ミリ秒）。 */
 export type InstanceGrant =
   | { granted: true; renew_at: number | null }
-  | { granted: false; limit: "instances" | "daily_run_time" | "storage"; message: string };
+  | { granted: false; limit: "instances" | "daily_run_time" | "storage" | "resource_monitor"; message: string };
 
 /** ウェアハウスのDOが Account DO に知らせる出来事（crates/core の WarehouseEvent::from_report）。 */
 export type WarehouseReport =
@@ -195,6 +290,10 @@ export interface WarehouseInfo {
   auto_suspend: number | null;
   auto_resume: boolean;
   max_concurrency_level: number;
+  /** 割り当てられた Resource Monitor の名前（仕様書 §9.13.3）。 */
+  resource_monitor: string | null;
+  /** Resource Monitor の停止動作で止めている間の動作。 */
+  resource_monitor_block: "SUSPEND" | "SUSPEND_IMMEDIATE" | null;
 }
 
 export type Route = "control" | "warehouse";
@@ -216,6 +315,18 @@ export interface ResultSet {
 
 export interface CreateProof { table_uuid: string; schema_id: number }
 
+export interface StreamSourceProof { table_uuid: string; snapshot_id: string | null; schema_id: number }
+
+export interface PendingStream {
+  operation: string;
+  stream: string;
+  source: string;
+  namespace: string;
+  table: string;
+  display: string;
+  append_only: boolean;
+}
+
 export interface PendingTable {
   row_identity?: boolean;
   operation: string;
@@ -223,6 +334,8 @@ export interface PendingTable {
   namespace: string;
   physical: string;
   display: string;
+  /** `DB.SCHEMA.NAME` の形の完全な名前（アクセス履歴の観測名）。古い記録にはない。 */
+  qualified?: string;
   columns: { name: string; logical_type: string; nullable: boolean }[];
 }
 
@@ -257,6 +370,37 @@ export interface ColumnChangeResult {
   base_schema_id: number | null;
 }
 
+export interface WapReply {
+  kind:
+    | "wap_write_inspect"
+    | "wap_write_prepare"
+    | "wap_write_send"
+    | "wap_write_reconcile"
+    | "wap_audit_read"
+    | "wap_publish_inspect"
+    | "wap_publish_prepare"
+    | "wap_publish_send"
+    | "wap_publish_reconcile"
+    | "wap_discard_prepare"
+    | "wap_discard_send"
+    | "wap_discard_reconcile";
+  operation?: string;
+  warehouse?: string;
+  namespace?: string;
+  table?: string;
+  table_uuid?: string;
+  schema_id?: number;
+  branch?: string;
+  request?: string;
+  pin?: WapEnginePin;
+  body?: string;
+  snapshot_id?: string;
+  candidate_snapshot?: string;
+  base_snapshot?: string | null;
+  epoch?: number;
+  sequences?: Record<string, number> | null;
+}
+
 export type ApplyReply =
   | { kind: "sequences"; ranges: SequenceRanges }
   | {kind:"column_step"; actor?:string; warehouse:string; pending:PendingColumns; plan?:ColumnPlan|null}
@@ -270,6 +414,20 @@ export type ApplyReply =
   | { kind: "reconcile_ctas"; actor:string; warehouse:string; reservation: CtasReservation }
   | { kind: "reconcile_create"; pending: PendingTable; actor: string; warehouse: string }
   | { kind: "reconcile_data"; intent: DataIntent; actor: string; warehouse: string }
+  | {
+      kind: "reconcile_wap";
+      actor: string;
+      operation: string;
+      epoch: number;
+      warehouse: string;
+      wap_kind: "write" | "publish" | "discard";
+      namespace: string;
+      table: string;
+      table_uuid: string;
+      branch: string;
+      base_snapshot: string | null;
+      candidate_snapshot: string | null;
+    }
   | { kind: "bootstrapped" }
   | {
       kind: "done";
@@ -277,6 +435,8 @@ export type ApplyReply =
       rows?: ResultSet;
       recovered?: boolean;
       operation?: string;
+      /** `EXECUTE TASK` が作った実行（所有者ロールで実行する）。 */
+      task_runs?: string[];
       /** 実体の起動・停止を合わせるウェアハウスのDOの名前（作成・変更・改名・削除の後）。 */
       reconcile?: string[];
       /** `ALTER WAREHOUSE ... RESUME`（起動できなければ文をエラーにする）。 */
@@ -286,20 +446,27 @@ export type ApplyReply =
        * 前の名前（改名の前に始まった文が残るDO）が続く。
        */
       abort?: string[];
+      /** Resource Monitor の SUSPEND_IMMEDIATE で中断を届けるウェアハウス。 */
+      monitor_abort?: string[];
       /** 中断するウェアハウスのオブジェクトID。各DOはこのウェアハウスの文だけを中断する。 */
       abort_id?: string;
+      /** データ文の参照・変更情報（内部。公開応答には出さない）。 */
+      profile?: string;
     }
   | { kind: "warehouse_state"; warehouse: WarehouseInfo }
+  | { kind: "export_state"; plan: ExportPlan; result: ExportResult | null; epoch?: number }
   | { kind: "session"; session: SessionInfo }
   | { kind: "warehouse"; warehouse: string | null; warehouse_id: string | null }
   | import("../account/clone").CloneReply
   | { kind: "durable_create"; pending: PendingTable; warehouse: string; send: boolean }
+  | { kind: "create_stream"; pending: PendingStream; warehouse: string; send: boolean }
   | { kind: "create_table"; pending: PendingTable }
   | { kind: "alter_columns"; pending: PendingColumns }
   | { kind: "abandoned"; objects: string[] }
   | { kind: "registration"; registration: string }
   | { kind: "rejected"; reason: string }
   | ({ kind: "instance" } & InstanceGrant)
+  | WapReply
   | { error: CoreError };
 
 export interface QueryTargets {
@@ -339,10 +506,100 @@ export interface SessionInfo {
 }
 
 /** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
+export interface StageSource {
+  file: CopyFile;
+  url: string;
+}
+export interface StageBinding {
+  name: string;
+  options: Record<string, string>;
+  min_columns: number;
+  sources: StageSource[];
+}
+export interface StageAccess {
+  id: string;
+  revision: string;
+  root: string;
+  sources: StageSource[];
+}
+export interface ExportOptions {
+  delimiter: string;
+  quote: string;
+  null_string: string;
+  null_strings?: string[];
+}
+export interface ExportPlan {
+  select_sql: string;
+  stage_id: string;
+  stage_version: number;
+  revision: string;
+  root: string;
+  path: string;
+  file: string;
+  options: ExportOptions;
+}
+export interface ExportResult {
+  file: string;
+  rows: number;
+  bytes: number;
+  sha256: string;
+}
+
+export interface ResultAuthorization {
+  user_id: string;
+  primary_role_id: string;
+  effective_role_ids: string[];
+  grants_version: number;
+  object_versions: [string, number][];
+  time_dependent_policy: boolean;
+}
+
+/** 結果キャッシュが照合する参照テーブルの確定済みデータ版。 */
+export interface ResultCacheTable {
+  namespace: string;
+  table: string;
+  table_uuid: string;
+  /** 64ビットのスナップショットID。空表は null。 */
+  snapshot_id: string | null;
+  generation: number;
+}
+
+export interface ResultCacheInfo {
+  enabled: boolean;
+  eligible: boolean;
+  tables: ResultCacheTable[];
+  params?: Record<string, string>;
+  /** セッションの現在のデータベースの不変ID。 */
+  database_id?: string | null;
+  /** セッションの現在のスキーマの不変ID。 */
+  schema_id?: string | null;
+}
+
+/** Input for an internal fully bound read (export source or direct stage SELECT). */
+export interface BoundQuery {
+  session: string;
+  sql: string;
+  allowed?: Capability[];
+  actor?: { userId: string; role: string };
+  startedMs?: number;
+  stageAccess?: StageAccess;
+}
+
+export type QueryResult =
+  | {
+      kind: "arrow";
+      arrow: string;
+      profile?: string;
+      authorization?: string | null;
+    }
+  | { kind: "redirect"; warehouse: string };
+
 export interface WarehouseRequest {
   profile_owners?: Record<string, string[]>;
   sql: string;
   bindings: unknown[];
+  streams?: unknown[];
+  stages?: StageBinding[];
   views: unknown[];
   security: {
     user: string;
@@ -355,14 +612,10 @@ export interface WarehouseRequest {
   };
   operation_id: string | null;
   child_id: number;
-  result_authorization?: {
-    user_id: string;
-    primary_role_id: string;
-    effective_role_ids: string[];
-    grants_version: number;
-    object_versions: [string, number][];
-    time_dependent_policy: boolean;
-  };
+  rows_per_resultset?: number;
+  result_authorization?: ResultAuthorization;
+  /** 結果キャッシュの候補・登録可否と依存するデータの版。 */
+  result_cache?: ResultCacheInfo;
   /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
   query_id?: string;
   query_tag?: string;
@@ -380,8 +633,9 @@ export type CoreRequest =
   | { op: "session"; session: string }
   | { op: "workbench_session"; session: string }
   | { op: "analyze"; session: string; sql: string }
-  | { op: "bind"; started_ms?: number; session: string; sql: string; operation: string; allowed?: Capability[] }
+  | { op: "bind"; started_ms?: number; session: string; sql: string; operation: string; allowed?: Capability[]; stage_access?: StageAccess }
   | { op: "stage_plan"; session: string; sql: string }
+  | { op: "stage_query_plan"; session: string; sql: string }
   | { op: "stage_match"; pattern: string; keys: string[] }
   | { op: "classify_operation"; sql: string }
   | { op: "classify"; sql: string }
@@ -394,7 +648,17 @@ export type CoreRequest =
   | { op: "warehouse_id"; name: string }
   | { op: "instance_renew"; now: number }
   | { op: "limits" }
-  | { op: "session_owner"; session: string; issuer: string; subject: string };
+  | { op: "resource_deadline"; now: number }
+  | { op: "session_owner"; session: string; issuer: string; subject: string }
+  | { op: "task_pending" }
+  | { op: "task_get"; run: string }
+  | { op: "task_prepare"; run: string }
+  | { op: "task_recovery"; run: string }
+  | { op: "task_timing" }
+  | { op: "pipe_pending" }
+  | { op: "pipe_get"; run: string }
+  | { op: "pipe_prepare"; run: string }
+  | { op: "pipe_recovery"; run: string };
 
 /** classify の DCL 対象。パーサで正規化した名前・権限だけを運ぶ。 */
 export interface GrantAudit {
@@ -419,10 +683,11 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
         : R extends { op: "bind" }
           ? { version: number; bound: Bound }
           : R extends { op: "stage_plan" } ? StagePlan
+          : R extends { op: "stage_query_plan" } ? StageQueryPlan
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
           : R extends { op: "classify" }
-            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; truncate?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
+            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string }
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }
@@ -436,9 +701,60 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                     ? InstanceGrant
                     : R extends { op: "limits" }
                       ? Limits
+                      : R extends { op: "resource_deadline" }
+                        ? { next_at: number | null }
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
-                : never;
+                : R extends { op: "task_pending" }
+                  ? { runs: string[]; audits?: string[] }
+                  : R extends { op: "task_get" }
+                    ? {
+                        run_id: string;
+                        query_id?: string;
+                        state: string;
+                        error_code: string | null;
+                        body?: string;
+                        owner?: string;
+                        owner_name?: string;
+                        warehouse?: string;
+                        warehouse_name?: string;
+                        profile?: string | null;
+                        start_time_ms?: number;
+                        audit_emitted?: boolean;
+                        epoch?: number;
+                      }
+                    : R extends { op: "task_prepare" }
+                      ? {
+                          warehouse: string;
+                          body: string;
+                          when: null | {
+                            stream_id: string;
+                            consumed_snapshot: string | null;
+                            source_known: boolean;
+                            source_snapshot: string | null;
+                            has_data: boolean;
+                          };
+                        }
+                      : R extends { op: "task_recovery" }
+                        ? { kind: "none" | "continue" | "unknown" }
+                          | {
+                              kind: "reconcile";
+                              warehouse: string;
+                              intent: DataIntent;
+                              epoch: number;
+                            }
+                        : R extends { op: "task_timing" }
+                          ? { minute_millis: number }
+                          : R extends { op: "pipe_pending" }
+                            ? { runs: string[] }
+                            : R extends { op: "pipe_get" }
+                              ? { run_id: string; query_id: string; state: string; error_code: string | null; body?: string; owner?: string; owner_name?: string; warehouse?: string; warehouse_name?: string }
+                              : R extends { op: "pipe_prepare" }
+                                ? { warehouse: string; body: string; owner: string; owner_name: string; warehouse_name: string }
+                                : R extends { op: "pipe_recovery" }
+                                  ? { kind: "none" | "continue" | "unknown" }
+                                    | { kind: "reconcile"; warehouse: string; intent: DataIntent; epoch: number }
+                                  : never;
 
 /** 写しが追いつくための記録の取得（Account DOの sync）。 */
 export interface SyncPage {
@@ -475,6 +791,9 @@ export interface StagePlan {
   copy?: Omit<CopyRead, "sources"> & { stamp: string; files: string[] };
   id: string;
   version: number;
+  revision?: string;
+  root?: string;
+  integration?: boolean;
   action: "Put" | "Get" | "Remove" | "List";
   path: string;
   local: string | null;
@@ -482,4 +801,16 @@ export interface StagePlan {
   overwrite: boolean;
   url: string | null;
   sealed: string | null;
+}
+export interface StageQueryPlan {
+  id: string;
+  version: number;
+  revision: string;
+  root: string;
+  url: string | null;
+  sealed: string | null;
+  integration: boolean;
+  external: boolean;
+  path: string;
+  options: Record<string, string>;
 }

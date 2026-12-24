@@ -7,7 +7,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::{
@@ -56,6 +56,8 @@ pub enum WarehouseChange {
     InitiallySuspended(bool),
     MaxConcurrencyLevel(u32),
     Comment(Option<String>),
+    /// Resource Monitor の割り当て（`None` は解除）。
+    ResourceMonitor(Option<ObjectId>),
     Param(Param, Option<ParamValue>),
 }
 
@@ -272,6 +274,19 @@ impl Catalog {
         display: &str,
     ) -> Result<CreatePlan> {
         let roles = rs.primary_closure();
+        if matches!(
+            kind,
+            ObjectKind::Table | ObjectKind::View | ObjectKind::Stream
+        ) {
+            let other = if kind == ObjectKind::Stream {
+                crate::kind::Namespace::Relations
+            } else {
+                crate::kind::Namespace::Streams
+            };
+            if self.lookup_namespace(other, parent, name).is_some() {
+                return Err(Error::already_exists(display));
+            }
+        }
         let Some(existing) = self.lookup_namespace(kind.namespace(), parent, name) else {
             return Ok(CreatePlan::New);
         };
@@ -345,6 +360,129 @@ impl Catalog {
                 )),
                 _ => Ok(()),
             },
+            Detail::Stream(stream) => {
+                let name = self.qualified_name(stream.source);
+                let Some(source) = self.objects.get(&stream.source) else {
+                    return Err(Error::not_found(&name));
+                };
+                if source.kind != ObjectKind::Table
+                    || !self.is_live(stream.source)
+                    || !self.is_visible(roles, stream.source)
+                {
+                    return Err(Error::not_found(&name));
+                }
+                if !self.holds(roles, GrantTarget::Object(stream.source), Privilege::Select) {
+                    return Err(Error::insufficient(Privilege::Select.name(), &name));
+                }
+                Ok(())
+            }
+            Detail::ResourceMonitor(detail) => detail.validate(),
+            Detail::StorageIntegration(detail) => {
+                if detail.provider != "S3" || detail.allowed_locations.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "Invalid storage integration definition.",
+                    ));
+                }
+                Ok(())
+            }
+            Detail::Pipe(pipe) => {
+                let wh = self
+                    .objects
+                    .get(&pipe.warehouse)
+                    .filter(|o| o.kind == ObjectKind::Warehouse && self.is_live(pipe.warehouse))
+                    .ok_or_else(|| Error::not_found("WAREHOUSE"))?;
+                let wh_name = wh.name.to_sql();
+                if !self.is_visible(roles, pipe.warehouse) {
+                    return Err(Error::not_found(&wh_name));
+                }
+                if !self.holds(roles, GrantTarget::Object(pipe.warehouse), Privilege::Usage) {
+                    return Err(Error::insufficient(Privilege::Usage.name(), &wh_name));
+                }
+                for (id, kind) in [
+                    (pipe.table, ObjectKind::Table),
+                    (pipe.stage, ObjectKind::Stage),
+                ] {
+                    let ok = self
+                        .objects
+                        .get(&id)
+                        .is_some_and(|o| o.kind == kind && o.is_active() && self.is_live(id));
+                    if !ok {
+                        return Err(Error::not_found(kind.keyword()));
+                    }
+                }
+                if let Some(format) = pipe.format {
+                    let ok = self.objects.get(&format).is_some_and(|o| {
+                        o.kind == ObjectKind::FileFormat && o.is_active() && self.is_live(format)
+                    });
+                    if !ok {
+                        return Err(Error::not_found("FILE FORMAT"));
+                    }
+                }
+                Ok(())
+            }
+            Detail::Task(task) => {
+                let wh = self
+                    .objects
+                    .get(&task.warehouse)
+                    .filter(|o| o.kind == ObjectKind::Warehouse && self.is_live(task.warehouse))
+                    .ok_or_else(|| Error::not_found("WAREHOUSE"))?;
+                let wh_name = wh.name.to_sql();
+                if !self.is_visible(roles, task.warehouse) {
+                    return Err(Error::not_found(&wh_name));
+                }
+                if !self.holds(roles, GrantTarget::Object(task.warehouse), Privilege::Usage) {
+                    return Err(Error::insufficient(Privilege::Usage.name(), &wh_name));
+                }
+                if task.schedule_minutes == Some(0) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "Task schedule must be at least one minute.",
+                    ));
+                }
+                if task.schedule_minutes.is_some() && task.parent.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "A task cannot have both SCHEDULE and AFTER.",
+                    ));
+                }
+                if let Some(parent) = task.parent {
+                    if Some(parent) == replacing {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            "A task cannot depend on itself.",
+                        ));
+                    }
+                    let p = self
+                        .objects
+                        .get(&parent)
+                        .filter(|o| o.kind == ObjectKind::Task && o.is_active())
+                        .ok_or_else(|| Error::not_found("TASK"))?;
+                    let mut seen = BTreeSet::new();
+                    let mut cur = Some(p.id);
+                    while let Some(id) = cur {
+                        if Some(id) == replacing || !seen.insert(id) {
+                            return Err(Error::new(
+                                ErrorCode::InvalidParameterValue,
+                                "Task dependency cycle.",
+                            ));
+                        }
+                        cur = self.objects.get(&id).and_then(|o| match &o.detail {
+                            Detail::Task(d) => d.parent,
+                            _ => None,
+                        });
+                    }
+                }
+                if let Some(stream) = task.when_stream {
+                    let ok = self.objects.get(&stream).is_some_and(|o| {
+                        o.kind == ObjectKind::Stream && o.is_active() && self.is_live(stream)
+                    });
+                    if !ok {
+                        return Err(Error::not_found("STREAM"));
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -491,6 +629,95 @@ impl Catalog {
         self.transact(|c| c.finish(op, now))
     }
 
+    /// 物理CLONEで作ったテーブルのUUIDとスナップショットを、複製先のStreamへ結び付けて公開する。
+    /// 内部で複製したテーブルを元にする複製済みの保留中のStreamだけを結び付け、外部参照は変えない。
+    pub fn publish_clone(
+        &mut self,
+        op: OperationId,
+        tables: &[(ObjectId, &str, Option<i64>)],
+        now: Timestamp,
+    ) -> Result<PublishOutcome> {
+        self.transact(|c| {
+            let pending = c
+                .pending_ops
+                .get(&op)
+                .filter(|p| p.clone.is_some())
+                .ok_or_else(|| Error::not_found("pending clone"))?;
+            let streams: Vec<ObjectId> = pending
+                .objects
+                .iter()
+                .copied()
+                .filter(|id| {
+                    c.objects
+                        .get(id)
+                        .is_some_and(|o| o.kind == ObjectKind::Stream && o.cloned_from.is_some())
+                })
+                .collect();
+            for id in streams {
+                let source = match c.objects.get(&id).map(|o| &o.detail) {
+                    Some(Detail::Stream(stream)) => stream.source,
+                    _ => continue,
+                };
+                let internally_cloned = c.objects.get(&source).is_some_and(|o| {
+                    o.kind == ObjectKind::Table
+                        && o.state == ObjectState::Pending(op)
+                        && o.cloned_from.is_some()
+                });
+                if !internally_cloned {
+                    continue;
+                }
+                let Some(binding) = tables.iter().find(|(table, ..)| *table == source) else {
+                    return Err(Error::internal("missing CLONE table identity"));
+                };
+                let (_, uuid, snapshot) = *binding;
+                if uuid.is_empty() {
+                    return Err(Error::internal("stream source table identity is missing"));
+                }
+                let Detail::Stream(stream) = &mut c.object_mut(id)?.detail else {
+                    continue;
+                };
+                stream.source_table_uuid = uuid.to_string();
+                stream.consumed = snapshot;
+            }
+            c.finish(op, now)
+        })
+    }
+
+    /// 準備した Stream の起点を、エンジンで確かめた元表の版に結び付けてから公開する。
+    pub fn publish_stream(
+        &mut self,
+        op: OperationId,
+        source_table_uuid: &str,
+        source_snapshot: Option<i64>,
+        now: Timestamp,
+    ) -> Result<PublishOutcome> {
+        self.transact(|c| {
+            let root = c
+                .pending_ops
+                .get(&op)
+                .filter(|p| p.kind == ObjectKind::Stream)
+                .map(|p| p.root)
+                .ok_or_else(|| Error::not_found("pending stream"))?;
+            let source = c
+                .stream_detail(root)
+                .map(|d| d.source)
+                .ok_or_else(|| Error::internal("pending stream has no detail"))?;
+            if !c.is_live(source) {
+                return Err(Error::not_found(&c.qualified_name(source)));
+            }
+            if source_table_uuid.is_empty() {
+                return Err(Error::internal("stream source table identity is missing"));
+            }
+            if let Detail::Stream(detail) = &mut c.object_mut(root)?.detail {
+                detail.source_table_uuid = source_table_uuid.to_string();
+                detail.consumed = source_snapshot;
+            }
+            c.observe_source_snapshot_inner(source_table_uuid, source_snapshot, None, None);
+            c.note_table_pin_inner(source, source_table_uuid, source_snapshot);
+            c.finish(op, now)
+        })
+    }
+
     /// 公開前のオブジェクトを捨てる。消したオブジェクトのIDを返す（Iceberg側の回収に使う。仕様書 §7.4）。
     pub fn abandon(&mut self, op: OperationId) -> Result<Vec<ObjectId>> {
         self.transact(|c| {
@@ -566,6 +793,11 @@ impl Catalog {
         }
         if pending.clone.is_none() {
             let detail = self.objects[&pending.root].detail.clone();
+            if let Detail::Stream(stream) = &detail
+                && stream.source_table_uuid.is_empty()
+            {
+                return Err(Error::internal("stream source version is missing"));
+            }
             self.validate_detail(&rs, &detail, replaced)?;
         }
         if let Some(old) = replaced {
@@ -765,7 +997,9 @@ impl Catalog {
                 .objects
                 .values()
                 .filter(|o| o.parent == Some(parent_id) && o.is_active())
-                .filter(|o| !o.kind.is_policy() && !mapping.contains(&o.id))
+                .filter(|o| {
+                    o.kind != ObjectKind::Tag && !o.kind.is_policy() && !mapping.contains(&o.id)
+                })
                 .map(|o| o.id)
                 .collect();
             for c in children {
@@ -833,6 +1067,18 @@ impl Catalog {
                             for r in referenced {
                                 *r = map(*r).unwrap_or(*r);
                             }
+                        }
+                        if let Detail::Stream(stream) = &mut detail {
+                            stream.source = map(stream.source).unwrap_or(stream.source);
+                        }
+                        if let Detail::Pipe(pipe) = &mut detail {
+                            pipe.table = map(pipe.table).unwrap_or(pipe.table);
+                            pipe.stage = map(pipe.stage).unwrap_or(pipe.stage);
+                            pipe.format = pipe.format.map(|id| map(id).unwrap_or(id));
+                        }
+                        if let Detail::Task(task) = &mut detail {
+                            task.parent = task.parent.map(|id| map(id).unwrap_or(id));
+                            task.when_stream = task.when_stream.map(|id| map(id).unwrap_or(id));
                         }
                         detail
                     },
@@ -904,6 +1150,24 @@ impl Catalog {
                 ));
             }
         }
+        for (field, _) in self
+            .tag_assignments
+            .iter()
+            .filter(|((_, t, column), _)| t == &source && column.is_some())
+            .filter_map(|((_, _, column), _)| column.map(|field| (field, ())))
+        {
+            if !columns.iter().any(|c| {
+                c.field_id == field
+                    && current
+                        .iter()
+                        .any(|v| v.field_id == field && v.logical_type == c.logical_type)
+            }) {
+                return Err(Error::new(
+                    ErrorCode::PolicyViolation,
+                    "Selected schema cannot enforce a current tag.",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -939,6 +1203,41 @@ impl Catalog {
                         ErrorCode::InvalidState,
                         "The clone source is protected by a policy that is no longer available.",
                     ));
+                }
+            }
+            for ((tag, _, _), _) in self
+                .tag_assignments
+                .iter()
+                .filter(|((_, t, _), _)| t == src)
+            {
+                let tag_obj = self
+                    .objects
+                    .get(tag)
+                    .filter(|o| self.is_live(*tag) && o.kind == ObjectKind::Tag);
+                let Some(tag_obj) = tag_obj else {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "The clone source has a tag that is no longer available.",
+                    ));
+                };
+                for pol in tag_obj
+                    .detail
+                    .tag()
+                    .into_iter()
+                    .flat_map(|detail| detail.masking_policies.values())
+                {
+                    if !self.is_live(*pol)
+                        || self
+                            .objects
+                            .get(pol)
+                            .and_then(|o| o.detail.policy())
+                            .is_none_or(|p| p.referenced_tables.iter().any(|id| !self.is_live(*id)))
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidState,
+                            "The clone source is protected by a tag policy that is no longer available.",
+                        ));
+                    }
                 }
             }
         }
@@ -1003,6 +1302,21 @@ impl Catalog {
                     },
                 );
             }
+            let inherited_tags: Vec<(ObjectId, Option<u32>, super::TagBinding)> = self
+                .tag_assignments
+                .iter()
+                .filter(|((_, target, _), _)| target == src)
+                .map(|((tag, _, column), binding)| (*tag, *column, binding.clone()))
+                .collect();
+            for (tag, column, binding) in inherited_tags {
+                self.tag_assignments.insert(
+                    (tag, *new, column),
+                    super::TagBinding {
+                        value: binding.value,
+                        inherited_from_clone: true,
+                    },
+                );
+            }
         }
     }
 
@@ -1011,8 +1325,53 @@ impl Catalog {
     /// 生きた依存の保護（仕様書 §7.2、§9.10）。消す範囲（自分と子孫）の外から参照されているポリシーと、
     /// CLONEで引き継いだ割り当てのあるポリシーが参照するマッピングテーブルは消せない。
     pub(crate) fn check_drop_dependents(&self, id: ObjectId) -> Result<()> {
-        let mut subtree: BTreeSet<ObjectId> = self.descendants(id).into_iter().collect();
-        subtree.insert(id);
+        let mut drop_scope: BTreeSet<ObjectId> = self.descendants(id).into_iter().collect();
+        drop_scope.insert(id);
+        self.check_wap_drop(&drop_scope, id)?;
+        if self
+            .objects
+            .get(&id)
+            .is_some_and(|o| o.kind == ObjectKind::StorageIntegration)
+            && self.objects.values().any(|o| {
+                o.is_active()
+                    && matches!(&o.detail, Detail::Stage { integration: Some(i), .. } if *i == id)
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::ObjectHasDependents,
+                format!(
+                    "Storage integration '{}' is used by a stage. Drop or change the stage first.",
+                    self.qualified_name(id)
+                ),
+            ));
+        }
+        if self
+            .objects
+            .get(&id)
+            .is_some_and(|o| o.kind == ObjectKind::ResourceMonitor)
+            && self.resource_monitor_assigned(id)
+        {
+            return Err(Error::new(
+                ErrorCode::ObjectHasDependents,
+                format!(
+                    "Resource monitor '{}' is assigned to a warehouse. Unassign it first.",
+                    self.qualified_name(id)
+                ),
+            ));
+        }
+        if self.objects.values().any(|o| {
+            o.kind == ObjectKind::Task
+                && o.is_active()
+                && matches!(&o.detail, Detail::Task(d) if d.parent == Some(id))
+        }) {
+            return Err(Error::new(
+                ErrorCode::ObjectHasDependents,
+                format!(
+                    "'{}' has dependent tasks. Drop them first.",
+                    self.qualified_name(id)
+                ),
+            ));
+        }
         let blocked = || {
             Error::new(
                 ErrorCode::ObjectHasDependents,
@@ -1023,13 +1382,50 @@ impl Catalog {
             )
         };
         for a in self.assignments.values() {
-            if subtree.contains(&a.policy)
-                && (a.inherited_from_clone || !subtree.contains(&a.target))
+            if drop_scope.contains(&a.policy)
+                && (a.inherited_from_clone || !drop_scope.contains(&a.target))
             {
                 return Err(blocked());
             }
         }
-        for t in &subtree {
+        // タグは使用中（表・列に付与中）なら削除・置換できない。参照先の対象が同じ削除の範囲に
+        // 入っている場合だけ一緒に消える。タグに付いたマスキングポリシーも外から参照中なら守る。
+        for (tag, target, _) in self.tag_assignments.keys() {
+            if drop_scope.contains(tag) && !drop_scope.contains(target) {
+                return Err(Error::new(
+                    ErrorCode::ObjectHasDependents,
+                    format!(
+                        "'{}' is still attached to objects. Unset the tag first.",
+                        self.qualified_name(id)
+                    ),
+                ));
+            }
+        }
+        for o in self.objects.values() {
+            if let Detail::Tag(detail) = &o.detail {
+                for pol in detail.masking_policies.values() {
+                    if drop_scope.contains(pol) && !drop_scope.contains(&o.id) {
+                        return Err(blocked());
+                    }
+                }
+            }
+        }
+        let inherited_tag_policies: BTreeSet<ObjectId> = self
+            .objects
+            .values()
+            .filter_map(|o| {
+                let Detail::Tag(detail) = &o.detail else {
+                    return None;
+                };
+                let inherited = self
+                    .tag_assignments
+                    .iter()
+                    .any(|((tag, _, _), binding)| *tag == o.id && binding.inherited_from_clone);
+                inherited.then(|| detail.masking_policies.values().copied())
+            })
+            .flatten()
+            .collect();
+        for t in &drop_scope {
             if self.objects.get(t).map(|o| o.kind) != Some(ObjectKind::Table) {
                 continue;
             }
@@ -1037,10 +1433,11 @@ impl Catalog {
                 q.detail
                     .policy()
                     .is_some_and(|pd| pd.referenced_tables.contains(t))
-                    && self
-                        .assignments
-                        .values()
-                        .any(|a| a.policy == q.id && a.inherited_from_clone)
+                    && (inherited_tag_policies.contains(&q.id)
+                        || self
+                            .assignments
+                            .values()
+                            .any(|a| a.policy == q.id && a.inherited_from_clone))
             });
             if protected {
                 return Err(blocked());
@@ -1540,6 +1937,46 @@ impl Catalog {
         })
     }
 
+    /// `ALTER STORAGE INTEGRATION ... SET ENABLED = ... | STORAGE_ALLOWED_LOCATIONS = (...) | COMMENT`.
+    pub fn alter_storage_integration(
+        &mut self,
+        p: &Principal,
+        name: &Ident,
+        enabled: Option<bool>,
+        comment: Option<Option<String>>,
+        allowed_locations: Option<Vec<String>>,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let display = name.to_sql();
+            let id = c
+                .lookup(ObjectKind::StorageIntegration, None, name)
+                .filter(|id| c.is_live(*id))
+                .ok_or_else(|| Error::not_found(&display))?;
+            c.check_privilege(p, id, Privilege::Ownership)?;
+            let o = c.object_mut(id)?;
+            let Detail::StorageIntegration(detail) = &mut o.detail else {
+                return Err(Error::internal("not a storage integration"));
+            };
+            if let Some(enabled) = enabled {
+                detail.enabled = enabled;
+            }
+            if let Some(locations) = allowed_locations {
+                if locations.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "STORAGE_ALLOWED_LOCATIONS cannot be empty.",
+                    ));
+                }
+                detail.allowed_locations = locations;
+            }
+            if let Some(comment) = comment {
+                o.comment = comment;
+            }
+            c.bump_object_version(id);
+            Ok(())
+        })
+    }
+
     /// A change of storage class needs a replacement and a new set of grants.
     pub fn alter_storage(
         &mut self,
@@ -1643,6 +2080,9 @@ impl Catalog {
             c.check_privilege_with(&rs, id, Privilege::Modify)?;
             for change in changes {
                 match change {
+                    WarehouseChange::ResourceMonitor(monitor) => {
+                        c.set_warehouse_resource_monitor_id(&rs, id, monitor)?;
+                    }
                     WarehouseChange::Size(size) => {
                         c.warehouse_mut(id)?.apply(WarehouseEvent::Resize(size))?;
                     }
@@ -1702,6 +2142,14 @@ impl Catalog {
             )?;
             c.check_privilege_with(&rs, id, need)?;
             let w = c.warehouse_mut(id)?;
+            if event == E::Resume && w.monitor_block.is_some() {
+                return Err(Error::new(
+                    ErrorCode::ResourceLimitExceeded,
+                    w.monitor_block
+                        .map(|block| block.message())
+                        .unwrap_or("The warehouse is suspended by a resource monitor."),
+                ));
+            }
             if if_suspended && event == E::Resume && w.state != S::Suspended {
                 return Ok(false);
             }
@@ -1739,6 +2187,14 @@ impl Catalog {
                 return Err(Error::new(
                     ErrorCode::ObjectNotFound,
                     "Warehouse does not exist.",
+                ));
+            }
+            if event == crate::warehouse::WarehouseEvent::QueryArrived
+                && let Some(block) = c.warehouse_monitor_block(id)
+            {
+                return Err(Error::new(
+                    ErrorCode::ResourceLimitExceeded,
+                    block.message(),
                 ));
             }
             c.warehouse_mut(id)?.apply_at(event, now)

@@ -1,4 +1,5 @@
 import { historicalClone } from "./historical-clone.mjs";
+import { wapContract } from "./wap-contract.mjs";
 import assert from "node:assert/strict";
 import { tableFromIPC } from "apache-arrow";
 import { readFileSync } from "node:fs";
@@ -70,7 +71,8 @@ for (let attempt = 0; attempt < 100; attempt++) {
     assert.deepEqual(Array.from(tableFromIPC(new Uint8Array(await clone.arrayBuffer())).getChildAt(0)), [8n]);
     const after = await storage();
     assert.ok(after > 0 && after < before, `storage ${before} -> ${after}`);
-    console.log("OK", mode, `storage ${before} -> ${after}`, "expired, unregistered, reclaimed, live row 2");
+    await wapContract({ origin, token, log, mode, schema: name + ".S" });
+    console.log("OK", mode, `storage ${before} -> ${after}`, "expired, unregistered, reclaimed, live row 2", "wap");
     process.exit(0);
   }
   await sleep(250);

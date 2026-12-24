@@ -33,8 +33,10 @@ pub mod kind;
 pub mod operation;
 pub mod param;
 pub mod privilege;
+pub mod resource;
 pub mod session;
 pub mod usage;
+pub mod wap;
 pub mod warehouse;
 
 pub use error::{Error, ErrorCode, Result};

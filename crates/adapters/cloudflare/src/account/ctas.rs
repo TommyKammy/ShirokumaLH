@@ -27,6 +27,7 @@ pub(super) struct CtasIntent {
     creator: Session,
     creator_identity: ExternalId,
     pin: Option<InsertPin>,
+    profile: Option<String>,
     pub(super) data: Option<DataIntent>,
     pending: PendingTable,
     warehouse: String,
@@ -69,6 +70,12 @@ impl Account {
             };
             request = invoker;
         }
+        if !request.streams.is_empty() {
+            return Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "Streams cannot be read by CTAS.",
+            ));
+        }
         if request
             .views
             .iter()
@@ -81,6 +88,7 @@ impl Account {
         }
         // 既存の CTAS 台帳で照合する SELECT の形を維持する。
         request.profile_owners.clear();
+        request.result_cache = None;
         Ok(json!(request))
     }
 
@@ -262,6 +270,7 @@ impl Account {
                     .clone(),
                 creator: original,
                 pin: None,
+                profile: None,
                 data: None,
                 pending,
                 warehouse,
@@ -311,6 +320,8 @@ pub enum CtasStep {
     },
     Prepared {
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Unknown {
         child: u32,
@@ -456,7 +467,7 @@ impl Account {
                 intent.pin = Some(pin.clone());
                 intent.reply()
             }
-            CtasStep::Prepared { body } => {
+            CtasStep::Prepared { body, profile } => {
                 let pin = original
                     .pin
                     .as_ref()
@@ -504,6 +515,7 @@ impl Account {
                     bytes,
                 };
                 let intent = self.ctas.get_mut(&id).unwrap();
+                intent.profile = profile.clone();
                 intent.data = Some(data);
                 intent.reply()
             }
@@ -641,6 +653,7 @@ impl Account {
         let at = Timestamp(now.saturating_mul(1000));
         let original = &self.ctas[&id];
         let mut creator = original.creator.clone();
+        let profile = original.profile.clone();
         let bytes = original.data.as_ref().map_or(0, |d| d.bytes);
         // Resolve the source again with current permissions before exposing the materialized rows.
         let access = failure.map_or_else(
@@ -691,11 +704,26 @@ impl Account {
                 // separate from the disposition of our unpublished physical table.
                 if control.catalog.is_live(original.pending.table) {
                     ledger.publish(id, at)?;
+                    if let Some((_, snapshot)) = &record {
+                        control.catalog.observe_table_commit(
+                            Some(original.pending.table),
+                            &snapshot.table_uuid,
+                            Some(snapshot.snapshot_id),
+                            snapshot.parent_snapshot_id,
+                            Some(snapshot.timestamp_ms),
+                        )?;
+                    }
                     published = record;
                 } else {
                     ledger.abandon_publish(id, at)?;
                 }
-                json!({"kind":"done","rows":rows,"operation":uuid_string(id.0)})
+                let mut reply = json!({"kind":"done","rows":rows,"operation":uuid_string(id.0)});
+                // The access profile is returned only to the completing execution.
+                // Stored results omit it so an idempotent replay cannot fabricate access.
+                if let Some(profile) = profile {
+                    reply["profile"] = json!(profile);
+                }
+                reply
             }
             Err(e) => {
                 control.abandon_table(&original.pending)?;
@@ -705,7 +733,11 @@ impl Account {
                 error_json(&e)
             }
         };
-        ledger.set_result(id, reply.to_string())?;
+        let mut stored = reply.clone();
+        if let Some(object) = stored.as_object_mut() {
+            object.remove("profile");
+        }
+        ledger.set_result(id, stored.to_string())?;
         ledger.release_lease(id, at)?;
         if ledger
             .operation(id)
@@ -733,16 +765,22 @@ fn planning_binding(request: &str) -> Result<Json> {
     if let Some(auth) = value["result_authorization"].as_object_mut() {
         auth.remove("grants_version");
     }
+    if let Some(object) = value.as_object_mut() {
+        object.remove("result_cache");
+    }
     Ok(value)
 }
 
 pub(super) fn access_binding(mut request: Json) -> Json {
-    // The bound SQL and policy definitions identify the authorized read. Schema IDs may
-    // advance on an additive change; execution still reads the original frozen schema.
+    // The bound SQL and policy definitions identify the authorized read. Schema IDs and
+    // logical type metadata may advance on an additive source-schema change; execution
+    // still reads the original frozen schema and uses its frozen type metadata.
     fn strip_schema(node: &mut Json) {
         match node {
             Json::Object(fields) => {
                 fields.remove("schema_id");
+                fields.remove("variant_columns");
+                fields.remove("column_types");
                 for v in fields.values_mut() {
                     strip_schema(v)
                 }
@@ -759,6 +797,117 @@ pub(super) fn access_binding(mut request: Json) -> Json {
         auth.remove("grants_version");
         auth.remove("object_versions");
     }
+    if let Some(object) = request.as_object_mut() {
+        object.remove("result_cache");
+    }
     strip_schema(&mut request);
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_access_binding_ignores_frozen_type_metadata_but_keeps_authorization() {
+        let old = json!({
+            "sql": "SELECT \"ID\" FROM \"D\".\"S\".\"SRC\"",
+            "bindings": [{
+                "name": "D.S.SRC",
+                "namespace": "ns",
+                "table": "src",
+                "snapshot_id": null,
+                "schema_id": 0,
+                "policies": {
+                    "row_access": null,
+                    "masks": [{
+                        "policy": "MASK",
+                        "column": "ID",
+                        "body": "ID > 0",
+                        "args": [],
+                        "visible": true
+                    }],
+                    "mapping": [{
+                        "name": "D.S.MAP",
+                        "namespace": "ns",
+                        "table": "map",
+                        "snapshot_id": null,
+                        "schema_id": 0,
+                        "policies": null
+                    }]
+                }
+            }],
+            "views": [{
+                "name": "D.S.V",
+                "sql": "SELECT \"ID\" FROM \"D\".\"S\".\"SRC\"",
+                "secure": false,
+                "visible": true,
+                "bindings": [{
+                    "name": "D.S.SRC",
+                    "namespace": "ns",
+                    "table": "src",
+                    "snapshot_id": null,
+                    "schema_id": 0,
+                    "policies": null
+                }],
+                "views": [],
+                "row_access": null,
+                "row_access_mapping": []
+            }],
+            "security": {
+                "user": "ALICE",
+                "role": "WRITER",
+                "roles": ["WRITER"]
+            },
+            "operation_id": null,
+            "child_id": 0,
+            "rows_per_resultset": 0,
+            "result_authorization": {
+                "user_id": "u",
+                "primary_role_id": "r",
+                "effective_role_ids": ["r"],
+                "grants_version": 1,
+                "object_versions": [["o", 1]],
+                "time_dependent_policy": false
+            }
+        });
+        let mut current = old.clone();
+        current["bindings"][0]["schema_id"] = json!(1);
+        current["bindings"][0]["column_types"] =
+            json!([["ID", "BIGINT"], ["LATER", "BIGINT"], ["EXTRA", "VARIANT"]]);
+        current["bindings"][0]["variant_columns"] = json!([["EXTRA", "VARIANT"]]);
+        current["bindings"][0]["policies"]["mapping"][0]["schema_id"] = json!(1);
+        current["bindings"][0]["policies"]["mapping"][0]["column_types"] =
+            json!([["K", "BIGINT"], ["V", "VARIANT"]]);
+        current["bindings"][0]["policies"]["mapping"][0]["variant_columns"] =
+            json!([["V", "VARIANT"]]);
+        current["views"][0]["schema_id"] = json!(1);
+        current["views"][0]["column_types"] = json!([["ID", "VARCHAR"], ["EXTRA", "VARIANT"]]);
+        current["views"][0]["bindings"][0]["schema_id"] = json!(1);
+        current["views"][0]["bindings"][0]["column_types"] =
+            json!([["ID", "BIGINT"], ["EXTRA", "VARIANT"]]);
+        current["views"][0]["bindings"][0]["variant_columns"] = json!([["EXTRA", "VARIANT"]]);
+        current["result_authorization"]["grants_version"] = json!(2);
+        current["result_authorization"]["object_versions"] = json!([["o", 2]]);
+        assert_eq!(access_binding(old.clone()), access_binding(current.clone()));
+
+        // Type columns themselves are execution-only metadata and do not authorize a read.
+        let mut types = old.clone();
+        types["bindings"][0]["column_types"] = json!([["ID", "VARIANT"]]);
+        types["bindings"][0]["variant_columns"] = json!([["ID", "VARIANT"]]);
+        assert_eq!(access_binding(old.clone()), access_binding(types));
+
+        let mut sql = current.clone();
+        sql["sql"] = json!("SELECT \"ID\" + 1 FROM \"D\".\"S\".\"SRC\"");
+        assert_ne!(access_binding(current.clone()), access_binding(sql));
+        let mut policy = current.clone();
+        policy["bindings"][0]["policies"]["masks"][0]["body"] = json!("FALSE");
+        assert_ne!(access_binding(current.clone()), access_binding(policy));
+        let mut role = current.clone();
+        role["security"]["role"] = json!("OTHER");
+        assert_ne!(access_binding(current.clone()), access_binding(role));
+        let mut target = current.clone();
+        target["bindings"][0]["table"] = json!("other");
+        assert_ne!(access_binding(current.clone()), access_binding(target));
+    }
 }

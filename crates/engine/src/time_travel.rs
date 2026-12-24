@@ -44,6 +44,46 @@ fn as_of(read: &HistoricalRead) -> Result<i64> {
     Ok(at)
 }
 
+fn select_snapshot(
+    mut id: Option<i64>,
+    lookup: impl Fn(i64) -> Option<(Option<i64>, i64)>,
+    visibility: &BTreeMap<i64, i64>,
+    pending: &BTreeSet<i64>,
+    at: i64,
+) -> Result<Option<i64>> {
+    while let Some(current) = id {
+        let (parent, timestamp_ms) = lookup(current).ok_or_else(unavailable)?;
+        let visible_ms = match visibility.get(&current) {
+            Some(ms) => Some(*ms),
+            None if pending.contains(&current) => None,
+            None => Some(timestamp_ms),
+        };
+        if visible_ms.is_some_and(|ms| ms <= at) {
+            return Ok(Some(current));
+        }
+        id = parent;
+    }
+    Ok(None)
+}
+
+fn visibility_sets(read: &HistoricalRead) -> Result<(BTreeMap<i64, i64>, BTreeSet<i64>)> {
+    let visibility = read
+        .snapshot_visibility
+        .iter()
+        .map(|(id, ms)| {
+            id.parse::<i64>()
+                .map(|id| (id, *ms))
+                .map_err(|_| unavailable())
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let pending = read
+        .pending_snapshots
+        .iter()
+        .map(|id| id.parse::<i64>().map_err(|_| unavailable()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    Ok((visibility, pending))
+}
+
 pub(crate) fn pin(table: Table, read: &HistoricalRead) -> Result<PinnedTable> {
     let metadata = table.metadata();
     let table_uuid = metadata.uuid().to_string();
@@ -78,16 +118,22 @@ pub(crate) fn pin(table: Table, read: &HistoricalRead) -> Result<PinnedTable> {
         }
         _ => {
             let at = as_of(read)?;
+            let (visibility, pending) = visibility_sets(read)?;
             // Follow main, including fence snapshots, in commit order. For
-            // identical millisecond timestamps the last commit wins.
-            let mut id = metadata.current_snapshot_id();
-            while let Some(current) = id {
-                let snap = metadata.snapshot_by_id(current).ok_or_else(unavailable)?;
-                if snap.timestamp_ms() <= at {
-                    break;
-                }
-                id = snap.parent_snapshot_id();
-            }
+            // identical millisecond timestamps the last commit wins. A proven WAP
+            // publication uses its Account-proof visibility boundary, never the
+            // snapshot's earlier prepare timestamp; a pending publish is hidden.
+            let id = select_snapshot(
+                metadata.current_snapshot_id(),
+                |current| {
+                    metadata
+                        .snapshot_by_id(current)
+                        .map(|s| (s.parent_snapshot_id(), s.timestamp_ms()))
+                },
+                &visibility,
+                &pending,
+                at,
+            )?;
             let schema = read
                 .schema_timeline
                 .iter()
@@ -275,6 +321,45 @@ mod tests {
         assert_eq!(pinned[&fact], 4);
         assert_eq!(pinned[&map], 3);
         assert_eq!(versions.next(), None);
+    }
+
+    #[test]
+    fn delayed_wap_publication_uses_proof_visibility_and_pending_guard() {
+        let chain = |id: i64| match id {
+            1 => Some((None, 1_000)),
+            2 => Some((Some(1), 1_500)),
+            3 => Some((Some(2), 3_000)),
+            _ => None,
+        };
+        let visibility = BTreeMap::from([(2, 2_500)]);
+        let no_pending = BTreeSet::new();
+        // Snapshot 2 was prepared at 1500 but proven visible at 2500.
+        assert_eq!(
+            select_snapshot(Some(3), chain, &visibility, &no_pending, 2_000).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            select_snapshot(Some(3), chain, &visibility, &no_pending, 2_499).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            select_snapshot(Some(3), chain, &visibility, &no_pending, 2_500).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            select_snapshot(Some(3), chain, &visibility, &no_pending, 2_999).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            select_snapshot(Some(3), chain, &visibility, &no_pending, 3_000).unwrap(),
+            Some(3)
+        );
+        // While the send/commit proof is pending, even the prepared snapshot is hidden.
+        let pending = BTreeSet::from([2]);
+        assert_eq!(
+            select_snapshot(Some(2), chain, &BTreeMap::new(), &pending, 9_000).unwrap(),
+            Some(1)
+        );
     }
 
     #[tokio::test]

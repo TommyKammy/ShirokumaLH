@@ -22,6 +22,7 @@ use datafusion::sql::sqlparser::ast::{
     TableAlias, TableFactor, TableObject, TableWithJoins, Update,
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use futures::future::BoxFuture;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{NestedField, Schema};
 use iceberg::table::Table;
@@ -31,6 +32,7 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::access::AccessProvider;
 use crate::barrier::ShirokumaQueryPlanner;
 use crate::context::SecurityContext;
 use crate::dml;
@@ -39,7 +41,8 @@ use crate::numeric::NumericRules;
 use crate::physical::Evidence;
 use crate::pinned::{PinnedTable, PinnedVersion};
 use crate::policy::{
-    MaskSpec, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec, Scope, build_session,
+    MaskSpec, Origin, ResolvedPolicies, ResolvedTable, ResolvedView, RowAccessSpec, Scope,
+    build_session_mode,
 };
 use crate::rest::{CommitResponse, RawRest};
 use crate::snapshot::{BuiltCommit, CommitBody, SnapshotChange, build_commit};
@@ -167,6 +170,12 @@ pub struct Binding {
     /// Declared character limits keyed by Iceberg field ID. Iceberg stores only string.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub string_limits: Vec<(u32, u32)>,
+    /// Logical semi-structured columns (column name, VARIANT | OBJECT | ARRAY).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_columns: Vec<(String, String)>,
+    /// All public columns (column name, logical type), in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_types: Vec<(String, String)>,
     /// SQL の中の名前（`DB.SCHEMA.TABLE`、`SCHEMA.TABLE`、`TABLE`）。識別子は正規化済みの値で比べる（制御プレーンが文の識別子を正規化して書き換える。crates/sql の bind）。
     pub name: String,
     pub namespace: String,
@@ -178,6 +187,24 @@ pub struct Binding {
     /// この表に掛かるポリシー（計画04）。
     #[serde(default)]
     pub policies: Option<BindingPolicies>,
+}
+
+/// Stream の束縛（仕様書 §9.13.1）。スナップショットIDはJSの数値を通さないよう文字列で直列化する。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamBinding {
+    pub name: String,
+    pub stream_id: String,
+    pub source: Box<Binding>,
+    pub source_table_uuid: String,
+    #[serde(with = "shirokuma_contracts::scope::snapshot_id")]
+    pub start_snapshot: Option<i64>,
+    #[serde(default)]
+    pub end_fixed: bool,
+    #[serde(default, with = "shirokuma_contracts::scope::snapshot_id")]
+    pub end_snapshot: Option<i64>,
+    pub append_only: bool,
+    #[serde(default = "default_true")]
+    pub from: bool,
 }
 
 impl Binding {
@@ -192,6 +219,8 @@ impl Binding {
             frozen: None,
             timestamp_zones: vec![],
             string_limits: vec![],
+            variant_columns: vec![],
+            column_types: vec![],
             name: name.into(),
             namespace: namespace.into(),
             table: table.into(),
@@ -232,6 +261,9 @@ pub struct ViewBinding {
     pub bindings: Vec<Binding>,
     #[serde(default)]
     pub views: Vec<ViewBinding>,
+    /// Output columns of this view (column name, logical type).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_types: Vec<(String, String)>,
     #[serde(default)]
     pub row_access: Option<RowAccessSpec>,
     /// ビューの行アクセスポリシーの本体が参照するマッピングテーブル。
@@ -239,11 +271,33 @@ pub struct ViewBinding {
     pub row_access_mapping: Vec<Binding>,
 }
 
+/// A file selected from a stage for direct stage queries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageSource {
+    pub file: shirokuma_contracts::command::CopyFile,
+    pub url: String,
+}
+
+/// Bound stage input for `SELECT ... FROM @stage`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageBinding {
+    pub name: String,
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub min_columns: u32,
+    pub sources: Vec<StageSource>,
+}
+
 /// 文が参照する表・ビューと、実行者の文脈。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StatementScope {
     #[serde(default)]
     pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub streams: Vec<StreamBinding>,
+    #[serde(default)]
+    pub stages: Vec<StageBinding>,
     #[serde(default)]
     pub views: Vec<ViewBinding>,
     #[serde(default)]
@@ -268,6 +322,8 @@ pub struct StatementResult {
     pub mapping_pins: Vec<MappingPin>,
     /// 書き込みでコミットしたスナップショット。
     pub committed_snapshot: Option<i64>,
+    /// 成功したデータ文が実際に参照・変更したオブジェクトと列（JSON。内部ヘッダー専用）。
+    pub access: Option<String>,
 }
 
 #[path = "copy.rs"]
@@ -477,6 +533,21 @@ impl Engine {
         Ok(PinnedTable::pin(self.load(namespace, table).await?, None, None)?.version())
     }
 
+    /// Stream の元表の現在の版。行識別子を持つ管理テーブルだけを起点にできる。
+    pub async fn stream_source_version(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Result<PinnedVersion> {
+        let table = self.load(namespace, table).await?;
+        if crate::row_identity::field_id(table.metadata())?.is_none() {
+            return Err(EngineError::unsupported(
+                "Streams require a managed table with row identity (the 1A-05 row identifier).",
+            ));
+        }
+        Ok(PinnedTable::pin(table, None, None)?.version())
+    }
+
     /// 文を実行する（ポリシーのない表だけ、既定の実行者の文脈）。
     pub async fn execute(
         &self,
@@ -494,134 +565,283 @@ impl Engine {
     /// 文を実行する。束縛（ポリシーのマッピングテーブルとビューの中の束縛を含む）はすべて文の開始時に固定し、
     /// 実行中に取り直さない。保護する表はポリシーで包み、ビューは所有者の文脈で計画する（計画04）。
     /// 書き込みは、準備（[`Engine::prepare_scoped`]）の直後にコミットする（台帳を通さない経路）。
-    pub async fn execute_scoped(
-        &self,
-        sql: &str,
-        scope: &StatementScope,
+    pub fn execute_scoped<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
         evidence: Option<Evidence>,
-    ) -> Result<StatementResult> {
-        match self.prepare_scoped(sql, scope, evidence).await? {
-            Prepared::Done(r) => Ok(r),
-            Prepared::Write(w) => self.commit_prepared(&w, None).await,
-        }
+    ) -> BoxFuture<'a, Result<StatementResult>> {
+        Box::pin(async move {
+            match self.prepare_scoped(sql, scope, evidence).await? {
+                Prepared::Done(r) => Ok(r),
+                Prepared::Write(w) => self.commit_prepared(&w, None).await,
+            }
+        })
     }
 
     /// 文を実行の直前まで進める。問い合わせは実行して結果を返す。書き込みはデータファイルとマニフェストを書き、
     /// コミットの本文を作って、送らずに返す（本文を台帳に永続化してから送るため。仕様書 §3.6.2）。
-    pub async fn prepare_scoped(
-        &self,
-        sql: &str,
-        scope: &StatementScope,
+    pub fn prepare_scoped<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
         evidence: Option<Evidence>,
-    ) -> Result<Prepared> {
-        self.prepare_with_lease(sql, scope, evidence, None).await
+    ) -> BoxFuture<'a, Result<Prepared>> {
+        Box::pin(async move { self.prepare_with_lease(sql, scope, evidence, None).await })
     }
 
     /// Verify the durable lease against the very table handle used to write the files.
-    pub async fn prepare_with_lease(
-        &self,
-        sql: &str,
-        scope: &StatementScope,
+    pub fn prepare_with_lease<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
         evidence: Option<Evidence>,
-        lease: Option<(&PinnedVersion, &[String])>,
-    ) -> Result<Prepared> {
-        // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
-        let _ticket = crate::runtime::admit().await;
-        crate::cancel::admitted();
-        let _read_lease = self.gc_fence.read().await;
-        let stmt = parse_bound(sql, &scope.security)?;
-        let target_name = write_target(&stmt)?;
-        if lease.is_some()
-            && scope
-                .bindings
-                .first()
-                .is_none_or(|b| target_name.as_deref() != Some(&b.name))
-        {
-            return Err(EngineError::syntax("Expected a bound write target"));
-        }
-        let mut tables = Vec::with_capacity(scope.bindings.len());
-        let mut target = None;
-        // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
-        let report = VersionReport {
-            tables: crate::time_travel::capture(self, scope).await?,
-            ..Default::default()
-        };
-        for b in &scope.bindings {
-            let t = report.pin(self, b).await?;
-            if let Some((version, prefixes)) = lease
-                && target_name.as_deref() == Some(&b.name)
+        lease: Option<(&'a PinnedVersion, &'a [String])>,
+    ) -> BoxFuture<'a, Result<Prepared>> {
+        Box::pin(async move {
+            let (mut result, access) = crate::access::scope(
+                self.prepare_with_lease_inner(sql, scope, evidence, lease, None),
+            )
+            .await;
+            if let Some(access) = access {
+                match &mut result {
+                    Ok(Prepared::Done(r)) => r.access = Some(access),
+                    Ok(Prepared::Write(w)) => w.access = Some(access),
+                    Err(_) => {}
+                }
+            }
+            result
+        })
+    }
+
+    /// WAP の WRITE を準備する。監査用ブランチへコミットする本文を作り、main は変えない。
+    pub(crate) fn prepare_wap_write<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
+        evidence: Evidence,
+        lease: (&'a PinnedVersion, &'a [String]),
+        branch: &'a str,
+    ) -> BoxFuture<'a, Result<PreparedWrite>> {
+        Box::pin(async move {
+            let (result, access) = crate::access::scope(self.prepare_with_lease_inner(
+                sql,
+                scope,
+                Some(evidence),
+                Some(lease),
+                Some(branch),
+            ))
+            .await;
+            match result? {
+                Prepared::Write(mut w) => {
+                    w.access = access;
+                    Ok(w)
+                }
+                Prepared::Done(_) => Err(EngineError::syntax(
+                    "WRITE WAP requires a single INSERT ... VALUES statement",
+                )),
+            }
+        })
+    }
+
+    fn prepare_with_lease_inner<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
+        evidence: Option<Evidence>,
+        lease: Option<(&'a PinnedVersion, &'a [String])>,
+        wap_branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Prepared>> {
+        Box::pin(async move {
+            // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
+            let _ticket = crate::runtime::admit().await;
+            crate::cancel::admitted();
+            let _read_lease = self.gc_fence.read().await;
+            let mut stmt = parse_bound(sql, &scope.security)?;
+            let types = crate::variant::TypeCatalog::from_scope_with_streams(
+                &scope.bindings,
+                &scope.views,
+                &scope.streams,
+            );
+            crate::variant::rewrite_statement(&mut stmt, &types)?;
+            if wap_branch.is_some()
+                && !matches!(
+                    &stmt,
+                    DFStatement::Statement(s)
+                        if matches!(
+                            s.as_ref(),
+                            Statement::Insert(i)
+                                if !i.overwrite
+                                    && i.source.as_ref().is_some_and(|q| matches!(
+                                        q.body.as_ref(),
+                                        datafusion::sql::sqlparser::ast::SetExpr::Values(_)
+                                    ))
+                        )
+                )
             {
-                let ev =
-                    evidence.ok_or_else(|| EngineError::internal("missing INSERT evidence"))?;
-                if t.version() != *version
-                    || t.table().metadata().current_snapshot_id() != version.snapshot_id
-                    || t.table().metadata().current_schema_id() != version.schema_id
-                    || crate::snapshot::write_prefixes(t.table(), &ev) != prefixes
+                return Err(EngineError::unsupported(
+                    "WRITE WAP requires INSERT INTO ... VALUES (...)",
+                ));
+            }
+            let target_name = write_target(&stmt)?;
+            if lease.is_some()
+                && scope
+                    .bindings
+                    .first()
+                    .is_none_or(|b| target_name.as_deref() != Some(&b.name))
+            {
+                return Err(EngineError::syntax("Expected a bound write target"));
+            }
+            let mut tables = Vec::with_capacity(scope.bindings.len());
+            let mut target = None;
+            // 固定したすべての依存先の版（ビューの中の表とマッピングテーブルを含む）。制御プレーンの照合に使う。
+            let report = VersionReport {
+                tables: crate::time_travel::capture(self, scope).await?,
+                ..Default::default()
+            };
+            for b in &scope.bindings {
+                let t = report.pin(self, b).await?;
+                if let Some((version, prefixes)) = lease
+                    && target_name.as_deref() == Some(&b.name)
                 {
+                    let ev =
+                        evidence.ok_or_else(|| EngineError::internal("missing INSERT evidence"))?;
+                    if t.version() != *version
+                        || t.table().metadata().current_snapshot_id() != version.snapshot_id
+                        || t.table().metadata().current_schema_id() != version.schema_id
+                        || crate::snapshot::write_prefixes(t.table(), &ev) != prefixes
+                    {
+                        return Err(EngineError::new(
+                            ErrorCode::CatalogVersionChanged,
+                            "The write target or file lease changed.",
+                        ));
+                    }
+                }
+                push_version(&report, b.name.clone(), t.version());
+                let resolved = self.resolve_table(b, Arc::new(t.clone()), &report).await?;
+                if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {
+                    target = Some(WriteTarget {
+                        timestamp_zones: b.timestamp_zones.clone(),
+                        string_limits: b.string_limits.clone(),
+                        variants: b.variant_columns.clone(),
+                        name: b.name.clone(),
+                        namespace: b.namespace.clone(),
+                        table: b.table.clone(),
+                        pinned: t,
+                        policies: resolved.policies.clone(),
+                        wap_branch: wap_branch.map(str::to_string),
+                    });
+                }
+                tables.push(resolved);
+            }
+            let mut has_data = std::collections::BTreeMap::new();
+            let mut stream_evidence = Vec::new();
+            for stream in &scope.streams {
+                let t = report.pin(self, &stream.source).await?;
+                if t.table().metadata().uuid().to_string() != stream.source_table_uuid {
                     return Err(EngineError::new(
                         ErrorCode::CatalogVersionChanged,
-                        "The write target or file lease changed.",
+                        "The stream source table was replaced.",
                     ));
                 }
-            }
-            push_version(&report, b.name.clone(), t.version());
-            let resolved = self.resolve_table(b, Arc::new(t.clone()), &report).await?;
-            if target_name.as_deref() == Some(b.name.as_str()) && target.is_none() {
-                target = Some(WriteTarget {
-                    timestamp_zones: b.timestamp_zones.clone(),
-                    string_limits: b.string_limits.clone(),
-                    name: b.name.clone(),
-                    namespace: b.namespace.clone(),
-                    table: b.table.clone(),
-                    pinned: t,
-                    policies: resolved.policies.clone(),
-                });
-            }
-            tables.push(resolved);
-        }
-        let mut views = Vec::with_capacity(scope.views.len());
-        for v in &scope.views {
-            if let Some(rows) = &v.metadata {
-                if !matches!(&stmt, DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
-                    || !v.sql.is_empty()
-                    || v.secure
-                    || v.row_access.is_some()
-                    || !v.bindings.is_empty()
-                    || !v.views.is_empty()
-                    || !v.row_access_mapping.is_empty()
-                {
-                    return Err(EngineError::unsupported("Invalid system view binding"));
+                push_version(&report, stream.name.clone(), t.version());
+                if !stream.from {
+                    has_data.insert(
+                        stream.name.clone(),
+                        stream.start_snapshot != t.version().snapshot_id,
+                    );
+                    continue;
                 }
-                tables.push(match &v.saved {
-                    Some(data) => crate::metadata::resolve_saved(v.name.clone(), rows, data)?,
-                    None => crate::metadata::resolve(v.name.clone(), rows)?,
+                let policy_table = self
+                    .resolve_table(&stream.source, Arc::new(t.clone()), &report)
+                    .await?;
+                let out = crate::stream::evaluate(
+                    t.table().clone(),
+                    &stream.source,
+                    stream,
+                    &policy_table.policies,
+                    &scope.security,
+                )
+                .await?;
+                has_data.insert(
+                    stream.name.clone(),
+                    out.end_snapshot != stream.start_snapshot,
+                );
+                stream_evidence.push(crate::stream::StreamEvidence {
+                    stream_id: stream.stream_id.clone(),
+                    start: stream.start_snapshot,
+                    end: out.end_snapshot,
                 });
-            } else {
-                views.push(self.resolve_view(v, v.name.clone(), &report).await?);
+                let user_columns = out.user_columns;
+                let provider = Arc::new(datafusion::datasource::MemTable::try_new(
+                    out.schema,
+                    vec![out.batches],
+                )?);
+                tables.push(ResolvedTable {
+                    name: stream.name.clone(),
+                    provider,
+                    policies: ResolvedPolicies::none(),
+                    origin: Origin::Stream {
+                        source: policy_table.name.clone(),
+                        user_columns,
+                    },
+                });
             }
-        }
-        let report = report
-            .reads
-            .into_inner()
-            .map_err(|_| EngineError::internal("invalid version report"))?;
-        let resolved = Resolved {
-            tables,
-            views,
-            security: scope.security.clone(),
-        };
-        let mut prepared = run_statement(
-            stmt,
-            &resolved,
-            target_name.as_deref(),
-            target.as_ref(),
-            report.versions,
-            evidence,
-        )
-        .await?;
-        if let Prepared::Done(result) = &mut prepared {
-            result.mapping_pins = report.mappings;
-        }
-        Ok(prepared)
+            let mut views = Vec::with_capacity(scope.views.len());
+            for v in &scope.views {
+                if let Some(rows) = &v.metadata {
+                    if !matches!(&stmt, DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
+                        || !v.sql.is_empty()
+                        || v.secure
+                        || v.row_access.is_some()
+                        || !v.bindings.is_empty()
+                        || !v.views.is_empty()
+                        || !v.row_access_mapping.is_empty()
+                    {
+                        return Err(EngineError::unsupported("Invalid system view binding"));
+                    }
+                    tables.push(match &v.saved {
+                        Some(data) => crate::metadata::resolve_saved(v.name.clone(), rows, data)?,
+                        None => crate::metadata::resolve(v.name.clone(), rows)?,
+                    });
+                } else {
+                    views.push(self.resolve_view(v, v.name.clone(), &report).await?);
+                }
+            }
+            let report = report
+                .reads
+                .into_inner()
+                .map_err(|_| EngineError::internal("invalid version report"))?;
+            for stage in &scope.stages {
+                let provider = crate::engine::stage_provider(stage).await?;
+                tables.push(ResolvedTable {
+                    name: stage.name.clone(),
+                    provider,
+                    policies: ResolvedPolicies::none(),
+                    origin: Origin::Internal,
+                });
+            }
+            let resolved = Resolved {
+                tables,
+                streams: stream_evidence,
+                views,
+                security: scope.security.clone(),
+            };
+            crate::stream::rewrite_has_data(&mut stmt, &has_data)?;
+            let mut prepared = run_statement(
+                stmt,
+                &resolved,
+                target_name.as_deref(),
+                target.as_ref(),
+                report.versions,
+                evidence,
+            )
+            .await?;
+            if let Prepared::Done(result) = &mut prepared {
+                result.mapping_pins = report.mappings;
+            }
+            Ok(prepared)
+        })
     }
 
     /// 準備した書き込みを送り、応答を文の結果にする。`idempotency_key` を省くと、カタログが冪等キーの
@@ -705,6 +925,34 @@ impl Engine {
         report: &'a VersionReport,
     ) -> futures::future::BoxFuture<'a, Result<ResolvedTable>> {
         Box::pin(async move {
+            let mut column_types = crate::variant::binding_column_types(b);
+            if b.history.is_some() {
+                let metadata = provider.table().metadata();
+                let current = b
+                    .schema_id
+                    .and_then(|id| metadata.schema_by_id(id))
+                    .unwrap_or_else(|| metadata.current_schema());
+                let historical = provider.iceberg_schema();
+                column_types = column_types
+                    .into_iter()
+                    .map(|(name, ty)| {
+                        let mapped = current
+                            .as_struct()
+                            .fields()
+                            .iter()
+                            .find(|f| f.name == name)
+                            .and_then(|f| {
+                                historical
+                                    .as_struct()
+                                    .fields()
+                                    .iter()
+                                    .find(|h| h.id == f.id)
+                            })
+                            .map(|f| f.name.clone());
+                        (mapped.unwrap_or(name), ty)
+                    })
+                    .collect();
+            }
             let policies = match &b.policies {
                 None => ResolvedPolicies::none(),
                 Some(p) => {
@@ -712,6 +960,7 @@ impl Engine {
                         row_access: p.row_access.clone(),
                         masks: p.masks.clone(),
                         mapping: Vec::with_capacity(p.mapping.len()),
+                        column_types,
                     };
                     if b.history.is_some() {
                         crate::time_travel::bind_policies(&provider, b, &mut policies)?;
@@ -736,6 +985,7 @@ impl Engine {
                 name: b.name.clone(),
                 provider,
                 policies,
+                origin: binding_origin(b),
             })
         })
     }
@@ -764,6 +1014,13 @@ impl Engine {
                         .await?,
                 );
             }
+            let types = crate::variant::TypeCatalog::from_scope(&v.bindings, &v.views);
+            let column_types = crate::variant::view_column_types(&v.sql, &v.column_types, &types);
+            let sql = if v.sql.trim().is_empty() {
+                v.sql.clone()
+            } else {
+                crate::variant::rewrite_sql_typed(&v.sql, &types)?
+            };
             let row_access = match &v.row_access {
                 None => None,
                 Some(spec) => {
@@ -781,14 +1038,21 @@ impl Engine {
                     Some((spec.clone(), mapping))
                 }
             };
+            let origin = if v.bindings.iter().any(|b| b.namespace == "__audit__") {
+                Origin::Internal
+            } else {
+                Origin::Managed
+            };
             Ok(ResolvedView {
                 name: v.name.clone(),
-                sql: v.sql.clone(),
+                sql,
                 secure: v.secure,
                 visible: v.visible,
                 tables,
                 views,
                 row_access,
+                column_types,
+                origin,
             })
         })
     }
@@ -801,7 +1065,8 @@ impl Engine {
         evidence: Option<Evidence>,
     ) -> Result<StatementResult> {
         let _ticket = crate::runtime::admit().await;
-        let stmt = parse_one(sql)?;
+        let mut stmt = parse_one(sql)?;
+        crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())?;
         let target_name = write_target(&stmt)?;
         let tables = pinned
             .iter()
@@ -809,6 +1074,7 @@ impl Engine {
                 name: n.clone(),
                 provider: Arc::new(t.clone()),
                 policies: ResolvedPolicies::none(),
+                origin: Origin::Managed,
             })
             .collect();
         let target = target_name.as_deref().and_then(|name| {
@@ -817,11 +1083,13 @@ impl Engine {
                 WriteTarget {
                     timestamp_zones: vec![],
                     string_limits: vec![],
+                    variants: vec![],
                     name: n.clone(),
                     namespace: ident.namespace().as_ref().join("."),
                     table: ident.name().to_string(),
                     pinned: t.clone(),
                     policies: ResolvedPolicies::none(),
+                    wap_branch: None,
                 }
             })
         });
@@ -831,6 +1099,7 @@ impl Engine {
             .collect();
         let resolved = Resolved {
             tables,
+            streams: Vec::new(),
             views: Vec::new(),
             security: SecurityContext::default(),
         };
@@ -1809,6 +2078,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     let ctx = SessionContext::new_with_state(state);
     crate::visibility::register(&ctx);
     crate::context::register(&ctx, security);
+    crate::variant::register(&ctx);
     ctx
 }
 
@@ -1928,6 +2198,7 @@ pub struct PreparedWrite {
     /// MERGE reports inserts, updates and deletes separately.
     pub merge_counts: Option<[i64; 3]>,
     pub pinned: Vec<(String, PinnedVersion)>,
+    pub access: Option<String>,
 }
 
 impl PreparedWrite {
@@ -1971,6 +2242,7 @@ impl PreparedWrite {
             pinned: self.pinned.clone(),
             mapping_pins: Vec::new(),
             committed_snapshot: committed,
+            access: self.access.clone(),
         }
     }
 }
@@ -2014,11 +2286,13 @@ pub fn commit_outcome(resp: &CommitResponse) -> CommitOutcome {
 pub struct WriteTarget {
     pub string_limits: Vec<(u32, u32)>,
     pub timestamp_zones: Vec<(u32, String)>,
+    pub variants: Vec<(String, String)>,
     pub name: String,
     pub namespace: String,
     pub table: String,
     pub pinned: PinnedTable,
     pub policies: ResolvedPolicies,
+    pub wap_branch: Option<String>,
 }
 
 impl WriteTarget {
@@ -2048,21 +2322,50 @@ impl WriteTarget {
     }
 }
 
+/// 監査表だけを内部由来とし、利用者の管理テーブルは名前に依らず追跡する。
+fn binding_origin(binding: &Binding) -> Origin {
+    if binding.namespace == "__audit__" {
+        Origin::Internal
+    } else {
+        Origin::Managed
+    }
+}
+
 /// 解決済みの表・ビューと、実行者の文脈。
 struct Resolved {
     tables: Vec<ResolvedTable>,
+    streams: Vec<crate::stream::StreamEvidence>,
     views: Vec<ResolvedView>,
     security: SecurityContext,
 }
 
 impl Resolved {
     async fn session(&self) -> Result<SessionContext> {
-        build_session(
+        build_session_mode(
             self.security.clone(),
             Scope {
                 tables: self.tables.clone(),
                 views: self.views.clone(),
             },
+            true,
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// 監査用の参照収集を包まず、ビュー・ポリシーの境界をそのまま DataFusion に見せるセッション。
+    /// 実読取のない EXPLAIN で、内部のビュー展開やポリシー境界の表示・秘匿を保つために使う。
+    async fn session_untracked(&self) -> Result<SessionContext> {
+        build_session_mode(
+            self.security.clone(),
+            Scope {
+                tables: self.tables.clone(),
+                views: self.views.clone(),
+            },
+            false,
+            false,
+            false,
         )
         .await
     }
@@ -2086,13 +2389,17 @@ impl Resolved {
             name: hidden.to_string(),
             provider,
             policies,
+            origin: Origin::Internal,
         });
-        build_session(
+        build_session_mode(
             self.security.clone(),
             Scope {
                 tables,
                 views: self.views.clone(),
             },
+            true,
+            true,
+            true,
         )
         .await
     }
@@ -2100,10 +2407,255 @@ impl Resolved {
 
 /// 計画に渡す前の書き換え（[`ColumnAliases`]）を済ませたSQL。ビューの定義など、文字列のまま計画する箇所で使う。
 pub(crate) fn rewrite_sql(sql: &str) -> Result<String> {
-    Ok(match parse_one(sql)? {
+    let mut stmt = parse_one(sql)?;
+    crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())?;
+    Ok(match stmt {
         DFStatement::Statement(s) => s.to_string(),
         other => other.to_string(),
     })
+}
+
+/// Direct stage reads materialize the whole CSV file in memory, so their input is bounded.
+/// COPY INTO keeps its existing independent 1 GiB transfer path.
+pub(crate) const STAGE_QUERY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const STAGE_QUERY_MAX_ROWS: usize = 200_000;
+pub(crate) const STAGE_QUERY_MAX_COLUMNS: usize = 1_024;
+pub(crate) const STAGE_QUERY_MAX_CELLS: usize = 1_000_000;
+
+fn stage_query_limit(reason: &str) -> EngineError {
+    EngineError::new(
+        ErrorCode::ResourceLimitExceeded,
+        format!(
+            "Stage query exceeds the limit ({reason}): at most {} bytes, {} rows, {} columns, {} cells.",
+            STAGE_QUERY_MAX_BYTES,
+            STAGE_QUERY_MAX_ROWS,
+            STAGE_QUERY_MAX_COLUMNS,
+            STAGE_QUERY_MAX_CELLS,
+        ),
+    )
+}
+
+/// File-format options interpreted by direct stage CSV reads.
+/// This is the subset of the engine's COPY validator options that direct stage
+/// queries actually implement.
+const STAGE_CSV_OPTION_KEYS: &[&str] = &[
+    "TYPE",
+    "COMPRESSION",
+    "SKIP_HEADER",
+    "FIELD_DELIMITER",
+    "PARSE_HEADER",
+    "FIELD_OPTIONALLY_ENCLOSED_BY",
+    "TRIM_SPACE",
+    "NULL_IF",
+    "EMPTY_FIELD_AS_NULL",
+    "SKIP_BYTE_ORDER_MARK",
+    "SKIP_BLANK_LINES",
+];
+
+fn stage_csv_options(
+    effective: &std::collections::BTreeMap<String, String>,
+) -> Result<crate::csv::CsvOptions> {
+    if let Some(key) = effective
+        .keys()
+        .find(|key| !STAGE_CSV_OPTION_KEYS.contains(&key.as_str()))
+    {
+        return Err(EngineError::unsupported(format!(
+            "Unsupported stage file format options: {key}."
+        )));
+    }
+    if effective.get("TYPE").is_some_and(|t| t != "CSV") {
+        return Err(EngineError::unsupported(
+            "Stage queries support CSV files only.",
+        ));
+    }
+    if effective
+        .get("COMPRESSION")
+        .is_some_and(|c| !matches!(c.as_str(), "AUTO" | "NONE"))
+    {
+        return Err(EngineError::unsupported(
+            "Stage queries support uncompressed CSV files only.",
+        ));
+    }
+    for key in ["SKIP_BYTE_ORDER_MARK", "SKIP_BLANK_LINES"] {
+        if let Some(value) = effective.get(key)
+            && !matches!(value.as_str(), "TRUE" | "FALSE")
+        {
+            return Err(EngineError::unsupported(format!(
+                "Unsupported stage file format options: {key}."
+            )));
+        }
+    }
+    if effective
+        .get("SKIP_BLANK_LINES")
+        .is_some_and(|v| v == "FALSE")
+    {
+        return Err(EngineError::unsupported(
+            "Stage queries always skip blank lines.",
+        ));
+    }
+    crate::csv::CsvOptions::from_options(effective, true)
+        .ok_or_else(|| EngineError::unsupported("Unsupported stage file format options."))
+}
+
+/// Load all files of a bound stage into an in-memory Arrow table with `$1..$N` string columns.
+async fn stage_provider(
+    stage: &StageBinding,
+) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    let options = stage_csv_options(&stage.options)?;
+    let requested_columns = usize::try_from(stage.min_columns).unwrap_or(usize::MAX);
+    if requested_columns > STAGE_QUERY_MAX_COLUMNS {
+        return Err(stage_query_limit("too many requested columns"));
+    }
+    let mut declared_bytes = 0u64;
+    for source in &stage.sources {
+        declared_bytes = declared_bytes
+            .checked_add(source.file.size)
+            .ok_or_else(|| stage_query_limit("total bytes"))?;
+        if declared_bytes > STAGE_QUERY_MAX_BYTES {
+            return Err(stage_query_limit("total bytes"));
+        }
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| EngineError::internal("Cannot read the staged file."))?;
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut columns = requested_columns;
+    let mut total_records = 0usize;
+    let mut total_cells = 0usize;
+    let mut total_loaded = 0u64;
+    for source in &stage.sources {
+        let mut response = client
+            .get(&source.url)
+            .header("If-Match", &source.file.etag)
+            .send()
+            .await
+            .map_err(|_| EngineError::internal("Cannot read the staged file."))?;
+        if response.status() != 200
+            || response.headers().get("etag").and_then(|v| v.to_str().ok())
+                != Some(source.file.etag.as_str())
+        {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "Stage input changed before it was read.",
+            ));
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| EngineError::internal("Cannot read the staged file."))?
+        {
+            if data.len() as u64 + chunk.len() as u64 > source.file.size {
+                return Err(EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "Stage input changed before it was read.",
+                ));
+            }
+            total_loaded = total_loaded.saturating_add(chunk.len() as u64);
+            if total_loaded > STAGE_QUERY_MAX_BYTES {
+                return Err(stage_query_limit("total bytes"));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if data.len() as u64 != source.file.size {
+            return Err(EngineError::new(
+                ErrorCode::CatalogVersionChanged,
+                "Stage input changed before it was read.",
+            ));
+        }
+        let data = if stage
+            .options
+            .get("SKIP_BYTE_ORDER_MARK")
+            .is_none_or(|v| v == "TRUE")
+        {
+            data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data)
+        } else {
+            data.as_slice()
+        };
+        let limits = crate::csv::ParseLimits {
+            records: STAGE_QUERY_MAX_ROWS.saturating_sub(total_records),
+            columns: STAGE_QUERY_MAX_COLUMNS,
+            cells: STAGE_QUERY_MAX_CELLS.saturating_sub(total_cells),
+        };
+        let records = crate::csv::parse_records_limited(data, &options, &limits).map_err(|e| {
+            stage_query_limit(match e {
+                crate::csv::LimitExceeded::Records => "rows",
+                crate::csv::LimitExceeded::Columns => "columns",
+                crate::csv::LimitExceeded::Cells => "cells",
+            })
+        })?;
+        total_records = total_records.saturating_add(records.len());
+        let mut skipped = options.skip_header;
+        let mut header = options.parse_header;
+        for record in records {
+            if let Ok(fields) = &record {
+                total_cells = total_cells.saturating_add(fields.len());
+                if total_cells > STAGE_QUERY_MAX_CELLS {
+                    return Err(stage_query_limit("cells"));
+                }
+            }
+            if skipped > 0 {
+                skipped -= 1;
+                continue;
+            }
+            if header {
+                header = false;
+                continue;
+            }
+            let record = record.map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidValueForType,
+                    "Invalid stage input record.",
+                )
+            })?;
+            if record.len() > STAGE_QUERY_MAX_COLUMNS {
+                return Err(stage_query_limit("columns"));
+            }
+            columns = columns.max(record.len());
+            let mut row = Vec::with_capacity(record.len());
+            for field in record {
+                let text = if options.trim_space {
+                    field.text.trim()
+                } else {
+                    &field.text
+                };
+                let null = !field.quoted
+                    && ((text.is_empty() && options.empty_as_null)
+                        || options.nulls.iter().any(|n| n == text));
+                row.push(if null { None } else { Some(text.to_string()) });
+            }
+            rows.push(row);
+        }
+    }
+    if columns == 0 {
+        columns = 1;
+    }
+    if columns > STAGE_QUERY_MAX_COLUMNS {
+        return Err(stage_query_limit("columns"));
+    }
+    if rows.len().saturating_mul(columns) > STAGE_QUERY_MAX_CELLS {
+        return Err(stage_query_limit("cells"));
+    }
+    let fields = (1..=columns)
+        .map(|i| Field::new(format!("${i}"), DataType::Utf8, true))
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(fields));
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns);
+    for c in 0..columns {
+        let values: Vec<Option<&str>> = rows
+            .iter()
+            .map(|row| row.get(c).and_then(|v| v.as_deref()))
+            .collect();
+        arrays.push(Arc::new(StringArray::from(values)));
+    }
+    let batches = if rows.is_empty() {
+        Vec::new()
+    } else {
+        vec![RecordBatch::try_new(Arc::clone(&schema), arrays)?]
+    };
+    let table = datafusion::datasource::MemTable::try_new(schema, vec![batches])?;
+    Ok(Arc::new(table))
 }
 
 pub(crate) fn parse_bound(sql: &str, security: &SecurityContext) -> Result<DFStatement> {
@@ -2114,7 +2666,7 @@ pub(crate) fn parse_bound(sql: &str, security: &SecurityContext) -> Result<DFSta
     Ok(stmt)
 }
 
-fn parse_one(sql: &str) -> Result<DFStatement> {
+pub(crate) fn parse_one(sql: &str) -> Result<DFStatement> {
     let mut statements = DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})?;
     if statements.len() != 1 {
         return Err(EngineError::syntax("exactly one statement is expected"));
@@ -2416,142 +2968,176 @@ fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+fn run_query(
+    ctx: SessionContext,
+    sql: String,
+) -> BoxFuture<'static, Result<(SchemaRef, Vec<RecordBatch>)>> {
+    Box::pin(async move {
+        // 書き換えた文（`parse_one` の列の別名の書き換え）から計画する。
+        // 結果のスキーマは実行する物理プランから取る（解析規則で型が変わるため、解析前の論理プランでは古い）。
+        let df = ctx.sql(&sql).await?;
+        let plan = df.create_physical_plan().await?;
+        let schema: SchemaRef = plan.schema();
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        crate::profile::record(&plan);
+        Ok((schema, batches))
+    })
+}
+
 /// 文を実行するか、書き込みをコミットの直前まで進める。
-async fn run_statement(
+fn run_statement<'a>(
     stmt: DFStatement,
-    resolved: &Resolved,
-    target_name: Option<&str>,
-    target: Option<&WriteTarget>,
+    resolved: &'a Resolved,
+    target_name: Option<&'a str>,
+    target: Option<&'a WriteTarget>,
     versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
-) -> Result<Prepared> {
-    let is_write = target_name.is_some();
-    if is_write && evidence.is_none() {
-        return Err(EngineError::internal("a write needs an operation ID"));
-    }
-    let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));
-    match stmt {
-        DFStatement::Statement(s) => match *s {
-            Statement::Query(q) => {
-                let ctx = resolved.session().await?;
-                // 書き換えた文（`parse_one` の列の別名の書き換え）から計画する。
-                // 結果のスキーマは実行する物理プランから取る（解析規則で型が変わるため、解析前の論理プランでは古い）。
-                let df = ctx.sql(&q.to_string()).await?;
-                let plan = df.create_physical_plan().await?;
-                let schema: SchemaRef = plan.schema();
-                let batches =
-                    datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-                crate::profile::record(&plan);
+) -> BoxFuture<'a, Result<Prepared>> {
+    Box::pin(async move {
+        let is_write = target_name.is_some();
+        if is_write && evidence.is_none() {
+            return Err(EngineError::internal("a write needs an operation ID"));
+        }
+        if !resolved.streams.is_empty()
+            && is_write
+            && !matches!(
+                &stmt,
+                DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Insert(_))
+            )
+        {
+            return Err(EngineError::unsupported(
+                "Streams can only be consumed by INSERT INTO ... SELECT.",
+            ));
+        }
+        let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));
+        match stmt {
+            DFStatement::Statement(s) => match *s {
+                Statement::Query(q) => {
+                    let ctx = resolved.session().await?;
+                    let (schema, batches) = run_query(ctx, q.to_string()).await?;
+                    Ok(Prepared::Done(StatementResult {
+                        schema,
+                        batches,
+                        pinned: versions,
+                        mapping_pins: Vec::new(),
+                        committed_snapshot: None,
+                        access: None,
+                    }))
+                }
+                Statement::Insert(insert) => {
+                    let target = need_target()?;
+                    let ctx = resolved.session().await?;
+                    let evidence =
+                        evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                    prepare_insert(
+                        &ctx,
+                        target,
+                        &insert,
+                        evidence,
+                        &resolved.security,
+                        &resolved.streams,
+                        versions,
+                    )
+                    .await
+                    .map(Prepared::Write)
+                }
+                Statement::Merge(m) => {
+                    let evidence =
+                        evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                    merge::prepare(resolved, need_target()?, m, evidence, versions)
+                        .await
+                        .map(Prepared::Write)
+                }
+                Statement::Delete(d) => {
+                    let target = need_target()?;
+                    let evidence =
+                        evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                    let (name, alias) = delete_table(&d)?;
+                    prepare_rewrite(
+                        resolved,
+                        target,
+                        &name,
+                        alias.as_ref(),
+                        &[],
+                        d.selection.as_ref(),
+                        evidence,
+                        versions,
+                    )
+                    .await
+                    .map(Prepared::Write)
+                }
+                Statement::Update(u) => {
+                    let target = need_target()?;
+                    let evidence =
+                        evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                    let (name, alias) = update_table(&u)?;
+                    if u.assignments.is_empty() {
+                        return Err(EngineError::syntax("UPDATE needs SET"));
+                    }
+                    prepare_rewrite(
+                        resolved,
+                        target,
+                        &name,
+                        alias.as_ref(),
+                        &u.assignments,
+                        u.selection.as_ref(),
+                        evidence,
+                        versions,
+                    )
+                    .await
+                    .map(Prepared::Write)
+                }
+                Statement::Truncate(_) => {
+                    let target = need_target()?;
+                    let evidence =
+                        evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
+                    prepare_truncate(target, evidence, versions)
+                        .await
+                        .map(Prepared::Write)
+                }
+                other => Err(EngineError::unsupported(format!(
+                    "statement is not supported by the engine yet: {}",
+                    other
+                        .to_string()
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ))),
+            },
+            // EXPLAIN は境界の内側を伏せて自前で描く（仕様書 §8.5）。DataFusionの EXPLAIN には渡さない。
+            DFStatement::Explain(e) => {
+                // EXPLAIN [ANALYZE] の中の文は問い合わせだけ（書き込みや COPY を診断の経路で実行させない）。
+                if !matches!(e.statement.as_ref(), DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
+                {
+                    return Err(EngineError::unsupported("EXPLAIN supports queries only"));
+                }
+                let ctx = if e.analyze {
+                    resolved.session().await?
+                } else {
+                    resolved.session_untracked().await?
+                };
+                let (schema, batches) = crate::explain::explain(
+                    &ctx,
+                    &e.statement.to_string(),
+                    e.analyze,
+                    e.format.as_deref(),
+                )
+                .await?;
                 Ok(Prepared::Done(StatementResult {
                     schema,
                     batches,
                     pinned: versions,
                     mapping_pins: Vec::new(),
                     committed_snapshot: None,
+                    access: None,
                 }))
             }
-            Statement::Insert(insert) => {
-                let target = need_target()?;
-                let ctx = resolved.session().await?;
-                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
-                prepare_insert(
-                    &ctx,
-                    target,
-                    &insert,
-                    evidence,
-                    &resolved.security,
-                    versions,
-                )
-                .await
-                .map(Prepared::Write)
-            }
-            Statement::Merge(m) => {
-                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
-                merge::prepare(resolved, need_target()?, m, evidence, versions)
-                    .await
-                    .map(Prepared::Write)
-            }
-            Statement::Delete(d) => {
-                let target = need_target()?;
-                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
-                let (name, alias) = delete_table(&d)?;
-                prepare_rewrite(
-                    resolved,
-                    target,
-                    &name,
-                    alias.as_ref(),
-                    &[],
-                    d.selection.as_ref(),
-                    evidence,
-                    versions,
-                )
-                .await
-                .map(Prepared::Write)
-            }
-            Statement::Update(u) => {
-                let target = need_target()?;
-                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
-                let (name, alias) = update_table(&u)?;
-                if u.assignments.is_empty() {
-                    return Err(EngineError::syntax("UPDATE needs SET"));
-                }
-                prepare_rewrite(
-                    resolved,
-                    target,
-                    &name,
-                    alias.as_ref(),
-                    &u.assignments,
-                    u.selection.as_ref(),
-                    evidence,
-                    versions,
-                )
-                .await
-                .map(Prepared::Write)
-            }
-            Statement::Truncate(_) => {
-                let target = need_target()?;
-                let evidence = evidence.ok_or_else(|| EngineError::internal("no operation ID"))?;
-                prepare_truncate(target, evidence, versions)
-                    .await
-                    .map(Prepared::Write)
-            }
-            other => Err(EngineError::unsupported(format!(
-                "statement is not supported by the engine yet: {}",
-                other
-                    .to_string()
-                    .split_whitespace()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ))),
-        },
-        // EXPLAIN は境界の内側を伏せて自前で描く（仕様書 §8.5）。DataFusionの EXPLAIN には渡さない。
-        DFStatement::Explain(e) => {
-            // EXPLAIN [ANALYZE] の中の文は問い合わせだけ（書き込みや COPY を診断の経路で実行させない）。
-            if !matches!(e.statement.as_ref(), DFStatement::Statement(s) if matches!(s.as_ref(), Statement::Query(_)))
-            {
-                return Err(EngineError::unsupported("EXPLAIN supports queries only"));
-            }
-            let ctx = resolved.session().await?;
-            let (schema, batches) = crate::explain::explain(
-                &ctx,
-                &e.statement.to_string(),
-                e.analyze,
-                e.format.as_deref(),
-            )
-            .await?;
-            Ok(Prepared::Done(StatementResult {
-                schema,
-                batches,
-                pinned: versions,
-                mapping_pins: Vec::new(),
-                committed_snapshot: None,
-            }))
+            _ => Err(EngineError::unsupported(
+                "statement is not supported by the engine yet",
+            )),
         }
-        _ => Err(EngineError::unsupported(
-            "statement is not supported by the engine yet",
-        )),
-    }
+    })
 }
 
 fn write_result(
@@ -2575,6 +3161,7 @@ fn write_result(
         rows,
         merge_counts: None,
         pinned,
+        access: None,
     }
 }
 
@@ -2625,37 +3212,40 @@ impl datafusion::sql::sqlparser::ast::VisitorMut for Requalify {
 }
 
 /// `TRUNCATE`。行アクセスポリシーのある表では、見えない行まで消すので拒否する（仕様書 §8.4）。
-async fn prepare_truncate(
-    target: &WriteTarget,
+fn prepare_truncate<'a>(
+    target: &'a WriteTarget,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
-) -> Result<PreparedWrite> {
-    if target.policies.row_access.is_some() {
-        return Err(EngineError::unsupported(
-            "TRUNCATE is not supported on a table with a row access policy. Use DELETE.",
-        ));
-    }
-    check_current(target)?;
-    let table = target.pinned.table();
-    let built = if table.metadata().current_snapshot().is_some() {
-        Some(
-            build_commit(
-                table,
-                SnapshotChange {
-                    remove_all: true,
-                    ..Default::default()
-                },
-                &evidence,
-                "truncate",
+) -> BoxFuture<'a, Result<PreparedWrite>> {
+    Box::pin(async move {
+        if target.policies.row_access.is_some() {
+            return Err(EngineError::unsupported(
+                "TRUNCATE is not supported on a table with a row access policy. Use DELETE.",
+            ));
+        }
+        check_current(target)?;
+        crate::access::record_modified(&target.name, core::iter::empty::<String>());
+        let table = target.pinned.table();
+        let built = if table.metadata().current_snapshot().is_some() {
+            Some(
+                build_commit(
+                    table,
+                    SnapshotChange {
+                        remove_all: true,
+                        ..Default::default()
+                    },
+                    &evidence,
+                    "truncate",
+                )
+                .await?,
             )
-            .await?,
-        )
-    } else {
-        None
-    };
-    Ok(write_result(
-        target, evidence, built, "status", None, pinned,
-    ))
+        } else {
+            None
+        };
+        Ok(write_result(
+            target, evidence, built, "status", None, pinned,
+        ))
+    })
 }
 
 fn physical_projection(target: &WriteTarget) -> Result<Vec<usize>> {
@@ -2688,363 +3278,581 @@ fn physical_projection(target: &WriteTarget) -> Result<Vec<usize>> {
 
 /// `DELETE`・`UPDATE` のCopy-on-Write（[`crate::dml`]）。`assignments` が空なら `DELETE`。
 #[allow(clippy::too_many_arguments)]
-async fn prepare_rewrite(
-    resolved: &Resolved,
-    target: &WriteTarget,
-    name: &ObjectName,
-    alias: Option<&TableAlias>,
-    assignments: &[Assignment],
-    selection: Option<&datafusion::sql::sqlparser::ast::Expr>,
+fn prepare_rewrite<'a>(
+    resolved: &'a Resolved,
+    target: &'a WriteTarget,
+    name: &'a ObjectName,
+    alias: Option<&'a TableAlias>,
+    assignments: &'a [Assignment],
+    selection: Option<&'a datafusion::sql::sqlparser::ast::Expr>,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
-) -> Result<PreparedWrite> {
-    check_current(target)?;
-    let table = target.pinned.table();
-    let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
-    let is_update = !assignments.is_empty();
-    // Evaluate predicates, assignments and policies on logical columns only.
-    // Rewrite whole physical records so that the original UUID stays with each row.
-    let rewrite_schema = if crate::row_identity::field_id(table.metadata())?.is_some() {
-        Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?)
-    } else {
-        Arc::clone(&base)
-    };
+) -> BoxFuture<'a, Result<PreparedWrite>> {
+    Box::pin(async move {
+        check_current(target)?;
+        let table = target.pinned.table();
+        let base: SchemaRef = datafusion::catalog::TableProvider::schema(&target.pinned);
+        let is_update = !assignments.is_empty();
+        // Evaluate predicates, assignments and policies on logical columns only.
+        // Rewrite whole physical records so that the original UUID stays with each row.
+        let rewrite_schema = if crate::row_identity::field_id(table.metadata())?.is_some() {
+            Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?)
+        } else {
+            Arc::clone(&base)
+        };
 
-    // 代入する列（引用符を外した値で比べる）。重複と存在しない列はエラー。
-    let mut assign: Vec<usize> = Vec::with_capacity(assignments.len());
-    for a in assignments {
-        let column = match &a.target {
-            AssignmentTarget::ColumnName(n) => match n.0.last() {
-                Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
-                _ => return Err(EngineError::syntax(format!("invalid column name '{n}'"))),
-            },
-            AssignmentTarget::Tuple(_) => {
-                return Err(EngineError::unsupported(
+        // 代入する列（引用符を外した値で比べる）。重複と存在しない列はエラー。
+        let mut assign: Vec<usize> = Vec::with_capacity(assignments.len());
+        for a in assignments {
+            let column = match &a.target {
+                AssignmentTarget::ColumnName(n) => match n.0.last() {
+                    Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
+                    _ => return Err(EngineError::syntax(format!("invalid column name '{n}'"))),
+                },
+                AssignmentTarget::Tuple(_) => {
+                    return Err(EngineError::unsupported(
+                        "assigning to a tuple of columns is not supported",
+                    ));
+                }
+            };
+            let pos = base
+                .fields()
+                .iter()
+                .position(|f| *f.name() == column)
+                .ok_or_else(|| EngineError::syntax(format!("invalid identifier '{column}'")))?;
+            if assign.contains(&pos) {
+                return Err(EngineError::syntax(format!(
+                    "duplicate column name '{column}' in UPDATE"
+                )));
+            }
+            assign.push(pos);
+        }
+
+        let tasks = dml::file_tasks(table).await?;
+        let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
+        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+        // 外側の走査だけが隠れた名前の生の読み込みを使い、元の名前（またはその別名）で列を参照できるようにする。
+        let mut reserved: std::collections::BTreeSet<String> =
+            resolved.tables.iter().map(|t| t.name.clone()).collect();
+        reserved.extend(resolved.views.iter().map(|v| v.name.clone()));
+        let scan_name = (0..)
+            .map(|n| {
+                if n == 0 {
+                    "__shirokuma_target".to_string()
+                } else {
+                    format!("__shirokuma_target_{n}")
+                }
+            })
+            .find(|c| !reserved.contains(c))
+            .unwrap_or_default();
+        // 読み取り元の列はプロバイダの投影で記録する。書き込み先の変更列を記録する。
+        let modified: Vec<String> = assignments
+            .iter()
+            .map(|a| match &a.target {
+                AssignmentTarget::ColumnName(n) => match n.0.last() {
+                    Some(ObjectNamePart::Identifier(i)) => Ok(i.value.clone()),
+                    _ => Err(EngineError::syntax("invalid assignment column")),
+                },
+                AssignmentTarget::Tuple(_) => Err(EngineError::unsupported(
                     "assigning to a tuple of columns is not supported",
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::access::record_modified(&target.name, modified);
+        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        let provider = AccessProvider::with_skip(
+            provider,
+            "TABLE",
+            target.name.clone(),
+            true,
+            true,
+            vec![hidden.file.clone(), hidden.row.clone()],
+        );
+        let ctx = resolved
+            .session_with_target(&target.name, &scan_name, provider)
+            .await?;
+        let alias_name = match alias {
+            Some(a) if !a.columns.is_empty() => {
+                return Err(EngineError::unsupported(
+                    "a column alias list on a DML target is not supported",
                 ));
             }
+            Some(a) => a.name.value.clone(),
+            None => match name.0.last() {
+                Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
+                _ => return Err(EngineError::syntax(format!("invalid table name '{name}'"))),
+            },
         };
-        let pos = base
-            .fields()
-            .iter()
-            .position(|f| *f.name() == column)
-            .ok_or_else(|| EngineError::syntax(format!("invalid identifier '{column}'")))?;
-        if assign.contains(&pos) {
-            return Err(EngineError::syntax(format!(
-                "duplicate column name '{column}' in UPDATE"
-            )));
-        }
-        assign.push(pos);
-    }
-
-    let tasks = dml::file_tasks(table).await?;
-    let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
-    let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
-    // 外側の走査だけが隠れた名前の生の読み込みを使い、元の名前（またはその別名）で列を参照できるようにする。
-    let mut reserved: std::collections::BTreeSet<String> =
-        resolved.tables.iter().map(|t| t.name.clone()).collect();
-    reserved.extend(resolved.views.iter().map(|v| v.name.clone()));
-    let scan_name = (0..)
-        .map(|n| {
-            if n == 0 {
-                "__shirokuma_target".to_string()
-            } else {
-                format!("__shirokuma_target_{n}")
+        let alias_sql = format!(" AS {}", quote_ident(&alias_name));
+        // 別名がなければ、外側の式の中の対象の名前で修飾した列（`DB.S.T.ID`、`S.T.ID`）を、走査の別名で修飾し直す。
+        let requalify = |e: &datafusion::sql::sqlparser::ast::Expr| {
+            let mut e = e.clone();
+            if alias.is_none() {
+                let target: Vec<String> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| match p {
+                        ObjectNamePart::Identifier(i) => Some(i.value.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut v = Requalify {
+                    target,
+                    alias: datafusion::sql::sqlparser::ast::Ident::with_quote(
+                        '"',
+                        alias_name.clone(),
+                    ),
+                    depth: 0,
+                };
+                let _ = datafusion::sql::sqlparser::ast::VisitMut::visit(&mut e, &mut v);
             }
-        })
-        .find(|c| !reserved.contains(c))
-        .unwrap_or_default();
-    let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
-    let ctx = resolved
-        .session_with_target(&target.name, &scan_name, provider)
-        .await?;
-    let alias_name = match alias {
-        Some(a) if !a.columns.is_empty() => {
-            return Err(EngineError::unsupported(
-                "a column alias list on a DML target is not supported",
+            e
+        };
+        let set_exprs: Vec<String> = assignments
+            .iter()
+            .map(|a| requalify(&a.value).to_string())
+            .collect();
+        let where_sql = selection
+            .map(|e| format!(" WHERE {}", requalify(e)))
+            .unwrap_or_default();
+        let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
+        for (k, e) in set_exprs.iter().enumerate() {
+            select.push(format!(
+                "({e}) AS {}",
+                quote_ident(&format!("__shirokuma_set_{k}"))
             ));
         }
-        Some(a) => a.name.value.clone(),
-        None => match name.0.last() {
-            Some(ObjectNamePart::Identifier(i)) => i.value.clone(),
-            _ => return Err(EngineError::syntax(format!("invalid table name '{name}'"))),
-        },
-    };
-    let alias_sql = format!(" AS {}", quote_ident(&alias_name));
-    // 別名がなければ、外側の式の中の対象の名前で修飾した列（`DB.S.T.ID`、`S.T.ID`）を、走査の別名で修飾し直す。
-    let requalify = |e: &datafusion::sql::sqlparser::ast::Expr| {
-        let mut e = e.clone();
-        if alias.is_none() {
-            let target: Vec<String> = name
-                .0
-                .iter()
-                .filter_map(|p| match p {
-                    ObjectNamePart::Identifier(i) => Some(i.value.clone()),
-                    _ => None,
-                })
-                .collect();
-            let mut v = Requalify {
-                target,
-                alias: datafusion::sql::sqlparser::ast::Ident::with_quote('"', alias_name.clone()),
-                depth: 0,
-            };
-            let _ = datafusion::sql::sqlparser::ast::VisitMut::visit(&mut e, &mut v);
-        }
-        e
-    };
-    let set_exprs: Vec<String> = assignments
-        .iter()
-        .map(|a| requalify(&a.value).to_string())
-        .collect();
-    let where_sql = selection
-        .map(|e| format!(" WHERE {}", requalify(e)))
-        .unwrap_or_default();
-    let mut select = vec![quote_ident(&hidden.file), quote_ident(&hidden.row)];
-    for (k, e) in set_exprs.iter().enumerate() {
-        select.push(format!(
-            "({e}) AS {}",
-            quote_ident(&format!("__shirokuma_set_{k}"))
-        ));
-    }
-    let query = format!(
-        "SELECT {} FROM {}{alias_sql}{where_sql}",
-        select.join(", "),
-        quote_ident(&scan_name)
-    );
-    let targets: Vec<Arc<Field>> = assign
-        .iter()
-        .map(|p| Arc::new(base.field(*p).clone()))
-        .collect();
-    let hits = dml::collect_hits(&ctx, &query, &targets).await?;
-    // Check all converted assignments before rewriting even the first data file.
-    if is_update {
-        for (pos, limit) in target.bounded_strings()? {
-            if let Some(k) = assign.iter().position(|&p| p == pos) {
-                for values in &hits.values {
-                    dml::check_string_length(base.field(pos).name(), &values[k], limit)?;
+        let query = format!(
+            "SELECT {} FROM {}{alias_sql}{where_sql}",
+            select.join(", "),
+            quote_ident(&scan_name)
+        );
+        let targets: Vec<Arc<Field>> = assign
+            .iter()
+            .map(|p| Arc::new(base.field(*p).clone()))
+            .collect();
+        let mut hits = dml::collect_hits(&ctx, &query, &targets).await?;
+        // Check all converted assignments before rewriting even the first data file.
+        if is_update {
+            for (k, &pos) in assign.iter().enumerate() {
+                let name = base.field(pos).name();
+                if let Some((_, kind)) = target.variants.iter().find(|(n, _)| n == name) {
+                    for values in &mut hits.values {
+                        values[k] = crate::variant::canonicalize_array(kind, &values[k])?;
+                    }
+                }
+            }
+            for (pos, limit) in target.bounded_strings()? {
+                if let Some(k) = assign.iter().position(|&p| p == pos) {
+                    for values in &hits.values {
+                        dml::check_string_length(base.field(pos).name(), &values[k], limit)?;
+                    }
                 }
             }
         }
-    }
-    let label = if is_update {
-        "number of rows updated"
-    } else {
-        "number of rows deleted"
-    };
-    let count = hits.count() as i64;
-    if count == 0 {
-        return Ok(write_result(target, evidence, None, label, Some(0), pinned));
-    }
-
-    let projection = physical_projection(target)?;
-    let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
-    let mut change = SnapshotChange::default();
-    let mut updated: Vec<RecordBatch> = Vec::new();
-    for (file, file_hits) in &hits.rows {
-        let task = tasks
-            .get(*file as usize)
-            .ok_or_else(|| EngineError::internal("unknown data file"))?;
-        let batches = dml::read_file(task, table.file_io(), &rewrite_schema).await?;
-        let rewritten = dml::rewrite_file(
-            batches,
-            file_hits,
-            &hits.values,
-            is_update.then_some(physical_assign.as_slice()),
-        )?;
-        dml::check_not_null(&rewritten.updated)?;
-        for batch in rewritten.updated {
-            updated.push(batch.project(&projection)?);
+        let label = if is_update {
+            "number of rows updated"
+        } else {
+            "number of rows deleted"
+        };
+        let count = hits.count() as i64;
+        if count == 0 {
+            return Ok(write_result(target, evidence, None, label, Some(0), pinned));
         }
-        change
-            .added_data
-            .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);
-        change.removed.insert(task.data_file_path().to_string());
-    }
-    // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
-    // 残り、操作の決着の後に回収の手順に渡る）。
-    if is_update {
-        dml::check_row_access(
-            &resolved.security,
-            &target.policies,
-            &target.timestamp_zones,
-            &base,
-            updated,
+
+        let projection = physical_projection(target)?;
+        let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
+        let mut change = SnapshotChange::default();
+        let mut updated: Vec<RecordBatch> = Vec::new();
+        for (file, file_hits) in &hits.rows {
+            let task = tasks
+                .get(*file as usize)
+                .ok_or_else(|| EngineError::internal("unknown data file"))?;
+            let batches = dml::read_file(task, table.file_io(), &rewrite_schema).await?;
+            let rewritten = dml::rewrite_file(
+                batches,
+                file_hits,
+                &hits.values,
+                is_update.then_some(physical_assign.as_slice()),
+            )?;
+            dml::check_not_null(&rewritten.updated)?;
+            for batch in rewritten.updated {
+                updated.push(batch.project(&projection)?);
+            }
+            change
+                .added_data
+                .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);
+            change.removed.insert(task.data_file_path().to_string());
+        }
+        // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
+        // 残り、操作の決着の後に回収の手順に渡る）。
+        if is_update {
+            dml::check_row_access(
+                &resolved.security,
+                &target.policies,
+                &target.timestamp_zones,
+                &base,
+                updated,
+            )
+            .await?;
+        }
+        let built = build_commit(
+            table,
+            change,
+            &evidence,
+            if is_update { "update" } else { "delete" },
         )
         .await?;
-    }
-    let built = build_commit(
-        table,
-        change,
-        &evidence,
-        if is_update { "update" } else { "delete" },
-    )
-    .await?;
-    Ok(write_result(
-        target,
-        evidence,
-        Some(built),
-        label,
-        Some(count),
-        pinned,
-    ))
+        Ok(write_result(
+            target,
+            evidence,
+            Some(built),
+            label,
+            Some(count),
+            pinned,
+        ))
+    })
 }
 
 /// `INSERT INTO t [(cols)] VALUES|SELECT` と `INSERT OVERWRITE`。元の行をDataFusionで作り、Parquetに書いて、
 /// コミットの本文を作る。行アクセスポリシーのある表では、入れる行がポリシーを満たすことを確かめる。
-async fn prepare_insert(
-    ctx: &SessionContext,
-    target: &WriteTarget,
-    insert: &Insert,
+fn prepare_insert<'a>(
+    ctx: &'a SessionContext,
+    target: &'a WriteTarget,
+    insert: &'a Insert,
     evidence: Evidence,
-    security: &SecurityContext,
+    security: &'a SecurityContext,
+    streams: &'a [crate::stream::StreamEvidence],
     pinned: Vec<(String, PinnedVersion)>,
-) -> Result<PreparedWrite> {
-    if insert.overwrite && target.policies.row_access.is_some() {
-        // 見えない行まで消すので拒否する（仕様書 §8.4）。
-        return Err(EngineError::unsupported(
-            "INSERT OVERWRITE is not supported on a table with a row access policy",
-        ));
-    }
-    let source = insert
-        .source
-        .as_ref()
-        .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
-    let metadata = target.pinned.table().metadata();
-    let identity = crate::row_identity::field_id(metadata)?;
-    let df = ctx.sql(&source.to_string()).await?;
-    let pinned_schema = target.pinned.iceberg_schema();
-    // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
-    let expected = if insert.columns.is_empty() {
-        pinned_schema.as_struct().fields().len()
-    } else {
-        insert.columns.len()
-    };
-    let source_columns = df.schema().fields().len();
-    if source_columns != expected {
-        return Err(EngineError::syntax(format!(
-            "INSERT has {expected} target columns but the source has {source_columns}"
-        )));
-    }
-    let batches = df.collect().await?;
+) -> BoxFuture<'a, Result<PreparedWrite>> {
+    Box::pin(async move {
+        if insert.overwrite && target.policies.row_access.is_some() {
+            // 見えない行まで消すので拒否する（仕様書 §8.4）。
+            return Err(EngineError::unsupported(
+                "INSERT OVERWRITE is not supported on a table with a row access policy",
+            ));
+        }
+        if insert.overwrite && target.wap_branch.is_some() {
+            return Err(EngineError::unsupported(
+                "WRITE WAP supports only INSERT INTO ... VALUES",
+            ));
+        }
+        let source = insert
+            .source
+            .as_ref()
+            .ok_or_else(|| EngineError::syntax("INSERT needs VALUES or SELECT"))?;
+        let metadata = target.pinned.table().metadata();
+        let identity = crate::row_identity::field_id(metadata)?;
+        let df = ctx.sql(&source.to_string()).await?;
+        let pinned_schema = target.pinned.iceberg_schema();
+        // 列の数は、行の有無にかかわらず元の問い合わせのスキーマで確かめる（0行でも同じエラーにする）。
+        let expected = if insert.columns.is_empty() {
+            pinned_schema.as_struct().fields().len()
+        } else {
+            insert.columns.len()
+        };
+        let source_columns = df.schema().fields().len();
+        if source_columns != expected {
+            return Err(EngineError::syntax(format!(
+                "INSERT has {expected} target columns but the source has {source_columns}"
+            )));
+        }
+        let batches = df.collect().await?;
 
-    // 書く先は「書き込みの時点の現在のスキーマ」。固定したスキーマと違えば止める（列の変更と競合した）。
-    check_current(target)?;
-    let table = target.pinned.table();
-    let current_schema = pinned_schema;
-    let arrow_target = Arc::new(schema_to_arrow_schema(current_schema)?);
-    let target_fields = current_schema.as_struct().fields();
-    let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
-        (0..target_fields.len()).map(Some).collect()
-    } else {
-        // 引用符は外した値で比べる（`"ID"` は ID）。
-        let mut names: Vec<String> = Vec::with_capacity(insert.columns.len());
-        for c in &insert.columns {
-            match c.0.as_slice() {
-                [ObjectNamePart::Identifier(i)] => names.push(i.value.clone()),
-                _ => {
+        // 書く先は「書き込みの時点の現在のスキーマ」。固定したスキーマと違えば止める（列の変更と競合した）。
+        check_current(target)?;
+        let table = target.pinned.table();
+        let current_schema = pinned_schema;
+        let arrow_target = Arc::new(schema_to_arrow_schema(current_schema)?);
+        let target_fields = current_schema.as_struct().fields();
+        let positions: Vec<Option<usize>> = if insert.columns.is_empty() {
+            (0..target_fields.len()).map(Some).collect()
+        } else {
+            // 引用符は外した値で比べる（`"ID"` は ID）。
+            let mut names: Vec<String> = Vec::with_capacity(insert.columns.len());
+            for c in &insert.columns {
+                match c.0.as_slice() {
+                    [ObjectNamePart::Identifier(i)] => names.push(i.value.clone()),
+                    _ => {
+                        return Err(EngineError::syntax(format!(
+                            "invalid column name '{c}' in INSERT"
+                        )));
+                    }
+                }
+            }
+            // 指定した列がすべて表にあり、重複しないこと（黙って値を捨てない）。
+            for (i, n) in names.iter().enumerate() {
+                if !target_fields.iter().any(|f| f.name == *n) {
+                    return Err(EngineError::syntax(format!("invalid identifier '{n}'")));
+                }
+                if names[..i].contains(n) {
                     return Err(EngineError::syntax(format!(
-                        "invalid column name '{c}' in INSERT"
+                        "duplicate column name '{n}' in INSERT"
                     )));
                 }
             }
-        }
-        // 指定した列がすべて表にあり、重複しないこと（黙って値を捨てない）。
-        for (i, n) in names.iter().enumerate() {
-            if !target_fields.iter().any(|f| f.name == *n) {
-                return Err(EngineError::syntax(format!("invalid identifier '{n}'")));
-            }
-            if names[..i].contains(n) {
+            target_fields
+                .iter()
+                .map(|f| names.iter().position(|n| *n == f.name))
+                .collect()
+        };
+        // 書き込み先の変更列（INSERT の列指定がなければ全列）。読み取り元はプロバイダの投影で記録する。
+        let written = if insert.columns.is_empty() {
+            target_fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            insert
+                .columns
+                .iter()
+                .filter_map(|c| match c.0.last() {
+                    Some(ObjectNamePart::Identifier(i)) => Some(i.value.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        crate::access::record_modified(&target.name, written);
+        let mut rows: i64 = 0;
+        let limits = target.bounded_strings()?;
+        let mut aligned = Vec::with_capacity(batches.len());
+        for b in batches {
+            if b.num_columns() != expected {
                 return Err(EngineError::syntax(format!(
-                    "duplicate column name '{n}' in INSERT"
+                    "INSERT has {} target columns but the source has {}",
+                    expected,
+                    b.num_columns()
                 )));
             }
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
+            for (i, field) in arrow_target.fields().iter().enumerate() {
+                let mut col = match positions[i] {
+                    // 変換できない値をNULLにしない（安全でない変換はエラー）。
+                    Some(p) => cast_with_options(
+                        b.column(p),
+                        field.data_type(),
+                        &CastOptions {
+                            safe: false,
+                            ..Default::default()
+                        },
+                    )?,
+                    None => new_null_array(field.data_type(), b.num_rows()),
+                };
+                if let Some((_, kind)) = target.variants.iter().find(|(n, _)| n == field.name()) {
+                    col = crate::variant::canonicalize_array(kind, &col)?;
+                }
+                cols.push(col);
+            }
+            rows += b.num_rows() as i64;
+            dml::check_required_fields(&arrow_target, &cols)?;
+            for &(pos, limit) in &limits {
+                dml::check_string_length(arrow_target.field(pos).name(), &cols[pos], limit)?;
+            }
+            aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
         }
-        target_fields
-            .iter()
-            .map(|f| names.iter().position(|n| *n == f.name))
-            .collect()
-    };
-    let mut rows: i64 = 0;
-    let limits = target.bounded_strings()?;
-    let mut aligned = Vec::with_capacity(batches.len());
-    for b in batches {
-        if b.num_columns() != expected {
-            return Err(EngineError::syntax(format!(
-                "INSERT has {} target columns but the source has {}",
-                expected,
-                b.num_columns()
-            )));
-        }
-        let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
-        for (i, field) in arrow_target.fields().iter().enumerate() {
-            let col = match positions[i] {
-                // 変換できない値をNULLにしない（安全でない変換はエラー）。
-                Some(p) => cast_with_options(
-                    b.column(p),
-                    field.data_type(),
-                    &CastOptions {
-                        safe: false,
-                        ..Default::default()
-                    },
-                )?,
-                None => new_null_array(field.data_type(), b.num_rows()),
-            };
-            cols.push(col);
-        }
-        rows += b.num_rows() as i64;
-        dml::check_required_fields(&arrow_target, &cols)?;
-        for &(pos, limit) in &limits {
-            dml::check_string_length(arrow_target.field(pos).name(), &cols[pos], limit)?;
-        }
-        aligned.push(RecordBatch::try_new(Arc::clone(&arrow_target), cols)?);
-    }
-    // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。
-    dml::check_row_access(
-        security,
-        &target.policies,
-        &target.timestamp_zones,
-        &arrow_target,
-        aligned.clone(),
-    )
-    .await?;
+        // 書き込み後の検査（ADR-0001 §8）: 入れる行が行アクセスポリシーを満たすこと。ファイルを書く前に確かめる。
+        dml::check_row_access(
+            security,
+            &target.policies,
+            &target.timestamp_zones,
+            &arrow_target,
+            aligned.clone(),
+        )
+        .await?;
 
-    // 0行なら何も書かず、コミットもしない（OVERWRITE は、0行でも中身を空にする）。
-    if rows == 0 && !insert.overwrite {
-        return Ok(write_result(
+        // 0行なら何も書かず、コミットもしない（OVERWRITE は、0行でも中身を空にする）。
+        // ただし Stream を消費した INSERT は、0行でも消費の証拠を出力コミットの summary に残す。
+        if rows == 0 && !insert.overwrite && streams.is_empty() {
+            return Ok(write_result(
+                target,
+                evidence,
+                None,
+                "number of rows inserted",
+                Some(0),
+                pinned,
+            ));
+        }
+        if let Some(id) = identity {
+            aligned = crate::row_identity::assign(metadata.current_schema(), id, aligned)?;
+        }
+        let data_files = dml::write_data_files(table, aligned, &evidence).await?;
+        let change = SnapshotChange {
+            added_data: data_files,
+            remove_all: insert.overwrite,
+            streams: streams.to_vec(),
+            ..Default::default()
+        };
+        let built = if let Some(branch) = target.wap_branch.as_deref() {
+            crate::snapshot::build_branch_commit(table, change, &evidence, "wap", branch).await?
+        } else {
+            build_commit(
+                table,
+                change,
+                &evidence,
+                if insert.overwrite {
+                    "insert-overwrite"
+                } else {
+                    "insert"
+                },
+            )
+            .await?
+        };
+        Ok(write_result(
             target,
             evidence,
-            None,
+            Some(built),
             "number of rows inserted",
-            Some(0),
+            Some(rows),
             pinned,
-        ));
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shirokuma_contracts::command::CopyFile;
+
+    fn stage_binding(options: &[(&str, &str)], sources: Vec<StageSource>) -> StageBinding {
+        StageBinding {
+            name: "__SHIROKUMA_STAGE_0".into(),
+            options: options
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            min_columns: 0,
+            sources,
+        }
     }
-    if let Some(id) = identity {
-        aligned = crate::row_identity::assign(metadata.current_schema(), id, aligned)?;
+
+    fn staged_source(size: u64) -> StageSource {
+        StageSource {
+            file: CopyFile {
+                name: "data.csv".into(),
+                location: "http://127.0.0.1:1/data.csv".into(),
+                etag: "\"etag\"".into(),
+                size,
+            },
+            url: "http://127.0.0.1:1/data.csv".into(),
+        }
     }
-    let data_files = dml::write_data_files(table, aligned, &evidence).await?;
-    let change = SnapshotChange {
-        added_data: data_files,
-        remove_all: insert.overwrite,
-        ..Default::default()
-    };
-    let built = build_commit(
-        table,
-        change,
-        &evidence,
-        if insert.overwrite {
-            "insert-overwrite"
-        } else {
-            "insert"
-        },
-    )
-    .await?;
-    Ok(write_result(
-        target,
-        evidence,
-        Some(built),
-        "number of rows inserted",
-        Some(rows),
-        pinned,
-    ))
+
+    #[tokio::test]
+    async fn stage_query_rejects_unsupported_options_before_reads() {
+        let unsupported = [
+            ("RECORD_DELIMITER", ";"),
+            ("ESCAPE", "\\"),
+            ("ESCAPE_UNENCLOSED_FIELD", "\\"),
+            ("MULTI_LINE", "TRUE"),
+            ("DATE_FORMAT", "AUTO"),
+            ("TIMESTAMP_FORMAT", "AUTO"),
+            ("TIME_FORMAT", "AUTO"),
+            ("ENCODING", "UTF8"),
+            ("REPLACE_INVALID_CHARACTERS", "TRUE"),
+            ("UNKNOWN_OPTION", "TRUE"),
+        ];
+        for (key, value) in unsupported {
+            let stage = stage_binding(&[("TYPE", "CSV"), (key, value)], vec![staged_source(1)]);
+            let Err(error) = stage_provider(&stage).await else {
+                panic!("{key} must be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{key}");
+            assert!(error.message.contains(key), "{key}: {}", error.message);
+        }
+        let invalid = vec![
+            vec![("TYPE", "JSON")],
+            vec![("TYPE", "PARQUET")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "GZIP")],
+            vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "FALSE")],
+            vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "YES")],
+            vec![("TYPE", "CSV"), ("SKIP_BYTE_ORDER_MARK", "1")],
+            vec![("TYPE", "CSV"), ("ERROR_ON_COLUMN_COUNT_MISMATCH", "TRUE")],
+            vec![("TYPE", "CSV"), ("STRIP_OUTER_ARRAY", "TRUE")],
+        ];
+        for options in invalid {
+            let stage = stage_binding(&options, vec![staged_source(1)]);
+            let Err(error) = stage_provider(&stage).await else {
+                panic!("{options:?} must be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{options:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_query_accepts_supported_named_and_inline_options() {
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("TYPE", "CSV")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "AUTO")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "NONE")],
+            vec![
+                ("TYPE", "CSV"),
+                ("FIELD_DELIMITER", "|"),
+                ("FIELD_OPTIONALLY_ENCLOSED_BY", "'"),
+                ("NULL_IF", "('NIL','NULL')"),
+                ("EMPTY_FIELD_AS_NULL", "TRUE"),
+                ("TRIM_SPACE", "TRUE"),
+                ("SKIP_HEADER", "1"),
+                ("PARSE_HEADER", "FALSE"),
+            ],
+            vec![
+                ("TYPE", "CSV"),
+                ("PARSE_HEADER", "TRUE"),
+                ("SKIP_BYTE_ORDER_MARK", "TRUE"),
+                ("SKIP_BLANK_LINES", "TRUE"),
+            ],
+            vec![("TYPE", "CSV"), ("SKIP_BYTE_ORDER_MARK", "FALSE")],
+        ];
+        for options in cases {
+            let stage = stage_binding(&options, vec![]);
+            assert!(stage_provider(&stage).await.is_ok(), "{options:?}");
+        }
+
+        let parsed = stage_csv_options(&std::collections::BTreeMap::from([
+            ("TYPE".to_string(), "CSV".to_string()),
+            ("FIELD_DELIMITER".to_string(), "|".to_string()),
+            ("FIELD_OPTIONALLY_ENCLOSED_BY".to_string(), "'".to_string()),
+            ("NULL_IF".to_string(), "('NIL','NULL')".to_string()),
+            ("EMPTY_FIELD_AS_NULL".to_string(), "TRUE".to_string()),
+            ("TRIM_SPACE".to_string(), "TRUE".to_string()),
+            ("SKIP_HEADER".to_string(), "1".to_string()),
+            ("PARSE_HEADER".to_string(), "FALSE".to_string()),
+        ]))
+        .unwrap();
+        assert_eq!(parsed.delimiter, b'|');
+        assert_eq!(parsed.quote, Some(b'\''));
+        assert_eq!(parsed.nulls, vec!["NIL".to_string(), "NULL".to_string()]);
+        assert!(parsed.empty_as_null);
+        assert!(parsed.trim_space);
+        assert_eq!(parsed.skip_header, 1);
+        assert!(!parsed.parse_header);
+    }
+
+    #[tokio::test]
+    async fn stage_query_preserves_existing_limits() {
+        let mut stage = stage_binding(&[("TYPE", "CSV")], vec![]);
+        stage.min_columns = STAGE_QUERY_MAX_COLUMNS as u32 + 1;
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("too many requested columns must be rejected");
+        };
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+
+        let stage = stage_binding(
+            &[("TYPE", "CSV")],
+            vec![staged_source(STAGE_QUERY_MAX_BYTES + 1)],
+        );
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("oversized declared input must be rejected");
+        };
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+
+        let stage = stage_binding(
+            &[("TYPE", "CSV"), ("RECORD_DELIMITER", ";")],
+            vec![staged_source(STAGE_QUERY_MAX_BYTES + 1)],
+        );
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("unsupported options must be rejected first");
+        };
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported);
+    }
 }

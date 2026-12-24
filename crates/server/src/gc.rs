@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 #[serde(tag = "stage", rename_all = "snake_case")]
 enum Request {
     Clone {
-        step: shirokuma_contracts::clone::CloneStep,
+        step: Box<shirokuma_contracts::clone::CloneStep>,
     },
     Plan {
         inventory: Inventory,
@@ -38,7 +38,7 @@ impl Worker {
     async fn handle(&self, request: Request) -> Result<Value, EngineError> {
         let gc = Collector::new(&self.engine, &self.config, &self.bucket)?;
         match request {
-            Request::Clone { step } => Ok(self.engine.clone_reply(step).await),
+            Request::Clone { step } => Ok(self.engine.clone_reply(*step).await),
             Request::Plan { inventory } => Ok(serde_json::to_value(gc.plan(inventory).await?)?),
             Request::Sweep { inventory, plan } => {
                 Ok(serde_json::to_value(gc.collect(&plan, inventory).await?)?)
@@ -73,6 +73,32 @@ impl Worker {
                     Ok(value) => println!("{value}"),
                     Err(e) => println!("{}", json!({"error":e.code.as_str()})),
                 }
+            }
+        }
+    }
+}
+
+/// Native task timer: only emits ticks on its own tokio interval. The Node edge performs
+/// scheduling and execution against the Account journal, independently of GC.
+pub async fn task_worker() -> Result<(), Box<dyn std::error::Error>> {
+    let seconds: u64 = std::env::var("SHIROKUMA_TASK_INTERVAL_SECONDS")
+        .unwrap_or_else(|_| "60".into())
+        .parse()?;
+    if seconds == 0 {
+        return Err("Invalid task interval".into());
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(seconds));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        println!("tick");
+        loop {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line.trim() == "done" {
+                break;
             }
         }
     }

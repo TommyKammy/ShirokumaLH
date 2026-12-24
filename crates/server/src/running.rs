@@ -6,7 +6,7 @@
 //!
 //! 文は [`statements`] のランタイムで実行する。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use std::sync::Arc;
@@ -67,6 +67,26 @@ pub async fn limits(stop: Arc<Cancel>, queue_ms: Option<u64>, run_ms: Option<u64
     )
 }
 
+/// 文の中断の理由（手動の `ABORT ALL QUERIES` か Resource Monitor の即時停止）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CancelReason {
+    Abort,
+    Monitor,
+}
+
+impl CancelReason {
+    pub const fn message(self) -> &'static str {
+        match self {
+            CancelReason::Abort => {
+                "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES)."
+            }
+            CancelReason::Monitor => {
+                "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Running {
     inner: Mutex<Inner>,
@@ -74,21 +94,21 @@ pub struct Running {
 
 #[derive(Default)]
 struct Inner {
-    active: HashMap<String, oneshot::Sender<()>>,
-    cancelled: HashSet<String>,
+    active: HashMap<String, oneshot::Sender<CancelReason>>,
+    cancelled: HashMap<String, CancelReason>,
     order: VecDeque<String>,
 }
 
 impl Running {
-    /// 文を実行中として登録する。すでに中断されていれば `None`。
-    pub fn register(&self, id: &str) -> Option<oneshot::Receiver<()>> {
+    /// 文を実行中として登録する。すでに中断されていれば、その理由を返す。
+    pub fn register(&self, id: &str) -> Result<oneshot::Receiver<CancelReason>, CancelReason> {
         let mut inner = self.lock();
-        if inner.cancelled.contains(id) {
-            return None;
+        if let Some(reason) = inner.cancelled.get(id) {
+            return Err(*reason);
         }
         let (tx, rx) = oneshot::channel();
         inner.active.insert(id.to_string(), tx);
-        Some(rx)
+        Ok(rx)
     }
 
     /// 文が終わった（中断の対象から外す）。
@@ -96,10 +116,11 @@ impl Running {
         self.lock().active.remove(id);
     }
 
-    /// 文を中断する。実行中なら真。まだ着いていない文のために、IDを覚えておく。
-    pub fn cancel(&self, id: &str) -> bool {
+    /// 文を中断する。実行中なら真。まだ着いていない文のために、IDと理由を覚えておく。
+    pub fn cancel(&self, id: &str, reason: CancelReason) -> bool {
         let mut inner = self.lock();
-        if inner.cancelled.insert(id.to_string()) {
+        if !inner.cancelled.contains_key(id) {
+            inner.cancelled.insert(id.to_string(), reason);
             inner.order.push_back(id.to_string());
             while inner.order.len() > REMEMBERED {
                 if let Some(old) = inner.order.pop_front() {
@@ -109,7 +130,7 @@ impl Running {
         }
         match inner.active.remove(id) {
             Some(tx) => {
-                let _ = tx.send(());
+                let _ = tx.send(reason);
                 true
             }
             None => false,
@@ -131,15 +152,15 @@ mod tests {
     async fn cancel_wakes_a_running_statement_and_rejects_a_late_one() {
         let r = Running::default();
         let rx = r.register("a").unwrap();
-        assert!(r.cancel("a"));
-        rx.await.unwrap();
-        // 中断の要求が先に着いた文は、登録できない（すぐに QUERY_CANCELLED）。
-        assert!(!r.cancel("b"));
-        assert!(r.register("b").is_none());
+        assert!(r.cancel("a", CancelReason::Abort));
+        assert_eq!(rx.await.unwrap(), CancelReason::Abort);
+        // 中断の要求が先に着いた文は、登録できない（理由を返してすぐに QUERY_CANCELLED）。
+        assert!(!r.cancel("b", CancelReason::Monitor));
+        assert_eq!(r.register("b").unwrap_err(), CancelReason::Monitor);
         // 終わった文の中断は何もしない。
         let _rx = r.register("c").unwrap();
         r.finish("c");
-        assert!(!r.cancel("c"));
+        assert!(!r.cancel("c", CancelReason::Abort));
     }
 
     #[tokio::test]
@@ -166,9 +187,9 @@ mod tests {
     fn remembers_a_bounded_number_of_cancelled_ids() {
         let r = Running::default();
         for i in 0..=REMEMBERED {
-            r.cancel(&i.to_string());
+            r.cancel(&i.to_string(), CancelReason::Abort);
         }
-        assert!(r.register("0").is_some());
-        assert!(r.register(&REMEMBERED.to_string()).is_none());
+        assert!(r.register("0").is_ok());
+        assert!(r.register(&REMEMBERED.to_string()).is_err());
     }
 }

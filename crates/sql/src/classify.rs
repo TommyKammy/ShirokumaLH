@@ -332,8 +332,16 @@ impl Visitor for Walker<'_> {
         {
             self.versions.insert(expr);
         }
+        // `name(args)` の表関数。ただし `FROM @stage (...)` はステージ参照。
+        let stage = matches!(
+            factor,
+            TableFactor::Table { name, .. } if crate::stage::is_stage_name(name).is_some()
+        );
+        if stage {
+            self.caps.insert(Capabilities::READ);
+            return ControlFlow::Continue(());
+        }
         let r = match factor {
-            // `name(args)` の表関数。
             TableFactor::Table {
                 name,
                 args: Some(_),

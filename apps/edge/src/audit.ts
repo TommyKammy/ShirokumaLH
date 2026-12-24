@@ -161,7 +161,9 @@ async function recordResponse(event: AuditEvent, res: Response): Promise<void> {
       const body = await res.clone().json().catch(() => null) as {code?: unknown} | null;
       if (typeof body?.code === "string") return auditFailure(event, body.code);
     }
-    if (!event.profile) event.profile = JSON.stringify({ route: res.headers.get("x-shirokuma-route") === "warehouse" ? "warehouse" : "control" });
+    const actual = event.profile ||
+      JSON.stringify({ route: res.headers.get("x-shirokuma-route") === "warehouse" ? "warehouse" : "control" });
+    event.profile = actual;
   }
   if (event.event_type === "LOGIN" && res.status >= 300 && res.status < 400) {
     if (/[?&]error=/.test(res.headers.get("location") ?? "")) auditFailure(event, "LOGIN_REJECTED");

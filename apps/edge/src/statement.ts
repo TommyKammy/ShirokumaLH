@@ -7,6 +7,7 @@
 import { rememberQuery, rememberShow } from "./query/store";
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, type UploadAdmission, type UploadResult, isOperationId, operationIdsForWarehouse } from "./account/service";
+import { base64ToBytes } from "./account/export";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
 import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
@@ -74,6 +75,8 @@ export interface StatementDeps {
   resultPage?(warehouse: string, session: string, id: string, index: number): Promise<Response>;
   /** ウェアハウスのDO（オブジェクトIDで引く）に文を送る。応答は wire.ts の gateResponse の形。 */
   warehouse(id: string, session: string, sql: string, options?: WarehouseOptions): Promise<Response>;
+  /** 大きすぎて応答ヘッダーに載らない内部プロファイルを、同じ文の query_id で取り出す。 */
+  profile?(warehouse: string, queryId: string, session: string): Promise<string | null>;
   /** Account DOへの読むだけの問い合わせの待ち時間（既定 5秒）。 */
   accountLookupTimeoutMs?: number;
 }
@@ -162,11 +165,13 @@ export async function runStatement(
 // 公開応答（MCP、ページングの初回を含む）に転送しない。
 function stripProfile(res: Response, event?: AuditEvent): Response {
   const header = "x-shirokuma-internal-profile";
+  const ref = "x-shirokuma-profile-ref";
   const value = res.headers.get(header);
-  if (value === null) return res;
-  if (event && value.length <= 6144) event.profile = value;
+  if (value === null && !res.headers.has(ref)) return res;
+  if (event && value !== null) event.profile = value;
   const headers = new Headers(res.headers);
   headers.delete(header);
+  headers.delete(ref);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -186,7 +191,7 @@ async function executeStatement(
   const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas } = command;
   // An omitted operation ID still needs durable admission: without the original
   // query ID in the journal a lost commit reply cannot be indexed on recovery.
-  const dataWrite = command.merge || command.overwrite || command.copy_into || insert_values || insert_select || simple_delete || simple_update || truncate;
+  const dataWrite = command.merge || command.overwrite || command.copy_into || command.copy_export || insert_values || insert_select || simple_delete || simple_update || truncate || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard;
   const operation = operationId ?? (dataWrite || ctas ? uuid7() : undefined);
   if (event) {
     if (operation) event.operation_id = operation.toLowerCase();
@@ -199,17 +204,28 @@ async function executeStatement(
   if ((command.files === "Put" || command.files === "Get") && options.route !== "CLI") {
     throw edgeError("FEATURE_NOT_SUPPORTED", "PUT and GET require the CLI.");
   }
+  if (command.stage_select && operationId !== undefined) throw operationIdsForWarehouse();
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     return queryControl(d, key, cancel_query, auditActor(event));
   }
-  if (ctas || route === "control" || dataWrite) {
+  if (ctas || route === "control" || dataWrite || command.stage_select) {
     const queryId = event?.query_id ?? crypto.randomUUID();
     const r = await fromAccount(() => d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion));
+    if (event && r.profile) event.profile = r.profile;
     if (event && r.executedOn) {
       event.warehouse_id = r.executedOn;
       if (options.session?.warehouse_id === r.executedOn) event.warehouse_name = options.session.warehouse ?? "";
+    }
+    if (r.kind === "stage_arrow") {
+      const headers = new Headers({
+        "content-type": ARROW_STREAM,
+        "x-shirokuma-route": "warehouse",
+        "x-shirokuma-authz-version": String(r.version),
+        "x-shirokuma-query-id": queryId,
+      });
+      return new Response(base64ToBytes(r.arrow) as unknown as BodyInit, { headers });
     }
     if (r.kind === "merge" || r.kind === "insert" || r.kind === "delete" || r.kind === "update" || r.kind === "truncate") {
       const headers = new Headers({
@@ -247,7 +263,7 @@ async function executeStatement(
       if (d.results && r.show) await rememberShow(d.results, queryId, sql, r.show);
       const response = rowsResponse(route, r.rows, r.version, { name: r.warehouse, id: r.warehouse_id }, r.operation);
       if (r.operation) response.headers.set("x-shirokuma-operation-id", r.operation);
-      if (ctas || command.copy_into) response.headers.set("x-shirokuma-query-id", queryId);
+      if (ctas || command.copy_into || command.copy_export || command.wap_write || command.wap_audit || command.wap_publish || command.wap_discard) response.headers.set("x-shirokuma-query-id", queryId);
       return response;
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
@@ -298,6 +314,17 @@ async function runOnWarehouse(
     if (res.status !== 307 || !isWarehouseId(redirect)) break;
     warehouse = redirect;
     res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
+  }
+  if (event && warehouse !== null && res.headers.get("x-shirokuma-internal-profile") === null && d.profile) {
+    const queryId = res.headers.get("x-shirokuma-query-id");
+    if (queryId) {
+      try {
+        const profile = await d.profile(warehouse, queryId, key);
+        if (profile) event.profile = profile;
+      } catch {
+        // The statement result is unchanged; recordResponse falls back to the route-only profile.
+      }
+    }
   }
   if (event && res.headers.get("x-shirokuma-route") === "warehouse") {
     event.warehouse_id = warehouse;

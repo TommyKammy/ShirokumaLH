@@ -20,6 +20,9 @@ jobs:
   rust:
     name: Rust（fmt・clippy・テスト・ゼロ依存・ネイティブ版の結合）
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: ツールチェーン（rust-toolchain.toml）
@@ -38,6 +41,14 @@ jobs:
         run: |
           source deploy/native/env.sh
           cargo test --workspace
+      - name: デバッグ版サーバーの保存
+        uses: actions/upload-artifact@v7
+        with:
+          name: shirokuma-server-debug
+          path: target/debug/shirokuma-server
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - name: 依存のログ（失敗時）
         if: failure()
         run: docker compose -f deploy/native/compose.yaml logs --no-color | tail -200
@@ -80,18 +91,30 @@ jobs:
         run: pnpm typecheck
       - name: テスト
         run: pnpm test
+      - name: core.wasm の保存
+        uses: actions/upload-artifact@v7
+        with:
+          name: core-wasm
+          path: apps/edge/wasm/core.wasm
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
-  contracts:
-    name: 契約テスト（Workers版とネイティブ版のエッジ）
+  contracts-base:
+    name: 契約テスト（ブラウザ・両環境の比較・復旧・MCP）
     # 計画09: 同じ契約テストを wrangler dev（ENGINE_URL でネイティブ版のエンジンへ）と Node のエッジに流し、
     # 手順ごとの結果（行・エラーコード・HTTPステータス）が同じかを突き合わせる（scripts/contracts.sh）。
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: ツールチェーン（rust-toolchain.toml）
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: contracts
           key: contracts
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -106,24 +129,105 @@ jobs:
       - name: 両ターゲットの契約テストとワークベンチの操作
         env:
           SHIROKUMA_BROWSER_TEST: "1"
+          SHIROKUMA_CONTRACT_SUITE: base
         run: scripts/contracts.sh
 
-  container:
-    name: Containerのイメージ（静的リンク・100 MB未満）
+  contracts-automation:
+    name: 契約テスト（Stream・Task・Resource Monitor）
+    needs: [rust, typescript]
+    runs-on: ubuntu-latest
+    env:
+      SHIROKUMA_GC_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: デバッグ版サーバーの取得
+        uses: actions/download-artifact@v8
+        with:
+          name: shirokuma-server-debug
+          path: target/debug
+      - name: core.wasm の取得
+        uses: actions/download-artifact@v8
+        with:
+          name: core-wasm
+          path: apps/edge/wasm
+      - name: 実行権限の付与
+        run: chmod +x target/debug/shirokuma-server
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ネイティブ版の依存（docker compose）
+        run: deploy/native/up.sh
+      - name: Node版エッジのビルド
+        run: pnpm --dir apps/edge build:node
+      - name: ストリーム契約（GCパイプライン）
+        env:
+          LH_TEST: stream
+        run: bash scripts/gc-contracts.sh
+      - name: タスク契約（スケジュール・履歴・再起動）
+        env:
+          LH_TEST: task
+        run: bash scripts/gc-contracts.sh
+      - name: リソース監視契約（通知・2段階停止・割り当て解除）
+        env:
+          LH_TEST: resource-monitor
+        run: bash scripts/gc-contracts.sh
+
+  contracts:
+    name: 契約テスト（Workers版とネイティブ版のエッジ）
+    needs: [contracts-base, contracts-automation]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 依存ジョブの結果を確認
+        env:
+          BASE_RESULT: ${{ needs['contracts-base'].result }}
+          AUTOMATION_RESULT: ${{ needs['contracts-automation'].result }}
+        run: |
+          echo "contracts-base: $BASE_RESULT"
+          echo "contracts-automation: $AUTOMATION_RESULT"
+          if [[ "$BASE_RESULT" != success || "$AUTOMATION_RESULT" != success ]]; then
+            echo "NG: 契約テストの依存ジョブが成功しませんでした" >&2
+            exit 1
+          fi
+
+  musl:
+    name: musl静的エンジン（ビルド・スモーク・大きさ）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: ツールチェーン（rust-toolchain.toml）
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - name: musl キャッシュキーの計算
+        id: musl-key
+        run: |
+          key="$(bash scripts/ci-engine-key.sh)"
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: 静的エンジンのキャッシュ
+        id: musl-cache
+        uses: actions/cache@v5
         with:
+          path: apps/warehouse/container/shirokuma-server
+          key: ${{ steps.musl-key.outputs.key }}
+      - name: Rust キャッシュ（キャッシュミス時）
+        if: steps.musl-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: container
           key: container-musl
-      - uses: mlugg/setup-zig@v2
+      - name: Zig の準備（キャッシュミス時）
+        if: steps.musl-cache.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: cargo-zigbuild
+      - name: cargo-zigbuild の導入（キャッシュミス時）
+        if: steps.musl-cache.outputs.cache-hit != 'true'
         run: pip install cargo-zigbuild==0.24.1
-      - name: エンジンの静的リンク（x86_64-unknown-linux-musl）
+      - name: エンジンの静的リンク（x86_64-unknown-linux-musl、キャッシュミス時）
+        if: steps.musl-cache.outputs.cache-hit != 'true'
         run: apps/warehouse/scripts/build-engine.sh
       - name: イメージのビルドと大きさの検査
         run: |
@@ -139,6 +243,45 @@ jobs:
           docker logs engine 2>&1 | tee engine.log
           test "$code" = 0
           grep -q "max lifetime reached" engine.log
+      - name: 静的エンジンの保存
+        uses: actions/upload-artifact@v7
+        with:
+          name: shirokuma-server-musl
+          path: apps/warehouse/container/shirokuma-server
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  container:
+    name: Containerのイメージ（静的リンク・100 MB未満）
+    needs: [musl, typescript]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 依存ジョブの結果を確認
+        env:
+          MUSL_RESULT: ${{ needs.musl.result }}
+          TYPESCRIPT_RESULT: ${{ needs.typescript.result }}
+        run: |
+          echo "musl: $MUSL_RESULT"
+          echo "typescript: $TYPESCRIPT_RESULT"
+          if [[ "$MUSL_RESULT" != success || "$TYPESCRIPT_RESULT" != success ]]; then
+            echo "NG: musl または TypeScript ジョブが成功しませんでした" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: 静的エンジンの取得
+        uses: actions/download-artifact@v8
+        with:
+          name: shirokuma-server-musl
+          path: apps/warehouse/container
+      - name: 静的エンジンの実行権限
+        run: chmod +x apps/warehouse/container/shirokuma-server
+      - name: core.wasm の取得
+        uses: actions/download-artifact@v8
+        with:
+          name: core-wasm
+          path: apps/edge/wasm
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -152,7 +295,6 @@ jobs:
           "$RUNNER_TEMP/restore/bin/python" -B deploy/cloudflare/test_restore_iceberg.py
       - name: 配布物と両 Worker のオフライン検証
         run: |
-          apps/edge/scripts/build-core.sh
           deploy/native/build.sh shirokumalh-native:local --built
           deploy/cloudflare/check.sh
       - name: Compose の新規起動・再起動・暗号化バックアップ・別環境への復元

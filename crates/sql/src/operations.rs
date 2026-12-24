@@ -98,6 +98,7 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::ShowOperations { .. } => "SHOW OPERATIONS".into(),
         Command::CreateRole { .. } => "CREATE ROLE".into(),
         Command::CreateWarehouse { .. } => "CREATE WAREHOUSE".into(),
+        Command::CreateResourceMonitor { .. } => "CREATE RESOURCE MONITOR".into(),
         Command::AlterWarehouse { .. } => "ALTER WAREHOUSE".into(),
         Command::AlterContainer { object_type, .. } => {
             format!("ALTER {}", kind_keyword(*object_type))
@@ -105,17 +106,35 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::CreateDatabase { .. } => "CREATE DATABASE".into(),
         Command::CreateSchema { .. } => "CREATE SCHEMA".into(),
         Command::CreateTable { .. } | Command::CreateTableLike { .. } => "CREATE TABLE".into(),
+        Command::CreateStream { .. } => "CREATE STREAM".into(),
+        Command::WapWrite { .. } => "WRITE WAP".into(),
+        Command::ShowWaps { .. } => "SHOW WAPS".into(),
+        Command::WapAudit { .. } => "AUDIT WAP".into(),
+        Command::WapPublish { .. } => "PUBLISH WAP".into(),
+        Command::WapDiscard { .. } => "DISCARD WAP".into(),
+        Command::CreateTask { .. } => "CREATE TASK".into(),
+        Command::AlterTask { .. } => "ALTER TASK".into(),
+        Command::ExecuteTask { .. } => "EXECUTE TASK".into(),
+        Command::CreateStorageIntegration { .. } => "CREATE INTEGRATION".into(),
+        Command::AlterStorageIntegration { .. } => "ALTER INTEGRATION".into(),
+        Command::CreatePipe { .. } => "CREATE PIPE".into(),
+        Command::AlterPipe { .. } => "ALTER PIPE".into(),
         Command::AlterColumns { .. } => "ALTER TABLE".into(),
         Command::AlterRelation { object_type, .. } => {
             format!("ALTER {}", kind_keyword(*object_type))
         }
         Command::CreateView { .. } => "CREATE VIEW".into(),
         Command::CreatePolicy { policy_type, .. } => format!("CREATE {}", policy(policy_type)),
+        Command::CreateTag { .. } => "CREATE TAG".into(),
+        Command::AlterTagMasking { .. } => "ALTER TAG".into(),
         Command::AlterPolicyBody { policy_type, .. }
         | Command::AlterPolicyComment { policy_type, .. } => {
             format!("ALTER {}", policy(policy_type))
         }
-        Command::AlterColumnMasking { .. } | Command::AlterRowAccess { .. } => "ALTER TABLE".into(),
+        Command::AlterColumnMasking { .. }
+        | Command::AlterRowAccess { .. }
+        | Command::SetTag { .. }
+        | Command::UnsetTag { .. } => "ALTER TABLE".into(),
         Command::Drop { object_type, .. } => format!("DROP {}", kind_keyword(*object_type)),
         Command::GrantRole { .. } => "GRANT ROLE".into(),
         Command::RevokeRole { .. } => "REVOKE ROLE".into(),
@@ -127,6 +146,7 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::ShowPolicyReferences { .. } => "SHOW POLICY REFERENCES".into(),
         Command::Describe { .. } => "DESCRIBE".into(),
         Command::CopyInto { .. } => "COPY INTO".into(),
+        Command::CopyExport { .. } => "COPY INTO".into(),
         Command::Truncate { .. } => "TRUNCATE".into(),
         Command::Begin => "BEGIN".into(),
         Command::Commit => "COMMIT".into(),
