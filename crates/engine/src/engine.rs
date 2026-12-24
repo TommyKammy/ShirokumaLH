@@ -2435,19 +2435,40 @@ fn stage_query_limit(reason: &str) -> EngineError {
     )
 }
 
-/// Load all files of a bound stage into an in-memory Arrow table with `$1..$N` string columns.
-async fn stage_provider(
-    stage: &StageBinding,
-) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-    let options = crate::csv::CsvOptions::from_options(&stage.options, true)
-        .ok_or_else(|| EngineError::unsupported("Unsupported stage file format options."))?;
-    if stage.options.get("TYPE").is_some_and(|t| t != "CSV") {
+/// File-format options interpreted by direct stage CSV reads.
+/// This is the subset of the engine's COPY validator options that direct stage
+/// queries actually implement.
+const STAGE_CSV_OPTION_KEYS: &[&str] = &[
+    "TYPE",
+    "COMPRESSION",
+    "SKIP_HEADER",
+    "FIELD_DELIMITER",
+    "PARSE_HEADER",
+    "FIELD_OPTIONALLY_ENCLOSED_BY",
+    "TRIM_SPACE",
+    "NULL_IF",
+    "EMPTY_FIELD_AS_NULL",
+    "SKIP_BYTE_ORDER_MARK",
+    "SKIP_BLANK_LINES",
+];
+
+fn stage_csv_options(
+    effective: &std::collections::BTreeMap<String, String>,
+) -> Result<crate::csv::CsvOptions> {
+    if let Some(key) = effective
+        .keys()
+        .find(|key| !STAGE_CSV_OPTION_KEYS.contains(&key.as_str()))
+    {
+        return Err(EngineError::unsupported(format!(
+            "Unsupported stage file format options: {key}."
+        )));
+    }
+    if effective.get("TYPE").is_some_and(|t| t != "CSV") {
         return Err(EngineError::unsupported(
             "Stage queries support CSV files only.",
         ));
     }
-    if stage
-        .options
+    if effective
         .get("COMPRESSION")
         .is_some_and(|c| !matches!(c.as_str(), "AUTO" | "NONE"))
     {
@@ -2455,6 +2476,32 @@ async fn stage_provider(
             "Stage queries support uncompressed CSV files only.",
         ));
     }
+    for key in ["SKIP_BYTE_ORDER_MARK", "SKIP_BLANK_LINES"] {
+        if let Some(value) = effective.get(key)
+            && !matches!(value.as_str(), "TRUE" | "FALSE")
+        {
+            return Err(EngineError::unsupported(format!(
+                "Unsupported stage file format options: {key}."
+            )));
+        }
+    }
+    if effective
+        .get("SKIP_BLANK_LINES")
+        .is_some_and(|v| v == "FALSE")
+    {
+        return Err(EngineError::unsupported(
+            "Stage queries always skip blank lines.",
+        ));
+    }
+    crate::csv::CsvOptions::from_options(effective, true)
+        .ok_or_else(|| EngineError::unsupported("Unsupported stage file format options."))
+}
+
+/// Load all files of a bound stage into an in-memory Arrow table with `$1..$N` string columns.
+async fn stage_provider(
+    stage: &StageBinding,
+) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    let options = stage_csv_options(&stage.options)?;
     let requested_columns = usize::try_from(stage.min_columns).unwrap_or(usize::MAX);
     if requested_columns > STAGE_QUERY_MAX_COLUMNS {
         return Err(stage_query_limit("too many requested columns"));
@@ -2517,7 +2564,15 @@ async fn stage_provider(
                 "Stage input changed before it was read.",
             ));
         }
-        let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+        let data = if stage
+            .options
+            .get("SKIP_BYTE_ORDER_MARK")
+            .is_none_or(|v| v == "TRUE")
+        {
+            data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data)
+        } else {
+            data.as_slice()
+        };
         let limits = crate::csv::ParseLimits {
             records: STAGE_QUERY_MAX_ROWS.saturating_sub(total_records),
             columns: STAGE_QUERY_MAX_COLUMNS,
@@ -3651,4 +3706,153 @@ fn prepare_insert<'a>(
             pinned,
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shirokuma_contracts::command::CopyFile;
+
+    fn stage_binding(options: &[(&str, &str)], sources: Vec<StageSource>) -> StageBinding {
+        StageBinding {
+            name: "__SHIROKUMA_STAGE_0".into(),
+            options: options
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            min_columns: 0,
+            sources,
+        }
+    }
+
+    fn staged_source(size: u64) -> StageSource {
+        StageSource {
+            file: CopyFile {
+                name: "data.csv".into(),
+                location: "http://127.0.0.1:1/data.csv".into(),
+                etag: "\"etag\"".into(),
+                size,
+            },
+            url: "http://127.0.0.1:1/data.csv".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_query_rejects_unsupported_options_before_reads() {
+        let unsupported = [
+            ("RECORD_DELIMITER", ";"),
+            ("ESCAPE", "\\"),
+            ("ESCAPE_UNENCLOSED_FIELD", "\\"),
+            ("MULTI_LINE", "TRUE"),
+            ("DATE_FORMAT", "AUTO"),
+            ("TIMESTAMP_FORMAT", "AUTO"),
+            ("TIME_FORMAT", "AUTO"),
+            ("ENCODING", "UTF8"),
+            ("REPLACE_INVALID_CHARACTERS", "TRUE"),
+            ("UNKNOWN_OPTION", "TRUE"),
+        ];
+        for (key, value) in unsupported {
+            let stage = stage_binding(&[("TYPE", "CSV"), (key, value)], vec![staged_source(1)]);
+            let Err(error) = stage_provider(&stage).await else {
+                panic!("{key} must be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{key}");
+            assert!(error.message.contains(key), "{key}: {}", error.message);
+        }
+        let invalid = vec![
+            vec![("TYPE", "JSON")],
+            vec![("TYPE", "PARQUET")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "GZIP")],
+            vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "FALSE")],
+            vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "YES")],
+            vec![("TYPE", "CSV"), ("SKIP_BYTE_ORDER_MARK", "1")],
+            vec![("TYPE", "CSV"), ("ERROR_ON_COLUMN_COUNT_MISMATCH", "TRUE")],
+            vec![("TYPE", "CSV"), ("STRIP_OUTER_ARRAY", "TRUE")],
+        ];
+        for options in invalid {
+            let stage = stage_binding(&options, vec![staged_source(1)]);
+            let Err(error) = stage_provider(&stage).await else {
+                panic!("{options:?} must be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{options:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_query_accepts_supported_named_and_inline_options() {
+        let cases: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("TYPE", "CSV")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "AUTO")],
+            vec![("TYPE", "CSV"), ("COMPRESSION", "NONE")],
+            vec![
+                ("TYPE", "CSV"),
+                ("FIELD_DELIMITER", "|"),
+                ("FIELD_OPTIONALLY_ENCLOSED_BY", "'"),
+                ("NULL_IF", "('NIL','NULL')"),
+                ("EMPTY_FIELD_AS_NULL", "TRUE"),
+                ("TRIM_SPACE", "TRUE"),
+                ("SKIP_HEADER", "1"),
+                ("PARSE_HEADER", "FALSE"),
+            ],
+            vec![
+                ("TYPE", "CSV"),
+                ("PARSE_HEADER", "TRUE"),
+                ("SKIP_BYTE_ORDER_MARK", "TRUE"),
+                ("SKIP_BLANK_LINES", "TRUE"),
+            ],
+            vec![("TYPE", "CSV"), ("SKIP_BYTE_ORDER_MARK", "FALSE")],
+        ];
+        for options in cases {
+            let stage = stage_binding(&options, vec![]);
+            assert!(stage_provider(&stage).await.is_ok(), "{options:?}");
+        }
+
+        let parsed = stage_csv_options(&std::collections::BTreeMap::from([
+            ("TYPE".to_string(), "CSV".to_string()),
+            ("FIELD_DELIMITER".to_string(), "|".to_string()),
+            ("FIELD_OPTIONALLY_ENCLOSED_BY".to_string(), "'".to_string()),
+            ("NULL_IF".to_string(), "('NIL','NULL')".to_string()),
+            ("EMPTY_FIELD_AS_NULL".to_string(), "TRUE".to_string()),
+            ("TRIM_SPACE".to_string(), "TRUE".to_string()),
+            ("SKIP_HEADER".to_string(), "1".to_string()),
+            ("PARSE_HEADER".to_string(), "FALSE".to_string()),
+        ]))
+        .unwrap();
+        assert_eq!(parsed.delimiter, b'|');
+        assert_eq!(parsed.quote, Some(b'\''));
+        assert_eq!(parsed.nulls, vec!["NIL".to_string(), "NULL".to_string()]);
+        assert!(parsed.empty_as_null);
+        assert!(parsed.trim_space);
+        assert_eq!(parsed.skip_header, 1);
+        assert!(!parsed.parse_header);
+    }
+
+    #[tokio::test]
+    async fn stage_query_preserves_existing_limits() {
+        let mut stage = stage_binding(&[("TYPE", "CSV")], vec![]);
+        stage.min_columns = STAGE_QUERY_MAX_COLUMNS as u32 + 1;
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("too many requested columns must be rejected");
+        };
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+
+        let stage = stage_binding(
+            &[("TYPE", "CSV")],
+            vec![staged_source(STAGE_QUERY_MAX_BYTES + 1)],
+        );
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("oversized declared input must be rejected");
+        };
+        assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
+
+        let stage = stage_binding(
+            &[("TYPE", "CSV"), ("RECORD_DELIMITER", ";")],
+            vec![staged_source(STAGE_QUERY_MAX_BYTES + 1)],
+        );
+        let Err(error) = stage_provider(&stage).await else {
+            panic!("unsupported options must be rejected first");
+        };
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported);
+    }
 }

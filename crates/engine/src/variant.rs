@@ -1552,20 +1552,27 @@ impl<'a> ScopeCastPass<'a> {
     }
 
     fn rewrite_values(&mut self, values: &mut ast::Values) -> Result<Vec<ColumnInfo>> {
-        let mut cols = Vec::new();
-        for (row_index, row) in values.rows.iter_mut().enumerate() {
-            for expr in &mut row.content {
+        let mut types: Vec<Option<String>> = Vec::new();
+        for row in &mut values.rows {
+            for (index, expr) in row.content.iter_mut().enumerate() {
                 self.rewrite_expr(expr)?;
-                if row_index == 0 {
-                    let (ty, _) = self.expr_type(expr);
-                    cols.push(ColumnInfo {
-                        name: String::new(),
-                        logical_type: ty,
-                    });
+                let (ty, _) = self.expr_type(expr);
+                if types.len() <= index {
+                    types.resize_with(index + 1, || None);
                 }
+                types[index] = Some(match types[index].take() {
+                    Some(existing) => common_logical_type([existing, ty]),
+                    None => ty,
+                });
             }
         }
-        Ok(cols)
+        Ok(types
+            .into_iter()
+            .map(|ty| ColumnInfo {
+                name: String::new(),
+                logical_type: ty.unwrap_or_default(),
+            })
+            .collect())
     }
 
     fn rewrite(&self, expr: &mut Expr) -> Result<()> {
@@ -6302,6 +6309,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sql.matches("__lh_variant_to_json").count(), 2, "{sql}");
+    }
+
+    #[tokio::test]
+    async fn values_logical_types_consider_all_rows_and_sql_null() {
+        let (ctx, catalog) = session_with_typed_tables();
+        for (sql, value) in [
+            (
+                r#"WITH v(p) AS (VALUES (NULL), (PARSE_JSON('"abc"')))
+                   SELECT p::VARCHAR AS "T" FROM v"#,
+                "abc",
+            ),
+            (
+                r#"WITH v(p) AS (VALUES (PARSE_JSON('"xyz"')), (NULL))
+                   SELECT p::VARCHAR AS "T" FROM v"#,
+                "xyz",
+            ),
+        ] {
+            let (rewritten, fields, mut rows) =
+                run_catalog_result(&ctx, &catalog, sql).await.unwrap();
+            assert_eq!(fields, ["T"]);
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![expected_row(&[None]), expected_row(&[Some(value)])],
+                "{sql}"
+            );
+            assert!(
+                rewritten.contains("__lh_variant_cast_varchar"),
+                "{sql}: {rewritten}"
+            );
+        }
+
+        let (rewritten, fields, mut rows) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"WITH v(a, b, c) AS (
+                   VALUES (NULL, PARSE_JSON('"abc"'), 1),
+                          (PARSE_JSON('"xyz"'), NULL, NULL)
+               )
+               SELECT a::VARCHAR AS "A", b::VARCHAR AS "B", c AS "C" FROM v"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["A", "B", "C"]);
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                expected_row(&[None, Some("abc"), Some("1")]),
+                expected_row(&[Some("xyz"), None, None]),
+            ]
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_cast_varchar").count(),
+            2,
+            "{rewritten}"
+        );
+
+        let columns = |sql: &str| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(q) = s.as_mut() else {
+                panic!("expected query");
+            };
+            query_columns(q, &catalog).unwrap()
+        };
+        let cols = columns(
+            r#"WITH v(a, b) AS (VALUES (NULL, 1), (PARSE_JSON('"abc"'), NULL))
+               SELECT a AS "A", b AS "B", a::VARCHAR AS "T" FROM v"#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("A", "VARIANT"), ("B", "BIGINT"), ("T", "VARCHAR")]
+        );
+        let cols = columns(
+            r#"WITH v(p, q) AS (
+                   VALUES (PARSE_JSON('1'), NULL),
+                          ('plain', PARSE_JSON('"abc"'))
+               )
+               SELECT p AS "P", q AS "Q" FROM v"#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("P", "UNKNOWN"), ("Q", "VARIANT")]
+        );
+        let cols = columns(
+            r#"WITH v(p) AS (VALUES (NULL), (PARSE_JSON('"abc"')))
+               SELECT * FROM v"#,
+        );
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].logical_type, "VARIANT");
+
+        let mut stmt = crate::engine::parse_one("VALUES (1, 2), (3)").unwrap();
+        let DFStatement::Statement(s) = &mut stmt else {
+            panic!("expected statement");
+        };
+        let ast::Statement::Query(q) = s.as_mut() else {
+            panic!("expected query");
+        };
+        let cols = query_columns(q, &catalog).unwrap();
+        assert_eq!(
+            cols.iter()
+                .map(|c| c.logical_type.as_str())
+                .collect::<Vec<_>>(),
+            ["BIGINT", "BIGINT"]
+        );
     }
 
     #[tokio::test]
