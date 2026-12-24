@@ -2943,6 +2943,16 @@ fn correlated_flatten_query(
         })
         .collect::<Result<Vec<_>>>()?;
     for (n, (input, alias)) in flatten_specs.into_iter().enumerate() {
+        let mut input = input;
+        for (prior_alias, prior_hidden, prior_input) in &aliases {
+            rewrite_flat_refs(
+                &mut input,
+                prior_alias,
+                &base_ident,
+                prior_hidden,
+                prior_input,
+            )?;
+        }
         let hidden = format!("__shirokuma_flatten_{n}");
         let hidden_ident = Ident::with_quote('"', hidden.clone());
         let seq_hidden = format!("__shirokuma_seq_{n}");
@@ -4864,6 +4874,33 @@ mod tests {
         assert!(
             !varchar_expr.to_string().contains("__lh_variant_to_json"),
             "{varchar_expr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_lateral_flatten_resolves_prior_alias_inputs() {
+        let (ctx, catalog) = session_with_payload_rows(vec![(
+            1,
+            Some(r#"{"items":[{"children":[1,2]},{"children":[3]}]}"#),
+        )]);
+        let (_, _, rows) = run_catalog(
+            &ctx,
+            &catalog,
+            r#"SELECT "E"."ID", "F"."INDEX" AS "F_INDEX", "G"."INDEX" AS "G_INDEX",
+                      "G"."VALUE"::VARCHAR, "G"."THIS"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F",
+                    LATERAL FLATTEN(INPUT => "F"."VALUE":children) AS "G"
+               ORDER BY "F"."INDEX", "G"."INDEX""#,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            vec![
+                expected_row(&[Some("1"), Some("0"), Some("0"), Some("1"), Some("[1,2]")]),
+                expected_row(&[Some("1"), Some("0"), Some("1"), Some("2"), Some("[1,2]")]),
+                expected_row(&[Some("1"), Some("1"), Some("0"), Some("3"), Some("[3]")]),
+            ]
         );
     }
 }
