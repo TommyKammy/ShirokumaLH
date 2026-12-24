@@ -524,20 +524,48 @@ impl Engine {
             PinnedTable::pin(table, binding.snapshot_id, binding.schema_id)?
         };
         // 列改名や履歴スキーマでも、論理型の名前を現在のフィールドIDから固定したスキーマへ移す。
-        let column_types: Vec<(String, String)> = binding
-            .column_types
-            .iter()
-            .map(|(name, ty)| {
-                let mapped = current_schema
-                    .field_by_name(name)
-                    .or_else(|| current_schema.field_by_name_case_insensitive(name))
-                    .and_then(|field| pinned.iceberg_schema().field_by_id(field.id))
-                    .map(|field| field.name.clone())
-                    .unwrap_or_else(|| name.clone());
-                (mapped, ty.clone())
-            })
-            .collect();
-        pinned.attach_vectors(&column_types)?;
+        // 固定したスキーマに存在しない現在のフィールドID（履歴より後に追加したVECTOR列など）は
+        // 履歴の束縛に含めない。
+        if current_schema.schema_id() == pinned.iceberg_schema().schema_id() {
+            pinned.attach_vectors(&binding.column_types)?;
+            return Ok(pinned);
+        }
+        let vectors = crate::vector_storage::vectors_from_schema_and_types(
+            &current_schema,
+            &binding.column_types,
+        )?;
+        let pinned_schema = pinned.iceberg_schema();
+        let mut mapped = Vec::with_capacity(vectors.len());
+        let mut mapped_ids = Vec::with_capacity(vectors.len());
+        for vector in &vectors {
+            if let Some(field) = pinned_schema.field_by_id(vector.field_id) {
+                mapped.push((
+                    field.name.clone(),
+                    format!("VECTOR(FLOAT,{})", vector.dimension),
+                ));
+                mapped_ids.push(field.id);
+            }
+        }
+        for vector in &vectors {
+            if pinned_schema.field_by_id(vector.field_id).is_some() {
+                continue;
+            }
+            if let Some(field) = pinned_schema
+                .field_by_name(&vector.name)
+                .or_else(|| pinned_schema.field_by_name_case_insensitive(&vector.name))
+                && crate::vector_storage::is_vector_iceberg_type(&field.field_type)
+                && !mapped_ids.contains(&field.id)
+            {
+                return Err(EngineError::new(
+                    ErrorCode::CatalogVersionChanged,
+                    format!(
+                        "Column {} refers to a different field in the pinned schema.",
+                        vector.name
+                    ),
+                ));
+            }
+        }
+        pinned.attach_vectors(&mapped)?;
         Ok(pinned)
     }
 
@@ -5804,5 +5832,234 @@ mod tests {
             }
         }
         assert_eq!(ids, vec![None, Some("id-2".to_string())]);
+    }
+
+    fn vector_history_table(
+        old_fields: Vec<Arc<NestedField>>,
+        current_fields: Vec<Arc<NestedField>>,
+    ) -> Table {
+        use iceberg::spec::{FormatVersion, TableMetadataBuilder, UnboundPartitionSpec};
+        let old_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(old_fields)
+            .build()
+            .unwrap();
+        let current_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(current_fields)
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            old_schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "/tmp/vector-history-test".to_owned(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let metadata = TableMetadataBuilder::new_from_metadata(metadata, None)
+            .add_schema(current_schema)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        maintenance_test_table(metadata)
+    }
+
+    fn vector_history_binding(columns: &[(&str, &str)]) -> Binding {
+        let mut binding = Binding::table("DB.S.T", "ns", "t");
+        binding.column_types = columns
+            .iter()
+            .map(|(name, ty)| ((*name).to_string(), (*ty).to_string()))
+            .collect();
+        binding.history = Some(shirokuma_contracts::scope::HistoricalRead {
+            started_ms: 1_000,
+            earliest_ms: 0,
+            created_ms: 0,
+            before: false,
+            point: shirokuma_contracts::scope::HistoryPoint::Offset { seconds: 0 },
+            schema_timeline: vec![(0, 0)],
+            snapshot_visibility: vec![],
+            pending_snapshots: vec![],
+        });
+        binding
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_follows_rename_and_ignores_reused_new_vector_name() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::catalog::TableProvider;
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "V",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ],
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "W",
+                    crate::types::vector_iceberg_type(3),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "V",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[
+            ("ID", "BIGINT"),
+            ("W", "VECTOR(FLOAT,3)"),
+            ("V", "VECTOR(FLOAT,2)"),
+        ]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert_eq!(pinned.vectors().len(), 1);
+        assert_eq!(pinned.vectors()[0].name, "V");
+        assert_eq!(pinned.vectors()[0].dimension, 3);
+        assert_eq!(pinned.schema().fields().len(), 2);
+        assert_eq!(pinned.schema().field(1).name(), "V");
+        assert!(matches!(
+            pinned.schema().field(1).data_type(),
+            DataType::FixedSizeList(_, 3)
+        ));
+    }
+
+    #[tokio::test]
+    async fn time_travel_binding_ignores_reused_non_vector_column_name() {
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let text = || Type::Primitive(PrimitiveType::String);
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(2, "NOTE", text())),
+            ],
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(4, "NOTE", text())),
+            ],
+        );
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("NOTE", "VARCHAR")]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert!(pinned.vectors().is_empty());
+    }
+
+    #[tokio::test]
+    async fn time_travel_binding_ignores_new_vectors_after_renaming_historical_plain_column() {
+        use datafusion::catalog::TableProvider;
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let table = vector_history_table(
+            vec![Arc::new(NestedField::optional(1, "ID", long()))],
+            vec![
+                Arc::new(NestedField::optional(1, "NEW_ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "ID",
+                    crate::types::vector_iceberg_type(3),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "EXTRA",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[
+            ("NEW_ID", "BIGINT"),
+            ("ID", "VECTOR(FLOAT,3)"),
+            ("EXTRA", "VECTOR(FLOAT,2)"),
+        ]);
+        let pinned = Engine::pin_loaded(table, &binding).unwrap();
+        assert_eq!(pinned.version().schema_id, 0);
+        assert!(pinned.vectors().is_empty());
+        assert_eq!(pinned.schema().fields().len(), 1);
+        assert_eq!(pinned.schema().field(0).name(), "ID");
+        assert_eq!(pinned.schema().field(0).data_type(), &DataType::Int64);
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_rejects_reused_column_name() {
+        use iceberg::spec::PrimitiveType;
+        let table = vector_history_table(
+            vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "X",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ],
+            vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "X",
+                    crate::types::vector_iceberg_type(5),
+                )),
+            ],
+        );
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("X", "VECTOR(FLOAT,2)")]);
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+    }
+
+    #[tokio::test]
+    async fn time_travel_vector_binding_rejects_current_schema_mismatch() {
+        use iceberg::spec::PrimitiveType;
+        let long = || Type::Primitive(PrimitiveType::Long);
+        let old = || {
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(
+                    2,
+                    "A",
+                    crate::types::vector_iceberg_type(3),
+                )),
+            ]
+        };
+        let binding = vector_history_binding(&[("ID", "BIGINT"), ("A", "VECTOR(FLOAT,3)")]);
+
+        // Current schema dropped A while the historical schema still has it.
+        let table = vector_history_table(
+            old(),
+            vec![Arc::new(NestedField::optional(1, "ID", long()))],
+        );
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+
+        // Current schema reuses A's field ID for a non-VECTOR column.
+        let table = vector_history_table(
+            old(),
+            vec![
+                Arc::new(NestedField::optional(1, "ID", long())),
+                Arc::new(NestedField::optional(2, "A", long())),
+            ],
+        );
+        let err = Engine::pin_loaded(table, &binding).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
     }
 }

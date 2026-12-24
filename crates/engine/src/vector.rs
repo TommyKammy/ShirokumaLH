@@ -196,7 +196,16 @@ pub(crate) fn rewrite_statement(stmt: &mut DFStatement) -> Result<()> {
             }
             Ok(())
         }
-        DFStatement::Explain(explain) => rewrite_statement(&mut explain.statement),
+        // `explain::explain` rewrites the inner query once. Here only reject
+        // direct calls to the generated functions.
+        DFStatement::Explain(explain) => {
+            if let DFStatement::Statement(statement) = explain.statement.as_mut()
+                && let ControlFlow::Break(err) = statement.visit(&mut RejectInternal)
+            {
+                return Err(err);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -870,11 +879,26 @@ mod tests {
             "SELECT * FROM (SELECT __lh_vector_cast('[1,0,0]', 3) AS V)",
             "SELECT UPPER(__lh_vector_cast('[1,0,0]', 3))",
             "SELECT __lh_vector_other('[1,0,0]', 3)",
+            "EXPLAIN SELECT __lh_vector_cast('[1,0,0]', 3)",
+            "EXPLAIN ANALYZE SELECT __lh_vector_cast('[1,0,0]', 3)",
         ] {
             let err = rewrite_sql(sql).unwrap_err();
             assert_eq!(err.code, ErrorCode::SyntaxError, "{sql}: {err}");
         }
         assert!(rewrite_sql("SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))").is_ok());
+    }
+
+    #[test]
+    fn rewrite_leaves_explain_cast_for_the_explain_rewriter() {
+        for sql in [
+            "EXPLAIN SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
+            "EXPLAIN ANALYZE SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
+        ] {
+            let rewritten = rewrite_sql(sql).unwrap();
+            let upper = rewritten.to_ascii_uppercase();
+            assert!(upper.contains("VECTOR(FLOAT"), "{rewritten}");
+            assert!(!upper.contains("__LH_VECTOR_CAST"), "{rewritten}");
+        }
     }
 
     #[tokio::test]
