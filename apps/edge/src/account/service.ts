@@ -1495,7 +1495,10 @@ export class AccountService {
   private async wapEngine<T>(warehouse: string, request: InsertEngineRequest, execution: InsertExecution): Promise<T> {
     if (!this.physical.insertStep) throw edgeError("INTERNAL_ERROR", "Missing WAP engine transport.");
     const raw = await this.physical.insertStep(warehouse, request, execution);
-    return JSON.parse(raw) as T;
+    const { queueUsedMs = 0, runUsedMs = 0, ...result } = JSON.parse(raw);
+    execution.queuedMs += queueUsedMs;
+    execution.ranMs += runUsedMs;
+    return result as T;
   }
 
   private wapPin(raw: Record<string, unknown>): WapEnginePin {

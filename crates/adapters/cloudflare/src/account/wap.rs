@@ -134,6 +134,15 @@ impl WapPending {
         }
     }
 
+    fn candidate(&self) -> (ObjectId, &str) {
+        match self {
+            WapPending::Write { intent, .. } => (intent.table, &intent.name),
+            WapPending::Audit { intent, .. } => (intent.table, &intent.name),
+            WapPending::Publish { intent, .. } => (intent.table, &intent.name),
+            WapPending::Discard { intent, .. } => (intent.table, &intent.name),
+        }
+    }
+
     fn blocks_writes(&self) -> bool {
         !matches!(self, WapPending::Audit { .. })
     }
@@ -232,6 +241,24 @@ impl Account {
         self.wap
             .values()
             .any(|p| p.blocks_writes() && p.physical() == physical)
+    }
+
+    fn check_wap_candidate_idle(
+        &self,
+        table: ObjectId,
+        name: &str,
+        operation: OperationId,
+    ) -> Result<()> {
+        if self
+            .wap
+            .iter()
+            .any(|(id, pending)| *id != operation && pending.candidate() == (table, name))
+        {
+            return Err(invalid_state(
+                "Another WAP operation is pending for this candidate.",
+            ));
+        }
+        Ok(())
     }
 
     /// Prepared publish snapshots are hidden from historical timestamp reads until
@@ -1021,6 +1048,7 @@ impl Account {
         let schema_id = candidate.schema_id;
         let (namespace, physical) = Self::wap_table_fields(catalog, table)?;
         self.check_physical_write(&physical)?;
+        self.check_wap_candidate_idle(table, &name, id)?;
         let warehouse = self.usable_warehouse(session)?;
         let intent = WapAuditIntent {
             table,
@@ -1223,6 +1251,7 @@ impl Account {
         let candidate_snapshot = candidate.snapshot_id;
         let (namespace, physical) = Self::wap_table_fields(catalog, table)?;
         self.check_physical_write(&physical)?;
+        self.check_wap_candidate_idle(table, &name, id)?;
         let warehouse = self.usable_warehouse(session)?;
         let intent = WapPublishIntent {
             query_id,
@@ -1646,6 +1675,7 @@ impl Account {
         let schema_id = candidate.schema_id;
         let (namespace, physical) = Self::wap_table_fields(catalog, table)?;
         self.check_physical_write(&physical)?;
+        self.check_wap_candidate_idle(table, &name, id)?;
         let warehouse = self.usable_warehouse(session)?;
         let intent = WapDiscardIntent {
             table,

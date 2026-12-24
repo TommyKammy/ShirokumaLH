@@ -1719,6 +1719,17 @@ struct Analyzer<'a> {
     catalog: &'a TypeCatalog,
 }
 
+fn apply_column_aliases(columns: &mut [ColumnInfo], alias: Option<&TableAlias>) {
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+        && alias.columns.len() == columns.len()
+    {
+        for (col, new_name) in columns.iter_mut().zip(&alias.columns) {
+            col.name = new_name.name.value.clone();
+        }
+    }
+}
+
 impl<'a> Analyzer<'a> {
     fn new(catalog: &'a TypeCatalog) -> Self {
         Self { catalog }
@@ -1767,11 +1778,7 @@ impl<'a> Analyzer<'a> {
                     return Ok(Vec::new());
                 };
                 if let Some(alias) = alias {
-                    if !alias.columns.is_empty() && alias.columns.len() == columns.len() {
-                        for (col, new_name) in columns.iter_mut().zip(&alias.columns) {
-                            col.name = new_name.name.value.clone();
-                        }
-                    }
+                    apply_column_aliases(&mut columns, Some(alias));
                     Ok(vec![RelationSchema {
                         qualifier: vec![alias.name.value.clone()],
                         columns,
@@ -1787,19 +1794,51 @@ impl<'a> Analyzer<'a> {
                 subquery, alias, ..
             } => {
                 let mut columns = self.rewrite_query_scoped(subquery, ctes, outer_scopes)?;
-                if let Some(alias) = alias
-                    && !alias.columns.is_empty()
-                    && alias.columns.len() == columns.len()
-                {
-                    for (col, new_name) in columns.iter_mut().zip(&alias.columns) {
-                        col.name = new_name.name.value.clone();
-                    }
-                }
+                apply_column_aliases(&mut columns, alias.as_ref());
                 let qualifier = alias
                     .as_ref()
                     .map(|a| vec![a.name.value.clone()])
                     .unwrap_or_default();
                 Ok(vec![RelationSchema { qualifier, columns }])
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                let mut inner =
+                    self.table_factor_columns(&mut table_with_joins.relation, ctes, outer_scopes)?;
+                for join in &mut table_with_joins.joins {
+                    inner.extend(self.table_factor_columns(
+                        &mut join.relation,
+                        ctes,
+                        outer_scopes,
+                    )?);
+                }
+                {
+                    let mut pass = ScopeCastPass::new(
+                        ScopeStack::from_relations(&inner, outer_scopes),
+                        ctes,
+                        self.catalog,
+                    );
+                    for join in &mut table_with_joins.joins {
+                        if let Some(expr) = join_on_mut(&mut join.join_operator) {
+                            pass.rewrite_expr(expr)?;
+                        }
+                    }
+                }
+                if let Some(alias) = alias {
+                    let mut columns: Vec<ColumnInfo> = inner
+                        .into_iter()
+                        .flat_map(|relation| relation.columns)
+                        .collect();
+                    apply_column_aliases(&mut columns, Some(alias));
+                    Ok(vec![RelationSchema {
+                        qualifier: vec![alias.name.value.clone()],
+                        columns,
+                    }])
+                } else {
+                    Ok(inner)
+                }
             }
             TableFactor::TableFunction { expr, alias } => {
                 if let Expr::Function(f) = expr
@@ -3136,7 +3175,7 @@ fn correlated_flatten_query(
                 "LATERAL FLATTEN must follow the base relation with a comma",
             ));
         }
-        if !item.joins.is_empty() {
+        if !item.joins.is_empty() || matches!(item.relation, TableFactor::NestedJoin { .. }) {
             return Err(EngineError::unsupported(
                 "Joined LATERAL FLATTEN is not supported",
             ));
@@ -4109,6 +4148,10 @@ mod tests {
                FROM "D"."S"."T" AS "E"
                JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID",
                     LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+            r#"SELECT *
+               FROM ("D"."S"."T" AS "E"
+                     JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID") AS "J",
+                    LATERAL FLATTEN(INPUT => "J"."PAYLOAD":items) AS "F""#,
         ] {
             let err = catalog_error(&ctx, &catalog, sql).await;
             assert!(
@@ -5486,6 +5529,153 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.logical_type.as_str()))
                 .collect::<Vec<_>>(),
             [("KEY", "BIGINT"), ("V", "VARCHAR")]
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_join_resolves_qualifiers_rewrites_onn_and_combines_alias() {
+        let (ctx, catalog) = session_with_typed_tables();
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "A"."V"::VARCHAR AS "AV",
+                      "B"."V"::VARCHAR AS "BV",
+                      TO_JSON("A"."V") AS "AJ"
+               FROM ("D"."S"."A" AS "A"
+                     JOIN "D"."S"."B" AS "B" ON "A"."N" > "B"."N")
+               WHERE "A"."ID" = 1"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["AV", "BV", "AJ"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(
+                &[Some("abc"), Some("null"), Some(r#""abc""#),]
+            )]
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_cast_varchar").count(),
+            1,
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_to_json").count(),
+            1,
+            "{rewritten}"
+        );
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"WITH "C" AS (SELECT "ID", "N", "V" FROM "D"."S"."A")
+               SELECT "A"."ID"
+               FROM ("C" AS "A" JOIN "D"."S"."B" AS "B"
+                     ON "A"."V"::VARCHAR = 'abc'
+                        AND TO_JSON("A"."V") = '"abc"'
+                        AND "A"."N" > "B"."N")"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID"]);
+        assert_eq!(actual, vec![expected_row(&[Some("1")])]);
+        assert_eq!(
+            rewritten.matches("__lh_variant_cast_varchar").count(),
+            1,
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_to_json").count(),
+            1,
+            "{rewritten}"
+        );
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"WITH "B2" AS (
+                   SELECT "N" AS "BN", "V" AS "BV", "TXT" AS "BT"
+                   FROM "D"."S"."B"
+               )
+               SELECT "J"."V"::VARCHAR AS "JV_TEXT",
+                      "J"."BV"::VARCHAR AS "BV_TEXT",
+                      TO_JSON("J"."V") AS "J_JSON"
+               FROM ("D"."S"."A" AS "A"
+                     JOIN "B2" AS "B" ON "A"."N" > "B"."BN")
+                    AS "J"
+               WHERE "J"."ID" = 1"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["JV_TEXT", "BV_TEXT", "J_JSON"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(
+                &[Some("abc"), Some("null"), Some(r#""abc""#),]
+            )]
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_cast_varchar").count(),
+            1,
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten.matches("__lh_variant_to_json").count(),
+            1,
+            "{rewritten}"
+        );
+
+        let columns = |sql: &str| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(q) = s.as_mut() else {
+                panic!("expected query");
+            };
+            query_columns(q, &catalog).unwrap()
+        };
+        let cols = columns(
+            r#"SELECT "A"."V" AS "AV", "B"."V" AS "BV", "B"."TXT" AS "BT"
+               FROM ("D"."S"."A" AS "A"
+                     JOIN "D"."S"."B" AS "B" ON "A"."N" > "B"."N")"#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("AV", "VARIANT"), ("BV", "VARCHAR"), ("BT", "VARCHAR")]
+        );
+        let cols = columns(
+            r#"SELECT * FROM ("D"."S"."A" AS "A"
+                              JOIN "D"."S"."B" AS "B" ON "A"."N" > "B"."N")
+                             AS "J" ("JID", "JN", "JV", "BN", "BV", "BTXT")"#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("JID", "BIGINT"),
+                ("JN", "BIGINT"),
+                ("JV", "VARIANT"),
+                ("BN", "BIGINT"),
+                ("BV", "VARCHAR"),
+                ("BTXT", "VARCHAR"),
+            ]
+        );
+        let cols = columns(
+            r#"SELECT "J"."JV"::VARCHAR AS "JV_TEXT", TO_JSON("J"."JV") AS "J_JSON"
+               FROM ("D"."S"."A" AS "A"
+                     JOIN "D"."S"."B" AS "B" ON "A"."N" > "B"."N")
+                    AS "J" ("JID", "JN", "JV", "BN", "BV", "BTXT")"#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("JV_TEXT", "VARCHAR"), ("J_JSON", "VARCHAR")]
         );
     }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEvent } from "../src/audit";
-import type { InsertEngineRequest } from "../src/core/types";
+import type { InsertEngineRequest, InsertExecution } from "../src/core/types";
 import { CoreFailure, uuid7 } from "../src/core/wasm";
 import { deferred, errorCode, Harness, standardSetup } from "./harness";
 
@@ -41,6 +41,8 @@ function wapMock() {
   const requests: InsertEngineRequest[] = [];
   const warehouses: string[] = [];
   const sendKinds: string[] = [];
+  const executions: { stage: string; queryId: string; queuedMs: number; ranMs: number }[] = [];
+  const usage = new Map<string, { queueUsedMs?: number; runUsedMs?: number }>();
 
   const prefixes = (operation: string) => [
     `fixture/data/${operation.replaceAll("-", "")}`,
@@ -229,13 +231,27 @@ function wapMock() {
   };
 
   return {
-    insertStep,
+    insertStep: async (warehouse: string, request: InsertEngineRequest, execution?: InsertExecution): Promise<string> => {
+      if (execution) {
+        executions.push({
+          stage: request.stage,
+          queryId: execution.queryId,
+          queuedMs: execution.queuedMs,
+          ranMs: execution.ranMs,
+        });
+      }
+      const raw = await insertStep(warehouse, request);
+      const timing = usage.get(request.stage);
+      return timing === undefined ? raw : JSON.stringify({ ...JSON.parse(raw), ...timing });
+    },
     reconcileData: async (): Promise<string> => {
       throw new Error("Unexpected data reconciliation");
     },
     requests,
     warehouses,
     sendKinds,
+    executions,
+    usage,
     state: {
       get tableUuid() { return tableUuid; },
       set tableUuid(value: string) { tableUuid = value; },
@@ -300,6 +316,33 @@ function access(profile: string) {
 }
 
 describe("WAP", () => {
+  it("accumulates engine queue and run time on the shared execution and strips transport fields", async () => {
+    const { mock, h, admin } = await setupWap();
+    mock.usage.set("inspect", { queueUsedMs: 3, runUsedMs: 5 });
+    mock.usage.set("prepare_wap_write", { queueUsedMs: 7, runUsedMs: 11 });
+    const write = await withOp(h, admin, "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')", uuid7());
+    expect(write.status).toBe(200);
+    expect(mock.executions.map(({ stage, queuedMs, ranMs }) => [stage, queuedMs, ranMs])).toEqual([
+      ["inspect", 0, 0],
+      ["prepare_wap_write", 3, 5],
+      ["send_wap", 10, 16],
+    ]);
+    expect(new Set(mock.executions.map((e) => e.queryId)).size).toBe(1);
+  });
+
+  it("defaults missing engine timing fields to zero without disturbing subsequent stages", async () => {
+    const { mock, h, admin } = await setupWap();
+    mock.usage.set("inspect", { queueUsedMs: 4 });
+    mock.usage.set("prepare_wap_write", { runUsedMs: 6 });
+    const write = await withOp(h, admin, "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')", uuid7());
+    expect(write.status).toBe(200);
+    expect(mock.executions.map(({ stage, queuedMs, ranMs }) => [stage, queuedMs, ranMs])).toEqual([
+      ["inspect", 0, 0],
+      ["prepare_wap_write", 4, 0],
+      ["send_wap", 4, 6],
+    ]);
+  });
+
   it("writes to a private branch, audits, publishes once and survives replay", async () => {
     const { mock, h, admin } = await setupWap();
     const writeOp = uuid7();

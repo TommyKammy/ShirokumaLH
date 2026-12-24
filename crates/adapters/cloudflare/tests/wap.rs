@@ -258,15 +258,18 @@ fn wap_state(p: &mut Primary, candidate: &str) -> Option<String> {
     })
 }
 
-fn write_candidate(
+#[allow(clippy::too_many_arguments)]
+fn write_candidate_on(
     p: &mut Primary,
     operation: U128,
+    table_name: &str,
+    table_uuid: &str,
     candidate: &str,
     base: Option<i64>,
     snapshot: i64,
     rows: u64,
 ) -> (String, String) {
-    let sql = format!("WRITE WAP {candidate} AS INSERT INTO sales.raw.wap_t VALUES (1, 'new')");
+    let sql = format!("WRITE WAP {candidate} AS INSERT INTO {table_name} VALUES (1, 'new')");
     let inspect = p
         .apply(Entry::WapWriteAdmit {
             session: SESSION.into(),
@@ -287,7 +290,7 @@ fn write_candidate(
             pin: pin(
                 &namespace,
                 &table,
-                TABLE_UUID,
+                table_uuid,
                 0,
                 base.map(|v| v.to_string()).as_deref(),
                 operation,
@@ -301,7 +304,8 @@ fn write_candidate(
         .apply(Entry::WapWritePrepared {
             session: SESSION.into(),
             operation,
-            body: write_body(operation, snapshot, base, 0, &branch, 512),
+            body: write_body(operation, snapshot, base, 0, &branch, 512)
+                .replace(TABLE_UUID, table_uuid),
             snapshot_id: snapshot.to_string(),
             rows: rows.to_string(),
             columns: vec!["ID".into(), "V".into()],
@@ -315,7 +319,7 @@ fn write_candidate(
             operation,
             epoch: 0,
             actor: None,
-            proof: committed_proof(snapshot, 0, None),
+            proof: committed_proof(snapshot, 0, None).replace(TABLE_UUID, table_uuid),
             now: 23,
         })
         .unwrap();
@@ -323,14 +327,35 @@ fn write_candidate(
     (warehouse, table)
 }
 
-fn audit_candidate(
+fn write_candidate(
     p: &mut Primary,
     operation: U128,
+    candidate: &str,
+    base: Option<i64>,
+    snapshot: i64,
+    rows: u64,
+) -> (String, String) {
+    write_candidate_on(
+        p,
+        operation,
+        "sales.raw.wap_t",
+        TABLE_UUID,
+        candidate,
+        base,
+        snapshot,
+        rows,
+    )
+}
+
+fn audit_candidate_on(
+    p: &mut Primary,
+    operation: U128,
+    table_name: &str,
     candidate: &str,
     expected: u64,
     actual: u64,
 ) -> Result<Json, String> {
-    let sql = format!("AUDIT WAP {candidate} ON sales.raw.wap_t EXPECT ROWS = {expected}");
+    let sql = format!("AUDIT WAP {candidate} ON {table_name} EXPECT ROWS = {expected}");
     let reply = p
         .apply(Entry::WapAuditAdmit {
             session: SESSION.into(),
@@ -349,6 +374,16 @@ fn audit_candidate(
         rows: actual.to_string(),
         now: 25,
     })
+}
+
+fn audit_candidate(
+    p: &mut Primary,
+    operation: U128,
+    candidate: &str,
+    expected: u64,
+    actual: u64,
+) -> Result<Json, String> {
+    audit_candidate_on(p, operation, "sales.raw.wap_t", candidate, expected, actual)
 }
 
 fn discard_candidate(p: &mut Primary, operation: U128, candidate: &str, snapshot: i64) -> Json {
@@ -1904,4 +1939,407 @@ fn wap_discard_conflict_policy_drop_and_fail_paths() {
         .unwrap();
     assert_eq!(ok["kind"], "wap_write_inspect");
     let _ = replay(&p.log);
+}
+
+#[test]
+fn wap_pending_audit_serializes_candidate_and_failed_reaudit_requires_audit() {
+    let mut p = Primary::new();
+    p.setup();
+    let write_op = p.op();
+    write_candidate(&mut p, write_op, "BATCH1", None, 100, 2);
+    let audit_op = p.op();
+    audit_candidate(&mut p, audit_op, "BATCH1", 2, 2).unwrap();
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("AUDITED"));
+
+    let reaudit_op = p.op();
+    let reaudit_sql = "AUDIT WAP BATCH1 ON sales.raw.wap_t EXPECT ROWS = 2";
+    let reaudit_admit = Entry::WapAuditAdmit {
+        session: SESSION.into(),
+        operation: reaudit_op,
+        query_id: None,
+        sql: reaudit_sql.into(),
+        now: 24,
+    };
+    let reaudit_reply = p.apply(reaudit_admit.clone()).unwrap();
+    assert_eq!(reaudit_reply["kind"], "wap_audit_read");
+    let reaudit_epoch = reaudit_reply["epoch"].as_u64().unwrap() as u32;
+    let log_len = p.log.len();
+
+    // Same-ID retry returns the pending audit read without appending to the journal.
+    assert_eq!(p.apply(reaudit_admit.clone()).unwrap(), reaudit_reply);
+    assert_eq!(p.log.len(), log_len);
+
+    // Pending re-audit blocks publish, discard, and another audit on the same candidate.
+    let publish_sql = "PUBLISH WAP BATCH1 ON sales.raw.wap_t";
+    let publish_admit = |operation| Entry::WapPublishAdmit {
+        session: SESSION.into(),
+        operation,
+        query_id: None,
+        sql: publish_sql.into(),
+        now: 27,
+    };
+    let blocked_publish = p.op();
+    assert_eq!(
+        p.apply(publish_admit(blocked_publish)).unwrap_err(),
+        "INVALID_STATE"
+    );
+    let blocked_discard = p.op();
+    assert_eq!(
+        p.apply(Entry::WapDiscardAdmit {
+            session: SESSION.into(),
+            operation: blocked_discard,
+            query_id: None,
+            sql: "DISCARD WAP BATCH1 ON sales.raw.wap_t".into(),
+            now: 26,
+        })
+        .unwrap_err(),
+        "INVALID_STATE"
+    );
+    let concurrent_audit = p.op();
+    assert_eq!(
+        p.apply(Entry::WapAuditAdmit {
+            session: SESSION.into(),
+            operation: concurrent_audit,
+            query_id: None,
+            sql: reaudit_sql.into(),
+            now: 24,
+        })
+        .unwrap_err(),
+        "INVALID_STATE"
+    );
+    assert_eq!(p.log.len(), log_len);
+
+    // A pending audit does not block ordinary writes to the table.
+    let ordinary_op = p.op();
+    assert!(
+        p.account
+            .bind_at_stage(
+                SESSION,
+                "INSERT INTO sales.raw.wap_t VALUES (4, 'x')",
+                ordinary_op,
+                None,
+                Some(500),
+                None,
+            )
+            .is_ok()
+    );
+
+    // Replay restores the pending re-audit and the same-ID replay/serialization behavior.
+    let mut rp = Primary {
+        account: replay(&p.log),
+        log: Vec::new(),
+        n: p.n + 1000,
+        ops: p.ops + 1000,
+    };
+    assert_eq!(rp.apply(reaudit_admit.clone()).unwrap(), reaudit_reply);
+    assert!(rp.log.is_empty());
+    let replayed_publish = rp.op();
+    assert_eq!(
+        rp.apply(publish_admit(replayed_publish)).unwrap_err(),
+        "INVALID_STATE"
+    );
+
+    // Failing re-audit clears AUDITED; publication stays blocked until a matching audit.
+    assert_eq!(
+        p.apply(Entry::WapAuditResult {
+            session: SESSION.into(),
+            operation: reaudit_op,
+            epoch: reaudit_epoch,
+            rows: "3".into(),
+            now: 25,
+        })
+        .unwrap_err(),
+        "POLICY_VIOLATION"
+    );
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("WRITTEN"));
+    let publish_while_written = p.op();
+    assert_eq!(
+        p.apply(publish_admit(publish_while_written)).unwrap_err(),
+        "INVALID_STATE"
+    );
+    let fresh_audit = p.op();
+    audit_candidate(&mut p, fresh_audit, "BATCH1", 2, 2).unwrap();
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("AUDITED"));
+
+    // After a matching re-audit, a fresh publish ID completes and replays its result.
+    let publish_op = p.op();
+    let publish_query = p.next();
+    let inspect = p
+        .apply(Entry::WapPublishAdmit {
+            session: SESSION.into(),
+            operation: publish_op,
+            query_id: Some(publish_query),
+            sql: publish_sql.into(),
+            now: 27,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "wap_publish_inspect");
+    let namespace = inspect["namespace"].as_str().unwrap().to_string();
+    let physical = inspect["table"].as_str().unwrap().to_string();
+    p.apply(Entry::WapPublishPin {
+        session: SESSION.into(),
+        operation: publish_op,
+        pin: pin(&namespace, &physical, TABLE_UUID, 0, None, publish_op),
+        now: 28,
+    })
+    .unwrap();
+    let branch = branch_of(write_op);
+    let publish_snapshot = 200;
+    p.apply(Entry::WapPublishPrepared {
+        session: SESSION.into(),
+        operation: publish_op,
+        body: publish_body(publish_op, publish_snapshot, None, 100, 0, &branch, 5000),
+        snapshot_id: publish_snapshot.to_string(),
+        timestamp_ms: 5000,
+        now: 29,
+    })
+    .unwrap();
+    let done = p
+        .apply(Entry::WapProof {
+            session: SESSION.into(),
+            operation: publish_op,
+            epoch: 0,
+            actor: None,
+            proof: committed_proof(publish_snapshot, 0, Some(5000)),
+            now: 30,
+        })
+        .unwrap();
+    assert_eq!(done["kind"], "done");
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("PUBLISHED"));
+    replay(&p.log);
+    let log_len = p.log.len();
+    let replay_publish = p
+        .apply(Entry::WapPublishAdmit {
+            session: SESSION.into(),
+            operation: publish_op,
+            query_id: Some(publish_query),
+            sql: publish_sql.into(),
+            now: 30,
+        })
+        .unwrap();
+    assert_eq!(replay_publish["kind"], "done");
+    assert_eq!(p.log.len(), log_len);
+}
+
+#[test]
+fn wap_publish_and_discard_pending_serialize_same_candidate() {
+    let mut p = Primary::new();
+    p.setup();
+    let write_op = p.op();
+    write_candidate(&mut p, write_op, "BATCH1", None, 100, 2);
+    let audit_op = p.op();
+    audit_candidate(&mut p, audit_op, "BATCH1", 2, 2).unwrap();
+
+    let publish_op = p.op();
+    let publish_query = p.next();
+    let publish_admit = Entry::WapPublishAdmit {
+        session: SESSION.into(),
+        operation: publish_op,
+        query_id: Some(publish_query),
+        sql: "PUBLISH WAP BATCH1 ON sales.raw.wap_t".into(),
+        now: 27,
+    };
+    let inspect = p.apply(publish_admit.clone()).unwrap();
+    assert_eq!(inspect["kind"], "wap_publish_inspect");
+    let log_len = p.log.len();
+    assert_eq!(p.apply(publish_admit.clone()).unwrap(), inspect);
+    assert_eq!(p.log.len(), log_len);
+
+    // Same-candidate audit and discard are rejected while publish is pending.
+    let blocked_audit = p.op();
+    assert_eq!(
+        p.apply(Entry::WapAuditAdmit {
+            session: SESSION.into(),
+            operation: blocked_audit,
+            query_id: None,
+            sql: "AUDIT WAP BATCH1 ON sales.raw.wap_t EXPECT ROWS = 2".into(),
+            now: 24,
+        })
+        .unwrap_err(),
+        "OPERATION_OUTCOME_UNKNOWN"
+    );
+    let blocked_discard = p.op();
+    assert_eq!(
+        p.apply(Entry::WapDiscardAdmit {
+            session: SESSION.into(),
+            operation: blocked_discard,
+            query_id: None,
+            sql: "DISCARD WAP BATCH1 ON sales.raw.wap_t".into(),
+            now: 26,
+        })
+        .unwrap_err(),
+        "OPERATION_OUTCOME_UNKNOWN"
+    );
+    assert_eq!(p.log.len(), log_len);
+
+    // The rejected audit did not disturb the pending publish; proof still completes it.
+    let namespace = inspect["namespace"].as_str().unwrap().to_string();
+    let physical = inspect["table"].as_str().unwrap().to_string();
+    p.apply(Entry::WapPublishPin {
+        session: SESSION.into(),
+        operation: publish_op,
+        pin: pin(&namespace, &physical, TABLE_UUID, 0, None, publish_op),
+        now: 28,
+    })
+    .unwrap();
+    let branch = branch_of(write_op);
+    let publish_snapshot = 200;
+    p.apply(Entry::WapPublishPrepared {
+        session: SESSION.into(),
+        operation: publish_op,
+        body: publish_body(publish_op, publish_snapshot, None, 100, 0, &branch, 5000),
+        snapshot_id: publish_snapshot.to_string(),
+        timestamp_ms: 5000,
+        now: 29,
+    })
+    .unwrap();
+    let done = p
+        .apply(Entry::WapProof {
+            session: SESSION.into(),
+            operation: publish_op,
+            epoch: 0,
+            actor: None,
+            proof: committed_proof(publish_snapshot, 0, Some(5000)),
+            now: 30,
+        })
+        .unwrap();
+    assert_eq!(done["kind"], "done");
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("PUBLISHED"));
+
+    // Pending discard likewise rejects audit and publish until its proof completes.
+    let write2 = p.op();
+    write_candidate(&mut p, write2, "BATCH2", Some(200), 300, 2);
+    let audit2 = p.op();
+    audit_candidate(&mut p, audit2, "BATCH2", 2, 2).unwrap();
+    let discard_op = p.op();
+    let discard_admit = Entry::WapDiscardAdmit {
+        session: SESSION.into(),
+        operation: discard_op,
+        query_id: None,
+        sql: "DISCARD WAP BATCH2 ON sales.raw.wap_t".into(),
+        now: 26,
+    };
+    let discard_inspect = p.apply(discard_admit.clone()).unwrap();
+    assert_eq!(discard_inspect["kind"], "wap_discard_prepare");
+    let epoch = discard_inspect["epoch"].as_u64().unwrap() as u32;
+    let log_len = p.log.len();
+    assert_eq!(p.apply(discard_admit.clone()).unwrap(), discard_inspect);
+    assert_eq!(p.log.len(), log_len);
+    let blocked_audit = p.op();
+    assert_eq!(
+        p.apply(Entry::WapAuditAdmit {
+            session: SESSION.into(),
+            operation: blocked_audit,
+            query_id: None,
+            sql: "AUDIT WAP BATCH2 ON sales.raw.wap_t EXPECT ROWS = 2".into(),
+            now: 24,
+        })
+        .unwrap_err(),
+        "OPERATION_OUTCOME_UNKNOWN"
+    );
+    let blocked_publish = p.op();
+    assert_eq!(
+        p.apply(Entry::WapPublishAdmit {
+            session: SESSION.into(),
+            operation: blocked_publish,
+            query_id: None,
+            sql: "PUBLISH WAP BATCH2 ON sales.raw.wap_t".into(),
+            now: 27,
+        })
+        .unwrap_err(),
+        "OPERATION_OUTCOME_UNKNOWN"
+    );
+    assert_eq!(p.log.len(), log_len);
+    let branch2 = branch_of(write2);
+    p.apply(Entry::WapDiscardPrepared {
+        session: SESSION.into(),
+        operation: discard_op,
+        body: discard_body(&branch2, 300),
+        now: 27,
+    })
+    .unwrap();
+    let done = p
+        .apply(Entry::WapProof {
+            session: SESSION.into(),
+            operation: discard_op,
+            epoch,
+            actor: None,
+            proof: committed_proof(300, 0, None),
+            now: 28,
+        })
+        .unwrap();
+    assert_eq!(done["kind"], "done");
+    assert_eq!(wap_state(&mut p, "BATCH2").as_deref(), Some("DISCARDED"));
+    replay(&p.log);
+}
+
+#[test]
+fn wap_pending_audit_does_not_block_other_candidate_or_ordinary_writes() {
+    let mut p = Primary::new();
+    p.setup();
+    let other_uuid = "00000000-0000-4000-8000-000000000002";
+    p.create_table("sales.raw.wap_o", "id BIGINT, v VARCHAR", other_uuid);
+    let write_op = p.op();
+    write_candidate(&mut p, write_op, "BATCH1", None, 100, 2);
+    let audit_op = p.op();
+    audit_candidate(&mut p, audit_op, "BATCH1", 2, 2).unwrap();
+
+    let reaudit_op = p.op();
+    let reaudit_reply = p
+        .apply(Entry::WapAuditAdmit {
+            session: SESSION.into(),
+            operation: reaudit_op,
+            query_id: None,
+            sql: "AUDIT WAP BATCH1 ON sales.raw.wap_t EXPECT ROWS = 2".into(),
+            now: 24,
+        })
+        .unwrap();
+    assert_eq!(reaudit_reply["kind"], "wap_audit_read");
+
+    // Ordinary writes are not blocked by a pending audit.
+    let ordinary_op = p.op();
+    assert!(
+        p.account
+            .bind_at_stage(
+                SESSION,
+                "INSERT INTO sales.raw.wap_t VALUES (4, 'x')",
+                ordinary_op,
+                None,
+                Some(500),
+                None,
+            )
+            .is_ok()
+    );
+
+    // A different candidate on another table remains writable and auditable.
+    let other_write = p.op();
+    write_candidate_on(
+        &mut p,
+        other_write,
+        "sales.raw.wap_o",
+        other_uuid,
+        "OTHER",
+        None,
+        500,
+        2,
+    );
+    let other_audit = p.op();
+    audit_candidate_on(&mut p, other_audit, "sales.raw.wap_o", "OTHER", 2, 2).unwrap();
+    let reply = p.sql("SHOW WAPS ON sales.raw.wap_o").unwrap();
+    let rows = reply["rows"]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|row| {
+        let r = row.as_array().unwrap();
+        r[0].as_str() == Some("OTHER") && r[1].as_str() == Some("AUDITED")
+    }));
+
+    p.apply(Entry::WapAuditResult {
+        session: SESSION.into(),
+        operation: reaudit_op,
+        epoch: reaudit_reply["epoch"].as_u64().unwrap() as u32,
+        rows: "2".into(),
+        now: 25,
+    })
+    .unwrap();
+    assert_eq!(wap_state(&mut p, "BATCH1").as_deref(), Some("AUDITED"));
+    replay(&p.log);
 }
