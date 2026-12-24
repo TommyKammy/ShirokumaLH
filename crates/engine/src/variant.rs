@@ -658,7 +658,7 @@ impl ScalarUDFImpl for VariantFn {
 
     fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
         Ok(match self.name {
-            "parse_json" | "try_parse_json" | "to_json" => DataType::Utf8,
+            "parse_json" | "try_parse_json" | "to_json" | "__lh_variant_to_json" => DataType::Utf8,
             "is_null_value" => DataType::Boolean,
             "__lh_variant_get"
             | "__lh_variant_cast_varchar"
@@ -726,12 +726,13 @@ impl ScalarUDFImpl for VariantFn {
                     }
                     let v = ScalarValue::try_from_array(input, i)?;
                     let json = match v {
+                        ScalarValue::Null => {
+                            out.push(None);
+                            continue;
+                        }
                         ScalarValue::Utf8(Some(s))
                         | ScalarValue::LargeUtf8(Some(s))
-                        | ScalarValue::Utf8View(Some(s)) => match parse(&s) {
-                            Ok(j) => j,
-                            Err(JsonError) => Json::String(s),
-                        },
+                        | ScalarValue::Utf8View(Some(s)) => Json::String(s),
                         ScalarValue::Boolean(Some(b)) => Json::Bool(b),
                         ScalarValue::Int8(Some(x)) => Json::Number(x.to_string()),
                         ScalarValue::Int16(Some(x)) => Json::Number(x.to_string()),
@@ -751,6 +752,27 @@ impl ScalarUDFImpl for VariantFn {
                         }
                     };
                     out.push(Some(json.to_text()));
+                }
+                finish(Arc::new(StringArray::from(out)), scalar)
+            }
+            "__lh_variant_to_json" => {
+                let cols = utf8_column(&args)?;
+                let strings = cols[0]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| udf_error("Expected a string"))?;
+                let mut out: Vec<Option<String>> = Vec::with_capacity(strings.len());
+                for i in 0..strings.len() {
+                    if strings.is_null(i) {
+                        out.push(None);
+                    } else {
+                        let text = strings.value(i);
+                        let json = match parse(text) {
+                            Ok(json) => json,
+                            Err(JsonError) => Json::String(text.to_string()),
+                        };
+                        out.push(Some(json.to_text()));
+                    }
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
@@ -977,7 +999,13 @@ impl ScalarUDFImpl for VariantFn {
 
 pub fn register(ctx: &SessionContext) {
     let any = || Signature::one_of(vec![TypeSignature::Any(1)], Volatility::Immutable);
-    for name in ["parse_json", "try_parse_json", "to_json", "is_null_value"] {
+    for name in [
+        "parse_json",
+        "try_parse_json",
+        "to_json",
+        "__lh_variant_to_json",
+        "is_null_value",
+    ] {
         ctx.register_udf(udf(name, any()));
     }
     for name in [
@@ -1380,32 +1408,46 @@ struct ScopeCastPass<'a> {
 
 impl ScopeCastPass<'_> {
     fn rewrite(&self, expr: &mut Expr) -> Result<()> {
-        let Expr::Cast {
-            kind,
-            expr: inner,
-            data_type,
-            ..
-        } = expr
-        else {
-            return Ok(());
-        };
-        let target = parse_cast_target(data_type)?;
-        let try_cast = cast_is_try(kind);
-        let replacement = match &target {
-            CastTarget::Variant(_) => cast_function_name(&target, try_cast),
-            CastTarget::Varchar | CastTarget::Bigint => matches!(
-                self.expr_type(inner, self.relations).0.as_str(),
-                "VARIANT" | "OBJECT" | "ARRAY"
-            )
-            .then(|| cast_function_name(&target, try_cast))
-            .flatten(),
-            CastTarget::Other => None,
-        };
-        if let Some(name) = replacement {
-            let call = make_call(&name, std::slice::from_ref(inner))?;
-            *expr = call;
+        match expr {
+            Expr::Cast {
+                kind,
+                expr: inner,
+                data_type,
+                ..
+            } => {
+                let target = parse_cast_target(data_type)?;
+                let try_cast = cast_is_try(kind);
+                let replacement = match &target {
+                    CastTarget::Variant(_) => cast_function_name(&target, try_cast),
+                    CastTarget::Varchar | CastTarget::Bigint => matches!(
+                        self.expr_type(inner, self.relations).0.as_str(),
+                        "VARIANT" | "OBJECT" | "ARRAY"
+                    )
+                    .then(|| cast_function_name(&target, try_cast))
+                    .flatten(),
+                    CastTarget::Other => None,
+                };
+                if let Some(name) = replacement {
+                    let call = make_call(&name, std::slice::from_ref(inner))?;
+                    *expr = call;
+                }
+                Ok(())
+            }
+            Expr::Function(f) => {
+                if function_parts(&f.name).is_some_and(|parts| parts == ["TO_JSON"])
+                    && let Some(arg) = single_function_arg(f)
+                    && matches!(
+                        self.expr_type(arg, self.relations).0.as_str(),
+                        "VARIANT" | "OBJECT" | "ARRAY"
+                    )
+                {
+                    let call = make_call("__lh_variant_to_json", std::slice::from_ref(arg))?;
+                    *expr = call;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn expr_type(&self, expr: &Expr, relations: &[RelationSchema]) -> (String, bool) {
@@ -1481,7 +1523,7 @@ impl ScopeCastPass<'_> {
                 {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
-                        "TO_JSON" => Some("VARCHAR"),
+                        "TO_JSON" | "__LH_VARIANT_TO_JSON" => Some("VARCHAR"),
                         "IS_NULL_VALUE" => Some("BOOLEAN"),
                         "__LH_VARIANT_GET" => Some("VARIANT"),
                         "__LH_VARIANT_CAST_VARIANT" | "__LH_VARIANT_TRY_CAST_VARIANT" => {
@@ -2231,6 +2273,19 @@ fn function_parts(name: &ObjectName) -> Option<Vec<String>> {
 
 fn is_flatten(name: &ObjectName) -> bool {
     function_parts(name).is_some_and(|p| p == ["FLATTEN"])
+}
+
+fn single_function_arg(f: &ast::Function) -> Option<&Expr> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => Some(expr),
+        _ => None,
+    }
 }
 
 fn is_variant_function(name: &ObjectName) -> bool {
@@ -4171,6 +4226,51 @@ mod tests {
         (ctx, catalog)
     }
 
+    fn session_with_to_json_fixture() -> (SessionContext, TypeCatalog) {
+        use crate::context::SecurityContext;
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, false),
+            Field::new("V", DataType::Utf8, true),
+            Field::new("TXT", DataType::Utf8, true),
+            Field::new("N", DataType::Int64, true),
+            Field::new("B", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("null"), Some(r#"{"a":1}"#)])),
+                Arc::new(StringArray::from(vec![Some("null"), Some(r#"{"a":1}"#)])),
+                Arc::new(Int64Array::from(vec![Some(7), None])),
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+            ],
+        )
+        .unwrap();
+        let ctx = crate::engine::base_session(&SecurityContext::default());
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.J",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+        let mut catalog = TypeCatalog::empty();
+        catalog.tables.insert(
+            "D.S.J".into(),
+            vec![
+                column("ID", "BIGINT"),
+                column("V", "VARIANT"),
+                column("TXT", "VARCHAR"),
+                column("N", "BIGINT"),
+                column("B", "BOOLEAN"),
+            ],
+        );
+        (ctx, catalog)
+    }
+
     async fn run_catalog_result(
         ctx: &SessionContext,
         catalog: &TypeCatalog,
@@ -4632,5 +4732,138 @@ mod tests {
         assert!(sql.contains("EXCLUDE"), "{sql}");
         assert!(sql.contains("REPLACE"), "{sql}");
         assert!(sql.contains(r#""X".*"#), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn to_json_uses_logical_types_and_keeps_nested_layers() {
+        let (ctx, catalog) = session_with_to_json_fixture();
+        let js = |s: &str| Some(serde_json::to_string(s).unwrap());
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TO_JSON('null') AS "A",
+                      TO_JSON('123') AS "B",
+                      TO_JSON('true') AS "C",
+                      TO_JSON('[1]') AS "D",
+                      TO_JSON('"abc"') AS "E",
+                      TO_JSON(123) AS "F",
+                      TO_JSON(1.5) AS "I",
+                      TO_JSON(TRUE) AS "G",
+                      TO_JSON(NULL) AS "H"
+               FROM "D"."S"."J" WHERE "ID" = 1"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["A", "B", "C", "D", "E", "F", "I", "G", "H"]);
+        assert_eq!(
+            actual,
+            vec![vec![
+                js("null"),
+                js("123"),
+                js("true"),
+                js("[1]"),
+                js("\"abc\""),
+                Some("123".into()),
+                Some("1.5".into()),
+                Some("true".into()),
+                None,
+            ]]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", TO_JSON("V") AS "JV", TO_JSON("TXT") AS "JT",
+                      TO_JSON("N") AS "JN", TO_JSON("B") AS "JB"
+               FROM "D"."S"."J" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "JV", "JT", "JN", "JB"]);
+        assert_eq!(
+            actual,
+            vec![
+                vec![
+                    Some("1".into()),
+                    Some("null".into()),
+                    js("null"),
+                    Some("7".into()),
+                    Some("true".into()),
+                ],
+                vec![
+                    Some("2".into()),
+                    Some(r#"{"a":1}"#.into()),
+                    js(r#"{"a":1}"#),
+                    None,
+                    None,
+                ],
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TO_JSON(PARSE_JSON('null')) AS "P1",
+                      TO_JSON(PARSE_JSON('{"a":1}')) AS "P2",
+                      TO_JSON(PARSE_JSON('"abc"')) AS "P3",
+                      TO_JSON(CAST(NULL AS VARIANT)) AS "P4",
+                      TO_JSON(PARSE_JSON('{"a":"x"}'):a) AS "PATH",
+                      TO_JSON(TO_JSON(PARSE_JSON('null'))) AS "NEST1",
+                      TO_JSON(TO_JSON(PARSE_JSON('{"a":1}'))) AS "NEST2",
+                      TO_JSON(TO_JSON('null')) AS "NEST3"
+               FROM "D"."S"."J" WHERE "ID" = 1"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            ["P1", "P2", "P3", "P4", "PATH", "NEST1", "NEST2", "NEST3"]
+        );
+        assert_eq!(
+            actual,
+            vec![vec![
+                Some("null".into()),
+                Some(r#"{"a":1}"#.into()),
+                js("abc"),
+                None,
+                js("x"),
+                js("null"),
+                js(r#"{"a":1}"#),
+                js("\"null\""),
+            ]]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "F"."INDEX" AS "I", TO_JSON("F"."VALUE") AS "J"
+               FROM TABLE(FLATTEN(INPUT => PARSE_JSON('["x",1,null]'))) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["I", "J"]);
+        assert_eq!(
+            actual,
+            vec![
+                vec![Some("0".into()), js("x")],
+                vec![Some("1".into()), Some("1".into())],
+                vec![Some("2".into()), Some("null".into())],
+            ]
+        );
+
+        let mut variant_expr = parse_expr_sql("TO_JSON(\"VAL\")").unwrap();
+        rewrite_expr_typed(&mut variant_expr, &[("VAL".into(), "VARIANT".into())]).unwrap();
+        assert!(
+            variant_expr.to_string().contains("__lh_variant_to_json"),
+            "{variant_expr}"
+        );
+        let mut varchar_expr = parse_expr_sql("TO_JSON(\"VAL\")").unwrap();
+        rewrite_expr_typed(&mut varchar_expr, &[("VAL".into(), "VARCHAR".into())]).unwrap();
+        assert!(
+            !varchar_expr.to_string().contains("__lh_variant_to_json"),
+            "{varchar_expr}"
+        );
     }
 }

@@ -100,6 +100,13 @@ assert.deepEqual(
 );
 assert.deepEqual(await rows("SELECT TRY_PARSE_JSON('{bad') AS x, TO_JSON(id) AS j FROM V_EVENTS WHERE id=1"), [[null, "1"]]);
 assert.deepEqual(await rows("SELECT TO_JSON(payload) FROM V_EVENTS WHERE id=5"), [["null"]]);
+assert.deepEqual(
+  await rows(
+    "SELECT TO_JSON('null'), TO_JSON('123'), TO_JSON('true'), TO_JSON('[1]'), TO_JSON(123), TO_JSON(TRUE), TO_JSON(NULL)",
+  ),
+  [['"null"', '"123"', '"true"', '"[1]"', "123", "true", null]],
+);
+assert.deepEqual(await rows("SELECT TO_JSON(TO_JSON(payload)) FROM V_EVENTS WHERE id=5"), [['"null"']]);
 await assert.rejects(query("SELECT PARSE_JSON('{bad')"), /INVALID_VALUE_FOR_TYPE/);
 await assert.rejects(query("SELECT PARSE_JSON('{\"a\":1,\"a\":2}')"), /INVALID_VALUE_FOR_TYPE/);
 await assert.rejects(query("SELECT PARSE_JSON('{\"x\":{\"a\":1,\"a\":2}}')"), /INVALID_VALUE_FOR_TYPE/);
@@ -113,6 +120,12 @@ await run(
 assert.deepEqual(
   await rows("SELECT t.payload::VARCHAR FROM V_EVENTS e JOIN V_TEXT t ON e.id=t.id WHERE e.id=1"),
   [["null"]],
+);
+assert.deepEqual(
+  await rows(
+    "SELECT TO_JSON(t.payload), TO_JSON(e.payload) FROM V_TEXT t JOIN V_EVENTS e ON e.id=t.id WHERE e.id=1",
+  ),
+  [['"null"', '{"user":{"name":"Ada"},"items":[10,20]}']],
 );
 assert.deepEqual(
   await rows("SELECT k::VARCHAR FROM (SELECT payload:user.name AS k FROM V_EVENTS WHERE id=1) x"),
