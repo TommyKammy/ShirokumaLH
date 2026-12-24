@@ -662,15 +662,22 @@ impl ScalarUDFImpl for VariantFn {
             "is_null_value" => DataType::Boolean,
             "__lh_variant_get"
             | "__lh_variant_cast_varchar"
+            | "__lh_variant_try_cast_varchar"
             | "__lh_variant_cast_variant"
+            | "__lh_variant_try_cast_variant"
             | "__lh_variant_cast_object"
+            | "__lh_variant_try_cast_object"
             | "__lh_variant_cast_array"
+            | "__lh_variant_try_cast_array"
             | "__lh_text_from_hex"
             | "__lh_flat_key"
             | "__lh_flat_path"
             | "__lh_flat_value"
             | "__lh_flat_this" => DataType::Utf8,
-            "__lh_variant_cast_bigint" | "__lh_flat_seq" | "__lh_flat_index" => DataType::Int64,
+            "__lh_variant_cast_bigint"
+            | "__lh_variant_try_cast_bigint"
+            | "__lh_flat_seq"
+            | "__lh_flat_index" => DataType::Int64,
             "__lh_flatten_rows" => {
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
             }
@@ -784,7 +791,7 @@ impl ScalarUDFImpl for VariantFn {
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
-            "__lh_variant_cast_varchar" => {
+            "__lh_variant_cast_varchar" | "__lh_variant_try_cast_varchar" => {
                 let cols = utf8_column(&args)?;
                 let strings = cols[0]
                     .as_any()
@@ -820,7 +827,8 @@ impl ScalarUDFImpl for VariantFn {
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
             }
-            "__lh_variant_cast_bigint" => {
+            "__lh_variant_cast_bigint" | "__lh_variant_try_cast_bigint" => {
+                let try_cast = self.name == "__lh_variant_try_cast_bigint";
                 let cols = utf8_column(&args)?;
                 let strings = cols[0]
                     .as_any()
@@ -831,16 +839,25 @@ impl ScalarUDFImpl for VariantFn {
                     if strings.is_null(i) {
                         out.push(None);
                     } else {
-                        out.push(variant_as_bigint(strings.value(i))?);
+                        match variant_as_bigint(strings.value(i)) {
+                            Ok(value) => out.push(value),
+                            Err(_) if try_cast => out.push(None),
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
                 finish(Arc::new(Int64Array::from(out)), scalar)
             }
-            name if name.starts_with("__lh_variant_cast_") => {
-                let kind = name
-                    .strip_prefix("__lh_variant_cast_")
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
+            name if name.starts_with("__lh_variant_cast_")
+                || name.starts_with("__lh_variant_try_cast_") =>
+            {
+                let (raw_kind, try_cast) =
+                    if let Some(kind) = name.strip_prefix("__lh_variant_try_cast_") {
+                        (kind, true)
+                    } else {
+                        (name.strip_prefix("__lh_variant_cast_").unwrap_or(""), false)
+                    };
+                let kind = raw_kind.to_ascii_uppercase();
                 let cols = utf8_column(&args)?;
                 let strings = cols[0]
                     .as_any()
@@ -851,7 +868,11 @@ impl ScalarUDFImpl for VariantFn {
                     if strings.is_null(i) {
                         out.push(None);
                     } else {
-                        out.push(Some(canonicalize_cell(&kind, strings.value(i))?));
+                        match canonicalize_cell(&kind, strings.value(i)) {
+                            Ok(value) => out.push(Some(value)),
+                            Err(_) if try_cast => out.push(None),
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
                 finish(Arc::new(StringArray::from(out)), scalar)
@@ -963,10 +984,15 @@ pub fn register(ctx: &SessionContext) {
         "__lh_variant_get",
         "__lh_flatten_rows",
         "__lh_variant_cast_varchar",
+        "__lh_variant_try_cast_varchar",
         "__lh_variant_cast_bigint",
+        "__lh_variant_try_cast_bigint",
         "__lh_variant_cast_variant",
+        "__lh_variant_try_cast_variant",
         "__lh_variant_cast_object",
+        "__lh_variant_try_cast_object",
         "__lh_variant_cast_array",
+        "__lh_variant_try_cast_array",
         "__lh_text_from_hex",
         "__lh_flat_seq",
         "__lh_flat_key",
@@ -1330,6 +1356,24 @@ fn parse_cast_target(data_type: &ast::DataType) -> Result<CastTarget> {
     })
 }
 
+fn cast_is_try(kind: &ast::CastKind) -> bool {
+    matches!(kind, ast::CastKind::TryCast | ast::CastKind::SafeCast)
+}
+
+fn cast_function_name(target: &CastTarget, try_cast: bool) -> Option<String> {
+    let prefix = if try_cast {
+        "__lh_variant_try_cast_"
+    } else {
+        "__lh_variant_cast_"
+    };
+    match target {
+        CastTarget::Variant(kind) => Some(format!("{prefix}{}", kind.to_ascii_lowercase())),
+        CastTarget::Varchar => Some(format!("{prefix}varchar")),
+        CastTarget::Bigint => Some(format!("{prefix}bigint")),
+        CastTarget::Other => None,
+    }
+}
+
 struct ScopeCastPass<'a> {
     relations: &'a [RelationSchema],
 }
@@ -1337,6 +1381,7 @@ struct ScopeCastPass<'a> {
 impl ScopeCastPass<'_> {
     fn rewrite(&self, expr: &mut Expr) -> Result<()> {
         let Expr::Cast {
+            kind,
             expr: inner,
             data_type,
             ..
@@ -1345,20 +1390,15 @@ impl ScopeCastPass<'_> {
             return Ok(());
         };
         let target = parse_cast_target(data_type)?;
-        let replacement = match target {
-            CastTarget::Variant(kind) => {
-                Some(format!("__lh_variant_cast_{}", kind.to_ascii_lowercase()))
-            }
-            CastTarget::Varchar => matches!(
+        let try_cast = cast_is_try(kind);
+        let replacement = match &target {
+            CastTarget::Variant(_) => cast_function_name(&target, try_cast),
+            CastTarget::Varchar | CastTarget::Bigint => matches!(
                 self.expr_type(inner, self.relations).0.as_str(),
                 "VARIANT" | "OBJECT" | "ARRAY"
             )
-            .then(|| "__lh_variant_cast_varchar".to_string()),
-            CastTarget::Bigint => matches!(
-                self.expr_type(inner, self.relations).0.as_str(),
-                "VARIANT" | "OBJECT" | "ARRAY"
-            )
-            .then(|| "__lh_variant_cast_bigint".to_string()),
+            .then(|| cast_function_name(&target, try_cast))
+            .flatten(),
             CastTarget::Other => None,
         };
         if let Some(name) = replacement {
@@ -1444,11 +1484,19 @@ impl ScopeCastPass<'_> {
                         "TO_JSON" => Some("VARCHAR"),
                         "IS_NULL_VALUE" => Some("BOOLEAN"),
                         "__LH_VARIANT_GET" => Some("VARIANT"),
-                        "__LH_VARIANT_CAST_VARIANT" => Some("VARIANT"),
-                        "__LH_VARIANT_CAST_OBJECT" => Some("OBJECT"),
-                        "__LH_VARIANT_CAST_ARRAY" => Some("ARRAY"),
-                        "__LH_VARIANT_CAST_VARCHAR" => Some("VARCHAR"),
-                        "__LH_VARIANT_CAST_BIGINT" => Some("BIGINT"),
+                        "__LH_VARIANT_CAST_VARIANT" | "__LH_VARIANT_TRY_CAST_VARIANT" => {
+                            Some("VARIANT")
+                        }
+                        "__LH_VARIANT_CAST_OBJECT" | "__LH_VARIANT_TRY_CAST_OBJECT" => {
+                            Some("OBJECT")
+                        }
+                        "__LH_VARIANT_CAST_ARRAY" | "__LH_VARIANT_TRY_CAST_ARRAY" => Some("ARRAY"),
+                        "__LH_VARIANT_CAST_VARCHAR" | "__LH_VARIANT_TRY_CAST_VARCHAR" => {
+                            Some("VARCHAR")
+                        }
+                        "__LH_VARIANT_CAST_BIGINT" | "__LH_VARIANT_TRY_CAST_BIGINT" => {
+                            Some("BIGINT")
+                        }
                         "__LH_TEXT_FROM_HEX" => Some("VARCHAR"),
                         "__LH_FLAT_VALUE" | "__LH_FLAT_THIS" => Some("VARIANT"),
                         "__LH_FLAT_KEY" | "__LH_FLAT_PATH" => Some("VARCHAR"),
@@ -1823,7 +1871,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 SelectItem::Wildcard(opts) => {
-                    out.extend(apply_wildcard_options(star.clone(), opts));
+                    out.extend(apply_wildcard_options(star.clone(), opts)?);
                 }
                 SelectItem::QualifiedWildcard(kind, opts) => {
                     if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
@@ -1833,7 +1881,7 @@ impl<'a> Analyzer<'a> {
                             .filter(|r| qualifier_matches(&r.qualifier, &wanted))
                             .flat_map(|r| r.columns.iter().cloned())
                             .collect();
-                        out.extend(apply_wildcard_options(cols, opts));
+                        out.extend(apply_wildcard_options(cols, opts)?);
                     }
                 }
                 SelectItem::ExprWithAliases { .. } => {}
@@ -1905,36 +1953,138 @@ fn flat_column_infos() -> Vec<ColumnInfo> {
     .collect()
 }
 
+#[derive(Default)]
+struct WildcardSelection {
+    excluded: Vec<String>,
+    renames: Vec<(String, String)>,
+}
+
+impl WildcardSelection {
+    fn parse(opts: &WildcardAdditionalOptions, flatten: bool) -> Result<Self> {
+        use ast::{ExcludeSelectItem, RenameSelectItem};
+
+        if flatten {
+            if opts.opt_ilike.is_some() {
+                return Err(EngineError::unsupported("Wildcard ILIKE is not supported."));
+            }
+            if opts.opt_replace.is_some() {
+                return Err(EngineError::unsupported(
+                    "Wildcard REPLACE is not supported.",
+                ));
+            }
+            if opts.opt_alias.is_some() {
+                return Err(EngineError::unsupported(
+                    "Wildcard AS alias is not supported.",
+                ));
+            }
+        }
+
+        let last = |n: &ObjectName| -> Result<String> {
+            let mut parts = object_name_parts(n);
+            if flatten && parts.len() != 1 {
+                return Err(EngineError::unsupported(
+                    "Qualified EXCLUDE targets are not supported.",
+                ));
+            }
+            Ok(parts.pop().unwrap_or_default())
+        };
+        let mut excluded: Vec<String> = match &opts.opt_exclude {
+            Some(ExcludeSelectItem::Single(n)) => vec![last(n)?],
+            Some(ExcludeSelectItem::Multiple(ns)) => {
+                ns.iter().map(last).collect::<Result<Vec<_>>>()?
+            }
+            None => Vec::new(),
+        };
+        if let Some(e) = &opts.opt_except {
+            excluded.push(e.first_element.value.clone());
+            excluded.extend(e.additional_elements.iter().map(|i| i.value.clone()));
+        }
+        let renames: Vec<(String, String)> = match &opts.opt_rename {
+            Some(RenameSelectItem::Single(r)) => {
+                vec![(r.ident.value.clone(), r.alias.value.clone())]
+            }
+            Some(RenameSelectItem::Multiple(rs)) => rs
+                .iter()
+                .map(|r| (r.ident.value.clone(), r.alias.value.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(Self { excluded, renames })
+    }
+
+    fn keep(&self, name: &str) -> bool {
+        !self.excluded.iter().any(|excluded| excluded == name)
+    }
+
+    fn rename(&self, name: &str) -> Option<&str> {
+        self.renames
+            .iter()
+            .find(|(from, _)| from == name)
+            .map(|(_, to)| to.as_str())
+    }
+}
+
 fn apply_wildcard_options(
     mut cols: Vec<ColumnInfo>,
     opts: &WildcardAdditionalOptions,
-) -> Vec<ColumnInfo> {
-    use ast::{ExcludeSelectItem, RenameSelectItem};
-    let last = |n: &ObjectName| object_name_parts(n).last().cloned().unwrap_or_default();
-    let mut excluded: Vec<String> = match &opts.opt_exclude {
-        Some(ExcludeSelectItem::Single(n)) => vec![last(n)],
-        Some(ExcludeSelectItem::Multiple(ns)) => ns.iter().map(last).collect(),
-        None => Vec::new(),
-    };
-    if let Some(e) = &opts.opt_except {
-        excluded.push(e.first_element.value.clone());
-        excluded.extend(e.additional_elements.iter().map(|i| i.value.clone()));
+) -> Result<Vec<ColumnInfo>> {
+    if cols.is_empty() {
+        return Ok(cols);
     }
-    cols.retain(|c| !excluded.contains(&c.name));
-    let renames: Vec<(String, String)> = match &opts.opt_rename {
-        Some(RenameSelectItem::Single(r)) => vec![(r.ident.value.clone(), r.alias.value.clone())],
-        Some(RenameSelectItem::Multiple(rs)) => rs
-            .iter()
-            .map(|r| (r.ident.value.clone(), r.alias.value.clone()))
-            .collect(),
-        None => Vec::new(),
-    };
+    let selection = WildcardSelection::parse(opts, false)?;
+    cols.retain(|c| selection.keep(&c.name));
     for c in &mut cols {
-        if let Some((_, to)) = renames.iter().find(|(from, _)| *from == c.name) {
-            c.name = to.clone();
+        if let Some(to) = selection.rename(&c.name) {
+            c.name = to.to_string();
         }
     }
-    cols
+    Ok(cols)
+}
+
+fn rename_select_item(item: SelectItem, to: &str) -> SelectItem {
+    let alias = Ident::with_quote('"', to.to_string());
+    match item {
+        SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => {
+            SelectItem::ExprWithAlias { expr, alias }
+        }
+        other => other,
+    }
+}
+
+fn apply_wildcard_selection(
+    columns: Vec<(String, SelectItem)>,
+    opts: &WildcardAdditionalOptions,
+) -> Result<Vec<SelectItem>> {
+    let selection = WildcardSelection::parse(opts, true)?;
+    for target in &selection.excluded {
+        if !columns.iter().any(|(name, _)| name == target) {
+            return Err(EngineError::syntax(format!(
+                "EXCLUDE target `{target}` was not found in the FLATTEN wildcard columns."
+            )));
+        }
+    }
+    let mut remaining = Vec::with_capacity(columns.len());
+    for (name, item) in columns {
+        if selection.keep(&name) {
+            remaining.push((name, item));
+        }
+    }
+    for (from, _) in &selection.renames {
+        if !remaining.iter().any(|(name, _)| name == from) {
+            return Err(EngineError::syntax(format!(
+                "RENAME target `{from}` was not found in the FLATTEN wildcard columns."
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(remaining.len());
+    for (name, item) in remaining {
+        let item = match selection.rename(&name) {
+            Some(to) => rename_select_item(item, to),
+            None => item,
+        };
+        out.push(item);
+    }
+    Ok(out)
 }
 
 fn rewrite_statement_analyzer(
@@ -2094,8 +2244,11 @@ fn is_variant_function(name: &ObjectName) -> bool {
                 | "TRY_PARSE_JSON"
                 | "__LH_VARIANT_GET"
                 | "__LH_VARIANT_CAST_VARIANT"
+                | "__LH_VARIANT_TRY_CAST_VARIANT"
                 | "__LH_VARIANT_CAST_OBJECT"
+                | "__LH_VARIANT_TRY_CAST_OBJECT"
                 | "__LH_VARIANT_CAST_ARRAY"
+                | "__LH_VARIANT_TRY_CAST_ARRAY"
                 | "__LH_FLAT_VALUE"
                 | "__LH_FLAT_THIS"
         )
@@ -2169,6 +2322,7 @@ fn path_literal(path: &[JsonPathElem]) -> Result<Expr> {
 
 fn rewrite_cast_with(expr: &mut Expr, variant: &dyn Fn(&Expr) -> bool) -> Result<()> {
     let Expr::Cast {
+        kind,
         expr: inner,
         data_type,
         ..
@@ -2176,12 +2330,13 @@ fn rewrite_cast_with(expr: &mut Expr, variant: &dyn Fn(&Expr) -> bool) -> Result
     else {
         return Ok(());
     };
-    let replacement = match parse_cast_target(data_type)? {
-        CastTarget::Variant(kind) => {
-            Some(format!("__lh_variant_cast_{}", kind.to_ascii_lowercase()))
-        }
-        CastTarget::Varchar => variant(inner).then(|| "__lh_variant_cast_varchar".to_string()),
-        CastTarget::Bigint => variant(inner).then(|| "__lh_variant_cast_bigint".to_string()),
+    let target = parse_cast_target(data_type)?;
+    let try_cast = cast_is_try(kind);
+    let replacement = match &target {
+        CastTarget::Variant(_) => cast_function_name(&target, try_cast),
+        CastTarget::Varchar | CastTarget::Bigint => variant(inner)
+            .then(|| cast_function_name(&target, try_cast))
+            .flatten(),
         CastTarget::Other => None,
     };
     if let Some(name) = replacement {
@@ -2590,7 +2745,7 @@ fn flat_extract_items(
     base_ident: &Ident,
     alias_hidden: &str,
     input: &Expr,
-) -> Result<Vec<SelectItem>> {
+) -> Result<Vec<(String, SelectItem)>> {
     let base = Expr::CompoundIdentifier(vec![
         base_ident.clone(),
         Ident::with_quote('"', alias_hidden.to_string()),
@@ -2603,22 +2758,28 @@ fn flat_extract_items(
         } else {
             make_call(func, std::slice::from_ref(&base))?
         };
-        items.push(SelectItem::ExprWithAlias {
-            expr,
-            alias: Ident::with_quote('"', column.to_string()),
-        });
+        items.push((
+            column.to_string(),
+            SelectItem::ExprWithAlias {
+                expr,
+                alias: Ident::with_quote('"', column.to_string()),
+            },
+        ));
     }
     Ok(items)
 }
 
-fn base_column_items(base_ident: &Ident, columns: &[ColumnInfo]) -> Vec<SelectItem> {
+fn base_column_items(base_ident: &Ident, columns: &[ColumnInfo]) -> Vec<(String, SelectItem)> {
     columns
         .iter()
         .map(|column| {
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
-                base_ident.clone(),
-                Ident::with_quote('"', column.name.clone()),
-            ]))
+            (
+                column.name.clone(),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                    base_ident.clone(),
+                    Ident::with_quote('"', column.name.clone()),
+                ])),
+            )
         })
         .collect()
 }
@@ -2809,36 +2970,46 @@ fn correlated_flatten_query(
                         "Cannot determine the columns of the FLATTEN input relation.",
                     ));
                 }
-                projection.extend(base_column_items(&base_ident, &base_columns));
+                let mut expanded = base_column_items(&base_ident, &base_columns);
                 for (_, hidden, input) in &aliases {
-                    projection.extend(flat_extract_items(&base_ident, hidden, input)?);
+                    expanded.extend(flat_extract_items(&base_ident, hidden, input)?);
                 }
-                let _ = opts;
+                projection.extend(apply_wildcard_selection(expanded, &opts)?);
             }
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                opts,
+            ) => {
                 let parts = object_name_parts(&name);
                 if let Some((_, hidden, input)) = aliases.iter().find(|(alias, _, _)| {
                     parts
                         .last()
                         .is_some_and(|part| part.eq_ignore_ascii_case(alias))
                 }) {
-                    projection.extend(flat_extract_items(&base_ident, hidden, input)?);
+                    let expanded = flat_extract_items(&base_ident, hidden, input)?;
+                    projection.extend(apply_wildcard_selection(expanded, &opts)?);
                 } else if matches_base(&parts) {
                     if base_columns.is_empty() {
                         return Err(EngineError::unsupported(
                             "Cannot determine the columns of the FLATTEN input relation.",
                         ));
                     }
-                    projection.extend(base_column_items(&base_ident, &base_columns));
+                    let expanded = base_column_items(&base_ident, &base_columns);
+                    projection.extend(apply_wildcard_selection(expanded, &opts)?);
                 } else {
                     projection.push(SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
-                        WildcardAdditionalOptions::default(),
+                        opts,
                     ));
                 }
             }
             other => projection.push(other),
         }
+    }
+    if projection.is_empty() {
+        return Err(EngineError::syntax(
+            "SELECT list cannot be empty after FLATTEN wildcard expansion.",
+        ));
     }
     select.projection = projection;
     let original: Vec<Option<(String, Ident)>> = select
@@ -3443,48 +3614,7 @@ mod tests {
         catalog: &TypeCatalog,
         sql: &str,
     ) -> (String, Vec<String>, Vec<Vec<Option<String>>>) {
-        use datafusion::arrow::array::{Int64Array, StringArray};
-        let mut stmts =
-            datafusion::sql::parser::DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})
-                .unwrap();
-        let mut stmt = stmts.pop_front().unwrap();
-        rewrite_statement(&mut stmt, catalog).unwrap();
-        let rewritten = match stmt {
-            DFStatement::Statement(s) => s.to_string(),
-            other => other.to_string(),
-        };
-        let batches = ctx.sql(&rewritten).await.unwrap().collect().await.unwrap();
-        let fields = batches[0]
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        let rows = batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.num_rows()).map(|i| {
-                    (0..b.num_columns())
-                        .map(|c| {
-                            if b.column(c).is_null(i) {
-                                None
-                            } else if let Some(a) =
-                                b.column(c).as_any().downcast_ref::<StringArray>()
-                            {
-                                Some(a.value(i).to_string())
-                            } else if let Some(a) =
-                                b.column(c).as_any().downcast_ref::<Int64Array>()
-                            {
-                                Some(a.value(i).to_string())
-                            } else {
-                                Some("?".into())
-                            }
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        (rewritten, fields, rows)
+        run_catalog_result(ctx, catalog, sql).await.unwrap()
     }
 
     #[tokio::test]
@@ -4000,5 +4130,507 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sql.matches("__lh_variant_cast_varchar").count(), 2, "{sql}");
+    }
+
+    fn expected_row(cells: &[Option<&str>]) -> Vec<Option<String>> {
+        cells.iter().map(|c| c.map(str::to_string)).collect()
+    }
+
+    fn session_with_payload_rows(rows: Vec<(i64, Option<&str>)>) -> (SessionContext, TypeCatalog) {
+        use crate::context::SecurityContext;
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, false),
+            Field::new("PAYLOAD", DataType::Utf8, true),
+        ]));
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let payloads: Vec<Option<&str>> = rows.iter().map(|(_, payload)| *payload).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .unwrap();
+        let ctx = crate::engine::base_session(&SecurityContext::default());
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.T",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+        let mut catalog = TypeCatalog::empty();
+        catalog.tables.insert(
+            "D.S.T".into(),
+            vec![column("ID", "BIGINT"), column("PAYLOAD", "VARIANT")],
+        );
+        (ctx, catalog)
+    }
+
+    async fn run_catalog_result(
+        ctx: &SessionContext,
+        catalog: &TypeCatalog,
+        sql: &str,
+    ) -> std::result::Result<(String, Vec<String>, Vec<Vec<Option<String>>>), String> {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+
+        let mut stmts =
+            datafusion::sql::parser::DFParser::parse_sql_with_dialect(sql, &SnowflakeDialect {})
+                .map_err(|e| e.to_string())?;
+        let mut stmt = stmts.pop_front().ok_or_else(|| "empty SQL".to_string())?;
+        rewrite_statement(&mut stmt, catalog).map_err(|e| e.to_string())?;
+        let rewritten = match stmt {
+            DFStatement::Statement(s) => s.to_string(),
+            other => other.to_string(),
+        };
+        let batches = ctx
+            .sql(&rewritten)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        let fields = batches
+            .first()
+            .map(|batch| {
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|i| {
+                    (0..batch.num_columns())
+                        .map(|c| {
+                            if batch.column(c).is_null(i) {
+                                None
+                            } else if let Some(a) =
+                                batch.column(c).as_any().downcast_ref::<StringArray>()
+                            {
+                                Some(a.value(i).to_string())
+                            } else if let Some(a) =
+                                batch.column(c).as_any().downcast_ref::<Int64Array>()
+                            {
+                                Some(a.value(i).to_string())
+                            } else {
+                                Some("?".into())
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        Ok((rewritten, fields, rows))
+    }
+
+    async fn catalog_error(ctx: &SessionContext, catalog: &TypeCatalog, sql: &str) -> String {
+        match run_catalog_result(ctx, catalog, sql).await {
+            Ok((_, _, rows)) => panic!("query should fail: {sql} -> {rows:?}"),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn try_cast_semi_structured_conversions_are_per_row_and_strict_casts_fail() {
+        let rows = vec![
+            (1, Some("10")),
+            (2, Some("9223372036854775808")),
+            (3, Some(r#""abc""#)),
+            (4, Some("null")),
+            (5, Some("[1,2]")),
+            (6, Some(r#"{"a":1}"#)),
+            (7, None),
+        ];
+        let (ctx, catalog) = session_with_payload_rows(rows);
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID",
+                      TRY_CAST("PAYLOAD" AS BIGINT) AS "N",
+                      TRY_CAST("PAYLOAD" AS OBJECT) AS "O",
+                      TRY_CAST("PAYLOAD" AS ARRAY) AS "A"
+               FROM "D"."S"."T" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "N", "O", "A"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some("10"), None, None]),
+                expected_row(&[Some("2"), None, None, None]),
+                expected_row(&[Some("3"), None, None, None]),
+                expected_row(&[Some("4"), None, None, None]),
+                expected_row(&[Some("5"), None, None, Some("[1,2]")]),
+                expected_row(&[Some("6"), None, Some(r#"{"a":1}"#), None]),
+                expected_row(&[Some("7"), None, None, None]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TRY_CAST(PARSE_JSON('9223372036854775808') AS BIGINT) AS "N",
+                      TRY_CAST(PARSE_JSON('[1,2]') AS OBJECT) AS "O",
+                      TRY_CAST(PARSE_JSON('[1,2]') AS ARRAY) AS "A",
+                      TRY_CAST('{bad' AS VARIANT) AS "V""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["N", "O", "A", "V"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(&[None, None, Some("[1,2]"), None])]
+        );
+
+        for sql in [
+            r#"SELECT CAST("PAYLOAD" AS BIGINT) AS "N" FROM "D"."S"."T""#,
+            r#"SELECT "PAYLOAD"::BIGINT AS "N" FROM "D"."S"."T""#,
+            r#"SELECT CAST(PARSE_JSON('9223372036854775808') AS BIGINT) AS "N""#,
+            r#"SELECT PARSE_JSON('9223372036854775808')::BIGINT AS "N""#,
+            r#"SELECT CAST(PARSE_JSON('[1,2]') AS OBJECT) AS "O""#,
+            r#"SELECT CAST('{bad' AS VARIANT) AS "V""#,
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(err.contains("Invalid JSON value"), "{sql}: {err}");
+        }
+
+        // Errors raised while evaluating the input expression are not swallowed.
+        for sql in [
+            r#"SELECT TRY_CAST(PARSE_JSON('{bad') AS BIGINT) AS "N""#,
+            r#"SELECT TRY_CAST(PARSE_JSON('{bad') AS OBJECT) AS "O""#,
+            r#"SELECT TRY_CAST(PARSE_JSON('{"a":1}') AS OBJECT(1)) AS "O""#,
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(
+                err.contains("Invalid JSON value") || err.contains("invalid type"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn try_cast_preserves_paths_and_flatten_casts() {
+        let rows = vec![
+            (
+                1,
+                Some(r#"{"big":10,"items":[10,9223372036854775808,"x"],"obj":{"a":1}}"#),
+            ),
+            (
+                2,
+                Some(r#"{"big":9223372036854775808,"items":[20],"obj":[1]}"#),
+            ),
+            (3, Some(r#"{"big":"nope","items":[],"obj":null}"#)),
+            (4, Some(r#"{"big":null,"items":[30],"obj":{}}"#)),
+        ];
+        let (ctx, catalog) = session_with_payload_rows(rows);
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID",
+                      TRY_CAST("PAYLOAD":big AS BIGINT) AS "B",
+                      TRY_CAST("PAYLOAD":obj AS OBJECT) AS "O",
+                      TRY_CAST("PAYLOAD":items AS ARRAY) AS "A"
+               FROM "D"."S"."T" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "B", "O", "A"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[
+                    Some("1"),
+                    Some("10"),
+                    Some(r#"{"a":1}"#),
+                    Some(r#"[10,9223372036854775808,"x"]"#)
+                ]),
+                expected_row(&[Some("2"), None, None, Some("[20]")]),
+                expected_row(&[Some("3"), None, None, Some("[]")]),
+                expected_row(&[Some("4"), None, Some("{}"), Some("[30]")]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "E"."ID" AS "ID",
+                      "F"."INDEX" AS "INDEX",
+                      TRY_CAST("F"."VALUE" AS BIGINT) AS "N"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "E"."ID", "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "INDEX", "N"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some("0"), Some("10")]),
+                expected_row(&[Some("1"), Some("1"), None]),
+                expected_row(&[Some("1"), Some("2"), None]),
+                expected_row(&[Some("2"), Some("0"), Some("20")]),
+                expected_row(&[Some("4"), Some("0"), Some("30")]),
+            ]
+        );
+
+        for sql in [
+            r#"SELECT CAST("PAYLOAD":big AS BIGINT) AS "B" FROM "D"."S"."T""#,
+            r#"SELECT "F"."VALUE"::BIGINT AS "N"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(err.contains("Invalid JSON value"), "{sql}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn flatten_wildcards_apply_exclude_and_rename_and_reject_other_modifiers() {
+        let (ctx, catalog) = session_with_payload_rows(vec![(1, Some(r#"{"items":[10,20]}"#))]);
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT * FROM "D"."S"."T" AS "E",
+                      LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            [
+                "ID", "PAYLOAD", "SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"
+            ]
+        );
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[
+                    Some("1"),
+                    Some(r#"{"items":[10,20]}"#),
+                    Some("0"),
+                    None,
+                    Some("[0]"),
+                    Some("0"),
+                    Some("10"),
+                    Some("[10,20]"),
+                ]),
+                expected_row(&[
+                    Some("1"),
+                    Some(r#"{"items":[10,20]}"#),
+                    Some("0"),
+                    None,
+                    Some("[1]"),
+                    Some("1"),
+                    Some("20"),
+                    Some("[10,20]"),
+                ]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT * EXCLUDE ("KEY", "PATH", "THIS")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "PAYLOAD", "SEQ", "INDEX", "VALUE"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[
+                    Some("1"),
+                    Some(r#"{"items":[10,20]}"#),
+                    Some("0"),
+                    Some("0"),
+                    Some("10")
+                ]),
+                expected_row(&[
+                    Some("1"),
+                    Some(r#"{"items":[10,20]}"#),
+                    Some("0"),
+                    Some("1"),
+                    Some("20")
+                ]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "E".* EXCLUDE "PAYLOAD"
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(&[Some("1")]), expected_row(&[Some("1")])]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "F".* EXCLUDE ("SEQ", "KEY", "PATH", "THIS")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["INDEX", "VALUE"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("0"), Some("10")]),
+                expected_row(&[Some("1"), Some("20")]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "F".* EXCLUDE ("SEQ", "KEY", "PATH", "INDEX", "THIS")
+                              RENAME ("VALUE" AS "V")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["V"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(&[Some("10")]), expected_row(&[Some("20")]),]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "E".* RENAME ("ID" AS "IDENT")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F"
+               ORDER BY "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["IDENT", "PAYLOAD"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some(r#"{"items":[10,20]}"#)]),
+                expected_row(&[Some("1"), Some(r#"{"items":[10,20]}"#)]),
+            ]
+        );
+
+        for sql in [
+            r#"SELECT * REPLACE (99 AS "ID")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+            r#"SELECT "E".* REPLACE (99 AS "ID")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+            r#"SELECT "F".* REPLACE (99 AS "VALUE")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+            r#"SELECT * ILIKE 'ID%'
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(
+                err.contains("not supported") || err.contains("FEATURE_NOT_SUPPORTED"),
+                "{sql}: {err}"
+            );
+        }
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT * REPLACE (99 AS "ID") FROM "D"."S"."T""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "PAYLOAD"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(&[Some("99"), Some(r#"{"items":[10,20]}"#)])]
+        );
+
+        for (sql, target) in [
+            (
+                r#"SELECT "F".* EXCLUDE "MISSING"
+                   FROM "D"."S"."T" AS "E",
+                        LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+                "MISSING",
+            ),
+            (
+                r#"SELECT "E".* EXCLUDE "KEY"
+                   FROM "D"."S"."T" AS "E",
+                        LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+                "KEY",
+            ),
+            (
+                r#"SELECT "F".* RENAME ("MISSING" AS "X")
+                   FROM "D"."S"."T" AS "E",
+                        LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+                "MISSING",
+            ),
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(
+                err.contains("not found") && err.contains(target),
+                "{sql}: {err}"
+            );
+        }
+
+        let err = catalog_error(
+            &ctx,
+            &catalog,
+            r#"SELECT * EXCLUDE ("E"."ID")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+        )
+        .await;
+        assert!(err.contains("Qualified EXCLUDE"), "{err}");
+
+        let err = catalog_error(
+            &ctx,
+            &catalog,
+            r#"SELECT "F".* EXCLUDE ("SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS")
+               FROM "D"."S"."T" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+        )
+        .await;
+        assert!(err.contains("empty"), "{err}");
+
+        let sql = rewrite_sql_typed(
+            r#"SELECT "X".* EXCLUDE ("ID") REPLACE (1 AS "ID")
+               FROM "D"."S"."A" AS "E",
+                    LATERAL FLATTEN(INPUT => "E"."V":items) AS "F""#,
+            &typed_catalog(),
+        )
+        .unwrap();
+        assert!(sql.contains("EXCLUDE"), "{sql}");
+        assert!(sql.contains("REPLACE"), "{sql}");
+        assert!(sql.contains(r#""X".*"#), "{sql}");
     }
 }
