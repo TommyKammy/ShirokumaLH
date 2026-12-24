@@ -2181,12 +2181,6 @@ impl<'a> Analyzer<'a> {
             if let Some(expr) = &mut s.selection {
                 pass.rewrite_expr(expr)?;
             }
-            if let Some(expr) = &mut s.having {
-                pass.rewrite_expr(expr)?;
-            }
-            if let Some(expr) = &mut s.qualify {
-                pass.rewrite_expr(expr)?;
-            }
             if let ast::GroupByExpr::Expressions(exprs, _) = &mut s.group_by {
                 for expr in exprs {
                     pass.rewrite_expr(expr)?;
@@ -2276,6 +2270,19 @@ impl<'a> Analyzer<'a> {
                 qualifier: Vec::new(),
                 columns: aliases,
             });
+        }
+        {
+            let mut pass = ScopeCastPass::new(
+                ScopeStack::from_relations(&order_relations, outer_scopes),
+                ctes,
+                self.catalog,
+            );
+            if let Some(expr) = &mut s.having {
+                pass.rewrite_expr(expr)?;
+            }
+            if let Some(expr) = &mut s.qualify {
+                pass.rewrite_expr(expr)?;
+            }
         }
         self.rewrite_order_by(order_by, &order_relations, ctes, outer_scopes)?;
         Ok(out)
@@ -5536,6 +5543,108 @@ mod tests {
         .unwrap();
         assert_eq!(sql.matches("__lh_variant_cast_varchar").count(), 4, "{sql}");
         assert_eq!(sql.matches("__lh_variant_to_json").count(), 1, "{sql}");
+    }
+
+    #[tokio::test]
+    async fn having_and_qualify_aliases_use_post_projection_types() {
+        let (ctx, catalog) =
+            session_with_payload_rows(vec![(1, Some(r#""abc""#)), (2, Some(r#""xyz""#))]);
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT MIN("PAYLOAD") AS "M"
+               FROM "D"."S"."T"
+               HAVING "M"::VARCHAR = 'abc'"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["M"]);
+        assert!(
+            rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+        assert_eq!(actual, vec![expected_row(&[Some(r#""abc""#)])]);
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", FIRST_VALUE("PAYLOAD") OVER (ORDER BY "ID") AS "FV"
+               FROM "D"."S"."T"
+               QUALIFY "FV"::VARCHAR = 'abc'
+               ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "FV"]);
+        assert!(
+            rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some(r#""abc""#)]),
+                expected_row(&[Some("2"), Some(r#""abc""#)]),
+            ]
+        );
+
+        let (ctx, catalog) = session_with_typed_tables();
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT MIN("TXT") AS "M"
+               FROM "D"."S"."B"
+               HAVING "M"::VARCHAR = 'x'"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["M"]);
+        assert!(
+            !rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+        assert_eq!(actual, vec![expected_row(&[Some("x")])]);
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "N", FIRST_VALUE("TXT") OVER (ORDER BY "N") AS "FV"
+               FROM "D"."S"."B"
+               QUALIFY "FV"::VARCHAR = 'x'"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["N", "FV"]);
+        assert!(
+            !rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+        assert_eq!(actual, vec![expected_row(&[Some("1"), Some("x")])]);
+    }
+
+    #[test]
+    fn projection_alias_scope_precedence_and_isolation() {
+        let catalog = typed_catalog();
+        let rewrite =
+            |sql: &str| rewrite_sql_typed(sql, &catalog).unwrap_or_else(|e| panic!("{sql}: {e}"));
+
+        let sql = rewrite(
+            r#"SELECT TO_JSON("V") AS "V"
+               FROM "D"."S"."A"
+               HAVING "V"::VARCHAR = 'abc'"#,
+        );
+        assert!(sql.contains("__lh_variant_cast_varchar"), "{sql}");
+
+        for sql in [
+            r#"SELECT MIN("V") AS "M" FROM "D"."S"."A" WHERE "M"::VARCHAR = 'abc'"#,
+            r#"SELECT MIN("A"."V") AS "M"
+               FROM "D"."S"."A" AS "A"
+               JOIN "D"."S"."B" AS "B" ON "A"."N" = "B"."N" AND "M"::VARCHAR = 'abc'"#,
+            r#"SELECT "V" AS "M", "M"::VARCHAR AS "X" FROM "D"."S"."A""#,
+        ] {
+            let out = rewrite(sql);
+            assert!(!out.contains("__lh_variant_cast_varchar"), "{sql}: {out}");
+        }
     }
 
     #[tokio::test]
