@@ -2070,7 +2070,7 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                     SelectItem::Wildcard(opts) => {
-                        out.extend(apply_wildcard_options(star.clone(), opts)?);
+                        out.extend(apply_wildcard_options(star.clone(), opts, &mut pass)?);
                     }
                     SelectItem::QualifiedWildcard(kind, opts) => {
                         if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind {
@@ -2080,7 +2080,7 @@ impl<'a> Analyzer<'a> {
                                 .filter(|r| qualifier_matches(&r.qualifier, &wanted))
                                 .flat_map(|r| r.columns.iter().cloned())
                                 .collect();
-                            out.extend(apply_wildcard_options(cols, opts)?);
+                            out.extend(apply_wildcard_options(cols, opts, &mut pass)?);
                         }
                     }
                     SelectItem::ExprWithAliases { .. } => {}
@@ -2227,13 +2227,29 @@ impl WildcardSelection {
 
 fn apply_wildcard_options(
     mut cols: Vec<ColumnInfo>,
-    opts: &WildcardAdditionalOptions,
+    opts: &mut WildcardAdditionalOptions,
+    pass: &mut ScopeCastPass<'_>,
 ) -> Result<Vec<ColumnInfo>> {
+    let mut replacements = Vec::new();
+    if let Some(replace) = &mut opts.opt_replace {
+        for item in &mut replace.items {
+            pass.rewrite_expr(&mut item.expr)?;
+            let (ty, _) = pass.expr_type(&item.expr);
+            replacements.push((item.column_name.value.clone(), ty));
+        }
+    }
+    let selection = WildcardSelection::parse(opts, false)?;
     if cols.is_empty() {
         return Ok(cols);
     }
-    let selection = WildcardSelection::parse(opts, false)?;
     cols.retain(|c| selection.keep(&c.name));
+    for (name, ty) in replacements {
+        for c in &mut cols {
+            if c.name == name {
+                c.logical_type = ty.clone();
+            }
+        }
+    }
     for c in &mut cols {
         if let Some(to) = selection.rename(&c.name) {
             c.name = to.to_string();
@@ -5368,6 +5384,109 @@ mod tests {
                 "{sql}: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wildcard_replace_rewrites_expressions_and_updates_logical_types() {
+        let (ctx, catalog) = session_with_typed_tables();
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TO_JSON("V") AS "J"
+               FROM (SELECT * REPLACE ('123' AS "V")
+                     FROM "D"."S"."A" WHERE "ID" = 1) AS "X""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["J"]);
+        assert_eq!(actual, vec![expected_row(&[Some(r#""123""#)])]);
+        assert!(!rewritten.contains("__lh_variant_to_json"), "{rewritten}");
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "V"::VARCHAR AS "T"
+               FROM (SELECT "B".* REPLACE (PARSE_JSON('"abc"') AS "V")
+                     FROM "D"."S"."B" AS "B" WHERE "N" = 1) AS "Y""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["T"]);
+        assert_eq!(actual, vec![expected_row(&[Some("abc")])]);
+        assert!(
+            rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", "V"
+               FROM (SELECT * EXCLUDE "N"
+                            REPLACE (TO_JSON("V") AS "V")
+                     FROM "D"."S"."A" WHERE "ID" = 1) AS "Z""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "V"]);
+        assert_eq!(actual, vec![expected_row(&[Some("1"), Some(r#""abc""#)])]);
+        assert!(rewritten.contains("__lh_variant_to_json"), "{rewritten}");
+
+        let (rewritten, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "V"
+               FROM (SELECT * REPLACE ("V"::VARCHAR AS "V")
+                     FROM "D"."S"."A" WHERE "ID" = 1) AS "C""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["V"]);
+        assert_eq!(actual, vec![expected_row(&[Some("abc")])]);
+        assert!(
+            rewritten.contains("__lh_variant_cast_varchar"),
+            "{rewritten}"
+        );
+
+        let columns = |sql: &str| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(q) = s.as_mut() else {
+                panic!("expected query");
+            };
+            query_columns(q, &catalog).unwrap()
+        };
+        let cols = columns(r#"SELECT * REPLACE ('123' AS "V") FROM "D"."S"."A""#);
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("ID", "BIGINT"), ("N", "BIGINT"), ("V", "VARCHAR")]
+        );
+        let cols = columns(
+            r#"SELECT "B".* EXCLUDE "TXT" REPLACE (PARSE_JSON('"abc"') AS "V")
+               FROM "D"."S"."B" AS "B""#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("N", "BIGINT"), ("V", "VARIANT")]
+        );
+        let cols = columns(
+            r#"SELECT "A".* EXCLUDE "N" REPLACE (TO_JSON("A"."V") AS "V")
+                      RENAME ("ID" AS "KEY")
+               FROM "D"."S"."A" AS "A""#,
+        );
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.name.as_str(), c.logical_type.as_str()))
+                .collect::<Vec<_>>(),
+            [("KEY", "BIGINT"), ("V", "VARCHAR")]
+        );
     }
 
     fn session_with_typed_tables() -> (SessionContext, TypeCatalog) {
