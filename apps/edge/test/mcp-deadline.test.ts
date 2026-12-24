@@ -1,5 +1,6 @@
 // MCP のツール呼び出しの期限と中断（docs/spec/mcp-safeguards.md）。
 // 30秒の期限を実時間で待たず、偽の時計を進めて確かめる。
+import { setTimeout as realDelay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent } from "../src/audit";
 import { sessionKey } from "../src/auth/token";
@@ -11,6 +12,8 @@ import { type Fetch, OAuthClient, mcpClient, signIn, toolJson } from "./oauth";
 
 const RESOURCE = `${BASE_URL}/mcp`;
 const DEADLINE_MS = 30_000;
+const WAIT_LIMIT_MS = 2_000;
+const realNow = Date.now.bind(Date);
 
 afterEach(() => {
   vi.useRealTimers();
@@ -64,11 +67,12 @@ async function flushAsync(): Promise<void> {
 }
 
 async function until(condition: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 200; i++) {
-    if (condition()) return;
-    await flushAsync();
+  const limit = realNow() + WAIT_LIMIT_MS;
+  while (!condition()) {
+    if (realNow() >= limit) throw new Error(`timed out waiting for ${label}`);
+    // 偽の時計を進めず、実イベントループを1巡させて実非同期の到着を待つ。
+    await realDelay(0);
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 describe("MCP の期限（6ツール共通）", () => {

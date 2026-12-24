@@ -1624,16 +1624,16 @@ export class AccountService {
       return this.durableStreamCreate(session, sql, operationId ?? uuid7(this.clock()), allowed, actor);
     }
     if (classification.wap_write) {
-      return this.durableWapWrite(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapWrite(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_audit) {
-      return this.durableWapAudit(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapAudit(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_publish) {
-      return this.durableWapPublish(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapPublish(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     if (classification.wap_discard) {
-      return this.durableWapDiscard(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId);
+      return this.durableWapDiscard(session, sql, operationId ?? uuid7(this.clock()), allowed, actor, queryId, deadlineMs);
     }
     // 操作の確定結果を返すだけの再送は、選択中のウェアハウスの履歴に加えない。
     const audit: { executedOn?: string } = {};
@@ -1929,10 +1929,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_write_admit",
         session,
@@ -2055,7 +2056,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected WRITE WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "WRITE WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapAudit(
@@ -2065,10 +2066,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_audit_admit",
         session,
@@ -2115,7 +2117,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected AUDIT WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "AUDIT WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapPublish(
@@ -2125,10 +2127,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_publish_admit",
         session,
@@ -2250,7 +2253,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected PUBLISH WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "PUBLISH WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableWapDiscard(
@@ -2260,10 +2263,11 @@ export class AccountService {
     allowed?: Capability[],
     actor?: StatementActor,
     queryId: string = crypto.randomUUID(),
+    deadlineMs?: number,
   ): Promise<ExecuteResult> {
     return this.withOperation(operation, async () => {
       this.assertOperationActor(session, allowed, actor, sql);
-      const execution = this.writeExecution(session, queryId);
+      const execution = this.writeExecution(session, queryId, deadlineMs);
       const admission = this.apply({
         type: "wap_discard_admit",
         session,
@@ -2363,7 +2367,7 @@ export class AccountService {
         throw edgeError("INTERNAL_ERROR", `Unexpected DISCARD WAP reply: ${r.kind}`);
       }
       throw edgeError("INTERNAL_ERROR", "DISCARD WAP did not settle.");
-    });
+    }, deadlineMs);
   }
 
   async durableStreamCreate(session: string, sql: string, operation: string, allowed?: Capability[], actor?: StatementActor): Promise<ExecuteResult> {
