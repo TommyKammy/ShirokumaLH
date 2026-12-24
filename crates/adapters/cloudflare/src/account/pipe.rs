@@ -30,17 +30,76 @@ impl Account {
         action: &TaskStepAction,
         now: i64,
     ) -> Result<Applied> {
+        use shirokuma_core::operation::ChildState;
         let id = OperationId(run.0);
-        let _ = now;
         match action {
             TaskStepAction::Skip => Ok(Applied {
                 changed: false,
                 reply: json!({"kind": "done"}),
             }),
             TaskStepAction::Fail { code } => {
+                // A pipe failure must only update a real pipe run, never an unrelated
+                // ledger operation whose ID happens to be passed here.
+                if self.catalog()?.pipe_run(id).is_none() {
+                    return Err(Error::not_found("PIPE RUN"));
+                }
+                if self.data_intents.contains_key(&id) {
+                    // A sent intent must be reconciled with its proof, never overwritten by a pipe failure.
+                    return Ok(Applied {
+                        changed: false,
+                        reply: json!({"kind": "done"}),
+                    });
+                }
+                let at = self.time(now);
+                let mut ledger = self.ledger.clone();
                 let mut catalog = self.catalog()?.clone();
-                let changed = catalog.pipe_fail(id, code)?;
+                let mut changed = false;
+                if let Some(op) = self.ledger.operation(id).cloned() {
+                    match op.state {
+                        OperationState::Failed | OperationState::EndedUnpublished => {}
+                        OperationState::Committed => {
+                            return Ok(Applied {
+                                changed: false,
+                                reply: json!({"kind": "done"}),
+                            });
+                        }
+                        OperationState::Running
+                            if op.children.iter().all(|c| {
+                                matches!(c.state, ChildState::Unsent | ChildState::Cancelled)
+                            }) =>
+                        {
+                            // Nothing was sent. Persist the failure before send so the same run cannot be reused for a new send.
+                            let reason = json!({
+                                "status": 409,
+                                "body": {
+                                    "code": code,
+                                    "sqlstate": "40001",
+                                    "message": format!("The pipe execution failed ({code})."),
+                                }
+                            })
+                            .to_string();
+                            ledger.fail_before_send(id, op.epoch, Some(reason), at)?;
+                            ledger.release_lease(id, at)?;
+                            if let Some(saved) = self.inserts.get(&id) {
+                                for spec in &saved.streams {
+                                    catalog.release_stream_reservation(spec.id, id)?;
+                                }
+                            }
+                            changed = true;
+                        }
+                        _ => {
+                            // Unsettled or possibly sent operations stay protected until reconciliation.
+                            return Ok(Applied {
+                                changed: false,
+                                reply: json!({"kind": "done"}),
+                            });
+                        }
+                    }
+                }
+                let failed = catalog.pipe_fail(id, code)?;
+                changed |= failed;
                 if changed {
+                    self.ledger = ledger;
                     self.catalog = Some(catalog);
                 }
                 Ok(Applied {

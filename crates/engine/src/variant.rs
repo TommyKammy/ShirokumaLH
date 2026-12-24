@@ -742,8 +742,17 @@ impl ScalarUDFImpl for VariantFn {
                         ScalarValue::UInt16(Some(x)) => Json::Number(x.to_string()),
                         ScalarValue::UInt32(Some(x)) => Json::Number(x.to_string()),
                         ScalarValue::UInt64(Some(x)) => Json::Number(x.to_string()),
-                        ScalarValue::Float32(Some(x)) => Json::Number(x.to_string()),
-                        ScalarValue::Float64(Some(x)) => Json::Number(x.to_string()),
+                        ScalarValue::Float32(Some(x)) if x.is_finite() => {
+                            Json::Number(x.to_string())
+                        }
+                        ScalarValue::Float64(Some(x)) if x.is_finite() => {
+                            Json::Number(x.to_string())
+                        }
+                        ScalarValue::Float32(Some(_)) | ScalarValue::Float64(Some(_)) => {
+                            return Err(udf_error(
+                                "Invalid JSON value. TO_JSON does not support non-finite floating-point values (NaN or infinity).",
+                            ));
+                        }
                         other => {
                             return Err(udf_error(&format!(
                                 "TO_JSON does not support {}",
@@ -1645,6 +1654,17 @@ impl<'a> ScopeCastPass<'a> {
                             return (common_logical_type(types), true);
                         }
                     }
+                    if let Some(arg) = type_preserving_function_arg(f, name) {
+                        let (ty, _) = self.expr_type(arg);
+                        if matches!(name.as_str(), "LAG" | "LEAD")
+                            && ty.eq_ignore_ascii_case("NULL")
+                            && let FunctionArguments::List(list) = &f.args
+                            && let Some(default) = list.args.get(2).and_then(unnamed_function_arg)
+                        {
+                            return (self.expr_type(default).0, true);
+                        }
+                        return (ty, true);
+                    }
                 }
                 ("UNKNOWN".into(), true)
             }
@@ -2461,6 +2481,42 @@ fn single_function_arg(f: &ast::Function) -> Option<&Expr> {
     }
 }
 
+fn unnamed_function_arg(arg: &FunctionArg) -> Option<&Expr> {
+    match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+/// Returns the value argument of a supported type-preserving aggregate/window
+/// function. Modifiers such as DISTINCT, FILTER, NULLS handling and OVER do not
+/// change the result's logical type.
+fn type_preserving_function_arg<'a>(f: &'a ast::Function, name: &str) -> Option<&'a Expr> {
+    if !matches!(f.parameters, FunctionArguments::None) {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let max_args = match name {
+        "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" => 1,
+        "NTH_VALUE" => 2,
+        "LAG" | "LEAD" => 3,
+        _ => return None,
+    };
+    if list.args.is_empty() || list.args.len() > max_args {
+        return None;
+    }
+    if list
+        .args
+        .iter()
+        .any(|arg| unnamed_function_arg(arg).is_none())
+    {
+        return None;
+    }
+    unnamed_function_arg(&list.args[0])
+}
+
 fn is_variant_function(name: &ObjectName) -> bool {
     function_parts(name).is_some_and(|parts| {
         let [name] = parts.as_slice() else {
@@ -3064,7 +3120,7 @@ fn correlated_flatten_query(
                 "LATERAL FLATTEN must follow the base relation with a comma",
             ));
         }
-        if i > 0 && !item.joins.is_empty() {
+        if !item.joins.is_empty() {
             return Err(EngineError::unsupported(
                 "Joined LATERAL FLATTEN is not supported",
             ));
@@ -4019,6 +4075,73 @@ mod tests {
         )
         .await;
         assert!(sql.contains("__lh_flat_this"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn flatten_rejects_joined_base_and_preserves_normal_and_derived_joins() {
+        let rows = vec![
+            (1, Some(r#"{"items":[10,20]}"#)),
+            (2, Some(r#"{"items":[30]}"#)),
+        ];
+        let (ctx, catalog) = session_with_payload_rows(rows);
+        for sql in [
+            r#"SELECT *
+               FROM "D"."S"."T" AS "E"
+               JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+            r#"SELECT "E"."ID", "G"."ID" AS "GID"
+               FROM "D"."S"."T" AS "E"
+               JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID",
+                    LATERAL FLATTEN(INPUT => "E"."PAYLOAD":items) AS "F""#,
+        ] {
+            let err = catalog_error(&ctx, &catalog, sql).await;
+            assert!(
+                err.contains("Joined LATERAL FLATTEN is not supported")
+                    && err.contains("FEATURE_NOT_SUPPORTED"),
+                "{sql}: {err}"
+            );
+        }
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "E"."ID", "G"."PAYLOAD"
+               FROM "D"."S"."T" AS "E"
+               JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID"
+               ORDER BY "E"."ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "PAYLOAD"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some(r#"{"items":[10,20]}"#)]),
+                expected_row(&[Some("2"), Some(r#"{"items":[30]}"#)]),
+            ]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "D"."ID", "F"."INDEX" AS "INDEX", "F"."VALUE" AS "VALUE"
+               FROM (SELECT "E"."ID", "E"."PAYLOAD"
+                     FROM "D"."S"."T" AS "E"
+                     JOIN "D"."S"."T" AS "G" ON "E"."ID" = "G"."ID") AS "D",
+                    LATERAL FLATTEN(INPUT => "D"."PAYLOAD":items) AS "F"
+               ORDER BY "D"."ID", "F"."INDEX""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "INDEX", "VALUE"]);
+        assert_eq!(
+            actual,
+            vec![
+                expected_row(&[Some("1"), Some("0"), Some("10")]),
+                expected_row(&[Some("1"), Some("1"), Some("20")]),
+                expected_row(&[Some("2"), Some("0"), Some("30")]),
+            ]
+        );
     }
 
     fn test_binding(name: &str, columns: &[(&str, &str)]) -> EngineBinding {
@@ -5062,6 +5185,189 @@ mod tests {
             !varchar_expr.to_string().contains("__lh_variant_to_json"),
             "{varchar_expr}"
         );
+    }
+
+    #[tokio::test]
+    async fn type_preserving_aggregates_and_windows_keep_variant_logical_type() {
+        let (ctx, catalog) =
+            session_with_payload_rows(vec![(1, Some(r#""abc""#)), (2, Some(r#""xyz""#))]);
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT MIN(PARSE_JSON('"abc"'))::VARCHAR AS "MIN_TEXT""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["MIN_TEXT"]);
+        assert_eq!(actual, vec![expected_row(&[Some("abc")])]);
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT MIN(PARSE_JSON('"abc"'))::VARCHAR AS "MIN_TEXT",
+                      TO_JSON(MAX("PAYLOAD")) AS "MAX_JSON",
+                      MIN("PAYLOAD")::VARCHAR AS "COL_MIN",
+                      MIN('"abc"')::VARCHAR AS "PLAIN_MIN",
+                      TO_JSON(MAX('"abc"')) AS "PLAIN_JSON"
+               FROM "D"."S"."T""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fields,
+            ["MIN_TEXT", "MAX_JSON", "COL_MIN", "PLAIN_MIN", "PLAIN_JSON"]
+        );
+        assert_eq!(
+            actual,
+            vec![vec![
+                Some("abc".into()),
+                Some(r#""xyz""#.into()),
+                Some("abc".into()),
+                Some(r#""abc""#.into()),
+                Some(serde_json::to_string(r#""abc""#).unwrap()),
+            ]]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID",
+                      TO_JSON(FIRST_VALUE("PAYLOAD") OVER (ORDER BY "ID")) AS "FIRST_JSON",
+                      CAST(FIRST_VALUE("PAYLOAD") OVER (ORDER BY "ID") AS VARCHAR) AS "FIRST_TEXT",
+                      TO_JSON(LAST_VALUE("PAYLOAD") OVER (
+                          ORDER BY "ID"
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                      )) AS "LAST_JSON"
+               FROM "D"."S"."T" ORDER BY "ID""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "FIRST_JSON", "FIRST_TEXT", "LAST_JSON"]);
+        assert_eq!(
+            actual,
+            vec![
+                vec![
+                    Some("1".into()),
+                    Some(r#""abc""#.into()),
+                    Some("abc".into()),
+                    Some(r#""xyz""#.into()),
+                ],
+                vec![
+                    Some("2".into()),
+                    Some(r#""abc""#.into()),
+                    Some("abc".into()),
+                    Some(r#""xyz""#.into()),
+                ],
+            ]
+        );
+
+        let sql = rewrite_sql_typed(
+            r#"SELECT CAST(FIRST_VALUE("PAYLOAD") IGNORE NULLS OVER (ORDER BY "ID") AS VARCHAR) AS "A",
+                      TO_JSON(LAST_VALUE("PAYLOAD") OVER (ORDER BY "ID")) AS "B",
+                      CAST(NTH_VALUE("PAYLOAD", 1) OVER (ORDER BY "ID") AS VARCHAR) AS "C",
+                      CAST(LAG("PAYLOAD") OVER (ORDER BY "ID") AS VARCHAR) AS "D",
+                      CAST(LEAD("PAYLOAD", 1, NULL) OVER (ORDER BY "ID") AS VARCHAR) AS "E",
+                      CAST(FIRST_VALUE('"abc"') IGNORE NULLS OVER () AS VARCHAR) AS "PLAIN"
+               FROM "D"."S"."T""#,
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(sql.matches("__lh_variant_cast_varchar").count(), 4, "{sql}");
+        assert_eq!(sql.matches("__lh_variant_to_json").count(), 1, "{sql}");
+    }
+
+    #[tokio::test]
+    async fn to_json_rejects_non_finite_floats_and_keeps_finite_and_null() {
+        use crate::context::SecurityContext;
+        use datafusion::arrow::array::{Float32Array, Float64Array, Int64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("ID", DataType::Int64, false),
+            Field::new("F32", DataType::Float32, true),
+            Field::new("F64", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(Float32Array::from(vec![
+                    Some(f32::NAN),
+                    Some(f32::INFINITY),
+                    Some(f32::NEG_INFINITY),
+                    Some(1.5),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    Some(-2.5),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        let ctx = crate::engine::base_session(&SecurityContext::default());
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.F",
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+        let mut catalog = TypeCatalog::empty();
+        catalog.tables.insert(
+            "D.S.F".into(),
+            vec![
+                column("ID", "BIGINT"),
+                column("F32", "FLOAT"),
+                column("F64", "DOUBLE"),
+            ],
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", TO_JSON("F32") AS "J32", TO_JSON("F64") AS "J64"
+               FROM "D"."S"."F" WHERE "ID" = 4"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "J32", "J64"]);
+        assert_eq!(
+            actual,
+            vec![expected_row(&[Some("4"), Some("1.5"), Some("-2.5")])]
+        );
+
+        let (_, fields, actual) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT "ID", TO_JSON("F32") AS "J32", TO_JSON("F64") AS "J64"
+               FROM "D"."S"."F" WHERE "ID" = 5"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["ID", "J32", "J64"]);
+        assert_eq!(actual, vec![expected_row(&[Some("5"), None, None])]);
+
+        for (id, column) in [
+            (1, "F32"),
+            (1, "F64"),
+            (2, "F32"),
+            (2, "F64"),
+            (3, "F32"),
+            (3, "F64"),
+        ] {
+            let sql = format!(r#"SELECT TO_JSON("{column}") FROM "D"."S"."F" WHERE "ID" = {id}"#);
+            let err = catalog_error(&ctx, &catalog, &sql).await;
+            assert!(
+                err.contains("Invalid JSON value")
+                    && err.contains("TO_JSON")
+                    && err.contains("non-finite"),
+                "{sql}: {err}"
+            );
+        }
     }
 
     fn session_with_typed_tables() -> (SessionContext, TypeCatalog) {

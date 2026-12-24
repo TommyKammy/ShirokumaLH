@@ -1,7 +1,7 @@
 //! Stage expansion, storage integration, pipe and export journal coverage.
 use serde_json::{Value as Json, json};
 use shirokuma_adapters_cloudflare::account::{
-    Account, Entry, ExportResult, LOG_FORMAT, TaskStepAction, U128,
+    Account, Entry, ExportResult, InsertAction, InsertPin, LOG_FORMAT, TaskStepAction, U128,
 };
 
 struct Primary {
@@ -112,6 +112,185 @@ fn setup() -> Primary {
          CREATE FILE FORMAT FF TYPE=CSV",
     );
     p
+}
+
+fn pipe_owner_setup() -> Primary {
+    let mut p = setup();
+    p.apply(Entry::SetTaskTiming {
+        minute_millis: 1000,
+    })
+    .unwrap();
+    p.all(
+        "CREATE ROLE PIPE_OWNER;
+         GRANT ROLE PIPE_OWNER TO USER ADMIN;
+         GRANT USAGE ON WAREHOUSE WH TO ROLE PIPE_OWNER;
+         GRANT USAGE ON DATABASE D TO ROLE PIPE_OWNER;
+         GRANT USAGE ON SCHEMA D.S TO ROLE PIPE_OWNER;
+         GRANT INSERT ON TABLE T TO ROLE PIPE_OWNER;
+         GRANT SELECT ON TABLE T TO ROLE PIPE_OWNER;
+         GRANT READ ON STAGE S TO ROLE PIPE_OWNER;
+         GRANT CREATE PIPE ON SCHEMA D.S TO ROLE PIPE_OWNER;
+         USE ROLE PIPE_OWNER;
+         USE WAREHOUSE WH;
+         USE SCHEMA D.S;
+         CREATE PIPE P AUTO_INGEST=TRUE AS COPY INTO T FROM @S/in;
+         USE ROLE ACCOUNTADMIN",
+    );
+    p
+}
+
+fn pipe_tick_run(p: &mut Primary, now: i64) -> U128 {
+    let ticked = p.apply(Entry::PipeTick { now }).unwrap();
+    let runs = ticked["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{ticked}");
+    U128(u128::from_str_radix(&runs[0].as_str().unwrap().replace('-', ""), 16).unwrap())
+}
+
+fn copy_files() -> Json {
+    json!([{
+        "name": "in/a.csv",
+        "location": "http://localhost/bucket/key/in/a.csv",
+        "etag": "\"etag\"",
+        "size": 3,
+    }])
+}
+
+fn copy_pin(
+    p: &mut Primary,
+    session: &str,
+    operation: U128,
+    sql: &str,
+    now: i64,
+    files: &Json,
+) -> InsertPin {
+    let inspect = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: session.into(),
+            operation,
+            sql: sql.into(),
+            pin: None,
+            now,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], json!("inspect_insert"), "{inspect}");
+    assert_eq!(inspect["copy"], json!(true), "{inspect}");
+    let request = inspect["request"].as_str().unwrap().to_string();
+    let bound: Json = serde_json::from_str(&request).unwrap();
+    let binding = &bound["bindings"][0];
+    let snapshot_id = match &binding["snapshot_id"] {
+        Json::Null => None,
+        Json::Number(n) => Some(n.as_i64().unwrap()),
+        Json::String(s) => Some(s.parse::<i64>().unwrap()),
+        other => panic!("unexpected snapshot id: {other}"),
+    };
+    let stamp = p.account.stage_plan(session, sql).unwrap()["copy"]["stamp"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pin = json!({
+        "namespace": inspect["namespace"],
+        "table": inspect["table"],
+        "table_uuid": "00000000-0000-0000-0000-000000000117",
+        "schema_id": binding["schema_id"].as_i64().unwrap_or(0),
+        "snapshot_id": snapshot_id.map(|v| v.to_string()),
+        "prefixes": ["warehouse/data/pipe-copy-regression"],
+        "input": {
+            "request": request,
+            "plan": "{}",
+            "copy": {
+                "stamp": stamp,
+                "files": files,
+            },
+        },
+    });
+    serde_json::from_value(pin).unwrap()
+}
+
+fn admit_copy(
+    p: &mut Primary,
+    session: &str,
+    operation: U128,
+    sql: &str,
+    now: i64,
+    files: &Json,
+) -> (InsertPin, u32) {
+    let pin = copy_pin(p, session, operation, sql, now, files);
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: session.into(),
+            operation,
+            sql: sql.into(),
+            pin: Some(pin.clone()),
+            now: now + 1,
+        })
+        .unwrap();
+    assert_eq!(admitted["kind"], json!("insert_state"), "{admitted}");
+    assert_eq!(admitted["state"], json!("RUNNING"), "{admitted}");
+    let epoch = admitted["epoch"].as_u64().unwrap() as u32;
+    (pin, epoch)
+}
+
+fn lease_copy(p: &mut Primary, session: &str, operation: U128, epoch: u32, now: i64) -> u32 {
+    let lease = p
+        .apply(Entry::LeaseInsert {
+            session: session.into(),
+            operation,
+            epoch,
+            now,
+        })
+        .unwrap();
+    assert_eq!(lease["kind"], json!("prepare_insert"), "{lease}");
+    lease["epoch"].as_u64().unwrap() as u32
+}
+
+fn prepared_copy(
+    operation: U128,
+    file: &Json,
+    snapshot_id: i64,
+    timestamp_ms: i64,
+) -> (String, String) {
+    let report = json!([{
+        "file": file,
+        "parsed": 1,
+        "loaded": 1,
+        "errors": 0,
+        "status": "LOADED",
+    }])
+    .to_string();
+    let op_hex = format!("{:032x}", operation.0);
+    let mut summary = serde_json::Map::new();
+    summary.insert(format!("shirokuma.op.{op_hex}.0"), json!("copy"));
+    summary.insert("added-files-size".into(), json!("123"));
+    summary.insert("shirokuma.copy.files".into(), json!(report.clone()));
+    summary.insert("added-records".into(), json!("1"));
+    let body = json!({
+        "updates": [{
+            "action": "add-snapshot",
+            "snapshot": {
+                "snapshot-id": snapshot_id,
+                "parent-snapshot-id": null,
+                "schema-id": 0,
+                "timestamp-ms": timestamp_ms,
+                "summary": summary,
+            },
+        }],
+    })
+    .to_string();
+    (body, report)
+}
+
+fn copy_proof(pin: &InsertPin, snapshot_id: i64) -> String {
+    json!({
+        "kind": "committed",
+        "version": {
+            "table_uuid": pin.table_uuid,
+            "schema_id": pin.schema_id,
+            "snapshot_id": snapshot_id,
+        },
+    })
+    .to_string()
 }
 
 #[test]
@@ -539,4 +718,285 @@ fn ingest_pipe_tick_skips_dropped_parent_schema_without_affecting_others() {
     let id = U128(u128::from_str_radix(&runs[0].as_str().unwrap().replace('-', ""), 16).unwrap());
     let get = p.account.pipe_get(&id).unwrap();
     assert_ne!(get["run_id"], get["query_id"]);
+}
+
+#[test]
+fn ingest_pipe_fail_before_dispatch_releases_copy_reservation_and_replays() {
+    let mut p = pipe_owner_setup();
+    let run = pipe_tick_run(&mut p, 2000);
+    let session = format!("pipe:{:032x}", run.0);
+    let sql = "COPY INTO T FROM @S/in";
+    let files = copy_files();
+    let (_pin, epoch) = admit_copy(&mut p, &session, run, sql, 2001, &files);
+    let epoch = lease_copy(&mut p, &session, run, epoch, 2004);
+    let (body, report) = prepared_copy(run, &files[0], 401, 2005 * 1000);
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: report,
+        },
+        now: 2005,
+    })
+    .unwrap();
+    // Restart with an admitted, prepared (but never dispatched) operation.
+    p.account = replay(&p.log);
+    p.all("USE ROLE ACCOUNTADMIN; REVOKE INSERT ON TABLE T FROM ROLE PIPE_OWNER");
+    assert_eq!(
+        p.account.pipe_prepare(&run).unwrap_err().code.as_str(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    assert_eq!(p.account.pipe_recovery(&run).unwrap()["kind"], "continue");
+    p.apply(Entry::PipeStep {
+        run,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2006,
+    })
+    .unwrap();
+    let failed = p.account.pipe_get(&run).unwrap();
+    assert_eq!(failed["state"], "FAILED");
+    assert_eq!(failed["error_code"], "INSUFFICIENT_PRIVILEGES");
+    assert_eq!(
+        p.account.pipe_recovery(&run).unwrap(),
+        json!({"kind": "none"})
+    );
+    let inventory = p.account.gc_inventory(2007).unwrap();
+    assert!(inventory.get("busy").is_none(), "{inventory}");
+    assert_eq!(inventory["protected_prefixes"], json!([]));
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(replayed.pipe_get(&run).unwrap(), failed);
+    assert_eq!(
+        replayed.gc_inventory(2007).unwrap()["protected_prefixes"],
+        json!([])
+    );
+
+    // Re-grant and process the same stage files under a fresh run.
+    p.all("GRANT INSERT ON TABLE T TO ROLE PIPE_OWNER");
+    let retry = pipe_tick_run(&mut p, 3000);
+    let retry_session = format!("pipe:{:032x}", retry.0);
+    let (retry_pin, retry_epoch) = admit_copy(&mut p, &retry_session, retry, sql, 3001, &files);
+    let retry_epoch = lease_copy(&mut p, &retry_session, retry, retry_epoch, 3004);
+    let (retry_body, retry_report) = prepared_copy(retry, &files[0], 501, 3005 * 1000);
+    let prepared = p
+        .apply(Entry::InsertStep {
+            session: retry_session.clone(),
+            operation: retry,
+            epoch: retry_epoch,
+            action: InsertAction::Prepared {
+                body: Some(retry_body),
+                rows: retry_report,
+            },
+            now: 3005,
+        })
+        .unwrap();
+    assert_eq!(prepared["state"], "RUNNING", "{prepared}");
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: retry_session.clone(),
+            operation: retry,
+            epoch: retry_epoch,
+            action: InsertAction::Claim,
+            now: 3006,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], json!(true), "{dispatch}");
+    let proof = copy_proof(&retry_pin, 501);
+    let done = p
+        .apply(Entry::InsertStep {
+            session: retry_session,
+            operation: retry,
+            epoch: retry_epoch,
+            action: InsertAction::Proof { proof },
+            now: 3007,
+        })
+        .unwrap();
+    assert_eq!(done["state"], json!("COMMITTED"), "{done}");
+    assert_eq!(p.account.pipe_get(&retry).unwrap()["state"], "SUCCEEDED");
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(
+        replayed.pipe_get(&retry).unwrap(),
+        p.account.pipe_get(&retry).unwrap()
+    );
+}
+
+#[test]
+fn ingest_pipe_fail_keeps_dispatched_run_reconcilable_and_replays() {
+    let mut p = pipe_owner_setup();
+    let run = pipe_tick_run(&mut p, 2000);
+    let session = format!("pipe:{:032x}", run.0);
+    let sql = "COPY INTO T FROM @S/in";
+    let files = copy_files();
+    let (pin, epoch) = admit_copy(&mut p, &session, run, sql, 2001, &files);
+    let epoch = lease_copy(&mut p, &session, run, epoch, 2004);
+    let (body, report) = prepared_copy(run, &files[0], 701, 2005 * 1000);
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: report,
+        },
+        now: 2005,
+    })
+    .unwrap();
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: session.clone(),
+            operation: run,
+            epoch,
+            action: InsertAction::Claim,
+            now: 2006,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], json!(true), "{dispatch}");
+    // Restart after dispatch, then revoke the owner privilege.
+    p.account = replay(&p.log);
+    p.all("USE ROLE ACCOUNTADMIN; REVOKE INSERT ON TABLE T FROM ROLE PIPE_OWNER");
+    assert_eq!(
+        p.account.pipe_prepare(&run).unwrap_err().code.as_str(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    let before = p.log.len();
+    p.apply(Entry::PipeStep {
+        run,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2007,
+    })
+    .unwrap();
+    assert_eq!(
+        p.log.len(),
+        before,
+        "fail must not overwrite a possibly dispatched run"
+    );
+    assert_eq!(p.account.pipe_get(&run).unwrap()["state"], "RUNNING");
+    let recovery = p.account.pipe_recovery(&run).unwrap();
+    assert_eq!(recovery["kind"], "reconcile", "{recovery}");
+    assert_eq!(recovery["epoch"], json!(epoch));
+    assert_eq!(
+        recovery["intent"]["operation"],
+        json!(format!("{:032x}", run.0))
+    );
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(replayed.pipe_recovery(&run).unwrap(), recovery);
+
+    // Reconciliation settles the already-dispatched write even after the revocation.
+    let proof = copy_proof(&pin, 701);
+    let settled = p
+        .apply(Entry::InsertStep {
+            session,
+            operation: run,
+            epoch,
+            action: InsertAction::Proof { proof },
+            now: 2008,
+        })
+        .unwrap();
+    assert_eq!(settled["state"], json!("COMMITTED"), "{settled}");
+    assert_eq!(p.account.pipe_get(&run).unwrap()["state"], "SUCCEEDED");
+    assert_eq!(
+        p.account.pipe_recovery(&run).unwrap(),
+        json!({"kind": "none"})
+    );
+    let before = p.log.len();
+    p.apply(Entry::PipeStep {
+        run,
+        action: TaskStepAction::Fail {
+            code: "LATE_FAILURE".into(),
+        },
+        now: 2009,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before, "a decided run must not fail again");
+    assert_eq!(p.account.pipe_get(&run).unwrap()["state"], "SUCCEEDED");
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(
+        replayed.pipe_get(&run).unwrap(),
+        p.account.pipe_get(&run).unwrap()
+    );
+    assert_eq!(
+        replayed.gc_inventory(2009).unwrap()["protected_prefixes"],
+        json!([])
+    );
+}
+
+#[test]
+fn ingest_pipe_fail_invalid_run_id_cannot_touch_unrelated_operation() {
+    let mut p = pipe_owner_setup();
+    let operation = op(2500, 99);
+    let sql = "INSERT INTO T (ID) VALUES (1)";
+    let inspect = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: None,
+            now: 2500,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], json!("inspect_insert"), "{inspect}");
+    let pin: InsertPin = serde_json::from_value(json!({
+        "namespace": inspect["namespace"],
+        "table": inspect["table"],
+        "table_uuid": "00000000-0000-0000-0000-000000000099",
+        "schema_id": 0,
+        "snapshot_id": null,
+        "prefixes": ["warehouse/data/unrelated-operation"],
+    }))
+    .unwrap();
+    let admitted = p
+        .apply(Entry::AdmitInsert {
+            query_id: None,
+            session: "admin".into(),
+            operation,
+            sql: sql.into(),
+            pin: Some(pin),
+            now: 2501,
+        })
+        .unwrap();
+    assert_eq!(admitted["state"], json!("RUNNING"), "{admitted}");
+    let epoch = lease_copy(&mut p, "admin", operation, 0, 2502);
+    let before = p.log.len();
+    let invalid = p.apply(Entry::PipeStep {
+        run: operation,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2503,
+    });
+    assert_eq!(invalid.unwrap_err(), "OBJECT_NOT_FOUND");
+    assert_eq!(p.log.len(), before);
+    // The unrelated operation is still running and can take over its lease.
+    let takeover = p
+        .apply(Entry::LeaseInsert {
+            session: "admin".into(),
+            operation,
+            epoch,
+            now: 2504,
+        })
+        .unwrap();
+    assert_eq!(takeover["kind"], json!("prepare_insert"), "{takeover}");
+    let missing = op(2600, 123);
+    let before = p.log.len();
+    let invalid = p.apply(Entry::PipeStep {
+        run: missing,
+        action: TaskStepAction::Fail {
+            code: "INSUFFICIENT_PRIVILEGES".into(),
+        },
+        now: 2600,
+    });
+    assert_eq!(invalid.unwrap_err(), "OBJECT_NOT_FOUND");
+    assert_eq!(p.log.len(), before);
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
 }
