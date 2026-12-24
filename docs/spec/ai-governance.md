@@ -36,7 +36,7 @@ AI は設定なしで起動できる。AI の設定不備が通常操作に波�
 
 - `createAiAdapter(env, fetcher = fetch)` は環境変数 AI_ROUTE_JSON と AI_API_TOKEN を読む。経路 JSON の必須キーは id、version、provider（workers-ai または openai）、logsDisabled、cacheDisabled、retriesDisabled（3 個とも true）、models（配列）、timeoutMs（1〜30000）。workers-ai は accountId と gatewayId、openai は origin を指定する。モデルごとのキーは name、purposes（大文字の配列）、fields（許可する objectName、columnNames、columnTypes、text の配列）、inputTokenLimit、maxTokens、inputMicrosPerMillion、outputMicrosPerMillion。EMBED の場合だけ dimension。任意の Neuron 換算用に inputNeuronsPerMillion と outputNeuronsPerMillion の組を指定できる。既知の単価と有限の上限を要求する。
 - 戻り値は id、version、timeoutMs、`checkModel(name: string, purposes: string[], dimension: number | null): void`、`prepare(name: string, purpose: string, fields: Record<string, unknown>, scope: string)` を持つ。text は単一の文字列、objectName は文字列、columnNames と columnTypes は文字列配列。ASSISTANT のみメタデータ可。その他は text のみ。未許可キーが一つでもあれば拒否する。
-- prepare は同期検査し、`{reservedMicros: number, send(timeoutMs: number): Promise<AiResult>}` を返す。入力はこの時点で直列化・固定する。AiResult は `{status: "ok" | "retry" | "failed" | "unknown", text?: string, code?: string, inputTokens?: number, outputTokens?: number, neurons?: number, estimatedMicros?: number}`。使用量が確定したときだけ金額を返す。正しい出力でも使用量不明なら予約額を保持する。非成功時は本文を含めない。上限超過は unknown。応答上限 1 MiB、入力項目の JSON は 64 KiB まで。
+- prepare は同期検査し、`{reservedMicros: number, send(timeoutMs: number, signal?: AbortSignal): Promise<AiResult>}` を返す。入力はこの時点で直列化・固定する。AiResult は `{status: "ok" | "retry" | "failed" | "unknown", text?: string, code?: string, inputTokens?: number, outputTokens?: number, neurons?: number, estimatedMicros?: number}`。使用量が確定したときだけ金額を返す。正しい出力でも使用量不明なら予約額を保持する。非成功時は本文を含めない。上限超過は unknown。応答上限 1 MiB、入力項目の JSON は 64 KiB まで。
 
 ### 4.2 台帳
 

@@ -64,6 +64,7 @@ export interface AiInvokeRequest {
   table?: string | undefined;
   text?: string | undefined;
   deadlineMs: number;
+  signal?: AbortSignal | undefined;
 }
 
 interface FrozenRequest {
@@ -75,6 +76,7 @@ interface FrozenRequest {
   table: string | undefined;
   text: string | undefined;
   deadlineMs: number;
+  signal: AbortSignal | undefined;
 }
 
 interface NormalizedModel {
@@ -162,7 +164,7 @@ const HEX32 = /^[0-9a-f]{32}$/;
 const DEPLOY_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const DAY_MS = 86_400_000;
 const REQUEST_KEYS: ReadonlySet<string> = new Set([
-  "model", "purpose", "caller", "queryId", "allowed", "table", "text", "deadlineMs",
+  "model", "purpose", "caller", "queryId", "allowed", "table", "text", "deadlineMs", "signal",
 ]);
 const CAPABILITIES: ReadonlySet<string> = new Set(["read", "write", "admin", "egress"]);
 const PURPOSES: ReadonlySet<string> = new Set([
@@ -187,6 +189,7 @@ const FAILURE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["FEATURE_NOT_SUPPORTED", "This AI request is not supported."],
   ["STATEMENT_TIMEOUT", "The AI request exceeded its deadline."],
   ["OPERATION_OUTCOME_UNKNOWN", "The AI request outcome is unknown."],
+  ["QUERY_CANCELLED", "The query was cancelled."],
 ]);
 const HISTORY_COLUMNS: ResultSet["columns"] = [
   { name: "ATTEMPT_ID", type: "text" },
@@ -210,6 +213,7 @@ const HISTORY_COLUMNS: ResultSet["columns"] = [
 ];
 
 class SendTimeout extends Error {}
+class SendCancelled extends Error {}
 
 function normalizeCode(code: string, fallback: string): string {
   return FAILURE_MESSAGES.has(code) ? code : fallback;
@@ -330,6 +334,19 @@ function freezeRequest(input: unknown): { ok: true; request: FrozenRequest } | {
   if (typeof deadlineMs !== "number" || !Number.isSafeInteger(deadlineMs) || deadlineMs < 0) {
     return { ok: false };
   }
+  let signal: AbortSignal | undefined;
+  if (Object.hasOwn(input, "signal") && input["signal"] !== undefined) {
+    const value: unknown = input["signal"];
+    if (
+      typeof value !== "object" || value === null ||
+      typeof (value as { aborted?: unknown }).aborted !== "boolean" ||
+      typeof (value as { addEventListener?: unknown }).addEventListener !== "function" ||
+      typeof (value as { removeEventListener?: unknown }).removeEventListener !== "function"
+    ) {
+      return { ok: false };
+    }
+    signal = value as AbortSignal;
+  }
   return {
     ok: true,
     request: {
@@ -341,6 +358,7 @@ function freezeRequest(input: unknown): { ok: true; request: FrozenRequest } | {
       table,
       text,
       deadlineMs,
+      signal,
     },
   };
 }
@@ -771,6 +789,7 @@ function auditMalformed(
       table: undefined,
       text: undefined,
       deadlineMs: 0,
+      signal: undefined,
     };
     const meta = makeMeta(
       context,
@@ -1040,33 +1059,84 @@ function validateResult(raw: unknown): ValidatedResult {
   };
 }
 
-function startSend(prepared: Pick<AiPreparedRequest, "send">, timeoutMs: number): Promise<unknown> {
+function queryCancelled(): CoreFailure {
+  return fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
+}
+
+function checkCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw queryCancelled();
+}
+
+async function waitWithSignal(
+  promise: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (signal === undefined) {
+    await promise;
+    return;
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new SendCancelled("cancelled"));
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  void aborted.catch(() => undefined);
+  try {
+    await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function startSend(
+  prepared: Pick<AiPreparedRequest, "send">,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
   let promise: Promise<unknown>;
   try {
-    promise = Promise.resolve(prepared.send(timeoutMs));
+    promise = Promise.resolve(prepared.send(timeoutMs, signal));
   } catch (error) {
     return Promise.reject(error);
   }
   return new Promise<unknown>((resolve, reject) => {
     let done = false;
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (signal !== undefined && onAbort !== undefined) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = undefined;
+      }
+    };
+    const finish = (fn: () => void): void => {
       if (done) return;
       done = true;
-      reject(new SendTimeout("timeout"));
-    }, timeoutMs);
+      cleanup();
+      fn();
+    };
+    onAbort = () => finish(() => reject(new SendCancelled("cancelled")));
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    if (!done) {
+      timer = setTimeout(() => finish(() => reject(new SendTimeout("timeout"))), timeoutMs);
+    }
     promise.then(
-      (value) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        reject(error);
-      },
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error)),
     );
   });
 }
@@ -1088,6 +1158,7 @@ async function runAttempt(
   allowRetry: boolean,
   sqlBatch: SqlBatchInvocation | null = null,
 ): Promise<AttemptResult | RetryResult> {
+  checkCancelled(request.signal);
   const at = safeNow(deps);
   const attemptId = freshId(deps, at);
   const ids = { attemptId, requestId, at };
@@ -1162,11 +1233,22 @@ async function runAttempt(
     if (reserved === false) throw fail("RESOURCE_LIMIT_EXCEEDED", "RESOURCE_LIMIT_EXCEEDED");
     throw fail("INTERNAL_ERROR", "INTERNAL_ERROR");
   }
-  try {
-    if (deps.sync !== undefined) await deps.sync();
-  } catch {
-    // 永続化を確認できない予約は解放しない。送信もしない。
-    throw fail("AI_UNAVAILABLE", "AI_UNAVAILABLE");
+  if (request.signal?.aborted) {
+    return failUnsent(ledger, attemptId, "QUERY_CANCELLED");
+  }
+  if (deps.sync !== undefined) {
+    try {
+      await waitWithSignal(deps.sync(), request.signal);
+    } catch (error) {
+      if (error instanceof SendCancelled || request.signal?.aborted) {
+        return failUnsent(ledger, attemptId, "QUERY_CANCELLED");
+      }
+      // 永続化を確認できない予約は解放しない。送信もしない。
+      throw fail("AI_UNAVAILABLE", "AI_UNAVAILABLE");
+    }
+  }
+  if (request.signal?.aborted) {
+    return failUnsent(ledger, attemptId, "QUERY_CANCELLED");
   }
 
   const nowAfterSync = safeNow(deps);
@@ -1198,15 +1280,23 @@ async function runAttempt(
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
     return failUnsent(ledger, attemptId, "STATEMENT_TIMEOUT");
   }
+  if (request.signal?.aborted) {
+    return failUnsent(ledger, attemptId, "QUERY_CANCELLED");
+  }
 
   let rawResult: unknown;
   try {
     // 最終照合から送信呼び出しまでに await を挟まない。
-    rawResult = await startSend(fresh.prepared, timeoutMs);
+    rawResult = await startSend(fresh.prepared, timeoutMs, request.signal);
   } catch (error) {
-    const code = error instanceof SendTimeout
-      ? "STATEMENT_TIMEOUT"
-      : normalizeCode(errorCodeOf(error, "AI_UNAVAILABLE"), "AI_UNAVAILABLE");
+    const cancelled = error instanceof SendCancelled ||
+      request.signal?.aborted === true ||
+      errorCodeOf(error, "") === "QUERY_CANCELLED";
+    const code = cancelled
+      ? "QUERY_CANCELLED"
+      : error instanceof SendTimeout
+        ? "STATEMENT_TIMEOUT"
+        : normalizeCode(errorCodeOf(error, "AI_UNAVAILABLE"), "AI_UNAVAILABLE");
     settlePending(ledger, attemptId, code);
     throw fail(code, "AI_UNAVAILABLE");
   }
@@ -1215,13 +1305,16 @@ async function runAttempt(
   try {
     result = validateResult(rawResult);
   } catch (error) {
-    const code = normalizeCode(errorCodeOf(error, "AI_RESPONSE_INVALID"), "AI_RESPONSE_INVALID");
+    const code = request.signal?.aborted
+      ? "QUERY_CANCELLED"
+      : normalizeCode(errorCodeOf(error, "AI_RESPONSE_INVALID"), "AI_RESPONSE_INVALID");
     settlePending(ledger, attemptId, code);
-    throw fail(code, "AI_RESPONSE_INVALID");
+    throw fail(code, code === "QUERY_CANCELLED" ? "AI_UNAVAILABLE" : "AI_RESPONSE_INVALID");
   }
   if (result.estimatedMicros !== null && result.estimatedMicros > plan.snapshot.reservedMicros) {
-    settlePending(ledger, attemptId, "AI_RESPONSE_INVALID");
-    throw fail("AI_RESPONSE_INVALID", "AI_RESPONSE_INVALID");
+    const code = request.signal?.aborted ? "QUERY_CANCELLED" : "AI_RESPONSE_INVALID";
+    settlePending(ledger, attemptId, code);
+    throw fail(code, code === "QUERY_CANCELLED" ? "AI_UNAVAILABLE" : "AI_RESPONSE_INVALID");
   }
 
   if (result.status === "ok") {
@@ -1238,10 +1331,12 @@ async function runAttempt(
     } else {
       settleResult(ledger, attemptId, result, true);
     }
+    if (request.signal?.aborted) throw fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
     return { kind: "ok", text: result.text as string };
   }
   const code = normalizeCode(result.code ?? "AI_UNAVAILABLE", "AI_UNAVAILABLE");
   settleResult(ledger, attemptId, result, false);
+  if (request.signal?.aborted) throw fail("QUERY_CANCELLED", "AI_UNAVAILABLE");
   if (result.status === "retry") {
     if (!allowRetry) throw fail(code, "AI_UNAVAILABLE");
     if (safeNow(deps) >= request.deadlineMs) {
@@ -1268,14 +1363,18 @@ async function invokeGovernedInternal(
       throw fail("INVALID_PARAMETER_VALUE", "INVALID_PARAMETER_VALUE");
     }
     const request = frozen.request;
+    checkCancelled(request.signal);
     const now = safeNow(deps);
     const requestId = freshId(deps, now);
     const first = await runAttempt(deps, session, request, requestId, null, true, sqlBatch);
+    checkCancelled(request.signal);
     if (first.kind === "ok") return first.text;
+    checkCancelled(request.signal);
     if (safeNow(deps) >= request.deadlineMs) {
       throw fail("STATEMENT_TIMEOUT", "AI_UNAVAILABLE");
     }
     const second = await runAttempt(deps, session, request, requestId, first.baseline, false, sqlBatch);
+    checkCancelled(request.signal);
     if (second.kind === "ok") return second.text;
     throw fail("AI_UNAVAILABLE", "AI_UNAVAILABLE");
   } catch (error) {
@@ -1313,6 +1412,7 @@ export function preflightAiSql(
       throw fail("INVALID_PARAMETER_VALUE", "INVALID_PARAMETER_VALUE");
     }
     const request = frozen.request;
+    checkCancelled(request.signal);
     const outcome = buildPlan(deps, session, request, true);
     if (outcome.ok) return;
     const at = safeNow(deps);

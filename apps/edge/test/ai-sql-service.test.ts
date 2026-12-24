@@ -522,6 +522,87 @@ describe("runAiSql orchestration", () => {
     }
   });
 
+  it("treats oversized responses as unknown RESOURCE_LIMIT_EXCEEDED, pending, and fatal in NULL mode without later sends", async () => {
+    const routeJson = JSON.stringify({
+      id: "route-a",
+      version: "v1",
+      provider: "openai",
+      origin: "http://127.0.0.1:11434",
+      logsDisabled: true,
+      cacheDisabled: true,
+      retriesDisabled: true,
+      timeoutMs: 1000,
+      models: [
+        {
+          name: "adapter-model",
+          purposes: ["SUMMARIZE", "COMPLETE"],
+          fields: ["text"],
+          inputTokenLimit: 100,
+          maxTokens: 10,
+          inputMicrosPerMillion: 1_000_000,
+          outputMicrosPerMillion: 1_000_000,
+        },
+      ],
+    });
+    const plan: AiSqlPlan = {
+      sql: "SELECT AI_FROM_INTERNAL(INPUT) FROM T",
+      columns: [
+        { kind: "ai", name: "SUMMARY", purpose: "SUMMARIZE", model: null, args: [1] },
+        { kind: "ai", name: "COMPLETE_OUT", purpose: "COMPLETE", model: "adapter-model", args: [1] },
+      ],
+    };
+    for (const kind of ["content-length", "stream"] as const) {
+      const f = makeFixture({
+        env: { ...defaultEnv, AI_ROUTE_JSON: routeJson },
+        context: { row_error_mode: "NULL" },
+      });
+      let requests = 0;
+      f.deps.adapter = (incoming) =>
+        createAiAdapter(incoming, async () => {
+          requests++;
+          if (kind === "content-length") {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode('{"choices":'));
+                },
+              }),
+              {
+                status: 200,
+                headers: { "content-length": String(1024 * 1024 + 1) },
+              },
+            );
+          }
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(600_000));
+                controller.enqueue(new Uint8Array(600_000));
+              },
+            }),
+            { status: 200 },
+          );
+        });
+      await expectCodeAndMessage(
+        run(f, { plan }),
+        "RESOURCE_LIMIT_EXCEEDED",
+        "AI usage could not be verified.",
+      );
+      expect(requests, kind).toBe(1);
+      const rows = history(f);
+      expect(rows, kind).toHaveLength(1);
+      expect(rows[0], kind).toMatchObject({
+        state: "SETTLEMENT_PENDING",
+        errorCode: "RESOURCE_LIMIT_EXCEEDED",
+        reservedMicros: 110,
+        inputTokens: null,
+        outputTokens: null,
+        estimatedMicros: null,
+      });
+      expect(f.sql("SELECT held_micros FROM ai_ledger_day")[0]?.["held_micros"], kind).toBe(110);
+    }
+  });
+
   it("keeps truly missing usage as a successful SQL evaluation with a pending reservation", async () => {
     const routeJson = JSON.stringify({
       id: "route-a",
@@ -792,5 +873,125 @@ describe("runAiSql orchestration", () => {
     f.state.sendHook = () => { f.state.now += 1000; };
     await expectCode(run(f), "STATEMENT_TIMEOUT");
     expect(f.calls.send).toBe(1);
+  });
+
+  it("propagates cancellation during in-flight fetch and streaming reads as QUERY_CANCELLED in NULL mode", async () => {
+    const routeJson = JSON.stringify({
+      id: "route-a",
+      version: "v1",
+      provider: "openai",
+      origin: "http://127.0.0.1:11434",
+      logsDisabled: true,
+      cacheDisabled: true,
+      retriesDisabled: true,
+      timeoutMs: 1000,
+      models: [
+        {
+          name: "adapter-model",
+          purposes: ["SUMMARIZE", "COMPLETE"],
+          fields: ["text"],
+          inputTokenLimit: 100,
+          maxTokens: 10,
+          inputMicrosPerMillion: 1_000_000,
+          outputMicrosPerMillion: 1_000_000,
+        },
+      ],
+    });
+    for (const kind of ["fetch", "stream"] as const) {
+      const f = makeFixture({
+        env: { ...defaultEnv, AI_ROUTE_JSON: routeJson },
+        context: { row_error_mode: "NULL" },
+      });
+      const controller = new AbortController();
+      let requests = 0;
+      let fetchSignal: AbortSignal | undefined;
+      let cancelled = false;
+      let markRequest!: () => void;
+      const requestStarted = new Promise<void>((resolve) => {
+        markRequest = resolve;
+      });
+      f.deps.adapter = (incoming) =>
+        createAiAdapter(incoming, (_url, init) => {
+          requests++;
+          fetchSignal = init.signal ?? undefined;
+          markRequest();
+          if (kind === "fetch") return new Promise<Response>(() => undefined);
+          return Promise.resolve(
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(streamController) {
+                  streamController.enqueue(new TextEncoder().encode('{"choices":'));
+                },
+                cancel() {
+                  cancelled = true;
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        });
+      const running = run(f, { signal: controller.signal });
+      await requestStarted;
+      if (kind === "stream") {
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      controller.abort();
+      await expectCode(running, "QUERY_CANCELLED");
+      expect(requests, kind).toBe(1);
+      expect(fetchSignal?.aborted, kind).toBe(true);
+      if (kind === "stream") {
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(cancelled, kind).toBe(true);
+      }
+      const rows = history(f);
+      expect(rows, kind).toHaveLength(1);
+      expect(rows[0], kind).toMatchObject({
+        state: "SETTLEMENT_PENDING",
+        reservedMicros: 110,
+        inputTokens: null,
+        outputTokens: null,
+        estimatedMicros: null,
+      });
+      expect(f.sql("SELECT held_micros FROM ai_ledger_day")[0]?.["held_micros"], kind).toBe(110);
+    }
+  });
+
+  it("settles unsent reservations at zero without HTTP sends when cancelled in NULL mode", async () => {
+    const f = makeFixture({ context: { row_error_mode: "NULL" } });
+    const controller = new AbortController();
+    f.state.syncHook = () => { controller.abort(); };
+    await expectCode(run(f, { signal: controller.signal }), "QUERY_CANCELLED");
+    expect(f.calls.send).toBe(0);
+    const rows = history(f);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      state: "FAILED",
+      reservedMicros: 1000,
+      estimatedMicros: 0,
+      inputTokens: null,
+      outputTokens: null,
+    });
+    expect(f.sql("SELECT held_micros FROM ai_ledger_day")[0]?.["held_micros"]).toBe(0);
+  });
+
+  it("checks cancellation before returning the final result after settlement", async () => {
+    const f = makeFixture();
+    const controller = new AbortController();
+    const originalVerify = f.host.verifyState;
+    let aborted = false;
+    f.host.verifyState = () => {
+      originalVerify();
+      if (f.calls.send > 0 && !aborted) {
+        aborted = true;
+        controller.abort();
+      }
+    };
+    await expectCode(run(f, { signal: controller.signal }), "QUERY_CANCELLED");
+    expect(f.calls.send).toBe(1);
+    const rows = history(f);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ state: "SUCCEEDED", estimatedMicros: 250 });
   });
 });

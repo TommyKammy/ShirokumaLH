@@ -33,6 +33,7 @@ export interface AiSqlRunInput {
   actor: StatementActor | undefined;
   queryId: string;
   caller: "SQL" | "WORKBENCH" | "CLI" | "MCP";
+  signal?: AbortSignal | undefined;
 }
 
 export interface AiSqlRunResult {
@@ -85,6 +86,10 @@ function unsupported(): CoreFailure {
 
 function changed(): CoreFailure {
   return edgeError("CATALOG_VERSION_CHANGED", "The AI SQL authorization changed.");
+}
+
+function cancelled(): CoreFailure {
+  return edgeError("QUERY_CANCELLED", "The query was cancelled.");
 }
 
 function invalidPlan(): never {
@@ -448,6 +453,7 @@ function requestFor(
   allowed: Capability[] | undefined,
   text: string,
   deadlineMs: number,
+  signal?: AbortSignal,
 ): AiInvokeRequest {
   return {
     model,
@@ -457,6 +463,7 @@ function requestFor(
     ...(allowed === undefined ? {} : { allowed: [...allowed] }),
     text,
     deadlineMs,
+    ...(signal === undefined ? {} : { signal }),
   };
 }
 
@@ -465,6 +472,11 @@ export async function runAiSql(
   deps: AiGovernanceDeps | undefined,
   input: AiSqlRunInput,
 ): Promise<AiSqlRunResult> {
+  const signal = input.signal;
+  const throwIfCancelled = (): void => {
+    if (signal?.aborted) throw cancelled();
+  };
+  throwIfCancelled();
   const session = input.session;
   const originalSql = input.sql;
   const allowed = input.allowed === undefined ? undefined : [...input.allowed];
@@ -553,10 +565,11 @@ export async function runAiSql(
   const preMeta = inspectBinding(preRequest);
 
   for (const pair of resolved.pairs) {
+    throwIfCancelled();
     preflightAiSql(
       deps,
       session,
-      requestFor(pair.model, pair.purpose, caller, input.queryId, allowed, "", deadlineMs),
+      requestFor(pair.model, pair.purpose, caller, input.queryId, allowed, "", deadlineMs, signal),
     );
   }
 
@@ -605,6 +618,7 @@ export async function runAiSql(
     compareModel(expected, captureModel(raw));
   };
   const validateAll = (): void => {
+    throwIfCancelled();
     checkDeadline();
     checkAuthority();
     verifyContext(undefined, host.context({ session }));
@@ -635,6 +649,7 @@ export async function runAiSql(
     },
   };
 
+  throwIfCancelled();
   checkDeadline();
   let executed: Awaited<ReturnType<AiSqlHost["executeRead"]>>;
   try {
@@ -644,9 +659,11 @@ export async function runAiSql(
       startedMs,
     });
   } catch (error) {
+    if (signal?.aborted) throw cancelled();
     if (error instanceof CoreFailure) throw error;
     throw edgeError("INTERNAL_ERROR", "The AI SQL statement could not be completed.");
   }
+  throwIfCancelled();
   checkDeadline();
   if (executed.warehouse !== originalWarehouse) throw changed();
   const result = executed.result;
@@ -660,23 +677,35 @@ export async function runAiSql(
   issuedProof = result.aiProof;
   validateAll();
 
-  const invoke = (model: string, purpose: AiSqlPurpose, text: string, valid: (reply: string) => boolean): Promise<string> =>
-    invokeSqlBatch(
+  const invoke = async (
+    model: string,
+    purpose: AiSqlPurpose,
+    text: string,
+    valid: (reply: string) => boolean,
+  ): Promise<string> => {
+    throwIfCancelled();
+    const reply = await invokeSqlBatch(
       wrappedDeps,
       session,
-      requestFor(model, purpose, caller, input.queryId, allowed, text, deadlineMs),
+      requestFor(model, purpose, caller, input.queryId, allowed, text, deadlineMs, signal),
       valid,
     );
+    throwIfCancelled();
+    return reply;
+  };
 
   let output: Uint8Array;
   try {
     output = await evaluateAiSql(resolvedPlan, base64ToBytes(result.arrow), mode, invoke);
   } catch (error) {
+    if (signal?.aborted) throw cancelled();
     if (error instanceof CoreFailure) throw error;
     throw edgeError("INTERNAL_ERROR", "The AI SQL statement could not be completed.");
   }
+  throwIfCancelled();
   checkDeadline();
   validateAll();
+  throwIfCancelled();
 
   return {
     arrow: bytesToBase64(output),

@@ -717,11 +717,128 @@ describe("AI adapter send failures", () => {
     const result3 = await adapter3
       .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
       .send(100);
-    expect(result3).toEqual({ status: "unknown", code: "AI_RESPONSE_INVALID" });
+    expect(result3).toEqual({ status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" });
     await Promise.resolve();
     await Promise.resolve();
     expect(oversizedCancelled).toBe(true);
     expect(pulls).toBeLessThanOrEqual(3);
+  });
+
+  it("treats content-length over 1 MiB as unknown RESOURCE_LIMIT_EXCEEDED without reading the body", async () => {
+    let cancelled = false;
+    let pulls = 0;
+    const oversized = fakeFetch(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulls += 1;
+                controller.enqueue(new Uint8Array(1024));
+              },
+              cancel() {
+                cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 200,
+            headers: { "content-length": String(1024 * 1024 + 1) },
+          },
+        ),
+    );
+    const adapter = createAiAdapter(envFor({ timeoutMs: 1000 }), oversized.fetcher);
+    const result = await adapter
+      .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
+      .send(100);
+    expect(result).toEqual({ status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelled).toBe(true);
+    expect(pulls).toBe(0);
+  });
+
+  it("propagates abort signals to fetch and streaming reads as unknown QUERY_CANCELLED", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const untouched = fakeFetch(() => chatResponse());
+    const adapter0 = createAiAdapter(envFor(), untouched.fetcher);
+    const result0 = await adapter0
+      .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
+      .send(100, preAborted.signal);
+    expect(result0).toEqual({ status: "unknown", code: "QUERY_CANCELLED" });
+    expect(untouched.calls).toHaveLength(0);
+
+    const ignoringFetch = fakeFetch(() => new Promise<Response>(() => undefined));
+    const adapter1 = createAiAdapter(envFor({ timeoutMs: 1000 }), ignoringFetch.fetcher);
+    const controller1 = new AbortController();
+    const pending1 = adapter1
+      .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
+      .send(1000, controller1.signal);
+    controller1.abort();
+    const result1 = await pending1;
+    expect(result1).toEqual({ status: "unknown", code: "QUERY_CANCELLED" });
+    expect(ignoringFetch.calls).toHaveLength(1);
+    expect(ignoringFetch.calls[0]!.init.signal?.aborted).toBe(true);
+
+    let lateCancelled = false;
+    let resolveLate!: (response: Response) => void;
+    const lateFetch = fakeFetch(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveLate = resolve;
+        }),
+    );
+    const adapterLate = createAiAdapter(envFor({ timeoutMs: 1000 }), lateFetch.fetcher);
+    const controllerLate = new AbortController();
+    const pendingLate = adapterLate
+      .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
+      .send(1000, controllerLate.signal);
+    controllerLate.abort();
+    expect(await pendingLate).toEqual({ status: "unknown", code: "QUERY_CANCELLED" });
+    resolveLate(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            lateCancelled = true;
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateCancelled).toBe(true);
+
+    let cancelled = false;
+    const streaming = fakeFetch(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"choices":'));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const adapter2 = createAiAdapter(envFor({ timeoutMs: 1000 }), streaming.fetcher);
+    const controller2 = new AbortController();
+    const pending2 = adapter2
+      .prepare("@cf/test/chat-model", "COMPLETE", { text: "x" }, "MASKED_DATA")
+      .send(1000, controller2.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    controller2.abort();
+    const result2 = await pending2;
+    expect(result2).toEqual({ status: "unknown", code: "QUERY_CANCELLED" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelled).toBe(true);
   });
 
   it("treats stream errors and network failures as unknown without retry", async () => {

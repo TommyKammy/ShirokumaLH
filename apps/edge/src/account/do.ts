@@ -296,8 +296,8 @@ export class AccountDO extends DurableObject<Env> {
     });
   }
 
-  async queryTargets(session: string, actor?: import("../core/wasm").StatementActor) {
-    return capture(() => this.service.queryTargets(session, actor));
+  async queryTargets(session: string, actor?: import("../core/wasm").StatementActor, cancel?: string) {
+    return capture(() => this.service.queryTargets(session, actor, cancel));
   }
 
   async ownsSession(session: string, id: ExternalId, userId: string) {

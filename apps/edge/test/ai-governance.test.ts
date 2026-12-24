@@ -681,6 +681,87 @@ describe("AI governed invocation", () => {
     expect(rows[0]!.estimatedMicros).toBeNull();
   });
 
+  it("propagates cancellation as QUERY_CANCELLED, aborts in-flight sends promptly, and holds sent unknown reservations", async () => {
+    const f = setup({
+      timeoutMs: 1000,
+      result: () => new Promise<AiResult>(() => undefined),
+    });
+    const controller = new AbortController();
+    const running = invokeGovernedAi(f.deps, "session", {
+      ...f.request,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expectFailure(running, "QUERY_CANCELLED");
+    expect(f.sends).toHaveLength(1);
+    const rows = f.ledger.history(USER, false);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.state).toBe("SETTLEMENT_PENDING");
+    expect(rows[0]!.estimatedMicros).toBeNull();
+    expect(rows[0]!.reservedMicros).toBe(1000);
+  });
+
+  it("settles unsent reservations at zero and sends nothing when cancelled during sync", async () => {
+    const f = setup({
+      sync: () => new Promise<void>(() => undefined),
+    });
+    const controller = new AbortController();
+    const running = invokeGovernedAi(f.deps, "session", {
+      ...f.request,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expectFailure(running, "QUERY_CANCELLED");
+    expect(f.sends).toHaveLength(0);
+    const rows = f.ledger.history(USER, false);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.state).toBe("FAILED");
+    expect(rows[0]!.estimatedMicros).toBe(0);
+    expect(rows[0]!.reservedMicros).toBe(1000);
+    expect(f.query("SELECT held_micros FROM ai_ledger_day")[0]?.["held_micros"]).toBe(0);
+  });
+
+  it("checks cancellation before a 429 retry and before returning a settled result", async () => {
+    for (const scenario of ["retry", "return"] as const) {
+      const f = setup({
+        result: scenario === "retry"
+          ? { status: "retry", code: "AI_UNAVAILABLE", inputTokens: 1, outputTokens: 1, estimatedMicros: 10 }
+          : { status: "ok", text: "answer", inputTokens: 10, outputTokens: 5, estimatedMicros: 250 },
+      });
+      const controller = new AbortController();
+      const originalLedger = f.deps.ledger;
+      let settles = 0;
+      f.deps.ledger = () => {
+        const ledger = originalLedger();
+        return {
+          reserve: (meta, amount, dailyLimit) => ledger.reserve(meta, amount, dailyLimit),
+          reject: (meta, code) => ledger.reject(meta, code),
+          settle: (attemptId, result) => {
+            ledger.settle(attemptId, result);
+            settles++;
+            if (settles === 1) controller.abort();
+          },
+          history: (userId, monitorUsage) => ledger.history(userId, monitorUsage),
+        };
+      };
+      await expectFailure(
+        invokeGovernedAi(f.deps, "session", {
+          ...f.request,
+          signal: controller.signal,
+        }),
+        "QUERY_CANCELLED",
+      );
+      expect(f.sends, scenario).toHaveLength(1);
+      const rows = f.ledger.history(USER, false);
+      expect(rows, scenario).toHaveLength(1);
+      if (scenario === "return") {
+        expect(rows[0]!.state).toBe("SUCCEEDED");
+      } else {
+        expect(rows[0]!.state).toBe("FAILED");
+      }
+    }
+  });
+
   it("records malformed requests with valid caller and purpose without storing extra fields or sensitive values", async () => {
     const f = setup();
     const bad = { ...f.request, metadata: { objectName: "forged-secret-value" } } as unknown as typeof f.request;

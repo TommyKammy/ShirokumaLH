@@ -29,7 +29,7 @@ export interface AccountApi {
   /** テスト用の簡易アダプタだけが省略する。 */
   beginAudit?(event: AuditEvent): Promise<Outcome<null>>;
   audit?(events: AuditEvent[]): Promise<Outcome<null>>;
-  queryTargets?(session: string, actor?: StatementActor): Promise<Outcome<import("./core/types").QueryTargets>>;
+  queryTargets?(session: string, actor?: StatementActor, cancel?: string): Promise<Outcome<import("./core/types").QueryTargets>>;
   openSession(session: string, user: string): Promise<Outcome<SessionInfo>>;
   devCreateUser(
     session: string,
@@ -288,15 +288,48 @@ async function executeStatement(
 export async function queryControl(d: StatementDeps, session: string, cancel?: string, expected?: StatementActor): Promise<Response> {
   if (!d.account.queryTargets || !d.activeQueries) throw edgeError("INTERNAL_ERROR", "Query control unavailable.");
   if (cancel !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
-  const actor = await fromAccount(() => d.account.queryTargets!(session, expected), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const actor = await fromAccount(() => d.account.queryTargets!(session, expected, cancel), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  const targets = [...actor.targets];
+  const aiQueries = actor.ai ?? [];
+  if (cancel !== undefined) {
+    // The AI query may still be reading on a warehouse not listed for this actor; cancel the gate read as well.
+    for (const query of aiQueries) {
+      if (query.query_id.toLowerCase() !== cancel.toLowerCase()) continue;
+      if (!targets.some((target) => target.warehouse.toLowerCase() === query.warehouse_id.toLowerCase())) {
+        targets.push({ warehouse: query.warehouse_id, operate: false });
+      }
+    }
+  }
   const queries: unknown[] = [];
-  for (const {warehouse, operate} of actor.targets) {
+  const seen = new Set<string>();
+  const add = (query: unknown): void => {
+    const id = typeof query === "object" && query !== null && typeof (query as { query_id?: unknown }).query_id === "string"
+      ? (query as { query_id: string }).query_id.toLowerCase()
+      : null;
+    if (id !== null) {
+      if (seen.has(id)) return;
+      seen.add(id);
+    }
+    queries.push(query);
+  };
+  for (const {warehouse, operate} of targets) {
     const response = await d.activeQueries(warehouse, actor.user, operate, cancel);
     if (cancel !== undefined && response.status === 404) continue;
     if (cancel !== undefined || !response.ok) return response;
-    queries.push(...(await response.json() as {queries: unknown[]}).queries);
+    const body = await response.json() as {queries?: unknown[]};
+    for (const query of body.queries ?? []) add(query);
   }
-  if (cancel !== undefined) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  if (cancel !== undefined) {
+    if (actor.cancelled === true) {
+      return Response.json({
+        route: "control",
+        columns: [{ name: "SYSTEM$CANCEL_QUERY", type: "VARCHAR" }],
+        rows: [[cancel]],
+      });
+    }
+    throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  }
+  for (const query of aiQueries) add(query);
   return Response.json({queries}, {headers: {"cache-control": "no-store"}});
 }
 

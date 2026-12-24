@@ -53,6 +53,7 @@ import type {
   Limits,
   PendingColumns,
   PendingTable,
+  QueryTargets,
   ResultSet,
   SessionInfo,
   StreamSourceProof,
@@ -354,8 +355,17 @@ const SYNC_LIMIT_MAX = 1000;
  */
 export const LOG_FORMAT = 1;
 
+interface ActiveAiQuery {
+  queryId: string;
+  userId: string;
+  warehouseId: string;
+  tag: string;
+  abort: AbortController;
+}
+
 export class AccountService {
   private readonly operations = new Map<string, Promise<void>>();
+  private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
   private core: CoreWasm | undefined;
   private aiLedger: AiLedgerLike | undefined;
   private maintenance?: Maintenance;
@@ -966,6 +976,7 @@ export class AccountService {
 
   private async deliverMonitorActions(actions: { aborts: string[]; reconciles: string[] }): Promise<void> {
     for (const id of actions.aborts) {
+      this.abortActiveAi(id, "monitor");
       try {
         await this.instances?.abort(id, "monitor");
       } catch (e) {
@@ -1127,9 +1138,38 @@ export class AccountService {
     if ("error" in r) throw new CoreFailure(r.error);
   }
 
-  queryTargets(session: string, actor?: StatementActor) {
+  queryTargets(session: string, actor?: StatementActor, cancel?: string): QueryTargets {
     if (actor) checkActor(this.sessionInfo(session), actor);
-    return this.state().call({op: "query_targets", session});
+    const base = this.state().call({op: "query_targets", session}) as QueryTargets;
+    const operate = new Map(base.targets.map((target) => [target.warehouse.toLowerCase(), target.operate]));
+    const ai: NonNullable<QueryTargets["ai"]> = [];
+    let cancelled = false;
+    for (const active of this.activeAiQueries.values()) {
+      if (active.userId.toLowerCase() !== base.user.toLowerCase() && operate.get(active.warehouseId.toLowerCase()) !== true) continue;
+      ai.push({ query_id: active.queryId, query_tag: active.tag, warehouse_id: active.warehouseId });
+      if (cancel !== undefined && active.queryId.toLowerCase() === cancel.toLowerCase()) {
+        if (!active.abort.signal.aborted) {
+          active.abort.abort(edgeError("QUERY_CANCELLED", "The statement was cancelled."));
+        }
+        cancelled = true;
+      }
+    }
+    return {
+      ...base,
+      ...(ai.length > 0 ? { ai } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+    };
+  }
+
+  private abortActiveAi(warehouse: string, reason?: "abort" | "monitor"): void {
+    const message = reason === "monitor"
+      ? "The statement was cancelled (resource monitor SUSPEND_IMMEDIATE)."
+      : "The statement was cancelled (ALTER WAREHOUSE ... ABORT ALL QUERIES).";
+    const id = warehouse.toLowerCase();
+    for (const active of this.activeAiQueries.values()) {
+      if (active.warehouseId.toLowerCase() !== id || active.abort.signal.aborted) continue;
+      active.abort.abort(edgeError("QUERY_CANCELLED", message));
+    }
   }
 
   // CLI の許可を別の利用者に引き継がない。login と違い、古い鍵での開き直しは行わない。
@@ -1286,48 +1326,71 @@ export class AccountService {
     caller: "SQL" | "WORKBENCH" | "CLI" | "MCP",
     checkSelection: () => void,
   ): Promise<ExecuteResult> {
-    if (actor) checkActor(this.sessionInfo(session), actor);
+    const checked = actor ? this.sessionInfo(session) : undefined;
+    if (actor) checkActor(checked!, actor);
     checkSelection();
-    const host: AiSqlHost = {
-      clock: () => this.clock(),
-      verifyState: () => { this.checkedState(); },
-      sessionInfo: (s) => this.sessionInfo(s),
-      assertActor: (s, a) => { if (a) checkActor(this.sessionInfo(s), a); },
-      checkScope: (s, q, a) => this.checkScope(s, q, a),
-      context: (query) => this.aiContext(query),
-      usableWarehouse: (s) => this.checkedState().call({ op: "usable_warehouse", session: s }).warehouse,
-      bind: (s, q, startedMs, a) => {
-        const reply = this.checkedState().call({
-          op: "bind",
-          started_ms: startedMs,
-          session: s,
-          sql: q,
-          operation: random128(),
-          ...(a === undefined ? {} : { allowed: a }),
-        });
-        return reply.bound.kind === "request" ? reply.bound.request : null;
-      },
-      executeRead: (s, q, id, warehouse, options) => this.executeOnWarehouse(s, q, id, warehouse, options),
-    };
-    const result = await runAiSql(host, this.aiRuntime(), {
-      session,
-      sql,
-      plan,
-      allowed,
-      actor,
+    const initial = checked ?? this.sessionInfo(session);
+    const abort = new AbortController();
+    const active: ActiveAiQuery = {
       queryId,
-      caller,
-    });
-    const info = this.sessionInfo(session);
-    return {
-      kind: "stage_arrow",
-      arrow: result.arrow,
-      version: this.version(),
-      warehouse: info.warehouse,
-      warehouse_id: info.warehouse_id,
-      executedOn: result.executedOn,
-      ...(result.profile === undefined ? {} : { profile: result.profile }),
+      userId: initial.user_id ?? "",
+      warehouseId: initial.warehouse_id ?? "",
+      tag: initial.query_tag ?? "",
+      abort,
     };
+    const activeKey = queryId.toLowerCase();
+    this.activeAiQueries.set(activeKey, active);
+    try {
+      const host: AiSqlHost = {
+        clock: () => this.clock(),
+        verifyState: () => { this.checkedState(); },
+        sessionInfo: (s) => this.sessionInfo(s),
+        assertActor: (s, a) => { if (a) checkActor(this.sessionInfo(s), a); },
+        checkScope: (s, q, a) => this.checkScope(s, q, a),
+        context: (query) => this.aiContext(query),
+        usableWarehouse: (s) => this.checkedState().call({ op: "usable_warehouse", session: s }).warehouse,
+        bind: (s, q, startedMs, a) => {
+          const reply = this.checkedState().call({
+            op: "bind",
+            started_ms: startedMs,
+            session: s,
+            sql: q,
+            operation: random128(),
+            ...(a === undefined ? {} : { allowed: a }),
+          });
+          return reply.bound.kind === "request" ? reply.bound.request : null;
+        },
+        executeRead: (s, q, id, warehouse, options) => this.executeOnWarehouse(s, q, id, warehouse, options),
+      };
+      let result;
+      try {
+        result = await runAiSql(host, this.aiRuntime(), {
+          session,
+          sql,
+          plan,
+          allowed,
+          actor,
+          queryId,
+          caller,
+          signal: abort.signal,
+        });
+      } catch (error) {
+        if (abort.signal.aborted && abort.signal.reason instanceof CoreFailure) throw abort.signal.reason;
+        throw error;
+      }
+      const info = this.sessionInfo(session);
+      return {
+        kind: "stage_arrow",
+        arrow: result.arrow,
+        version: this.version(),
+        warehouse: info.warehouse,
+        warehouse_id: info.warehouse_id,
+        executedOn: result.executedOn,
+        ...(result.profile === undefined ? {} : { profile: result.profile }),
+      };
+    } finally {
+      if (this.activeAiQueries.get(activeKey) === active) this.activeAiQueries.delete(activeKey);
+    }
   }
 
   private executeAiHistory(
@@ -2706,6 +2769,7 @@ export class AccountService {
         // Keep the version that produced the inspected rows across any awaits.
         const observed = this.log.head();
         for (const id of reply.monitor_abort ?? []) {
+          this.abortActiveAi(id, "monitor");
           try {
             await this.instances?.abort(id, "monitor");
           } catch (e) {
@@ -2714,7 +2778,10 @@ export class AccountService {
         }
         await this.reconcile(reply.reconcile ?? [], reply.resume === true);
         // 中断できなければ文をエラーにする（中断したと答えない）。
-        for (const id of reply.abort ?? []) await this.instances?.abort(id);
+        for (const id of reply.abort ?? []) {
+          this.abortActiveAi(id, "abort");
+          await this.instances?.abort(id);
+        }
         const r = this.rows(session, reply.rows);
         if (reply.task_runs && reply.task_runs.length > 0) {
           await this.runPendingTasks(reply.task_runs);

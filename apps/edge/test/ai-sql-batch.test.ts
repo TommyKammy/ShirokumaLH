@@ -980,6 +980,30 @@ describe("evaluateAiSql", () => {
     expect([...multiOutput.getChildAt(1)]).toEqual([null, null]);
   });
 
+  it("propagates QUERY_CANCELLED as fatal in ERROR and NULL modes without later batches", async () => {
+    const data = singleTextInput(["a", "b"]);
+    for (const mode of ["ERROR", "NULL"] as const) {
+      const calls: string[] = [];
+      await expectFailure(
+        evaluateAiSql(
+          plan([
+            ai("A", "SUMMARIZE", "MA", [0]),
+            ai("B", "SUMMARIZE", "MB", [0]),
+          ]),
+          data,
+          mode,
+          async (model) => {
+            calls.push(model);
+            if (model === "MA") throw edgeError("QUERY_CANCELLED", "The query was cancelled.");
+            return '{"rows":[{"id":0,"value":"ok"}]}';
+          },
+        ),
+        "QUERY_CANCELLED",
+      );
+      expect(calls, mode).toEqual(["MA"]);
+    }
+  });
+
   it("rejects invalid plans, argument types, and malformed input before sending", async () => {
     const data = input(
       [

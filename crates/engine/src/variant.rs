@@ -1843,11 +1843,21 @@ impl<'a> ScopeCastPass<'a> {
                     if let Some(arg) = type_preserving_function_arg(f, name) {
                         let (ty, _) = self.expr_type(arg);
                         if matches!(name.as_str(), "LAG" | "LEAD")
-                            && ty.eq_ignore_ascii_case("NULL")
                             && let FunctionArguments::List(list) = &f.args
-                            && let Some(default) = list.args.get(2).and_then(unnamed_function_arg)
                         {
-                            return (self.expr_type(default).0, true);
+                            let default = list.args.get(2).and_then(unnamed_function_arg);
+                            if self.catalog.ai_semi {
+                                if let Some(default) = default {
+                                    return (
+                                        merge_logical_types([ty, self.expr_type(default).0], true),
+                                        true,
+                                    );
+                                }
+                            } else if ty.eq_ignore_ascii_case("NULL")
+                                && let Some(default) = default
+                            {
+                                return (self.expr_type(default).0, true);
+                            }
                         }
                         return (ty, true);
                     }
@@ -6098,6 +6108,88 @@ mod tests {
         .unwrap();
         assert_eq!(sql.matches("__lh_variant_cast_varchar").count(), 4, "{sql}");
         assert_eq!(sql.matches("__lh_variant_to_json").count(), 1, "{sql}");
+    }
+
+    #[test]
+    fn lag_lead_default_types_merge_only_for_ai_inference() {
+        let catalog = typed_catalog();
+        let column_types = |sql: &str, ai: bool| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(query) = s.as_mut() else {
+                panic!("expected query");
+            };
+            let cols = if ai {
+                query_columns_for_ai(query, &catalog).unwrap()
+            } else {
+                query_columns(query, &catalog).unwrap()
+            };
+            cols.into_iter().map(|c| c.logical_type).collect::<Vec<_>>()
+        };
+
+        for func in ["LAG", "LEAD"] {
+            let default_semi = format!(
+                r#"SELECT {func}('safe', 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&default_semi, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&default_semi, false), ["VARCHAR"], "{func}");
+
+            let value_semi = format!(
+                r#"SELECT {func}(PARSE_JSON('"safe"'), 1, 'fallback') OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&value_semi, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&value_semi, false), ["VARIANT"], "{func}");
+
+            let null_value = format!(
+                r#"SELECT {func}(NULL, 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&null_value, true), ["VARIANT"], "{func}");
+            assert_eq!(column_types(&null_value, false), ["VARIANT"], "{func}");
+
+            let null_default = format!(
+                r#"SELECT {func}('safe', 1, NULL) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&null_default, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&null_default, false), ["VARCHAR"], "{func}");
+
+            let all_null = format!(
+                r#"SELECT {func}(NULL, 1, NULL) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&all_null, true), ["NULL"], "{func}");
+            assert_eq!(column_types(&all_null, false), ["NULL"], "{func}");
+
+            let explicit_default = format!(
+                r#"SELECT {func}('safe', 1, PARSE_JSON('{{"x":1}}')::VARCHAR) OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_default, true), ["VARCHAR"], "{func}");
+            assert_eq!(
+                column_types(&explicit_default, false),
+                ["VARCHAR"],
+                "{func}"
+            );
+
+            let explicit_value = format!(
+                r#"SELECT {func}(PARSE_JSON('"safe"')::VARCHAR, 1, 'fallback') OVER (ORDER BY "ID") AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_value, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&explicit_value, false), ["VARCHAR"], "{func}");
+
+            let explicit_outer = format!(
+                r#"SELECT CAST({func}('safe', 1, PARSE_JSON('{{"x":1}}')) OVER (ORDER BY "ID") AS VARCHAR) AS "T"
+                   FROM "D"."S"."A""#
+            );
+            assert_eq!(column_types(&explicit_outer, true), ["VARCHAR"], "{func}");
+            assert_eq!(column_types(&explicit_outer, false), ["VARCHAR"], "{func}");
+        }
     }
 
     #[tokio::test]

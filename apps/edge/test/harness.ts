@@ -462,6 +462,7 @@ export class Harness {
             this.account.devCreateUser(s, u);
             return null;
           }),
+        queryTargets: (s, actor, cancel) => capture(() => this.account.queryTargets(s, actor, cancel)),
         ownsSession: (s, id, user) => capture(() => this.account.ownsSession(s, id, user)),
         workbenchSession: (s) => capture(() => this.account.workbenchSession(s)),
         sessionInfo: (s) => {
@@ -475,6 +476,7 @@ export class Harness {
         completeSetup: (name, id, credential) => capture(() => this.account.completeSetup(name, id, credential)),
         ping: async () => ({ ok: null }),
       },
+      activeQueries: (warehouse, user, operate, cancel) => this.gate(warehouse).activeQueries(user, operate, cancel),
       warehouse: async (name, session, sql, options) => {
         this.warehouseCalls++;
         try {

@@ -12,7 +12,7 @@ export interface AiResult {
 
 export interface AiPreparedRequest {
   reservedMicros: number;
-  send(timeoutMs: number): Promise<AiResult>;
+  send(timeoutMs: number, signal?: AbortSignal): Promise<AiResult>;
 }
 
 export interface AiAdapter {
@@ -109,6 +109,7 @@ interface RouteConfig {
 }
 
 class DeadlineExceeded extends Error {}
+class ResponseCancelled extends Error {}
 
 function fail(code: string): never {
   throw new AiAdapterError(code);
@@ -634,15 +635,43 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
     });
 
     let sendUsed = false;
-    const send = async (timeoutMs: number): Promise<AiResult> => {
+    const send = async (timeoutMs: number, signal?: AbortSignal): Promise<AiResult> => {
       if (sendUsed) return { status: "failed", code: "AI_DATA_SCOPE_VIOLATION" };
       sendUsed = true;
       if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         return { status: "unknown", code: "AI_UNAVAILABLE" };
       }
+      if (signal !== undefined && signal.aborted) {
+        return { status: "unknown", code: "QUERY_CANCELLED" };
+      }
       const effectiveTimeout = Math.min(route.timeoutMs, timeoutMs);
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let abortListener: (() => void) | undefined;
+      let cancelled = false;
+      let rejectCancelled: ((error: Error) => void) | undefined;
+      const cancelledPromise = new Promise<never>((_, reject) => {
+        rejectCancelled = reject;
+      });
+      void cancelledPromise.catch(() => undefined);
+      const cancel = (): void => {
+        if (cancelled) return;
+        cancelled = true;
+        try {
+          controller.abort();
+        } catch {
+          // Aborting a controller is best effort.
+        }
+        rejectCancelled?.(new ResponseCancelled());
+      };
+      if (signal !== undefined) {
+        if (signal.aborted) {
+          cancel();
+        } else {
+          abortListener = cancel;
+          signal.addEventListener("abort", abortListener, { once: true });
+        }
+      }
       const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -663,13 +692,27 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
             }),
           );
         } catch {
+          if (cancelled || signal?.aborted) {
+            return { status: "unknown", code: "QUERY_CANCELLED" };
+          }
           return { status: "unknown", code: "AI_UNAVAILABLE" };
         }
 
         let response: Response;
         try {
-          response = await Promise.race([pending, deadline]);
+          response = await Promise.race([pending, deadline, cancelledPromise]);
         } catch {
+          if (cancelled || signal?.aborted) {
+            void pending.then(
+              (lateResponse) => {
+                if (typeof lateResponse === "object" && lateResponse !== null) {
+                  discardResponseBody(lateResponse);
+                }
+              },
+              () => undefined,
+            );
+            return { status: "unknown", code: "QUERY_CANCELLED" };
+          }
           return { status: "unknown", code: "AI_UNAVAILABLE" };
         }
 
@@ -679,6 +722,11 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
           typeof response.status !== "number"
         ) {
           return { status: "unknown", code: "AI_UNAVAILABLE" };
+        }
+
+        if (cancelled || signal?.aborted) {
+          discardResponseBody(response);
+          return { status: "unknown", code: "QUERY_CANCELLED" };
         }
 
         const status = response.status;
@@ -694,7 +742,7 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
             Number(contentLength) > MAX_RESPONSE_BYTES
           ) {
             discardResponseBody(response);
-            return { status: "unknown", code: "AI_RESPONSE_INVALID" };
+            return { status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" };
           }
 
           let reader: ReadableStreamDefaultReader<Uint8Array>;
@@ -711,7 +759,7 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
           let overflow = false;
           try {
             while (true) {
-              const chunk = await Promise.race([reader.read(), deadline]);
+              const chunk = await Promise.race([reader.read(), deadline, cancelledPromise]);
               if (chunk.done) break;
               const value = chunk.value;
               if (!(value instanceof Uint8Array)) {
@@ -726,12 +774,20 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
               total += value.byteLength;
             }
           } catch {
+            if (cancelled || signal?.aborted) {
+              cancelReader(reader);
+              return { status: "unknown", code: "QUERY_CANCELLED" };
+            }
             readError = true;
           }
 
+          if (cancelled || signal?.aborted) {
+            cancelReader(reader);
+            return { status: "unknown", code: "QUERY_CANCELLED" };
+          }
           if (overflow) {
             cancelReader(reader);
-            return { status: "unknown", code: "AI_RESPONSE_INVALID" };
+            return { status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" };
           }
           if (readError) {
             cancelReader(reader);
@@ -744,6 +800,10 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
             bytes.set(chunk, offset);
             offset += chunk.byteLength;
           }
+        }
+
+        if (cancelled || signal?.aborted) {
+          return { status: "unknown", code: "QUERY_CANCELLED" };
         }
 
         if (bytes !== null && bytes.byteLength > 0) {
@@ -795,6 +855,9 @@ export function createAiAdapter(env: object, fetcher: AiFetcher = fetch): AiAdap
         return { status: "ok", text: content, ...extra };
       } finally {
         if (timer !== undefined) clearTimeout(timer);
+        if (signal !== undefined && abortListener !== undefined) {
+          signal.removeEventListener("abort", abortListener);
+        }
       }
     };
 

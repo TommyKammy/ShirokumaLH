@@ -390,7 +390,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         account.devCreateUser(s, u);
         return null;
       }),
-    queryTargets: (s, actor) => capture(() => account.queryTargets(s, actor)),
+    queryTargets: (s, actor, cancel) => capture(() => account.queryTargets(s, actor, cancel)),
     ownsSession: (s, id, user) => capture(() => account.ownsSession(s, id, user)),
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),

@@ -14,6 +14,8 @@ const ROUTE_ID = "ai-sql-route";
 const ROUTE_VERSION = "ai-sql-v1";
 const PURPOSES = ["COMPLETE", "CLASSIFY", "EXTRACT", "SUMMARIZE", "SENTIMENT", "TRANSLATE"];
 const INVALID_MARKER = "__AI_SQL_FORCE_INVALID_ROW__";
+const SLOW_MARKER = "__AI_SQL_SLOW_SEND__";
+const SLOW_DELAY_MS = 5000;
 const HISTORY_SENTINEL = "HIST_SENTINEL_7d2c";
 const UNIQUE_INPUT_PATTERN = /^r[0-9]r[0-9]r[0-9]r[0-9]r[0-9]$/;
 
@@ -155,6 +157,7 @@ function startMock(args) {
   };
   const seenRowArgs = new Set();
   const server = http.createServer((req, res) => {
+    res.on("error", () => undefined);
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (req.method === "GET" && path === "/__stats") {
       res.writeHead(200, {
@@ -226,8 +229,20 @@ function startMock(args) {
         }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(body);
+      const respond = () => {
+        if (res.destroyed || res.writableEnded) return;
+        try {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(body);
+        } catch {
+          // Client cancelled while the mock held the slow response.
+        }
+      };
+      const slow = batch.rows.some(
+        (row) => typeof row.args[0] === "string" && row.args[0].includes(SLOW_MARKER),
+      );
+      if (slow) setTimeout(respond, SLOW_DELAY_MS);
+      else respond();
     });
   });
   server.listen(port, "127.0.0.1", () => {
@@ -389,6 +404,68 @@ async function runSuite(args) {
       return { code, queryId: typeof error?.queryId === "string" ? error.queryId : undefined };
     }
     throw new Error(`${label}: expected rejection`);
+  }
+
+  async function activeQueries(token, label) {
+    let response;
+    try {
+      response = await fetch(origin + "/v1/queries/active", {
+        headers: { origin, authorization: "Bearer " + token },
+      });
+    } catch {
+      throw fail(label, "NETWORK_ERROR");
+    }
+    if (!response.ok) {
+      let code = `HTTP_${response.status}`;
+      try {
+        const parsed = await response.json();
+        if (typeof parsed?.code === "string") code = parsed.code;
+      } catch {
+        // Keep the generic status code.
+      }
+      throw fail(label, code);
+    }
+    const payload = await response.json();
+    if (!Array.isArray(payload?.queries)) throw fail(label, "INVALID_RESPONSE");
+    return payload.queries;
+  }
+
+  async function waitForMockRequest(count, label) {
+    const started = Date.now();
+    for (;;) {
+      const current = await stats();
+      if (current.requests > count) return;
+      if (Date.now() - started > 5000) throw new Error(`${label}: mock send did not start`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  async function waitForActiveQuery(token, tag, label) {
+    const started = Date.now();
+    for (;;) {
+      const matches = (await activeQueries(token, label)).filter((query) => query?.query_tag === tag);
+      if (matches.length > 0) {
+        check(matches.length === 1, `${label}: duplicate active query entries`);
+        const queryId = String(matches[0].query_id ?? "");
+        check(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(queryId),
+          `${label}: invalid active query id`,
+        );
+        return queryId;
+      }
+      if (Date.now() - started > 5000) throw new Error(`${label}: active query missing`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  async function waitForInactiveQuery(token, queryId, label) {
+    const started = Date.now();
+    for (;;) {
+      const queries = await activeQueries(token, label);
+      if (!queries.some((query) => String(query?.query_id ?? "").toLowerCase() === queryId.toLowerCase())) return;
+      if (Date.now() - started > 5000) throw new Error(`${label}: query stayed active`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
 
   const runId = randomBytes(6).toString("hex").toUpperCase();
@@ -1081,11 +1158,94 @@ async function runSuite(args) {
     "arg-mixed-view-converted: unexpected converted view result",
   );
 
+  // Query control while an AI statement is evaluating a slow provider send.
+  const cancelTag = "ai_sql_cancel_" + runId;
+  await admin(`ALTER SESSION SET QUERY_TAG = '${cancelTag}'`, "cancel-tag");
+  const beforeCancel = await stats();
+  const slowCancel = admin(`SELECT AI_SUMMARIZE('${SLOW_MARKER}_cancel') AS slow_text`, "slow-cancel");
+  void slowCancel.catch(() => undefined);
+  await waitForMockRequest(beforeCancel.requests, "slow-cancel");
+  const cancelId = await waitForActiveQuery(adminToken, cancelTag, "slow-cancel");
+  const readerActive = await activeQueries(readerToken, "slow-cancel-reader");
+  check(
+    !readerActive.some((query) => String(query?.query_id ?? "").toLowerCase() === cancelId.toLowerCase()),
+    "slow-cancel: leaked another user's active query",
+  );
+  await expectReject(
+    "slow-cancel-other",
+    reader(`SELECT SYSTEM$CANCEL_QUERY('${cancelId}')`, "slow-cancel-other"),
+    /^OBJECT_NOT_FOUND$/,
+  );
+  check(
+    (await activeQueries(adminToken, "slow-cancel-still")).some(
+      (query) => String(query?.query_id ?? "").toLowerCase() === cancelId.toLowerCase(),
+    ),
+    "slow-cancel: unauthorized cancel removed query",
+  );
+  const cancelled = await admin(`SELECT SYSTEM$CANCEL_QUERY('${cancelId}')`, "slow-cancel-self");
+  check(JSON.stringify(cancelled.rows) === JSON.stringify([[cancelId]]), "slow-cancel: unexpected cancel result");
+  await expectReject("slow-cancel-result", slowCancel, /^QUERY_CANCELLED$/);
+  await waitForInactiveQuery(adminToken, cancelId, "slow-cancel-cleanup");
+  const afterCancel = await stats();
+  checkStatsClean(afterCancel);
+  check(afterCancel.requests - beforeCancel.requests === 1, "slow-cancel: unexpected extra provider requests");
+
+  const abortTag = "ai_sql_abort_" + runId;
+  await admin(`ALTER SESSION SET QUERY_TAG = '${abortTag}'`, "abort-tag");
+  const beforeAbort = await stats();
+  const slowAbort = admin(`SELECT AI_SUMMARIZE('${SLOW_MARKER}_abort') AS slow_text`, "slow-abort");
+  void slowAbort.catch(() => undefined);
+  await waitForMockRequest(beforeAbort.requests, "slow-abort");
+  const abortId = await waitForActiveQuery(adminToken, abortTag, "slow-abort");
+  await admin(`ALTER WAREHOUSE ${WH} ABORT ALL QUERIES`, "slow-abort-cancel");
+  await expectReject("slow-abort-result", slowAbort, /^QUERY_CANCELLED$/);
+  await waitForInactiveQuery(adminToken, abortId, "slow-abort-cleanup");
+  const afterAbort = await stats();
+  checkStatsClean(afterAbort);
+  check(afterAbort.requests - beforeAbort.requests === 1, "slow-abort: unexpected extra provider requests");
+
+  const whMonitor = `WH_MON_${runId}`;
+  const monMonitor = `MON_${runId}`;
+  await admin("ALTER SESSION UNSET QUERY_TAG", "monitor-tag-reset");
+  await setup([
+    `CREATE WAREHOUSE ${whMonitor} AUTO_SUSPEND = 0`,
+    `CREATE RESOURCE MONITOR ${monMonitor} WITH CREDIT_QUOTA = 1 TRIGGERS ON 100 PERCENT DO SUSPEND_IMMEDIATE`,
+    `USE WAREHOUSE ${whMonitor}`,
+    "SELECT 1",
+    `ALTER WAREHOUSE ${whMonitor} SET RESOURCE_MONITOR = ${monMonitor}`,
+  ]);
+  const monitorTag = "ai_sql_monitor_" + runId;
+  await admin(`ALTER SESSION SET QUERY_TAG = '${monitorTag}'`, "monitor-tag");
+  const beforeMonitor = await stats();
+  const slowMonitor = admin(`SELECT AI_SUMMARIZE('${SLOW_MARKER}_monitor') AS slow_text`, "slow-monitor");
+  void slowMonitor.catch(() => undefined);
+  await waitForMockRequest(beforeMonitor.requests, "slow-monitor");
+  const monitorId = await waitForActiveQuery(adminToken, monitorTag, "slow-monitor");
+  await expectReject("slow-monitor-result", slowMonitor, /^QUERY_CANCELLED$/);
+  await waitForInactiveQuery(adminToken, monitorId, "slow-monitor-cleanup");
+  const afterMonitor = await stats();
+  checkStatsClean(afterMonitor);
+  check(afterMonitor.requests - beforeMonitor.requests === 1, "slow-monitor: unexpected extra provider requests");
+  await admin("ALTER SESSION UNSET QUERY_TAG", "monitor-cleanup");
+  await admin(`ALTER WAREHOUSE ${whMonitor} UNSET RESOURCE_MONITOR`, "monitor-cleanup");
+  await admin(`USE WAREHOUSE ${WH}`, "monitor-cleanup");
+  await admin(`DROP RESOURCE MONITOR ${monMonitor}`, "monitor-cleanup");
+
+  const beforeRecovered = await stats();
+  const recovered = await admin("SELECT AI_SUMMARIZE('after_cancel_control') AS summary_text", "query-control-recovered");
+  const afterRecovered = await stats();
+  checkStatsClean(afterRecovered);
+  check(afterRecovered.requests - beforeRecovered.requests === 1, "query-control-recovered: expected one mock call");
+  check(
+    JSON.stringify(recovered.rows) === JSON.stringify([["S:after_cancel_control"]]),
+    "query-control-recovered: unexpected result",
+  );
+
   const finalStats = await stats();
   checkStatsClean(finalStats);
   console.log(
     `OK ${target}: AI SQL contracts all 6, NULL, reuse, error modes, policies, history, revoke, unsupported, ` +
-      `100k=${bigMs.toFixed(0)}ms unique100k=${uniqueMs.toFixed(0)}ms batches=782`,
+      `query-control, 100k=${bigMs.toFixed(0)}ms unique100k=${uniqueMs.toFixed(0)}ms batches=782`,
   );
 }
 

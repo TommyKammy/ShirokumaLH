@@ -473,6 +473,10 @@ export type ApplyReply =
 export interface QueryTargets {
   user: string;
   targets: { warehouse: string; operate: boolean }[];
+  /** AccountService が実行中の AI SQL のうち、この利用者が照会・中止できるもの。 */
+  ai?: { query_id: string; query_tag: string; warehouse_id: string }[];
+  /** `cancel` で認可済みの AI SQL を中止した。 */
+  cancelled?: boolean;
 }
 
 /** 表示に使う時点の権限。操作は必ず通常の SQL の認可を通す。 */
