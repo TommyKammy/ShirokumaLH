@@ -308,6 +308,14 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.workbenchSession(session));
   }
 
+  async assistantStatus(session: string) {
+    return capture(() => this.service.assistantStatus(session));
+  }
+
+  async invokeAssistant(session: string, request: import("../ai/assistant").AssistantRequest) {
+    return capture(() => this.service.invokeAssistant(session, request));
+  }
+
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
     return capture(() => this.service.sessionInfo(session));
   }

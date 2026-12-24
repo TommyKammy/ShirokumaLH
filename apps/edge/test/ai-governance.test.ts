@@ -1176,3 +1176,530 @@ describe("AccountService AI state freshness", () => {
     );
   });
 });
+
+describe("WORKBENCH AI assistant governance", () => {
+  const METADATA = {
+    objectName: "DB.S.T",
+    columnNames: ["ID"],
+    columnTypes: ["NUMBER"],
+  };
+
+  function workbenchRequest(overrides: Partial<AiInvokeRequest> = {}): AiInvokeRequest {
+    return {
+      model: "MY_AI",
+      purpose: "ASSISTANT",
+      caller: "WORKBENCH",
+      queryId: "01234567-89ab-4def-8123-456789abcdef",
+      allowed: ["read", "egress"],
+      table: "DB.S.T",
+      deadlineMs: 1_700_000_010_000,
+      ...overrides,
+    };
+  }
+
+  it("forwards only mode-specific assistant fields and records workbench attempts", async () => {
+    const question = "作成日時の新しい順に最大100件表示するSQLを作成してください。";
+    const generated = setup();
+    expect(
+      await invokeGovernedAi(generated.deps, "session", workbenchRequest({ text: question })),
+    ).toBe("answer");
+    expect(generated.fieldsSeen.length).toBeGreaterThan(0);
+    for (const fields of generated.fieldsSeen) {
+      expect(fields).toEqual({ ...METADATA, text: question });
+      expect(Object.hasOwn(fields, "errorCode")).toBe(false);
+      expect(Object.hasOwn(fields, "queryShape")).toBe(false);
+    }
+    expect(generated.contexts.length).toBeGreaterThanOrEqual(3);
+    expect(
+      generated.contexts.every((query) => query.model === "MY_AI" && query.table === "DB.S.T"),
+    ).toBe(true);
+    const generatedRow = generated.ledger.history(USER, false)[0]!;
+    expect(generatedRow.caller).toBe("WORKBENCH");
+    expect(generatedRow.purpose).toBe("ASSISTANT");
+    expect(generatedRow.queryId).toBe("01234567-89ab-4def-8123-456789abcdef");
+    expect(generatedRow.state).toBe("SUCCEEDED");
+
+    const diagnosed = setup();
+    expect(
+      await invokeGovernedAi(
+        diagnosed.deps,
+        "session",
+        workbenchRequest({ errorCode: "OBJECT_NOT_FOUND" }),
+      ),
+    ).toBe("answer");
+    for (const fields of diagnosed.fieldsSeen) {
+      expect(fields).toEqual({ ...METADATA, errorCode: "OBJECT_NOT_FOUND" });
+      expect(Object.hasOwn(fields, "text")).toBe(false);
+      expect(Object.hasOwn(fields, "queryShape")).toBe(false);
+    }
+
+    const explained = setup();
+    const shape = ["SELECT", "WHERE", "LIMIT"];
+    let mutated = false;
+    explained.setBeforeContext(() => {
+      if (!mutated) {
+        mutated = true;
+        shape.push("ORDER BY");
+      }
+    });
+    const running = invokeGovernedAi(
+      explained.deps,
+      "session",
+      workbenchRequest({ queryShape: shape }),
+    );
+    shape.push("MAX");
+    expect(await running).toBe("answer");
+    for (const fields of explained.fieldsSeen) {
+      expect(fields).toEqual({
+        ...METADATA,
+        queryShape: ["SELECT", "WHERE", "LIMIT"],
+      });
+      expect(Object.hasOwn(fields, "text")).toBe(false);
+      expect(Object.hasOwn(fields, "errorCode")).toBe(false);
+    }
+
+    const commented = setup({ context: defaultContext({ scope: "METADATA_ONLY" }) });
+    expect(await invokeGovernedAi(commented.deps, "session", workbenchRequest())).toBe("answer");
+    for (const fields of commented.fieldsSeen) {
+      expect(fields).toEqual(METADATA);
+    }
+    const commentedMasked = setup();
+    expect(await invokeGovernedAi(commentedMasked.deps, "session", workbenchRequest())).toBe(
+      "answer",
+    );
+    for (const fields of commentedMasked.fieldsSeen) {
+      expect(fields).toEqual(METADATA);
+    }
+
+    const maxQuestion = setup();
+    expect(
+      await invokeGovernedAi(
+        maxQuestion.deps,
+        "session",
+        workbenchRequest({ text: "q".repeat(1000) }),
+      ),
+    ).toBe("answer");
+  });
+
+  it("rejects assistant fields for non-ASSISTANT, METADATA_ONLY, or contradictory combinations", async () => {
+    const cases: { name: string; request: AiInvokeRequest; scope?: "METADATA_ONLY" }[] = [
+      {
+        name: "errorCode on COMPLETE",
+        request: workbenchRequest({ purpose: "COMPLETE", errorCode: "SYNTAX_ERROR" }),
+      },
+      {
+        name: "queryShape on COMPLETE",
+        request: workbenchRequest({ purpose: "COMPLETE", queryShape: ["SELECT"] }),
+      },
+      {
+        name: "errorCode on METADATA_ONLY",
+        request: workbenchRequest({ errorCode: "SYNTAX_ERROR" }),
+        scope: "METADATA_ONLY",
+      },
+      {
+        name: "queryShape on METADATA_ONLY",
+        request: workbenchRequest({ queryShape: ["SELECT"] }),
+        scope: "METADATA_ONLY",
+      },
+      {
+        name: "text with errorCode",
+        request: workbenchRequest({ text: "質問", errorCode: "SYNTAX_ERROR" }),
+      },
+      {
+        name: "text with queryShape",
+        request: workbenchRequest({ text: "質問", queryShape: ["SELECT"] }),
+      },
+      {
+        name: "errorCode with queryShape",
+        request: workbenchRequest({ errorCode: "SYNTAX_ERROR", queryShape: ["SELECT"] }),
+      },
+      {
+        name: "all additions",
+        request: workbenchRequest({
+          text: "質問",
+          errorCode: "SYNTAX_ERROR",
+          queryShape: ["SELECT"],
+        }),
+      },
+    ];
+    for (const item of cases) {
+      const f = setup(
+        item.scope === undefined
+          ? {}
+          : { context: defaultContext({ scope: item.scope }) },
+      );
+      await expectFailure(
+        invokeGovernedAi(f.deps, "session", item.request),
+        "AI_DATA_SCOPE_VIOLATION",
+      );
+      expect(f.sends, item.name).toHaveLength(0);
+      const rows = f.ledger.history(USER, true);
+      expect(rows, item.name).toHaveLength(1);
+      expect(rows[0]!.state, item.name).toBe("REJECTED");
+      expect(rows[0]!.errorCode, item.name).toBe("AI_DATA_SCOPE_VIOLATION");
+      expect(rows[0]!.caller, item.name).toBe("WORKBENCH");
+      expect(rows[0]!.purpose, item.name).toBe(item.request.purpose);
+    }
+  });
+
+  it("rejects malformed assistant values and missing targets with audited failures before sending", async () => {
+    const f = setup();
+    const cases: { name: string; request: AiInvokeRequest; code: string }[] = [
+      {
+        name: "unknown errorCode",
+        request: workbenchRequest({ errorCode: "NOT_A_CODE_SECRET" }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "lowercase errorCode",
+        request: workbenchRequest({ errorCode: "syntax_error" }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "errorCode type",
+        request: workbenchRequest({ errorCode: 1 as unknown as string }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "null errorCode",
+        request: workbenchRequest({ errorCode: null as unknown as string }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "empty queryShape",
+        request: workbenchRequest({ queryShape: [] }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "queryShape out of order",
+        request: workbenchRequest({ queryShape: ["SELECT", "WHERE", "FROM"] }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "duplicate queryShape",
+        request: workbenchRequest({ queryShape: ["SELECT", "SELECT"] }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "queryShape without SELECT",
+        request: workbenchRequest({ queryShape: ["FROM"] }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "unknown queryShape term",
+        request: workbenchRequest({ queryShape: ["SELECT", "UNKNOWN"] }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "queryShape item type",
+        request: workbenchRequest({
+          queryShape: ["SELECT", 1] as unknown as string[],
+        }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "non-array queryShape",
+        request: workbenchRequest({
+          queryShape: "SELECT" as unknown as string[],
+        }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "blank question",
+        request: workbenchRequest({ text: " \n\t\u3000" }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "question over 1000 characters",
+        request: workbenchRequest({ text: "q".repeat(1001) }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+      {
+        name: "missing table",
+        request: workbenchRequest({ table: undefined }),
+        code: "AI_DATA_SCOPE_VIOLATION",
+      },
+      {
+        name: "empty table",
+        request: workbenchRequest({ table: "" }),
+        code: "INVALID_PARAMETER_VALUE",
+      },
+    ];
+    for (const item of cases) {
+      await expectFailure(
+        invokeGovernedAi(f.deps, "session", item.request),
+        item.code,
+      );
+    }
+    expect(f.sends).toHaveLength(0);
+    const rows = f.ledger.history(USER, true);
+    expect(rows).toHaveLength(cases.length);
+    for (let index = 0; index < cases.length; index++) {
+      const item = cases[index]!;
+      const row = rows.find((entry) => entry.errorCode === item.code && entry.caller === "WORKBENCH");
+      expect(row, item.name).toBeDefined();
+    }
+    expect(rows.every((row) => row.state === "REJECTED")).toBe(true);
+    expect(rows.every((row) => row.purpose === "ASSISTANT")).toBe(true);
+    expect(JSON.stringify(rows)).not.toContain("NOT_A_CODE_SECRET");
+  });
+
+  it("rechecks authorization and target before returning while preserving cost records", async () => {
+    const scenarios: {
+      name: string;
+      mutate: (f: ReturnType<typeof setup>) => void;
+      errorCode: string;
+      ledgerCode: string;
+    }[] = [
+      {
+        name: "role revoked",
+        mutate: (f) => f.setContext(defaultContext({ roles: [ROLE] })),
+        errorCode: "AUTHORIZATION_UNAVAILABLE",
+        ledgerCode: "AUTHORIZATION_UNAVAILABLE",
+      },
+      {
+        name: "primary role changed",
+        mutate: (f) =>
+          f.setContext(defaultContext({ primary_role_id: OTHER_ROLE, roles: [OTHER_ROLE] })),
+        errorCode: "AUTHORIZATION_UNAVAILABLE",
+        ledgerCode: "AUTHORIZATION_UNAVAILABLE",
+      },
+      {
+        name: "scope downgraded",
+        mutate: (f) => f.setContext(defaultContext({ scope: "METADATA_ONLY" })),
+        errorCode: "AI_DATA_SCOPE_VIOLATION",
+        ledgerCode: "AI_DATA_SCOPE_VIOLATION",
+      },
+      {
+        name: "table metadata changed",
+        mutate: (f) =>
+          f.setContext(
+            defaultContext({
+              metadata: {
+                objectName: "DB.S.OTHER",
+                columnNames: ["ID"],
+                columnTypes: ["NUMBER"],
+              },
+            }),
+          ),
+        errorCode: "AI_DATA_SCOPE_VIOLATION",
+        ledgerCode: "AI_DATA_SCOPE_VIOLATION",
+      },
+      {
+        name: "table identity changed",
+        mutate: (f) => f.setContext(defaultContext({ table_id: "6".repeat(32) })),
+        errorCode: "AUTHORIZATION_UNAVAILABLE",
+        ledgerCode: "AUTHORIZATION_UNAVAILABLE",
+      },
+      {
+        name: "disabled",
+        mutate: (f) => f.setContext(defaultContext({ enabled: false })),
+        errorCode: "AI_UNAVAILABLE",
+        ledgerCode: "AI_UNAVAILABLE",
+      },
+      {
+        name: "deadline expired",
+        mutate: (f) => f.advance(10_000),
+        errorCode: "STATEMENT_TIMEOUT",
+        ledgerCode: "AI_UNAVAILABLE",
+      },
+    ];
+    for (const scenario of scenarios) {
+      const f = setup({
+        result: () => {
+          scenario.mutate(f);
+          return {
+            status: "ok",
+            text: "stale proposal",
+            inputTokens: 10,
+            outputTokens: 5,
+            estimatedMicros: 250,
+          };
+        },
+      });
+      const error = await expectFailure(
+        invokeGovernedAi(f.deps, "session", workbenchRequest()),
+        scenario.errorCode,
+      );
+      expect(String(error), scenario.name).not.toContain("stale proposal");
+      expect(f.sends, scenario.name).toHaveLength(1);
+      const rows = f.ledger.history(USER, true);
+      expect(rows, scenario.name).toHaveLength(1);
+      expect(rows[0]!.state, scenario.name).toBe("FAILED");
+      expect(rows[0]!.errorCode, scenario.name).toBe(scenario.ledgerCode);
+      expect(rows[0]!.estimatedMicros, scenario.name).toBe(250);
+      expect(rows[0]!.inputTokens, scenario.name).toBe(10);
+      expect(rows[0]!.outputTokens, scenario.name).toBe(5);
+      expect(rows[0]!.reservedMicros, scenario.name).toBe(1000);
+      const day = f.query("SELECT settled_micros, held_micros FROM ai_ledger_day")[0]!;
+      expect(day["settled_micros"], scenario.name).toBe(250);
+      expect(day["held_micros"], scenario.name).toBe(0);
+    }
+
+    let blocked = false;
+    const failedContext = setup({
+      result: () => {
+        blocked = true;
+        return {
+          status: "ok",
+          text: "stale proposal",
+          inputTokens: 10,
+          outputTokens: 5,
+          estimatedMicros: 250,
+        };
+      },
+    });
+    const originalContext = failedContext.deps.context;
+    failedContext.deps.context = (query) => {
+      if (blocked) throw Object.assign(new Error("target revoked"), { code: "OBJECT_NOT_FOUND" });
+      return originalContext(query);
+    };
+    await expectFailure(
+      invokeGovernedAi(failedContext.deps, "session", workbenchRequest()),
+      "OBJECT_NOT_FOUND",
+    );
+    expect(failedContext.sends).toHaveLength(1);
+    const failedContextRow = failedContext.ledger.history(USER, false)[0]!;
+    expect(failedContextRow.state).toBe("FAILED");
+    expect(failedContextRow.errorCode).toBe("OBJECT_NOT_FOUND");
+    expect(failedContextRow.estimatedMicros).toBe(250);
+  });
+
+  it("rejects blank or oversized assistant responses with failure audit and preserves cost", async () => {
+    for (const text of ["", " ", "\n\t\r", "\u3000"]) {
+      const f = setup({
+        result: {
+          status: "ok",
+          text,
+          inputTokens: 10,
+          outputTokens: 5,
+          estimatedMicros: 250,
+        },
+      });
+      await expectFailure(
+        invokeGovernedAi(f.deps, "session", workbenchRequest()),
+        "AI_RESPONSE_INVALID",
+      );
+      expect(f.sends, JSON.stringify(text)).toHaveLength(1);
+      const rows = f.ledger.history(USER, false);
+      expect(rows, JSON.stringify(text)).toHaveLength(1);
+      expect(rows[0]!.state).toBe("FAILED");
+      expect(rows[0]!.errorCode).toBe("AI_RESPONSE_INVALID");
+      expect(rows[0]!.estimatedMicros).toBe(250);
+      expect(rows[0]!.inputTokens).toBe(10);
+      expect(rows[0]!.outputTokens).toBe(5);
+      const day = f.query("SELECT settled_micros, held_micros FROM ai_ledger_day")[0]!;
+      expect(day["settled_micros"]).toBe(250);
+      expect(day["held_micros"]).toBe(0);
+    }
+
+    const exactText = "a".repeat(32 * 1024);
+    const exact = setup({
+      result: {
+        status: "ok",
+        text: exactText,
+        inputTokens: 10,
+        outputTokens: 5,
+        estimatedMicros: 250,
+      },
+    });
+    expect(await invokeGovernedAi(exact.deps, "session", workbenchRequest())).toBe(exactText);
+    expect(exact.ledger.history(USER, false)[0]!.state).toBe("SUCCEEDED");
+
+    const oversized = [
+      "a".repeat(32 * 1024 + 1),
+      "あ".repeat(Math.floor((32 * 1024) / 3) + 1),
+    ];
+    for (const text of oversized) {
+      const f = setup({
+        result: {
+          status: "ok",
+          text,
+          inputTokens: 10,
+          outputTokens: 5,
+          estimatedMicros: 250,
+        },
+      });
+      await expectFailure(
+        invokeGovernedAi(f.deps, "session", workbenchRequest()),
+        "AI_RESPONSE_INVALID",
+      );
+      expect(f.sends).toHaveLength(1);
+      const row = f.ledger.history(USER, false)[0]!;
+      expect(row.state).toBe("FAILED");
+      expect(row.errorCode).toBe("AI_RESPONSE_INVALID");
+      expect(row.estimatedMicros).toBe(250);
+      expect(row.inputTokens).toBe(10);
+      expect(row.outputTokens).toBe(5);
+      const day = f.query("SELECT settled_micros, held_micros FROM ai_ledger_day")[0]!;
+      expect(day["settled_micros"]).toBe(250);
+      expect(day["held_micros"]).toBe(0);
+    }
+
+    const pending = setup({
+      result: {
+        status: "ok",
+        text: "a".repeat(32 * 1024 + 1),
+        inputTokens: 10,
+        outputTokens: 5,
+      },
+    });
+    await expectFailure(
+      invokeGovernedAi(pending.deps, "session", workbenchRequest()),
+      "AI_RESPONSE_INVALID",
+    );
+    const pendingRow = pending.ledger.history(USER, false)[0]!;
+    expect(pendingRow.state).toBe("SETTLEMENT_PENDING");
+    expect(pendingRow.errorCode).toBe("AI_RESPONSE_INVALID");
+    expect(pendingRow.estimatedMicros).toBeNull();
+    expect(pendingRow.reservedMicros).toBe(1000);
+    expect(pendingRow.inputTokens).toBe(10);
+    expect(pendingRow.outputTokens).toBe(5);
+    const pendingDay = pending.query(
+      "SELECT settled_micros, held_micros FROM ai_ledger_day",
+    )[0]!;
+    expect(pendingDay["settled_micros"]).toBe(0);
+    expect(pendingDay["held_micros"]).toBe(1000);
+  });
+
+  it("caps workbench assistant deadlines at 30 seconds", async () => {
+    const f = setup({
+      timeoutMs: 30000,
+      sync: async () => {
+        f.advance(30_001);
+      },
+    });
+    await expectFailure(
+      invokeGovernedAi(
+        f.deps,
+        "session",
+        workbenchRequest({ deadlineMs: 1_700_000_060_000 }),
+      ),
+      "STATEMENT_TIMEOUT",
+    );
+    expect(f.sends).toHaveLength(0);
+    const rows = f.ledger.history(USER, false);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.state).toBe("FAILED");
+    expect(rows[0]!.estimatedMicros).toBe(0);
+    expect(rows[0]!.reservedMicros).toBe(1000);
+  });
+
+  it("keeps generic governed invocation behavior unchanged", async () => {
+    const whitespace = setup({ result: { status: "ok", text: "  \n" } });
+    expect(await invokeGovernedAi(whitespace.deps, "session", whitespace.request)).toBe("  \n");
+    expect(whitespace.sends).toHaveLength(1);
+
+    const errorCode = setup();
+    expect(
+      await invokeGovernedAi(errorCode.deps, "session", {
+        ...errorCode.request,
+        errorCode: "SYNTAX_ERROR",
+      }),
+    ).toBe("answer");
+    expect(errorCode.fieldsSeen.every((fields) => fields["errorCode"] === "SYNTAX_ERROR")).toBe(
+      true,
+    );
+    expect(errorCode.fieldsSeen.every((fields) => !Object.hasOwn(fields, "text"))).toBe(true);
+  });
+});

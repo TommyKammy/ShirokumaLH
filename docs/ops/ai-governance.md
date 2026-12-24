@@ -1,6 +1,6 @@
 # 任意の AI 接続の設定と停止
 
-対象は [2-21 の制御プレーン](../spec/ai-governance.md) と [2-22 の SQL 関数](../spec/ai-sql.md)。初期状態では接続先も資格情報も不要。通常の SQL やワークベンチは AI の設定なしで使える。アシスタントの接続は後続で扱う。
+対象は [2-21 の制御プレーン](../spec/ai-governance.md)、[2-22 の SQL 関数](../spec/ai-sql.md)、[2-23 の埋め込み](../spec/vector-search.md)、[2-24 のワークベンチ](../spec/workbench-assistant.md)。初期状態では接続先も資格情報も不要。通常の SQL やワークベンチは AI の設定なしで使える。
 
 ## 有効にする前の確認
 
@@ -93,6 +93,20 @@ SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY;
 ネイティブ版の依存サービスを `deploy/native/up.sh` で起動してから、リポジトリ直下で `bash scripts/ai-sql-contracts.sh` を実行する。ローカルの Wasm、エンジン、Node 版をビルドし、Workers と Node の両方をループバックの模擬 HTTP サーバーに接続する。試験用の資格情報はスクリプトで毎回生成する。実際のモデルの資格情報は不要。
 
 運用時は 128 行に満たなくても、引数やラベルが長いと複数のバッチに分かれる。日次予算やタイムアウトに達した時点で以後の送信を停止する。途中で文が失敗した場合も、送信済みの分は利用履歴で確認してから再実行を判断する。行エラーの設定で権限・予算・通信の失敗を無視することはできない。[対応する文と上限](../spec/ai-sql.md) を参照。
+
+## ワークベンチで提案を使う場合
+
+1. 管理者が許可した経路に専用モデルを登録する。例では配備名を `example-assistant`、purposes を `["ASSISTANT"]`、fields を `["objectName","columnNames","columnTypes"]` とする。接続先、料金、上限、資格情報、日次予算は上の運用手順に従う。
+2. モデル作成権限を持つロールで次の SQL を実行する。利用者には対象の表と親への必要な権限を別途付与しておく。
+
+```sql
+CREATE AI MODEL WORKSHEET_AI MODEL_NAME = 'example-assistant' PURPOSES = (ASSISTANT);
+GRANT USAGE ON AI MODEL WORKSHEET_AI TO ROLE ANALYST;
+```
+
+3. AI_ENABLED を有効にし、まず METADATA_ONLY で「コメント案」を試す。ワークシートの「AIアシスタント」を開き、モデル名に `WORKSHEET_AI` を指定して対象テーブルを選ぶ。「提案を取得」を押すと、表名・列名・型を送る。既存のコメントは送らない。
+4. 追加の送信を認める場合だけ、アカウントの AI_DATA_SCOPE に MASKED_DATA を設定し、経路の fields に用途別の項目を加えて版を更新する。SQL 作成の質問には `text`、エラー解説には `errorCode`、クエリ説明には `queryShape` が必要。質問に直接書いた内容は送信される。機密情報を入力しない。
+5. 提案はコピーして内容を確認し、必要な場合だけ通常のワークシートで実行する。利用状況は `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` の WORKBENCH、ASSISTANT の記録で確認する。
 
 ## Cloudflare の設定
 

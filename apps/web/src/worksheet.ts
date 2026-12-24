@@ -1,8 +1,11 @@
 import { basicSetup } from "codemirror";
 import { sql } from "@codemirror/lang-sql";
+import { HighlightStyle, defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { EditorState, Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { ApiError, type Client, type Result, quote } from "./client";
+import { assistant } from "./assistant";
+import { assistantErrorCode } from "./assistant-shape";
 import { records, type Session, type Target, type View } from "./shared";
 import { button, el, grid, input } from "./ui";
 
@@ -17,6 +20,11 @@ interface Book {
   index: number;
   finished?: (tab: Sheet, update: boolean, moved: boolean) => Promise<void>;
 }
+
+// 既定の強調色 #e40 は淡い背景でコントラスト不足になるため、同じタグ構成のまま濃い色へ差し替える。
+const worksheetHighlightStyle = HighlightStyle.define(
+  defaultHighlightStyle.specs.map((spec) => (spec.color === "#e40" ? { ...spec, color: "#b43500" } : spec)),
+);
 
 // エディタは同じログインの画面遷移だけをまたぐ。結果・SQL・資格情報はブラウザに永続化しない。
 const books = new WeakMap<Client, Book>();
@@ -163,14 +171,19 @@ export function worksheet(v: View): void {
   const status = el("div", "ws-status");
   status.setAttribute("role", "status");
   const output = el("div", "ws-output");
-  const panel = el("section", "ws-panel", el("div", "ws-toolbar", run, explain, context), editorHost, status, output);
+  let editor: EditorView;
+  let revision = 0;
+  let lastError: string | null = null;
+  const sheet = () => book.sheets[book.index]!;
+  const ai = assistant(v, { getSql: () => sheet().text });
+  const toolbar = el("div", "ws-toolbar", run, explain, ai.toggle, context);
+  const panel = el("section", "ws-panel", toolbar, editorHost, status, output);
   panel.id = "ws-panel";
   panel.setAttribute("role", "tabpanel");
   const objects = objectBrowser(v, add);
-  v.root.replaceChildren(el("div", "ws", objects.root, el("div", "ws-body", tabbar, panel)));
-  let editor: EditorView;
-  let revision = 0;
-  const sheet = () => book.sheets[book.index]!;
+  v.root.replaceChildren(
+    el("div", "ws", objects.root, el("div", "ws-body", tabbar, panel), ai.root),
+  );
   function updateContext(s: Session) {
     context.textContent = [[s.database, s.schema].filter(Boolean).join("."), s.role].filter(Boolean).join(" · ");
     void objects.refresh(s);
@@ -199,6 +212,8 @@ export function worksheet(v: View): void {
   }
   function show() {
     revision++;
+    lastError = null;
+    ai.setErrorCode(null);
     editor?.destroy();
     output.replaceChildren();
     status.replaceChildren();
@@ -239,12 +254,16 @@ export function worksheet(v: View): void {
         doc: tab.text,
         extensions: [
           basicSetup,
+          syntaxHighlighting(worksheetHighlightStyle),
           sql(),
           EditorView.lineWrapping,
           placeholder("SQL を入力して実行します"),
           EditorView.contentAttributes.of({ "aria-label": "SQL エディタ", tabindex: "0" }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) tab.text = update.state.doc.toString();
+            if (update.docChanged) {
+              tab.text = update.state.doc.toString();
+              ai.editorChanged();
+            }
           }),
           Prec.highest(
             keymap.of([
@@ -260,6 +279,7 @@ export function worksheet(v: View): void {
         ],
       }),
     });
+    ai.sheetChanged();
   }
   function activate(index: number) {
     if (book.index === index) return;
@@ -295,6 +315,9 @@ export function worksheet(v: View): void {
         ].join(" ／ ");
         if (!(await v.confirm(request, "操作を再開", note)) || !current()) return;
       }
+      ai.invalidate();
+      lastError = null;
+      ai.setErrorCode(null);
       buttons();
       const start = performance.now();
       update = true;
@@ -317,6 +340,8 @@ export function worksheet(v: View): void {
         if (tab.waiting) waiting(tab.waiting);
         else status.replaceChildren(el("span", "badge b-red", "失敗"), e instanceof ApiError ? e.code : "");
         v.error(e);
+        lastError = assistantErrorCode(e);
+        ai.setErrorCode(lastError);
       }
     } finally {
       delete tab.busy;
@@ -337,7 +362,10 @@ export function worksheet(v: View): void {
     if (update)
       try {
         const fresh = await v.refresh();
-        if (!v.signal.aborted) updateContext(fresh);
+        if (!v.signal.aborted) {
+          updateContext(fresh);
+          ai.sessionChanged(fresh);
+        }
       } catch (e) {
         if (!v.signal.aborted) v.error(e);
       }
@@ -410,6 +438,7 @@ export function worksheet(v: View): void {
     () => {
       if (book.finished === finished) delete book.finished;
       editor.destroy();
+      ai.dispose();
     },
     { once: true },
   );

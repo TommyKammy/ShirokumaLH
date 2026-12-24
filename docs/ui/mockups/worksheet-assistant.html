@@ -1,0 +1,1007 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ワークシート（AIアシスタント） — ShirokumaLH UIモックアップ</title>
+<style>
+:root{
+  --ink:#1a1a19;
+  --muted:#6b6b66;
+  --line:#e6e6e3;
+  --line-soft:#f0f0ee;
+  --bg:#fbfbfa;
+  --subtle:#fafaf9;
+  --blue:#4f5bd5;
+  --blue-deep:#3d48c4;
+  --blue-ink:#2a338f;
+  --blue-soft:#eceefc;
+}
+*{box-sizing:border-box}
+html{color-scheme:light}
+body{
+  margin:0;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic UI","Yu Gothic","Meiryo",system-ui,sans-serif;
+  font-size:13px;
+  line-height:1.5;
+  color:var(--ink);
+  background:var(--bg);
+  -webkit-font-smoothing:antialiased;
+}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+a{color:var(--blue-deep);text-underline-offset:2px}
+[hidden]{display:none!important}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.mono{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;font-size:12px}
+.muted{color:var(--muted)}
+
+/* アプリ全体 */
+.app{display:flex;align-items:stretch;min-height:100vh}
+.side{
+  flex:0 0 228px;width:228px;min-width:0;
+  background:#f4f4f2;border-right:1px solid var(--line);
+  padding:14px 10px;display:flex;flex-direction:column;gap:18px;
+}
+.brand{display:flex;align-items:center;gap:8px;padding:4px 8px;font-weight:600;font-size:14px;white-space:nowrap}
+.logo{width:22px;height:22px;border-radius:6px;background:var(--ink);color:#fff;display:grid;place-items:center;font-size:12px;font-weight:600;flex:none}
+.nav-group{min-width:0}
+.navh{font-size:11px;color:var(--muted);padding:0 8px 4px;font-weight:500}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:9px;min-height:34px;padding:0 8px;border-radius:6px;color:#3b3b38;text-decoration:none;white-space:nowrap}
+.nav a:hover{background:#ebebe8;color:var(--ink)}
+.nav a.on{background:#e6e6e2;color:var(--ink);font-weight:500}
+.nav svg{width:16px;height:16px;flex:none}
+.me{margin-top:auto;display:flex;align-items:center;gap:8px;padding:8px;border-top:1px solid var(--line)}
+.av{width:26px;height:26px;border-radius:50%;background:#dfe1f7;color:#3640a8;display:grid;place-items:center;font-size:11px;font-weight:600;flex:none}
+.me-name{font-size:12.5px;font-weight:500}
+.me-mail{font-size:11px;color:var(--muted)}
+
+.main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+.top{
+  min-height:52px;border-bottom:1px solid var(--line);background:#fff;
+  display:flex;align-items:center;gap:8px;padding:8px 16px;flex-wrap:wrap;
+}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;
+  border:1px solid var(--line);border-radius:6px;background:#fff;
+  font:inherit;font-size:12px;color:var(--ink);white-space:nowrap;
+}
+.chip:hover{border-color:#cfcfca;background:var(--subtle)}
+.chip .k{color:var(--muted)}
+.dot{width:7px;height:7px;border-radius:50%;background:#1f8a55;display:inline-block;flex:none}
+.top-spacer{flex:1}
+.wh-status{font-size:12px;color:var(--muted);white-space:nowrap}
+
+/* ワークスペース */
+.workspace{flex:1 1 auto;display:flex;align-items:stretch;min-width:0}
+
+/* オブジェクトブラウザ */
+.objects{
+  flex:0 0 232px;width:232px;min-width:0;
+  background:#fff;border-right:1px solid var(--line);
+  padding:12px;display:flex;flex-direction:column;gap:10px;
+}
+.search-label{font-size:11px;font-weight:500;color:var(--muted)}
+.objects input[type="search"]{
+  width:100%;height:32px;border:1px solid #e0e0dc;border-radius:6px;
+  padding:0 10px;background:#fff;font-size:12.5px;
+}
+.objects input[type="search"]:focus{outline:none;border-color:#6f7bde;box-shadow:0 0 0 3px rgba(79,91,213,.14)}
+.tree{display:flex;flex-direction:column;gap:1px;min-width:0}
+.tree a{
+  display:flex;align-items:center;gap:6px;min-height:28px;padding:0 6px;
+  border-radius:5px;color:#3b3b38;text-decoration:none;font-size:12.5px;min-width:0;
+}
+.tree a:hover{background:var(--line-soft)}
+.tree .sel{background:var(--blue-soft);color:var(--blue-ink)}
+.tree strong{font-weight:500}
+.tree svg{width:12px;height:12px;flex:none}
+.tree .indent-1{padding-left:20px}
+.tree .indent-2{padding-left:40px}
+.tree .indent-label{font-size:11px;padding:6px 0 2px 40px}
+.tree .badge{margin-left:auto}
+
+/* バッジ・ボタン */
+.badge{
+  display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;
+  border-radius:10px;font-size:11px;font-weight:500;background:#f0f0ee;color:#3b3b38;white-space:nowrap;flex:none;
+}
+.b-green{background:#e6f4ec;color:#17643d}
+.b-amber{background:#fdf1dc;color:#8a4b00}
+.b-red{background:#fde8e6;color:#a8231a}
+.b-blue{background:var(--blue-soft);color:#3640a8}
+.btn{
+  height:32px;padding:0 12px;border-radius:6px;border:1px solid #e0e0dc;background:#fff;
+  font:inherit;font-size:13px;color:var(--ink);text-decoration:none;white-space:nowrap;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+}
+.btn:hover{background:var(--subtle);border-color:#cfcfca}
+.btn.pri{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn.pri:hover{background:#4651c7;border-color:#4651c7}
+.btn.full{width:100%;height:36px;font-weight:600}
+.btn:focus-visible,.close-btn:focus-visible,.copy-btn:focus-visible,.text-link:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.shortcut{opacity:.78;font-size:11px}
+
+/* ワークシート本体 */
+.sheet{flex:1 1 0;min-width:0;display:flex;flex-direction:column;background:#fff}
+.tabs{display:flex;align-items:center;gap:2px;padding:0 12px;border-bottom:1px solid var(--line);background:#fff;overflow-x:auto}
+.tab{
+  height:36px;padding:0 12px;border:0;border-bottom:2px solid transparent;background:none;
+  font:inherit;font-size:12.5px;color:var(--muted);white-space:nowrap;flex:none;
+}
+.tab:hover{color:var(--ink)}
+.tab.on{border-bottom-color:var(--ink);color:var(--ink);font-weight:500}
+.sheet-toolbar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#fff;flex-wrap:wrap}
+.ai-toggle.is-open{background:#f1f3fd;border-color:#b8bfee;color:var(--blue-ink);font-weight:500}
+.ai-toggle.is-open .ai-spark{color:var(--blue)}
+.ai-toggle[aria-expanded="false"]{background:#fff;border-color:#e0e0dc;color:var(--ink);font-weight:400}
+.ai-spark{display:inline-flex;align-items:center;justify-content:center;flex:none}
+.toolbar-meta{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap}
+.editor-wrap{
+  display:flex;background:#fff;border-bottom:1px solid var(--line);
+  min-height:210px;overflow-x:auto;
+  font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
+  font-size:12px;line-height:1.75;
+}
+.gutter{flex:none;text-align:right;padding:8px 12px;color:var(--muted);user-select:none;background:var(--subtle);border-right:1px solid var(--line-soft);font-variant-numeric:tabular-nums}
+.editor-code{padding:8px 16px;white-space:pre;min-width:0}
+.kw{color:#4049c0;font-weight:500}
+.str{color:#9a5200}
+.fn{color:#7a3fb0}
+.num{color:#17643d}
+.result-bar{
+  display:flex;align-items:center;gap:12px;padding:8px 14px;flex-wrap:wrap;
+  border-bottom:1px solid var(--line);background:var(--subtle);
+}
+.result-text{font-size:12px}
+.query-id{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+.result-bar .push{margin-left:auto}
+.result-bar .rbtn{height:28px;font-size:12px}
+.results-wrap{flex:1 1 auto;overflow-x:auto;background:#fff}
+.tbl{width:100%;min-width:560px;border-collapse:collapse;font-size:12.5px}
+.tbl th{text-align:left;font-weight:500;color:var(--muted);padding:8px 12px;border-bottom:1px solid var(--line);background:var(--subtle);white-space:nowrap}
+.tbl td{padding:8px 12px;border-bottom:1px solid var(--line-soft);white-space:nowrap}
+
+/* AIアシスタント */
+.assistant{
+  flex:0 0 350px;width:350px;min-width:0;
+  background:var(--bg);border-left:1px solid var(--line);
+  display:flex;flex-direction:column;
+}
+.ai-head{
+  display:flex;align-items:center;gap:9px;min-height:52px;padding:10px 12px 10px 14px;
+  background:#fff;border-bottom:1px solid var(--line);
+}
+.ai-mark{
+  width:28px;height:28px;border-radius:7px;background:var(--blue-soft);color:#3640a8;
+  display:grid;place-items:center;flex:none;
+}
+.ai-heading{flex:1;min-width:0}
+.ai-title-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ai-title{margin:0;font-size:13.5px;font-weight:600;line-height:1.35}
+.ai-sub{margin:1px 0 0;font-size:11px;line-height:1.4;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.close-btn{
+  display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 7px 0 9px;flex:none;
+  border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font-size:11.5px;white-space:nowrap;
+}
+.close-btn:hover{background:#f4f4f2;border-color:var(--line);color:var(--ink)}
+
+#ai-enabled-view{min-width:0}
+.ai-body{display:flex;flex-direction:column;gap:14px;padding:14px;min-width:0}
+.ai-form-col{display:flex;flex-direction:column;gap:12px;min-width:0;margin:0}
+.ai-scope-col,.ai-result-col{min-width:0}
+.ai-result-col{display:flex;flex-direction:column;gap:14px}
+
+.field-label{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 6px;font-size:12px;font-weight:600;line-height:1.4;color:#333330}
+.purpose-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.purpose-option{position:relative;display:block;cursor:pointer}
+.purpose-option input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.purpose-option span{
+  display:flex;align-items:center;justify-content:center;min-height:32px;padding:4px 8px;
+  border:1px solid #dededa;border-radius:6px;background:#fff;
+  font-size:12px;line-height:1.25;color:#3b3b38;text-align:center;
+  transition:background-color .12s,border-color .12s,color .12s;
+}
+.purpose-option:hover span{border-color:#c7ccf1;background:#fafaff}
+.purpose-option input:checked + span{border-color:#8e97e6;background:#f1f3fd;color:var(--blue-ink);font-weight:600;box-shadow:inset 0 0 0 1px rgba(79,91,213,.12)}
+.purpose-option input:focus-visible + span{outline:2px solid var(--blue);outline-offset:2px}
+
+.field,.purpose-field{min-width:0}
+.ai-form-col input[type="text"],.ai-form-col select,.ai-form-col textarea{
+  width:100%;border:1px solid #d9d9d5;border-radius:6px;background:#fff;
+  padding:0 10px;color:var(--ink);font-size:12.5px;
+  transition:border-color .12s,box-shadow .12s;
+}
+.ai-form-col input[type="text"],.ai-form-col select{height:34px}
+.ai-form-col textarea{display:block;min-height:72px;padding:8px 10px;line-height:1.55;resize:vertical}
+.ai-form-col input[type="text"]:focus,.ai-form-col select:focus,.ai-form-col textarea:focus{
+  outline:none;border-color:#6f7bde;box-shadow:0 0 0 3px rgba(79,91,213,.14);
+}
+.model-input{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;font-size:12px!important}
+.select-wrap{position:relative}
+.select-wrap::after{
+  content:"";position:absolute;right:12px;top:50%;width:6px;height:6px;
+  border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);
+  transform:translateY(-70%) rotate(45deg);pointer-events:none;
+}
+.select-wrap select{appearance:none;-webkit-appearance:none;padding-right:30px}
+.hint{margin:5px 0 0;font-size:11px;line-height:1.5;color:var(--muted)}
+.vocab-box{display:flex;flex-wrap:wrap;gap:5px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--subtle)}
+.vocab-chip{
+  display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:4px;
+  border:1px solid #e0e0dc;background:#fff;font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  font-size:11px;color:#3b3b38;white-space:nowrap;
+}
+.readonly-box{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  min-height:34px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--subtle);
+  font-size:12px;
+}
+.readonly-box .mono{overflow-wrap:anywhere;min-width:0}
+.readonly-meta{color:var(--muted);font-size:11.5px;white-space:nowrap;flex:none}
+
+/* 送信範囲 */
+.scope-card{background:#fff;border:1px solid #d9ddf3;border-radius:8px;padding:12px;box-shadow:0 1px 2px rgba(36,44,120,.04)}
+.scope-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.scope-title{display:flex;align-items:center;gap:5px;margin:0;font-size:12.5px;font-weight:600;line-height:1.4;color:var(--ink)}
+.scope-title svg{color:#55554f;flex:none}
+.scope-block + .scope-block{margin-top:10px;padding-top:10px;border-top:1px solid var(--line-soft)}
+.scope-label{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 6px;margin-bottom:5px;font-size:11px;font-weight:600;line-height:1.45;color:#4c4c47}
+.scope-label .note{font-size:10.5px;font-weight:400;color:var(--muted)}
+.table-name{
+  display:inline-block;max-width:100%;margin-bottom:5px;padding:3px 7px;
+  border:1px solid #e2e5f6;border-radius:4px;background:#f7f8fe;
+  font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:11px;color:var(--blue-ink);
+  overflow-wrap:anywhere;
+}
+.type-list{display:flex;flex-wrap:wrap;gap:3px 12px;font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:10.5px;line-height:1.55}
+.col-pair{display:inline-flex;align-items:baseline;gap:3px;max-width:100%;color:var(--muted);overflow-wrap:anywhere}
+.col-pair b{font-weight:600;color:#333330}
+.extra-value{font-size:11.5px;line-height:1.55;color:#333330;overflow-wrap:anywhere}
+.extra-value.empty{color:var(--muted)}
+.extra-value .quote{display:block;padding:7px 8px;border-left:2px solid #aab1ea;border-radius:0 4px 4px 0;background:var(--subtle)}
+.extra-value > code{
+  display:inline-block;padding:2px 6px;border:1px solid #e0e0dc;border-radius:4px;background:var(--subtle);
+  font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:11px;color:#333330;
+}
+.vocab-inline{display:flex;flex-wrap:wrap;gap:4px}
+.vocab-inline span{
+  display:inline-flex;align-items:center;min-height:21px;padding:1px 6px;border-radius:4px;
+  border:1px solid #e2e5f6;background:#f7f8fe;font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  font-size:10.5px;color:#333330;
+}
+.not-sent-list{display:flex;flex-wrap:wrap;gap:4px 5px}
+.not-sent-list span{
+  display:inline-flex;align-items:center;min-height:21px;padding:1px 6px;border-radius:4px;
+  border:1px solid #e8e8e5;background:#f4f4f2;font-size:11px;line-height:1.35;color:#5c5c57;
+}
+
+/* 提案 */
+.proposal{min-width:0;overflow:hidden;background:#fff;border:1px solid var(--line);border-radius:8px}
+.proposal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;border-bottom:1px solid var(--line-soft);background:var(--subtle)}
+.proposal-heading{display:flex;align-items:center;gap:7px;min-width:0}
+.proposal-heading h3{margin:0;font-size:12.5px;font-weight:600;line-height:1.4;white-space:nowrap}
+.copy-btn{
+  display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;flex:none;
+  border:1px solid #dededa;border-radius:6px;background:#fff;font-size:11.5px;font-weight:500;color:#333330;white-space:nowrap;
+}
+.copy-btn:hover{border-color:#aeb5eb;background:#f7f8fe;color:var(--blue-ink)}
+.copy-btn svg{color:#55554f}
+.proposal-body{padding:12px;min-width:0}
+.proposal-pre{
+  margin:0;padding:11px 12px;border:1px solid var(--line-soft);border-radius:6px;background:var(--subtle);
+  font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
+  font-size:11.5px;line-height:1.7;color:var(--ink);white-space:pre;overflow-x:auto;tab-size:2;
+}
+.proposal-p{margin:0;font-size:12.5px;line-height:1.75;color:#333330}
+.proposal-p + .proposal-p{margin-top:8px}
+.proposal-sub{margin:12px 0 6px;font-size:11px;font-weight:600;line-height:1.4;color:var(--muted)}
+.proposal-foot{display:flex;align-items:flex-start;gap:6px;padding:9px 12px;border-top:1px solid var(--line-soft);background:var(--subtle);color:var(--muted);font-size:11px;line-height:1.55}
+.proposal-foot svg{flex:none;margin-top:2px}
+.proposal-foot p{margin:0}
+.copy-status{margin:0;padding:0 12px;background:var(--subtle);color:var(--blue-ink);font-size:11px;line-height:1.5}
+.copy-status:not(:empty){padding-bottom:9px}
+.draft-label{margin:0 0 4px;font-size:10.5px;font-weight:600;line-height:1.4;letter-spacing:.04em;color:var(--muted)}
+.draft-label-gap{margin-top:12px}
+.draft-text{margin:0;font-size:12.5px;line-height:1.65;color:#333330}
+.draft-list{display:flex;flex-direction:column;gap:6px;margin:0}
+.draft-row{display:grid;grid-template-columns:minmax(84px,auto) minmax(0,1fr);gap:8px;align-items:baseline}
+.draft-row dt{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:11px;font-weight:600;color:#333330;overflow-wrap:anywhere}
+.draft-row dd{margin:0;font-size:12px;line-height:1.55;color:#4c4c47;overflow-wrap:anywhere}
+
+.ai-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)}
+.kbd{
+  display:inline-block;padding:0 4px;border:1px solid #dcdcd8;border-bottom-width:2px;border-radius:4px;
+  background:#fff;font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:10.5px;line-height:1.5;color:#4c4c47;
+}
+.text-link{color:var(--blue-deep);font-size:11.5px}
+
+/* 無効時の表示 */
+.ai-disabled-body{display:flex;flex-direction:column;gap:12px;padding:14px}
+.disabled-card{padding:18px 16px;border:1px solid var(--line);border-radius:8px;background:#fff;text-align:center}
+.disabled-icon{width:40px;height:40px;margin:0 auto 10px;border-radius:50%;background:#f4f4f2;color:var(--muted);display:grid;place-items:center}
+.disabled-card h3{margin:0 0 6px;font-size:13.5px;font-weight:600;line-height:1.45}
+.disabled-card p{margin:0;font-size:12px;line-height:1.7;color:var(--muted);text-align:left}
+.disabled-code{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding:8px 10px;border:1px solid var(--line-soft);border-radius:6px;background:var(--subtle);font-size:11.5px;text-align:left}
+.disabled-code span{color:var(--muted)}
+.disabled-code code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:11.5px;color:#8a4b00}
+.disabled-note{display:flex;align-items:flex-start;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px;line-height:1.65;color:#4c4c47}
+.disabled-note svg{flex:none;margin-top:2px;color:var(--muted)}
+.disabled-note p{margin:0}
+.disabled-note strong{font-weight:600;color:var(--ink)}
+.disabled-hint{margin:0;font-size:11px;line-height:1.55;color:var(--muted)}
+.disabled-hint code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:10.5px;padding:1px 4px;border:1px solid var(--line);border-radius:4px;background:#fff}
+
+/* 狭幅: パネルを縦積みにし、内部は2列→1列へ */
+@media (max-width:1180px){
+  .workspace{
+    display:grid;grid-template-columns:220px minmax(0,1fr);
+    grid-template-areas:"objects sheet" "assistant assistant";align-items:stretch;
+  }
+  .objects{grid-area:objects;width:auto;flex:none;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+  .sheet{grid-area:sheet}
+  .assistant{grid-area:assistant;width:auto;flex:none;border-left:0;border-top:1px solid var(--line)}
+  .ai-head{padding:11px 20px}
+  .ai-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 20px;align-items:start;padding:16px 20px}
+  .ai-form-col{grid-column:1;grid-row:1}
+  .ai-scope-col{grid-column:2;grid-row:1}
+  .ai-result-col{grid-column:1 / -1;grid-row:2}
+  .ai-disabled-body{max-width:720px;padding:16px 20px}
+}
+@media (max-width:900px){
+  .app{display:block}
+  .side{
+    width:auto;flex-direction:row;align-items:center;flex-wrap:wrap;gap:6px 10px;
+    padding:8px 12px;border-right:0;border-bottom:1px solid var(--line);
+  }
+  .brand{padding:3px 4px}
+  .nav-group{flex:1 1 180px}
+  .navh,.me{display:none}
+  .nav{flex-direction:row;flex-wrap:wrap;gap:2px}
+  .nav a{min-height:30px;padding:0 7px;font-size:12px;gap:6px}
+  .top{padding:8px 12px}
+  .wh-status{flex-basis:100%;font-size:11.5px}
+  .top-spacer{display:none}
+}
+@media (max-width:760px){
+  .workspace{grid-template-columns:minmax(0,1fr);grid-template-areas:"sheet" "assistant" "objects"}
+  .objects{border-right:0;border-top:1px solid var(--line);border-bottom:0;padding:12px}
+  .tree{max-height:220px;overflow-y:auto}
+  .sheet-toolbar{padding:10px 12px}
+  .result-bar{padding:8px 12px}
+  .ai-head{padding:11px 14px}
+  .ai-body{display:flex;flex-direction:column;gap:14px;padding:14px}
+  .ai-form-col,.ai-scope-col,.ai-result-col{width:100%}
+  .ai-disabled-body{max-width:none;padding:14px}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="side" aria-label="メインメニュー">
+    <div class="brand"><span class="logo">LH</span>ShirokumaLH</div>
+    <div class="nav-group">
+      <div class="navh">ワークベンチ</div>
+      <div class="nav">
+        <a class="on" href="worksheet-assistant.html" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 5h16v14H4z"></path><path d="M8 9l3 3-3 3M13 15h3"></path></svg>ワークシート</a>
+        <a href="query-history-empty.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>クエリ履歴</a>
+        <a href="operations.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6M9 14l2 2 5-5"/></svg>操作の確認</a>
+        <a href="table-detail.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"></path></svg>データ</a>
+      </div>
+    </div>
+    <div class="me">
+      <span class="av">YM</span>
+      <div>
+        <div class="me-name">山田 花子</div>
+        <div class="me-mail">yamada@example.com</div>
+      </div>
+    </div>
+  </nav>
+
+  <main class="main">
+    <header class="top">
+      <button class="chip" type="button" aria-label="ロールを切り替える"><span class="k">ロール</span>ANALYST<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
+      <button class="chip" type="button" aria-label="セカンダリロールを切り替える"><span class="k">セカンダリ</span>ALL</button>
+      <button class="chip" type="button" aria-label="ウェアハウスを切り替える"><span class="dot" aria-hidden="true"></span><span class="k">ウェアハウス</span>ANALYST_WH · XSMALL<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button>
+      <button class="chip" type="button" aria-label="データベースとスキーマを切り替える"><span class="k">コンテキスト</span>ANALYTICS.SALES</button>
+      <span class="top-spacer"></span>
+      <span class="wh-status">ウェアハウス: 実行中（自動停止 60秒）</span>
+    </header>
+
+    <div class="workspace">
+      <aside class="objects" aria-label="オブジェクトブラウザ">
+        <label class="search-label" for="objsearch">オブジェクト</label>
+        <input id="objsearch" type="search" placeholder="名前で絞り込む">
+        <div class="tree">
+          <a href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg><strong>ANALYTICS</strong></a>
+          <a href="#" class="indent-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>SALES</a>
+          <div class="muted indent-label">テーブル</div>
+          <a href="table-detail.html" class="sel indent-2">CUSTOMERS<span class="badge b-blue">ポリシー</span></a>
+          <a href="#" class="indent-2">ORDERS<span class="badge b-blue">ポリシー</span></a>
+          <a href="#" class="indent-2">ORDER_ITEMS</a>
+          <div class="muted indent-label">ビュー</div>
+          <a href="#" class="indent-2">V_REGION_SALES<span class="badge">SECURE</span></a>
+          <a href="#" class="indent-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>MARKETING</a>
+          <a href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg><strong>RAW</strong></a>
+        </div>
+      </aside>
+
+      <section class="sheet" aria-label="ワークシート">
+        <div class="tabs" role="tablist" aria-label="ワークシート">
+          <button class="tab on" type="button" role="tab" aria-selected="true">顧客一覧</button>
+          <button class="tab" type="button" role="tab" aria-selected="false">地域別の売上</button>
+          <button class="tab" type="button" aria-label="ワークシートを追加">＋</button>
+        </div>
+
+        <div class="sheet-toolbar" role="toolbar" aria-label="SQL編集ツールバー">
+          <button class="btn pri" type="button"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5l12 7-12 7z"></path></svg>実行<span class="shortcut">⌘↵</span></button>
+          <button class="btn" type="button">EXPLAIN</button>
+          <button class="btn ai-toggle is-open" id="ai-toggle" type="button" aria-expanded="true" aria-controls="ai-panel">
+            <span class="ai-spark" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3z"></path><path d="M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z"></path></svg></span>AIアシスタント
+          </button>
+          <span class="toolbar-meta">ANALYTICS.SALES · ANALYST</span>
+        </div>
+
+        <div class="editor-wrap" role="textbox" aria-label="SQLエディタ" aria-multiline="true" aria-readonly="true">
+          <div class="gutter" aria-hidden="true">1<br>2<br>3<br>4<br>5<br>6</div>
+          <div class="editor-code"><span class="kw">SELECT</span> customer_id, name, email, region, salary
+<span class="kw">FROM</span> CUSTOMERS
+<span class="kw">WHERE</span> created_at &gt;= <span class="str">'2026-10-01'</span>
+<span class="kw">ORDER BY</span> created_at <span class="kw">DESC</span>
+<span class="kw">LIMIT</span> <span class="num">100</span>;</div>
+        </div>
+
+        <div class="result-bar">
+          <span class="badge b-green">成功</span>
+          <span class="result-text">5 行</span>
+          <span class="muted result-text">0.84 秒</span>
+          <span class="muted result-text">ANALYST_WH（XSMALL）</span>
+          <span class="query-id">01j9x4k2-7c1e-4b8a-9f30-2d6e1a8c5b47</span>
+          <span class="push"></span>
+          <a class="btn rbtn" href="query-history.html">クエリ履歴で開く</a>
+          <button class="btn rbtn" type="button">CSVで保存</button>
+        </div>
+
+        <div class="results-wrap">
+          <table class="tbl">
+            <thead><tr><th>CUSTOMER_ID</th><th>NAME</th><th>EMAIL</th><th>REGION</th><th>SALARY</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">100482</td><td>佐々木 健</td><td class="mono muted">***</td><td>JAPAN</td><td class="mono muted">NULL</td></tr>
+              <tr><td class="mono">100477</td><td>小林 美咲</td><td class="mono muted">***</td><td>JAPAN</td><td class="mono muted">NULL</td></tr>
+              <tr><td class="mono">100471</td><td>Chen Wei</td><td class="mono muted">***</td><td>APAC</td><td class="mono muted">NULL</td></tr>
+              <tr><td class="mono">100466</td><td>高橋 誠</td><td class="mono muted">***</td><td>JAPAN</td><td class="mono muted">NULL</td></tr>
+              <tr><td class="mono">100459</td><td>Priya Nair</td><td class="mono muted">***</td><td>APAC</td><td class="mono muted">NULL</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="assistant" id="ai-panel" aria-labelledby="ai-title">
+        <div class="ai-head">
+          <span class="ai-mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3z"></path><path d="M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z"></path></svg></span>
+          <div class="ai-heading">
+            <div class="ai-title-row">
+              <h2 class="ai-title" id="ai-title">AIアシスタント</h2>
+              <span class="badge b-amber" id="ai-disabled-badge" hidden>停止中</span>
+            </div>
+            <p class="ai-sub" id="ai-sub">提案は自動実行されません</p>
+          </div>
+          <button class="close-btn" id="ai-close" type="button" aria-label="AIアシスタントを閉じる" title="閉じる（Esc）">
+            閉じる<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          </button>
+        </div>
+
+        <div id="ai-enabled-view">
+          <div class="ai-body">
+            <form class="ai-form-col" id="ai-form" novalidate>
+              <div class="field">
+                <div class="field-label" id="purpose-label">用途</div>
+                <div class="purpose-grid" role="radiogroup" aria-labelledby="purpose-label">
+                  <label class="purpose-option"><input type="radio" name="purpose" value="create" checked><span>SQLを作成</span></label>
+                  <label class="purpose-option"><input type="radio" name="purpose" value="error"><span>エラーを解説</span></label>
+                  <label class="purpose-option"><input type="radio" name="purpose" value="explain"><span>クエリを説明</span></label>
+                  <label class="purpose-option"><input type="radio" name="purpose" value="comment"><span>コメント案</span></label>
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="ai-model">モデル名</label>
+                <input class="model-input" id="ai-model" name="model" type="text" value="ASSISTANT_CHAT" spellcheck="false" autocomplete="off" title="登録済みモデルのSQL名（見本）">
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="ai-table">対象テーブル</label>
+                <div class="select-wrap">
+                  <select id="ai-table" name="table">
+                    <option value="CUSTOMERS" selected>ANALYTICS.SALES.CUSTOMERS</option>
+                    <option value="ORDERS">ANALYTICS.SALES.ORDERS</option>
+                    <option value="ORDER_ITEMS">ANALYTICS.SALES.ORDER_ITEMS</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="purpose-field" data-purpose-field="create">
+                <label class="field-label" for="ai-question">質問</label>
+                <textarea id="ai-question" name="question" rows="3">2026年10月1日以降に作成された顧客を、作成日時の新しい順に最大100件表示するSQLを作成してください。</textarea>
+                <p class="hint">入力した文は「明示した質問」として送信されます。</p>
+              </div>
+
+              <div class="purpose-field" data-purpose-field="error" hidden>
+                <label class="field-label" for="ai-error-code">定型エラーコード</label>
+                <div class="select-wrap">
+                  <select id="ai-error-code" name="error-code">
+                    <option value="SYNTAX_ERROR" selected>SYNTAX_ERROR</option>
+                    <option value="OBJECT_NOT_FOUND">OBJECT_NOT_FOUND</option>
+                    <option value="INVALID_PARAMETER_VALUE">INVALID_PARAMETER_VALUE</option>
+                    <option value="INVALID_VALUE_FOR_TYPE">INVALID_VALUE_FOR_TYPE</option>
+                    <option value="NUMERIC_VALUE_OUT_OF_RANGE">NUMERIC_VALUE_OUT_OF_RANGE</option>
+                    <option value="INSUFFICIENT_PRIVILEGES">INSUFFICIENT_PRIVILEGES</option>
+                  </select>
+                </div>
+                <p class="hint">エラー本文は送信せず、選んだコードだけを送ります。</p>
+              </div>
+
+              <div class="purpose-field" data-purpose-field="explain" hidden>
+                <div class="field-label" id="vocab-label">クエリ構造（固定語彙）</div>
+                <div class="vocab-box" role="group" aria-labelledby="vocab-label">
+                  <span class="vocab-chip">SELECT</span>
+                  <span class="vocab-chip">WHERE</span>
+                  <span class="vocab-chip">ORDER BY</span>
+                  <span class="vocab-chip">LIMIT</span>
+                  <span class="vocab-chip">JOIN なし</span>
+                  <span class="vocab-chip">集計 なし</span>
+                </div>
+                <p class="hint">SQL本文や値ではなく、決まった語彙だけを送ります。</p>
+              </div>
+
+              <div class="purpose-field" data-purpose-field="comment" hidden>
+                <div class="field-label">コメント案の対象</div>
+                <div class="readonly-box">
+                  <span class="mono" id="comment-target">ANALYTICS.SALES.CUSTOMERS</span>
+                  <span class="readonly-meta" id="comment-count">表 + 7 列</span>
+                </div>
+                <p class="hint">既存のコメントは送信しません。表・列名・型だけをもとに下書きを作ります。</p>
+              </div>
+
+              <button class="btn pri full" id="ai-submit" type="submit">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3z"></path><path d="M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z"></path></svg>提案を取得
+              </button>
+            </form>
+
+            <div class="ai-scope-col">
+              <section class="scope-card" aria-labelledby="scope-title">
+                <div class="scope-head">
+                  <h3 class="scope-title" id="scope-title">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>送信範囲
+                  </h3>
+                  <span class="badge b-blue">MASKED_DATA</span>
+                </div>
+                <div class="scope-block">
+                  <div class="scope-label">表・列名・型 <span class="note">現在のロールで見える範囲</span></div>
+                  <div class="table-name" id="scope-table">ANALYTICS.SALES.CUSTOMERS</div>
+                  <div class="type-list" id="scope-columns">
+                    <span class="col-pair"><b>CUSTOMER_ID</b>BIGINT</span>
+                    <span class="col-pair"><b>NAME</b>VARCHAR(200)</span>
+                    <span class="col-pair"><b>EMAIL</b>VARCHAR(320)</span>
+                    <span class="col-pair"><b>REGION</b>VARCHAR(16)</span>
+                    <span class="col-pair"><b>SALARY</b>NUMBER(12,2)</span>
+                    <span class="col-pair"><b>CREATED_AT</b>TIMESTAMP_LTZ</span>
+                    <span class="col-pair"><b>UPDATED_AT</b>TIMESTAMP_NTZ</span>
+                  </div>
+                </div>
+                <div class="scope-block">
+                  <div class="scope-label" id="scope-extra-label">明示した質問</div>
+                  <div class="extra-value" id="scope-extra-value"><span class="quote">「2026年10月1日以降に作成された顧客を、作成日時の新しい順に最大100件表示するSQLを作成してください。」</span></div>
+                </div>
+                <div class="scope-block not-sent">
+                  <div class="scope-label">送信しないもの</div>
+                  <div class="not-sent-list" aria-label="送信しないもの">
+                    <span>コメント</span><span>SQL本文・値</span><span>結果の行</span><span>エラー本文</span>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <div class="ai-result-col">
+              <section class="proposal" id="proposal" aria-labelledby="proposal-title">
+                <div class="proposal-head">
+                  <div class="proposal-heading">
+                    <h3 id="proposal-title">SQL提案</h3>
+                    <span class="badge b-blue" id="proposal-badge">SQL</span>
+                  </div>
+                  <button class="copy-btn" id="copy-btn" type="button" aria-label="SQL提案をコピー" title="見本のためクリップボードには書き込みません">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="9" width="10" height="10" rx="2"></rect><path d="M5 15V7a2 2 0 0 1 2-2h8"></path></svg><span>コピー</span>
+                  </button>
+                </div>
+                <div class="proposal-body" id="proposal-body"><pre class="proposal-pre">SELECT customer_id, name, email, region, salary
+FROM CUSTOMERS
+WHERE created_at >= '2026-10-01'
+ORDER BY created_at DESC
+LIMIT 100;</pre></div>
+                <div class="proposal-foot">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5M12 8h.01"></path></svg>
+                  <p id="proposal-note">SQLは自動実行されません。内容を確認し、ご自身でエディタに貼り付けて実行してください。</p>
+                </div>
+                <p class="copy-status" id="copy-status" aria-live="polite"></p>
+              </section>
+
+              <div class="ai-foot">
+                <span><kbd class="kbd">Esc</kbd> で閉じる</span>
+                <a class="text-link" id="show-disabled" href="#disabled">無効時の表示を見る</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="ai-disabled-view" hidden>
+          <div class="ai-disabled-body">
+            <div class="disabled-card">
+              <span class="disabled-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3z"></path><path d="M5 19L19 5"></path></svg></span>
+              <h3>AIアシスタントは停止中です</h3>
+              <p>AIが無効、または接続先を利用できないため、提案を取得できません。ワークシートの編集・実行・結果はそのまま利用できます。</p>
+              <div class="disabled-code"><span>エラーコード</span><code>AI_UNAVAILABLE</code></div>
+            </div>
+            <div class="disabled-note">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>
+              <p><strong>何も送信されません。</strong>停止中は、表・列名・型、質問、エラーコードを含むすべての項目を外部へ送信しません。</p>
+            </div>
+            <a class="btn full" href="#enabled">通常表示に戻る</a>
+            <p class="disabled-hint">見本を切り替えるには、URL の末尾に <code>#disabled</code> を付けるか外します。</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const byId = (id) => document.getElementById(id);
+  const all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+  const tables = {
+    CUSTOMERS: {
+      question: '2026年10月1日以降に作成された顧客を、作成日時の新しい順に最大100件表示するSQLを作成してください。',
+      columns: [
+        ['CUSTOMER_ID', 'BIGINT'],
+        ['NAME', 'VARCHAR(200)'],
+        ['EMAIL', 'VARCHAR(320)'],
+        ['REGION', 'VARCHAR(16)'],
+        ['SALARY', 'NUMBER(12,2)'],
+        ['CREATED_AT', 'TIMESTAMP_LTZ'],
+        ['UPDATED_AT', 'TIMESTAMP_NTZ']
+      ],
+      sql: [
+        'SELECT customer_id, name, email, region, salary',
+        'FROM CUSTOMERS',
+        "WHERE created_at >= '2026-10-01'",
+        'ORDER BY created_at DESC',
+        'LIMIT 100;'
+      ].join('\n'),
+      explain: [
+        '2026年10月1日以降に作成された顧客を、作成日時の新しい順に最大100件取得するクエリです。',
+        'CUSTOMER_ID、NAME、EMAIL、REGION、SALARY の5列を表示します。WHERE で対象を絞り込み、ORDER BY DESC で並べ替え、LIMIT 100 で行数を制限しています。'
+      ],
+      comments: {
+        table: '顧客マスタ。個人・法人の顧客情報を保持する。',
+        columns: {
+          CUSTOMER_ID: '顧客を一意に識別するID。',
+          NAME: '顧客の表示名。',
+          EMAIL: '連絡先メールアドレス。マスキングの対象。',
+          REGION: '顧客が属する地域。行アクセスの対象。',
+          SALARY: '年収。マスキングの対象。',
+          CREATED_AT: 'レコードを作成した日時。',
+          UPDATED_AT: 'レコードを最後に更新した日時。'
+        }
+      }
+    },
+    ORDERS: {
+      question: '2026年10月1日以降の注文を、注文日時の新しい順に最大100件表示するSQLを作成してください。',
+      columns: [
+        ['ORDER_ID', 'BIGINT'],
+        ['CUSTOMER_ID', 'BIGINT'],
+        ['STATUS', 'VARCHAR(20)'],
+        ['ORDERED_AT', 'TIMESTAMP_LTZ'],
+        ['TOTAL', 'NUMBER(12,2)']
+      ],
+      sql: [
+        'SELECT order_id, customer_id, status, ordered_at, total',
+        'FROM ANALYTICS.SALES.ORDERS',
+        "WHERE ordered_at >= '2026-10-01'",
+        'ORDER BY ordered_at DESC',
+        'LIMIT 100;'
+      ].join('\n'),
+      explain: [
+        '2026年10月1日以降の注文を、注文日時の新しい順に最大100件取得するクエリです。',
+        'ORDER_ID、CUSTOMER_ID、STATUS、ORDERED_AT、TOTAL の5列を表示します。WHERE で対象を絞り込み、ORDER BY DESC で並べ替え、LIMIT 100 で行数を制限しています。'
+      ],
+      comments: {
+        table: '注文ヘッダ。顧客ごとの注文と状態を保持する。',
+        columns: {
+          ORDER_ID: '注文を一意に識別するID。',
+          CUSTOMER_ID: '注文した顧客のID。',
+          STATUS: '注文の処理状態。',
+          ORDERED_AT: '注文を受け付けた日時。',
+          TOTAL: '注文の合計金額。'
+        }
+      }
+    },
+    ORDER_ITEMS: {
+      question: '注文明細を注文ID順に最大100件表示するSQLを作成してください。',
+      columns: [
+        ['ORDER_ID', 'BIGINT'],
+        ['LINE_NO', 'NUMBER(4,0)'],
+        ['PRODUCT_ID', 'BIGINT'],
+        ['QUANTITY', 'NUMBER(6,0)'],
+        ['UNIT_PRICE', 'NUMBER(12,2)']
+      ],
+      sql: [
+        'SELECT order_id, line_no, product_id, quantity, unit_price',
+        'FROM ANALYTICS.SALES.ORDER_ITEMS',
+        'ORDER BY order_id DESC, line_no',
+        'LIMIT 100;'
+      ].join('\n'),
+      explain: [
+        '注文明細を注文IDの降順、同じ注文内は行番号の昇順で最大100件取得するクエリです。',
+        'ORDER_ID、LINE_NO、PRODUCT_ID、QUANTITY、UNIT_PRICE の5列を表示します。ORDER BY で並べ替え、LIMIT 100 で行数を制限しています。'
+      ],
+      comments: {
+        table: '注文明細。注文に含まれる商品と数量を保持する。',
+        columns: {
+          ORDER_ID: '注文を識別するID。',
+          LINE_NO: '注文内の明細行番号。',
+          PRODUCT_ID: '商品を識別するID。',
+          QUANTITY: '注文された数量。',
+          UNIT_PRICE: '注文時の商品単価。'
+        }
+      }
+    }
+  };
+
+  const errorCodes = {
+    SYNTAX_ERROR: () => 'SELECT 句の区切りに余分なカンマがあるか、句の順序が正しくありません。構文を確認すると解消します。',
+    OBJECT_NOT_FOUND: (table) => '指定したオブジェクトが存在しないか、現在のロールでは見えません。対象テーブルを ANALYTICS.SALES.' + table + ' のように完全修飾してください。',
+    INVALID_PARAMETER_VALUE: () => '関数や句に許されない値が指定されています。値の型・範囲・綴りを確認してください。',
+    INVALID_VALUE_FOR_TYPE: () => '列の型に変換できない値が含まれています。日付・数値・文字列の形式を確認してください。',
+    NUMERIC_VALUE_OUT_OF_RANGE: () => '数値が列の精度または範囲を超えています。値の桁数や小数部を確認してください。',
+    INSUFFICIENT_PRIVILEGES: () => '対象オブジェクトを操作する権限がありません。現在のロールの権限を確認するか、管理者に依頼してください。'
+  };
+
+  const els = {
+    panel: byId('ai-panel'),
+    toggle: byId('ai-toggle'),
+    close: byId('ai-close'),
+    sub: byId('ai-sub'),
+    disabledBadge: byId('ai-disabled-badge'),
+    enabledView: byId('ai-enabled-view'),
+    disabledView: byId('ai-disabled-view'),
+    form: byId('ai-form'),
+    table: byId('ai-table'),
+    question: byId('ai-question'),
+    errorCode: byId('ai-error-code'),
+    scopeTable: byId('scope-table'),
+    scopeColumns: byId('scope-columns'),
+    scopeExtraLabel: byId('scope-extra-label'),
+    scopeExtraValue: byId('scope-extra-value'),
+    commentTarget: byId('comment-target'),
+    commentCount: byId('comment-count'),
+    proposal: byId('proposal'),
+    proposalTitle: byId('proposal-title'),
+    proposalBadge: byId('proposal-badge'),
+    proposalBody: byId('proposal-body'),
+    proposalNote: byId('proposal-note'),
+    copyBtn: byId('copy-btn'),
+    copyStatus: byId('copy-status')
+  };
+
+  const state = {
+    purpose: 'create',
+    table: 'CUSTOMERS',
+    errorCode: 'SYNTAX_ERROR'
+  };
+
+  const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[ch]);
+
+  function setStatus(message) {
+    els.copyStatus.textContent = message;
+  }
+
+  function renderTableMeta() {
+    const table = tables[state.table];
+    const qualified = 'ANALYTICS.SALES.' + state.table;
+    els.scopeTable.textContent = qualified;
+    els.scopeColumns.innerHTML = table.columns.map(([name, type]) =>
+      '<span class="col-pair"><b>' + escapeHtml(name) + '</b>' + escapeHtml(type) + '</span>'
+    ).join('');
+    els.commentTarget.textContent = qualified;
+    els.commentCount.textContent = '表 + ' + table.columns.length + ' 列';
+  }
+
+  function renderPurposeFields() {
+    all('[data-purpose-field]').forEach((field) => {
+      field.hidden = field.dataset.purposeField !== state.purpose;
+    });
+  }
+
+  function renderScope() {
+    const table = tables[state.table];
+    let label = '';
+    let html = '';
+    let empty = false;
+
+    if (state.purpose === 'create') {
+      const question = els.question.value.trim();
+      label = '明示した質問';
+      if (question) {
+        html = '<span class="quote">「' + escapeHtml(question) + '」</span>';
+      } else {
+        html = '（未入力：質問は送信されません）';
+        empty = true;
+      }
+    } else if (state.purpose === 'error') {
+      label = '定型エラーコード';
+      html = '<code>' + escapeHtml(state.errorCode) + '</code>';
+    } else if (state.purpose === 'explain') {
+      label = 'クエリ構造の固定語彙';
+      html = '<div class="vocab-inline">' + ['SELECT', 'WHERE', 'ORDER BY', 'LIMIT', 'JOIN なし', '集計 なし']
+        .map((term) => '<span>' + escapeHtml(term) + '</span>')
+        .join('') + '</div>';
+    } else {
+      label = 'コメント案の対象';
+      html = '表コメント + ' + table.columns.length + ' 列の列コメント';
+    }
+
+    els.scopeExtraLabel.textContent = label;
+    els.scopeExtraValue.innerHTML = html;
+    els.scopeExtraValue.classList.toggle('empty', empty);
+  }
+
+  function renderProposal() {
+    const table = tables[state.table];
+    let title = 'SQL提案';
+    let badge = 'SQL';
+    let body = '';
+    let note = '';
+
+    if (state.purpose === 'create') {
+      body = '<pre class="proposal-pre">' + escapeHtml(table.sql) + '</pre>';
+      note = 'SQLは自動実行されません。内容を確認し、ご自身でエディタに貼り付けて実行してください。';
+    } else if (state.purpose === 'error') {
+      title = '解説と修正案';
+      badge = '解説';
+      const cause = errorCodes[state.errorCode](state.table);
+      body = '<p class="proposal-p">' + escapeHtml(cause) + '</p>'
+        + '<div class="proposal-sub">修正案（' + escapeHtml(state.errorCode) + '）</div>'
+        + '<pre class="proposal-pre">' + escapeHtml(table.sql) + '</pre>';
+      note = '修正案は自動実行されません。内容を確認してから、ご自身でエディタを修正して実行してください。';
+    } else if (state.purpose === 'explain') {
+      title = 'クエリの説明';
+      badge = '説明';
+      body = table.explain.map((paragraph) => '<p class="proposal-p">' + escapeHtml(paragraph) + '</p>').join('');
+      note = '提案は自動実行されません。説明はクエリを理解するための見本です。';
+    } else {
+      title = 'コメント案';
+      badge = 'コメント';
+      const rows = table.columns.map(([name]) =>
+        '<div class="draft-row"><dt>' + escapeHtml(name) + '</dt><dd>' + escapeHtml(table.comments.columns[name]) + '</dd></div>'
+      ).join('');
+      body = '<div class="draft-label">表コメント</div>'
+        + '<p class="draft-text">' + escapeHtml(table.comments.table) + '</p>'
+        + '<div class="draft-label draft-label-gap">列コメント</div>'
+        + '<dl class="draft-list">' + rows + '</dl>';
+      note = 'コメントは自動保存されません。内容を確認してから、ご自身で登録してください。';
+    }
+
+    els.proposalTitle.textContent = title;
+    els.proposalBadge.textContent = badge;
+    els.proposalBody.innerHTML = body;
+    els.proposalNote.textContent = note;
+    els.copyBtn.setAttribute('aria-label', title + 'をコピー');
+  }
+
+  all('input[name="purpose"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      state.purpose = radio.value;
+      renderPurposeFields();
+      renderScope();
+      renderProposal();
+      setStatus('');
+    });
+  });
+
+  els.question.addEventListener('input', () => {
+    renderScope();
+    setStatus('');
+  });
+
+  els.errorCode.addEventListener('change', () => {
+    state.errorCode = els.errorCode.value;
+    renderScope();
+    renderProposal();
+    setStatus('');
+  });
+
+  els.table.addEventListener('change', () => {
+    const previous = tables[state.table];
+    const nextKey = els.table.value;
+    if (!tables[nextKey]) return;
+    if (els.question.value.trim() === previous.question) {
+      els.question.value = tables[nextKey].question;
+    }
+    state.table = nextKey;
+    renderTableMeta();
+    renderScope();
+    renderProposal();
+    setStatus('');
+  });
+
+  els.form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (state.purpose === 'create' && !els.question.value.trim()) {
+      els.question.focus();
+      setStatus('質問を入力してください。');
+      return;
+    }
+    renderScope();
+    renderProposal();
+    setStatus('見本の提案を表示しました。外部通信は行っていません。');
+  });
+
+  els.copyBtn.addEventListener('click', () => {
+    setStatus('見本のため、クリップボードへのコピーは行いません。');
+  });
+
+  function setPanelOpen(open) {
+    els.panel.hidden = !open;
+    els.toggle.setAttribute('aria-expanded', String(open));
+    els.toggle.classList.toggle('is-open', open);
+  }
+
+  els.toggle.addEventListener('click', () => {
+    setPanelOpen(els.panel.hidden);
+  });
+
+  function closePanel() {
+    if (els.panel.hidden) return;
+    setPanelOpen(false);
+    els.toggle.focus();
+  }
+
+  els.close.addEventListener('click', closePanel);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !els.panel.hidden) {
+      event.preventDefault();
+      closePanel();
+    }
+  });
+
+  function syncDisabledView() {
+    const disabled = window.location.hash === '#disabled';
+    els.disabledView.hidden = !disabled;
+    els.enabledView.hidden = disabled;
+    els.disabledBadge.hidden = !disabled;
+    els.sub.textContent = disabled ? '現在は利用できません' : '提案は自動実行されません';
+  }
+
+  window.addEventListener('hashchange', syncDisabledView);
+
+  renderTableMeta();
+  renderPurposeFields();
+  renderScope();
+  renderProposal();
+  syncDisabledView();
+  setPanelOpen(true);
+})();
+</script>
+</body>
+</html>

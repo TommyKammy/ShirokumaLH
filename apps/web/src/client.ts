@@ -13,6 +13,17 @@ export interface Result {
   next?: string;
 }
 
+export interface AssistantStatus {
+  enabled: boolean;
+  scope: "METADATA_ONLY" | "MASKED_DATA";
+}
+
+export type AssistantRequest =
+  | { model: string; table: string; action: "generate"; question: string }
+  | { model: string; table: string; action: "diagnose"; errorCode: string }
+  | { model: string; table: string; action: "explain"; shape: string[] }
+  | { model: string; table: string; action: "comment" };
+
 interface Upload {
   table: string[];
   object_id: string;
@@ -243,7 +254,12 @@ export class Client {
     this.#closed.abort();
   }
 
-  private async request(path: string, body?: unknown): Promise<Response> {
+  private async request(path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    const abortReason = () => signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    if (signal?.aborted) throw abortReason();
+    if (this.#closed.signal.aborted)
+      throw new ApiError("NETWORK_ERROR", "サーバーからの応答を確認できません。");
+    const combined = signal ? AbortSignal.any([this.#closed.signal, signal]) : this.#closed.signal;
     let res: Response;
     try {
       res = await fetch(path, {
@@ -253,14 +269,18 @@ export class Client {
           ...(body !== undefined && { "content-type": "application/json" }),
         },
         ...(body !== undefined && { method: "POST", body: JSON.stringify(body) }),
-        signal: this.#closed.signal,
+        signal: combined,
         redirect: "error",
         cache: "no-store",
         mode: "same-origin",
       });
     } catch {
+      if (signal?.aborted) throw abortReason();
       throw new ApiError("NETWORK_ERROR", "サーバーからの応答を確認できません。");
     }
+    if (signal?.aborted) throw abortReason();
+    if (this.#closed.signal.aborted)
+      throw new ApiError("NETWORK_ERROR", "サーバーからの応答を確認できません。");
     if (res.ok) return res;
     const error = (await res.json().catch(() => null)) as {
       code?: string;
@@ -291,6 +311,36 @@ export class Client {
 
   async session(): Promise<Session> {
     return (await this.request("/v1/session")).json();
+  }
+
+  async assistantStatus(signal?: AbortSignal): Promise<AssistantStatus> {
+    const response = await this.request("/v1/assistant", undefined, signal);
+    const data = (await response.json().catch(() => null)) as unknown;
+    if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new ApiError("INVALID_RESPONSE", "AIアシスタントの状態を確認できません。");
+    const { enabled, scope } = data as Record<string, unknown>;
+    if (typeof enabled !== "boolean" || (scope !== "METADATA_ONLY" && scope !== "MASKED_DATA"))
+      throw new ApiError("INVALID_RESPONSE", "AIアシスタントの状態を確認できません。");
+    return { enabled, scope };
+  }
+
+  async assistantSuggest(request: AssistantRequest, signal?: AbortSignal): Promise<string> {
+    if (new TextEncoder().encode(JSON.stringify(request)).byteLength > 16 * 1024)
+      throw new ApiError("INVALID_PARAMETER_VALUE", "送信内容が大きすぎます。");
+    const response = await this.request("/v1/assistant", request, signal);
+    const data = (await response.json().catch(() => null)) as unknown;
+    if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new ApiError("INVALID_RESPONSE", "AIアシスタントの応答を確認できません。");
+    const suggestion = (data as Record<string, unknown>).suggestion;
+    if (
+      typeof suggestion !== "string" ||
+      !suggestion.trim() ||
+      new TextEncoder().encode(suggestion).byteLength > 32 * 1024
+    )
+      throw new ApiError("INVALID_RESPONSE", "AIアシスタントの応答を確認できません。");
+    return suggestion;
   }
 
   async active(): Promise<ActiveQuery[]> {

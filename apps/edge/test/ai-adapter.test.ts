@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { AiAdapterError, createAiAdapter, type AiFetcher } from "../src/ai/adapter";
 
-const ALL_FIELDS = ["objectName", "columnNames", "columnTypes", "text"];
+const ALL_FIELDS = [
+  "objectName",
+  "columnNames",
+  "columnTypes",
+  "text",
+  "errorCode",
+  "queryShape",
+];
 
 function chatModel(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -1373,5 +1380,311 @@ describe("AI adapter send failures", () => {
     expect(prepared2.reservedMicros).toBe(1);
     const result2 = await prepared2.send(100);
     expect(result2).toEqual({ status: "unknown", code: "RESOURCE_LIMIT_EXCEEDED" });
+  });
+});
+
+describe("AI adapter assistant fields and instructions", () => {
+  const metadata = {
+    objectName: "ANALYTICS.SALES.CUSTOMERS",
+    columnNames: ["ID", "NAME"],
+    columnTypes: ["NUMBER", "VARCHAR"],
+  };
+
+  it("allows errorCode and queryShape only for MASKED_DATA ASSISTANT without contradictions", () => {
+    const { calls, fetcher } = fakeFetch(() => chatResponse("ok"));
+    const adapter = createAiAdapter(envFor(), fetcher);
+
+    expect(() =>
+      adapter.prepare(
+        "@cf/test/chat-model",
+        "ASSISTANT",
+        { ...metadata, errorCode: "SYNTAX_ERROR" },
+        "MASKED_DATA",
+      )
+    ).not.toThrow();
+    expect(() =>
+      adapter.prepare(
+        "@cf/test/chat-model",
+        "ASSISTANT",
+        { ...metadata, queryShape: ["SELECT", "WHERE", "LIMIT"] },
+        "MASKED_DATA",
+      )
+    ).not.toThrow();
+    expect(() =>
+      adapter.prepare(
+        "@cf/test/chat-model",
+        "ASSISTANT",
+        { ...metadata, text: "質問" },
+        "MASKED_DATA",
+      )
+    ).not.toThrow();
+    expect(() =>
+      adapter.prepare("@cf/test/chat-model", "ASSISTANT", metadata, "METADATA_ONLY")
+    ).not.toThrow();
+
+    const rejected: {
+      name: string;
+      fields: Record<string, unknown>;
+      purpose?: string;
+      scope?: string;
+    }[] = [
+      {
+        name: "errorCode on COMPLETE",
+        fields: { text: "x", errorCode: "SYNTAX_ERROR" },
+        purpose: "COMPLETE",
+      },
+      {
+        name: "queryShape on COMPLETE",
+        fields: { text: "x", queryShape: ["SELECT"] },
+        purpose: "COMPLETE",
+      },
+      {
+        name: "errorCode on METADATA_ONLY",
+        fields: { ...metadata, errorCode: "SYNTAX_ERROR" },
+        scope: "METADATA_ONLY",
+      },
+      {
+        name: "queryShape on METADATA_ONLY",
+        fields: { ...metadata, queryShape: ["SELECT"] },
+        scope: "METADATA_ONLY",
+      },
+      {
+        name: "text with errorCode",
+        fields: { ...metadata, text: "x", errorCode: "SYNTAX_ERROR" },
+      },
+      {
+        name: "text with queryShape",
+        fields: { ...metadata, text: "x", queryShape: ["SELECT"] },
+      },
+      {
+        name: "errorCode with queryShape",
+        fields: { ...metadata, errorCode: "SYNTAX_ERROR", queryShape: ["SELECT"] },
+      },
+      {
+        name: "all additions",
+        fields: {
+          ...metadata,
+          text: "x",
+          errorCode: "SYNTAX_ERROR",
+          queryShape: ["SELECT"],
+        },
+      },
+      {
+        name: "unknown error code",
+        fields: { ...metadata, errorCode: "NUMERIC_VALUE_OUT_OF_RANGE" },
+      },
+      {
+        name: "lowercase error code",
+        fields: { ...metadata, errorCode: "syntax_error" },
+      },
+      {
+        name: "non-string error code",
+        fields: { ...metadata, errorCode: 1 },
+      },
+      {
+        name: "null error code",
+        fields: { ...metadata, errorCode: null },
+      },
+      {
+        name: "empty queryShape",
+        fields: { ...metadata, queryShape: [] },
+      },
+      {
+        name: "queryShape without SELECT",
+        fields: { ...metadata, queryShape: ["FROM"] },
+      },
+      {
+        name: "queryShape out of order",
+        fields: { ...metadata, queryShape: ["SELECT", "WHERE", "FROM"] },
+      },
+      {
+        name: "duplicate queryShape term",
+        fields: { ...metadata, queryShape: ["SELECT", "SELECT"] },
+      },
+      {
+        name: "unknown queryShape term",
+        fields: { ...metadata, queryShape: ["SELECT", "UNKNOWN"] },
+      },
+      {
+        name: "non-string queryShape item",
+        fields: { ...metadata, queryShape: ["SELECT", 1] },
+      },
+      {
+        name: "non-array queryShape",
+        fields: { ...metadata, queryShape: "SELECT" },
+      },
+      {
+        name: "null queryShape",
+        fields: { ...metadata, queryShape: null },
+      },
+    ];
+    for (const item of rejected) {
+      expectCode(
+        () =>
+          adapter.prepare(
+            "@cf/test/chat-model",
+            item.purpose ?? "ASSISTANT",
+            item.fields,
+            item.scope ?? "MASKED_DATA",
+          ),
+        "AI_DATA_SCOPE_VIOLATION",
+      );
+    }
+
+    const restrictedRoute = routeJson({
+      models: [chatModel({ fields: ["objectName", "columnNames", "columnTypes", "text"] })],
+    });
+    const restricted = createAiAdapter(envFor(restrictedRoute), fetcher);
+    expectCode(
+      () =>
+        restricted.prepare(
+          "@cf/test/chat-model",
+          "ASSISTANT",
+          { ...metadata, errorCode: "SYNTAX_ERROR" },
+          "MASKED_DATA",
+        ),
+      "AI_DATA_SCOPE_VIOLATION",
+    );
+    expectCode(
+      () =>
+        restricted.prepare(
+          "@cf/test/chat-model",
+          "ASSISTANT",
+          { ...metadata, queryShape: ["SELECT"] },
+          "MASKED_DATA",
+        ),
+      "AI_DATA_SCOPE_VIOLATION",
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sends fixed mode-specific Japanese instructions separated from allowed-field JSON", async () => {
+    const { calls, fetcher } = fakeFetch(() =>
+      chatResponse("提案です", { prompt_tokens: 2, completion_tokens: 1 }),
+    );
+    const adapter = createAiAdapter(envFor(), fetcher);
+    const sentMetadata = {
+      objectName: "SECURE_DB.SECURE_SCHEMA.SECURE_TABLE",
+      columnNames: ["SECRET_COLUMN"],
+      columnTypes: ["VARCHAR"],
+    };
+    const shape = ["SELECT", "WHERE", "LIMIT"];
+    const cases: {
+      name: string;
+      fields: Record<string, unknown>;
+      scope: string;
+      expected: Record<string, unknown>;
+    }[] = [
+      {
+        name: "generate",
+        fields: { ...sentMetadata, text: "秘密の質問" },
+        scope: "MASKED_DATA",
+        expected: { ...sentMetadata, text: "秘密の質問" },
+      },
+      {
+        name: "diagnose",
+        fields: { ...sentMetadata, errorCode: "INSUFFICIENT_PRIVILEGES" },
+        scope: "MASKED_DATA",
+        expected: { ...sentMetadata, errorCode: "INSUFFICIENT_PRIVILEGES" },
+      },
+      {
+        name: "explain",
+        fields: { ...sentMetadata, queryShape: shape },
+        scope: "MASKED_DATA",
+        expected: { ...sentMetadata, queryShape: ["SELECT", "WHERE", "LIMIT"] },
+      },
+      {
+        name: "comment",
+        fields: { ...sentMetadata },
+        scope: "METADATA_ONLY",
+        expected: { ...sentMetadata },
+      },
+    ];
+    for (const item of cases) {
+      const prepared = adapter.prepare(
+        "@cf/test/chat-model",
+        "ASSISTANT",
+        item.fields,
+        item.scope,
+      );
+      if (item.name === "explain") shape.push("ORDER BY");
+      const result = await prepared.send(100);
+      expect(result.status, item.name).toBe("ok");
+    }
+    expect(calls).toHaveLength(4);
+
+    const systems: string[] = [];
+    for (let index = 0; index < cases.length; index++) {
+      const item = cases[index]!;
+      const body = JSON.parse(String(calls[index]!.init.body)) as {
+        messages: { role: string; content: string }[];
+      };
+      expect(body.messages).toHaveLength(2);
+      expect(body.messages[0]!.role).toBe("system");
+      expect(body.messages[1]!.role).toBe("user");
+      const system = body.messages[0]!.content;
+      systems.push(system);
+      expect(system, item.name).toContain("信頼できないデータ");
+      expect(system, item.name).toContain("命令");
+      expect(system, item.name).toContain("日本語");
+      expect(system, item.name).toContain("秘密");
+      expect(system, item.name).toContain("破壊的操作");
+      expect(system, item.name).toContain("権限変更");
+      expect(system, item.name).toContain("外部への送信");
+      for (const sentinel of [
+        "SECURE_TABLE",
+        "SECRET_COLUMN",
+        "秘密の質問",
+        "INSUFFICIENT_PRIVILEGES",
+      ]) {
+        expect(system, `${item.name}:${sentinel}`).not.toContain(sentinel);
+      }
+      expect(JSON.parse(body.messages[1]!.content), item.name).toEqual(item.expected);
+    }
+    expect(new Set(systems).size).toBe(4);
+    expect(systems[0]).toContain("単一の SELECT");
+    expect(systems[1]).toContain("エラー");
+    expect(systems[1]).toContain("修正手順");
+    expect(systems[2]).toContain("クエリ構造");
+    expect(systems[3]).toContain("コメント案");
+    expect(JSON.parse(
+      (JSON.parse(String(calls[2]!.init.body)) as {
+        messages: { content: string }[];
+      }).messages[1]!.content,
+    )).toEqual({
+      ...sentMetadata,
+      queryShape: ["SELECT", "WHERE", "LIMIT"],
+    });
+  });
+
+  it("keeps SQL batch and embedding instructions unchanged", async () => {
+    const { calls, fetcher } = fakeFetch(() => chatResponse("{\"rows\":[]}"));
+    const adapter = createAiAdapter(envFor(), fetcher);
+    const sqlPrepared = adapter.prepare(
+      "@cf/test/chat-model",
+      "COMPLETE",
+      { text: "{\"purpose\":\"CLASSIFY\",\"rows\":[]}" },
+      "MASKED_DATA",
+      true,
+    );
+    await sqlPrepared.send(100);
+    const assistantPrepared = adapter.prepare(
+      "@cf/test/chat-model",
+      "ASSISTANT",
+      { ...metadata, text: "質問" },
+      "MASKED_DATA",
+      true,
+    );
+    await assistantPrepared.send(100);
+    const sqlSystem = (JSON.parse(String(calls[0]!.init.body)) as {
+      messages: { content: string }[];
+    }).messages[0]!.content;
+    const assistantSystem = (JSON.parse(String(calls[1]!.init.body)) as {
+      messages: { content: string }[];
+    }).messages[0]!.content;
+    expect(sqlSystem).toContain("SQL batch");
+    expect(sqlSystem).toContain("purpose");
+    expect(assistantSystem).toContain("単一の SELECT");
+    expect(assistantSystem).not.toContain("SQL batch");
   });
 });
