@@ -1288,6 +1288,91 @@ fn qualifier_matches(relation: &[String], wanted: &[String]) -> bool {
             .all(|(a, b)| a == b)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QualifiedColumnName {
+    qualifier: Vec<String>,
+    name: String,
+}
+
+impl QualifiedColumnName {
+    fn cmp_wildcard(&self, other: &Self) -> std::cmp::Ordering {
+        self.qualifier
+            .len()
+            .cmp(&other.qualifier.len())
+            .then_with(|| self.qualifier.cmp(&other.qualifier))
+            .then_with(|| self.name.cmp(&other.name))
+    }
+}
+
+#[derive(Clone)]
+struct QualifiedColumn {
+    qualifier: Vec<String>,
+    info: ColumnInfo,
+}
+
+#[derive(Default)]
+struct FactorInfo {
+    relations: Vec<RelationSchema>,
+    schema: Vec<QualifiedColumn>,
+    using_groups: Vec<Vec<QualifiedColumnName>>,
+}
+
+impl FactorInfo {
+    fn from_relation(relation: RelationSchema) -> Self {
+        let qualifier = relation.qualifier.clone();
+        let schema = relation
+            .columns
+            .iter()
+            .cloned()
+            .map(|info| QualifiedColumn {
+                qualifier: qualifier.clone(),
+                info,
+            })
+            .collect();
+        Self {
+            relations: vec![relation],
+            schema,
+            using_groups: Vec::new(),
+        }
+    }
+}
+
+struct FromInfo {
+    relations: Vec<RelationSchema>,
+    star: Vec<ColumnInfo>,
+}
+
+fn wildcard_output(
+    schema: &[QualifiedColumn],
+    using_groups: &[Vec<QualifiedColumnName>],
+) -> Vec<ColumnInfo> {
+    let output_keys: HashSet<(Vec<String>, String)> = schema
+        .iter()
+        .map(|c| (c.qualifier.clone(), c.info.name.clone()))
+        .collect();
+    let mut excluded: HashSet<(Vec<String>, String)> = HashSet::new();
+    for group in using_groups {
+        let mut keys: Vec<QualifiedColumnName> = group
+            .iter()
+            .filter(|k| output_keys.contains(&(k.qualifier.clone(), k.name.clone())))
+            .cloned()
+            .collect();
+        keys.sort_by(QualifiedColumnName::cmp_wildcard);
+        keys.dedup();
+        let mut seen_names = HashSet::new();
+        for key in keys {
+            if !seen_names.insert(key.name.clone()) {
+                excluded.insert((key.qualifier, key.name));
+            }
+        }
+    }
+    schema
+        .iter()
+        .filter(|c| !excluded.contains(&(c.qualifier.clone(), c.info.name.clone())))
+        .map(|c| c.info.clone())
+        .collect()
+}
+
 #[derive(Clone, Default)]
 struct ScopeStack<'a> {
     /// Relation scopes from innermost to outermost.
@@ -1756,12 +1841,23 @@ impl<'a> Analyzer<'a> {
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
         outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<RelationSchema>> {
+        Ok(self
+            .table_factor_info(factor, ctes, outer_scopes)?
+            .relations)
+    }
+
+    fn table_factor_info(
+        &mut self,
+        factor: &mut TableFactor,
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
+    ) -> Result<FactorInfo> {
         match factor {
             TableFactor::Table {
                 name, alias, args, ..
             } => {
                 if args.is_some() {
-                    return Ok(Vec::new());
+                    return Ok(FactorInfo::default());
                 }
                 let parts = object_name_parts(name);
                 let from_cte = if parts.len() == 1 {
@@ -1775,20 +1871,18 @@ impl<'a> Analyzer<'a> {
                 };
                 let columns = from_cte.or_else(|| self.catalog.lookup(&parts));
                 let Some(mut columns) = columns else {
-                    return Ok(Vec::new());
+                    return Ok(FactorInfo::default());
                 };
-                if let Some(alias) = alias {
+                let qualifier = if let Some(alias) = alias {
                     apply_column_aliases(&mut columns, Some(alias));
-                    Ok(vec![RelationSchema {
-                        qualifier: vec![alias.name.value.clone()],
-                        columns,
-                    }])
+                    vec![alias.name.value.clone()]
                 } else {
-                    Ok(vec![RelationSchema {
-                        qualifier: parts,
-                        columns,
-                    }])
-                }
+                    parts
+                };
+                Ok(FactorInfo::from_relation(RelationSchema {
+                    qualifier,
+                    columns,
+                }))
             }
             TableFactor::Derived {
                 subquery, alias, ..
@@ -1799,43 +1893,26 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|a| vec![a.name.value.clone()])
                     .unwrap_or_default();
-                Ok(vec![RelationSchema { qualifier, columns }])
+                Ok(FactorInfo::from_relation(RelationSchema {
+                    qualifier,
+                    columns,
+                }))
             }
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
             } => {
-                let mut inner =
-                    self.table_factor_columns(&mut table_with_joins.relation, ctes, outer_scopes)?;
-                for join in &mut table_with_joins.joins {
-                    inner.extend(self.table_factor_columns(
-                        &mut join.relation,
-                        ctes,
-                        outer_scopes,
-                    )?);
-                }
-                {
-                    let mut pass = ScopeCastPass::new(
-                        ScopeStack::from_relations(&inner, outer_scopes),
-                        ctes,
-                        self.catalog,
-                    );
-                    for join in &mut table_with_joins.joins {
-                        if let Some(expr) = join_on_mut(&mut join.join_operator) {
-                            pass.rewrite_expr(expr)?;
-                        }
-                    }
-                }
+                let inner =
+                    self.table_with_joins_info(table_with_joins, ctes, outer_scopes, true)?;
                 if let Some(alias) = alias {
-                    let mut columns: Vec<ColumnInfo> = inner
-                        .into_iter()
-                        .flat_map(|relation| relation.columns)
-                        .collect();
+                    let mut columns: Vec<ColumnInfo> =
+                        inner.schema.into_iter().map(|c| c.info).collect();
                     apply_column_aliases(&mut columns, Some(alias));
-                    Ok(vec![RelationSchema {
-                        qualifier: vec![alias.name.value.clone()],
+                    let qualifier = vec![alias.name.value.clone()];
+                    Ok(FactorInfo::from_relation(RelationSchema {
+                        qualifier,
                         columns,
-                    }])
+                    }))
                 } else {
                     Ok(inner)
                 }
@@ -1849,9 +1926,12 @@ impl<'a> Analyzer<'a> {
                         .as_ref()
                         .map(|a| vec![a.name.value.clone()])
                         .unwrap_or_default();
-                    Ok(vec![RelationSchema { qualifier, columns }])
+                    Ok(FactorInfo::from_relation(RelationSchema {
+                        qualifier,
+                        columns,
+                    }))
                 } else {
-                    Ok(Vec::new())
+                    Ok(FactorInfo::default())
                 }
             }
             TableFactor::Function { name, alias, .. } if is_flatten(name) => {
@@ -1860,10 +1940,62 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|a| vec![a.name.value.clone()])
                     .unwrap_or_default();
-                Ok(vec![RelationSchema { qualifier, columns }])
+                Ok(FactorInfo::from_relation(RelationSchema {
+                    qualifier,
+                    columns,
+                }))
             }
-            _ => Ok(Vec::new()),
+            _ => Ok(FactorInfo::default()),
         }
+    }
+
+    fn table_with_joins_info(
+        &mut self,
+        item: &mut TableWithJoins,
+        ctes: &BTreeMap<String, Vec<ColumnInfo>>,
+        outer_scopes: &ScopeStack<'_>,
+        rewrite_on: bool,
+    ) -> Result<FactorInfo> {
+        let mut info = self.table_factor_info(&mut item.relation, ctes, outer_scopes)?;
+        for join in &mut item.joins {
+            let right = self.table_factor_info(&mut join.relation, ctes, outer_scopes)?;
+            let FactorInfo {
+                relations: right_relations,
+                schema: right_schema,
+                using_groups: right_groups,
+            } = right;
+            info.relations.extend(right_relations);
+            info.using_groups.extend(right_groups);
+            let group = using_join_group(
+                join_constraint_ref(&join.join_operator),
+                &info.schema,
+                &right_schema,
+            );
+            if !group.is_empty() {
+                info.using_groups.push(group);
+            }
+            use ast::JoinOperator as J;
+            match &join.join_operator {
+                J::Semi(_) | J::LeftSemi(_) | J::Anti(_) | J::LeftAnti(_) => {}
+                J::RightSemi(_) | J::RightAnti(_) => {
+                    info.schema = right_schema;
+                }
+                _ => info.schema.extend(right_schema),
+            }
+        }
+        if rewrite_on {
+            let mut pass = ScopeCastPass::new(
+                ScopeStack::from_relations(&info.relations, outer_scopes),
+                ctes,
+                self.catalog,
+            );
+            for join in &mut item.joins {
+                if let Some(expr) = join_on_mut(&mut join.join_operator) {
+                    pass.rewrite_expr(expr)?;
+                }
+            }
+        }
+        Ok(info)
     }
 
     fn relations_from(
@@ -1871,19 +2003,18 @@ impl<'a> Analyzer<'a> {
         from: &mut [TableWithJoins],
         ctes: &BTreeMap<String, Vec<ColumnInfo>>,
         outer_scopes: &ScopeStack<'_>,
-    ) -> Result<Vec<RelationSchema>> {
+    ) -> Result<FromInfo> {
         let mut relations = Vec::new();
+        let mut schema = Vec::new();
+        let mut using_groups = Vec::new();
         for item in from {
-            relations.extend(self.table_factor_columns(&mut item.relation, ctes, outer_scopes)?);
-            for join in &mut item.joins {
-                relations.extend(self.table_factor_columns(
-                    &mut join.relation,
-                    ctes,
-                    outer_scopes,
-                )?);
-            }
+            let info = self.table_with_joins_info(item, ctes, outer_scopes, false)?;
+            relations.extend(info.relations);
+            schema.extend(info.schema);
+            using_groups.extend(info.using_groups);
         }
-        Ok(relations)
+        let star = wildcard_output(&schema, &using_groups);
+        Ok(FromInfo { relations, star })
     }
 
     fn rewrite_order_by(
@@ -2026,7 +2157,7 @@ impl<'a> Analyzer<'a> {
         order_by: &mut Option<ast::OrderBy>,
         outer_scopes: &ScopeStack<'_>,
     ) -> Result<Vec<ColumnInfo>> {
-        let relations = self.relations_from(&mut s.from, ctes, outer_scopes)?;
+        let FromInfo { relations, star } = self.relations_from(&mut s.from, ctes, outer_scopes)?;
         let out = {
             let mut pass = ScopeCastPass::new(
                 ScopeStack::from_relations(&relations, outer_scopes),
@@ -2054,10 +2185,6 @@ impl<'a> Analyzer<'a> {
                     pass.rewrite_expr(expr)?;
                 }
             }
-            let star: Vec<ColumnInfo> = relations
-                .iter()
-                .flat_map(|r| r.columns.iter().cloned())
-                .collect();
             let originals: Vec<Option<(String, Ident)>> = s
                 .projection
                 .iter()
@@ -2148,6 +2275,29 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+fn join_constraint_ref(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
+    use ast::JoinOperator as J;
+    match op {
+        J::Join(c)
+        | J::Inner(c)
+        | J::Left(c)
+        | J::LeftOuter(c)
+        | J::Right(c)
+        | J::RightOuter(c)
+        | J::FullOuter(c)
+        | J::CrossJoin(c)
+        | J::Semi(c)
+        | J::LeftSemi(c)
+        | J::RightSemi(c)
+        | J::Anti(c)
+        | J::LeftAnti(c)
+        | J::RightAnti(c)
+        | J::StraightJoin(c)
+        | J::AsOf { constraint: c, .. } => Some(c),
+        _ => None,
+    }
+}
+
 fn join_on_mut(op: &mut ast::JoinOperator) -> Option<&mut Expr> {
     use ast::JoinConstraint as C;
     use ast::JoinOperator as J;
@@ -2174,6 +2324,52 @@ fn join_on_mut(op: &mut ast::JoinOperator) -> Option<&mut Expr> {
         C::On(e) => Some(e),
         _ => None,
     }
+}
+
+fn using_join_group(
+    constraint: Option<&ast::JoinConstraint>,
+    left: &[QualifiedColumn],
+    right: &[QualifiedColumn],
+) -> Vec<QualifiedColumnName> {
+    use ast::JoinConstraint as C;
+    let keys: Vec<String> = match constraint {
+        Some(C::Using(names)) => names
+            .iter()
+            .filter_map(|name| object_name_parts(name).pop())
+            .collect(),
+        Some(C::Natural) => {
+            let left_names: HashSet<&str> = left.iter().map(|c| c.info.name.as_str()).collect();
+            let mut seen = HashSet::new();
+            let mut keys = Vec::new();
+            for column in right {
+                if left_names.contains(column.info.name.as_str())
+                    && seen.insert(column.info.name.clone())
+                {
+                    keys.push(column.info.name.clone());
+                }
+            }
+            keys
+        }
+        _ => return Vec::new(),
+    };
+    let mut group = Vec::new();
+    for key in keys {
+        let Some(l) = left.iter().find(|c| c.info.name == key) else {
+            continue;
+        };
+        let Some(r) = right.iter().find(|c| c.info.name == key) else {
+            continue;
+        };
+        group.push(QualifiedColumnName {
+            qualifier: l.qualifier.clone(),
+            name: l.info.name.clone(),
+        });
+        group.push(QualifiedColumnName {
+            qualifier: r.qualifier.clone(),
+            name: r.info.name.clone(),
+        });
+    }
+    group
 }
 
 fn flat_column_infos() -> Vec<ColumnInfo> {
@@ -5676,6 +5872,280 @@ mod tests {
                 .map(|c| (c.name.as_str(), c.logical_type.as_str()))
                 .collect::<Vec<_>>(),
             [("JV_TEXT", "VARCHAR"), ("J_JSON", "VARCHAR")]
+        );
+    }
+
+    #[tokio::test]
+    async fn join_wildcard_merges_using_and_natural_and_matches_datafusion_order() {
+        use crate::context::SecurityContext;
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+        use datafusion::datasource::MemTable;
+
+        let ctx = crate::engine::base_session(&SecurityContext::default());
+        let left_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("TXT", DataType::Utf8, true),
+            Field::new("ID", DataType::Int64, false),
+            Field::new("PAYLOAD", DataType::Utf8, true),
+            Field::new("K", DataType::Utf8, true),
+        ]));
+        let left_batch = RecordBatch::try_new(
+            Arc::clone(&left_schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("left")])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some(r#""abc""#)])),
+                Arc::new(StringArray::from(vec![Some(r#""xyz""#)])),
+            ],
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.L",
+            Arc::new(MemTable::try_new(left_schema, vec![vec![left_batch]]).unwrap()),
+        )
+        .unwrap();
+        let right_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("NOTE", DataType::Utf8, true),
+            Field::new("ID", DataType::Int64, false),
+        ]));
+        let right_batch = RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("right")])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        crate::engine::register_provider(
+            &ctx,
+            "D.S.R",
+            Arc::new(MemTable::try_new(right_schema, vec![vec![right_batch]]).unwrap()),
+        )
+        .unwrap();
+        let mut catalog = TypeCatalog::empty();
+        catalog.tables.insert(
+            "D.S.L".into(),
+            vec![
+                column("TXT", "VARCHAR"),
+                column("ID", "BIGINT"),
+                column("PAYLOAD", "VARIANT"),
+                column("K", "VARIANT"),
+            ],
+        );
+        catalog.tables.insert(
+            "D.S.R".into(),
+            vec![column("NOTE", "VARCHAR"), column("ID", "BIGINT")],
+        );
+
+        let columns = |sql: &str| {
+            let mut stmt = crate::engine::parse_one(sql).unwrap();
+            let DFStatement::Statement(s) = &mut stmt else {
+                panic!("expected statement");
+            };
+            let ast::Statement::Query(q) = s.as_mut() else {
+                panic!("expected query");
+            };
+            query_columns(q, &catalog).unwrap()
+        };
+        let names_types = |sql: &str| {
+            columns(sql)
+                .into_iter()
+                .map(|c| (c.name, c.logical_type))
+                .collect::<Vec<_>>()
+        };
+        let pair = |items: &[(&str, &str)]| {
+            items
+                .iter()
+                .map(|(name, ty)| (name.to_string(), ty.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        let using_sql = r#"SELECT * FROM "D"."S"."L" AS "Z"
+                           JOIN "D"."S"."R" AS "A" USING ("ID")"#;
+        let using_expected = pair(&[
+            ("TXT", "VARCHAR"),
+            ("PAYLOAD", "VARIANT"),
+            ("K", "VARIANT"),
+            ("NOTE", "VARCHAR"),
+            ("ID", "BIGINT"),
+        ]);
+        assert_eq!(names_types(using_sql), using_expected);
+
+        let (_, fields, rows) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TO_JSON("PAYLOAD") AS "PJ", TO_JSON("K") AS "KJ"
+               FROM (SELECT * FROM "D"."S"."L" AS "Z"
+                     JOIN "D"."S"."R" AS "A" USING ("ID")) AS "D""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["PJ", "KJ"]);
+        assert_eq!(
+            rows,
+            vec![expected_row(&[Some(r#""abc""#), Some(r#""xyz""#)])]
+        );
+        let (_, actual_fields, _) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT * FROM "D"."S"."L" AS "Z"
+               JOIN "D"."S"."R" AS "A" USING ("ID")"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actual_fields,
+            columns(using_sql)
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        );
+
+        let natural_sql = r#"SELECT * FROM "D"."S"."L" AS "Z"
+                             NATURAL JOIN "D"."S"."R" AS "A""#;
+        assert_eq!(names_types(natural_sql), using_expected);
+        let (rewritten, fields, rows) = run_catalog_result(
+            &ctx,
+            &catalog,
+            r#"SELECT TO_JSON("PAYLOAD") AS "PJ"
+               FROM (SELECT * FROM "D"."S"."L" AS "Z"
+                     NATURAL JOIN "D"."S"."R" AS "A") AS "D""#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields, ["PJ"]);
+        assert_eq!(rows, vec![expected_row(&[Some(r#""abc""#)])]);
+        assert!(rewritten.contains("__lh_variant_to_json"), "{rewritten}");
+        let natural_reverse = r#"SELECT * FROM "D"."S"."L" AS "A"
+                                NATURAL JOIN "D"."S"."R" AS "Z""#;
+        assert_eq!(
+            names_types(natural_reverse),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+                ("NOTE", "VARCHAR"),
+            ])
+        );
+
+        let right_sql = r#"SELECT * FROM "D"."S"."L" AS "Z"
+                           RIGHT JOIN "D"."S"."R" AS "A" USING ("ID")"#;
+        assert_eq!(names_types(right_sql), using_expected);
+        let (_, right_fields, _) = run_catalog_result(&ctx, &catalog, right_sql).await.unwrap();
+        assert_eq!(
+            right_fields,
+            columns(right_sql)
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            names_types(
+                r#"SELECT "Z".* FROM "D"."S"."L" AS "Z"
+                   JOIN "D"."S"."R" AS "A" USING ("ID")"#,
+            ),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+            ])
+        );
+        assert_eq!(
+            names_types(
+                r#"SELECT "A".* FROM "D"."S"."L" AS "Z"
+                   JOIN "D"."S"."R" AS "A" USING ("ID")"#,
+            ),
+            pair(&[("NOTE", "VARCHAR"), ("ID", "BIGINT")])
+        );
+
+        assert_eq!(
+            names_types(
+                r#"SELECT * FROM "D"."S"."L" AS "Z"
+                   JOIN "D"."S"."R" AS "A" ON "Z"."ID" = "A"."ID""#,
+            ),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+                ("NOTE", "VARCHAR"),
+                ("ID", "BIGINT"),
+            ])
+        );
+        let comma_sql = r#"SELECT * FROM "D"."S"."L" AS "Z", "D"."S"."R" AS "A""#;
+        assert_eq!(
+            names_types(comma_sql),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+                ("NOTE", "VARCHAR"),
+                ("ID", "BIGINT"),
+            ])
+        );
+        assert_eq!(
+            names_types(
+                r#"SELECT * FROM ("D"."S"."L" AS "Z"
+                                  JOIN "D"."S"."R" AS "A" USING ("ID"))"#,
+            ),
+            using_expected
+        );
+        let nested_alias_sql =
+            r#"SELECT * FROM ("D"."S"."L" AS "Z" JOIN "D"."S"."R" AS "A" USING ("ID")) AS "J""#;
+        assert_eq!(
+            names_types(nested_alias_sql),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+                ("NOTE", "VARCHAR"),
+                ("ID", "BIGINT"),
+            ])
+        );
+        let (_, nested_fields, _) = run_catalog_result(&ctx, &catalog, nested_alias_sql)
+            .await
+            .unwrap();
+        assert_eq!(nested_fields.len(), 6);
+        assert_eq!(&nested_fields[..5], ["TXT", "ID", "PAYLOAD", "K", "NOTE"]);
+        assert!(nested_fields[5].starts_with("ID"));
+        assert_eq!(
+            names_types(
+                r#"SELECT * FROM ("D"."S"."L" AS "Z"
+                                  JOIN "D"."S"."R" AS "A" ON "Z"."ID" = "A"."ID") AS "J""#,
+            ),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+                ("NOTE", "VARCHAR"),
+                ("ID", "BIGINT"),
+            ])
+        );
+        assert_eq!(
+            names_types(
+                r#"SELECT * FROM "D"."S"."L" AS "Z"
+                   LEFT SEMI JOIN "D"."S"."R" AS "A" USING ("ID")"#,
+            ),
+            pair(&[
+                ("TXT", "VARCHAR"),
+                ("ID", "BIGINT"),
+                ("PAYLOAD", "VARIANT"),
+                ("K", "VARIANT"),
+            ])
+        );
+        assert_eq!(
+            names_types(
+                r#"SELECT * FROM "D"."S"."L" AS "Z"
+                   RIGHT ANTI JOIN "D"."S"."R" AS "A" USING ("ID")"#,
+            ),
+            pair(&[("NOTE", "VARCHAR"), ("ID", "BIGINT")])
         );
     }
 
