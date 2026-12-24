@@ -2,7 +2,7 @@
 //! physical table and one logical publication (including all grants).
 use super::*;
 use shirokuma_contracts::clone::{ClonePlan, CloneTable};
-use shirokuma_core::catalog::{CloneSpec, CreateOutcome, ObjectState, PublishOutcome};
+use shirokuma_core::catalog::{Catalog, CloneSpec, CreateOutcome, ObjectState, PublishOutcome};
 use shirokuma_core::operation::{ChildSpec, ChildTarget, CommittedVersion};
 use shirokuma_sql::{
     control::{physical_namespace, physical_table},
@@ -78,6 +78,24 @@ fn snapshot(p: &ClonePlan) -> Result<Option<i64>> {
         .map(str::parse)
         .transpose()
         .map_err(|_| internal("Invalid CLONE snapshot"))
+}
+
+fn publish_clone(
+    catalog: &mut Catalog,
+    id: OperationId,
+    tables: &[(ObjectId, CloneTable)],
+    plans: &[ClonePlan],
+    at: Timestamp,
+) -> Result<PublishOutcome> {
+    if tables.len() != plans.len() {
+        return Err(internal("Incomplete CLONE plan"));
+    }
+    let bindings: Vec<(ObjectId, &str, Option<i64>)> = tables
+        .iter()
+        .zip(plans)
+        .map(|((target, _), p)| Ok((*target, p.uuid.as_str(), snapshot(p)?)))
+        .collect::<Result<_>>()?;
+    catalog.publish_clone(id, &bindings, at)
 }
 
 impl Account {
@@ -199,7 +217,7 @@ impl Account {
                 ));
             }
             if tables.is_empty() {
-                catalog.publish(id, at)?;
+                publish_clone(&mut catalog, id, &tables, &[], at)?;
                 return Ok(None);
             }
             Ok(Some(Reservation {
@@ -321,7 +339,8 @@ impl Account {
                         shirokuma_sql::control::validate_clone_policy_names(&catalog, *target)?;
                     }
                     // Preflight authorization again before any physical side effects.
-                    catalog.clone().publish(id, at)?;
+                    let mut preview = catalog.clone();
+                    publish_clone(&mut preview, id, &res.tables, plans, at)?;
                     res.plans.clone_from(plans);
                     Ok(())
                 })();
@@ -368,10 +387,11 @@ impl Account {
                         at,
                     )?;
                     res.next += 1;
-                    if res.next < res.tables.len()
-                        && creator_valid
-                        && catalog.clone().publish(id, at).is_ok()
-                    {
+                    let can_continue = res.next < res.tables.len() && creator_valid && {
+                        let mut preview = catalog.clone();
+                        publish_clone(&mut preview, id, &res.tables, &res.plans, at).is_ok()
+                    };
+                    if can_continue {
                         ledger.continue_clone(id)?;
                         res.claim(id, &mut ledger, epoch, at)?;
                         terminal = false;
@@ -386,7 +406,7 @@ impl Account {
                                 "CLONE source changed before publication.",
                             ))
                         } else {
-                            catalog.publish(id, at)
+                            publish_clone(&mut catalog, id, &res.tables, &res.plans, at)
                         };
                         let result = match publication {
                             Ok(PublishOutcome::Published { .. }) => {

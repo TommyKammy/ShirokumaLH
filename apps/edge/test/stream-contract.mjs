@@ -726,6 +726,23 @@ assert.deepEqual(await admin("SELECT ID, V FROM GCE ORDER BY ID"), [
   [6, "six"],
 ]);
 
+// Regression: a cloned stream binds to the cloned table UUID and snapshot, so it
+// starts empty and sees changes to the new table only.
+await run(
+  `CREATE SCHEMA ${db}.CL_SRC`,
+  `CREATE TABLE ${db}.CL_SRC.T (ID BIGINT)`,
+  `INSERT INTO ${db}.CL_SRC.T VALUES (1)`,
+  `CREATE STREAM ${db}.CL_SRC.S ON TABLE ${db}.CL_SRC.T`,
+  `INSERT INTO ${db}.CL_SRC.T VALUES (2)`,
+  `CREATE SCHEMA ${db}.CL_DST CLONE ${db}.CL_SRC`,
+);
+assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_DST.S`), []);
+await admin(`INSERT INTO ${db}.CL_DST.T VALUES (3)`);
+assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_SRC.S ORDER BY ID`), [[2]]);
+assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_DST.S ORDER BY ID`), [[3]]);
+assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_SRC.T ORDER BY ID`), [[1], [2]]);
+assert.deepEqual(await admin(`SELECT ID FROM ${db}.CL_DST.T ORDER BY ID`), [[1], [2], [3]]);
+
 assert.deepEqual(await admin("DROP STREAM IF EXISTS MISSING"), [
   ["Drop statement executed successfully (MISSING already dropped)."],
 ]);

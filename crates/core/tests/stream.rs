@@ -2,9 +2,11 @@
 mod common;
 
 use common::*;
-use shirokuma_core::catalog::{CreateOutcome, Detail, NewObject, PublishOutcome, StreamDetail};
+use shirokuma_core::catalog::{
+    CreateOutcome, Detail, NewObject, ObjectState, PublishOutcome, StreamDetail,
+};
 use shirokuma_core::error::ErrorCode;
-use shirokuma_core::id::OperationId;
+use shirokuma_core::id::{ObjectId, OperationId};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::privilege::Privilege;
 
@@ -15,6 +17,184 @@ fn stream_detail(source: shirokuma_core::id::ObjectId, append_only: bool) -> Det
         append_only,
         consumed: None,
     })
+}
+
+fn publish_stream_with(
+    fx: &mut Fx,
+    name_text: &str,
+    source: ObjectId,
+    uuid: &str,
+    consumed: Option<i64>,
+    op: u128,
+) -> ObjectId {
+    let admin = fx.admin("ACCOUNTADMIN");
+    let id = fx.id();
+    let op = OperationId(op);
+    assert_eq!(
+        fx.cat
+            .prepare_create(
+                &admin,
+                ctx(),
+                op,
+                id,
+                NewObject::new(
+                    ObjectKind::Stream,
+                    name(name_text),
+                    Detail::Stream(StreamDetail {
+                        source,
+                        source_table_uuid: String::new(),
+                        append_only: false,
+                        consumed: None,
+                    }),
+                ),
+                fx.now,
+            )
+            .unwrap(),
+        CreateOutcome::Pending(id)
+    );
+    fx.cat.publish_stream(op, uuid, consumed, fx.now).unwrap();
+    id
+}
+
+#[test]
+fn clone_publication_binds_internal_streams_and_preserves_external_ones() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "DB");
+    fx.schema(&admin, "DB.S", false);
+    fx.schema(&admin, "DB.EXT", false);
+    let table = fx.table(&admin, "DB.S.T", &["ID"]);
+    let empty = fx.table(&admin, "DB.S.E", &["ID"]);
+    let ext_table = fx.table(&admin, "DB.EXT.X", &["ID"]);
+    let stream = publish_stream_with(&mut fx, "DB.S.S", table, "source-uuid", Some(5), 701);
+    let empty_stream =
+        publish_stream_with(&mut fx, "DB.S.SE", empty, "empty-source-uuid", Some(3), 702);
+    let ext_stream =
+        publish_stream_with(&mut fx, "DB.S.SX", ext_table, "external-uuid", Some(8), 703);
+
+    let clone_op = OperationId(710);
+    let mut ids = Ids(50_000);
+    let outcome = fx
+        .cat
+        .clone_object(
+            &admin,
+            ctx(),
+            Some(clone_op),
+            &Fx::clone_spec(ObjectKind::Schema, "DB.S", "DB.C"),
+            &mut ids,
+            fx.now,
+        )
+        .unwrap();
+    let CreateOutcome::Pending(root) = outcome else {
+        panic!("unexpected {outcome:?}");
+    };
+    let pending: Vec<(ObjectId, ObjectId)> = fx
+        .cat
+        .objects()
+        .filter(|o| o.state == ObjectState::Pending(clone_op))
+        .map(|o| (o.id, o.cloned_from.unwrap()))
+        .collect();
+    let cloned = |source: ObjectId| pending.iter().find(|(_, src)| *src == source).unwrap().0;
+    let cloned_table = cloned(table);
+    let cloned_empty = cloned(empty);
+    let cloned_stream = cloned(stream);
+    let cloned_empty_stream = cloned(empty_stream);
+    let cloned_ext_stream = cloned(ext_stream);
+
+    let published = fx
+        .cat
+        .publish_clone(
+            clone_op,
+            &[
+                (cloned_table, "clone-uuid", Some(7)),
+                (cloned_empty, "clone-empty-uuid", None),
+            ],
+            fx.now,
+        )
+        .unwrap();
+    assert_eq!(
+        published,
+        PublishOutcome::Published {
+            root,
+            replaced: None
+        }
+    );
+    let internal = fx.cat.stream_detail(cloned_stream).unwrap();
+    assert_eq!(internal.source, cloned_table);
+    assert_eq!(internal.source_table_uuid, "clone-uuid");
+    assert_eq!(internal.consumed, Some(7));
+    let empty_internal = fx.cat.stream_detail(cloned_empty_stream).unwrap();
+    assert_eq!(empty_internal.source, cloned_empty);
+    assert_eq!(empty_internal.source_table_uuid, "clone-empty-uuid");
+    assert_eq!(empty_internal.consumed, None);
+    let external = fx.cat.stream_detail(cloned_ext_stream).unwrap();
+    assert_eq!(external.source, ext_table);
+    assert_eq!(external.source_table_uuid, "external-uuid");
+    assert_eq!(external.consumed, Some(8));
+    // Originals remain untouched.
+    let original = fx.cat.stream_detail(stream).unwrap();
+    assert_eq!(original.source, table);
+    assert_eq!(original.source_table_uuid, "source-uuid");
+    assert_eq!(original.consumed, Some(5));
+    let original_empty = fx.cat.stream_detail(empty_stream).unwrap();
+    assert_eq!(original_empty.source_table_uuid, "empty-source-uuid");
+    assert_eq!(original_empty.consumed, Some(3));
+    fx.invariants();
+}
+
+#[test]
+fn clone_publication_binding_rolls_back_with_publication() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "DB");
+    fx.schema(&admin, "DB.S", false);
+    let table = fx.table(&admin, "DB.S.T", &["ID"]);
+    let stream = publish_stream_with(&mut fx, "DB.S.S", table, "source-uuid", Some(5), 801);
+    let clone_op = OperationId(810);
+    let mut ids = Ids(60_000);
+    fx.cat
+        .clone_object(
+            &admin,
+            ctx(),
+            Some(clone_op),
+            &Fx::clone_spec(ObjectKind::Schema, "DB.S", "DB.C"),
+            &mut ids,
+            fx.now,
+        )
+        .unwrap();
+    let pending: Vec<(ObjectId, ObjectId)> = fx
+        .cat
+        .objects()
+        .filter(|o| o.state == ObjectState::Pending(clone_op))
+        .map(|o| (o.id, o.cloned_from.unwrap()))
+        .collect();
+    let find = |source: ObjectId| pending.iter().find(|(_, src)| *src == source).unwrap().0;
+    let cloned_table = find(table);
+    let cloned_stream = find(stream);
+    // Publishing must reject the changed source and must not leave the binding behind.
+    fx.cat
+        .rename(
+            &admin,
+            ctx(),
+            ObjectKind::Table,
+            &name("DB.S.T"),
+            &name("DB.S.T2"),
+            false,
+        )
+        .unwrap();
+    let err = fx
+        .cat
+        .publish_clone(clone_op, &[(cloned_table, "clone-uuid", Some(7))], fx.now)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+    let detail = fx.cat.stream_detail(cloned_stream).unwrap();
+    assert_eq!(detail.source_table_uuid, "source-uuid");
+    assert_eq!(detail.consumed, Some(5));
+    assert_eq!(
+        fx.cat.object(cloned_stream).unwrap().state,
+        ObjectState::Pending(clone_op)
+    );
+    fx.invariants();
 }
 
 #[test]

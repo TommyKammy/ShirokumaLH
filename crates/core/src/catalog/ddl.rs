@@ -629,6 +629,60 @@ impl Catalog {
         self.transact(|c| c.finish(op, now))
     }
 
+    /// 物理CLONEで作ったテーブルのUUIDとスナップショットを、複製先のStreamへ結び付けて公開する。
+    /// 内部で複製したテーブルを元にする複製済みの保留中のStreamだけを結び付け、外部参照は変えない。
+    pub fn publish_clone(
+        &mut self,
+        op: OperationId,
+        tables: &[(ObjectId, &str, Option<i64>)],
+        now: Timestamp,
+    ) -> Result<PublishOutcome> {
+        self.transact(|c| {
+            let pending = c
+                .pending_ops
+                .get(&op)
+                .filter(|p| p.clone.is_some())
+                .ok_or_else(|| Error::not_found("pending clone"))?;
+            let streams: Vec<ObjectId> = pending
+                .objects
+                .iter()
+                .copied()
+                .filter(|id| {
+                    c.objects
+                        .get(id)
+                        .is_some_and(|o| o.kind == ObjectKind::Stream && o.cloned_from.is_some())
+                })
+                .collect();
+            for id in streams {
+                let source = match c.objects.get(&id).map(|o| &o.detail) {
+                    Some(Detail::Stream(stream)) => stream.source,
+                    _ => continue,
+                };
+                let internally_cloned = c.objects.get(&source).is_some_and(|o| {
+                    o.kind == ObjectKind::Table
+                        && o.state == ObjectState::Pending(op)
+                        && o.cloned_from.is_some()
+                });
+                if !internally_cloned {
+                    continue;
+                }
+                let Some(binding) = tables.iter().find(|(table, ..)| *table == source) else {
+                    return Err(Error::internal("missing CLONE table identity"));
+                };
+                let (_, uuid, snapshot) = *binding;
+                if uuid.is_empty() {
+                    return Err(Error::internal("stream source table identity is missing"));
+                }
+                let Detail::Stream(stream) = &mut c.object_mut(id)?.detail else {
+                    continue;
+                };
+                stream.source_table_uuid = uuid.to_string();
+                stream.consumed = snapshot;
+            }
+            c.finish(op, now)
+        })
+    }
+
     /// 準備した Stream の起点を、エンジンで確かめた元表の版に結び付けてから公開する。
     pub fn publish_stream(
         &mut self,
@@ -1016,6 +1070,11 @@ impl Catalog {
                         }
                         if let Detail::Stream(stream) = &mut detail {
                             stream.source = map(stream.source).unwrap_or(stream.source);
+                        }
+                        if let Detail::Pipe(pipe) = &mut detail {
+                            pipe.table = map(pipe.table).unwrap_or(pipe.table);
+                            pipe.stage = map(pipe.stage).unwrap_or(pipe.stage);
+                            pipe.format = pipe.format.map(|id| map(id).unwrap_or(id));
                         }
                         if let Detail::Task(task) = &mut detail {
                             task.parent = task.parent.map(|id| map(id).unwrap_or(id));
