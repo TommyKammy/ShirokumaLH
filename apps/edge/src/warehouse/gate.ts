@@ -53,6 +53,7 @@ import type {
   InstanceGrant,
   InsertEngineRequest,
   InsertExecution,
+  MlAction,
   ResultSet,
   StageAccess,
   SyncPage,
@@ -256,6 +257,8 @@ interface Waiting {
   allowed: Capability[] | undefined;
   /** 直接参照ステージの一時的な束縛（ステージSELECTのみ）。 */
   stageAccess: StageAccess | undefined;
+  /** 内部のML学習・推論指定（AccountServiceのML経路だけが渡す）。 */
+  ml: MlAction | undefined;
   /** 測定用: 認可の確定まで行い、エンジンには送らない。 */
   probe: boolean;
   resolve(r: Admitted): void;
@@ -868,7 +871,14 @@ export class WarehouseGate {
     session: string,
     sql: string,
     queryId: string,
-    options: { allowed?: Capability[]; actor?: StatementActor; startedMs?: number; stageAccess?: StageAccess; deadlineMs?: number } = {},
+    options: {
+      allowed?: Capability[];
+      actor?: StatementActor;
+      startedMs?: number;
+      stageAccess?: StageAccess;
+      deadlineMs?: number;
+      ml?: MlAction;
+    } = {},
   ): Promise<GateResult> {
     const ticket = ++this.arrivals;
     const run: Run = { id: queryId, abort: new AbortController(), sent: false };
@@ -880,7 +890,7 @@ export class WarehouseGate {
       checkDeadline(run.deadlineMs, this.now);
       throwIfAborted(run);
       const pre = await this.admit(
-        session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
+        session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess, options.ml,
       );
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
       if (!this.limitKnown) await this.loadLimit();
@@ -919,7 +929,7 @@ export class WarehouseGate {
           if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
           checkDeadline(run.deadlineMs, this.now);
           const fresh = await this.admit(
-            session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess,
+            session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess, options.ml,
           );
           if (fresh.kind === "rows" || fresh.kind === "redirect") {
             release();
@@ -936,7 +946,7 @@ export class WarehouseGate {
         throwIfAborted(run);
         checkDeadline(run.deadlineMs, this.now);
         const admitted = await this.admit(
-          session, sql, false, options.allowed, run, size, options.startedMs, options.stageAccess,
+          session, sql, false, options.allowed, run, size, options.startedMs, options.stageAccess, options.ml,
         );
         if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
         if (admitted.kind !== "started") {
@@ -1729,9 +1739,10 @@ export class WarehouseGate {
     size?: string,
     startedMs?: number,
     stageAccess?: StageAccess,
+    ml: MlAction | undefined = undefined,
   ): Promise<Admitted> {
     return new Promise<Admitted>((resolve, reject) => {
-      this.waiting.push({ session, sql, probe, allowed, run, size, startedMs, stageAccess, resolve, reject });
+      this.waiting.push({ session, sql, probe, allowed, run, size, startedMs, stageAccess, ml, resolve, reject });
       if (!this.admitting) void this.admitLoop();
     });
   }
@@ -1796,12 +1807,16 @@ export class WarehouseGate {
       ...(w.stageAccess ? { stage_access: w.stageAccess } : {}),
     });
     if (bound.kind === "done") return { kind: "rows", rows: bound.rows, version, ...(bound.show && {show:bound.show}) };
-    if (w.probe) return { kind: "probe", version, request: bound.request };
+    const baseRequest: WarehouseRequest = {
+      ...bound.request,
+      ...(w.ml === undefined ? {} : { ml: structuredClone(w.ml) }),
+    };
+    if (w.probe) return { kind: "probe", version, request: baseRequest };
     // 制御プレーンが作ったシステムビューの中の専用束縛に限り、アカウントの名前空間を補う。
-    for (const view of bound.request.views as { bindings?: { namespace: string; table: string }[] }[]) {
+    for (const view of baseRequest.views as { bindings?: { namespace: string; table: string }[] }[]) {
       for (const binding of view.bindings ?? []) {
         if (binding.namespace !== "__audit__" || binding.table !== "events") continue;
-        if (!w.run?.auditNamespace) return { kind: "probe", version, request: bound.request };
+        if (!w.run?.auditNamespace) return { kind: "probe", version, request: baseRequest };
         binding.namespace = w.run.auditNamespace;
       }
     }
@@ -1814,7 +1829,7 @@ export class WarehouseGate {
     if (w.run !== undefined) {
       if (info.user_id !== undefined) w.run.user = info.user_id;
       w.run.tag = info.query_tag ?? "";
-      w.run.sent = !bound.request.security.sequences && !bound.request.views.some(savedView);
+      w.run.sent = !baseRequest.security.sequences && !baseRequest.views.some(savedView);
       w.run.size = size;
     }
     // エンジンの待ち行列で待てる時間は、照合した版のキューの上限から、門のキューで待った時間を引いた残り
@@ -1829,9 +1844,9 @@ export class WarehouseGate {
     );
     const request =
       w.run === undefined
-        ? bound.request
+        ? baseRequest
         : {
-            ...bound.request,
+            ...baseRequest,
             query_id: w.run.id,
             query_tag: w.run.tag ?? "",
             timeout_ms: times.timeoutMs,
@@ -1859,8 +1874,10 @@ export class WarehouseGate {
       ).then(async pageDeadline => {
         // A query may join a saved result to a live table. Rebind that table
         // after all storage reads, without sending the stored data to the binder.
-        const check = await this.admit(w.session, w.sql, true, w.allowed, run, undefined, startedMs);
-        if (check.kind !== "probe" || JSON.stringify(check.request) !== JSON.stringify(bound.request)
+        const check = await this.admit(
+          w.session, w.sql, true, w.allowed, run, undefined, startedMs, undefined, w.ml,
+        );
+        if (check.kind !== "probe" || JSON.stringify(check.request) !== JSON.stringify(baseRequest)
             || pageDeadline <= Date.now()) throw missingPage();
         throwIfAborted(run);
         checkDeadline(toolDeadline, this.now);

@@ -16,6 +16,11 @@ chrono = "0.4"
 chrono-tz = "0.10"
 base64 = "0.22"
 hex = "0.4"
+# 2-26 ML: MSTL で季節成分を分解し、残差を ETS で学習する（ADR-0002 §4）。
+# 版を固定し、ライセンスは MIT OR Apache-2.0（augurs-core/ets/mstl）。
+augurs-core = "=0.10.2"
+augurs-ets = { version = "=0.10.2", features = ["mstl"] }
+augurs-mstl = "=0.10.2"
 shirokuma-core = { path = "../core" }
 shirokuma-contracts = { path = "../contracts" }
 datafusion = "=54.2.0"

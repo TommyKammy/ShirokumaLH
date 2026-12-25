@@ -218,8 +218,9 @@ async function executeStatement(
   }
   // 早期の振り分けと拒否（構文の誤りはDOに送らない）。
   const command = d.core.call({ op: "classify", sql });
-  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas, ai_sql } = command;
+  const { route, cancel_query, insert_values, insert_select, simple_delete, simple_update, truncate, ctas, ai_sql, ml } = command;
   const aiSql = ai_sql !== undefined && ai_sql !== null;
+  const mlStatement = ml !== undefined && ml !== null;
   const maintenance = command.maintenance === true;
   // An omitted operation ID still needs durable admission: without the original
   // query ID in the journal a lost commit reply cannot be indexed on recovery.
@@ -238,18 +239,18 @@ async function executeStatement(
   if ((command.files === "Put" || command.files === "Get") && options.route !== "CLI") {
     throw edgeError("FEATURE_NOT_SUPPORTED", "PUT and GET require the CLI.");
   }
-  if ((command.stage_select || aiSql) && operationId !== undefined) throw operationIdsForWarehouse();
+  if ((command.stage_select || aiSql || mlStatement) && operationId !== undefined) throw operationIdsForWarehouse();
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
     if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
     checkDeadline(options.deadlineMs);
     return queryControl(d, key, cancel_query, auditActor(event));
   }
-  if (ctas || route === "control" || dataWrite || command.stage_select || aiSql) {
+  if (ctas || route === "control" || dataWrite || command.stage_select || aiSql || mlStatement) {
     checkDeadline(options.deadlineMs);
     const queryId = event?.query_id ?? crypto.randomUUID();
     const caller = options.route === "WEB" ? "WORKBENCH" : options.route ?? "SQL";
-    const r = await fromAccount(() => aiSql
+    const r = await fromAccount(() => aiSql || mlStatement
       ? d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, caller, options.deadlineMs)
       : d.account.execute(key, sql, options.allowed, operation, auditActor(event), queryId, options.expectedVersion, undefined, options.deadlineMs));
     if (event && r.profile) event.profile = r.profile;

@@ -116,6 +116,8 @@ pub fn statement_label(cmd: &Command) -> String {
         Command::AlterTask { .. } => "ALTER TASK".into(),
         Command::ExecuteTask { .. } => "EXECUTE TASK".into(),
         Command::CreateAiModel { .. } => "CREATE AI MODEL".into(),
+        Command::CreateMlModel { .. } => "CREATE ML MODEL".into(),
+        Command::AlterMlModel { .. } => "ALTER ML MODEL".into(),
         Command::CreateStorageIntegration { .. } => "CREATE INTEGRATION".into(),
         Command::AlterStorageIntegration { .. } => "ALTER INTEGRATION".into(),
         Command::CreatePipe { .. } => "CREATE PIPE".into(),

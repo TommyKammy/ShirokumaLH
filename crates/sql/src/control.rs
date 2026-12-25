@@ -1007,6 +1007,10 @@ impl Control<'_> {
                 );
                 self.create_simple(&p, ctx, new)
             }
+            Command::CreateMlModel { .. } | Command::AlterMlModel { .. } => Err(Error::new(
+                ErrorCode::FeatureNotSupported,
+                "ML model training requires the ML execution path.",
+            )),
             Command::CreateStorageIntegration {
                 mode,
                 name,
@@ -3657,6 +3661,49 @@ impl Control<'_> {
                 }
                 Ok(r)
             }
+            ShowKind::MlModels => {
+                let mut r = ResultSet::new(&[
+                    ("created_on", ColumnType::Timestamp),
+                    ("name", ColumnType::Text),
+                    ("database_name", ColumnType::Text),
+                    ("schema_name", ColumnType::Text),
+                    ("kind", ColumnType::Text),
+                    ("season_length", ColumnType::Int),
+                    ("owner", ColumnType::Text),
+                    ("comment", ColumnType::Text),
+                ]);
+                for s in self.schemas_in(p, scope)? {
+                    let db = self.catalog.object(s).and_then(|o| o.parent);
+                    for o in self.visible(p, ObjectKind::MlModel, Some(s))? {
+                        if !keep(&o) {
+                            continue;
+                        }
+                        let Detail::MlModel(detail) = &o.detail else {
+                            continue;
+                        };
+                        let season = self
+                            .catalog
+                            .ml_model_state(o.id)
+                            .map(|state| state.season_length)
+                            .unwrap_or(7);
+                        push(
+                            &mut r,
+                            &o,
+                            vec![
+                                ts(o.created_at),
+                                Value::Text(o.name.as_str().into()),
+                                Value::Text(db.map(|d| self.name_of(d)).unwrap_or_default()),
+                                Value::Text(self.name_of(s)),
+                                Value::Text(detail.kind.name().into()),
+                                Value::Int(i64::from(season)),
+                                self.owner_name(&o),
+                                o.comment.clone().into(),
+                            ],
+                        );
+                    }
+                }
+                Ok(r)
+            }
             ShowKind::Pipes => {
                 let mut r = ResultSet::new(&[
                     ("created_on", ColumnType::Timestamp),
@@ -4142,6 +4189,27 @@ impl Control<'_> {
                     ("PURPOSES".into(), purposes),
                     ("DIMENSION".into(), dimension),
                     ("OWNER".into(), self.name_of(o.owner)),
+                ] {
+                    rows.push(vec![Value::Text(k), Value::Text(v)]);
+                }
+                Ok(rows)
+            }
+            Detail::MlModel(detail) => {
+                let mut rows = ResultSet::new(&[
+                    ("property", ColumnType::Text),
+                    ("property_value", ColumnType::Text),
+                ]);
+                let season = self
+                    .catalog
+                    .ml_model_state(id)
+                    .map(|state| state.season_length.to_string())
+                    .unwrap_or_else(|| "7".to_string());
+                for (k, v) in [
+                    ("NAME".into(), o.name.as_str().to_string()),
+                    ("KIND".into(), detail.kind.name().to_string()),
+                    ("SEASON_LENGTH".into(), season),
+                    ("OWNER".into(), self.name_of(o.owner)),
+                    ("COMMENT".into(), o.comment.clone().unwrap_or_default()),
                 ] {
                     rows.push(vec![Value::Text(k), Value::Text(v)]);
                 }

@@ -311,7 +311,19 @@ fn ai_and_vector_functions_are_classified_conservatively() {
             f.name()
         );
     }
-    // ML 関数は 2-26/2-27 まで分類に載せない（未対応として拒否する）。
+    // 推論の表関数は読み取り。スカラー呼び出しや未対応の分類は拒否する。
+    assert_eq!(caps("SELECT * FROM TABLE(FORECAST(db.s.f, 14))"), R);
+    assert_eq!(
+        caps("SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, 123.5))"),
+        R
+    );
+    assert_eq!(
+        rejected(
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.f, 1))",
+            &NoDefinitions
+        ),
+        ErrorCode::FeatureNotSupported
+    );
     for f in ["FORECAST", "ANOMALY_DETECTION", "CLASSIFICATION"] {
         assert_eq!(
             rejected(&format!("SELECT {f}(m, x) FROM t"), &NoDefinitions),

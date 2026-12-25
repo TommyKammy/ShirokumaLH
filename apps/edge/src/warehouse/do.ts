@@ -432,6 +432,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
         ...(query.startedMs !== undefined ? { startedMs: query.startedMs } : {}),
         ...(query.stageAccess ? { stageAccess: query.stageAccess } : {}),
         ...(query.deadlineMs !== undefined ? { deadlineMs: query.deadlineMs } : {}),
+        ...(query.ml === undefined ? {} : { ml: query.ml }),
       });
       if (r.kind === "redirect") return r;
       if (r.kind !== "engine") throw edgeError("INTERNAL_ERROR", "Unexpected query result.");
@@ -448,6 +449,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
         authorization: r.request.result_authorization ? JSON.stringify(r.request.result_authorization) : null,
         aiProof: aiSourceProof(r.request),
         mappingPins: res.headers.get("x-shirokuma-internal-mapping-pins"),
+        contentType: res.headers.get("content-type"),
+        mlMarker: res.headers.get("x-shirokuma-internal-ml"),
       };
     });
   }

@@ -84,6 +84,10 @@ pub enum Request {
         #[serde(default)]
         table: Option<String>,
     },
+    MlPlan {
+        session: String,
+        sql: String,
+    },
     UsableWarehouse {
         session: String,
     },
@@ -162,6 +166,7 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
             model,
             table,
         } => account.ai_context(&session, model.as_deref(), table.as_deref()),
+        Request::MlPlan { session, sql } => account.ml_plan(&session, &sql),
         Request::Bind {
             started_ms,
             session,
@@ -229,13 +234,26 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
                 Ok(json!({"route": "control", "ai_history": true}))
             } else {
                 shirokuma_sql::parse(&sql).and_then(|a| {
+            use shirokuma_contracts::command::Command;
+            if let shirokuma_sql::Statement::Command(cmd) = &a.statement
+                && matches!(
+                    cmd,
+                    Command::CreateMlModel { .. } | Command::AlterMlModel { .. }
+                )
+            {
+                return Ok(json!({"route": a.route, "ml": "train"}));
+            }
+            if let shirokuma_sql::Statement::Query(stmt) = &a.statement
+                && shirokuma_sql::ml::inference_statement(stmt)?.is_some()
+            {
+                return Ok(json!({"route": a.route, "ml": "infer"}));
+            }
             if let shirokuma_sql::Statement::Query(stmt) = &a.statement
                 && let Some(plan) = shirokuma_sql::ai_sql::plan_statement(stmt)?
             {
                 return Ok(json!({"route": a.route, "ai_sql": plan}));
             }
             use shirokuma_sql::lexer::{Kind, tokenize};
-            use shirokuma_contracts::command::Command;
             if let shirokuma_sql::Statement::Command(cmd) = &a.statement
                 && let Command::CreateAiModel {
                     model_name,

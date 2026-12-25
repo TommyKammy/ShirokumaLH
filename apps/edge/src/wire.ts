@@ -83,6 +83,7 @@ export function gateResponse(r: GateResult): Response {
       const headers = new Headers(r.response.headers);
       headers.delete("x-shirokuma-internal-mapping-pins");
       headers.delete("x-shirokuma-profile-ref");
+      headers.delete("x-shirokuma-internal-ml");
       // エンジンは直接参照した表の版を返す。更新中の旧エンジンから内部の版も届いた場合だけ伏せる。
       // snapshot_id は64ビットなので、検査後にJSONを再構築しない。
       const pins = headers.get("x-shirokuma-pinned");

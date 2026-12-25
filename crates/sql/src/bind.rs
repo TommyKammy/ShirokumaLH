@@ -302,6 +302,12 @@ pub fn bind_with_history_stage(
             ));
         }
         analyze::Statement::Query(stmt) => {
+            if crate::ml::inference_statement(stmt)?.is_some() {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "ML inference requires the ML execution path.",
+                ));
+            }
             let mut stmt = stmt.as_ref().clone();
             let stage_spec = crate::stage::inspect_stage_query(&stmt)?;
             let mut stage_stages: Vec<StageBinding> = Vec::new();

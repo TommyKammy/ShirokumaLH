@@ -117,6 +117,10 @@ probe() {
     }
     return
   fi
+  if [[ "${LH_TEST:-gc}" == ml ]]; then
+    node test/ml-timeseries-contract.mjs "$1" "$2"
+    return
+  fi
   node test/gc-contract.mjs "$1" "$work/$2" "$2" || {
     grep -E 'GC |maintenance|Workflow|ERROR|Error:' "$work/$2" | tail -12 | cut -c1-120 >&2
     exit 1
@@ -150,7 +154,7 @@ if [[ "${LH_TEST:-gc}" == clone ]]; then
   interval=3600
 elif [[ "${LH_TEST:-gc}" == stream ]]; then
   interval=2
-elif [[ "${LH_TEST:-gc}" == merge || "${LH_TEST:-gc}" == routines || "${LH_TEST:-gc}" == metadata || "${LH_TEST:-gc}" == task || "${LH_TEST:-gc}" == resource-monitor ]]; then
+elif [[ "${LH_TEST:-gc}" == merge || "${LH_TEST:-gc}" == routines || "${LH_TEST:-gc}" == metadata || "${LH_TEST:-gc}" == task || "${LH_TEST:-gc}" == resource-monitor || "${LH_TEST:-gc}" == ml ]]; then
   interval=3600
 else
   interval=4

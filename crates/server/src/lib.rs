@@ -40,11 +40,13 @@ use serde_json::json;
 use shirokuma_core::ErrorCode;
 use shirokuma_core::id::OperationId;
 use shirokuma_engine::{
-    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, MappingPin, Prepared,
-    SecurityContext, StageBinding, StatementResult, StatementScope, StreamBinding, ViewBinding,
+    Binding, ColumnChangeSpec, ColumnSpec, Engine, EngineError, Evidence, MappingPin, MlAction,
+    MlOutcome, Prepared, SecurityContext, StageBinding, StatementResult, StatementScope,
+    StreamBinding, ViewBinding,
 };
 
 pub const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+pub const OCTET_STREAM: &str = "application/octet-stream";
 
 /// エラーの応答（仕様書 §10.3 の `{ code, sqlstate, message, query_id }`）。
 pub struct ApiError(pub EngineError);
@@ -153,6 +155,14 @@ struct ExecuteStatement {
     /// エンジンの待ち行列で待てる時間（ミリ秒。`STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` の残り。0か省略で無制限）。
     #[serde(default)]
     queue_timeout_ms: Option<u64>,
+    /// 内部の ML 学習・推論（2-26）。通常の認可 SELECT の束縛と同じ経路で実行する。
+    #[serde(default)]
+    ml: Option<serde_json::Value>,
+}
+
+enum PreparedChoice {
+    Normal(Prepared),
+    Ml(MlOutcome),
 }
 
 /// サーバーの状態。
@@ -649,6 +659,8 @@ pub(crate) fn access_profile(profile: Option<String>, access: Option<&str>) -> O
 
 async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Response> {
     let hidden = req.security.protected_function;
+    let ml = req.ml.map(MlAction::from_value).transpose()?;
+    let rows_limit = req.rows_per_resultset;
     let engine = Arc::clone(&state.engine);
     let evidence = match &req.operation_id {
         Some(op) => Some(Evidence {
@@ -685,10 +697,18 @@ async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Resp
     let prepare_engine = Arc::clone(&engine);
     let (prepared, profile) = prepare_task(
         async move {
-            shirokuma_engine::profile::scope(
-                req.profile_owners,
-                prepare_engine.prepare_scoped(&sql, &scope, evidence),
-            )
+            shirokuma_engine::profile::scope(req.profile_owners, async move {
+                match ml {
+                    Some(ml) => prepare_engine
+                        .prepare_ml_scoped(&sql, &scope, evidence, &ml)
+                        .await
+                        .map(PreparedChoice::Ml),
+                    None => prepare_engine
+                        .prepare_scoped(&sql, &scope, evidence)
+                        .await
+                        .map(PreparedChoice::Normal),
+                }
+            })
             .await
         },
         req.queue_timeout_ms,
@@ -697,21 +717,39 @@ async fn execute_bound(state: AppState, req: ExecuteStatement) -> ApiResult<Resp
     )
     .await?;
     let mut added_bytes = None;
-    let result = match prepared {
-        Prepared::Done(r) => r,
-        Prepared::Write(w) => {
-            let r = engine.commit_prepared(&w, None).await?;
-            // コミットしたら、書いたファイルのバイト数をエッジに返す（保存量の上限。仕様書 §6.4）。
-            if r.committed_snapshot.is_some() {
-                added_bytes = w.body.as_ref().map(|b| b.added_files_size());
-            }
-            r
+    let mut ml_marker = None;
+    let (body, content_type, result) = match prepared {
+        PreparedChoice::Normal(prepared) => {
+            let result = match prepared {
+                Prepared::Done(r) => r,
+                Prepared::Write(w) => {
+                    let r = engine.commit_prepared(&w, None).await?;
+                    // コミットしたら、書いたファイルのバイト数をエッジに返す（保存量の上限。仕様書 §6.4）。
+                    if r.committed_snapshot.is_some() {
+                        added_bytes = w.body.as_ref().map(|b| b.added_files_size());
+                    }
+                    r
+                }
+            };
+            let body = to_ipc_with_limit(&result, rows_limit)?;
+            (body, ARROW_STREAM, result)
+        }
+        PreparedChoice::Ml(MlOutcome::Result(result)) => {
+            ml_marker = Some("infer");
+            let body = to_ipc_with_limit(&result, rows_limit)?;
+            (body, ARROW_STREAM, result)
+        }
+        PreparedChoice::Ml(MlOutcome::Train { artifact, select }) => {
+            ml_marker = Some("train");
+            (artifact, OCTET_STREAM, select)
         }
     };
-    let body = to_ipc_with_limit(&result, req.rows_per_resultset)?;
     let profile = access_profile(profile, result.access.as_deref());
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ARROW_STREAM));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(marker) = ml_marker {
+        headers.insert("x-shirokuma-internal-ml", HeaderValue::from_static(marker));
+    }
     if !hidden && let Some(profile) = profile {
         if profile.len() <= PROFILE_HEADER_LIMIT
             && let Ok(value) = HeaderValue::from_str(&profile)

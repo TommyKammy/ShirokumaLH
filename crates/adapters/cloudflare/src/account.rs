@@ -155,6 +155,16 @@ pub enum Entry {
         source: StreamSource,
         now: i64,
     },
+    /// 学習済み ML モデルの成果物と可視範囲を、原子的に公開・再学習する。
+    PublishMl {
+        session: String,
+        sql: String,
+        proof: String,
+        artifact: String,
+        operation: U128,
+        seed: U128,
+        now: i64,
+    },
     AbandonStream {
         session: String,
         operation: U128,
@@ -630,6 +640,7 @@ mod ctas;
 pub use ctas::{CtasInput, CtasStep};
 mod stream;
 pub use stream::StreamSource;
+mod ml;
 mod resource;
 mod task;
 pub use task::TaskStepAction;
@@ -689,6 +700,8 @@ pub struct Account {
     /// 費用の上限と使用量（仕様書 §6.4）。
     usage: Usage,
     metering: metering::Metering,
+    /// ML 学習の公開操作の再送を冪等にする（記録から再生できる）。
+    ml_publish: BTreeMap<u128, ml::MlPublishRecord>,
 }
 
 /// 許可の応答（`renew_at` はミリ秒）。
@@ -896,6 +909,15 @@ impl Account {
                 source,
                 now,
             } => self.publish_stream(session, *operation, source, *now),
+            Entry::PublishMl {
+                session,
+                sql,
+                proof,
+                artifact,
+                operation,
+                seed,
+                now,
+            } => self.publish_ml(session, sql, proof, artifact, operation.0, seed.0, *now),
             Entry::AbandonStream {
                 session,
                 operation,
@@ -1401,6 +1423,15 @@ impl Account {
                 let Statement::Command(cmd) = &analysis.statement else {
                     return Err(internal("invalid route"));
                 };
+                if matches!(
+                    cmd,
+                    Command::CreateMlModel { .. } | Command::AlterMlModel { .. }
+                ) {
+                    return Err(Error::new(
+                        ErrorCode::FeatureNotSupported,
+                        "ML model training requires the ML execution path.",
+                    ));
+                }
                 if matches!(cmd, Command::CreateStream { .. }) {
                     return self.prepare_stream(session, *operation, sql, *seed, *now);
                 }

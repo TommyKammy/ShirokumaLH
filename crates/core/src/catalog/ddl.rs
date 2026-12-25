@@ -11,13 +11,14 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::{
-    AssignmentKey, Catalog, Detail, FutureKey, GrantKey, GrantTarget, NameContext, Object,
-    ObjectState, Principal, RoleSet,
+    AssignmentKey, Catalog, Detail, FutureKey, GrantKey, GrantTarget, MlModelState, NameContext,
+    Object, ObjectState, Principal, RoleSet,
 };
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{IdAllocator, ObjectId, OperationId, Timestamp};
 use crate::ident::{Ident, ObjectName};
 use crate::kind::{ObjectKind, Scope};
+use crate::ml::{MlModelDetail, VisibilityScope};
 use crate::param::{Param, ParamLevel, ParamValue, Params};
 use crate::privilege::{Privilege, object_privileges, read_privilege};
 
@@ -70,6 +71,22 @@ pub struct NewObject {
     pub detail: Detail,
     pub params: Params,
     pub comment: Option<String>,
+}
+
+fn validate_ml_state(season_length: u16, artifact: &[u8]) -> Result<()> {
+    if !(2..=64).contains(&season_length) {
+        return Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            "ML season_length must be between 2 and 64.",
+        ));
+    }
+    if artifact.is_empty() || artifact.len() > 32_768 {
+        return Err(Error::new(
+            ErrorCode::InvalidParameterValue,
+            "The ML model artifact must be between 1 and 32768 bytes.",
+        ));
+    }
+    Ok(())
 }
 
 impl NewObject {
@@ -381,6 +398,12 @@ impl Catalog {
             Detail::AiModel(detail) => detail.validate(),
             Detail::MlModel(detail) => {
                 detail.validate()?;
+                if detail.training_scope.time_dependent {
+                    return Err(Error::new(
+                        ErrorCode::InvalidParameterValue,
+                        "An ML model cannot be trained from a time-dependent policy.",
+                    ));
+                }
                 let Some(user) = user else {
                     return Err(Error::not_found("ML MODEL"));
                 };
@@ -560,6 +583,136 @@ impl Catalog {
                 },
                 PublishOutcome::Existing(e) => CreateOutcome::Existing(e),
             })
+        })
+    }
+
+    /// 学習済みの ML モデルを、成果物と可視範囲を同じ変更で作る。
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_ml_model(
+        &mut self,
+        p: &Principal,
+        ctx: NameContext,
+        id: ObjectId,
+        new: NewObject,
+        season_length: u16,
+        artifact: Vec<u8>,
+        now: Timestamp,
+    ) -> Result<CreateOutcome> {
+        validate_ml_state(season_length, &artifact)?;
+        if new.kind != ObjectKind::MlModel || !matches!(new.detail, Detail::MlModel(_)) {
+            return Err(Error::internal("detail does not match ML model kind"));
+        }
+        self.transact(|c| {
+            match c.prepare_create_inner(p, ctx, IMMEDIATE, id, new, now)? {
+                CreateOutcome::Pending(_) => {}
+                other => return Ok(other),
+            }
+            let root = match c.finish(IMMEDIATE, now)? {
+                PublishOutcome::Published { root, .. } => root,
+                other => {
+                    return Err(Error::internal(format!(
+                        "unexpected ML model publication outcome: {other:?}"
+                    )));
+                }
+            };
+            c.ml_states.insert(
+                root,
+                MlModelState {
+                    season_length,
+                    artifact,
+                },
+            );
+            Ok(CreateOutcome::Created(root))
+        })
+    }
+
+    /// 学習前に、ML モデルの作成先の権限と名前の空きを確かめる。
+    pub fn ml_create_target(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<()> {
+        let rs = self.role_set(p)?;
+        let kind = ObjectKind::MlModel;
+        let parent = self.resolve_parent(kind, ctx, name)?;
+        let display = Self::display(name);
+        if parent.is_some_and(|id| !self.is_live(id)) {
+            return Err(Error::not_found(&display));
+        }
+        self.check_create_privilege(&rs, kind, parent, &display)?;
+        let _ = self.plan_create(&rs, kind, parent, name.name(), CreateMode::Create, &display)?;
+        Ok(())
+    }
+
+    /// 再学習の対象を、所有者の権限で解決する。
+    pub fn ml_retrain_target(
+        &self,
+        p: &Principal,
+        ctx: NameContext,
+        name: &ObjectName,
+    ) -> Result<(ObjectId, MlModelDetail, MlModelState)> {
+        let rs = self.role_set(p)?;
+        let id = self.resolve_visible(rs.all(), ObjectKind::MlModel, ctx, name)?;
+        self.authorize(rs.all(), id, Privilege::Ownership, &self.qualified_name(id))?;
+        let o = self
+            .objects
+            .get(&id)
+            .filter(|o| o.is_active())
+            .ok_or_else(|| Error::not_found("ML MODEL"))?;
+        let Detail::MlModel(detail) = &o.detail else {
+            return Err(Error::internal("not an ML model"));
+        };
+        let state = self
+            .ml_states
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "ML MODEL"))?;
+        Ok((id, detail.clone(), state))
+    }
+
+    /// 再学習の成功時だけ、既存モデルの成果物と可視範囲を原子的に差し替える。
+    pub fn retrain_ml_model(
+        &mut self,
+        p: &Principal,
+        id: ObjectId,
+        training_scope: VisibilityScope,
+        artifact: Vec<u8>,
+        _now: Timestamp,
+    ) -> Result<()> {
+        self.transact(|c| {
+            let rs = c.role_set(p)?;
+            let visible = c.is_visible(rs.all(), id);
+            if !visible {
+                return Err(Error::not_found("ML MODEL"));
+            }
+            c.authorize(rs.all(), id, Privilege::Ownership, &c.qualified_name(id))?;
+            let season = c
+                .ml_states
+                .get(&id)
+                .map(|s| s.season_length)
+                .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "ML MODEL"))?;
+            validate_ml_state(season, &artifact)?;
+            let object = c
+                .objects
+                .get(&id)
+                .filter(|o| o.is_active() && o.kind == ObjectKind::MlModel)
+                .ok_or_else(|| Error::not_found("ML MODEL"))?;
+            let Detail::MlModel(existing) = &object.detail else {
+                return Err(Error::internal("not an ML model"));
+            };
+            let detail = MlModelDetail {
+                training_scope,
+                ..existing.clone()
+            };
+            c.validate_detail(&rs, p.user, &Detail::MlModel(detail.clone()), None)?;
+            let object = c.object_mut(id)?;
+            object.detail = Detail::MlModel(detail);
+            object.version += 1;
+            if let Some(state) = c.ml_states.get_mut(&id) {
+                state.artifact = artifact;
+            }
+            Ok(())
         })
     }
 

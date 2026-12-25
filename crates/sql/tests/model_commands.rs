@@ -1,13 +1,20 @@
-//! AI MODEL の管理文と ML MODEL の未対応（仕様書 §9.14.1）。
+//! AI MODEL・ML MODEL の管理文と ML の推論文（仕様書 §9.14.1、ml-timeseries.md）。
 
+use std::collections::BTreeMap;
+
+use shirokuma_contracts::capability::{Capabilities, Route};
 use shirokuma_contracts::command::{
     Command, GrantOn, Name, ObjectType, Privileges, ShowIn, ShowKind, ShowPage,
 };
 use shirokuma_contracts::result::Value;
-use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
+use shirokuma_core::catalog::{
+    BootstrapConfig, Catalog, Detail, FirstAdmin, NewObject, SystemRoles,
+};
 use shirokuma_core::error::{ErrorCode, Result};
 use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
 use shirokuma_core::ident::Ident;
+use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::ml::{MlModelDetail, MlModelKind, VisibilityScope};
 use shirokuma_core::session::Session;
 use shirokuma_sql::control::{Control, Outcome};
 use shirokuma_sql::{Statement, parse};
@@ -23,25 +30,331 @@ fn command(sql: &str) -> Command {
 }
 
 #[test]
-fn ml_model_statements_remain_feature_not_supported() {
+fn ml_model_statements_are_parsed() {
+    assert_eq!(
+        command(
+            "CREATE ML MODEL db.s.forecast TYPE = FORECAST AS SELECT ts, value FROM db.s.sales"
+        ),
+        Command::CreateMlModel {
+            name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+            kind: "FORECAST".into(),
+            season_length: None,
+            definition: "SELECT ts, value FROM db.s.sales".into(),
+        }
+    );
+    assert_eq!(
+        command(
+            "CREATE ML MODEL \"Db\".\"S\".\"M\" TYPE = ANOMALY_DETECTION SEASON_LENGTH = 7 AS SELECT ts, y FROM \"Db\".\"S\".\"T\";"
+        ),
+        Command::CreateMlModel {
+            name: Name(vec!["Db".into(), "S".into(), "M".into()]),
+            kind: "ANOMALY_DETECTION".into(),
+            season_length: Some(7),
+            definition: "SELECT ts, y FROM \"Db\".\"S\".\"T\"".into(),
+        }
+    );
+    assert_eq!(
+        command("ALTER ML MODEL db.s.forecast RETRAIN"),
+        Command::AlterMlModel {
+            name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+        }
+    );
+    assert_eq!(
+        command("alter ml model m retrain;"),
+        Command::AlterMlModel {
+            name: Name::simple("M"),
+        }
+    );
+    assert_eq!(
+        command("SHOW ML MODELS"),
+        Command::Show {
+            kind: ShowKind::MlModels,
+            history: false,
+            like: None,
+            scope: ShowIn::Current,
+            page: ShowPage::default(),
+        }
+    );
+    assert_eq!(
+        command("SHOW ML MODELS IN SCHEMA db.s"),
+        Command::Show {
+            kind: ShowKind::MlModels,
+            history: false,
+            like: None,
+            scope: ShowIn::Schema(Name(vec!["DB".into(), "S".into()])),
+            page: ShowPage::default(),
+        }
+    );
+    assert_eq!(
+        command("DESC ML MODEL db.s.forecast"),
+        Command::Describe {
+            signature: None,
+            object_type: ObjectType::MlModel,
+            name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+        }
+    );
+    assert_eq!(
+        command("DROP ML MODEL db.s.forecast"),
+        Command::Drop {
+            signature: None,
+            object_type: ObjectType::MlModel,
+            if_exists: false,
+            name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+        }
+    );
+    assert_eq!(
+        command("grant usage on ml model db.s.forecast to role analyst;"),
+        Command::Grant {
+            privileges: Privileges::List(vec!["USAGE".into()]),
+            on: GrantOn::Object {
+                signature: None,
+                object_type: ObjectType::MlModel,
+                name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+            },
+            to: "ANALYST".into(),
+            with_grant_option: false,
+        }
+    );
+    assert_eq!(
+        command("revoke usage on ml model db.s.forecast from role analyst;"),
+        Command::Revoke {
+            grant_option_for: false,
+            privileges: Privileges::List(vec!["USAGE".into()]),
+            on: GrantOn::Object {
+                signature: None,
+                object_type: ObjectType::MlModel,
+                name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
+            },
+            from: "ANALYST".into(),
+            cascade: false,
+        }
+    );
+    assert_eq!(
+        command("CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t").route(),
+        Route::Control
+    );
+    assert_eq!(
+        command("ALTER ML MODEL db.s.m RETRAIN").capabilities(),
+        Capabilities::ADMIN.union(Capabilities::READ)
+    );
+    assert_eq!(
+        command("CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t")
+            .capabilities(),
+        Capabilities::ADMIN.union(Capabilities::READ)
+    );
+    assert_eq!(command("SHOW ML MODELS").capabilities(), Capabilities::READ);
+    let forecast = parse("SELECT * FROM TABLE(FORECAST(db.s.f, 14))").unwrap();
+    assert_eq!(forecast.route, Route::Warehouse);
+    assert_eq!(
+        forecast
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default()
+            )
+            .unwrap(),
+        Capabilities::READ
+    );
+    let anomaly = parse("SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, 123.5))").unwrap();
+    assert_eq!(anomaly.route, Route::Warehouse);
+    assert_eq!(
+        anomaly
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default()
+            )
+            .unwrap(),
+        Capabilities::READ
+    );
+}
+
+#[test]
+fn ml_model_create_rejects_invalid_definitions() {
     for sql in [
-        "CREATE ML MODEL db.s.forecast TYPE = FORECAST AS SELECT ts, value FROM db.s.sales",
-        "CREATE ML MODEL \"Db\".\"S\".\"M\" TYPE = CLASSIFICATION AS SELECT * FROM t;",
-        "ALTER ML MODEL db.s.forecast RETRAIN",
-        "alter ml model m retrain;",
-        "SHOW ML MODELS",
-        "SHOW ML MODELS IN SCHEMA db.s",
-        "show ml models in schema s;",
-        "DESC ML MODEL db.s.forecast",
-        "DROP ML MODEL db.s.forecast",
-        "grant usage on ml model db.s.forecast to role analyst;",
-        "revoke usage on ml model db.s.forecast from role analyst;",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = BOGUS AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST SEASON_LENGTH = 0 AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST SEASON_LENGTH = 1 AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST SEASON_LENGTH = 65 AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y * 2 FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t WHERE y > 0",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT s.ts, s.y FROM db.s.t s JOIN db.s.u u ON s.ts = u.ts",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t AT(OFFSET => 0)",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y, ts FROM db.s.t",
+        "CREATE OR REPLACE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t",
     ] {
         let err = parse(sql).expect_err(sql);
-        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err:?}");
-        assert!(err.message.contains("not supported yet"), "{sql}: {err:?}");
-        assert!(!err.message.contains("2-20"), "{sql}: {err:?}");
+        assert!(
+            matches!(
+                err.code,
+                ErrorCode::InvalidParameterValue
+                    | ErrorCode::SyntaxError
+                    | ErrorCode::FeatureNotSupported
+            ),
+            "{sql}: {err:?}"
+        );
     }
+    for sql in [
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 0))",
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 65))",
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 1.5))",
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 0)) FROM t",
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 1)) WHERE 1 = 1",
+        "SELECT ts FROM TABLE(FORECAST(db.s.f, 1))",
+        "SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, NULL))",
+        "SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, CAST('NaN' AS DOUBLE)))",
+    ] {
+        let parsed = parse(sql);
+        let rejected = match parsed {
+            Err(e) => e,
+            Ok(a) => a
+                .capabilities(
+                    &shirokuma_sql::classify::NoDefinitions,
+                    &shirokuma_sql::classify::NameScope::default(),
+                )
+                .expect_err(sql),
+        };
+        assert!(
+            matches!(
+                rejected.code,
+                ErrorCode::InvalidParameterValue
+                    | ErrorCode::SyntaxError
+                    | ErrorCode::FeatureNotSupported
+            ),
+            "{sql}: {rejected:?}"
+        );
+    }
+    let classification = parse("SELECT * FROM TABLE(CLASSIFICATION(db.s.f, 1))").unwrap();
+    assert_eq!(
+        classification
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default()
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::FeatureNotSupported
+    );
+    let scalar = parse("SELECT FORECAST(db.s.f, 1) FROM t").unwrap();
+    assert_eq!(
+        scalar
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default()
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::ObjectNotFound
+    );
+}
+
+#[test]
+fn ml_model_show_describe_drop_visibility_and_no_artifact() {
+    let mut fx = Fx::new();
+    fx.all(
+        "CREATE DATABASE DB; CREATE SCHEMA DB.S; USE SCHEMA DB.S; \
+         CREATE TABLE DB.S.SALES (TS BIGINT, Y DOUBLE)",
+    );
+    let p = fx.cat.principal(&fx.session);
+    let roles = fx.cat.role_set(&p).unwrap();
+    let table = fx
+        .cat
+        .resolve(
+            &p,
+            ObjectKind::Table,
+            fx.session.name_context(),
+            &shirokuma_core::ident::ObjectName::parse("DB.S.SALES", false).unwrap(),
+        )
+        .unwrap();
+    let scope = VisibilityScope::new(
+        p.user.unwrap(),
+        roles.primary(),
+        roles.all().clone(),
+        BTreeMap::new(),
+        BTreeMap::from([(table, fx.cat.object(table).unwrap().version)]),
+    );
+    let detail = MlModelDetail::new(
+        MlModelKind::Forecast,
+        "SELECT \"TS\", \"Y\" FROM \"DB\".\"S\".\"SALES\"",
+        vec![table],
+        scope,
+    )
+    .unwrap();
+    fx.cat
+        .create_ml_model(
+            &p,
+            fx.session.name_context(),
+            ObjectId(5000),
+            NewObject::new(
+                ObjectKind::MlModel,
+                shirokuma_core::ident::ObjectName::parse("DB.S.F", false).unwrap(),
+                Detail::MlModel(detail),
+            ),
+            7,
+            b"secret-artifact".to_vec(),
+            Timestamp(1_800_000_100 * Timestamp::MICROS_PER_SECOND),
+        )
+        .unwrap();
+
+    let shown = fx.run("SHOW ML MODELS IN SCHEMA DB.S");
+    assert_eq!(shown.rows.len(), 1);
+    assert!(shown.rows[0].iter().any(|v| *v == Value::Text("F".into())));
+    assert!(
+        shown.rows[0]
+            .iter()
+            .any(|v| *v == Value::Text("FORECAST".into()))
+    );
+    assert!(shown.rows[0].contains(&Value::Int(7)));
+    let shown_text = serde_json::to_string(&shown).unwrap();
+    assert!(!shown_text.contains("secret-artifact"));
+    assert!(!shown_text.contains("SELECT"));
+    assert_eq!(fx.run("SHOW ML MODELS").rows.len(), 1);
+
+    let described = fx.run("DESCRIBE ML MODEL DB.S.F");
+    let described_text = serde_json::to_string(&described).unwrap();
+    assert!(described_text.contains("FORECAST"));
+    assert!(described_text.contains("\"F\""));
+    assert!(!described_text.contains("secret-artifact"));
+    assert!(!described_text.contains("SELECT"));
+
+    fx.all(
+        "CREATE ROLE ANALYST; GRANT ROLE ANALYST TO ROLE ACCOUNTADMIN; \
+         GRANT USAGE ON DATABASE DB TO ROLE ANALYST; \
+         GRANT USAGE ON SCHEMA DB.S TO ROLE ANALYST; \
+         GRANT USAGE ON ML MODEL DB.S.F TO ROLE ANALYST; USE ROLE ANALYST",
+    );
+    assert_eq!(fx.run("SHOW ML MODELS").rows.len(), 1);
+    assert!(!fx.run("DESCRIBE ML MODEL DB.S.F").rows.is_empty());
+    assert_eq!(
+        fx.try_run("DROP ML MODEL DB.S.F").unwrap_err().code,
+        ErrorCode::InsufficientPrivileges
+    );
+    fx.all("USE ROLE ACCOUNTADMIN; REVOKE USAGE ON ML MODEL DB.S.F FROM ROLE ANALYST; USE ROLE ANALYST");
+    assert_eq!(fx.run("SHOW ML MODELS").rows.len(), 0);
+    assert_eq!(
+        fx.try_run("DESCRIBE ML MODEL DB.S.F").unwrap_err().code,
+        ErrorCode::ObjectNotFound
+    );
+    fx.all("USE ROLE ACCOUNTADMIN; DROP ML MODEL DB.S.F");
+    assert_eq!(fx.run("SHOW ML MODELS").rows.len(), 0);
+    assert_eq!(
+        fx.try_run("DESCRIBE ML MODEL DB.S.F").unwrap_err().code,
+        ErrorCode::ObjectNotFound
+    );
+
+    // 通常の制御経路から学習を迂回できない。
+    assert_eq!(
+        fx.try_run("CREATE ML MODEL DB.S.G TYPE = FORECAST AS SELECT TS, Y FROM DB.S.SALES")
+            .unwrap_err()
+            .code,
+        ErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        fx.try_run("ALTER ML MODEL DB.S.F RETRAIN")
+            .unwrap_err()
+            .code,
+        ErrorCode::FeatureNotSupported
+    );
 }
 
 #[test]
@@ -340,12 +653,19 @@ impl Fx {
         };
         match c.execute(cmd, OperationId(self.ops))? {
             Outcome::Done(r) => Ok(r),
+            Outcome::CreateTable(p) => c.publish_table(&p, Some(0)),
             other => panic!("unexpected outcome {other:?}"),
         }
     }
 
     fn run(&mut self, sql: &str) -> shirokuma_contracts::result::ResultSet {
         self.try_run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    }
+
+    fn all(&mut self, sql: &str) {
+        for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            self.run(statement);
+        }
     }
 }
 

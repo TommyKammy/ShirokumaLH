@@ -196,6 +196,7 @@ impl Catalog {
             pipe_runs: BTreeMap::new(),
             source_snapshots: BTreeMap::new(),
             table_pins: BTreeMap::new(),
+            ml_states: BTreeMap::new(),
             task_minute_micros: 60 * Timestamp::MICROS_PER_SECOND,
             wap_candidates: BTreeMap::new(),
             wap_reservations: BTreeMap::new(),

@@ -1,6 +1,7 @@
 // AI 入力の引数列 SELECT を実行したときの元データの束縛を、再照合できる形で返す。
 // 揮発する問い合わせ ID・タグ・時間上限は含めず、保存結果・システムビュー・ステージ・ストリーム・シーケンスは対象外にする。
 import type { ResultAuthorization, WarehouseRequest } from "../core/types";
+import { parseMlAction } from "../ml/contracts";
 
 interface ViewLike {
   name?: unknown;
@@ -91,6 +92,11 @@ export function aiSourceProof(request: WarehouseRequest): string | null {
   if (!Array.isArray(request.bindings) || !Array.isArray(request.views)) return null;
   if (request.bindings.some(binding => hasNamespace(binding, "__audit__"))) return null;
   if (request.views.some(isUnsupportedView)) return null;
+  let ml: ReturnType<typeof parseMlAction> | undefined;
+  if (request.ml !== undefined) {
+    ml = parseMlAction(request.ml);
+    if (ml === null) return null;
+  }
   const cache = request.result_cache;
   return JSON.stringify([
     request.sql,
@@ -102,5 +108,6 @@ export function aiSourceProof(request: WarehouseRequest): string | null {
     cache?.params ?? {},
     cache?.database_id ?? null,
     cache?.schema_id ?? null,
+    ...(ml === undefined ? [] : [ml]),
   ]);
 }
