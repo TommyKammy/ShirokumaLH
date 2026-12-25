@@ -3993,3 +3993,336 @@ fn task_recovery_precedes_revoked_authorization_and_unsent_failures() {
     });
     assert!(late.is_err(), "a failed run must not be sent: {late:?}");
 }
+
+#[test]
+fn execute_resends_and_replay_keep_exact_reply_changed_and_version() {
+    let mut p = setup();
+    let now = 1_800_000_000_000_i64;
+    let ms = now as u128;
+
+    // 成功した制御操作は、初回の応答・changed・版をそのまま残し、再送では記録も版も増やさない。
+    let create = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE ROLE resend_ok".into(),
+        operation: op_id(ms, 1),
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    let version = p.account.version();
+    let first = p.account.apply(&create).unwrap();
+    assert!(first.changed);
+    assert!(first.reply.get("operation").is_some());
+    assert_eq!(p.account.version(), version + 1);
+    p.log.push(create.clone());
+    let again = p.account.apply(&create).unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.reply, first.reply);
+    assert_eq!(p.account.version(), version + 1);
+
+    // 失敗した制御操作も不成立として記録し、同じIDの再送は同じエラー応答を返す。
+    let fail = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE ROLE resend_ok".into(),
+        operation: op_id(ms, 2),
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    let version = p.account.version();
+    let failed = p.account.apply(&fail).unwrap();
+    assert!(failed.changed);
+    assert_eq!(failed.reply["error"]["code"], "OBJECT_ALREADY_EXISTS");
+    assert_eq!(p.account.version(), version + 1);
+    p.log.push(fail.clone());
+    let failed_again = p.account.apply(&fail).unwrap();
+    assert!(!failed_again.changed);
+    assert_eq!(failed_again.reply, failed.reply);
+    assert_eq!(p.account.version(), version + 1);
+
+    // 記録から作り直した写しでも、初回の応答と版が同じで、再送は最初の応答を返す。
+    let mut replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+    let version = replica.version();
+    let replayed_ok = replica.apply(&create).unwrap();
+    assert!(!replayed_ok.changed);
+    assert_eq!(replayed_ok.reply, first.reply);
+    let replayed_fail = replica.apply(&fail).unwrap();
+    assert!(!replayed_fail.changed);
+    assert_eq!(replayed_fail.reply, failed.reply);
+    assert_eq!(replica.version(), version);
+}
+
+#[test]
+fn failed_execute_leaves_session_and_catalog_unchanged() {
+    let mut p = setup();
+    p.all("admin", "USE WAREHOUSE wh; USE SCHEMA sales.raw");
+    let before_session = p.account.session_info("admin").unwrap();
+    let before_databases = rows(&p.sql("admin", "SHOW DATABASES").unwrap());
+    let now = 1_800_000_000_000_i64;
+    let before_version = p.account.version();
+
+    // クライアントの操作IDで失敗した文は、不成立だけを記録し、セッションとカタログは変えない。
+    let fail = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE DATABASE sales".into(),
+        operation: op_id(now as u128, 10),
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    let applied = p.account.apply(&fail).unwrap();
+    assert!(applied.changed);
+    assert_eq!(applied.reply["error"]["code"], "OBJECT_ALREADY_EXISTS");
+    p.log.push(fail);
+    assert_eq!(p.account.version(), before_version + 1);
+    assert_eq!(p.account.session_info("admin").unwrap(), before_session);
+    assert_eq!(
+        rows(&p.sql("admin", "SHOW DATABASES").unwrap()),
+        before_databases
+    );
+
+    // クライアントの操作IDでない失敗は記録せず、版も変えない（セッションは元に戻す）。
+    let before_version = p.account.version();
+    let edge_fail = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE DATABASE sales".into(),
+        operation: op_id(now as u128, 11),
+        seed: p.next(),
+        now,
+        client_operation: false,
+    };
+    let err = p.account.apply(&edge_fail).unwrap_err();
+    assert_eq!(err.code.as_str(), "OBJECT_ALREADY_EXISTS");
+    assert_eq!(p.account.version(), before_version);
+    assert_eq!(p.account.session_info("admin").unwrap(), before_session);
+    assert_eq!(
+        rows(&p.sql("admin", "SHOW DATABASES").unwrap()),
+        before_databases
+    );
+}
+
+#[test]
+fn execute_operation_id_rejects_statement_and_role_context_changes() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "CREATE ROLE ctxrole; GRANT ROLE ctxrole TO USER admin",
+    );
+    let now = 1_800_000_000_000_i64;
+    let ms = now as u128;
+    let id = op_id(ms, 20);
+    let sql = "CREATE ROLE ctx_target";
+    let first = sql_op(&mut p, "admin", sql, id, true, now).unwrap();
+    assert!(first.get("operation").is_some());
+    assert_eq!(
+        sql_op(&mut p, "admin", "CREATE ROLE ctx_other", id, true, now).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    // 主ロールが違えば、同じ文でも同じ操作IDとして受け付けない。
+    p.all("admin", "USE ROLE ctxrole");
+    assert_eq!(
+        sql_op(&mut p, "admin", sql, id, true, now).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    p.all("admin", "USE ROLE ACCOUNTADMIN");
+    // セカンダリロールの文脈も操作IDの同一性に含める（既定は ALL）。
+    p.all("admin", "USE SECONDARY ROLES NONE");
+    assert_eq!(
+        sql_op(&mut p, "admin", sql, id, true, now).unwrap_err(),
+        "OPERATION_ID_CONFLICT"
+    );
+    p.all("admin", "USE SECONDARY ROLES ALL");
+    let again = sql_op(&mut p, "admin", sql, id, true, now + 1).unwrap();
+    assert_eq!(again, first);
+}
+
+#[test]
+fn legacy_format_uses_microsecond_ledger_time_and_falls_back_for_edge_operation_ids() {
+    let mut p = account_with_format(0);
+    p.open("admin", "ADMIN");
+    let now = 1_800_000_000_000_i64;
+
+    // 古いエッジが作った形の不正な操作IDは、記録せずに実行する。
+    let unrecorded = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE ROLE legacy_unrecorded".into(),
+        operation: U128(5),
+        seed: p.next(),
+        now,
+        client_operation: false,
+    };
+    let applied = p.account.apply(&unrecorded).unwrap();
+    assert!(applied.changed);
+    assert!(applied.reply.get("operation").is_none());
+    p.log.push(unrecorded);
+    let version = p.account.version();
+    // クライアントの操作IDなら同じ不正なIDを拒否し、版も変えない。
+    let rejected = Entry::Execute {
+        ddl_v2: true,
+        session: "admin".into(),
+        sql: "CREATE ROLE legacy_client".into(),
+        operation: U128(5),
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    let err = p.account.apply(&rejected).unwrap_err();
+    assert_eq!(err.code.as_str(), "INVALID_PARAMETER_VALUE");
+    assert_eq!(p.account.version(), version);
+
+    // 記録形式0でも、台帳の時刻は本当のマイクロ秒（now * 1000）。
+    let id = op_id(now as u128, 1);
+    let recorded = sql_op(
+        &mut p,
+        "admin",
+        "CREATE ROLE legacy_recorded",
+        id,
+        true,
+        now,
+    )
+    .unwrap();
+    let operation = recorded["operation"].as_str().unwrap();
+    let shown = sql_op(
+        &mut p,
+        "admin",
+        &format!("SHOW OPERATIONS ID = '{operation}'"),
+        op_id(now as u128, 2),
+        false,
+        now,
+    )
+    .unwrap();
+    let row = rows(&shown).remove(0);
+    assert_eq!(row[3], json!(now.saturating_mul(1000)));
+    assert_eq!(row[4], json!(now.saturating_mul(1000)));
+    let replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+}
+
+#[test]
+fn execute_columns_resends_and_replays_across_context_privilege_and_decision() {
+    let mut p = setup();
+    p.all(
+        "admin",
+        "USE WAREHOUSE wh;
+         CREATE TABLE sales.raw.cols (id NUMBER);
+         GRANT SELECT ON TABLE sales.raw.cols TO ROLE analyst;
+         GRANT OWNERSHIP ON TABLE sales.raw.cols TO ROLE analyst COPY CURRENT GRANTS;
+         CREATE SCHEMA sales.other;
+         GRANT USAGE ON SCHEMA sales.other TO ROLE analyst",
+    );
+    let now = 1_800_000_000_000_i64;
+    let ms = now as u128;
+    let sql = "ALTER TABLE cols ADD COLUMN extra BIGINT";
+    let op = op_id(ms, 30);
+    let entry = Entry::ExecuteColumns {
+        ddl_v2: true,
+        session: "analyst".into(),
+        sql: sql.into(),
+        operation: op,
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    // ExecuteColumns はクライアントでなくても、受け付けられない操作IDを記録せず実行しない。
+    let invalid = Entry::ExecuteColumns {
+        ddl_v2: true,
+        session: "analyst".into(),
+        sql: sql.into(),
+        operation: U128(5),
+        seed: p.next(),
+        now,
+        client_operation: false,
+    };
+    let version = p.account.version();
+    let err = p.account.apply(&invalid).unwrap_err();
+    assert_eq!(err.code.as_str(), "INVALID_PARAMETER_VALUE");
+    assert_eq!(p.account.version(), version);
+
+    let version = p.account.version();
+    let first = p.account.apply(&entry).unwrap();
+    assert!(first.changed);
+    assert_eq!(p.account.version(), version + 1);
+    assert_eq!(first.reply["kind"], "column_step");
+    assert_eq!(first.reply["warehouse"], json!(wid(&p.account, "WH")));
+    p.log.push(entry.clone());
+    let mut expected_pending = first.reply.clone();
+    expected_pending["plan"] = Json::Null;
+    let version = p.account.version();
+    let pending = p.account.apply(&entry).unwrap();
+    assert!(!pending.changed);
+    assert_eq!(pending.reply, expected_pending);
+    assert_eq!(p.account.version(), version);
+
+    // 権限変更前の未決定状態でも、記録から作り直した写しの再送は同じ保留応答を返す。
+    let mut replica = replay(&p.log);
+    assert_eq!(replica.version(), p.account.version());
+    let version = replica.version();
+    let replayed_pending = replica.apply(&entry).unwrap();
+    assert!(!replayed_pending.changed);
+    assert_eq!(replayed_pending.reply, expected_pending);
+    assert_eq!(replica.version(), version);
+
+    // 現在のスキーマ文脈が変われば、同じ文・同じIDでも別の要求として拒否する。
+    p.all("analyst", "USE SCHEMA sales.other");
+    let version = p.account.version();
+    let conflict = p.account.apply(&entry).unwrap_err();
+    assert_eq!(conflict.code.as_str(), "OPERATION_ID_CONFLICT");
+    assert_eq!(p.account.version(), version);
+    p.all("analyst", "USE SCHEMA sales.raw");
+
+    // 権限が変わっても、保留中の同じIDの再送は最初の保留応答を返す。
+    p.all(
+        "admin",
+        "GRANT OWNERSHIP ON TABLE sales.raw.cols TO ROLE ACCOUNTADMIN COPY CURRENT GRANTS",
+    );
+    let version = p.account.version();
+    let pending_after = p.account.apply(&entry).unwrap();
+    assert!(!pending_after.changed);
+    assert_eq!(pending_after.reply, expected_pending);
+    assert_eq!(p.account.version(), version);
+    // 新しい操作IDの送信は、現在の権限で拒否する（記録も版も変えない）。
+    let denied = Entry::ExecuteColumns {
+        ddl_v2: true,
+        session: "analyst".into(),
+        sql: sql.into(),
+        operation: op_id(ms, 31),
+        seed: p.next(),
+        now,
+        client_operation: true,
+    };
+    let version = p.account.version();
+    let err = p.account.apply(&denied).unwrap_err();
+    assert_eq!(err.code.as_str(), "INSUFFICIENT_PRIVILEGES");
+    assert_eq!(p.account.version(), version);
+
+    // 失敗で決定した後は、同じIDの再送がそのエラー応答を返す。
+    let claim = Entry::ClaimColumns {
+        operation: op,
+        plan: None,
+        failure: None,
+        now,
+    };
+    let claimed = p.account.apply(&claim).unwrap();
+    assert!(claimed.changed);
+    assert_eq!(claimed.reply["error"]["code"], "INSUFFICIENT_PRIVILEGES");
+    p.log.push(claim);
+    let version = p.account.version();
+    let decided = p.account.apply(&entry).unwrap();
+    assert!(!decided.changed);
+    assert_eq!(decided.reply, claimed.reply);
+    assert_eq!(p.account.version(), version);
+
+    let mut decided_replica = replay(&p.log);
+    assert_eq!(decided_replica.version(), p.account.version());
+    let version = decided_replica.version();
+    let replayed = decided_replica.apply(&entry).unwrap();
+    assert!(!replayed.changed);
+    assert_eq!(replayed.reply, claimed.reply);
+    assert_eq!(decided_replica.version(), version);
+}
