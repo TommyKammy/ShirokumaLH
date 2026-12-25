@@ -3718,3 +3718,221 @@ fn task_control_plane_state_history_and_dependencies() {
             .any(|r| r.contains(&Value::Text("RUNNING".into())))
     );
 }
+
+#[test]
+fn show_empty_results_for_unprivileged_role_keep_columns() {
+    let mut fx = Fx::new();
+    fx.setup();
+    let statements = [
+        "SHOW USERS",
+        "SHOW TABLES",
+        "SHOW TABLES HISTORY",
+        "SHOW VIEWS",
+        "SHOW SEQUENCES",
+        "SHOW USER FUNCTIONS",
+        "SHOW STAGES",
+        "SHOW FILE FORMATS",
+        "SHOW MASKING POLICIES",
+        "SHOW ROW ACCESS POLICIES",
+        "SHOW TAGS",
+        "SHOW COLUMNS IN SCHEMA sales.raw",
+        "SHOW TERSE TABLES",
+        "SHOW TERSE COLUMNS IN SCHEMA sales.raw",
+    ];
+    let columns = |fx: &mut Fx, sql: &str| -> Vec<String> {
+        fx.rows(sql).columns.into_iter().map(|c| c.name).collect()
+    };
+    let expected: Vec<_> = statements
+        .iter()
+        .map(|sql| (*sql, columns(&mut fx, sql)))
+        .collect();
+    fx.rows("USE ROLE analyst");
+    for (sql, expected_columns) in expected {
+        let r = fx.rows(sql);
+        assert!(r.rows.is_empty(), "{sql}: expected no rows for analyst");
+        let actual: Vec<String> = r.columns.into_iter().map(|c| c.name).collect();
+        assert_eq!(
+            actual, expected_columns,
+            "{sql}: columns changed when empty"
+        );
+    }
+}
+
+#[test]
+fn show_history_includes_dropped_recreated_and_orders_rows() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE z_history (id NUMBER);
+         DROP TABLE z_history;
+         CREATE TABLE z_history (id NUMBER, note VARCHAR);
+         CREATE TABLE z_other (id NUMBER);
+         DROP TABLE z_other;
+         CREATE TABLE z_other (id NUMBER);
+         CREATE SCHEMA sales.z_schema;
+         DROP SCHEMA sales.z_schema;
+         CREATE SCHEMA sales.z_schema;
+         CREATE DATABASE z_db;
+         DROP DATABASE z_db;
+         CREATE DATABASE z_db",
+    );
+    assert_eq!(
+        texts(
+            &fx.rows("SHOW TABLES LIKE 'Z_HISTORY' IN SCHEMA sales.raw"),
+            "name"
+        ),
+        ["Z_HISTORY"]
+    );
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE TABLE sales.raw.z_history"), "name"),
+        ["ID", "NOTE"]
+    );
+    let h = fx.rows("SHOW TABLES HISTORY IN SCHEMA sales.raw");
+    assert_eq!(
+        texts(&h, "name"),
+        ["ORDERS", "Z_HISTORY", "Z_HISTORY", "Z_OTHER", "Z_OTHER"]
+    );
+    let dropped_on = h.column("dropped_on").expect("dropped_on column");
+    assert_eq!(dropped_on[0], &Value::Null);
+    assert!(matches!(dropped_on[1], Value::Int(_)));
+    assert_eq!(dropped_on[2], &Value::Null);
+    assert!(matches!(dropped_on[3], Value::Int(_)));
+    assert_eq!(dropped_on[4], &Value::Null);
+
+    let schemas = fx.rows("SHOW SCHEMAS HISTORY LIKE 'Z_%' IN DATABASE sales");
+    assert_eq!(texts(&schemas, "name"), ["Z_SCHEMA", "Z_SCHEMA"]);
+    let dropped_on = schemas.column("dropped_on").expect("dropped_on column");
+    assert!(matches!(dropped_on[0], Value::Int(_)));
+    assert_eq!(dropped_on[1], &Value::Null);
+    let databases = fx.rows("SHOW DATABASES HISTORY LIKE 'Z_%'");
+    assert_eq!(texts(&databases, "name"), ["Z_DB", "Z_DB"]);
+    let dropped_on = databases.column("dropped_on").expect("dropped_on column");
+    assert!(matches!(dropped_on[0], Value::Int(_)));
+    assert_eq!(dropped_on[1], &Value::Null);
+
+    let page = fx.rows(
+        "SHOW TERSE TABLES HISTORY LIKE 'Z%' IN SCHEMA sales.raw STARTS WITH 'Z' LIMIT 1 FROM 'Z_HISTORY'",
+    );
+    assert_eq!(texts(&page, "name"), ["Z_OTHER"]);
+    assert_eq!(
+        page.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "kind",
+            "dropped_on"
+        ]
+    );
+    assert!(matches!(
+        page.column("dropped_on").unwrap()[0],
+        Value::Int(_)
+    ));
+}
+
+#[test]
+fn show_like_page_terse_and_columns_filters_compose() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE TABLE b1 (id NUMBER);
+         CREATE TABLE b2 (id NUMBER);
+         CREATE TABLE b3 (id NUMBER)",
+    );
+    let page = fx
+        .rows("SHOW TERSE TABLES LIKE 'B%' IN SCHEMA sales.raw STARTS WITH 'B' LIMIT 1 FROM 'B1'");
+    assert_eq!(texts(&page, "name"), ["B2"]);
+    assert_eq!(
+        page.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["created_on", "name", "database_name", "schema_name", "kind"]
+    );
+    let empty = fx.rows("SHOW TERSE TABLES LIKE 'B%' STARTS WITH 'B' LIMIT 1 FROM 'B3'");
+    assert!(empty.rows.is_empty());
+    assert_eq!(
+        empty
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["created_on", "name", "database_name", "schema_name", "kind"]
+    );
+    let columns = fx.rows("SHOW TERSE COLUMNS LIKE 'E%' IN TABLE orders");
+    assert_eq!(texts(&columns, "column_name"), ["EMAIL"]);
+    assert_eq!(
+        columns
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "table_name",
+            "schema_name",
+            "column_name",
+            "kind",
+            "database_name"
+        ]
+    );
+}
+
+#[test]
+fn describe_permissions_and_secret_bodies_are_redacted() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY mask_secret AS (v VARCHAR) RETURNS VARCHAR -> 'secret';
+         CREATE ROW ACCESS POLICY rap_secret AS (r VARCHAR) RETURNS BOOLEAN -> TRUE;
+         CREATE SECURE FUNCTION hidden_fn(v BIGINT) RETURNS BIGINT AS 'v + 1';
+         USE ROLE analyst",
+    );
+    assert_eq!(fx.err("DESCRIBE TABLE orders"), ErrorCode::ObjectNotFound);
+    assert_eq!(fx.err("DESCRIBE USER admin"), ErrorCode::ObjectNotFound);
+    assert_eq!(
+        fx.err("DESCRIBE MASKING POLICY mask_secret"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("DESCRIBE ROW ACCESS POLICY rap_secret"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(
+        fx.err("DESCRIBE FUNCTION hidden_fn(BIGINT)"),
+        ErrorCode::ObjectNotFound
+    );
+    assert_eq!(texts(&fx.rows("DESCRIBE WAREHOUSE wh"), "name"), ["WH"]);
+    assert_eq!(
+        texts(&fx.rows("DESCRIBE DATABASE sales"), "name"),
+        ["SALES"]
+    );
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         GRANT USAGE ON FUNCTION hidden_fn(BIGINT) TO ROLE analyst;
+         GRANT APPLY ON MASKING POLICY mask_secret TO ROLE analyst;
+         GRANT APPLY ON ROW ACCESS POLICY rap_secret TO ROLE analyst;
+         USE ROLE analyst",
+    );
+    let d = fx.rows("DESCRIBE FUNCTION hidden_fn(BIGINT)");
+    assert_eq!(
+        texts(&d, "property"),
+        ["signature", "returns", "language", "secure", "body"]
+    );
+    assert_eq!(texts(&d, "value")[4], "Null");
+    let p = fx.rows("DESCRIBE MASKING POLICY mask_secret");
+    assert_eq!(texts(&p, "name"), ["MASK_SECRET"]);
+    assert_eq!(texts(&p, "body"), ["Null"]);
+    let r = fx.rows("DESCRIBE ROW ACCESS POLICY rap_secret");
+    assert_eq!(texts(&r, "body"), ["Null"]);
+    fx.rows("USE ROLE ACCOUNTADMIN");
+    let d = fx.rows("DESCRIBE FUNCTION hidden_fn(BIGINT)");
+    assert_ne!(texts(&d, "value")[4], "Null");
+    let p = fx.rows("DESCRIBE MASKING POLICY mask_secret");
+    assert_ne!(texts(&p, "body")[0], "Null");
+    let r = fx.rows("DESCRIBE ROW ACCESS POLICY rap_secret");
+    assert_ne!(texts(&r, "body")[0], "Null");
+}
