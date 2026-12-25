@@ -646,6 +646,26 @@ export class WarehouseGate {
       const pre = await this.admit(session, sql, true, allowed, run);
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
     }
+    return this.executeRead(session, sql, allowed, ticket, run, { auditNamespace: true });
+  }
+
+  /**
+   * 実行枠を待ち、実体を起動し、読み取りリースを取ってから文を照合・送信する（通常SQLと内部の読み取りで共通）。
+   * 呼び出し側でキャッシュ・手元の確認・事前の照合を済ませておく。
+   */
+  private async executeRead(
+    session: string,
+    sql: string,
+    allowed: Capability[] | undefined,
+    ticket: number,
+    run: Run,
+    binding: {
+      startedMs?: number;
+      stageAccess?: StageAccess;
+      ml?: MlAction;
+      auditNamespace?: boolean;
+    } = {},
+  ): Promise<GateResult> {
     // 門を作り直した直後は、カタログの上限を読んでから枠を渡す（初めの値で上限を超えて送らない）。
     if (!this.limitKnown) await this.loadLimit();
     throwIfAborted(run);
@@ -672,6 +692,9 @@ export class WarehouseGate {
         this.finished();
       }
     };
+    const admit = (probe: boolean, atSize?: string) => this.admit(
+      session, sql, probe, allowed, run, atSize, binding.startedMs, binding.stageAccess, binding.ml,
+    );
     try {
       try {
         // サイズの切り替えを待つ間も、キューで待てる時間の上限と中断を守る。
@@ -685,7 +708,7 @@ export class WarehouseGate {
         // ないので、照合した版で確かめてから拒否する。
         if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
         checkDeadline(run.deadlineMs, this.now);
-        const fresh = await this.admit(session, sql, true, allowed, run);
+        const fresh = await admit(true);
         if (fresh.kind === "rows" || fresh.kind === "redirect") {
           release();
           return fresh;
@@ -700,13 +723,13 @@ export class WarehouseGate {
       }
       throwIfAborted(run);
       checkDeadline(run.deadlineMs, this.now);
-      let admitted = await this.admit(session, sql, false, allowed, run, size);
-      if (admitted.kind === "probe" && this.account.auditNamespace) {
+      let admitted = await admit(false, size);
+      if (binding.auditNamespace && admitted.kind === "probe" && this.account.auditNamespace) {
         // 監査の書き出しを待った後に権限を取り直す。古い束縛では送信しない。
         run.auditNamespace = await this.account.auditNamespace();
         throwIfAborted(run);
         checkDeadline(run.deadlineMs, this.now);
-        admitted = await this.admit(session, sql, false, allowed, run, size);
+        admitted = await admit(false, size);
       }
       if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
       if (admitted.kind !== "started") {
@@ -893,92 +916,11 @@ export class WarehouseGate {
         session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess, options.ml,
       );
       if (pre.kind === "rows" || pre.kind === "redirect") return pre;
-      if (!this.limitKnown) await this.loadLimit();
-      throwIfAborted(run);
-      checkDeadline(run.deadlineMs, this.now);
-      run.queuedSince = this.now();
-      const queuedMs = this.queuedTimeoutMs(session);
-      const queueDeadline = queuedMs > 0 ? run.queuedSince + queuedMs : undefined;
-      const limit = waitLimit(queueDeadline, run.deadlineMs, queueTimeout);
-      if (limit.deadline !== undefined && this.now() >= limit.deadline) throw limit.timeoutError();
-      await this.slots.acquire({
-        timeoutMs: limit.deadline === undefined ? 0 : Math.max(1, limit.deadline - this.now()),
-        timeoutError: limit.timeoutError,
-        signal: run.abort.signal,
+      return await this.executeRead(session, sql, options.allowed, ticket, run, {
+        ...(options.startedMs === undefined ? {} : { startedMs: options.startedMs }),
+        ...(options.stageAccess === undefined ? {} : { stageAccess: options.stageAccess }),
+        ...(options.ml === undefined ? {} : { ml: options.ml }),
       });
-      let released = false;
-      let leased = false;
-      let completed = false;
-      let size: string | undefined;
-      const release = () => {
-        if (!released) {
-          released = true;
-          if (size !== undefined) this.leave(size);
-          this.slots.release();
-          this.finished();
-        }
-      };
-      try {
-        try {
-          size = await this.ensureStarted(ticket, {
-            ...(limit.deadline === undefined ? {} : { deadline: limit.deadline }),
-            timeoutError: limit.timeoutError,
-            signal: run.abort.signal,
-          });
-        } catch (e) {
-          if (!(e instanceof CoreFailure) || e.code !== "OBJECT_NOT_FOUND") throw e;
-          checkDeadline(run.deadlineMs, this.now);
-          const fresh = await this.admit(
-            session, sql, true, options.allowed, run, undefined, options.startedMs, options.stageAccess, options.ml,
-          );
-          if (fresh.kind === "rows" || fresh.kind === "redirect") {
-            release();
-            return fresh;
-          }
-          throw e;
-        }
-        throwIfAborted(run);
-        checkDeadline(run.deadlineMs, this.now);
-        if (this.account.readLease) {
-          await this.account.readLease(run.id, true, JSON.stringify([this.warehouse, size]));
-          leased = true;
-        }
-        throwIfAborted(run);
-        checkDeadline(run.deadlineMs, this.now);
-        const admitted = await this.admit(
-          session, sql, false, options.allowed, run, size, options.startedMs, options.stageAccess, options.ml,
-        );
-        if (admitted.kind === "probe") throw edgeError("INTERNAL_ERROR", "unexpected probe");
-        if (admitted.kind !== "started") {
-          release();
-          return admitted;
-        }
-        const response = await admitted.response;
-        const resultProfile = await this.profileFromResponse(response, size, run.id, run.deadlineMs);
-        completed = true;
-        const held = size;
-        size = undefined;
-        release();
-        return {
-          kind: "engine",
-          queryId: run.id,
-          request: admitted.request,
-          response: held === undefined ? response : untilBodyDone(response, () => this.leave(held)),
-          version: admitted.version,
-          ...(resultProfile !== null ? { profile: resultProfile } : {}),
-        };
-      } catch (e) {
-        release();
-        throw e;
-      } finally {
-        if (leased && (completed || !run.sent)) {
-          try {
-            await this.ask(() => this.account.readLease!(run.id, false));
-          } catch {
-            console.warn(JSON.stringify({ event: "gc_read_release_unconfirmed", warehouse: this.warehouse, query_id: run.id }));
-          }
-        }
-      }
     } catch (e) {
       if (e instanceof CoreFailure || e instanceof CoreTrap) throw e;
       throw edgeError("INTERNAL_ERROR", "The query could not be executed.");
