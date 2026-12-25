@@ -424,6 +424,150 @@ fn discard_candidate(p: &mut Primary, operation: U128, candidate: &str, snapshot
 }
 
 #[test]
+fn wap_prepared_duplicates_do_not_resend_before_or_after_unknown_and_restart() {
+    let mut p = Primary::new();
+    p.setup();
+    let other_seed = p.next();
+    p.apply(Entry::DevCreateUser {
+        session: SESSION.into(),
+        name: "OTHER".into(),
+        issuer: "test".into(),
+        subject: "other".into(),
+        default_role: None,
+        no_secondary_roles: false,
+        seed: other_seed,
+        now: 2,
+    })
+    .unwrap();
+    p.apply(Entry::OpenSession {
+        key: OTHER_SESSION.into(),
+        user: "OTHER".into(),
+    })
+    .unwrap();
+
+    let write_op = p.op();
+    let write_sql = "WRITE WAP BATCH1 AS INSERT INTO sales.raw.wap_t VALUES (1, 'x')";
+    let inspect = p
+        .apply(Entry::WapWriteAdmit {
+            session: SESSION.into(),
+            operation: write_op,
+            query_id: None,
+            sql: write_sql.into(),
+            now: 20,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "wap_write_inspect");
+    let namespace = inspect["namespace"].as_str().unwrap().to_string();
+    let physical = inspect["table"].as_str().unwrap().to_string();
+    p.apply(Entry::WapWritePin {
+        session: SESSION.into(),
+        operation: write_op,
+        pin: pin(&namespace, &physical, TABLE_UUID, 0, None, write_op),
+        now: 21,
+    })
+    .unwrap();
+    let write_branch = branch_of(write_op);
+    assert_wap_prepared_replay(
+        &mut p,
+        write_op,
+        |session, now| Entry::WapWritePrepared {
+            session: session.into(),
+            operation: write_op,
+            body: write_body(write_op, 100, None, 0, &write_branch, 512),
+            snapshot_id: "100".into(),
+            rows: "2".into(),
+            columns: vec!["ID".into(), "V".into()],
+            now,
+        },
+        "write",
+        |reply| {
+            assert_eq!(reply["branch"], write_branch);
+            assert_eq!(reply["table_uuid"], TABLE_UUID);
+        },
+        &committed_proof(100, 0, None),
+        22,
+    );
+
+    let audit_op = p.op();
+    audit_candidate(&mut p, audit_op, "BATCH1", 2, 2).unwrap();
+    let publish_op = p.op();
+    let publish_sql = "PUBLISH WAP BATCH1 ON sales.raw.wap_t";
+    let inspect = p
+        .apply(Entry::WapPublishAdmit {
+            session: SESSION.into(),
+            operation: publish_op,
+            query_id: None,
+            sql: publish_sql.into(),
+            now: 27,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "wap_publish_inspect");
+    p.apply(Entry::WapPublishPin {
+        session: SESSION.into(),
+        operation: publish_op,
+        pin: pin(&namespace, &physical, TABLE_UUID, 0, None, publish_op),
+        now: 28,
+    })
+    .unwrap();
+    assert_wap_prepared_replay(
+        &mut p,
+        publish_op,
+        |session, now| Entry::WapPublishPrepared {
+            session: session.into(),
+            operation: publish_op,
+            body: publish_body(publish_op, 200, None, 100, 0, &write_branch, 5000),
+            snapshot_id: "200".into(),
+            timestamp_ms: 5000,
+            now,
+        },
+        "publish",
+        |reply| {
+            assert_eq!(reply["branch"], write_branch);
+            assert_eq!(reply["table_uuid"], TABLE_UUID);
+            assert_eq!(reply["candidate_snapshot"], "100");
+        },
+        &committed_proof(200, 0, Some(5000)),
+        29,
+    );
+
+    let write2 = p.op();
+    write_candidate(&mut p, write2, "BATCH2", Some(200), 300, 2);
+    let audit2 = p.op();
+    audit_candidate(&mut p, audit2, "BATCH2", 2, 2).unwrap();
+    let discard_op = p.op();
+    let discard_sql = "DISCARD WAP BATCH2 ON sales.raw.wap_t";
+    let inspect = p
+        .apply(Entry::WapDiscardAdmit {
+            session: SESSION.into(),
+            operation: discard_op,
+            query_id: None,
+            sql: discard_sql.into(),
+            now: 26,
+        })
+        .unwrap();
+    assert_eq!(inspect["kind"], "wap_discard_prepare");
+    let discard_branch = branch_of(write2);
+    assert_wap_prepared_replay(
+        &mut p,
+        discard_op,
+        |session, now| Entry::WapDiscardPrepared {
+            session: session.into(),
+            operation: discard_op,
+            body: discard_body(&discard_branch, 300),
+            now,
+        },
+        "discard",
+        |reply| {
+            assert_eq!(reply["branch"], discard_branch);
+            assert_eq!(reply["table_uuid"], TABLE_UUID);
+            assert_eq!(reply["candidate_snapshot"], "300");
+        },
+        &committed_proof(300, 0, None),
+        27,
+    );
+}
+
+#[test]
 fn wap_write_audit_publish_journal_replay_and_cache_gating() {
     let mut p = Primary::new();
     p.setup();
@@ -809,6 +953,137 @@ fn wap_write_audit_publish_journal_replay_and_cache_gating() {
 
 fn unknown_proof() -> String {
     r#"{"kind":"unknown"}"#.into()
+}
+
+const OTHER_SESSION: &str = "other";
+
+fn apply_without_change(account: &mut Account, entry: &Entry) -> Json {
+    let version = account.version();
+    let applied = account.apply(entry).unwrap();
+    assert!(!applied.changed, "replayed entry must not change state");
+    assert_eq!(account.version(), version);
+    applied.reply
+}
+
+fn apply_conflict_without_change(account: &mut Account, entry: &Entry) {
+    let version = account.version();
+    let error = account.apply(entry).unwrap_err();
+    assert_eq!(error.code.as_str(), "OPERATION_ID_CONFLICT");
+    assert_eq!(account.version(), version);
+}
+
+fn assert_wap_prepared_replay(
+    p: &mut Primary,
+    operation: U128,
+    prepared: impl Fn(&str, i64) -> Entry,
+    kind: &str,
+    verify_reconcile: impl Fn(&Json),
+    committed_proof: &str,
+    now: i64,
+) {
+    let send_kind = format!("wap_{kind}_send");
+    let reconcile_kind = format!("wap_{kind}_reconcile");
+    let committed_has_profile = matches!(kind, "write" | "publish");
+    let prepared_entry = |session: &str| prepared(session, now);
+    apply_conflict_without_change(&mut p.account, &prepared_entry(OTHER_SESSION));
+
+    let version = p.account.version();
+    let sent = p.apply(prepared_entry(SESSION)).unwrap();
+    assert_eq!(sent["kind"], send_kind);
+    assert_eq!(p.account.version(), version + 1);
+
+    let reconcile = apply_without_change(&mut p.account, &prepared_entry(SESSION));
+    assert_eq!(reconcile["kind"], reconcile_kind);
+    verify_reconcile(&reconcile);
+    apply_conflict_without_change(&mut p.account, &prepared_entry(OTHER_SESSION));
+
+    let mut replayed_maybe_sent = replay(&p.log);
+    assert_eq!(
+        apply_without_change(&mut replayed_maybe_sent, &prepared_entry(SESSION)),
+        reconcile
+    );
+
+    let unknown_entry = Entry::WapProof {
+        session: SESSION.into(),
+        operation,
+        epoch: 0,
+        actor: None,
+        proof: unknown_proof(),
+        now: now + 1,
+    };
+    let version = p.account.version();
+    assert_eq!(
+        p.apply(unknown_entry).unwrap_err(),
+        "OPERATION_OUTCOME_UNKNOWN"
+    );
+    assert_eq!(p.account.version(), version + 1);
+
+    let after_unknown = apply_without_change(&mut p.account, &prepared_entry(SESSION));
+    assert_eq!(after_unknown, reconcile);
+    let mut replayed_unknown = replay(&p.log);
+    assert_eq!(
+        apply_without_change(&mut replayed_unknown, &prepared_entry(SESSION)),
+        reconcile
+    );
+
+    let committed_entry = Entry::WapProof {
+        session: SESSION.into(),
+        operation,
+        epoch: 0,
+        actor: None,
+        proof: committed_proof.to_string(),
+        now: now + 2,
+    };
+    let version = p.account.version();
+    let first_reply = p.apply(committed_entry.clone()).unwrap();
+    assert_eq!(p.account.version(), version + 1);
+    assert_eq!(first_reply["kind"], "done");
+    assert_eq!(first_reply.get("profile").is_some(), committed_has_profile);
+    apply_conflict_without_change(
+        &mut p.account,
+        &Entry::WapProof {
+            session: OTHER_SESSION.into(),
+            operation,
+            epoch: 0,
+            actor: None,
+            proof: committed_proof.to_string(),
+            now: now + 2,
+        },
+    );
+
+    let stored = apply_without_change(&mut p.account, &prepared_entry(SESSION));
+    assert_eq!(stored["kind"], "done");
+    if committed_has_profile {
+        assert!(first_reply["profile"].is_string());
+        assert!(stored.get("profile").is_none());
+        let mut expected = first_reply.clone();
+        assert!(
+            expected
+                .as_object_mut()
+                .unwrap()
+                .remove("profile")
+                .is_some()
+        );
+        assert_eq!(stored, expected);
+    } else {
+        assert!(first_reply.get("profile").is_none());
+        assert_eq!(stored, first_reply);
+    }
+    assert_eq!(
+        apply_without_change(&mut p.account, &committed_entry),
+        stored
+    );
+    apply_conflict_without_change(&mut p.account, &prepared_entry(OTHER_SESSION));
+
+    let mut replayed = replay(&p.log);
+    assert_eq!(
+        apply_without_change(&mut replayed, &prepared_entry(SESSION)),
+        stored
+    );
+    assert_eq!(
+        apply_without_change(&mut replayed, &committed_entry),
+        stored
+    );
 }
 
 fn set_storage_limit(p: &mut Primary, storage_bytes: Option<u64>) {
