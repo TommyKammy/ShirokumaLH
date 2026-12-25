@@ -2437,7 +2437,7 @@ impl Catalog {
                         return Err(Error::not_found("sequence"));
                     };
                     let first = next.filter(|_| *increment > 0).ok_or_else(|| {
-                        Error::new(ErrorCode::InvalidParameterValue, "Sequence exhausted.")
+                        Error::new(ErrorCode::SequenceExhausted, "The sequence is exhausted.")
                     })?;
                     let step = i128::from(*increment);
                     let available = (i128::from(i64::MAX) - i128::from(first)) / step + 1;

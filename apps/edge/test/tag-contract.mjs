@@ -445,4 +445,62 @@ assert.deepEqual(await reader("SELECT ID, EMAIL, NOTE FROM CUSTOMERS WHERE ID = 
   [1, "secret1@x.test", "note1"],
 ]);
 await admin("DROP MASKING POLICY HIDE_TAG");
+
+// R-01: マスク対象列の MAX/MIN/SUM・副問い合わせ・SECURE UDF が、元値と置換値の両方を返す。
+const r01Aggregates = async (call, table, expected) => {
+  assert.deepEqual(await call(`SELECT ID FROM ${table} ORDER BY ID`), expected.map((n) => [n]));
+  assert.deepEqual(await call(`SELECT MAX(ID) FROM ${table}`), [[expected[2]]]);
+  assert.deepEqual(await call(`SELECT MIN(ID) FROM ${table}`), [[expected[0]]]);
+  assert.deepEqual(await call(`SELECT CAST(SUM(ID) AS BIGINT) FROM ${table}`), [
+    [expected[0] + expected[1] + expected[2]],
+  ]);
+  assert.deepEqual(await call(`SELECT (SELECT MAX(ID) FROM ${table})`), [[expected[2]]]);
+};
+
+await admin("CREATE TABLE R01_DIRECT (ID BIGINT)");
+await admin("INSERT INTO R01_DIRECT VALUES (3), (7), (11)");
+await admin(
+  "CREATE MASKING POLICY R01_DIRECT_MASK AS (n BIGINT) RETURNS BIGINT -> CASE WHEN CURRENT_ROLE()='ACCOUNTADMIN' THEN n ELSE 0 END",
+);
+await admin("ALTER TABLE R01_DIRECT MODIFY COLUMN ID SET MASKING POLICY R01_DIRECT_MASK");
+await admin(`GRANT SELECT ON TABLE R01_DIRECT TO ROLE ${role}`);
+await r01Aggregates(admin, "R01_DIRECT", [3, 7, 11]);
+await r01Aggregates(reader, "R01_DIRECT", [0, 0, 0]);
+
+await admin("CREATE TABLE R01_TAGGED (ID BIGINT)");
+await admin("INSERT INTO R01_TAGGED VALUES (3), (7), (11)");
+await admin("CREATE TAG R01_NUM_TAG");
+await admin("CREATE MASKING POLICY R01_TAG_MASK AS (n BIGINT) RETURNS BIGINT -> CASE WHEN CURRENT_ROLE()='ACCOUNTADMIN' THEN n ELSE -1 END");
+await admin("ALTER TABLE R01_TAGGED MODIFY COLUMN ID SET TAG R01_NUM_TAG = 'r01'");
+await admin("ALTER TAG R01_NUM_TAG SET MASKING POLICY R01_TAG_MASK");
+await admin(`GRANT SELECT ON TABLE R01_TAGGED TO ROLE ${role}`);
+await r01Aggregates(admin, "R01_TAGGED", [3, 7, 11]);
+await r01Aggregates(reader, "R01_TAGGED", [-1, -1, -1]);
+
+// 既存の SECURE UDF 経路（DEFINER の表アクセス + 実行者に適用されるマスク）を直接・タグの両方で確認する。
+await admin("CREATE TABLE R01_UDF_SRC (ID BIGINT)");
+await admin("INSERT INTO R01_UDF_SRC VALUES (3), (7), (11)");
+const r01Definer = `R01_DEF_${RUN}`;
+await admin(`CREATE ROLE ${r01Definer}`);
+await admin(`GRANT ROLE ${r01Definer} TO USER ADMIN`);
+await admin(`GRANT USAGE ON WAREHOUSE ${wh} TO ROLE ${r01Definer}`);
+await admin(`GRANT USAGE ON DATABASE ${db} TO ROLE ${r01Definer}`);
+await admin(`GRANT USAGE ON SCHEMA ${db}.S TO ROLE ${r01Definer}`);
+await admin(`GRANT SELECT ON TABLE R01_UDF_SRC TO ROLE ${r01Definer}`);
+await admin(`GRANT CREATE FUNCTION ON SCHEMA ${db}.S TO ROLE ${r01Definer}`);
+await admin(`USE ROLE ${r01Definer}`);
+await admin("CREATE SECURE FUNCTION R01_VISIBLE_MAX() RETURNS BIGINT AS $$SELECT MAX(ID) FROM R01_UDF_SRC$$");
+await admin(`GRANT USAGE ON FUNCTION R01_VISIBLE_MAX() TO ROLE ${role}`);
+await admin("GRANT USAGE ON FUNCTION R01_VISIBLE_MAX() TO ROLE ACCOUNTADMIN");
+await admin("USE ROLE ACCOUNTADMIN");
+const r01Denied = await reader.tx("SELECT ID FROM R01_UDF_SRC");
+assert.notEqual(r01Denied.error, undefined, "R-01 reader must not read the UDF table directly");
+await admin("ALTER TABLE R01_UDF_SRC MODIFY COLUMN ID SET MASKING POLICY R01_DIRECT_MASK");
+assert.deepEqual(await admin("SELECT R01_VISIBLE_MAX()"), [[11]]);
+assert.deepEqual(await reader("SELECT R01_VISIBLE_MAX()"), [[0]]);
+await admin("ALTER TABLE R01_UDF_SRC MODIFY COLUMN ID UNSET MASKING POLICY");
+await admin("ALTER TABLE R01_UDF_SRC MODIFY COLUMN ID SET TAG R01_NUM_TAG = 'r01'");
+assert.deepEqual(await admin("SELECT R01_VISIBLE_MAX()"), [[11]]);
+assert.deepEqual(await reader("SELECT R01_VISIBLE_MAX()"), [[-1]]);
+
 console.log("OK", target, "tag masking, TAG/POLICY_REFERENCES, ACCESS_HISTORY columns/writes/visibility");

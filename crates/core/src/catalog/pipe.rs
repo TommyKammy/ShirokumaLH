@@ -52,8 +52,15 @@ pub struct PipeRun {
     pub warehouse: ObjectId,
     pub body: String,
     pub scheduled_at: Timestamp,
+    pub started_at: Timestamp,
+    /// RUNNING から終端へ初めて遷移した時刻。再適用では上書きしない。
+    pub ended_at: Option<Timestamp>,
     pub state: PipeRunState,
     pub error_code: Option<String>,
+    /// 送信前に永続化するアクセスプロファイル。成功・失敗の監査に使う。
+    pub profile: Option<String>,
+    /// 終端の監査を記録したか。
+    pub audit_emitted: bool,
 }
 
 impl Catalog {
@@ -111,7 +118,8 @@ impl Catalog {
         pipe: ObjectId,
         detail: &PipeDetail,
         run_id: OperationId,
-        at: Timestamp,
+        scheduled_at: Timestamp,
+        started_at: Timestamp,
     ) -> Result<PipeRun> {
         let pipe_obj = self
             .objects
@@ -134,7 +142,7 @@ impl Catalog {
             .get(&database_id)
             .filter(|o| o.is_active())
             .ok_or_else(|| Error::not_found("DATABASE"))?;
-        let query_id = derived_operation_id(at, run_id.0, b"pipe-query");
+        let query_id = derived_operation_id(scheduled_at, run_id.0, b"pipe-query");
         Ok(PipeRun {
             run_id,
             query_id,
@@ -147,9 +155,13 @@ impl Catalog {
             owner: pipe_obj.owner,
             warehouse: detail.warehouse,
             body: detail.body.clone(),
-            scheduled_at: at,
+            scheduled_at,
+            started_at,
+            ended_at: None,
             state: PipeRunState::Running,
             error_code: None,
+            profile: None,
+            audit_emitted: false,
         })
     }
 
@@ -174,7 +186,7 @@ impl Catalog {
                 let due = detail.next_check_at.unwrap_or(now);
                 let salt = (pipe.0 << 64) ^ (due.0 as u128) ^ 0x7069_7065_7469_636b;
                 let run_id = c.pipe_unique_run_id(now, salt, b"pipe-check")?;
-                let run = c.pipe_run_snapshot(pipe, &detail, run_id, due)?;
+                let run = c.pipe_run_snapshot(pipe, &detail, run_id, due, now)?;
                 let next = now.saturating_add(interval);
                 if let Detail::Pipe(d) = &mut c.object_mut(pipe)?.detail {
                     d.next_check_at = Some(next);
@@ -234,7 +246,7 @@ impl Catalog {
         })
     }
 
-    pub fn pipe_succeed(&mut self, run_id: OperationId, _now: Timestamp) -> Result<bool> {
+    pub fn pipe_succeed(&mut self, run_id: OperationId, now: Timestamp) -> Result<bool> {
         self.transact(|c| {
             let Some(run) = c.pipe_runs.get_mut(&run_id) else {
                 return Ok(false);
@@ -242,6 +254,11 @@ impl Catalog {
             if run.state == PipeRunState::Running {
                 run.state = PipeRunState::Succeeded;
                 run.error_code = None;
+                run.ended_at = Some(if now < run.started_at {
+                    run.started_at
+                } else {
+                    now
+                });
                 Ok(true)
             } else {
                 Ok(false)
@@ -249,7 +266,7 @@ impl Catalog {
         })
     }
 
-    pub fn pipe_fail(&mut self, run_id: OperationId, code: &str) -> Result<bool> {
+    pub fn pipe_fail(&mut self, run_id: OperationId, code: &str, now: Timestamp) -> Result<bool> {
         self.transact(|c| {
             let Some(run) = c.pipe_runs.get_mut(&run_id) else {
                 return Ok(false);
@@ -257,11 +274,67 @@ impl Catalog {
             if run.state == PipeRunState::Running {
                 run.state = PipeRunState::Failed;
                 run.error_code = Some(code.to_string());
+                run.ended_at = Some(if now < run.started_at {
+                    run.started_at
+                } else {
+                    now
+                });
                 Ok(true)
             } else {
                 Ok(false)
             }
         })
+    }
+
+    /// 送信前に、実行のアクセスプロファイルを記録する（再送・再起動でも同じものを使う）。
+    pub fn pipe_set_profile(&mut self, run_id: OperationId, profile: &str) -> Result<bool> {
+        self.transact(|c| {
+            let run = c
+                .pipe_runs
+                .get_mut(&run_id)
+                .ok_or_else(|| Error::not_found("PIPE RUN"))?;
+            if let Some(existing) = &run.profile {
+                if existing != profile {
+                    return Err(Error::new(
+                        ErrorCode::CatalogVersionChanged,
+                        "The pipe access profile changed.",
+                    ));
+                }
+                return Ok(false);
+            }
+            run.profile = Some(profile.to_string());
+            Ok(true)
+        })
+    }
+
+    /// 終端の監査を記録し終えた実行に印を付ける（再起動後に重ねて記録しない）。
+    pub fn pipe_audit_emitted(&mut self, run_id: OperationId) -> Result<bool> {
+        self.transact(|c| {
+            let Some(run) = c.pipe_runs.get_mut(&run_id) else {
+                return Ok(false);
+            };
+            if run.audit_emitted {
+                return Ok(false);
+            }
+            if !matches!(run.state, PipeRunState::Succeeded | PipeRunState::Failed) {
+                return Ok(false);
+            }
+            run.audit_emitted = true;
+            Ok(true)
+        })
+    }
+
+    /// 監査をまだ記録していない終端の実行（成功・失敗でプロファイルのあるもの）。
+    pub fn pending_pipe_audits(&self) -> Vec<OperationId> {
+        self.pipe_runs
+            .iter()
+            .filter(|(_, run)| {
+                matches!(run.state, PipeRunState::Succeeded | PipeRunState::Failed)
+                    && !run.audit_emitted
+                    && run.profile.is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// 実行中の Pipe 実行の run ID（古い順）。

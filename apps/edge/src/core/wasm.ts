@@ -127,6 +127,7 @@ const EDGE_ERRORS = {
   QUEUE_TIMEOUT: { sqlstate: "57014", status: 504 },
   QUERY_CANCELLED: { sqlstate: "57014", status: 499 },
   RESOURCE_LIMIT_EXCEEDED: { sqlstate: "53000", status: 429 },
+  SEQUENCE_EXHAUSTED: { sqlstate: "2200H", status: 400 },
   AI_UNAVAILABLE: { sqlstate: "08006", status: 503 },
   AI_DATA_SCOPE_VIOLATION: { sqlstate: "42501", status: 403 },
   AI_RESPONSE_INVALID: { sqlstate: "22000", status: 502 },

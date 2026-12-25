@@ -384,9 +384,8 @@ export class AccountService {
   private monitorEffectsBusy = false;
   private monitorEffectsAgain = false;
   private resourceTimerAt: number | null = null;
-  /** 同じ実行の終端監査を、同時・再送のティックで重ねて出さない。 */
-  private readonly pipeAuditRanks = new Map<string, number>();
   private taskAuditsInitialized = false;
+  private pipeAuditsInitialized = false;
 
   enableCollection(readers: Readers) {
     this.maintenance = new Maintenance(readers);
@@ -426,12 +425,25 @@ export class AccountService {
 
   private async runPendingPipes(): Promise<void> {
     const seen = new Set<string>();
+    const seenAudits = new Set<string>();
     for (;;) {
-      const pending = this.state().call({ op: "pipe_pending" }).runs as string[];
-      const next = pending.find((id) => !seen.has(normalizeRunId(id)));
-      if (next === undefined) return;
-      seen.add(normalizeRunId(next));
-      await this.runPipe(next);
+      const pending = this.state().call({ op: "pipe_pending" }) as { runs: string[]; audits?: string[] };
+      let progressed = false;
+      for (const id of pending.runs) {
+        const key = normalizeRunId(id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        await this.runPipe(key);
+        progressed = true;
+      }
+      for (const id of pending.audits ?? []) {
+        const key = normalizeRunId(id);
+        if (seenAudits.has(key)) continue;
+        seenAudits.add(key);
+        this.emitPipeAudit(key);
+        progressed = true;
+      }
+      if (!progressed) return;
     }
   }
 
@@ -445,49 +457,165 @@ export class AccountService {
     }
   }
 
-  private emitPipeAudit(
-    info: {
-      runId: string;
-      queryId: string;
-      body: string;
-      owner: string;
-      ownerName: string;
-      warehouse: string;
-      warehouseName: string;
-    },
-    status: "SUCCESS" | "FAIL" | "UNKNOWN",
-    code = "",
-    started = Date.now(),
-    profile?: string,
-  ): void {
-    if (!this.auditPipe) return;
-    const rank = status === "UNKNOWN" ? 0 : 1;
-    if ((this.pipeAuditRanks.get(info.runId) ?? -1) >= rank) return;
-    this.pipeAuditRanks.set(info.runId, rank);
-    const now = Date.now();
-    this.auditPipe({
-      event_id: pipeAuditEventId(info.runId),
+  /** 終端の Pipe 実行の監査を一度だけ記録する。event_id は実行 ID から固定する。 */
+  private emitPipeAudit(run: string): void {
+    const hex = normalizeRunId(run);
+    const audit = this.auditPipe;
+    if (!audit) return;
+    let info: {
+      run_id: string;
+      query_id: string;
+      state: string;
+      error_code: string | null;
+      body?: string;
+      owner?: string;
+      owner_name?: string;
+      warehouse?: string;
+      warehouse_name?: string;
+      profile?: string | null;
+      start_time_ms?: number;
+      end_time_ms?: number | null;
+      audit_emitted?: boolean;
+      epoch?: number;
+    };
+    try {
+      info = this.state().call({ op: "pipe_get", run: hex });
+    } catch {
+      return;
+    }
+    if (info.audit_emitted) return;
+    if (info.state !== "SUCCEEDED" && info.state !== "FAILED") return;
+    if (typeof info.profile !== "string" || info.profile === "") return;
+    const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
+      ? info.start_time_ms
+      : this.clock();
+    const end = typeof info.end_time_ms === "number" && Number.isFinite(info.end_time_ms)
+      ? Math.max(start, info.end_time_ms)
+      : start;
+    const status = info.state === "SUCCEEDED" ? "SUCCESS" : "FAIL";
+    const code = status === "FAIL"
+      ? (typeof info.error_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(info.error_code)
+        ? info.error_code : "COMMIT_CONFLICT")
+      : "";
+    const event: AuditEvent = {
+      event_id: pipeAuditEventId(info.run_id ?? hex),
       event_type: "QUERY",
       route: "SQL",
-      query_id: info.queryId,
-      operation_id: info.runId,
-      user_id: info.owner,
-      user_name: info.ownerName,
-      role_name: info.ownerName,
-      warehouse_id: info.warehouse,
-      warehouse_name: info.warehouseName,
+      query_id: info.query_id,
+      operation_id: info.run_id,
+      user_id: info.owner ?? "",
+      user_name: info.owner_name ?? "",
+      role_name: info.owner_name ?? "",
+      warehouse_id: info.warehouse ?? "",
+      warehouse_name: info.warehouse_name ?? "",
       query_tag: "",
-      query_text: redactSql(info.body).slice(0, 8192),
+      query_text: redactSql(info.body ?? "").slice(0, 8192),
       execution_status: status,
       error_code: code,
       object_name: "",
       grantee_name: "",
       privilege: "",
-      profile: profile || JSON.stringify({ route: "warehouse" }),
-      start_time: started,
-      end_time: now,
+      profile: info.profile,
+      start_time: start,
+      end_time: end,
       bytes_scanned: -1,
-    });
+    };
+    try {
+      audit(event);
+    } catch {
+      console.warn(JSON.stringify({ event: "pipe_audit_deferred", run: hex }));
+      return;
+    }
+    try {
+      const reply = this.apply({
+        type: "insert_step",
+        session: `pipe:${hex}`,
+        operation: info.run_id ?? hex,
+        epoch: info.epoch ?? 0,
+        action: { stage: "pipe_audit_ack" },
+        now: this.clock(),
+      });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch {
+      // 同じ event_id で再試行するため、履歴側で一件に畳まれる。
+      console.warn(JSON.stringify({ event: "pipe_audit_ack_failed", run: hex }));
+    }
+  }
+
+  /** 送信前にアクセスプロファイルを台帳へ残す。失敗の記録には経路だけの印を付ける。 */
+  private ensurePipeAuditProfile(run: string): void {
+    const hex = normalizeRunId(run);
+    try {
+      const info = this.state().call({ op: "pipe_get", run: hex });
+      if (typeof info.profile === "string" && info.profile !== "") return;
+      const reply = this.apply({
+        type: "insert_step",
+        session: `pipe:${hex}`,
+        operation: info.run_id,
+        epoch: info.epoch ?? 0,
+        action: { stage: "pipe_profile", profile: JSON.stringify({ route: "warehouse" }) },
+        now: this.clock(),
+      });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    } catch (e) {
+      if (e instanceof CoreFailure && e.code === "OBJECT_NOT_FOUND") return;
+      console.warn(JSON.stringify({ event: "pipe_audit_profile_failed", run: hex }));
+    }
+  }
+
+  /** 結果不明の実行に、同じイベント ID の UNKNOWN 監査を残す（確定後の終端監査と一件に畳まれる）。 */
+  private emitPipeUnknownAudit(run: string, code: string): void {
+    if (!this.auditPipe) return;
+    const hex = normalizeRunId(run);
+    let info: {
+      run_id?: string;
+      query_id?: string;
+      state: string;
+      body?: string;
+      owner?: string;
+      owner_name?: string;
+      warehouse?: string;
+      warehouse_name?: string;
+      start_time_ms?: number;
+    };
+    try {
+      info = this.state().call({ op: "pipe_get", run: hex });
+    } catch {
+      return;
+    }
+    if (info.state !== "RUNNING") return;
+    const now = this.clock();
+    const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
+      ? info.start_time_ms
+      : now;
+    const runId = info.run_id ?? hex;
+    try {
+      this.auditPipe({
+        event_id: pipeAuditEventId(runId),
+        event_type: "QUERY",
+        route: "SQL",
+        query_id: info.query_id ?? "",
+        operation_id: runId,
+        user_id: info.owner ?? "",
+        user_name: info.owner_name ?? "",
+        role_name: info.owner_name ?? "",
+        warehouse_id: info.warehouse ?? "",
+        warehouse_name: info.warehouse_name ?? "",
+        query_tag: "",
+        query_text: redactSql(info.body ?? "").slice(0, 8192),
+        execution_status: "UNKNOWN",
+        error_code: code,
+        object_name: "",
+        grantee_name: "",
+        privilege: "",
+        profile: JSON.stringify({ route: "warehouse" }),
+        start_time: start,
+        end_time: Math.max(start, now),
+        bytes_scanned: -1,
+      });
+    } catch {
+      console.warn(JSON.stringify({ event: "pipe_audit_deferred", run: hex }));
+    }
   }
 
   /** 1つの Pipe 実行を、所有ロールの権限と固定した実行 ID で進める。 */
@@ -510,16 +638,6 @@ export class AccountService {
       return;
     }
     if (info.state !== "RUNNING") return;
-    const started = Date.now();
-    const metadata = {
-      runId: info.run_id,
-      queryId: info.query_id,
-      body: info.body ?? "",
-      owner: info.owner ?? "",
-      ownerName: info.owner_name ?? info.owner ?? "",
-      warehouse: info.warehouse ?? "",
-      warehouseName: info.warehouse_name ?? "",
-    };
     let recovery: { kind: "none" } | { kind: "continue" } | { kind: "unknown" } |
       { kind: "reconcile"; warehouse: string; intent: import("../core/types").DataIntent; epoch: number };
     try {
@@ -549,16 +667,7 @@ export class AccountService {
       } catch (e) {
         if (e instanceof CoreFailure && e.code !== "OBJECT_NOT_FOUND") throw e;
       }
-      try {
-        const settled = this.state().call({ op: "pipe_get", run: hex });
-        if (settled.state === "SUCCEEDED") {
-          this.emitPipeAudit(metadata, "SUCCESS", "", started);
-        } else if (settled.state === "FAILED") {
-          this.emitPipeAudit(metadata, "FAIL", settled.error_code ?? "COMMIT_CONFLICT", started);
-        }
-      } catch {
-        /* A removed run has nothing to audit. */
-      }
+      // 確定した終端の監査は、永続化した未確定監査の列から送る。
       return;
     }
     let prepared: { warehouse: string; body: string; owner: string; owner_name: string; warehouse_name: string };
@@ -566,15 +675,10 @@ export class AccountService {
       prepared = this.state().call({ op: "pipe_prepare", run: hex });
     } catch (e) {
       const code = e instanceof CoreFailure ? e.code : errorBody(e).body.code;
+      this.ensurePipeAuditProfile(hex);
       this.pipeStep(hex, { stage: "fail", code });
-      this.emitPipeAudit(metadata, "FAIL", code, started);
       return;
     }
-    metadata.body = prepared.body;
-    metadata.owner = prepared.owner;
-    metadata.ownerName = prepared.owner_name;
-    metadata.warehouse = prepared.warehouse;
-    metadata.warehouseName = prepared.warehouse_name;
     const session = `pipe:${hex}`;
     try {
       const outcome = await this.durableWrite(
@@ -583,32 +687,32 @@ export class AccountService {
         info.run_id,
         undefined,
         undefined,
-        metadata.queryId,
+        info.query_id,
       );
       if (outcome.state === "FAILED") {
+        this.ensurePipeAuditProfile(hex);
         this.pipeStep(hex, { stage: "fail", code: outcome.error.code });
-        this.emitPipeAudit(metadata, "FAIL", outcome.error.code, started);
       } else if (outcome.state === "UNKNOWN") {
-        this.emitPipeAudit(metadata, "UNKNOWN", "OPERATION_OUTCOME_UNKNOWN", started);
+        this.emitPipeUnknownAudit(hex, "OPERATION_OUTCOME_UNKNOWN");
       } else {
         const copy = "copy" in outcome ? outcome.copy : undefined;
         // 新しい入力のない定期確認は、同じ成功監査を何度も増やさない。
         if (copy?.rows.length !== 0) {
-          this.emitPipeAudit(metadata, "SUCCESS", "", started, outcome.profile);
+          this.ensurePipeAuditProfile(hex);
         }
       }
     } catch (e) {
       if (e instanceof CoreFailure) {
         if (e.code === "OPERATION_OUTCOME_UNKNOWN") {
-          this.emitPipeAudit(metadata, "UNKNOWN", e.code, started);
+          this.emitPipeUnknownAudit(hex, e.code);
           return;
         }
+        this.ensurePipeAuditProfile(hex);
         this.pipeStep(hex, { stage: "fail", code: e.code });
-        this.emitPipeAudit(metadata, "FAIL", e.code, started);
       } else {
         const code = errorBody(e).body.code;
+        this.ensurePipeAuditProfile(hex);
         this.pipeStep(hex, { stage: "fail", code });
-        this.emitPipeAudit(metadata, "FAIL", code, started);
       }
     }
   }
@@ -932,6 +1036,17 @@ export class AccountService {
         pending = {};
       }
       for (const id of pending.audits ?? []) this.emitTaskAudit(normalizeRunId(id));
+    }
+    if (!this.pipeAuditsInitialized) {
+      this.pipeAuditsInitialized = true;
+      // 再起動前に確定した Pipe の実行も、次のティックを待たずに送信待ちへ積む。
+      let pending: { audits?: string[] };
+      try {
+        pending = this.state().call({ op: "pipe_pending" });
+      } catch {
+        pending = {};
+      }
+      for (const id of pending.audits ?? []) this.emitPipeAudit(normalizeRunId(id));
     }
     return core;
   }
@@ -2872,8 +2987,16 @@ export class AccountService {
             );
             if (typeof prepared.profile === "string") {
               profile = prepared.profile;
-              // Persist before the prepared child is recorded and before any catalog send.
-              if (session.startsWith("task:")) apply({ stage: "task_profile", profile });
+            }
+            // Persist before the prepared child is recorded and before any catalog send.
+            if (session.startsWith("task:") && typeof prepared.profile === "string") {
+              apply({ stage: "task_profile", profile: prepared.profile });
+            } else if (session.startsWith("pipe:")) {
+              const saved = typeof prepared.profile === "string" && prepared.profile !== ""
+                ? prepared.profile
+                : JSON.stringify({ route: "warehouse" });
+              profile = saved;
+              apply({ stage: "pipe_profile", profile: saved });
             }
           } catch (error) {
             // No child exists yet. A failed preparation cannot have sent a commit.

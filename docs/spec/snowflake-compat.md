@@ -676,6 +676,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 
 **パーサ**: 「手書き」は `crates/sql` の手書きパーサで `contracts` のコマンド型に直接変換する（管理系の文）。「sqlparser」はsqlparser-rsの `SnowflakeDialect` に任せる（クエリ、DML、ビューの本体、ポリシーと関数の本体の式）。手書きの文に含まれる式やSELECT（`CREATE VIEW ... AS` の本体、ポリシーの本体、`CTAS` の `SELECT`）は、手書きパーサが切り出してsqlparserに渡す。手書きの文の文法は [手書きの文の文法](sql-grammar.md) に定める。**確認**欄は、計画11でパースの確認が済んだかを書く（未確認、可）。手書きの文は `crates/sql/tests/parse.rs`、sqlparserに任せる文は `crates/sql/tests/sqlparser_coverage.rs`（版は `=0.62.0`）で確かめた。
 
+確認欄の「可」はパース試験の合格を示す。実行時の動作、本番運用、品質は個別に判定する。段階2の管理文は §9.13 と §9.14.1、VARIANT 式は §10.1.1 の対応表に、根拠の試験とともに示す。
+
 ### 9.1 セッション
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
@@ -862,6 +864,8 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 - 実行時にもステージ、書式、ウェアハウス、表への権限を検査し、手動の COPY と同じ行検査・コミット・操作台帳・監査を通す。同じ表 ID・保存先・ETag・サイズの入力は、自動実行の再試行、再起動、手動 COPY をまたいで 64 日間重複させない。未確定の操作が予約した入力は奪わない。失敗を成功として記録せず、原因を解消した後に再試行できるようにする。
 
 
+- 自動取り込みの終端監査は実行 ID で識別する。書き込みの確定後に監査キューへの保存に失敗した場合は、次の定期実行または再起動で監査だけを再送する。保存確認が失われても履歴は同じ実行につき 1 件にまとめる。新しい入力のない定期確認は成功監査を増やさない。
+
 ### 9.9 シーケンス
 
 | コマンド | 段階 | 振り分け | パーサ | 確認 |
@@ -870,7 +874,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `ALTER｜DROP SEQUENCE`、`SHOW SEQUENCES`、`DESCRIBE SEQUENCE` | 1B | 制御 | 手書き | [可](../measurements/1b-07-routines.md) |
 | `s.NEXTVAL`（式の中） | 1B | WH（値の範囲は制御プレーンからまとめて受け取る） | sqlparser | 可 |
 
-値は一意で増加するが、連続は保証しない（Snowflakeと同じ）。[1B-07 の実装](../measurements/1b-07-routines.md)では正の増分に対応する。範囲は文ごとに確保し、未使用分を再配布しない。
+値は一意で増加するが、連続は保証しない（Snowflakeと同じ）。[1B-07 の実装](../measurements/1b-07-routines.md)では正の増分に対応する。範囲は文ごとに確保し、未使用分を再配布しない。割当範囲を使い切った場合や必要な個数を確保できない場合は文全体が失敗し、途中までの行を挿入しない。
 
 ### 9.10 ポリシーとタグ
 
@@ -1132,6 +1136,35 @@ DISCARD WAP batch2 ON orders;
 - §9.10.1 のアクセス履歴に成功した WRITE と PUBLISH の変更対象・書き込み列、AUDIT の読み取り対象（総行数のみのため列は空）を記録する。DISCARD と SHOW はメタデータ操作として扱う。
 - 状態遷移はコアで検証し、§3.6 の操作 ID と永続記録で復旧する。送信結果が不明な間は競合する変更と回収を抑止し、再起動・再送でも追記を重複させない。
 
+**パーサ確認（段階2の管理文）**
+
+§9.13 の各コマンドについて、パース試験との対応を示す。
+
+| コマンド | パーサ | 確認 | 根拠（パーサ試験） |
+|---|---|---|---|
+| `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE]` | 手書き | 可 | [parse.rs: stream_commands_and_max_extension](../../crates/sql/tests/parse.rs#L60) |
+| `DROP STREAM [IF EXISTS] s` | 手書き | 可 | [parse.rs: stream_commands_and_max_extension（DROP）](../../crates/sql/tests/parse.rs#L82) |
+| `SELECT ... FROM s`（`METADATA$ACTION`・`METADATA$ISUPDATE`・`METADATA$ROW_ID` を含む） | sqlparser | 可 | [parse.rs: stream_commands_and_max_extension（SELECT）](../../crates/sql/tests/parse.rs#L107) |
+| `SYSTEM$STREAM_HAS_DATA('s')` | sqlparser | 可 | [parse.rs: stream_commands_and_max_extension（SYSTEM$STREAM_HAS_DATA）](../../crates/sql/tests/parse.rs#L113) |
+| `ALTER TABLE t SET MAX_DATA_EXTENSION_TIME_IN_DAYS = n` | 手書き | 可 | [parse.rs: stream_commands_and_max_extension（SET）](../../crates/sql/tests/parse.rs#L90) |
+| `ALTER TABLE t UNSET MAX_DATA_EXTENSION_TIME_IN_DAYS` | 手書き | 可 | [parse.rs: stream_commands_and_max_extension（UNSET）](../../crates/sql/tests/parse.rs#L92) |
+| `CREATE TASK name WAREHOUSE = wh [SCHEDULE = 'n MINUTE[S]' ｜ AFTER parent] [WHEN SYSTEM$STREAM_HAS_DATA('stream')] AS <DML>` | 手書き＋sqlparser | 可 | [parse.rs: task_commands_and_validation](../../crates/sql/tests/parse.rs#L1704) |
+| `ALTER TASK name RESUME` | 手書き | 可 | [parse.rs: task_commands_and_validation（RESUME）](../../crates/sql/tests/parse.rs#L1734) |
+| `ALTER TASK name SUSPEND` | 手書き | 可 | [parse.rs: task_commands_and_validation（SUSPEND）](../../crates/sql/tests/parse.rs#L1742) |
+| `EXECUTE TASK name` | 手書き | 可 | [parse.rs: task_commands_and_validation（EXECUTE TASK）](../../crates/sql/tests/parse.rs#L1750) |
+| `DROP TASK [IF EXISTS] name` | 手書き | 可 | [parse.rs: task_commands_and_validation（DROP TASK）](../../crates/sql/tests/parse.rs#L1756) |
+| `TABLE(INFORMATION_SCHEMA.TASK_HISTORY())` | sqlparser | 可 | [stage2_coverage.rs: task_history_table_function_is_parsed](../../crates/sql/tests/stage2_coverage.rs#L23) |
+| `CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = n TRIGGERS ON p PERCENT DO NOTIFY｜SUSPEND｜SUSPEND_IMMEDIATE` | 手書き | 可 | [resource_monitor.rs: resource_monitor_parses_statements_and_rejects_invalid_values](../../crates/sql/tests/resource_monitor.rs#L101) |
+| `ALTER WAREHOUSE wh SET RESOURCE_MONITOR = m` | 手書き | 可 | [resource_monitor.rs: resource_monitor_parses_statements_and_rejects_invalid_values（SET）](../../crates/sql/tests/resource_monitor.rs#L138) |
+| `ALTER WAREHOUSE wh UNSET RESOURCE_MONITOR` | 手書き | 可 | [resource_monitor.rs: resource_monitor_parses_statements_and_rejects_invalid_values（UNSET）](../../crates/sql/tests/resource_monitor.rs#L148) |
+| `SHOW RESOURCE MONITORS` | 手書き | 可 | [resource_monitor.rs: resource_monitor_parses_statements_and_rejects_invalid_values（SHOW）](../../crates/sql/tests/resource_monitor.rs#L156) |
+| `DROP RESOURCE MONITOR m` | 手書き | 可 | [resource_monitor.rs: resource_monitor_parses_statements_and_rejects_invalid_values（DROP）](../../crates/sql/tests/resource_monitor.rs#L163) |
+| `WRITE WAP name AS INSERT INTO t VALUES (...)` | 手書き＋sqlparser | 可 | [wap.rs: wap_statements_parse_with_expected_fields_and_capabilities（WRITE）](../../crates/sql/tests/wap.rs#L135) |
+| `AUDIT WAP name ON t EXPECT ROWS = n` | 手書き | 可 | [wap.rs: wap_statements_parse_with_expected_fields_and_capabilities（AUDIT）](../../crates/sql/tests/wap.rs#L180) |
+| `PUBLISH WAP name ON t` | 手書き | 可 | [wap.rs: wap_statements_parse_with_expected_fields_and_capabilities（PUBLISH）](../../crates/sql/tests/wap.rs#L188) |
+| `DISCARD WAP name ON t` | 手書き | 可 | [wap.rs: wap_statements_parse_with_expected_fields_and_capabilities（DISCARD）](../../crates/sql/tests/wap.rs#L195) |
+| `SHOW WAPS ON t` | 手書き | 可 | [wap.rs: wap_statements_parse_with_expected_fields_and_capabilities（SHOW WAPS）](../../crates/sql/tests/wap.rs#L174) |
+
 ### 9.14 AIとML
 
 [ADR-0002](../adr/0002-ai-and-ml.md) に従う。2-20 ではコアの型までを定義する。[2-21 の送信と予算の仕様](ai-governance.md) で AI モデルの管理と履歴を定める。[2-26 の時系列モデル](ml-timeseries.md) で ML モデルの管理と表関数を定める。[2-22 の SQL 関数](ai-sql.md) で最外層の SELECT とバッチの契約を定める。
@@ -1160,6 +1193,27 @@ REVOKE USAGE ON { AI | ML } MODEL <name> FROM ROLE <role>
 |---|---|---|
 | CREATE、SHOW、DESCRIBE、DROP、GRANT USAGE、REVOKE USAGE（AI MODEL） | 制御 | 2-21 可（ローカル） |
 | `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` | 制御、本人分または MONITOR USAGE、最新 1,000 件 | 2-21 可（ローカル） |
+
+**パーサ確認（§9.14.1 の管理文と履歴）**
+
+以下はコマンド単位の照合。確認欄はパースのみを示す。
+
+| コマンド | パーサ | 確認 | 根拠（パーサ試験） |
+|---|---|---|---|
+| `CREATE AI MODEL name MODEL_NAME = '...' PURPOSES = (...) [DIMENSION = n]` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed](../../crates/sql/tests/model_commands.rs) |
+| `SHOW AI MODELS` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed（SHOW）](../../crates/sql/tests/model_commands.rs) |
+| `DESCRIBE AI MODEL name` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed（DESCRIBE）](../../crates/sql/tests/model_commands.rs) |
+| `DROP AI MODEL name` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed（DROP）](../../crates/sql/tests/model_commands.rs) |
+| `GRANT USAGE ON AI MODEL name TO ROLE role` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed（GRANT）](../../crates/sql/tests/model_commands.rs) |
+| `REVOKE USAGE ON AI MODEL name FROM ROLE role` | 手書き | 可 | [model_commands.rs: ai_model_statements_are_parsed（REVOKE）](../../crates/sql/tests/model_commands.rs) |
+| `CREATE ML MODEL db.schema.name TYPE = kind [SEASON_LENGTH = n] AS <select>` | 手書き＋sqlparser | 可 | [model_commands.rs: ml_model_statements_are_parsed](../../crates/sql/tests/model_commands.rs) |
+| `ALTER ML MODEL db.schema.name RETRAIN` | 手書き | 可 | [model_commands.rs: ml_model_statements_are_parsed（ALTER）](../../crates/sql/tests/model_commands.rs) |
+| `SHOW ML MODELS [IN SCHEMA db.schema]` | 手書き | 可 | [model_commands.rs: ml_model_statements_are_parsed（SHOW）](../../crates/sql/tests/model_commands.rs) |
+| `DESCRIBE ML MODEL db.schema.name` | 手書き | 可 | [stage2_coverage.rs: describe_ml_model_is_parsed](../../crates/sql/tests/stage2_coverage.rs#L9) |
+| `DROP ML MODEL db.schema.name` | 手書き | 可 | [model_commands.rs: ml_model_statements_are_parsed（DROP）](../../crates/sql/tests/model_commands.rs) |
+| `GRANT USAGE ON ML MODEL db.schema.name TO ROLE role` | 手書き | 可 | [model_commands.rs: ml_model_statements_are_parsed（GRANT）](../../crates/sql/tests/model_commands.rs) |
+| `REVOKE USAGE ON ML MODEL db.schema.name FROM ROLE role` | 手書き | 可 | [model_commands.rs: ml_model_statements_are_parsed（REVOKE）](../../crates/sql/tests/model_commands.rs) |
+| `SELECT * FROM SHIROKUMA.ACCOUNT_USAGE.AI_USAGE_HISTORY` | sqlparser | 可 | [model_commands.rs: ai_history_classification_is_exact_and_read_only](../../crates/sql/tests/model_commands.rs) |
 
 #### 9.14.2 関数
 
@@ -1239,6 +1293,23 @@ COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON);
 - §8.1 のマスキングは元の列に適用する。パス抽出、展開（THIS を含む）、条件判定、集計のいずれも許可された行とマスキング後の値だけを使う。ロールやポリシーが変わった後に以前のキャッシュを流用しない。
 - ポリシー引数と Stream の元表列でも論理型に従って変換する。`CASE` の結果候補や `COALESCE` の引数が SQL NULL を除いて同じ半構造化型なら、その論理型を維持する。
 
+**パーサ確認（VARIANT）**
+
+以下は §10.1.1 の VARIANT 式と管理文のコマンド単位の照合。確認欄はパースのみを示す。
+
+| コマンド・式 | パーサ | 確認 | 根拠（パーサ試験） |
+|---|---|---|---|
+| `CREATE TABLE ... (..., payload VARIANT)` | 手書き | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read](../../crates/sql/tests/variant.rs#L94) |
+| `CREATE TABLE ... (..., payload VARIANT, obj OBJECT, arr ARRAY)` | 手書き | 可 | [variant.rs: variant_types_policies_and_bindings_keep_logical_metadata](../../crates/sql/tests/variant.rs#L125) |
+| `INSERT INTO ... VALUES (..., PARSE_JSON(...))` | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（INSERT）](../../crates/sql/tests/variant.rs#L95) |
+| `SELECT payload:user.name::VARCHAR, payload:items[0]::BIGINT FROM events` | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（パスとキャスト）](../../crates/sql/tests/variant.rs#L96) |
+| `SELECT ... FROM events e, LATERAL FLATTEN(INPUT => e.payload:items) f` | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（LATERAL FLATTEN）](../../crates/sql/tests/variant.rs#L97) |
+| `SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('...')))` | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（TABLE FLATTEN）](../../crates/sql/tests/variant.rs#L98) |
+| `PARSE_JSON`、`TRY_PARSE_JSON`、`TO_JSON`、`IS_NULL_VALUE` | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（関数）](../../crates/sql/tests/variant.rs#L99) |
+| `列:key.child[0]`、二重引用符キーのパス参照 | sqlparser | 可 | [variant.rs: variant_spec_sql_parses_and_is_classified_as_read（引用符付きキー）](../../crates/sql/tests/variant.rs#L100) |
+| `COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON)` | 手書き | 可 | [stage2_coverage.rs: variant_copy_into_json_is_parsed](../../crates/sql/tests/stage2_coverage.rs#L42) |
+| `COPY INTO ... FILE_FORMAT=(TYPE=JSON STRIP_OUTER_ARRAY=TRUE) MATCH_BY_COLUMN_NAME=...` | 手書き | 可 | [stage2_coverage.rs: variant_copy_into_json_is_parsed（オプション）](../../crates/sql/tests/stage2_coverage.rs#L54) |
+
 ### 10.2 数値演算の規則
 
 契約テストの期待値を固定するため、次のとおり決める。
@@ -1253,6 +1324,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 
 ### 10.3 エラー
 
+- シーケンスの枯渇は `SEQUENCE_EXHAUSTED`（SQLSTATE `2200H`、HTTP 400）と定型文で通知する。秘匿対象の内部エラーには既存の秘匿規則を適用する。
 - エラーは `{ code, sqlstate, message, query_id }` で返す。`code` はShirokumaLHのエラーコード（コアで定義）で、HTTPステータスとの対応はcontractsで決める。
 - 権限のないオブジェクトと存在しないオブジェクトは、同じ `OBJECT_NOT_FOUND`（SQLSTATE `42S02` など）で、メッセージも同じにする。例外は名前の衝突だけで、見えないオブジェクトと同じ名前で作ろうとした場合は `OBJECT_ALREADY_EXISTS` を返す（§4.3の15）。
 

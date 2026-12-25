@@ -203,6 +203,15 @@ impl std::hash::Hash for SequenceBlock {
     }
 }
 
+const SEQUENCE_EXHAUSTED_MESSAGE: &str = "The sequence is exhausted.";
+
+fn sequence_exhausted() -> datafusion::common::DataFusionError {
+    datafusion::common::DataFusionError::External(Box::new(crate::error::EngineError::new(
+        crate::error::ErrorCode::SequenceExhausted,
+        SEQUENCE_EXHAUSTED_MESSAGE,
+    )))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NextVal {
     name: String,
@@ -222,9 +231,7 @@ impl ScalarUDFImpl for NextVal {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use std::sync::atomic::Ordering::Relaxed;
-        let exhausted = || {
-            datafusion::common::DataFusionError::Execution("Sequence allocation exhausted.".into())
-        };
+        let exhausted = || sequence_exhausted();
         let SequenceBlock(first, step, count, cursor) =
             self.block.as_ref().ok_or_else(exhausted)?;
         let n = u32::try_from(args.number_rows).map_err(|_| exhausted())?;
@@ -244,5 +251,65 @@ impl ScalarUDFImpl for NextVal {
         Ok(ColumnarValue::Array(Arc::new(
             datafusion::arrow::array::Int64Array::from(values),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{EngineError, ErrorCode};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::config::ConfigOptions;
+
+    fn next(block: Option<SequenceBlock>) -> NextVal {
+        NextVal {
+            name: "__lh_next_test".into(),
+            block,
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Volatile),
+        }
+    }
+
+    fn args(rows: usize) -> ScalarFunctionArgs {
+        let field = Arc::new(Field::new("value", DataType::Int64, true));
+        ScalarFunctionArgs {
+            args: vec![ColumnarValue::Scalar(ScalarValue::Int64(Some(0)))],
+            arg_fields: vec![Arc::clone(&field)],
+            number_rows: rows,
+            return_field: field,
+            config_options: Arc::new(ConfigOptions::default()),
+        }
+    }
+
+    fn exhausted(error: datafusion::common::DataFusionError) -> EngineError {
+        assert!(matches!(
+            error,
+            datafusion::common::DataFusionError::External(_)
+        ));
+        let error = EngineError::from(error);
+        assert_eq!(error.code, ErrorCode::SequenceExhausted);
+        assert_eq!(error.message, SEQUENCE_EXHAUSTED_MESSAGE);
+        error
+    }
+
+    #[test]
+    fn shortage_is_reported_and_does_not_consume_partial_values() {
+        let next = next(Some(SequenceBlock::new(9223372036854775806, 1, 2)));
+        exhausted(next.invoke_with_args(args(3)).unwrap_err());
+
+        let ColumnarValue::Array(values) = next.invoke_with_args(args(2)).unwrap() else {
+            panic!("expected an array");
+        };
+        let values = values
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[9223372036854775806, 9223372036854775807]);
+        exhausted(next.invoke_with_args(args(1)).unwrap_err());
+    }
+
+    #[test]
+    fn missing_allocation_is_reported_as_sequence_exhaustion() {
+        let next = next(None);
+        exhausted(next.invoke_with_args(args(1)).unwrap_err());
     }
 }

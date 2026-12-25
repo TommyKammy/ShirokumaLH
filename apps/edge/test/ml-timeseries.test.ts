@@ -159,12 +159,43 @@ describe("ML time-series orchestration", () => {
     await expectCode(runTrain(missing), "FEATURE_NOT_SUPPORTED");
     for (const action of [
       { action: "forecast", artifact: ARTIFACT_BASE64, periods: 0 },
-      { action: "forecast", artifact: ARTIFACT_BASE64, periods: 65 },
+      { action: "forecast", artifact: ARTIFACT_BASE64, periods: 121 },
       { action: "forecast", artifact: ARTIFACT_BASE64, periods: 1.5 },
       { action: "forecast", artifact: "not base64!", periods: 1 },
       { action: "anomaly", artifact: ARTIFACT_BASE64, timestamp: 70, value: 1 },
     ]) {
       expect(parseMlAction(action)).toBeNull();
+    }
+  });
+
+  it("accepts forecast periods 64, 65, and 120 and rejects 121", async () => {
+    for (const periods of [1, 64, 65, 120]) {
+      const ml: MlAction = { action: "forecast", artifact: ARTIFACT_BASE64, periods };
+      expect(parseMlAction(structuredClone(ml))).toEqual(ml);
+      const plan: MlPlan = { ...FORECAST_PLAN, ml };
+      expect(parseMlPlan(structuredClone(plan))).toEqual(plan);
+      const f = makeFixture({ plan });
+      const result = await runInfer(f);
+      expect(result.kind, String(periods)).toBe("arrow");
+      expect(f.calls.bind, String(periods)).toBe(2);
+      expect(f.calls.read, String(periods)).toBe(1);
+      expect(f.readInputs[0]?.options.ml).toEqual(ml);
+    }
+    for (const periods of [0, 121, 1.5]) {
+      expect(parseMlAction({ action: "forecast", artifact: ARTIFACT_BASE64, periods })).toBeNull();
+    }
+    const rejected = makeFixture({
+      plan: { ...FORECAST_PLAN, ml: { action: "forecast", artifact: ARTIFACT_BASE64, periods: 121 } },
+    });
+    await expectCode(runInfer(rejected), "FEATURE_NOT_SUPPORTED");
+    expect(rejected.calls.plan).toBe(1);
+    expect(rejected.calls.bind).toBe(0);
+    expect(rejected.calls.read).toBe(0);
+    for (const season_length of [2, 64]) {
+      expect(parseMlAction({ action: "train", season_length })).toEqual({ action: "train", season_length });
+    }
+    for (const season_length of [1, 65]) {
+      expect(parseMlAction({ action: "train", season_length })).toBeNull();
     }
   });
 

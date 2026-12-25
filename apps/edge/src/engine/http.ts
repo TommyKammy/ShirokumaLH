@@ -223,7 +223,9 @@ export function engineFailure(response: Response, text: string, fallback = "The 
   ) {
     const message = e.code === "POLICY_VIOLATION"
       ? "An error occurred while evaluating a protected object."
-      : `The statement failed (${e.code}).`;
+      : e.code === "SEQUENCE_EXHAUSTED"
+        ? "The sequence is exhausted."
+        : `The statement failed (${e.code}).`;
     return new CoreFailure({ code: e.code, sqlstate: e.sqlstate, message, status: response.status });
   }
   return edgeError("INTERNAL_ERROR", fallback);

@@ -96,7 +96,7 @@ impl Account {
                         }
                     }
                 }
-                let failed = catalog.pipe_fail(id, code)?;
+                let failed = catalog.pipe_fail(id, code, at)?;
                 changed |= failed;
                 if changed {
                     self.ledger = ledger;
@@ -118,6 +118,11 @@ impl Account {
                 .into_iter()
                 .map(format_operation_id)
                 .collect::<Vec<_>>(),
+            "audits": catalog
+                .pending_pipe_audits()
+                .into_iter()
+                .map(format_operation_id)
+                .collect::<Vec<_>>(),
         }))
     }
 
@@ -134,6 +139,11 @@ impl Account {
             .object(r.warehouse)
             .map(|o| o.name.as_str().to_string())
             .unwrap_or_default();
+        let epoch = self
+            .ledger
+            .operation(r.run_id)
+            .map(|op| op.epoch)
+            .unwrap_or(0);
         Ok(json!({
             "run_id": format_operation_id(r.run_id),
             "query_id": format_operation_id(r.query_id),
@@ -144,6 +154,11 @@ impl Account {
             "owner_name": owner_name,
             "warehouse": format!("{:032x}", r.warehouse.0),
             "warehouse_name": warehouse_name,
+            "profile": r.profile,
+            "start_time_ms": r.started_at.0.div_euclid(1000),
+            "end_time_ms": r.ended_at.map(|at| at.0.div_euclid(1000)),
+            "audit_emitted": r.audit_emitted,
+            "epoch": epoch,
         }))
     }
 

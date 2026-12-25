@@ -2,6 +2,7 @@
 # Disposable projects only. Supply LH_PREVIOUS_IMAGE to rehearse an actual upgrade.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+sh deploy/native/test-setup-bucket.sh
 mkdir -p target
 root=$(mktemp -d "$PWD/target/rehearsal.XXXXXXXX")
 export LH_IMAGE=${LH_IMAGE:-shirokumalh-native:local}
@@ -10,7 +11,18 @@ export PUBLIC_URL=http://localhost:$LH_PORT OIDC_ISSUER=http://localhost:18090
 export OIDC_CLIENT_ID=contracts FIRST_ADMIN_SUBJECT=owner
 unset OIDC_CLIENT_SECRET
 cleanup() {
-  local instance project
+  local status=$? instance project
+  if (( status != 0 )); then
+    for instance in source restored; do
+      [[ -f $root/$instance/project ]] || continue
+      project=$(cat "$root/$instance/project")
+      [[ $project =~ ^lh-[0-9a-f]{20}$ ]] || continue
+      if docker inspect "$project-create-bucket-1" >/dev/null 2>&1; then
+        echo "--- $instance create-bucket logs (tail 50) ---" >&2
+        docker logs --tail 50 "$project-create-bucket-1" 2>&1 | sed 's/^/[create-bucket] /' >&2 || true
+      fi
+    done
+  fi
   for instance in source restored; do
     [[ -f $root/$instance/project ]] || continue
     project=$(cat "$root/$instance/project")

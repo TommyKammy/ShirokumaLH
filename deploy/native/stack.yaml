@@ -59,7 +59,8 @@ services:
     image: chrislusf/seaweedfs:4.55
     depends_on:
       seaweedfs: {condition: service_healthy}
-    entrypoint: ["/bin/sh", "-ec", "echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q warehouse || echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
+    volumes: ["./setup-bucket.sh:/setup-bucket.sh:ro"]
+    entrypoint: ["/bin/sh", "/setup-bucket.sh"]
   migrate:
     image: quay.io/lakekeeper/catalog:v0.15.1
     command: ["migrate"]

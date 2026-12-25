@@ -203,6 +203,18 @@ fn ml_model_create_rejects_invalid_definitions() {
         "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t AT(OFFSET => 0)",
         "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y, ts FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT wrong.ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT s.ts, wrong.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT other.ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT db.s.other.ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT \"s\".ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT \"t\".ts, \"t\".y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT db.s.t.ts, y FROM \"db\".\"s\".\"t\"",
+        "CREATE ML MODEL db.s.m TYPE = ANOMALY_DETECTION AS SELECT wrong.ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.m TYPE = ANOMALY_DETECTION AS SELECT other.ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = ANOMALY_DETECTION AS SELECT db.s.other.ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = ANOMALY_DETECTION AS SELECT \"s\".ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.m TYPE = ANOMALY_DETECTION AS SELECT \"t\".ts, \"t\".y FROM db.s.t",
         "CREATE OR REPLACE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION SEASON_LENGTH = 7 AS SELECT x1, label FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1 AS feature, label FROM db.s.t",
@@ -227,7 +239,7 @@ fn ml_model_create_rejects_invalid_definitions() {
     }
     for sql in [
         "SELECT * FROM TABLE(FORECAST(db.s.f, 0))",
-        "SELECT * FROM TABLE(FORECAST(db.s.f, 65))",
+        "SELECT * FROM TABLE(FORECAST(db.s.f, 121))",
         "SELECT * FROM TABLE(FORECAST(db.s.f, 1.5))",
         "SELECT * FROM TABLE(FORECAST(db.s.f, 0)) FROM t",
         "SELECT * FROM TABLE(FORECAST(db.s.f, 1)) WHERE 1 = 1",
@@ -275,6 +287,62 @@ fn ml_model_create_rejects_invalid_definitions() {
             .code,
         ErrorCode::ObjectNotFound
     );
+}
+
+#[test]
+fn ml_model_create_accepts_valid_qualified_columns_and_forecast_periods() {
+    for sql in [
+        "CREATE ML MODEL db.s.f0 TYPE = FORECAST AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.f1 TYPE = FORECAST AS SELECT s.ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.f2 TYPE = FORECAST AS SELECT db.s.t.ts, db.s.t.y FROM db.s.t",
+        "CREATE ML MODEL db.s.f3 TYPE = FORECAST AS SELECT t.ts, t.y FROM db.s.t",
+        "CREATE ML MODEL db.s.f4 TYPE = FORECAST AS SELECT \"S\".ts, \"S\".y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.f5 TYPE = FORECAST AS SELECT \"T\".ts, \"T\".y FROM db.s.t",
+        "CREATE ML MODEL db.s.f6 TYPE = FORECAST AS SELECT \"db\".\"s\".\"t\".ts, \"db\".\"s\".\"t\".y FROM \"db\".\"s\".\"t\"",
+        "CREATE ML MODEL db.s.a0 TYPE = ANOMALY_DETECTION AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.a1 TYPE = ANOMALY_DETECTION AS SELECT s.ts, s.y FROM db.s.t AS s",
+        "CREATE ML MODEL db.s.a2 TYPE = ANOMALY_DETECTION AS SELECT db.s.t.ts, db.s.t.y FROM db.s.t",
+        "CREATE ML MODEL db.s.a3 TYPE = ANOMALY_DETECTION AS SELECT \"S\".ts, \"S\".y FROM db.s.t AS s",
+    ] {
+        let parsed = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert!(
+            matches!(
+                parsed.statement,
+                Statement::Command(Command::CreateMlModel { .. })
+            ),
+            "{sql}"
+        );
+    }
+    for periods in [1_u16, 64, 65, 120] {
+        let sql = format!("SELECT * FROM TABLE(FORECAST(db.s.f, {periods}))");
+        let plan = shirokuma_sql::ml::inference_sql(&sql).unwrap().unwrap();
+        assert_eq!(plan.periods, Some(periods), "{sql}");
+        let parsed = parse(&sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        parsed
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default(),
+            )
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for periods in [0, 121] {
+        let sql = format!("SELECT * FROM TABLE(FORECAST(db.s.f, {periods}))");
+        assert_eq!(
+            shirokuma_sql::ml::inference_sql(&sql).unwrap_err().code,
+            ErrorCode::InvalidParameterValue,
+            "{sql}"
+        );
+        let rejected = match parse(&sql) {
+            Err(e) => e,
+            Ok(a) => a
+                .capabilities(
+                    &shirokuma_sql::classify::NoDefinitions,
+                    &shirokuma_sql::classify::NameScope::default(),
+                )
+                .expect_err(&sql),
+        };
+        assert_eq!(rejected.code, ErrorCode::InvalidParameterValue, "{sql}");
+    }
 }
 
 #[test]

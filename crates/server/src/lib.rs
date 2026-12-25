@@ -603,6 +603,9 @@ async fn prepare_task<T: Send + 'static>(
 
 fn protected_error(mut error: ApiError, hidden: bool) -> ApiError {
     if hidden {
+        if error.0.code == ErrorCode::SequenceExhausted {
+            error.0.code = ErrorCode::PolicyViolation;
+        }
         error.0.message = shirokuma_engine::barrier::REDACTED_ERROR.into();
     }
     error

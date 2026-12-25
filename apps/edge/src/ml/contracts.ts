@@ -33,7 +33,7 @@ function isSeasonLength(value: unknown): value is number {
 }
 
 function isPeriods(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 64;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 120;
 }
 
 function parseFeatures(value: unknown): number[] | null {

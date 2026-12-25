@@ -189,20 +189,116 @@ jobs:
       - name: AI SQL契約（両ターゲット・ローカルモック）
         run: bash scripts/ai-sql-contracts.sh
 
+  contracts-gc:
+    name: 契約テスト（Routines・Clone・Merge・Metadata・GC）
+    needs: [rust, typescript]
+    runs-on: ubuntu-latest
+    env:
+      SHIROKUMA_GC_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: デバッグ版サーバーの取得
+        uses: actions/download-artifact@v8
+        with:
+          name: shirokuma-server-debug
+          path: target/debug
+      - name: core.wasm の取得
+        uses: actions/download-artifact@v8
+        with:
+          name: core-wasm
+          path: apps/edge/wasm
+      - name: 実行権限の付与
+        run: chmod +x target/debug/shirokuma-server
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ネイティブ版の依存（docker compose）
+        run: deploy/native/up.sh
+      - name: Node版エッジのビルド
+        run: pnpm --dir apps/edge build:node
+      - name: Routines契約（段階1B-07）
+        env:
+          LH_TEST: routines
+        run: bash scripts/gc-contracts.sh
+      - name: Clone契約（段階1B-03）
+        env:
+          LH_TEST: clone
+        run: bash scripts/gc-contracts.sh
+      - name: Merge契約（段階1B-06）
+        env:
+          LH_TEST: merge
+        run: bash scripts/gc-contracts.sh
+      - name: Metadata契約（結果キャッシュ）
+        env:
+          LH_TEST: metadata
+        run: bash scripts/gc-contracts.sh
+      - name: GC契約（WAP・テーブル保守）
+        env:
+          LH_TEST: gc
+        run: bash scripts/gc-contracts.sh
+
+  contracts-stage:
+    name: 契約テスト（Stage・Ingest・COPY）
+    needs: [rust, typescript]
+    runs-on: ubuntu-latest
+    env:
+      SHIROKUMA_GC_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: デバッグ版サーバーの取得
+        uses: actions/download-artifact@v8
+        with:
+          name: shirokuma-server-debug
+          path: target/debug
+      - name: core.wasm の取得
+        uses: actions/download-artifact@v8
+        with:
+          name: core-wasm
+          path: apps/edge/wasm
+      - name: 実行権限の付与
+        run: chmod +x target/debug/shirokuma-server
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ネイティブ版の依存（docker compose）
+        run: deploy/native/up.sh
+      - name: Node版エッジのビルド
+        run: pnpm --dir apps/edge build:node
+      - name: 通常ステージ契約
+        run: bash scripts/stage-contracts.sh
+      - name: 取り込み契約（自動取り込み・再開）
+        env:
+          LH_TEST: ingest
+        run: bash scripts/stage-contracts.sh
+      - name: COPY契約（VARIANT・再送・復旧）
+        env:
+          LH_TEST: copy
+        run: bash scripts/stage-contracts.sh
+
   contracts:
     name: 契約テスト（Workers版とネイティブ版のエッジ）
-    needs: [contracts-base, contracts-automation]
-    if: ${{ !cancelled() }}
+    needs: [contracts-base, contracts-automation, contracts-gc, contracts-stage]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: 依存ジョブの結果を確認
         env:
           BASE_RESULT: ${{ needs['contracts-base'].result }}
           AUTOMATION_RESULT: ${{ needs['contracts-automation'].result }}
+          GC_RESULT: ${{ needs['contracts-gc'].result }}
+          STAGE_RESULT: ${{ needs['contracts-stage'].result }}
         run: |
           echo "contracts-base: $BASE_RESULT"
           echo "contracts-automation: $AUTOMATION_RESULT"
-          if [[ "$BASE_RESULT" != success || "$AUTOMATION_RESULT" != success ]]; then
+          echo "contracts-gc: $GC_RESULT"
+          echo "contracts-stage: $STAGE_RESULT"
+          if [[ "$BASE_RESULT" != success || "$AUTOMATION_RESULT" != success || "$GC_RESULT" != success || "$STAGE_RESULT" != success ]]; then
             echo "NG: 契約テストの依存ジョブが成功しませんでした" >&2
             exit 1
           fi

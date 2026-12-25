@@ -109,7 +109,11 @@ const extras = (await admin("SELECT id FROM dst ORDER BY id")).flat().slice(3);
 assert.equal(extras.length, 2);
 assert(extras[0] > written[2] && extras[1] > extras[0]);
 await run("CREATE SEQUENCE short_seq START=9223372036854775806");
-await assert.rejects(admin("INSERT INTO dst SELECT short_seq.nextval FROM t"), /exhausted/i);
+const sequenceExhausted = (e) => {
+  const [code] = e.message.split(" ", 1);
+  return code === "SEQUENCE_EXHAUSTED" && /exhausted/i.test(e.message.slice(code.length));
+};
+await assert.rejects(admin("INSERT INTO dst SELECT short_seq.nextval FROM t"), sequenceExhausted);
 assert.deepEqual(await admin("SELECT COUNT(*) FROM dst"), [[5]]);
 console.log(target, "sequence", values, written);
 
@@ -183,7 +187,7 @@ assert((await sql("SELECT gen.nextval"))[0][0] > written[2]);
 await assert.rejects(admin("DROP FUNCTION inc(VARCHAR)"));
 await run("CREATE SEQUENCE max_seq START=9223372036854775807");
 assert.deepEqual(await admin("SELECT CAST(max_seq.nextval AS VARCHAR)"), [["9223372036854775807"]]);
-await assert.rejects(admin("SELECT max_seq.nextval"), /exhausted/i);
+await assert.rejects(admin("SELECT max_seq.nextval"), sequenceExhausted);
 await run("DROP FUNCTION inc(BIGINT)", "DROP SEQUENCE gen");
 await assert.rejects(sql("SELECT gen.nextval"));
 console.log(target, "routines passed");
