@@ -696,6 +696,33 @@ export type CoreRequest =
   | { op: "pipe_prepare"; run: string }
   | { op: "pipe_recovery"; run: string };
 
+/** `task_get` / `pipe_get` が返す実行の共通状態。 */
+export interface RunInfo {
+  run_id: string;
+  state: string;
+  error_code: string | null;
+  body?: string;
+  owner?: string;
+  owner_name?: string;
+  warehouse?: string;
+  warehouse_name?: string;
+  profile?: string | null;
+  start_time_ms?: number;
+  audit_emitted?: boolean;
+  epoch?: number;
+}
+
+/** `task_get` が返す Task 実行の状態。 */
+export interface TaskRunInfo extends RunInfo {
+  query_id?: string;
+}
+
+/** `pipe_get` が返す Pipe 実行の状態。 */
+export interface PipeRunInfo extends RunInfo {
+  query_id: string;
+  end_time_ms?: number | null;
+}
+
 /** classify の DCL 対象。パーサで正規化した名前・権限だけを運ぶ。 */
 export interface GrantAudit {
   revoke: boolean;
@@ -777,21 +804,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                 : R extends { op: "task_pending" }
                   ? { runs: string[]; audits?: string[] }
                   : R extends { op: "task_get" }
-                    ? {
-                        run_id: string;
-                        query_id?: string;
-                        state: string;
-                        error_code: string | null;
-                        body?: string;
-                        owner?: string;
-                        owner_name?: string;
-                        warehouse?: string;
-                        warehouse_name?: string;
-                        profile?: string | null;
-                        start_time_ms?: number;
-                        audit_emitted?: boolean;
-                        epoch?: number;
-                      }
+                    ? TaskRunInfo
                     : R extends { op: "task_prepare" }
                       ? {
                           warehouse: string;
@@ -817,22 +830,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                           : R extends { op: "pipe_pending" }
                             ? { runs: string[]; audits?: string[] }
                             : R extends { op: "pipe_get" }
-                              ? {
-                                  run_id: string;
-                                  query_id: string;
-                                  state: string;
-                                  error_code: string | null;
-                                  body?: string;
-                                  owner?: string;
-                                  owner_name?: string;
-                                  warehouse?: string;
-                                  warehouse_name?: string;
-                                  profile?: string | null;
-                                  start_time_ms?: number;
-                                  end_time_ms?: number | null;
-                                  audit_emitted?: boolean;
-                                  epoch?: number;
-                                }
+                              ? PipeRunInfo
                               : R extends { op: "pipe_prepare" }
                                 ? { warehouse: string; body: string; owner: string; owner_name: string; warehouse_name: string }
                                 : R extends { op: "pipe_recovery" }
