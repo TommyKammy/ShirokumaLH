@@ -113,6 +113,10 @@ function inspectBinding(request: WarehouseRequest, ml: MlAction): BindingMetadat
   return { proof, authorization: JSON.stringify(authorization) };
 }
 
+function isTrainingAction(action: MlAction["action"]): boolean {
+  return action === "train" || action === "train_classification";
+}
+
 function loadPlan(host: MlSqlHost, session: string, sql: string, mode: MlMode): MlPlan {
   let raw: unknown;
   try {
@@ -123,7 +127,9 @@ function loadPlan(host: MlSqlHost, session: string, sql: string, mode: MlMode): 
   }
   const plan = parseMlPlan(raw);
   if (plan === null) throw unsupported();
-  if (mode === "train" ? plan.ml.action !== "train" : plan.ml.action === "train") throw unsupported();
+  if (mode === "train" ? !isTrainingAction(plan.ml.action) : isTrainingAction(plan.ml.action)) {
+    throw unsupported();
+  }
   return plan;
 }
 

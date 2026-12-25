@@ -1,8 +1,11 @@
-//! 時系列の学習・推論（仕様書 2-26、[`docs/spec/ml-timeseries.md`]）。
+//! 時系列と分類の学習・推論（仕様書 2-26・2-27、
+//! [`docs/spec/ml-timeseries.md`]・[`docs/spec/ml-classification.md`]）。
 //!
-//! 学習は認可済み SELECT の結果から行い、次の 64 期の点予測と 95% 予測区間、
-//! 入力表とマッピング表の実際の固定版を成果物に含める。推論では再学習せず、
-//! 再度実行した SELECT の固定版が成果物と完全に一致したときだけ結果を返す。
+//! 学習は認可済み SELECT の結果から行い、入力表とマッピング表の実際の固定版を
+//! 成果物に含める。推論では再学習せず、再度実行した SELECT の固定版が成果物と
+//! 完全に一致したときだけ結果を返す。
+
+pub(crate) mod classification;
 
 use std::sync::Arc;
 
@@ -43,15 +46,15 @@ pub enum MlOutcome {
     Result(StatementResult),
 }
 
-fn invalid_ml(message: impl Into<String>) -> EngineError {
+pub(crate) fn invalid_ml(message: impl Into<String>) -> EngineError {
     EngineError::new(ErrorCode::InvalidParameterValue, message)
 }
 
-fn invalid_artifact() -> EngineError {
+pub(crate) fn invalid_artifact() -> EngineError {
     invalid_ml("The ML model artifact is invalid.")
 }
 
-fn resource_limit(message: impl Into<String>) -> EngineError {
+pub(crate) fn resource_limit(message: impl Into<String>) -> EngineError {
     EngineError::new(ErrorCode::ResourceLimitExceeded, message)
 }
 
@@ -71,6 +74,12 @@ pub enum MlAction {
         artifact: String,
         timestamp: i64,
         value: f64,
+    },
+    TrainClassification,
+    Classification {
+        /// 標準 base64 の成果物。
+        artifact: String,
+        features: Vec<f64>,
     },
 }
 
@@ -128,8 +137,35 @@ impl MlAction {
                     value,
                 })
             }
+            "train_classification" => {
+                only_keys(map, &["action"])?;
+                Ok(MlAction::TrainClassification)
+            }
+            "classification" => {
+                only_keys(map, &["action", "artifact", "features"])?;
+                let artifact = map
+                    .get("artifact")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| invalid_ml("The ml.artifact field must be a string."))?
+                    .to_string();
+                let values = map
+                    .get("features")
+                    .ok_or_else(|| invalid_ml("The ml.features field is required."))?
+                    .as_array()
+                    .ok_or_else(|| {
+                        invalid_ml("The ml.features field must be an array of numbers.")
+                    })?;
+                let mut features = Vec::with_capacity(values.len());
+                for value in values {
+                    let number = value.as_f64().ok_or_else(|| {
+                        invalid_ml("The ml.features field must contain only numbers.")
+                    })?;
+                    features.push(number);
+                }
+                Ok(MlAction::Classification { artifact, features })
+            }
             _ => Err(invalid_ml(
-                "The ml.action field must be train, forecast, or anomaly.",
+                "The ml.action field must be train, forecast, anomaly, train_classification, or classification.",
             )),
         }
     }
@@ -155,6 +191,24 @@ impl MlAction {
                     return Err(EngineError::new(
                         ErrorCode::NumericValueOutOfRange,
                         "The ML anomaly value must be finite.",
+                    ));
+                }
+            }
+            MlAction::TrainClassification => {}
+            MlAction::Classification { features, .. } => {
+                if !(classification::MIN_FEATURES..=classification::MAX_FEATURES)
+                    .contains(&features.len())
+                {
+                    return Err(invalid_ml(format!(
+                        "features must contain between {} and {} numbers.",
+                        classification::MIN_FEATURES,
+                        classification::MAX_FEATURES
+                    )));
+                }
+                if features.iter().any(|value| !value.is_finite()) {
+                    return Err(EngineError::new(
+                        ErrorCode::NumericValueOutOfRange,
+                        "The ML classification features must be finite.",
                     ));
                 }
             }
@@ -310,7 +364,7 @@ pub(crate) struct Series {
     pub(crate) values: Vec<f64>,
 }
 
-fn is_integer_time_type(data_type: &DataType) -> bool {
+pub(crate) fn is_integer_time_type(data_type: &DataType) -> bool {
     data_type.is_integer()
         || matches!(
             data_type,
@@ -464,9 +518,13 @@ pub(crate) fn current_versions(
     (pinned, mapping_pins)
 }
 
-pub(crate) fn ensure_versions_match(artifact: &Artifact, result: &StatementResult) -> Result<()> {
-    let (pinned, mapping_pins) = current_versions(result);
-    if pinned != artifact.pinned || mapping_pins != artifact.mapping_pins {
+pub(crate) fn versions_match(
+    pinned: &[ArtifactPin],
+    mapping_pins: &[ArtifactMappingPin],
+    result: &StatementResult,
+) -> Result<()> {
+    let (current_pinned, current_mapping_pins) = current_versions(result);
+    if current_pinned.as_slice() != pinned || current_mapping_pins.as_slice() != mapping_pins {
         return Err(EngineError::new(
             ErrorCode::ObjectNotFound,
             "The ML model input or mapping table no longer matches its trained version.",
@@ -475,7 +533,11 @@ pub(crate) fn ensure_versions_match(artifact: &Artifact, result: &StatementResul
     Ok(())
 }
 
-fn overflow(message: impl Into<String>) -> EngineError {
+pub(crate) fn ensure_versions_match(artifact: &Artifact, result: &StatementResult) -> Result<()> {
+    versions_match(&artifact.pinned, &artifact.mapping_pins, result)
+}
+
+pub(crate) fn overflow(message: impl Into<String>) -> EngineError {
     EngineError::new(ErrorCode::NumericValueOutOfRange, message)
 }
 
@@ -1703,5 +1765,154 @@ mod tests {
             &second_point.values().to_vec(),
             &point.values()[..3].to_vec()
         );
+    }
+
+    #[test]
+    fn ml_action_parses_classification_strictly_and_validates_features() {
+        let train =
+            MlAction::from_value(serde_json::json!({"action": "train_classification"})).unwrap();
+        assert_eq!(train, MlAction::TrainClassification);
+        train.validate().unwrap();
+
+        let action = MlAction::from_value(serde_json::json!({
+            "action": "classification",
+            "artifact": "e30=",
+            "features": [1.25, -0.5]
+        }))
+        .unwrap();
+        assert_eq!(
+            action,
+            MlAction::Classification {
+                artifact: "e30=".into(),
+                features: vec![1.25, -0.5]
+            }
+        );
+        action.validate().unwrap();
+
+        for count in [1, 16] {
+            let features = vec![1.0; count];
+            let action = MlAction::from_value(serde_json::json!({
+                "action": "classification",
+                "artifact": "e30=",
+                "features": features
+            }))
+            .unwrap();
+            action.validate().unwrap();
+        }
+        for count in [0, 17] {
+            let features = vec![1.0; count];
+            let action = MlAction::from_value(serde_json::json!({
+                "action": "classification",
+                "artifact": "e30=",
+                "features": features
+            }))
+            .unwrap();
+            assert_eq!(
+                action.validate().unwrap_err().code,
+                ErrorCode::InvalidParameterValue
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let action = MlAction::Classification {
+                artifact: "e30=".into(),
+                features: vec![1.0, value],
+            };
+            assert_eq!(
+                action.validate().unwrap_err().code,
+                ErrorCode::NumericValueOutOfRange
+            );
+        }
+        for bad in [
+            serde_json::json!({"action": "train_classification", "season_length": 7}),
+            serde_json::json!({"action": "train_classification", "extra": 1}),
+            serde_json::json!({"action": "classification", "artifact": "e30="}),
+            serde_json::json!({"action": "classification", "features": [1.0]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": "[1.0]"}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [1.0, "2.0"]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [null]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [true]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [[1.0]]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [1.0], "season_length": 7}),
+            serde_json::json!({"action": "classification", "artifact": 1, "features": [1.0]}),
+            serde_json::json!({"action": "classification", "artifact": "e30=", "features": [1.0], "extra": 1}),
+        ] {
+            assert!(
+                MlAction::from_value(bad.clone()).is_err(),
+                "unexpectedly accepted {bad}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<MlAction>(
+                r#"{"action":"classification","artifact":"e30=","features":[1.0]}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ml_classification_query_shape_allows_two_to_seventeen_columns_and_rejects_extras() {
+        let accepted = [
+            "SELECT F, L FROM DB.S.T LIMIT 4097".to_string(),
+            "SELECT t.F, t.L FROM DB.S.T AS t LIMIT 4097".to_string(),
+            "SELECT t.F, t.L FROM DB.S.T t LIMIT 4097".to_string(),
+            "SELECT DB.S.T.F, DB.S.T.L FROM DB.S.T LIMIT 4097".to_string(),
+            "SELECT S.T.F, S.T.L FROM DB.S.T LIMIT 4097".to_string(),
+            "SELECT \"a\", \"A\" FROM DB.S.T LIMIT 4097".to_string(),
+            "SELECT \"a\", a FROM DB.S.T LIMIT 4097".to_string(),
+            "SELECT \"t\".\"a\", \"t\".\"A\" FROM DB.S.T AS \"t\" LIMIT 4097".to_string(),
+        ];
+        for sql in &accepted {
+            crate::engine::validate_classification_query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        crate::engine::validate_ml_query("SELECT TS AS T, Y AS V FROM DB.S.T LIMIT 4097").unwrap();
+
+        let columns_17: Vec<String> = (0..17).map(|index| format!("C{index}")).collect();
+        let sql_17 = format!("SELECT {} FROM DB.S.T LIMIT 4097", columns_17.join(", "));
+        crate::engine::validate_classification_query(&sql_17).unwrap();
+        assert!(crate::engine::validate_ml_query(&sql_17).is_err());
+
+        let columns_18: Vec<String> = (0..18).map(|index| format!("C{index}")).collect();
+        let extra_column = format!("SELECT {} FROM DB.S.T LIMIT 4097", columns_18.join(", "));
+        assert!(crate::engine::validate_classification_query(&extra_column).is_err());
+
+        let columns_3: Vec<String> = (0..3).map(|index| format!("C{index}")).collect();
+        let sql_3 = format!("SELECT {} FROM DB.S.T LIMIT 4097", columns_3.join(", "));
+        assert!(crate::engine::validate_ml_query(&sql_3).is_err());
+
+        for sql in [
+            "SELECT L FROM DB.S.T LIMIT 4097",
+            "SELECT F, F FROM DB.S.T LIMIT 4097",
+            "SELECT a, A FROM DB.S.T LIMIT 4097",
+            "SELECT \"a\", \"a\" FROM DB.S.T LIMIT 4097",
+            "SELECT T.F, T.L FROM DB.S.T AS \"t\" LIMIT 4097",
+            "SELECT t.F, t.L FROM DB.S.T AS \"t\" LIMIT 4097",
+            "SELECT t.F, F FROM DB.S.T AS t LIMIT 4097",
+            "SELECT F AS X, L FROM DB.S.T LIMIT 4097",
+            "SELECT t.F, t.L FROM DB.S.T AS t(F, L) LIMIT 4097",
+            "SELECT x.F, x.L FROM DB.S.T AS t LIMIT 4097",
+            "SELECT x.F, x.L FROM DB.S.T LIMIT 4097",
+            "SELECT F + 1, L FROM DB.S.T LIMIT 4097",
+            "SELECT F, L FROM DB.S.T WHERE L > 0 LIMIT 4097",
+            "SELECT F, L FROM DB.S.T GROUP BY F, L LIMIT 4097",
+            "SELECT DISTINCT F, L FROM DB.S.T LIMIT 4097",
+            "SELECT * FROM DB.S.T LIMIT 4097",
+            "SELECT F, L FROM T LIMIT 4097",
+            "SELECT F, L FROM S.T LIMIT 4097",
+            "SELECT F, L FROM DB.S.T LIMIT 4096",
+            "SELECT F, L FROM DB.S.T LIMIT 4097 OFFSET 1",
+            "SELECT F, L FROM DB.S.T LIMIT 4097 LIMIT BY F",
+            "SELECT F, L FROM DB.S.T AS a JOIN DB.S.U AS b ON a.F = b.F LIMIT 4097",
+            "SELECT F, L FROM (SELECT F, L FROM DB.S.T) AS x LIMIT 4097",
+            "WITH x AS (SELECT F, L FROM DB.S.T) SELECT F, L FROM x LIMIT 4097",
+            "SELECT F, L FROM DB.S.T AT (OFFSET => 0) LIMIT 4097",
+            "SELECT F, L FROM DB.S.T LIMIT 4097; SELECT 1",
+            "CREATE ML MODEL DB.S.C TYPE = CLASSIFICATION AS SELECT F, L FROM DB.S.T",
+        ] {
+            assert!(
+                crate::engine::validate_classification_query(sql).is_err(),
+                "unexpectedly accepted {sql}"
+            );
+        }
     }
 }

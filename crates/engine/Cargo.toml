@@ -21,6 +21,11 @@ hex = "0.4"
 augurs-core = "=0.10.2"
 augurs-ets = { version = "=0.10.2", features = ["mstl"] }
 augurs-mstl = "=0.10.2"
+# 2-27 ML 分類: 切片付き L2 ロジスティック回帰（ADR-0002 §4）。
+# 版を固定し、ライセンスは MIT OR Apache-2.0（linfa/linfa-logistic）。ndarray は linfa 0.9 と同じ 0.16。
+linfa = "=0.9.0"
+linfa-logistic = "=0.9.0"
+ndarray = "0.16"
 shirokuma-core = { path = "../core" }
 shirokuma-contracts = { path = "../contracts" }
 datafusion = "=54.2.0"

@@ -1,8 +1,10 @@
 // LH_TEST=ml bash scripts/gc-contracts.sh
-// MLモデル（時系列の予測・異常検知、docs/spec/ml-timeseries.md）のWorkers/Node両エッジ実SQL契約。
+// MLモデル（時系列の予測・異常検知・分類、docs/spec/ml-timeseries.md / docs/spec/ml-classification.md）のWorkers/Node両エッジ実SQL契約。
+// 分類契約（ml-classification-contract.mjs）も同じ実行内で呼ぶ。
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tableFromIPC } from "apache-arrow";
+import { runClassificationContract } from "./ml-classification-contract.mjs";
 
 const [port, target] = process.argv.slice(2);
 assert.ok(port && target, "usage: ml-timeseries-contract.mjs <port> <target>");
@@ -468,9 +470,9 @@ await reject(
 
 await reject(
   main,
-  `CREATE ML MODEL ${SC}.BAD_CLASS TYPE = CLASSIFICATION AS SELECT ts, y FROM ${SC}.SALES`,
-  /^FEATURE_NOT_SUPPORTED$/,
-  "classification is deferred to 2-27",
+  `CREATE ML MODEL ${SC}.BAD_CLASS_SEASON TYPE = CLASSIFICATION SEASON_LENGTH = 7 AS SELECT ts, y FROM ${SC}.SALES`,
+  /^(FEATURE_NOT_SUPPORTED|INVALID_PARAMETER_VALUE|SYNTAX_ERROR)$/,
+  "classification rejects SEASON_LENGTH",
 );
 
 const overflowCreate = await main.tx(
@@ -496,6 +498,7 @@ const afterInvalid = await main(`SHOW ML MODELS IN SCHEMA ${SC}`);
 for (const [, name] of invalidCreates) {
   assert(!modelShown(afterInvalid, name), `failed create published ${name}`);
 }
+assert(!modelShown(afterInvalid, "BAD_CLASS_SEASON"), "failed create published BAD_CLASS_SEASON");
 assert(!modelShown(afterInvalid, "NO_CREATE") && !modelShown(afterInvalid, "NO_SELECT"));
 
 await main(
@@ -949,5 +952,22 @@ await reject(
 );
 assert(!modelShown(await main(`SHOW ML MODELS IN SCHEMA ${SC}`), "F"), "F still listed after DROP");
 console.log(target, "owner DROP removes model and inference fails");
+
+await runClassificationContract({
+  target,
+  WH,
+  DB,
+  SC,
+  admin,
+  main,
+  main2,
+  map,
+  narrow,
+  nocreate,
+  noselect,
+  reject,
+  runAll,
+  roles: { R_MAIN, R_SECOND, R_MAP, R_NARROW, R_NOCREATE, R_NOSELECT },
+});
 
 console.log("OK", target, "ML time-series contract passed");

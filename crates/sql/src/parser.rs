@@ -764,12 +764,7 @@ impl<'a> Parser<'a> {
         let kind = match raw_kind.to_ascii_uppercase().as_str() {
             "FORECAST" => "FORECAST",
             "ANOMALY_DETECTION" => "ANOMALY_DETECTION",
-            "CLASSIFICATION" => {
-                return Err(Error::new(
-                    ErrorCode::FeatureNotSupported,
-                    "CLASSIFICATION is not supported yet (planned for 2-27).",
-                ));
-            }
+            "CLASSIFICATION" => "CLASSIFICATION",
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidParameterValue,
@@ -777,7 +772,14 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
+        let classification = kind == "CLASSIFICATION";
         let season_length = if self.eat_word("SEASON_LENGTH") {
+            if classification {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "SEASON_LENGTH is not supported for CLASSIFICATION.",
+                ));
+            }
             self.equals();
             let n = self.integer()?;
             if !(2..=64).contains(&n) {
@@ -803,7 +805,11 @@ impl<'a> Parser<'a> {
         }
         let select = self.rest_from(start)?;
         query::check_query(&select)?;
-        crate::ml::training_select(&select)?;
+        if classification {
+            crate::ml::classification_training_select(&select)?;
+        } else {
+            crate::ml::training_select(&select)?;
+        }
         self.finish()?;
         Ok(Command::CreateMlModel {
             name,

@@ -54,6 +54,17 @@ fn ml_model_statements_are_parsed() {
         }
     );
     assert_eq!(
+        command(
+            "CREATE ML MODEL db.s.cls TYPE = CLASSIFICATION AS SELECT x1, x2, label FROM db.s.samples"
+        ),
+        Command::CreateMlModel {
+            name: Name(vec!["DB".into(), "S".into(), "CLS".into()]),
+            kind: "CLASSIFICATION".into(),
+            season_length: None,
+            definition: "SELECT x1, x2, label FROM db.s.samples".into(),
+        }
+    );
+    assert_eq!(
         command("ALTER ML MODEL db.s.forecast RETRAIN"),
         Command::AlterMlModel {
             name: Name(vec!["DB".into(), "S".into(), "FORECAST".into()]),
@@ -165,12 +176,23 @@ fn ml_model_statements_are_parsed() {
             .unwrap(),
         Capabilities::READ
     );
+    let classification =
+        parse("SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1.25,-0.5]'))").unwrap();
+    assert_eq!(classification.route, Route::Warehouse);
+    assert_eq!(
+        classification
+            .capabilities(
+                &shirokuma_sql::classify::NoDefinitions,
+                &shirokuma_sql::classify::NameScope::default()
+            )
+            .unwrap(),
+        Capabilities::READ
+    );
 }
 
 #[test]
 fn ml_model_create_rejects_invalid_definitions() {
     for sql in [
-        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT ts, y FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = BOGUS AS SELECT ts, y FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = FORECAST SEASON_LENGTH = 0 AS SELECT ts, y FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = FORECAST SEASON_LENGTH = 1 AS SELECT ts, y FROM db.s.t",
@@ -182,6 +204,15 @@ fn ml_model_create_rejects_invalid_definitions() {
         "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts FROM db.s.t",
         "CREATE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y, ts FROM db.s.t",
         "CREATE OR REPLACE ML MODEL db.s.m TYPE = FORECAST AS SELECT ts, y FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION SEASON_LENGTH = 7 AS SELECT x1, label FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1 AS feature, label FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1, x1, label FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT wrong.x1, label FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1, label FROM db.s.t WHERE label = 1",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1, label FROM db.s.t JOIN db.s.u u ON 1 = 1",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT label FROM db.s.t",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1, label FROM db.s.t AT(OFFSET => 0)",
+        "CREATE ML MODEL db.s.m TYPE = CLASSIFICATION AS SELECT x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, label FROM db.s.t",
     ] {
         let err = parse(sql).expect_err(sql);
         assert!(
@@ -203,6 +234,15 @@ fn ml_model_create_rejects_invalid_definitions() {
         "SELECT ts FROM TABLE(FORECAST(db.s.f, 1))",
         "SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, NULL))",
         "SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, CAST('NaN' AS DOUBLE)))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, 1))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[]'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,\"2\"]'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,null]'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[[1]]'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,2] trailing'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]'))",
+        "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, CAST('[1]' AS VARCHAR)))",
+        "SELECT x1 FROM TABLE(CLASSIFICATION(db.s.c, '[1]'))",
     ] {
         let parsed = parse(sql);
         let rejected = match parsed {
@@ -224,17 +264,6 @@ fn ml_model_create_rejects_invalid_definitions() {
             "{sql}: {rejected:?}"
         );
     }
-    let classification = parse("SELECT * FROM TABLE(CLASSIFICATION(db.s.f, 1))").unwrap();
-    assert_eq!(
-        classification
-            .capabilities(
-                &shirokuma_sql::classify::NoDefinitions,
-                &shirokuma_sql::classify::NameScope::default()
-            )
-            .unwrap_err()
-            .code,
-        ErrorCode::FeatureNotSupported
-    );
     let scalar = parse("SELECT FORECAST(db.s.f, 1) FROM t").unwrap();
     assert_eq!(
         scalar

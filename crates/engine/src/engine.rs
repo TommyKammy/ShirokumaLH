@@ -642,7 +642,16 @@ impl Engine {
     ) -> BoxFuture<'a, Result<crate::ml::MlOutcome>> {
         Box::pin(async move {
             ml.validate()?;
-            validate_ml_query(sql)?;
+            let classification = matches!(
+                ml,
+                crate::ml::MlAction::TrainClassification
+                    | crate::ml::MlAction::Classification { .. }
+            );
+            if classification {
+                validate_classification_query(sql)?;
+            } else {
+                validate_ml_query(sql)?;
+            }
             if scope.bindings.len() != 1
                 || !scope.views.is_empty()
                 || !scope.streams.is_empty()
@@ -653,13 +662,23 @@ impl Engine {
                     "ML operations require exactly one directly bound table without time travel.",
                 ));
             }
-            prepare_ml_with_admission(
-                crate::runtime::admit(),
-                self.prepare_ml_select(sql, scope, evidence),
-                ml,
-                crate::ml::train_artifact,
-            )
-            .await
+            if classification {
+                prepare_classification_with_admission(
+                    crate::runtime::admit(),
+                    self.prepare_ml_select(sql, scope, evidence),
+                    ml,
+                    crate::ml::classification::train_artifact,
+                )
+                .await
+            } else {
+                prepare_ml_with_admission(
+                    crate::runtime::admit(),
+                    self.prepare_ml_select(sql, scope, evidence),
+                    ml,
+                    crate::ml::train_artifact,
+                )
+                .await
+            }
         })
     }
 
@@ -2948,17 +2967,98 @@ where
                 crate::ml::build_anomaly_result(&artifact, *timestamp, *value, &select)?,
             ))
         }
+        crate::ml::MlAction::TrainClassification | crate::ml::MlAction::Classification { .. } => {
+            Err(EngineError::internal(
+                "unexpected ML action for time series",
+            ))
+        }
     }
 }
 
-/// ML の学習・推論で実行する SELECT の形を検査する。通常の認可 SELECT の経路は変えず、
+/// 分類の入場から入力 SELECT と blocking の学習までを同じ許可で行う。
+async fn prepare_classification_with_admission<A, S, F>(
+    admission: A,
+    select: S,
+    ml: &crate::ml::MlAction,
+    train: F,
+) -> Result<crate::ml::MlOutcome>
+where
+    A: std::future::Future<Output = crate::runtime::Ticket> + Send,
+    S: std::future::Future<Output = Result<Prepared>> + Send,
+    F: FnOnce(
+            crate::ml::classification::ClassificationData,
+            Vec<crate::ml::ArtifactPin>,
+            Vec<crate::ml::ArtifactMappingPin>,
+        ) -> Result<Vec<u8>>
+        + Send
+        + 'static,
+{
+    let ticket = admission.await;
+    crate::cancel::admitted();
+    let select = match select.await? {
+        Prepared::Done(result) => result,
+        Prepared::Write(_) => {
+            return Err(EngineError::unsupported(
+                "ML operations cannot run a write statement.",
+            ));
+        }
+    };
+    match ml {
+        crate::ml::MlAction::TrainClassification => {
+            let data = crate::ml::classification::extract_classification(&select)?;
+            let (pinned, mapping_pins) = crate::ml::current_versions(&select);
+            let artifact = tokio::task::spawn_blocking(move || {
+                let _ticket = ticket;
+                train(data, pinned, mapping_pins)
+            })
+            .await
+            .map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    "The classification model could not be fitted.",
+                )
+            })??;
+            Ok(crate::ml::MlOutcome::Train { artifact, select })
+        }
+        crate::ml::MlAction::Classification { artifact, features } => {
+            let artifact = crate::ml::classification::decode_artifact(artifact)?;
+            crate::ml::classification::ensure_versions_match(&artifact, &select)?;
+            let _ = crate::ml::classification::extract_classification(&select)?;
+            Ok(crate::ml::MlOutcome::Result(
+                crate::ml::classification::build_result(&artifact, features, &select)?,
+            ))
+        }
+        _ => Err(EngineError::internal(
+            "unexpected ML action for classification",
+        )),
+    }
+}
+
+/// 時系列 ML の学習・推論で実行する SELECT の形を検査する。通常の認可 SELECT の経路は変えず、
 /// 直接2列・単一の完全修飾表・LIMIT 4097 で、書き込みや式・結合・フィルター・時点指定を含まないことだけを求める。
 pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
+    validate_ml_select(sql, false)
+}
+
+/// 分類 ML の学習・推論で実行する SELECT の形を検査する。先頭から 1〜16 列の数値特徴量と
+/// 最後のラベル 1 列の計 2〜17 列の直接列参照に限定する。
+pub(crate) fn validate_classification_query(sql: &str) -> Result<()> {
+    validate_ml_select(sql, true)
+}
+
+fn validate_ml_select(sql: &str, classification: bool) -> Result<()> {
     use datafusion::sql::sqlparser::ast::{
-        Expr, GroupByExpr, LimitClause, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
-        Value,
+        Expr, GroupByExpr, Ident, LimitClause, SelectFlavor, SelectItem, SetExpr, Statement,
+        TableFactor, Value,
     };
     let unsupported = |message: &str| EngineError::unsupported(message);
+    let normalize_ident = |ident: &Ident| -> String {
+        if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_uppercase()
+        }
+    };
     let stmt = parse_one(sql)?;
     let DFStatement::Statement(statement) = stmt else {
         return Err(unsupported(
@@ -3017,18 +3117,26 @@ pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
             return Err(unsupported("ML operations do not support GROUP BY."));
         }
     }
-    let direct_column = |item: &SelectItem| -> bool {
-        let expr = match item {
-            SelectItem::UnnamedExpr(expr) => expr,
-            SelectItem::ExprWithAlias { expr, .. } => expr,
-            _ => return false,
+    if classification {
+        if !(2..=17).contains(&select.projection.len()) {
+            return Err(unsupported(
+                "ML classification requires between 2 and 17 direct column references.",
+            ));
+        }
+    } else {
+        let direct_column = |item: &SelectItem| -> bool {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) => expr,
+                SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
         };
-        matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-    };
-    if select.projection.len() != 2 || !select.projection.iter().all(direct_column) {
-        return Err(unsupported(
-            "ML operations require exactly two direct column references.",
-        ));
+        if select.projection.len() != 2 || !select.projection.iter().all(direct_column) {
+            return Err(unsupported(
+                "ML operations require exactly two direct column references.",
+            ));
+        }
     }
     let [table] = select.from.as_slice() else {
         return Err(unsupported(
@@ -3040,6 +3148,7 @@ pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
     }
     let TableFactor::Table {
         name,
+        alias,
         args,
         with_hints,
         version,
@@ -3066,6 +3175,84 @@ pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
         return Err(unsupported(
             "ML operations require one fully qualified table without table options.",
         ));
+    }
+    if classification {
+        if alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+        {
+            return Err(unsupported(
+                "ML classification does not support table alias column lists.",
+            ));
+        }
+        if name.0.iter().any(|part| part.as_ident().is_none()) {
+            return Err(unsupported(
+                "ML classification requires a directly named table.",
+            ));
+        }
+        let mut columns: Vec<String> = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let SelectItem::UnnamedExpr(expr) = item else {
+                return Err(unsupported(
+                    "ML classification requires direct column references without aliases.",
+                ));
+            };
+            let (qualifier, column) = match expr {
+                Expr::Identifier(column) => (None, column),
+                Expr::CompoundIdentifier(parts) => {
+                    let Some((column, qualifier)) = parts.split_last() else {
+                        return Err(unsupported(
+                            "ML classification requires direct column references without expressions.",
+                        ));
+                    };
+                    if qualifier.is_empty() {
+                        return Err(unsupported(
+                            "ML classification requires valid column qualifiers.",
+                        ));
+                    }
+                    (Some(qualifier), column)
+                }
+                _ => {
+                    return Err(unsupported(
+                        "ML classification requires direct column references without expressions.",
+                    ));
+                }
+            };
+            if let Some(qualifier) = qualifier {
+                if let Some(alias) = alias {
+                    if qualifier.len() != 1
+                        || normalize_ident(&qualifier[0]) != normalize_ident(&alias.name)
+                    {
+                        return Err(unsupported(
+                            "ML classification requires column qualifiers to match the table alias.",
+                        ));
+                    }
+                } else {
+                    let table_parts: Vec<&Ident> =
+                        name.0.iter().filter_map(|part| part.as_ident()).collect();
+                    if qualifier.len() > table_parts.len() {
+                        return Err(unsupported(
+                            "ML classification requires valid column qualifiers.",
+                        ));
+                    }
+                    let suffix = &table_parts[table_parts.len() - qualifier.len()..];
+                    if !qualifier
+                        .iter()
+                        .zip(suffix)
+                        .all(|(left, right)| normalize_ident(left) == normalize_ident(right))
+                    {
+                        return Err(unsupported(
+                            "ML classification requires column qualifiers to match the table name.",
+                        ));
+                    }
+                }
+            }
+            let column = normalize_ident(column);
+            if columns.contains(&column) {
+                return Err(unsupported("ML classification requires distinct columns."));
+            }
+            columns.push(column);
+        }
     }
     let Some(LimitClause::LimitOffset {
         limit: Some(limit),
@@ -4737,6 +4924,33 @@ mod tests {
         }
     }
 
+    fn ml_classification_select_result() -> StatementResult {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("F", DataType::Float64, true),
+            Field::new("LABEL", DataType::Int64, true),
+        ]));
+        let features: Vec<f64> = (0..16)
+            .map(|index| if index % 2 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let labels: Vec<i64> = (0..16).map(|index| (index % 2) as i64).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(datafusion::arrow::array::Float64Array::from(features)) as ArrayRef,
+                Arc::new(Int64Array::from(labels)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        StatementResult {
+            schema,
+            batches: vec![batch],
+            pinned: Vec::new(),
+            mapping_pins: Vec::new(),
+            committed_snapshot: None,
+            access: None,
+        }
+    }
+
     async fn wait_for_waiter(queue: &crate::runtime::TestQueue) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while queue.waiting() == 0 {
@@ -4892,6 +5106,81 @@ mod tests {
         assert!(matches!(second, crate::ml::MlOutcome::Train { .. }));
         assert_eq!(queue.admitted(), 2);
         assert_eq!(queue.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn classification_admission_spans_select_and_blocking_fit_until_release() {
+        let queue = crate::runtime::TestQueue::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(crate::cancel::Cancel::default());
+        let first_queue = queue.clone();
+        let first = tokio::spawn(crate::cancel::scope(Arc::clone(&stop), async move {
+            let ml = crate::ml::MlAction::TrainClassification;
+            prepare_classification_with_admission(
+                first_queue.admit(),
+                async { Ok(Prepared::Done(ml_classification_select_result())) },
+                &ml,
+                move |data, _, _| {
+                    assert_eq!(data.features.len(), 1);
+                    assert_eq!(data.features[0].len(), 16);
+                    assert_eq!(data.labels.len(), 16);
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(vec![1])
+                },
+            )
+            .await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("training did not start")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop.admitted())
+            .await
+            .expect("admission was not notified while classification fit was running");
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+
+        let second_queue = queue.clone();
+        let second_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_flag = Arc::clone(&second_started);
+        let second = tokio::spawn(async move {
+            let ml = crate::ml::MlAction::TrainClassification;
+            prepare_classification_with_admission(
+                second_queue.admit(),
+                async move {
+                    second_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Prepared::Done(ml_classification_select_result()))
+                },
+                &ml,
+                |_, _, _| Ok(vec![2]),
+            )
+            .await
+        });
+        wait_for_waiter(&queue).await;
+        assert!(!second_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!second.is_finished());
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+        assert!(!second.is_finished());
+
+        release_tx.send(()).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the next classification operation did not resume")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, crate::ml::MlOutcome::Train { .. }));
+        assert!(second_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(queue.admitted(), 2);
+        assert_eq!(queue.running(), 0);
+        assert_eq!(queue.waiting(), 0);
     }
 
     #[test]
