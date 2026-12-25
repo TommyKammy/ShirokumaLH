@@ -356,6 +356,16 @@ interface ActiveAiQuery {
   abort: AbortController;
 }
 
+type WapSendReply = WapReply & {
+  kind: "wap_write_send" | "wap_publish_send" | "wap_discard_send";
+};
+
+type WapReconcileReply = WapReply & {
+  kind: "wap_write_reconcile" | "wap_publish_reconcile" | "wap_discard_reconcile";
+};
+
+type WapSendOutcome = "committed" | "rejected" | "unknown";
+
 export class AccountService {
   private readonly operations = new Map<string, Promise<void>>();
   private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
@@ -1977,6 +1987,106 @@ export class AccountService {
     throw edgeError("INTERNAL_ERROR", "Invalid WAP proof.");
   }
 
+  private hasWapKind<K extends WapReply["kind"]>(r: WapReply, kind: K): r is WapReply & { kind: K } {
+    return r.kind === kind;
+  }
+
+  private wapSendOutcome(kind: unknown): WapSendOutcome {
+    return kind === "committed" || kind === "rejected" || kind === "unknown" ? kind : "unknown";
+  }
+
+  private wapRecordProof(session: string, operation: string, epoch: number, proof: string): ApplyReply {
+    return this.wapApply({
+      type: "wap_proof",
+      session,
+      operation,
+      epoch,
+      proof,
+      now: this.clock(),
+    });
+  }
+
+  private async wapSendProof(
+    session: string,
+    operation: string,
+    epoch: number,
+    r: WapSendReply,
+    execution: InsertExecution,
+  ): Promise<ApplyReply> {
+    let kind: WapSendOutcome = "unknown";
+    try {
+      const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
+        stage: "send_wap",
+        operation,
+        kind: r.kind === "wap_write_send" ? "write" : r.kind === "wap_publish_send" ? "publish" : "discard",
+        namespace: r.namespace!,
+        table: r.table!,
+        table_uuid: r.table_uuid!,
+        branch: r.branch!,
+        body: r.body!,
+      }, execution);
+      kind = this.wapSendOutcome(sent.kind);
+    } catch {
+      kind = "unknown";
+    }
+    return this.wapRecordProof(session, operation, epoch, JSON.stringify({ kind }));
+  }
+
+  private wapReconcileRequest(
+    operation: string,
+    r: WapReconcileReply,
+  ): Extract<InsertEngineRequest, { stage: "reconcile_wap" }> {
+    const common = {
+      stage: "reconcile_wap" as const,
+      operation,
+      namespace: r.namespace!,
+      table: r.table!,
+      table_uuid: r.table_uuid!,
+      branch: r.branch!,
+    };
+    if (r.kind === "wap_write_reconcile") {
+      return {
+        ...common,
+        kind: "write",
+        base_snapshot: r.base_snapshot ?? null,
+      };
+    }
+    if (r.kind === "wap_publish_reconcile") {
+      return {
+        ...common,
+        kind: "publish",
+        base_snapshot: r.base_snapshot ?? null,
+        candidate_snapshot: r.candidate_snapshot!,
+      };
+    }
+    return {
+      ...common,
+      kind: "discard",
+      candidate_snapshot: r.candidate_snapshot!,
+    };
+  }
+
+  private async wapReconcileProof(
+    session: string,
+    operation: string,
+    epoch: number,
+    r: WapReconcileReply,
+    execution: InsertExecution,
+  ): Promise<ApplyReply> {
+    let proof = JSON.stringify({ kind: "unknown" });
+    try {
+      const result = await this.wapEngine<{ proof?: unknown }>(
+        r.warehouse!,
+        this.wapReconcileRequest(operation, r),
+        execution,
+      );
+      proof = this.wapProofText(result);
+    } catch {
+      // Remain unknown until the catalog can be inspected.
+    }
+    return this.wapRecordProof(session, operation, epoch, proof);
+  }
+
   private async wapEngineFailure(session: string, operation: string, epoch: number, error: unknown): Promise<never> {
     const { body } = errorBody(error);
     try {
@@ -2071,60 +2181,12 @@ export class AccountService {
           });
           continue;
         }
-        if (r.kind === "wap_write_send") {
-          let kind = "unknown";
-          try {
-            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
-              stage: "send_wap",
-              operation,
-              kind: "write",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              body: r.body!,
-            }, execution);
-            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
-              kind = sent.kind;
-            }
-          } catch {
-            kind = "unknown";
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof: JSON.stringify({ kind }),
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_write_send")) {
+          reply = await this.wapSendProof(session, operation, epoch, r, execution);
           continue;
         }
-        if (r.kind === "wap_write_reconcile") {
-          let proof = JSON.stringify({ kind: "unknown" });
-          try {
-            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
-              stage: "reconcile_wap",
-              operation,
-              kind: "write",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              base_snapshot: r.base_snapshot ?? null,
-            }, execution);
-            proof = this.wapProofText(result);
-          } catch {
-            // Remain unknown until the catalog can be inspected.
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof,
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_write_reconcile")) {
+          reply = await this.wapReconcileProof(session, operation, epoch, r, execution);
           continue;
         }
         throw edgeError("INTERNAL_ERROR", `Unexpected WRITE WAP reply: ${r.kind}`);
@@ -2267,61 +2329,12 @@ export class AccountService {
           });
           continue;
         }
-        if (r.kind === "wap_publish_send") {
-          let kind = "unknown";
-          try {
-            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
-              stage: "send_wap",
-              operation,
-              kind: "publish",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              body: r.body!,
-            }, execution);
-            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
-              kind = sent.kind;
-            }
-          } catch {
-            kind = "unknown";
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof: JSON.stringify({ kind }),
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_publish_send")) {
+          reply = await this.wapSendProof(session, operation, epoch, r, execution);
           continue;
         }
-        if (r.kind === "wap_publish_reconcile") {
-          let proof = JSON.stringify({ kind: "unknown" });
-          try {
-            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
-              stage: "reconcile_wap",
-              operation,
-              kind: "publish",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              base_snapshot: r.base_snapshot ?? null,
-              candidate_snapshot: r.candidate_snapshot!,
-            }, execution);
-            proof = this.wapProofText(result);
-          } catch {
-            // Remain unknown until the catalog can be inspected.
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof,
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_publish_reconcile")) {
+          reply = await this.wapReconcileProof(session, operation, epoch, r, execution);
           continue;
         }
         throw edgeError("INTERNAL_ERROR", `Unexpected PUBLISH WAP reply: ${r.kind}`);
@@ -2382,60 +2395,12 @@ export class AccountService {
           });
           continue;
         }
-        if (r.kind === "wap_discard_send") {
-          let kind = "unknown";
-          try {
-            const sent = await this.wapEngine<{ kind?: string }>(r.warehouse!, {
-              stage: "send_wap",
-              operation,
-              kind: "discard",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              body: r.body!,
-            }, execution);
-            if (sent.kind === "committed" || sent.kind === "rejected" || sent.kind === "unknown") {
-              kind = sent.kind;
-            }
-          } catch {
-            kind = "unknown";
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof: JSON.stringify({ kind }),
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_discard_send")) {
+          reply = await this.wapSendProof(session, operation, epoch, r, execution);
           continue;
         }
-        if (r.kind === "wap_discard_reconcile") {
-          let proof = JSON.stringify({ kind: "unknown" });
-          try {
-            const result = await this.wapEngine<{ proof?: unknown }>(r.warehouse!, {
-              stage: "reconcile_wap",
-              operation,
-              kind: "discard",
-              namespace: r.namespace!,
-              table: r.table!,
-              table_uuid: r.table_uuid!,
-              branch: r.branch!,
-              candidate_snapshot: r.candidate_snapshot!,
-            }, execution);
-            proof = this.wapProofText(result);
-          } catch {
-            // Remain unknown until the catalog can be inspected.
-          }
-          reply = this.wapApply({
-            type: "wap_proof",
-            session,
-            operation,
-            epoch,
-            proof,
-            now: this.clock(),
-          });
+        if (this.hasWapKind(r, "wap_discard_reconcile")) {
+          reply = await this.wapReconcileProof(session, operation, epoch, r, execution);
           continue;
         }
         throw edgeError("INTERNAL_ERROR", `Unexpected DISCARD WAP reply: ${r.kind}`);

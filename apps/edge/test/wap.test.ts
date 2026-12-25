@@ -33,9 +33,14 @@ function wapMock() {
   let auditRows = 3;
   let failPrepare = false;
   let sendUnknown = false;
+  let sendKindOverride: string | null = null;
+  let sendError: unknown = null;
+  let reconcileError: unknown = null;
+  let reconcileInvalid = false;
   let prepareHold: Promise<void> | null = null;
   let auditHold: Promise<void> | null = null;
   let hold: { stage: string; promise: Promise<void> } | null = null;
+  let pendingWrite: { snapshot: number } | null = null;
   let pendingPublish: { candidate: number; snapshot: number; timestamp_ms: number } | null = null;
   let lastPublished: { candidate: number; snapshot: number; timestamp_ms: number } | null = null;
   let pendingDiscard: { candidate: number } | null = null;
@@ -43,6 +48,7 @@ function wapMock() {
   const requests: InsertEngineRequest[] = [];
   const warehouses: string[] = [];
   const sendKinds: string[] = [];
+  const preparedBodies: { operation: string; stage: string; body: string }[] = [];
   const executions: { stage: string; queryId: string; queuedMs: number; ranMs: number; deadlineMs: number | undefined }[] = [];
   const usage = new Map<string, { queueUsedMs?: number; runUsedMs?: number }>();
 
@@ -76,7 +82,7 @@ function wapMock() {
           });
         }
         const snapshot = ++nextSnapshot;
-        candidateSnapshot = snapshot;
+        pendingWrite = { snapshot };
         const base = request.pin.snapshot_id === null ? null : Number(request.pin.snapshot_id);
         const key = `shirokuma.op.${request.operation.replaceAll("-", "")}.0`;
         const body = JSON.stringify({
@@ -99,6 +105,7 @@ function wapMock() {
             { action: "set-snapshot-ref", "ref-name": request.branch, "snapshot-id": snapshot },
           ],
         });
+        preparedBodies.push({ operation: request.operation, stage: request.stage, body });
         return JSON.stringify({
           body,
           snapshot_id: String(snapshot),
@@ -135,6 +142,7 @@ function wapMock() {
             { action: "remove-snapshots", "snapshot-ids": [candidate] },
           ],
         });
+        preparedBodies.push({ operation: request.operation, stage: request.stage, body });
         pendingPublish = { candidate, snapshot, timestamp_ms };
         return JSON.stringify({ body, snapshot_id: String(snapshot), timestamp_ms });
       }
@@ -150,6 +158,7 @@ function wapMock() {
             { action: "remove-snapshots", "snapshot-ids": [candidate] },
           ],
         });
+        preparedBodies.push({ operation: request.operation, stage: request.stage, body });
         pendingDiscard = { candidate };
         return JSON.stringify({ body });
       }
@@ -158,30 +167,34 @@ function wapMock() {
         return JSON.stringify({ rows: String(auditRows) });
       case "send_wap": {
         sendKinds.push(request.kind);
+        if (sendKindOverride === "rejected") return JSON.stringify({ kind: "rejected" });
         if (request.kind === "write") {
+          if (pendingWrite === null) throw new Error("missing pending write");
           branch = request.branch;
-          return JSON.stringify({ kind: sendUnknown ? "unknown" : "committed" });
-        }
-        if (request.kind === "publish") {
+          candidateSnapshot = pendingWrite.snapshot;
+          pendingWrite = null;
+        } else if (request.kind === "publish") {
           if (pendingPublish === null) throw new Error("missing pending publish");
           mainSnapshot = pendingPublish.snapshot;
           branch = null;
           candidateSnapshot = null;
           lastPublished = pendingPublish;
           pendingPublish = null;
-          return JSON.stringify({ kind: sendUnknown ? "unknown" : "committed" });
-        }
-        if (request.kind === "discard") {
+        } else if (request.kind === "discard") {
           if (pendingDiscard === null) throw new Error("missing pending discard");
           branch = null;
           candidateSnapshot = null;
           lastDiscarded = pendingDiscard;
           pendingDiscard = null;
-          return JSON.stringify({ kind: sendUnknown ? "unknown" : "committed" });
+        } else {
+          throw new Error("unexpected WAP send kind");
         }
-        throw new Error("unexpected WAP send kind");
+        if (sendError !== null) throw sendError;
+        return JSON.stringify({ kind: sendKindOverride ?? (sendUnknown ? "unknown" : "committed") });
       }
       case "reconcile_wap": {
+        if (reconcileError !== null) throw reconcileError;
+        if (reconcileInvalid) return JSON.stringify({ proof: 42 });
         if (request.kind === "write" && branch !== null && candidateSnapshot !== null) {
           return JSON.stringify({
             proof: JSON.stringify({
@@ -254,6 +267,7 @@ function wapMock() {
     requests,
     warehouses,
     sendKinds,
+    preparedBodies,
     executions,
     usage,
     state: {
@@ -268,6 +282,10 @@ function wapMock() {
       set auditRows(value: number) { auditRows = value; },
       set failPrepare(value: boolean) { failPrepare = value; },
       set sendUnknown(value: boolean) { sendUnknown = value; },
+      set sendKindOverride(value: string | null) { sendKindOverride = value; },
+      set sendError(value: unknown) { sendError = value; },
+      set reconcileError(value: unknown) { reconcileError = value; },
+      set reconcileInvalid(value: boolean) { reconcileInvalid = value; },
       set prepareHold(value: Promise<void> | null) { prepareHold = value; },
       set auditHold(value: Promise<void> | null) { auditHold = value; },
       set hold(value: { stage: string; promise: Promise<void> } | null) { hold = value; },
@@ -322,6 +340,37 @@ function access(profile: string) {
 
 function executeWap(h: Harness, session: string, sql: string, operation: string, deadlineMs?: number) {
   return h.account.execute(session, sql, undefined, operation, undefined, undefined, undefined, undefined, deadlineMs);
+}
+
+type WapOperationKind = "write" | "publish" | "discard";
+
+async function setupReadyWapOperation(kind: WapOperationKind) {
+  const { mock, h, admin } = await setupWap();
+  if (kind !== "write") {
+    expect((await withOp(h, admin, "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')", uuid7())).status).toBe(200);
+    expect((await withOp(h, admin, "AUDIT WAP batch1 ON sales.raw.orders EXPECT ROWS = 3", uuid7())).status).toBe(200);
+  }
+  const before = await waps(h, admin);
+  const operation = uuid7();
+  const sql = kind === "write"
+    ? "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')"
+    : kind === "publish"
+      ? "PUBLISH WAP batch1 ON sales.raw.orders"
+      : "DISCARD WAP batch1 ON sales.raw.orders";
+  const expected = kind === "write"
+    ? { BATCH1: "WRITTEN" }
+    : kind === "publish"
+      ? { BATCH1: "PUBLISHED" }
+      : { BATCH1: "DISCARDED" };
+  return { mock, h, admin, operation, sql, before, expected };
+}
+
+function wapProofs(h: Harness, start: number): string[] {
+  const proofs: string[] = [];
+  for (const entry of h.log.entries.slice(start)) {
+    if (entry.type === "wap_proof") proofs.push(entry.proof);
+  }
+  return proofs;
 }
 
 describe("WAP", () => {
@@ -723,4 +772,214 @@ describe("WAP", () => {
       expect(mock.sendKinds.length).toBe(sendsAfterFirst);
     },
   );
+
+  it.each([
+    ["write", "exception"],
+    ["write", "unknown kind"],
+    ["publish", "exception"],
+    ["publish", "unknown kind"],
+    ["discard", "exception"],
+    ["discard", "unknown kind"],
+  ] as const)(
+    "normalizes a %s send %s to unknown and reconciles without resending",
+    async (kind, failure) => {
+      const { mock, h, admin, operation, sql, before, expected } = await setupReadyWapOperation(kind);
+      if (failure === "exception") mock.state.sendError = new Error("injected WAP send failure");
+      else mock.state.sendKindOverride = "accepted";
+      const logStart = h.log.entries.length;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("OPERATION_OUTCOME_UNKNOWN");
+      expect(await waps(h, admin)).toEqual(before);
+      expect(mock.sendKinds.filter((sent) => sent === kind)).toHaveLength(1);
+      expect(wapProofs(h, logStart)).toEqual(['{"kind":"unknown"}']);
+      const retryStart = mock.requests.length;
+      mock.state.sendError = null;
+      mock.state.sendKindOverride = null;
+      const reconciled = await withOp(h, admin, sql, operation);
+      expect(reconciled.status).toBe(200);
+      expect(await waps(h, admin)).toEqual(expected);
+      expect(mock.requests.slice(retryStart).map((request) => request.stage)).toEqual(["reconcile_wap"]);
+      expect(mock.sendKinds.filter((sent) => sent === kind)).toHaveLength(1);
+    },
+  );
+
+  it.each(["write", "publish", "discard"] as const)(
+    "keeps %s unknown across reconciliation failures, then reconciles after restart and replays without resending or recommitting",
+    async (kind) => {
+      const { mock, h, admin, operation, sql, before, expected } = await setupReadyWapOperation(kind);
+      mock.state.sendUnknown = true;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("OPERATION_OUTCOME_UNKNOWN");
+      mock.state.sendUnknown = false;
+      expect(await waps(h, admin)).toEqual(before);
+      const sends = mock.sendKinds.length;
+      const reconciles = () => mock.requests.filter((request) => request.stage === "reconcile_wap").length;
+      const reconcilesBefore = reconciles();
+
+      mock.state.reconcileError = new Error("injected WAP reconcile failure");
+      let logStart = h.log.entries.length;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("OPERATION_OUTCOME_UNKNOWN");
+      expect(wapProofs(h, logStart)).toEqual(['{"kind":"unknown"}']);
+      expect(reconciles()).toBe(reconcilesBefore + 1);
+      expect(mock.sendKinds).toHaveLength(sends);
+      expect(await waps(h, admin)).toEqual(before);
+
+      mock.state.reconcileError = null;
+      mock.state.reconcileInvalid = true;
+      logStart = h.log.entries.length;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("OPERATION_OUTCOME_UNKNOWN");
+      expect(wapProofs(h, logStart)).toEqual(['{"kind":"unknown"}']);
+      expect(reconciles()).toBe(reconcilesBefore + 2);
+      expect(mock.sendKinds).toHaveLength(sends);
+      expect(await waps(h, admin)).toEqual(before);
+
+      mock.state.reconcileInvalid = false;
+      h.restartAccount();
+      const retryStart = mock.requests.length;
+      const reconciled = await withOp(h, admin, sql, operation);
+      expect(reconciled.status).toBe(200);
+      expect(await waps(h, admin)).toEqual(expected);
+      expect(mock.requests.slice(retryStart).map((request) => request.stage)).toEqual(["reconcile_wap"]);
+      expect(mock.sendKinds).toHaveLength(sends);
+      expect(reconciles()).toBe(reconcilesBefore + 3);
+
+      const head = h.log.head();
+      const decidedRequests = mock.requests.length;
+      h.restartAccount();
+      const replay = await withOp(h, admin, sql, operation);
+      expect(replay.status).toBe(200);
+      expect(mock.requests.length).toBe(decidedRequests);
+      expect(mock.sendKinds).toHaveLength(sends);
+      expect(h.log.head()).toBe(head);
+      expect(await waps(h, admin)).toEqual(expected);
+    },
+  );
+
+  it.each(["write", "publish", "discard"] as const)(
+    "records a rejected %s send without treating it as unknown or resending",
+    async (kind) => {
+      const { mock, h, admin, operation, sql, before } = await setupReadyWapOperation(kind);
+      const warehouseState = () => ({
+        branch: mock.state.branch,
+        mainSnapshot: mock.state.mainSnapshot,
+        candidateSnapshot: mock.state.candidateSnapshot,
+      });
+      const beforeState = warehouseState();
+      mock.state.sendKindOverride = "rejected";
+      const logStart = h.log.entries.length;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("COMMIT_CONFLICT");
+      expect(wapProofs(h, logStart)).toEqual(['{"kind":"rejected"}']);
+      expect(mock.sendKinds.filter((sent) => sent === kind)).toHaveLength(1);
+      expect(mock.requests.some((request) => request.stage === "reconcile_wap")).toBe(false);
+      expect(await waps(h, admin)).toEqual(before);
+      expect(warehouseState()).toEqual(beforeState);
+      const headAfterRejection = h.log.head();
+      const rejectedRequests = mock.requests.length;
+      h.restartAccount();
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("COMMIT_CONFLICT");
+      expect(mock.requests.length).toBe(rejectedRequests);
+      expect(mock.sendKinds.filter((sent) => sent === kind)).toHaveLength(1);
+      expect(warehouseState()).toEqual(beforeState);
+      expect(h.log.head()).toBe(headAfterRejection);
+      expect(await waps(h, admin)).toEqual(before);
+    },
+  );
+
+  it("sends distinct stage requests and exact reconcile keys for write, publish and discard", async () => {
+    const { mock, h, admin } = await setupWap();
+    const sendKeys = ["stage", "operation", "kind", "namespace", "table", "table_uuid", "branch", "body"];
+    const reconcileBaseKeys = ["stage", "operation", "kind", "namespace", "table", "table_uuid", "branch"];
+    const expectKeys = (request: object, keys: string[]) => {
+      expect(Object.keys(request).sort()).toEqual([...keys].sort());
+    };
+    async function runUnknown(
+      sql: string,
+      operation: string,
+      kind: WapOperationKind,
+      prepareStage: string,
+      reconcileKeys: string[],
+    ) {
+      const preparedStart = mock.preparedBodies.length;
+      const start = mock.requests.length;
+      mock.state.sendUnknown = true;
+      await expect(errorCode(await withOp(h, admin, sql, operation))).resolves.toBe("OPERATION_OUTCOME_UNKNOWN");
+      mock.state.sendUnknown = false;
+      const sendIndex = mock.requests.findIndex((request, index) => index >= start && request.stage === "send_wap");
+      const send = mock.requests[sendIndex];
+      if (send === undefined || send.stage !== "send_wap") throw new Error("missing send_wap request");
+      const prepared = mock.preparedBodies.slice(preparedStart).find((item) => item.stage === prepareStage);
+      if (prepared === undefined) throw new Error("missing prepared body");
+      expect(send.body).toBe(prepared.body);
+      expectKeys(send, sendKeys);
+      expect(send.kind).toBe(kind);
+      expect(send.operation).toBe(operation);
+      expect(send.namespace).toBeTruthy();
+      expect(send.table).toBeTruthy();
+      expect(send.table_uuid).toBe(mock.state.tableUuid);
+      expect(send.branch).toBeTruthy();
+      const retryStart = mock.requests.length;
+      const result = await withOp(h, admin, sql, operation);
+      expect(result.status).toBe(200);
+      expect(mock.requests.slice(retryStart).map((request) => request.stage)).toEqual(["reconcile_wap"]);
+      const reconcile = mock.requests[retryStart];
+      if (reconcile === undefined || reconcile.stage !== "reconcile_wap") throw new Error("missing reconcile_wap request");
+      expectKeys(reconcile, reconcileKeys);
+      expect(reconcile.kind).toBe(kind);
+      expect(reconcile.operation).toBe(operation);
+      expect(reconcile.namespace).toBe(send.namespace);
+      expect(reconcile.table).toBe(send.table);
+      expect(reconcile.table_uuid).toBe(send.table_uuid);
+      expect(reconcile.branch).toBe(send.branch);
+      expect(mock.warehouses[sendIndex]).toBe(h.id("WH"));
+      expect(mock.warehouses[retryStart]).toBe(h.id("WH"));
+      return { send, reconcile };
+    }
+
+    const write1 = await runUnknown(
+      "WRITE WAP batch1 AS INSERT INTO sales.raw.orders VALUES (3, 'ap', 'c@x')",
+      uuid7(),
+      "write",
+      "prepare_wap_write",
+      [...reconcileBaseKeys, "base_snapshot"],
+    );
+    expect(write1.reconcile.base_snapshot).toBeNull();
+    expect(Object.hasOwn(write1.reconcile, "candidate_snapshot")).toBe(false);
+
+    expect((await withOp(h, admin, "AUDIT WAP batch1 ON sales.raw.orders EXPECT ROWS = 3", uuid7())).status).toBe(200);
+    const candidate1 = mock.state.candidateSnapshot;
+    if (candidate1 === null) throw new Error("missing candidate snapshot");
+    const publish1 = await runUnknown(
+      "PUBLISH WAP batch1 ON sales.raw.orders",
+      uuid7(),
+      "publish",
+      "prepare_wap_publish",
+      [...reconcileBaseKeys, "base_snapshot", "candidate_snapshot"],
+    );
+    expect(publish1.reconcile.base_snapshot).toBeNull();
+    expect(publish1.reconcile.candidate_snapshot).toBe(String(candidate1));
+
+    const base2 = mock.state.mainSnapshot;
+    if (base2 === null) throw new Error("missing main snapshot");
+    const write2 = await runUnknown(
+      "WRITE WAP batch2 AS INSERT INTO sales.raw.orders VALUES (4, 'eu', 'd@x')",
+      uuid7(),
+      "write",
+      "prepare_wap_write",
+      [...reconcileBaseKeys, "base_snapshot"],
+    );
+    expect(write2.reconcile.base_snapshot).toBe(String(base2));
+    expect(Object.hasOwn(write2.reconcile, "candidate_snapshot")).toBe(false);
+
+    expect((await withOp(h, admin, "AUDIT WAP batch2 ON sales.raw.orders EXPECT ROWS = 3", uuid7())).status).toBe(200);
+    const candidate2 = mock.state.candidateSnapshot;
+    if (candidate2 === null) throw new Error("missing candidate snapshot");
+    const discard2 = await runUnknown(
+      "DISCARD WAP batch2 ON sales.raw.orders",
+      uuid7(),
+      "discard",
+      "prepare_wap_discard",
+      [...reconcileBaseKeys, "candidate_snapshot"],
+    );
+    expect(discard2.reconcile.candidate_snapshot).toBe(String(candidate2));
+    expect(Object.hasOwn(discard2.reconcile, "base_snapshot")).toBe(false);
+    expect(await waps(h, admin)).toEqual({ BATCH1: "PUBLISHED", BATCH2: "DISCARDED" });
+  });
 });

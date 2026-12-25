@@ -236,6 +236,62 @@ fn existing_reply(op: &shirokuma_core::operation::Operation) -> Option<Json> {
         .and_then(|s| serde_json::from_str::<Json>(s).ok())
 }
 
+fn replay_decided_wap(
+    op: &shirokuma_core::operation::Operation,
+    principal: &str,
+    missing_result: &str,
+) -> Result<Option<Applied>> {
+    if op.principal != principal {
+        return Err(Error::new(
+            ErrorCode::OperationIdConflict,
+            "Operation ID belongs to another request.",
+        ));
+    }
+    if !op.state.is_decided() {
+        return Ok(None);
+    }
+    let reply = existing_reply(op).ok_or_else(|| internal(missing_result))?;
+    Ok(Some(Applied {
+        changed: false,
+        reply,
+    }))
+}
+
+fn wap_needs_reconcile(op: &shirokuma_core::operation::Operation) -> bool {
+    op.state == OperationState::Unknown
+        || matches!(
+            op.children.as_slice(),
+            [c] if matches!(c.state, ChildState::MaybeSent | ChildState::Unknown)
+        )
+}
+
+fn claim_wap_child(
+    ledger: &mut Ledger,
+    id: OperationId,
+    epoch: u32,
+    table_uuid: &str,
+    body: &str,
+    at: Timestamp,
+) -> Result<()> {
+    let child = ledger.add_child(
+        id,
+        epoch,
+        ChildSpec {
+            target: ChildTarget::Table {
+                table_uuid: table_uuid.to_string(),
+            },
+            catalog: "default".into(),
+            body: body.to_string(),
+            idempotency_key: None,
+        },
+        None,
+        None,
+        at,
+    )?;
+    ledger.claim_send(id, epoch, child, None, at)?;
+    Ok(())
+}
+
 impl Account {
     pub(super) fn wap_blocks_physical(&self, physical: &str) -> bool {
         self.wap
@@ -490,12 +546,7 @@ impl Account {
             .operation(id)
             .ok_or_else(|| internal("Missing WAP operation"))?;
         let epoch = op.epoch;
-        if op.state == OperationState::Unknown
-            || matches!(
-                op.children.as_slice(),
-                [c] if matches!(c.state, ChildState::MaybeSent | ChildState::Unknown)
-            )
-        {
+        if wap_needs_reconcile(op) {
             return Ok(json!({
                 "kind": "wap_write_reconcile",
                 "operation": id_json(id),
@@ -851,19 +902,10 @@ impl Account {
             .operation(id)
             .cloned()
             .ok_or_else(|| internal("Missing WAP operation"))?;
-        if op.principal != principal {
-            return Err(Error::new(
-                ErrorCode::OperationIdConflict,
-                "Operation ID belongs to another request.",
-            ));
-        }
-        if op.state.is_decided() {
-            let reply = existing_reply(&op)
-                .ok_or_else(|| internal("the WAP operation has no recorded result"))?;
-            return Ok(Applied {
-                changed: false,
-                reply,
-            });
+        if let Some(applied) =
+            replay_decided_wap(&op, &principal, "the WAP operation has no recorded result")?
+        {
+            return Ok(applied);
         }
         let Some(WapPending::Write { warehouse, intent }) = self.wap.get(&id).cloned() else {
             return Err(internal("Missing WAP write intent"));
@@ -932,22 +974,7 @@ impl Account {
             return self.fail_wap(id, op.epoch, error, at, Some((intent.table, &intent.name)));
         }
         let mut ledger = self.ledger.clone();
-        let child = ledger.add_child(
-            id,
-            op.epoch,
-            ChildSpec {
-                target: ChildTarget::Table {
-                    table_uuid: pin.table_uuid.clone(),
-                },
-                catalog: "default".into(),
-                body: body.to_string(),
-                idempotency_key: None,
-            },
-            None,
-            None,
-            at,
-        )?;
-        ledger.claim_send(id, op.epoch, child, None, at)?;
+        claim_wap_child(&mut ledger, id, op.epoch, &pin.table_uuid, body, at)?;
         let mut next = intent.clone();
         next.columns = columns.to_vec();
         next.prepared = Some(PreparedWrite {
@@ -1407,9 +1434,7 @@ impl Account {
                 _ => String::new(),
             })
             .unwrap_or_default();
-        if op.state == OperationState::Unknown
-            || matches!(op.children.as_slice(), [c] if matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
-        {
+        if wap_needs_reconcile(op) {
             return Ok(json!({
                 "kind": "wap_publish_reconcile",
                 "operation": id_json(id),
@@ -1484,19 +1509,10 @@ impl Account {
             .operation(id)
             .cloned()
             .ok_or_else(|| internal("Missing WAP operation"))?;
-        if op.principal != principal {
-            return Err(Error::new(
-                ErrorCode::OperationIdConflict,
-                "Operation ID belongs to another request.",
-            ));
-        }
-        if op.state.is_decided() {
-            let reply = existing_reply(&op)
-                .ok_or_else(|| internal("the WAP publish has no recorded result"))?;
-            return Ok(Applied {
-                changed: false,
-                reply,
-            });
+        if let Some(applied) =
+            replay_decided_wap(&op, &principal, "the WAP publish has no recorded result")?
+        {
+            return Ok(applied);
         }
         let Some(WapPending::Publish { warehouse, intent }) = self.wap.get(&id).cloned() else {
             return Err(internal("Missing WAP publish intent"));
@@ -1578,22 +1594,7 @@ impl Account {
             return self.fail_wap(id, op.epoch, error, at, None);
         }
         let mut ledger = self.ledger.clone();
-        let child = ledger.add_child(
-            id,
-            op.epoch,
-            ChildSpec {
-                target: ChildTarget::Table {
-                    table_uuid: pin.table_uuid.clone(),
-                },
-                catalog: "default".into(),
-                body: body.to_string(),
-                idempotency_key: None,
-            },
-            None,
-            None,
-            at,
-        )?;
-        ledger.claim_send(id, op.epoch, child, None, at)?;
+        claim_wap_child(&mut ledger, id, op.epoch, &pin.table_uuid, body, at)?;
         let mut next = intent.clone();
         next.prepared = Some((body.to_string(), snapshot, timestamp_ms));
         self.ledger = ledger;
@@ -1742,9 +1743,7 @@ impl Account {
                 _ => String::new(),
             })
             .unwrap_or_default();
-        if op.state == OperationState::Unknown
-            || matches!(op.children.as_slice(), [c] if matches!(c.state, ChildState::MaybeSent | ChildState::Unknown))
-        {
+        if wap_needs_reconcile(op) {
             return Ok(json!({
                 "kind": "wap_discard_reconcile",
                 "operation": id_json(id),
@@ -1798,19 +1797,10 @@ impl Account {
             .operation(id)
             .cloned()
             .ok_or_else(|| internal("Missing WAP operation"))?;
-        if op.principal != principal {
-            return Err(Error::new(
-                ErrorCode::OperationIdConflict,
-                "Operation ID belongs to another request.",
-            ));
-        }
-        if op.state.is_decided() {
-            let reply = existing_reply(&op)
-                .ok_or_else(|| internal("the WAP discard has no recorded result"))?;
-            return Ok(Applied {
-                changed: false,
-                reply,
-            });
+        if let Some(applied) =
+            replay_decided_wap(&op, &principal, "the WAP discard has no recorded result")?
+        {
+            return Ok(applied);
         }
         let Some(WapPending::Discard { warehouse, intent }) = self.wap.get(&id).cloned() else {
             return Err(internal("Missing WAP discard intent"));
@@ -1870,22 +1860,7 @@ impl Account {
             return self.fail_wap(id, op.epoch, error, at, None);
         }
         let mut ledger = self.ledger.clone();
-        let child = ledger.add_child(
-            id,
-            op.epoch,
-            ChildSpec {
-                target: ChildTarget::Table {
-                    table_uuid: intent.table_uuid.clone(),
-                },
-                catalog: "default".into(),
-                body: body.to_string(),
-                idempotency_key: None,
-            },
-            None,
-            None,
-            at,
-        )?;
-        ledger.claim_send(id, op.epoch, child, None, at)?;
+        claim_wap_child(&mut ledger, id, op.epoch, &intent.table_uuid, body, at)?;
         let mut next = intent.clone();
         next.prepared = Some(body.to_string());
         self.ledger = ledger;
@@ -2175,6 +2150,17 @@ impl Account {
         Ok(applied)
     }
 
+    fn wap_proof_unknown(&mut self, id: OperationId, at: Timestamp) -> Result<Applied> {
+        let mut ledger = self.ledger.clone();
+        ledger.mark_unknown(id, 0, at)?;
+        ledger.settle(id, at)?;
+        self.ledger = ledger;
+        Ok(Applied {
+            changed: true,
+            reply: unknown_reply(),
+        })
+    }
+
     fn wap_write_proof(
         &mut self,
         id: OperationId,
@@ -2301,16 +2287,7 @@ impl Account {
                     reply,
                 })
             }
-            ProofInput::Unknown => {
-                let mut ledger = self.ledger.clone();
-                ledger.mark_unknown(id, 0, at)?;
-                ledger.settle(id, at)?;
-                self.ledger = ledger;
-                Ok(Applied {
-                    changed: true,
-                    reply: unknown_reply(),
-                })
-            }
+            ProofInput::Unknown => self.wap_proof_unknown(id, at),
         }
     }
 
@@ -2427,16 +2404,7 @@ impl Account {
                     reply,
                 })
             }
-            ProofInput::Unknown => {
-                let mut ledger = self.ledger.clone();
-                ledger.mark_unknown(id, 0, at)?;
-                ledger.settle(id, at)?;
-                self.ledger = ledger;
-                Ok(Applied {
-                    changed: true,
-                    reply: unknown_reply(),
-                })
-            }
+            ProofInput::Unknown => self.wap_proof_unknown(id, at),
         }
     }
 
@@ -2508,16 +2476,7 @@ impl Account {
                     reply,
                 })
             }
-            ProofInput::Unknown => {
-                let mut ledger = self.ledger.clone();
-                ledger.mark_unknown(id, 0, at)?;
-                ledger.settle(id, at)?;
-                self.ledger = ledger;
-                Ok(Applied {
-                    changed: true,
-                    reply: unknown_reply(),
-                })
-            }
+            ProofInput::Unknown => self.wap_proof_unknown(id, at),
         }
     }
 }
