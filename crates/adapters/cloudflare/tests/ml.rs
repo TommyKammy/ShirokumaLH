@@ -1,4 +1,4 @@
-//! ML 時系列モデルの計画・公開・再学習・可視範囲の回帰試験（仕様書 2-26）。
+//! ML 時系列・分類モデルの計画・公開・再学習・可視範囲の回帰試験（仕様書 2-26、2-27）。
 use serde_json::{Value as Json, json};
 use shirokuma_adapters_cloudflare::account::{
     Account, Entry, InsertAction, InsertPin, LOG_FORMAT, U128,
@@ -6,6 +6,7 @@ use shirokuma_adapters_cloudflare::account::{
 
 const TABLE_UUID: &str = "00000000-0000-4000-8000-000000000001";
 const MAP_UUID: &str = "00000000-0000-4000-8000-000000000002";
+const SAMPLES_UUID: &str = "00000000-0000-4000-8000-000000000003";
 const ARTIFACT_1: &str = "YXJ0aWZhY3QtMQ==";
 const ARTIFACT_2: &str = "YXJ0aWZhY3QtMg==";
 
@@ -82,6 +83,7 @@ impl Primary {
             })?;
             let uuid = match reply["pending"]["display"].as_str() {
                 Some("MAP") => MAP_UUID,
+                Some("SAMPLES") => SAMPLES_UUID,
                 _ => TABLE_UUID,
             };
             self.apply(&Entry::RegisterTableData {
@@ -292,6 +294,7 @@ fn setup() -> Primary {
          CREATE SCHEMA DB.S;
          USE SCHEMA DB.S;
          CREATE TABLE DB.S.SALES (TS BIGINT, Y DOUBLE);
+         CREATE TABLE DB.S.SAMPLES (X1 DOUBLE, X2 NUMBER(10,2), LABEL DECIMAL(10,0));
          CREATE TABLE DB.S.MAP (ROLE_NAME VARCHAR, REGION VARCHAR);
          CREATE ROLE R_MAIN;
          CREATE ROLE R_SECOND;
@@ -308,6 +311,8 @@ fn setup() -> Primary {
          GRANT CREATE ML MODEL ON SCHEMA DB.S TO ROLE R_MAIN;
          GRANT SELECT ON TABLE DB.S.SALES TO ROLE R_MAIN;
          GRANT SELECT ON TABLE DB.S.SALES TO ROLE R_SECOND;
+         GRANT SELECT ON TABLE DB.S.SAMPLES TO ROLE R_MAIN;
+         GRANT SELECT ON TABLE DB.S.SAMPLES TO ROLE R_SECOND;
          GRANT SELECT ON TABLE DB.S.MAP TO ROLE R_MAIN",
     );
     p.create_user("U_MAIN", Some("R_MAIN"));
@@ -344,6 +349,10 @@ const CREATE_F: &str =
 const RETRAIN_F: &str = "ALTER ML MODEL DB.S.F RETRAIN";
 const FORE_F: &str = "SELECT * FROM TABLE(FORECAST(DB.S.F, 14))";
 const ANOM_A: &str = "SELECT * FROM TABLE(ANOMALY_DETECTION(DB.S.A, 70, 123.5))";
+const CREATE_C: &str =
+    "CREATE ML MODEL DB.S.C TYPE = CLASSIFICATION AS SELECT X1, X2, LABEL FROM DB.S.SAMPLES";
+const RETRAIN_C: &str = "ALTER ML MODEL DB.S.C RETRAIN";
+const CLASSIFY_C: &str = "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[1.25,-0.5]'))";
 
 #[test]
 fn classify_and_capabilities_mark_ml_train_and_infer() {
@@ -354,12 +363,21 @@ fn classify_and_capabilities_mark_ml_train_and_infer() {
     let retrain = p.classify(RETRAIN_F);
     assert_eq!(retrain["route"], "control");
     assert_eq!(retrain["ml"], "train");
+    let create_c = p.classify(CREATE_C);
+    assert_eq!(create_c["route"], "control");
+    assert_eq!(create_c["ml"], "train");
+    let retrain_c = p.classify(RETRAIN_C);
+    assert_eq!(retrain_c["route"], "control");
+    assert_eq!(retrain_c["ml"], "train");
     let infer = p.classify(FORE_F);
     assert_eq!(infer["route"], "warehouse");
     assert_eq!(infer["ml"], "infer");
     let anomaly = p.classify(ANOM_A);
     assert_eq!(anomaly["route"], "warehouse");
     assert_eq!(anomaly["ml"], "infer");
+    let classification = p.classify(CLASSIFY_C);
+    assert_eq!(classification["route"], "warehouse");
+    assert_eq!(classification["ml"], "infer");
     let show = p.classify("SHOW ML MODELS");
     assert_eq!(show["route"], "control");
     assert!(show.get("ml").is_none());
@@ -371,9 +389,21 @@ fn classify_and_capabilities_mark_ml_train_and_infer() {
         p.analyze("main", RETRAIN_F)["capabilities"],
         json!(["read", "admin"])
     );
+    assert_eq!(
+        p.analyze("main", CREATE_C)["capabilities"],
+        json!(["read", "admin"])
+    );
+    assert_eq!(
+        p.analyze("main", RETRAIN_C)["capabilities"],
+        json!(["read", "admin"])
+    );
     assert_eq!(p.analyze("main", FORE_F)["route"], "warehouse");
     assert_eq!(p.analyze("main", FORE_F)["capabilities"], json!(["read"]));
     assert_eq!(p.analyze("main", ANOM_A)["capabilities"], json!(["read"]));
+    assert_eq!(
+        p.analyze("main", CLASSIFY_C)["capabilities"],
+        json!(["read"])
+    );
 }
 
 #[test]
@@ -565,6 +595,283 @@ fn train_publish_infer_retrain_replay_and_visibility_scope() {
     );
     p.sql("main", "DROP ML MODEL DB.S.F").unwrap();
     assert_eq!(p.try_plan("main", FORE_F).unwrap_err(), "OBJECT_NOT_FOUND");
+}
+
+#[test]
+fn classification_train_publish_infer_retrain_permissions_and_replay() {
+    let mut p = setup();
+    for (sql, code) in [
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION SEASON_LENGTH = 7 AS SELECT X1, X2, LABEL FROM DB.S.SAMPLES",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION AS SELECT X1 AS F, X2, LABEL FROM DB.S.SAMPLES",
+            "FEATURE_NOT_SUPPORTED",
+        ),
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION AS SELECT X1, X1, LABEL FROM DB.S.SAMPLES",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION AS SELECT WRONG.X1, X2, LABEL FROM DB.S.SAMPLES",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION AS SELECT TS, Y FROM DB.S.SALES",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "CREATE ML MODEL DB.S.BAD TYPE = CLASSIFICATION AS SELECT X1, MISSING, LABEL FROM DB.S.SAMPLES",
+            "INVALID_PARAMETER_VALUE",
+        ),
+    ] {
+        assert_eq!(p.try_plan("main", sql).unwrap_err(), code, "{sql}");
+    }
+
+    let plan = p.plan("main", CREATE_C);
+    let select_sql = plan["select_sql"].as_str().unwrap();
+    assert_eq!(
+        select_sql,
+        "SELECT \"DB\".\"S\".\"SAMPLES\".\"X1\", \"DB\".\"S\".\"SAMPLES\".\"X2\", \"DB\".\"S\".\"SAMPLES\".\"LABEL\" FROM \"DB\".\"S\".\"SAMPLES\" LIMIT 4097"
+    );
+    assert_eq!(plan["ml"], json!({"action": "train_classification"}));
+    assert!(plan["ml"].get("season_length").is_none());
+    let proof = plan["proof"].as_str().unwrap().to_string();
+    let again = p.plan("main", CREATE_C);
+    assert_eq!(again["proof"], proof);
+    assert_eq!(again["select_sql"], select_sql);
+    assert_eq!(
+        p.sql("main", CREATE_C).unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+    assert_eq!(
+        p.publish("main", CREATE_C, "wrong-proof", ARTIFACT_1)
+            .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    let created = p.publish("main", CREATE_C, &proof, ARTIFACT_1).unwrap();
+    assert_eq!(created["kind"], "rows");
+
+    let shown = p.sql("other", "SHOW ML MODELS IN SCHEMA DB.S").unwrap();
+    let shown_rows = shown["rows"]["rows"].as_array().unwrap();
+    assert_eq!(shown_rows.len(), 1);
+    assert_eq!(shown_rows[0][4], "CLASSIFICATION");
+    assert_eq!(shown_rows[0][5], 7);
+    let shown_text = serde_json::to_string(&shown).unwrap();
+    assert!(!shown_text.contains(ARTIFACT_1));
+    assert!(!shown_text.contains("SELECT"));
+    let described = p.sql("other", "DESCRIBE ML MODEL DB.S.C").unwrap();
+    let described_rows = described["rows"]["rows"].as_array().unwrap();
+    assert!(
+        described_rows
+            .iter()
+            .any(|row| { row[0] == "KIND" && row[1] == "CLASSIFICATION" })
+    );
+    assert!(
+        described_rows
+            .iter()
+            .any(|row| { row[0] == "SEASON_LENGTH" && row[1] == "7" })
+    );
+    let described_text = serde_json::to_string(&described).unwrap();
+    assert!(!described_text.contains(ARTIFACT_1));
+    assert!(!described_text.contains("SELECT"));
+
+    let infer = p.plan("main", CLASSIFY_C);
+    assert_eq!(infer["select_sql"], select_sql);
+    assert_eq!(
+        infer["ml"],
+        json!({"action": "classification", "artifact": ARTIFACT_1, "features": [1.25, -0.5]})
+    );
+    let infer_proof = infer["proof"].as_str().unwrap().to_string();
+    let spaced = p.plan(
+        "main",
+        "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[1.25, -0.5]'))",
+    );
+    assert_eq!(spaced["proof"], infer_proof);
+    let reordered = p.plan(
+        "main",
+        "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[-0.5, 1.25]'))",
+    );
+    assert_ne!(reordered["proof"], infer_proof);
+    for (sql, code) in [
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[1.25]'))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, 1))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[]'))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[1.25,\"x\"]'))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[[1.25]]'))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+        (
+            "SELECT * FROM TABLE(CLASSIFICATION(DB.S.C, '[1e999,2]'))",
+            "INVALID_PARAMETER_VALUE",
+        ),
+    ] {
+        assert_eq!(p.try_plan("main", sql).unwrap_err(), code, "{sql}");
+    }
+    assert_eq!(
+        p.try_plan("main", "SELECT * FROM TABLE(FORECAST(DB.S.C, 2))")
+            .unwrap_err(),
+        "INVALID_PARAMETER_VALUE"
+    );
+    assert_eq!(
+        p.publish("main", CLASSIFY_C, &infer_proof, ARTIFACT_1)
+            .unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+
+    // 別利用者・主ロール交替は推論できない。
+    assert_eq!(
+        p.try_plan("other", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.sql("main", "USE ROLE R_SECOND").unwrap();
+    p.sql("main", "USE SECONDARY ROLES R_MAIN").unwrap();
+    assert_eq!(
+        p.try_plan("main", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.sql("main", "USE ROLE R_MAIN").unwrap();
+    p.sql("main", "USE SECONDARY ROLES R_SECOND").unwrap();
+    assert!(p.try_plan("main", CLASSIFY_C).is_ok());
+
+    assert_eq!(
+        p.try_plan("second", RETRAIN_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let retrain = p.plan("main", RETRAIN_C);
+    assert_eq!(retrain["ml"], json!({"action": "train_classification"}));
+    let retrain_proof = retrain["proof"].as_str().unwrap().to_string();
+    assert_eq!(
+        p.publish("main", RETRAIN_C, "wrong", ARTIFACT_2)
+            .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    assert_eq!(
+        p.plan("main", CLASSIFY_C)["ml"],
+        json!({"action": "classification", "artifact": ARTIFACT_1, "features": [1.25, -0.5]})
+    );
+    p.publish("main", RETRAIN_C, &retrain_proof, ARTIFACT_2)
+        .unwrap();
+    assert_eq!(
+        p.plan("main", CLASSIFY_C)["ml"],
+        json!({"action": "classification", "artifact": ARTIFACT_2, "features": [1.25, -0.5]})
+    );
+
+    // 入力表の確定版が変わると推論が拒否され、再学習で復旧する。
+    p.commit_snapshot(
+        "admin",
+        "INSERT INTO DB.S.SAMPLES VALUES (1.0, 2.0, 1)",
+        SAMPLES_UUID,
+        5,
+    );
+    assert_eq!(
+        p.try_plan("main", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let retrain = p.plan("main", RETRAIN_C);
+    p.publish(
+        "main",
+        RETRAIN_C,
+        retrain["proof"].as_str().unwrap(),
+        ARTIFACT_2,
+    )
+    .unwrap();
+    assert!(p.try_plan("main", CLASSIFY_C).is_ok());
+
+    p.all(
+        "admin",
+        "REVOKE SELECT ON TABLE DB.S.SAMPLES FROM ROLE R_MAIN;
+         REVOKE SELECT ON TABLE DB.S.SAMPLES FROM ROLE R_SECOND",
+    );
+    assert_eq!(
+        p.try_plan("main", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    assert_eq!(
+        p.try_plan("main", RETRAIN_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.all(
+        "admin",
+        "GRANT SELECT ON TABLE DB.S.SAMPLES TO ROLE R_MAIN;
+         GRANT SELECT ON TABLE DB.S.SAMPLES TO ROLE R_SECOND",
+    );
+    let retrain = p.plan("main", RETRAIN_C);
+    p.publish(
+        "main",
+        RETRAIN_C,
+        retrain["proof"].as_str().unwrap(),
+        ARTIFACT_2,
+    )
+    .unwrap();
+
+    p.sql("main", "GRANT USAGE ON ML MODEL DB.S.C TO ROLE R_OTHER")
+        .unwrap();
+    assert_eq!(
+        p.try_plan("second", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    assert_eq!(
+        p.sql("second", "SHOW ML MODELS IN SCHEMA DB.S").unwrap()["rows"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(p.sql("second", "DESCRIBE ML MODEL DB.S.C").is_ok());
+    assert_eq!(
+        p.try_plan("second", RETRAIN_C).unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    assert_eq!(
+        p.sql("second", "DROP ML MODEL DB.S.C").unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    assert_eq!(
+        p.sql("main", "ALTER ML MODEL DB.S.C RETRAIN").unwrap_err(),
+        "FEATURE_NOT_SUPPORTED"
+    );
+    p.sql("main", "REVOKE USAGE ON ML MODEL DB.S.C FROM ROLE R_OTHER")
+        .unwrap();
+    assert_eq!(
+        p.try_plan("second", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    assert_eq!(
+        p.sql("second", "DESCRIBE ML MODEL DB.S.C").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+
+    let mut restored = replay(&p.log);
+    let req = json!({"op": "ml_plan", "session": "main", "sql": CLASSIFY_C}).to_string();
+    let reply = shirokuma_adapters_cloudflare::call(&mut restored, req.as_bytes());
+    assert_eq!(reply["ok"]["ml"]["action"], "classification");
+    assert_eq!(reply["ok"]["ml"]["artifact"], ARTIFACT_2);
+
+    assert!(p.sql("admin", "USE ROLE ACCOUNTADMIN").is_ok());
+    assert_eq!(
+        p.sql("admin", "DROP ML MODEL DB.S.C").unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    p.sql("main", "DROP ML MODEL DB.S.C").unwrap();
+    assert_eq!(
+        p.try_plan("main", CLASSIFY_C).unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
 }
 
 #[test]

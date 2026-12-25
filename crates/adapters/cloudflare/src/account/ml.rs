@@ -16,7 +16,9 @@ use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::ml::{MlModelDetail, MlModelKind, VisibilityScope};
 use shirokuma_core::privilege::Privilege;
-use shirokuma_sql::ml::{self as sql_ml, InferencePlan, ML_SELECT_LIMIT};
+use shirokuma_sql::ml::{
+    self as sql_ml, ClassificationTrainingSelect, InferencePlan, ML_SELECT_LIMIT,
+};
 
 use super::{Account, Applied, U128};
 
@@ -52,6 +54,11 @@ pub(super) struct MlPlan {
     pub target: Option<ObjectName>,
     pub model_id: Option<ObjectId>,
     pub mode: PlanMode,
+}
+
+enum ParsedTraining {
+    TimeSeries,
+    Classification { features: usize },
 }
 
 impl MlPlan {
@@ -242,6 +249,64 @@ fn validate_input_table(
     Ok(())
 }
 
+fn validate_classification_input_table(
+    catalog: &Catalog,
+    table_id: ObjectId,
+    parsed: &ClassificationTrainingSelect,
+) -> Result<()> {
+    let object = catalog
+        .object(table_id)
+        .filter(|o| o.kind == ObjectKind::Table && catalog.is_live(table_id))
+        .ok_or_else(not_found)?;
+    let columns = object.detail.columns().unwrap_or_default();
+    if parsed.features.is_empty() || parsed.features.len() > 16 {
+        return Err(invalid(
+            "ML classification requires between 1 and 16 feature columns.",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for feature in &parsed.features {
+        if !seen.insert(feature.as_str()) {
+            return Err(invalid(
+                "ML classification requires distinct feature and label columns.",
+            ));
+        }
+        let column = columns
+            .iter()
+            .find(|c| c.name.as_str() == feature)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "ML classification feature column '{feature}' does not exist."
+                ))
+            })?;
+        if !is_numeric_type(&column.logical_type) {
+            return Err(invalid(
+                "ML classification feature columns must have a numeric logical type.",
+            ));
+        }
+    }
+    if !seen.insert(parsed.label.as_str()) {
+        return Err(invalid(
+            "ML classification requires distinct feature and label columns.",
+        ));
+    }
+    let label = columns
+        .iter()
+        .find(|c| c.name.as_str() == parsed.label)
+        .ok_or_else(|| {
+            invalid(format!(
+                "ML classification label column '{}' does not exist.",
+                parsed.label
+            ))
+        })?;
+    if !is_integer_type(&label.logical_type) {
+        return Err(invalid(
+            "ML classification label column must have an integer logical type.",
+        ));
+    }
+    Ok(())
+}
+
 fn require_primary_select(
     catalog: &Catalog,
     roles: &shirokuma_core::catalog::RoleSet,
@@ -265,12 +330,11 @@ fn resolve_training_table(
     catalog: &Catalog,
     principal: &shirokuma_core::catalog::Principal,
     ctx: shirokuma_core::catalog::NameContext,
-    parsed: &sql_ml::TrainingSelect,
+    table: &[String],
     for_create: bool,
 ) -> Result<ObjectId> {
     let name = ObjectName::new(
-        parsed
-            .table
+        table
             .iter()
             .map(|part| Ident::quoted(part, false))
             .collect::<Result<Vec<_>>>()?,
@@ -583,9 +647,21 @@ impl Account {
         _ctx: shirokuma_core::catalog::NameContext,
         detail: &MlModelDetail,
         map_missing: bool,
-    ) -> Result<(ObjectId, sql_ml::TrainingSelect, String, String)> {
-        let parsed = sql_ml::training_select(&detail.definition)
-            .map_err(|e| if map_missing { not_found() } else { e })?;
+    ) -> Result<(ObjectId, ParsedTraining, String, String)> {
+        enum ParsedDefinition {
+            TimeSeries(sql_ml::TrainingSelect),
+            Classification(ClassificationTrainingSelect),
+        }
+        let parsed = match detail.kind {
+            MlModelKind::Classification => ParsedDefinition::Classification(
+                sql_ml::classification_training_select(&detail.definition)
+                    .map_err(|e| if map_missing { not_found() } else { e })?,
+            ),
+            _ => ParsedDefinition::TimeSeries(
+                sql_ml::training_select(&detail.definition)
+                    .map_err(|e| if map_missing { not_found() } else { e })?,
+            ),
+        };
         // 定義の名前を再解決せず、作成時に固定した入力 ID をそのまま認可する
         // （同名で作られた別の表へ差し替えない）。
         if detail.referenced.len() != 1 {
@@ -613,11 +689,33 @@ impl Account {
                 )
             });
         }
-        validate_input_table(catalog, table_id, &parsed.time_column, &parsed.value_column)?;
-        let parts = qualified_parts(catalog, table_id)?;
-        let definition = canonical_select(&parts, &parsed.time_column, &parsed.value_column, false);
-        let select_sql = canonical_select(&parts, &parsed.time_column, &parsed.value_column, true);
-        Ok((table_id, parsed, definition, select_sql))
+        match parsed {
+            ParsedDefinition::Classification(parsed) => {
+                validate_classification_input_table(catalog, table_id, &parsed)?;
+                let parts = qualified_parts(catalog, table_id)?;
+                let columns = parsed.columns();
+                let definition = sql_ml::classification_select_sql(&parts, &columns, None);
+                let select_sql =
+                    sql_ml::classification_select_sql(&parts, &columns, Some(ML_SELECT_LIMIT));
+                Ok((
+                    table_id,
+                    ParsedTraining::Classification {
+                        features: parsed.features.len(),
+                    },
+                    definition,
+                    select_sql,
+                ))
+            }
+            ParsedDefinition::TimeSeries(parsed) => {
+                validate_input_table(catalog, table_id, &parsed.time_column, &parsed.value_column)?;
+                let parts = qualified_parts(catalog, table_id)?;
+                let definition =
+                    canonical_select(&parts, &parsed.time_column, &parsed.value_column, false);
+                let select_sql =
+                    canonical_select(&parts, &parsed.time_column, &parsed.value_column, true);
+                Ok((table_id, ParsedTraining::TimeSeries, definition, select_sql))
+            }
+        }
     }
 
     fn plan_create(
@@ -638,26 +736,51 @@ impl Account {
         let ctx = session.name_context();
         let kind = MlModelKind::from_name(kind_name)
             .ok_or_else(|| invalid(format!("Unknown ML model type {kind_name}.")))?;
-        if kind == MlModelKind::Classification {
-            return Err(Error::new(
-                ErrorCode::FeatureNotSupported,
-                "CLASSIFICATION is not supported yet (planned for 2-27).",
-            ));
-        }
-        let season_length = season_length.unwrap_or(DEFAULT_SEASON_LENGTH);
-        if !(2..=64).contains(&season_length) {
-            return Err(invalid("ML SEASON_LENGTH must be between 2 and 64."));
-        }
+        let season_length = if kind == MlModelKind::Classification {
+            if season_length.is_some() {
+                return Err(invalid(
+                    "SEASON_LENGTH is not supported for CLASSIFICATION.",
+                ));
+            }
+            DEFAULT_SEASON_LENGTH
+        } else {
+            let season_length = season_length.unwrap_or(DEFAULT_SEASON_LENGTH);
+            if !(2..=64).contains(&season_length) {
+                return Err(invalid("ML SEASON_LENGTH must be between 2 and 64."));
+            }
+            season_length
+        };
         let target = shirokuma_sql::names::object_name(name)?;
         catalog.ml_create_target(&principal, ctx, &target)?;
-        let parsed = sql_ml::training_select(definition)?;
-        let table_id = resolve_training_table(catalog, &principal, ctx, &parsed, true)?;
-        require_primary_select(catalog, &roles, table_id)?;
-        validate_input_table(catalog, table_id, &parsed.time_column, &parsed.value_column)?;
-        let parts = qualified_parts(catalog, table_id)?;
-        let canonical_definition =
-            canonical_select(&parts, &parsed.time_column, &parsed.value_column, false);
-        let select_sql = canonical_select(&parts, &parsed.time_column, &parsed.value_column, true);
+        let (table_id, canonical_definition, select_sql) = match kind {
+            MlModelKind::Classification => {
+                let parsed = sql_ml::classification_training_select(definition)?;
+                let table_id =
+                    resolve_training_table(catalog, &principal, ctx, &parsed.table, true)?;
+                require_primary_select(catalog, &roles, table_id)?;
+                validate_classification_input_table(catalog, table_id, &parsed)?;
+                let parts = qualified_parts(catalog, table_id)?;
+                let columns = parsed.columns();
+                (
+                    table_id,
+                    sql_ml::classification_select_sql(&parts, &columns, None),
+                    sql_ml::classification_select_sql(&parts, &columns, Some(ML_SELECT_LIMIT)),
+                )
+            }
+            _ => {
+                let parsed = sql_ml::training_select(definition)?;
+                let table_id =
+                    resolve_training_table(catalog, &principal, ctx, &parsed.table, true)?;
+                require_primary_select(catalog, &roles, table_id)?;
+                validate_input_table(catalog, table_id, &parsed.time_column, &parsed.value_column)?;
+                let parts = qualified_parts(catalog, table_id)?;
+                (
+                    table_id,
+                    canonical_select(&parts, &parsed.time_column, &parsed.value_column, false),
+                    canonical_select(&parts, &parsed.time_column, &parsed.value_column, true),
+                )
+            }
+        };
         let (request, scope) = self.ml_binding(session_key, &select_sql)?;
         let _ = MlModelDetail::new(
             kind,
@@ -665,7 +788,11 @@ impl Account {
             vec![table_id],
             scope.clone(),
         )?;
-        let ml = json!({"action": "train", "season_length": season_length});
+        let ml = if kind == MlModelKind::Classification {
+            json!({"action": "train_classification"})
+        } else {
+            json!({"action": "train", "season_length": season_length})
+        };
         let extra = json!({
             "name": &name.0,
             "kind": kind.name(),
@@ -705,15 +832,19 @@ impl Account {
         let ctx = session.name_context();
         let target = shirokuma_sql::names::object_name(name)?;
         let (model_id, detail, state) = catalog.ml_retrain_target(&principal, ctx, &target)?;
-        if detail.kind == MlModelKind::Classification {
-            return Err(Error::new(
-                ErrorCode::FeatureNotSupported,
-                "CLASSIFICATION is not supported yet (planned for 2-27).",
-            ));
-        }
-        if !(2..=64).contains(&state.season_length) {
-            return Err(invalid("ML SEASON_LENGTH must be between 2 and 64."));
-        }
+        let season_length = if detail.kind == MlModelKind::Classification {
+            if state.season_length != DEFAULT_SEASON_LENGTH {
+                return Err(invalid(
+                    "ML classification season_length must be 7 for compatibility.",
+                ));
+            }
+            DEFAULT_SEASON_LENGTH
+        } else {
+            if !(2..=64).contains(&state.season_length) {
+                return Err(invalid("ML SEASON_LENGTH must be between 2 and 64."));
+            }
+            state.season_length
+        };
         let (table_id, _parsed, _definition, select_sql) =
             Self::canonical_from_detail(catalog, &principal, ctx, &detail, false)?;
         require_primary_select(catalog, &roles, table_id)?;
@@ -728,13 +859,17 @@ impl Account {
             .object(model_id)
             .map(|o| o.version)
             .ok_or_else(not_found)?;
-        let ml = json!({"action": "train", "season_length": state.season_length});
+        let ml = if detail.kind == MlModelKind::Classification {
+            json!({"action": "train_classification"})
+        } else {
+            json!({"action": "train", "season_length": season_length})
+        };
         let extra = json!({
             "name": &name.0,
             "model_id": format!("{:032x}", model_id.0),
             "model_version": version,
             "kind": detail.kind.name(),
-            "season_length": state.season_length,
+            "season_length": season_length,
             "definition": &detail.definition,
             "input_table": format!("{:032x}", table_id.0),
             "artifact_fingerprint": format!("{:016x}", fnv64(&[&state.artifact])),
@@ -747,7 +882,7 @@ impl Account {
             ml,
             scope,
             kind: detail.kind,
-            season_length: state.season_length,
+            season_length,
             definition: detail.definition,
             input_table: table_id,
             target: Some(target),
@@ -782,11 +917,18 @@ impl Account {
         if state.artifact.is_empty() || state.artifact.len() > MAX_ARTIFACT_BYTES {
             return Err(not_found());
         }
-        let season_length = state.season_length;
-        if !(2..=64).contains(&season_length) {
-            return Err(not_found());
-        }
-        let (table_id, _parsed, _definition, select_sql) =
+        let season_length = if detail.kind == MlModelKind::Classification {
+            if state.season_length != DEFAULT_SEASON_LENGTH {
+                return Err(not_found());
+            }
+            DEFAULT_SEASON_LENGTH
+        } else {
+            if !(2..=64).contains(&state.season_length) {
+                return Err(not_found());
+            }
+            state.season_length
+        };
+        let (table_id, parsed, _definition, select_sql) =
             Self::canonical_from_detail(catalog, &principal, ctx, &detail, true)
                 .map_err(|_| not_found())?;
         let (request, scope) = self.ml_binding(session_key, &select_sql).map_err(|e| {
@@ -824,10 +966,27 @@ impl Account {
                 )
             }
             MlModelKind::Classification => {
-                return Err(Error::new(
-                    ErrorCode::FeatureNotSupported,
-                    "CLASSIFICATION is not supported yet (planned for 2-27).",
-                ));
+                let features = inference
+                    .features
+                    .clone()
+                    .ok_or_else(|| invalid("Missing ML classification features."))?;
+                let ParsedTraining::Classification {
+                    features: model_features,
+                } = parsed
+                else {
+                    return Err(internal(
+                        "ML classification model has a non-classification definition.",
+                    ));
+                };
+                if features.len() != model_features {
+                    return Err(invalid(
+                        "CLASSIFICATION requires the same number of features as the trained model.",
+                    ));
+                }
+                (
+                    json!({"action": "classification", "artifact": artifact, "features": features}),
+                    json!({"action": "classification", "features": features}),
+                )
             }
         };
         let version = catalog

@@ -1,31 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { bytesToBase64 } from "../src/account/export";
 import { aiSourceProof } from "../src/ai/source-proof";
-import type {
-  Capability,
-  MlAction,
-  MlPlan,
-  QueryResult,
-  ResultSet,
-  SessionInfo,
-  WarehouseRequest,
-} from "../src/core/types";
+import type { MlAction, MlPlan, WarehouseRequest } from "../src/core/types";
 import { CoreFailure, edgeError, uuid7 } from "../src/core/wasm";
 import { parseMlAction, parseMlPlan } from "../src/ml/contracts";
-import { runMlSql, type ArrowQueryResult, type MlSqlHost, type MlSqlRunResult } from "../src/ml/service";
+import type { ArrowQueryResult } from "../src/ml/service";
 import { gateResponse } from "../src/wire";
 import { sessionKey } from "../src/auth/token";
+import {
+  ARTIFACT_BASE64,
+  QUERY_ID,
+  SESSION,
+  USER,
+  ROLE,
+  OTHER_ROLE,
+  defaultRows,
+  expectCode,
+  makeMlFixture,
+  makeRequest,
+  runInferFixture,
+  runTrainFixture,
+  type MlFixtureState,
+  type MlRunOverrides,
+} from "./ml-fixture";
 import { Harness, standardSetup } from "./harness";
 
-const USER = "1".repeat(32);
-const ROLE = "2".repeat(32);
-const OTHER_ROLE = "3".repeat(32);
-const SESSION = "session";
-const QUERY_ID = "01234567-89ab-4def-8123-456789abcdef";
 const SELECT_SQL = 'SELECT "ts", "y" FROM "DB"."S"."T" LIMIT 4097';
 const TRAIN_SQL = 'CREATE ML MODEL "DB"."S"."F" TYPE = FORECAST AS SELECT ts, y FROM "DB"."S"."T"';
 const INFER_SQL = 'SELECT * FROM TABLE(FORECAST("DB"."S"."F", 14))';
-const ARTIFACT_BASE64 = bytesToBase64(new Uint8Array([1, 2, 3, 4]));
 
 const TRAIN_PLAN: MlPlan = {
   select_sql: SELECT_SQL,
@@ -39,210 +41,15 @@ const FORECAST_PLAN: MlPlan = {
   ml: { action: "forecast", artifact: ARTIFACT_BASE64, periods: 14 },
 };
 
-interface FixtureState {
-  now: number;
-  timeoutSeconds: number;
-  route: "control" | "warehouse";
-  capabilities: Capability[];
-  plan: unknown;
-  planHook: ((call: number) => unknown) | undefined;
-  bindHook: ((call: number) => void) | undefined;
-  timeDependentPolicy: boolean;
-  result: Partial<ArrowQueryResult> | undefined;
-  resultHook: ((result: ArrowQueryResult, request: WarehouseRequest) => void) | undefined;
-  afterRead: (() => void) | undefined;
-  readError: unknown;
-  publishRows: ResultSet;
-  publishError: unknown;
+const makeFixture = (overrides: Partial<MlFixtureState> = {}) =>
+  makeMlFixture(FORECAST_PLAN, overrides);
+
+function runTrain(f: ReturnType<typeof makeFixture>, overrides: MlRunOverrides = {}) {
+  return runTrainFixture(f, TRAIN_SQL, overrides);
 }
 
-const defaultRows: ResultSet = {
-  columns: [{ name: "status", type: "text" }],
-  rows: [["Statement executed successfully."]],
-};
-
-function makeRequest(sql: string, state: FixtureState): WarehouseRequest {
-  return {
-    sql,
-    bindings: [{
-      name: "DB.S.T",
-      namespace: "DB",
-      table: "T",
-      snapshot_id: "1",
-      schema_id: 1,
-      policies: null,
-    }],
-    views: [],
-    security: {
-      user: USER,
-      role: ROLE,
-      roles: [ROLE, OTHER_ROLE],
-      sequences: {},
-      functions: {},
-    },
-    operation_id: null,
-    child_id: 0,
-    result_authorization: {
-      user_id: USER,
-      primary_role_id: ROLE,
-      effective_role_ids: [ROLE, OTHER_ROLE],
-      grants_version: 1,
-      object_versions: [["4".repeat(32), 1]],
-      time_dependent_policy: state.timeDependentPolicy,
-    },
-    result_cache: { enabled: false, eligible: false, tables: [] },
-  };
-}
-
-function makeFixture(overrides: Partial<FixtureState> = {}) {
-  const state: FixtureState = {
-    now: 1_700_000_000_000,
-    timeoutSeconds: 30,
-    route: "warehouse",
-    capabilities: ["read"],
-    plan: FORECAST_PLAN,
-    planHook: undefined,
-    bindHook: undefined,
-    timeDependentPolicy: false,
-    result: undefined,
-    resultHook: undefined,
-    afterRead: undefined,
-    readError: undefined,
-    publishRows: defaultRows,
-    publishError: undefined,
-    ...overrides,
-  };
-  const calls = {
-    actor: 0,
-    verify: 0,
-    selection: 0,
-    scope: 0,
-    plan: 0,
-    bind: 0,
-    warehouse: 0,
-    read: 0,
-    publish: 0,
-  };
-  const publishInputs: Parameters<MlSqlHost["publish"]>[0][] = [];
-  const readInputs: {
-    session: string;
-    sql: string;
-    queryId: string;
-    warehouse: string;
-    options: Parameters<MlSqlHost["executeRead"]>[4];
-  }[] = [];
-  const sessionInfo = (): SessionInfo => ({
-    user_id: USER,
-    query_tag: "",
-    user: "ALICE",
-    role: "ROLE",
-    warehouse: "WH",
-    warehouse_id: "WH",
-    database: "DB",
-    schema: "S",
-    statement_timeout_in_seconds: state.timeoutSeconds,
-    statement_queued_timeout_in_seconds: 0,
-  });
-
-  const host: MlSqlHost = {
-    clock: () => state.now,
-    verifyState: () => { calls.verify++; },
-    sessionInfo: () => sessionInfo(),
-    assertActor: () => { calls.actor++; },
-    checkScope: () => {
-      calls.scope++;
-      return { route: state.route, capabilities: [...state.capabilities] };
-    },
-    checkSelection: () => { calls.selection++; },
-    mlPlan: () => {
-      calls.plan++;
-      return state.planHook?.(calls.plan) ?? structuredClone(state.plan);
-    },
-    bind: (session, sql, _startedMs) => {
-      calls.bind++;
-      if (session !== SESSION) throw edgeError("OBJECT_NOT_FOUND", "Session does not exist.");
-      state.bindHook?.(calls.bind);
-      return makeRequest(sql, state);
-    },
-    usableWarehouse: () => {
-      calls.warehouse++;
-      return "WH";
-    },
-    executeRead: async (session, sql, queryId, warehouse, options) => {
-      calls.read++;
-      readInputs.push({
-        session,
-        sql,
-        queryId,
-        warehouse,
-        options: structuredClone(options),
-      });
-      if (state.readError !== undefined) throw state.readError;
-      const request = makeRequest(sql, state);
-      request.ml = structuredClone(options.ml);
-      const proof = aiSourceProof(request);
-      if (proof === null) throw edgeError("INTERNAL_ERROR", "Missing test proof.");
-      const auth = request.result_authorization;
-      if (auth === undefined) throw edgeError("INTERNAL_ERROR", "Missing test authorization.");
-      const result: ArrowQueryResult = {
-        kind: "arrow",
-        arrow: options.ml.action === "train"
-          ? bytesToBase64(new Uint8Array([9, 8, 7, 6]))
-          : bytesToBase64(new Uint8Array([5, 4, 3, 2])),
-        authorization: JSON.stringify(auth),
-        aiProof: proof,
-        contentType: options.ml.action === "train"
-          ? "application/octet-stream"
-          : "application/vnd.apache.arrow.stream",
-        mlMarker: options.ml.action === "train" ? "train" : "infer",
-        ...(state.result ?? {}),
-      };
-      state.resultHook?.(result, request);
-      state.afterRead?.();
-      return { result, warehouse };
-    },
-    publish: (input) => {
-      calls.publish++;
-      publishInputs.push(structuredClone(input));
-      if (state.publishError !== undefined) throw state.publishError;
-      return structuredClone(state.publishRows);
-    },
-  };
-  return { state, calls, host, publishInputs, readInputs };
-}
-
-function runTrain(f: ReturnType<typeof makeFixture>, overrides: Partial<Parameters<typeof runMlSql>[1]> = {}) {
-  return runMlSql(f.host, {
-    session: SESSION,
-    sql: TRAIN_SQL,
-    mode: "train",
-    allowed: ["admin", "read"],
-    actor: { userId: USER, role: ROLE },
-    queryId: QUERY_ID,
-    ...overrides,
-  });
-}
-
-function runInfer(f: ReturnType<typeof makeFixture>, overrides: Partial<Parameters<typeof runMlSql>[1]> = {}) {
-  return runMlSql(f.host, {
-    session: SESSION,
-    sql: INFER_SQL,
-    mode: "infer",
-    allowed: ["read"],
-    actor: { userId: USER, role: ROLE },
-    queryId: QUERY_ID,
-    ...overrides,
-  });
-}
-
-async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
-  try {
-    await promise;
-  } catch (error) {
-    expect(error instanceof CoreFailure ? error.code : undefined).toBe(code);
-    return;
-  }
-  throw new Error(`expected failure ${code}`);
+function runInfer(f: ReturnType<typeof makeFixture>, overrides: MlRunOverrides = {}) {
+  return runInferFixture(f, INFER_SQL, overrides);
 }
 
 describe("ML time-series orchestration", () => {

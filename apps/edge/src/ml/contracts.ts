@@ -1,9 +1,11 @@
-// ML 時系列モデルの内部契約（docs/spec/ml-timeseries.md）。
+// ML モデルの内部契約（docs/spec/ml-timeseries.md、docs/spec/ml-classification.md）。
 // エンジンへ渡す ml 指定と、コアの ml_plan が返す計画を実行前に検査する。
 export type MlAction =
   | { action: "train"; season_length?: number }
+  | { action: "train_classification" }
   | { action: "forecast"; artifact: string; periods: number }
-  | { action: "anomaly"; artifact: string; timestamp: string; value: number };
+  | { action: "anomaly"; artifact: string; timestamp: string; value: number }
+  | { action: "classification"; artifact: string; features: number[] };
 
 export interface MlPlan {
   select_sql: string;
@@ -22,12 +24,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasOnlyKeys(raw: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(raw).every(key => allowed.includes(key));
+}
+
 function isSeasonLength(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 2 && value <= 64;
 }
 
 function isPeriods(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 64;
+}
+
+function parseFeatures(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 16) return null;
+  const features: number[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const feature = value[index];
+    if (typeof feature !== "number" || !Number.isFinite(feature)) return null;
+    features.push(feature);
+  }
+  return features;
 }
 
 function isStandardArtifact(value: unknown): value is string {
@@ -63,6 +80,9 @@ export function parseMlAction(raw: unknown): MlAction | null {
       if (!isSeasonLength(raw.season_length)) return null;
       return { action: "train", season_length: raw.season_length };
     }
+    case "train_classification":
+      if (!hasOnlyKeys(raw, ["action"])) return null;
+      return { action: "train_classification" };
     case "forecast": {
       if (!isStandardArtifact(raw.artifact) || !isPeriods(raw.periods)) return null;
       return { action: "forecast", artifact: raw.artifact, periods: raw.periods };
@@ -77,6 +97,12 @@ export function parseMlAction(raw: unknown): MlAction | null {
         return null;
       }
       return { action: "anomaly", artifact: raw.artifact, timestamp: raw.timestamp, value: raw.value };
+    }
+    case "classification": {
+      if (!hasOnlyKeys(raw, ["action", "artifact", "features"])) return null;
+      const features = parseFeatures(raw.features);
+      if (!isStandardArtifact(raw.artifact) || features === null) return null;
+      return { action: "classification", artifact: raw.artifact, features };
     }
     default:
       return null;
@@ -107,6 +133,8 @@ export function sameMlAction(a: MlAction, b: MlAction): boolean {
   switch (a.action) {
     case "train":
       return b.action === "train" && a.season_length === b.season_length;
+    case "train_classification":
+      return b.action === "train_classification";
     case "forecast":
       return b.action === "forecast" && a.artifact === b.artifact && a.periods === b.periods;
     case "anomaly":
@@ -114,5 +142,10 @@ export function sameMlAction(a: MlAction, b: MlAction): boolean {
         a.artifact === b.artifact &&
         a.timestamp === b.timestamp &&
         Object.is(a.value, b.value);
+    case "classification":
+      return b.action === "classification" &&
+        a.artifact === b.artifact &&
+        a.features.length === b.features.length &&
+        a.features.every((value, index) => Object.is(value, b.features[index]));
   }
 }

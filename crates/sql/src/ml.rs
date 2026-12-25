@@ -1,9 +1,12 @@
-//! ML モデルの学習 SELECT と推論表関数の構文（仕様書 [ml-timeseries.md]）。
+//! ML モデルの学習 SELECT と推論表関数の構文（仕様書 [ml-timeseries.md]、[ml-classification.md]）。
 //!
-//! 学習は通常の永続表 1 件の 2 列（時刻・数値）を直接指定する SELECT に限定する。
-//! 推論は `SELECT * FROM TABLE(FORECAST(model, periods))` と
-//! `SELECT * FROM TABLE(ANOMALY_DETECTION(model, timestamp, value))` だけを受け付ける。
+//! 時系列の学習は通常の永続表 1 件の 2 列（時刻・数値）を直接指定する SELECT に限定する。
+//! 分類の学習は同じ表の 1〜16 列の特徴量と最後のラベル列を直接指定する SELECT に限定する。
+//! 推論は `SELECT * FROM TABLE(FORECAST(model, periods))`、
+//! `SELECT * FROM TABLE(ANOMALY_DETECTION(model, timestamp, value))`、
+//! `SELECT * FROM TABLE(CLASSIFICATION(model, '<json>'))` だけを受け付ける。
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use shirokuma_core::error::{Error, ErrorCode, Result};
@@ -30,6 +33,28 @@ pub struct TrainingSelect {
     pub value_column: String,
 }
 
+/// 分類の学習に使う直接列の SELECT（特徴量の順を保存し、最後の列がラベル）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ClassificationTrainingSelect {
+    /// 正規化した表名（1〜3 部分）。
+    pub table: Vec<String>,
+    /// 特徴量列（正規化済み、1〜16 列）。
+    pub features: Vec<String>,
+    /// 正解ラベル列（正規化済み）。
+    pub label: String,
+}
+
+impl ClassificationTrainingSelect {
+    /// 学習・推論で使う全列（特徴量の順にラベルを続ける）。
+    pub fn columns(&self) -> Vec<String> {
+        self.features
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.label.clone()))
+            .collect()
+    }
+}
+
 /// 推論の表関数。
 #[derive(Clone, PartialEq, Debug)]
 pub struct InferencePlan {
@@ -39,6 +64,8 @@ pub struct InferencePlan {
     pub periods: Option<u16>,
     pub timestamp: Option<String>,
     pub value: Option<f64>,
+    /// 分類の特徴量（JSON 配列の文字列リテラルから解析した値）。
+    pub features: Option<Vec<f64>>,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -205,6 +232,157 @@ pub fn training_select_query(query: &Query) -> Result<TrainingSelect> {
     })
 }
 
+/// 分類の学習用の `SELECT <特徴量...>, <ラベル> FROM <表>` を検査して正規化する。
+pub fn classification_training_select(text: &str) -> Result<ClassificationTrainingSelect> {
+    let stmt = query::parse_statement(text)?;
+    let Statement::Query(query) = stmt else {
+        return Err(unsupported(
+            "ML classification training requires a single SELECT statement.",
+        ));
+    };
+    classification_training_select_query(&query)
+}
+
+pub fn classification_training_select_query(query: &Query) -> Result<ClassificationTrainingSelect> {
+    validate_plain_query(query)?;
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(unsupported(
+            "ML classification training requires a single simple SELECT body.",
+        ));
+    };
+    validate_plain_select(select)?;
+    if !(2..=17).contains(&select.projection.len()) {
+        return Err(unsupported(
+            "ML classification training requires 1 to 16 feature columns followed by one label column.",
+        ));
+    }
+    let mut columns = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) => expr,
+            SelectItem::ExprWithAlias { .. } | SelectItem::ExprWithAliases { .. } => {
+                return Err(unsupported(
+                    "ML classification training does not support column aliases.",
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    "ML classification training requires direct column references without wildcards.",
+                ));
+            }
+        };
+        match expr {
+            Expr::Identifier(ident) => columns.push((Vec::new(), normalize_ident(ident))),
+            Expr::CompoundIdentifier(parts) => {
+                let Some((column, qualifier)) = parts.split_last() else {
+                    return Err(unsupported(
+                        "ML classification training requires direct column references without expressions.",
+                    ));
+                };
+                if qualifier.is_empty() {
+                    return Err(unsupported(
+                        "ML classification training requires direct column references without expressions.",
+                    ));
+                }
+                columns.push((
+                    qualifier.iter().map(normalize_ident).collect::<Vec<_>>(),
+                    normalize_ident(column),
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    "ML classification training requires direct column references without expressions.",
+                ));
+            }
+        }
+    }
+    let [table] = select.from.as_slice() else {
+        return Err(unsupported(
+            "ML classification training requires exactly one table in FROM.",
+        ));
+    };
+    if !table.joins.is_empty() {
+        return Err(unsupported(
+            "ML classification training does not support joins.",
+        ));
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+        ..
+    } = &table.relation
+    else {
+        return Err(unsupported(
+            "ML classification training requires a direct base table reference.",
+        ));
+    };
+    if alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return Err(unsupported(
+            "ML classification training does not support table alias column lists.",
+        ));
+    }
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return Err(unsupported(
+            "ML classification training does not support table functions, time travel, or table modifiers.",
+        ));
+    }
+    let table = normalize_name(name)
+        .filter(|parts| !parts.is_empty() && parts.len() <= 3)
+        .ok_or_else(|| invalid("Invalid table name in the ML classification training SELECT."))?;
+    let alias = alias.as_ref().map(|alias| normalize_ident(&alias.name));
+    let mut seen = BTreeSet::new();
+    for (qualifier, column) in &columns {
+        if !seen.insert(column.clone()) {
+            return Err(invalid(
+                "ML classification training requires distinct columns.",
+            ));
+        }
+        if !qualifier.is_empty() {
+            let valid = match &alias {
+                Some(alias) => qualifier.as_slice() == [alias.as_str()],
+                None => {
+                    qualifier.len() <= table.len()
+                        && table[table.len() - qualifier.len()..] == qualifier[..]
+                }
+            };
+            if !valid {
+                return Err(invalid(
+                    "Invalid column qualification in the ML classification training SELECT.",
+                ));
+            }
+        }
+    }
+    let label = columns
+        .pop()
+        .map(|(_, column)| column)
+        .expect("projection length checked");
+    let features = columns.into_iter().map(|(_, column)| column).collect();
+    Ok(ClassificationTrainingSelect {
+        table,
+        features,
+        label,
+    })
+}
+
 fn ml_function_name(name: &sqlparser::ast::ObjectName) -> Option<String> {
     match normalize_name(name).as_deref() {
         Some([part])
@@ -277,12 +455,40 @@ fn arg_expr<'a>(arg: &'a FunctionArg, what: &str) -> Result<&'a Expr> {
     }
 }
 
-fn parse_inference_function(f: &Function, name: &str) -> Result<InferencePlan> {
-    if name == "CLASSIFICATION" {
-        return Err(unsupported(
-            "CLASSIFICATION is not supported yet (planned for 2-27).",
+fn classification_features(expr: &Expr) -> Result<Vec<f64>> {
+    let Expr::Value(value) = expr else {
+        return Err(invalid(
+            "CLASSIFICATION features must be a JSON array string literal.",
+        ));
+    };
+    let Value::SingleQuotedString(text) = &value.value else {
+        return Err(invalid(
+            "CLASSIFICATION features must be a JSON array string literal.",
+        ));
+    };
+    let parsed: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| invalid("CLASSIFICATION features must be a valid JSON array."))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| invalid("CLASSIFICATION features must be a JSON array."))?;
+    if items.is_empty() || items.len() > 16 {
+        return Err(invalid(
+            "CLASSIFICATION features must contain between 1 and 16 numbers.",
         ));
     }
+    let mut features = Vec::with_capacity(items.len());
+    for item in items {
+        let value = item
+            .as_number()
+            .and_then(|number| number.as_f64())
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid("CLASSIFICATION features must contain only finite numbers."))?;
+        features.push(value);
+    }
+    Ok(features)
+}
+
+fn parse_inference_function(f: &Function, name: &str) -> Result<InferencePlan> {
     let args = positional_args(f)?;
     match name {
         "FORECAST" => {
@@ -302,6 +508,7 @@ fn parse_inference_function(f: &Function, name: &str) -> Result<InferencePlan> {
                 periods: Some(periods as u16),
                 timestamp: None,
                 value: None,
+                features: None,
             })
         }
         "ANOMALY_DETECTION" => {
@@ -326,6 +533,25 @@ fn parse_inference_function(f: &Function, name: &str) -> Result<InferencePlan> {
                 periods: None,
                 timestamp: Some(timestamp.to_string()),
                 value: Some(value),
+                features: None,
+            })
+        }
+        "CLASSIFICATION" => {
+            if args.len() != 2 {
+                return Err(invalid(
+                    "CLASSIFICATION expects a model and a JSON feature array.",
+                ));
+            }
+            let model = direct_model_name(arg_expr(&args[0], "model")?)
+                .ok_or_else(|| invalid("CLASSIFICATION expects a model name."))?;
+            let features = classification_features(arg_expr(&args[1], "features")?)?;
+            Ok(InferencePlan {
+                kind: MlModelKind::Classification,
+                model,
+                periods: None,
+                timestamp: None,
+                value: None,
+                features: Some(features),
             })
         }
         _ => Err(invalid("Unknown ML table function.")),
@@ -389,7 +615,7 @@ pub fn inference_statement(stmt: &Statement) -> Result<Option<InferencePlan>> {
         // 表関数はクエリの中にしか現れない。
         if contains_ml_table_function(stmt) {
             return Err(unsupported(
-                "ML inference requires SELECT * FROM TABLE(FORECAST(...)) or ANOMALY_DETECTION(...).",
+                "ML inference requires SELECT * FROM TABLE(FORECAST(...)), ANOMALY_DETECTION(...), or CLASSIFICATION(...).",
             ));
         }
         return Ok(None);
@@ -434,7 +660,7 @@ pub fn inference_statement(stmt: &Statement) -> Result<Option<InferencePlan>> {
     }
     if contains_ml_table_function(stmt) {
         return Err(unsupported(
-            "ML inference requires SELECT * FROM TABLE(FORECAST(...)) or ANOMALY_DETECTION(...).",
+            "ML inference requires SELECT * FROM TABLE(FORECAST(...)), ANOMALY_DETECTION(...), or CLASSIFICATION(...).",
         ));
     }
     Ok(None)
@@ -459,6 +685,28 @@ pub fn inference_select_sql(table: &[String], time_column: &str, value_column: &
         quote(time_column),
         quote(value_column)
     )
+}
+
+/// 分類の学習・推論で使う SELECT を作る。全列を順序通りに引用し、表で完全修飾する。
+pub fn classification_select_sql(
+    table: &[String],
+    columns: &[String],
+    limit: Option<u32>,
+) -> String {
+    let quoted_table = table
+        .iter()
+        .map(|part| quote_ident(part))
+        .collect::<Vec<_>>()
+        .join(".");
+    let selected = columns
+        .iter()
+        .map(|column| format!("{quoted_table}.{}", quote_ident(column)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match limit {
+        Some(limit) => format!("SELECT {selected} FROM {quoted_table} LIMIT {limit}"),
+        None => format!("SELECT {selected} FROM {quoted_table}"),
+    }
 }
 
 /// 正規化した識別子を SQL の引用符付きにする。
@@ -500,6 +748,43 @@ mod tests {
     }
 
     #[test]
+    fn classification_training_select_accepts_ordered_direct_columns() {
+        let s = classification_training_select("SELECT x1, s.x2, s.label FROM db.s.samples AS s")
+            .unwrap();
+        assert_eq!(s.table, vec!["DB", "S", "SAMPLES"]);
+        assert_eq!(s.features, vec!["X1", "X2"]);
+        assert_eq!(s.label, "LABEL");
+        assert_eq!(s.columns(), vec!["X1", "X2", "LABEL"]);
+        let full = classification_training_select(
+            "SELECT db.s.samples.x1, db.s.samples.label FROM db.s.samples",
+        )
+        .unwrap();
+        assert_eq!(full.features, vec!["X1"]);
+        assert_eq!(full.label, "LABEL");
+        let max = classification_training_select(
+            "SELECT x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, label FROM db.s.samples",
+        )
+        .unwrap();
+        assert_eq!(max.features.len(), 16);
+        for sql in [
+            "SELECT x1, x1, label FROM db.s.samples",
+            "SELECT s.x1, x1, label FROM db.s.samples AS s",
+            "SELECT x1 AS feature, label FROM db.s.samples",
+            "SELECT wrong.x1, label FROM db.s.samples",
+            "SELECT db.s.label, x1 FROM db.s.samples AS s",
+            "SELECT s.x1, label FROM db.s.samples AS s WHERE label = 1",
+            "SELECT s.x1, label FROM db.s.samples AS s JOIN db.s.other o ON 1 = 1",
+            "SELECT x1, label FROM db.s.samples AS s(x1, label)",
+            "SELECT x1, label FROM db.s.samples AT(OFFSET => 0)",
+            "SELECT label FROM db.s.samples",
+            "SELECT x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, label FROM db.s.samples",
+        ] {
+            assert!(classification_training_select(sql).is_err(), "{sql}");
+        }
+        assert!(training_select("SELECT ts, y FROM db.s.sales AS s").is_ok());
+    }
+
+    #[test]
     fn inference_requires_table_function_shape() {
         let p = inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 14))")
             .unwrap()
@@ -512,11 +797,32 @@ mod tests {
             .unwrap();
         assert_eq!(a.timestamp.as_deref(), Some("-70"));
         assert_eq!(a.value, Some(123.5));
+        let c = inference_sql("SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1.25,-0.5]'))")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.kind, MlModelKind::Classification);
+        assert_eq!(c.model, vec!["DB", "S", "C"]);
+        assert_eq!(c.features, Some(vec![1.25, -0.5]));
+        assert_eq!(c.periods, None);
+        assert_eq!(c.value, None);
         assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 0))").is_err());
         assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 65))").is_err());
         assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 1.5))").is_err());
         assert!(inference_sql("SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, NULL))").is_err());
-        assert!(inference_sql("SELECT * FROM TABLE(CLASSIFICATION(db.s.f, 1))").is_err());
+        for sql in [
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, 1))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,2]' || '[3]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,\"2\"]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,true]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,null]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[[1]]'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1,2] trailing'))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1e999]'))",
+        ] {
+            assert!(inference_sql(sql).is_err(), "{sql}");
+        }
         assert!(inference_sql("SELECT ts FROM TABLE(FORECAST(db.s.f, 1))").is_err());
     }
 }

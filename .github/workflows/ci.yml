@@ -182,7 +182,7 @@ jobs:
         env:
           LH_TEST: resource-monitor
         run: bash scripts/gc-contracts.sh
-      - name: ML時系列契約（予測・異常検知・可視範囲）
+      - name: ML契約（予測・異常検知・分類・可視範囲）
         env:
           LH_TEST: ml
         run: bash scripts/gc-contracts.sh

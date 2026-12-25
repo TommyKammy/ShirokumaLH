@@ -311,18 +311,22 @@ fn ai_and_vector_functions_are_classified_conservatively() {
             f.name()
         );
     }
-    // 推論の表関数は読み取り。スカラー呼び出しや未対応の分類は拒否する。
+    // 推論の表関数は読み取り。スカラー呼び出しや不正な分類の引数は拒否する。
     assert_eq!(caps("SELECT * FROM TABLE(FORECAST(db.s.f, 14))"), R);
     assert_eq!(
         caps("SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, 123.5))"),
         R
     );
     assert_eq!(
+        caps("SELECT * FROM TABLE(CLASSIFICATION(db.s.c, '[1.25,-0.5]'))"),
+        R
+    );
+    assert_eq!(
         rejected(
-            "SELECT * FROM TABLE(CLASSIFICATION(db.s.f, 1))",
+            "SELECT * FROM TABLE(CLASSIFICATION(db.s.c, 1))",
             &NoDefinitions
         ),
-        ErrorCode::FeatureNotSupported
+        ErrorCode::InvalidParameterValue
     );
     for f in ["FORECAST", "ANOMALY_DETECTION", "CLASSIFICATION"] {
         assert_eq!(
