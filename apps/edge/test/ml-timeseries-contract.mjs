@@ -243,12 +243,14 @@ await runAll(
   `CREATE TABLE ${SC}.RAP_SALES (ts BIGINT, y DOUBLE, region VARCHAR)`,
   `CREATE TABLE ${SC}.RAP_MAP (role_name VARCHAR, region VARCHAR)`,
   `CREATE TABLE ${SC}.OTHER (ts BIGINT, y DOUBLE)`,
+  `CREATE TABLE ${SC}.NUMBER_SALES (ts NUMBER(38,0), y DOUBLE)`,
 );
 
 const trainRows = Array.from({ length: TRAIN_N }, (_, i) => [tsAt(i), yAt(i)]);
 // 時刻順に並べ替える処理を確かめるため、学習表は逆順で入れる。
 await admin(`INSERT INTO ${SC}.SALES VALUES ${valuesSql([...trainRows].reverse())}`);
 await admin(`INSERT INTO ${SC}.MASK_SALES VALUES ${valuesSql([...trainRows].reverse())}`);
+await admin(`INSERT INTO ${SC}.NUMBER_SALES VALUES ${valuesSql(trainRows)}`);
 const allRows = Array.from(
   { length: TOTAL_N },
   (_, i) => [tsAt(i), yAt(i), i < TRAIN_N ? "east" : "west"],
@@ -348,6 +350,7 @@ await runAll(
   `GRANT CREATE ML MODEL ON SCHEMA ${SC} TO ROLE ${R_MAP}`,
   `GRANT CREATE ML MODEL ON SCHEMA ${SC} TO ROLE ${R_NOSELECT}`,
   `GRANT SELECT ON TABLE ${SC}.SALES TO ROLE ${R_MAIN}`,
+  `GRANT SELECT ON TABLE ${SC}.NUMBER_SALES TO ROLE ${R_MAIN}`,
   `GRANT SELECT ON TABLE ${SC}.SALES TO ROLE ${R_SECOND}`,
   `GRANT SELECT ON TABLE ${SC}.SALES TO ROLE ${R_NOCREATE}`,
   `GRANT SELECT ON VIEW ${SC}.SALES_VIEW TO ROLE ${R_MAIN}`,
@@ -458,6 +461,13 @@ await reject(
 );
 await reject(
   main,
+  `CREATE ML MODEL ${SC}.BAD_ALIAS TYPE = FORECAST AS SELECT s.ts, s.y FROM ${SC}.SALES AS s(y, ts)`,
+  /^FEATURE_NOT_SUPPORTED$/,
+  "table alias column list",
+);
+
+await reject(
+  main,
   `CREATE ML MODEL ${SC}.BAD_CLASS TYPE = CLASSIFICATION AS SELECT ts, y FROM ${SC}.SALES`,
   /^FEATURE_NOT_SUPPORTED$/,
   "classification is deferred to 2-27",
@@ -487,6 +497,16 @@ for (const [, name] of invalidCreates) {
   assert(!modelShown(afterInvalid, name), `failed create published ${name}`);
 }
 assert(!modelShown(afterInvalid, "NO_CREATE") && !modelShown(afterInvalid, "NO_SELECT"));
+
+await main(
+  `CREATE ML MODEL ${SC}.NUMBER_F TYPE = FORECAST SEASON_LENGTH = 7 AS SELECT s.ts, s.y FROM ${SC}.NUMBER_SALES AS s`,
+);
+assertForecastRows(
+  await main(`SELECT * FROM TABLE(FORECAST(${SC}.NUMBER_F, 1))`),
+  1,
+  tsAt(TRAIN_N),
+  "NUMBER(38,0) time column with plain alias",
+);
 
 await main(
   `CREATE ML MODEL ${SC}.F TYPE = FORECAST SEASON_LENGTH = 7 AS SELECT ts, y FROM ${SC}.SALES`,

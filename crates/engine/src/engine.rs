@@ -653,64 +653,30 @@ impl Engine {
                     "ML operations require exactly one directly bound table without time travel.",
                 ));
             }
-            let prepared = self.prepare_scoped(sql, scope, evidence).await?;
-            let select = match prepared {
-                Prepared::Done(result) => result,
-                Prepared::Write(_) => {
-                    return Err(EngineError::unsupported(
-                        "ML operations cannot run a write statement.",
-                    ));
-                }
-            };
-            match ml {
-                crate::ml::MlAction::Train { season_length } => {
-                    let season_length = usize::try_from(*season_length).map_err(|_| {
-                        EngineError::new(
-                            ErrorCode::InvalidParameterValue,
-                            "The ML season_length is out of range.",
-                        )
-                    })?;
-                    let series = crate::ml::extract_series(&select)?;
-                    let (pinned, mapping_pins) = crate::ml::current_versions(&select);
-                    let artifact = tokio::task::spawn_blocking(move || {
-                        crate::ml::train_artifact(series, season_length, pinned, mapping_pins)
-                    })
-                    .await
-                    .map_err(|_| {
-                        EngineError::new(
-                            ErrorCode::InvalidParameterValue,
-                            "The time series model could not be fitted.",
-                        )
-                    })??;
-                    Ok(crate::ml::MlOutcome::Train { artifact, select })
-                }
-                crate::ml::MlAction::Forecast { artifact, periods } => {
-                    let artifact = crate::ml::decode_artifact(artifact)?;
-                    crate::ml::ensure_versions_match(&artifact, &select)?;
-                    let _ = crate::ml::extract_series(&select)?;
-                    let periods = usize::try_from(*periods).map_err(|_| {
-                        EngineError::new(
-                            ErrorCode::InvalidParameterValue,
-                            "The ML periods is out of range.",
-                        )
-                    })?;
-                    Ok(crate::ml::MlOutcome::Result(
-                        crate::ml::build_forecast_result(&artifact, periods, &select)?,
-                    ))
-                }
-                crate::ml::MlAction::Anomaly {
-                    artifact,
-                    timestamp,
-                    value,
-                } => {
-                    let artifact = crate::ml::decode_artifact(artifact)?;
-                    crate::ml::ensure_versions_match(&artifact, &select)?;
-                    let _ = crate::ml::extract_series(&select)?;
-                    Ok(crate::ml::MlOutcome::Result(
-                        crate::ml::build_anomaly_result(&artifact, *timestamp, *value, &select)?,
-                    ))
-                }
-            }
+            prepare_ml_with_admission(
+                crate::runtime::admit(),
+                self.prepare_ml_select(sql, scope, evidence),
+                ml,
+                crate::ml::train_artifact,
+            )
+            .await
+        })
+    }
+
+    /// ML の入力 SELECT を、呼び出し側が保持する文の許可の内側で実行する。
+    fn prepare_ml_select<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
+        evidence: Option<Evidence>,
+    ) -> BoxFuture<'a, Result<Prepared>> {
+        Box::pin(async move {
+            let (mut result, access) = crate::access::scope(
+                self.prepare_admitted_with_lease(sql, scope, evidence, None, None),
+            )
+            .await;
+            attach_access(&mut result, access);
+            result
         })
     }
 
@@ -727,13 +693,7 @@ impl Engine {
                 self.prepare_with_lease_inner(sql, scope, evidence, lease, None),
             )
             .await;
-            if let Some(access) = access {
-                match &mut result {
-                    Ok(Prepared::Done(r)) => r.access = Some(access),
-                    Ok(Prepared::Write(w)) => w.access = Some(access),
-                    Err(_) => {}
-                }
-            }
+            attach_access(&mut result, access);
             result
         })
     }
@@ -780,6 +740,21 @@ impl Engine {
             // 計画と実行（書き込みはデータファイルの書き出しまで）を、文の待ち行列の内側で行う（runtime::admit）。
             let _ticket = crate::runtime::admit().await;
             crate::cancel::admitted();
+            self.prepare_admitted_with_lease(sql, scope, evidence, lease, wap_branch)
+                .await
+        })
+    }
+
+    /// 文の許可を保持した呼び出し側から、gc_fence と文の準備を行う。
+    fn prepare_admitted_with_lease<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
+        evidence: Option<Evidence>,
+        lease: Option<(&'a PinnedVersion, &'a [String])>,
+        wap_branch: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Prepared>> {
+        Box::pin(async move {
             let _read_lease = self.gc_fence.read().await;
             let maintain = parse_maintain(sql)?;
             if let Some(req) = &maintain {
@@ -2885,6 +2860,97 @@ async fn stage_provider(
     Ok(Arc::new(table))
 }
 
+fn attach_access(result: &mut Result<Prepared>, access: Option<String>) {
+    if let Some(access) = access {
+        match result {
+            Ok(Prepared::Done(r)) => r.access = Some(access),
+            Ok(Prepared::Write(w)) => w.access = Some(access),
+            Err(_) => {}
+        }
+    }
+}
+
+/// ML の入場から入力 SELECT と blocking の学習までを同じ許可で行う。
+async fn prepare_ml_with_admission<A, S, F>(
+    admission: A,
+    select: S,
+    ml: &crate::ml::MlAction,
+    train: F,
+) -> Result<crate::ml::MlOutcome>
+where
+    A: std::future::Future<Output = crate::runtime::Ticket> + Send,
+    S: std::future::Future<Output = Result<Prepared>> + Send,
+    F: FnOnce(
+            crate::ml::Series,
+            usize,
+            Vec<crate::ml::ArtifactPin>,
+            Vec<crate::ml::ArtifactMappingPin>,
+        ) -> Result<Vec<u8>>
+        + Send
+        + 'static,
+{
+    let ticket = admission.await;
+    crate::cancel::admitted();
+    let select = match select.await? {
+        Prepared::Done(result) => result,
+        Prepared::Write(_) => {
+            return Err(EngineError::unsupported(
+                "ML operations cannot run a write statement.",
+            ));
+        }
+    };
+    match ml {
+        crate::ml::MlAction::Train { season_length } => {
+            let season_length = usize::try_from(*season_length).map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    "The ML season_length is out of range.",
+                )
+            })?;
+            let series = crate::ml::extract_series(&select)?;
+            let (pinned, mapping_pins) = crate::ml::current_versions(&select);
+            let artifact = tokio::task::spawn_blocking(move || {
+                let _ticket = ticket;
+                train(series, season_length, pinned, mapping_pins)
+            })
+            .await
+            .map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    "The time series model could not be fitted.",
+                )
+            })??;
+            Ok(crate::ml::MlOutcome::Train { artifact, select })
+        }
+        crate::ml::MlAction::Forecast { artifact, periods } => {
+            let artifact = crate::ml::decode_artifact(artifact)?;
+            crate::ml::ensure_versions_match(&artifact, &select)?;
+            let _ = crate::ml::extract_series(&select)?;
+            let periods = usize::try_from(*periods).map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    "The ML periods is out of range.",
+                )
+            })?;
+            Ok(crate::ml::MlOutcome::Result(
+                crate::ml::build_forecast_result(&artifact, periods, &select)?,
+            ))
+        }
+        crate::ml::MlAction::Anomaly {
+            artifact,
+            timestamp,
+            value,
+        } => {
+            let artifact = crate::ml::decode_artifact(artifact)?;
+            crate::ml::ensure_versions_match(&artifact, &select)?;
+            let _ = crate::ml::extract_series(&select)?;
+            Ok(crate::ml::MlOutcome::Result(
+                crate::ml::build_anomaly_result(&artifact, *timestamp, *value, &select)?,
+            ))
+        }
+    }
+}
+
 /// ML の学習・推論で実行する SELECT の形を検査する。通常の認可 SELECT の経路は変えず、
 /// 直接2列・単一の完全修飾表・LIMIT 4097 で、書き込みや式・結合・フィルター・時点指定を含まないことだけを求める。
 pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
@@ -4646,6 +4712,186 @@ mod tests {
             },
             url: "http://127.0.0.1:1/data.csv".into(),
         }
+    }
+
+    fn ml_select_result() -> StatementResult {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("TS", DataType::Int64, true),
+            Field::new("Y", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((0..16).collect::<Vec<i64>>())) as ArrayRef,
+                Arc::new(datafusion::arrow::array::Float64Array::from(vec![1.0; 16])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        StatementResult {
+            schema,
+            batches: vec![batch],
+            pinned: Vec::new(),
+            mapping_pins: Vec::new(),
+            committed_snapshot: None,
+            access: None,
+        }
+    }
+
+    async fn wait_for_waiter(queue: &crate::runtime::TestQueue) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while queue.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the next operation did not wait for admission");
+    }
+
+    #[tokio::test]
+    async fn ml_admission_spans_select_and_blocking_fit_until_release() {
+        let queue = crate::runtime::TestQueue::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(crate::cancel::Cancel::default());
+        let first_queue = queue.clone();
+        let first = tokio::spawn(crate::cancel::scope(Arc::clone(&stop), async move {
+            let ml = crate::ml::MlAction::Train { season_length: 7 };
+            prepare_ml_with_admission(
+                first_queue.admit(),
+                async { Ok(Prepared::Done(ml_select_result())) },
+                &ml,
+                move |series, _, _, _| {
+                    assert_eq!(series.times.len(), 16);
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(vec![1])
+                },
+            )
+            .await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("training did not start")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop.admitted())
+            .await
+            .expect("admission was not notified while fit was running");
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+
+        let second_queue = queue.clone();
+        let second_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_flag = Arc::clone(&second_started);
+        let second_stop = Arc::new(crate::cancel::Cancel::default());
+        let second = tokio::spawn(crate::cancel::scope(Arc::clone(&second_stop), async move {
+            let ml = crate::ml::MlAction::Train { season_length: 7 };
+            prepare_ml_with_admission(
+                second_queue.admit(),
+                async move {
+                    second_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Prepared::Done(ml_select_result()))
+                },
+                &ml,
+                |_, _, _, _| Ok(vec![2]),
+            )
+            .await
+        }));
+        wait_for_waiter(&queue).await;
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+        assert!(!second_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!second.is_finished());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), second_stop.admitted())
+                .await
+                .is_err(),
+            "a waiting ML operation must not be notified as admitted"
+        );
+
+        release_tx.send(()).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("the first ML operation did not finish")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, crate::ml::MlOutcome::Train { .. }));
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the second ML operation did not resume")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, crate::ml::MlOutcome::Train { .. }));
+        assert!(second_started.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_stop.admitted())
+            .await
+            .expect("the second admission was not notified");
+        assert_eq!(queue.admitted(), 2);
+        assert_eq!(queue.running(), 0);
+        assert_eq!(queue.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn aborting_ml_future_keeps_admission_until_blocking_fit_ends() {
+        let queue = crate::runtime::TestQueue::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_queue = queue.clone();
+        let first = tokio::spawn(async move {
+            let ml = crate::ml::MlAction::Train { season_length: 7 };
+            prepare_ml_with_admission(
+                first_queue.admit(),
+                async { Ok(Prepared::Done(ml_select_result())) },
+                &ml,
+                move |_, _, _, _| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(vec![1])
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+            .await
+            .expect("training did not start")
+            .unwrap();
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            queue.running(),
+            1,
+            "the blocking fit must still hold the ticket"
+        );
+        assert_eq!(queue.admitted(), 1);
+
+        let second_queue = queue.clone();
+        let second = tokio::spawn(async move {
+            let ml = crate::ml::MlAction::Train { season_length: 7 };
+            prepare_ml_with_admission(
+                second_queue.admit(),
+                async { Ok(Prepared::Done(ml_select_result())) },
+                &ml,
+                |_, _, _, _| Ok(vec![2]),
+            )
+            .await
+        });
+        wait_for_waiter(&queue).await;
+        assert!(
+            !second.is_finished(),
+            "the next ML operation must wait for the aborted fit"
+        );
+        assert_eq!(queue.running(), 1);
+        assert_eq!(queue.admitted(), 1);
+
+        release_tx.send(()).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the next ML operation did not resume after the fit ended")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, crate::ml::MlOutcome::Train { .. }));
+        assert_eq!(queue.admitted(), 2);
+        assert_eq!(queue.running(), 0);
     }
 
     #[test]

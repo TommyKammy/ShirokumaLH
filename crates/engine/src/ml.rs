@@ -310,6 +310,17 @@ pub(crate) struct Series {
     pub(crate) values: Vec<f64>,
 }
 
+fn is_integer_time_type(data_type: &DataType) -> bool {
+    data_type.is_integer()
+        || matches!(
+            data_type,
+            DataType::Decimal32(_, 0)
+                | DataType::Decimal64(_, 0)
+                | DataType::Decimal128(_, 0)
+                | DataType::Decimal256(_, 0)
+        )
+}
+
 /// 認可済み SELECT の結果から、時刻順・等間隔・重複なし・欠損なし・有限の系列を取り出す。
 pub(crate) fn extract_series(result: &StatementResult) -> Result<Series> {
     if result.schema.fields().len() != 2 {
@@ -341,7 +352,7 @@ pub(crate) fn extract_series(result: &StatementResult) -> Result<Series> {
         if times.null_count() > 0 || values.null_count() > 0 {
             return Err(invalid_ml("ML input cannot contain NULL values."));
         }
-        if !times.data_type().is_integer() {
+        if !is_integer_time_type(times.data_type()) {
             return Err(EngineError::new(
                 ErrorCode::InvalidValueForType,
                 "The ML time column must be an integer.",
@@ -715,6 +726,7 @@ mod tests {
     use super::*;
     use crate::engine::{MappingPin, StatementResult};
     use crate::pinned::PinnedVersion;
+    use datafusion::arrow::array::Decimal128Array;
 
     fn result(times: &[i64], values: &[f64]) -> StatementResult {
         let schema = Arc::new(Schema::new(vec![
@@ -1133,6 +1145,89 @@ mod tests {
         let series = extract_series(&sorted).unwrap();
         assert_eq!(series.times, vec![1, 2, 3]);
         assert_eq!(series.values, vec![1.0, 2.0, 3.0]);
+    }
+
+    fn decimal_result(
+        times: &[Option<i128>],
+        values: &[Option<f64>],
+        precision: u8,
+        scale: i8,
+    ) -> StatementResult {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("TS", DataType::Decimal128(precision, scale), true),
+            Field::new("Y", DataType::Float64, true),
+        ]));
+        let times = Decimal128Array::from(times.to_vec())
+            .with_precision_and_scale(precision, scale)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(times),
+                Arc::new(Float64Array::from(values.to_vec())),
+            ],
+        )
+        .unwrap();
+        StatementResult {
+            schema,
+            batches: vec![batch],
+            pinned: Vec::new(),
+            mapping_pins: Vec::new(),
+            committed_snapshot: None,
+            access: None,
+        }
+    }
+
+    #[test]
+    fn ml_decimal_time_inputs_preserve_exact_int64_and_reject_non_unit_scale() {
+        let base = (1_i128 << 53) + 1;
+        let step = 3_600_i128;
+        let valid = decimal_result(
+            &[Some(base + 2 * step), Some(base), Some(base + step)],
+            &[Some(3.0), Some(1.0), Some(2.0)],
+            38,
+            0,
+        );
+        let series = extract_series(&valid).unwrap();
+        assert_eq!(
+            series.times,
+            vec![
+                i64::try_from(base).unwrap(),
+                i64::try_from(base + step).unwrap(),
+                i64::try_from(base + 2 * step).unwrap(),
+            ]
+        );
+        assert_eq!(series.values, vec![1.0, 2.0, 3.0]);
+
+        for times in [
+            vec![Some(i128::from(i64::MAX) + 1)],
+            vec![Some(i128::from(i64::MIN) - 1)],
+        ] {
+            let out_of_range = decimal_result(&times, &[Some(1.0)], 38, 0);
+            assert_eq!(
+                extract_series(&out_of_range).unwrap_err().code,
+                ErrorCode::NumericValueOutOfRange
+            );
+        }
+
+        let null_time = decimal_result(&[Some(base), None], &[Some(1.0), Some(2.0)], 38, 0);
+        assert_eq!(
+            extract_series(&null_time).unwrap_err().code,
+            ErrorCode::InvalidParameterValue
+        );
+
+        for scale in [2, -2] {
+            let fractional_scale = decimal_result(
+                &[Some(base), Some(base + step)],
+                &[Some(1.0), Some(2.0)],
+                38,
+                scale,
+            );
+            assert_eq!(
+                extract_series(&fractional_scale).unwrap_err().code,
+                ErrorCode::InvalidValueForType
+            );
+        }
     }
 
     #[test]

@@ -158,6 +158,7 @@ pub fn training_select_query(query: &Query) -> Result<TrainingSelect> {
     }
     let TableFactor::Table {
         name,
+        alias,
         args,
         with_hints,
         version,
@@ -173,6 +174,14 @@ pub fn training_select_query(query: &Query) -> Result<TrainingSelect> {
             "ML training requires a direct base table reference.",
         ));
     };
+    if alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return Err(unsupported(
+            "ML training does not support table alias column lists.",
+        ));
+    }
     if args.is_some()
         || !with_hints.is_empty()
         || version.is_some()
@@ -470,6 +479,24 @@ mod tests {
         assert!(training_select("SELECT ts, y * 2 FROM db.s.sales").is_err());
         assert!(training_select("SELECT ts, y FROM db.s.sales WHERE y > 0").is_err());
         assert!(training_select("SELECT ts, y FROM db.s.sales AT(OFFSET => 0)").is_err());
+    }
+
+    #[test]
+    fn training_select_rejects_table_alias_column_list_but_keeps_alias() {
+        let s = training_select("SELECT s.ts, s.y FROM db.s.sales AS s").unwrap();
+        assert_eq!(s.table, vec!["DB", "S", "SALES"]);
+        assert_eq!(s.time_column, "TS");
+        assert_eq!(s.value_column, "Y");
+        for sql in [
+            "SELECT s.ts, s.y FROM db.s.sales AS s(y, ts)",
+            "SELECT s.ts, s.y FROM db.s.sales s(y, ts)",
+        ] {
+            assert_eq!(
+                training_select(sql).unwrap_err().code,
+                ErrorCode::FeatureNotSupported,
+                "{sql}"
+            );
+        }
     }
 
     #[test]

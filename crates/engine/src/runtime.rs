@@ -176,6 +176,37 @@ impl Drop for Ticket {
     }
 }
 
+/// 試験用の独立した待ち行列。プロセスの共有設定に触れずに上限を確かめる。
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestQueue(Arc<Queue>);
+
+#[cfg(test)]
+impl TestQueue {
+    pub(crate) fn new(limit: usize) -> TestQueue {
+        TestQueue(Arc::new(Queue {
+            slots: Some(Arc::new(Semaphore::new(limit))),
+            ..Default::default()
+        }))
+    }
+
+    pub(crate) async fn admit(&self) -> Ticket {
+        self.0.admit().await
+    }
+
+    pub(crate) fn running(&self) -> usize {
+        self.0.running.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn waiting(&self) -> usize {
+        self.0.waiting.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn admitted(&self) -> u64 {
+        self.0.admitted.load(Ordering::Relaxed)
+    }
+}
+
 impl Queue {
     async fn admit(self: &Arc<Self>) -> Ticket {
         let slot = match &self.slots {
