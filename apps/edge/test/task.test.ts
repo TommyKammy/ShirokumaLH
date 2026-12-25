@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent } from "../src/audit";
-import type { InsertEngineRequest } from "../src/core/types";
+import type { Entry, InsertEngineRequest } from "../src/core/types";
 import { Harness, errorCode, standardSetup } from "./harness";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const PROFILE = JSON.stringify({
   route: "warehouse",
@@ -20,6 +24,10 @@ function taskAudit(events: AuditEvent[]): AuditEvent[] {
     event.operation_id !== "" &&
     event.query_id !== "" &&
     event.query_id !== event.event_id);
+}
+
+function taskPending(h: Harness): { runs: string[]; audits?: string[] } {
+  return h.account["state"]().call({ op: "task_pending" });
 }
 
 function taskInsert(profile = PROFILE, outcome: "committed" | "unknown" = "committed") {
@@ -292,5 +300,148 @@ describe("Task", () => {
     expect(events.some((e) => e.execution_status === "SUCCESS")).toBe(false);
     await h.account.taskTick();
     expect(taskAudit(audit)).toHaveLength(1);
+  });
+
+  it("acks a terminal Task audit even when no audit sink is attached", async () => {
+    const audit: AuditEvent[] = [];
+    const { insert, state } = taskInsert();
+    const h = new Harness({
+      insert,
+      auditPipe: (event) => {
+        audit.push(event);
+      },
+    });
+    const { admin } = await standardSetup(h);
+    await h.all(
+      admin,
+      `CREATE TABLE sales.raw.dst (id NUMBER, email VARCHAR);
+       CREATE TASK task_silent WAREHOUSE = wh AS
+         INSERT INTO sales.raw.dst SELECT id, email FROM sales.raw.orders`,
+    );
+    Reflect.deleteProperty(h.account, "auditPipe");
+
+    await h.ok(admin, "EXECUTE TASK task_silent");
+    expect(state.sends).toBe(1);
+    expect(audit).toEqual([]);
+    expect(taskPending(h).audits).toEqual([]);
+    expect(h.log.entries.some((entry) =>
+      entry.type === "insert_step" && entry.action.stage === "task_audit_ack")).toBe(true);
+    await h.account.taskTick();
+    expect(state.sends).toBe(1);
+    expect(taskPending(h).audits).toEqual([]);
+  });
+
+  it("defers a Task audit without ack when the sink fails and retries it with the same ID after restart", async () => {
+    const warnings: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...args) => warnings.push(args.map(String).join(" ")));
+    const audit: AuditEvent[] = [];
+    const saved = new Map<string, AuditEvent>();
+    const clock = { now: Date.now() };
+    let fail = true;
+    const { insert, state } = taskInsert();
+    const h = new Harness({
+      insert,
+      clock: () => clock.now,
+      auditPipe: (event) => {
+        audit.push(structuredClone(event));
+        if (fail) {
+          fail = false;
+          throw new Error("task sink failure secret");
+        }
+        saved.set(event.event_id, structuredClone(event));
+      },
+    });
+    const { admin } = await standardSetup(h);
+    await h.all(
+      admin,
+      `CREATE TABLE sales.raw.dst (id NUMBER, email VARCHAR);
+       CREATE TASK task_deferred WAREHOUSE = wh AS
+         INSERT INTO sales.raw.dst SELECT id, email FROM sales.raw.orders`,
+    );
+
+    await h.ok(admin, "EXECUTE TASK task_deferred");
+    expect(state.sends).toBe(1);
+    expect(audit).toHaveLength(1);
+    expect(saved.size).toBe(0);
+    expect(taskPending(h).audits).toHaveLength(1);
+    expect(warnings.some((line) => line.includes("task_audit_deferred"))).toBe(true);
+    expect(h.log.entries.some((entry) =>
+      entry.type === "insert_step" && entry.action.stage === "task_audit_ack")).toBe(false);
+
+    const firstAt = clock.now;
+    clock.now = firstAt + 2_500;
+    h.restartAccount();
+    expect(state.sends).toBe(1);
+    expect(audit).toHaveLength(2);
+    expect(audit[1]!.event_id).toBe(audit[0]!.event_id);
+    expect(audit[1]!.query_id).toBe(audit[0]!.query_id);
+    expect(audit[1]!.operation_id).toBe(audit[0]!.operation_id);
+    expect(audit[1]!.profile).toBe(PROFILE);
+    expect(saved.get(audit[1]!.event_id)?.execution_status).toBe("SUCCESS");
+    expect(taskPending(h).audits).toEqual([]);
+    expect(h.log.entries.at(-1)).toMatchObject({
+      type: "insert_step",
+      action: { stage: "task_audit_ack" },
+    });
+  });
+
+  it("resends a Task audit after ack failure with the send-time end and the same ID", async () => {
+    const warnings: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...args) => warnings.push(args.map(String).join(" ")));
+    const audit: AuditEvent[] = [];
+    const clock = { now: Date.now() };
+    const { insert, state } = taskInsert();
+    const h = new Harness({
+      insert,
+      clock: () => clock.now,
+      auditPipe: (event) => {
+        audit.push(structuredClone(event));
+      },
+    });
+    const { admin } = await standardSetup(h);
+    await h.all(
+      admin,
+      `CREATE TABLE sales.raw.dst (id NUMBER, email VARCHAR);
+       CREATE TASK task_ack_retry WAREHOUSE = wh AS
+         INSERT INTO sales.raw.dst SELECT id, email FROM sales.raw.orders`,
+    );
+    const originalAppend = h.log.append.bind(h.log);
+    let failAck = true;
+    h.log.append = (version: number, entry: Entry) => {
+      if (failAck && entry.type === "insert_step" && entry.action.stage === "task_audit_ack") {
+        failAck = false;
+        throw new Error("task ack-only failure secret");
+      }
+      originalAppend(version, entry);
+    };
+
+    const firstAt = clock.now + 1_000;
+    clock.now = firstAt;
+    await h.ok(admin, "EXECUTE TASK task_ack_retry");
+    expect(state.sends).toBe(1);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]!.execution_status).toBe("SUCCESS");
+    expect(audit[0]!.start_time).toBe(firstAt);
+    expect(audit[0]!.end_time).toBe(firstAt);
+    expect(taskPending(h).audits).toHaveLength(1);
+    expect(warnings.some((line) => line.includes("task_audit_ack_failed"))).toBe(true);
+
+    const secondAt = firstAt + 5_000;
+    clock.now = secondAt;
+    await h.account.taskTick();
+    expect(state.sends).toBe(1);
+    expect(audit).toHaveLength(2);
+    expect(audit[1]!.event_id).toBe(audit[0]!.event_id);
+    expect(audit[1]!.query_id).toBe(audit[0]!.query_id);
+    expect(audit[1]!.profile).toBe(PROFILE);
+    expect(audit[1]!.start_time).toBe(firstAt);
+    expect(audit[1]!.end_time).toBe(secondAt);
+    expect(taskPending(h).audits).toEqual([]);
+    expect(h.log.entries.at(-1)).toMatchObject({
+      type: "insert_step",
+      action: { stage: "task_audit_ack" },
+    });
+    await h.account.taskTick();
+    expect(audit).toHaveLength(2);
   });
 });

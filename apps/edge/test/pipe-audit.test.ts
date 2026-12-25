@@ -338,4 +338,95 @@ describe("Pipe audit delivery", () => {
     expect(sink.events).toEqual([]);
     expect(pending(h)).toEqual({ runs: [], audits: [] });
   });
+
+  it("audits a failed Pipe once with the error code and fallback profile", async () => {
+    vi.stubGlobal("fetch", stageListing(true));
+    const engine = pipeEngine();
+    const sink = auditSink();
+    const clock = { now: Date.now() };
+    const h = new Harness({ stage, insert: engine.insert, clock: () => clock.now, auditPipe: sink.audit });
+    const { admin } = await standardSetup(h);
+    await h.all(
+      admin,
+      `CREATE TABLE dst (id NUMBER, email VARCHAR);
+       CREATE STAGE ST;
+       CREATE PIPE p AUTO_INGEST=TRUE AS COPY INTO dst FROM @ST/in/`,
+    );
+    await h.ok(admin, "DROP TABLE dst");
+    clock.now += 500;
+
+    await h.account.taskTick();
+    expect(engine.state.sends).toBe(0);
+    expect(engine.state.prepares).toBe(0);
+    expect(pending(h).runs).toEqual([]);
+    expect(pending(h).audits).toEqual([]);
+    expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]).toMatchObject({
+      execution_status: "FAIL",
+      error_code: "OBJECT_NOT_FOUND",
+      profile: JSON.stringify({ route: "warehouse" }),
+      user_name: "ACCOUNTADMIN",
+      role_name: "ACCOUNTADMIN",
+    });
+    expect(sink.events[0]!.query_text).toContain("COPY INTO dst");
+    expect(sink.events[0]!.end_time).toBeGreaterThanOrEqual(sink.events[0]!.start_time);
+    expect(h.log.entries.at(-1)).toMatchObject({
+      type: "insert_step",
+      action: { stage: "pipe_audit_ack" },
+    });
+    const head = h.log.head();
+    await h.account.taskTick();
+    expect(sink.events).toHaveLength(1);
+    expect(h.log.head()).toBe(head);
+  });
+
+  it("truncates the Pipe audit query text to 8192 characters", async () => {
+    vi.stubGlobal("fetch", stageListing(true));
+    const engine = pipeEngine();
+    const sink = auditSink();
+    const h = new Harness({ stage, insert: engine.insert, auditPipe: sink.audit });
+    const { admin } = await standardSetup(h);
+    await h.all(
+      admin,
+      `CREATE TABLE dst (id NUMBER, email VARCHAR);
+       CREATE STAGE ST;
+       CREATE PIPE p AUTO_INGEST=TRUE AS COPY${" ".repeat(9000)}INTO dst FROM @ST/in/`,
+    );
+
+    await h.account.taskTick();
+    expect(engine.state.sends).toBe(1);
+    expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]!.execution_status).toBe("SUCCESS");
+    expect(sink.events[0]!.query_text).toHaveLength(8192);
+    expect(sink.events[0]!.query_text.startsWith("COPY")).toBe(true);
+  });
+
+  it("leaves a Pipe audit pending and unacked when no audit sink is attached", async () => {
+    vi.stubGlobal("fetch", stageListing(true));
+    const engine = pipeEngine();
+    const sink = auditSink();
+    const h = new Harness({ stage, insert: engine.insert, auditPipe: sink.audit });
+    await createPipe(h);
+    Reflect.deleteProperty(h.account, "auditPipe");
+
+    await h.account.taskTick();
+    expect(engine.state.sends).toBe(1);
+    expect(sink.events).toEqual([]);
+    expect(pending(h).runs).toEqual([]);
+    expect(pending(h).audits).toHaveLength(1);
+    expect(h.log.entries.some((entry) =>
+      entry.type === "insert_step" && entry.action.stage === "pipe_audit_ack")).toBe(false);
+
+    // Attaching the sink later delivers the deferred audit without re-running COPY.
+    Object.defineProperty(h.account, "auditPipe", { value: sink.audit, configurable: true, writable: true });
+    await h.account.taskTick();
+    expect(engine.state.sends).toBe(1);
+    expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]!.execution_status).toBe("SUCCESS");
+    expect(pending(h).audits).toEqual([]);
+    expect(h.log.entries.at(-1)).toMatchObject({
+      type: "insert_step",
+      action: { stage: "pipe_audit_ack" },
+    });
+  });
 });

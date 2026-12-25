@@ -40,6 +40,7 @@ import {
   parseAssistantRequest,
 } from "../ai/assistant";
 import { CoreFailure, CoreTrap, CoreWasm, type StatementActor, checkActor, edgeError, errorBody, random128, uuid7 } from "../core/wasm";
+import { normalizeRunId, pipeAuditEventId, pipeTerminalAudit, taskTerminalAudit } from "./run-audit";
 import type {
   AiContext,
   AiModelRegistration,
@@ -64,11 +65,13 @@ import type {
   Limits,
   PendingColumns,
   PendingTable,
+  PipeRunInfo,
   QueryTargets,
   ResultSet,
   SessionInfo,
   StreamSourceProof,
   SyncPage,
+  TaskRunInfo,
   WapEnginePin,
   WapReply,
   WarehouseInfo,
@@ -232,27 +235,6 @@ export function operationIdsForWarehouse(): CoreFailure {
     "FEATURE_NOT_SUPPORTED",
     "This warehouse statement does not support an operation ID.",
   );
-}
-
-/** Task 実行 ID の32桁小文字16進（セッションの鍵と wasm の U128 に使う）。 */
-function normalizeRunId(id: string): string {
-  const hex = id.replaceAll("-", "").toLowerCase();
-  if (!/^[0-9a-f]{32}$/.test(hex)) throw edgeError("INTERNAL_ERROR", "Invalid task run ID.");
-  return hex;
-}
-
-/** 同じ実行の監査イベントは、再送・再起動でも同じ event_id で一つに畳まれる。 */
-function pipeAuditEventId(runId: string): string {
-  const hex = normalizeRunId(runId);
-  const mixed = [...hex].map((c) => ((parseInt(c, 16) ^ 0x5) & 0xf).toString(16)).join("");
-  return `${mixed.slice(0, 8)}-${mixed.slice(8, 12)}-${mixed.slice(12, 16)}-${mixed.slice(16, 20)}-${mixed.slice(20)}`;
-}
-
-/** Task 実行の監査イベントID（Pipe と混ざらないよう別の変換を使う）。 */
-function taskAuditEventId(runId: string): string {
-  const hex = normalizeRunId(runId);
-  const mixed = [...hex].map((c) => ((parseInt(c, 16) ^ 0x6) & 0xf).toString(16)).join("");
-  return `${mixed.slice(0, 8)}-${mixed.slice(8, 12)}-${mixed.slice(12, 16)}-${mixed.slice(16, 20)}-${mixed.slice(20)}`;
 }
 
 /** クライアントの操作IDの形（UUID）。版（UUIDv7）と時刻は Account DO の台帳で確かめる。 */
@@ -462,22 +444,7 @@ export class AccountService {
     const hex = normalizeRunId(run);
     const audit = this.auditPipe;
     if (!audit) return;
-    let info: {
-      run_id: string;
-      query_id: string;
-      state: string;
-      error_code: string | null;
-      body?: string;
-      owner?: string;
-      owner_name?: string;
-      warehouse?: string;
-      warehouse_name?: string;
-      profile?: string | null;
-      start_time_ms?: number;
-      end_time_ms?: number | null;
-      audit_emitted?: boolean;
-      epoch?: number;
-    };
+    let info: PipeRunInfo;
     try {
       info = this.state().call({ op: "pipe_get", run: hex });
     } catch {
@@ -489,37 +456,7 @@ export class AccountService {
     const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
       ? info.start_time_ms
       : this.clock();
-    const end = typeof info.end_time_ms === "number" && Number.isFinite(info.end_time_ms)
-      ? Math.max(start, info.end_time_ms)
-      : start;
-    const status = info.state === "SUCCEEDED" ? "SUCCESS" : "FAIL";
-    const code = status === "FAIL"
-      ? (typeof info.error_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(info.error_code)
-        ? info.error_code : "COMMIT_CONFLICT")
-      : "";
-    const event: AuditEvent = {
-      event_id: pipeAuditEventId(info.run_id ?? hex),
-      event_type: "QUERY",
-      route: "SQL",
-      query_id: info.query_id,
-      operation_id: info.run_id,
-      user_id: info.owner ?? "",
-      user_name: info.owner_name ?? "",
-      role_name: info.owner_name ?? "",
-      warehouse_id: info.warehouse ?? "",
-      warehouse_name: info.warehouse_name ?? "",
-      query_tag: "",
-      query_text: redactSql(info.body ?? "").slice(0, 8192),
-      execution_status: status,
-      error_code: code,
-      object_name: "",
-      grantee_name: "",
-      privilege: "",
-      profile: info.profile,
-      start_time: start,
-      end_time: end,
-      bytes_scanned: -1,
-    };
+    const event = pipeTerminalAudit(info, hex, start, info.profile);
     try {
       audit(event);
     } catch {
@@ -567,17 +504,7 @@ export class AccountService {
   private emitPipeUnknownAudit(run: string, code: string): void {
     if (!this.auditPipe) return;
     const hex = normalizeRunId(run);
-    let info: {
-      run_id?: string;
-      query_id?: string;
-      state: string;
-      body?: string;
-      owner?: string;
-      owner_name?: string;
-      warehouse?: string;
-      warehouse_name?: string;
-      start_time_ms?: number;
-    };
+    let info: PipeRunInfo;
     try {
       info = this.state().call({ op: "pipe_get", run: hex });
     } catch {
@@ -621,17 +548,7 @@ export class AccountService {
   /** 1つの Pipe 実行を、所有ロールの権限と固定した実行 ID で進める。 */
   private async runPipe(run: string): Promise<void> {
     const hex = normalizeRunId(run);
-    let info: {
-      run_id: string;
-      query_id: string;
-      state: string;
-      error_code: string | null;
-      body?: string;
-      owner?: string;
-      owner_name?: string;
-      warehouse?: string;
-      warehouse_name?: string;
-    };
+    let info: PipeRunInfo;
     try {
       info = this.state().call({ op: "pipe_get", run: hex });
     } catch {
@@ -783,21 +700,7 @@ export class AccountService {
   /** 終端の Task 実行の監査を一度だけ記録する。event_id は実行 ID から固定する。 */
   private emitTaskAudit(run: string): void {
     const hex = normalizeRunId(run);
-    let info: {
-      run_id: string;
-      query_id?: string;
-      state: string;
-      error_code: string | null;
-      body?: string;
-      owner?: string;
-      owner_name?: string;
-      warehouse?: string;
-      warehouse_name?: string;
-      profile?: string | null;
-      start_time_ms?: number;
-      audit_emitted?: boolean;
-      epoch?: number;
-    };
+    let info: TaskRunInfo;
     try {
       info = this.state().call({ op: "task_get", run: hex });
     } catch {
@@ -807,37 +710,7 @@ export class AccountService {
     if (info.state !== "SUCCEEDED" && info.state !== "FAILED") return;
     if (typeof info.profile !== "string" || info.profile === "") return;
     const now = this.clock();
-    const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
-      ? info.start_time_ms
-      : now;
-    const status = info.state === "SUCCEEDED" ? "SUCCESS" : "FAIL";
-    const code = status === "FAIL"
-      ? (typeof info.error_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(info.error_code)
-        ? info.error_code : "COMMIT_CONFLICT")
-      : "";
-    const event: AuditEvent = {
-      event_id: taskAuditEventId(info.run_id ?? hex),
-      event_type: "QUERY",
-      route: "SQL",
-      query_id: typeof info.query_id === "string" ? info.query_id : "",
-      operation_id: info.run_id ?? hex,
-      user_id: info.owner ?? "",
-      user_name: info.owner_name ?? "",
-      role_name: info.owner_name ?? "",
-      warehouse_id: info.warehouse ?? "",
-      warehouse_name: info.warehouse_name ?? "",
-      query_tag: "",
-      query_text: redactSql(info.body ?? ""),
-      execution_status: status,
-      error_code: code,
-      object_name: "",
-      grantee_name: "",
-      privilege: "",
-      profile: typeof info.profile === "string" ? info.profile : JSON.stringify({ route: "warehouse" }),
-      start_time: start,
-      end_time: Math.max(start, now),
-      bytes_scanned: -1,
-    };
+    const event = taskTerminalAudit(info, hex, now);
     if (this.auditPipe) {
       try {
         this.auditPipe(event);
@@ -871,7 +744,7 @@ export class AccountService {
   /** 1つの Task 実行を、所有ロールの権限と固定した実行 ID で進める。 */
   private async runTask(run: string): Promise<void> {
     const hex = normalizeRunId(run);
-    let info: { run_id: string; state: string; query_id?: string };
+    let info: TaskRunInfo;
     try {
       info = this.state().call({ op: "task_get", run: hex });
     } catch {
