@@ -453,6 +453,9 @@ pub fn statement_capabilities(
     defs: &dyn Definitions,
     scope: &NameScope,
 ) -> Result<Capabilities> {
+    if crate::ml::inference_statement(stmt)?.is_some() {
+        return Ok(Capabilities::READ);
+    }
     let mut w = Walker {
         versions: BTreeSet::new(),
         classify_arrays: BTreeSet::new(),

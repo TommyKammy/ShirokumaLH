@@ -51,6 +51,7 @@ pub enum ObjectType {
     StorageIntegration,
     Pipe,
     AiModel,
+    MlModel,
 }
 
 /// 作成の方法。
@@ -196,6 +197,7 @@ pub enum ShowKind {
     Integrations,
     Pipes,
     AiModels,
+    MlModels,
 }
 
 /// `SHOW ... IN` の範囲。
@@ -502,6 +504,15 @@ pub enum Command {
         model_name: String,
         purposes: Vec<String>,
         dimension: Option<u32>,
+    },
+    CreateMlModel {
+        name: Name,
+        kind: String,
+        season_length: Option<u16>,
+        definition: String,
+    },
+    AlterMlModel {
+        name: Name,
     },
     AlterStorageIntegration {
         if_exists: bool,
@@ -938,6 +949,9 @@ impl Command {
                 Capabilities::WRITE
             }
             Command::WapAudit { .. } => Capabilities::READ.union(Capabilities::WRITE),
+            Command::CreateMlModel { .. } | Command::AlterMlModel { .. } => {
+                Capabilities::ADMIN.union(Capabilities::READ)
+            }
             Command::StageFiles {
                 action: StageAction::Get | StageAction::List,
                 ..

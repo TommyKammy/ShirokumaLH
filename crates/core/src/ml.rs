@@ -217,6 +217,12 @@ impl MlModelDetail {
                 "The ML model visibility scope is missing a required field or is unknown.",
             ));
         }
+        if self.training_scope.time_dependent {
+            return Err(Error::new(
+                ErrorCode::InvalidParameterValue,
+                "An ML model cannot be trained from a time-dependent policy.",
+            ));
+        }
         let deps = self
             .training_scope
             .auth_dependencies

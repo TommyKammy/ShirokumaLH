@@ -31,6 +31,7 @@ mod formats;
 pub mod gc;
 pub mod load;
 pub mod metadata;
+pub mod ml;
 pub mod numeric;
 pub mod operations;
 pub mod physical;
@@ -61,6 +62,7 @@ pub use engine::{
     commit_outcome,
 };
 pub use error::{EngineError, Result};
+pub use ml::{MlAction, MlOutcome};
 pub use physical::Evidence;
 pub use pinned::{PinnedTable, PinnedVersion};
 pub use policy::{MaskSpec, PolicyArg, RowAccessSpec};

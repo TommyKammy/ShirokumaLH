@@ -631,6 +631,89 @@ impl Engine {
         Box::pin(async move { self.prepare_with_lease(sql, scope, evidence, None).await })
     }
 
+    /// ML の学習・推論。通常の認可 SELECT を実行し、固定版を成果物と照合する。
+    /// 学習だけが生の成果物を返し、推論は Arrow の結果を返す。
+    pub fn prepare_ml_scoped<'a>(
+        &'a self,
+        sql: &'a str,
+        scope: &'a StatementScope,
+        evidence: Option<Evidence>,
+        ml: &'a crate::ml::MlAction,
+    ) -> BoxFuture<'a, Result<crate::ml::MlOutcome>> {
+        Box::pin(async move {
+            ml.validate()?;
+            validate_ml_query(sql)?;
+            if scope.bindings.len() != 1
+                || !scope.views.is_empty()
+                || !scope.streams.is_empty()
+                || !scope.stages.is_empty()
+                || scope.bindings[0].history.is_some()
+            {
+                return Err(EngineError::unsupported(
+                    "ML operations require exactly one directly bound table without time travel.",
+                ));
+            }
+            let prepared = self.prepare_scoped(sql, scope, evidence).await?;
+            let select = match prepared {
+                Prepared::Done(result) => result,
+                Prepared::Write(_) => {
+                    return Err(EngineError::unsupported(
+                        "ML operations cannot run a write statement.",
+                    ));
+                }
+            };
+            match ml {
+                crate::ml::MlAction::Train { season_length } => {
+                    let season_length = usize::try_from(*season_length).map_err(|_| {
+                        EngineError::new(
+                            ErrorCode::InvalidParameterValue,
+                            "The ML season_length is out of range.",
+                        )
+                    })?;
+                    let series = crate::ml::extract_series(&select)?;
+                    let (pinned, mapping_pins) = crate::ml::current_versions(&select);
+                    let artifact = tokio::task::spawn_blocking(move || {
+                        crate::ml::train_artifact(series, season_length, pinned, mapping_pins)
+                    })
+                    .await
+                    .map_err(|_| {
+                        EngineError::new(
+                            ErrorCode::InvalidParameterValue,
+                            "The time series model could not be fitted.",
+                        )
+                    })??;
+                    Ok(crate::ml::MlOutcome::Train { artifact, select })
+                }
+                crate::ml::MlAction::Forecast { artifact, periods } => {
+                    let artifact = crate::ml::decode_artifact(artifact)?;
+                    crate::ml::ensure_versions_match(&artifact, &select)?;
+                    let _ = crate::ml::extract_series(&select)?;
+                    let periods = usize::try_from(*periods).map_err(|_| {
+                        EngineError::new(
+                            ErrorCode::InvalidParameterValue,
+                            "The ML periods is out of range.",
+                        )
+                    })?;
+                    Ok(crate::ml::MlOutcome::Result(
+                        crate::ml::build_forecast_result(&artifact, periods, &select)?,
+                    ))
+                }
+                crate::ml::MlAction::Anomaly {
+                    artifact,
+                    timestamp,
+                    value,
+                } => {
+                    let artifact = crate::ml::decode_artifact(artifact)?;
+                    crate::ml::ensure_versions_match(&artifact, &select)?;
+                    let _ = crate::ml::extract_series(&select)?;
+                    Ok(crate::ml::MlOutcome::Result(
+                        crate::ml::build_anomaly_result(&artifact, *timestamp, *value, &select)?,
+                    ))
+                }
+            }
+        })
+    }
+
     /// Verify the durable lease against the very table handle used to write the files.
     pub fn prepare_with_lease<'a>(
         &'a self,
@@ -2800,6 +2883,145 @@ async fn stage_provider(
     };
     let table = datafusion::datasource::MemTable::try_new(schema, vec![batches])?;
     Ok(Arc::new(table))
+}
+
+/// ML の学習・推論で実行する SELECT の形を検査する。通常の認可 SELECT の経路は変えず、
+/// 直接2列・単一の完全修飾表・LIMIT 4097 で、書き込みや式・結合・フィルター・時点指定を含まないことだけを求める。
+pub(crate) fn validate_ml_query(sql: &str) -> Result<()> {
+    use datafusion::sql::sqlparser::ast::{
+        Expr, GroupByExpr, LimitClause, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
+        Value,
+    };
+    let unsupported = |message: &str| EngineError::unsupported(message);
+    let stmt = parse_one(sql)?;
+    let DFStatement::Statement(statement) = stmt else {
+        return Err(unsupported(
+            "ML operations require a single SELECT statement.",
+        ));
+    };
+    let Statement::Query(query) = statement.as_ref() else {
+        return Err(unsupported(
+            "ML operations require a single SELECT statement.",
+        ));
+    };
+    if query.with.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return Err(unsupported(
+            "ML operations support a plain SELECT without additional clauses.",
+        ));
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(unsupported(
+            "ML operations require a single simple SELECT body.",
+        ));
+    };
+    if select.flavor != SelectFlavor::Standard
+        || select.distinct.is_some()
+        || select.top.is_some()
+        || select.select_modifiers.is_some()
+        || !select.optimizer_hints.is_empty()
+        || select.value_table_mode.is_some()
+        || select.into.is_some()
+        || select.exclude.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || select.selection.is_some()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.named_window.is_empty()
+    {
+        return Err(unsupported(
+            "ML operations do not support expressions, filters, joins, grouping, or modifiers.",
+        ));
+    }
+    match &select.group_by {
+        GroupByExpr::Expressions(expressions, modifiers)
+            if expressions.is_empty() && modifiers.is_empty() => {}
+        _ => {
+            return Err(unsupported("ML operations do not support GROUP BY."));
+        }
+    }
+    let direct_column = |item: &SelectItem| -> bool {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) => expr,
+            SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return false,
+        };
+        matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+    };
+    if select.projection.len() != 2 || !select.projection.iter().all(direct_column) {
+        return Err(unsupported(
+            "ML operations require exactly two direct column references.",
+        ));
+    }
+    let [table] = select.from.as_slice() else {
+        return Err(unsupported(
+            "ML operations require exactly one table in FROM.",
+        ));
+    };
+    if !table.joins.is_empty() {
+        return Err(unsupported("ML operations do not support joins."));
+    }
+    let TableFactor::Table {
+        name,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+        ..
+    } = &table.relation
+    else {
+        return Err(unsupported("ML operations require a directly named table."));
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+        || name.0.len() != 3
+    {
+        return Err(unsupported(
+            "ML operations require one fully qualified table without table options.",
+        ));
+    }
+    let Some(LimitClause::LimitOffset {
+        limit: Some(limit),
+        offset: None,
+        limit_by,
+    }) = &query.limit_clause
+    else {
+        return Err(unsupported("ML operations require LIMIT 4097."));
+    };
+    if !limit_by.is_empty() {
+        return Err(unsupported("ML operations do not support LIMIT BY."));
+    }
+    let Expr::Value(value) = limit else {
+        return Err(unsupported("ML operations require LIMIT 4097."));
+    };
+    let Value::Number(number, _) = &value.value else {
+        return Err(unsupported("ML operations require LIMIT 4097."));
+    };
+    if number.parse::<u64>().ok() != Some(4097) {
+        return Err(unsupported("ML operations require LIMIT 4097."));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_bound(sql: &str, security: &SecurityContext) -> Result<DFStatement> {

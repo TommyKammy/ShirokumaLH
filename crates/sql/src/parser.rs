@@ -561,6 +561,9 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["ML", "MODEL"]) {
             self.pos += 2;
+            if or_replace {
+                return Err(syntax("OR REPLACE is not supported for CREATE ML MODEL"));
+            }
             return self.create_ml_model();
         }
         let Some(kind) = self.kind() else {
@@ -701,6 +704,7 @@ impl<'a> Parser<'a> {
             }
             ObjectType::View => Err(self.unexpected("object type")),
             ObjectType::AiModel => Err(self.unexpected("MODEL_NAME")),
+            ObjectType::MlModel => Err(self.unexpected("ML MODEL")),
         }
     }
 
@@ -750,12 +754,42 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `CREATE ML MODEL <db.schema.name> TYPE = <kind> AS <select>`（仕様書 §9.14.1）。
+    /// `CREATE ML MODEL <db.schema.name> TYPE = <kind> [SEASON_LENGTH = <n>] AS <select>`
+    /// （仕様書 §9.14.1、ml-timeseries.md）。
     fn create_ml_model(&mut self) -> Result<Command> {
-        let _ = self.name()?;
+        let name = self.name()?;
         self.expect_word("TYPE")?;
         self.equals();
-        let _ = self.ident()?;
+        let raw_kind = self.ident()?;
+        let kind = match raw_kind.to_ascii_uppercase().as_str() {
+            "FORECAST" => "FORECAST",
+            "ANOMALY_DETECTION" => "ANOMALY_DETECTION",
+            "CLASSIFICATION" => {
+                return Err(Error::new(
+                    ErrorCode::FeatureNotSupported,
+                    "CLASSIFICATION is not supported yet (planned for 2-27).",
+                ));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    format!("Unknown ML model type {raw_kind}."),
+                ));
+            }
+        };
+        let season_length = if self.eat_word("SEASON_LENGTH") {
+            self.equals();
+            let n = self.integer()?;
+            if !(2..=64).contains(&n) {
+                return Err(Error::new(
+                    ErrorCode::InvalidParameterValue,
+                    "ML SEASON_LENGTH must be between 2 and 64.",
+                ));
+            }
+            Some(n as u16)
+        } else {
+            None
+        };
         self.expect_word("AS")?;
         let start = self.pos;
         if self.tokens[start..]
@@ -769,16 +803,14 @@ impl<'a> Parser<'a> {
         }
         let select = self.rest_from(start)?;
         query::check_query(&select)?;
-        self.model_unsupported("CREATE ML MODEL")
-    }
-
-    /// モデルの管理文は 2-20 で種類だけを先に識別し、実行は未対応にする。
-    fn model_unsupported(&mut self, what: &str) -> Result<Command> {
+        crate::ml::training_select(&select)?;
         self.finish()?;
-        Err(Error::new(
-            ErrorCode::FeatureNotSupported,
-            format!("{what} is not supported yet."),
-        ))
+        Ok(Command::CreateMlModel {
+            name,
+            kind: kind.to_string(),
+            season_length,
+            definition: select,
+        })
     }
 
     /// `WRITE WAP <候補名> AS INSERT INTO <表> ... VALUES (...)`（仕様書 §9.13.4）。
@@ -1762,9 +1794,9 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["ML", "MODEL"]) {
             self.pos += 2;
-            let _ = self.name()?;
+            let name = self.name()?;
             self.expect_word("RETRAIN")?;
-            return self.model_unsupported("ALTER ML MODEL");
+            return Ok(Command::AlterMlModel { name });
         }
         let Some(kind) = self.kind() else {
             return Err(self.unexpected("object type"));
@@ -2629,9 +2661,14 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["ML", "MODEL"]) {
             self.pos += 2;
-            let _ = self.eat_words(&["IF", "EXISTS"]);
-            let _ = self.name()?;
-            return self.model_unsupported("DROP MODEL");
+            let if_exists = self.eat_words(&["IF", "EXISTS"]);
+            let name = self.name()?;
+            return Ok(Command::Drop {
+                signature: None,
+                object_type: ObjectType::MlModel,
+                if_exists,
+                name,
+            });
         }
         let kind = self.expect_kind()?;
         let if_exists = self.eat_words(&["IF", "EXISTS"]);
@@ -2656,7 +2693,8 @@ impl<'a> Parser<'a> {
             | ObjectType::StorageIntegration
             | ObjectType::ResourceMonitor
             | ObjectType::Tag
-            | ObjectType::AiModel => {}
+            | ObjectType::AiModel
+            | ObjectType::MlModel => {}
         }
         // CASCADE・RESTRICT は受け付けて無視する（依存の扱いはコアの規則に従う）。
         let _ = self.eat_word("CASCADE") || self.eat_word("RESTRICT");
@@ -2797,10 +2835,19 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["USAGE", "ON", "ML", "MODEL"]) {
             self.pos += 4;
-            let _ = self.name()?;
+            let name = self.name()?;
             self.expect_word("TO")?;
-            let _ = self.role_grantee()?;
-            return self.model_unsupported("GRANT USAGE ON MODEL");
+            let to = self.role_grantee()?;
+            return Ok(Command::Grant {
+                privileges: Privileges::List(vec!["USAGE".into()]),
+                on: GrantOn::Object {
+                    signature: None,
+                    object_type: ObjectType::MlModel,
+                    name,
+                },
+                to,
+                with_grant_option: false,
+            });
         }
         if self.eat_word("ROLE") {
             let role = self.simple_name()?;
@@ -2868,10 +2915,20 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["USAGE", "ON", "ML", "MODEL"]) {
             self.pos += 4;
-            let _ = self.name()?;
+            let name = self.name()?;
             self.expect_word("FROM")?;
-            let _ = self.role_grantee()?;
-            return self.model_unsupported("REVOKE USAGE ON MODEL");
+            let from = self.role_grantee()?;
+            return Ok(Command::Revoke {
+                grant_option_for: false,
+                privileges: Privileges::List(vec!["USAGE".into()]),
+                on: GrantOn::Object {
+                    signature: None,
+                    object_type: ObjectType::MlModel,
+                    name,
+                },
+                from,
+                cascade: false,
+            });
         }
         if self.eat_word("ROLE") {
             let role = self.simple_name()?;
@@ -2916,14 +2973,41 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["ML", "MODELS"]) {
             self.pos += 2;
-            if self.eat_word("IN") {
+            let scope = if self.eat_word("IN") {
                 self.expect_word("SCHEMA")?;
                 let name = self.name()?;
                 if name.0.len() > 2 {
                     return Err(syntax("a schema name has one or two parts"));
                 }
+                ShowIn::Schema(name)
+            } else {
+                ShowIn::Current
+            };
+            let like = if self.eat_word("LIKE") {
+                Some(self.string()?)
+            } else {
+                None
+            };
+            let mut page = ShowPage::default();
+            if self.eat_words(&["STARTS", "WITH"]) {
+                page.starts_with = Some(self.string()?);
             }
-            return self.model_unsupported("SHOW ML MODELS");
+            if self.eat_word("LIMIT") {
+                page.limit = Some(self.show_limit()?);
+                if self.eat_word("FROM") {
+                    page.from = Some(self.string()?);
+                }
+            }
+            if !self.at_end() {
+                return Err(self.unexpected("end of statement"));
+            }
+            return Ok(Command::Show {
+                kind: ShowKind::MlModels,
+                history: false,
+                like,
+                scope,
+                page,
+            });
         }
         if self.eat_word("WAPS") {
             self.expect_word("ON")?;
@@ -3179,8 +3263,12 @@ impl<'a> Parser<'a> {
         }
         if self.peek_words(&["ML", "MODEL"]) {
             self.pos += 2;
-            let _ = self.name()?;
-            return self.model_unsupported("DESCRIBE MODEL");
+            let name = self.name()?;
+            return Ok(Command::Describe {
+                signature: None,
+                object_type: ObjectType::MlModel,
+                name,
+            });
         }
         let object_type = self.expect_kind()?;
         match object_type {
@@ -3198,7 +3286,8 @@ impl<'a> Parser<'a> {
             | ObjectType::User
             | ObjectType::Tag
             | ObjectType::Pipe
-            | ObjectType::StorageIntegration => {}
+            | ObjectType::StorageIntegration
+            | ObjectType::MlModel => {}
             other => {
                 return Err(unsupported(
                     &format!("DESCRIBE {}", kind_keyword(other)),

@@ -1134,14 +1134,14 @@ DISCARD WAP batch2 ON orders;
 
 ### 9.14 AIとML
 
-[ADR-0002](../adr/0002-ai-and-ml.md) に従う。2-20 ではコアの型までを定義する。[2-21 の送信と予算の仕様](ai-governance.md) で AI モデルの管理と履歴を定める。ML モデル管理は実装まで FEATURE_NOT_SUPPORTED を返す。[2-22 の SQL 関数](ai-sql.md) で最外層の SELECT とバッチの契約を定める。
+[ADR-0002](../adr/0002-ai-and-ml.md) に従う。2-20 ではコアの型までを定義する。[2-21 の送信と予算の仕様](ai-governance.md) で AI モデルの管理と履歴を定める。[2-26 の時系列モデル](ml-timeseries.md) で ML モデルの管理と表関数を定める。[2-22 の SQL 関数](ai-sql.md) で最外層の SELECT とバッチの契約を定める。
 
 #### 9.14.1 モデルと送信
 
 ```sql
 CREATE AI MODEL <name> MODEL_NAME = '<adapter-model>' PURPOSES = (<purpose> [, ...])
   [ DIMENSION = <n> ]
-CREATE ML MODEL <db.schema.name> TYPE = <kind> AS <select>
+CREATE ML MODEL <db.schema.name> TYPE = <kind> [ SEASON_LENGTH = <n> ] AS <select>
 ALTER ML MODEL <db.schema.name> RETRAIN
 SHOW AI MODELS
 SHOW ML MODELS [ IN SCHEMA <db.schema> ]
@@ -1183,12 +1183,12 @@ model は登録した SQL 名を表す文字列リテラル。省略形の関数
 
 #### 9.14.4 ML モデル
 
-スキーマの CREATE ML MODEL、親の USAGE、入力の SELECT を要求する。学習は現在の行アクセスとマスキングを適用した SELECT で行う。初版の学習入力には 1 件以上の表またはビューを指定し、すべての入力 ID と版を認可依存先に含める。作成予約時と公開時に、学習時の利用者・主ロール・継承分を含む有効ロール集合を実行主体と突き合わせる。利用者のない実行主体からの学習を許さない。RETRAIN は所有者に限り、入力を再認可する。成功時だけ成果物と可視範囲を一緒に差し替える。
+スキーマの CREATE ML MODEL、親の USAGE、入力の SELECT を要求する。学習は現在の行アクセスとマスキングを適用した SELECT で行う。学習入力には 1 件以上の表またはビューを指定し、すべての入力 ID と版を認可依存先に含める。2-26 では永続表 1 件の時刻列と数値列に限定する。作成予約時と公開時に、学習時の利用者・主ロール・継承分を含む有効ロール集合を実行主体と突き合わせる。利用者のない実行主体からの学習を許さない。RETRAIN は所有者に限り、入力を再認可する。成功時だけ成果物と可視範囲を一緒に差し替える。
 
 | 種類と呼び出し | 結果 | 段階・確認 |
 |---|---|---|
-| `FORECAST(model, periods)` | 正の指定期数について時刻、予測値、95% 予測区間の下限・上限 | 2-26 未確認 |
-| `ANOMALY_DETECTION(model, timestamp, value)` | 予測値、上下限、区間外かどうか | 2-26 未確認 |
+| `FORECAST(model, periods)` | 正の指定期数について時刻、予測値、95% 予測区間の下限・上限 | [2-26 可（ローカル）](../measurements/2-26-ml-timeseries.md) |
+| `ANOMALY_DETECTION(model, timestamp, value)` | 予測値、上下限、区間外かどうか | [2-26 可（ローカル）](../measurements/2-26-ml-timeseries.md) |
 | `CLASSIFICATION(model, features)` | 予測クラス、各クラスの確率、特徴量ごとの重要度 | 2-27 未確認 |
 
 推論には種類が一致するモデルの USAGE、親の USAGE、現在も有効な入力の読取権限を要求する。学習時と現在の利用者 ID、主ロール ID、有効ロール ID 集合、ポリシーが参照したセッション値、§9.12 の認可依存先 ID と版（ポリシー・マッピング表を含む）がすべて一致する場合だけ許可する。照合に渡す依存先の版は、§4.3 の13 の組が変わるたび更新する識別子とする。カタログ上の版だけでマッピング表の変更を見落としてはならない。現在値は制御プレーンが取得し、クライアントからの申告を使わない。不明・欠落・時刻依存は拒否する。権限の付与や所有権の移転で可視範囲を更新しない。データベース・スキーマの CLONE から ML モデルを除外する。

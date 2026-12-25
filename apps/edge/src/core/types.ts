@@ -1,5 +1,7 @@
 // core.wasm との受け渡しの型（crates/adapters/cloudflare の lib.rs と account.rs に合わせる）。
 import type { AiSqlPlan } from "../ai/sql-batch";
+import type { MlAction, MlPlan } from "../ml/contracts";
+export type { MlAction, MlPlan } from "../ml/contracts";
 
 /** 状態を変える記録。Account DOが順に永続化し、ウェアハウスのDOが同じ順に適用する。 */
 export interface DataIntent {
@@ -225,6 +227,16 @@ export type Entry =
   | { type: "prepare_create"; ddl_v2?: boolean; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "prepare_stream"; session: string; sql: string; seed: string; operation: string; now: number }
   | { type: "publish_stream"; session: string; operation: string; source: StreamSourceProof; now: number }
+  | {
+      type: "publish_ml";
+      session: string;
+      sql: string;
+      proof: string;
+      artifact: string;
+      operation: string;
+      seed: string;
+      now: number;
+    }
   | { type: "abandon_stream"; session: string; operation: string; failure?: CoreError; now: number }
   | { type: "task_tick"; now: number }
   | { type: "pipe_tick"; now: number }
@@ -432,6 +444,7 @@ export type ApplyReply =
       candidate_snapshot: string | null;
     }
   | { kind: "bootstrapped" }
+  | { kind: "rows"; rows: ResultSet; operation?: string }
   | {
       kind: "done";
       show?: string;
@@ -590,6 +603,8 @@ export interface BoundQuery {
   actor?: { userId: string; role: string };
   startedMs?: number;
   stageAccess?: StageAccess;
+  /** ML学習・推論の内部指定（AccountServiceのML経路だけが付ける）。 */
+  ml?: MlAction;
   /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。 */
   deadlineMs?: number;
 }
@@ -602,6 +617,10 @@ export type QueryResult =
       authorization?: string | null;
       aiProof?: string | null;
       mappingPins?: string | null;
+      /** エンジン応答の Content-Type（ML学習・推論の応答判定に使う。内部のみ）。 */
+      contentType?: string | null;
+      /** エンジンが付ける内部のML応答種別（train / infer。内部のみ）。 */
+      mlMarker?: string | null;
     }
   | { kind: "redirect"; warehouse: string };
 
@@ -627,6 +646,8 @@ export interface WarehouseRequest {
   result_authorization?: ResultAuthorization;
   /** 結果キャッシュの候補・登録可否と依存するデータの版。 */
   result_cache?: ResultCacheInfo;
+  /** ML学習・推論の内部指定（一般の文では付けない）。 */
+  ml?: MlAction;
   /** 中断に使う問い合わせID（門が付ける。計画1A-03のステップ2）。 */
   query_id?: string;
   query_tag?: string;
@@ -651,6 +672,7 @@ export type CoreRequest =
   | { op: "classify_operation"; sql: string }
   | { op: "classify"; sql: string }
   | { op: "ai_context"; session: string; model?: string; table?: string }
+  | { op: "ml_plan"; session: string; sql: string }
   | { op: "query_targets"; session: string }
   | { op: "usable_warehouse"; session: string }
   | { op: "warehouse"; id: string }
@@ -730,8 +752,9 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
           : R extends { op: "classify" }
-            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan }
+            ? { route: Route; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan; ml?: "train" | "infer" }
             : R extends { op: "ai_context" } ? AiContext
+            : R extends { op: "ml_plan" } ? MlPlan
             : R extends { op: "query_targets" } ? QueryTargets
             : R extends { op: "usable_warehouse" }
               ? { warehouse: string }

@@ -29,6 +29,7 @@ pub fn object_kind(t: ObjectType) -> ObjectKind {
         ObjectType::StorageIntegration => ObjectKind::StorageIntegration,
         ObjectType::Pipe => ObjectKind::Pipe,
         ObjectType::AiModel => ObjectKind::AiModel,
+        ObjectType::MlModel => ObjectKind::MlModel,
     }
 }
 

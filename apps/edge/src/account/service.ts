@@ -27,6 +27,8 @@ import {
   type AiLedgerLike,
 } from "../ai/governance";
 import { runAiSql, type AiSqlHost } from "../ai/sql-service";
+import { runMlSql, type MlSqlHost } from "../ml/service";
+import type { MlAction } from "../ml/contracts";
 import { checkDeadline } from "../mcp/deadline";
 import type { AiSqlPlan } from "../ai/sql-batch";
 import {
@@ -1488,6 +1490,76 @@ export class AccountService {
     }
   }
 
+  private async executeMlSql(
+    session: string,
+    sql: string,
+    mode: "train" | "infer",
+    allowed: Capability[] | undefined,
+    actor: StatementActor | undefined,
+    queryId: string,
+    checkSelection: () => void,
+    deadlineMs?: number,
+  ): Promise<ExecuteResult> {
+    const checked = actor ? this.sessionInfo(session) : undefined;
+    if (actor) checkActor(checked!, actor);
+    checkSelection();
+    const host: MlSqlHost = {
+      clock: () => this.clock(),
+      verifyState: () => { this.checkedState(); },
+      sessionInfo: (s) => this.sessionInfo(s),
+      assertActor: (s, a) => { if (a) checkActor(this.sessionInfo(s), a); },
+      checkScope: (s, q, a) => this.checkScope(s, q, a),
+      checkSelection: () => { checkSelection(); },
+      mlPlan: (s, q) => this.checkedState().call({ op: "ml_plan", session: s, sql: q }),
+      bind: (s, q, startedMs, a) => {
+        const reply = this.checkedState().call({
+          op: "bind",
+          started_ms: startedMs,
+          session: s,
+          sql: q,
+          operation: random128(),
+          ...(a === undefined ? {} : { allowed: a }),
+        });
+        return reply.bound.kind === "request" ? reply.bound.request : null;
+      },
+      usableWarehouse: (s) => this.checkedState().call({ op: "usable_warehouse", session: s }).warehouse,
+      executeRead: (s, q, id, warehouse, options) =>
+        this.executeOnWarehouse(s, q, id, warehouse, options),
+      publish: (input) => {
+        const reply = this.apply({ type: "publish_ml", ...input });
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        if ((reply.kind === "rows" || reply.kind === "done") && reply.rows !== undefined) return reply.rows;
+        throw edgeError("INTERNAL_ERROR", "Missing ML publication result.");
+      },
+    };
+    const result = await runMlSql(host, {
+      session,
+      sql,
+      mode,
+      allowed,
+      actor,
+      queryId,
+      ...(deadlineMs === undefined ? {} : { deadlineMs }),
+    });
+    if (result.kind === "rows") {
+      return {
+        ...this.rows(session, result.rows),
+        executedOn: result.executedOn,
+        ...(result.profile === undefined ? {} : { profile: result.profile }),
+      };
+    }
+    const info = this.sessionInfo(session);
+    return {
+      kind: "stage_arrow",
+      arrow: result.arrow,
+      version: this.version(),
+      warehouse: info.warehouse,
+      warehouse_id: info.warehouse_id,
+      executedOn: result.executedOn,
+      ...(result.profile === undefined ? {} : { profile: result.profile }),
+    };
+  }
+
   private executeAiHistory(
     session: string,
     sql: string,
@@ -1545,6 +1617,20 @@ export class AccountService {
     if (classification.ai_sql !== undefined) {
       if (operationId !== undefined) throw operationIdsForWarehouse();
       return this.executeAiSql(session, sql, classification.ai_sql, allowed, actor, queryId, caller, checkSelection, deadlineMs);
+    }
+    if (classification.ml !== undefined) {
+      if (operationId !== undefined) throw operationIdsForWarehouse();
+      const mode = classification.ml;
+      if (mode !== "train" && mode !== "infer") {
+        throw edgeError("FEATURE_NOT_SUPPORTED", "This ML statement is not supported.");
+      }
+      if (
+        (mode === "train" && classification.route !== "control") ||
+        (mode === "infer" && classification.route !== "warehouse")
+      ) {
+        throw edgeError("INTERNAL_ERROR", "The ML statement route is invalid.");
+      }
+      return this.executeMlSql(session, sql, mode, allowed, actor, queryId, checkSelection, deadlineMs);
     }
     if (classification.ai_history === true) {
       if (classification.route !== "control") {
@@ -2451,6 +2537,7 @@ export class AccountService {
       startedMs: number;
       stageAccess?: StageAccess | undefined;
       deadlineMs?: number | undefined;
+      ml?: MlAction | undefined;
     },
   ): Promise<{ result: Extract<QueryResult, { kind: "arrow" }>; warehouse: string }> {
     let target = warehouse;
@@ -2467,6 +2554,7 @@ export class AccountService {
           startedMs: options.startedMs,
           ...(options.stageAccess === undefined ? {} : { stageAccess: options.stageAccess }),
           ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
+          ...(options.ml === undefined ? {} : { ml: options.ml }),
         },
         this.writeExecution(session, queryId, options.deadlineMs),
       );

@@ -184,6 +184,14 @@ pub struct TableDataPin {
     pub generation: u64,
 }
 
+/// ML モデルの非公開の学習結果。公開メタデータ（`MlModelDetail`）とは分けて管理する。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct MlModelState {
+    pub season_length: u16,
+    /// 学習済みの成果物（1〜32768 バイト）。SHOW・DESCRIBE には出さない。
+    pub artifact: Vec<u8>,
+}
+
 /// 元表の物理テーブルUUIDごとに、Accountの記録で確定した最新のスナップショットと親子関係を持つ。
 /// WHEN はエンジンを起動せずに、この確定情報だけで変更の有無を判定する。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -515,6 +523,8 @@ pub struct Catalog {
     source_snapshots: BTreeMap<String, SourceSnapshot>,
     /// テーブルオブジェクトごとの物理テーブルUUIDと確定済みデータの版（結果キャッシュ用）。
     table_pins: BTreeMap<ObjectId, TableDataPin>,
+    /// ML モデルの非公開の成果物と季節周期。
+    ml_states: BTreeMap<ObjectId, MlModelState>,
     /// Task の予定間隔の1分（マイクロ秒）。開発用の短縮値も記録に残して再生できる。
     task_minute_micros: i64,
     /// WAP 候補（仕様書 §9.13.4）。テーブルIDと候補名で引く。
@@ -608,6 +618,11 @@ impl Catalog {
             Detail::MlModel(detail) => Some(detail),
             _ => None,
         }
+    }
+
+    /// ML モデルの非公開の成果物と季節周期（学習済みでなければ `None`）。
+    pub fn ml_model_state(&self, id: ObjectId) -> Option<&MlModelState> {
+        self.ml_states.get(&id)
     }
 
     /// ML モデルの推論を認可する（仕様書 §9.14.4）。可視範囲の不一致や権限不足は
@@ -1190,6 +1205,7 @@ impl Catalog {
         self.schema_history.retain(|(t, _), _| *t != id);
         self.loads.remove(&id);
         self.table_pins.remove(&id);
+        self.ml_states.remove(&id);
         self.remove_wap_state(id);
         self.grants
             .retain(|k, _| k.target != GrantTarget::Object(id) && k.grantee != id);
