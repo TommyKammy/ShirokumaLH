@@ -96,7 +96,7 @@ impl Account {
                         }
                     }
                 }
-                let failed = catalog.pipe_fail(id, code)?;
+                let failed = catalog.pipe_fail(id, code, at)?;
                 changed |= failed;
                 if changed {
                     self.ledger = ledger;
@@ -156,6 +156,7 @@ impl Account {
             "warehouse_name": warehouse_name,
             "profile": r.profile,
             "start_time_ms": r.started_at.0.div_euclid(1000),
+            "end_time_ms": r.ended_at.map(|at| at.0.div_euclid(1000)),
             "audit_emitted": r.audit_emitted,
             "epoch": epoch,
         }))

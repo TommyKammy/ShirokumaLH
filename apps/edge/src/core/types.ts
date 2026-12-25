@@ -829,6 +829,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                                   warehouse_name?: string;
                                   profile?: string | null;
                                   start_time_ms?: number;
+                                  end_time_ms?: number | null;
                                   audit_emitted?: boolean;
                                   epoch?: number;
                                 }

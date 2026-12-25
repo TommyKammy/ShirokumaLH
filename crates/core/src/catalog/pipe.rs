@@ -53,6 +53,8 @@ pub struct PipeRun {
     pub body: String,
     pub scheduled_at: Timestamp,
     pub started_at: Timestamp,
+    /// RUNNING から終端へ初めて遷移した時刻。再適用では上書きしない。
+    pub ended_at: Option<Timestamp>,
     pub state: PipeRunState,
     pub error_code: Option<String>,
     /// 送信前に永続化するアクセスプロファイル。成功・失敗の監査に使う。
@@ -155,6 +157,7 @@ impl Catalog {
             body: detail.body.clone(),
             scheduled_at,
             started_at,
+            ended_at: None,
             state: PipeRunState::Running,
             error_code: None,
             profile: None,
@@ -243,7 +246,7 @@ impl Catalog {
         })
     }
 
-    pub fn pipe_succeed(&mut self, run_id: OperationId, _now: Timestamp) -> Result<bool> {
+    pub fn pipe_succeed(&mut self, run_id: OperationId, now: Timestamp) -> Result<bool> {
         self.transact(|c| {
             let Some(run) = c.pipe_runs.get_mut(&run_id) else {
                 return Ok(false);
@@ -251,6 +254,11 @@ impl Catalog {
             if run.state == PipeRunState::Running {
                 run.state = PipeRunState::Succeeded;
                 run.error_code = None;
+                run.ended_at = Some(if now < run.started_at {
+                    run.started_at
+                } else {
+                    now
+                });
                 Ok(true)
             } else {
                 Ok(false)
@@ -258,7 +266,7 @@ impl Catalog {
         })
     }
 
-    pub fn pipe_fail(&mut self, run_id: OperationId, code: &str) -> Result<bool> {
+    pub fn pipe_fail(&mut self, run_id: OperationId, code: &str, now: Timestamp) -> Result<bool> {
         self.transact(|c| {
             let Some(run) = c.pipe_runs.get_mut(&run_id) else {
                 return Ok(false);
@@ -266,6 +274,11 @@ impl Catalog {
             if run.state == PipeRunState::Running {
                 run.state = PipeRunState::Failed;
                 run.error_code = Some(code.to_string());
+                run.ended_at = Some(if now < run.started_at {
+                    run.started_at
+                } else {
+                    now
+                });
                 Ok(true)
             } else {
                 Ok(false)

@@ -809,6 +809,7 @@ fn ingest_pipe_audit_pending_profile_ack_idempotent_and_replay() {
     assert_eq!(get["state"], json!("SUCCEEDED"));
     assert_eq!(get["profile"], json!(profile));
     assert_eq!(get["start_time_ms"], json!(2000));
+    assert_eq!(get["end_time_ms"], json!(2008));
     assert_eq!(get["audit_emitted"], json!(false));
     let run_id = get["run_id"].clone();
     let pending = p.account.pipe_pending().unwrap();
@@ -893,6 +894,8 @@ fn ingest_pipe_fail_before_dispatch_releases_copy_reservation_and_replays() {
     let failed = p.account.pipe_get(&run).unwrap();
     assert_eq!(failed["state"], "FAILED");
     assert_eq!(failed["error_code"], "INSUFFICIENT_PRIVILEGES");
+    assert_eq!(failed["start_time_ms"], json!(2000));
+    assert_eq!(failed["end_time_ms"], json!(2006));
     assert_eq!(
         p.account.pipe_recovery(&run).unwrap(),
         json!({"kind": "none"})
@@ -949,13 +952,12 @@ fn ingest_pipe_fail_before_dispatch_releases_copy_reservation_and_replays() {
         })
         .unwrap();
     assert_eq!(done["state"], json!("COMMITTED"), "{done}");
-    assert_eq!(p.account.pipe_get(&retry).unwrap()["state"], "SUCCEEDED");
+    let retry_get = p.account.pipe_get(&retry).unwrap();
+    assert_eq!(retry_get["state"], "SUCCEEDED");
+    assert_eq!(retry_get["end_time_ms"], json!(3007));
     let replayed = replay(&p.log);
     assert_eq!(replayed.version(), p.account.version());
-    assert_eq!(
-        replayed.pipe_get(&retry).unwrap(),
-        p.account.pipe_get(&retry).unwrap()
-    );
+    assert_eq!(replayed.pipe_get(&retry).unwrap(), retry_get);
 }
 
 #[test]
@@ -1034,7 +1036,10 @@ fn ingest_pipe_fail_keeps_dispatched_run_reconcilable_and_replays() {
         })
         .unwrap();
     assert_eq!(settled["state"], json!("COMMITTED"), "{settled}");
-    assert_eq!(p.account.pipe_get(&run).unwrap()["state"], "SUCCEEDED");
+    let settled_get = p.account.pipe_get(&run).unwrap();
+    assert_eq!(settled_get["state"], "SUCCEEDED");
+    assert_eq!(settled_get["start_time_ms"], json!(2000));
+    assert_eq!(settled_get["end_time_ms"], json!(2008));
     assert_eq!(
         p.account.pipe_recovery(&run).unwrap(),
         json!({"kind": "none"})
@@ -1049,17 +1054,49 @@ fn ingest_pipe_fail_keeps_dispatched_run_reconcilable_and_replays() {
     })
     .unwrap();
     assert_eq!(p.log.len(), before, "a decided run must not fail again");
-    assert_eq!(p.account.pipe_get(&run).unwrap()["state"], "SUCCEEDED");
+    assert_eq!(p.account.pipe_get(&run).unwrap(), settled_get);
     let replayed = replay(&p.log);
     assert_eq!(replayed.version(), p.account.version());
-    assert_eq!(
-        replayed.pipe_get(&run).unwrap(),
-        p.account.pipe_get(&run).unwrap()
-    );
+    assert_eq!(replayed.pipe_get(&run).unwrap(), settled_get);
     assert_eq!(
         replayed.gc_inventory(2009).unwrap()["protected_prefixes"],
         json!([])
     );
+}
+
+#[test]
+fn ingest_pipe_fail_clamps_end_time_and_reapply_preserves_it() {
+    let mut p = pipe_owner_setup();
+    let run = pipe_tick_run(&mut p, 2000);
+    let before = p.log.len();
+    p.apply(Entry::PipeStep {
+        run,
+        action: TaskStepAction::Fail {
+            code: "EARLY".into(),
+        },
+        now: 1999,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before + 1);
+    let failed = p.account.pipe_get(&run).unwrap();
+    assert_eq!(failed["start_time_ms"], json!(2000));
+    assert_eq!(failed["end_time_ms"], json!(2000));
+
+    // Re-applying the terminal failure later must neither log nor move the end time.
+    let after = p.log.len();
+    p.apply(Entry::PipeStep {
+        run,
+        action: TaskStepAction::Fail {
+            code: "LATE_FAILURE".into(),
+        },
+        now: 2005,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), after);
+    assert_eq!(p.account.pipe_get(&run).unwrap(), failed);
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(replayed.pipe_get(&run).unwrap(), failed);
 }
 
 #[test]

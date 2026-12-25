@@ -37,7 +37,7 @@ function stageListing(hasFile: boolean) {
   });
 }
 
-function pipeEngine() {
+function pipeEngine(onSend?: () => void) {
   const state = { sends: 0, reconciles: 0, prepares: 0, outcome: "committed" as "committed" | "unknown" };
   const tableUuid = "00000000-0000-0000-0000-000000000117";
   const snapshotId = 7;
@@ -85,6 +85,7 @@ function pipeEngine() {
       if (request.stage === "check_ctas_mappings") return "true";
       if (request.stage === "send") {
         state.sends++;
+        onSend?.();
         return state.outcome === "unknown"
           ? '{"kind":"unknown"}'
           : JSON.stringify({ kind: "committed", version: { table_uuid: tableUuid, schema_id: 0, snapshot_id: snapshotId } });
@@ -133,16 +134,22 @@ describe("Pipe audit delivery", () => {
     const warns: string[] = [];
     vi.spyOn(console, "warn").mockImplementation((...args) => warns.push(args.map(String).join(" ")));
     vi.stubGlobal("fetch", stageListing(true));
-    const engine = pipeEngine();
-    const now = Date.now();
+    const clock = { now: Date.now() };
+    const startedAt = clock.now + 500;
+    const finishedAt = startedAt + 1_500;
+    const resentAt = finishedAt + 2_500;
+    const engine = pipeEngine(() => { clock.now = finishedAt; });
     const sink = auditSink();
     sink.fail.remaining = 1;
-    const h = new Harness({ stage, insert: engine.insert, clock: () => now, auditPipe: sink.audit });
+    const h = new Harness({ stage, insert: engine.insert, clock: () => clock.now, auditPipe: sink.audit });
     await createPipe(h);
+    clock.now = startedAt;
 
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
     expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]!.start_time).toBe(startedAt);
+    expect(sink.events[0]!.end_time).toBe(finishedAt);
     expect(sink.saved.size).toBe(0);
     expect(pending(h).runs).toEqual([]);
     const audits = pending(h).audits ?? [];
@@ -153,6 +160,7 @@ describe("Pipe audit delivery", () => {
 
     // 再起動後、次の tick を待たず最初の state 読み込みで本来の同期コールバックへ再送し ack する。
     const headBeforeRestart = h.log.head();
+    clock.now = resentAt;
     h.restartAccount();
     expect(pending(h).audits).toEqual([]);
     expect(engine.state.sends).toBe(1);
@@ -162,13 +170,18 @@ describe("Pipe audit delivery", () => {
     expect(sink.events[1]!.profile).toBe(PROFILE);
     expect(sink.events[1]!.operation_id).toBe(runId);
     expect(sink.events[1]!.query_id).not.toBe(runId);
+    expect(sink.events[1]!.start_time).toBe(startedAt);
+    expect(sink.events[1]!.end_time).toBe(finishedAt);
+    expect(sink.events[1]!.end_time).not.toBe(resentAt);
     expect(sink.saved.size).toBe(1);
+    expect(sink.saved.get(sink.events[1]!.event_id)?.end_time).toBe(finishedAt);
     expect(h.log.head()).toBe(headBeforeRestart + 1);
     expect(h.log.entries.at(-1)).toMatchObject({
       type: "insert_step",
       action: { stage: "pipe_audit_ack" },
     });
 
+    clock.now = resentAt + 500;
     await h.account.taskTick();
     expect(sink.events).toHaveLength(2);
     expect(engine.state.sends).toBe(1);
@@ -178,14 +191,18 @@ describe("Pipe audit delivery", () => {
     const warns: string[] = [];
     vi.spyOn(console, "warn").mockImplementation((...args) => warns.push(args.map(String).join(" ")));
     vi.stubGlobal("fetch", stageListing(true));
+    const clock = { now: Date.now() };
+    const startedAt = clock.now + 500;
+    const finishedAt = startedAt + 1_500;
+    const resentAt = finishedAt + 2_500;
     const engine = pipeEngine();
     engine.state.outcome = "unknown";
-    const now = Date.now();
     const sink = auditSink();
     sink.fail.status = "SUCCESS";
     sink.fail.remaining = 1;
-    const h = new Harness({ stage, insert: engine.insert, clock: () => now, auditPipe: sink.audit });
+    const h = new Harness({ stage, insert: engine.insert, clock: () => clock.now, auditPipe: sink.audit });
     await createPipe(h);
+    clock.now = startedAt;
 
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
@@ -197,6 +214,7 @@ describe("Pipe audit delivery", () => {
 
     // The next tick reconciles the dispatched operation; only the terminal audit save fails.
     engine.state.outcome = "committed";
+    clock.now = finishedAt;
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
     expect(engine.state.reconciles).toBe(1);
@@ -205,20 +223,28 @@ describe("Pipe audit delivery", () => {
     expect(audits).toHaveLength(1);
     expect(sink.events).toHaveLength(2);
     expect(sink.events[1]!.execution_status).toBe("SUCCESS");
+    expect(sink.events[1]!.start_time).toBe(startedAt);
+    expect(sink.events[1]!.end_time).toBe(finishedAt);
     expect(sink.saved.get(sink.events[1]!.event_id)?.execution_status).toBe("UNKNOWN");
     expect(warns.join("\n")).not.toContain("secret-detail");
 
     // 再起動後、次の tick を待たず最初の state 読み込みで照合済み監査を再送し ack する。
     const headBeforeRestart = h.log.head();
+    clock.now = resentAt;
     h.restartAccount();
     expect(engine.state.sends).toBe(1);
     expect(engine.state.reconciles).toBe(1);
     expect(pending(h).audits).toEqual([]);
     expect(sink.events).toHaveLength(3);
     expect(new Set(sink.events.map((event) => event.event_id)).size).toBe(1);
+    expect(sink.events[2]!.start_time).toBe(startedAt);
+    expect(sink.events[2]!.end_time).toBe(finishedAt);
+    expect(sink.events[2]!.end_time).not.toBe(resentAt);
     const final = sink.saved.get(sink.events[0]!.event_id);
     expect(final?.execution_status).toBe("SUCCESS");
     expect(final?.profile).toBe(PROFILE);
+    expect(final?.start_time).toBe(startedAt);
+    expect(final?.end_time).toBe(finishedAt);
     expect(sink.saved.size).toBe(1);
     expect(h.log.head()).toBe(headBeforeRestart + 1);
     expect(h.log.entries.at(-1)).toMatchObject({
@@ -226,6 +252,7 @@ describe("Pipe audit delivery", () => {
       action: { stage: "pipe_audit_ack" },
     });
 
+    clock.now = resentAt + 500;
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
     expect(engine.state.reconciles).toBe(1);
@@ -237,10 +264,13 @@ describe("Pipe audit delivery", () => {
     const warns: string[] = [];
     vi.spyOn(console, "warn").mockImplementation((...args) => warns.push(args.map(String).join(" ")));
     vi.stubGlobal("fetch", stageListing(true));
-    const engine = pipeEngine();
-    const now = Date.now();
+    const clock = { now: Date.now() };
+    const startedAt = clock.now + 500;
+    const finishedAt = startedAt + 1_500;
+    const resentAt = finishedAt + 2_500;
+    const engine = pipeEngine(() => { clock.now = finishedAt; });
     const sink = auditSink();
-    const h = new Harness({ stage, insert: engine.insert, clock: () => now, auditPipe: sink.audit });
+    const h = new Harness({ stage, insert: engine.insert, clock: () => clock.now, auditPipe: sink.audit });
     await createPipe(h);
 
     // 監査保存（コールバック）は成功し、その後の ack のジャーナル保存だけを失敗させる。
@@ -254,22 +284,36 @@ describe("Pipe audit delivery", () => {
       originalAppend(version, entry);
     };
 
+    clock.now = startedAt;
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
     expect(sink.events).toHaveLength(1);
+    expect(sink.events[0]!.start_time).toBe(startedAt);
+    expect(sink.events[0]!.end_time).toBe(finishedAt);
     expect(sink.saved.size).toBe(1);
+    expect(sink.saved.get(sink.events[0]!.event_id)?.end_time).toBe(finishedAt);
     expect(pending(h).runs).toEqual([]);
     expect(pending(h).audits).toHaveLength(1);
     expect(warns.some((line) => line.includes("pipe_audit_ack_failed"))).toBe(true);
     expect(warns.join("\n")).not.toContain("ack-only failure secret");
 
+    clock.now = resentAt;
     await h.account.taskTick();
     expect(engine.state.sends).toBe(1);
     expect(sink.events).toHaveLength(2);
     expect(sink.events[1]!.event_id).toBe(sink.events[0]!.event_id);
     expect(sink.events[1]!.profile).toBe(PROFILE);
+    expect(sink.events[1]!.start_time).toBe(startedAt);
+    expect(sink.events[1]!.end_time).toBe(finishedAt);
+    expect(sink.events[1]!.end_time).not.toBe(resentAt);
     expect(sink.saved.size).toBe(1);
+    expect(sink.saved.get(sink.events[1]!.event_id)?.end_time).toBe(finishedAt);
     expect(pending(h).audits).toEqual([]);
+
+    clock.now = resentAt + 500;
+    await h.account.taskTick();
+    expect(engine.state.sends).toBe(1);
+    expect(sink.events).toHaveLength(2);
   });
 
   it("does not audit a periodic run with no input files", async () => {

@@ -283,7 +283,11 @@ fn pipe_run_audit_profile_pending_and_ack() {
     let failed_at = Timestamp(now.0 + 2_000_000);
     let failed = fx.cat.pipe_tick(failed_at).unwrap()[0];
     assert!(fx.cat.pipe_set_profile(failed, profile).unwrap());
-    assert!(fx.cat.pipe_fail(failed, "INSUFFICIENT_PRIVILEGES").unwrap());
+    assert!(
+        fx.cat
+            .pipe_fail(failed, "INSUFFICIENT_PRIVILEGES", failed_at)
+            .unwrap()
+    );
     assert_eq!(fx.cat.pending_pipe_audits(), vec![failed]);
     assert!(fx.cat.pipe_audit_emitted(failed).unwrap());
     assert!(fx.cat.pending_pipe_audits().is_empty());
@@ -291,8 +295,121 @@ fn pipe_run_audit_profile_pending_and_ack() {
     // A legacy terminal run without a persisted profile is not replayed as an audit.
     let legacy_at = Timestamp(now.0 + 3_000_000);
     let legacy = fx.cat.pipe_tick(legacy_at).unwrap()[0];
-    assert!(fx.cat.pipe_fail(legacy, "COMMIT_CONFLICT").unwrap());
+    assert!(
+        fx.cat
+            .pipe_fail(legacy, "COMMIT_CONFLICT", legacy_at)
+            .unwrap()
+    );
     assert!(fx.cat.pending_pipe_audits().is_empty());
+    fx.invariants();
+}
+
+#[test]
+fn pipe_terminal_time_is_stable_and_not_before_start() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "INGEST");
+    fx.schema(&admin, "INGEST.S", false);
+    let wh = fx.warehouse(&admin, "WH");
+    let table = fx.table(&admin, "INGEST.S.T", &["ID"]);
+    let stage = fx.ok(
+        &admin,
+        ObjectKind::Stage,
+        "INGEST.S.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
+            integration: None,
+        },
+    );
+    fx.cat.set_task_minute_millis(1000).unwrap();
+    fx.ok(
+        &admin,
+        ObjectKind::Pipe,
+        "INGEST.S.P",
+        Detail::Pipe(PipeDetail {
+            warehouse: wh,
+            table,
+            stage,
+            format: None,
+            body: "COPY INTO INGEST.S.T FROM @INGEST.S.ST/in".into(),
+            paused: false,
+            next_check_at: Some(fx.now),
+        }),
+    );
+
+    let start = fx.now;
+    let first = fx.cat.pipe_tick(start).unwrap()[0];
+    assert_eq!(fx.cat.pipe_run(first).unwrap().ended_at, None);
+    let succeeded_at = Timestamp(start.0 + 250_000);
+    assert!(fx.cat.pipe_succeed(first, succeeded_at).unwrap());
+    assert_eq!(fx.cat.pipe_run(first).unwrap().ended_at, Some(succeeded_at));
+    // 同じ終端への再適用は、後の時刻でも終端時刻を上書きしない。
+    assert!(
+        !fx.cat
+            .pipe_succeed(first, Timestamp(succeeded_at.0 + 500_000))
+            .unwrap()
+    );
+    assert!(
+        !fx.cat
+            .pipe_fail(first, "LATE_FAILURE", Timestamp(succeeded_at.0 + 600_000))
+            .unwrap()
+    );
+    assert_eq!(fx.cat.pipe_run(first).unwrap().ended_at, Some(succeeded_at));
+    assert_eq!(
+        fx.cat.pipe_run(first).unwrap().state,
+        PipeRunState::Succeeded
+    );
+
+    let failed_start = Timestamp(succeeded_at.0 + 1_000_000);
+    let second = fx.cat.pipe_tick(failed_start).unwrap()[0];
+    let failed_at = Timestamp(failed_start.0 + 300_000);
+    assert!(
+        fx.cat
+            .pipe_fail(second, "INSUFFICIENT_PRIVILEGES", failed_at)
+            .unwrap()
+    );
+    assert_eq!(fx.cat.pipe_run(second).unwrap().ended_at, Some(failed_at));
+    assert!(
+        !fx.cat
+            .pipe_fail(second, "LATER_FAILURE", Timestamp(failed_at.0 + 400_000))
+            .unwrap()
+    );
+    assert!(
+        !fx.cat
+            .pipe_succeed(second, Timestamp(failed_at.0 + 500_000))
+            .unwrap()
+    );
+    assert_eq!(fx.cat.pipe_run(second).unwrap().ended_at, Some(failed_at));
+    assert_eq!(fx.cat.pipe_run(second).unwrap().state, PipeRunState::Failed);
+    assert_eq!(
+        fx.cat.pipe_run(second).unwrap().error_code.as_deref(),
+        Some("INSUFFICIENT_PRIVILEGES")
+    );
+
+    // 開始時刻より前の終端時刻は開始時刻にそろえる。
+    let clamp_start = Timestamp(failed_at.0 + 1_500_000);
+    let third = fx.cat.pipe_tick(clamp_start).unwrap()[0];
+    assert!(
+        fx.cat
+            .pipe_fail(third, "EARLY", Timestamp(clamp_start.0 - 100))
+            .unwrap()
+    );
+    assert_eq!(fx.cat.pipe_run(third).unwrap().ended_at, Some(clamp_start));
+    let success_start = Timestamp(clamp_start.0 + 1_000_000);
+    let fourth = fx.cat.pipe_tick(success_start).unwrap()[0];
+    assert!(
+        fx.cat
+            .pipe_succeed(fourth, Timestamp(success_start.0 - 100))
+            .unwrap()
+    );
+    assert_eq!(
+        fx.cat.pipe_run(fourth).unwrap().ended_at,
+        Some(success_start)
+    );
     fx.invariants();
 }
 

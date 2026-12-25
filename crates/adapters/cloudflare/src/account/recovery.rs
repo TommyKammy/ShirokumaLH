@@ -270,7 +270,7 @@ impl Account {
                     catalog.task_fail(id, "COMMIT_CONFLICT")?;
                 }
                 if is_pipe {
-                    catalog.pipe_fail(id, "COMMIT_CONFLICT")?;
+                    catalog.pipe_fail(id, "COMMIT_CONFLICT", self.time(now))?;
                 }
                 catalog_update = Some(catalog);
             }
@@ -532,7 +532,7 @@ impl Account {
                     catalog.task_fail(id, failure_code)?;
                 }
                 if is_pipe {
-                    catalog.pipe_fail(id, failure_code)?;
+                    catalog.pipe_fail(id, failure_code, task_time)?;
                 }
                 catalog_update = Some(catalog);
             }

@@ -474,6 +474,7 @@ export class AccountService {
       warehouse_name?: string;
       profile?: string | null;
       start_time_ms?: number;
+      end_time_ms?: number | null;
       audit_emitted?: boolean;
       epoch?: number;
     };
@@ -485,10 +486,12 @@ export class AccountService {
     if (info.audit_emitted) return;
     if (info.state !== "SUCCEEDED" && info.state !== "FAILED") return;
     if (typeof info.profile !== "string" || info.profile === "") return;
-    const now = this.clock();
     const start = typeof info.start_time_ms === "number" && Number.isFinite(info.start_time_ms)
       ? info.start_time_ms
-      : now;
+      : this.clock();
+    const end = typeof info.end_time_ms === "number" && Number.isFinite(info.end_time_ms)
+      ? Math.max(start, info.end_time_ms)
+      : start;
     const status = info.state === "SUCCEEDED" ? "SUCCESS" : "FAIL";
     const code = status === "FAIL"
       ? (typeof info.error_code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(info.error_code)
@@ -514,7 +517,7 @@ export class AccountService {
       privilege: "",
       profile: info.profile,
       start_time: start,
-      end_time: Math.max(start, now),
+      end_time: end,
       bytes_scanned: -1,
     };
     try {

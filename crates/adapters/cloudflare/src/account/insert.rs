@@ -1097,7 +1097,7 @@ impl Account {
                         catalog.task_fail(id, &code)?;
                     }
                     if is_pipe {
-                        catalog.pipe_fail(id, &code)?;
+                        catalog.pipe_fail(id, &code, self.time(ms))?;
                     }
                     self.catalog = Some(catalog);
                 }
