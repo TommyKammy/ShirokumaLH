@@ -10,6 +10,7 @@ pub const fn http_status(code: ErrorCode) -> u16 {
         | ErrorCode::InvalidValueForType
         | ErrorCode::TimeTravelDataNotAvailable
         | ErrorCode::InvalidParameterValue
+        | ErrorCode::SequenceExhausted
         | ErrorCode::InvalidPrivilege
         | ErrorCode::NoCurrentDatabase
         | ErrorCode::NoCurrentSchema

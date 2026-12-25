@@ -76,17 +76,56 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::FeatureNotSupported, message)
 }
 
-fn direct_column(item: &SelectItem) -> Option<String> {
+/// 直接列参照の限定子（正規化済み）と列名（正規化済み）を取り出す。
+fn direct_column_parts(expr: &Expr) -> Option<(Vec<String>, String)> {
+    match expr {
+        Expr::Identifier(ident) => Some((Vec::new(), normalize_ident(ident))),
+        Expr::CompoundIdentifier(parts) => {
+            let (column, qualifier) = parts.split_last()?;
+            if qualifier.is_empty() {
+                return None;
+            }
+            Some((
+                qualifier.iter().map(normalize_ident).collect(),
+                normalize_ident(column),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn direct_column(item: &SelectItem) -> Option<(Vec<String>, String)> {
     let expr = match item {
         SelectItem::UnnamedExpr(expr) => expr,
         SelectItem::ExprWithAlias { expr, .. } => expr,
         _ => return None,
     };
-    match expr {
-        Expr::Identifier(ident) => Some(normalize_ident(ident)),
-        Expr::CompoundIdentifier(parts) => parts.last().map(normalize_ident),
-        _ => None,
+    direct_column_parts(expr)
+}
+
+/// 列の限定子が学習対象の表または別名と一致するか確認する。
+fn validate_column_qualifiers(
+    columns: &[(Vec<String>, String)],
+    table: &[String],
+    alias: Option<&str>,
+    message: &str,
+) -> Result<()> {
+    for (qualifier, _) in columns {
+        if qualifier.is_empty() {
+            continue;
+        }
+        let valid = match alias {
+            Some(alias) => qualifier.len() == 1 && qualifier[0].as_str() == alias,
+            None => {
+                qualifier.len() <= table.len()
+                    && table[table.len() - qualifier.len()..] == qualifier[..]
+            }
+        };
+        if !valid {
+            return Err(invalid(message));
+        }
     }
+    Ok(())
 }
 
 /// 追加の句・式・結合・修飾を含まない単純な SELECT 本体か確かめる。
@@ -164,12 +203,14 @@ pub fn training_select_query(query: &Query) -> Result<TrainingSelect> {
             "ML training requires exactly two direct column references.",
         ));
     }
-    let time_column = direct_column(&select.projection[0]).ok_or_else(|| {
-        unsupported("ML training requires direct column references without expressions.")
-    })?;
-    let value_column = direct_column(&select.projection[1]).ok_or_else(|| {
-        unsupported("ML training requires direct column references without expressions.")
-    })?;
+    let mut columns = Vec::with_capacity(2);
+    for item in &select.projection {
+        columns.push(direct_column(item).ok_or_else(|| {
+            unsupported("ML training requires direct column references without expressions.")
+        })?);
+    }
+    let time_column = columns[0].1.clone();
+    let value_column = columns[1].1.clone();
     if time_column == value_column {
         return Err(invalid(
             "ML training requires distinct time and value columns.",
@@ -225,6 +266,13 @@ pub fn training_select_query(query: &Query) -> Result<TrainingSelect> {
     let table = normalize_name(name)
         .filter(|parts| !parts.is_empty() && parts.len() <= 3)
         .ok_or_else(|| invalid("Invalid table name in the ML training SELECT."))?;
+    let alias = alias.as_ref().map(|alias| normalize_ident(&alias.name));
+    validate_column_qualifiers(
+        &columns,
+        &table,
+        alias.as_deref(),
+        "Invalid column qualification in the ML training SELECT.",
+    )?;
     Ok(TrainingSelect {
         table,
         time_column,
@@ -271,30 +319,12 @@ pub fn classification_training_select_query(query: &Query) -> Result<Classificat
                 ));
             }
         };
-        match expr {
-            Expr::Identifier(ident) => columns.push((Vec::new(), normalize_ident(ident))),
-            Expr::CompoundIdentifier(parts) => {
-                let Some((column, qualifier)) = parts.split_last() else {
-                    return Err(unsupported(
-                        "ML classification training requires direct column references without expressions.",
-                    ));
-                };
-                if qualifier.is_empty() {
-                    return Err(unsupported(
-                        "ML classification training requires direct column references without expressions.",
-                    ));
-                }
-                columns.push((
-                    qualifier.iter().map(normalize_ident).collect::<Vec<_>>(),
-                    normalize_ident(column),
-                ));
-            }
-            _ => {
-                return Err(unsupported(
-                    "ML classification training requires direct column references without expressions.",
-                ));
-            }
-        }
+        let column = direct_column_parts(expr).ok_or_else(|| {
+            unsupported(
+                "ML classification training requires direct column references without expressions.",
+            )
+        })?;
+        columns.push(column);
     }
     let [table] = select.from.as_slice() else {
         return Err(unsupported(
@@ -350,27 +380,19 @@ pub fn classification_training_select_query(query: &Query) -> Result<Classificat
         .ok_or_else(|| invalid("Invalid table name in the ML classification training SELECT."))?;
     let alias = alias.as_ref().map(|alias| normalize_ident(&alias.name));
     let mut seen = BTreeSet::new();
-    for (qualifier, column) in &columns {
+    for (_, column) in &columns {
         if !seen.insert(column.clone()) {
             return Err(invalid(
                 "ML classification training requires distinct columns.",
             ));
         }
-        if !qualifier.is_empty() {
-            let valid = match &alias {
-                Some(alias) => qualifier.as_slice() == [alias.as_str()],
-                None => {
-                    qualifier.len() <= table.len()
-                        && table[table.len() - qualifier.len()..] == qualifier[..]
-                }
-            };
-            if !valid {
-                return Err(invalid(
-                    "Invalid column qualification in the ML classification training SELECT.",
-                ));
-            }
-        }
     }
+    validate_column_qualifiers(
+        &columns,
+        &table,
+        alias.as_deref(),
+        "Invalid column qualification in the ML classification training SELECT.",
+    )?;
     let label = columns
         .pop()
         .map(|(_, column)| column)
@@ -499,8 +521,8 @@ fn parse_inference_function(f: &Function, name: &str) -> Result<InferencePlan> {
                 .ok_or_else(|| invalid("FORECAST expects a model name."))?;
             let periods = integer_literal(arg_expr(&args[1], "periods")?)
                 .ok_or_else(|| invalid("FORECAST periods must be an integer literal."))?;
-            if !(1..=64).contains(&periods) {
-                return Err(invalid("FORECAST periods must be between 1 and 64."));
+            if !(1..=120).contains(&periods) {
+                return Err(invalid("FORECAST periods must be between 1 and 120."));
             }
             Ok(InferencePlan {
                 kind: MlModelKind::Forecast,
@@ -748,6 +770,75 @@ mod tests {
     }
 
     #[test]
+    fn training_select_checks_column_qualifiers_against_table_or_alias() {
+        for sql in [
+            "SELECT wrong.ts, s.y FROM db.s.sales AS s",
+            "SELECT s.ts, wrong.y FROM db.s.sales AS s",
+            "SELECT other.ts, y FROM db.s.sales",
+            "SELECT db.s.other.ts, y FROM db.s.sales",
+            "SELECT \"s\".ts, s.y FROM db.s.sales AS s",
+            "SELECT \"S\".ts, \"s\".y FROM db.s.sales AS s",
+            "SELECT \"sales\".ts, \"sales\".y FROM db.s.sales",
+            "SELECT db.s.sales.ts, y FROM \"db\".\"s\".\"sales\"",
+        ] {
+            assert_eq!(
+                training_select(sql).unwrap_err().code,
+                ErrorCode::InvalidParameterValue,
+                "{sql}"
+            );
+        }
+        for (sql, table, time_column, value_column) in [
+            (
+                "SELECT ts, y FROM db.s.sales",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT s.ts, s.y FROM db.s.sales AS s",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT db.s.sales.ts, db.s.sales.y FROM db.s.sales",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT sales.ts, sales.y FROM db.s.sales",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT \"S\".ts, \"S\".y FROM db.s.sales AS s",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT \"SALES\".ts, \"SALES\".y FROM db.s.sales",
+                vec!["DB", "S", "SALES"],
+                "TS",
+                "Y",
+            ),
+            (
+                "SELECT \"db\".\"s\".\"sales\".ts, \"db\".\"s\".\"sales\".y FROM \"db\".\"s\".\"sales\"",
+                vec!["db", "s", "sales"],
+                "TS",
+                "Y",
+            ),
+        ] {
+            let s = training_select(sql).unwrap();
+            assert_eq!(s.table, table, "{sql}");
+            assert_eq!(s.time_column, time_column, "{sql}");
+            assert_eq!(s.value_column, value_column, "{sql}");
+        }
+    }
+
+    #[test]
     fn classification_training_select_accepts_ordered_direct_columns() {
         let s = classification_training_select("SELECT x1, s.x2, s.label FROM db.s.samples AS s")
             .unwrap();
@@ -771,6 +862,9 @@ mod tests {
             "SELECT s.x1, x1, label FROM db.s.samples AS s",
             "SELECT x1 AS feature, label FROM db.s.samples",
             "SELECT wrong.x1, label FROM db.s.samples",
+            "SELECT other.x1, label FROM db.s.samples",
+            "SELECT \"s\".x1, label FROM db.s.samples AS s",
+            "SELECT \"samples\".x1, \"samples\".label FROM db.s.samples",
             "SELECT db.s.label, x1 FROM db.s.samples AS s",
             "SELECT s.x1, label FROM db.s.samples AS s WHERE label = 1",
             "SELECT s.x1, label FROM db.s.samples AS s JOIN db.s.other o ON 1 = 1",
@@ -780,6 +874,13 @@ mod tests {
             "SELECT x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, label FROM db.s.samples",
         ] {
             assert!(classification_training_select(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT \"S\".x1, \"S\".label FROM db.s.samples AS s",
+            "SELECT \"SAMPLES\".x1, \"SAMPLES\".label FROM db.s.samples",
+            "SELECT \"db\".\"s\".\"samples\".x1, \"db\".\"s\".\"samples\".label FROM \"db\".\"s\".\"samples\"",
+        ] {
+            assert!(classification_training_select(sql).is_ok(), "{sql}");
         }
         assert!(training_select("SELECT ts, y FROM db.s.sales AS s").is_ok());
     }
@@ -805,8 +906,22 @@ mod tests {
         assert_eq!(c.features, Some(vec![1.25, -0.5]));
         assert_eq!(c.periods, None);
         assert_eq!(c.value, None);
-        assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 0))").is_err());
-        assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 65))").is_err());
+        for periods in [1_u16, 64, 65, 120] {
+            let p = inference_sql(&format!("SELECT * FROM TABLE(FORECAST(db.s.f, {periods}))"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(p.kind, MlModelKind::Forecast);
+            assert_eq!(p.periods, Some(periods));
+        }
+        for periods in [0, 121, -1] {
+            assert_eq!(
+                inference_sql(&format!("SELECT * FROM TABLE(FORECAST(db.s.f, {periods}))"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidParameterValue,
+                "periods {periods}"
+            );
+        }
         assert!(inference_sql("SELECT * FROM TABLE(FORECAST(db.s.f, 1.5))").is_err());
         assert!(inference_sql("SELECT * FROM TABLE(ANOMALY_DETECTION(db.s.a, 70, NULL))").is_err());
         for sql in [

@@ -468,6 +468,30 @@ await reject(
   "table alias column list",
 );
 
+const invalidQualifierCreates = [
+  ["alias mismatch", `SELECT wrong.ts, s.y FROM ${SC}.SALES AS s`],
+  ["value alias mismatch", `SELECT s.ts, wrong.y FROM ${SC}.SALES AS s`],
+  ["different table", `SELECT other.ts, y FROM ${SC}.SALES`],
+  ["different qualified table", `SELECT ${SC}.OTHER.ts, y FROM ${SC}.SALES`],
+  ["quoted alias case", `SELECT "s".ts, s.y FROM ${SC}.SALES AS s`],
+  ["quoted table case", `SELECT "sales".ts, "sales".y FROM ${SC}.SALES`],
+  ["quoted schema case", `SELECT "ml_db"."s"."sales".ts, "ml_db"."s"."sales".y FROM ${SC}.SALES`],
+];
+const invalidQualifierNames = [];
+for (const kind of ["FORECAST", "ANOMALY_DETECTION"]) {
+  const tag = kind === "FORECAST" ? "F" : "A";
+  for (const [index, [label, select]] of invalidQualifierCreates.entries()) {
+    const name = `BAD_QUAL_${tag}_${index}`;
+    invalidQualifierNames.push(name);
+    await reject(
+      main,
+      `CREATE ML MODEL ${SC}.${name} TYPE = ${kind} AS ${select}`,
+      /^(INVALID_PARAMETER_VALUE|FEATURE_NOT_SUPPORTED)$/,
+      `invalid ${kind} column qualification: ${label}`,
+    );
+  }
+}
+
 await reject(
   main,
   `CREATE ML MODEL ${SC}.BAD_CLASS_SEASON TYPE = CLASSIFICATION SEASON_LENGTH = 7 AS SELECT ts, y FROM ${SC}.SALES`,
@@ -496,6 +520,9 @@ if (overflowCreate.error !== undefined) {
 
 const afterInvalid = await main(`SHOW ML MODELS IN SCHEMA ${SC}`);
 for (const [, name] of invalidCreates) {
+  assert(!modelShown(afterInvalid, name), `failed create published ${name}`);
+}
+for (const name of invalidQualifierNames) {
   assert(!modelShown(afterInvalid, name), `failed create published ${name}`);
 }
 assert(!modelShown(afterInvalid, "BAD_CLASS_SEASON"), "failed create published BAD_CLASS_SEASON");
@@ -564,9 +591,11 @@ console.log(
 
 const singleForecast = await main(`SELECT * FROM TABLE(FORECAST(${SC}.F, 1))`);
 assertForecastRows(singleForecast, 1, tsAt(TRAIN_N), "forecast 1 period");
-const maxForecast = await main(`SELECT * FROM TABLE(FORECAST(${SC}.F, 64))`);
-assertForecastRows(maxForecast, 64, tsAt(TRAIN_N), "forecast 64 periods");
-for (const periods of ["0", "65", "1.5", "-1", "NULL"]) {
+for (const periods of [64, 65, 120]) {
+  const forecast = await main(`SELECT * FROM TABLE(FORECAST(${SC}.F, ${periods}))`);
+  assertForecastRows(forecast, periods, tsAt(TRAIN_N), `forecast ${periods} periods`);
+}
+for (const periods of ["0", "121", "1.5", "-1", "NULL"]) {
   await reject(
     main,
     `SELECT * FROM TABLE(FORECAST(${SC}.F, ${periods}))`,
@@ -627,16 +656,18 @@ for (const [label, value, expected] of [
   assert.ok(Math.abs(parsed.lower - normalAnomaly.lower) <= 1e-9, `${label}: lower changed`);
   assert.ok(Math.abs(parsed.upper - normalAnomaly.upper) <= 1e-9, `${label}: upper changed`);
 }
-const lastHorizonTs = tsAt(TRAIN_N + 63);
-parseAnomalyRow(
-  await main(`SELECT * FROM TABLE(ANOMALY_DETECTION(${SC}.A, ${lastHorizonTs}, 100.0))`),
-  lastHorizonTs,
-  "last horizon point",
-);
+for (const horizon of [64, 65, 120]) {
+  const horizonTs = tsAt(TRAIN_N + horizon - 1);
+  parseAnomalyRow(
+    await main(`SELECT * FROM TABLE(ANOMALY_DETECTION(${SC}.A, ${horizonTs}, 100.0))`),
+    horizonTs,
+    `horizon point ${horizon}`,
+  );
+}
 for (const [label, timestamp, value] of [
   ["past timestamp", tsAt(TRAIN_N - 1), "100.0"],
   ["off-grid timestamp", nextTs + 1, "100.0"],
-  ["beyond horizon", tsAt(TRAIN_N + 64), "100.0"],
+  ["beyond horizon", tsAt(TRAIN_N + 120), "100.0"],
   ["null value", nextTs, "NULL"],
   ["non-finite value", nextTs, "CAST('NaN' AS DOUBLE)"],
 ]) {

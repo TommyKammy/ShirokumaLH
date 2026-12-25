@@ -7,6 +7,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { deviceDB } from "../src/node/device-db";
 import { BASE_URL } from "./base-url";
 import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
+import type { AuditEvent } from "../src/audit";
 import { type AccountApi, createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
 import type {
@@ -349,6 +350,8 @@ export interface HarnessOptions {
   stage?: import("../src/account/stage").StageEnv;
   beginAudit?: AccountApi["beginAudit"];
   audit?: AccountApi["audit"];
+  /** Account の監査コールバックを直接差し替える（同期保存の失敗・成功を試験する）。 */
+  auditPipe?: (event: AuditEvent) => void;
   insert?: Pick<PhysicalTables, "insertStep" | "reconcileData">;
   gate?: Partial<GateOptions>;
   /** Account DO から門に実体を合わせさせる（計画1A-03。既定は偽: 文の到着でだけ合わせる）。 */
@@ -558,7 +561,7 @@ export class Harness {
           }
         : undefined,
       this.resourceTimer,
-      (event) => {
+      this.options.auditPipe ?? ((event) => {
         const audit = this.options.audit;
         if (!audit) return;
         try {
@@ -566,7 +569,7 @@ export class Harness {
         } catch {
           /* test sink */
         }
-      },
+      }),
     );
   }
 

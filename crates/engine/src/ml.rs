@@ -29,10 +29,17 @@ pub const MAX_SEASON_LENGTH: i64 = 64;
 pub const MIN_POINTS: usize = 16;
 pub const MAX_POINTS: usize = 4096;
 pub const MIN_PERIODS: i64 = 1;
-pub const MAX_PERIODS: i64 = 64;
-pub const HORIZON: usize = 64;
+pub const MAX_PERIODS: i64 = 120;
+/// 新しく学習する時系列モデルが保存する将来の点数。
+pub const HORIZON: usize = 120;
+/// 既存の v1 成果物が保存する将来の点数。読み込みと推論だけを互換維持する。
+pub const LEGACY_HORIZON: usize = 64;
 pub const MAX_ARTIFACT_BYTES: usize = 32768;
-const ARTIFACT_FORMAT: &str = "shirokuma-ml-timeseries-v1";
+const ARTIFACT_FORMAT_V1: &str = "shirokuma-ml-timeseries-v1";
+const ARTIFACT_FORMAT_V2: &str = "shirokuma-ml-timeseries-v2";
+const CONFIDENCE_LEVEL: f64 = 0.95;
+/// 両側 95% 標準正規分位点。名目 95% 区間の係数として使う。
+const NORMAL_95_Z: f64 = 1.959_963_984_540_054;
 
 /// エンジンの ML 文の準備結果。
 #[derive(Debug)]
@@ -301,23 +308,31 @@ pub(crate) struct Artifact {
 }
 
 impl Artifact {
-    fn validate(&self) -> Result<()> {
-        if self.format != ARTIFACT_FORMAT || self.version != 1 {
-            return Err(invalid_artifact());
+    /// 成果物の形式と版の組を厳格に対応させ、その成果物が保存する将来点数を返す。
+    /// v1 は 64 点のまま変更せず読み込み、新規学習の v2 は 120 点を保存する。
+    fn horizon(&self) -> Result<usize> {
+        match (self.format.as_str(), self.version) {
+            (ARTIFACT_FORMAT_V1, 1) => Ok(LEGACY_HORIZON),
+            (ARTIFACT_FORMAT_V2, 2) => Ok(HORIZON),
+            _ => Err(invalid_artifact()),
         }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let horizon = self.horizon()?;
         if !(MIN_SEASON_LENGTH as u32..=MAX_SEASON_LENGTH as u32).contains(&self.season_length) {
             return Err(invalid_artifact());
         }
         if self.step <= 0 || self.pinned.is_empty() {
             return Err(invalid_artifact());
         }
-        if self.forecast.len() != HORIZON
-            || self.lower.len() != HORIZON
-            || self.upper.len() != HORIZON
+        if self.forecast.len() != horizon
+            || self.lower.len() != horizon
+            || self.upper.len() != horizon
         {
             return Err(invalid_artifact());
         }
-        for index in 0..HORIZON {
+        for index in 0..horizon {
             let point = self.forecast[index];
             let lower = self.lower[index];
             let upper = self.upper[index];
@@ -338,14 +353,15 @@ impl Artifact {
                 return Err(invalid_artifact());
             }
         }
-        for k in 1..=HORIZON {
+        for k in 1..=horizon {
             self.future_timestamp(k).map_err(|_| invalid_artifact())?;
         }
         Ok(())
     }
 
     fn future_timestamp(&self, step_index: usize) -> Result<i64> {
-        if step_index == 0 || step_index > HORIZON {
+        let horizon = self.horizon()?;
+        if step_index == 0 || step_index > horizon {
             return Err(invalid_artifact());
         }
         let offset = self
@@ -553,6 +569,118 @@ fn validate_values(values: &[f64]) -> Result<()> {
     Ok(())
 }
 
+/// 季節差分の平均を除去した分散から雑音標準偏差を推定する。
+///
+/// 季節差分 `y[t] - y[t-p]` の平均を除くことで、一定の線形トレンドに由来する
+/// 増分（傾き × 周期）を雑音に数えない。差分の有効点数が 2 未満なら推定不能として
+/// 0 を返し、平均と二乗偏差は Welford 法で逐次更新して大きな値でも桁落ちを避ける。
+/// 学習データだけを使い、将来の値は参照しない。差分数 m の標本分散を 1/2 して
+/// 雑音分散を推定する（分母は `2 * (m - 1)`）。
+fn seasonal_difference_noise(values: &[f64], season_length: usize) -> Result<f64> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(overflow("The ML seasonal difference input must be finite."));
+    }
+    if season_length == 0 || values.len() <= season_length + 1 {
+        return Ok(0.0);
+    }
+    let mut count = 0usize;
+    let mut mean = 0.0f64;
+    let mut sum_centered_squared = 0.0f64;
+    for index in season_length..values.len() {
+        let difference = values[index] - values[index - season_length];
+        if !difference.is_finite() {
+            return Err(overflow("The ML seasonal difference overflowed."));
+        }
+        count += 1;
+        let delta = difference - mean;
+        if !delta.is_finite() {
+            return Err(overflow("The ML seasonal difference overflowed."));
+        }
+        mean += delta / count as f64;
+        if !mean.is_finite() {
+            return Err(overflow("The ML seasonal difference overflowed."));
+        }
+        let delta2 = difference - mean;
+        if !delta2.is_finite() {
+            return Err(overflow("The ML seasonal difference overflowed."));
+        }
+        let term = delta * delta2;
+        if !term.is_finite() {
+            return Err(overflow("The ML seasonal difference overflowed."));
+        }
+        sum_centered_squared += term;
+        if !sum_centered_squared.is_finite() || sum_centered_squared < 0.0 {
+            return Err(overflow("The ML seasonal difference is invalid."));
+        }
+    }
+    if count < 2 {
+        return Ok(0.0);
+    }
+    let variance = sum_centered_squared / (2.0 * (count - 1) as f64);
+    if !variance.is_finite() || variance < 0.0 {
+        return Err(overflow("The ML seasonal difference is invalid."));
+    }
+    let sigma = variance.sqrt();
+    if !sigma.is_finite() || sigma < 0.0 {
+        return Err(overflow("The ML seasonal difference is invalid."));
+    }
+    Ok(sigma)
+}
+
+/// モデルの 95% 予測区間と季節差分から推定した雑音の 95% 幅を保守的に合成する。
+///
+/// 将来値の誤差を「モデルが推定した予測誤差」と「季節差分から推定した雑音」の
+/// 二つの成分として扱い、二乗和の平方根で区間幅を広げる近似である。両者の
+/// 独立性は仮定しない。各成分は学習データだけから得ており、名目 95% の係数と
+/// 異常判定（区間外かどうか）は変えない。
+fn conservative_interval_bounds(
+    point: f64,
+    lower: f64,
+    upper: f64,
+    noise_sigma: f64,
+) -> Result<(f64, f64)> {
+    if !point.is_finite() {
+        return Err(overflow("The ML model produced a non-finite forecast."));
+    }
+    if !lower.is_finite() {
+        return Err(overflow("The ML model produced a non-finite lower bound."));
+    }
+    if !upper.is_finite() {
+        return Err(overflow("The ML model produced a non-finite upper bound."));
+    }
+    if lower > upper {
+        return Err(invalid_ml(
+            "The time series model produced an invalid prediction interval.",
+        ));
+    }
+    if !noise_sigma.is_finite() || noise_sigma < 0.0 {
+        return Err(overflow("The ML seasonal difference is invalid."));
+    }
+    let noise_half_width = NORMAL_95_Z * noise_sigma;
+    if !noise_half_width.is_finite() {
+        return Err(overflow(
+            "The ML model produced a non-finite prediction interval.",
+        ));
+    }
+    let lower_span = (point - lower).max(0.0);
+    let upper_span = (upper - point).max(0.0);
+    let lower_span = lower_span.hypot(noise_half_width);
+    let upper_span = upper_span.hypot(noise_half_width);
+    let conservative_lower = lower.min(point - lower_span);
+    let conservative_upper = upper.max(point + upper_span);
+    if !conservative_lower.is_finite() || !conservative_upper.is_finite() {
+        return Err(overflow(
+            "The ML model produced a non-finite prediction interval.",
+        ));
+    }
+    if conservative_lower > conservative_upper {
+        return Err(invalid_ml(
+            "The time series model produced an invalid prediction interval.",
+        ));
+    }
+    Ok((conservative_lower, conservative_upper))
+}
+
 fn fit_series(values: &[f64], season_length: usize) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     validate_values(values)?;
     // MSTL は内部で f32 に変換するため、大きな定数成分を f64 で除いてから学習し、
@@ -574,7 +702,7 @@ fn fit_series(values: &[f64], season_length: usize) -> Result<(Vec<f64>, Vec<f64
         .fit(&centered)
         .map_err(|_| invalid_ml("The time series model could not be fitted."))?;
     let forecast = fitted
-        .predict(HORIZON, Some(0.95))
+        .predict(HORIZON, Some(CONFIDENCE_LEVEL))
         .map_err(|_| invalid_ml("The time series model could not be forecast."))?;
     let intervals = forecast.intervals.ok_or_else(|| {
         EngineError::internal("The time series model did not return prediction intervals.")
@@ -587,9 +715,22 @@ fn fit_series(values: &[f64], season_length: usize) -> Result<(Vec<f64>, Vec<f64
             "The time series model returned an unexpected forecast length.",
         ));
     }
-    let point: Vec<f64> = forecast.point.iter().map(|value| value + offset).collect();
-    let lower: Vec<f64> = intervals.lower.iter().map(|value| value + offset).collect();
-    let upper: Vec<f64> = intervals.upper.iter().map(|value| value + offset).collect();
+    let noise_sigma = seasonal_difference_noise(&centered, season_length)?;
+    let mut point = Vec::with_capacity(HORIZON);
+    let mut lower = Vec::with_capacity(HORIZON);
+    let mut upper = Vec::with_capacity(HORIZON);
+    for index in 0..HORIZON {
+        let center = forecast.point[index];
+        let (conservative_lower, conservative_upper) = conservative_interval_bounds(
+            center,
+            intervals.lower[index],
+            intervals.upper[index],
+            noise_sigma,
+        )?;
+        point.push(center + offset);
+        lower.push(conservative_lower + offset);
+        upper.push(conservative_upper + offset);
+    }
     for (label, values) in [
         ("forecast", &point),
         ("lower bound", &lower),
@@ -656,8 +797,8 @@ pub(crate) fn train_artifact(
     }
     let (forecast, lower, upper) = fit_series(&series.values, season_length)?;
     let artifact = Artifact {
-        format: ARTIFACT_FORMAT.to_string(),
-        version: 1,
+        format: ARTIFACT_FORMAT_V2.to_string(),
+        version: 2,
         season_length: u32::try_from(season_length)
             .map_err(|_| EngineError::internal("invalid season length"))?,
         last_timestamp,
@@ -715,9 +856,10 @@ pub(crate) fn build_forecast_result(
     periods: usize,
     select: &StatementResult,
 ) -> Result<StatementResult> {
-    if periods == 0 || periods > HORIZON {
+    let horizon = artifact.horizon()?;
+    if periods == 0 || periods > horizon {
         return Err(invalid_ml(format!(
-            "periods must be an integer between {MIN_PERIODS} and {MAX_PERIODS}."
+            "periods must be an integer between {MIN_PERIODS} and {horizon}."
         )));
     }
     let mut timestamps = Vec::with_capacity(periods);
@@ -751,15 +893,18 @@ pub(crate) fn build_anomaly_result(
     if !value.is_finite() {
         return Err(overflow("The ML anomaly value must be finite."));
     }
+    let horizon = artifact.horizon()?;
     let mut found = None;
-    for k in 1..=HORIZON {
+    for k in 1..=horizon {
         if artifact.future_timestamp(k)? == timestamp {
             found = Some(k - 1);
             break;
         }
     }
     let index = found.ok_or_else(|| {
-        invalid_ml("The timestamp must be one of the next 64 grid points of the ML model.")
+        invalid_ml(format!(
+            "The timestamp must be one of the next {horizon} grid points of the ML model."
+        ))
     })?;
     let lower = artifact.lower[index];
     let upper = artifact.upper[index];
@@ -841,8 +986,8 @@ mod tests {
         mapping_pins: Vec<ArtifactMappingPin>,
     ) -> Artifact {
         Artifact {
-            format: ARTIFACT_FORMAT.to_string(),
-            version: 1,
+            format: ARTIFACT_FORMAT_V2.to_string(),
+            version: 2,
             season_length: 7,
             last_timestamp: 10,
             step: 1,
@@ -852,6 +997,37 @@ mod tests {
             pinned,
             mapping_pins,
         }
+    }
+
+    fn legacy_artifact_with_versions(
+        pinned: Vec<ArtifactPin>,
+        mapping_pins: Vec<ArtifactMappingPin>,
+    ) -> Artifact {
+        Artifact {
+            format: ARTIFACT_FORMAT_V1.to_string(),
+            version: 1,
+            season_length: 7,
+            last_timestamp: 10,
+            step: 1,
+            forecast: vec![5.0; LEGACY_HORIZON],
+            lower: vec![4.0; LEGACY_HORIZON],
+            upper: vec![6.0; LEGACY_HORIZON],
+            pinned,
+            mapping_pins,
+        }
+    }
+
+    fn pin(name: &str) -> ArtifactPin {
+        ArtifactPin {
+            name: name.into(),
+            table_uuid: "uuid".into(),
+            snapshot_id: Some(1),
+            schema_id: 0,
+        }
+    }
+
+    fn encode_artifact(artifact: &Artifact) -> String {
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(artifact).unwrap())
     }
 
     fn synthetic(length: usize, period: usize) -> Vec<f64> {
@@ -899,14 +1075,14 @@ mod tests {
                 ErrorCode::InvalidParameterValue
             );
         }
-        for periods in [1, 14, 64] {
+        for periods in [1, 14, 64, 120] {
             let action = MlAction::from_value(serde_json::json!({
                 "action": "forecast", "artifact": "e30=", "periods": periods
             }))
             .unwrap();
             action.validate().unwrap();
         }
-        for periods in [-1, 0, 65] {
+        for periods in [-1, 0, 121] {
             let action = MlAction::from_value(serde_json::json!({
                 "action": "forecast", "artifact": "e30=", "periods": periods
             }))
@@ -1070,6 +1246,223 @@ mod tests {
             decode_artifact(&encoded).unwrap_err().code,
             ErrorCode::InvalidParameterValue
         );
+    }
+
+    #[test]
+    fn ml_artifact_v1_stays_64_and_v2_is_strictly_120() {
+        let select = result(&[1, 2, 3], &[1.0, 2.0, 3.0]);
+
+        let legacy = legacy_artifact_with_versions(vec![pin("DB.S.T")], vec![]);
+        legacy.validate().unwrap();
+        let decoded_legacy = decode_artifact(&encode_artifact(&legacy)).unwrap();
+        assert_eq!(decoded_legacy.format, ARTIFACT_FORMAT_V1);
+        assert_eq!(decoded_legacy.version, 1);
+        assert_eq!(decoded_legacy.horizon().unwrap(), LEGACY_HORIZON);
+        assert_eq!(decoded_legacy.forecast.len(), LEGACY_HORIZON);
+        let legacy_full = build_forecast_result(&decoded_legacy, LEGACY_HORIZON, &select).unwrap();
+        assert_eq!(legacy_full.batches[0].num_rows(), LEGACY_HORIZON);
+        let legacy_timestamps = legacy_full.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            legacy_timestamps.value(LEGACY_HORIZON - 1),
+            10 + LEGACY_HORIZON as i64
+        );
+        for periods in [0, LEGACY_HORIZON + 1, HORIZON] {
+            assert_eq!(
+                build_forecast_result(&decoded_legacy, periods, &select)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidParameterValue,
+                "legacy periods {periods}"
+            );
+        }
+        for value in [4.0, 6.0] {
+            let result = build_anomaly_result(&decoded_legacy, 74, value, &select).unwrap();
+            assert!(
+                !result.batches[0]
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .unwrap()
+                    .value(0)
+            );
+        }
+        assert!(
+            build_anomaly_result(&decoded_legacy, 75, 5.0, &select)
+                .unwrap_err()
+                .code
+                == ErrorCode::InvalidParameterValue
+        );
+
+        let current = artifact_with_versions(vec![pin("DB.S.T")], vec![]);
+        current.validate().unwrap();
+        let decoded_current = decode_artifact(&encode_artifact(&current)).unwrap();
+        assert_eq!(decoded_current.format, ARTIFACT_FORMAT_V2);
+        assert_eq!(decoded_current.version, 2);
+        assert_eq!(decoded_current.horizon().unwrap(), HORIZON);
+        assert_eq!(decoded_current.forecast.len(), HORIZON);
+        assert!(build_forecast_result(&decoded_current, 65, &select).is_ok());
+        let current_full = build_forecast_result(&decoded_current, HORIZON, &select).unwrap();
+        assert_eq!(current_full.batches[0].num_rows(), HORIZON);
+        let current_timestamps = current_full.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(current_timestamps.value(HORIZON - 1), 10 + HORIZON as i64);
+        for periods in [0, HORIZON + 1] {
+            assert_eq!(
+                build_forecast_result(&decoded_current, periods, &select)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidParameterValue,
+                "current periods {periods}"
+            );
+        }
+        assert!(build_anomaly_result(&decoded_current, 10 + HORIZON as i64, 5.0, &select).is_ok());
+        assert!(
+            build_anomaly_result(&decoded_current, 10 + HORIZON as i64 + 1, 5.0, &select)
+                .unwrap_err()
+                .code
+                == ErrorCode::InvalidParameterValue
+        );
+
+        let invalid = |mutate: &dyn Fn(&mut Artifact)| {
+            let mut artifact = current.clone();
+            mutate(&mut artifact);
+            let encoded = encode_artifact(&artifact);
+            assert_eq!(
+                decode_artifact(&encoded).unwrap_err().code,
+                ErrorCode::InvalidParameterValue
+            );
+        };
+        invalid(&|artifact| artifact.format = ARTIFACT_FORMAT_V1.to_string());
+        invalid(&|artifact| artifact.version = 1);
+        invalid(&|artifact| artifact.format = "shirokuma-ml-timeseries-v3".into());
+        invalid(&|artifact| artifact.version = 3);
+        invalid(&|artifact| artifact.season_length = 1);
+        invalid(&|artifact| artifact.season_length = 65);
+        invalid(&|artifact| {
+            artifact.forecast.pop();
+        });
+        invalid(&|artifact| {
+            artifact.lower.truncate(LEGACY_HORIZON);
+        });
+        invalid(&|artifact| artifact.upper.push(6.0));
+        invalid(&|artifact| {
+            artifact.forecast = vec![5.0; LEGACY_HORIZON];
+            artifact.lower = vec![4.0; LEGACY_HORIZON];
+            artifact.upper = vec![6.0; LEGACY_HORIZON];
+        });
+
+        let mut legacy_v2 = legacy.clone();
+        legacy_v2.version = 2;
+        assert_eq!(
+            decode_artifact(&encode_artifact(&legacy_v2))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+        let mut legacy_long = legacy.clone();
+        legacy_long.forecast = vec![5.0; HORIZON];
+        legacy_long.lower = vec![4.0; HORIZON];
+        legacy_long.upper = vec![6.0; HORIZON];
+        assert_eq!(
+            decode_artifact(&encode_artifact(&legacy_long))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+        let mut legacy_bad_format = legacy.clone();
+        legacy_bad_format.format = ARTIFACT_FORMAT_V2.to_string();
+        assert_eq!(
+            decode_artifact(&encode_artifact(&legacy_bad_format))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+
+        for mut value in [
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::to_value(&current).unwrap(),
+        ] {
+            value
+                .as_object_mut()
+                .unwrap()
+                .insert("extra".into(), serde_json::json!(1));
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&value).unwrap());
+            assert_eq!(
+                decode_artifact(&encoded).unwrap_err().code,
+                ErrorCode::InvalidParameterValue
+            );
+        }
+    }
+
+    #[test]
+    fn ml_timestamp_grid_overflow_covers_120_points_and_legacy_limit() {
+        let select = result(&[1, 2, 3], &[1.0, 2.0, 3.0]);
+        let last_fits_120 = i64::MAX - HORIZON as i64;
+        let mut current = artifact_with_versions(vec![pin("DB.S.T")], vec![]);
+        current.last_timestamp = last_fits_120;
+        current.step = 1;
+        current.validate().unwrap();
+        assert_eq!(current.future_timestamp(HORIZON).unwrap(), i64::MAX);
+        assert_eq!(
+            current.future_timestamp(HORIZON + 1).unwrap_err().code,
+            ErrorCode::InvalidParameterValue
+        );
+
+        let last_overflows_120 = i64::MAX - HORIZON as i64 + 1;
+        let mut legacy = legacy_artifact_with_versions(vec![pin("DB.S.T")], vec![]);
+        legacy.last_timestamp = last_overflows_120;
+        legacy.step = 1;
+        legacy.validate().unwrap();
+        assert_eq!(
+            legacy.future_timestamp(LEGACY_HORIZON).unwrap(),
+            i64::MAX - 55
+        );
+        assert_eq!(
+            build_forecast_result(&legacy, LEGACY_HORIZON, &select)
+                .unwrap()
+                .batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(LEGACY_HORIZON - 1),
+            i64::MAX - 55
+        );
+
+        let mut overflow = artifact_with_versions(vec![pin("DB.S.T")], vec![]);
+        overflow.last_timestamp = last_overflows_120;
+        overflow.step = 1;
+        assert_eq!(
+            overflow.validate().unwrap_err().code,
+            ErrorCode::InvalidParameterValue
+        );
+        assert_eq!(
+            decode_artifact(&encode_artifact(&overflow))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+
+        let near_max: Vec<i64> = (0..28).map(|index| i64::MAX - 27 - 100 + index).collect();
+        let train_overflow = train_artifact(
+            Series {
+                times: near_max,
+                values: vec![1.0; 28],
+            },
+            7,
+            vec![pin("DB.S.T")],
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(train_overflow.code, ErrorCode::NumericValueOutOfRange);
     }
 
     #[test]
@@ -1502,8 +1895,32 @@ mod tests {
                 .code,
             ErrorCode::NumericValueOutOfRange
         );
+        let full = build_forecast_result(&artifact, HORIZON, &select).unwrap();
+        assert_eq!(full.batches[0].num_rows(), HORIZON);
+        let full_timestamps = full.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(full_timestamps.value(HORIZON - 1), 10 + 2 * HORIZON as i64);
+        assert!(
+            !build_anomaly_result(&artifact, 10 + 2 * HORIZON as i64, 5.0, &select)
+                .unwrap()
+                .batches[0]
+                .column(4)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .value(0)
+        );
         assert_eq!(
-            build_forecast_result(&artifact, 65, &select)
+            build_anomaly_result(&artifact, 10 + 2 * HORIZON as i64 + 2, 5.0, &select)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+        assert_eq!(
+            build_forecast_result(&artifact, HORIZON + 1, &select)
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidParameterValue
@@ -1557,6 +1974,96 @@ mod tests {
         for index in 0..HORIZON {
             assert!(lower[index] <= point[index] && point[index] <= upper[index]);
         }
+    }
+
+    #[test]
+    fn ml_seasonal_difference_noise_removes_linear_trend() {
+        let period = 7usize;
+        let linear: Vec<f64> = (0..120).map(|index| 3.0 * index as f64 - 12.0).collect();
+        assert_eq!(seasonal_difference_noise(&linear, period).unwrap(), 0.0);
+        let large_offset_linear: Vec<f64> = (0..120)
+            .map(|index| 1_000_000_000_000.0 + 2.0 * index as f64)
+            .collect();
+        assert_eq!(
+            seasonal_difference_noise(&large_offset_linear, period).unwrap(),
+            0.0
+        );
+        let fractional_linear: Vec<f64> = (0..120).map(|index| 0.1 * index as f64 + 4.0).collect();
+        assert!(seasonal_difference_noise(&fractional_linear, period).unwrap() < 1e-9);
+
+        let seasonal = synthetic(210, period);
+        let base = seasonal_difference_noise(&seasonal, period).unwrap();
+        assert!(base > 0.0);
+        for slope in [0.25, 1.0, 7.5, -3.0] {
+            let sloped: Vec<f64> = seasonal
+                .iter()
+                .enumerate()
+                .map(|(index, value)| value + slope * index as f64)
+                .collect();
+            let with_slope = seasonal_difference_noise(&sloped, period).unwrap();
+            assert!(
+                with_slope <= base + 1e-12,
+                "slope {slope}: noise {with_slope} exceeded base {base}"
+            );
+            assert!(
+                (with_slope - base).abs() <= base * 1e-12 + 1e-12,
+                "slope {slope}: noise {with_slope} changed from base {base}"
+            );
+        }
+
+        assert_eq!(seasonal_difference_noise(&[1.0, 2.0], 1).unwrap(), 0.0);
+        assert_eq!(seasonal_difference_noise(&[1.0, 2.0, 3.0], 2).unwrap(), 0.0);
+        for non_finite in [
+            vec![1.0, f64::NAN, 2.0],
+            vec![1.0, f64::INFINITY, 2.0],
+            vec![1.0, f64::NEG_INFINITY, 2.0],
+        ] {
+            assert_eq!(
+                seasonal_difference_noise(&non_finite, 1).unwrap_err().code,
+                ErrorCode::NumericValueOutOfRange
+            );
+        }
+        assert_eq!(
+            seasonal_difference_noise(&[f64::MAX, 0.0, f64::MAX / 2.0], 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::NumericValueOutOfRange
+        );
+    }
+
+    #[test]
+    fn ml_conservative_interval_rejects_non_finite_before_combining() {
+        for (point, lower, upper) in [
+            (f64::NAN, 4.0, 6.0),
+            (f64::INFINITY, 4.0, 6.0),
+            (5.0, f64::NAN, 6.0),
+            (5.0, f64::NEG_INFINITY, 6.0),
+            (5.0, 4.0, f64::NAN),
+            (5.0, 4.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                conservative_interval_bounds(point, lower, upper, 0.5)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NumericValueOutOfRange
+            );
+        }
+        assert_eq!(
+            conservative_interval_bounds(5.0, 7.0, 6.0, 0.5)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParameterValue
+        );
+        assert_eq!(
+            conservative_interval_bounds(5.0, 4.0, 6.0, f64::NAN)
+                .unwrap_err()
+                .code,
+            ErrorCode::NumericValueOutOfRange
+        );
+        let (lower, upper) = conservative_interval_bounds(5.0, 4.5, 5.5, 1.0).unwrap();
+        assert!(lower.is_finite() && upper.is_finite());
+        assert!(lower <= 4.5 && 5.5 <= upper);
+        assert!(lower <= 5.0 && 5.0 <= upper);
     }
 
     #[test]
@@ -1847,6 +2354,163 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// 報告書 `docs/measurements/stage-2-exit-review.md` の s2-seasonal-v1 と同じ
+    /// 生成法・順序（種、LCG、Box-Muller、小数点以下7桁への丸め）で系列を作る。
+    fn s2_seasonal_values(p: usize, j: u32, length: usize) -> Vec<f64> {
+        let mut seed = 20261225u32
+            .wrapping_add((p as u32).wrapping_mul(100))
+            .wrapping_add(j);
+        let mut next_u = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (f64::from(seed) + 0.5) / 4294967296.0
+        };
+        (0..length)
+            .map(|i| {
+                let noise =
+                    (-2.0 * next_u().ln()).sqrt() * (2.0 * std::f64::consts::PI * next_u()).cos();
+                let value =
+                    100.0 + 10.0 * (2.0 * std::f64::consts::PI * i as f64 / p as f64).sin() + noise;
+                format!("{value:.7}").parse::<f64>().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ml_s2_seasonal_v1_regression_meets_adr_quality_with_full_120_points() {
+        for p in [7usize, 24usize] {
+            let train_len = 30 * p;
+            let horizon = (5 * p).min(HORIZON);
+            assert_eq!(horizon, 5 * p);
+            let mut covered = 0usize;
+            let mut total = 0usize;
+            let mut abs_error = 0.0;
+            let mut baseline_error = 0.0;
+            let mut tp = 0usize;
+            let mut fp = 0usize;
+            let mut false_negative = 0usize;
+            for j in 0..10u32 {
+                let values = s2_seasonal_values(p, j, 35 * p);
+                let times: Vec<i64> = (0..train_len as i64).map(|i| i + 1).collect();
+                let select = result(&times, &values[..train_len]);
+                let bytes = train_artifact(
+                    extract_series(&select).unwrap(),
+                    p,
+                    vec![pin("DB.S.T")],
+                    vec![],
+                )
+                .unwrap();
+                assert!(bytes.len() <= MAX_ARTIFACT_BYTES);
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let artifact = decode_artifact(&encoded).unwrap();
+                assert_eq!(artifact.format, ARTIFACT_FORMAT_V2);
+                assert_eq!(artifact.version, 2);
+                assert_eq!(artifact.horizon().unwrap(), HORIZON);
+                assert_eq!(artifact.forecast.len(), HORIZON);
+                assert_eq!(artifact.lower.len(), HORIZON);
+                assert_eq!(artifact.upper.len(), HORIZON);
+
+                let forecast = build_forecast_result(&artifact, horizon, &select).unwrap();
+                let batch = &forecast.batches[0];
+                let timestamps = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let point = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let lower = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let upper = batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                for i in 0..horizon {
+                    let timestamp = (train_len + i + 1) as i64;
+                    assert_eq!(timestamps.value(i), timestamp);
+                    let actual = values[train_len + i];
+                    let predicted = point.value(i);
+                    let l = lower.value(i);
+                    let u = upper.value(i);
+                    assert!(predicted.is_finite() && l.is_finite() && u.is_finite());
+                    assert!(l <= predicted && predicted <= u && l <= u);
+                    assert_eq!(predicted, artifact.forecast[i]);
+                    assert_eq!(l, artifact.lower[i]);
+                    assert_eq!(u, artifact.upper[i]);
+                    total += 1;
+                    if actual >= l && actual <= u {
+                        covered += 1;
+                    }
+                    abs_error += (actual - predicted).abs();
+                    baseline_error += (actual - values[train_len + i - p]).abs();
+
+                    let k = j as usize * horizon + i;
+                    let anomalous = k % 20 == 9;
+                    let observed = if anomalous {
+                        let sign = if (k / 20).is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        actual + 6.0 * sign
+                    } else {
+                        actual
+                    };
+                    let anomaly =
+                        build_anomaly_result(&artifact, timestamp, observed, &select).unwrap();
+                    let anomaly_batch = &anomaly.batches[0];
+                    assert_eq!(anomaly_batch.num_rows(), 1);
+                    let flagged = anomaly_batch
+                        .column(4)
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .unwrap()
+                        .value(0);
+                    assert_eq!(
+                        flagged,
+                        observed < l || observed > u,
+                        "anomaly flag must use the same 95% interval at p={p} j={j} i={i}"
+                    );
+                    match (anomalous, flagged) {
+                        (true, true) => tp += 1,
+                        (false, true) => fp += 1,
+                        (true, false) => false_negative += 1,
+                        (false, false) => {}
+                    }
+                }
+            }
+            assert_eq!(total, 10 * horizon);
+            if p == 24 {
+                assert_eq!(horizon, HORIZON);
+                assert_eq!(total, 1200);
+            }
+            let expected_anomalies = (0..10 * horizon).filter(|k| k % 20 == 9).count();
+            assert_eq!(tp + false_negative, expected_anomalies);
+            let coverage = covered as f64 / total as f64;
+            let mae = abs_error / total as f64;
+            let baseline_mae = baseline_error / total as f64;
+            let f1 = 2.0 * tp as f64 / (2.0 * tp as f64 + fp as f64 + false_negative as f64);
+            println!(
+                "ml s2-seasonal-v1 p={p}: interval coverage={covered}/{total} ({coverage:.4}), MAE={mae:.4}, seasonal-naive MAE={baseline_mae:.4}, TP={tp} FP={fp} FN={false_negative} F1={f1:.4}"
+            );
+            assert!(
+                (0.90..=0.99).contains(&coverage),
+                "p={p}: interval coverage {coverage} outside 90..=99%"
+            );
+            assert!(
+                mae <= baseline_mae + 1e-12,
+                "p={p}: MAE {mae} exceeds seasonal-naive {baseline_mae}"
+            );
+            assert!(f1 >= 0.80, "p={p}: F1 {f1} below 0.80");
+        }
     }
 
     #[test]

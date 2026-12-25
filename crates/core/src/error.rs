@@ -41,6 +41,7 @@ pub enum ErrorCode {
     ObjectHasDependents,
     InvalidState,
     InvalidParameterValue,
+    SequenceExhausted,
     RegistrationLimitReached,
     // 計画03で加えたもの
     InvalidValueForType,
@@ -90,6 +91,7 @@ impl ErrorCode {
         ErrorCode::ObjectHasDependents,
         ErrorCode::InvalidState,
         ErrorCode::InvalidParameterValue,
+        ErrorCode::SequenceExhausted,
         ErrorCode::RegistrationLimitReached,
         ErrorCode::InvalidValueForType,
         ErrorCode::AuthorizationUnavailable,
@@ -135,6 +137,7 @@ impl ErrorCode {
             ErrorCode::ObjectHasDependents => "OBJECT_HAS_DEPENDENTS",
             ErrorCode::InvalidState => "INVALID_STATE",
             ErrorCode::InvalidParameterValue => "INVALID_PARAMETER_VALUE",
+            ErrorCode::SequenceExhausted => "SEQUENCE_EXHAUSTED",
             ErrorCode::RegistrationLimitReached => "REGISTRATION_LIMIT_REACHED",
             ErrorCode::InvalidValueForType => "INVALID_VALUE_FOR_TYPE",
             ErrorCode::AuthorizationUnavailable => "AUTHORIZATION_UNAVAILABLE",
@@ -168,6 +171,7 @@ impl ErrorCode {
             | ErrorCode::OperationIdExpired
             | ErrorCode::OperationIdClockSkew
             | ErrorCode::InvalidParameterValue => "22023",
+            ErrorCode::SequenceExhausted => "2200H",
             ErrorCode::InvalidPrivilege | ErrorCode::RoleGrantCycle => "0LP01",
             ErrorCode::DependentGrantsExist
             | ErrorCode::CurrentGrantsExist

@@ -5,6 +5,26 @@ umask 077
 cd "$(dirname "$0")/.."
 source deploy/native/env.sh
 [[ "$SHIROKUMA_S3_ENDPOINT" == http://localhost:8333 ]]
+# SHIROKUMA_GC_PREBUILT=1 はサーバー・Wasm・Node版の成果物だけを再利用し、CLIは毎回ビルドする。
+prebuilt="${SHIROKUMA_GC_PREBUILT:-0}"
+case "$prebuilt" in
+  0|1) ;;
+  *)
+    echo "NG: invalid SHIROKUMA_GC_PREBUILT: $prebuilt (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
+server="$PWD/target/debug/shirokuma-server"
+if [[ "$prebuilt" == 1 ]]; then
+  if [[ ! -x "$server" || ! -s apps/edge/wasm/core.wasm || ! -s apps/edge/dist/node-server.mjs ]]; then
+    echo "NG: SHIROKUMA_GC_PREBUILT=1 requires executable target/debug/shirokuma-server, nonempty apps/edge/wasm/core.wasm and apps/edge/dist/node-server.mjs" >&2
+    exit 1
+  fi
+else
+  apps/edge/scripts/build-core.sh >/dev/null
+  pnpm --dir apps/edge build:node >/dev/null
+fi
+pnpm --dir apps/cli build >/dev/null
 work="$(mktemp -d)"
 pids=()
 cleanup() {
@@ -21,9 +41,6 @@ ready() {
   echo "Not ready: $1" >&2
   exit 1
 }
-apps/edge/scripts/build-core.sh >/dev/null
-pnpm --dir apps/cli build >/dev/null
-pnpm --dir apps/edge build:node >/dev/null
 export STAGE_ENDPOINT="$SHIROKUMA_S3_ENDPOINT" STAGE_REGION="$SHIROKUMA_S3_REGION"
 export STAGE_ACCESS_KEY_ID="$SHIROKUMA_S3_ACCESS_KEY_ID" STAGE_SECRET_ACCESS_KEY="$SHIROKUMA_S3_SECRET_ACCESS_KEY"
 export STORAGE_INTEGRATION_ENDPOINT="$SHIROKUMA_S3_ENDPOINT" STORAGE_INTEGRATION_REGION="$SHIROKUMA_S3_REGION"
@@ -31,13 +48,13 @@ export STORAGE_INTEGRATION_ACCESS_KEY_ID="$SHIROKUMA_S3_ACCESS_KEY_ID" STORAGE_I
 export STAGE_ENCRYPTION_KEY="$(openssl rand -hex 32)" BETTER_AUTH_SECRET="$(openssl rand -hex 32)"
 export STAGE_BUCKET="stage-test-$(openssl rand -hex 10)"
 probe=stage
-server=""
 engine=http://127.0.0.1:18388
 if [[ "${LH_TEST:-}" == copy || "${LH_TEST:-}" == sf1 || "${LH_TEST:-}" == ingest ]]; then
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:* ]]
-  cargo build --quiet -p shirokuma-server
-  server="$PWD/target/debug/shirokuma-server"
-  SHIROKUMA_LISTEN=127.0.0.1:18388 target/debug/shirokuma-server >"$work/engine" 2>&1 &
+  if [[ "$prebuilt" != 1 ]]; then
+    cargo build --quiet -p shirokuma-server
+  fi
+  SHIROKUMA_LISTEN=127.0.0.1:18388 "$server" >"$work/engine" 2>&1 &
   pids+=($!)
   ready 18388
   probe="$LH_TEST"

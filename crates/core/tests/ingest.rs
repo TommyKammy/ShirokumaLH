@@ -208,6 +208,95 @@ fn ingest_pipe_tick_pause_and_integration_dependents() {
 }
 
 #[test]
+fn pipe_run_audit_profile_pending_and_ack() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "INGEST");
+    fx.schema(&admin, "INGEST.S", false);
+    let wh = fx.warehouse(&admin, "WH");
+    let table = fx.table(&admin, "INGEST.S.T", &["ID"]);
+    let stage = fx.ok(
+        &admin,
+        ObjectKind::Stage,
+        "INGEST.S.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
+            integration: None,
+        },
+    );
+    fx.cat.set_task_minute_millis(1000).unwrap();
+    let now = fx.now;
+    fx.ok(
+        &admin,
+        ObjectKind::Pipe,
+        "INGEST.S.P",
+        Detail::Pipe(PipeDetail {
+            warehouse: wh,
+            table,
+            stage,
+            format: None,
+            body: "COPY INTO INGEST.S.T FROM @INGEST.S.ST/in".into(),
+            paused: false,
+            next_check_at: Some(now),
+        }),
+    );
+    let first = fx.cat.pipe_tick(now).unwrap()[0];
+    let run = fx.cat.pipe_run(first).unwrap();
+    assert_ne!(run.query_id, run.run_id);
+    assert_eq!(run.profile, None);
+    assert!(!run.audit_emitted);
+    assert_eq!(fx.cat.pipe_run(first).unwrap().state, PipeRunState::Running);
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+
+    // A profile is persisted once before terminal settlement and cannot change.
+    let profile = r#"{"route":"warehouse"}"#;
+    assert!(fx.cat.pipe_set_profile(first, profile).unwrap());
+    assert!(!fx.cat.pipe_set_profile(first, profile).unwrap());
+    assert_eq!(
+        fx.cat
+            .pipe_set_profile(first, r#"{"route":"warehouse","changed":true}"#)
+            .unwrap_err()
+            .code,
+        ErrorCode::CatalogVersionChanged
+    );
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+
+    // A terminal success remains pending until acknowledged.
+    assert!(fx.cat.pipe_succeed(first, now).unwrap());
+    assert_eq!(fx.cat.pending_pipe_audits(), vec![first]);
+    assert!(fx.cat.pipe_audit_emitted(first).unwrap());
+    assert!(!fx.cat.pipe_audit_emitted(first).unwrap());
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+
+    // An empty periodic success without a persisted profile is not audited.
+    let empty_at = Timestamp(now.0 + 1_000_000);
+    let empty = fx.cat.pipe_tick(empty_at).unwrap()[0];
+    assert!(fx.cat.pipe_succeed(empty, empty_at).unwrap());
+    assert!(fx.cat.pipe_run(empty).unwrap().profile.is_none());
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+
+    // A failed run with a profile is audited once after acknowledgement.
+    let failed_at = Timestamp(now.0 + 2_000_000);
+    let failed = fx.cat.pipe_tick(failed_at).unwrap()[0];
+    assert!(fx.cat.pipe_set_profile(failed, profile).unwrap());
+    assert!(fx.cat.pipe_fail(failed, "INSUFFICIENT_PRIVILEGES").unwrap());
+    assert_eq!(fx.cat.pending_pipe_audits(), vec![failed]);
+    assert!(fx.cat.pipe_audit_emitted(failed).unwrap());
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+
+    // A legacy terminal run without a persisted profile is not replayed as an audit.
+    let legacy_at = Timestamp(now.0 + 3_000_000);
+    let legacy = fx.cat.pipe_tick(legacy_at).unwrap()[0];
+    assert!(fx.cat.pipe_fail(legacy, "COMMIT_CONFLICT").unwrap());
+    assert!(fx.cat.pending_pipe_audits().is_empty());
+    fx.invariants();
+}
+
+#[test]
 fn schema_clone_remaps_pipe_details_and_preserves_external_references() {
     let mut fx = Fx::new();
     let admin = fx.admin("ACCOUNTADMIN");

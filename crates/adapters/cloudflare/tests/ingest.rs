@@ -721,6 +721,139 @@ fn ingest_pipe_tick_skips_dropped_parent_schema_without_affecting_others() {
 }
 
 #[test]
+fn ingest_pipe_audit_pending_profile_ack_idempotent_and_replay() {
+    let mut p = pipe_owner_setup();
+    let run = pipe_tick_run(&mut p, 2000);
+    let session = format!("pipe:{:032x}", run.0);
+    let sql = "COPY INTO T FROM @S/in";
+    let files = copy_files();
+    let profile = r#"{"route":"warehouse","access":{"modified":[{"objectDomain":"TABLE","objectName":"D.S.T","columns":[{"columnName":"ID"}]}]}}"#;
+    let (pin, epoch) = admit_copy(&mut p, &session, run, sql, 2001, &files);
+    let epoch = lease_copy(&mut p, &session, run, epoch, 2004);
+    let (body, report) = prepared_copy(run, &files[0], 701, 2005 * 1000);
+
+    let before_profile = p.log.len();
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::PipeProfile {
+            profile: profile.into(),
+        },
+        now: 2005,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before_profile + 1);
+    // The same profile is idempotent; a changed profile is rejected before any journal entry.
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::PipeProfile {
+            profile: profile.into(),
+        },
+        now: 2006,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before_profile + 1);
+    assert_eq!(
+        p.apply(Entry::InsertStep {
+            session: session.clone(),
+            operation: run,
+            epoch,
+            action: InsertAction::PipeProfile {
+                profile: r#"{"route":"warehouse","changed":true}"#.into(),
+            },
+            now: 2006,
+        })
+        .unwrap_err(),
+        "CATALOG_VERSION_CHANGED"
+    );
+    assert_eq!(p.log.len(), before_profile + 1);
+
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::Prepared {
+            body: Some(body),
+            rows: report,
+        },
+        now: 2006,
+    })
+    .unwrap();
+    let dispatch = p
+        .apply(Entry::InsertStep {
+            session: session.clone(),
+            operation: run,
+            epoch,
+            action: InsertAction::Claim,
+            now: 2007,
+        })
+        .unwrap();
+    assert_eq!(dispatch["send"], json!(true), "{dispatch}");
+    assert_eq!(p.account.pipe_pending().unwrap()["audits"], json!([]));
+    let proof = copy_proof(&pin, 701);
+    let done = p
+        .apply(Entry::InsertStep {
+            session: session.clone(),
+            operation: run,
+            epoch,
+            action: InsertAction::Proof { proof },
+            now: 2008,
+        })
+        .unwrap();
+    assert_eq!(done["state"], json!("COMMITTED"), "{done}");
+
+    let get = p.account.pipe_get(&run).unwrap();
+    assert_eq!(get["state"], json!("SUCCEEDED"));
+    assert_eq!(get["profile"], json!(profile));
+    assert_eq!(get["start_time_ms"], json!(2000));
+    assert_eq!(get["audit_emitted"], json!(false));
+    let run_id = get["run_id"].clone();
+    let pending = p.account.pipe_pending().unwrap();
+    assert_eq!(pending["runs"], json!([]));
+    assert_eq!(pending["audits"], json!([run_id]));
+
+    // Restarting from the journal restores the pending audit and its profile.
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(replayed.pipe_get(&run).unwrap(), get);
+    assert_eq!(replayed.pipe_pending().unwrap(), pending);
+
+    // Acknowledgement is durable and idempotent.
+    let before_ack = p.log.len();
+    p.apply(Entry::InsertStep {
+        session: session.clone(),
+        operation: run,
+        epoch,
+        action: InsertAction::PipeAuditAck,
+        now: 2009,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before_ack + 1);
+    let acked = p.account.pipe_get(&run).unwrap();
+    assert_eq!(acked["audit_emitted"], json!(true));
+    assert_eq!(p.account.pipe_pending().unwrap()["audits"], json!([]));
+    p.apply(Entry::InsertStep {
+        session,
+        operation: run,
+        epoch,
+        action: InsertAction::PipeAuditAck,
+        now: 2010,
+    })
+    .unwrap();
+    assert_eq!(p.log.len(), before_ack + 1);
+    let replayed = replay(&p.log);
+    assert_eq!(replayed.version(), p.account.version());
+    assert_eq!(replayed.pipe_get(&run).unwrap(), acked);
+    assert_eq!(
+        replayed.pipe_pending().unwrap(),
+        p.account.pipe_pending().unwrap()
+    );
+}
+
+#[test]
 fn ingest_pipe_fail_before_dispatch_releases_copy_reservation_and_replays() {
     let mut p = pipe_owner_setup();
     let run = pipe_tick_run(&mut p, 2000);

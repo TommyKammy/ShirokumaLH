@@ -49,7 +49,9 @@ export type InsertAction =
   | { stage: "fail"; reason: string }
   | { stage: "proof"; proof: string }
   | { stage: "task_profile"; profile: string }
-  | { stage: "task_audit_ack" };
+  | { stage: "task_audit_ack" }
+  | { stage: "pipe_profile"; profile: string }
+  | { stage: "pipe_audit_ack" };
 
 export interface InsertExecution {
   queryId: string;
@@ -813,9 +815,23 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                         : R extends { op: "task_timing" }
                           ? { minute_millis: number }
                           : R extends { op: "pipe_pending" }
-                            ? { runs: string[] }
+                            ? { runs: string[]; audits?: string[] }
                             : R extends { op: "pipe_get" }
-                              ? { run_id: string; query_id: string; state: string; error_code: string | null; body?: string; owner?: string; owner_name?: string; warehouse?: string; warehouse_name?: string }
+                              ? {
+                                  run_id: string;
+                                  query_id: string;
+                                  state: string;
+                                  error_code: string | null;
+                                  body?: string;
+                                  owner?: string;
+                                  owner_name?: string;
+                                  warehouse?: string;
+                                  warehouse_name?: string;
+                                  profile?: string | null;
+                                  start_time_ms?: number;
+                                  audit_emitted?: boolean;
+                                  epoch?: number;
+                                }
                               : R extends { op: "pipe_prepare" }
                                 ? { warehouse: string; body: string; owner: string; owner_name: string; warehouse_name: string }
                                 : R extends { op: "pipe_recovery" }

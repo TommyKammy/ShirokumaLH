@@ -22,10 +22,14 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::catalog::TableProvider;
+use datafusion::common::DFSchema;
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::datasource::ViewTable;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlanBuilder, cast};
+use datafusion::logical_expr::{
+    Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, TryCast, cast,
+};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -406,14 +410,64 @@ fn guard_inner(
             // マスクした列には常に元の型への変換を付ける。数値演算の規則（§10.2）が後でマスク式の型を変えても
             // （`val / 2` が decimal になるなど）、公開する列の型は変わらない。
             let masked = policies.masks.iter().any(|m| m.column == *field.name());
-            let e = if !masked && c.get_type(plan.schema())? == *field.data_type() {
+            let e = if masked {
+                // マスク式が最適化で元の列に簡約されると、物理側だけが元の列の
+                // `PARQUET:field_id` メタデータを引き継ぐ。論理側の型・識別子と
+                // 一致させるため、変換先と別名に元の列のメタデータを固定する。
+                // マスク式は NULL を返し得るため、公開する列は NULL 可能にする。
+                // 内側の Cast は従来どおり変換失敗をエラーにし、外側の TryCast は
+                // 同じ型への変換なので値を変えず、最適化後の nullability を揃える。
+                let target = Arc::new(
+                    Field::new(field.name(), field.data_type().clone(), true)
+                        .with_metadata(field.metadata().clone()),
+                );
+                let cast = Expr::Cast(Cast::new_from_field(Box::new(c), target));
+                Expr::TryCast(TryCast::new(Box::new(cast), field.data_type().clone()))
+            } else if c.get_type(plan.schema())? == *field.data_type() {
                 c
             } else {
                 cast(c, field.data_type().clone())
             };
-            exprs.push(e.alias(field.name()));
+            exprs.push(if masked {
+                e.alias_with_metadata(
+                    field.name(),
+                    Some(FieldMetadata::from(field.metadata().clone())),
+                )
+            } else {
+                e.alias(field.name())
+            });
         }
-        let plan = LogicalPlanBuilder::from(plan).project(exprs)?.build()?;
+        let computed = LogicalPlanBuilder::from(plan.clone())
+            .project(exprs.clone())?
+            .build()?;
+        let qualified_fields = computed
+            .schema()
+            .iter()
+            .enumerate()
+            .map(|(i, (qualifier, field))| {
+                let original = &schema.fields()[i];
+                if policies.masks.iter().any(|m| m.column == *original.name()) {
+                    (
+                        qualifier.cloned(),
+                        Arc::new(
+                            Field::new(field.name(), field.data_type().clone(), true)
+                                .with_metadata(original.metadata().clone()),
+                        ) as Arc<Field>,
+                    )
+                } else {
+                    (qualifier.cloned(), Arc::clone(field))
+                }
+            })
+            .collect();
+        let projection_schema = Arc::new(DFSchema::new_with_metadata(
+            qualified_fields,
+            computed.schema().metadata().clone(),
+        )?);
+        let plan = LogicalPlan::Projection(Projection::try_new_with_schema(
+            exprs,
+            Arc::new(plan),
+            projection_schema,
+        )?);
         let plan = Barrier::wrap(
             plan,
             BarrierKind::Policy,
@@ -883,6 +937,280 @@ mod tests {
                 vec![Some("3".into()), Some("keep".into())],
                 vec![Some("4".into()), Some("abc".into())],
             ]
+        );
+    }
+
+    async fn field_id_rows(ctx: &SessionContext, sql: &str) -> Vec<Vec<Option<String>>> {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|i| {
+                    (0..batch.num_columns())
+                        .map(|c| {
+                            if batch.column(c).is_null(i) {
+                                None
+                            } else {
+                                Some(array_value_to_string(batch.column(c), i).unwrap())
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    fn field_id_table() -> Arc<dyn TableProvider> {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "ID",
+                datafusion::arrow::datatypes::DataType::Int64,
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![3, 7, 11]))],
+        )
+        .unwrap();
+        Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())
+    }
+
+    async fn masked_field_id_ctx(
+        role: &str,
+        visible: bool,
+        body: &str,
+        tracked: bool,
+    ) -> SessionContext {
+        let security = SecurityContext {
+            role: role.into(),
+            roles: vec![role.into(), "PUBLIC".into()],
+            ..Default::default()
+        };
+        let scope = Scope {
+            tables: vec![ResolvedTable {
+                name: "D.S.T".into(),
+                provider: field_id_table(),
+                policies: ResolvedPolicies {
+                    row_access: None,
+                    masks: vec![MaskSpec {
+                        policy: "MP".into(),
+                        column: "ID".into(),
+                        body: body.into(),
+                        args: vec![PolicyArg {
+                            name: "id".into(),
+                            column: "ID".into(),
+                        }],
+                        visible,
+                    }],
+                    mapping: Vec::new(),
+                    column_types: vec![("ID".into(), "BIGINT".into())],
+                },
+                origin: Origin::Managed,
+            }],
+            views: Vec::new(),
+        };
+        if tracked {
+            build_session_mode(security, scope, true, true, true)
+                .await
+                .unwrap()
+        } else {
+            build_session(security, scope).await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn masked_field_id_column_aggregates_keep_original_and_replacement_values() {
+        let body = "CASE WHEN CURRENT_ROLE()='ANALYST' THEN id ELSE 0 END";
+        for tracked in [true, false] {
+            for (role, visible, expected_projection, expected_aggregates) in [
+                (
+                    "ANALYST",
+                    true,
+                    vec![
+                        vec![Some("3".into())],
+                        vec![Some("7".into())],
+                        vec![Some("11".into())],
+                    ],
+                    vec![vec![Some("11".into()), Some("3".into()), Some("21".into())]],
+                ),
+                (
+                    "OTHER",
+                    false,
+                    vec![
+                        vec![Some("0".into())],
+                        vec![Some("0".into())],
+                        vec![Some("0".into())],
+                    ],
+                    vec![vec![Some("0".into()), Some("0".into()), Some("0".into())]],
+                ),
+            ] {
+                let ctx = masked_field_id_ctx(role, visible, body, tracked).await;
+                let batches = ctx
+                    .sql("SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"")
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let field = batches[0].schema().field(0).clone();
+                assert_eq!(
+                    field.data_type(),
+                    &datafusion::arrow::datatypes::DataType::Int64
+                );
+                assert_eq!(
+                    field.metadata().get("PARQUET:field_id").map(String::as_str),
+                    Some("1"),
+                    "masked column keeps its original physical identifier"
+                );
+                assert_eq!(
+                    field_id_rows(&ctx, "SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"")
+                        .await,
+                    expected_projection
+                );
+                assert_eq!(
+                    field_id_rows(
+                        &ctx,
+                        "SELECT MAX(\"ID\"), MIN(\"ID\"), SUM(\"ID\") FROM \"D\".\"S\".\"T\""
+                    )
+                    .await,
+                    expected_aggregates
+                );
+                let scalar_expected = expected_aggregates[0][0].clone();
+                assert_eq!(
+                    field_id_rows(&ctx, "SELECT (SELECT MAX(\"ID\") FROM \"D\".\"S\".\"T\")").await,
+                    vec![vec![scalar_expected]]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn masked_field_id_column_aggregates_row_dependent_expression() {
+        for tracked in [true, false] {
+            let ctx = masked_field_id_ctx(
+                "ANALYST",
+                false,
+                "CASE WHEN id > 5 THEN id ELSE 0 END",
+                tracked,
+            )
+            .await;
+            assert_eq!(
+                field_id_rows(
+                    &ctx,
+                    "SELECT MAX(\"ID\"), MIN(\"ID\"), SUM(\"ID\") FROM \"D\".\"S\".\"T\""
+                )
+                .await,
+                vec![vec![Some("11".into()), Some("0".into()), Some("18".into())]]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn masked_field_id_keeps_original_identifier_when_value_comes_from_another_column() {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new(
+                "ID",
+                datafusion::arrow::datatypes::DataType::Int64,
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                "1".to_string(),
+            )])),
+            datafusion::arrow::datatypes::Field::new(
+                "OTHER",
+                datafusion::arrow::datatypes::DataType::Int64,
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                "2".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![3, 7, 11])),
+                Arc::new(Int64Array::from(vec![4, 8, 12])),
+            ],
+        )
+        .unwrap();
+        let provider: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        let policies = ResolvedPolicies {
+            row_access: None,
+            masks: vec![MaskSpec {
+                policy: "MP".into(),
+                column: "ID".into(),
+                body: "other".into(),
+                args: vec![
+                    PolicyArg {
+                        name: "id".into(),
+                        column: "ID".into(),
+                    },
+                    PolicyArg {
+                        name: "other".into(),
+                        column: "OTHER".into(),
+                    },
+                ],
+                visible: false,
+            }],
+            mapping: Vec::new(),
+            column_types: vec![
+                ("ID".into(), "BIGINT".into()),
+                ("OTHER".into(), "BIGINT".into()),
+            ],
+        };
+        let security = SecurityContext {
+            role: "ANALYST".into(),
+            roles: vec!["ANALYST".into(), "PUBLIC".into()],
+            ..Default::default()
+        };
+        let ctx = build_session_mode(
+            security,
+            Scope {
+                tables: vec![ResolvedTable {
+                    name: "D.S.T".into(),
+                    provider,
+                    policies,
+                    origin: Origin::Managed,
+                }],
+                views: Vec::new(),
+            },
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        let batches = ctx
+            .sql("SELECT \"ID\" FROM \"D\".\"S\".\"T\" ORDER BY \"ID\"")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0]
+                .schema()
+                .field(0)
+                .metadata()
+                .get("PARQUET:field_id")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            field_id_rows(
+                &ctx,
+                "SELECT MAX(\"ID\"), MIN(\"ID\"), SUM(\"ID\") FROM \"D\".\"S\".\"T\""
+            )
+            .await,
+            vec![vec![Some("12".into()), Some("4".into()), Some("24".into())]]
         );
     }
 

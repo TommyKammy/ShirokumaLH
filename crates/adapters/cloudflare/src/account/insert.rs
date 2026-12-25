@@ -802,6 +802,12 @@ pub enum InsertAction {
     },
     /// Task 実行の監査を記録したことを台帳へ残す。
     TaskAuditAck,
+    /// Pipe のアクセスプロファイルを送信前に台帳へ残す。
+    PipeProfile {
+        profile: String,
+    },
+    /// Pipe 実行の監査を記録したことを台帳へ残す。
+    PipeAuditAck,
 }
 
 impl Account {
@@ -829,6 +835,28 @@ impl Account {
         if let InsertAction::TaskProfile { profile } = action {
             let mut catalog = self.catalog()?.clone();
             let changed = catalog.task_set_profile(id, profile)?;
+            if changed {
+                self.catalog = Some(catalog);
+            }
+            return Ok(Applied {
+                changed,
+                reply: json!({"kind": "done"}),
+            });
+        }
+        if let InsertAction::PipeAuditAck = action {
+            let mut catalog = self.catalog()?.clone();
+            let changed = catalog.pipe_audit_emitted(id)?;
+            if changed {
+                self.catalog = Some(catalog);
+            }
+            return Ok(Applied {
+                changed,
+                reply: json!({"kind": "done"}),
+            });
+        }
+        if let InsertAction::PipeProfile { profile } = action {
+            let mut catalog = self.catalog()?.clone();
+            let changed = catalog.pipe_set_profile(id, profile)?;
             if changed {
                 self.catalog = Some(catalog);
             }
@@ -1075,8 +1103,11 @@ impl Account {
                 }
                 self.insert_result(id, true)
             }
-            InsertAction::TaskProfile { .. } | InsertAction::TaskAuditAck => {
-                unreachable!("task audit actions are handled before insert state checks")
+            InsertAction::TaskProfile { .. }
+            | InsertAction::TaskAuditAck
+            | InsertAction::PipeProfile { .. }
+            | InsertAction::PipeAuditAck => {
+                unreachable!("task and pipe audit actions are handled before insert state checks")
             }
         }
     }
