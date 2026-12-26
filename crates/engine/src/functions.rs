@@ -499,46 +499,57 @@ fn is_numeric_type(ty: &DataType) -> bool {
     )
 }
 
-fn numeric_common(left: &DataType, right: &DataType) -> Result<DataType> {
-    let is_float = |ty: &DataType| matches!(ty, DataType::Float32 | DataType::Float64);
-    if is_float(left) || is_float(right) {
-        return Ok(DataType::Float64);
-    }
-    let decimal = |ty: &DataType| match ty {
-        DataType::Decimal128(p, s) => Some((*p, *s)),
-        DataType::Decimal256(p, s) => Some((*p, *s)),
-        _ => None,
-    };
-    match (decimal(left), decimal(right)) {
-        (Some((lp, ls)), Some((rp, rs))) => {
-            // Align the fractional digits without losing integer digits. Use
-            // signed arithmetic because Arrow also permits negative scales.
-            let scale = ls.max(rs).max(0);
-            let integer_digits = (i16::from(lp) - i16::from(ls))
-                .max(i16::from(rp) - i16::from(rs))
-                .max(0);
-            let precision = integer_digits + i16::from(scale);
-            if precision > 38 {
-                // Reducing scale could make distinct DECODE keys compare equal.
+// Inspect the original branches together: widening an intermediate integer
+// to Int64 or Decimal128(38, 0) would inflate the next merge's digit budget.
+fn numeric_common(types: &[DataType]) -> Result<DataType> {
+    use DataType::*;
+    let mut integer_digits = 0;
+    let mut scale = 0;
+    let mut has_decimal = false;
+    let mut has_float = false;
+    for ty in types {
+        let digits = match ty {
+            Null => continue,
+            Float32 | Float64 => {
+                has_float = true;
+                continue;
+            }
+            Int8 | UInt8 => 3,
+            Int16 | UInt16 => 5,
+            Int32 | UInt32 => 10,
+            Int64 => 19,
+            UInt64 => 20,
+            Decimal128(p, s) | Decimal256(p, s) => {
+                has_decimal = true;
+                scale = scale.max(*s);
+                i16::from(*p) - i16::from(*s)
+            }
+            _ => {
                 return Err(unsupported(format!(
-                    "Exact common decimal type for {left} and {right} requires {precision} digits (maximum 38)."
+                    "Incompatible numeric result type {ty}."
                 )));
             }
-            Ok(DataType::Decimal128(precision as u8, scale))
-        }
-        (Some((_, s)), None) | (None, Some((_, s))) => {
-            let scale = s.clamp(0, 38);
-            let precision = 38u8.max(scale as u8);
-            Ok(DataType::Decimal128(precision, scale))
-        }
-        (None, None) => {
-            if matches!(left, DataType::UInt64) || matches!(right, DataType::UInt64) {
-                Ok(DataType::Decimal128(38, 0))
-            } else {
-                Ok(DataType::Int64)
-            }
-        }
+        };
+        integer_digits = integer_digits.max(digits);
     }
+    if has_float {
+        return Ok(Float64);
+    }
+    if !has_decimal {
+        return Ok(if types.contains(&UInt64) {
+            Decimal128(38, 0)
+        } else {
+            Int64
+        });
+    }
+    let precision = integer_digits + i16::from(scale);
+    if precision > 38 {
+        // Reducing scale could make distinct DECODE keys compare equal.
+        return Err(unsupported(format!(
+            "Exact common decimal type requires {precision} digits (maximum 38)."
+        )));
+    }
+    Ok(Decimal128(precision as u8, scale))
 }
 
 /// Common physical type for DECODE/IFF result or comparison branches.
@@ -560,7 +571,7 @@ fn common_type(types: &[DataType]) -> Result<DataType> {
         } else if is_binary_like(current) && is_binary_like(ty) {
             DataType::Binary
         } else if is_numeric_type(current) && is_numeric_type(ty) {
-            numeric_common(current, ty)?
+            return numeric_common(types);
         } else if let (DataType::Timestamp(lu, ltz), DataType::Timestamp(ru, rtz)) = (current, ty)
             && ltz == rtz
             && lu == ru
@@ -1906,6 +1917,28 @@ mod tests {
                 })
             })
             .collect())
+    }
+
+    #[tokio::test]
+    async fn mixed_decimal_decode_is_order_independent() {
+        let rows = run(
+            "SELECT DECODE(1, 1, 1, 2, CAST(0.1 AS DECIMAL(2,1)), CAST(0.01 AS DECIMAL(3,2))),
+                    DECODE(1, 2, CAST(0.1 AS DECIMAL(2,1)), 3, CAST(0.01 AS DECIMAL(3,2)), 1)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0], [Some("1.00".into()), Some("1.00".into())]);
+    }
+
+    #[test]
+    fn mixed_decimal_digit_budget() {
+        use DataType::{Decimal128 as D, Int8, Int16, Int64, UInt64};
+        for types in [[Int64, D(2, 1), D(3, 2)], [D(3, 2), D(2, 1), Int64]] {
+            assert_eq!(common_type(&types).unwrap(), D(21, 2));
+        }
+        assert_eq!(common_type(&[Int8, Int16, D(33, 33)]).unwrap(), D(38, 33));
+        assert_eq!(common_type(&[UInt64, D(18, 18)]).unwrap(), D(38, 18));
+        assert!(common_type(&[UInt64, D(19, 19)]).is_err());
     }
 
     #[test]
