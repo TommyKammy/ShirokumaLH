@@ -284,3 +284,21 @@ def test_every_sql_post_gets_fresh_lowercase_uuidv4_client_request_id(server):
         assert all(isinstance(value, str) and CLIENT_REQUEST_ID_RE.fullmatch(value) for value in ids)
         assert len(set(ids)) == len(ids)
         assert cur.client_request_id == ids[3]
+
+
+def test_path_prefix_applies_to_login_sql_and_pages(server):
+    server.state.path_prefix = "/proxy/lake"
+    server.state.paged_rows = 3
+    with lh.connect(server.origin, path_prefix="/proxy/lake/", show=lambda _: None, sleep=lambda _: None) as conn:
+        assert conn.origin == server.origin
+        cur = conn.cursor()
+        cur.execute("SELECT paged", page_size=2)
+        assert len(cur.fetchall()) == 3
+    assert len(server.state.page_requests) == 1
+    assert all(req["path"].startswith("/proxy/lake/v1/") for req in server.state.requests)
+
+
+@pytest.mark.parametrize("prefix", ["//host", "/../api", "/a/./b", "/a?b", "/a#b", "/a%2Fb"])
+def test_invalid_path_prefix(prefix):
+    with pytest.raises(lh.InterfaceError):
+        lh.connect("https://example.invalid", token="test", path_prefix=prefix)

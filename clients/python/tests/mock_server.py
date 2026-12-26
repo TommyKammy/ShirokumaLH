@@ -159,6 +159,7 @@ class MockState:
         self.device_issue_override: dict[str, Any] | None = None
         self.device_token_override: dict[str, Any] | None = None
         self.device_poll_count = 0
+        self.path_prefix = ""
         self.requests: list[dict[str, Any]] = []
         self.sql_requests: list[dict[str, Any]] = []
         self.page_requests: list[dict[str, Any]] = []
@@ -270,7 +271,7 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         parsed = urlsplit(self.path)
-        path = parsed.path
+        path = parsed.path.removeprefix(self.state.path_prefix)
         body = self._read_body() if method in ("POST", "DELETE") else b""
         self._record(method=method, body_len=len(body))
         try:

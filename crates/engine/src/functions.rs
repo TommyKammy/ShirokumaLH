@@ -499,13 +499,10 @@ fn is_numeric_type(ty: &DataType) -> bool {
     )
 }
 
-fn numeric_common(left: &DataType, right: &DataType) -> Option<DataType> {
-    if !is_numeric_type(left) || !is_numeric_type(right) {
-        return None;
-    }
+fn numeric_common(left: &DataType, right: &DataType) -> Result<DataType> {
     let is_float = |ty: &DataType| matches!(ty, DataType::Float32 | DataType::Float64);
     if is_float(left) || is_float(right) {
-        return Some(DataType::Float64);
+        return Ok(DataType::Float64);
     }
     let decimal = |ty: &DataType| match ty {
         DataType::Decimal128(p, s) => Some((*p, *s)),
@@ -514,20 +511,31 @@ fn numeric_common(left: &DataType, right: &DataType) -> Option<DataType> {
     };
     match (decimal(left), decimal(right)) {
         (Some((lp, ls)), Some((rp, rs))) => {
-            let scale = ls.max(rs).clamp(0, 38);
-            let precision = lp.max(rp).max(scale as u8).min(38);
-            Some(DataType::Decimal128(precision, scale))
+            // Align the fractional digits without losing integer digits. Use
+            // signed arithmetic because Arrow also permits negative scales.
+            let scale = ls.max(rs).max(0);
+            let integer_digits = (i16::from(lp) - i16::from(ls))
+                .max(i16::from(rp) - i16::from(rs))
+                .max(0);
+            let precision = integer_digits + i16::from(scale);
+            if precision > 38 {
+                // Reducing scale could make distinct DECODE keys compare equal.
+                return Err(unsupported(format!(
+                    "Exact common decimal type for {left} and {right} requires {precision} digits (maximum 38)."
+                )));
+            }
+            Ok(DataType::Decimal128(precision as u8, scale))
         }
         (Some((_, s)), None) | (None, Some((_, s))) => {
             let scale = s.clamp(0, 38);
             let precision = 38u8.max(scale as u8);
-            Some(DataType::Decimal128(precision, scale))
+            Ok(DataType::Decimal128(precision, scale))
         }
         (None, None) => {
             if matches!(left, DataType::UInt64) || matches!(right, DataType::UInt64) {
-                Some(DataType::Decimal128(38, 0))
+                Ok(DataType::Decimal128(38, 0))
             } else {
-                Some(DataType::Int64)
+                Ok(DataType::Int64)
             }
         }
     }
@@ -551,8 +559,8 @@ fn common_type(types: &[DataType]) -> Result<DataType> {
             DataType::Utf8
         } else if is_binary_like(current) && is_binary_like(ty) {
             DataType::Binary
-        } else if let Some(n) = numeric_common(current, ty) {
-            n
+        } else if is_numeric_type(current) && is_numeric_type(ty) {
+            numeric_common(current, ty)?
         } else if let (DataType::Timestamp(lu, ltz), DataType::Timestamp(ru, rtz)) = (current, ty)
             && ltz == rtz
             && lu == ru
@@ -1898,6 +1906,32 @@ mod tests {
                 })
             })
             .collect())
+    }
+
+    #[test]
+    fn decimal_branch_precision_limit() {
+        use DataType::Decimal128 as D;
+        assert_eq!(common_type(&[D(5, 4), D(5, 0)]).unwrap(), D(9, 4));
+        assert_eq!(common_type(&[D(34, 0), D(5, 4)]).unwrap(), D(38, 4));
+        assert_eq!(common_type(&[D(3, -2), D(5, 4)]).unwrap(), D(9, 4));
+        let err = common_type(&[D(35, 0), D(5, 4)]).unwrap_err();
+        assert!(err.to_string().contains("requires 39 digits"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn decimal_branch_preserves_integer_and_fractional_digits() {
+        let rows = run(
+            "SELECT IFF(TRUE, CAST(99999 AS DECIMAL(5,0)), CAST(0.1234 AS DECIMAL(5,4))),
+                    IFF(FALSE, CAST(99999 AS DECIMAL(5,0)), CAST(0.1234 AS DECIMAL(5,4))),
+                    DECODE(1, 1, CAST(99999 AS DECIMAL(5,0)), CAST(0.1234 AS DECIMAL(5,4))),
+                    DECODE(CAST(99999 AS DECIMAL(5,0)), CAST(0.1234 AS DECIMAL(5,4)), 1, 2)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows[0],
+            ["99999.0000", "0.1234", "99999.0000", "2"].map(|v| Some(v.to_owned()))
+        );
     }
 
     #[tokio::test]
