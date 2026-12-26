@@ -432,6 +432,13 @@ def _bind_qmark(sql: str, parameters: Sequence[Any] | dict[str, Any]) -> str:
             out.append(sql[i:end])
             i = end
             continue
+        if sql.startswith("$$", i):
+            end = sql.find("$$", i + 2)
+            if end < 0:
+                raise ProgrammingError("unterminated $$ string")
+            out.append(sql[i:end + 2])
+            i = end + 2
+            continue
         if ch == "?":
             if value_index >= len(values):
                 raise ProgrammingError("not enough bind parameters for ? placeholders")

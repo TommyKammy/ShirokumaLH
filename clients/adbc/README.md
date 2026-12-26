@@ -82,7 +82,9 @@ Python では `db_kwargs={"token": pat, "page_size": "2"}`、またはカーソ�
 ### 対応範囲と制限
 
 単文の自動コミットのみです。`commit`/`rollback` は成功する no-op、autocommit オプションは
-受け付けます。バインドパラメータ、`execute_update` の書き込み系インジェスト、Substrait、
+受け付けます。カタログ・スキーマの接続オプション（`CurrentCatalog`、`CurrentSchema`）の
+取得・設定は未対応です。テーブルは完全修飾名で指定してください。
+バインドパラメータ、`execute_update` の書き込み系インジェスト、Substrait、
 パーティション実行、`read_partition`、`execute_schema` は明示的に
 `NOT_IMPLEMENTED`／`NotSupported` を返します。HTTP リダイレクトは追従しません。
 

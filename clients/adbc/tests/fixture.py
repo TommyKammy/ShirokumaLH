@@ -112,6 +112,9 @@ class FixtureState:
         self.slow_started = threading.Event()
         self.include_client_request_id = True
         self.duplicate_active_responses = False
+        self.stall_cancel_at = None
+        self.resume_cancel = threading.Event()
+        self.truncate_page = None
         self.session_timezone = "UTC"
         self.tables: list[dict[str, Any]] = [
             {
@@ -375,6 +378,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             r"SYSTEM\$CANCEL_QUERY\s*\(\s*'((?:[^']|'')*)'\s*\)", sql, re.I
         )
         if cancel_match:
+            if self.state.stall_cancel_at == "cancel":
+                self.state.resume_cancel.wait(timeout=5)
             cancel_id = cancel_match.group(1).replace("''", "'")
             with self.state.lock:
                 active = self.state.active.get(cancel_id)
@@ -540,6 +545,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
                     ]
                 )
                 page_bytes = [table_to_ipc(chunk) for chunk in chunks]
+                index = self.state.truncate_page
+                if index is not None:
+                    page_bytes[index] = page_bytes[index][:-8]
                 with self.state.lock:
                     self.state.pages[(WAREHOUSE_ID, query_id)] = page_bytes
                 headers = {"x-shirokuma-query-id": query_id}
@@ -921,6 +929,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
         headers = self._headers()
         self.state.record("GET", path, None, headers["token"])
         if path == "/v1/queries/active":
+            if self.state.stall_cancel_at == "discovery":
+                self.state.resume_cancel.wait(timeout=5)
             auth = self._require_token()
             if auth is None:
                 return

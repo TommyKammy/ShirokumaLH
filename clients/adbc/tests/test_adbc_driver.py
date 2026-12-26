@@ -959,3 +959,51 @@ def test_missing_options_and_unknown_option_are_rejected(adbc_library, server):
             uri=server.url,
             db_kwargs={"token": "x", "bogus": "1"},
         )
+
+
+@pytest.mark.parametrize("option", ["adbc_current_catalog", "adbc_current_db_schema"])
+def test_unsupported_session_selection(adbc_library, server, issue_pat, option):
+    _, pat, _ = issue_pat()
+    with connect(adbc_library, server, pat) as conn:
+        with pytest.raises(dbapi.NotSupportedError):
+            setattr(conn, option, "OTHER")
+        with pytest.raises(dbapi.NotSupportedError):
+            getattr(conn, option)
+
+
+@pytest.mark.parametrize("page", [0, 1])
+def test_missing_ipc_terminator(adbc_library, server, issue_pat, page):
+    _, pat, _ = issue_pat()
+    server.state.truncate_page = page
+    with connect(adbc_library, server, pat, page_size="2") as conn:
+        with conn.cursor() as cur:
+            with pytest.raises((dbapi.Error, pa.ArrowException, OSError), match="incomplete Arrow IPC"):
+                cur.execute("SELECT LONG 4")
+                cur.fetch_arrow_table()
+
+
+@pytest.mark.parametrize("stage", ["discovery", "cancel"])
+def test_stalled_cancel_request(adbc_library, server, issue_pat, stage):
+    _, pat, _ = issue_pat()
+    server.state.stall_cancel_at = stage
+    with connect(adbc_library, server, pat) as conn:
+        with conn.cursor() as cur:
+            def execute():
+                try:
+                    cur.execute("SELECT SLOW")
+                except dbapi.Error:
+                    pass
+
+            worker = threading.Thread(target=execute, daemon=True)
+            worker.start()
+            try:
+                assert wait_for_active_count(server, 1)
+                start = time.monotonic()
+                with pytest.raises(dbapi.Error, match="cancellation deadline"):
+                    cur.adbc_cancel()
+                assert time.monotonic() - start < 4
+                worker.join(timeout=1)
+                assert not worker.is_alive()
+            finally:
+                server.state.resume_cancel.set()
+                release_slow_queries(server, [worker])

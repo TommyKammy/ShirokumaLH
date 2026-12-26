@@ -129,8 +129,6 @@ impl Database for ShirokumaDatabase {
             page_size: self.client.config().page_size,
             autocommit: true,
             read_only: false,
-            current_catalog: None,
-            current_schema: None,
             states: Arc::new(Mutex::new(Vec::new())),
         };
         for (key, value) in opts {
@@ -145,8 +143,6 @@ pub struct ShirokumaConnection {
     page_size: usize,
     autocommit: bool,
     read_only: bool,
-    current_catalog: Option<String>,
-    current_schema: Option<String>,
     states: Arc<Mutex<Vec<Weak<CancelInner>>>>,
 }
 
@@ -161,11 +157,11 @@ impl Optionable for ShirokumaConnection {
             OptionConnection::ReadOnly => {
                 self.read_only = bool_option(&value, key.as_ref())?;
             }
-            OptionConnection::CurrentCatalog => {
-                self.current_catalog = Some(string_option(&value, key.as_ref())?);
-            }
-            OptionConnection::CurrentSchema => {
-                self.current_schema = Some(string_option(&value, key.as_ref())?);
+            OptionConnection::CurrentCatalog | OptionConnection::CurrentSchema => {
+                return Err(not_implemented(format!(
+                    "unsupported session option '{}'",
+                    key.as_ref()
+                )));
             }
             OptionConnection::IsolationLevel => {
                 let text = string_option(&value, key.as_ref())?;
@@ -197,10 +193,9 @@ impl Optionable for ShirokumaConnection {
         match &key {
             OptionConnection::AutoCommit => Ok(self.autocommit.to_string()),
             OptionConnection::ReadOnly => Ok(self.read_only.to_string()),
-            OptionConnection::CurrentCatalog => {
-                Ok(self.current_catalog.clone().unwrap_or_default())
-            }
-            OptionConnection::CurrentSchema => Ok(self.current_schema.clone().unwrap_or_default()),
+            OptionConnection::CurrentCatalog | OptionConnection::CurrentSchema => Err(
+                not_implemented(format!("unsupported session option '{}'", key.as_ref())),
+            ),
             OptionConnection::IsolationLevel => Ok("default".to_owned()),
             OptionConnection::Other(name) => match name.as_str() {
                 "page_size" | "adbc.shirokumalh.page_size" => Ok(self.page_size.to_string()),
