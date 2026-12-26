@@ -68,7 +68,7 @@ fn network_error(error: reqwest::Error) -> Error {
     Error::with_message_and_status(message, status)
 }
 
-fn arrow_error(error: arrow_schema::ArrowError, query_id: Option<&str>) -> Error {
+fn arrow_error(error: impl std::fmt::Display, query_id: Option<&str>) -> Error {
     let mut message = format!("invalid Arrow IPC response: {error}");
     if let Some(id) = query_id {
         message.push_str(&format!(" (query_id={id})"));
@@ -83,6 +83,14 @@ fn arrow_error(error: arrow_schema::ArrowError, query_id: Option<&str>) -> Error
 fn parse_arrow(bytes: &[u8], query_id: Option<&str>) -> Result<TableData> {
     if bytes.is_empty() {
         return Err(invalid_data("empty Arrow IPC response"));
+    }
+    // StreamReader accepts EOF at a batch boundary, but every API page
+    // must end with the explicit continuation marker and zero length.
+    if !bytes.ends_with(b"\xff\xff\xff\xff\0\0\0\0") {
+        return Err(arrow_error(
+            "incomplete Arrow IPC stream (missing terminator)",
+            query_id,
+        ));
     }
     let cursor = Cursor::new(bytes.to_vec());
     let reader = StreamReader::try_new(cursor, None).map_err(|e| arrow_error(e, query_id))?;

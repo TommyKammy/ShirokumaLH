@@ -165,7 +165,18 @@ pub async fn wait_cancelled(mut rx: watch::Receiver<bool>) {
 }
 
 async fn issue_cancel(client: Arc<HttpClient>, state: CancelState) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Share one budget across discovery, retries and either cancellation path.
+    tokio::time::timeout(Duration::from_secs(2), cancel_running_query(client, state))
+        .await
+        .map_err(|_| {
+            Error::with_message_and_status(
+                "cancellation deadline exceeded; server cancellation unconfirmed",
+                Status::Timeout,
+            )
+        })?
+}
+
+async fn cancel_running_query(client: Arc<HttpClient>, state: CancelState) -> Result<()> {
     loop {
         // A response that already returned this statement's query ID can be
         // used directly (for example while draining a result stream).
@@ -206,7 +217,7 @@ async fn issue_cancel(client: Arc<HttpClient>, state: CancelState) -> Result<()>
         if let Some(query) = matches.first() {
             return client.cancel_query_id_async(&query.query_id).await;
         }
-        if !state.is_running() || Instant::now() >= deadline {
+        if !state.is_running() {
             return Err(Error::with_message_and_status(
                 format!(
                     "no active query matched client_request_id={client_request_id}; cancellation interrupted locally"

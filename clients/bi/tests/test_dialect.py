@@ -329,6 +329,10 @@ class DialectTests(unittest.TestCase):
                 sys.modules["shirokumalh"] = old_module
 
     def test_parameter_binding_and_logical_type_parser(self) -> None:
+        self.assertEqual(
+            dbapi._bind_qmark("SELECT $$?$$ AS label, ?, $$it's ?$$, ?", (7, 8)),
+            "SELECT $$?$$ AS label, 7, $$it's ?$$, 8",
+        )
         self.assertEqual(dbapi._bind_qmark("SELECT ? AS a, ? AS b", ("x'y", None)), "SELECT 'x''y' AS a, NULL AS b")
         self.assertEqual(dbapi._bind_qmark("SELECT '?' AS literal", ()), "SELECT '?' AS literal")
         with self.assertRaises(dbapi.ProgrammingError):
