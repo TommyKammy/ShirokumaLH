@@ -201,8 +201,11 @@ test("CIに単体・隔離スタック・独立ADBC・Flight SQLの必須ジョ�
     "pytest==9.2.0",
     "pyarrow==27.0.0",
     "fastavro==1.14.0",
-    "duckdb_cli-linux-amd64.zip",
-    "duckdb/releases/download/v2.0.1/",
+    "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz",
+    "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  $tarball\" | sha256sum -c -",
+    'tar -xzf "$tarball" -C "$RUNNER_TEMP/duckdb-cli"',
+    '"$RUNNER_TEMP/duckdb-cli/duckdb" --version',
+    'echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"',
     "node --test scripts/ci-stage3*.test.mjs",
     "SHIROKUMA_TEST_PYTHON",
     "scripts/ci-stage3-run.mjs node unit --min-tests 99",
@@ -215,6 +218,8 @@ test("CIに単体・隔離スタック・独立ADBC・Flight SQLの必須ジョ�
   ]) {
     assert.equal(unit.includes(needle), true, `stage3-unit: missing ${needle}`);
   }
+  assert.equal(unit.includes("duckdb_cli-linux-amd64.zip"), false, "stage3-unit: stale DuckDB zip URL");
+  assert.equal(unit.includes("unzip "), false, "stage3-unit: stale unzip step");
 
   const isolated = jobs.get("stage3-isolated");
   for (const needle of [
