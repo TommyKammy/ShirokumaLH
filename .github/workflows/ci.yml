@@ -477,6 +477,10 @@ jobs:
         with:
           node-version: lts/*
           cache: pnpm
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
       - run: pnpm install --frozen-lockfile
       - name: core.wasm のビルド
         run: apps/edge/scripts/build-core.sh
@@ -484,6 +488,11 @@ jobs:
         run: cargo build -p shirokuma-server
       - name: Node版エッジのビルド
         run: pnpm --dir apps/edge build:node
+      - name: 隔離restore用uvの導入とオフライン事前検証
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: uv==0.9.28
+          uv run --with fastavro==1.14.0 python -B -c 'import fastavro'
+          uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'
       - name: 隔離スタック起動・Node統合試験・撤去
         run: bash scripts/ci-stage3-isolated.sh
 

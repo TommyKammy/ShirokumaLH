@@ -227,9 +227,26 @@ test("CIに単体・隔離スタック・独立ADBC・Flight SQLの必須ジョ�
     "apps/edge/scripts/build-core.sh",
     "cargo build -p shirokuma-server",
     "pnpm --dir apps/edge build:node",
+    "actions/setup-python@",
+    'python-version: "3.12"',
+    "-m pip install --only-binary=:all: uv==0.9.28",
+    "uv run --with fastavro==1.14.0 python -B -c 'import fastavro'",
+    "uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'",
     "bash scripts/ci-stage3-isolated.sh",
   ]) {
     assert.equal(isolated.includes(needle), true, `stage3-isolated: missing ${needle}`);
+  }
+  let previousIndex = -1;
+  for (const needle of [
+    "actions/setup-python@",
+    "-m pip install --only-binary=:all: uv==0.9.28",
+    "uv run --with fastavro==1.14.0 python -B -c 'import fastavro'",
+    "uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'",
+    "bash scripts/ci-stage3-isolated.sh",
+  ]) {
+    const index = isolated.indexOf(needle);
+    assert.ok(index > previousIndex, `stage3-isolated: out of order: ${needle}`);
+    previousIndex = index;
   }
 
   const adbc = jobs.get("stage3-adbc");
