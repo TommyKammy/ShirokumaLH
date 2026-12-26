@@ -2,6 +2,7 @@ import "./style.css";
 import "./worksheet.css";
 import "./table.css";
 import "./admin.css";
+import "./overview.css";
 import { Client, ApiError, quote } from "./client";
 import { brand, login, signOut } from "./login";
 import { records, type View, type Page, type Params, type Session } from "./shared";
@@ -9,8 +10,14 @@ import { button, el, field, select } from "./ui";
 import { menu } from "./access";
 import { historyView } from "./history";
 import { operations, restore } from "./operations";
+import { overview } from "./overview";
+import { connections } from "./connections";
+import { trace } from "./trace";
 
 const titles: Record<Page, string> = {
+  overview: "運用概要",
+  connections: "接続と復旧",
+  trace: "クエリ追跡",
   worksheet: "ワークシート",
   history: "クエリ履歴",
   operations: "操作の確認",
@@ -23,6 +30,9 @@ const titles: Record<Page, string> = {
   audit: "監査ログ",
 };
 const icons: Record<string, string> = {
+  overview: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+  connections: "M9.5 14.5 14.5 9.5M7.2 12.3 5.6 13.9a3.5 3.5 0 0 0 4.9 4.9l1.6-1.6M16.8 11.7l1.6-1.6a3.5 3.5 0 0 0-4.9-4.9l-1.6 1.6",
+  trace: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM11 8.5v5M8.5 11h5",
   worksheet: "M4 5h16v14H4zM8 9l3 3-3 3m5 0h3",
   history: "M12 8v4l3 2M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
   operations: "M5 3h14v18H5zM9 8h6m-6 6 2 2 5-5",
@@ -201,10 +211,17 @@ class Workbench extends HTMLElement {
         el("p", "mono", "操作 ID　" + id),
         button("状態を確認", () => this.open("operations", { operationId: id }), "link"),
       );
+    const queryId = error?.queryId;
+    if (queryId)
+      this.status.append(
+        el("p", "mono", "クエリ ID　" + queryId),
+        button("クエリ追跡", () => this.open("trace", { queryId }), "link"),
+      );
   }
   private nav(session: Session, page: Page) {
     const nav = this.userMenu;
-    const group = el("div", "nav"),
+    const ops = el("div", "nav"),
+      group = el("div", "nav"),
       management = el("div", "nav");
     for (const name of menu(session)) {
       const item = button(titles[name], () => this.open(name), "nav-item");
@@ -216,10 +233,19 @@ class Workbench extends HTMLElement {
       icon.append(path);
       item.prepend(icon);
       if (page === name || (page === "upload" && name === "table")) item.setAttribute("aria-current", "page");
-      (["worksheet", "history", "operations", "table"].includes(name) ? group : management).append(item);
+      (["overview", "connections", "trace"].includes(name)
+        ? ops
+        : ["worksheet", "history", "operations", "table"].includes(name)
+          ? group
+          : management
+      ).append(item);
     }
     const logout = button("ログアウト", () => signOut().catch((e) => this.failure(e)), "link");
-    nav.replaceChildren(brand(), el("div", "", el("p", "navh", "ワークベンチ"), group));
+    nav.replaceChildren(
+      brand(),
+      el("div", "", el("p", "navh", "運用"), ops),
+      el("div", "", el("p", "navh", "ワークベンチ"), group),
+    );
     if (management.childElementCount) nav.append(el("div", "", el("p", "navh", "管理"), management));
     const user = el("strong", "", session.user);
     user.title = session.user;
@@ -277,6 +303,12 @@ class Workbench extends HTMLElement {
       top.append(context(v, page));
       heading.focus();
       switch (page) {
+        case "overview":
+          return await overview(v);
+        case "connections":
+          return await connections(v);
+        case "trace":
+          return await trace(v);
         case "worksheet":
           return await (await import("./worksheet")).worksheet(v);
         case "history":

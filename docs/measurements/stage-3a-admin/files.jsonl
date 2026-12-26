@@ -1,0 +1,3 @@
+{"time":"2026-12-26T08:04:49.759Z","ns":"TEST_A.S","f":"sample0.csv","value":101,"rows":[["sample0.csv",4,"UPLOADED"]]}
+{"time":"2026-12-26T08:04:49.920Z","ns":"TEST_A.FORK","f":"sample1.csv","value":102,"rows":[["sample1.csv",4,"UPLOADED"]]}
+{"time":"2026-12-26T08:04:50.067Z","ns":"TEST_B.S","f":"sample2.csv","value":103,"rows":[["sample2.csv",4,"UPLOADED"]]}

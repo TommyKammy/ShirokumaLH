@@ -81,6 +81,9 @@ export function meteredEngine(
   };
   // 止めたのに知らせられなかった停止（サイズごと。名前が分からなければ undefined で、門とサイズで閉じる）。
   const pending = new Map<string, string | undefined>();
+  // 停止の知らせに失敗したサイズ（回復をログに残すため）。実体の停止に失敗したサイズも含む。
+  const reportFailing = new Set<string>();
+  const stopFailing = new Set<string>();
   // 足せなかった保存量（バイト）。答えが届かずに足されていた場合は多めに数える側に倒す。
   let owed = 0;
   const reportStorage = async (): Promise<void> => {
@@ -106,13 +109,21 @@ export function meteredEngine(
     if (k !== undefined) await usage.instanceStop(k);
     else await usage.gateInstanceStop(gate, size);
   };
+  /** 停止の知らせを1つ届ける。成功したら未送信・失敗中の印を消し、回復をログに残す。 */
+  const deliverStop = async (size: string, k: string | undefined): Promise<void> => {
+    await tell(size, k);
+    pending.delete(size);
+    if (reportFailing.delete(size)) {
+      console.log(JSON.stringify({ event: "instance_stop_report_recovered", instance: k ?? `${gate}/${size}` }));
+    }
+  };
   /** 止めた後の停止の知らせ。知らせられなければ覚えておき、門に知らせ直しを頼む（稼働を閉じ損ねない）。 */
   const stopped = async (size: string, k: string | undefined): Promise<void> => {
     try {
-      await tell(size, k);
-      pending.delete(size);
+      await deliverStop(size, k);
     } catch (e) {
       console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: k ?? `${gate}/${size}`, error: String(e) }));
+      reportFailing.add(size);
       pending.set(size, k);
       onPending();
     }
@@ -120,8 +131,14 @@ export function meteredEngine(
   const start = async (size: string): Promise<void> => {
     // 前に止めたこのサイズの停止を知らせ終えてから起動する（知らせ直しで、新しい稼働を閉じない）。
     if (pending.has(size)) {
-      await tell(size, pending.get(size));
-      pending.delete(size);
+      try {
+        await deliverStop(size, pending.get(size));
+      } catch (e) {
+        console.warn(JSON.stringify({ event: "instance_stop_report_failed", instance: pending.get(size) ?? `${gate}/${size}`, error: String(e) }));
+        reportFailing.add(size);
+        onPending();
+        throw e;
+      }
     }
     const k = key(size);
     const old = held.get(size);
@@ -227,7 +244,18 @@ export function meteredEngine(
       return true;
     },
     async stop(size) {
-      await inner.stop(size);
+      try {
+        await inner.stop(size);
+      } catch (e) {
+        // 実体を止められなかった。稼働は閉じず、門に少し後の再試行を頼む（閉じると動いている実体が数えられない）。
+        stopFailing.add(size);
+        console.warn(JSON.stringify({ event: "instance_stop_failed", instance: held.get(size) ?? `${gate}/${size}`, error: String(e) }));
+        onPending();
+        throw e;
+      }
+      if (stopFailing.delete(size)) {
+        console.log(JSON.stringify({ event: "instance_stop_recovered", instance: held.get(size) ?? `${gate}/${size}` }));
+      }
       // どの名前で記録したか覚えていなければ（門が作り直された後。ウェアハウスが削除されていればオブジェクトIDも分からない）、
       // 門とサイズで閉じる（門とサイズが同じ稼働は同じ実体）。
       const k = held.get(size);
@@ -239,6 +267,7 @@ export function meteredEngine(
       // 付け替えたかもしれない名前も閉じる（知らせられなければ、門とサイズで閉じ直す）。
       if (maybe !== undefined && maybe !== k) {
         await usage.instanceStop(maybe).catch(() => {
+          reportFailing.add(size);
           pending.set(size, undefined);
           onPending();
         });

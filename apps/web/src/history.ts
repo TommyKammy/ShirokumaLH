@@ -1,3 +1,4 @@
+import { formatTimestamp } from "./time";
 import { historyActions } from "./inspect";
 import { literal, quote } from "./client";
 import { records, type View } from "./shared";
@@ -44,14 +45,9 @@ function plan(raw: unknown) {
   return el("p", "muted", "表示できる保存プランはありません。");
 }
 
-// 履歴の時刻は epoch ミリ秒から作られる。Arrow 上で時差のない場合も UTC として端末時刻に変換する。
+// 履歴の時刻は端末のローカル時刻で表示する。数値・数字列は epoch として解釈する。
 export function stamp(value: unknown) {
-  if (value == null) return "—";
-  const iso = String(value)
-    .replace(" ", "T")
-    .replace(/ ([+-]\d{2})(\d{2})$/, "$1:$2");
-  const date = new Date(/(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : iso + "Z");
-  return Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP") : "—";
+  return formatTimestamp(value);
 }
 
 function details(v: View, row: Row, audit: boolean) {

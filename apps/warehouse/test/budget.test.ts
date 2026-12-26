@@ -4,12 +4,16 @@ import {
   BudgetPolicy,
   DEFAULT_CONFIG,
   FREE_PER_MONTH,
+  SqlLedger,
   configFromEnv,
   costBeyondAllowance,
+  estimatedBill,
+  leaseKind,
   usageOf,
   type BudgetConfig,
   type Lease,
   type LedgerStore,
+  type SqlExecutor,
 } from "../src/budget";
 
 class MemoryLedger implements LedgerStore {
@@ -293,5 +297,193 @@ describe("月の累計（CPU使用率100%と仮定）", () => {
     // 上限を下げた設定で同じ台帳を見る（変数を変えて再デプロイした場合）
     const strict = policy(store, { freeFraction: 0, overageUsd: 0 });
     expect(strict.heartbeat(g.lease.id, T0 + MIN)).toEqual({ continue: false, reason: "monthly_budget" });
+  });
+});
+
+describe("管理用の計上と停止時刻・表示", () => {
+  it("管理用も同じ台帳で数え、同時1台に限る。既存の2引数は warehouse のまま", () => {
+    const store = new MemoryLedger();
+    const p = policy(store, { maxConcurrent: 2 });
+    const wh = p.acquire("WH", "lite", T0);
+    expect(wh.ok).toBe(true);
+    if (!wh.ok) return;
+    expect(leaseKind(wh.lease)).toBe("warehouse");
+    expect(wh.lease.kind).toBe("warehouse");
+    const mg = p.acquire("MGMT", "lite", T0 + MIN, "management");
+    expect(mg.ok).toBe(true);
+    if (!mg.ok) return;
+    expect(leaseKind(mg.lease)).toBe("management");
+    expect(p.acquire("MGMT2", "lite", T0 + MIN, "management")).toMatchObject({
+      ok: false,
+      reason: "concurrency_limit",
+      detail: "management",
+    });
+    const status = p.status(T0 + 2 * MIN);
+    expect(status.usedSeconds).toBe(180); // WH 120秒 + 管理用 60秒
+    expect(status.committedSeconds).toBe(2400); // WH 1200秒 + 管理用 1200秒
+    expect(status.byKind.warehouse).toEqual({ usedSeconds: 120, committedSeconds: 1200 });
+    expect(status.byKind.management).toEqual({ usedSeconds: 60, committedSeconds: 1200 });
+    expect(status.active.map((l) => leaseKind(l)).sort()).toEqual(["management", "warehouse"]);
+    expect(status.usedSoFar.vcpuSeconds).toBeCloseTo(120 / 16 + 60 / 16, 9);
+    // 全体の同時稼働の上限にも管理用が数えられる。
+    const one = policy(new MemoryLedger(), { maxConcurrent: 1 });
+    expect(one.acquire("WH", "lite", T0).ok).toBe(true);
+    expect(one.acquire("MGMT", "lite", T0, "management")).toMatchObject({ ok: false, reason: "concurrency_limit" });
+    // 知らない用途は拒否する。
+    expect(policy().acquire("WH", "lite", T0, "cron" as never)).toMatchObject({ ok: false, reason: "invalid_kind" });
+  });
+
+  it("古い台帳の kind なしの行は warehouse として秒数を数える", () => {
+    const store = new MemoryLedger();
+    store.insert({
+      id: "old",
+      warehouse: "A",
+      instanceType: "lite",
+      startedAt: T0,
+      runDeadline: T0 + 60_000,
+      expiresAt: T0 + 60_000,
+      endedAt: T0 + 60_000,
+    });
+    const s = policy(store).status(T0 + 60_000);
+    expect(s.usedSeconds).toBe(60);
+    expect(s.byKind.warehouse).toEqual({ usedSeconds: 60, committedSeconds: 60 });
+    expect(s.byKind.management).toEqual({ usedSeconds: 0, committedSeconds: 0 });
+  });
+
+  it("停止の知らせが遅れても実際の停止時刻で閉じ、寿命と開始より前に出ない", () => {
+    const store = new MemoryLedger();
+    const p = policy(store);
+    const g = p.acquire("A", "lite", T0);
+    if (!g.ok) throw new Error("expected a grant");
+    p.release(g.lease.id, T0 + 10 * MIN, T0 + 5 * MIN);
+    expect(store.get(g.lease.id)?.endedAt).toBe(T0 + 5 * MIN);
+    expect(p.status(T0 + 10 * MIN).usedSeconds).toBe(300);
+    // 二度目・寿命を過ぎた時刻は変えない。
+    p.release(g.lease.id, T0 + 20 * MIN, T0 + 2 * MIN);
+    expect(store.get(g.lease.id)?.endedAt).toBe(T0 + 5 * MIN);
+    const late = p.acquire("B", "lite", T0 + 30 * MIN);
+    if (!late.ok) throw new Error("expected a grant");
+    p.release(late.lease.id, T0 + 30 * MIN + 25 * MIN, T0 + 30 * MIN + 23 * MIN);
+    expect(store.get(late.lease.id)?.endedAt).toBe(late.lease.expiresAt);
+    const early = p.acquire("C", "lite", T0 + 60 * MIN);
+    if (!early.ok) throw new Error("expected a grant");
+    p.release(early.lease.id, T0 + 61 * MIN, T0);
+    expect(store.get(early.lease.id)?.endedAt).toBe(T0 + 60 * MIN);
+  });
+
+  it("利用上限（予算の管理上限）と請求の見込みを区別して表示する", () => {
+    // lite の無料枠は100時間ぶん。90時間（90%）は80%の管理上限を超えるが、無料枠の内なので請求見込みは0。
+    const at90 = new MemoryLedger();
+    at90.insert({
+      id: "h90",
+      warehouse: "A",
+      instanceType: "lite",
+      startedAt: T0,
+      runDeadline: T0,
+      expiresAt: T0 + 90 * 3600_000,
+      endedAt: T0 + 90 * 3600_000,
+    });
+    const s90 = policy(at90).status(T0 + 90 * 3600_000);
+    expect(s90.usedSeconds).toBe(90 * 3600);
+    expect(s90.budgetLimitUsd).toBe(DEFAULT_CONFIG.overageUsd);
+    expect(s90.budgetUsedUsd).toBeCloseTo(0.07254, 5);
+    expect(s90.costBeyondAllowanceUsd).toBeCloseTo(s90.budgetUsedUsd, 10);
+    expect(s90.budgetRemainingUsd).toBeCloseTo(DEFAULT_CONFIG.overageUsd - 0.07254, 5);
+    expect(s90.estimatedBillUsd).toBe(0);
+    expect(s90.committedEstimatedBillUsd).toBe(0);
+    // 110時間（無料枠の110%）は10%分が請求見込み。管理上限の消化額は30%分。
+    const at110 = new MemoryLedger();
+    at110.insert({
+      id: "h110",
+      warehouse: "A",
+      instanceType: "lite",
+      startedAt: T0,
+      runDeadline: T0,
+      expiresAt: T0 + 110 * 3600_000,
+      endedAt: T0 + 110 * 3600_000,
+    });
+    const s110 = policy(at110).status(T0 + 110 * 3600_000);
+    expect(s110.budgetUsedUsd).toBeCloseTo(0.21762, 5);
+    expect(s110.estimatedBillUsd).toBeCloseTo(0.07254, 5);
+    expect(s110.committedEstimatedBillUsd).toBeCloseTo(s110.estimatedBillUsd, 10);
+    expect(estimatedBill(s110.usedSoFar)).toBeCloseTo(s110.estimatedBillUsd, 10);
+  });
+});
+
+/** Node標準の実SQLite（node:sqlite）を開く。apps/warehouseの型設定にNode型を足さずに使う。 */
+function openSqlite(): {
+  exec(sql: string): void;
+  prepare(sql: string): { all(...params: unknown[]): Record<string, unknown>[] };
+} {
+  const proc = (globalThis as unknown as {
+    process: { getBuiltinModule(id: string): unknown };
+  }).process;
+  const mod = proc.getBuiltinModule("node:sqlite") as {
+    DatabaseSync: new (path: string) => {
+      exec(sql: string): void;
+      prepare(sql: string): { all(...params: unknown[]): Record<string, unknown>[] };
+    };
+  };
+  return new mod.DatabaseSync(":memory:");
+}
+
+describe("Budget台帳の実SQLite移行", () => {
+  it("旧台帳（kind列なし）に実SQLiteでkind列を足し、旧行をwarehouse・新規管理用をmanagementとして読む", () => {
+    const db = openSqlite();
+    // 前の版（kind列なし）の台帳。
+    db.exec(`CREATE TABLE leases (
+      id TEXT PRIMARY KEY,
+      warehouse TEXT NOT NULL,
+      instance_type TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      run_deadline INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      ended_at INTEGER
+    )`);
+    db.exec("CREATE INDEX leases_expires ON leases (expires_at)");
+    db.exec("CREATE TABLE switches (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+    db.prepare(
+      "INSERT INTO leases (id, warehouse, instance_type, started_at, run_deadline, expires_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+    ).all("old", "WH", "lite", T0, T0 + 20 * MIN, T0 + 20 * MIN);
+
+    const adapter: SqlExecutor = {
+      exec(query: string, ...bindings: unknown[]) {
+        // SqlStorage.exec と同じく呼び出し時に実行する（デリゲートを遅らせると列の有無の検査が動かない）。
+        const rows = db.prepare(query).all(...bindings);
+        return { toArray: () => rows };
+      },
+    };
+    const ledger = new SqlLedger(adapter);
+    expect(ledger.get("old")).toMatchObject({
+      id: "old",
+      warehouse: "WH",
+      instanceType: "lite",
+      kind: "warehouse",
+      endedAt: null,
+    });
+    const columns = db
+      .prepare("PRAGMA table_info(leases)")
+      .all()
+      .map((row) => String(row.name));
+    expect(columns).toContain("kind");
+
+    // 旧Policyと同じ台帳に、管理用の新しい稼働を書き込む。
+    const policy = new BudgetPolicy(ledger, { ...DEFAULT_CONFIG, maxConcurrent: 2 }, () => "mg-1");
+    const grant = policy.acquire("MGMT", "lite", T0 + MIN, "management");
+    expect(grant.ok).toBe(true);
+    if (!grant.ok) return;
+    expect(ledger.get(grant.lease.id)?.kind).toBe("management");
+    expect(
+      ledger
+        .leasesOverlapping(T0)
+        .map((l) => l.id)
+        .sort(),
+    ).toEqual(["mg-1", "old"]);
+    // もう一度開いても移行は繰り返されず、既存行とkindが保たれる。
+    const reopened = new SqlLedger(adapter);
+    expect(reopened.get("old")?.kind).toBe("warehouse");
+    expect(reopened.get(grant.lease.id)?.kind).toBe("management");
+    reopened.setHalted(true);
+    expect(reopened.getHalted()).toBe(true);
   });
 });

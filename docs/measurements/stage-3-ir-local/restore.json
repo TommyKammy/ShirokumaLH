@@ -1,0 +1,747 @@
+{
+  "requiredTotal": 185,
+  "requiredPassed": 185,
+  "failures": [],
+  "checks": [
+    {
+      "name": "native: source warehouse object ID has the fixed format",
+      "ok": true
+    },
+    {
+      "name": "native: source operation original result is fixed",
+      "ok": true
+    },
+    {
+      "name": "native: source operation resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "native: source conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "native: source denial is the fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "native: source allowed read has the fixed row",
+      "ok": true
+    },
+    {
+      "name": "native: source AI daily budget rejection is specific and unsent",
+      "ok": true
+    },
+    {
+      "name": "native: source audit four fields are fixed",
+      "ok": true
+    },
+    {
+      "name": "native: source table name set is fixed",
+      "ok": true
+    },
+    {
+      "name": "native: real catalog mapping returned for first move",
+      "ok": true
+    },
+    {
+      "name": "native: first move source files retained",
+      "ok": true
+    },
+    {
+      "name": "native: external source source files retained",
+      "ok": true
+    },
+    {
+      "name": "native: first move destination stage bucket is separate from table objects",
+      "ok": true
+    },
+    {
+      "name": "native: first import manifest carries real physical mapping",
+      "ok": true
+    },
+    {
+      "name": "native: first transfer excludes stage, S3 and AI credentials",
+      "ok": true
+    },
+    {
+      "name": "native: faulted first import rolled back then retried",
+      "ok": true
+    },
+    {
+      "name": "native: old session rejected (destination)",
+      "ok": true
+    },
+    {
+      "name": "native: operation ledger restored",
+      "ok": true
+    },
+    {
+      "name": "native: same operation ID resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "native: conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "native: grants match",
+      "ok": true
+    },
+    {
+      "name": "native: catalog table name set matches fixed set",
+      "ok": true
+    },
+    {
+      "name": "native: re-login denial matches fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "native: re-login read allowed with fixed row",
+      "ok": true
+    },
+    {
+      "name": "native: audit four fields restored",
+      "ok": true
+    },
+    {
+      "name": "native: WAP control state matches",
+      "ok": true
+    },
+    {
+      "name": "native: WAP rows match pre-publication state",
+      "ok": true
+    },
+    {
+      "name": "native: paused Pipe definitions match",
+      "ok": true
+    },
+    {
+      "name": "native: Task definition operation retained",
+      "ok": true
+    },
+    {
+      "name": "native: external stage reconnect with restored sealed credentials",
+      "ok": true
+    },
+    {
+      "name": "native: external stage reads original source bytes",
+      "ok": true
+    },
+    {
+      "name": "native: internal stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "native: internal stage reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "native: Pipe stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "native: Pipe stage file reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "native: ML model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "native: AI model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "native: AI ledger usage/unsettled history restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical Time Travel rows restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical Stream unconsumed diff present",
+      "ok": true
+    },
+    {
+      "name": "native: physical Stream diff rows restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical ML inference after restore",
+      "ok": true
+    },
+    {
+      "name": "native: ML dependency retrain after restore",
+      "ok": true
+    },
+    {
+      "name": "native: physical ML inference after retrain",
+      "ok": true
+    },
+    {
+      "name": "native: destination AI budget zero rejects with RESOURCE_LIMIT_EXCEEDED without send",
+      "ok": true
+    },
+    {
+      "name": "native: physical WAP audit after restore",
+      "ok": true
+    },
+    {
+      "name": "native: physical WAP publish after restore",
+      "ok": true
+    },
+    {
+      "name": "native: WAP published state matches",
+      "ok": true
+    },
+    {
+      "name": "native: WAP published rows visible",
+      "ok": true
+    },
+    {
+      "name": "native: paused Task/Pipe execute zero work",
+      "ok": true
+    },
+    {
+      "name": "native: resumed Task executes once",
+      "ok": true
+    },
+    {
+      "name": "native: resumed Pipe ingests staged file once",
+      "ok": true
+    },
+    {
+      "name": "native: repeated ticks after resume do not duplicate Task/Pipe",
+      "ok": true
+    },
+    {
+      "name": "native: destination write before re-transfer succeeds with fixed result",
+      "ok": true
+    },
+    {
+      "name": "native: real catalog mapping returned for second move",
+      "ok": true
+    },
+    {
+      "name": "native: second move source files retained",
+      "ok": true
+    },
+    {
+      "name": "native: second move third stage bucket is separate from table objects",
+      "ok": true
+    },
+    {
+      "name": "native: second import manifest carries real physical mapping",
+      "ok": true
+    },
+    {
+      "name": "native: second transfer excludes stage, S3 and AI credentials",
+      "ok": true
+    },
+    {
+      "name": "native: third destination invalidates old source session",
+      "ok": true
+    },
+    {
+      "name": "native: old session rejected (third)",
+      "ok": true
+    },
+    {
+      "name": "native: operation ledger restored",
+      "ok": true
+    },
+    {
+      "name": "native: same operation ID resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "native: conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "native: grants match",
+      "ok": true
+    },
+    {
+      "name": "native: catalog table name set matches fixed set",
+      "ok": true
+    },
+    {
+      "name": "native: re-login denial matches fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "native: re-login read allowed with fixed row",
+      "ok": true
+    },
+    {
+      "name": "native: audit four fields restored",
+      "ok": true
+    },
+    {
+      "name": "native: WAP control state matches",
+      "ok": true
+    },
+    {
+      "name": "native: WAP rows match published state",
+      "ok": true
+    },
+    {
+      "name": "native: paused Pipe definitions match",
+      "ok": true
+    },
+    {
+      "name": "native: Task definition operation retained",
+      "ok": true
+    },
+    {
+      "name": "native: external stage reconnect with restored sealed credentials",
+      "ok": true
+    },
+    {
+      "name": "native: external stage reads original source bytes",
+      "ok": true
+    },
+    {
+      "name": "native: internal stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "native: internal stage reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "native: Pipe stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "native: Pipe stage file reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "native: ML model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "native: AI model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "native: AI ledger usage/unsettled history restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical Time Travel rows restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical Stream unconsumed diff present",
+      "ok": true
+    },
+    {
+      "name": "native: physical Stream diff rows restored",
+      "ok": true
+    },
+    {
+      "name": "native: physical ML inference after restore",
+      "ok": true
+    },
+    {
+      "name": "native: resumed Task rows preserved on second transfer",
+      "ok": true
+    },
+    {
+      "name": "native: resumed Pipe rows preserved on second transfer",
+      "ok": true
+    },
+    {
+      "name": "native: second transfer (re-transfer) preserves destination writes",
+      "ok": true
+    },
+    {
+      "name": "native: re-transfer preserves destination operation ledger",
+      "ok": true
+    },
+    {
+      "name": "native: re-transfer resend of destination operation returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "native: re-transfer rejects conflicting destination operation ID",
+      "ok": true
+    },
+    {
+      "name": "native: source journal remains unchanged",
+      "ok": true
+    },
+    {
+      "name": "workers: source warehouse object ID has the fixed format",
+      "ok": true
+    },
+    {
+      "name": "workers: source operation original result is fixed",
+      "ok": true
+    },
+    {
+      "name": "workers: source operation resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "workers: source conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "workers: source denial is the fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "workers: source allowed read has the fixed row",
+      "ok": true
+    },
+    {
+      "name": "workers: source AI daily budget rejection is specific and unsent",
+      "ok": true
+    },
+    {
+      "name": "workers: source audit four fields are fixed",
+      "ok": true
+    },
+    {
+      "name": "workers: source table name set is fixed",
+      "ok": true
+    },
+    {
+      "name": "workers: real catalog mapping returned for first move",
+      "ok": true
+    },
+    {
+      "name": "workers: first move source files retained",
+      "ok": true
+    },
+    {
+      "name": "workers: external source source files retained",
+      "ok": true
+    },
+    {
+      "name": "workers: first move destination stage bucket is separate from table objects",
+      "ok": true
+    },
+    {
+      "name": "workers: first import manifest carries real physical mapping",
+      "ok": true
+    },
+    {
+      "name": "workers: first transfer excludes stage, S3 and AI credentials",
+      "ok": true
+    },
+    {
+      "name": "workers: faulted first import rolled back then retried",
+      "ok": true
+    },
+    {
+      "name": "workers: old session rejected (destination)",
+      "ok": true
+    },
+    {
+      "name": "workers: operation ledger restored",
+      "ok": true
+    },
+    {
+      "name": "workers: same operation ID resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "workers: conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "workers: grants match",
+      "ok": true
+    },
+    {
+      "name": "workers: catalog table name set matches fixed set",
+      "ok": true
+    },
+    {
+      "name": "workers: re-login denial matches fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "workers: re-login read allowed with fixed row",
+      "ok": true
+    },
+    {
+      "name": "workers: audit four fields restored",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP control state matches",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP rows match pre-publication state",
+      "ok": true
+    },
+    {
+      "name": "workers: paused Pipe definitions match",
+      "ok": true
+    },
+    {
+      "name": "workers: Task definition operation retained",
+      "ok": true
+    },
+    {
+      "name": "workers: external stage reconnect with restored sealed credentials",
+      "ok": true
+    },
+    {
+      "name": "workers: external stage reads original source bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: internal stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "workers: internal stage reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: Pipe stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "workers: Pipe stage file reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: ML model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "workers: AI model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "workers: AI ledger usage/unsettled history restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Time Travel rows restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Stream unconsumed diff present",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Stream diff rows restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical ML inference after restore",
+      "ok": true
+    },
+    {
+      "name": "workers: ML dependency retrain after restore",
+      "ok": true
+    },
+    {
+      "name": "workers: physical ML inference after retrain",
+      "ok": true
+    },
+    {
+      "name": "workers: destination AI budget zero rejects with RESOURCE_LIMIT_EXCEEDED without send",
+      "ok": true
+    },
+    {
+      "name": "workers: physical WAP audit after restore",
+      "ok": true
+    },
+    {
+      "name": "workers: physical WAP publish after restore",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP published state matches",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP published rows visible",
+      "ok": true
+    },
+    {
+      "name": "workers: paused Task/Pipe execute zero work",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed Task executes once",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed Pipe ingests staged file once",
+      "ok": true
+    },
+    {
+      "name": "workers: repeated ticks after resume do not duplicate Task/Pipe",
+      "ok": true
+    },
+    {
+      "name": "workers: destination write before re-transfer succeeds with fixed result",
+      "ok": true
+    },
+    {
+      "name": "workers: real catalog mapping returned for second move",
+      "ok": true
+    },
+    {
+      "name": "workers: second move source files retained",
+      "ok": true
+    },
+    {
+      "name": "workers: second move third stage bucket is separate from table objects",
+      "ok": true
+    },
+    {
+      "name": "workers: second import manifest carries real physical mapping",
+      "ok": true
+    },
+    {
+      "name": "workers: second transfer excludes stage, S3 and AI credentials",
+      "ok": true
+    },
+    {
+      "name": "workers: third destination invalidates old source session",
+      "ok": true
+    },
+    {
+      "name": "workers: old session rejected (third)",
+      "ok": true
+    },
+    {
+      "name": "workers: operation ledger restored",
+      "ok": true
+    },
+    {
+      "name": "workers: same operation ID resend returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "workers: conflicting operation ID rejected",
+      "ok": true
+    },
+    {
+      "name": "workers: grants match",
+      "ok": true
+    },
+    {
+      "name": "workers: catalog table name set matches fixed set",
+      "ok": true
+    },
+    {
+      "name": "workers: re-login denial matches fixed refusal",
+      "ok": true
+    },
+    {
+      "name": "workers: re-login read allowed with fixed row",
+      "ok": true
+    },
+    {
+      "name": "workers: audit four fields restored",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP control state matches",
+      "ok": true
+    },
+    {
+      "name": "workers: WAP rows match published state",
+      "ok": true
+    },
+    {
+      "name": "workers: paused Pipe definitions match",
+      "ok": true
+    },
+    {
+      "name": "workers: Task definition operation retained",
+      "ok": true
+    },
+    {
+      "name": "workers: external stage reconnect with restored sealed credentials",
+      "ok": true
+    },
+    {
+      "name": "workers: external stage reads original source bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: internal stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "workers: internal stage reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: Pipe stage files separately restored",
+      "ok": true
+    },
+    {
+      "name": "workers: Pipe stage file reads separately stored bytes",
+      "ok": true
+    },
+    {
+      "name": "workers: ML model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "workers: AI model metadata restored",
+      "ok": true
+    },
+    {
+      "name": "workers: AI ledger usage/unsettled history restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Time Travel rows restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Stream unconsumed diff present",
+      "ok": true
+    },
+    {
+      "name": "workers: physical Stream diff rows restored",
+      "ok": true
+    },
+    {
+      "name": "workers: physical ML inference after restore",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed Task rows preserved on second transfer",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed Pipe rows preserved on second transfer",
+      "ok": true
+    },
+    {
+      "name": "workers: second transfer (re-transfer) preserves destination writes",
+      "ok": true
+    },
+    {
+      "name": "workers: re-transfer preserves destination operation ledger",
+      "ok": true
+    },
+    {
+      "name": "workers: re-transfer resend of destination operation returns fixed original result",
+      "ok": true
+    },
+    {
+      "name": "workers: re-transfer rejects conflicting destination operation ID",
+      "ok": true
+    }
+  ]
+}

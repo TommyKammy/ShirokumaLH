@@ -1,0 +1,7 @@
+# Go build artifacts in this module
+/flight
+
+# Python test caches
+__pycache__/
+.pytest_cache/
+*.pyc

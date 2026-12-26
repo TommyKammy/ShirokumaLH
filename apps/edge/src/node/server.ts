@@ -17,12 +17,14 @@
 // | `SETUP_TOKEN` | なし | セットアップ用の資格情報（一度だけ使える。値を変えると管理者の復旧に使える） |
 // | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
 // | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
+// | `ACCOUNT_MAINTENANCE_FROZEN` | `0` | `1` なら停止移送のため入口を凍結する（`/healthz` 以外の要求を 503 で断る） |
 import { stageEnv } from "../account/stage";
 import { readFile } from "node:fs/promises";
 import { serve } from "@hono/node-server";
 import { oidcFromEnv } from "../auth/auth";
 import { type FirstAdminMode, firstAdminFromEnv, limitsFromEnv, taskMinuteMsFromEnv } from "../account/service";
 import type { Limits } from "../core/types";
+import { maintenanceFrozenResponseFor } from "../freeze";
 import { autoSuspendUnitMs } from "../warehouse/gate";
 import { createNodeEdge } from "./runtime";
 
@@ -93,7 +95,12 @@ edge.app.on("GET", ["/", "/:file"], async (c) => {
   }
 });
 
-const server = serve({ fetch: edge.app.fetch, hostname: host, port }, (info) => {
+// 3B-03: ACCOUNT_MAINTENANCE_FROZEN=1 のときは、生存確認（/healthz）以外の要求を
+// 認証・Account・門・プロセスに触れる前に断る。停止に必要な内部経路は runtime と DO 側で残す。
+const appFetch = edge.app.fetch.bind(edge.app);
+const fetch = (request: Request) => maintenanceFrozenResponseFor(request, env) ?? appFetch(request);
+
+const server = serve({ fetch, hostname: host, port }, (info) => {
   console.error(`shirokuma-edge (native) listening on http://${info.address}:${info.port}`);
 });
 

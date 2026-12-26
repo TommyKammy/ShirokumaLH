@@ -2,7 +2,15 @@ import type { Page, Session } from "./shared";
 
 // 表示の判断にだけ使う。文と対象の認可はエッジが毎回行う。
 export function menu(s: Session): Page[] {
-  const pages: Page[] = ["worksheet", "history", "operations", "table"];
+  const pages: Page[] = [
+    "overview",
+    "connections",
+    "trace",
+    "worksheet",
+    "history",
+    "operations",
+    "table",
+  ];
   const can = (p: string) => s.account_privileges.includes(p);
   const create = (kind: string) => s.create_privileges.includes("CREATE " + kind);
   if (

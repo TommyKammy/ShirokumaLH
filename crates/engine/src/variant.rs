@@ -761,6 +761,20 @@ impl ScalarUDFImpl for VariantFn {
                                 "Invalid JSON value. TO_JSON does not support non-finite floating-point values (NaN or infinity).",
                             ));
                         }
+                        ScalarValue::Decimal32(Some(_), _, _)
+                        | ScalarValue::Decimal64(Some(_), _, _)
+                        | ScalarValue::Decimal128(Some(_), _, _)
+                        | ScalarValue::Decimal256(Some(_), _, _) => {
+                            let text = match v.cast_to(&DataType::Utf8)? {
+                                ScalarValue::Utf8(Some(text)) => text,
+                                _ => {
+                                    return Err(udf_error(
+                                        "Invalid JSON value. TO_JSON could not format a decimal value.",
+                                    ));
+                                }
+                            };
+                            Json::Number(text)
+                        }
                         other => {
                             return Err(udf_error(&format!(
                                 "TO_JSON does not support {}",
@@ -1101,6 +1115,7 @@ pub(crate) fn rewrite_expr_typed(expr: &mut Expr, columns: &[(String, String)]) 
         ControlFlow::Continue(()) => {}
         ControlFlow::Break(e) => return Err(e),
     }
+    crate::functions::rewrite_expr(expr)?;
     let relations = [RelationSchema {
         qualifier: Vec::new(),
         columns: columns
@@ -1139,6 +1154,8 @@ pub(crate) fn rewrite_statement(stmt: &mut DFStatement, catalog: &TypeCatalog) -
             if let ControlFlow::Break(e) = s.visit(&mut flat) {
                 return Err(e);
             }
+            crate::functions::rewrite_statement(s.as_mut())?;
+            crate::sample::rewrite_statement(s.as_mut())?;
             let mut analyzer = Analyzer::new(catalog);
             rewrite_statement_analyzer(s.as_mut(), &mut analyzer)?;
             Ok(())

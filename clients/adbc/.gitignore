@@ -1,0 +1,9 @@
+target/
+dist/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
+*.dylib
+*.so
+*.dll

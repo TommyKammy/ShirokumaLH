@@ -1,0 +1,2316 @@
+//! Snowflake SQL scalar/aggregate function contracts for stage 3A-05.
+//!
+//! - `DECODE`, `IFF`, `DATEADD`, `DATEDIFF`, `LISTAGG`, `RLIKE`
+//! - private function names avoid collisions with DataFusion built-ins
+//!   (notably binary `decode(binary, 'hex')` used by internal history views)
+//! - NULL propagation, return types, argument validation and explicit errors
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use datafusion::arrow::array::{
+    Array, ArrayRef, Int64Array, ListArray, StringArray, new_empty_array,
+};
+use datafusion::arrow::compute::{CastOptions, SortOptions, cast_with_options};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::common::utils::{SingleRowListArrayBuilder, compare_rows};
+use datafusion::common::{Result as DFResult, ScalarValue};
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::{AggregateOrderSensitivity, format_state_name};
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+};
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{
+    self, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    Ident, ObjectName, ObjectNamePart, Value, VisitMut, VisitorMut,
+};
+use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::Token;
+
+use crate::error::{EngineError, ErrorCode, Result};
+
+fn engine_error(err: EngineError) -> DataFusionError {
+    DataFusionError::External(Box::new(err))
+}
+
+fn unsupported(message: impl Into<String>) -> EngineError {
+    EngineError::unsupported(message)
+}
+
+fn syntax(message: impl Into<String>) -> EngineError {
+    EngineError::syntax(message)
+}
+
+fn invalid_type(message: impl Into<String>) -> EngineError {
+    EngineError::new(ErrorCode::InvalidValueForType, message)
+}
+
+fn parse_expr_sql(sql: &str) -> Result<Expr> {
+    let mut parser = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(sql)
+        .map_err(|_| syntax("Invalid SQL function expression"))?;
+    let expr = parser
+        .parse_expr()
+        .map_err(|_| syntax("Invalid SQL function expression"))?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(syntax("Invalid SQL function expression"));
+    }
+    Ok(expr)
+}
+
+fn function_parts(name: &ObjectName) -> Option<Vec<String>> {
+    name.0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(ident) => Some(ident.value.to_ascii_uppercase()),
+            ObjectNamePart::Function(_) => None,
+        })
+        .collect()
+}
+
+fn single_name(name: &ObjectName) -> Option<String> {
+    let parts = function_parts(name)?;
+    match parts.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+fn set_name(f: &mut Function, name: &str) -> Result<()> {
+    f.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]);
+    Ok(())
+}
+
+fn simple_list(f: &Function) -> Option<&ast::FunctionArgumentList> {
+    if !matches!(f.parameters, FunctionArguments::None)
+        || f.filter.is_some()
+        || f.over.is_some()
+        || f.null_treatment.is_some()
+        || !f.within_group.is_empty()
+    {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+        return None;
+    }
+    Some(list)
+}
+
+fn positional_exprs(f: &Function) -> Option<Vec<Expr>> {
+    let list = simple_list(f)?;
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn replace_args(f: &mut Function, args: Vec<Expr>) -> Result<()> {
+    let FunctionArguments::List(list) = &mut f.args else {
+        return Err(syntax("Invalid SQL function arguments."));
+    };
+    list.args = args
+        .into_iter()
+        .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+        .collect();
+    Ok(())
+}
+
+fn is_internal_hex_decode(f: &Function) -> bool {
+    let Some(args) = positional_exprs(f) else {
+        return false;
+    };
+    let [first, second] = args.as_slice() else {
+        return false;
+    };
+    let Expr::Value(first) = first else {
+        return false;
+    };
+    let Expr::Value(second) = second else {
+        return false;
+    };
+    matches!(
+        (&first.value, &second.value),
+        (Value::SingleQuotedString(hex), Value::SingleQuotedString(format))
+            if hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && format.eq_ignore_ascii_case("hex")
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DatePart {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+impl DatePart {
+    pub(crate) const ALL: [DatePart; 11] = [
+        DatePart::Year,
+        DatePart::Quarter,
+        DatePart::Month,
+        DatePart::Week,
+        DatePart::Day,
+        DatePart::Hour,
+        DatePart::Minute,
+        DatePart::Second,
+        DatePart::Millisecond,
+        DatePart::Microsecond,
+        DatePart::Nanosecond,
+    ];
+
+    pub(crate) fn canonical(self) -> &'static str {
+        match self {
+            DatePart::Year => "year",
+            DatePart::Quarter => "quarter",
+            DatePart::Month => "month",
+            DatePart::Week => "week",
+            DatePart::Day => "day",
+            DatePart::Hour => "hour",
+            DatePart::Minute => "minute",
+            DatePart::Second => "second",
+            DatePart::Millisecond => "millisecond",
+            DatePart::Microsecond => "microsecond",
+            DatePart::Nanosecond => "nanosecond",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        let lower = name.to_ascii_lowercase();
+        Some(match lower.as_str() {
+            "year" | "y" | "yy" | "yyyy" => DatePart::Year,
+            "quarter" | "q" | "qtr" | "qq" => DatePart::Quarter,
+            "month" | "mon" | "mm" | "m" => DatePart::Month,
+            "week" | "w" | "wk" | "ww" => DatePart::Week,
+            "day" | "d" | "dd" | "dayofmonth" => DatePart::Day,
+            "hour" | "h" | "hh" | "hr" => DatePart::Hour,
+            "minute" | "mi" | "min" => DatePart::Minute,
+            "second" | "s" | "sec" | "ss" => DatePart::Second,
+            "millisecond" | "ms" => DatePart::Millisecond,
+            "microsecond" | "us" => DatePart::Microsecond,
+            "nanosecond" | "ns" => DatePart::Nanosecond,
+            _ => return None,
+        })
+    }
+
+    fn is_subday(self) -> bool {
+        matches!(
+            self,
+            DatePart::Hour
+                | DatePart::Minute
+                | DatePart::Second
+                | DatePart::Millisecond
+                | DatePart::Microsecond
+                | DatePart::Nanosecond
+        )
+    }
+
+    fn unit_nanos(self) -> Option<i128> {
+        Some(match self {
+            DatePart::Hour => 3_600_000_000_000,
+            DatePart::Minute => 60_000_000_000,
+            DatePart::Second => 1_000_000_000,
+            DatePart::Millisecond => 1_000_000,
+            DatePart::Microsecond => 1_000,
+            DatePart::Nanosecond => 1,
+            _ => return None,
+        })
+    }
+}
+
+fn date_part_arg(expr: &Expr) -> Result<DatePart> {
+    let text = match expr {
+        Expr::Identifier(i) => i.value.clone(),
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
+            _ => {
+                return Err(syntax(
+                    "DATEADD/DATEDIFF date part must be an identifier or string literal.",
+                ));
+            }
+        },
+        _ => {
+            return Err(syntax(
+                "DATEADD/DATEDIFF date part must be an identifier or string literal.",
+            ));
+        }
+    };
+    DatePart::from_name(&text).ok_or_else(|| syntax(format!("Unsupported date part '{text}'.")))
+}
+
+struct FunctionRewriter {
+    /// Compatibility for SQL text generated by existing upload paths:
+    /// `CAST(decode('<hex>', 'hex') AS VARCHAR)` inside INSERT VALUES is
+    /// translated to the private UTF-8 decoder, never accepted as DECODE.
+    upload_hex_in_values: bool,
+}
+
+impl VisitorMut for FunctionRewriter {
+    type Break = EngineError;
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EngineError> {
+        if let Err(err) = rewrite_expr_inner(expr, self.upload_hex_in_values) {
+            return ControlFlow::Break(err);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()> {
+    if let Expr::RLike {
+        negated,
+        expr: subject,
+        pattern,
+        ..
+    } = expr
+    {
+        let call = parse_expr_sql(&format!("__lh_rlike(({subject}), ({pattern}))"))?;
+        *expr = if *negated {
+            parse_expr_sql(&format!("NOT ({call})"))?
+        } else {
+            call
+        };
+        return Ok(());
+    }
+    let Expr::Function(f) = expr else {
+        return Ok(());
+    };
+    let Some(name) = single_name(&f.name) else {
+        return Ok(());
+    };
+    match name.as_str() {
+        "IFF" => {
+            let Some(args) = positional_exprs(f) else {
+                return Err(syntax("IFF expects exactly three positional arguments."));
+            };
+            if args.len() != 3 {
+                return Err(syntax("IFF expects exactly three arguments."));
+            }
+        }
+        "RLIKE" => {
+            let Some(args) = positional_exprs(f) else {
+                return Err(syntax("RLIKE expects positional arguments."));
+            };
+            if !(2..=3).contains(&args.len()) {
+                return Err(syntax("RLIKE expects two or three arguments."));
+            }
+            set_name(f, "__lh_rlike")?;
+        }
+        "DECODE" => {
+            if upload_hex_in_values && is_internal_hex_decode(f) {
+                let Some(args) = positional_exprs(f) else {
+                    return Err(syntax("Invalid internal hex decoder."));
+                };
+                let [first, _] = args.as_slice() else {
+                    return Err(syntax("Invalid internal hex decoder."));
+                };
+                let Expr::Value(value) = first else {
+                    return Err(syntax("Invalid internal hex decoder."));
+                };
+                let Value::SingleQuotedString(hex) = &value.value else {
+                    return Err(syntax("Invalid internal hex decoder."));
+                };
+                *expr = parse_expr_sql(&format!("__lh_text_from_hex('{hex}')"))?;
+                return Ok(());
+            }
+            let Some(args) = positional_exprs(f) else {
+                return Err(syntax(
+                    "DECODE expects positional arguments (expression, search, result, ... [, default]).",
+                ));
+            };
+            if args.len() < 3 {
+                return Err(syntax(
+                    "DECODE expects at least 3 arguments: expression, search, result.",
+                ));
+            }
+            set_name(f, "__lh_decode")?;
+        }
+        "DATEADD" | "DATEDIFF" => {
+            let Some(args) = positional_exprs(f) else {
+                return Err(syntax(format!(
+                    "{name} expects three positional arguments."
+                )));
+            };
+            let [part_expr, first, second] = args.as_slice() else {
+                return Err(syntax(format!(
+                    "{name} expects three arguments: part, value, expression."
+                )));
+            };
+            let part = date_part_arg(part_expr)?;
+            let private = if name == "DATEADD" {
+                format!("__lh_dateadd_{}", part.canonical())
+            } else {
+                format!("__lh_datediff_{}", part.canonical())
+            };
+            set_name(f, &private)?;
+            replace_args(f, vec![first.clone(), second.clone()])?;
+        }
+        "LISTAGG" => {
+            let FunctionArguments::List(list) = &f.args else {
+                return Err(syntax("LISTAGG expects positional arguments."));
+            };
+            if !matches!(f.parameters, FunctionArguments::None) {
+                return Err(unsupported("Unsupported LISTAGG parameters."));
+            }
+            let mut args = Vec::with_capacity(2);
+            for arg in &list.args {
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                    return Err(syntax("LISTAGG expects positional arguments."));
+                };
+                args.push(e.clone());
+            }
+            if args.is_empty() || args.len() > 2 {
+                return Err(syntax("LISTAGG expects one or two arguments."));
+            }
+            if args.len() == 1 {
+                args.push(Expr::Value(
+                    Value::SingleQuotedString(String::new()).with_empty_span(),
+                ));
+            }
+            match &args[1] {
+                Expr::Value(value) if value.value == Value::Null => {
+                    if f.over.is_some() || f.filter.is_some() {
+                        return Err(unsupported(
+                            "LISTAGG with a NULL delimiter and a window/filter is not supported.",
+                        ));
+                    }
+                    *expr = parse_expr_sql("CAST(MAX(CAST(NULL AS VARCHAR)) AS VARCHAR)")?;
+                    return Ok(());
+                }
+                Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_)) => {}
+                _ => {
+                    return Err(syntax(
+                        "LISTAGG delimiter must be a constant string literal.",
+                    ));
+                }
+            }
+            let mut list = list.clone();
+            if list
+                .clauses
+                .iter()
+                .any(|clause| !matches!(clause, FunctionArgumentClause::OrderBy(_)))
+            {
+                return Err(unsupported("Unsupported LISTAGG clause."));
+            }
+            if !f.within_group.is_empty() {
+                if list
+                    .clauses
+                    .iter()
+                    .any(|clause| matches!(clause, FunctionArgumentClause::OrderBy(_)))
+                {
+                    return Err(syntax(
+                        "LISTAGG cannot use both an inline ORDER BY and WITHIN GROUP.",
+                    ));
+                }
+                list.clauses
+                    .push(FunctionArgumentClause::OrderBy(f.within_group.clone()));
+            }
+            // Keep the exact parser position/order of WITHIN GROUP ordering.
+            f.within_group.clear();
+            f.args = FunctionArguments::List(list);
+            replace_args(f, args)?;
+            set_name(f, "__lh_listagg")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rewrite Snowflake function forms into engine-private, unambiguous calls.
+pub(crate) fn rewrite_expr(expr: &mut Expr) -> Result<()> {
+    let mut rewriter = FunctionRewriter {
+        upload_hex_in_values: false,
+    };
+    match expr.visit(&mut rewriter) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(err) => Err(err),
+    }
+}
+
+pub(crate) fn rewrite_statement(stmt: &mut ast::Statement) -> Result<()> {
+    let upload_hex_in_values = matches!(
+        stmt,
+        ast::Statement::Insert(insert)
+            if insert
+                .source
+                .as_ref()
+                .is_some_and(|q| matches!(q.body.as_ref(), ast::SetExpr::Values(_)))
+    );
+    let mut rewriter = FunctionRewriter {
+        upload_hex_in_values,
+    };
+    match stmt.visit(&mut rewriter) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(err) => Err(err),
+    }
+}
+
+fn is_string_like(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_binary_like(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+fn is_numeric_type(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
+}
+
+fn numeric_common(left: &DataType, right: &DataType) -> Option<DataType> {
+    if !is_numeric_type(left) || !is_numeric_type(right) {
+        return None;
+    }
+    let is_float = |ty: &DataType| matches!(ty, DataType::Float32 | DataType::Float64);
+    if is_float(left) || is_float(right) {
+        return Some(DataType::Float64);
+    }
+    let decimal = |ty: &DataType| match ty {
+        DataType::Decimal128(p, s) => Some((*p, *s)),
+        DataType::Decimal256(p, s) => Some((*p, *s)),
+        _ => None,
+    };
+    match (decimal(left), decimal(right)) {
+        (Some((lp, ls)), Some((rp, rs))) => {
+            let scale = ls.max(rs).clamp(0, 38);
+            let precision = lp.max(rp).max(scale as u8).min(38);
+            Some(DataType::Decimal128(precision, scale))
+        }
+        (Some((_, s)), None) | (None, Some((_, s))) => {
+            let scale = s.clamp(0, 38);
+            let precision = 38u8.max(scale as u8);
+            Some(DataType::Decimal128(precision, scale))
+        }
+        (None, None) => {
+            if matches!(left, DataType::UInt64) || matches!(right, DataType::UInt64) {
+                Some(DataType::Decimal128(38, 0))
+            } else {
+                Some(DataType::Int64)
+            }
+        }
+    }
+}
+
+/// Common physical type for DECODE/IFF result or comparison branches.
+fn common_type(types: &[DataType]) -> Result<DataType> {
+    let mut out: Option<DataType> = None;
+    for ty in types {
+        if *ty == DataType::Null {
+            continue;
+        }
+        let Some(current) = out.as_ref() else {
+            out = Some(ty.clone());
+            continue;
+        };
+        if current == ty {
+            continue;
+        }
+        let merged = if is_string_like(current) && is_string_like(ty) {
+            DataType::Utf8
+        } else if is_binary_like(current) && is_binary_like(ty) {
+            DataType::Binary
+        } else if let Some(n) = numeric_common(current, ty) {
+            n
+        } else if let (DataType::Timestamp(lu, ltz), DataType::Timestamp(ru, rtz)) = (current, ty)
+            && ltz == rtz
+            && lu == ru
+        {
+            current.clone()
+        } else {
+            return Err(unsupported(format!(
+                "Incompatible result types {current} and {ty}."
+            )));
+        };
+        out = Some(merged);
+    }
+    Ok(out.unwrap_or(DataType::Null))
+}
+
+fn null_scalar(ty: &DataType) -> Result<ScalarValue> {
+    if *ty == DataType::Null {
+        return Ok(ScalarValue::Null);
+    }
+    let array = datafusion::arrow::array::new_null_array(ty, 1);
+    ScalarValue::try_from_array(&array, 0).map_err(EngineError::from)
+}
+
+fn cast_array(array: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == target {
+        return Ok(Arc::clone(array));
+    }
+    if array.data_type() == &DataType::Null {
+        return Ok(datafusion::arrow::array::new_null_array(
+            target,
+            array.len(),
+        ));
+    }
+    cast_with_options(
+        array,
+        target,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )
+    .map_err(EngineError::from)
+}
+
+fn scalar_from_array(array: &ArrayRef, index: usize) -> Result<ScalarValue> {
+    ScalarValue::try_from_array(array, index).map_err(EngineError::from)
+}
+
+fn all_scalar(args: &[ColumnarValue]) -> bool {
+    args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)))
+}
+
+fn finish_values(values: Vec<ScalarValue>, scalar: bool, ty: &DataType) -> DFResult<ColumnarValue> {
+    if *ty == DataType::Null {
+        if scalar {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Null));
+        }
+        return Ok(ColumnarValue::Array(
+            datafusion::arrow::array::new_null_array(&DataType::Null, values.len()),
+        ));
+    }
+    if scalar && values.len() == 1 {
+        return Ok(ColumnarValue::Scalar(values[0].clone()));
+    }
+    let arr = if values.is_empty() {
+        datafusion::arrow::array::new_empty_array(ty)
+    } else {
+        ScalarValue::iter_to_array(values)?
+    };
+    Ok(ColumnarValue::Array(arr))
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DecodeFn {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl DecodeFn {
+    fn new() -> Self {
+        Self {
+            name: "__lh_decode",
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+
+    fn indexes(arg_len: usize) -> Result<(Vec<usize>, Option<usize>)> {
+        if arg_len < 3 {
+            return Err(syntax(
+                "DECODE expects at least 3 arguments: expression, search, result.",
+            ));
+        }
+        let pairs = (arg_len - 1) / 2;
+        let results = (0..pairs).map(|i| 2 + 2 * i).collect();
+        let default = if arg_len.is_multiple_of(2) {
+            Some(arg_len - 1)
+        } else {
+            None
+        };
+        Ok((results, default))
+    }
+}
+
+impl ScalarUDFImpl for DecodeFn {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let (results, default) = DecodeFn::indexes(arg_types.len()).map_err(engine_error)?;
+        let mut types: Vec<DataType> = results.iter().map(|&i| arg_types[i].clone()).collect();
+        if let Some(index) = default {
+            types.push(arg_types[index].clone());
+        }
+        common_type(&types).map_err(engine_error)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let scalar = all_scalar(&args.args);
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let len = arrays.first().map_or(0, |a| a.len());
+        let (results, default) = DecodeFn::indexes(arrays.len()).map_err(engine_error)?;
+        let mut compare_types = vec![arrays[0].data_type().clone()];
+        for i in 0..(arrays.len() - 1) / 2 {
+            compare_types.push(arrays[1 + 2 * i].data_type().clone());
+        }
+        let compare_ty = common_type(&compare_types).map_err(engine_error)?;
+        let mut result_types: Vec<DataType> = results
+            .iter()
+            .map(|&i| arrays[i].data_type().clone())
+            .collect();
+        if let Some(index) = default {
+            result_types.push(arrays[index].data_type().clone());
+        }
+        let out_ty = common_type(&result_types).map_err(engine_error)?;
+        let expr = cast_array(&arrays[0], &compare_ty).map_err(engine_error)?;
+        let searches: Vec<ArrayRef> = (0..(arrays.len() - 1) / 2)
+            .map(|i| cast_array(&arrays[1 + 2 * i], &compare_ty))
+            .collect::<Result<Vec<_>>>()
+            .map_err(engine_error)?;
+        let outputs: Vec<ArrayRef> = results
+            .iter()
+            .map(|&i| cast_array(&arrays[i], &out_ty))
+            .collect::<Result<Vec<_>>>()
+            .map_err(engine_error)?;
+        let default_array = match default {
+            Some(i) => Some(cast_array(&arrays[i], &out_ty).map_err(engine_error)?),
+            None => None,
+        };
+        let null_out = null_scalar(&out_ty).map_err(engine_error)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..len {
+            let expr_value = scalar_from_array(&expr, row).map_err(engine_error)?;
+            let mut selected = None;
+            for k in 0..outputs.len() {
+                let search = scalar_from_array(&searches[k], row).map_err(engine_error)?;
+                let equal = if expr_value.is_null() || search.is_null() {
+                    expr_value.is_null() && search.is_null()
+                } else {
+                    expr_value == search
+                };
+                if equal {
+                    selected = Some(scalar_from_array(&outputs[k], row).map_err(engine_error)?);
+                    break;
+                }
+            }
+            let value = match selected {
+                Some(value) => value,
+                None => match &default_array {
+                    Some(array) => scalar_from_array(array, row).map_err(engine_error)?,
+                    None => null_out.clone(),
+                },
+            };
+            values.push(if value.is_null() {
+                null_out.clone()
+            } else {
+                value
+            });
+        }
+        finish_values(values, scalar, &out_ty)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct IffFn {
+    signature: Signature,
+}
+
+impl IffFn {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(3, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for IffFn {
+    fn name(&self) -> &str {
+        "iff"
+    }
+
+    fn aliases(&self) -> &[String] {
+        &[]
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        if arg_types.len() != 3 {
+            return Err(engine_error(syntax("IFF expects exactly three arguments.")));
+        }
+        if !matches!(arg_types[0], DataType::Boolean | DataType::Null) {
+            return Err(engine_error(syntax("IFF condition must be BOOLEAN.")));
+        }
+        common_type(&arg_types[1..]).map_err(engine_error)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let scalar = all_scalar(&args.args);
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let len = arrays[0].len();
+        let condition = cast_array(&arrays[0], &DataType::Boolean).map_err(engine_error)?;
+        let condition = condition
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+            .ok_or_else(|| engine_error(EngineError::internal("Invalid IFF condition")))?;
+        let out_ty = common_type(&[arrays[1].data_type().clone(), arrays[2].data_type().clone()])
+            .map_err(engine_error)?;
+        let when_true = cast_array(&arrays[1], &out_ty).map_err(engine_error)?;
+        let when_false = cast_array(&arrays[2], &out_ty).map_err(engine_error)?;
+        let null_out = null_scalar(&out_ty).map_err(engine_error)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..len {
+            let chosen = if !condition.is_null(row) && condition.value(row) {
+                &when_true
+            } else {
+                &when_false
+            };
+            let value = scalar_from_array(chosen, row).map_err(engine_error)?;
+            values.push(if value.is_null() {
+                null_out.clone()
+            } else {
+                value
+            });
+        }
+        finish_values(values, scalar, &out_ty)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ListAggFn {
+    aliases: Vec<String>,
+    signature: Signature,
+}
+
+impl ListAggFn {
+    fn new() -> Self {
+        Self {
+            aliases: vec!["listagg".into(), "LISTAGG".into()],
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl AggregateUDFImpl for ListAggFn {
+    fn name(&self) -> &str {
+        "__lh_listagg"
+    }
+
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8View)
+    }
+
+    fn is_nullable(&self) -> bool {
+        false
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<Arc<Field>>> {
+        let mut fields: Vec<Arc<Field>> = Vec::with_capacity(1 + args.ordering_fields.len());
+        fields.push(Arc::new(Field::new(
+            format_state_name(args.name, "lh_listagg_values"),
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )));
+        for (index, field) in args.ordering_fields.iter().enumerate() {
+            fields.push(Arc::new(Field::new(
+                format_state_name(args.name, &format!("lh_listagg_order_{index}")),
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    field.data_type().clone(),
+                    true,
+                ))),
+                true,
+            )));
+        }
+        Ok(fields)
+    }
+
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+        // Ordering is applied by the accumulator itself from the keys carried
+        // with each row. This avoids DataFusion choosing a common input
+        // ordering for multiple ordered aggregates whose ORDER BY clauses
+        // conflict (for example ASC and DESC in the same SELECT).
+        AggregateOrderSensitivity::Beneficial
+    }
+
+    fn with_beneficial_ordering(
+        self: Arc<Self>,
+        _beneficial_ordering: bool,
+    ) -> DFResult<Option<Arc<dyn AggregateUDFImpl>>> {
+        Ok(Some(self))
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
+        let arg_count = args.exprs.len();
+        if !(1..=2).contains(&arg_count) {
+            return Err(DataFusionError::Execution(
+                "LISTAGG expects one or two arguments".into(),
+            ));
+        }
+        let delimiter = match args.exprs.get(1) {
+            None => String::new(),
+            Some(expr) => match expr.downcast_ref::<Literal>() {
+                Some(literal) => match literal.value().try_as_str() {
+                    Some(Some(value)) => value.to_string(),
+                    Some(None) | None => {
+                        return Err(DataFusionError::Execution(
+                            "LISTAGG delimiter must be a constant string literal".into(),
+                        ));
+                    }
+                },
+                None => {
+                    return Err(DataFusionError::Execution(
+                        "LISTAGG delimiter must be a constant string literal".into(),
+                    ));
+                }
+            },
+        };
+        let sort_options = args
+            .order_bys
+            .iter()
+            .map(|order| order.options)
+            .collect::<Vec<_>>();
+        let key_types = args
+            .order_bys
+            .iter()
+            .map(|order| order.expr.data_type(args.schema))
+            .collect::<DFResult<Vec<_>>>()?;
+        Ok(Box::new(ListAggAccumulator {
+            delimiter,
+            arg_count,
+            rows: Vec::new(),
+            sort_options,
+            key_types,
+            is_distinct: args.is_distinct,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct ListAggRow {
+    value: String,
+    keys: Vec<ScalarValue>,
+}
+
+#[derive(Debug)]
+struct ListAggAccumulator {
+    delimiter: String,
+    arg_count: usize,
+    rows: Vec<ListAggRow>,
+    sort_options: Vec<SortOptions>,
+    key_types: Vec<DataType>,
+    is_distinct: bool,
+}
+
+impl ListAggAccumulator {
+    fn list_scalar(array: ArrayRef) -> ScalarValue {
+        SingleRowListArrayBuilder::new(array).build_list_scalar()
+    }
+
+    fn state_array(values: Vec<ScalarValue>, data_type: &DataType) -> DFResult<ArrayRef> {
+        if values.is_empty() {
+            Ok(new_empty_array(data_type))
+        } else {
+            ScalarValue::iter_to_array(values)
+        }
+    }
+}
+
+impl Accumulator for ListAggAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
+        if values.len() != self.arg_count + self.key_types.len() {
+            return Err(DataFusionError::Execution(
+                "LISTAGG received an unexpected number of arguments".into(),
+            ));
+        }
+        let strings = cast_array(&values[0], &DataType::Utf8).map_err(engine_error)?;
+        let strings = strings
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DataFusionError::Execution("LISTAGG value must be a string".into()))?;
+        for row in 0..strings.len() {
+            if strings.is_null(row) {
+                continue;
+            }
+            let keys = values[self.arg_count..]
+                .iter()
+                .map(|array| ScalarValue::try_from_array(array, row))
+                .collect::<DFResult<Vec<_>>>()?;
+            self.rows.push(ListAggRow {
+                value: strings.value(row).to_string(),
+                keys,
+            });
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
+        if states.len() != 1 + self.key_types.len() {
+            return Err(DataFusionError::Execution(
+                "LISTAGG received an unexpected number of state fields".into(),
+            ));
+        }
+        let value_lists = states[0]
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| DataFusionError::Execution("LISTAGG value state is invalid".into()))?;
+        let key_lists = states[1..]
+            .iter()
+            .map(|state| {
+                state.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+                    DataFusionError::Execution("LISTAGG order state is invalid".into())
+                })
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        for row in 0..value_lists.len() {
+            if value_lists.is_null(row) {
+                continue;
+            }
+            if key_lists.iter().any(|list| list.is_null(row)) {
+                return Err(DataFusionError::Execution(
+                    "LISTAGG order state is NULL".into(),
+                ));
+            }
+            let value_array = value_lists.value(row);
+            let strings = value_array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Execution("LISTAGG value state is not a string list".into())
+                })?;
+            let key_arrays = key_lists
+                .iter()
+                .map(|list| list.value(row))
+                .collect::<Vec<_>>();
+            for index in 0..strings.len() {
+                if strings.is_null(index) {
+                    continue;
+                }
+                let keys = key_arrays
+                    .iter()
+                    .map(|array| ScalarValue::try_from_array(array, index))
+                    .collect::<DFResult<Vec<_>>>()?;
+                self.rows.push(ListAggRow {
+                    value: strings.value(index).to_string(),
+                    keys,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
+        let values_array: ArrayRef = Arc::new(StringArray::from(
+            self.rows
+                .iter()
+                .map(|row| row.value.clone())
+                .collect::<Vec<_>>(),
+        ));
+        let mut states = vec![Self::list_scalar(values_array)];
+        for (key_index, data_type) in self.key_types.iter().enumerate() {
+            let values = self
+                .rows
+                .iter()
+                .map(|row| row.keys[key_index].clone())
+                .collect::<Vec<_>>();
+            states.push(Self::list_scalar(Self::state_array(values, data_type)?));
+        }
+        Ok(states)
+    }
+
+    fn evaluate(&mut self) -> DFResult<ScalarValue> {
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        if !self.sort_options.is_empty() {
+            let mut comparison_error = None;
+            order.sort_by(|&left, &right| {
+                match compare_rows(
+                    &self.rows[left].keys,
+                    &self.rows[right].keys,
+                    &self.sort_options,
+                ) {
+                    Ok(ordering) => ordering,
+                    Err(error) => {
+                        if comparison_error.is_none() {
+                            comparison_error = Some(error);
+                        }
+                        Ordering::Equal
+                    }
+                }
+            });
+            if let Some(error) = comparison_error {
+                return Err(error);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = String::new();
+        let mut first = true;
+        for index in order {
+            let row = &self.rows[index];
+            if self.is_distinct && !seen.insert(row.value.clone()) {
+                continue;
+            }
+            if !first {
+                out.push_str(&self.delimiter);
+            }
+            out.push_str(&row.value);
+            first = false;
+        }
+        Ok(ScalarValue::Utf8View(Some(out)))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.delimiter.capacity()
+            + self.rows.capacity() * std::mem::size_of::<ListAggRow>()
+            + self
+                .rows
+                .iter()
+                .map(|row| {
+                    row.value.capacity()
+                        + row.keys.capacity() * std::mem::size_of::<ScalarValue>()
+                        + row.keys.iter().map(ScalarValue::size).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.key_types.capacity() * std::mem::size_of::<DataType>()
+            + self.sort_options.capacity() * std::mem::size_of::<SortOptions>()
+    }
+}
+
+fn rlike_flags(flags: Option<&str>) -> Result<String> {
+    let Some(flags) = flags else {
+        return Ok(String::new());
+    };
+    let mut inline = String::new();
+    let mut insensitive = false;
+    let mut sensitive = false;
+    for flag in flags.chars() {
+        match flag {
+            'c' => sensitive = true,
+            'i' => {
+                insensitive = true;
+                inline.push('i');
+            }
+            'm' => inline.push('m'),
+            's' => inline.push('s'),
+            _ => {
+                return Err(EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    format!(
+                        "Invalid RLIKE parameter '{flag}'. Supported parameters are c, i, m, s."
+                    ),
+                ));
+            }
+        }
+    }
+    if insensitive && sensitive {
+        return Err(EngineError::new(
+            ErrorCode::InvalidParameterValue,
+            "RLIKE parameters 'c' and 'i' cannot be combined.",
+        ));
+    }
+    Ok(inline)
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RlikeFn {
+    aliases: Vec<String>,
+    signature: Signature,
+}
+
+impl RlikeFn {
+    fn new() -> Self {
+        Self {
+            aliases: vec!["rlike".into(), "RLIKE".into()],
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(2), TypeSignature::Any(3)],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RlikeFn {
+    fn name(&self) -> &str {
+        "__lh_rlike"
+    }
+
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        if !(2..=3).contains(&arg_types.len()) {
+            return Err(engine_error(syntax(
+                "RLIKE expects two or three arguments.",
+            )));
+        }
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let scalar = all_scalar(&args.args);
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let len = arrays[0].len();
+        let subjects = cast_array(&arrays[0], &DataType::Utf8).map_err(engine_error)?;
+        let patterns = cast_array(&arrays[1], &DataType::Utf8).map_err(engine_error)?;
+        let flags = if arrays.len() == 3 {
+            Some(cast_array(&arrays[2], &DataType::Utf8).map_err(engine_error)?)
+        } else {
+            None
+        };
+        let subjects = subjects
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| engine_error(EngineError::internal("Invalid RLIKE subject")))?;
+        let patterns = patterns
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| engine_error(EngineError::internal("Invalid RLIKE pattern")))?;
+        let flags = match &flags {
+            Some(array) => Some(
+                array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| engine_error(EngineError::internal("Invalid RLIKE flags")))?,
+            ),
+            None => None,
+        };
+        let mut wrapped = Vec::with_capacity(len);
+        for row in 0..len {
+            if subjects.is_null(row) || patterns.is_null(row) {
+                wrapped.push(None);
+                continue;
+            }
+            let flag = match flags {
+                Some(flags) if flags.is_null(row) => {
+                    wrapped.push(None);
+                    continue;
+                }
+                Some(flags) => Some(flags.value(row)),
+                None => None,
+            };
+            let inline = rlike_flags(flag).map_err(engine_error)?;
+            let prefix = if inline.is_empty() {
+                String::new()
+            } else {
+                format!("(?{inline})")
+            };
+            // Snowflake RLIKE implicitly anchors both ends of the subject.
+            wrapped.push(Some(format!("{prefix}\\A(?:{})\\z", patterns.value(row))));
+        }
+        let wrapped = StringArray::from(wrapped);
+        let no_flags: Option<&StringArray> = None;
+        let result = datafusion::arrow::compute::kernels::regexp::regexp_is_match(
+            subjects, &wrapped, no_flags,
+        )
+        .map_err(|error| {
+            engine_error(EngineError::syntax(format!(
+                "Invalid RLIKE regular expression: {error}"
+            )))
+        })?;
+        let array: ArrayRef = Arc::new(result);
+        if scalar && len == 1 {
+            let value = ScalarValue::try_from_array(&array, 0)
+                .map_err(EngineError::from)
+                .map_err(engine_error)?;
+            return Ok(ColumnarValue::Scalar(value));
+        }
+        Ok(ColumnarValue::Array(array))
+    }
+}
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+const NANOS_PER_MILLI: i128 = 1_000_000;
+const NANOS_PER_MICRO: i128 = 1_000;
+
+fn epoch_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch date")
+}
+
+fn epoch_nanos_from_naive(value: NaiveDateTime) -> i128 {
+    i128::from(value.and_utc().timestamp()) * NANOS_PER_SECOND
+        + i128::from(value.and_utc().timestamp_subsec_nanos())
+}
+
+fn naive_from_epoch_nanos(nanos: i128) -> Result<NaiveDateTime> {
+    let secs = nanos.div_euclid(NANOS_PER_SECOND);
+    let sub = nanos.rem_euclid(NANOS_PER_SECOND) as u32;
+    let secs = i64::try_from(secs).map_err(|_| {
+        EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "DATEADD/DATEDIFF overflow",
+        )
+    })?;
+    chrono::DateTime::<Utc>::from_timestamp(secs, sub)
+        .map(|dt| dt.naive_utc())
+        .ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::NumericValueOutOfRange,
+                "DATEADD/DATEDIFF timestamp is out of range",
+            )
+        })
+}
+
+fn parse_tz(text: &str) -> Result<Tz> {
+    text.parse::<Tz>().map_err(|_| {
+        EngineError::new(
+            ErrorCode::InvalidValueForType,
+            format!("Invalid timestamp timezone '{text}'."),
+        )
+    })
+}
+
+fn unit_nanos(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::Second => NANOS_PER_SECOND,
+        TimeUnit::Millisecond => NANOS_PER_MILLI,
+        TimeUnit::Microsecond => NANOS_PER_MICRO,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
+fn raw_to_epoch_nanos(raw: i64, unit: TimeUnit) -> i128 {
+    i128::from(raw) * unit_nanos(unit)
+}
+
+fn epoch_nanos_to_raw(nanos: i128, unit: TimeUnit) -> Result<i64> {
+    let unit = unit_nanos(unit);
+    if nanos % unit != 0 {
+        return Err(invalid_type(
+            "The timestamp result cannot be represented with the input precision.",
+        ));
+    }
+    i64::try_from(nanos / unit).map_err(|_| {
+        EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "DATEADD/DATEDIFF timestamp is out of range",
+        )
+    })
+}
+
+#[derive(Clone, Debug)]
+enum TemporalValue {
+    Date(NaiveDate),
+    Naive(NaiveDateTime),
+    Zoned { local: NaiveDateTime, tz: Tz },
+}
+
+impl TemporalValue {
+    fn local(&self) -> NaiveDateTime {
+        match self {
+            TemporalValue::Date(date) => date.and_hms_opt(0, 0, 0).expect("valid midnight"),
+            TemporalValue::Naive(dt) | TemporalValue::Zoned { local: dt, .. } => *dt,
+        }
+    }
+
+    fn date(&self) -> NaiveDate {
+        match self {
+            TemporalValue::Date(date) => *date,
+            TemporalValue::Naive(dt) | TemporalValue::Zoned { local: dt, .. } => dt.date(),
+        }
+    }
+}
+
+fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<TemporalValue>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    match dtype {
+        DataType::Date32 => {
+            let days = match value {
+                ScalarValue::Date32(Some(v)) => i64::from(*v),
+                _ => {
+                    return Err(invalid_type("Expected a DATE value."));
+                }
+            };
+            let date = epoch_date()
+                .checked_add_signed(Duration::days(days))
+                .ok_or_else(|| {
+                    EngineError::new(ErrorCode::NumericValueOutOfRange, "DATE overflow")
+                })?;
+            Ok(Some(TemporalValue::Date(date)))
+        }
+        DataType::Date64 => {
+            let ms = match value {
+                ScalarValue::Date64(Some(v)) => *v,
+                _ => return Err(invalid_type("Expected a DATE value.")),
+            };
+            let dt = naive_from_epoch_nanos(i128::from(ms) * NANOS_PER_MILLI)?;
+            Ok(Some(TemporalValue::Date(dt.date())))
+        }
+        DataType::Timestamp(unit, tz) => {
+            let raw = match value {
+                ScalarValue::TimestampSecond(Some(v), _) => *v,
+                ScalarValue::TimestampMillisecond(Some(v), _) => *v,
+                ScalarValue::TimestampMicrosecond(Some(v), _) => *v,
+                ScalarValue::TimestampNanosecond(Some(v), _) => *v,
+                _ => return Err(invalid_type("Expected a TIMESTAMP value.")),
+            };
+            let nanos = raw_to_epoch_nanos(raw, *unit);
+            if let Some(zone) = tz {
+                let tz = parse_tz(zone)?;
+                let utc = naive_from_epoch_nanos(nanos)?;
+                let local = Utc.from_utc_datetime(&utc).with_timezone(&tz).naive_local();
+                Ok(Some(TemporalValue::Zoned { local, tz }))
+            } else {
+                Ok(Some(TemporalValue::Naive(naive_from_epoch_nanos(nanos)?)))
+            }
+        }
+        other => Err(unsupported(format!(
+            "DATEADD/DATEDIFF does not support input type {other}."
+        ))),
+    }
+}
+
+fn local_to_epoch_nanos(local: NaiveDateTime, zone: Option<Tz>) -> Result<i128> {
+    let Some(tz) = zone else {
+        return Ok(epoch_nanos_from_naive(local));
+    };
+    let datetime = match tz.from_local_datetime(&local) {
+        chrono::LocalResult::Single(dt) => dt,
+        chrono::LocalResult::Ambiguous(earliest, _) => earliest,
+        chrono::LocalResult::None => {
+            return Err(invalid_type(
+                "The resulting timestamp does not exist in the timestamp timezone.",
+            ));
+        }
+    };
+    Ok(epoch_nanos_from_naive(
+        datetime.with_timezone(&Utc).naive_utc(),
+    ))
+}
+
+fn encode_temporal(value: &TemporalValue, dtype: &DataType) -> Result<ScalarValue> {
+    match dtype {
+        DataType::Date32 => {
+            let days = value.date().signed_duration_since(epoch_date()).num_days();
+            let days = i32::try_from(days).map_err(|_| {
+                EngineError::new(ErrorCode::NumericValueOutOfRange, "DATE overflow")
+            })?;
+            Ok(ScalarValue::Date32(Some(days)))
+        }
+        DataType::Date64 => {
+            let ms = value
+                .date()
+                .signed_duration_since(epoch_date())
+                .num_milliseconds();
+            Ok(ScalarValue::Date64(Some(ms)))
+        }
+        DataType::Timestamp(unit, tz) => {
+            let nanos = match value {
+                TemporalValue::Date(date) => {
+                    epoch_nanos_from_naive(date.and_hms_opt(0, 0, 0).expect("valid midnight"))
+                }
+                TemporalValue::Naive(dt) => epoch_nanos_from_naive(*dt),
+                TemporalValue::Zoned { local, tz } => local_to_epoch_nanos(*local, Some(*tz))?,
+            };
+            let raw = epoch_nanos_to_raw(nanos, *unit)?;
+            let tz = tz.clone();
+            Ok(match unit {
+                TimeUnit::Second => ScalarValue::TimestampSecond(Some(raw), tz),
+                TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(raw), tz),
+                TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(raw), tz),
+                TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(raw), tz),
+            })
+        }
+        other => Err(unsupported(format!(
+            "DATEADD does not support result type {other}."
+        ))),
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> Result<u32> {
+    let (next_year, next_month) = if month == 12 {
+        (
+            year.checked_add(1).ok_or_else(|| {
+                EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow")
+            })?,
+            1,
+        )
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|date| date.pred_opt())
+        .map(|date| date.day())
+        .ok_or_else(|| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))
+}
+
+fn add_months(date: NaiveDate, months: i64) -> Result<NaiveDate> {
+    let total = i64::from(date.year())
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(i64::from(date.month0())))
+        .and_then(|v| v.checked_add(months))
+        .ok_or_else(|| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))?;
+    let year = i32::try_from(total.div_euclid(12))
+        .map_err(|_| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))?;
+    let month = (total.rem_euclid(12) as u32) + 1;
+    let day = date.day().min(days_in_month(year, month)?);
+    NaiveDate::from_ymd_opt(year, month, day)
+        .ok_or_else(|| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))
+}
+
+fn add_days(date: NaiveDate, days: i64) -> Result<NaiveDate> {
+    let result = if days >= 0 {
+        date.checked_add_days(chrono::Days::new(days as u64))
+    } else {
+        date.checked_sub_days(chrono::Days::new(days.unsigned_abs()))
+    };
+    result.ok_or_else(|| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))
+}
+
+fn add_duration_nanos(dt: NaiveDateTime, nanos: i128) -> Result<NaiveDateTime> {
+    let base = epoch_nanos_from_naive(dt);
+    let next = base
+        .checked_add(nanos)
+        .ok_or_else(|| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow"))?;
+    naive_from_epoch_nanos(next)
+}
+
+fn calendar_add_temporal(
+    part: DatePart,
+    amount: i64,
+    value: &TemporalValue,
+) -> Result<TemporalValue> {
+    let adjust_date = |date: NaiveDate| -> Result<NaiveDate> {
+        match part {
+            DatePart::Year => add_months(
+                date,
+                amount.checked_mul(12).ok_or_else(|| {
+                    EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow")
+                })?,
+            ),
+            DatePart::Quarter => add_months(
+                date,
+                amount.checked_mul(3).ok_or_else(|| {
+                    EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow")
+                })?,
+            ),
+            DatePart::Month => add_months(date, amount),
+            DatePart::Week => add_days(
+                date,
+                amount.checked_mul(7).ok_or_else(|| {
+                    EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow")
+                })?,
+            ),
+            DatePart::Day => add_days(date, amount),
+            _ => unreachable!(),
+        }
+    };
+    if part.is_subday() {
+        let unit = part.unit_nanos().unwrap_or(1);
+        let delta = i128::from(amount).checked_mul(unit).ok_or_else(|| {
+            EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEADD overflow")
+        })?;
+        let base = match value {
+            TemporalValue::Date(date) => date.and_hms_opt(0, 0, 0).expect("valid midnight"),
+            TemporalValue::Naive(dt) | TemporalValue::Zoned { local: dt, .. } => *dt,
+        };
+        let next = add_duration_nanos(base, delta)?;
+        return match value {
+            TemporalValue::Date(_) => Ok(TemporalValue::Naive(next)),
+            TemporalValue::Naive(_) => Ok(TemporalValue::Naive(next)),
+            TemporalValue::Zoned { tz, .. } => Ok(TemporalValue::Zoned {
+                local: next,
+                tz: *tz,
+            }),
+        };
+    }
+    match value {
+        TemporalValue::Date(date) => Ok(TemporalValue::Date(adjust_date(*date)?)),
+        TemporalValue::Naive(dt) => Ok(TemporalValue::Naive(NaiveDateTime::new(
+            adjust_date(dt.date())?,
+            dt.time(),
+        ))),
+        TemporalValue::Zoned { local, tz } => Ok(TemporalValue::Zoned {
+            local: NaiveDateTime::new(adjust_date(local.date())?, local.time()),
+            tz: *tz,
+        }),
+    }
+}
+
+fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -> Result<i64> {
+    let diff = if part.is_subday() {
+        let unit = part.unit_nanos().unwrap_or(1);
+        let start = epoch_nanos_from_naive(start.local()).div_euclid(unit);
+        let end = epoch_nanos_from_naive(end.local()).div_euclid(unit);
+        i64::try_from(end.checked_sub(start).ok_or_else(|| {
+            EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEDIFF overflow")
+        })?)
+        .map_err(|_| EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEDIFF overflow"))?
+    } else {
+        let start_date = start.date();
+        let end_date = end.date();
+        match part {
+            DatePart::Year => i64::from(end_date.year()) - i64::from(start_date.year()),
+            DatePart::Quarter => {
+                (i64::from(end_date.year()) * 4 + i64::from(end_date.month0()) / 3)
+                    - (i64::from(start_date.year()) * 4 + i64::from(start_date.month0()) / 3)
+            }
+            DatePart::Month => {
+                (i64::from(end_date.year()) * 12 + i64::from(end_date.month0()))
+                    - (i64::from(start_date.year()) * 12 + i64::from(start_date.month0()))
+            }
+            DatePart::Week => {
+                let index = |date: NaiveDate| -> i64 {
+                    let days = date.signed_duration_since(epoch_date()).num_days();
+                    let offset = i64::from(date.weekday().num_days_from_monday());
+                    (days - offset).div_euclid(7)
+                };
+                index(end_date) - index(start_date)
+            }
+            DatePart::Day => end_date.signed_duration_since(start_date).num_days(),
+            _ => unreachable!(),
+        }
+    };
+    Ok(diff)
+}
+
+fn dateadd_return_type(part: DatePart, input: &DataType) -> Result<DataType> {
+    match input {
+        DataType::Date32 | DataType::Date64 => {
+            if part.is_subday() {
+                Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
+            } else {
+                Ok(DataType::Date32)
+            }
+        }
+        DataType::Timestamp(_, _) => Ok(input.clone()),
+        DataType::Null => Ok(DataType::Null),
+        other => Err(unsupported(format!(
+            "DATEADD does not support input type {other}."
+        ))),
+    }
+}
+
+fn datediff_return_type() -> DataType {
+    DataType::Int64
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DateAddFn {
+    part: DatePart,
+    name: &'static str,
+    signature: Signature,
+}
+
+impl DateAddFn {
+    fn for_part(part: DatePart) -> (&'static str, Self) {
+        let name: &'static str = match part {
+            DatePart::Year => "__lh_dateadd_year",
+            DatePart::Quarter => "__lh_dateadd_quarter",
+            DatePart::Month => "__lh_dateadd_month",
+            DatePart::Week => "__lh_dateadd_week",
+            DatePart::Day => "__lh_dateadd_day",
+            DatePart::Hour => "__lh_dateadd_hour",
+            DatePart::Minute => "__lh_dateadd_minute",
+            DatePart::Second => "__lh_dateadd_second",
+            DatePart::Millisecond => "__lh_dateadd_millisecond",
+            DatePart::Microsecond => "__lh_dateadd_microsecond",
+            DatePart::Nanosecond => "__lh_dateadd_nanosecond",
+        };
+        (
+            name,
+            Self {
+                part,
+                name,
+                signature: Signature::any(2, Volatility::Immutable),
+            },
+        )
+    }
+}
+
+impl ScalarUDFImpl for DateAddFn {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        if arg_types.len() != 2 {
+            return Err(engine_error(syntax("DATEADD expects three arguments.")));
+        }
+        if !is_numeric_type(&arg_types[0]) && arg_types[0] != DataType::Null {
+            return Err(engine_error(syntax("DATEADD value must be numeric.")));
+        }
+        dateadd_return_type(self.part, &arg_types[1]).map_err(engine_error)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let scalar = all_scalar(&args.args);
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let len = arrays[0].len();
+        let out_ty = dateadd_return_type(self.part, arrays[1].data_type()).map_err(engine_error)?;
+        let amounts = cast_array(&arrays[0], &DataType::Int64).map_err(engine_error)?;
+        let amounts = amounts
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| engine_error(EngineError::internal("Invalid DATEADD amount")))?;
+        let null_out = null_scalar(&out_ty).map_err(engine_error)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..len {
+            let input = scalar_from_array(&arrays[1], row).map_err(engine_error)?;
+            let Some(temporal) =
+                decode_temporal(&input, arrays[1].data_type()).map_err(engine_error)?
+            else {
+                values.push(null_out.clone());
+                continue;
+            };
+            if amounts.is_null(row) {
+                values.push(null_out.clone());
+                continue;
+            }
+            let result = calendar_add_temporal(self.part, amounts.value(row), &temporal)
+                .and_then(|v| encode_temporal(&v, &out_ty))
+                .map_err(engine_error)?;
+            values.push(result);
+        }
+        finish_values(values, scalar, &out_ty)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DateDiffFn {
+    part: DatePart,
+    name: &'static str,
+    signature: Signature,
+}
+
+impl DateDiffFn {
+    fn for_part(part: DatePart) -> (&'static str, Self) {
+        let name: &'static str = match part {
+            DatePart::Year => "__lh_datediff_year",
+            DatePart::Quarter => "__lh_datediff_quarter",
+            DatePart::Month => "__lh_datediff_month",
+            DatePart::Week => "__lh_datediff_week",
+            DatePart::Day => "__lh_datediff_day",
+            DatePart::Hour => "__lh_datediff_hour",
+            DatePart::Minute => "__lh_datediff_minute",
+            DatePart::Second => "__lh_datediff_second",
+            DatePart::Millisecond => "__lh_datediff_millisecond",
+            DatePart::Microsecond => "__lh_datediff_microsecond",
+            DatePart::Nanosecond => "__lh_datediff_nanosecond",
+        };
+        (
+            name,
+            Self {
+                part,
+                name,
+                signature: Signature::any(2, Volatility::Immutable),
+            },
+        )
+    }
+}
+
+impl ScalarUDFImpl for DateDiffFn {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        if arg_types.len() != 2 {
+            return Err(engine_error(syntax("DATEDIFF expects three arguments.")));
+        }
+        for ty in arg_types {
+            if !matches!(
+                ty,
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+            ) {
+                return Err(engine_error(unsupported(format!(
+                    "DATEDIFF does not support input type {ty}."
+                ))));
+            }
+        }
+        Ok(datediff_return_type())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let scalar = all_scalar(&args.args);
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let len = arrays[0].len();
+        let null_out = ScalarValue::Int64(None);
+        let mut values = Vec::with_capacity(len);
+        for row in 0..len {
+            let start = scalar_from_array(&arrays[0], row).map_err(engine_error)?;
+            let end = scalar_from_array(&arrays[1], row).map_err(engine_error)?;
+            let Some(start) =
+                decode_temporal(&start, arrays[0].data_type()).map_err(engine_error)?
+            else {
+                values.push(null_out.clone());
+                continue;
+            };
+            let Some(end) = decode_temporal(&end, arrays[1].data_type()).map_err(engine_error)?
+            else {
+                values.push(null_out.clone());
+                continue;
+            };
+            let diff = datediff_scalar(self.part, &start, &end).map_err(engine_error)?;
+            values.push(ScalarValue::Int64(Some(diff)));
+        }
+        finish_values(values, scalar, &DataType::Int64)
+    }
+}
+
+/// Register Snowflake-compatible functions. DECODE uses a private function and
+/// does not shadow DataFusion's internal binary hex decode.
+pub(crate) fn register(ctx: &SessionContext) {
+    ctx.register_udf(ScalarUDF::new_from_impl(DecodeFn::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(IffFn::new()));
+    for part in DatePart::ALL {
+        let (_, add) = DateAddFn::for_part(part);
+        ctx.register_udf(ScalarUDF::new_from_impl(add));
+        let (_, diff) = DateDiffFn::for_part(part);
+        ctx.register_udf(ScalarUDF::new_from_impl(diff));
+    }
+    ctx.register_udaf(AggregateUDF::new_from_impl(ListAggFn::new()));
+    ctx.register_udf(ScalarUDF::new_from_impl(RlikeFn::new()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{RecordBatch, StringArray};
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::datasource::MemTable;
+    fn session_with_table() -> SessionContext {
+        let ctx = crate::engine::base_session(&crate::SecurityContext::default());
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("ID", DataType::Int64, false),
+            datafusion::arrow::datatypes::Field::new("NAME", DataType::Utf8, true),
+            datafusion::arrow::datatypes::Field::new("D", DataType::Date32, true),
+            datafusion::arrow::datatypes::Field::new(
+                "TS",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+                Arc::new(datafusion::arrow::array::Date32Array::from(vec![
+                    Some(20089),
+                    Some(20090),
+                    None,
+                ])),
+                Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(
+                    vec![Some(0), Some(86_400_000_000), None],
+                )),
+            ],
+        )
+        .unwrap();
+        ctx.register_table(
+            datafusion::sql::TableReference::bare("T"),
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        )
+        .unwrap();
+        ctx
+    }
+
+    async fn run(sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        run_with_ctx(&session_with_table(), sql).await
+    }
+
+    async fn run_with_ctx(ctx: &SessionContext, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let stmt = crate::engine::parse_one(sql)?;
+        let sql = match stmt {
+            datafusion::sql::parser::Statement::Statement(mut s) => {
+                rewrite_statement(s.as_mut())?;
+                s.to_string()
+            }
+            other => other.to_string(),
+        };
+        let batches = ctx
+            .sql(&sql)
+            .await
+            .map_err(EngineError::from)?
+            .collect()
+            .await
+            .map_err(EngineError::from)?;
+        Ok(batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.num_rows()).map(move |i| {
+                    (0..b.num_columns())
+                        .map(|c| {
+                            if b.column(c).is_null(i) {
+                                None
+                            } else {
+                                array_value_to_string(b.column(c), i).ok()
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn decode_iff_and_rlike_semantics() {
+        assert_eq!(
+            run("SELECT DECODE(1,1,'a','b') AS C").await.unwrap(),
+            vec![vec![Some("a".into())]]
+        );
+        assert_eq!(
+            run("SELECT DECODE(NULL,NULL,'match','other') AS C")
+                .await
+                .unwrap(),
+            vec![vec![Some("match".into())]]
+        );
+        assert_eq!(
+            run("SELECT DECODE(2,1,'a','b') AS C").await.unwrap(),
+            vec![vec![Some("b".into())]]
+        );
+        assert_eq!(
+            run("SELECT DECODE(2,1,'a') AS C").await.unwrap(),
+            vec![vec![None]]
+        );
+        assert_eq!(
+            run("SELECT DECODE(1,1,'a',2,'b','z') AS C").await.unwrap(),
+            vec![vec![Some("a".into())]]
+        );
+        assert_eq!(
+            run("SELECT IFF(TRUE,1,2) AS A, IFF(FALSE,1,2) AS B, IFF(NULL,1,2) AS C")
+                .await
+                .unwrap(),
+            vec![vec![Some("1".into()), Some("2".into()), Some("2".into())]]
+        );
+        assert_eq!(
+            run("SELECT RLIKE('abc','a.*') AS A, RLIKE('abc','b') AS B, RLIKE('abc','.*b.*') AS C")
+                .await
+                .unwrap(),
+            vec![vec![
+                Some("true".into()),
+                Some("false".into()),
+                Some("true".into())
+            ]]
+        );
+        assert_eq!(
+            run("SELECT RLIKE('Abc','abc') AS A, RLIKE('Abc','abc','i') AS B, RLIKE('Abc','abc','c') AS C").await.unwrap(),
+            vec![vec![
+                Some("false".into()),
+                Some("true".into()),
+                Some("false".into())
+            ]]
+        );
+        assert_eq!(
+            run("SELECT RLIKE('a\nb','a.b') AS A, RLIKE('a\nb','a.b','s') AS B, RLIKE('a\nb','a\n^b','m') AS C").await.unwrap(),
+            vec![vec![
+                Some("false".into()),
+                Some("true".into()),
+                Some("true".into())
+            ]]
+        );
+        assert_eq!(
+            run("SELECT RLIKE(NULL,'a') AS A, RLIKE('a',NULL) AS B, RLIKE('a','a',NULL) AS C")
+                .await
+                .unwrap(),
+            vec![vec![None, None, None]]
+        );
+        assert_eq!(
+            run("SELECT 'abc' RLIKE 'b' AS A, 'abc' RLIKE 'a.*' AS B, 'abc' NOT RLIKE 'b' AS C")
+                .await
+                .unwrap(),
+            vec![vec![
+                Some("false".into()),
+                Some("true".into()),
+                Some("true".into())
+            ]]
+        );
+        assert_eq!(
+            run("SELECT NAME FROM T WHERE NAME RLIKE 'a' ORDER BY ID")
+                .await
+                .unwrap(),
+            vec![vec![Some("a".into())]]
+        );
+        assert_eq!(
+            run("SELECT CAST(__lh_text_from_hex('6162') AS VARCHAR) AS H")
+                .await
+                .unwrap(),
+            vec![vec![Some("ab".into())]]
+        );
+        let err = run("SELECT CAST(decode('6162', 'hex') AS VARCHAR)")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+        let err = run("SELECT DECODE(1, 1)").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+        let err = run("SELECT RLIKE('abc')").await.unwrap_err();
+        assert!(
+            matches!(
+                err.code,
+                ErrorCode::SyntaxError | ErrorCode::InvalidValueForType
+            ),
+            "{err}"
+        );
+        let err = run("SELECT RLIKE('abc','abc','g')").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidParameterValue, "{err}");
+        let err = run("SELECT RLIKE('abc','(')").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    }
+
+    #[tokio::test]
+    async fn dateadd_and_datediff_types_nulls_and_boundaries() {
+        assert_eq!(
+            run("SELECT DATEADD(day,1,DATE '2025-01-01') AS D")
+                .await
+                .unwrap(),
+            vec![vec![Some("2025-01-02".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEADD(month,1,DATE '2025-01-31') AS D")
+                .await
+                .unwrap(),
+            vec![vec![Some("2025-02-28".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEADD(year,1,DATE '2024-02-29') AS D")
+                .await
+                .unwrap(),
+            vec![vec![Some("2025-02-28".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEADD(day,1,CAST(NULL AS DATE)) AS D, DATEADD(day,NULL,DATE '2025-01-01') AS N").await.unwrap(),
+            vec![vec![None, None]]
+        );
+        assert_eq!(
+            run("SELECT DATEDIFF(day,DATE '2025-01-01',DATE '2025-01-03') AS D, DATEDIFF(month,DATE '2025-01-31',DATE '2025-02-01') AS M").await.unwrap(),
+            vec![vec![Some("2".into()), Some("1".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEDIFF(day,DATE '2025-01-03',DATE '2025-01-01') AS D, DATEDIFF(day,NULL,DATE '2025-01-01') AS N").await.unwrap(),
+            vec![vec![Some("-2".into()), None]]
+        );
+        assert_eq!(
+            run("SELECT DATEADD(day,1,TS) AS D FROM T WHERE ID=1")
+                .await
+                .unwrap(),
+            vec![vec![Some("1970-01-02T00:00:00".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEDIFF(hour, TIMESTAMP '1969-12-31 23:30:00', TIMESTAMP '1970-01-01 00:30:00') AS H, DATEDIFF(day, DATE '1969-12-31', DATE '1970-01-01') AS D").await.unwrap(),
+            vec![vec![Some("1".into()), Some("1".into())]]
+        );
+        assert_eq!(
+            run("SELECT DATEDIFF(second, TIMESTAMP '1969-12-31 23:59:59.500', TIMESTAMP '1970-01-01 00:00:00.500') AS S, DATEDIFF(hour, TIMESTAMP '1970-01-01 00:30:00', TIMESTAMP '1969-12-31 23:30:00') AS N").await.unwrap(),
+            vec![vec![Some("1".into()), Some("-1".into())]]
+        );
+        let err = run("SELECT DATEADD(day,1,'2025-01-01')").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+        let err = run("SELECT DATEADD(nope,1,DATE '2025-01-01')")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    }
+
+    #[tokio::test]
+    async fn listagg_default_delimiter_and_within_group_order() {
+        assert_eq!(
+            run("SELECT LISTAGG('a', ',') AS C").await.unwrap(),
+            vec![vec![Some("a".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME) WITHIN GROUP (ORDER BY ID) AS C FROM T")
+                .await
+                .unwrap(),
+            vec![vec![Some("ab".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, '-' ORDER BY ID DESC) AS C FROM T")
+                .await
+                .unwrap(),
+            vec![vec![Some("b-a".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, '-' ORDER BY ID) AS C FROM T")
+                .await
+                .unwrap(),
+            vec![vec![Some("a-b".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(DISTINCT NAME, ',') WITHIN GROUP (ORDER BY NAME) AS C FROM (VALUES ('x'),('x'),('y')) AS V(NAME)").await.unwrap(),
+            vec![vec![Some("x,y".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY ID DESC) AS C FROM T")
+                .await
+                .unwrap(),
+            vec![vec![Some("b-a".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY ID) AS C FROM T WHERE NAME IS NULL").await.unwrap(),
+            vec![vec![Some("".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, ',') AS C FROM T WHERE ID < 0")
+                .await
+                .unwrap(),
+            vec![vec![Some("".into())]]
+        );
+        assert_eq!(
+            run("SELECT LISTAGG(NAME, NULL) AS C FROM T").await.unwrap(),
+            vec![vec![None]]
+        );
+        let err = run("SELECT LISTAGG(NAME, ID) AS C FROM T")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+        let err = run("SELECT LISTAGG(NAME, CONCAT(',', '-')) AS C FROM T")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+    }
+
+    #[tokio::test]
+    async fn listagg_mixed_orderings_in_one_select_are_independent() {
+        assert_eq!(
+            run("SELECT
+                   LISTAGG(NAME, ',') WITHIN GROUP (ORDER BY ID) AS L_ASC,
+                   LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY ID DESC) AS L_DESC,
+                   LISTAGG(NAME) WITHIN GROUP (ORDER BY ID) AS L_DEFAULT,
+                   LISTAGG(NAME, NULL) AS L_NULL_DELIM,
+                   LISTAGG(NAME, '/') WITHIN GROUP (ORDER BY NAME DESC) AS L_NAME_DESC
+                 FROM T")
+            .await
+            .unwrap(),
+            vec![vec![
+                Some("a,b".into()),
+                Some("b-a".into()),
+                Some("ab".into()),
+                None,
+                Some("b/a".into()),
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn listagg_mixed_orderings_merge_across_partitions_and_groups() {
+        let ctx = crate::engine::base_session(&crate::SecurityContext::default());
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            Field::new("G", DataType::Utf8, false),
+            Field::new("ID", DataType::Int64, false),
+            Field::new("NAME", DataType::Utf8, true),
+        ]));
+        let partition_one = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["x", "x", "y"])),
+                Arc::new(Int64Array::from(vec![2, 5, 1])),
+                Arc::new(StringArray::from(vec![Some("b"), Some("e"), Some("p")])),
+            ],
+        )
+        .unwrap();
+        let partition_two = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["x", "x", "x", "y", "y"])),
+                Arc::new(Int64Array::from(vec![1, 4, 3, 3, 2])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("d"),
+                    None,
+                    Some("q"),
+                    Some("r"),
+                ])),
+            ],
+        )
+        .unwrap();
+        ctx.register_table(
+            datafusion::sql::TableReference::bare("PART"),
+            Arc::new(
+                MemTable::try_new(schema, vec![vec![partition_one], vec![partition_two]]).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_with_ctx(
+                &ctx,
+                "SELECT
+                   G,
+                   LISTAGG(NAME, ',') WITHIN GROUP (ORDER BY ID ASC) AS L_ASC,
+                   LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY ID DESC) AS L_DESC,
+                   LISTAGG(NAME, '/') WITHIN GROUP (ORDER BY NAME) AS L_NAME,
+                   LISTAGG(NAME) WITHIN GROUP (ORDER BY ID DESC) AS L_DEFAULT
+                 FROM PART
+                 GROUP BY G
+                 ORDER BY G"
+            )
+            .await
+            .unwrap(),
+            vec![
+                vec![
+                    Some("x".into()),
+                    Some("a,b,d,e".into()),
+                    Some("e-d-b-a".into()),
+                    Some("a/b/d/e".into()),
+                    Some("edba".into()),
+                ],
+                vec![
+                    Some("y".into()),
+                    Some("p,r,q".into()),
+                    Some("q-r-p".into()),
+                    Some("p/q/r".into()),
+                    Some("qrp".into()),
+                ],
+            ]
+        );
+        assert_eq!(
+            run_with_ctx(
+                &ctx,
+                "SELECT
+                   LISTAGG(NAME, ',') WITHIN GROUP (ORDER BY NAME ASC) AS L_ASC,
+                   LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY NAME DESC) AS L_DESC
+                 FROM PART"
+            )
+            .await
+            .unwrap(),
+            vec![vec![
+                Some("a,b,d,e,p,q,r".into()),
+                Some("r-q-p-e-d-b-a".into()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn decode_two_args_is_rejected_but_generated_insert_hex_text_is_private() {
+        let parse = |sql: &str| {
+            let stmt = crate::engine::parse_one(sql).unwrap();
+            match stmt {
+                datafusion::sql::parser::Statement::Statement(mut s) => {
+                    let result = rewrite_statement(s.as_mut());
+                    (result, s.to_string())
+                }
+                other => panic!("expected statement: {other}"),
+            }
+        };
+        let (result, text) = parse("SELECT DECODE(1,1,'a','b'), DATEADD(day,1,DATE '2025-01-01')");
+        result.unwrap();
+        assert!(text.contains("__lh_decode(1, 1, 'a', 'b')"), "{text}");
+        assert!(text.contains("__lh_dateadd_day(1"), "{text}");
+
+        for sql in [
+            "SELECT DECODE('6162', 'hex')",
+            "SELECT CAST(decode('6162', 'hex') AS VARCHAR)",
+        ] {
+            let (result, _) = parse(sql);
+            assert_eq!(result.unwrap_err().code, ErrorCode::SyntaxError, "{sql}");
+        }
+
+        let sql = "INSERT INTO T (NAME) VALUES (CAST(decode('6162', 'hex') AS VARCHAR))";
+        let (result, text) = parse(sql);
+        result.unwrap();
+        assert!(text.contains("__lh_text_from_hex('6162')"), "{text}");
+        assert!(!text.contains("decode("), "{text}");
+    }
+
+    #[tokio::test]
+    async fn function_return_types_and_null_propagation() {
+        let ctx = session_with_table();
+        let run_one = |sql: &str| {
+            let ctx = ctx.clone();
+            let sql = sql.to_string();
+            async move {
+                let stmt = crate::engine::parse_one(&sql).unwrap();
+                let sql = match stmt {
+                    datafusion::sql::parser::Statement::Statement(mut s) => {
+                        rewrite_statement(s.as_mut()).unwrap();
+                        s.to_string()
+                    }
+                    other => other.to_string(),
+                };
+                let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                batches[0].schema().field(0).data_type().clone()
+            }
+        };
+        assert_eq!(
+            run_one("SELECT DECODE(1, 1, 'a', 'b')").await,
+            DataType::Utf8
+        );
+        assert_eq!(run_one("SELECT IFF(TRUE, 1, 2)").await, DataType::Int64);
+        assert_eq!(run_one("SELECT RLIKE('a', 'a')").await, DataType::Boolean);
+        assert_eq!(
+            run_one("SELECT DATEADD(day, 1, DATE '2025-01-01')").await,
+            DataType::Date32
+        );
+        assert_eq!(
+            run_one("SELECT DATEADD(hour, 1, DATE '2025-01-01')").await,
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        assert_eq!(
+            run_one("SELECT DATEDIFF(day, DATE '2025-01-01', DATE '2025-01-02')").await,
+            DataType::Int64
+        );
+        assert_eq!(
+            run_one("SELECT LISTAGG(NAME, ',') FROM T").await,
+            DataType::Utf8View
+        );
+        assert_eq!(
+            run("SELECT RLIKE(NULL, 'a') AS A, RLIKE('a', NULL) AS B")
+                .await
+                .unwrap(),
+            vec![vec![None, None]]
+        );
+        let err = run("SELECT IFF(1, 'a', 'b')").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{err}");
+        let err = run("SELECT DATEADD(day, 1, TIME '00:00:00')")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    }
+}

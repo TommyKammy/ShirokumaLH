@@ -125,6 +125,7 @@ fn arm(
         .into_iter()
         .map(|e| {
             let expr = df.parse_sql_expr(&e.to_string())?;
+            let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
             Ok(state.create_physical_expr(expr, df.schema())?)
         })
         .collect::<Result<_>>()?;
@@ -445,4 +446,41 @@ pub(super) fn prepare<'a>(
         w.merge_counts = Some(counts);
         Ok(w)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+
+    #[tokio::test]
+    async fn merge_assignment_expression_uses_checked_integer_rules() {
+        let ctx = crate::engine::base_session(&crate::context::SecurityContext::default());
+        let schema = Arc::new(Schema::new(vec![Field::new("N", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![i64::MAX]))],
+        )
+        .unwrap();
+        ctx.register_table(
+            datafusion::sql::TableReference::bare("T"),
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap()),
+        )
+        .unwrap();
+        let df = ctx.sql("SELECT N FROM T").await.unwrap();
+        let expr = df.parse_sql_expr("N + 1").unwrap();
+        let expr = crate::numeric::rewrite_expr(expr, df.schema()).unwrap();
+        let text = expr.to_string();
+        assert!(text.contains("shirokuma_checked_add"), "{text}");
+        let physical = ctx.state().create_physical_expr(expr, df.schema()).unwrap();
+        let err = physical.evaluate(&batch).unwrap_err();
+        let err = crate::error::EngineError::from(err);
+        assert_eq!(
+            err.code,
+            crate::error::ErrorCode::NumericValueOutOfRange,
+            "{err}"
+        );
+    }
 }

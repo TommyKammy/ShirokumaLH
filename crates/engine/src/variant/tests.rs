@@ -3837,3 +3837,136 @@ async fn policy_row_access_on_variant_path_filters_before_masked_flatten() {
         ]
     );
 }
+
+#[tokio::test]
+async fn normal_secure_views_and_explain_keep_variant_types() {
+    use crate::context::SecurityContext;
+    use crate::policy::{
+        Origin, ResolvedPolicies, ResolvedTable, ResolvedView, Scope, build_session,
+    };
+    use datafusion::arrow::array::RecordBatch;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::datasource::MemTable;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("N", DataType::Int64, false),
+        Field::new("V", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec![
+                Some("null"),
+                Some("\"null\""),
+                None,
+                Some("1"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let table = ResolvedTable {
+        name: "D.S.T".into(),
+        provider: Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+        policies: ResolvedPolicies {
+            column_types: vec![
+                ("N".into(), "BIGINT".into()),
+                ("V".into(), "VARIANT".into()),
+            ],
+            ..ResolvedPolicies::none()
+        },
+        origin: Origin::Managed,
+    };
+    let sql = r#"SELECT "N", IS_NULL_VALUE("V") AS "JSON_NULL",
+                         CAST("V" AS VARCHAR) AS "TEXT",
+                         IS_NULL_VALUE(CAST("V" AS VARCHAR)) AS "TEXT_NULL"
+                  FROM "D"."S"."T" ORDER BY "N""#;
+    let expected = vec![
+        expected_row(&[Some("1"), Some("true"), None, None]),
+        expected_row(&[Some("2"), Some("false"), Some("null"), Some("false")]),
+        expected_row(&[Some("3"), None, None, None]),
+        expected_row(&[Some("4"), Some("false"), Some("1"), Some("false")]),
+    ];
+    for secure in [false, true] {
+        let view = ResolvedView {
+            name: "D.S.V".into(),
+            sql: sql.into(),
+            secure,
+            visible: true,
+            tables: vec![table.clone()],
+            views: vec![],
+            row_access: None,
+            column_types: vec![],
+            origin: Origin::Managed,
+        };
+        let ctx = build_session(
+            SecurityContext::default(),
+            Scope {
+                tables: vec![],
+                views: vec![view],
+            },
+        )
+        .await
+        .unwrap();
+        let batches = ctx
+            .sql(r#"SELECT * FROM "D"."S"."V" ORDER BY "N""#)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let actual: Vec<Vec<Option<String>>> = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(move |i| {
+                    (0..batch.num_columns())
+                        .map(|c| {
+                            if batch.column(c).is_null(i) {
+                                None
+                            } else {
+                                Some(
+                                    datafusion::arrow::util::display::array_value_to_string(
+                                        batch.column(c),
+                                        i,
+                                    )
+                                    .unwrap(),
+                                )
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        assert_eq!(actual, expected, "secure={secure}");
+    }
+
+    let ctx = build_session(
+        SecurityContext::default(),
+        Scope {
+            tables: vec![table.clone()],
+            views: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let catalog = TypeCatalog::from_resolved(&[table], &[]);
+    let rewritten = rewrite_sql_typed(
+        r#"SELECT IS_NULL_VALUE("V") AS "C" FROM "D"."S"."T" WHERE "N" = 1"#,
+        &catalog,
+    )
+    .unwrap();
+    let (_, batches) = crate::explain::explain_prepared(&ctx, &rewritten, false, None)
+        .await
+        .unwrap();
+    let text = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|i| {
+                datafusion::arrow::util::display::array_value_to_string(batch.column(0), i).unwrap()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("is_null_value"), "{text}");
+    assert!(!text.contains("__lh_value_is_null_value"), "{text}");
+}

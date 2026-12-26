@@ -5,7 +5,7 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
   const db = "INSERT_CONTRACT_DB.S";
   const file = `${dir}/delete-${target}.json`;
   const cases = phase === "stop" ? [
-    "admitted", "leased", "files", "child", "claimed", "sent", "reply", "all", "zero",
+    "admitted", "leased", "files", "child", "child_resend", "claimed", "sent", "reply", "all", "zero",
     "version", "filter", "policy", "policy_zero", "revoked", "admin", "admin_all", "legacy",
   ].map(point => ({ point, operation: operationId(),
     table: point === "legacy" ? "LEGACY_DEL" : "RID_DEL_" + point.toUpperCase() }))
@@ -50,8 +50,9 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
         if (point === "admin_all") assert.deepEqual(await usage(), before);
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
       } else {
+        const stage = point === "child_resend" ? "child" : point;
         const stop = ["policy","revoked"].includes(point) ? "child"
-          : ["leased","files","child","claimed","sent"].includes(point) ? point : "admitted";
+          : ["leased","files","child","claimed","sent"].includes(stage) ? stage : "admitted";
         assert.equal(await run(stop), "STOPPED", point);
       }
       if (point === "version") await sql(`INSERT INTO ${path} VALUES (7)`, operationId());
@@ -66,7 +67,7 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
     if (["child","claimed","sent","admin","admin_all"].includes(point)) {
       const before = await usage();
       const command = `ALTER OPERATION '${operation}' RECONCILE`;
-      const state = point === "child" ? "RUNNING" : point === "claimed" ? "FAILED" : "COMMITTED";
+      const state = point === "child" || point === "claimed" ? "FAILED" : "COMMITTED";
       if (point.startsWith("admin")) {
         assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], "UNKNOWN");
         if (point === "admin_all") {
@@ -97,17 +98,31 @@ export async function checkDelete({ phase, dir, target, operationId, sql, probe,
       }
       console.log(`OK: ${target} reconcile DELETE ${point} repeated ${state}, storage verified`);
     }
-    const failed = ["claimed","version","policy","policy_zero"].includes(point);
+    const failed = ["child","claimed","version","policy","policy_zero"].includes(point);
     const count = failed || point === "zero" ? 0 : point.endsWith("all") ? 100 : 30;
     const result = failed ? "FAILED" : `COMMITTED:${count}`;
+    const beforeRetries = await usage();
     const retries = [execute(query, operation), execute(query, operation.toUpperCase())];
     if (failed) {
       const errors = await Promise.allSettled(retries);
       assert.ok(errors.every(e => e.status === "rejected"), point);
       assert.equal(errors[0].reason.message, errors[1].reason.message);
+      if (point === "child" || point === "claimed") {
+        for (const error of errors) assert.match(error.reason.message, /COMMIT_CONFLICT/);
+        assert.deepEqual(await usage(), beforeRetries);
+        assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows,
+          [[operation, "FAILED"]]);
+      }
     } else {
       assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
       if (point === "reply") await assert.rejects(execute(query + " AND id = 7", operation), /OPERATION_ID_CONFLICT/);
+      if (point === "child_resend") {
+        const afterRetries = await usage();
+        assert.equal(afterRetries.quarantined_storage, beforeRetries.quarantined_storage);
+        assert.ok(afterRetries.storage > beforeRetries.storage);
+        assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows,
+          [[operation, "COMMITTED"]]);
+      }
     }
     if (point.startsWith("policy")) await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.DEL_VISIBLE`);
     const expected = ids.slice(count);

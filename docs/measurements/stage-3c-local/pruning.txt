@@ -1,0 +1,14 @@
+test rename_maps_with_snapshot_field_id_and_keeps_pruning ... ok
+test cast_filter_falls_back_and_keeps_sql_results_across_all_files ... ok
+test null_and_or_filters_fall_back_without_pruning ... ok
+test added_column_is_not_pushed_and_existing_field_still_prunes ... ok
+test reused_column_name_does_not_match_old_snapshot_field_id ... ok
+MEASURE files unfiltered_total=10830 unfiltered_data=[1709, 1709, 1709] filtered_total=1709 filtered_data=[0, 1709, 0] alternate_total=5127 alternate_data=[1709, 1709, 1709]
+test non_protected_table_skips_files_for_selection_and_reads_fewer_bytes ... ok
+MEASURE protected masked_all=[1709, 1709, 1709] masked_filtered=[1709, 1709, 1709] row_access=[1709, 1709, 1709]
+test protected_table_disables_pruning_and_does_not_use_masked_column_stats ... ok
+MEASURE row_groups unfiltered_data=2985656 filtered_data=1344744 alternate_data=2985656
+test non_protected_table_skips_row_groups_and_reads_fewer_bytes ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test access::tests::access_history_view_records_filter_columns_without_pushdown ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 182 filtered out; finished in 0.01s

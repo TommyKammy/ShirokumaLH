@@ -305,10 +305,94 @@ impl Account {
         self.ledger = ledger;
         Ok(applied)
     }
+
+    /// Administrator reconciliation for a CTAS reservation. A reservation or a
+    /// committed create without a data send claim has no possible catalog write.
+    pub(super) fn reconcile_ctas(
+        &mut self,
+        session: &str,
+        actor: U128,
+        id: OperationId,
+        now: i64,
+    ) -> Result<Applied> {
+        let at = Timestamp(now.saturating_mul(1000));
+        let op = self
+            .ledger
+            .operation(id)
+            .cloned()
+            .ok_or_else(|| internal("Missing CTAS operation"))?;
+        if op.state.is_decided() {
+            return self.operation_rows(session, id);
+        }
+        let child0 = op.child(0).map(|c| c.state);
+        let (has_data, has_pin, pending_operation, pending_table) = {
+            let ctas = self
+                .ctas
+                .get(&id)
+                .ok_or_else(|| internal("Missing CTAS reservation"))?;
+            (
+                ctas.data.is_some(),
+                ctas.pin.is_some(),
+                ctas.pending.operation,
+                ctas.pending.table,
+            )
+        };
+        if child0.is_none() {
+            if has_data || has_pin {
+                return Ok(Applied {
+                    changed: false,
+                    reply: error_json(&Error::new(
+                        ErrorCode::OperationOutcomeUnknown,
+                        "The CTAS reservation is incomplete and requires reconciliation.",
+                    )),
+                });
+            }
+            let failure = error_json(&Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The CTAS reservation was abandoned before send.",
+            ));
+            let mut ledger = self.ledger.clone();
+            ledger.fail_before_send(id, op.epoch, Some(failure.to_string()), at)?;
+            let mut catalog = self.catalog()?.clone();
+            catalog.abandon(pending_operation)?;
+            self.ledger = ledger;
+            self.catalog = Some(catalog);
+            self.ctas.remove(&id);
+            self.gc_owned.remove(&pending_table);
+            self.refresh_quarantine();
+            let mut r = self.operation_rows(session, id)?;
+            r.changed = true;
+            return Ok(r);
+        }
+        if child0 == Some(ChildState::Committed) && has_pin && !has_data && op.child(1).is_none() {
+            // The create proof is committed, but the data child was never journaled
+            // or claimed. Abandon the unpublished table and release the lease.
+            let failure = Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The CTAS was abandoned before data send.",
+            );
+            let mut ledger = self.ledger.clone();
+            ledger.settle(id, at)?;
+            self.finish_ctas(id, ledger, now, None, Some(failure))?;
+            let mut r = self.operation_rows(session, id)?;
+            r.changed = true;
+            return Ok(r);
+        }
+        let reservation = self
+            .ctas
+            .get(&id)
+            .ok_or_else(|| internal("Missing CTAS reservation"))?
+            .reply();
+        Ok(Applied {
+            changed: false,
+            reply: json!({"kind":"reconcile_ctas", "actor":actor,
+                "warehouse":self.usable_warehouse(session)?, "reservation":reservation}),
+        })
+    }
 }
 
 use shirokuma_core::operation::{
-    ChildSpec, ChildTarget, CommittedVersion, PublishedColumn, PublishedVersion,
+    ChildSpec, ChildState, ChildTarget, CommittedVersion, PublishedColumn, PublishedVersion,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,12 +604,23 @@ impl Account {
                 intent.reply()
             }
             CtasStep::Unknown { child } => {
-                ledger.mark_unknown(id, *child, at)?;
-                ledger.settle(id, at)?;
-                error_json(&Error::new(
-                    ErrorCode::OperationOutcomeUnknown,
-                    "CTAS requires reconciliation.",
-                ))
+                let already = op.state == OperationState::Unknown
+                    && op
+                        .child(*child)
+                        .is_some_and(|c| c.state == ChildState::Unknown);
+                if !already {
+                    ledger.mark_unknown(id, *child, at)?;
+                    ledger.settle(id, at)?;
+                }
+                self.ledger = ledger;
+                self.refresh_quarantine();
+                return Ok(Applied {
+                    changed: !already,
+                    reply: error_json(&Error::new(
+                        ErrorCode::OperationOutcomeUnknown,
+                        "CTAS requires reconciliation.",
+                    )),
+                });
             }
             CtasStep::Finish {
                 proof,

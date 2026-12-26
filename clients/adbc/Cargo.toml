@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/adbc-driver-shirokumalh"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/TommyKammy/ShirokumaLH"
+publish = false
+
+[workspace.dependencies]
+adbc_core = "=0.25.0"
+adbc_ffi = "=0.25.0"
+arrow-array = "=60.0.0"
+arrow-buffer = "=60.0.0"
+arrow-ipc = "=60.0.0"
+arrow-schema = "=60.0.0"
+arrow-select = "=60.0.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "http2", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }

@@ -5,7 +5,7 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
   const db = "INSERT_CONTRACT_DB.S";
   const file = `${dir}/update-${target}.json`;
   const cases = phase === "stop" ? [
-    "admitted","leased","files","child","claimed","sent","reply","all","zero",
+    "admitted","leased","files","child","child_resend","claimed","sent","reply","all","zero",
     "version","filter","policy","violation","revoked","admin","nulls","cast","legacy",
   ].map(point => ({ point, operation: operationId(),
     table: point === "legacy" ? "LEGACY_UPD" : "RID_UPD_" + point.toUpperCase() }))
@@ -56,8 +56,9 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
         assert.equal(await run("lost-proof"), "UNKNOWN");
         await assert.rejects(sql(`INSERT INTO ${path} VALUES (7,7)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
       } else {
+        const stage = point === "child_resend" ? "child" : point;
         const stop = ["policy","revoked"].includes(point) ? "child"
-          : ["leased","files","child","claimed","sent"].includes(point) ? point : "admitted";
+          : ["leased","files","child","claimed","sent"].includes(stage) ? stage : "admitted";
         assert.equal(await run(stop), "STOPPED", point);
       }
       if (point === "version") assert.equal(await probe({table, operation:operationId(), stop:"later"}), "COMMITTED:30");
@@ -72,7 +73,7 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
     if (["child","claimed","sent","admin"].includes(point)) {
       const before = await usage();
       const command = `ALTER OPERATION '${operation}' RECONCILE`;
-      const state = point === "child" ? "RUNNING" : point === "claimed" ? "FAILED" : "COMMITTED";
+      const state = point === "child" || point === "claimed" ? "FAILED" : "COMMITTED";
       if (point === "admin") {
         assert.equal((await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows[0][2], "UNKNOWN");
         await assert.rejects(execute(command), /INSUFFICIENT_PRIVILEGES/);
@@ -100,17 +101,31 @@ export async function checkUpdate({ phase, dir, target, operationId, sql, probe,
       }
       console.log(`OK: ${target} reconcile UPDATE ${point} repeated ${state}, storage verified`);
     }
-    const failed = ["claimed","version","policy","violation","nulls","cast"].includes(point);
+    const failed = ["child","claimed","version","policy","violation","nulls","cast"].includes(point);
     const count = failed || point === "zero" ? 0 : point === "all" ? 100 : 30;
     const result = failed ? "FAILED" : `COMMITTED:${count}`;
+    const beforeRetries = await usage();
     const retries = [execute(query, operation), execute(query, operation.toUpperCase())];
     if (failed) {
       const errors = await Promise.allSettled(retries);
       assert.ok(errors.every(e => e.status === "rejected"), point);
       assert.equal(errors[0].reason.message, errors[1].reason.message);
+      if (point === "child" || point === "claimed") {
+        for (const error of errors) assert.match(error.reason.message, /COMMIT_CONFLICT/);
+        assert.deepEqual(await usage(), beforeRetries);
+        assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows,
+          [[operation, "FAILED"]]);
+      }
     } else {
       assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
       if (point === "reply") await assert.rejects(execute(query + " AND id = 7", operation), /OPERATION_ID_CONFLICT/);
+      if (point === "child_resend") {
+        const afterRetries = await usage();
+        assert.equal(afterRetries.quarantined_storage, beforeRetries.quarantined_storage);
+        assert.ok(afterRetries.storage > beforeRetries.storage);
+        assert.deepEqual((await sql(`ALTER OPERATION '${operation}' RECONCILE`)).rows,
+          [[operation, "COMMITTED"]]);
+      }
     }
     if (point === "policy") await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.UPD_VISIBLE`);
     if (point === "violation") await sql(`ALTER TABLE ${path} DROP ROW ACCESS POLICY ${db}.UPD_BOUND`);

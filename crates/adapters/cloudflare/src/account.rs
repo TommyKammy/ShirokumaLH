@@ -27,7 +27,7 @@ use shirokuma_core::operation::{
     Begun, Ledger, OperationKind, OperationRequest, OperationState, request_hash,
 };
 use shirokuma_core::param::Param;
-use shirokuma_core::session::Session;
+use shirokuma_core::session::{SecondaryRoles, Session};
 use shirokuma_core::usage::{Grant, Limit, Limits, Usage};
 use shirokuma_core::warehouse::WarehouseEvent;
 use shirokuma_sql::bind::{Bound, bind_with_history_stage};
@@ -188,6 +188,15 @@ pub enum Entry {
     },
     /// Pipe の予定確認。
     PipeTick {
+        now: i64,
+    },
+    /// 選択した Pipe だけの予定確認（新形式の記録）。
+    PipeTickSelected {
+        now: i64,
+        pipes: Vec<U128>,
+    },
+    /// Pipe の起動前確認のための読み取り専用問い合わせ。状態を変えず、記録にも残さない。
+    PipePreflight {
         now: i64,
     },
     /// Pipe 実行の失敗を記録する。
@@ -423,6 +432,19 @@ pub enum Entry {
         display_name: Option<String>,
         seed: U128,
         now: i64,
+        /// 主ロールを固定してセカンダリロールを持たせない（PAT のセッション）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_role: Option<String>,
+        /// 読み取り専用にする。
+        #[serde(default)]
+        read_only: bool,
+        /// 発行元のセッションから引き継ぐ現在の文脈（固定ロールで使えるものだけ）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warehouse_id: Option<U128>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database_id: Option<U128>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_id: Option<U128>,
     },
     /// 利用者を作る（開発用。計画08のログインと `CREATE USER ... FROM REGISTRATION` が入るまでの代わり）。
     /// 外部IDを登録待ちにしてから、`session` の主体で利用者にする（コアの判定を通る）。
@@ -926,7 +948,9 @@ impl Account {
                 now,
             } => self.abandon_stream(session, *operation, failure.as_ref(), *now),
             Entry::TaskTick { now } => self.task_tick(*now),
-            Entry::PipeTick { now } => self.pipe_tick(*now),
+            Entry::PipeTick { now } => self.pipe_tick(*now, None),
+            Entry::PipeTickSelected { now, pipes } => self.pipe_tick(*now, Some(pipes)),
+            Entry::PipePreflight { now } => self.pipe_preflight(*now),
             Entry::ResourceTick { now } => self.resource_tick(*now),
             Entry::TaskStep { run, action, now } => self.task_step(*run, action, *now),
             Entry::PipeStep { run, action, now } => self.pipe_step(*run, action, *now),
@@ -1228,6 +1252,11 @@ impl Account {
                 display_name,
                 seed,
                 now,
+                fixed_role,
+                read_only,
+                warehouse_id,
+                database_id,
+                schema_id,
             } => {
                 // 同じ鍵のセッションがあれば置き換える（外部IDの付け替えなどで、鍵の持ち主が別の利用者に
                 // なった場合。呼び出し側は session_owner で持ち主が変わっていないかを先に確かめる）。
@@ -1240,10 +1269,95 @@ impl Account {
                     RegistrationId(seed.0),
                     self.time(*now),
                 );
+                if fixed_role.is_some() && !matches!(outcome, LoginOutcome::User(_)) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "A PAT session requires an existing, active user.",
+                    ));
+                }
                 let changed = working.version() != before || replaced;
                 match outcome {
                     LoginOutcome::User(user) => {
-                        let session = working.open_session(user)?;
+                        let mut session = working.open_session(user)?;
+                        if let Some(role_name) = fixed_role {
+                            let role = Ident::parse(role_name, false)?;
+                            let role_id = working
+                                .lookup(ObjectKind::Role, None, &role)
+                                .filter(|id| {
+                                    working.available_roles(user).contains(id)
+                                        && working.object(*id).is_some_and(|o| o.is_active())
+                                })
+                                .ok_or_else(|| Error::not_found(&role.to_sql()))?;
+                            session.primary_role = role_id;
+                            session.secondary_roles = SecondaryRoles::None;
+                            session.fixed_role = true;
+                            session.read_only = true;
+                            // 既定の文脈は元の既定ロールで選ばれている。固定ロールで使えないものは外す。
+                            let roles = working.role_set(&working.principal(&session))?;
+                            if let Some(id) = session.warehouse
+                                && (!working.is_visible(roles.all(), id)
+                                    || !working.holds(
+                                        roles.all(),
+                                        shirokuma_core::catalog::GrantTarget::Object(id),
+                                        shirokuma_core::privilege::Privilege::Usage,
+                                    ))
+                            {
+                                session.warehouse = None;
+                            }
+                            if let Some(id) = session.database
+                                && (!working.is_visible(roles.all(), id)
+                                    || !working.holds(
+                                        roles.all(),
+                                        shirokuma_core::catalog::GrantTarget::Object(id),
+                                        shirokuma_core::privilege::Privilege::Usage,
+                                    ))
+                            {
+                                session.database = None;
+                                session.schema = None;
+                            }
+                            if let Some(id) = session.schema
+                                && (!working.is_visible(roles.all(), id)
+                                    || !working.holds(
+                                        roles.all(),
+                                        shirokuma_core::catalog::GrantTarget::Object(id),
+                                        shirokuma_core::privilege::Privilege::Usage,
+                                    ))
+                            {
+                                session.schema = None;
+                            }
+                            let usable = |id: ObjectId, kind: shirokuma_core::kind::ObjectKind| {
+                                working
+                                    .object(id)
+                                    .is_some_and(|o| o.kind == kind && o.is_active())
+                                    && working.is_visible(roles.all(), id)
+                                    && working.holds(
+                                        roles.all(),
+                                        shirokuma_core::catalog::GrantTarget::Object(id),
+                                        shirokuma_core::privilege::Privilege::Usage,
+                                    )
+                            };
+                            if let Some(id) = warehouse_id {
+                                session.warehouse = usable(ObjectId(id.0), ObjectKind::Warehouse)
+                                    .then_some(ObjectId(id.0));
+                            }
+                            if let Some(id) = database_id {
+                                session.database = usable(ObjectId(id.0), ObjectKind::Database)
+                                    .then_some(ObjectId(id.0));
+                                session.schema = None;
+                            }
+                            if let Some(id) = schema_id
+                                && session.database.is_some_and(|db| {
+                                    working
+                                        .object(ObjectId(id.0))
+                                        .is_some_and(|o| o.parent == Some(db))
+                                })
+                                && usable(ObjectId(id.0), ObjectKind::Schema)
+                            {
+                                session.schema = Some(ObjectId(id.0));
+                            }
+                        } else {
+                            session.read_only = *read_only;
+                        }
                         self.catalog = Some(working);
                         self.sessions.insert(key.clone(), session);
                         Ok(Applied {
@@ -1930,6 +2044,59 @@ impl Account {
                 .is_some_and(|d| !d.disabled && d.external_id == expected))
     }
 
+    /// 会話を開いている利用者の外部IDと、固定ロールのセッションかを返す。
+    pub fn session_identity(&self, key: &str) -> Result<Json> {
+        let catalog = self.catalog()?;
+        let s = self.session(key)?;
+        if s.role_only {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "This session is not a user session.",
+            ));
+        }
+        let roles = catalog.role_set(&catalog.principal(s))?;
+        let user = catalog
+            .object(s.user)
+            .filter(|o| o.is_active())
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "User does not exist."))?;
+        let detail = catalog
+            .user_detail(s.user)
+            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "User does not exist."))?;
+        let role = catalog
+            .object(roles.primary())
+            .map(|o| o.name.as_str().to_string())
+            .unwrap_or_default();
+        Ok(json!({
+            "user_id": format!("{:032x}", s.user.0),
+            "user_name": user.name.as_str(),
+            "issuer": detail.external_id.issuer,
+            "subject": detail.external_id.subject,
+            "role": role,
+            "fixed_role": s.fixed_role,
+            "read_only": s.read_only,
+            "warehouse_id": s.warehouse.filter(|id| catalog.is_live(*id)).map(|id| format!("{:032x}", id.0)),
+            "database_id": s.database.filter(|id| catalog.is_live(*id)).map(|id| format!("{:032x}", id.0)),
+            "schema_id": s.schema.filter(|id| catalog.is_live(*id)).map(|id| format!("{:032x}", id.0)),
+        }))
+    }
+
+    /// セッションが今のカタログで有効か（利用者が生きていて、固定ロールが取り消されていない）。
+    pub fn session_valid(&self, key: &str) -> Result<Json> {
+        let Some(s) = self.sessions.get(key) else {
+            return Ok(json!({ "valid": false }));
+        };
+        if s.role_only || !s.fixed_role || !s.read_only {
+            return Ok(json!({ "valid": false }));
+        }
+        let Some(catalog) = self.catalog.as_ref() else {
+            return Ok(json!({ "valid": false }));
+        };
+        let valid = catalog.is_live(s.user)
+            && catalog.user_detail(s.user).is_some_and(|d| !d.disabled)
+            && catalog.role_set(&catalog.principal(s)).is_ok();
+        Ok(json!({ "valid": valid }))
+    }
+
     /// セッションの文脈（名前）。
     pub fn session_info(&self, key: &str) -> Result<Json> {
         let catalog = self.catalog()?;
@@ -2184,6 +2351,12 @@ impl Account {
             },
             &scope,
         )?;
+        if s.read_only && !caps.is_subset_of(shirokuma_contracts::capability::Capabilities::READ) {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "The session is read-only.",
+            ));
+        }
         Ok((analysis.route, caps))
     }
 

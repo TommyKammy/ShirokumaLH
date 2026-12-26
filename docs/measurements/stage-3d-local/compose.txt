@@ -1,0 +1,12 @@
+===FRESH===
+OK setup-bucket regression
+OK seed Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit
+OK check Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit
+OK refused overwrite, corrupt archive and incomplete restore
+OK restore Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit
+===UPDATE===
+OK setup-bucket regression
+OK seed Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit
+OK check Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit
+OK refused overwrite, corrupt archive and incomplete restore
+OK restore Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit

@@ -1,7 +1,17 @@
 import { sealCredentials, stageFiles, type StageEnv, type Ticket } from "./stage";
 import { resumeClone, type CloneTransport } from "./clone";
 import { Maintenance, type Readers, type Transport } from "./gc";
-import type { BoundQuery, CtasReservation, QueryResult, StageAccess, StageQueryPlan, WarehouseRequest } from "../core/types";
+import { MAINTENANCE_FROZEN_MESSAGE, maintenanceFrozenFailure } from "../freeze";
+import type { CheckpointStatus, ReplayPlan } from "./checkpoint";
+import {
+  MemoryPatStore,
+  type PatAccess,
+  type PatCreateRequest,
+  type PatIssued,
+  type PatRevokeResult,
+  type PatStore,
+} from "./pat-store";
+import type { BoundQuery, CtasReservation, PipePreflightEntry, QueryResult, StageAccess, StagePlan, StageQueryPlan, WarehouseRequest } from "../core/types";
 import { arrowToCsv, base64ToBytes, sha256Hex } from "./export";
 import { stageSelectSources, stageWriteExport } from "./stage";
 import { redactSql, type AuditEvent } from "../audit";
@@ -86,6 +96,14 @@ export interface LogStore {
   append(version: number, entry: Entry): void;
   /** `after` 番目の次から、最大 `limit` 件。 */
   read(after: number, limit: number): Entry[];
+  /** 任意: チェックポイントを使う再生計画。正本の連続性を確かめ、不正なチェックポイントは使わない。 */
+  replayPlan?(): ReplayPlan;
+  /** 任意: 正本から次の不変なチェックポイント区間を確定する。返り値は確定した記録の件数。 */
+  sealCheckpoint?(force?: boolean): number;
+  /** 任意: チェックポイントを正本から作り直す。 */
+  rebuildCheckpoints?(): { segments: number; confirmed: number };
+  /** 任意: チェックポイントの状態。 */
+  checkpointStatus?(): CheckpointStatus;
 }
 
 /** Resource Monitor の期限を確かめるタイマー（Account DOのalarm、NodeのsetTimeout）。 */
@@ -138,8 +156,12 @@ export interface AccountConfig {
   limits?: Limits;
   /** 開発・試験用の Task の1分（ミリ秒）。省くと既定の60秒。 */
   taskMinuteMs?: number;
+  /** 保守停止中（ACCOUNT_MAINTENANCE_FROZEN=1）。新しい記録・背景処理を止める。 */
+  maintenanceFrozen?: boolean | (() => boolean);
   /** AI の配備設定と正本の台帳（未設定でも起動できる。設定は初回利用時に検証する）。 */
   ai?: AiAccountConfig;
+  /** PAT の管理表（未指定ならメモリ。Account DO とネイティブ版は SQLite の account_pats を使う）。 */
+  pats?: PatStore;
 }
 
 export type { AiInvokeRequest } from "../ai/governance";
@@ -378,6 +400,12 @@ export class AccountService {
   private resourceTimerAt: number | null = null;
   private taskAuditsInitialized = false;
   private pipeAuditsInitialized = false;
+  private readonly pats: PatStore;
+
+  private get frozen(): boolean {
+    const value = this.config.maintenanceFrozen;
+    return typeof value === "function" ? value() : value === true;
+  }
 
   enableCollection(readers: Readers) {
     this.maintenance = new Maintenance(readers);
@@ -389,6 +417,7 @@ export class AccountService {
   }
 
   readLease(id: string, active: boolean, owner?: string) {
+    if (this.frozen && active) throw maintenanceFrozenFailure();
     if (!this.maintenance) throw Error("GC is not configured");
     if (active && this.gcLocked()) throw edgeError("CATALOG_VERSION_CHANGED", "GC publication fence active");
     this.maintenance.lease(id, active, owner);
@@ -399,6 +428,7 @@ export class AccountService {
   }
 
   collect(send: Transport) {
+    if (this.frozen) throw maintenanceFrozenFailure();
     if (!this.maintenance) throw Error("GC is not configured");
     return this.maintenance.collect(
       () => this.state().call({op:"gc_inventory", now:this.clock()}),
@@ -409,10 +439,67 @@ export class AccountService {
 
   /** Pipe の予定を確かめ、期限の来た実行と未決着の実行を進める。 */
   async taskTick(): Promise<void> {
+    if (this.frozen) throw maintenanceFrozenFailure();
     this.apply({ type: "task_tick", now: this.clock() });
     await this.runPendingTasks();
-    this.apply({ type: "pipe_tick", now: this.clock() });
+    const launch = await this.pipePreflightLaunchIds();
+    if (launch === null) {
+      this.apply({ type: "pipe_tick", now: this.clock() });
+    } else if (launch.length > 0) {
+      this.apply({ type: "pipe_tick_selected", now: this.clock(), pipes: launch });
+    }
     await this.runPendingPipes();
+  }
+
+  /** 新しい入力または確認すべき失敗がある期限到来 Pipe の ID だけを返す。 */
+  private async pipePreflightLaunchIds(): Promise<string[] | null> {
+    let last: string[] = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const version = this.log.head();
+      const now = this.clock();
+      let pipes: PipePreflightEntry[];
+      try {
+        const reply = this.state().call({ op: "apply", entry: { type: "pipe_preflight", now } });
+        if (!("kind" in reply.reply) || reply.reply.kind !== "pipe_preflight") return null;
+        pipes = reply.reply.pipes;
+      } catch {
+        return null;
+      }
+      last = pipes.map((entry) => entry.pipe);
+      const launch = new Set<string>();
+      for (const entry of pipes) {
+        if (entry.requires_run || !entry.plan) {
+          launch.add(entry.pipe);
+          continue;
+        }
+        const known = [...(entry.loads ?? []), ...(entry.reserved ?? [])];
+        const isKnown = (file: { location: string; etag: string; size: number }) =>
+          known.some((history) =>
+            history.location === file.location && history.etag === file.etag && history.size === file.size);
+        let selection;
+        try {
+          selection = await stageFiles(
+            this.config.stage,
+            () => entry.plan!,
+            (pattern, keys) => this.state().call({ op: "stage_match", pattern, keys }),
+          );
+        } catch {
+          // 一覧や認可の失敗を空と区別し、通常の実行経路で失敗と監査を記録する。
+          launch.add(entry.pipe);
+          continue;
+        }
+        const files = selection.selection?.files;
+        if (!files) {
+          launch.add(entry.pipe);
+          continue;
+        }
+        if (files.some((file) => !isKnown(file))) launch.add(entry.pipe);
+      }
+      // 一覧の待ちの間にカタログが変わったら、古い判断で空振りを確定しない。
+      if (this.log.head() !== version) continue;
+      return [...launch];
+    }
+    return last;
   }
 
   private async runPendingPipes(): Promise<void> {
@@ -847,10 +934,17 @@ export class AccountService {
     private readonly instances?: WarehouseInstances,
     private readonly resourceTimer?: ResourceTimer,
     private readonly auditPipe?: (event: AuditEvent) => void,
-  ) {}
+  ) {
+    this.pats = config.pats ?? new MemoryPatStore();
+  }
 
   /** Resource Monitor の次の期限でタイマーを予約し直す（上限が未設定でも常に行う）。 */
   refreshResourceTimer(): void {
+    if (this.frozen) {
+      this.resourceTimerAt = null;
+      this.resourceTimer?.clear();
+      return;
+    }
     if (this.resourceTimer === undefined) return;
     const core = this.state();
     const next = core.call({ op: "resource_deadline", now: this.clock() });
@@ -869,10 +963,11 @@ export class AccountService {
   private state(): CoreWasm {
     if (this.core !== undefined) return this.core;
     const core = new CoreWasm(this.module);
-    const head = this.log.head();
+    const plan = this.log.replayPlan?.();
+    const head = plan?.head ?? this.log.head();
     let applied = 0;
     while (applied < head) {
-      const entries = this.log.read(applied, SYNC_LIMIT_MAX);
+      const entries = plan === undefined ? this.log.read(applied, SYNC_LIMIT_MAX) : plan.read(applied, SYNC_LIMIT_MAX);
       if (entries.length === 0) throw edgeError("INTERNAL_ERROR", `the log ends at ${applied} but head is ${head}`);
       for (const entry of entries) {
         const r = core.call({ op: "apply", entry });
@@ -882,6 +977,7 @@ export class AccountService {
         applied++;
       }
     }
+    if (head === 0 && this.frozen) throw maintenanceFrozenFailure();
     this.core = core;
     if (head === 0) {
       this.apply({
@@ -898,10 +994,11 @@ export class AccountService {
     }
     // デプロイの設定の上限が記録と違えば、記録する（写しも同じ上限で判定する）。
     const limits = this.config.limits;
-    if (limits !== undefined && !this.gcLocked() && !sameLimits(core.call({ op: "limits" }), limits)) {
+    if (!this.frozen && limits !== undefined && !this.gcLocked() && !sameLimits(core.call({ op: "limits" }), limits)) {
       this.apply({ type: "set_limits", ...limits });
     }
     if (
+      !this.frozen &&
       this.config.taskMinuteMs !== undefined &&
       !this.gcLocked() &&
       core.call({ op: "task_timing" }).minute_millis !== this.config.taskMinuteMs
@@ -909,7 +1006,7 @@ export class AccountService {
       this.apply({ type: "set_task_timing", minute_millis: this.config.taskMinuteMs });
     }
     this.refreshResourceTimer();
-    if (!this.taskAuditsInitialized) {
+    if (!this.frozen && !this.taskAuditsInitialized) {
       this.taskAuditsInitialized = true;
       // 再起動前に確定した実行の監査も、次のティックを待たずに送信待ちへ積む。
       let pending: { audits?: string[] };
@@ -920,7 +1017,7 @@ export class AccountService {
       }
       for (const id of pending.audits ?? []) this.emitTaskAudit(normalizeRunId(id));
     }
-    if (!this.pipeAuditsInitialized) {
+    if (!this.frozen && !this.pipeAuditsInitialized) {
       this.pipeAuditsInitialized = true;
       // 再起動前に確定した Pipe の実行も、次のティックを待たずに送信待ちへ積む。
       let pending: { audits?: string[] };
@@ -938,7 +1035,8 @@ export class AccountService {
    * 記録を適用し、状態が変わったら永続化する。awaitを挟まない。
    * wasmが落ちた・永続化に失敗した場合は、メモリの状態を捨てて次の要求で記録から作り直す。
    */
-  private apply(entry: Entry): ApplyReply {
+  private apply(entry: Entry, allowFrozenStop = false): ApplyReply {
+    if (this.frozen && !allowFrozenStop) throw maintenanceFrozenFailure();
     // 旧ログは表制約を読み飛ばす文法で再生する。新しい文には適用時から同じ版を記録する。
     if (entry.type === "execute" || entry.type === "execute_columns" || entry.type === "prepare_create") {
       entry = { ...entry, ddl_v2: true };
@@ -958,6 +1056,7 @@ export class AccountService {
         const expected = this.log.head() + 1;
         if (r.version !== expected) throw edgeError("INTERNAL_ERROR", `version ${r.version} != ${expected}`);
         this.log.append(r.version, entry);
+        this.sealCheckpointAfterAppend();
       } catch (e) {
         // メモリの状態が記録より進んだ。捨てて、次の要求で記録から作り直す。
         this.core = undefined;
@@ -966,6 +1065,16 @@ export class AccountService {
     }
     this.refreshResourceTimer();
     return r.reply;
+  }
+
+  /** 書き込みの後に、正本から次のチェックポイント区間を機会的に確定する。失敗しても正本の書き込みは成功のまま。 */
+  private sealCheckpointAfterAppend(): void {
+    if (this.frozen || this.log.sealCheckpoint === undefined) return;
+    try {
+      this.log.sealCheckpoint(false);
+    } catch (e) {
+      console.warn(JSON.stringify({ event: "account_checkpoint_deferred", error: String(e) }));
+    }
   }
 
   private monitorActions(reply: unknown): { aborts: string[]; reconciles: string[] } {
@@ -1033,6 +1142,10 @@ export class AccountService {
   async resourceTick(): Promise<void> {
     // タイマーが鳴った（または明示的に観測した）ので、次の予約は適用処理で決め直す。
     this.resourceTimerAt = null;
+    if (this.frozen) {
+      this.resourceTimer?.clear();
+      return;
+    }
     if (this.resourceBusy) return;
     this.resourceBusy = true;
     try {
@@ -1061,6 +1174,43 @@ export class AccountService {
   version(): number {
     this.state();
     return this.log.head();
+  }
+
+  /** チェックポイントの状態を返す（正本の連続性も確かめる）。 */
+  checkpointStatus(): CheckpointStatus {
+    this.state();
+    if (this.log.checkpointStatus === undefined) {
+      throw edgeError("INTERNAL_ERROR", "Account checkpoints are unavailable.");
+    }
+    return this.log.checkpointStatus();
+  }
+
+  /** 正本の未確定範囲をチェックポイントとして確定する。 */
+  sealCheckpoints(force = true): CheckpointStatus {
+    if (this.frozen) throw maintenanceFrozenFailure();
+    this.state();
+    if (this.log.sealCheckpoint === undefined || this.log.checkpointStatus === undefined) {
+      throw edgeError("INTERNAL_ERROR", "Account checkpoints are unavailable.");
+    }
+    if (force) {
+      while (this.log.sealCheckpoint(true) > 0) {
+        // 区間ごとに確定する。
+      }
+    } else {
+      this.log.sealCheckpoint(false);
+    }
+    return this.log.checkpointStatus();
+  }
+
+  /** チェックポイントを正本から作り直す（移送先ではキャッシュを引き継がず再構築する）。 */
+  rebuildCheckpoints(): CheckpointStatus {
+    if (this.frozen) throw maintenanceFrozenFailure();
+    this.state();
+    if (this.log.rebuildCheckpoints === undefined || this.log.checkpointStatus === undefined) {
+      throw edgeError("INTERNAL_ERROR", "Account checkpoints are unavailable.");
+    }
+    this.log.rebuildCheckpoints();
+    return this.log.checkpointStatus();
   }
 
   /** 写しのための記録。応答の head はこの時点の版。 */
@@ -1188,6 +1338,147 @@ export class AccountService {
       state.call({ op: "session", session }).user_id === userId;
   }
 
+  private assertInteractiveSession(session: string): void {
+    if (
+      session.startsWith("pat:") || session.startsWith("cli:") ||
+      session.startsWith("task:") || session.startsWith("pipe:")
+    ) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "An interactive SQL session is required.");
+    }
+  }
+
+  /** 対話 SQL セッションの本人が、自分の固定ロール PAT を発行する。 */
+  patCreate(session: string, request: PatCreateRequest): PatIssued {
+    if (this.frozen) throw maintenanceFrozenFailure();
+    this.assertInteractiveSession(session);
+    const now = this.clock();
+    if (typeof request.role !== "string" || request.role.length === 0 || request.role.length > 512) {
+      throw edgeError("INVALID_PARAMETER_VALUE", "role must be a non-empty identifier.");
+    }
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(request.id) ||
+      !/^[0-9a-f]{64}$/i.test(request.tokenHash)
+    ) {
+      throw edgeError("INTERNAL_ERROR", "Invalid personal access token identity.");
+    }
+    if (request.purpose !== "read") {
+      throw edgeError("INVALID_PARAMETER_VALUE", "purpose must be read.");
+    }
+    if (
+      typeof request.expiresAt !== "number" || !Number.isSafeInteger(request.expiresAt) ||
+      request.expiresAt <= now
+    ) {
+      throw edgeError("INVALID_PARAMETER_VALUE", "expires_at must be a future Unix millisecond timestamp.");
+    }
+    const core = this.state();
+    const identity = core.call({ op: "session_identity", session });
+    if (identity.fixed_role || identity.read_only) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "A personal access token cannot issue another token.");
+    }
+    const patSession = "pat:" + request.id;
+    const applied = this.apply({
+      type: "open_session_for",
+      key: patSession,
+      issuer: identity.issuer,
+      subject: identity.subject,
+      display_name: null,
+      seed: random128(),
+      now,
+      fixed_role: request.role,
+      read_only: true,
+      ...(identity.warehouse_id === null ? {} : { warehouse_id: identity.warehouse_id }),
+      ...(identity.database_id === null ? {} : { database_id: identity.database_id }),
+      ...(identity.schema_id === null ? {} : { schema_id: identity.schema_id }),
+    });
+    if ("error" in applied) throw new CoreFailure(applied.error);
+    if (applied.kind !== "session") {
+      throw edgeError("INVALID_PARAMETER_VALUE", "The role is not available to this user.");
+    }
+    const info = this.state().call({ op: "session", session: patSession });
+    if (info.user_id !== identity.user_id || info.role === null || info.user === null) {
+      throw edgeError("INTERNAL_ERROR", "The personal access token session is invalid.");
+    }
+    const record = {
+      id: request.id,
+      token_hash: request.tokenHash.toLowerCase(),
+      user_id: identity.user_id,
+      user_name: info.user,
+      role_name: info.role,
+      purpose: "read" as const,
+      expires_at: request.expiresAt,
+      created_at: now,
+      revoked_at: null,
+    };
+    this.pats.insert(record);
+    return {
+      id: record.id,
+      role: record.role_name,
+      user: record.user_name,
+      user_id: record.user_id,
+      expires_at: record.expires_at,
+      purpose: record.purpose,
+      created_at: record.created_at,
+    };
+  }
+
+  /** PAT の要約から、有効で今のカタログでも使えるセッションを引く（期限・失効・権限変更を毎回確認）。 */
+  patAccess(tokenHash: string): PatAccess | null {
+    if (this.frozen) throw maintenanceFrozenFailure();
+    if (!/^[0-9a-f]{64}$/i.test(tokenHash)) return null;
+    const now = this.clock();
+    const record = this.pats.findByHash(tokenHash.toLowerCase());
+    if (
+      record === null || record.revoked_at !== null ||
+      !Number.isSafeInteger(record.expires_at) || record.expires_at <= now
+    ) {
+      return null;
+    }
+    const key = "pat:" + record.id;
+    const valid = this.state().call({ op: "session_valid", session: key }).valid;
+    if (!valid) return null;
+    return {
+      id: record.id,
+      key,
+      role: record.role_name,
+      user: record.user_name,
+      user_id: record.user_id,
+      expires_at: record.expires_at,
+    };
+  }
+
+  /** 本人の PAT を失効させる。他人の PAT は拒否する。 */
+  patRevoke(session: string, id: string): PatRevokeResult {
+    if (this.frozen) throw maintenanceFrozenFailure();
+    if (typeof id !== "string" || id.length === 0 || id.length > 128) {
+      throw edgeError("OBJECT_NOT_FOUND", "Personal access token not found.");
+    }
+    this.assertInteractiveSession(session);
+    const identity = this.state().call({ op: "session_identity", session });
+    if (identity.fixed_role || identity.read_only) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "A personal access token cannot revoke another token.");
+    }
+    const existing = this.pats.findById(id);
+    if (existing === null || existing.revoked_at !== null) {
+      throw edgeError("OBJECT_NOT_FOUND", "Personal access token not found.");
+    }
+    if (existing.user_id !== identity.user_id) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "The personal access token belongs to another user.");
+    }
+    const now = this.clock();
+    const revoked = this.pats.revoke(id, identity.user_id, now);
+    if (revoked === null) {
+      throw edgeError("OBJECT_NOT_FOUND", "Personal access token not found.");
+    }
+    return {
+      id: revoked.record.id,
+      role: revoked.record.role_name,
+      user: revoked.record.user_name,
+      user_id: revoked.record.user_id,
+      revoked_at: revoked.record.revoked_at ?? now,
+      already_revoked: revoked.already,
+    };
+  }
+
   workbenchSession(session: string) {
     return this.state().call({ op: "workbench_session", session });
   }
@@ -1200,8 +1491,10 @@ export class AccountService {
   warehouse(id: string): WarehouseInfo | null {
     // 観測のたびに期限を確かめ、日付変更や閾値の到達をカタログへ反映する。
     // 配送はタイマー／呼び出し元の経路で行い、ここでの観測が配送を再入させないようにする。
-    const reply = this.apply({ type: "resource_tick", now: this.clock() });
-    if ("error" in reply) throw new CoreFailure(reply.error);
+    if (!this.frozen) {
+      const reply = this.apply({ type: "resource_tick", now: this.clock() });
+      if ("error" in reply) throw new CoreFailure(reply.error);
+    }
     return this.state().call({ op: "warehouse", id });
   }
 
@@ -1221,7 +1514,10 @@ export class AccountService {
    * 閉じる。仕様書 §6.4）。
    */
   warehouseEvent(id: string, event: WarehouseReport, gate: string): WarehouseInfo {
-    const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock(), gate });
+    const stopEvent =
+      event === "auto_suspend" || event === "drained" || event === "previous_stopped" ||
+      event === "start_failed" || event.startsWith("resize_failed:");
+    const r = this.apply({ type: "warehouse_event", warehouse: id, event, now: this.clock(), gate }, stopEvent);
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "warehouse_state") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
     void this.handleMonitorEffects(r);
@@ -1234,6 +1530,9 @@ export class AccountService {
    * （`CREATE OR REPLACE` で動いている実体を使い続ける。枠を空けない）。
    */
   instanceStart(instance: string, size: string, replaces?: string): InstanceGrant {
+    if (this.frozen) {
+      return { granted: false, limit: "resource_monitor", message: MAINTENANCE_FROZEN_MESSAGE };
+    }
     const r = this.apply({ type: "instance_start", instance, size, now: this.clock(), ...(replaces === undefined ? {} : { replaces }) });
     if ("error" in r) throw new CoreFailure(r.error);
     if (r.kind !== "instance") throw edgeError("INTERNAL_ERROR", `unexpected reply ${r.kind}`);
@@ -1244,14 +1543,14 @@ export class AccountService {
 
   /** インスタンスの停止を記録する（動いていなければ何もしない）。 */
   instanceStop(instance: string): void {
-    const r = this.apply({ type: "instance_stop", instance, now: this.clock() });
+    const r = this.apply({ type: "instance_stop", instance, now: this.clock() }, true);
     if ("error" in r) throw new CoreFailure(r.error);
     void this.handleMonitorEffects(r);
   }
 
   /** 門 `gate` のサイズ `size` の実体を止めた（どの名前で記録したか門が分からない）。その門とサイズの稼働を閉じる。 */
   gateInstanceStop(gate: string, size: string): void {
-    const r = this.apply({ type: "gate_instance_stop", gate, size, now: this.clock() });
+    const r = this.apply({ type: "gate_instance_stop", gate, size, now: this.clock() }, true);
     if ("error" in r) throw new CoreFailure(r.error);
     void this.handleMonitorEffects(r);
   }
@@ -1264,7 +1563,7 @@ export class AccountService {
   /** コミットが書いたバイト数を、保存量に足す。 */
   storageAdded(bytes: number): void {
     if (!Number.isSafeInteger(bytes) || bytes <= 0) return;
-    const r = this.apply({ type: "storage_added", bytes });
+    const r = this.apply({ type: "storage_added", bytes }, true);
     if ("error" in r) throw new CoreFailure(r.error);
   }
 
@@ -1274,6 +1573,7 @@ export class AccountService {
    * 公開の HTTP / DO RPC からは呼ばず、用途ごとの専用メソッドを通す。
    */
   async invokeAi(session: string, request: AiInvokeRequest): Promise<string> {
+    if (this.frozen) throw maintenanceFrozenFailure();
     const deps = this.aiRuntime();
     if (deps === undefined) throw edgeError("AI_UNAVAILABLE", "AI is unavailable.");
     return invokeGovernedAi(deps, session, request);
@@ -1326,6 +1626,7 @@ export class AccountService {
    * モデル・表・用途・呼び出し元・期限はサーバー側で組み立てて invokeAi に渡す。
    */
   async invokeAssistant(session: string, request: AssistantRequest): Promise<string> {
+    if (this.frozen) throw maintenanceFrozenFailure();
     const parsed = parseAssistantRequest(request);
     if (parsed === null) throw edgeError("INVALID_PARAMETER_VALUE", "The AI request is invalid.");
     const now = this.clock();

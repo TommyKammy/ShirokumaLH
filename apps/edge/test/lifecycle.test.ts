@@ -1,7 +1,7 @@
 // ウェアハウスのライフサイクル（計画1A-03のステップ1。仕様書 §6.3）。状態の正本はカタログで、門が実体を起動・停止し、
 // 起きた事実を Account DO に知らせる。`SHOW WAREHOUSES` の `state` が実体を映すことと、制御プレーンの文で
 // ウェアハウスが起動しないことを確かめる。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { timeoutTimer } from "../src/warehouse/gate";
 import { Harness, deferred, errorCode } from "./harness";
 
@@ -102,19 +102,32 @@ describe("ウェアハウスのライフサイクル（仕様書 §6.3）", () =
   });
 
   it("最後の文の終了から AUTO_SUSPEND 秒で止まる。0 なら止まらない", async () => {
-    const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
-    await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
-    expect((await h.sql(admin, SELECT)).status).toBe(200);
-    await eventually(async () => (await state(h, admin, "WH")) === "SUSPENDED");
-    expect(h.engine("WH").running).toBe(false);
-    // 次のクエリで自動起動する。
-    expect((await h.sql(admin, SELECT)).status).toBe(200);
-    expect(h.engine("WH").starts).toBe(2);
-    await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
-    expect((await h.sql(admin, SELECT)).status).toBe(200);
-    await new Promise((r) => setTimeout(r, 150));
-    expect(await state(h, admin, "WH")).toBe("STARTED");
-    expect(h.engine("WH").running).toBe(true);
+    vi.useFakeTimers();
+    try {
+      const { h, admin } = await setup({ gate: { autoSuspendUnitMs: 1 } });
+      await h.ok(admin, "CREATE WAREHOUSE wh AUTO_SUSPEND = 60");
+      expect((await h.sql(admin, SELECT)).status).toBe(200);
+      // 60秒（60ms）ちょうどまでは動き、その後の自動停止で止まる。
+      await vi.advanceTimersByTimeAsync(59);
+      expect(h.engine("WH").running).toBe(true);
+      expect(await state(h, admin, "WH")).toBe("STARTED");
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 100 && (await state(h, admin, "WH")) !== "SUSPENDED"; i++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(await state(h, admin, "WH")).toBe("SUSPENDED");
+      expect(h.engine("WH").running).toBe(false);
+      // 次のクエリで自動起動する。
+      expect((await h.sql(admin, SELECT)).status).toBe(200);
+      expect(h.engine("WH").starts).toBe(2);
+      await h.ok(admin, "ALTER WAREHOUSE wh SET AUTO_SUSPEND = 0");
+      expect((await h.sql(admin, SELECT)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await state(h, admin, "WH")).toBe("STARTED");
+      expect(h.engine("WH").running).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("RESUME で起動できなければ文はエラーになり、SUSPENDED に戻る", async () => {

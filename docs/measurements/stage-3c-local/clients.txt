@@ -1,0 +1,30 @@
+device flow PASS native
+OK: native CLI PAT issue/use/revoke, CI, Python parity, errors, parallel
+CLI types [[None, '12345678901234567890.1234567890', '2026-12-09', '2026-12-08 18:04:05.123456 +0000', '2026-12-08 18:04:05.123456 +0000', '{"big":9007199254740993,"text":"雪","nil":null}'], ['present', None, None, None, None, None]]
+JupySQL 0.11.1 native before PASS
+OK 1: Superset admin API login (JWT kept in memory)
+OK 2: Superset database created id=1 (URI has no token/password)
+OK 3: metadata table selection saw catalogs=1, schemas=1, tables=3
+OK 4: dataset created id=1 columns=['ID', 'LABEL'] profile id=ID group=LABEL metric=SUM(ID)
+OK 5: chart created id=1; initial aggregate rows=3
+OK 7: chart aggregate matches independent reference query: 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2
+OK 9: admin INSERT via Python client contract changed aggregate: 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2 -> 'lh': count=1, sum=4, 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2 (query_id=2f15e82f-0006-4005-82cb-c8b2214a83fc)
+OK 10: dataset refresh + chart API re-fetch returned the updated aggregate
+OK 12: metadata DB bytes, server output, and API responses contain no credential values
+JupySQL 0.11.1 native after PASS
+[native] cleanup: dropped synthetic database and warehouse
+device flow PASS workers
+OK: workers CLI PAT issue/use/revoke, CI, Python parity, errors, parallel
+CLI types [[None, '12345678901234567890.1234567890', '2026-12-09', '2026-12-08 18:04:05.123456 +0000', '2026-12-08 18:04:05.123456 +0000', '{"big":9007199254740993,"text":"雪","nil":null}'], ['present', None, None, None, None, None]]
+JupySQL 0.11.1 workers before PASS
+OK 1: Superset admin API login (JWT kept in memory)
+OK 2: Superset database created id=1 (URI has no token/password)
+OK 3: metadata table selection saw catalogs=1, schemas=1, tables=3
+OK 4: dataset created id=1 columns=['ID', 'LABEL'] profile id=ID group=LABEL metric=SUM(ID)
+OK 5: chart created id=1; initial aggregate rows=3
+OK 7: chart aggregate matches independent reference query: 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2
+OK 9: admin INSERT via Python client contract changed aggregate: 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2 -> 'lh': count=1, sum=4, 'shared-one': count=1, sum=1, 'shared-three': count=1, sum=3, 'shared-two': count=1, sum=2 (query_id=774416e2-9522-491b-81be-95a6291d5e58)
+OK 10: dataset refresh + chart API re-fetch returned the updated aggregate
+OK 12: metadata DB bytes, server output, and API responses contain no credential values
+JupySQL 0.11.1 workers after PASS
+[workers] cleanup: dropped synthetic database and warehouse

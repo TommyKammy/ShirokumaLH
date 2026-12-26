@@ -7,6 +7,7 @@ import { type AccountApi, createApp } from "./app";
 import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
 import { CoreWasm } from "./core/wasm";
 import type { Env } from "./env";
+import { maintenanceFrozenResponseFor } from "./freeze";
 import { accountStub, gateStub, placementHint, whereAmI } from "./placement";
 
 export { AccountDO } from "./account/do";
@@ -102,5 +103,13 @@ const app = createApp<Env>((env) => {
     ...(env.SETUP_TOKEN === undefined ? {} : { setupToken: env.SETUP_TOKEN }),
   };
 });
+
+// 3B-03: ACCOUNT_MAINTENANCE_FROZEN=1 のときは、生存確認（/healthz）以外の要求を
+// 認証・Account DO・D1・ウェアハウス DO に触れる前に断る。停止に必要な内部経路（alarm・停止通知）は DO 側で残す。
+const appFetch = app.fetch.bind(app);
+app.fetch = (request, env, executionCtx) => {
+  const frozen = maintenanceFrozenResponseFor(request, env);
+  return frozen ?? appFetch(request, env, executionCtx);
+};
 
 export default Object.assign(app, {scheduled});

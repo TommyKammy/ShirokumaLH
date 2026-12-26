@@ -1,0 +1,896 @@
+//! Icebergの読み取り量削減（計画3C-05）。
+//!
+//! 複数ファイルの非保護表で、選択条件に対応しないファイル・行グループを読まないこと、
+//! 結果が条件の書き方によって変わらないこと、実読込量が減ることを確かめる。
+//! ポリシーで保護した表では最適化を無効にし、マスク列の生の統計を使わないことも確かめる。
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::catalog::TableProvider;
+use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use datafusion::parquet::basic::Compression;
+use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+use datafusion::prelude::SessionContext;
+use futures::stream::BoxStream;
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::io::{
+    FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
+};
+use iceberg::spec::{
+    DataFile, DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, SortOrder,
+    TableMetadata, TableMetadataBuilder, Type, UnboundPartitionSpec,
+};
+use iceberg::table::Table;
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{NamespaceIdent, Runtime, TableIdent, TableUpdate};
+use serde::{Deserialize, Serialize};
+use shirokuma_core::id::OperationId;
+use shirokuma_engine::SecurityContext;
+use shirokuma_engine::access::AccessProvider;
+use shirokuma_engine::dml;
+use shirokuma_engine::physical::Evidence;
+use shirokuma_engine::pinned::PinnedTable;
+use shirokuma_engine::policy::{
+    MaskSpec, Origin, PolicyArg, ResolvedPolicies, ResolvedTable, RowAccessSpec, Scope,
+    build_session, guard,
+};
+use shirokuma_engine::snapshot::{SnapshotChange, build_commit};
+
+// ---- 実読込量を数えるストレージ（試験用。ネットワーク・本番は使わない） ----
+
+#[derive(Clone, Debug, Default)]
+struct ReadCounters {
+    total: Arc<AtomicU64>,
+    by_path: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+impl ReadCounters {
+    fn add(&self, path: &str, bytes: u64) {
+        self.total.fetch_add(bytes, Ordering::Relaxed);
+        *self
+            .by_path
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_insert(0) += bytes;
+    }
+
+    fn reset(&self) {
+        self.total.store(0, Ordering::Relaxed);
+        self.by_path.lock().unwrap().clear();
+    }
+
+    fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    fn path(&self, path: &str) -> u64 {
+        self.by_path.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CountingStorageFactory {
+    #[serde(skip, default)]
+    counters: ReadCounters,
+}
+
+#[typetag::serde(name = "shirokuma-test-counting-storage-factory")]
+impl StorageFactory for CountingStorageFactory {
+    fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        Ok(Arc::new(CountingStorage {
+            inner: iceberg::io::MemoryStorage::new(),
+            counters: self.counters.clone(),
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CountingStorage {
+    inner: iceberg::io::MemoryStorage,
+    #[serde(skip, default)]
+    counters: ReadCounters,
+}
+
+struct CountingFileRead {
+    inner: Box<dyn FileRead>,
+    path: String,
+    counters: ReadCounters,
+}
+
+#[async_trait]
+impl FileRead for CountingFileRead {
+    async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        let bytes = self.inner.read(range.clone()).await?;
+        self.counters
+            .add(&self.path, range.end.saturating_sub(range.start));
+        Ok(bytes)
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "shirokuma-test-counting-storage")]
+impl Storage for CountingStorage {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        self.inner.exists(path).await
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
+        self.inner.metadata(path).await
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        let bytes = self.inner.read(path).await?;
+        self.counters.add(path, bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        Ok(Box::new(CountingFileRead {
+            inner: self.inner.reader(path).await?,
+            path: path.to_string(),
+            counters: self.counters.clone(),
+        }))
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
+        self.inner.write(path, bs).await
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
+        self.inner.writer(path).await
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        self.inner.delete_prefix(path).await
+    }
+
+    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
+        self.inner.delete_stream(paths).await
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
+        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
+        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+}
+
+// ---- 合成テーブル ----
+
+fn metadata(location: &str) -> TableMetadata {
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            Arc::new(NestedField::required(
+                1,
+                "ID",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "K",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "PAYLOAD",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ])
+        .build()
+        .unwrap();
+    TableMetadataBuilder::new(
+        schema,
+        UnboundPartitionSpec::builder().build(),
+        SortOrder::unsorted_order(),
+        location.to_string(),
+        FormatVersion::V2,
+        HashMap::new(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .metadata
+}
+
+fn table_on(metadata: TableMetadata, file_io: FileIO) -> Table {
+    Table::builder()
+        .metadata(metadata)
+        .identifier(TableIdent::new(
+            NamespaceIdent::new("ns".to_string()),
+            "t".to_string(),
+        ))
+        .file_io(file_io)
+        .runtime(Runtime::current())
+        .build()
+        .unwrap()
+}
+
+fn arrow_schema(table: &Table) -> ArrowSchemaRef {
+    Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap())
+}
+
+fn input_batch(
+    schema: &ArrowSchemaRef,
+    ids: &[i64],
+    keys: &[i64],
+    payloads: impl IntoIterator<Item = String>,
+) -> RecordBatch {
+    let payloads: Vec<String> = payloads.into_iter().collect();
+    let payload = StringArray::from_iter_values(payloads.iter().map(String::as_str));
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(Int64Array::from(
+                keys.iter().map(|&k| Some(k)).collect::<Vec<_>>(),
+            )),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap()
+}
+
+fn evidence(operation: u128) -> Evidence {
+    Evidence {
+        operation: OperationId(operation),
+        child: 0,
+    }
+}
+
+async fn commit_added(base: &Table, files: Vec<DataFile>, operation: u128) -> Table {
+    let commit = build_commit(
+        base,
+        SnapshotChange {
+            added_data: files,
+            ..Default::default()
+        },
+        &evidence(operation),
+        "insert",
+    )
+    .await
+    .unwrap();
+    let updates: Vec<TableUpdate> = serde_json::from_value(commit.body.updates).unwrap();
+    let mut builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
+    for update in updates {
+        builder = update.apply(builder).unwrap();
+    }
+    let metadata = builder.build().unwrap().metadata;
+    table_on(metadata, base.file_io().clone())
+}
+
+async fn unprotected_session(pinned: PinnedTable) -> SessionContext {
+    let provider: Arc<dyn TableProvider> =
+        AccessProvider::wrap(Arc::new(pinned), "TABLE", "DB.S.T".to_string(), true, false);
+    build_session(
+        SecurityContext::default(),
+        Scope {
+            tables: vec![ResolvedTable {
+                name: "DB.S.T".to_string(),
+                provider,
+                policies: ResolvedPolicies::none(),
+                origin: Origin::Managed,
+            }],
+            views: vec![],
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn protected_session(pinned: PinnedTable, policies: ResolvedPolicies) -> SessionContext {
+    let security = SecurityContext::default();
+    let guarded = guard(
+        security.clone(),
+        ResolvedTable {
+            name: "DB.S.T".to_string(),
+            provider: Arc::new(pinned),
+            policies,
+            origin: Origin::Managed,
+        },
+    )
+    .await
+    .unwrap();
+    let provider: Arc<dyn TableProvider> =
+        AccessProvider::wrap(guarded, "TABLE", "DB.S.T".to_string(), true, false);
+    build_session(
+        security,
+        Scope {
+            tables: vec![ResolvedTable {
+                name: "DB.S.T".to_string(),
+                provider,
+                policies: ResolvedPolicies::none(),
+                origin: Origin::Managed,
+            }],
+            views: vec![],
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn batches(ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
+    ctx.sql(sql).await.unwrap().collect().await.unwrap()
+}
+
+fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        out.extend(column.values().iter().copied());
+    }
+    out.sort();
+    out
+}
+
+fn counting_file_io(counters: ReadCounters) -> FileIO {
+    FileIOBuilder::new(Arc::new(CountingStorageFactory { counters })).build()
+}
+
+async fn three_file_table(counters: ReadCounters, location: &str) -> (Table, Vec<String>) {
+    let file_io = counting_file_io(counters);
+    let base = table_on(metadata(location), file_io);
+    let schema = arrow_schema(&base);
+    let mut files = Vec::new();
+    for (op, (id_base, key_base)) in [(1u128, (0i64, 0i64)), (2, (10, 100)), (3, (20, 200))] {
+        let ids: Vec<i64> = (0..10).map(|i| id_base + i).collect();
+        let keys: Vec<i64> = (0..10).map(|i| key_base + i).collect();
+        let batch = input_batch(&schema, &ids, &keys, (0..10).map(|_| "payload".to_string()));
+        files.extend(
+            dml::write_data_files(&base, vec![batch], &evidence(op))
+                .await
+                .unwrap(),
+        );
+    }
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.file_path().to_string())
+        .collect();
+    let table = commit_added(&base, files, 10).await;
+    (table, paths)
+}
+
+fn with_current_schema(table: Table, fields: Vec<Arc<NestedField>>) -> Table {
+    let schema = Schema::builder()
+        .with_schema_id(1)
+        .with_fields(fields)
+        .build()
+        .unwrap();
+    let mut builder = TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None);
+    builder = TableUpdate::AddSchema { schema }.apply(builder).unwrap();
+    builder = TableUpdate::SetCurrentSchema { schema_id: -1 }
+        .apply(builder)
+        .unwrap();
+    let metadata = builder.build().unwrap().metadata;
+    table_on(metadata, table.file_io().clone())
+}
+
+fn path_bytes(counters: &ReadCounters, paths: &[String]) -> Vec<u64> {
+    paths.iter().map(|path| counters.path(path)).collect()
+}
+
+// ---- 試験 ----
+
+#[tokio::test]
+async fn non_protected_table_skips_files_for_selection_and_reads_fewer_bytes() {
+    let counters = ReadCounters::default();
+    let file_io = counting_file_io(counters.clone());
+    let base = table_on(metadata("memory://scan-files"), file_io.clone());
+    let schema = arrow_schema(&base);
+
+    let mut files = Vec::new();
+    for (op, (id_base, key_base)) in [(1u128, (0i64, 0i64)), (2, (10, 100)), (3, (20, 200))] {
+        let ids: Vec<i64> = (0..10).map(|i| id_base + i).collect();
+        let keys: Vec<i64> = (0..10).map(|i| key_base + i).collect();
+        let batch = input_batch(&schema, &ids, &keys, (0..10).map(|_| "payload".to_string()));
+        let written = dml::write_data_files(&base, vec![batch], &evidence(op))
+            .await
+            .unwrap();
+        assert_eq!(written.len(), 1);
+        for file in &written {
+            assert!(
+                file.lower_bounds().contains_key(&2) && file.upper_bounds().contains_key(&2),
+                "data file must carry column metrics"
+            );
+        }
+        files.extend(written);
+    }
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.file_path().to_string())
+        .collect();
+    let table = commit_added(&base, files, 10).await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let all = ids(&batches(&ctx, "SELECT ID, K FROM DB.S.T ORDER BY ID").await);
+    let unfiltered_bytes = counters.total();
+    let unfiltered_per_path: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert_eq!(all, (0..30).collect::<Vec<_>>());
+    assert!(
+        unfiltered_per_path.iter().all(|&bytes| bytes > 0),
+        "unfiltered scan must read every data file: {unfiltered_per_path:?}"
+    );
+
+    let sql = "SELECT ID FROM DB.S.T WHERE K >= 100 AND K <= 109 ORDER BY ID";
+    counters.reset();
+    let selected = ids(&batches(&ctx, sql).await);
+    let selected_bytes = counters.total();
+    let selected_per_path: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert_eq!(selected, (10..20).collect::<Vec<_>>());
+    assert_eq!(selected_per_path[0], 0, "file 1 (K=0..9) must be skipped");
+    assert!(selected_per_path[1] > 0, "file 2 (K=100..109) must be read");
+    assert_eq!(
+        selected_per_path[2], 0,
+        "file 3 (K=200..209) must be skipped"
+    );
+    assert!(
+        selected_bytes < unfiltered_bytes,
+        "selected scan bytes {selected_bytes} must be less than unfiltered {unfiltered_bytes}"
+    );
+
+    // 同じ選択条件を、Icebergの述語に変換できない式（関数）で書いた場合と結果が一致する。
+    let alternate_sql = "SELECT ID FROM DB.S.T WHERE ABS(K - 100) <= 9 ORDER BY ID";
+    counters.reset();
+    let alternate = ids(&batches(&ctx, alternate_sql).await);
+    let alternate_bytes = counters.total();
+    let alternate_per_path: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert_eq!(
+        alternate, selected,
+        "optimized and unoptimized results must match"
+    );
+    assert!(
+        alternate_per_path.iter().all(|&bytes| bytes > 0),
+        "the non-pushable expression should scan every file: {alternate_per_path:?}"
+    );
+    assert!(
+        selected_bytes < alternate_bytes,
+        "selected scan bytes {selected_bytes} must be less than unoptimized {alternate_bytes}"
+    );
+
+    eprintln!(
+        "MEASURE files unfiltered_total={unfiltered_bytes} unfiltered_data={unfiltered_per_path:?} \
+         filtered_total={selected_bytes} filtered_data={selected_per_path:?} \
+         alternate_total={alternate_bytes} alternate_data={alternate_per_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn cast_filter_falls_back_and_keeps_sql_results_across_all_files() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-cast").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let rows = ids(&batches(
+        &ctx,
+        "SELECT ID FROM DB.S.T WHERE CAST(K AS VARCHAR) < '2' ORDER BY ID",
+    )
+    .await);
+    let per_path = path_bytes(&counters, &paths);
+    let mut expected = vec![0, 1];
+    expected.extend(10..20);
+    assert_eq!(rows, expected, "SQL semantics of CAST comparison must hold");
+    assert!(
+        per_path.iter().all(|&bytes| bytes > 0),
+        "CAST predicate must fall back without pruning: {per_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-rename").await;
+    let table = with_current_schema(
+        table,
+        vec![
+            Arc::new(NestedField::required(
+                1,
+                "ID",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "K_RENAMED",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "PAYLOAD",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ],
+    );
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let rows = ids(&batches(
+        &ctx,
+        "SELECT ID FROM DB.S.T WHERE K_RENAMED >= 100 AND K_RENAMED <= 109 ORDER BY ID",
+    )
+    .await);
+    let per_path = path_bytes(&counters, &paths);
+    assert_eq!(rows, (10..20).collect::<Vec<_>>());
+    assert_eq!(
+        per_path[0], 0,
+        "renamed column filter must still skip the first file: {per_path:?}"
+    );
+    assert!(per_path[1] > 0, "match file must be read: {per_path:?}");
+    assert_eq!(
+        per_path[2], 0,
+        "renamed column filter must still skip the last file: {per_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn added_column_is_not_pushed_and_existing_field_still_prunes() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-add").await;
+    let table = with_current_schema(
+        table,
+        vec![
+            Arc::new(NestedField::required(
+                1,
+                "ID",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "K",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "PAYLOAD",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                4,
+                "EXTRA",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+        ],
+    );
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let extra_rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE EXTRA = 1 ORDER BY ID").await);
+    let extra_paths = path_bytes(&counters, &paths);
+    assert!(extra_rows.is_empty(), "added column is NULL in old files");
+    assert!(
+        extra_paths.iter().all(|&bytes| bytes > 0),
+        "added column filter must fall back to scanning every file: {extra_paths:?}"
+    );
+
+    counters.reset();
+    let rows = ids(&batches(
+        &ctx,
+        "SELECT ID FROM DB.S.T WHERE K >= 100 AND K <= 109 ORDER BY ID",
+    )
+    .await);
+    let per_path = path_bytes(&counters, &paths);
+    assert_eq!(rows, (10..20).collect::<Vec<_>>());
+    assert_eq!(
+        per_path[0], 0,
+        "original field must still prune: {per_path:?}"
+    );
+    assert!(per_path[1] > 0, "match file must be read: {per_path:?}");
+    assert_eq!(
+        per_path[2], 0,
+        "original field must still prune: {per_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn reused_column_name_does_not_match_old_snapshot_field_id() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-reuse").await;
+    let table = with_current_schema(
+        table,
+        vec![
+            Arc::new(NestedField::required(
+                1,
+                "ID",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "PAYLOAD",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                4,
+                "K",
+                Type::Primitive(PrimitiveType::Long),
+            )),
+        ],
+    );
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    let all_batches = batches(&ctx, "SELECT ID, K FROM DB.S.T ORDER BY ID").await;
+    assert_eq!(ids(&all_batches), (0..30).collect::<Vec<_>>());
+    for batch in &all_batches {
+        assert_eq!(
+            batch.column(1).null_count(),
+            batch.num_rows(),
+            "the reused name with a new field id is a new NULL column in the old snapshot"
+        );
+    }
+
+    counters.reset();
+    let rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K <= 109 ORDER BY ID").await);
+    let per_path = path_bytes(&counters, &paths);
+    assert!(
+        rows.is_empty(),
+        "new K must not resolve to the old K field by name"
+    );
+    assert!(
+        per_path.iter().all(|&bytes| bytes > 0),
+        "new K filter must not prune using the old field's statistics: {per_path:?}"
+    );
+}
+
+#[tokio::test]
+async fn null_and_or_filters_fall_back_without_pruning() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-fallback").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let or_rows = ids(&batches(
+        &ctx,
+        "SELECT ID FROM DB.S.T WHERE K < 0 OR K >= 200 ORDER BY ID",
+    )
+    .await);
+    let or_paths = path_bytes(&counters, &paths);
+    assert_eq!(or_rows, (20..30).collect::<Vec<_>>());
+    assert!(
+        or_paths.iter().all(|&bytes| bytes > 0),
+        "OR filter must fall back without pruning: {or_paths:?}"
+    );
+
+    counters.reset();
+    let null_rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K IS NULL ORDER BY ID").await);
+    let null_paths = path_bytes(&counters, &paths);
+    assert!(null_rows.is_empty());
+    assert!(
+        null_paths.iter().all(|&bytes| bytes > 0),
+        "NULL filter must fall back without pruning: {null_paths:?}"
+    );
+}
+
+async fn row_group_table(counters: ReadCounters) -> (PinnedTable, String, ReadCounters) {
+    let file_io = counting_file_io(counters.clone());
+    let base = table_on(metadata("memory://scan-row-groups"), file_io.clone());
+    let schema = arrow_schema(&base);
+    let ids: Vec<i64> = (0..300).collect();
+    let keys: Vec<i64> = (0..300).collect();
+    let payloads: Vec<String> = (0..300)
+        .map(|row| {
+            (0..8192)
+                .map(|i| (b'a' + ((row * 31 + i * 17) % 26) as u8) as char)
+                .collect::<String>()
+        })
+        .collect();
+    let batch = input_batch(&schema, &ids, &keys, payloads);
+
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let parquet = ParquetWriterBuilder::new(props, base.metadata().current_schema().clone());
+    let location = DefaultLocationGenerator::new(base.metadata()).unwrap();
+    let file_name =
+        DefaultFileNameGenerator::new("row-groups".to_string(), None, DataFileFormat::Parquet);
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        parquet,
+        file_io.clone(),
+        location,
+        file_name,
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling)
+        .build(None)
+        .await
+        .unwrap();
+    writer.write(batch).await.unwrap();
+    let files = writer.close().await.unwrap();
+    assert_eq!(files.len(), 1, "row-group test must use one data file");
+    let path = files[0].file_path().to_string();
+    let table = commit_added(&base, files, 20).await;
+
+    let bytes = table
+        .file_io()
+        .new_input(&path)
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+    assert_eq!(reader.metadata().num_row_groups(), 3);
+    assert!(
+        reader.metadata().file_metadata().num_rows() == 300,
+        "all rows must be present"
+    );
+
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    (pinned, path, counters)
+}
+
+fn row_keys(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        out.extend(column.values().iter().copied());
+    }
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn non_protected_table_skips_row_groups_and_reads_fewer_bytes() {
+    let counters = ReadCounters::default();
+    let (pinned, path, counters) = row_group_table(counters).await;
+    let ctx = unprotected_session(pinned).await;
+
+    counters.reset();
+    let all_batches = batches(&ctx, "SELECT K, PAYLOAD FROM DB.S.T").await;
+    let all = row_keys(&all_batches);
+    let unfiltered_data_bytes = counters.path(&path);
+    assert_eq!(all, (0..300).collect::<Vec<_>>());
+
+    counters.reset();
+    let selected_batches = batches(&ctx, "SELECT K, PAYLOAD FROM DB.S.T WHERE K < 100").await;
+    let selected = row_keys(&selected_batches);
+    let selected_data_bytes = counters.path(&path);
+    assert_eq!(selected, (0..100).collect::<Vec<_>>());
+    assert!(
+        selected_data_bytes < unfiltered_data_bytes,
+        "filtered data-file bytes {selected_data_bytes} must be less than unfiltered {unfiltered_data_bytes}"
+    );
+
+    counters.reset();
+    let alternate_batches = batches(&ctx, "SELECT K, PAYLOAD FROM DB.S.T WHERE ABS(K) < 100").await;
+    let alternate = row_keys(&alternate_batches);
+    let alternate_data_bytes = counters.path(&path);
+    assert_eq!(
+        alternate, selected,
+        "row-group pruning must not change results"
+    );
+    assert!(
+        selected_data_bytes < alternate_data_bytes,
+        "filtered data-file bytes {selected_data_bytes} must be less than unoptimized {alternate_data_bytes}"
+    );
+
+    eprintln!(
+        "MEASURE row_groups unfiltered_data={unfiltered_data_bytes} \
+         filtered_data={selected_data_bytes} alternate_data={alternate_data_bytes}"
+    );
+}
+
+#[tokio::test]
+async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats() {
+    let counters = ReadCounters::default();
+    let file_io = counting_file_io(counters.clone());
+    let base = table_on(metadata("memory://scan-protected"), file_io.clone());
+    let schema = arrow_schema(&base);
+    let mut files = Vec::new();
+    for (op, (id_base, key_base)) in [(1u128, (0i64, 0i64)), (2, (10, 100)), (3, (20, 200))] {
+        let ids: Vec<i64> = (0..10).map(|i| id_base + i).collect();
+        let keys: Vec<i64> = (0..10).map(|i| key_base + i).collect();
+        let batch = input_batch(&schema, &ids, &keys, (0..10).map(|_| "payload".to_string()));
+        files.extend(
+            dml::write_data_files(&base, vec![batch], &evidence(op))
+                .await
+                .unwrap(),
+        );
+    }
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.file_path().to_string())
+        .collect();
+    let table = commit_added(&base, files, 30).await;
+
+    let pinned = PinnedTable::pin(table.clone(), None, None).unwrap();
+    let masked = ResolvedPolicies {
+        row_access: None,
+        masks: vec![MaskSpec {
+            policy: "MASK_K".to_string(),
+            column: "K".to_string(),
+            body: "CASE WHEN val < 0 THEN val ELSE NULL END".to_string(),
+            args: vec![PolicyArg {
+                name: "val".to_string(),
+                column: "K".to_string(),
+            }],
+            visible: false,
+        }],
+        mapping: vec![],
+        column_types: vec![],
+    };
+    let masked_ctx = protected_session(pinned, masked).await;
+
+    counters.reset();
+    let all = ids(&batches(&masked_ctx, "SELECT ID, K FROM DB.S.T").await);
+    let all_paths: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert_eq!(all, (0..30).collect::<Vec<_>>());
+    assert!(all_paths.iter().all(|&bytes| bytes > 0));
+
+    counters.reset();
+    let filtered = ids(&batches(&masked_ctx, "SELECT ID, K FROM DB.S.T WHERE K <= 5").await);
+    let filtered_paths: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert!(filtered.is_empty(), "masked K must not expose raw K values");
+    assert!(
+        filtered_paths.iter().all(|&bytes| bytes > 0),
+        "a masked-column filter must not prune files by raw statistics: {filtered_paths:?}"
+    );
+    assert_eq!(
+        filtered_paths, all_paths,
+        "masked-column filtering must read the same files as the unfiltered scan"
+    );
+
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let measured = ResolvedPolicies {
+        row_access: Some(RowAccessSpec {
+            policy: "RAP_K".to_string(),
+            body: "val >= 100".to_string(),
+            args: vec![PolicyArg {
+                name: "val".to_string(),
+                column: "K".to_string(),
+            }],
+            visible: false,
+        }),
+        masks: vec![],
+        mapping: vec![],
+        column_types: vec![],
+    };
+    let protected_ctx = protected_session(pinned, measured).await;
+    counters.reset();
+    let rows = ids(&batches(&protected_ctx, "SELECT ID FROM DB.S.T").await);
+    let row_access_paths: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    assert_eq!(rows, (10..30).collect::<Vec<_>>());
+    assert!(
+        row_access_paths.iter().all(|&bytes| bytes > 0),
+        "policy row access must not prune data files: {row_access_paths:?}"
+    );
+
+    eprintln!(
+        "MEASURE protected masked_all={all_paths:?} masked_filtered={filtered_paths:?} \
+         row_access={row_access_paths:?}"
+    );
+}

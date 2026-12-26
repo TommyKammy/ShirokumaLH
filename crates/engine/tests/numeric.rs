@@ -191,6 +191,155 @@ async fn group_by_expressions_follow_the_numeric_rules() {
     assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{err}");
 }
 
+fn single_decimal(batches: &[RecordBatch]) -> (DataType, Vec<Option<i128>>) {
+    let column = batches[0].column(0);
+    let data_type = column.data_type().clone();
+    let values = column
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap_or_else(|| panic!("expected Decimal128, got {data_type}"));
+    (
+        data_type,
+        (0..values.len())
+            .map(|i| (!values.is_null(i)).then(|| values.value(i)))
+            .collect(),
+    )
+}
+
+async fn decimal_value(sql: &str) -> (DataType, i128) {
+    let batches = run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let (data_type, values) = single_decimal(&batches);
+    assert_eq!(values.len(), 1, "{sql}");
+    (
+        data_type,
+        values[0].unwrap_or_else(|| panic!("{sql}: NULL")),
+    )
+}
+
+#[tokio::test]
+async fn decimal_literals_and_string_casts_preserve_all_digits() {
+    let positive = 123_456_789_012_345_678_901_234_567_890_i128;
+    let cases = [
+        (
+            "SELECT 12345678901234567890.1234567890 AS V",
+            DataType::Decimal128(30, 10),
+            positive,
+        ),
+        (
+            "SELECT -12345678901234567890.1234567890 AS V",
+            DataType::Decimal128(30, 10),
+            -positive,
+        ),
+        (
+            "SELECT CAST('12345678901234567890.1234567890' AS NUMBER(38,10)) AS V",
+            DataType::Decimal128(38, 10),
+            positive,
+        ),
+        (
+            "SELECT CAST('-12345678901234567890.1234567890' AS NUMBER(38,10)) AS V",
+            DataType::Decimal128(38, 10),
+            -positive,
+        ),
+        (
+            "SELECT CAST('12345678901234567890.1234567890' AS DECIMAL(38,10)) AS V",
+            DataType::Decimal128(38, 10),
+            positive,
+        ),
+        (
+            "SELECT CAST('12345678901234567890.1234567890' AS NUMERIC(38,10)) AS V",
+            DataType::Decimal128(38, 10),
+            positive,
+        ),
+    ];
+    for (sql, expected_type, expected) in cases {
+        let (data_type, value) = decimal_value(sql).await;
+        assert_eq!(data_type, expected_type, "{sql}");
+        assert_eq!(value, expected, "{sql}");
+    }
+    // NUMBER / DEC の既定は NUMBER(38,0)。
+    for sql in [
+        "SELECT CAST('42' AS NUMBER) AS V",
+        "SELECT CAST('42' AS DEC) AS V",
+        "SELECT CAST('42' AS DECIMAL) AS V",
+        "SELECT CAST('42' AS NUMERIC) AS V",
+    ] {
+        let (data_type, value) = decimal_value(sql).await;
+        assert_eq!(data_type, DataType::Decimal128(38, 0), "{sql}");
+        assert_eq!(value, 42, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn decimal_boundaries_and_overflow_are_exact_and_checked() {
+    let max = "9999999999999999999999999999.9999999999";
+    let max_value = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+    assert_eq!(max_value.to_string().len(), 38);
+    for (sql, expected_type, expected) in [
+        (
+            format!("SELECT {max} AS V"),
+            DataType::Decimal128(38, 10),
+            max_value,
+        ),
+        (
+            format!("SELECT -{max} AS V"),
+            DataType::Decimal128(38, 10),
+            -max_value,
+        ),
+        (
+            format!("SELECT CAST('{max}' AS NUMBER(38,10)) AS V"),
+            DataType::Decimal128(38, 10),
+            max_value,
+        ),
+        (
+            format!("SELECT CAST('-{max}' AS NUMBER(38,10)) AS V"),
+            DataType::Decimal128(38, 10),
+            -max_value,
+        ),
+        (
+            "SELECT 0.0000000001 AS V".to_string(),
+            DataType::Decimal128(10, 10),
+            1,
+        ),
+        (
+            "SELECT -0.0000000001 AS V".to_string(),
+            DataType::Decimal128(10, 10),
+            -1,
+        ),
+        (
+            "SELECT CAST('0.0000000001' AS NUMBER(38,10)) AS V".to_string(),
+            DataType::Decimal128(38, 10),
+            1,
+        ),
+        (
+            "SELECT CAST('-0.0000000001' AS NUMBER(38,10)) AS V".to_string(),
+            DataType::Decimal128(38, 10),
+            -1,
+        ),
+    ] {
+        let (data_type, value) = decimal_value(&sql).await;
+        assert_eq!(data_type, expected_type, "{sql}");
+        assert_eq!(value, expected, "{sql}");
+    }
+
+    for sql in [
+        "SELECT CAST('10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
+        "SELECT CAST('-10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
+        "SELECT CAST(10000000000000000000000000000.0000000000 AS NUMBER(38,10)) AS V",
+        "SELECT CAST(-10000000000000000000000000000.0000000000 AS NUMBER(38,10)) AS V",
+    ] {
+        let err = run(sql).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{sql}: {err}");
+    }
+    for sql in [
+        "SELECT CAST('1' AS NUMBER(39,10)) AS V",
+        "SELECT CAST('1' AS NUMBER(10,11)) AS V",
+        "SELECT CAST('1' AS NUMBER(0,0)) AS V",
+    ] {
+        let err = run(sql).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError, "{sql}: {err}");
+    }
+}
+
 #[tokio::test]
 async fn values_follow_the_numeric_rules() {
     let batches = run("SELECT * FROM (VALUES (1 / 2))").await.unwrap();

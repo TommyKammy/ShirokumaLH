@@ -28,6 +28,32 @@ it("省略時に書き込みや SQL のページ保存を要求しない", () =>
     expect(() => options(invalid)).toThrow();
 });
 
+const patExpiry = 1893456000000;
+const patId = "019c7714-3b77-74d1-9866-e1f484aae2ab";
+
+it("PAT 発行は固定ロールと必須期限と新規出力先を要求し、失効は ID を位置引数で受け取る", () => {
+  expect(options(["pat", "issue", "--role", "ANALYST", "--expires-at", String(patExpiry), "--out", "/tmp/pat.json"]))
+    .toMatchObject({ command: "pat-issue", patRole: "ANALYST", patExpiresAt: patExpiry, patOut: "/tmp/pat.json" });
+  expect(options(["pat", "issue", "--role", "ANALYST", "--expires-in", "60", "-o", "/tmp/pat.json"]))
+    .toMatchObject({ command: "pat-issue", patRole: "ANALYST", patOut: "/tmp/pat.json" });
+  expect(options(["pat", "revoke", patId])).toMatchObject({ command: "pat-revoke", patId });
+  for (const invalid of [
+    ["pat"], ["pat", "unknown"], ["pat", "issue"], ["pat", "issue", "--role", "ANALYST", "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", String(patExpiry)],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", String(patExpiry), "--out", "-"],
+    ["pat", "issue", "--role", " ANALYST", "--expires-at", String(patExpiry), "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", "0", "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", "1.5", "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-in", "0", "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", String(patExpiry), "--expires-in", "60", "--out", "/tmp/x"],
+    ["pat", "issue", "--role", "ANALYST", "--expires-at", String(patExpiry), "--out", "/tmp/x", "--format", "json"],
+    ["pat", "revoke"], ["pat", "revoke", ".."], ["pat", "revoke", patId, "extra"],
+    ["--role", "ANALYST", "-e", "SELECT 1"],
+    ["--expires-at", String(patExpiry), "-e", "SELECT 1"],
+    ["--out", "/tmp/x", "-e", "SELECT 1"],
+  ]) expect(() => options(invalid)).toThrow();
+});
+
 it("字句解析器の引用符・バックスラッシュ・コメントをまたいで分割しない", () => {
   const sql = ["SELECT 'a;''b', 'text\\';text', \"x\"\";y\"", "SELECT $$--;\n/* abc */'$$", "SELECT SYSTEM$F(1)",
     "// ; -- \n SELECT /* ; */ 4", "SELECT foo$$bar -- ;\n + 5", "SELECT 𠮷$$bar"];

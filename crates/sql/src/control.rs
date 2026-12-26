@@ -2629,12 +2629,21 @@ impl Control<'_> {
     /// 新しい列名が、テーブルに掛かったポリシーの引数名と同じでないか（仕様書 §8.2。
     /// 同じだと読み取り時に引数の束縛が曖昧になり、エンジンが拒否する）。
     fn check_policy_arg_collision(&self, table: ObjectId, name: &Ident) -> Result<()> {
-        for a in self.catalog.assignments_on(table) {
-            let Some(detail) = self
-                .catalog
-                .object(a.policy)
-                .and_then(|o| o.detail.policy())
-            else {
+        let mut policies: BTreeSet<ObjectId> = self
+            .catalog
+            .assignments_on(table)
+            .map(|a| a.policy)
+            .collect();
+        for assignment in self.catalog.tag_assignments_on(table) {
+            policies.extend(
+                self.catalog
+                    .tag_masking_policies(assignment.tag)
+                    .values()
+                    .copied(),
+            );
+        }
+        for policy in policies {
+            let Some(detail) = self.catalog.object(policy).and_then(|o| o.detail.policy()) else {
                 continue;
             };
             for arg in crate::bind::signature_names(&detail.signature)? {
@@ -2644,7 +2653,7 @@ impl Control<'_> {
                         format!(
                             "Column '{}' has the same name as an argument of policy {}.",
                             name.to_sql(),
-                            self.catalog.qualified_name(a.policy)
+                            self.catalog.qualified_name(policy)
                         ),
                     ));
                 }

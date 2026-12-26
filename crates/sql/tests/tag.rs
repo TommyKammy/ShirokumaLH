@@ -134,6 +134,36 @@ impl Fx {
         }
     }
 
+    fn schema_id(&self) -> ObjectId {
+        let db = self
+            .cat
+            .lookup(ObjectKind::Database, None, &Ident::unquoted("DB").unwrap())
+            .unwrap();
+        self.cat
+            .lookup(ObjectKind::Schema, Some(db), &Ident::unquoted("S").unwrap())
+            .unwrap()
+    }
+
+    fn tag_id(&self, name: &str) -> ObjectId {
+        self.cat
+            .lookup(
+                ObjectKind::Tag,
+                Some(self.schema_id()),
+                &Ident::unquoted(name).unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn table_id(&self, name: &str) -> ObjectId {
+        self.cat
+            .lookup(
+                ObjectKind::Table,
+                Some(self.schema_id()),
+                &Ident::unquoted(name).unwrap(),
+            )
+            .unwrap()
+    }
+
     fn setup(&mut self) {
         self.all(
             "USE ROLE ACCOUNTADMIN;
@@ -355,6 +385,46 @@ fn tags_masking_priority_override_rename_and_references() {
     );
     let req = fx.request("SELECT * FROM ACCOUNTS");
     assert!(req.bindings[0].policies.is_none());
+}
+
+#[test]
+fn tag_masking_policy_argument_cannot_match_a_column() {
+    let mut fx = Fx::new();
+    fx.setup();
+    // 既にタグが付いた表の列名と同じ引数のポリシーはタグに設定できない。
+    fx.all(
+        "CREATE MASKING POLICY hide_email AS (email VARCHAR) RETURNS VARCHAR -> '***';
+         CREATE MASKING POLICY hide_val AS (val VARCHAR) RETURNS VARCHAR -> '***';
+         CREATE TAG t_one;
+         ALTER TABLE CUSTOMERS SET TAG t_one = 'x'",
+    );
+    assert_eq!(
+        fx.err("ALTER TAG t_one SET MASKING POLICY hide_email"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert!(fx.cat.tag_masking_policies(fx.tag_id("T_ONE")).is_empty());
+    fx.rows("ALTER TAG t_one SET MASKING POLICY hide_val");
+
+    // 掛かったタグポリシーの引数名と同じ名前の列は、追加も改名もできない。
+    assert_eq!(
+        fx.err("ALTER TABLE CUSTOMERS ADD COLUMN val VARCHAR"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE CUSTOMERS RENAME COLUMN note TO val"),
+        ErrorCode::InvalidParameterValue
+    );
+    // 列が既にある表へ後からタグを付ける設定も拒否する。
+    fx.all(
+        "CREATE TABLE COLLIDE (id NUMBER, val VARCHAR);
+         CREATE TAG t_two;
+         ALTER TAG t_two SET MASKING POLICY hide_val",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE COLLIDE SET TAG t_two = 'x'"),
+        ErrorCode::InvalidParameterValue
+    );
+    assert!(fx.cat.tag_assignments_on(fx.table_id("COLLIDE")).is_empty());
 }
 
 #[test]

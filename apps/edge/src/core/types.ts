@@ -196,6 +196,12 @@ export type Entry =
       display_name: string | null;
       seed: string;
       now: number;
+      /** PAT の固定ロール（指定すると主ロール固定・セカンダリなし・読み取り専用）。 */
+      fixed_role?: string;
+      read_only?: boolean;
+      warehouse_id?: string;
+      database_id?: string;
+      schema_id?: string;
     }
   | {
       type: "dev_create_user";
@@ -242,6 +248,8 @@ export type Entry =
   | { type: "abandon_stream"; session: string; operation: string; failure?: CoreError; now: number }
   | { type: "task_tick"; now: number }
   | { type: "pipe_tick"; now: number }
+  | { type: "pipe_tick_selected"; now: number; pipes: string[] }
+  | { type: "pipe_preflight"; now: number }
   | { type: "resource_tick"; now: number }
   | { type: "task_step"; run: string; action: { stage: "skip" } | { stage: "fail"; code: string }; now: number }
   | { type: "pipe_step"; run: string; action: { stage: "skip" } | { stage: "fail"; code: string }; now: number }
@@ -485,6 +493,7 @@ export type ApplyReply =
   | { kind: "rejected"; reason: string }
   | ({ kind: "instance" } & InstanceGrant)
   | WapReply
+  | PipePreflightReply
   | { error: CoreError };
 
 export interface QueryTargets {
@@ -686,6 +695,8 @@ export type CoreRequest =
   | { op: "limits" }
   | { op: "resource_deadline"; now: number }
   | { op: "session_owner"; session: string; issuer: string; subject: string }
+  | { op: "session_identity"; session: string }
+  | { op: "session_valid"; session: string }
   | { op: "task_pending" }
   | { op: "task_get"; run: string }
   | { op: "task_prepare"; run: string }
@@ -721,6 +732,27 @@ export interface TaskRunInfo extends RunInfo {
 export interface PipeRunInfo extends RunInfo {
   query_id: string;
   end_time_ms?: number | null;
+}
+
+/** Pipe の起動前確認で照合する既取込・入力予約のファイル。 */
+export interface PipePreflightFile {
+  location: string;
+  etag: string;
+  size: number;
+}
+
+/** 期限の来た Pipe の起動前確認。定義・権限の検証に失敗したものは `requires_run`。 */
+export interface PipePreflightEntry {
+  pipe: string;
+  requires_run?: boolean;
+  plan?: StagePlan;
+  loads?: PipePreflightFile[];
+  reserved?: PipePreflightFile[];
+}
+
+export interface PipePreflightReply {
+  kind: "pipe_preflight";
+  pipes: PipePreflightEntry[];
 }
 
 /** classify の DCL 対象。パーサで正規化した名前・権限だけを運ぶ。 */
@@ -801,6 +833,21 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
                         ? { next_at: number | null }
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
+                : R extends { op: "session_identity" }
+                  ? {
+                      user_id: string;
+                      user_name: string;
+                      issuer: string;
+                      subject: string;
+                      role: string;
+                      fixed_role: boolean;
+                      read_only: boolean;
+                      warehouse_id: string | null;
+                      database_id: string | null;
+                      schema_id: string | null;
+                    }
+                  : R extends { op: "session_valid" }
+                    ? { valid: boolean }
                 : R extends { op: "task_pending" }
                   ? { runs: string[]; audits?: string[] }
                   : R extends { op: "task_get" }

@@ -196,6 +196,7 @@ pub enum ShowKind {
     Functions,
     Integrations,
     Pipes,
+    Tasks,
     AiModels,
     MlModels,
 }

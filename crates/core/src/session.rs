@@ -45,6 +45,10 @@ pub struct Session {
     pub params: Params,
     /// ロールだけの主体（Task の実行）。利用者のロールの付与・パラメータを引き継がない。
     pub role_only: bool,
+    /// 主ロールを固定し、セカンダリロールを使わないセッション（PAT など）。
+    pub fixed_role: bool,
+    /// 読み取り専用のセッション（PAT の用途制限）。
+    pub read_only: bool,
 }
 
 impl Session {
@@ -124,6 +128,8 @@ impl Catalog {
             schema: None,
             params: Params::new(),
             role_only: false,
+            fixed_role: false,
+            read_only: false,
         };
         let rs = self.role_set(&self.principal(&session))?;
         let usable = |id: ObjectId| {
@@ -168,6 +174,12 @@ impl Catalog {
 
     /// `USE ROLE r`。付与されていないロールはエラー。
     pub fn use_role(&self, s: &mut Session, role: &Ident) -> Result<()> {
+        if s.fixed_role {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "The role is fixed for this session.",
+            ));
+        }
         let r = self
             .lookup(ObjectKind::Role, None, role)
             .filter(|r| self.available_roles(s.user).contains(r))
@@ -178,6 +190,12 @@ impl Catalog {
 
     /// `USE SECONDARY ROLES ALL | NONE | r1, r2`。
     pub fn use_secondary_roles(&self, s: &mut Session, spec: &SecondaryRolesSpec) -> Result<()> {
+        if s.fixed_role {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "Secondary roles are disabled for this session.",
+            ));
+        }
         s.secondary_roles = match spec {
             SecondaryRolesSpec::All => SecondaryRoles::All,
             SecondaryRolesSpec::None => SecondaryRoles::None,

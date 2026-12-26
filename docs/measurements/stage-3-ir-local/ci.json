@@ -1,0 +1,235 @@
+[
+  {
+    "suite": "node-unit",
+    "kind": "node",
+    "ok": true,
+    "files": 10,
+    "tests": 99,
+    "passed": 99,
+    "failed": 0,
+    "skipped": 0,
+    "errors": [],
+    "perFile": [
+      {
+        "file": "scripts/stage3b-observe.test.mjs",
+        "tests": 12,
+        "passed": 12,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3b-physical.test.mjs",
+        "tests": 4,
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3b-restore-verify.test.mjs",
+        "tests": 8,
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3c-cli.test.mjs",
+        "tests": 5,
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3c-live.test.mjs",
+        "tests": 10,
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3c-matrix.test.mjs",
+        "tests": 9,
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3d-entry.test.mjs",
+        "tests": 4,
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3d-package.test.mjs",
+        "tests": 17,
+        "passed": 17,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3d-scenario.test.mjs",
+        "tests": 16,
+        "passed": 16,
+        "failed": 0,
+        "skipped": 0
+      },
+      {
+        "file": "scripts/stage3d-upgrade.test.mjs",
+        "tests": 14,
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      }
+    ]
+  },
+  {
+    "suite": "stage3b-physical",
+    "kind": "unittest",
+    "ok": true,
+    "tests": 5,
+    "passed": 5,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "ran": 5,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "expectedFailures": 0,
+      "unexpectedSuccesses": 0
+    },
+    "errors": []
+  },
+  {
+    "suite": "stage3c-matrix-probe",
+    "kind": "unittest",
+    "ok": true,
+    "tests": 17,
+    "passed": 17,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "ran": 17,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "expectedFailures": 0,
+      "unexpectedSuccesses": 0
+    },
+    "errors": []
+  },
+  {
+    "suite": "python-client",
+    "kind": "pytest",
+    "ok": true,
+    "tests": 68,
+    "passed": 68,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "passed": 68,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "xfailed": 0,
+      "xpassed": 0,
+      "deselected": 0,
+      "warnings": 0
+    },
+    "errors": []
+  },
+  {
+    "suite": "adbc-rust",
+    "kind": "cargo",
+    "ok": true,
+    "tests": 11,
+    "passed": 11,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "passed": 11,
+      "failed": 0,
+      "ignored": 0,
+      "measured": 0,
+      "filteredOut": 0,
+      "resultLines": 2
+    },
+    "errors": []
+  },
+  {
+    "suite": "adbc-python",
+    "kind": "pytest",
+    "ok": true,
+    "tests": 22,
+    "passed": 22,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "passed": 22,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "xfailed": 0,
+      "xpassed": 0,
+      "deselected": 0,
+      "warnings": 0
+    },
+    "errors": []
+  },
+  {
+    "suite": "flightsql-go",
+    "kind": "go",
+    "ok": true,
+    "tests": 16,
+    "passed": 16,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "passed": 16,
+      "failed": 0,
+      "skipped": 0,
+      "packages": 1
+    },
+    "errors": []
+  },
+  {
+    "suite": "flightsql-python",
+    "kind": "pytest",
+    "ok": true,
+    "tests": 9,
+    "passed": 9,
+    "failed": 0,
+    "skipped": 0,
+    "counts": {
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "xfailed": 0,
+      "xpassed": 0,
+      "deselected": 0,
+      "warnings": 0
+    },
+    "errors": []
+  },
+  {
+    "suite": "node-isolated",
+    "kind": "node",
+    "ok": true,
+    "files": 1,
+    "tests": 2,
+    "passed": 2,
+    "failed": 0,
+    "skipped": 0,
+    "errors": [],
+    "perFile": [
+      {
+        "file": "scripts/stage3b-catalog.test.mjs",
+        "tests": 2,
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      }
+    ]
+  }
+]

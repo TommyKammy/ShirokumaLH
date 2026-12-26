@@ -4,8 +4,26 @@ import type { Session } from "../../web/src/shared";
 import { CliError, type Options } from "./options";
 import type { State } from "./state";
 
+export type AuthKind = "session" | "pat";
+
+export interface RequestOptions {
+  method?: string;
+  body?: object;
+  signal?: AbortSignal;
+  auth?: AuthKind;
+}
+
+async function discard(response: Response) {
+  try {
+    await response.body?.cancel();
+  } catch {}
+}
+
 // 失敗時は SQL やサーバーの任意の本文を出さず、監査と突き合わせられる識別子を残す。
-async function request(origin: string, path: string, token: string, body?: object, signal?: AbortSignal) {
+export async function request(
+  origin: string, path: string, token: string, init: RequestOptions = {},
+): Promise<Response> {
+  const { method, body, signal, auth = "session" } = init;
   signal?.throwIfAborted();
   const res = await fetch(origin + path, {
     headers: {
@@ -13,25 +31,41 @@ async function request(origin: string, path: string, token: string, body?: objec
       "x-shirokuma-client": "CLI",
       ...(body && { "content-type": "application/json" }),
     },
-    ...(body && { method: "POST", body: JSON.stringify(body) }),
+    ...(body ? { method: method ?? "POST", body: JSON.stringify(body) } : (method && { method })),
     ...(signal && { signal }),
     redirect: "error",
   }).catch(() => { throw new CliError("NETWORK_ERROR SQL API に接続できません。"); });
   if (res.ok) return res;
-  if (res.status === 401) throw new CliError("SESSION_EXPIRED 再度 login を実行してください。");
-  const error = await res.json().catch(() => null) as { code?: unknown } | null;
-  const code = typeof error?.code === "string" && /^[A-Z_0-9]{1,80}$/.test(error.code) ? error.code : "HTTP_ERROR";
+  if (res.status === 401) {
+    await discard(res);
+    throw new CliError(
+      auth === "pat"
+        ? "SESSION_EXPIRED SHIROKUMA_PAT が無効か期限切れです。"
+        : "SESSION_EXPIRED 再度 login を実行してください。",
+    );
+  }
+  const error = await res.json().catch(() => null) as { code?: unknown; error?: unknown } | null;
+  const raw = typeof error?.code === "string" ? error.code
+    : typeof error?.error === "string"
+      ? error.error.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "")
+      : undefined;
+  const code = raw !== undefined && /^[A-Z_0-9]{1,80}$/.test(raw) ? raw : "HTTP_ERROR";
   const query = res.headers.get("x-shirokuma-query-id");
   const queryId = query && /^[0-9a-f-]{36}$/.test(query) ? " query_id: " + query : "";
   throw new CliError(code + " (HTTP " + res.status + ")" + queryId);
 }
 
 export async function execute(
-  o: Options, state: State, sql: string, report = console.error, signal?: AbortSignal,
+  o: Options, state: State | undefined, sql: string, report = console.error, signal?: AbortSignal, pat?: string,
 ): Promise<Result> {
-  const token = state.token();
-  if (!token) throw new CliError("有効なセッションがありません。login を実行してください。");
-  const send = (path: string, body?: object) => request(o.origin, path, token, body, signal);
+  const token = pat ?? state?.token();
+  if (!token) throw new CliError("有効なセッションがありません。login を実行するか SHIROKUMA_PAT を設定してください。");
+  const auth: AuthKind = pat !== undefined ? "pat" : "session";
+  const send = (path: string, body?: object) => request(o.origin, path, token, {
+    ...(body && { body }),
+    ...(signal && { signal }),
+    auth,
+  });
   const classification = await (await send("/v1/sql/classify", { sql })).json() as { operation_id_required?: unknown };
   const write = classification.operation_id_required;
   if (typeof write !== "boolean") throw new CliError("操作 ID の要否を確認できません。");
@@ -39,6 +73,8 @@ export async function execute(
   if (supplied && !write) throw new CliError("操作 ID は再送に対応する書き込みにだけ指定できます。");
   let operation_id;
   if (write) {
+    if (pat !== undefined) throw new CliError("SHIROKUMA_PAT は読み取り専用です。書き込みには login で取得したセッションを使ってください。");
+    if (!state) throw new CliError("書き込みには login で取得したセッションが必要です。");
     const session = await (await send("/v1/session")).json() as Session;
     signal?.throwIfAborted();
     if (!session.user_id || !session.user || !Array.isArray(session.active_roles))

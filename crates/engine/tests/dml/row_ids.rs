@@ -180,7 +180,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
             } else {
                 !matches!(
                     point,
-                    "CLAIMED" | "EMPTY" | "POLICY" | "VERSION" | "INVALID" | "NULLS"
+                    "CHILD" | "CLAIMED" | "EMPTY" | "POLICY" | "VERSION" | "INVALID" | "NULLS"
                 )
             };
             let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));
@@ -208,7 +208,13 @@ async fn physical_row_ids_at_recovery_boundaries() {
                     prepared.is_some(),
                     matches!(
                         point,
-                        "CHILD" | "CLAIMED" | "SENT" | "REPLY" | "POLICY" | "ADMIN"
+                        "CHILD"
+                            | "CHILD_RESEND"
+                            | "CLAIMED"
+                            | "SENT"
+                            | "REPLY"
+                            | "POLICY"
+                            | "ADMIN"
                     )
                 );
                 fs::write(
@@ -253,7 +259,14 @@ async fn physical_row_ids_at_recovery_boundaries() {
             } else {
                 !matches!(
                     point,
-                    "CLAIMED" | "ZERO" | "VERSION" | "POLICY" | "VIOLATION" | "NULLS" | "CAST"
+                    "CHILD"
+                        | "CLAIMED"
+                        | "ZERO"
+                        | "VERSION"
+                        | "POLICY"
+                        | "VIOLATION"
+                        | "NULLS"
+                        | "CAST"
                 )
             };
             let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));
@@ -340,7 +353,7 @@ async fn physical_row_ids_at_recovery_boundaries() {
             } else {
                 !matches!(
                     point,
-                    "CLAIMED" | "ZERO" | "VERSION" | "POLICY" | "POLICY_ZERO"
+                    "CHILD" | "CLAIMED" | "ZERO" | "VERSION" | "POLICY" | "POLICY_ZERO"
                 )
             };
             let key = format!("shirokuma.op.{}.0", case.operation.replace('-', ""));

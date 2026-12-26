@@ -1,0 +1,17 @@
+operation.status PASS → REJECT status
+operation.route PASS → REJECT route
+operation.columns PASS → REJECT columns
+operation.rows PASS → REJECT rows
+operation.operation PASS → REJECT operation
+operation.warehouse PASS → REJECT warehouse
+operation.warehouseId PASS → REJECT warehouseId
+table.sameCount PASS → REJECT names
+audit.ROUTE PASS → REJECT ROUTE
+audit.EXECUTION_STATUS PASS → REJECT EXECUTION_STATUS
+audit.QUERY_ID PASS → REJECT QUERY_ID
+audit.OPERATION_ID PASS → REJECT OPERATION_ID
+deny.status PASS → REJECT status
+deny.reason PASS → REJECT code
+read PASS → REJECT rows
+ai.reason PASS → REJECT code
+ai.send PASS → REJECT sends

@@ -415,6 +415,29 @@ impl Object {
     }
 }
 
+/// 所有ロールが変わった Task/Pipe の定期実行を止める。新しい所有ロールが
+/// `ALTER TASK ... RESUME` / `ALTER PIPE ... PAUSED = FALSE` で明示的に再承認するまで、
+/// 定期予約と書き込みを再開しない。
+pub(crate) fn stop_periodic_on_owner_change(o: &mut Object) -> bool {
+    let stopped = match &mut o.detail {
+        Detail::Task(task) if task.state != TaskState::Suspended || task.next_run_at.is_some() => {
+            task.state = TaskState::Suspended;
+            task.next_run_at = None;
+            true
+        }
+        Detail::Pipe(pipe) if !pipe.paused || pipe.next_check_at.is_some() => {
+            pipe.paused = true;
+            pipe.next_check_at = None;
+            true
+        }
+        _ => false,
+    };
+    if stopped {
+        o.version += 1;
+    }
+    stopped
+}
+
 /// ポリシーの割り当ての鍵。1つの列にマスキングポリシーは1つ、1つの表に行アクセスポリシーは1つ。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum AssignmentKey {

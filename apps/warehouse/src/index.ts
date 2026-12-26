@@ -10,14 +10,20 @@
 // | `GET /v1/budget` | 月の累計の見積もりと稼働 |
 // | `POST /v1/budget/halt`（本文 `{"halted": true}`） | 停止スイッチ |
 //
-// すべての要求に `Authorization: Bearer <CONTROL_TOKEN>` を求める（secret。未設定なら全部拒否する: fail closed）。
+// default の fetch は制御 API 用で、管理用の `/gc` は受け付けない（404）。管理用は名前付き
+// WorkerEntrypoint（MaintenanceEntrypoint）だけが扱い、エッジの GC_SERVICE サービスバインディングから
+// GC_TOKEN（32文字以上）で認証する（ADR-0003、3B-01）。通常SQL・任意のHTTP転送は通さない。
+// そのほかの要求に `Authorization: Bearer <CONTROL_TOKEN>` を求める（secret。未設定なら全部拒否する: fail closed）。
 // DOとContainerに触れる前に断る（cost-guard §2）。workers.dev を開ける測定の期間は、加えてAccessで守ってよい。
 import { isInstanceType } from "./budget";
 import { BUDGET_NAME } from "./budget-do";
 import { authorized } from "./auth";
 import type { Env } from "./env";
+import { MAINTENANCE_PATH } from "./maintenance";
 
 export { BudgetDO } from "./budget-do";
+export { MaintenanceEntrypoint } from "./maintenance-entrypoint";
+export { MaintenanceDO } from "./maintenance-do";
 export { Warehouse } from "./warehouse";
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,254}$/;
@@ -26,8 +32,11 @@ export const FORWARD_STRIP = ["authorization", "cf-access-token", "cf-access-jwt
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (!(await authorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
     const url = new URL(request.url);
+    // 管理用の入口は名前付き WorkerEntrypoint（MaintenanceEntrypoint）だけに置く。
+    // default の fetch は公開測定構成でも呼ばれるため、/gc は認証・DO・Containerに触れず拒否する。
+    if (url.pathname === MAINTENANCE_PATH) return Response.json({ error: "not_found" }, { status: 404 });
+    if (!(await authorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
     const budget = () => env.BUDGET.get(env.BUDGET.idFromName(BUDGET_NAME));
 
     if (url.pathname === "/v1/budget" && request.method === "GET") {

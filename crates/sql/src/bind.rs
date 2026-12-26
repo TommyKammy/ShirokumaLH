@@ -282,6 +282,12 @@ pub fn bind_with_history_stage(
                                 "A clustering key column has an invalid field ID.",
                             ));
                         }
+                        if catalog.column_masked(id, field.field_id) {
+                            return Err(Error::new(
+                                ErrorCode::PolicyViolation,
+                                format!("Masked column '{column}' cannot be a clustering key."),
+                            ));
+                        }
                         fields.push(field.field_id);
                     }
                     fields
@@ -1775,6 +1781,19 @@ impl VisitorMut for Rewriter<'_, '_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<Error> {
+        if matches!(
+            f,
+            TableFactor::Table {
+                sample: Some(_),
+                ..
+            } | TableFactor::Derived {
+                sample: Some(_),
+                ..
+            }
+        ) {
+            // SAMPLE は実行ごとに無作為抽出するため、結果を再利用しない。
+            self.binder.cache_volatile.set(true);
+        }
         if let TableFactor::Table {
             version: Some(_), ..
         } = f

@@ -6,27 +6,31 @@
 // | `* /api/auth/*` | Better Authの入口（ログイン、OAuth 2.1の認可・トークン・登録・同意、JWKS） |
 // | `GET /.well-known/oauth-authorization-server/api/auth`、`/.well-known/openid-configuration/api/auth` | 認可サーバーのメタデータ（RFC 8414） |
 // | `GET /.well-known/oauth-protected-resource/mcp` | MCPの保護リソースのメタデータ（RFC 9728） |
-// | `GET /login`、`GET /consent` | ログインと同意の画面（段階0の最小のもの） |
+// | `GET /login`、`GET /consent` | ログインと同意の画面（OIDCと既存のメールの構成で切り替える） |
+// | `GET /login/cancel` | 認可の要求をキャンセルし、登録済みの転送先へ `access_denied` を返す |
 // | `POST /mcp` | MCP（2026-07-28）。OAuthのアクセストークン（Bearer か DPoP）が要る |
 // | `POST /v1/setup`（本文 `{"token","name"}`、ログイン済み） | セットアップ用の資格情報で最初の管理者になる（仕様書 §4.1） |
 // | `POST /v1/cli/{device,verify,decision,token,logout}` | 専用 CLI のコード発行、確認、許可、交換、失効 |
+// | `POST /v1/pats`（本文 `{"role","expires_at","purpose":"read"}`、対話 SQL セッションの Bearer） | 固定ロール・読み取り専用の PAT を発行する |
+// | `DELETE /v1/pats/:id`（対話 SQL セッションの Bearer） | 本人の PAT を失効させる |
 // | `GET /v1/session` | 本人の SQL セッションの文脈と表示に使う現在の権限（読み取りのみ） |
 // | `POST /v1/sessions` | SQLのセッションを開く。ログイン済みなら本人のセッション、開発用（`ALLOW_DEV_SESSIONS=1`）なら本文 `{"user"}` の利用者 |
 // | `POST /v1/dev/users`（本文 `{"name","subject"?,"default_role"?,"no_secondary_roles"?}`） | 利用者を作る（開発用） |
 // | `POST /v1/uploads` | テーブル ID を照合して取り込みデータを一括で書き込む |
 // | `POST /v1/sql/classify` | 操作 ID の要否を実行前に確認する |
-// | `POST /v1/sql`（本文 `{"sql","warehouse_id"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する（`warehouse_id` は前の応答のもの） |
+// | `POST /v1/sql`（本文 `{"sql","warehouse_id"?,"client_request_id"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する（`warehouse_id` は前の応答のもの） |
 // | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse_id"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
 // | `POST /v1/dev/placement`（本文 `{"warehouse_id"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, externalIdOf } from "./auth/auth";
+import { AUTH_BASE_PATH, type Auth, type ExternalId, MCP_PATH, OidcIdentityError, authIssuerOf, consentDetailsOf, externalIdOf, loginMethods, verifiedOAuthQuery } from "./auth/auth";
 import { auditEvent, auditFailure, auditSession, audited, clientRoute } from "./audit";
 import { credentialDigest } from "./account/service";
+import { PAT_TOKEN_PREFIX } from "./account/pat-store";
 import { newToken, sessionKey } from "./auth/token";
-import { type DeviceDB, checkPageScope, deviceRequest, sqlAccess } from "./auth/device";
-import { CONSENT_PAGE, LOGIN_PAGE } from "./auth/pages";
+import { type DeviceDB, checkPageScope, deviceRequest, interactiveSqlAccess, sqlAccess } from "./auth/device";
+import { pageHeaders, renderConsentPage, renderErrorPage, renderLoginPage } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
 import { ACCOUNT_LOOKUP_TIMEOUT_MS, type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
@@ -39,7 +43,7 @@ import {
   withNoStore,
 } from "./ai/assistant";
 import { upload } from "./upload";
-import { errorResponse } from "./wire";
+import { errorResponse, isLowerUuidV4 } from "./wire";
 
 export type { AccountApi } from "./statement";
 
@@ -64,6 +68,44 @@ function bearer(header: string | undefined): string {
   const m = header?.match(/^Bearer\s+(\S+)$/i);
   if (m === null || m === undefined) throw edgeError("OBJECT_NOT_FOUND", "Session does not exist.");
   return m[1]!;
+}
+
+function optionalBearer(header: string | undefined): string | null {
+  return header?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? null;
+}
+
+const PAT_NO_STORE = { "cache-control": "no-store", pragma: "no-cache" };
+
+function parsePatIssue(value: unknown): { role: string; expiresAt: number; purpose: "read" } | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  if (Object.keys(value).length !== 3) return null;
+  const body = value as { role?: unknown; expires_at?: unknown; purpose?: unknown };
+  if (
+    typeof body.role !== "string" || body.role.length === 0 || body.role.length > 512 ||
+    /[\0\r\n]/.test(body.role)
+  ) {
+    return null;
+  }
+  if (
+    typeof body.expires_at !== "number" || !Number.isSafeInteger(body.expires_at) || body.expires_at <= 0
+  ) {
+    return null;
+  }
+  if (body.purpose !== "read") return null;
+  return { role: body.role, expiresAt: body.expires_at, purpose: "read" };
+}
+
+function patUnauthorized(): Response {
+  return Response.json(
+    {
+      code: "INVALID_TOKEN",
+      sqlstate: "28000",
+      message: "Invalid or expired token.",
+      error: "invalid_token",
+      query_id: null,
+    },
+    { status: 401, headers: PAT_NO_STORE },
+  );
 }
 
 async function assistantAuthFailure(d: EdgeDeps, error: unknown): Promise<Response> {
@@ -129,6 +171,59 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
+function pageNonce(): string {
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+function htmlPage(html: string, nonce: string, status = 200): Response {
+  return new Response(html, {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8", ...pageHeaders(nonce) },
+  });
+}
+
+/** Better Authが返すHTMLの画面（エラーなど）にも、埋め込み禁止とキャッシュ禁止のヘッダーを付ける。 */
+function secureHtmlResponse(res: Response): Response {
+  const contentType = res.headers.get("content-type");
+  if (contentType === null || !contentType.toLowerCase().includes("text/html")) return res;
+  const headers = new Headers(res.headers);
+  headers.set("cache-control", "no-store");
+  headers.set("pragma", "no-cache");
+  headers.set("x-frame-options", "DENY");
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("referrer-policy", "no-referrer");
+  const csp = headers.get("content-security-policy");
+  if (csp === null) headers.set("content-security-policy", "frame-ancestors 'none'");
+  else if (!/frame-ancestors/i.test(csp)) headers.set("content-security-policy", `${csp}; frame-ancestors 'none'`);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+async function cancelAuthorization(d: EdgeDeps, rawQuery: string): Promise<Response> {
+  const nonce = pageNonce();
+  const query = await verifiedOAuthQuery(d.auth, rawQuery);
+  if (query === null) return htmlPage(renderErrorPage("認可の要求が無効か、期限切れです。", nonce), nonce, 400);
+  const redirectUri = query.get("redirect_uri");
+  if (redirectUri === null) return htmlPage(renderErrorPage("認可の要求が無効か、期限切れです。", nonce), nonce, 400);
+  let target: URL;
+  try {
+    target = new URL(redirectUri);
+  } catch {
+    return htmlPage(renderErrorPage("認可の要求が無効か、期限切れです。", nonce), nonce, 400);
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return htmlPage(renderErrorPage("認可の要求が無効か、期限切れです。", nonce), nonce, 400);
+  }
+  target.searchParams.set("error", "access_denied");
+  target.searchParams.set("error_description", "User cancelled access");
+  const state = query.get("state");
+  if (state !== null) target.searchParams.set("state", state);
+  target.searchParams.set("iss", authIssuerOf(d.auth));
+  return new Response(null, {
+    status: 302,
+    headers: { location: target.toString(), "cache-control": "no-store", pragma: "no-cache" },
+  });
+}
+
 export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps): Hono<{ Bindings: E }> {
   const app = new Hono<{ Bindings: E }>();
   // MCPの入口はBetter Authの設定ごとに1つ作る。要求ごとの依存は呼び出しの引数で渡す（mcp/server.ts）。
@@ -144,13 +239,17 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const d = deps(c.env);
     // OAuth開始時のリダイレクトを成功に数えず、IdPのコールバックを記録する。
     const path = c.req.path.slice(AUTH_BASE_PATH.length);
+    let res: Response;
     if (/^\/sign-in\/(?:social|oauth2)\/?$/.test(path)) {
       const event = auditEvent("LOGIN", "WEB");
-      const res = await d.auth.handler(c.req.raw);
-      return res.status < 400 ? res : audited(d.account, event, async () => res);
+      const raw = await d.auth.handler(c.req.raw);
+      res = raw.status < 400 ? raw : await audited(d.account, event, async () => raw);
+    } else if (!/^\/(?:sign-(?:in|up)\/email|(?:oauth2\/)?callback\/[^/]+)\/?$/.test(path)) {
+      res = await d.auth.handler(c.req.raw);
+    } else {
+      res = await audited(d.account, auditEvent("LOGIN", "WEB"), () => d.auth.handler(c.req.raw));
     }
-    if (!/^\/(?:sign-(?:in|up)\/email|(?:oauth2\/)?callback\/[^/]+)\/?$/.test(path)) return d.auth.handler(c.req.raw);
-    return audited(d.account, auditEvent("LOGIN", "WEB"), () => d.auth.handler(c.req.raw));
+    return secureHtmlResponse(res);
   });
   app.get(`/.well-known/oauth-authorization-server${AUTH_BASE_PATH}`, (c) =>
     oauthProviderAuthServerMetadata(deps(c.env).auth)(c.req.raw),
@@ -161,8 +260,41 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
   // RFC 9728の保護リソースのメタデータは、mcp() のプラグインが答える。
   app.get("/.well-known/oauth-protected-resource/*", (c) => deps(c.env).auth.handler(c.req.raw));
   app.get("/.well-known/oauth-protected-resource", (c) => deps(c.env).auth.handler(c.req.raw));
-  app.get("/login", (c) => c.html(LOGIN_PAGE));
-  app.get("/consent", (c) => c.html(CONSENT_PAGE));
+  app.get("/login", (c) => {
+    const d = deps(c.env);
+    const nonce = pageNonce();
+    const url = new URL(c.req.url);
+    const code = url.searchParams.get("error");
+    const description = url.searchParams.get("error_description");
+    const error = code === "access_denied" ? code : description ?? code ?? undefined;
+    return htmlPage(renderLoginPage({
+      ...loginMethods(d.auth),
+      nonce,
+      ...(error === undefined ? {} : { error }),
+    }), nonce);
+  });
+  app.get("/login/cancel", (c) => {
+    const d = deps(c.env);
+    return cancelAuthorization(d, new URL(c.req.url).search.slice(1));
+  });
+  app.get("/consent", async (c) => {
+    const d = deps(c.env);
+    const nonce = pageNonce();
+    const rawQuery = new URL(c.req.url).search.slice(1);
+    if (rawQuery === "") return htmlPage(renderConsentPage(null, nonce), nonce);
+    const query = await verifiedOAuthQuery(d.auth, rawQuery);
+    if (query === null) return htmlPage(renderErrorPage("認可の要求が無効か、期限切れです。", nonce), nonce, 400);
+    const session = await d.auth.api.getSession({ headers: c.req.raw.headers });
+    if (session === null) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: `/login?${query.toString()}`, ...pageHeaders(nonce) },
+      });
+    }
+    const details = await consentDetailsOf(d.auth, session.user, query);
+    if (details === null) return htmlPage(renderErrorPage("認可の要求を確認できませんでした。", nonce), nonce, 400);
+    return htmlPage(renderConsentPage(details, nonce), nonce);
+  });
 
   // ---- MCP ----
 
@@ -183,6 +315,92 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     onError: (c) => c.json({ error: "invalid_request" }, 413),
   }));
   app.post("/v1/cli/:action", (c) => deviceRequest(deps(c.env), c.req.raw, c.req.param("action")));
+
+  // ---- PAT ----
+
+  for (const path of ["/v1/pats", "/v1/pats/*"]) {
+    app.use(path, async (c, next) => {
+      await next();
+      c.res.headers.set("cache-control", "no-store");
+      c.res.headers.set("pragma", "no-cache");
+    });
+  }
+
+  app.post("/v1/pats", async (c) => {
+    const d = deps(c.env);
+    const event = auditEvent("PAT_ISSUE", "SQL");
+    return audited(d.account, event, async () => {
+      const token = optionalBearer(c.req.header("authorization"));
+      if (token === null) return patUnauthorized();
+      const access = await interactiveSqlAccess(d, token);
+      if (access instanceof Response) return access;
+      const raw = await c.req.text().catch(() => null);
+      if (raw === null) throw edgeError("INVALID_PARAMETER_VALUE", "Invalid PAT request.");
+      if (new TextEncoder().encode(raw).byteLength > 4096) {
+        throw edgeError("INVALID_PARAMETER_VALUE", "Invalid PAT request.");
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        throw edgeError("INVALID_PARAMETER_VALUE", "Invalid PAT request.");
+      }
+      const input = parsePatIssue(body);
+      if (input === null) throw edgeError("INVALID_PARAMETER_VALUE", "Invalid PAT request.");
+      if (d.account.patCreate === undefined) {
+        throw edgeError("FEATURE_NOT_SUPPORTED", "Personal access tokens are not available.");
+      }
+      const id = crypto.randomUUID();
+      const patToken = PAT_TOKEN_PREFIX + newToken();
+      const tokenHash = await sessionKey(patToken);
+      const issued = await fromAccount(() => d.account.patCreate!(access.key, {
+        id,
+        tokenHash,
+        role: input.role,
+        expiresAt: input.expiresAt,
+        purpose: input.purpose,
+      }));
+      event.user_id = issued.user_id;
+      event.user_name = issued.user;
+      event.role_name = issued.role;
+      event.object_name = issued.id;
+      event.grantee_name = issued.role;
+      event.privilege = "READ";
+      return c.json({
+        token: patToken,
+        id: issued.id,
+        role: issued.role,
+        user: issued.user,
+        user_id: issued.user_id,
+        expires_at: issued.expires_at,
+        purpose: issued.purpose,
+        created_at: issued.created_at,
+      }, 201, PAT_NO_STORE);
+    });
+  });
+
+  app.delete("/v1/pats/:id", async (c) => {
+    const d = deps(c.env);
+    const event = auditEvent("PAT_REVOKE", "SQL");
+    return audited(d.account, event, async () => {
+      const token = optionalBearer(c.req.header("authorization"));
+      if (token === null) return patUnauthorized();
+      const access = await interactiveSqlAccess(d, token);
+      if (access instanceof Response) return access;
+      const id = c.req.param("id");
+      if (d.account.patRevoke === undefined) {
+        throw edgeError("FEATURE_NOT_SUPPORTED", "Personal access tokens are not available.");
+      }
+      const revoked = await fromAccount(() => d.account.patRevoke!(access.key, id));
+      event.user_id = revoked.user_id;
+      event.user_name = revoked.user;
+      event.role_name = revoked.role;
+      event.object_name = revoked.id;
+      event.grantee_name = revoked.role;
+      event.privilege = "REVOKE";
+      return new Response(null, { status: 204, headers: PAT_NO_STORE });
+    });
+  });
 
   // ---- SQL ----
 
@@ -393,12 +611,21 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     }
   });
 
-  app.get("/v1/queries/active", async (c) =>
-    queryControl(deps(c.env), await sessionKey(bearer(c.req.header("authorization")))));
+  app.get("/v1/queries/active", async (c) => {
+    const d = deps(c.env);
+    const access = await sqlAccess(d, bearer(c.req.header("authorization")));
+    if (access instanceof Response) return access;
+    return queryControl(d, access.key, undefined, undefined, access.allowed);
+  });
 
   // 一つの表への一括取り込み。クライアントから SQL やステージのパスは受け取らない。
-  app.post("/v1/uploads", (c) =>
-    upload(deps(c.env), c.req.raw, () => sessionKey(bearer(c.req.header("authorization")))));
+  app.post("/v1/uploads", (c) => upload(deps(c.env), c.req.raw, async () => {
+    const token = bearer(c.req.header("authorization"));
+    if (token.startsWith(PAT_TOKEN_PREFIX)) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "A personal access token cannot upload data.");
+    }
+    return sessionKey(token);
+  }));
 
   app.get("/v1/query-results/:warehouse/:id/pages/:index", async (c) => {
     const d = deps(c.env);
@@ -430,16 +657,18 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
   app.post("/v1/sql", async (c) => {
     const d = deps(c.env);
     let route = clientRoute(c.req.header("x-shirokuma-client"));
+    const patToken = /^Bearer\s+lhp\./i.test(c.req.header("authorization") ?? "");
     let access;
     try {
       access = await sqlAccess(d, bearer(c.req.header("authorization")));
       if (access instanceof Response) {
         const denied = access;
-        return audited(d.account, auditEvent("LOGIN", "CLI"), async () => denied);
+        return audited(d.account, auditEvent("LOGIN", patToken ? "SQL" : "CLI"), async () => denied);
       }
-      if (access.allowed) route = "CLI";
+      if (access.pat !== undefined) route = "SQL";
+      else if (access.key.startsWith("cli:")) route = "CLI";
     } catch (e) {
-      return audited(d.account, auditEvent("LOGIN", route), async () => { throw e; });
+      return audited(d.account, auditEvent("LOGIN", patToken ? "SQL" : route), async () => { throw e; });
     }
     const invalid = (error: string) => audited(d.account, auditEvent("QUERY", route), async () => c.json({ error }, 400));
     const body = (await c.req.json().catch(() => null)) as {
@@ -448,8 +677,12 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       operation_id?: unknown;
       page_size?: unknown;
       expected_version?: unknown;
+      client_request_id?: unknown;
     } | null;
     if (typeof body?.sql !== "string") return invalid("sql must be a string");
+    if (body.client_request_id !== undefined && !isLowerUuidV4(body.client_request_id)) {
+      return invalid("client_request_id must be a lowercase UUIDv4");
+    }
     if (body.operation_id !== undefined && typeof body.operation_id !== "string") {
       return invalid("operation_id must be a string");
     }
@@ -468,6 +701,7 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       ...(version === undefined ? {} : { expectedVersion: version }),
       ...(typeof body.warehouse_id === "string" ? { warehouseId: body.warehouse_id } : {}),
       ...(typeof body.operation_id === "string" ? { operationId: body.operation_id } : {}),
+      ...(typeof body.client_request_id === "string" ? { clientRequestId: body.client_request_id } : {}),
     });
   });
 

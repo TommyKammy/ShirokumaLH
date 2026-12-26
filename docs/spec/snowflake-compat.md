@@ -102,7 +102,7 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
 - 再送を保証する書き込み（DDL、DML、`COPY INTO`、CLONE、ファイルの取り込み）では、**クライアントが送信の前に操作IDを作り、永続化して保持する**。操作IDはUUIDv7とする。エッジが払い出す方式にはしない（最初の応答が失われると、クライアントが同じIDで再送できないため）。操作IDのない書き込みは、再送を保証しない。
   - **Web**: 送信の前に、未完了の操作IDをブラウザの保存領域に書く。再読み込みや再ログインの後に、本人の未完了の操作の状態を照会する。
   - [**CLI**](../../apps/cli/README.md) では `--operation-id` で UUIDv7 を指定できる。省略時は自動採番する。`status <ID>` で状態を照会し、`resume <ID>` に元の SQL を渡して再開する。元の操作の記録がない場合、または SQL や実行条件が変わった場合は再開しない。
-  - **CTAS**: `POST /v1/sql` と MCP の `run_sql` で `CREATE [OR REPLACE] TABLE t AS SELECT ...` を受け付ける。トークンには管理・書込と参照クエリに必要な能力が要る。受付時の入力スナップショットと出力列を固定し、物理表の作成（子0）とデータのコミット（子1）を確認してから作成者の主ロールで公開する。結果が空でも子1の証跡を残す。現在の出力型は BIGINT、DOUBLE、NUMBER、VARCHAR、BINARY、BOOLEAN、DATE。
+  - **CTAS**: `POST /v1/sql` と MCP の `run_sql` で `CREATE [OR REPLACE] TABLE t AS SELECT ...` を受け付ける。トークンには管理・書込と参照クエリに必要な能力が要る。受付時の入力スナップショットと出力列を固定し、物理表の作成（子0）とデータのコミット（子1）を確認してから作成者の主ロールで公開する。結果が空でも子1の証跡を残す。現在の出力型は BIGINT、DOUBLE、NUMBER(p,s)、VARCHAR、BINARY、BOOLEAN、DATE、VARIANT/OBJECT/ARRAY、VECTOR(FLOAT,n)。DATE は DATE として扱い、TIMESTAMP/TIME とその他の未対応型は型名を明示した `FEATURE_NOT_SUPPORTED` で拒否する。
   - **条件付きCTAS**: `CREATE TABLE IF NOT EXISTS t AS SELECT ...` は同じ権限・スコープを確認する。主ロールから見える同名表があれば物理計画と実行を省略し、変更なしの成功を台帳に記録する。同じ操作IDでの再送は、表が削除されていても初回の結果を返す。見えない表や同名のビューには `OBJECT_ALREADY_EXISTS` を返す。物理作成後、公開時に別の見える表が先に作成されていた場合は、その表を保つ。SQLは既存表による成功を返し、公開しなかった物理表の操作は `ENDED_UNPUBLISHED` で決着する。
   - **置換CTAS**: 既存表には主ロール側の OWNERSHIP も必要。計画前に旧表のID・版とIcebergのUUID・スナップショットを固定する。公開まで旧表を読み取れる。予約中の旧表への新規DMLは `CATALOG_VERSION_CHANGED` で拒否する。旧表の変更、作成者の権限取消し、参照ポリシーの変更で公開できない場合は現在の表を保つ。同じ操作IDの再送と管理者の再照合は、保存した証跡から決着させる。
   - [**MCP**](../measurements/1a-09-mcp.md) では `run_sql` の `operation_id` に UUIDv7 を渡す。再接続後は同じ ID で呼び直すか、`run_sql` から `SHOW OPERATIONS ID = '<ID>'` を実行して状態を確かめる。
@@ -211,7 +211,7 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
     - 新しい操作IDは、サーバーの時刻を基準に、受け付ける最古の時刻より古いもの（`OPERATION_ID_EXPIRED`）と、許容の幅（5分）を超えて未来のもの（`OPERATION_ID_CLOCK_SKEW`。端末の時計が進んでいると分かる表示にする）を拒否する。
     - **受け付ける最古の時刻は、サーバーに永続化し、過去へ戻さない**。通常は「現在時刻 − 30日」まで単調に進める。設定で期間を延ばしても、最古の時刻は戻さず、延ばした分は変更の後に徐々に効くようにする（延ばした直後に、記録を消した古いIDを新しい操作として受け付けないため）。UUIDv7の時刻はクライアントが作るので、時計の進んだ端末のIDを受け入れて、受付から一律30日で記録を消すと、同じIDを再び受け付ける隙間ができるため。
     - 終端の記録を消すのは、**そのIDが新しい操作として受け付けられなくなり**（IDの時刻が、受け付ける最古の時刻より古くなった）、**かつ決着してからの一覧の表示期間（7日）も終わった**後とする。たとえば40日目に決着した操作も、その後7日は一覧に出る。
-    - 既知の未決着の操作IDは、31日目以降も照会と照合ができる。
+    - 既知の未決着の操作IDは、31日目以降も照会と照合ができる。30日を超えた旧形式の予約は、既存の pending 表・列予約がある場合に限り移行して照合できる（§3.6.9）。
   - 終わった操作は、確定の後に、再送に要らない要求本文などを消し、小さな終端の記録だけを残す。終端の記録の大きさは計画05aで計測し、30日分の保存量がAccount DOの上限（1つのDOあたりの容量など）に収まるかを確かめる。
 - `SHOW OPERATIONS` が返すのは、操作ID、種類、状態、受付と更新の時刻、次に取れる操作だけ。対象の名前は、現在の可視性に従って表示する（権限を失った対象の名前は出さない）。カタログの冪等キー、要求本文、ファイルのパスは返さない。他人の操作IDを直接指定した場合も、一覧と同じ認可を通す。
 - 管理者向けの表示（ACCOUNTADMIN）だけに、結果不明の操作の子要求の状態、回収を止めているバイト数、経過時間を出す。
@@ -249,6 +249,28 @@ Icebergへのコミットと制御プレーンへの記録は別々の永続化�
   - 失効を観察した後、証跡を確かめる前に元の要求が届いても、要件の不一致で拒まれ、成功が増えない。
   - `main` がXの子孫でない（前提が破れた）→ 結果不明のまま保ち、管理者に知らせる。
   - メタデータだけの変更の子要求は、この立証で不成立にならない。
+
+#### 3.6.9 再照合と旧形式予約の移行（3A-03）
+
+`ALTER OPERATION '<操作ID>' RECONCILE` は、操作の種類と保存済みの送信境界で扱いを分ける。確定済みの操作への再照合や、同じ証跡に対する結果不明の反復照合は状態と応答を変えず（`changed: false`）、記録を増やさない。ただし旧予約の移行では複数回の再照合が必要な場合があり、初回は台帳への移行・`reconcile_*` の返却・`OPERATION_OUTCOME_UNKNOWN` での保護にとどまり、次の再照合で状態が進む（旧 ADD COLUMN の UUID 欠落など）。確定・不成立・未公開で終了し、予約・リース・隔離が解放されると GC が完了する。`UNKNOWN`・未決着、pending 表・pending 列、予約リースがある間は GC を busy に保つ。
+
+| 対象 | 保存状態 | 再照合の動作 |
+|---|---|---|
+| 通常 DML（INSERT/UPDATE/DELETE/MERGE/COPY/TRUNCATE/保守） | `RUNNING`、`data_intents` なし、子要求が未送信/取消しのみ（子なしを含む） | 送信前に止まったと証明して `FAILED`。リースを解放し、Stream 予約・Task・Pipe を失敗確定する（COPY は従来の理由、その他は `COMMIT_CONFLICT`） |
+| 通常 DML | `data_intents` あり | 状態を変えず `reconcile_data` を返す。物理照合が確定なら確定・保存量加算・リース解放、不成立なら失敗確定・解放、不明は `UNKNOWN` で隔離・リース・保護を維持。同じ操作 ID の再送は送信せず照合へ回る |
+| CTAS | 子要求0なし・pin/dataなし | `FAILED`。pending 表を放棄し、`ctas` 予約と未作成の `gc_owned` エントリを除く |
+| CTAS | 子要求0が確定・pinあり・dataなし | `ENDED_UNPUBLISHED`。未公開表を放棄してリース解放、物理表は `gc_owned` に残す |
+| CTAS | 子要求0が送信可能・不明、または data 予約あり | 状態を変えず `reconcile_ctas` を返し、JS が物理作成・データ証跡を照合する。不明は `UNKNOWN` で予約・リース・隔離を維持。`Abandon` で data があれば拒否して保護する |
+| ステージ書き出し | `exports` 予約あり・結果なし | `FAILED`。`exports` 予約を除く |
+| ステージ書き出し | 結果あり（`ExportReady`） | 送信子要求を `UNKNOWN` に落とし `OPERATION_OUTCOME_UNKNOWN` を返す（変更は初回のみ）。物理照合は管理者の再照合単体では完了せず、同一操作 ID の再送で保存プランと出力を再計算して一致を確認し、`if-none-match` 付き PUT と 412 時の内容一致確認で照合する。新規作成・一致だけ `FinishExport` で確定、明示拒否（4xx・内容不一致）は `FailExport` で失敗確定、通信不明・5xx は保護を続ける。確定後 GC が完了する |
+| 現行の列変更 | 受付済み・`column_plans` なし・子なし | `FAILED`。pending 列変更を放棄し `pending_columns` を除く |
+| 現行の列変更 | `column_plans` あり | 状態を変えず `column_step` で物理証跡を inspect し、期待プランと一致すれば公開、不一致は `UNKNOWN`、公開時の再認可失敗は `CHANGED_UNPUBLISHED` で保護する |
+| 旧 CREATE TABLE | 台帳にない pending 予約 | `CreateTable` の台帳へ移行し、子要求を送信可能として `reconcile_create` を返す。物理証跡なしは `UNKNOWN`。元の実行者セッションと外部 ID が一致し、元 principal の CREATE 権限・所有権検証が通る場合だけ公開する。実行者不明・権限不明は公開せず、証跡があれば `ENDED_UNPUBLISHED`、なければ `UNKNOWN` |
+| 旧 ADD COLUMN | 台帳にない pending 列予約 | `SchemaChange` の台帳と inspect 専用の `ColumnPlan` に移行し、物理コミットは送らない。表 UUID と `base_schema_id` が予約と一致する証跡だけを受理し、カタログ保存の元 principal の所有権・版検証を通して公開する。証跡なし・不一致は `UNKNOWN`、再認可失敗は `CHANGED_UNPUBLISHED` |
+
+- **旧形式の実行者情報**: 旧 `Entry::Execute` の session から元の実行者を `create_sessions` へ保存して照合する。記録からも復元できない場合は専用の非利用者 principal `legacy:unknown` を使い、照合者自身を元 principal として公開しない。旧 CREATE TABLE は証跡があっても未公開で `ENDED_UNPUBLISHED` にするか `UNKNOWN` で保護し、旧 ADD COLUMN はカタログに保存された元 principal の権限検証と証跡が揃う場合だけ公開する。
+- **旧 ADD COLUMN で物理表 UUID が欠ける場合**: 1回目の再照合は予約を保護したまま plan を null で返し、クライアントの読み取り専用 prepare で得た UUID を `ClaimColumns` が元 principal の所有権・版検証後に記録して、物理コミットを送らず `OPERATION_OUTCOME_UNKNOWN` で停止する。2回目の再照合で記録した UUID を使う inspect 専用の `column_step` を返す。元の所有権が失われていれば `ClaimColumns` の検証で失敗し、未公開のまま予約を解放する。
+- **旧形式の再送と30日超の移行**: 移行後に同じ操作 ID の旧 `Execute` を再送しても、完了後は記録済み結果を返し、未完了なら `OPERATION_ID_CONFLICT` で止めて二重に作成・変更させない。完了済みの旧ログ再生で既存の公開結果を変えず、再照合で再オープンしない。通常の重複防止期間（30日）の期限検査は変えず、30日を超えた旧予約は既存の pending 表・列予約がある場合だけ移行専用の受付で登録できる（UUIDv7 形式・未来時刻・書き込み可否の検査は維持）。通常クライアントの期限切れ操作 ID は `OPERATION_ID_EXPIRED` のまま。
 
 ## 4. ロールと権限
 
@@ -294,6 +316,13 @@ ACCOUNTADMIN
 - **ACCOUNTADMINは暗黙の全権限を持たない**（Snowflakeと同じ）。自分の階層の外にあるロール（SYSADMINの下に付けられていないロールなど）が所有するオブジェクトは、そのままでは読めない。読むには、`MANAGE GRANTS`（SECURITYADMIN経由）で自分の階層のロールに権限を付与するか、そのロールを自分に付与する。この操作は監査ログに残る。
 - SYSADMINの下に付いていないロールがあることは、`SHOW ROLES` の結果と、ワークベンチの警告で示す。
 
+#### 4.1.1 ログイン画面とMCPの同意（3A-02）
+
+- **構成によるログイン画面**: 汎用 OIDC を設定した構成では、`/login` は「IDプロバイダでログイン」ボタンとキャンセルだけを表示し、メール・パスワード欄を出さない。ボタンは `/api/auth/sign-in/social` に `provider: "oidc"` と元の署名付き認可問い合わせ（`oauth_query`）を付けて IdP へ遷移する。OIDC 未設定のメール構成では従来のメール・パスワード欄とキャンセルを表示する。OIDC なしの通常の Web ログインと `/v1/sessions` は維持する。認証 DB のスキーマ、外部 ID `(iss, sub)`、メールと OIDC を結び付けない規則は変えない。
+- **認可の開始から完了**: `GET /api/auth/oauth2/authorize` は未ログインなら `/login`、ログイン済みで未同意なら `/consent` へ、署名と期限を確かめた問い合わせの署名対象パラメータ（`ba_param` に列挙されたもの）だけを付けて転送する。ログイン（メールまたは OIDC）で元の認可を再開し、`prompt=login` はログイン済みでも `/login` を経由する。`/consent` は認証済みセッションと、検証済み問い合わせ・認証DBの登録を照合し、自己登録されたアプリ名（登録がなければ「登録名なし」とし、クライアント ID を名前として扱わず「登録と一致」と表示しない）、クライアント ID、接続先 resource、認証方式（メールまたは OIDC とその本人）、要求スコープを表示する。アプリ名は自己登録名であり公式な認定ではない旨を注記し、URL の署名対象外パラメータや偽装値は表示に使わない。resource 指定時は要求先を登録と照合して表示し、省略時は接続先を「未指定」として、設定上の既定 audience（登録済み・有効でクライアントに紐付く保護リソース）と登録済み候補（要求先ではない）を区別して表示する。許可時は要求されたスコープを明示して送信し、発行トークンと保存する同意のスコープを要求と完全一致させる。
+- **拒否・キャンセル**: 同意画面の拒否は `POST /api/auth/oauth2/consent` に `accept: false` と検証済みの問い合わせを送り、`error=access_denied`・`error_description`・元の `state`・`iss` を転送先へ返し、認可コードを発行せず同意を保存しない（`error_description` は `User denied access`）。中止は `/login/cancel?<署名付き問い合わせ>` へ遷移し、サーバーで署名と期限を確かめたうえで署名済みの `http`/`https` の転送先だけへ `error=access_denied`・`error_description`・`state`・`iss` を返し（`error_description` は `User cancelled access`、署名無効・期限切れは 400 の画面）、認可コードを発行せず同意も保存しない。`/login/cancel` はログイン画面からも同じ経路で使う。IdP からコールバックに `error=access_denied` が返った場合はセッションを作らず、元の署名付き問い合わせを保った `/login` にエラーを表示し、再ログインで元の認可を完了できる。署名対象外の追加の `error`・`error_description` は取り除く。
+- **画面の埋め込み制御とキャッシュ制御**: `/login`・`/consent` と Better Auth が返す HTML（エラー画面など）に `Cache-Control: no-store`、`Pragma: no-cache`、`X-Frame-Options: DENY`、`Content-Security-Policy` の `frame-ancestors 'none'`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` を付ける。ログイン・同意画面の CSP は `default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` に、その応答だけの nonce で `script-src`・`style-src` を許可し、`connect-src 'self'` に限る（`unsafe-inline` は使わない）。埋め込む値は HTML としてエスケープし、移動先は `http:`・`https:` だけに限る。
+
 ### 4.2 権限の一覧
 
 | 対象 | 権限 |
@@ -338,7 +367,7 @@ ACCOUNTADMIN
    - オブジェクトの作成（`CREATE`、`CREATE ... CLONE`、`CREATE ... AS SELECT`）は主ロールだけで判定し、所有者は主ロールになる。
    - それ以外のすべての文（クエリ、DML、`SHOW`、`ALTER`、`DROP`、`UNDROP`、`GRANT`、`REVOKE`、`USE`）は、有効なロールの集合で判定する。
    - `GRANT` の付与者として記録するのは、その付与を許可する根拠になったロールとする。主ロールが根拠になれば主ロール、ならなければ根拠になるセカンダリロールのうち名前順で最初のもの（判定を決定的にするため）。
-10. **ロールの削除**: `DROP ROLE r` を実行すると、`r` が所有していたオブジェクト（削除済みのものを含む）の所有権は、実行したセッションの主ロールに移る（Snowflakeと同じ）。`r` が付与者だった付与は残し、付与者を実行者の主ロールに付け替える。`r` を含むロールの付与は消える。
+10. **ロールの削除**: `DROP ROLE r` を実行すると、`r` が所有していたオブジェクト（削除済みのものを含む）の所有権は、実行したセッションの主ロールに移る（Snowflakeと同じ）。`r` が付与者だった付与は残し、付与者を実行者の主ロールに付け替える。`r` を含むロールの付与は消える。所有が移った Task・Pipe は §4.4 のとおり停止する。
 11. **ビュー**: ビューが参照するオブジェクトへのアクセスは、ビューの所有ロールの権限で判定する（definer）。行アクセス・マスキングのポリシーは、常に実行者のセッションで評価する（invoker。ADR-0001 §8）。
 12. **ポリシーの評価**: ポリシー本体の式は、実行者のセッションの文脈で評価する。本体が別のテーブルを参照する場合（マッピングテーブルなど）、そのテーブルへのアクセスはポリシーの所有ロールで判定する。参照先のテーブルにもポリシーがあれば適用し、そのポリシーの中の `CURRENT_ROLE()`・`IS_ROLE_IN_SESSION()` も**元の実行者**のセッションで評価する（入れ子になっても実行者は変わらない）。
 13. **文の開始時に固定するもの**: 認可を確定する主体と時点は、経路ごとに次のとおりとする。
@@ -373,6 +402,7 @@ ACCOUNTADMIN
 - **再付与分**（§4.3の6）: 取り消しの結果、付与者が付与の根拠（所有、`WITH GRANT OPTION`、`MANAGE GRANTS`）を失う付与。`REVOKE GRANT OPTION FOR` でも同じに扱う。`MANAGE GRANTS` の取り消しでは、それを根拠にしていたすべての対象の付与を再付与分として見る。根拠として数える `MANAGE GRANTS` は、デプロイ時の付与（SECURITYADMIN）からたどれるものだけとする（下流のロールどうしの付与し合いは根拠にならない）。`RESTRICT` で再付与分があれば `DEPENDENT_GRANTS_EXIST`。
 - **将来の付与の定義と取り消し**: `MANAGE GRANTS` を持つロールと、管理アクセススキーマの所有ロール。内部ステージの `WRITE` は、将来の付与でも `READ` が先に要る（`READ` のない `WRITE` の定義と、`WRITE` を残した `READ` の取り消しは `INVALID_PRIVILEGE`）。通常の付与でも、`REVOKE`・`REVOKE ROLE`・`DROP ROLE`・所有権の移転・CLONEの結果、内部ステージの `WRITE` を持つロールに `READ` がなくなる操作は `INVALID_PRIVILEGE`（先に `WRITE` を取り消す）。
 - **所有権の移転**: 所有ロール（管理アクセススキーマの中のオブジェクトでは、スキーマの所有ロール）と `MANAGE GRANTS` を持つロール。`WITH GRANT OPTION` の保持者は移転できない。既存の付与があり、`COPY`／`REVOKE CURRENT GRANTS` のどちらもなければ `CURRENT_GRANTS_EXIST`。`COPY CURRENT GRANTS` では、旧所有を根拠にしていた付与の付与者を新しい所有ロールに付け替え、後の `RESTRICT`・`CASCADE` の判定を保つ。
+- **所有者変更に伴う定期処理の停止**: `GRANT OWNERSHIP ... ON <OBJECT>`（`ON ALL` を含む）、`DROP ROLE`、ロールの `CREATE OR REPLACE` で Task・Pipe の所有ロールが実際に変わった場合、Task は `SUSPENDED`・次回予定なし、Pipe は一時停止・次回確認なしにし、定義の版を進める。所有ロールが変わらない指定や Task・Pipe 以外、親コンテナだけの変更では止めない。新しい所有ロール（または既存の認可で許された `OPERATE` 保持者）が `ALTER TASK ... RESUME`／`ALTER PIPE ... SET PIPE_EXECUTION_PAUSED = FALSE` で明示的に再承認するまで、新しい定期予約を作らない。既に起動済みの実行と結果不明の操作の決着は既存の台帳・再照合の契約（§3.6）を変えない。
 - **ロールの付与と取り消し**: `PUBLIC` は付与できない（暗黙に付く）。システムロールの間の付与（§4.1の階層）は取り消せない（`SYSTEM_OBJECT_PROTECTED`）。循環は `ROLE_GRANT_CYCLE`。
 - **システムロールの初期状態**: 所有ロールは、ACCOUNTADMIN・SECURITYADMIN・SYSADMIN・PUBLICがACCOUNTADMIN、USERADMINがSECURITYADMIN。アカウントの権限は、SECURITYADMINに `MANAGE GRANTS`、USERADMINに `CREATE USER`・`CREATE ROLE`、SYSADMINに `CREATE WAREHOUSE`・`CREATE DATABASE`、ACCOUNTADMINに `APPLY MASKING POLICY`・`APPLY ROW ACCESS POLICY`・`APPLY TAG`・`EXECUTE TASK`・`MONITOR EXECUTION`・`MONITOR USAGE`。システムロールは削除・置き換え・改名・所有権の移転ができない。Resource MonitorはACCOUNTADMINだけが作れる。
 - **取り消されたロール**: セッションを開いた後に取り消されたロールは、次の文から有効なロールの集合に含めない。主ロールが取り消されていれば、文を `OBJECT_NOT_FOUND` で拒否する。現在の主ロールは `DROP ROLE` できない（`INVALID_STATE`）。
@@ -541,6 +571,7 @@ v2では、同じ利用者値の2行に異なるUUIDを物理列として保存�
 - データファイルだけを追加して削除ファイルを落とすと、元で削除済みの行が複製先で復活する。計画06の合格条件は「ファイルを共有できた」ではなく、削除ファイル・スキーマ進化・パーティション仕様の変更を含むテーブルで、元と複製先の結果が一致し、それぞれを独立に更新でき、元を回収した後も複製先を読めること、とする。
 - **過去の時点のCLONE**: 段階1Bでは、`AT`／`BEFORE` を付けたCLONEはテーブル単体だけにする。データベース・スキーマの過去の時点のCLONEには、当時の名前・所属・ビューとポリシーの定義の履歴が要るので、制御プレーンにその履歴を持つまで `FEATURE_NOT_SUPPORTED` を返す。現在の時点のデータベース・スキーマのCLONEは段階1Bで提供する。
 - データベース・スキーマのCLONEは、中のオブジェクトをすべてCLONEする。ビュー・ステージ・File Format・シーケンス・関数は定義を複製する。ポリシーとマッピングテーブルは複製しない（下記の「ポリシーの割り当て」）。全体を作り終えてから1回で公開する（§3.3）。
+- **Task と Pipe の複製先**: スキーマ・データベースの CLONE で作る Task は `SUSPENDED`・次回予定なし、Pipe は一時停止・次回確認なしで公開する。子 Task も同様に停止する。複製元の Task/Pipe の状態と予定は変更せず、実行履歴（`task_runs`・`pipe_runs`）は複製しない。複製先の Task/Pipe は明示的な再開まで定期予約も書き込みも行わず、再開前の予約は複製元の分だけ。テーブル単体の CLONE は Task/Pipe を含まない。
 - 権限:
   - CLONEで作ったオブジェクトそのものの所有者は、実行した主ロール。
   - データベース・スキーマのCLONEでは、中の子オブジェクトの所有ロールは元の子オブジェクトの所有ロールを引き継ぐ（Snowflakeと同じ）。
@@ -600,6 +631,10 @@ ALTER TABLE customers MODIFY COLUMN email SET MASKING POLICY email_mask;
 - 1つの列に割り当てられるマスキングポリシーは1つ。
 - マスク列への `WHERE`・`GROUP BY`・`JOIN` は、マスク後の値に対して評価する（ADR-0001 §8）。
 - 割り当てと解除には、ポリシーの `APPLY`（またはアカウントの `APPLY MASKING POLICY`）と、テーブルの `OWNERSHIP` が必要。
+- **物理配置と追跡**: 管理テーブルの生の値はマスクせずデータファイルに格納し、マスクはエンジンが読み取り・式評価時に適用する。利用者や外部ツールに生データファイルを読む資格情報を渡さない（§1の7）。割り当ては列名ではなく、オブジェクト ID・列の field ID・論理型の系統で判定し、列やタグの改名、許容される型の拡大、Time Travel のスキーマ選択、UNDROP、CLONE で保護を失わない。CLONE が引き継いだ割り当ての解除・変更には、ポリシーの `OWNERSHIP` または `MANAGE GRANTS` が要る（§4.3の14、§7.2）。
+- **クラスタリングとの関係**: `ALTER TABLE ... CLUSTER BY (...)` は、指定列に直接のマスキングポリシーまたは型の合うタグ由来のマスキングポリシーが実効的に掛かる場合、現在の field ID と論理型で判定して `POLICY_VIOLATION` で拒否する（列改名後も同様）。型の合わないタグはその列をマスクしないため拒否しない。`COMPACT` と `DROP CLUSTERING KEY` は保護された表でも実行でき、格納済みの生の値を変更せず、問い合わせ時のマスク・行アクセスを維持する。既存のクラスタリングキーがある列へ後からマスクを付ける操作は、カタログがソート順を保持しないため制御プレーンでは検出できない制限がある（問い合わせ時は現在のマスク・行アクセスを適用し、生の統計でプルーニングしない）。
+- **引数名と列名の衝突**: マスキングポリシーの引数名は、対象表のいずれの列名とも一致してはならない。直接割り当てに加え、タグのマスキングポリシー設定、タグの表への付与、列の ADD/RENAME、CLONE のスキーマ選択で検査し、`INVALID_PARAMETER_VALUE` または `POLICY_VIOLATION` で拒否する。
+- **保護対象を扱う処理**: 手動の保守（クラスタリング・`COMPACT`・キー解除）は表の `OWNERSHIP`、ウェアハウスの `USAGE`、書き込みの隔離確認、操作 ID を要し、非所有者は拒否する。WAP の保護表に対する制限（§9.13.4）、自動処理の所有ロール権限・マスク・行アクセス適用後の結果・既存の監査および操作台帳の経路は維持する。
 
 ### 8.2 行アクセスポリシー
 
@@ -663,6 +698,8 @@ ALTER VIEW v_sales ADD ROW ACCESS POLICY region_policy ON (region);
 受付後24時間を過ぎても監査に結果が届かない場合、履歴には `UNKNOWN`（`AUDIT_RESULT_PENDING`）と表示する。同じイベントの結果が後で記録されれば結果を優先する。監査の表示によって操作台帳の状態は変更しない。
 
 履歴の `QUERY_PLAN` は保存した演算子の構造、`PROFILE` は実測できた行数とバイト数を含む。段階1Aでは通常の SELECT を対象に、§8.5 の境界ごとに実行時と閲覧時のオブジェクト ID・所有ロール ID が一致し、閲覧者がその所有ロールを有効にしている範囲を表示する。ウェアハウスの `MONITOR` で見えるのは、そのウェアハウスを実際に使用した文。制御プレーンだけの文は含まない。[監査ログの設定と表示範囲](../measurements/1a-06-audit.md)を参照。
+
+`INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER` は名前付き引数 `USER_NAME`、`QUERY_ID`、`RESULT_LIMIT` を受け付ける。`QUERY_ID` は単一の文字列リテラルで、直近7日の期間・既存の認可条件・指定した利用者名に加えてクエリ ID の完全一致を適用した後で `RESULT_LIMIT`（既定100、1〜10000）による件数制限を行う。`QUERY_HISTORY` と `QUERY_HISTORY_BY_WAREHOUSE` は `QUERY_ID` を受け付けない。認可は従来どおりで、権限のない他人の履歴は返さない。
 
 ## 9. SQLコマンド一覧
 
@@ -787,9 +824,10 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
   - 制約名と対象列の順序を記録し、対象列は表内のfield IDで追跡する。列の改名後も保持し、構成列を1つでも削除するとそのキーを公開時に丸ごと除く。同名列の再追加で復元しない。`DESCRIBE TABLE` の `primary key` と `unique key` は構成列ごとにY/Nを返す。
   - 外部キーは宣言上の参照先名と指定した参照列の順序を保持する。参照先の表や行を検索せず、参照先の存在確認や改名の追跡はしない。LIKE・CTASは元表のキーを継承しない。
   - キー情報の記録開始前のログは当時の構文規則で再生する。当時読み飛ばしたキーの遡及的な適用は行わない。
+- 型の別名は同じ論理型に正規化するが、宣言時の型名は `DESCRIBE TABLE` 用に保持する（§10.1）。`DEC`、`CHAR VARYING`、`CHARACTER VARYING`、`DOUBLE PRECISION` などを含む。
 - **手動のテーブル保守（2-09）**。いずれも現在の管理テーブルが対象。管理スコープとウェアハウスの利用権限が必要。成功時は status を返す。操作 ID と書き込みの借用を使い、同じ ID の再送で重複して公開しない。物理スキーマが確定していない表は §3 の制約に従う。
-  - `CLUSTER BY` は指定順に、現行スキーマの列を Iceberg の field ID に解決する。重複、空リスト、式、方向指定、隠し列、半構造化型は対象外。Identity 変換、昇順、NULL 先頭の既定ソート順を記録し、既存データの並べ替えも同じコミットで行う。以後の書き込みも新規データファイル内で既定順に整列する。問い合わせ結果の順序を保証するには `ORDER BY` が必要。作成時の指定、自動再配置は対象外。キー列の削除前に `DROP CLUSTERING KEY` で既定順を解除するか、別のキーを指定する。
-  - `COMPACT` は現在有効な行を読み、既定順があればそれに従って小さなファイルをまとめ直す。行の増減を伴わない。削除済みの行を復活させず、行識別子を保持し、Stream に論理変更を生じさせない。行アクセス・マスキングによって格納値を変更せず、利用者へ行の内容を返さない。
+  - `CLUSTER BY` は指定順に、現行スキーマの列を Iceberg の field ID に解決する。重複、空リスト、式、方向指定、隠し列、半構造化型は対象外。直接または型の合うタグ由来のマスキングポリシーが実効的に掛かる列は `POLICY_VIOLATION` で拒否する（§8.1）。Identity 変換、昇順、NULL 先頭の既定ソート順を記録し、既存データの並べ替えも同じコミットで行う。以後の書き込みも新規データファイル内で既定順に整列する。問い合わせ結果の順序を保証するには `ORDER BY` が必要。作成時の指定、自動再配置は対象外。キー列の削除前に `DROP CLUSTERING KEY` で既定順を解除するか、別のキーを指定する。
+  - `COMPACT` は現在有効な行を読み、既定順があればそれに従って小さなファイルをまとめ直す。行の増減を伴わない。削除済みの行を復活させず、行識別子を保持し、Stream に論理変更を生じさせない。行アクセス・マスキングによって格納値を変更せず、利用者へ行の内容を返さない。保護された表でも `COMPACT` と `DROP CLUSTERING KEY` は実行できる。
   - 保守時は Arrow のバッチを推定 64 MiB を目安にまとめて順次書き出す。単一のバッチだけで目安を超える場合は単独で処理する。複数ファイルにまたがる全行の整列や、常に 1 ファイルへの集約を保証しない。ソートや圧縮に使う作業領域は別途必要になる。
   - ソート順の変更とファイルの置換は、元の UUID・スキーマ・main を条件に原子的に公開する。空表も含め、保守の成功ごとに `replace` スナップショットを 1 件記録する。キー解除では既存のデータファイルをそのまま引き継ぐ。失敗時に途中の版を見せない。過去のスナップショット・CLONE・WAP の参照先を移動せず、古いファイルの削除は §7.4 の回収処理だけが行う。
   - main が進むので、以前の結果キャッシュを再利用せず、保守前を基点とする WAP 候補の公開は競合する。Stream の差分が空でも `SYSTEM$STREAM_HAS_DATA` が真を返す場合がある（§9.13.1）。過去版の CLONE で現在のソートキー列が存在しない場合、複製先の既定順は未指定とする。
@@ -809,6 +847,7 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 | `DROP FUNCTION f(argtypes)`、`SHOW USER FUNCTIONS`、`DESCRIBE FUNCTION` | 1B | 制御 | `OWNERSHIP`／`USAGE` | 手書き | [可](../measurements/1b-07-routines.md) |
 
 - ビューの定義はSQLとして保存し、クエリのたびにエンジンが展開する。作成時に構文と参照先を検査する。
+- ビュー出力の列論理型は、列参照・`CAST`・`CASE`・`COALESCE`・`IFNULL`・`NVL`・`NULLIF`・`IFF`・`DECODE`・対応する関数・日時/数値/文字列リテラルから推論し、`DESCRIBE VIEW` に保持する。VARIANT/OBJECT/ARRAY の型情報も失わない（§10.1.1）。
 - 関数はスカラーのSQL式だけ。エンジンが呼び出し箇所にインライン展開する。表関数・JavaScript・Pythonは範囲外。
 - SQL UDF の引数に `NEXTVAL` を含む式を渡すと、インライン展開による重複採番を防ぐため、採番前に `FEATURE_NOT_SUPPORTED` を返す。採番する関数の呼び出しを別の SQL UDF の引数に渡した場合も同じ。関数本体からの直接の採番は可能。
 - マテリアライズドビューは範囲外（Dynamic Tablesと合わせて段階2の後に再検討）。
@@ -852,15 +891,18 @@ CLONEはメタデータの操作なので制御プレーンで処理する（Ice
 
 **読み取りと書き出し**
 
-- `SELECT $1, $2 FROM @st/path (FILE_FORMAT => 'ff')` は CSV の列を順に文字列として扱う。投影、別名、絞り込み、件数を扱う。1 文で 1 つのステージを参照できる。対象は非圧縮 CSV、入力合計 16 MiB、20 万行、1,024 列、空欄補完後も 100 万セルまで。書式省略時はステージの定義または既定の CSV を使う。内部 READ または外部 USAGE と、指定した名前付き書式の USAGE を確認する。
+- `SELECT $1, $2 FROM @st/path (FILE_FORMAT => 'ff')` は CSV の列を順に文字列として扱う。投影、別名、絞り込み、件数を扱う。1 文で 1 つのステージを参照できる。対象は非圧縮または gzip の CSV（`COMPRESSION` は `AUTO`・`NONE`・`GZIP`、`AUTO` は先頭の gzip マジックで判定）、圧縮ファイルと展開後の双方で入力合計 16 MiB、20 万行、1,024 列、空欄補完後も 100 万セルまで。壊れた gzip は明示エラー。書式省略時はステージの定義または既定の CSV を使う。内部 READ または外部 USAGE と、指定した名前付き書式の USAGE を確認する。
 - `COPY INTO @st/path FROM t` と `COPY INTO @st/path FROM (SELECT ...)` は、通常のウェアハウスで認可・行制御・マスキング済みの結果を内部ステージに書く。既存のファイルを暗黙に上書きしない。初版は 16 MiB までの非圧縮 CSV の単一ファイル。出力名、行数、バイト数を確認できる。再送で重複したファイルを作らない。NULL と空文字、区切り文字、引用符、改行、UTF-8、64 ビット整数を読み戻せること。結果が上限を超えたら一部だけを書かずに拒否する。対象外の書式・オプションは明示的に拒否する。
 - DECIMAL はスケールを保ち、DATE・TIME・TIMESTAMP は文字列化してマイクロ秒まで保持する。タイムゾーン付きの時刻は UTC で表す。BINARY は直接出力せず、必要なら SELECT で `TO_CHAR` により明示的に文字列化する。NULL 候補と同じ文字列は引用し、区切り文字と引用符が同じなど復元できない書式を拒否する。
 - ステージや接続定義の変更、権限の取り消しは実行時にも確認する。読み書きの SQL は監査対象とする。URL の署名や資格情報は返さない。
 
 **自動取り込み**
 
-- `CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO t FROM @st/in/` を基本とし、作成時のウェアハウスを使用する。名前付きステージを対象にする。`SHOW PIPES`、`ALTER PIPE p SET PIPE_EXECUTION_PAUSED=TRUE|FALSE`、`DROP PIPE p` を扱う。監視間隔は通常 1 分。実行主体は定義を所有するロール。作成時の表、ステージ、書式、ウェアハウスの ID を照合し、同名での再作成を自動追従しない。FORCE による強制再取り込みは許さない。
+- `CREATE PIPE p AUTO_INGEST = TRUE AS COPY INTO t FROM @st/in/` を基本とし、作成時のウェアハウスを使用する。名前付きステージを対象にする。`SHOW PIPES`、`ALTER PIPE p SET PIPE_EXECUTION_PAUSED=TRUE|FALSE`、`DROP PIPE p` を扱う。監視間隔は通常 1 分。実行主体は定義を所有するロール。作成時の表、ステージ、書式、ウェアハウスの ID を照合し、同名での再作成を自動追従しない。FORCE による強制再取り込みは許さない。所有ロールが変わった Pipe は §4.4 のとおり一時停止し、明示再開まで予約しない。スキーマ・データベースの CLONE で作られた Pipe は一時停止・次回確認なしで公開し、明示再開まで予約しない（§7.2）。
+- `SHOW PIPES IN ACCOUNT` は既存の先頭列（`created_on`、`name`、`database_name`、`schema_name`、`definition`、`owner`、`comment`、`pipe_execution_paused`）の順を保ち、`state`（`STARTED`/`SUSPENDED`）、`next_scheduled_time`（次回確認の実値、停止中は NULL）、`last_state`、`last_scheduled_time`、`last_error_code`、`can_operate`、`clone_source`、`run_counts_utc` を末尾に加える。最新履歴は同じ Pipe のオブジェクト ID の実行だけから認可して見せてよいものを選ぶ。`clone_source` は複製元が見えるときだけ完全修飾名、見えない・判別できないときは NULL とする。`run_counts_utc` は UTC 日付 `YYYY-MM-DD` ごとの、その日に予定された可視実行件数を表す JSON オブジェクト（`pipe_runs` を同じオブジェクト ID と既存の認可で絞り、`scheduled_at` の UTC 日付を使い、状態は問わない）。記録のある日だけを直近 28 暦日（今日を含む最大 28 日分）に限って含め、記録がなければ `{}` とする。閲覧はウェアハウスを起動しない。
 - ネイティブ版はステージを定期監視する。Cloudflare では [Pipelines の R2 ファイル出力](https://developers.cloudflare.com/basin-pipelines/sinks/) を専用ステージの入力とし、Workers が予定実行で検出する。Pipelines に本表やそのデータ領域への直接書き込み権限を与えない。初版は着地用のファイルから COPY で反映し、Iceberg テーブルへの直接書き込みは使わない。
+- **起動前確認（3A-04）**: 定期確認は読み取り専用の `pipe_preflight` で、期限の来た未一時停止・未実行中の Pipe だけを取得し、実行時と同じ経路で表・ステージ・書式・ウェアハウスの ID と所有ロールの権限を検証し、通常の COPY と同じ `StagePlan` と保持期間内（64日、`LOAD_FAILED` を除く）のロード履歴・未決着操作の入力予約を返す。この確認は状態を変えず、台帳にも記録せず、エンジンの inspect/prepare/send を呼ばない。エッジがステージ一覧を取得し、ロード履歴と予約のいずれにも一致しない新規ファイルがある Pipe だけを選択する。空のステージ、既取込のみ、同一保存先・ETag・サイズの再配信は Pipe を選択せず、その Pipe のエンジン照会と台帳・監査・実行履歴・プロファイルの記録は 0 件（ステージ一覧の取得自体は周期ごとに行う）。同名で ETag またはサイズが変わったファイルは新規として扱い、既取込の旧版は選択から除く。一覧・認可の失敗は空とみなさず対象 Pipe を通常の実行経路へ進め、失敗した実行と終端監査（`FAIL`）を記録して回復後に再試行する。一覧待ちにカタログの版が進んだ場合は再確認し、変化が続く場合は期限到来 Pipe を保守的に選択する。実行中・監査未送信の実行は起動前確認にかかわらず `runPendingPipes()` で再照合・監査再送を継続する。
+- **選択起動と旧ログ**: 新規ファイルがある Pipe と定義・権限の検証に失敗した Pipe だけを `pipe_tick_selected` の選択 ID に含め、選択された期限到来 Pipe だけを起動する。選択されなかった Pipe の次回確認時刻は進めない。起動前確認を取得できない場合は期限の到来した Pipe を通常経路で実行する。旧形式の `PipeTick { now }` は変更せず、期限内の全 Pipe を起動する互換経路として再生する。新形式の `PipeTickSelected { now, pipes }` を保存して同じ選択を再生し、読み取り専用の `PipePreflight { now }` は記録しない。`pipe_pending` は `runs` と `audits` だけを返す。
 - 実行時にもステージ、書式、ウェアハウス、表への権限を検査し、手動の COPY と同じ行検査・コミット・操作台帳・監査を通す。同じ表 ID・保存先・ETag・サイズの入力は、自動実行の再試行、再起動、手動 COPY をまたいで 64 日間重複させない。未確定の操作が予約した入力は奪わない。失敗を成功として記録せず、原因を解消した後に再試行できるようにする。
 
 
@@ -932,12 +974,12 @@ DROP TAG sensitivity;
 
 | コマンド | 段階 | 振り分け | 必要な権限 | パーサ | 確認 |
 |---|---|---|---|---|---|
-| `SELECT`（`WITH`、`QUALIFY`、`SAMPLE` を含む） | 0 | WH | `SELECT`、ウェアハウスの `USAGE` | sqlparser | 可 |
+| `SELECT`（`WITH`、`QUALIFY`、`SAMPLE` を含む） | 0 | WH | `SELECT`、ウェアハウスの `USAGE` | sqlparser | 可（実行上の制約は §9.11.1） |
 | `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 可 |
 | `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 可 |
 | `INSERT OVERWRITE INTO t VALUES｜SELECT` | 1B | WH | `INSERT`、`DELETE`、入力表の `SELECT` | sqlparser | [可](../measurements/1b-06-merge.md) |
-| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可 |
-| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可 |
+| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可（実行は単一表と WHERE のみ。FROM は未対応） |
+| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（実行は単一表と WHERE のみ。USING は未対応） |
 | `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 対象と入力の `SELECT`、使う句に応じた `UPDATE`・`DELETE`・`INSERT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
 | `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
@@ -947,6 +989,33 @@ DROP TAG sensitivity;
 - 変換ツール（dbt、SQLMeshなど）が `BEGIN` を発行すると失敗する。変換ツールのADRでは、`BEGIN` を発行しない設定や実装が使えるかを確かめる。
 - 複数テーブルへの `INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする（段階は未定）。
 
+#### 9.11.1 式と実行の制約（3A-05）
+
+- **SAMPLE**: `FROM <表> SAMPLE (<percent>) [AS alias]`、`TABLESAMPLE (<percent>)`、派生表の `SAMPLE (<percent>)` を実行前の行フィルタへ書き換える。率は 0〜100 の数値リテラルのみ。`0` は正確に 0 行、`100` は全行、中間値は行単位の一様無作為抽出（実行ごとに結果が変動する）。サンプリングは結合・外側の `WHERE` より前（表参照の位置）に適用し、修飾名の参照と明示別名を保持する。`ROWS`、明示的な方式（`BERNOULLI`/`SYSTEM` など）、`SEED`/`REPEATABLE`、`BUCKET`、`OFFSET`、数値リテラル以外の率、`LATERAL` 派生表、テーブル関数は `FEATURE_NOT_SUPPORTED`、範囲外の率は `INVALID_PARAMETER_VALUE` で拒否する。`SAMPLE` を含む文は、ビュー・Secure View・派生表・CTE・副問合せの展開後を含めて結果キャッシュの再利用対象にしない（§9.12.1）。
+- **VARIANT/OBJECT/ARRAY**: 直接 SQL・通常ビュー・Secure View のいずれでも、列参照と定数式に同じ型規則を適用する。SQL NULL と JSON null を区別し、`IS_NULL_VALUE` は JSON null で真、SQL NULL では NULL、通常文字列 `'null'` と JSON 文字列 `"null"` では偽。`::VARCHAR` は JSON の引用符とエスケープを外す。通常のエンジン実行経路の `EXPLAIN` は束縛済みの型情報を保持する（型カタログなしで公開 `explain` を直接呼ぶ内部経路は保持しない制限がある）。
+- **UPDATE/DELETE の未対応範囲**: `UPDATE ... FROM`、`DELETE ... USING`、DML の JOIN、`RETURNING`、`OUTPUT`、`OR`、`ORDER BY`、`LIMIT` は明示的に `FEATURE_NOT_SUPPORTED` で拒否する。実行できるのは単一表に対する `UPDATE ... SET ... [WHERE ...]` と `DELETE FROM ... [WHERE ...]`。
+- **MERGE の桁あふれ**: `MERGE` の更新・挿入式にも §10.2 の整数オーバーフローと除算の規則を適用し、物理式へ直接変換される経路でも `NUMERIC_VALUE_OUT_OF_RANGE` を返す。
+- **分割表の DML**: 分割仕様を持つ表への書き込みは、データファイルを書き出す前に `FEATURE_NOT_SUPPORTED` で拒否する。
+- **Stream と UDF**: Stream と SQL UDF の既存の可視範囲・監査・インライン展開の契約は変えない。ポリシー・Stream のマスク式にも VARIANT などの論理型を保持して渡す。
+
+#### 9.11.2 対応する条件・日時・集約・正規表現関数（3A-05）
+
+次の関数は DataFusion の同名・類似関数へ誤って解決されないよう、専用の書き換えまたは別名登録で処理する。未対応の引数・型・句は黙って別の結果を返さず、構文エラーまたは `FEATURE_NOT_SUPPORTED` で拒否する。
+
+| 関数 | 引数・未対応 | NULL と結果 | 戻り型・解決 |
+|---|---|---|---|
+| `DECODE(expr, search1, result1 [, search2, result2 ...] [, default])` | 位置引数のみ、最低 3 引数。式と検索、結果と既定値の型が共通化できない場合はエラー。 | 式と検索がともに SQL NULL なら一致、片方だけ NULL は不一致。不一致で既定値なしは SQL NULL。選択されない分岐の型も検査する。 | 結果・既定値の共通型。最初の一致結果を返す。SQLの `DECODE` は `__lh_decode` に書き換え、DataFusion の組み込みバイナリ `decode` を登録で上書きしない。 |
+| `IFF(condition, true_value, false_value)` | 位置引数 3 個。条件は BOOLEAN または NULL 型のみ（整数条件は `SYNTAX_ERROR`）。真偽値の結果型が共通化できない場合はエラー。 | 条件 NULL は偽側。選択された値が NULL なら NULL。 | 真・偽の値の共通型。専用 UDF として登録する。 |
+| `DATEADD(part, value, date_or_time)` | `part` は識別子または文字列リテラル。year/quarter/month/week/day/hour/minute/second/millisecond/microsecond/nanosecond と主な略号。DATE/TIMESTAMP 系のみ対応し、TIME・文字列入力は `FEATURE_NOT_SUPPORTED`。数値以外の value・未知の part は `SYNTAX_ERROR`、オーバーフローは `NUMERIC_VALUE_OUT_OF_RANGE`。 | value または日時が NULL なら NULL。 | 入力が DATE で日以上の単位は DATE、時間以下は TIMESTAMP_NTZ。TIMESTAMP 系は入力の単位・タイムゾーン・論理型を保持。月末は対象月の末日へ丸め、日以上は暦計算、時間以下はナノ秒で加算。 |
+| `DATEDIFF(part, start, end)` | 同じ part 集合。DATE/TIMESTAMP 系のみ対応し、TIME などは明示エラー。 | いずれか NULL なら NULL。 | BIGINT。年・四半期・月・週・日は暦の境界差、時間以下は単位境界の差。週は月曜始まり、負値あり。 |
+| `LISTAGG([DISTINCT] expr [, delimiter]) [WITHIN GROUP (ORDER BY ...)]` | 位置引数 1〜2 個。区切り文字は定数文字列リテラルまたは NULL に限り、それ以外は `SYNTAX_ERROR`。未対応の句は明示エラー。区切りが NULL でウィンドウ/filter を併用する場合は `FEATURE_NOT_SUPPORTED`。 | expr の NULL は無視する。全行 NULL・0 行は空文字 `''`。区切り文字リテラル NULL は SQL NULL。 | VARCHAR。区切り文字省略時は空文字。`WITHIN GROUP` とインラインの `ORDER BY` の順序を保持する。同一 SELECT の複数集約で昇順・降順が混在しても各集約は自身の順序指定に従い、GROUP BY・複数パーティションでも集約/グループごとに独立した順序を保つ（パーティションをまたぐマージでも順序キーを保持する）。集約ごとに NULL でない値と順序キーをメモリに保持し、評価時に並べ替えて連結する。 |
+| `RLIKE(subject, pattern [, flags])` | 位置引数 2〜3 個（中置の `expr RLIKE pattern` と `NOT RLIKE` も2引数で対応）。`flags` は `c`（大文字小文字を区別）、`i`（区別しない）、`m`（複数行）、`s`（`.` が改行に一致）のみ。`c` と `i` の併用およびその他の文字は `INVALID_PARAMETER_VALUE`。不正な正規表現・引数不足は `SYNTAX_ERROR`。 | subject・pattern・flags のいずれかが NULL なら NULL。 | BOOLEAN。パターンを `\A(?:...)\z` で囲み、文字列全体への一致で判定する。専用の非公開関数へ書き換え、同名の別関数へ解決しない。 |
+
+- **DATEADD/DATEDIFF のタイムゾーン**: タイムゾーン付き時刻は保持したタイムゾーンのローカル時刻で暦計算する。夏時間の曖昧な時刻は最早の解釈を使い、存在しない結果時刻は `INVALID_VALUE_FOR_TYPE` で拒否する。
+- **DECODE の内部形式（履歴・アップロード）**: 履歴ビュー（`crates/sql/src/history.rs`）は引用符・バックスラッシュを含む検索値を UTF-8 バイト列の16進で `CAST(__lh_text_from_hex('<hex>') AS VARCHAR)` として生成する。Web アップロード（`apps/edge/src/upload.ts`）の `INSERT ... VALUES` は、引用符・バックスラッシュを含む文字列セルを `CAST(decode('<hex>', 'hex') AS VARCHAR)` として生成する。エンジンは `INSERT ... VALUES` 内の「16進文字列 + `'hex'`（大文字小文字を区別しない）」の2引数 `decode` だけを `__lh_text_from_hex('<hex>')` に変換し、通常の `DECODE` としては受け付けない。`SELECT` など他の場所の2引数 `decode('<hex>', 'hex')` は `SYNTAX_ERROR` とする。
+
+**3A-05 の未対応・制限の要約**: `DATEADD`/`DATEDIFF` の TIME 型・文字列入力、`LISTAGG` の NULL 区切りとウィンドウ/filter の併用・リテラル以外の区切り、`SAMPLE` の ROWS/SEED/明示方式、`UPDATE ... FROM`・`DELETE ... USING`、CTAS の TIMESTAMP/TIME、分割表への DML は明示エラーで未対応。gzip ステージ直接参照は CSV の `AUTO`/`NONE`/`GZIP` に限る。`EXPLAIN` の公開内部関数を型カタログなしで直接呼ぶ経路は型情報を保持しない。
+
 ### 9.12 クエリの管理とメタデータ
 
 | コマンド・関数 | 段階 | 振り分け | 内容 |
@@ -954,7 +1023,7 @@ DROP TAG sensitivity;
 | `SHOW TERSE <種類>` | 1B | 制御 | 主要な列だけを返す |
 | `GET_DDL('<種類>', 'name')` | 1B | WH（DDLの生成は制御プレーン） | Secure Viewの定義は所有者だけ |
 | `INFORMATION_SCHEMA.<ビュー>` | 1A（主要なビュー）、1B（残り） | WH | 1Aの8ビューは可。制御プレーンでGRANTに基づいて行を絞る |
-| `INFORMATION_SCHEMA.QUERY_HISTORY[_BY_USER｜_BY_WAREHOUSE]()` | 1A | WH | 7日間のクエリ履歴。3関数とも可 |
+| `INFORMATION_SCHEMA.QUERY_HISTORY[_BY_USER｜_BY_WAREHOUSE]()` | 1A | WH | 7日間のクエリ履歴。3関数とも可。`QUERY_HISTORY_BY_USER` は `USER_NAME`・`QUERY_ID`・`RESULT_LIMIT` の名前付き引数を受け付ける |
 | `RESULT_SCAN('query_id'｜LAST_QUERY_ID())` | 1B | WH | 24時間以内の結果を再利用。結果はクエリを実行したユーザーだけが読める |
 | `GET_QUERY_OPERATOR_STATS('query_id')` | 1B | WH | クエリプロファイル（演算子ごとの行数・時間・スピル量） |
 | `SYSTEM$CANCEL_QUERY('query_id')` | 1A | 制御 | 本人のクエリ、またはウェアハウスの `OPERATE` |
@@ -994,7 +1063,7 @@ DROP TAG sensitivity;
 #### 9.12.1 結果キャッシュ（2-06）
 
 - **入口**。セッションの実効値 `USE_CACHED_RESULT` は既定で TRUE。`ALTER SESSION SET USE_CACHED_RESULT=FALSE` なら自動再利用の検索と登録を止める。明示的なページ取得と `RESULT_SCAN` の保存規則は変えない。TRUE への変更または UNSET で実効値に従う。
-- **対象**。通常のページ指定なしの決定的な SELECT で、最後まで正常に受信して保存できた Arrow IPC（16 MiB 以内）を対象とする。実行結果の有効期間は最初の保存から 24 時間未満。ヒットで延長しない。書き込み、EXPLAIN、管理文、システムメタデータ、履歴関数、ステージ、ストリーム、Time Travel は初版では対象外。時刻・乱数・UUID 生成・シーケンス・AI・その他結果が変動する関数を含む場合は、ビュー・SQL UDF・行アクセス・マスキングの展開先も含めて除外する。判定できない場合は再利用しない。
+- **対象**。通常のページ指定なしの決定的な SELECT で、最後まで正常に受信して保存できた Arrow IPC（16 MiB 以内）を対象とする。実行結果の有効期間は最初の保存から 24 時間未満。ヒットで延長しない。書き込み、EXPLAIN、管理文、システムメタデータ、履歴関数、ステージ、ストリーム、Time Travel は初版では対象外。時刻・乱数・UUID 生成・シーケンス・AI・その他結果が変動する関数を含む場合は、ビュー・SQL UDF・行アクセス・マスキングの展開先も含めて除外する。`SAMPLE` 句を含む文（ビュー・Secure View・派生表・CTE・スカラ/IN 副問合せの展開先を含む）は非決定的な要素として除外し、展開後の文全体の AST で判定する。判定できない場合は再利用しない。
 - **一致条件**。同じアカウント・ウェアハウス内で、同一利用者 ID、主ロール ID、有効ロール ID 集合、文とバインド値、データベース・スキーマ・タイムゾーン・行数上限など結果に関わる実効値が一致すること。既存の保存結果の認可条件に加え、参照表、ビューの元表、入れ子のポリシーが読むマッピング表も含めて同じスナップショットであること。タグ・ポリシー・関数・ビューの定義変更や権限変更を検出する。64 ビットの版は精度を失わず比較する。
 - **再認可**。ウェアハウスの起動・実行枠の取得より前に候補を探し、保存データの読み出し後に Account の最新状態で本人・権限・依存先・期限を再確認する。管理表に外部の書き手がいない前提（§3.6）で、確定した書き込みを反映する制御プレーンの版を使う。確定待ちの書き込みや証明不足はヒット扱いにしない。保存の失敗・欠損・期限切れ・不一致は通常実行へ戻し、権限がなければ通常どおり拒否する。索引が指す保存元のキー、元の文、認可情報とデータのハッシュを照合する。以前のクエリ ID を指定した読み直しは §9.12 の拒否規則を維持する。
 - **応答と観測**。ヒット時はエンジンを起動せず、新たなクエリ ID で同じ結果を返す。`x-shirokuma-result-cache: HIT` で確認できる。直接参照表の公開済みスナップショット情報（`x-shirokuma-pinned`）を元の精度で返す。元の ID や内部の照合情報は公開しない。LAST_QUERY_ID と監査を更新し、元の読み取り列を引き継ぎ、ヒット時の走査量は 0 とする。新 ID の RESULT_SCAN でも元の有効期限・再認可を維持する。
@@ -1006,7 +1075,7 @@ DROP TAG sensitivity;
 | 機能 | 主なコマンド | 実装の方針 |
 |---|---|---|
 | ストリーム | `CREATE STREAM s ON TABLE t [APPEND_ONLY = TRUE]`、`SELECT ... FROM s`、`SYSTEM$STREAM_HAS_DATA` | Icebergのスナップショット間の差分を読む。`METADATA$ACTION`・`METADATA$ISUPDATE`・`METADATA$ROW_ID` 列。DMLで読むとオフセットを進める |
-| タスク | `CREATE TASK t WAREHOUSE = w [SCHEDULE = '...' ｜ AFTER t0] [WHEN ...] AS INSERT ...`、`ALTER TASK t RESUME｜SUSPEND`、`EXECUTE TASK t`、`DROP TASK t`、`TASK_HISTORY()` | CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する |
+| タスク | `CREATE TASK t WAREHOUSE = w [SCHEDULE = '...' ｜ AFTER t0] [WHEN ...] AS INSERT ...`、`ALTER TASK t RESUME｜SUSPEND`、`EXECUTE TASK t`、`DROP TASK t`、`SHOW TASKS [IN ACCOUNT]`、`TASK_HISTORY()` | CloudflareはWorkflowsとCron Triggers、ネイティブはtokio。所有ロールの権限で実行する |
 | Resource Monitor | `CREATE RESOURCE MONITOR m WITH CREDIT_QUOTA = n TRIGGERS ON p PERCENT DO NOTIFY｜SUSPEND｜SUSPEND_IMMEDIATE` | クレジットの代わりに§9.13.3 の換算で「ウェアハウスのサイズ×実行時間」を数える |
 | WAP | `WRITE WAP`、`AUDIT WAP`、`PUBLISH WAP`、`DISCARD WAP`、`SHOW WAPS ON` | Iceberg のブランチに追記し、検査後に単一コミットで main へ公開する |
 
@@ -1067,14 +1136,15 @@ DROP TASK collect_changes;
 
 - `CREATE TASK name WAREHOUSE = wh [SCHEDULE = 'n MINUTE[S]' | AFTER parent] [WHEN SYSTEM$STREAM_HAS_DATA('stream')] AS <DML>`。1 以上の整数の分間隔を用いる。間隔の指定がない根は手動用。初版の子は同一スキーマ・同一所有ロールの先行 Task を 1 つだけ持つ。子の複数登録と多段の依存は可能。循環・自己依存、SCHEDULE と AFTER の併用、依存先のない子は拒否する。依存はオブジェクト ID で管理し、子の残る親の DROP を拒否する。
 - 本文は単一の管理テーブルへの 1 文。INSERT INTO ... SELECT（§9.13.1 の Stream を含む）と INSERT INTO ... VALUES を基本とする。未対応の文、複文、任意のコード、独自の SQL cron 式は拒否する。未修飾の表は Task 定義のデータベース・スキーマで解決する。
-- 作成直後は SUSPENDED。`ALTER TASK name RESUME` で定期実行または依存実行を有効にし、`ALTER TASK name SUSPEND` は新たな自動起動を止める。処理中の操作の決着は続ける。`EXECUTE TASK name` は根を 1 回起動し、停止中でも定期実行を有効にしない。子の直接起動は拒否する。`DROP TASK [IF EXISTS] name` によって未決着の操作や履歴を消さない。
+- 作成直後は SUSPENDED。`ALTER TASK name RESUME` で定期実行または依存実行を有効にし、`ALTER TASK name SUSPEND` は新たな自動起動を止める。処理中の操作の決着は続ける。所有ロールが実際に変わった場合（§4.4）やスキーマ・データベースの CLONE で作られた Task（子を含む、§7.2）は、既に再開済みでも SUSPENDED・次回予定なしに戻り、明示的な `ALTER TASK name RESUME` まで定期予約しない。`EXECUTE TASK name` は根を 1 回起動し、停止中でも定期実行を有効にしない。子の直接起動は拒否する。`DROP TASK [IF EXISTS] name` によって未決着の操作や履歴を消さない。
 - 初回の予定時刻は RESUME から指定間隔後。実行は予定時刻以降の最初のタイマー通知で開始する。通常の通知周期は 1 分で、予定時刻と実際の開始時刻には差が生じる。期限前や同じ時刻の再通知で重複起動しない。遅延時は複数回分をまとめ、次回を未来の予定時刻に進める。実行中の同じ系列は重ねない。先行 Task の成功が確定した後にだけ、その実行に対応する有効な子を一度ずつ起動する。失敗・スキップ・結果不明の間は子を実行しない。
 
 **認可と履歴**
 
 - スキーマの CREATE TASK と指定ウェアハウスの USAGE を確認する。所有者は作成時の主ロール。操作には親の USAGE に加え、RESUME・SUSPEND・EXECUTE には OWNERSHIP または OPERATE、DROP には OWNERSHIP を要する。各実行で所有ロールのアカウント権限 EXECUTE TASK、ウェアハウス USAGE、参照・書き込み権限を現在の状態で再確認する。起動者・作成者の追加ロールを引き継がない。所有ロールの権限取消し後は実行を失敗として記録し、出力や Stream の位置を変えない。
 - WHEN は認可後に制御プレーンの確定情報で判定する。変更がない場合は SKIPPED とし、ウェアハウスを起動せず、Stream を消費しない。変更があり得るときは偽陰性による取りこぼしを避ける。
-- `TABLE(INFORMATION_SCHEMA.TASK_HISTORY())`  は引数なしで呼び出す。列は NAME、DATABASE_NAME、SCHEMA_NAME、RUN_ID、SCHEDULED_TIME、STATE、ERROR_CODE。実行中、成功（SUCCEEDED）、失敗（FAILED）、スキップ（SKIPPED）を区別する。対象の所有者・MONITOR・OPERATE またはアカウントの MONITOR EXECUTION を持つロールに限り表示する。履歴から別ロールの SQL 本文や結果を漏らさない。
+- `TABLE(INFORMATION_SCHEMA.TASK_HISTORY())`  は引数なしで呼び出す。列は NAME、DATABASE_NAME、SCHEMA_NAME、RUN_ID、SCHEDULED_TIME、STATE、ERROR_CODE、TASK_ID。実行中、成功（SUCCEEDED）、失敗（FAILED）、スキップ（SKIPPED）を区別する。対象の所有者・MONITOR・OPERATE またはアカウントの MONITOR EXECUTION を持つロールに限り表示する。履歴から別ロールの SQL 本文や結果を漏らさない。`TASK_ID` は Task のオブジェクト ID を表す固定長32文字の小文字16進文字列で、`SHOW TASKS` の `task_id` と同じ値・同じ形式とする。同名で Task を削除・再作成しても旧世代の実行とは `TASK_ID` が異なるため、照会側は既存の名前条件（`DATABASE_NAME`・`SCHEMA_NAME`・`NAME`）に加えて `TASK_ID` を必須とし、名前だけの条件で履歴を表示しない。`TASK_ID` 列を返さない旧サーバーの応答では名前だけの照会に切り替えず、安全側で照会を拒否する。
+- `SHOW TASKS IN ACCOUNT` は `name`、`database_name`、`schema_name`、`owner`、`state`（`STARTED`/`SUSPENDED`）、`next_scheduled_time`（次回予定の実値、停止中は NULL）、`last_state`、`last_scheduled_time`、`last_error_code`、`can_operate`、`clone_source`、`run_counts_utc`、`task_id` を返す。`task_id` は Task のオブジェクト ID を表す固定長32文字の小文字16進文字列で、`TASK_HISTORY` の `TASK_ID` と同じ値・同じ形式とする。最新履歴は同じ Task のオブジェクト ID の実行だけから認可して見せてよいものを選ぶ。`clone_source` は複製元が見えるときだけ完全修飾名、見えない・判別できないときは NULL とする。`run_counts_utc` は UTC 日付 `YYYY-MM-DD` ごとの、その日に予定された可視実行件数を表す JSON オブジェクト（`task_runs` を同じオブジェクト ID と既存の認可で絞り、`scheduled_at` の UTC 日付を使い、状態は問わない）。記録のある日だけを直近 28 暦日（今日を含む最大 28 日分）に限って含め、記録がなければ `{}` とする。閲覧はウェアハウスを起動しない。`SHOW PIPES` も同じ状態・次回予定・最終実行・操作可否・複製元・日別実行件数の列を持ち、既存の先頭列順を保つ。最新判定と `run_counts_utc` の集計は同じ実行の走査で行う。
 
 **実行と復旧**
 
@@ -1251,14 +1321,14 @@ model は登録した SQL 名を表す文字列リテラル。省略形の関数
 
 ### 10.1 データ型の対応
 
-列の論理型は制御プレーンが持ち（§3.2）、`DESCRIBE TABLE`・`SHOW COLUMNS`・`GET_DDL` は論理型を返す。
+列の論理型は制御プレーンが持ち（§3.2）、`DESCRIBE TABLE`・`SHOW COLUMNS`・`GET_DDL` は論理型を返す。型の別名（`DEC`、`CHAR VARYING`、`CHARACTER VARYING`、`DOUBLE PRECISION` など）も同じ論理型に正規化し、宣言名は `DESCRIBE TABLE` 用に保持する。
 
 | Snowflake | Icebergの型 | 段階 | 備考 |
 |---|---|---|---|
-| `NUMBER(p, s)`、`DECIMAL`、`NUMERIC` | `decimal(p, s)` | 0 | 精度は最大38。`NUMBER` の既定は `(38, 0)` |
+| `NUMBER(p, s)`、`DECIMAL`、`NUMERIC`、`DEC` | `decimal(p, s)` | 0 | 精度は最大38。`NUMBER` の既定は `(38, 0)` |
 | `INT`、`INTEGER`、`BIGINT`、`SMALLINT`、`TINYINT`、`BYTEINT` | `long` | 0 | **差異**: Snowflakeでは `NUMBER(38,0)` の別名だが、性能のため64ビット整数にする。明示した列の `DESCRIBE TABLE` は宣言した整数型名を返す。演算の規則は §10.2 |
-| `FLOAT`、`DOUBLE`、`REAL` | `double` | 0 | |
-| `VARCHAR(n)`、`STRING`、`TEXT`、`CHAR(n)` | `string` | 0 | 明示した正の長さ `n` は型変換後のUnicodeスカラー値の数で検査する。NULLは長さ検査の対象外。INSERT・UPDATEのいずれも超過があれば文全体を `POLICY_VIOLATION` で拒否する。`CHAR` も末尾を空白で埋めない（Snowflakeと同じ） |
+| `FLOAT`、`FLOAT4`、`FLOAT8`、`DOUBLE`、`DOUBLE PRECISION`、`REAL` | `double` | 0 | |
+| `VARCHAR(n)`、`STRING`、`TEXT`、`CHAR(n)`、`CHARACTER(n)`、`CHAR VARYING(n)`、`CHARACTER VARYING(n)` | `string` | 0 | 明示した正の長さ `n` は型変換後のUnicodeスカラー値の数で検査する。NULLは長さ検査の対象外。INSERT・UPDATEのいずれも超過があれば文全体を `POLICY_VIOLATION` で拒否する。`CHAR` も末尾を空白で埋めない（Snowflakeと同じ） |
 | `BINARY`、`VARBINARY` | `binary` | 0 | |
 | `BOOLEAN` | `boolean` | 0 | |
 | `DATE` | `date` | 0 | |
@@ -1273,7 +1343,7 @@ model は登録した SQL 名を表す文字列リテラル。省略形の関数
 
 #### 10.1.1 半構造化データ（2-08）
 
-既存の書き込みが Iceberg v2 に限定されているため、初版では検証済みの JSON テキストを Iceberg の string と Arrow の UTF-8 で運ぶ。制御プレーンでは無引数の VARIANT（任意の JSON 値）、OBJECT（オブジェクト）、ARRAY（配列）を別の論理型として扱う。長さ等の型引数は指定できない。ビューや CTAS の直接列・パス・PARSE_JSON は、別名を付けても論理型を維持する。TO_JSON は VARCHAR を返す。直接の照会結果も JSON 表現で、文字列には二重引用符が付く。オブジェクトのキー順と空白は保証しない。JSON として有効な整数・小数の桁を浮動小数点変換で失わない。SQL NULL は NULL 許可列でのみ保存できる。JSON null は VARIANT の値であり、OBJECT・ARRAY の最上位には格納できない。JSON の深さは最上位の値を 1 として最大 128。更新・一括取り込みを含む書き込み時に不正な JSON や型不一致を拒否する。
+既存の書き込みが Iceberg v2 に限定されているため、初版では検証済みの JSON テキストを Iceberg の string と Arrow の UTF-8 で運ぶ。制御プレーンでは無引数の VARIANT（任意の JSON 値）、OBJECT（オブジェクト）、ARRAY（配列）を別の論理型として扱う。長さ等の型引数は指定できない。直接 SQL・通常ビュー・Secure View・CTAS の直接列・パス・PARSE_JSON は、別名を付けても論理型を維持し、列参照と `PARSE_JSON('null')` などの定数式に同じ型規則を適用する。通常のエンジン実行経路（束縛済みの型カタログを使う経路）の `EXPLAIN` もプランに VARIANT 用の関数選択と型情報を保持する（型カタログなしで公開 `explain` を直接呼ぶ内部経路は保持しない制限がある）。TO_JSON は VARCHAR を返す。直接の照会結果も JSON 表現で、文字列には二重引用符が付く。オブジェクトのキー順と空白は保証しない。JSON として有効な整数・小数の桁を浮動小数点変換で失わない。SQL NULL は NULL 許可列でのみ保存できる。JSON null は VARIANT の値であり、OBJECT・ARRAY の最上位には格納できない。JSON の深さは最上位の値を 1 として最大 128。更新・一括取り込みを含む書き込み時に不正な JSON や型不一致を拒否する。
 
 ```sql
 CREATE TABLE events (id BIGINT, payload VARIANT);
@@ -1319,6 +1389,7 @@ COPY INTO raw_events FROM @st/in FILE_FORMAT=(TYPE=JSON);
 - **整数の集約**: `SUM(整数)` は `NUMBER(38, 0)`（`decimal(38,0)`）を返し、64ビットを超える合計でもあふれない。`AVG(整数)` は `NUMBER(38, 6)`。
 - **整数と `NUMBER(p, s)` の混在**: 整数を `NUMBER(19, 0)` とみなして、decimalの規則で計算する。
 - **decimalの演算**: 結果の精度が38を超える場合は、小数部の桁を減らして38に収める。整数部があふれる場合は `NUMERIC_VALUE_OUT_OF_RANGE`。
+- **MERGE の式**: `MERGE` の更新・挿入の代入式も、物理式へ直接変換される経路を含めてこの規則（整数の桁あふれ検査と除算）を適用する。
 
 DataFusionの既定の振る舞いがこの規則と違う場合は、エンジンで型の書き換えまたは検査を入れる（計画03・04の契約テストで確認する）。
 
@@ -1366,6 +1437,9 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 | ポリシー付きテーブルの全体置き換え | `TRUNCATE`・`INSERT OVERWRITE` が使える | 行アクセスポリシーのあるテーブルでは拒否 | 見えない行まで消えるため（§8.4） |
 | CLONEとポリシー | テーブル単体のCLONEは元のポリシーを参照する。スキーマ・データベースのCLONEでは、中のポリシーも複製され、複製先を指す | どのCLONEでも、ポリシーとマッピングテーブルは複製せず、複製先は元のポリシーを参照し続ける。継承した割り当ての解除には§4.3の14の権限が要り、参照されている元のポリシーは削除できない | 複製した人が保護を緩められないようにするため（§7.2） |
 | 保存した結果の再利用 | 結果キャッシュは条件を満たせば利用者をまたぐ | 本人だけ、読むたびに認可をやり直す | 降格後の再読を防ぐため（§9.12） |
+| `SAMPLE` | ブロック・システム等のサンプリング | 割合指定は行単位の一様無作為抽出。ROWS・SEED・明示方式は未対応（§9.11.1） | 初期対応範囲（3A-05） |
+| `UPDATE ... FROM`・`DELETE ... USING` | 対応 | 単一表と WHERE のみ実行可。FROM・USING は `FEATURE_NOT_SUPPORTED`（§9.11.1） | 書き込み対象の明確化（3A-05） |
+| CTAS の出力型 | 各型に対応 | TIMESTAMP/TIME は `FEATURE_NOT_SUPPORTED`。DATE 等は対応（§3.6.1） | 明示エラーで誤結果を防ぐ（3A-05） |
 | 照合順序 | `COLLATE` を指定できる | なし（バイト順） | |
 | データベースロール | あり | 2-09 で見送り | §4.5 |
 | UDF・ストアドプロシージャ | SQL・JavaScript・Python・Java・Scala、Snowflake Scripting | スカラーのSQL UDFだけ | エンジンのContainerが信頼境界のため（ADR-0001 帰結） |

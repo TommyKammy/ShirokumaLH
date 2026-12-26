@@ -37,8 +37,11 @@ def check_statement_snapshots(db, target, root, catalog, phase):
     settled = phase == "resume"
     expected = {ctas["cases"]["CTAS_DATA"]: settled, ctas["cases"]["CTAS_REVOKED"]: False,
                 ctas["conditional"]["CTAS_IF_RACE"]: False}
-    expected.update({case["operation"]: settled and case["point"] in ("sent", "admin")
-                     for case in updates if case["point"] in ("sent", "admin", "claimed", "zero")})
+    expected.update({
+        case["operation"]: settled and case["point"] in ("sent", "admin", "child_resend")
+        for case in updates
+        if case["point"] in ("sent", "admin", "claimed", "zero", "child", "child_resend")
+    })
 
     # No history endpoint or second on-disk copy of the account journal.
     with subprocess.Popen(["cargo", "test", "-q", "-p", "shirokuma-adapters-cloudflare",
@@ -218,7 +221,8 @@ for target in ("Wrangler", "native"):
                 has_ids = "shirokuma.row-id.field-id" in meta["properties"]
                 assert has_ids == (fixture["point"] != "legacy"), fixture["table"]
                 if fixture["point"] != "legacy":
-                    cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
+                    cases.append({**fixture, "target": target, "pin": pin, "seed": 0,
+                                  "point": fixture["table"],
                                   "body": bodies[0] if bodies else None})
             for fixture in json.loads((root / f"select-{target}.json").read_text()):
                 records = operation_entries(db, fixture["operation"])
@@ -229,6 +233,9 @@ for target in ("Wrangler", "native"):
                 if point in ("ADMIN", "SENT", "CLAIMED", "CHILD"):
                     proofs = operation_entries(db, fixture["operation"].replace("-", ""))
                     assert sum(e["type"] == "data_proof" for e in proofs) == int(phase != "stop" and point != "CHILD")
+                if point in ("CHILD", "CHILD_RESEND"):
+                    stages = [e["action"]["stage"] for e in records if e["type"] == "insert_step"]
+                    assert stages.count("proof") == int(phase != "stop" and point != "CHILD")
                 if point in ("ADMIN", "SENT"):
                     meta = catalog.load(pin["namespace"], pin["table"])
                     snapshot = meta["current-snapshot-id"]
@@ -249,7 +256,8 @@ for target in ("Wrangler", "native"):
                 bodies = [e["action"]["body"] for e in records if e["type"] == "insert_step"
                           and e["action"]["stage"] == "prepared"]
                 assert len(bodies) <= 1
-                cases.append({**fixture, "target": target, "pin": pin, "seed": 0, "point": fixture["table"],
+                cases.append({**fixture, "target": target, "pin": pin, "seed": 0,
+                              "point": fixture["table"],
                               "body": bodies[0] if bodies else None})
             for fixture in json.loads((root / f"columns-{target}.json").read_text()):
                 point, op = fixture["point"], fixture["operation"]
@@ -258,10 +266,15 @@ for target in ("Wrangler", "native"):
                 pin, = [e["pin"] for e in operation_entries(db, fixture["insert"]) if e["type"] == "admit_insert"]
                 meta = catalog.load(pin["namespace"], pin["table"])
                 key = f"shirokuma.op.{op.replace('-', '')}.0"
-                sent = point != "NOPROOF" and (phase != "stop" or point != "BEFORE")
+                if phase != "stop":
+                    sent = point not in ("BEFORE", "NOPROOF")
+                    expected_claims = 0 if point == "BEFORE" else 1
+                else:
+                    sent = point not in ("BEFORE", "RESEND", "NOPROOF")
+                    expected_claims = 0 if point in ("BEFORE", "RESEND") else 1
                 assert (key in meta["properties"]) == sent
                 claims = [e for e in operation_entries(db, op) if e["type"] == "claim_columns"]
-                assert len(claims) == int(phase != "stop" or point != "BEFORE")
+                assert len(claims) == expected_claims
                 schemas = {s["schema-id"]: {f["name"]: f["id"] for f in s["fields"]} for s in meta["schemas"]}
                 original, current = schemas[0], schemas[meta["current-schema-id"]]
                 assert original["ID"] == current["ID"]

@@ -1,0 +1,134 @@
+# ShirokumaLH Python クライアント
+
+Python 標準ライブラリと `pyarrow` だけで動く DB-API 2.0 クライアントです。HTTPS の Arrow IPC API
+（`POST /v1/sql`）と、対話デバイス認証・PAT の入口を使います。接続先は HTTPS、または開発用の
+ループバック（`http://localhost`、`http://127.0.0.1`、`http://[::1]`）だけを指定できます。
+環境変数・設定ファイルは読みません。HTTP リダイレクトは追従しません。
+
+## 使い方
+
+```python
+import shirokumalh as lh
+
+# 既存の対話 SQL セッションの Bearer トークン、または PAT をそのまま渡す。
+conn = lh.connect("http://localhost:8799", token=token)
+try:
+    cur = conn.cursor()
+    cur.execute("SELECT 1 AS answer")
+    print(cur.query_id)
+    table = cur.fetch_arrow_table()  # pyarrow.Table
+    print(cur.fetchall())            # [(1,)]
+finally:
+    conn.close()
+```
+
+`PYTHONPATH=clients/python` で import できます。標準の DB-API 属性とメソッド
+（`apilevel="2.0"`、`threadsafety=2`、`paramstyle="qmark"`、`connect`、`Connection`、`Cursor`、
+`description`、`rowcount`、`fetchone`/`fetchmany`/`fetchall`、`executemany`、`close`、コンテキスト
+マネージャ）を備えています。文はサーバー側で自動コミットされるため、`commit()`/`rollback()` は
+何もしません。`?`、`%s`、`%(name)s` のパラメータは文字列・コメントの外側だけで SQL リテラルに
+変換します。
+
+### ページングと長い結果
+
+```python
+conn = lh.connect(url, token=token, page_size=1000)
+cur = conn.cursor().execute("SELECT ...")       # page_size を送る
+# cursor.page_size = 500 または execute(..., page_size=500) でも指定できる
+table = cur.fetch_arrow_table()                 # x-shirokuma-next-page を順に取得して結合
+```
+
+`fetch_arrow_table()` は全ページを読み終えてから 1 つの `pyarrow.Table` を返します。続きの
+ページは同じ接続先の相対パスだけを、同じ Bearer トークンで取得します。ページのクエリ ID、
+順序、スキーマ、Arrow ストリームの終端が一致しなければエラーにします。
+
+### 型
+
+Arrow IPC の論理型をそのまま保持します。`fetch_arrow_table()` は高精度数値（`decimal128`）、
+NULL、日時とタイムゾーン、`BINARY`、`VARIANT`（JSON テキスト）、固定長リストなどを
+`pyarrow` の型で返します。行取得（`fetchall()` など）では `pyarrow` の Python 変換に従い、
+`Decimal`、`datetime`、`date`、`bytes`、`None`、`dict`/`list` などを返します。制御プレーンの
+JSON 結果（`SHOW`・`DESCRIBE` など）も Arrow の型付きテーブルに変換します。
+
+### エラーとクエリ ID
+
+すべての例外は `lh.Error` を継承し、サーバーのエラーは `lh.DatabaseError` の適切なサブクラス
+（`ProgrammingError`、`OperationalError`、`DataError`、`IntegrityError`、`InternalError`、
+`NotSupportedError`）になります。例外は `code`、`sqlstate`、`message`、`status`（HTTP
+ステータス）、`query_id` を持ちます。`query_id` は応答本文の値を優先し、なければ
+`x-shirokuma-query-id` ヘッダー、それもなければ `None` です。`cursor.query_id` にも最後に
+受け取ったクエリ ID を保持します。
+
+### キャンセル
+
+`POST /v1/sql` の JSON には、文ごとに新しい小文字 UUIDv4 の `client_request_id` を追加します
+（利用者の SQL・`executemany` の各文・内部のキャンセル文を含む）。`conn.execute` 経由でも
+`cursor.client_request_id` で送信した値を確認できます。
+
+```python
+# 別スレッドで実行中の cursor.cancel() は、既知の query_id がなければ
+# GET /v1/queries/active の queries[] から client_request_id が厳密一致する
+# 1 件だけを探し、その query_id に SELECT SYSTEM$CANCEL_QUERY('<query_id>') を送る。
+# 実行スレッドには QUERY_CANCELLED と query_id が返る。
+accepted = cursor.cancel()
+```
+
+- 応答の `x-shirokuma-query-id`（またはエラー本文）でその文の `query_id` を直接取得済みなら、
+  その ID を使ってキャンセルします。
+- 一致する `client_request_id` が 1 件だけならその 1 件だけをキャンセルします。他ユーザーの文や
+  同じ `QUERY_TAG` の無関係な文は、たとえそれが唯一に見える文でもキャンセルしません。
+- 一致が複数（曖昧）、旧サーバーで `client_request_id` が返らない、待機中に文が変わった場合は
+  キャンセルを送らず `OperationalError`（`AMBIGUOUS_CLIENT_REQUEST_ID` /
+  `CLIENT_REQUEST_ID_UNSUPPORTED` / `CANCEL_TARGET_CHANGED`）にします。`cancel_timeout`
+  （既定 10 秒）までに対象が現れなければ `CANCEL_TARGET_NOT_FOUND` にします。
+- 待機中にカーソル／接続が閉じられた場合はローカル待機を中断して `InterfaceError` にします。
+  実行中の文が先に終了して `query_id` も得られなかった場合は `False` を返します。
+- 利用者の `QUERY_TAG` は読み書きしません。`ALTER SESSION` は送りません。
+- すでに終了したクエリに既知の `query_id` で `cancel()` した場合や、実行中の文がない場合は
+  `False` を返します。
+
+### 対話デバイスログイン
+
+```python
+token = lh.login(url, scope="sql:read", show=print)  # 端末に URL と user_code だけを表示
+conn = lh.connect(url, token=token)
+lh.logout(url, token)
+```
+
+`lh.login()` は `/v1/cli/device` → `/v1/cli/token` の RFC 8628 フローを実行します。
+`device_code` と発行トークンは表示・ログ出力しません。`show` を省略すると標準エラーへ
+`verification_uri`、`user_code`、`scope` を表示します。`lh.connect(url)`（`token` 省略）は
+同じログインを実行してから接続します。`sleep` を差し替えられるため、試験でも待機なしで
+確認できます。
+
+### PAT
+
+```python
+# 対話 SQL セッションの Bearer トークンで、読み取り専用 PAT を発行する。
+pat = lh.create_pat(url, session_token, role="ANALYST", expires_at=unix_ms, purpose="read")
+# -> POST /v1/pats  JSON {"role","expires_at","purpose":"read"}  (201 {"token","id",...})
+
+# PAT は SQL API へ Authorization: Bearer で直接提示する。
+conn = lh.connect(url, token=pat["token"])
+
+# 失効は DELETE /v1/pats/:id。
+lh.revoke_pat(url, session_token, pat["id"])
+```
+
+`Connection.create_pat(...)` と `Connection.revoke_pat(...)` も同じ操作を行います。
+`expires_at` は Unix ミリ秒の整数（または `datetime`）です。用途は `"read"` だけを受け付けます。
+
+PAT を発行・失効できるのは**対話 SQL セッションの Bearer トークン**だけです。デバイスログイン
+（`lh.login()`）が発行する `lhc.` トークンや既存の PAT は、SQL の実行には使えても
+`POST /v1/pats` では拒否されます（401）。自動化・CI 用の資格情報が欲しい場合は、対話 SQL
+セッションで PAT を発行してから PAT を Bearer として直接使います。
+
+## 試験
+
+```sh
+PYTHONPATH=clients/python python3 -m pytest -q clients/python/tests
+```
+
+試験はローカルのループバックだけで動く独立した HTTP 契約サーバーを使い、外部サービスには
+接続しません。DB-API、型、長い結果、ページング、エラーとクエリ ID、PAT、対話デバイス
+ログイン、キャンセルを確認します。

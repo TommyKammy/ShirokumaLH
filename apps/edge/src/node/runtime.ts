@@ -13,7 +13,9 @@
 import { Readers } from "../account/gc";
 import { startCollector } from "./gc";
 import { startTaskScheduler } from "./task";
-import { migrateAccount } from "../account/schema";
+import { invalidateAfterRestore, migrateAccount } from "../account/schema";
+import { CheckpointLog, isCheckpointEnabled } from "../account/checkpoint";
+import { createSqlPatStore } from "../account/pat-store";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -34,7 +36,8 @@ import { DEFAULT_GATE_OPTIONS, type EnginePort, type GateOptions, WarehouseGate,
 import { DEFAULT_POOL_OPTIONS, POOL_SIZE, type PoolEngine, type PoolOptions, type PoolState, WarmPool, poolKey } from "../warehouse/pool";
 import { deviceDB } from "./device-db";
 import { EngineProcesses, engineEnvFrom } from "./processes";
-import { capture, errorResponse, gateResponse } from "../wire";
+import { capture, decodeGateSubmitSession, errorResponse, gateResponse } from "../wire";
+import { isMaintenanceFrozen, maintenanceFrozenFailure, maintenanceFrozenResponseFor } from "../freeze";
 
 export interface NodeEdgeConfig {
   /** 記録と認証のSQLiteのファイルを置くディレクトリ（`:memory:` ならメモリ）。 */
@@ -81,28 +84,40 @@ export interface NodeEdgeConfig {
   pool?: Partial<PoolOptions>;
   /** 持つ門（ウェアハウス）の数の上限。 */
   maxGates?: number;
+  /** 保守停止（ACCOUNT_MAINTENANCE_FROZEN=1）を明示する。省略時は process.env の同名の値を見る。 */
+  maintenanceFrozen?: boolean;
+  /** 復元直後に旧セッションを失効させる ID（ACCOUNT_RESTORE_ID）。省略時は process.env の同名の値を見る。 */
+  accountRestoreId?: string;
+  /** accountRestoreId の別名（ACCOUNT_RESTORE_ID）。 */
+  restoreId?: string;
 }
 
 const MAX_GATES = 64;
 
 /** 記録の保存先（`node:sqlite`）。Account DOの SqlLog と同じ表。 */
-export class SqliteLog implements LogStore {
-  constructor(private readonly db: DatabaseSync) {
-    migrateAccount(statement => db.prepare(statement).all());
-  }
-  head(): number {
-    const row = this.db.prepare("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").get() as { v: number };
-    return Number(row.v);
-  }
-  append(version: number, entry: Entry): void {
-    this.db.prepare("INSERT INTO authz_log (version, entry) VALUES (?, ?)").run(version, JSON.stringify(entry));
-  }
-  read(after: number, limit: number): Entry[] {
-    return (
-      this.db.prepare("SELECT entry FROM authz_log WHERE version > ? ORDER BY version LIMIT ?").all(after, limit) as {
-        entry: string;
-      }[]
-    ).map((r) => JSON.parse(r.entry) as Entry);
+export class SqliteLog extends CheckpointLog implements LogStore {
+  constructor(db: DatabaseSync, options: { checkpoints?: boolean } = {}) {
+    const checkpoints = options.checkpoints ?? isCheckpointEnabled(process.env);
+    migrateAccount(statement => db.prepare(statement).all(), { checkpoints });
+    super(
+      (statement, ...args) => db.prepare(statement).all(...args) as Record<string, unknown>[],
+      (work) => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = work();
+          db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // 元の失敗を返す。
+          }
+          throw error;
+        }
+      },
+      { enabled: checkpoints },
+    );
   }
 }
 
@@ -125,12 +140,17 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   if (!existsSync(config.coreWasmPath)) {
     throw new Error(`${config.coreWasmPath} がありません。apps/edge/scripts/build-core.sh を先に実行してください`);
   }
+  const frozen = () => config.maintenanceFrozen === true || isMaintenanceFrozen(process.env);
+  const frozenAtStart = frozen();
   const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(config.coreWasmPath)));
   const resultsDb = open(config.dataDir, "query-results.sqlite");
   resultsDb.exec("CREATE TABLE IF NOT EXISTS pages (key TEXT PRIMARY KEY, bytes BLOB NOT NULL, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS page_expiry ON pages(expires)");
-  const expirePages = () => resultsDb.prepare("DELETE FROM pages WHERE expires <= ?").run(Date.now());
+  const expirePages = () => {
+    if (frozen()) return;
+    resultsDb.prepare("DELETE FROM pages WHERE expires <= ?").run(Date.now());
+  };
   expirePages();
-  const pageTimer = setInterval(expirePages, 60_000).unref();
+  const pageTimer = frozenAtStart ? undefined : setInterval(expirePages, 60_000).unref();
   const pages: PageObjects = {
     put: async (key, bytes, expires) => { resultsDb.prepare("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)").run(key, bytes, expires); },
     get: async (key) => {
@@ -139,7 +159,28 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     },
   };
   const accountDb = open(config.dataDir, "account.sqlite");
-  const log = new SqliteLog(accountDb);
+  const log = new SqliteLog(accountDb, { checkpoints: isCheckpointEnabled(process.env) });
+  const restoreId = config.accountRestoreId ?? config.restoreId ?? process.env.ACCOUNT_RESTORE_ID;
+  if (restoreId !== undefined && !frozen()) {
+    accountDb.exec("BEGIN IMMEDIATE");
+    try {
+      invalidateAfterRestore(
+        (statement, ...args) => accountDb.prepare(statement).all(...args) as Record<string, unknown>[],
+        restoreId,
+      );
+      accountDb.exec("COMMIT");
+    } catch (error) {
+      try {
+        accountDb.exec("ROLLBACK");
+      } catch {
+        // 元の失敗を返す。
+      }
+      throw error;
+    }
+  }
+  const pats = createSqlPatStore(
+    (sql, ...args) => accountDb.prepare(sql).all(...args) as Record<string, unknown>[],
+  );
   const auditUrl = config.auditEngineUrl ?? (config.engineCommand ? undefined : config.engineUrl);
   const outbox = new AuditStore(
     (sql, ...args) => accountDb.prepare(sql).all(...args),
@@ -148,7 +189,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...(config.auditNamespace ? { namespace: config.auditNamespace } : {}),
     },
   );
-  const auditTimer = setInterval(() => {
+  const auditTimer = frozenAtStart ? undefined : setInterval(() => {
+    if (frozen()) return;
     if (auditUrl && outbox.pending()) {
       void outbox.flush().catch(() => console.warn("Audit delivery deferred"));
     }
@@ -181,7 +223,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     return p;
   }
   const resourceTimer = timeoutTimer(() => {
-    if (!closed) void account.resourceTick().catch((e: unknown) => console.warn(JSON.stringify({ event: "resource_monitor_tick_failed", error: String(e) })));
+    if (!closed && !frozen()) void account.resourceTick().catch((e: unknown) => console.warn(JSON.stringify({ event: "resource_monitor_tick_failed", error: String(e) })));
   }, Date.now);
   const account: AccountService = new AccountService(
     coreModule,
@@ -235,6 +277,8 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       ...(config.stage && {stage: config.stage}),
       ...(config.limits === undefined ? {} : { limits: config.limits }),
       ...(config.taskMinuteMs === undefined ? {} : { taskMinuteMs: config.taskMinuteMs }),
+      maintenanceFrozen: frozen,
+      pats,
       ai: {
         env:
           config.aiEnv ??
@@ -267,14 +311,17 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     Date.now,
     { reconcile: (warehouse) => gate(warehouse).reconcile(), abort: (warehouse, reason) => gate(warehouse).abortAll(undefined, reason) },
     resourceTimer,
-    (event) => outbox.enqueue([event]),
+    (event) => {
+      if (frozen()) return;
+      outbox.enqueue([event]);
+    },
   );
-  account.refreshResourceTimer();
-  if (config.gcCommand) {
+  if (!frozenAtStart) account.refreshResourceTimer();
+  if (config.gcCommand && !frozenAtStart) {
     account.enableCollection(new Readers((sql,...args) => accountDb.prepare(sql).all(...args)));
   }
-  const stopCollector = config.gcCommand ? startCollector(account,config.gcCommand,engineEnv) : undefined;
-  const stopTaskScheduler = config.taskCommand
+  const stopCollector = config.gcCommand && !frozenAtStart ? startCollector(account,config.gcCommand,engineEnv) : undefined;
+  const stopTaskScheduler = config.taskCommand && !frozenAtStart
     ? startTaskScheduler(account, config.taskCommand, engineEnv)
     : undefined;
   // 待機プール（`WARM_POOL_SIZE`）。プロセスを起動・停止するとき（engineCommand）だけ。共有のエンジンには実体がない。
@@ -295,7 +342,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   };
   let poolState: PoolState | undefined;
   const pool =
-    command === undefined
+    command === undefined || frozenAtStart
       ? undefined
       : new WarmPool(
           config.limits?.warm_pool ?? 0,
@@ -330,7 +377,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
         coreModule,
         name,
         {
-          auditNamespace: () => outbox.flush(),
+          auditNamespace: () => {
+            if (frozen()) throw maintenanceFrozenFailure();
+            return outbox.flush();
+          },
           ...(config.gcCommand ? {
             readLease: async (id: string, active: boolean, owner?: string) =>
               account.readLease(id, active, owner && runtimeId + owner),
@@ -367,10 +417,12 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   }
   // 再起動の後: 記録から戻した状態で動いている（停止中でない）ウェアハウスの門を作り直し、実体を合わせて自動停止の
   // タイマーを入れ直す（setTimeout はプロセスとともに消える。Workers版はDOのalarmが残る）。自動停止は再起動の時刻から数える。
-  for (const name of account.activeWarehouses()) {
-    void gate(name)
-      .reconcile()
-      .catch((e: unknown) => console.warn(JSON.stringify({ event: "warehouse_recover_failed", warehouse: name, error: String(e) })));
+  if (!frozenAtStart) {
+    for (const name of account.activeWarehouses()) {
+      void gate(name)
+        .reconcile()
+        .catch((e: unknown) => console.warn(JSON.stringify({ event: "warehouse_recover_failed", warehouse: name, error: String(e) })));
+    }
   }
   const auth = createAuth({
     database: authDb,
@@ -381,29 +433,59 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   });
   const accountApi: AccountApi = {
     beginAudit: (event) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
       outbox.begin(event);
       return null;
     }),
     audit: (events) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
       outbox.enqueue(events);
       return null;
     }),
-    openSession: (s, u) => capture(() => account.openSession(s, u)),
+    openSession: (s, u) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.openSession(s, u);
+    }),
     devCreateUser: (s, u) =>
       capture(() => {
+        if (frozen()) throw maintenanceFrozenFailure();
         account.devCreateUser(s, u);
         return null;
       }),
     queryTargets: (s, actor, cancel) => capture(() => account.queryTargets(s, actor, cancel)),
     ownsSession: (s, id, user) => capture(() => account.ownsSession(s, id, user)),
+    patCreate: (s, request) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.patCreate(s, request);
+    }),
+    patAccess: (hash) => capture(() => account.patAccess(hash)),
+    patRevoke: (s, id) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.patRevoke(s, id);
+    }),
     workbenchSession: (s) => capture(() => account.workbenchSession(s)),
     assistantStatus: (s) => capture(() => account.assistantStatus(s)),
-    invokeAssistant: (s, request) => capture(() => account.invokeAssistant(s, request)),
+    invokeAssistant: (s, request) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.invokeAssistant(s, request);
+    }),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
-    upload: (s, request) => capture(() => account.upload(s, request)),
-    execute: (s, q, allowed, op, actor, queryId, version, caller, deadlineMs) => capture(() => account.execute(s, q, allowed, op, actor, queryId, version, caller, deadlineMs)),
-    login: (s, id, name) => capture(() => account.login(s, id, name)),
-    completeSetup: (name, id, credential) => capture(() => account.completeSetup(name, id, credential)),
+    upload: (s, request) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.upload(s, request);
+    }),
+    execute: (s, q, allowed, op, actor, queryId, version, caller, deadlineMs) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.execute(s, q, allowed, op, actor, queryId, version, caller, deadlineMs);
+    }),
+    login: (s, id, name) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.login(s, id, name);
+    }),
+    completeSetup: (name, id, credential) => capture(() => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      return account.completeSetup(name, id, credential);
+    }),
     ping: async () => ({ ok: null }),
   };
   const deps = {
@@ -420,18 +502,22 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       sql: string,
       options?: import("../statement").WarehouseOptions,
     ) => {
+      if (frozen()) return errorResponse(maintenanceFrozenFailure());
       try {
         // 門を作る前に、プロセスの中のAccountでセッションを確かめる（ネイティブ版では往復がない）。知らない
         // セッションは門を作らずに断り、知らせたウェアハウスがセッションのものでなければ送り直させる。だから門は、
         // どれかのセッションが今使っているウェアハウスのぶんしか作られない（任意の値で門と写しを作らせない）。門・プロセスは
         // ウェアハウスのオブジェクトIDで引く（改名の後も同じ門。計画1A-03のステップ5）。
-        const info = account.sessionInfo(session);
+        // 通常SQLの照合補助IDは門へ渡す封筒に含めて届く。セッションの照合には実体の鍵を使い、
+        // gate.submit へは元の封筒を渡す（門が復号して文の照合補助IDを保持する）。
+        const realSession = decodeGateSubmitSession(session).session;
+        const info = account.sessionInfo(realSession);
         if (info.warehouse_id === null) {
           return errorResponse(edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session."));
         }
         if (info.warehouse_id !== name) return gateResponse({ kind: "redirect", warehouse: info.warehouse_id });
         if (options?.probe !== undefined) {
-          return Response.json({ version: await gate(name).probe(session, sql, options.probe === "with") });
+          return Response.json({ version: await gate(name).probe(realSession, sql, options.probe === "with") });
         }
         return await firstPage(pages, name, sql, await gate(name).submit(session, sql, options?.redirected === true, options?.allowed, options?.actor, pages, options?.pageRows, options?.deadlineMs), options?.pageRows);
       } catch (e) {
@@ -447,6 +533,17 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     if (deps.core.isBroken) deps.core = new CoreWasm(coreModule);
     return deps;
   });
+  const appFetch = app.fetch.bind(app);
+  app.fetch = ((request: Request, ...rest: unknown[]) => {
+    if (frozen()) {
+      const blocked = maintenanceFrozenResponseFor(
+        request,
+        { ACCOUNT_MAINTENANCE_FROZEN: "1" },
+      );
+      if (blocked !== null) return blocked;
+    }
+    return appFetch(request, ...(rest as []));
+  }) as typeof app.fetch;
   return {
     app,
     account,
@@ -459,10 +556,10 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       resourceTimer.clear();
       stopCollector?.();
       stopTaskScheduler?.();
-      clearInterval(auditTimer);
+      if (auditTimer !== undefined) clearInterval(auditTimer);
       for (const g of gates.values()) g.dispose();
       pool?.dispose();
-      // 待機中のプロセスを止め、その稼働を閉じる。
+      // 待機中のプロセスを止め、その稼働を閉じる（停止通知は凍結中も通す）。
       for (const [slot, p] of poolProcesses) {
         p.kill();
         try {
@@ -483,7 +580,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
           }
         }
       }
-      clearInterval(pageTimer);
+      if (pageTimer !== undefined) clearInterval(pageTimer);
       resultsDb.close();
       accountDb.close();
       authDb.close();

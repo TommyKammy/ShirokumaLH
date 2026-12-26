@@ -166,41 +166,9 @@ impl Engine {
             .iter()
             .zip(inferred_variants)
             .map(|(f, variant)| {
-                use DataType::*;
-                let logical_type = if let Some(kind) = variant {
-                    kind
-                } else {
-                    match f.data_type() {
-                        Int8 | Int16 | Int32 | Int64 => "BIGINT".into(),
-                        Float32 | Float64 => "DOUBLE".into(),
-                        Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
-                            format!("NUMBER({p},{s})")
-                        }
-                        Utf8 | LargeUtf8 | Utf8View => "VARCHAR".into(),
-                        Binary | LargeBinary | BinaryView => "BINARY".into(),
-                        Boolean => "BOOLEAN".into(),
-                        Date32 => "DATE".into(),
-                        FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
-                            let dimension = u32::try_from(*size).map_err(|_| {
-                                EngineError::new(
-                                    ErrorCode::InvalidParameterValue,
-                                    "VECTOR dimension must be between 1 and 4096.",
-                                )
-                            })?;
-                            let vector = shirokuma_core::vector::VectorType::new(dimension)
-                                .map_err(|err| EngineError::new(err.code, err.message))?;
-                            format!("VECTOR(FLOAT,{})", vector.dimension())
-                        }
-                        other => {
-                            return Err(EngineError::unsupported(format!(
-                                "Unsupported CTAS output type {other}"
-                            )));
-                        }
-                    }
-                };
                 Ok(ColumnSpec {
                     name: f.name().clone(),
-                    logical_type,
+                    logical_type: ctas_logical_type(f, variant.as_deref())?,
                     nullable: f.is_nullable(),
                 })
             })
@@ -354,6 +322,40 @@ impl Engine {
     }
 }
 
+fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
+    use DataType::*;
+    if let Some(kind) = variant {
+        return Ok(kind.to_string());
+    }
+    Ok(match f.data_type() {
+        Int8 | Int16 | Int32 | Int64 => "BIGINT".into(),
+        Float32 | Float64 => "DOUBLE".into(),
+        Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
+            format!("NUMBER({p},{s})")
+        }
+        Utf8 | LargeUtf8 | Utf8View => "VARCHAR".into(),
+        Binary | LargeBinary | BinaryView => "BINARY".into(),
+        Boolean => "BOOLEAN".into(),
+        Date32 | Date64 => "DATE".into(),
+        FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
+            let dimension = u32::try_from(*size).map_err(|_| {
+                EngineError::new(
+                    ErrorCode::InvalidParameterValue,
+                    "VECTOR dimension must be between 1 and 4096.",
+                )
+            })?;
+            let vector = shirokuma_core::vector::VectorType::new(dimension)
+                .map_err(|err| EngineError::new(err.code, err.message))?;
+            format!("VECTOR(FLOAT,{})", vector.dimension())
+        }
+        other => {
+            return Err(EngineError::unsupported(format!(
+                "Unsupported CTAS output type {other}; CTAS supports DATE but not TIMESTAMP or TIME."
+            )));
+        }
+    })
+}
+
 impl CtasPlan {
     /// Accept only the authorized scope with a physical version added to every dependency.
     pub fn matches_dml_scope(&self, expected: &StatementScope) -> bool {
@@ -425,5 +427,35 @@ impl CtasPlan {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctas_datetime_types_have_explicit_behavior() {
+        let field = |ty| Field::new("X", ty, true);
+        assert_eq!(
+            ctas_logical_type(&field(DataType::Date32), None).unwrap(),
+            "DATE"
+        );
+        assert_eq!(
+            ctas_logical_type(&field(DataType::Date64), None).unwrap(),
+            "DATE"
+        );
+        for ty in [
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+            DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond),
+        ] {
+            let err = ctas_logical_type(&field(ty.clone()), None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{ty}: {err}");
+            assert!(err.message.contains("TIMESTAMP or TIME"), "{err}");
+        }
+        assert_eq!(
+            ctas_logical_type(&field(DataType::Utf8), Some("VARIANT")).unwrap(),
+            "VARIANT"
+        );
     }
 }

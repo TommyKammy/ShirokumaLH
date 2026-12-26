@@ -168,6 +168,66 @@ fn replica_binds_the_same_request_as_the_primary() {
 }
 
 #[test]
+fn fixed_role_read_only_session_is_enforced_and_replicated() {
+    let mut p = setup();
+    let seed = p.next();
+    p.apply(Entry::OpenSessionFor {
+        key: "pat:1".into(),
+        issuer: "test".into(),
+        subject: "alice".into(),
+        display_name: None,
+        seed,
+        now: 20,
+        fixed_role: Some("analyst".into()),
+        read_only: true,
+        warehouse_id: None,
+        database_id: None,
+        schema_id: None,
+    })
+    .unwrap();
+    p.sql("pat:1", "USE WAREHOUSE wh").unwrap();
+    p.sql("pat:1", "USE SCHEMA sales.raw").unwrap();
+    let mut r = replay(&p.log);
+    assert!(bind(&r, "pat:1", "SELECT id FROM orders").is_ok());
+    assert_eq!(
+        p.sql("pat:1", "USE ROLE ACCOUNTADMIN").unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    assert_eq!(
+        p.sql("pat:1", "USE SECONDARY ROLES ALL").unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    assert_eq!(
+        p.sql("pat:1", "CREATE ROLE forbidden").unwrap_err(),
+        "INSUFFICIENT_PRIVILEGES"
+    );
+    // 固定ロールは利用者に無いロールを指定できない。
+    let seed = p.next();
+    assert_eq!(
+        p.apply(Entry::OpenSessionFor {
+            key: "pat:2".into(),
+            issuer: "test".into(),
+            subject: "alice".into(),
+            display_name: None,
+            seed,
+            now: 21,
+            fixed_role: Some("ACCOUNTADMIN".into()),
+            read_only: true,
+            warehouse_id: None,
+            database_id: None,
+            schema_id: None,
+        })
+        .unwrap_err(),
+        "OBJECT_NOT_FOUND"
+    );
+    let info = serde_json::json!({"op": "session_valid", "session": "pat:1"});
+    assert_eq!(
+        shirokuma_adapters_cloudflare::call(&mut r, info.to_string().as_bytes(),)["ok"]["valid"],
+        true
+    );
+}
+
+#[test]
 fn revoke_is_seen_by_the_replica_only_after_it_catches_up() {
     let mut p = setup();
     let mut r = replay(&p.log);
@@ -342,6 +402,11 @@ fn login(p: &mut Primary, key: &str, subject: &str) -> Result<Json, String> {
         display_name: Some(subject.into()),
         seed,
         now: 100,
+        fixed_role: None,
+        read_only: false,
+        warehouse_id: None,
+        database_id: None,
+        schema_id: None,
     })
 }
 
@@ -567,6 +632,11 @@ fn sign_in(p: &mut Primary, subject: &str, now_ms: i64) -> Json {
         display_name: None,
         seed,
         now: now_ms,
+        fixed_role: None,
+        read_only: false,
+        warehouse_id: None,
+        database_id: None,
+        schema_id: None,
     })
     .unwrap()
 }

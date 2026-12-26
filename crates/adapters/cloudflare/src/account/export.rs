@@ -3,7 +3,10 @@
 use super::*;
 use shirokuma_contracts::command::CopyExportSpec;
 use shirokuma_contracts::result::{ColumnType, Value};
-use shirokuma_core::operation::{Begun, OperationKind, OperationRequest, request_hash};
+use shirokuma_core::operation::{
+    Begun, ChildSpec, ChildState, ChildTarget, CommittedVersion, OperationKind, OperationRequest,
+    request_hash,
+};
 use shirokuma_sql::stage::{StagePrivilege, resolve_stage, resolve_stage_format};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,7 +391,7 @@ impl Account {
         let id = OperationId(operation.0);
         let pending = self
             .exports
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| internal("missing export reservation"))?;
         if result.file != pending.plan.file {
             return Err(internal("export result does not match the planned file"));
@@ -413,7 +416,42 @@ impl Account {
                 reply: json!({"kind": "done"}),
             });
         }
-        pending.result = Some(result.clone());
+        let plan = pending.plan.clone();
+        let op = self
+            .ledger
+            .operation(id)
+            .cloned()
+            .ok_or_else(|| internal("missing export operation"))?;
+        let mut ledger = self.ledger.clone();
+        if op.children.is_empty() {
+            // Upload is only attempted after this record is durable. Claim the
+            // send boundary in the same journal entry so a later reconciliation
+            // can distinguish an unsent export from one whose PUT may be live.
+            let at = op.updated_at;
+            ledger.add_child(
+                id,
+                op.epoch,
+                ChildSpec {
+                    target: ChildTarget::Table {
+                        table_uuid: export_target(&plan),
+                    },
+                    catalog: "stage".into(),
+                    body: plan.file.clone(),
+                    idempotency_key: None,
+                },
+                None,
+                None,
+                at,
+            )?;
+            ledger.claim_send(id, op.epoch, 0, None, at)?;
+        } else if op.child(0).is_some_and(|c| c.state == ChildState::Unsent) {
+            ledger.claim_send(id, op.epoch, 0, None, op.updated_at)?;
+        }
+        self.exports
+            .get_mut(&id)
+            .ok_or_else(|| internal("missing export reservation"))?
+            .result = Some(result.clone());
+        self.ledger = ledger;
         Ok(Applied {
             changed: true,
             reply: json!({"kind": "done"}),
@@ -457,13 +495,34 @@ impl Account {
             "rows": export_rows(&result),
             "operation": format_operation_id(id),
         });
-        let epoch = self
-            .ledger
-            .operation(id)
-            .ok_or_else(|| Error::new(ErrorCode::ObjectNotFound, "Operation does not exist."))?
-            .epoch;
+        let op =
+            self.ledger.operation(id).cloned().ok_or_else(|| {
+                Error::new(ErrorCode::ObjectNotFound, "Operation does not exist.")
+            })?;
         let mut ledger = self.ledger.clone();
-        ledger.finish_without_changes(id, epoch, Some(reply.to_string()), at)?;
+        if op.children.is_empty() {
+            ledger.finish_without_changes(id, op.epoch, Some(reply.to_string()), at)?;
+        } else {
+            let target = op
+                .child(0)
+                .and_then(|c| match &c.target {
+                    ChildTarget::Table { table_uuid } => Some(table_uuid.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| internal("missing export send target"))?;
+            ledger.set_result(id, reply.to_string())?;
+            ledger.record_committed(
+                id,
+                0,
+                CommittedVersion {
+                    table_uuid: target,
+                    snapshot_id: None,
+                    schema_id: 0,
+                },
+                at,
+            )?;
+            ledger.settle(id, at)?;
+        }
         self.ledger = ledger;
         self.exports.remove(&id);
         Ok(Applied {
@@ -510,7 +569,18 @@ impl Account {
                 });
             }
             let mut ledger = self.ledger.clone();
-            ledger.fail_before_send(id, op.epoch, Some(reply.to_string()), at)?;
+            if op
+                .children
+                .iter()
+                .all(|c| matches!(c.state, ChildState::Unsent | ChildState::Cancelled))
+            {
+                ledger.fail_before_send(id, op.epoch, Some(reply.to_string()), at)?;
+            } else {
+                // A definite storage rejection proves the PUT did not create an
+                // object; a lost/ambiguous response never calls FailExport.
+                ledger.set_result(id, reply.to_string())?;
+                ledger.record_proven_failure(id, 0, at)?;
+            }
             self.ledger = ledger;
         }
         self.exports.remove(&id);
@@ -519,4 +589,70 @@ impl Account {
             reply,
         })
     }
+
+    /// Reconcile an undecided stage export. No upload can start before
+    /// ExportReady is durable, so a missing result proves the export unsent.
+    /// With a stored result, the stage object must be checked by retrying the
+    /// same operation ID; until then the operation stays protected.
+    pub(super) fn reconcile_export(
+        &mut self,
+        session: &str,
+        _actor: U128,
+        id: OperationId,
+        now: i64,
+    ) -> Result<Applied> {
+        let at = Timestamp(now.saturating_mul(1000));
+        let pending = self
+            .exports
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| internal("missing export reservation"))?;
+        let op = self
+            .ledger
+            .operation(id)
+            .cloned()
+            .ok_or_else(|| internal("missing export operation"))?;
+        if op.state.is_decided() {
+            return self.operation_rows(session, id);
+        }
+        if pending.result.is_none() {
+            let failure = error_json(&Error::new(
+                ErrorCode::CatalogVersionChanged,
+                "The export was abandoned before upload.",
+            ));
+            let mut ledger = self.ledger.clone();
+            if op.state == OperationState::Running {
+                ledger.fail_before_send(id, op.epoch, Some(failure.to_string()), at)?;
+            }
+            self.ledger = ledger;
+            self.exports.remove(&id);
+            let mut r = self.operation_rows(session, id)?;
+            r.changed = true;
+            return Ok(r);
+        }
+        let changed = if op.state == OperationState::Running
+            && op
+                .child(0)
+                .is_some_and(|c| c.state == ChildState::MaybeSent)
+        {
+            let mut ledger = self.ledger.clone();
+            ledger.mark_unknown(id, 0, at)?;
+            ledger.settle(id, at)?;
+            self.ledger = ledger;
+            true
+        } else {
+            false
+        };
+        Ok(Applied {
+            changed,
+            reply: error_json(&Error::new(
+                ErrorCode::OperationOutcomeUnknown,
+                "The export outcome is unknown. Retry the same operation ID to verify the stage object.",
+            )),
+        })
+    }
+}
+
+fn export_target(plan: &ExportPlan) -> String {
+    format!("export:{}", plan.file)
 }

@@ -9,6 +9,8 @@ export interface Env extends StageEnv {
   GC_TOKEN?: string;
   GC_WORKFLOW?: Workflow;
   TASK_WORKFLOW?: Workflow;
+  /** "1" の間は管理用の処理（GC・CLONE・定期Workflow）を凍結する（ADR-0003、3B-01/03）。 */
+  ACCOUNT_MAINTENANCE_FROZEN?: string;
   /** 復元した正本でだけ使用する一回限りの失効記録のID。 */
   ACCOUNT_RESTORE_ID?: string;
   /** アカウント専用の監査用ストリームと、書き込み先の Iceberg 名前空間。 */

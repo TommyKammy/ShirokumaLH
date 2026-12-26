@@ -1,6 +1,6 @@
 // ウェアハウスDOの起動・停止の規則（計画06b）。Budget DOとContainerは差し替える。
 import { describe, expect, it } from "vitest";
-import { BudgetPolicy, DEFAULT_CONFIG, type Lease, type LedgerStore } from "../src/budget";
+import { BudgetPolicy, DEFAULT_CONFIG, type BudgetConfig, type Lease, type LedgerStore } from "../src/budget";
 import {
   HEARTBEAT_SECONDS,
   WarehouseController,
@@ -37,15 +37,27 @@ class MemoryLedger implements LedgerStore {
 const T0 = Date.UTC(2026, 11, 10, 12, 0, 0);
 
 function harness(
-  opts: { budget?: BudgetClient; startFails?: boolean; launchThenFail?: boolean; slowStart?: boolean } = {},
+  opts: {
+    budget?: BudgetClient;
+    startFails?: boolean;
+    launchThenFail?: boolean;
+    slowStart?: boolean;
+    config?: Partial<BudgetConfig>;
+  } = {},
 ) {
   let now = T0;
   const ledger = new MemoryLedger();
-  const policy = new BudgetPolicy(ledger, DEFAULT_CONFIG, () => `lease-${ledger.leases.size + 1}`);
+  const makePolicy = (config: Partial<BudgetConfig> = {}) =>
+    new BudgetPolicy(
+      ledger,
+      { ...DEFAULT_CONFIG, ...opts.config, ...config },
+      () => `lease-${ledger.leases.size + 1}`,
+    );
+  let policy = makePolicy();
   let releaseGate: Promise<void> | undefined;
   let acquireGate: Promise<void> | undefined;
   let acquireDelayMs = 0;
-  const budget: BudgetClient = opts.budget ?? {
+  const defaultBudget: BudgetClient = {
     acquire: async (w, t) => {
       await acquireGate;
       const g = policy.acquire(w, t, now);
@@ -53,12 +65,21 @@ function harness(
       return g;
     },
     heartbeat: async (id) => policy.heartbeat(id, now),
-    release: async (id) => {
-      await releaseGate;
-      policy.release(id, now);
+    release: async (id, stoppedAt) => {
+      policy.release(id, now, stoppedAt);
     },
   };
+  const budget: BudgetClient = opts.budget ?? defaultBudget;
+  let releaseFails = false;
+  const rawRelease = budget.release.bind(budget);
+  budget.release = async (id, stoppedAt) => {
+    await releaseGate;
+    if (releaseFails) throw new Error("budget release failed");
+    await rawRelease(id, stoppedAt);
+  };
   let destroyFails = false;
+  let destroyDelayMs = 0;
+  let lingerAfterDestroy = false;
   let runningLease: string | undefined;
   let delayStopNotice = false;
   const lateNotices: string[] = [];
@@ -71,6 +92,8 @@ function harness(
   const events: string[] = [];
   const schedules: { at: number; callback: Callback; leaseId: string }[] = [];
   let running = false;
+  let runningSince: number | undefined;
+  let totalRunningMs = 0;
   let stored: StoredLease | undefined;
   let controller!: WarehouseController;
   const container = {
@@ -81,13 +104,18 @@ function harness(
       if (opts.startFails) throw new Error("no instance");
       if (opts.slowStart) await new Promise((r) => setTimeout(r, 5));
       running = true;
+      runningSince = now;
       if (opts.launchThenFail) throw new Error("not ready");
     },
     destroy: async () => {
       events.push("destroy");
       if (destroyFails) throw new Error("destroy failed");
+      if (lingerAfterDestroy) return; // 成功応答を返すが、実体はまだ動いている
+      if (destroyDelayMs > 0) now += destroyDelayMs; // 停止処理に時間がかかる（時計が進む）
       if (running) {
+        if (runningSince !== undefined) totalRunningMs += Math.max(0, now - runningSince);
         running = false;
+        runningSince = undefined;
         // 終了の通知（monitor()）は使わない。止めた側（controller）が台帳を閉じる。
         // delayStopNotices() は、古い稼働の stopped() が遅れて呼ばれる場合を作る。
         if (delayStopNotice) lateNotices.push(runningLease!);
@@ -129,7 +157,11 @@ function harness(
     }
   };
   const crash = () => {
-    running = false;
+    if (running) {
+      if (runningSince !== undefined) totalRunningMs += Math.max(0, now - runningSince);
+      running = false;
+      runningSince = undefined;
+    }
   };
   return {
     controller,
@@ -141,9 +173,28 @@ function harness(
     isRunning: () => running,
     stored: () => stored,
     pending: () => schedules.map((x) => `${x.callback} ${x.leaseId}`),
+    actualSeconds: () => totalRunningMs / 1000,
+    budgetStatus: () => policy.status(now),
+    /** 変数を変えて再デプロイした場合（台帳は同じで規則だけが変わる）。 */
+    recalibrate: (config: Partial<BudgetConfig> = {}) => {
+      policy = makePolicy(config);
+    },
+    setNow: (at: number) => {
+      now = at;
+    },
+    setReleaseFails: (v: boolean) => {
+      releaseFails = v;
+    },
     setDestroyFails: (v: boolean) => {
       destroyFails = v;
     },
+    setDestroyDelay: (ms: number) => {
+      destroyDelayMs = ms;
+    },
+    setLingerAfterDestroy: (v: boolean) => {
+      lingerAfterDestroy = v;
+    },
+    lastStopFailure: () => controller.lastStopFailure(),
     delayStopNotices: () => {
       delayStopNotice = true;
     },
@@ -441,6 +492,176 @@ describe("ウェアハウスDOの停止", () => {
     expect(h.events).toEqual([]);
     expect([...h.ledger.leases.values()][0]?.endedAt).not.toBeNull();
     expect(h.stored()).toBeUndefined();
+  });
+
+  it("通常停止で実体の稼働時間とBudgetの秒数が一致し、稼働が閉じる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    await h.advance(300_000);
+    await h.controller.stop();
+    expect(h.isRunning()).toBe(false);
+    expect(h.actualSeconds()).toBe(300);
+    expect(h.budgetStatus().usedSeconds).toBe(300);
+    expect(h.budgetStatus().active).toEqual([]);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 300_000);
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("停止の知らせが遅れて届いても、実際に止まった時刻でBudgetの秒数を閉じる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    // 実体は T0+120s に止まったが、通知は T0+200s に届いた。
+    h.setNow(T0 + 200_000);
+    expect(await h.controller.stopped(id, T0 + 120_000)).toBe(true);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 120_000);
+    expect(h.budgetStatus().usedSeconds).toBe(120);
+    expect(h.stored()).toBeUndefined();
+    // 同じ通知がもう一度届いても二重に閉じない。
+    h.setNow(T0 + 300_000);
+    expect(await h.controller.stopped(id, T0 + 120_000)).toBe(true);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 120_000);
+    expect(h.budgetStatus().usedSeconds).toBe(120);
+  });
+
+  it("異常終了は次の報告で検知して閉じ、再起動できる（検知までの遅れは多めに数える）", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const first = h.stored()!.id;
+    await h.advance(45_000);
+    h.crash(); // T0+45s で実体が自分で止まった
+    await h.advance(45_000); // T0+90s の報告で気づく
+    expect(h.isRunning()).toBe(false);
+    expect(h.actualSeconds()).toBe(45);
+    expect(h.ledger.get(first)?.endedAt).toBe(T0 + HEARTBEAT_SECONDS * 1000);
+    expect(h.budgetStatus().usedSeconds).toBe(HEARTBEAT_SECONDS);
+    expect(h.budgetStatus().usedSeconds - h.actualSeconds()).toBeLessThanOrEqual(HEARTBEAT_SECONDS);
+    expect(h.stored()).toBeUndefined();
+    const again = await h.controller.start("lite");
+    expect(again).toMatchObject({ ok: true, alreadyRunning: false });
+    if (!again.ok) return;
+    expect(again.lease.id).not.toBe(first);
+    expect(h.ledger.get(first)?.endedAt).toBe(T0 + HEARTBEAT_SECONDS * 1000);
+    expect(h.ledger.get(again.lease.id)?.endedAt).toBeNull();
+  });
+
+  it("停止に失敗したら実体と台帳を残して検知し、再試行で止めて実際の秒数に合わせる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    await h.advance(10_000);
+    h.setDestroyFails(true);
+    await expect(h.controller.stop()).rejects.toThrow("could not be stopped");
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()?.id).toBe(id);
+    expect(h.ledger.get(id)?.endedAt).toBeNull();
+    expect(h.controller.lastStopFailure()).toMatchObject({ phase: "destroy", leaseId: id, retries: 1 });
+    expect(h.pending()).toContain(`enforceMaxRun ${id}`);
+    // 1回目の再試行も失敗しても、稼働を残したまま再試行を続ける。
+    await h.advance(30_000);
+    expect(h.isRunning()).toBe(true);
+    expect(h.ledger.get(id)?.endedAt).toBeNull();
+    expect(h.controller.lastStopFailure()).toMatchObject({ phase: "destroy", leaseId: id, retries: 2 });
+    h.setDestroyFails(false);
+    await h.advance(30_000);
+    expect(h.isRunning()).toBe(false);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 70_000);
+    expect(h.actualSeconds()).toBe(70);
+    expect(h.budgetStatus().usedSeconds).toBe(70);
+    expect(h.controller.lastStopFailure()).toBeNull();
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("destroy() の応答が遅いときは完了後に止まったことを確認した時刻で台帳を閉じる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    await h.advance(10_000);
+    h.setDestroyDelay(5_000);
+    await h.controller.stop();
+    expect(h.isRunning()).toBe(false);
+    expect(h.actualSeconds()).toBe(15);
+    expect(h.budgetStatus().usedSeconds).toBe(15);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 15_000);
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("destroy() の成功応答の後も稼働していれば台帳を閉じず、alarmの再試行で止める", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    await h.advance(10_000);
+    h.setLingerAfterDestroy(true);
+    await expect(h.controller.stop()).rejects.toThrow("could not be stopped");
+    expect(h.isRunning()).toBe(true);
+    expect(h.stored()?.id).toBe(id);
+    expect(h.ledger.get(id)?.endedAt).toBeNull();
+    expect(h.lastStopFailure()).toMatchObject({ phase: "destroy", leaseId: id, retries: 1 });
+    expect(h.pending()).toContain(`enforceMaxRun ${id}`);
+    // まだ動いているので同時稼働の枠も返さない。
+    expect(h.policy.acquire("OTHER", "lite", T0 + 10_000)).toMatchObject({ ok: false, reason: "concurrency_limit" });
+    h.setLingerAfterDestroy(false);
+    await h.advance(30_000);
+    expect(h.isRunning()).toBe(false);
+    expect(h.actualSeconds()).toBe(40);
+    expect(h.budgetStatus().usedSeconds).toBe(40);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 40_000);
+    expect(h.lastStopFailure()).toBeNull();
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("停止を台帳に書けなければ停止時刻を残して再試行し、遅れて書けても実際の秒数で閉じる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const id = h.stored()!.id;
+    await h.advance(10_000);
+    h.setReleaseFails(true);
+    await expect(h.controller.stop()).rejects.toThrow("could not be stopped");
+    expect(h.isRunning()).toBe(false);
+    expect(h.stored()?.stoppedAt).toBe(T0 + 10_000);
+    expect(h.ledger.get(id)?.endedAt).toBeNull();
+    expect(h.controller.lastStopFailure()).toMatchObject({ phase: "release", leaseId: id });
+    expect(h.pending()).toContain(`enforceMaxRun ${id}`);
+    h.setReleaseFails(false);
+    await h.advance(30_000);
+    expect(h.ledger.get(id)?.endedAt).toBe(T0 + 10_000);
+    expect(h.actualSeconds()).toBe(10);
+    expect(h.budgetStatus().usedSeconds).toBe(10);
+    expect(h.controller.lastStopFailure()).toBeNull();
+    expect(h.stored()).toBeUndefined();
+  });
+
+  it("予算到達で停止に失敗しても再試行して止め、実際の秒数で閉じて翌月は再起動できる", async () => {
+    const h = harness();
+    await h.controller.start("lite");
+    const first = h.stored()!.id;
+    await h.advance(50_000);
+    // 変数を変えて再デプロイした（同じ台帳に厳しい予算）。
+    h.recalibrate({ freeFraction: 0, overageUsd: 0 });
+    h.setDestroyFails(true);
+    await h.advance(40_000); // T0+90s の報告で monthly_budget
+    expect(h.isRunning()).toBe(true);
+    expect(h.ledger.get(first)?.endedAt).toBeNull();
+    expect(h.controller.lastStopFailure()).toMatchObject({ phase: "destroy", leaseId: first });
+    h.setDestroyFails(false);
+    await h.advance(30_000); // T0+120s の再試行で停止
+    expect(h.isRunning()).toBe(false);
+    expect(h.ledger.get(first)?.endedAt).toBe(T0 + 120_000);
+    expect(h.actualSeconds()).toBe(120);
+    expect(h.budgetStatus().usedSeconds).toBe(120);
+    expect(h.controller.lastStopFailure()).toBeNull();
+    expect(h.stored()).toBeUndefined();
+    // 同じ月は予算で拒否する。
+    expect(await h.controller.start("lite")).toMatchObject({ ok: false, reason: "monthly_budget" });
+    // 翌月は再び許可される（月の台帳が新しくなる）。
+    h.setNow(Date.UTC(2027, 0, 1, 0, 0, 1));
+    h.recalibrate();
+    const next = await h.controller.start("lite");
+    expect(next).toMatchObject({ ok: true, alreadyRunning: false });
+    if (!next.ok) return;
+    expect(next.lease.id).not.toBe(first);
+    expect(h.budgetStatus().active.map((l) => l.id)).toEqual([next.lease.id]);
   });
 
   it("前の稼働の終了の通知が次の起動の後に届いても、新しい稼働を閉じない", async () => {

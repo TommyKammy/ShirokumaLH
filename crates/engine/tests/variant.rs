@@ -182,3 +182,38 @@ async fn policy_casts_use_declared_logical_types_and_preserve_plain_varchar() {
         ]
     );
 }
+
+#[test]
+fn type_aliases_map_to_expected_iceberg_types() {
+    use iceberg::spec::{PrimitiveType, Type};
+    assert!(matches!(
+        iceberg_type("DEC").unwrap(),
+        Type::Primitive(PrimitiveType::Decimal {
+            precision: 38,
+            scale: 0
+        })
+    ));
+    for text in [
+        "CHAR VARYING",
+        "CHARACTER VARYING(4)",
+        "VARCHAR(4)",
+        "DATETIME",
+        "TIMESTAMP",
+        "TIMESTAMP_NTZ(9)",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_TZ",
+        "DOUBLE PRECISION",
+        "REAL",
+        "NUMERIC(10,2)",
+    ] {
+        assert!(iceberg_type(text).is_ok(), "{text}");
+    }
+    assert!(matches!(
+        iceberg_type("CHARACTER VARYING").unwrap(),
+        Type::Primitive(PrimitiveType::String)
+    ));
+    assert!(matches!(
+        iceberg_type("DATETIME").unwrap(),
+        Type::Primitive(PrimitiveType::Timestamp)
+    ));
+}

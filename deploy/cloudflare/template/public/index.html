@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ShirokumaLH 導入ガイド（Cloudflare）</title>
+  <style>
+    :root { color-scheme: light dark; --fg: #1d2433; --bg: #f6f7f9; --card: #ffffff; --muted: #5a6475; --line: #d8dde6; --accent: #b44d00; --warn-bg: #fff4e5; }
+    @media (prefers-color-scheme: dark) { :root { --fg: #e8ecf3; --bg: #12161d; --card: #1b222c; --muted: #a7b2c2; --line: #303b49; --accent: #ffb066; --warn-bg: #2b2115; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.7; }
+    main { max-width: 880px; margin: 0 auto; padding: 24px 16px 56px; }
+    h1 { font-size: 1.8rem; line-height: 1.3; margin: 0 0 8px; }
+    h2 { font-size: 1.2rem; margin: 28px 0 8px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+    p, li { font-size: 0.98rem; }
+    a { color: var(--accent); text-underline-offset: 2px; }
+    .banner, .warn, section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin: 14px 0; }
+    .banner { border-left: 5px solid var(--accent); }
+    .warn { background: var(--warn-bg); border-left: 5px solid var(--accent); }
+    .muted { color: var(--muted); font-size: 0.9rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+    ol, ul { padding-left: 1.4em; }
+    .links li { margin: 4px 0; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ShirokumaLH 導入ガイド（Cloudflare）</h1>
+  <p class="muted">3D-02 配布用の独立した静的ガイドです。このページ自体には秘密入力・アカウント情報・外部スクリプト・外部スタイルシート・画像読み込みはありません。</p>
+
+  <div class="banner">
+    <strong>このページは導入ガイド専用です。</strong>
+    Cloudflare の Deploy ボタンが配備するのは<strong>導入ガイドの HTML だけ</strong>です。ShirokumaLH 本体の Worker、Durable Objects、D1、R2、Basin Catalog、Pipelines、名前付きステージ、OIDC 構成は配備しません。本体の導入は下記のソース内手順と既存の <code>deploy/cloudflare/config.mjs</code>・Wrangler で別途行います。
+  </div>
+
+  <div class="warn">
+    <strong>費用・利用枠の注意:</strong>
+    このガイドを配備してアクセスすると、Cloudflare アカウントの Workers 配備・リクエスト・転送などが利用枠や料金の対象になる場合があります。事前に費用のガードを確認し、不要になったガイド Worker は撤去してください。このガイドには秘密を入力しないでください。
+  </div>
+
+  <section>
+    <h2>ローカルで確認する</h2>
+    <p>このページと同じ HTML は配布物・ソースの <code>deploy/cloudflare/template/public/index.html</code> にあり、ブラウザーで直接開いて内容を確認できます。外部依存を持たない単一 HTML です。ソース内の手順は下記リンク（リポジトリ origin が公開されている場合のみ閲覧可能。公開状態は未確認）を参照するか、手元のチェックアウトで確認してください。</p>
+    <p class="muted">このガイドの配備はローカル検証では実行しません。実デプロイ・秘密の設定・本体の配備は行わず、設定確認と手順の確認だけに使います。</p>
+  </section>
+
+  <section>
+    <h2>設定確認の順序</h2>
+    <ol>
+      <li><strong>設定確認（OIDC / 識別子）:</strong> 秘密を含まないリポジトリ外の <code>site.json</code> に <code>prefix</code>、HTTPS の <code>origin</code>・<code>issuer</code>、<code>clientId</code>、<code>adminSubject</code>、D1 の <code>databaseId</code>、監査ストリームの <code>streamId</code>、<code>audit_</code> + 32桁16進の <code>auditNamespace</code> を設定します。トークン・パスワード・クライアント秘密は書かず、0600 のリポジトリ外秘密ファイルまたは秘密管理機構だけに置きます。ローカル dry-run の <code>node scripts/stage3d-package-guide.mjs cloudflare --config "$HOME/lh/site.json"</code> で検証できます。</li>
+      <li><strong>OIDC 構成:</strong> IdP のクライアントに <code>&lt;origin&gt;/api/auth/callback/oidc</code> を登録し、発行者・クライアント ID・最初の管理者の検証済み <code>sub</code> を設定します。開発用サインアップと開発用セッションは無効のままにします。</li>
+      <li><strong>Basin Catalog と専用 R2:</strong> 専用の非公開 R2 バケットと Basin Catalog を用意し、自動メンテナンス（compaction・snapshot expiration）を無効にします。カタログ URI・ウェアハウス・トークンは 0600 のリポジトリ外ファイルに置き、共有バケットや結果用バケットへ流用しません。</li>
+      <li><strong>Pipelines と監査ストリーム:</strong> D1 <code>&lt;prefix&gt;-auth</code> と非公開の結果用 R2 <code>&lt;prefix&gt;-results</code>（<code>query-results/</code> に1日後の削除規則）を作り、21列の <code>audit.json</code> から構造化ストリームと Iceberg sink を作ります。出力表は21列を定義順に明示し、Worker のバインドだけを許可します。</li>
+      <li><strong>名前付きステージ:</strong> 使う場合、<code>STAGE_ENDPOINT</code>・<code>STAGE_REGION</code>・<code>STAGE_BUCKET</code> をエッジの変数に、<code>STAGE_ACCESS_KEY_ID</code>・<code>STAGE_SECRET_ACCESS_KEY</code>・<code>STAGE_ENCRYPTION_KEY</code> を秘密だけに設定します。暗号鍵は復元用に別保管し、署名 URL の到達先を CLI 端末から確認します。</li>
+      <li><strong>本体のデプロイ順序:</strong> 既存の <code>config.mjs</code> で設定生成 → D1 移行を適用 → Warehouse Worker（MaintenanceDO の v2 移行と管理用イメージを含む）→ Edge Worker の順にデプロイします。内部管理用経路を使う場合だけ既存手順に従い、旧外部経路と混在させません。このガイドはこれらのデプロイを実行しません。</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>疎通確認と撤去</h2>
+    <ol>
+      <li><strong>疎通:</strong> 既定はローカル dry-run で、確認対象と手順だけを表示します。実通信は <code>--step connectivity --live</code> を明示したときだけ、HTTPS GET（リダイレクト追従なし・タイムアウト・認証情報送信なし）で行います。例示用の予約ドメインでは実行しません。エッジの <code>/healthz</code> と OIDC discovery を確認し、認証付き CLI の読み取りと監査履歴の反映も確認します。</li>
+      <li><strong>安全な撤去:</strong> 先に書き込みを止め、Task/Pipe/GC/Workflow の定期実行を止め、実行中の文と Container の稼働が0台であることを確認します。入口を閉じ、監査配送を終え、証跡・鍵・バックアップを保全してから、既存手順に従って専用の Worker・D1・R2・Basin Catalog・Pipelines・秘密だけを削除します。共有カタログ・共有バケット・他環境の資源は削除しません。このガイド Worker 自身も不要なら撤去します。</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>ソース内手順へのリンク</h2>
+    <p class="muted">リンク先はこのリポジトリの実 origin のソース版です。origin の公開状態は未確認のため、非公開の場合は手元のチェックアウトで同じパスを参照してください。</p>
+    <ul class="links">
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/deploy/cloudflare/README.md">Cloudflare 配布手順（deploy/cloudflare/README.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/deploy/cloudflare/template/README.md">Deploy テンプレート案内（deploy/cloudflare/template/README.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/stage3d-onboarding.md">導入・疎通ガイド（docs/ops/stage3d-onboarding.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/stage3d-update-restore.md">更新・復旧・書込み再開後照合・安全な撤去（docs/ops/stage3d-update-restore.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/stage3d-package.md">配布物と検証（docs/ops/stage3d-package.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/production-06a-basin.md">Basin Catalog の手順（docs/ops/production-06a-basin.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/cloudflare-cost-guard.md">費用のガード（docs/ops/cloudflare-cost-guard.md）</a></li>
+      <li><a href="https://github.com/TommyKammy/ShirokumaLH/blob/main/docs/ops/cloudflare-restore.md">元環境を保持する Cloudflare 復元（docs/ops/cloudflare-restore.md）</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

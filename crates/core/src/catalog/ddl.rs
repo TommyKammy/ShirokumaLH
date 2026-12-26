@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::{
     AssignmentKey, Catalog, Detail, FutureKey, GrantKey, GrantTarget, MlModelState, NameContext,
-    Object, ObjectState, Principal, RoleSet,
+    Object, ObjectState, Principal, RoleSet, TaskState,
 };
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{IdAllocator, ObjectId, OperationId, Timestamp};
@@ -1260,10 +1260,16 @@ impl Catalog {
                             pipe.table = map(pipe.table).unwrap_or(pipe.table);
                             pipe.stage = map(pipe.stage).unwrap_or(pipe.stage);
                             pipe.format = pipe.format.map(|id| map(id).unwrap_or(id));
+                            // 複製先は明示的な再開まで自動取り込みを予約しない。
+                            pipe.paused = true;
+                            pipe.next_check_at = None;
                         }
                         if let Detail::Task(task) = &mut detail {
                             task.parent = task.parent.map(|id| map(id).unwrap_or(id));
                             task.when_stream = task.when_stream.map(|id| map(id).unwrap_or(id));
+                            // 複製先は明示的な再開まで定期実行を予約しない。
+                            task.state = TaskState::Suspended;
+                            task.next_run_at = None;
                         }
                         detail
                     },

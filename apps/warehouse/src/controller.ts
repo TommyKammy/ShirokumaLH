@@ -26,7 +26,8 @@ export const DESTROY_RETRY_SECONDS = 30;
 export interface BudgetClient {
   acquire(warehouse: string, instanceType: InstanceType): Promise<Grant | Denial>;
   heartbeat(leaseId: string): Promise<HeartbeatResult>;
-  release(leaseId: string): Promise<void>;
+  /** `stoppedAt` は実際に止まった時刻（停止の知らせが遅れた・再試行のときに使う。省略時は現在）。 */
+  release(leaseId: string, stoppedAt?: number): Promise<void>;
 }
 
 export interface ContainerOps {
@@ -55,6 +56,17 @@ export interface StoredLease {
   runDeadline: number;
   expiresAt: number;
   maxLifetimeSeconds: number;
+  /** 実体を止めたと確認した時刻。台帳への停止の書き込みを再試行する間、同じ時刻で閉じるために残す。 */
+  stoppedAt?: number;
+}
+
+/** 停止の失敗（検知と回復の記録）。解決するまで `/_control/status` とログで追える。 */
+export interface StopFailure {
+  phase: "destroy" | "release";
+  leaseId: string;
+  at: number;
+  detail: string;
+  retries: number;
 }
 
 export interface LeaseStorage {
@@ -80,6 +92,50 @@ export class WarehouseController {
 
   /** 起動と停止を1つずつ行う（起動は許可の取得からポートが開くまで）。 */
   private queue: Promise<unknown> = Promise.resolve();
+
+  /** 直近の停止失敗。再試行で停止と台帳の記録が済んだら消す。 */
+  private stopFailure: StopFailure | null = null;
+
+  /** 停止の失敗を記録し、構造化ログで運用に知らせる（秘密は含めない）。 */
+  private stopFailed(phase: StopFailure["phase"], leaseId: string, error: unknown): void {
+    const at = this.now();
+    const retries =
+      this.stopFailure?.leaseId === leaseId && this.stopFailure.phase === phase
+        ? this.stopFailure.retries + 1
+        : 1;
+    const detail = error instanceof Error ? error.message : String(error);
+    this.stopFailure = { phase, leaseId, at, detail, retries };
+    console.warn(
+      JSON.stringify({
+        event: "warehouse_stop_failed",
+        warehouse: this.warehouse,
+        phase,
+        lease_id: leaseId,
+        retries,
+        retry_seconds: DESTROY_RETRY_SECONDS,
+        error: detail,
+      }),
+    );
+  }
+
+  /** 停止と台帳の記録が済んだ。失敗していたら回復を記録する。 */
+  private stopRecovered(leaseId: string): void {
+    if (this.stopFailure?.leaseId !== leaseId) return;
+    console.log(
+      JSON.stringify({
+        event: "warehouse_stop_recovered",
+        warehouse: this.warehouse,
+        lease_id: leaseId,
+        retries: this.stopFailure.retries,
+      }),
+    );
+    this.stopFailure = null;
+  }
+
+  /** 解決していない停止の失敗（運用の確認用）。 */
+  lastStopFailure(): StopFailure | null {
+    return this.stopFailure === null ? null : { ...this.stopFailure };
+  }
 
   private serialize<T>(f: () => Promise<T>): Promise<T> {
     const run = this.queue.then(f);
@@ -107,7 +163,10 @@ export class WarehouseController {
     if (current !== undefined) {
       // 前の稼働のContainerは自分で止まっていた（アイドル停止など。報告がまだ気づいていない）。新しい稼働の前に
       // 台帳を閉じ、その予定を消す。残すと古いalarmがDOを動かし、新しい稼働のアイドル停止を遅らせる。
-      await this.stopped(current.id);
+      if (!(await this.stopped(current.id))) {
+        // 前の停止を台帳に書けないまま新しい稼働を始めない（同時稼働と累計を二重にしない）。
+        return { ok: false, reason: "ledger_unavailable", detail: "the previous stop could not be recorded" };
+      }
     }
     let grant: Grant | Denial;
     try {
@@ -120,7 +179,23 @@ export class WarehouseController {
     // 数えなくなった後までContainerが動くことはない。
     const lifetime = Math.floor((grant.lease.expiresAt - this.now()) / 1000) - LIFETIME_SLACK_SECONDS;
     if (lifetime < MIN_LIFETIME_SECONDS) {
-      await this.budget.release(grant.lease.id).catch(() => undefined);
+      const stoppedAt = this.now();
+      try {
+        await this.budget.release(grant.lease.id, stoppedAt);
+      } catch (e) {
+        // 起動しない稼働の停止も台帳に書けるまで再試行する（書けないままにすると枠が寿命まで残る）。
+        this.stopFailed("release", grant.lease.id, e);
+        await this.storage.put({
+          id: grant.lease.id,
+          instanceType,
+          startedAt: grant.lease.startedAt,
+          runDeadline: grant.lease.runDeadline,
+          expiresAt: grant.lease.expiresAt,
+          maxLifetimeSeconds: lifetime,
+          stoppedAt,
+        });
+        await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", grant.lease.id);
+      }
       return { ok: false, reason: "start_failed", detail: `the grant left only ${lifetime}s of lifetime` };
     }
     const lease: StoredLease = {
@@ -147,21 +222,44 @@ export class WarehouseController {
     return { ok: true, alreadyRunning: false, lease };
   }
 
-  /** 停止。処理中の起動があれば、それが終わってから止める。止まっていれば止めない（ウェアハウスのDOは何度でも呼ぶ）。 */
+  /**
+   * 停止。処理中の起動があれば、それが終わってから止める。止まっていれば止めない（ウェアハウスのDOは何度でも呼ぶ）。
+   * 実体を止められない・台帳に停止を書けないときは、稼働と台帳を残して再試行を予定し、例外で知らせる。
+   */
   stop(): Promise<void> {
     return this.serialize(async () => {
       const lease = await this.storage.get();
-      if (this.container.running()) await this.container.destroy();
-      if (lease !== undefined) await this.releaseLease(lease.id);
+      if (lease !== undefined) {
+        if (this.container.running()) {
+          const stopped = await this.destroyAndConfirm(lease.id);
+          if (!stopped) throw new Error("the container could not be stopped and recorded");
+          return;
+        }
+        if (!(await this.releaseLease(lease.id, this.now()))) {
+          throw new Error("the stop could not be recorded");
+        }
+        return;
+      }
+      if (!this.container.running()) return;
+      let failure: unknown;
+      try {
+        await this.container.destroy();
+      } catch (e) {
+        failure = e;
+      }
+      if (this.container.running()) {
+        const error = failure ?? new Error("the container is still running after destroy()");
+        this.stopFailed("destroy", "", error);
+        throw error;
+      }
     });
   }
 
-  /** alarm: 連続稼働の上限。 */
+  /** alarm: 連続稼働の上限（停止に失敗した後の再試行もこの経路）。 */
   async enforceMaxRun(leaseId: string): Promise<boolean> {
     const lease = await this.storage.get();
     if (lease === undefined || lease.id !== leaseId) return false;
-    await this.destroyAndConfirm(leaseId);
-    return true;
+    return this.destroyAndConfirm(leaseId);
   }
 
   /** alarm: Budget DOへの稼働の報告。止めたら真。 */
@@ -170,6 +268,14 @@ export class WarehouseController {
     if (lease === undefined || lease.id !== leaseId) return false;
     if (!this.container.running()) {
       // アイドル停止・寿命・Containerの異常終了で止まっていた。台帳に停止を書く。
+      console.log(
+        JSON.stringify({
+          event: "warehouse_container_exited",
+          warehouse: this.warehouse,
+          lease_id: leaseId,
+          detected_at: this.now(),
+        }),
+      );
       await this.stopped(leaseId);
       return false;
     }
@@ -182,8 +288,7 @@ export class WarehouseController {
     // RPCを待つ間に、停止と次の起動が済んでいることがある。古い稼働への応答で、新しい稼働を止めない。
     if ((await this.storage.get())?.id !== leaseId) return false;
     if (!hb.continue) {
-      await this.destroyAndConfirm(leaseId);
-      return true;
+      return this.destroyAndConfirm(leaseId);
     }
     await this.scheduler.schedule(this.heartbeatSeconds, "heartbeat", leaseId);
     return false;
@@ -192,38 +297,81 @@ export class WarehouseController {
   /**
    * Containerが止まった。`leaseId` は止まったContainerの稼働。
    * 次の起動の後に呼ばれても、新しい稼働を閉じない（台帳はその稼働だけを閉じ、保存した稼働は一致するときだけ消す）。
+   * `stoppedAt` は実際に止まった時刻（停止の知らせが遅れたとき）。省略時は現在時刻。
    */
-  async stopped(leaseId: string): Promise<void> {
-    await this.releaseLease(leaseId);
+  async stopped(leaseId: string, stoppedAt?: number): Promise<boolean> {
+    return this.releaseLease(leaseId, stoppedAt);
   }
 
-  private async releaseLease(id: string): Promise<void> {
-    try {
-      await this.budget.release(id);
-    } catch {
-      // 台帳に書けなくても、稼働は expiresAt で終わったとみなされる（budget.ts）。
-    }
-    // release を待つ間に新しい稼働が始まっていることがある。消すのは、まだ同じ稼働のときだけ。
+  /**
+   * 台帳の稼働を閉じる。書けないときは、停止した時刻を残して再試行を予定し、保存した稼働を消さない
+   * （新しい稼働が始まって古い稼働の停止を書けなくなるのを防ぐ）。戻り値は台帳に書けたか。
+   */
+  private async releaseLease(id: string, stoppedAt?: number): Promise<boolean> {
     const current = await this.storage.get();
-    if (current?.id === id) await this.storage.delete();
+    const same = current?.id === id ? current : undefined;
+    const at = same?.stoppedAt ?? stoppedAt ?? this.now();
+    try {
+      await this.budget.release(id, at);
+    } catch (e) {
+      this.stopFailed("release", id, e);
+      if (same !== undefined && same.stoppedAt === undefined) {
+        try {
+          await this.storage.put({ ...same, stoppedAt: at });
+        } catch (storageError) {
+          console.error(
+            JSON.stringify({
+              event: "warehouse_stop_record_failed",
+              warehouse: this.warehouse,
+              lease_id: id,
+              error: String(storageError),
+            }),
+          );
+        }
+      }
+      try {
+        await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", id);
+      } catch (scheduleError) {
+        console.error(
+          JSON.stringify({
+            event: "warehouse_stop_retry_failed",
+            warehouse: this.warehouse,
+            lease_id: id,
+            error: String(scheduleError),
+          }),
+        );
+      }
+      return false;
+    }
+    this.stopRecovered(id);
+    // release を待つ間に新しい稼働が始まっていることがある。消すのは、まだ同じ稼働のときだけ。
+    const latest = await this.storage.get();
+    if (latest?.id === id) await this.storage.delete();
     await this.scheduler.cancel(id);
+    return true;
   }
 
   /**
    * Containerを止め、止まったら台帳の稼働を閉じる。destroy() が失敗しても、もう動いていなければ止まったとみなす。
    * 止められなければ稼働を残し（閉じると、動いているContainerが同時稼働にも累計にも数えられなくなる）、
-   * 少し後にもう一度 enforceMaxRun で止める。
+   * 少し後にもう一度 enforceMaxRun で止める。閉じた時刻は `stoppedAt` に残し、台帳に書けないで
+   * 再試行するときも実際に止まった時刻で数える。
    */
   private async destroyAndConfirm(leaseId: string): Promise<boolean> {
+    let failure: unknown;
     try {
       await this.container.destroy();
-    } catch {
-      if (this.container.running()) {
-        await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", leaseId);
-        return false;
-      }
+    } catch (e) {
+      failure = e;
     }
-    await this.releaseLease(leaseId);
-    return true;
+    // destroy() の成功応答だけでは止まったとみなさない。完了後に running() で確認し、
+    // まだ動いていれば稼働と台帳の枠を維持して再試行する（先に閉じると稼働中の実体が数えられない）。
+    if (this.container.running()) {
+      this.stopFailed("destroy", leaseId, failure ?? new Error("the container is still running after destroy()"));
+      await this.scheduler.schedule(DESTROY_RETRY_SECONDS, "enforceMaxRun", leaseId);
+      return false;
+    }
+    // 止まったことを確認した時刻で閉じる（destroy() の応答が遅い場合は開始時刻ではなく完了後の時刻）。
+    return this.releaseLease(leaseId, this.now());
   }
 }

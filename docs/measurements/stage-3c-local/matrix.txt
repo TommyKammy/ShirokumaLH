@@ -1,0 +1,32 @@
+[matrix native] PASS web-baseline: roles=S3C_ROLE_A_LH3C_MY4CJYEI_E462CF_NATIVE/S3C_ROLE_B_LH3C_MY4CJYEI_E462CF_NATIVE paging=10000 pages=40/40 types=ok
+[matrix native] PASS python-client: roles=2 parity=8/8 arrow=strict query_id=ok error=OBJECT_NOT_FOUND
+[matrix native] PASS adbc-driver: roles=2 parity=8/8 arrow=strict query_id=ok error=OBJECT_NOT_FOUND
+[matrix native] PASS native-flight-sql: listen=127.0.0.1:28815 page-size=256 roles=2 parity=8/8 arrow=strict query_id=ok
+[matrix native] PASS metadata: tables/columns/schema parity web+python+adbc+flight get-table-schema=ignore-PARQUET:field_id-only flight-get_objects-xdbc_type_name=missing(4) flight-show-columns=strict
+[matrix native] PASS audit-id: targets=8 event_ids=uuid status=SUCCESS text=ok
+[matrix native] PASS pat-issue: own-pat=1 direct-bearer=ok read-only-purpose=read pat-cannot-issue=denied issuer=user-a (LH_USER_A_TOKEN/LH_ROLE_A)
+[matrix native] PASS cancel-web-parallel: parallel=2 targeted-cancel=2/2 normal-sql-thread=ok verified-after-cancel=ok tag-preserved=ok audit=CANCELLED
+[matrix native] PASS cancel-python: parallel=2 client_request_id=matched targeted-cancel=2/2 tag-preserved=ok idle-cancel=false unrelated-normal-sql=ok
+[matrix native] PASS cancel-adbc: client_request_id=present tag-preserved=ok targeted-cancel=ok normal-sql-thread=ok verified-after-cancel=ok
+[matrix native] PASS permission-change: probe-table-only roleA-revoked next-stmt/saved-page/result-scan=denied roleB+unrelated=ok read-only=403
+[matrix native] PASS pat-revocation: own-pat-only next-stmt=denied(all-clients) saved-page=denied(web+adbc) result-scan=denied(web+python) other-pat=ok
+[matrix native] PASS pat-expiry: ttl=10s waited=10.22s next-stmt=denied(all-clients) saved-page=denied(web+adbc) result-scan=denied(web+python) other-pat=ok
+[matrix native] PASS cancel-flight: client_request_id=present tag-preserved=ok targeted-cancel=ok normal-sql-thread=ok verified-after-cancel=ok
+verdict: PASS
+exit: 0
+[native] cleanup: dropped synthetic database and warehouse
+[matrix workers] PASS web-baseline: roles=S3C_ROLE_A_LH3C_MY4CKHU4_9DD654_WORKERS/S3C_ROLE_B_LH3C_MY4CKHU4_9DD654_WORKERS paging=10000 pages=40/40 types=ok
+[matrix workers] PASS python-client: roles=2 parity=8/8 arrow=strict query_id=ok error=OBJECT_NOT_FOUND
+[matrix workers] PASS adbc-driver: roles=2 parity=8/8 arrow=strict query_id=ok error=OBJECT_NOT_FOUND
+[matrix workers] PASS metadata: tables/columns/schema parity web+python+adbc get-table-schema=ignore-PARQUET:field_id-only
+[matrix workers] PASS audit-id: targets=6 event_ids=uuid status=SUCCESS text=ok
+[matrix workers] PASS pat-issue: own-pat=1 direct-bearer=ok read-only-purpose=read pat-cannot-issue=denied issuer=user-a (LH_USER_A_TOKEN/LH_ROLE_A)
+[matrix workers] PASS cancel-web-parallel: parallel=2 targeted-cancel=2/2 normal-sql-thread=ok verified-after-cancel=ok tag-preserved=ok audit=CANCELLED
+[matrix workers] PASS cancel-python: parallel=2 client_request_id=matched targeted-cancel=2/2 tag-preserved=ok idle-cancel=false unrelated-normal-sql=ok
+[matrix workers] PASS cancel-adbc: client_request_id=present tag-preserved=ok targeted-cancel=ok normal-sql-thread=ok verified-after-cancel=ok
+[matrix workers] PASS permission-change: probe-table-only roleA-revoked next-stmt/saved-page/result-scan=denied roleB+unrelated=ok read-only=403
+[matrix workers] PASS pat-revocation: own-pat-only next-stmt=denied(all-clients) saved-page=denied(web+adbc) result-scan=denied(web+python) other-pat=ok
+[matrix workers] PASS pat-expiry: ttl=10s waited=10.18s next-stmt=denied(all-clients) saved-page=denied(web+adbc) result-scan=denied(web+python) other-pat=ok
+verdict: PASS
+exit: 0
+[workers] cleanup: dropped synthetic database and warehouse

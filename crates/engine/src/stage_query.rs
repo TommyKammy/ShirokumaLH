@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::io::Read;
 
 /// Direct stage reads materialize the whole CSV file in memory, so their input is bounded.
 /// COPY INTO keeps its existing independent 1 GiB transfer path.
@@ -67,10 +68,10 @@ fn stage_csv_options(effective: &BTreeMap<String, String>) -> Result<crate::csv:
     }
     if effective
         .get("COMPRESSION")
-        .is_some_and(|c| !matches!(c.as_str(), "AUTO" | "NONE"))
+        .is_some_and(|c| !matches!(c.as_str(), "AUTO" | "NONE" | "GZIP"))
     {
         return Err(EngineError::unsupported(
-            "Stage queries support uncompressed CSV files only.",
+            "Stage queries support AUTO, NONE, or GZIP compression.",
         ));
     }
     for key in ["SKIP_BYTE_ORDER_MARK", "SKIP_BLANK_LINES"] {
@@ -100,6 +101,7 @@ struct StageLoad {
     records: usize,
     cells: usize,
     loaded_bytes: u64,
+    decoded_bytes: u64,
 }
 
 fn requested_stage_columns(min_columns: u32) -> Result<usize> {
@@ -162,6 +164,41 @@ async fn fetch_stage_source(
         return Err(stage_input_changed());
     }
     Ok(data)
+}
+
+fn decode_stage_source(
+    data: &[u8],
+    options: &BTreeMap<String, String>,
+    remaining: u64,
+) -> Result<Vec<u8>> {
+    let compression = options
+        .get("COMPRESSION")
+        .map(String::as_str)
+        .unwrap_or("AUTO");
+    let gzip = data.starts_with(&[31, 139]);
+    let decode = match compression {
+        "AUTO" if !gzip => return Ok(data.to_vec()),
+        "GZIP" | "AUTO" => true,
+        "NONE" => false,
+        _ => {
+            return Err(EngineError::unsupported(
+                "Stage queries support AUTO, NONE, or GZIP compression.",
+            ));
+        }
+    };
+    if !decode {
+        return Ok(data.to_vec());
+    }
+    let limit = remaining.min(STAGE_QUERY_MAX_BYTES);
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(data)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|_| stage_read_error())?;
+    if decoded.len() as u64 > limit {
+        return Err(stage_query_limit("decompressed bytes"));
+    }
+    Ok(decoded)
 }
 
 fn strip_byte_order_mark<'a>(data: &'a [u8], options: &BTreeMap<String, String>) -> &'a [u8] {
@@ -292,9 +329,13 @@ pub(super) async fn stage_provider(
         records: 0,
         cells: 0,
         loaded_bytes: 0,
+        decoded_bytes: 0,
     };
     for source in &stage.sources {
         let data = fetch_stage_source(&client, source, &mut load.loaded_bytes).await?;
+        let remaining = STAGE_QUERY_MAX_BYTES.saturating_sub(load.decoded_bytes);
+        let data = decode_stage_source(&data, &stage.options, remaining)?;
+        load.decoded_bytes = load.decoded_bytes.saturating_add(data.len() as u64);
         let data = strip_byte_order_mark(&data, &stage.options);
         parse_stage_source(data, &options, &mut load)?;
     }

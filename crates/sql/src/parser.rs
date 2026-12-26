@@ -3170,6 +3170,8 @@ impl<'a> Parser<'a> {
             ShowKind::Tags
         } else if self.eat_word("PIPES") {
             ShowKind::Pipes
+        } else if self.eat_word("TASKS") {
+            ShowKind::Tasks
         } else if self.eat_words(&["STORAGE", "INTEGRATIONS"]) || self.eat_word("INTEGRATIONS") {
             ShowKind::Integrations
         } else {

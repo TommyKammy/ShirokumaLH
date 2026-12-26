@@ -22,6 +22,9 @@ export interface Session {
   manages_users: boolean;
 }
 export type Page =
+  | "overview"
+  | "connections"
+  | "trace"
   | "worksheet"
   | "history"
   | "audit"
@@ -38,6 +41,7 @@ export interface Params {
   objectId?: string;
   sql?: string;
   operationId?: string;
+  queryId?: string;
 }
 export interface View {
   root: HTMLElement;

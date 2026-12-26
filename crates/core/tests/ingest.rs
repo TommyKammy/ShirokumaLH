@@ -8,6 +8,7 @@ use shirokuma_core::catalog::{
 use shirokuma_core::error::ErrorCode;
 use shirokuma_core::id::Timestamp;
 use shirokuma_core::kind::ObjectKind;
+use shirokuma_core::privilege::Privilege;
 
 fn integration(locations: &[&str]) -> Detail {
     Detail::StorageIntegration(StorageIntegrationDetail {
@@ -448,7 +449,7 @@ fn schema_clone_remaps_pipe_details_and_preserves_external_references() {
             format: Some(format),
             body: "COPY INTO T FROM @ST/in FILE_FORMAT=(FORMAT_NAME=FF)".into(),
             paused: false,
-            next_check_at: None,
+            next_check_at: Some(fx.now),
         }),
     );
     let ext_table = fx.table(&admin, "PIPES.EXT.T", &["ID"]);
@@ -514,6 +515,9 @@ fn schema_clone_remaps_pipe_details_and_preserves_external_references() {
         cloned_detail.body,
         "COPY INTO T FROM @ST/in FILE_FORMAT=(FORMAT_NAME=FF)"
     );
+    // 複製先は PAUSED で予定なし。明示再開まで自動取り込みを予約しない。
+    assert!(cloned_detail.paused);
+    assert_eq!(cloned_detail.next_check_at, None);
     let cloned_ext_pipe = fx
         .cat
         .lookup(ObjectKind::Pipe, Some(cloned_schema), &n("PX"))
@@ -522,14 +526,216 @@ fn schema_clone_remaps_pipe_details_and_preserves_external_references() {
     assert_eq!(cloned_ext_detail.table, ext_table);
     assert_eq!(cloned_ext_detail.stage, ext_stage);
     assert_eq!(cloned_ext_detail.format, Some(ext_format));
+    assert!(cloned_ext_detail.paused);
+    assert_eq!(cloned_ext_detail.next_check_at, None);
     let original = fx.cat.pipe_detail(pipe).unwrap();
     assert_eq!(original.table, table);
     assert_eq!(original.stage, stage);
     assert_eq!(original.format, Some(format));
+    assert!(!original.paused);
+    assert_eq!(original.next_check_at, Some(fx.now));
     let original_ext = fx.cat.pipe_detail(ext_pipe).unwrap();
     assert_eq!(original_ext.table, ext_table);
     assert_eq!(original_ext.stage, ext_stage);
     assert_eq!(original_ext.format, Some(ext_format));
+    assert!(!original_ext.paused);
+    assert_eq!(original_ext.next_check_at, None);
+
+    // 元の Pipe だけが予約し、複製先は明示再開まで予約しない。
+    let launched = fx.cat.pipe_tick(fx.now).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.pipe_run(launched[0]).unwrap().pipe, pipe);
+    assert!(fx.cat.pipe_succeed(launched[0], fx.now).unwrap());
+    let resume_at = Timestamp(fx.now.0 + 1_000_000);
+    fx.cat
+        .alter_pipe_paused(&admin, ctx(), &name("PIPES.C.P"), false, false, resume_at)
+        .unwrap();
+    let cloned_launched = fx.cat.pipe_tick(resume_at).unwrap();
+    assert_eq!(cloned_launched.len(), 1);
+    assert_eq!(
+        fx.cat.pipe_run(cloned_launched[0]).unwrap().pipe,
+        cloned_pipe
+    );
+    assert!(fx.cat.pipe_succeed(cloned_launched[0], resume_at).unwrap());
+    fx.invariants();
+}
+
+#[test]
+fn database_clone_pauses_cloned_pipes_and_preserves_source_schedule() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "PIPES");
+    fx.schema(&admin, "PIPES.S", false);
+    let warehouse = fx.warehouse(&admin, "WH");
+    let table = fx.table(&admin, "PIPES.S.T", &["ID"]);
+    let stage = fx.ok(
+        &admin,
+        ObjectKind::Stage,
+        "PIPES.S.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
+            integration: None,
+        },
+    );
+    let source = fx.ok(
+        &admin,
+        ObjectKind::Pipe,
+        "PIPES.S.P",
+        Detail::Pipe(PipeDetail {
+            warehouse,
+            table,
+            stage,
+            format: None,
+            body: "COPY INTO T FROM @ST/in".into(),
+            paused: false,
+            next_check_at: Some(fx.now),
+        }),
+    );
+    let mut ids = Ids(71_000);
+    fx.cat
+        .clone_object(
+            &admin,
+            ctx(),
+            None,
+            &Fx::clone_spec(ObjectKind::Database, "PIPES", "PIPES2"),
+            &mut ids,
+            fx.now,
+        )
+        .unwrap();
+    let db2 = fx
+        .cat
+        .lookup(ObjectKind::Database, None, &n("PIPES2"))
+        .unwrap();
+    let schema2 = fx
+        .cat
+        .lookup(ObjectKind::Schema, Some(db2), &n("S"))
+        .unwrap();
+    let cloned = fx
+        .cat
+        .lookup(ObjectKind::Pipe, Some(schema2), &n("P"))
+        .unwrap();
+    let cloned_detail = fx.cat.pipe_detail(cloned).unwrap();
+    assert!(cloned_detail.paused);
+    assert_eq!(cloned_detail.next_check_at, None);
+    let source_detail = fx.cat.pipe_detail(source).unwrap();
+    assert!(!source_detail.paused);
+    assert_eq!(source_detail.next_check_at, Some(fx.now));
+    let launched = fx.cat.pipe_tick(fx.now).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.pipe_run(launched[0]).unwrap().pipe, source);
+    assert!(fx.cat.pipe_succeed(launched[0], fx.now).unwrap());
+    let resume_at = Timestamp(fx.now.0 + 1_000_000);
+    fx.cat
+        .alter_pipe_paused(&admin, ctx(), &name("PIPES2.S.P"), false, false, resume_at)
+        .unwrap();
+    let cloned_launched = fx.cat.pipe_tick(resume_at).unwrap();
+    assert_eq!(cloned_launched.len(), 1);
+    assert_eq!(fx.cat.pipe_run(cloned_launched[0]).unwrap().pipe, cloned);
+    assert!(fx.cat.pipe_succeed(cloned_launched[0], resume_at).unwrap());
+    fx.invariants();
+}
+
+#[test]
+fn pipe_ownership_change_and_role_drop_pause_until_explicit_resume() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "PIPES");
+    fx.schema(&admin, "PIPES.S", false);
+    let warehouse = fx.warehouse(&admin, "WH");
+    let table = fx.table(&admin, "PIPES.S.T", &["ID"]);
+    let stage = fx.ok(
+        &admin,
+        ObjectKind::Stage,
+        "PIPES.S.ST",
+        Detail::Stage {
+            external: false,
+            url: None,
+            sealed: None,
+            format: None,
+            options: Default::default(),
+            integration: None,
+        },
+    );
+    fx.role_new("NEW_OWNER");
+    fx.user_new("NEW_U", &["NEW_OWNER"]);
+    let new_owner = fx.p("NEW_U", "NEW_OWNER");
+    for (kind, object) in [
+        (ObjectKind::Database, "PIPES"),
+        (ObjectKind::Schema, "PIPES.S"),
+        (ObjectKind::Warehouse, "WH"),
+    ] {
+        fx.grant(&admin, &[Privilege::Usage], kind, object, "NEW_OWNER")
+            .unwrap();
+    }
+    let pipe = fx.ok(
+        &admin,
+        ObjectKind::Pipe,
+        "PIPES.S.P",
+        Detail::Pipe(PipeDetail {
+            warehouse,
+            table,
+            stage,
+            format: None,
+            body: "COPY INTO T FROM @ST/in".into(),
+            paused: false,
+            next_check_at: Some(fx.now),
+        }),
+    );
+    let version = fx.cat.object(pipe).unwrap().version;
+    let role = fx.role("NEW_OWNER");
+    fx.cat
+        .grant_ownership(
+            &admin,
+            ctx(),
+            ObjectKind::Pipe,
+            &name("PIPES.S.P"),
+            &n("NEW_OWNER"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fx.cat.object(pipe).unwrap().owner, role);
+    assert!(fx.cat.object(pipe).unwrap().version > version);
+    let detail = fx.cat.pipe_detail(pipe).unwrap();
+    assert!(detail.paused);
+    assert_eq!(detail.next_check_at, None);
+    let tick_at = Timestamp(fx.now.0.saturating_add(60_000_000));
+    assert!(fx.cat.pipe_tick(tick_at).unwrap().is_empty());
+    assert!(
+        fx.cat
+            .alter_pipe_paused(&admin, ctx(), &name("PIPES.S.P"), false, false, fx.now)
+            .is_err()
+    );
+    // 新しい所有ロールが明示再開して初めて予約と実行が再開する。
+    fx.cat
+        .alter_pipe_paused(&new_owner, ctx(), &name("PIPES.S.P"), false, false, tick_at)
+        .unwrap();
+    let launched = fx.cat.pipe_tick(tick_at).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.pipe_run(launched[0]).unwrap().owner, role);
+    assert!(fx.cat.pipe_succeed(launched[0], tick_at).unwrap());
+
+    // ロール削除でも停止し、再承認を要する。
+    fx.cat.drop_role(&admin, &n("NEW_OWNER"), false).unwrap();
+    assert_eq!(fx.cat.object(pipe).unwrap().owner, fx.role("ACCOUNTADMIN"));
+    let detail = fx.cat.pipe_detail(pipe).unwrap();
+    assert!(detail.paused);
+    assert_eq!(detail.next_check_at, None);
+    assert!(
+        fx.cat
+            .pipe_tick(Timestamp(tick_at.0.saturating_add(60_000_000)))
+            .unwrap()
+            .is_empty()
+    );
+    fx.cat
+        .alter_pipe_paused(&admin, ctx(), &name("PIPES.S.P"), false, false, fx.now)
+        .unwrap();
+    let detail = fx.cat.pipe_detail(pipe).unwrap();
+    assert!(!detail.paused);
+    assert_eq!(detail.next_check_at, Some(fx.now));
     fx.invariants();
 }
 

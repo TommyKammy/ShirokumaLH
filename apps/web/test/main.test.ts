@@ -14,7 +14,15 @@ it("カスタムロールの管理権限がある項目だけを表示する", (
     policy_schemas: [],
   } as unknown as Session;
   const pages = menu(base);
-  expect(pages).toEqual(["worksheet", "history", "operations", "table"]);
+  expect(pages).toEqual([
+    "overview",
+    "connections",
+    "trace",
+    "worksheet",
+    "history",
+    "operations",
+    "table",
+  ]);
   expect(
     menu({
       ...base,
@@ -61,5 +69,6 @@ it("UTC の履歴時刻を端末のローカル時刻として二重変換しな
   const epoch = new Date(0).toLocaleString("ja-JP");
   expect(stamp("1970-01-01 00:00:00.000")).toBe(epoch);
   expect(stamp("1970-01-01 09:00:00.000 +0900")).toBe(epoch);
+  expect(stamp("1798295799168000")).toBe(new Date(1798295799168).toLocaleString("ja-JP"));
   expect(stamp(null)).toBe("—");
 });

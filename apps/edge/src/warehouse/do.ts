@@ -12,6 +12,13 @@ import type { BoundQuery, Capability, ColumnChangeResult, CreateProof, InsertExe
 import { type StatementActor, CoreFailure, edgeError } from "../core/wasm";
 import type { Env } from "../env";
 import { accountStub, placementHint, stubOf, whereAmI } from "../placement";
+import {
+  MAINTENANCE_FROZEN_MESSAGE,
+  assertMaintenanceOpen,
+  isMaintenanceFrozen,
+  maintenanceFrozenFailure,
+  maintenanceFrozenResponse,
+} from "../freeze";
 import { type Outcome, capture, encodeHeaderName, errorResponse, unwrap } from "../wire";
 import { HttpEngine, columnsBody, columnsPath, columnsResult, createLookup, createdProof, createdSchemaId, engineFailure, mappingPinsMatch, streamSourceProof } from "../engine/http";
 import { limitsFromEnv } from "../account/service";
@@ -87,6 +94,7 @@ export function containerEngine(
   return {
     target,
     ensureRunning: async (size) => {
+      if (isMaintenanceFrozen(env)) throw maintenanceFrozenFailure();
       const type = INSTANCE_TYPES[size];
       if (type === undefined) throw edgeError("WAREHOUSE_SIZE_NOT_AVAILABLE", `Warehouse size ${size} is not available.`);
       const r = await call(size, `/_control/start?size=${type}`);
@@ -131,6 +139,7 @@ export function containerEngine(
       return ((await r.json()) as { running?: unknown }).running === true;
     },
     adopt: async (size, slot) => {
+      if (isMaintenanceFrozen(env)) throw maintenanceFrozenFailure();
       await load();
       routes.set(size, slot);
       await save();
@@ -150,6 +159,7 @@ export function containerPoolEngine(
     });
   return {
     start: async (slot) => {
+      if (isMaintenanceFrozen(env)) throw maintenanceFrozenFailure();
       const r = await call(slot, `/_control/start?size=${INSTANCE_TYPES[POOL_SIZE]}`);
       if (!r.ok) throw new Error(`the warm pool instance could not start: ${await r.text()}`);
     },
@@ -195,8 +205,35 @@ async function poolStub(env: Env): Promise<DurableObjectStub<WarmPoolDO>> {
 function poolPort(env: Env): PoolPort | undefined {
   if (warmPoolSize(env) === 0) return undefined;
   return {
-    claim: (size) => timeout(poolStub(env).then((p) => p.claim(size)), POOL_TIMEOUT_MS),
+    claim: (size) =>
+      isMaintenanceFrozen(env)
+        ? Promise.resolve(null)
+        : timeout(poolStub(env).then((p) => p.claim(size)), POOL_TIMEOUT_MS),
     yield: () => timeout(poolStub(env).then((p) => p.yield()), POOL_TIMEOUT_MS),
+  };
+}
+
+/** 凍結中は実体の起動・待機プールからの引き取りだけを止める。停止・中断・照会は通す。 */
+function freezeAwareEngine(engine: EnginePort, frozen: () => boolean): EnginePort {
+  return {
+    ensureRunning: async (size) => {
+      if (frozen()) throw maintenanceFrozenFailure();
+      await engine.ensureRunning(size);
+    },
+    stop: (size) => engine.stop(size),
+    execute: (size, request) => engine.execute(size, request),
+    checkMappingPins: (size, pins) => engine.checkMappingPins(size, pins),
+    cancel: (size, queryId, reason) => engine.cancel(size, queryId, reason),
+    ...(engine.profile === undefined ? {} : { profile: (size, queryId) => engine.profile!(size, queryId) }),
+    ...(engine.adopt === undefined
+      ? {}
+      : {
+          adopt: async (size: string, slot: string) => {
+            if (frozen()) throw maintenanceFrozenFailure();
+            await engine.adopt!(size, slot);
+          },
+        }),
+    ...(engine.isRunning === undefined ? {} : { isRunning: (size) => engine.isRunning!(size) }),
   };
 }
 
@@ -215,7 +252,16 @@ export class WarmPoolDO extends DurableObject<Env> {
     this.pool = new WarmPool(
       warmPoolSize(env),
       {
-        instanceStart: (instance, size) => ask(() => accountStub(env).instanceStart(instance, size)),
+        instanceStart: (instance, size) => {
+          if (isMaintenanceFrozen(env)) {
+            return Promise.resolve({
+              granted: false as const,
+              limit: "resource_monitor" as const,
+              message: MAINTENANCE_FROZEN_MESSAGE,
+            });
+          }
+          return ask(() => accountStub(env).instanceStart(instance, size));
+        },
         instanceStop: async (instance) => {
           await ask(() => accountStub(env).instanceStop(instance));
         },
@@ -235,19 +281,33 @@ export class WarmPoolDO extends DurableObject<Env> {
   }
 
   async claim(size: string): Promise<PoolSlot | null> {
+    if (isMaintenanceFrozen(this.env)) return null;
     return this.warm.claim(size);
   }
 
   async yield(): Promise<boolean> {
+    // 枠を空けるための停止は凍結中も通す。
     return this.warm.yield();
   }
 
-  /** 補充を始める（門のDOが作られたとき）。 */
+  /** 補充を始める（門のDOが作られたとき）。凍結中は新しい実体を起動しない。 */
   async fill(): Promise<void> {
+    if (isMaintenanceFrozen(this.env)) return;
     this.warm.kick();
   }
 
   override async alarm(): Promise<void> {
+    if (isMaintenanceFrozen(this.env)) {
+      // 凍結中は補充しない。待機中の実体だけを止めておく（止めきれなかった分は再開後に再試行）。
+      // 最初の yield で保存したプールの状態を読み込む。
+      await this.warm.yield();
+      while (this.warm.readyCount() > 0) {
+        const before = this.warm.readyCount();
+        await this.warm.yield();
+        if (this.warm.readyCount() >= before) break;
+      }
+      return;
+    }
     await this.warm.tick();
   }
 }
@@ -272,8 +332,8 @@ export class WarehouseGateDO extends DurableObject<Env> {
     if (!dev) this.container = containerEngine(env, warehouse, storage, () => placementHint(env));
     // 待機プールは、Containerを動かすときだけ使う（開発用の共有のエンジンには実体がない）。
     const pool = dev ? undefined : poolPort(env);
-    // 補充を始めさせる（待機プールは、それからは自分のalarmで保つ）。
-    if (pool !== undefined) void poolStub(env).then((p) => p.fill()).catch(() => undefined);
+    // 補充を始めさせる（待機プールは、それからは自分のalarmで保つ）。凍結中は補充しない。
+    if (pool !== undefined && !isMaintenanceFrozen(env)) void poolStub(env).then((p) => p.fill()).catch(() => undefined);
     this.gate = new WarehouseGate(
       coreModule,
       warehouse,
@@ -289,8 +349,12 @@ export class WarehouseGateDO extends DurableObject<Env> {
         sync: async (after, limit) => unwrap(await accountStub(env).sync(after, limit)),
         warehouse: async (id) => unwrap(await accountStub(env).warehouse(id)),
         warehouseEvent: async (id, event, gate) => unwrap(await accountStub(env).warehouseEvent(id, event, gate)),
-        instanceStart: async (instance, size, replaces) =>
-          unwrap(await accountStub(env).instanceStart(instance, size, replaces)),
+        instanceStart: async (instance, size, replaces) => {
+          if (isMaintenanceFrozen(env)) {
+            return { granted: false as const, limit: "resource_monitor" as const, message: MAINTENANCE_FROZEN_MESSAGE };
+          }
+          return unwrap(await accountStub(env).instanceStart(instance, size, replaces));
+        },
         instanceStop: async (instance) => {
           unwrap(await accountStub(env).instanceStop(instance));
         },
@@ -302,9 +366,12 @@ export class WarehouseGateDO extends DurableObject<Env> {
           unwrap(await accountStub(env).storageAdded(bytes));
         },
       },
-      this.container ??
-        // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。
-        new HttpEngine(env.ENGINE_URL ?? ""),
+      freezeAwareEngine(
+        this.container ??
+          // 開発用: 手元のネイティブ版のエンジンにつなぐ（計画09の契約テスト）。
+          new HttpEngine(env.ENGINE_URL ?? ""),
+        () => isMaintenanceFrozen(env),
+      ),
       { ...DEFAULT_GATE_OPTIONS, ...(unit === undefined ? {} : { autoSuspendUnitMs: unit }) },
       {
         set: (at) => void storage.setAlarm(at),
@@ -341,8 +408,9 @@ export class WarehouseGateDO extends DurableObject<Env> {
 
   /** CREATE TABLE のIceberg側の作成。文と同じく、自動起動し、終わるまで枠を持つ（Account DO から呼ぶ）。 */
   async createTable(warehouse: string, pending: PendingTable): Promise<Outcome<CreateProof | number | undefined>> {
-    return capture(async () =>
-      (await this.open(warehouse)).use(async (size) => {
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
         if (dev !== undefined) return dev.createTable(pending);
         const res = await this.engineFetch(size, "v1/tables", {
@@ -367,54 +435,65 @@ export class WarehouseGateDO extends DurableObject<Env> {
           return { table_uuid: body.table_uuid, schema_id: body.schema_id };
         }
         return createdSchemaId(body);
-      }),
-    );
+      });
+    });
   }
 
   async findCreated(warehouse: string, pending: PendingTable) {
-    return capture(async () => (await this.open(warehouse)).use(async size => {
-      const dev = this.devEngine();
-      if (dev) return dev.findCreated(pending);
-      return createdProof(await this.engineFetch(size, "v1/tables/find-created", createLookup(pending)));
-    }));
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).use(async (size) => {
+        const dev = this.devEngine();
+        if (dev) return dev.findCreated(pending);
+        return createdProof(await this.engineFetch(size, "v1/tables/find-created", createLookup(pending)));
+      });
+    });
   }
 
   /** 列の変更のIcebergへのコミット。テーブルの作成と同じく、枠を持って行う。 */
   async alterColumns(warehouse: string, pending: PendingColumns): Promise<Outcome<ColumnChangeResult>> {
-    return capture(async () =>
-      (await this.open(warehouse)).use(async (size) => {
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
         if (dev !== undefined) return dev.alterColumns(pending);
         return columnsResult(await this.engineFetch(size, columnsPath(pending), JSON.parse(columnsBody(pending))));
-      }),
-    );
+      });
+    });
   }
 
   /** Stream の元表の確定済みの版（CREATE STREAM の公開前）。 */
   async streamSource(warehouse: string, request: { namespace: string; table: string }) {
-    return capture(async () =>
-      (await this.open(warehouse)).use(async (size) => {
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).use(async (size) => {
         const dev = this.devEngine();
         if (dev !== undefined) return dev.streamSource(request);
         return streamSourceProof(await this.engineFetch(size, "v1/streams/inspect", request));
-      }),
-    );
+      });
+    });
   }
 
   async insertStep(warehouse: string, request: import("../core/types").InsertEngineRequest, execution?: import("../core/types").InsertExecution): Promise<Outcome<string>> {
-    return capture(async () => (await this.open(warehouse)).useInsert(request, execution, async (size, input) => {
-      const dev = this.devEngine();
-      if (dev) return dev.insertStep(input);
-      return insertReply(await this.engineFetch(size, "v1/operations/insert", input));
-    }));
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).useInsert(request, execution, async (size, input) => {
+        const dev = this.devEngine();
+        if (dev) return dev.insertStep(input);
+        return insertReply(await this.engineFetch(size, "v1/operations/insert", input));
+      });
+    });
   }
 
   async reconcileData(warehouse: string, intent: DataIntent): Promise<Outcome<string>> {
-    return capture(async () => (await this.open(warehouse)).use(async (size) => {
-      const dev = this.devEngine();
-      if (dev) return dev.reconcileData(intent);
-      return recoveryProof(await this.engineFetch(size, "v1/operations/reconcile", intent));
-    }));
+    return capture(async () => {
+      assertMaintenanceOpen(this.env);
+      return (await this.open(warehouse)).use(async (size) => {
+        const dev = this.devEngine();
+        if (dev) return dev.reconcileData(intent);
+        return recoveryProof(await this.engineFetch(size, "v1/operations/reconcile", intent));
+      });
+    });
   }
 
   /** Execute a fully bound read statement for COPY INTO @stage / direct stage SELECT. */
@@ -424,6 +503,7 @@ export class WarehouseGateDO extends DurableObject<Env> {
     execution?: InsertExecution,
   ): Promise<Outcome<QueryResult>> {
     return capture(async () => {
+      assertMaintenanceOpen(this.env);
       if (!execution) throw edgeError("INTERNAL_ERROR", "Missing query execution context.");
       const gate = await this.open(warehouse);
       const r = await gate.executeBoundQuery(query.session, query.sql, execution.queryId, {
@@ -477,6 +557,9 @@ export class WarehouseGateDO extends DurableObject<Env> {
     // 測定用（計画07【本番】）: このDOの実際の場所。エッジが開発用のときだけ呼ぶ。
     const path = new URL(request.url).pathname;
     if (path === "/placement") return Response.json(await whereAmI());
+    // 凍結中は新しい文・ページ取得・プロファイル取得・測定用の照会を門に通さない。
+    // 停止のための alarm・abort・reconcile は DO の RPC 側で別に通す。
+    if (isMaintenanceFrozen(this.env)) return maintenanceFrozenResponse();
     const objects: PageObjects = {
       put: async (key, bytes) => { await this.env.RESULTS.put(key, new Uint8Array(bytes)); },
       get: async (key) => {

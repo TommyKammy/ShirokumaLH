@@ -1,0 +1,10 @@
+OK workers stream diff, append-only, zero-row, conflicts, permissions, policies, recovery, retention, compaction
+OK native stream diff, append-only, zero-row, conflicts, permissions, policies, recovery, retention, compaction
+OK workers task schedule, AFTER order, WHEN skipped/zero-start, permissions/history, recovery
+OK native task schedule, AFTER order, WHEN skipped/zero-start, permissions/history, recovery
+OK workers setup committed output and stopped before offset advance
+OK workers resume after restart: replay, offset and child once, audit with profile
+OK native setup committed output and stopped before offset advance
+OK native resume after restart: replay, offset and child once, audit with profile
+OK workers resource monitor: notify, suspend, suspend immediate, rejection, unassign
+OK native resource monitor: notify, suspend, suspend immediate, rejection, unassign

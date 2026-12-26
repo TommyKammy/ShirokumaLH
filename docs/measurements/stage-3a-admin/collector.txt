@@ -1,0 +1,11 @@
+GC completed 0 0 3
+GC deferred; check the maintenance worker and journal
+GC completed 0 0 0
+GC deferred; check the maintenance worker and journal
+GC completed 0 0 0
+GC completed 0 0 0
+GC completed 0 0 0
+GC completed 0 0 0
+GC completed 0 0 0
+GC completed 0 0 0
+GC completed 0 0 0

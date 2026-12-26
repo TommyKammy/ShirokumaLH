@@ -9,7 +9,7 @@ export type AuditRoute = "SQL" | "WEB" | "CLI" | "MCP";
 
 export interface AuditEvent {
   event_id: string;
-  event_type: "QUERY" | "UPLOAD" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE";
+  event_type: "QUERY" | "UPLOAD" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE" | "PAT_ISSUE" | "PAT_REVOKE";
   route: AuditRoute;
   query_id: string;
   operation_id: string;
@@ -31,7 +31,7 @@ export interface AuditEvent {
   bytes_scanned: number;
 }
 
-export function auditEvent(type: "QUERY" | "LOGIN" | "SETUP", route: AuditRoute): AuditEvent {
+export function auditEvent(type: "QUERY" | "LOGIN" | "SETUP" | "PAT_ISSUE" | "PAT_REVOKE", route: AuditRoute): AuditEvent {
   const event_id = crypto.randomUUID();
   return {
     event_id, event_type: type, route, query_id: type === "QUERY" ? event_id : "", operation_id: "",
@@ -187,8 +187,9 @@ export async function beginAudit(account: AccountApi, event: AuditEvent): Promis
 export async function audited<T>(account: AccountApi, event: AuditEvent, run: () => Promise<T>): Promise<T> {
   if (!account.audit) return run();
   try {
-    // SQL は認証と構文解析を済ませた時点で受け付ける。ログインとセットアップは副作用の前に待つ。
-    if (event.event_type === "LOGIN" || event.event_type === "SETUP") await beginAudit(account, event);
+    // SQL は認証と構文解析を済ませた時点で受け付ける。ログイン・セットアップ・PAT の発行と失効は副作用の前に待つ。
+    if (event.event_type === "LOGIN" || event.event_type === "SETUP" ||
+        event.event_type === "PAT_ISSUE" || event.event_type === "PAT_REVOKE") await beginAudit(account, event);
     const result = await run();
     if (result instanceof Response) await recordResponse(event, result);
     return result;

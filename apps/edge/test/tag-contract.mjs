@@ -504,3 +504,145 @@ assert.deepEqual(await admin("SELECT R01_VISIBLE_MAX()"), [[11]]);
 assert.deepEqual(await reader("SELECT R01_VISIBLE_MAX()"), [[-1]]);
 
 console.log("OK", target, "tag masking, TAG/POLICY_REFERENCES, ACCESS_HISTORY columns/writes/visibility");
+
+// 3A-05 共通SQL回帰: SAMPLE(0)/(100)、IS_NULL_VALUE、6関数、
+// 通常ビューとSecure Viewの実SQL照合、マスク列のCLUSTER BY拒否。
+await admin("CREATE TABLE SQL_FN_BASE (ID BIGINT, NAME VARCHAR, N BIGINT, D DATE, V VARIANT)");
+await admin(
+  "INSERT INTO SQL_FN_BASE VALUES " +
+    "(1, 'b', 1, DATE '2025-01-01', PARSE_JSON('null')), " +
+    "(2, NULL, 2, DATE '2025-01-31', PARSE_JSON('\"null\"')), " +
+    "(3, 'a', 3, DATE '2024-02-29', NULL)",
+);
+
+// SAMPLE (0) は0行、SAMPLE (100) は全行。ビュー定義内のSAMPLEも照合する。
+await admin("CREATE VIEW SQL_V_SAMPLE_0 AS SELECT ID FROM SQL_FN_BASE SAMPLE (0)");
+await admin("CREATE SECURE VIEW SQL_SV_SAMPLE_0 AS SELECT ID FROM SQL_FN_BASE SAMPLE (0)");
+await admin("CREATE VIEW SQL_V_SAMPLE_100 AS SELECT ID FROM SQL_FN_BASE SAMPLE (100)");
+await admin("CREATE SECURE VIEW SQL_SV_SAMPLE_100 AS SELECT ID FROM SQL_FN_BASE SAMPLE (100)");
+assert.deepEqual(await admin("SELECT ID FROM SQL_FN_BASE SAMPLE (0)"), [], "SAMPLE (0) direct");
+assert.deepEqual(
+  await admin("SELECT ID FROM SQL_FN_BASE SAMPLE (100) ORDER BY ID"),
+  [[1], [2], [3]],
+  "SAMPLE (100) direct",
+);
+for (const [view, expected] of [
+  ["SQL_V_SAMPLE_0", []],
+  ["SQL_SV_SAMPLE_0", []],
+  ["SQL_V_SAMPLE_100", [[1], [2], [3]]],
+  ["SQL_SV_SAMPLE_100", [[1], [2], [3]]],
+]) {
+  await admin(`GRANT SELECT ON VIEW ${view} TO ROLE ${role}`);
+  assert.deepEqual(await admin(`SELECT ID FROM ${view} ORDER BY ID`), expected, `3A-05 ${view} admin`);
+  assert.deepEqual(await reader(`SELECT ID FROM ${view} ORDER BY ID`), expected, `3A-05 ${view} reader`);
+}
+
+// IS_NULL_VALUE: JSON nullは真、VARCHARの'null'は偽、SQL NULLはNULL。
+// 定数式とVARIANT列を直接SQL・通常ビュー・Secure Viewで照合する。
+const jsonSelect =
+  "SELECT ID, IS_NULL_VALUE(PARSE_JSON('null')) AS JSON_NULL, " +
+  "IS_NULL_VALUE('null'::VARCHAR) AS VARCHAR_NULL, IS_NULL_VALUE(V) AS COL_NULL " +
+  "FROM SQL_FN_BASE";
+await admin(`CREATE VIEW SQL_V_JSON AS ${jsonSelect}`);
+await admin(`CREATE SECURE VIEW SQL_SV_JSON AS ${jsonSelect}`);
+const jsonExpected = [
+  [1, true, false, true],
+  [2, true, false, false],
+  [3, true, false, null],
+];
+assert.deepEqual(await admin(`${jsonSelect} ORDER BY ID`), jsonExpected, "3A-05 IS_NULL_VALUE direct");
+for (const view of ["SQL_V_JSON", "SQL_SV_JSON"]) {
+  await admin(`GRANT SELECT ON VIEW ${view} TO ROLE ${role}`);
+  assert.deepEqual(await admin(`SELECT * FROM ${view} ORDER BY ID`), jsonExpected, `3A-05 IS_NULL_VALUE ${view} admin`);
+  assert.deepEqual(await reader(`SELECT * FROM ${view} ORDER BY ID`), jsonExpected, `3A-05 IS_NULL_VALUE ${view} reader`);
+}
+
+// 6関数の結果（DECODE/IFF/DATEADD/DATEDIFF/LISTAGG/RLIKE）。
+// RLIKEは全文一致（部分一致の'b'は偽）、LISTAGGの空入力は空文字。
+const fnSelect = `SELECT
+  ID,
+  DECODE(N, 1, 'one', 'other') AS DECODE_4ARG,
+  DECODE(N, 1, 'one', 2, 'two', 'other') AS DECODE_DEFAULT,
+  DECODE(N, 1, 'one', 2, 'two') AS DECODE_MISS,
+  DECODE(NAME, NULL, 'null-name', NAME) AS DECODE_NULL,
+  IFF(N > 1, 'big', 'small') AS IFF_ROW,
+  IFF(NULL, 'yes', 'no') AS IFF_NULL,
+  IFF(TRUE, NULL, 'no') IS NULL AS IFF_NULL_BRANCH,
+  DATEADD(day, 1, D) = CASE WHEN ID = 1 THEN DATE '2025-01-02' WHEN ID = 2 THEN DATE '2025-02-01' ELSE DATE '2024-03-01' END AS DATEADD_DAY,
+  DATEADD(month, 1, D) = CASE WHEN ID = 1 THEN DATE '2025-02-01' WHEN ID = 2 THEN DATE '2025-02-28' ELSE DATE '2024-03-29' END AS DATEADD_MONTH,
+  DATEADD(year, 1, D) = CASE WHEN ID = 1 THEN DATE '2026-01-01' WHEN ID = 2 THEN DATE '2026-01-31' ELSE DATE '2025-02-28' END AS DATEADD_YEAR,
+  DATEADD(day, NULL, D) IS NULL AS DATEADD_NULL,
+  DATEADD(hour, 1, DATE '2025-01-01') = TO_TIMESTAMP_NTZ('2025-01-01 01:00:00') AS DATEADD_HOUR,
+  DATEDIFF(day, D, DATE '2025-03-01') AS DATEDIFF_DAY,
+  DATEDIFF(day, DATE '2025-01-03', DATE '2025-01-01') AS DATEDIFF_NEG,
+  DATEDIFF(month, DATE '2025-01-31', DATE '2025-02-01') AS DATEDIFF_MONTH,
+  DATEDIFF(year, DATE '2024-12-31', DATE '2025-01-01') AS DATEDIFF_YEAR,
+  DATEDIFF(day, NULL, D) IS NULL AS DATEDIFF_NULL,
+  RLIKE('abc', 'abc') AS RLIKE_EXACT,
+  RLIKE('abc', 'b') AS RLIKE_PARTIAL,
+  RLIKE('abc', 'a.*') AS RLIKE_PREFIX,
+  RLIKE(NAME, 'a') AS RLIKE_COLUMN,
+  RLIKE(NULL, 'a') IS NULL AS RLIKE_NULL,
+  RLIKE('a', NULL) IS NULL AS RLIKE_NULL_PATTERN
+FROM SQL_FN_BASE`;
+const fnExpected = [
+  [1, "one", "one", "one", "b", "small", "no", true, true, true, true, true, true, 59, -2, 1, 1, true, true, false, true, false, true, true],
+  [2, "other", "two", "two", "null-name", "big", "no", true, true, true, true, true, true, 29, -2, 1, 1, true, true, false, true, null, true, true],
+  [3, "other", "other", null, "a", "big", "no", true, true, true, true, true, true, 366, -2, 1, 1, true, true, false, true, true, true, true],
+];
+await admin(`CREATE VIEW SQL_V_FN AS ${fnSelect}`);
+await admin(`CREATE SECURE VIEW SQL_SV_FN AS ${fnSelect}`);
+assert.deepEqual(await admin(`${fnSelect} ORDER BY ID`), fnExpected, "3A-05 functions direct");
+for (const view of ["SQL_V_FN", "SQL_SV_FN"]) {
+  await admin(`GRANT SELECT ON VIEW ${view} TO ROLE ${role}`);
+  assert.deepEqual(await admin(`SELECT * FROM ${view} ORDER BY ID`), fnExpected, `3A-05 functions ${view} admin`);
+  assert.deepEqual(await reader(`SELECT * FROM ${view} ORDER BY ID`), fnExpected, `3A-05 functions ${view} reader`);
+}
+
+const aggSelect = `SELECT
+  LISTAGG(NAME, ',') WITHIN GROUP (ORDER BY ID) AS L_ASC,
+  LISTAGG(NAME, '-') WITHIN GROUP (ORDER BY ID DESC) AS L_DESC,
+  LISTAGG(NAME) WITHIN GROUP (ORDER BY ID) AS L_DEFAULT,
+  LISTAGG(NAME, NULL) AS L_NULL_DELIM
+FROM SQL_FN_BASE`;
+const aggExpected = [["b,a", "a-b", "ba", null]];
+await admin(`CREATE VIEW SQL_V_LISTAGG AS ${aggSelect}`);
+await admin(`CREATE SECURE VIEW SQL_SV_LISTAGG AS ${aggSelect}`);
+assert.deepEqual(await admin(aggSelect), aggExpected, "3A-05 LISTAGG direct");
+for (const view of ["SQL_V_LISTAGG", "SQL_SV_LISTAGG"]) {
+  await admin(`GRANT SELECT ON VIEW ${view} TO ROLE ${role}`);
+  assert.deepEqual(await admin(`SELECT * FROM ${view}`), aggExpected, `3A-05 LISTAGG ${view} admin`);
+  assert.deepEqual(await reader(`SELECT * FROM ${view}`), aggExpected, `3A-05 LISTAGG ${view} reader`);
+}
+
+const emptyAggSelect =
+  "SELECT LISTAGG(NAME, ',') WITHIN GROUP (ORDER BY ID) AS L FROM SQL_FN_BASE WHERE ID < 0";
+const emptyAggExpected = [[""]];
+await admin(`CREATE VIEW SQL_V_LISTAGG_EMPTY AS ${emptyAggSelect}`);
+await admin(`CREATE SECURE VIEW SQL_SV_LISTAGG_EMPTY AS ${emptyAggSelect}`);
+assert.deepEqual(await admin(emptyAggSelect), emptyAggExpected, "3A-05 LISTAGG empty input direct");
+for (const view of ["SQL_V_LISTAGG_EMPTY", "SQL_SV_LISTAGG_EMPTY"]) {
+  await admin(`GRANT SELECT ON VIEW ${view} TO ROLE ${role}`);
+  assert.deepEqual(
+    await admin(`SELECT * FROM ${view}`),
+    emptyAggExpected,
+    `3A-05 LISTAGG empty input ${view} admin`,
+  );
+  assert.deepEqual(
+    await reader(`SELECT * FROM ${view}`),
+    emptyAggExpected,
+    `3A-05 LISTAGG empty input ${view} reader`,
+  );
+}
+
+// 直接・タグ由来のマスク列はCLUSTER BYを拒否する。
+for (const [kind, table] of [
+  ["direct", "R01_DIRECT"],
+  ["tag", "R01_TAGGED"],
+]) {
+  const rejected = await admin.tx(`ALTER TABLE ${table} CLUSTER BY (ID)`);
+  assert.notEqual(rejected.error, undefined, `masked CLUSTER BY ${kind} must fail`);
+  assert.ok(rejected.status >= 400 && rejected.status < 500, `masked CLUSTER BY ${kind} status ${rejected.status}`);
+  assert.equal(rejected.error.code, "POLICY_VIOLATION", `masked CLUSTER BY ${kind}`);
+}
+console.log("OK", target, "3A-05 SQL SAMPLE/VARIANT/functions, normal/secure views, masked CLUSTER BY rejection");

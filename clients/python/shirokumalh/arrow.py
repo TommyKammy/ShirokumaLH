@@ -1,0 +1,229 @@
+"""Arrow IPC and control-plane JSON result decoding."""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Iterator, Tuple
+
+import pyarrow as pa
+
+from .errors import OperationalError, client_error
+
+_STREAM_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+
+
+def _error(message: str, query_id: str | None, *, code: str = "INVALID_RESPONSE") -> OperationalError:
+    return client_error(OperationalError, message, code=code, query_id=query_id)
+
+
+def decode_arrow(data: bytes, *, query_id: str | None = None) -> pa.Table:
+    """Decode an Arrow IPC stream, rejecting truncated streams."""
+    raw = bytes(data)
+    if len(raw) < 8 or raw[-8:] != _STREAM_END:
+        raise _error("Arrow result stream is incomplete.", query_id, code="INCOMPLETE_RESULT")
+    try:
+        reader = pa.ipc.open_stream(pa.BufferReader(raw))
+        table = reader.read_all()
+    except Exception as exc:
+        raise _error("Arrow result stream could not be decoded.", query_id) from exc
+    if not isinstance(table, pa.Table):
+        raise _error("Arrow result was not a table.", query_id)
+    return table
+
+
+def _control_type(name: Any, query_id: str | None) -> pa.DataType | None:
+    if not isinstance(name, str) or not name:
+        return None
+    lowered = name.strip().lower()
+    if lowered in ("text", "varchar", "string", "utf8", "char"):
+        return pa.string()
+    if lowered in ("int", "integer", "bigint", "int64", "long", "smallint"):
+        return pa.int64()
+    if lowered in ("bool", "boolean"):
+        return pa.bool_()
+    if lowered in ("timestamp", "timestamp_ltz", "timestamp_ntz", "timestamp_tz", "timestamptz"):
+        return pa.timestamp("us", tz="UTC")
+    if lowered in ("float", "float4", "float8", "double", "real"):
+        return pa.float64()
+    if lowered in ("binary", "varbinary"):
+        return pa.binary()
+    raise _error(f"Unknown control result column type: {lowered}.", query_id)
+
+
+def _convert_int(value: Any, column: str, query_id: str | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise _error(f"Column {column!r} contains a non-integer value.", query_id)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            if value.strip() != value or not value:
+                raise ValueError
+            return int(value, 10)
+        except ValueError as exc:
+            raise _error(f"Column {column!r} contains a non-integer value.", query_id) from exc
+    raise _error(f"Column {column!r} contains a non-integer value.", query_id)
+
+
+def _convert_timestamp(value: Any, column: str, query_id: str | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise _error(f"Column {column!r} contains a non-timestamp value.", query_id)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            if value.strip() != value or not value:
+                raise ValueError
+            return int(value, 10)
+        except ValueError as exc:
+            raise _error(f"Column {column!r} contains a non-timestamp value.", query_id) from exc
+    raise _error(f"Column {column!r} contains a non-timestamp value.", query_id)
+
+
+def _convert_bool(value: Any, column: str, query_id: str | None) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise _error(f"Column {column!r} contains a non-boolean value.", query_id)
+
+
+def _convert_float(value: Any, column: str, query_id: str | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise _error(f"Column {column!r} contains a non-numeric value.", query_id)
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError as exc:
+            raise _error(f"Column {column!r} contains a non-numeric value.", query_id) from exc
+    raise _error(f"Column {column!r} contains a non-numeric value.", query_id)
+
+
+def decode_json_result(payload: Any, *, query_id: str | None = None) -> pa.Table:
+    """Convert a control-plane JSON result set into a pyarrow.Table."""
+    if not isinstance(payload, dict):
+        raise _error("JSON result must be an object.", query_id)
+    columns = payload.get("columns")
+    rows = payload.get("rows")
+    if not isinstance(columns, list) or not isinstance(rows, list):
+        raise _error("JSON result is missing columns or rows.", query_id)
+    names: list[str] = []
+    types: list[pa.DataType | None] = []
+    for index, column in enumerate(columns):
+        if not isinstance(column, dict):
+            raise _error(f"JSON result column {index} is invalid.", query_id)
+        name = column.get("name")
+        if not isinstance(name, str):
+            raise _error(f"JSON result column {index} has no name.", query_id)
+        names.append(name)
+        types.append(_control_type(column.get("type"), query_id))
+
+    validated_rows: list[list[Any]] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(names):
+            raise _error("JSON result row has the wrong number of values.", query_id)
+        validated_rows.append(row)
+
+    arrays: list[pa.Array] = []
+    fields: list[pa.Field] = []
+    for index, name in enumerate(names):
+        values = [row[index] for row in validated_rows]
+        target = types[index]
+        if target is None:
+            try:
+                array = pa.array(values)
+            except Exception as exc:
+                raise _error(f"Column {name!r} could not be converted to Arrow.", query_id) from exc
+            dtype = array.type
+        else:
+            dtype = target
+            if pa.types.is_string(target):
+                for value in values:
+                    if value is not None and not isinstance(value, str):
+                        raise _error(f"Column {name!r} contains a non-string value.", query_id)
+                converted = values
+            elif pa.types.is_integer(target):
+                converted = [_convert_int(value, name, query_id) for value in values]
+            elif pa.types.is_boolean(target):
+                converted = [_convert_bool(value, name, query_id) for value in values]
+            elif pa.types.is_timestamp(target):
+                converted = [_convert_timestamp(value, name, query_id) for value in values]
+            elif pa.types.is_floating(target):
+                converted = [_convert_float(value, name, query_id) for value in values]
+            elif pa.types.is_binary(target):
+                for value in values:
+                    if value is not None and not isinstance(value, (bytes, bytearray)):
+                        raise _error(f"Column {name!r} contains a non-binary value.", query_id)
+                converted = [bytes(value) if value is not None else None for value in values]
+            else:
+                converted = values
+            try:
+                array = pa.array(converted, type=target)
+            except Exception as exc:
+                raise _error(f"Column {name!r} could not be converted to Arrow.", query_id) from exc
+        arrays.append(array)
+        fields.append(pa.field(name, dtype, nullable=True))
+
+    schema = pa.schema(fields)
+    try:
+        return pa.Table.from_arrays(arrays, schema=schema)
+    except Exception as exc:
+        raise _error("JSON result table could not be built.", query_id) from exc
+
+
+def combine_tables(tables: Iterable[pa.Table], *, query_id: str | None = None) -> pa.Table:
+    """Concatenate pages after checking their schemas match."""
+    items = list(tables)
+    if not items:
+        raise _error("Result contains no tables.", query_id)
+    first = items[0]
+    for page in items[1:]:
+        try:
+            same = first.schema.equals(page.schema, check_metadata=False)
+        except TypeError:
+            same = first.schema.equals(page.schema)
+        if not same:
+            raise _error("Result pages have inconsistent schemas.", query_id)
+    if len(items) == 1:
+        return first
+    try:
+        return pa.concat_tables(items)
+    except Exception as exc:
+        raise _error("Result pages could not be combined.", query_id) from exc
+
+
+def iter_table_rows(table: pa.Table) -> Iterator[Tuple[Any, ...]]:
+    """Yield result rows as tuples, preserving duplicate column names by index."""
+    for batch in table.to_batches():
+        if batch.num_columns == 0:
+            for _ in range(batch.num_rows):
+                yield ()
+            continue
+        columns = [column.to_pylist() for column in batch.columns]
+        for row in zip(*columns):
+            yield tuple(row)
+
+
+_DML_ROWCOUNT_COLUMNS = {
+    "number of rows inserted",
+    "number of rows updated",
+    "number of rows deleted",
+}
+
+
+def compute_rowcount(table: pa.Table) -> int:
+    """Return affected rows for DML result sets, otherwise the result row count."""
+    if table.num_columns == 1 and table.num_rows == 1:
+        name = table.schema.field(0).name.lower()
+        if name in _DML_ROWCOUNT_COLUMNS:
+            value = table.column(0).to_pylist()[0]
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+    return int(table.num_rows)

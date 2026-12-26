@@ -1,0 +1,97 @@
+{
+  "rust": {
+    "passed": 878,
+    "failed": 0,
+    "ignored": 7
+  },
+  "wasi": {
+    "passed": 383,
+    "failed": 0,
+    "ignored": 1
+  },
+  "ignored": [
+    "test statement_snapshots_at_recovery_boundaries ... ignored, scripts/contracts-row-ids.py provides the local account journal on stdin",
+    "test decision_timing ... ignored",
+    "test row_id_contract::physical_row_ids_at_recovery_boundaries ... ignored, called by scripts/contracts.sh against stopped edges",
+    "test row_identity_candidates ... ignored, 1A-05 row identity measurement",
+    "test row_identity_legacy_schema ... ignored, 1A-05 row identity measurement",
+    "test export_recovery_contract_intents ... ignored, run by scripts/contracts.sh with a local Lakekeeper catalog",
+    "test recovery_after_real_lakekeeper_expiry ... ignored, requires local Lakekeeper v0.15.1 and 30 minutes"
+  ],
+  "expiry": [
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 1801.26s"
+  ],
+  "app": [
+    "apps/warehouse test:       Tests  82 passed (82)",
+    "apps/cli test:       Tests  32 passed (32)",
+    "apps/web test:       Tests  89 passed (89)",
+    "tests/contracts test:       Tests  9 passed | 7 skipped (16)",
+    "apps/edge test:       Tests  644 passed | 3 skipped (647)"
+  ],
+  "stage3": [
+    "ℹ tests 101",
+    "ℹ pass 101",
+    "ℹ fail 0",
+    "ℹ skipped 0"
+  ],
+  "wranglerLive": [
+    "      Tests  1 passed (1)"
+  ],
+  "bi": [
+    "Ran 10 tests in 5.063s",
+    "Ran 2 tests in 7.015s",
+    "Ran 3 tests in 1.964s"
+  ],
+  "matrix": {
+    "native": 14,
+    "workers": 12
+  },
+  "ml": [
+    "OK workers ML classification contract passed",
+    "OK workers ML time-series contract passed",
+    "OK native ML classification contract passed",
+    "OK native ML time-series contract passed"
+  ],
+  "contracts": [
+    "OK: both targets gave the same results (542 steps)",
+    "OK: both targets gave the same oidc results (19 steps)",
+    "OK: both targets gave the same admin results (19 steps)",
+    "OK workers stream diff, append-only, zero-row, conflicts, permissions, policies, recovery, retention, compaction",
+    "OK native stream diff, append-only, zero-row, conflicts, permissions, policies, recovery, retention, compaction",
+    "OK workers task schedule, AFTER order, WHEN skipped/zero-start, permissions/history, recovery",
+    "OK native task schedule, AFTER order, WHEN skipped/zero-start, permissions/history, recovery",
+    "OK: task restart recovery on both edges",
+    "OK workers resource monitor: notify, suspend, suspend immediate, rejection, unassign",
+    "OK native resource monitor: notify, suspend, suspend immediate, rejection, unassign"
+  ],
+  "nativeCompose": [
+    "OK setup-bucket regression",
+    "OK seed Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit",
+    "OK check Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit",
+    "OK refused overwrite, corrupt archive and incomplete restore",
+    "OK restore Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit",
+    "OK setup-bucket regression",
+    "OK seed Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit",
+    "OK check Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit",
+    "OK refused overwrite, corrupt archive and incomplete restore",
+    "OK restore Workbench, OIDC, SQL, reader grants and denial, UUIDv7, Iceberg data and audit"
+  ],
+  "cloudflare": [
+    "OK Account DO SQL transfer, AI ledger restore, rollback and no overwrite",
+    "OK freeze confirmation",
+    "OK stop point, confirmation, GC readers and empty destination",
+    "OK type-aware physical UUID and location mapping",
+    "OK lossless JSON number, formatting and raw-string preservation",
+    "OK ML artifact physical pins, re-transfer, preservation and rejection",
+    "OK ML artifact fingerprint tracking, retrains, re-transfer and rejection",
+    "OK split round trip x2: 2999 rows",
+    "OK split round trip x2: 3000 rows",
+    "OK split round trip x2: 3001 rows",
+    "OK split round trip x2: 20000 rows",
+    "OK split file transfer and atomic manifest",
+    "OK split failure rollback and retry",
+    "OK auth invalidation and history consistency",
+    "OK stopped transfer ledger regression suite",
+    "OK Wrangler local Account DO restore revoked old session exactly once and froze new work"
+  ]
+}

@@ -1,0 +1,228 @@
+{
+  "bench": [
+    {
+      "entries": 1000,
+      "generation_ms": 215.2,
+      "checkpoint_rebuild_ms": 31.7,
+      "segments": 16,
+      "storage": {
+        "canonical_payload_bytes": 223206,
+        "canonical_only_file_bytes": 253952,
+        "checkpoint_payload_bytes": 224222,
+        "checkpoint_entries_text_bytes": 224222,
+        "with_checkpoints_file_bytes": 507904
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 1000,
+        "replay_ms": 127.393,
+        "cpu_user_ms": 203.405,
+        "cpu_system_ms": 4.664,
+        "heap_used_delta_bytes": 4060616,
+        "rss_delta_bytes": 33652928,
+        "heap_used_after_gc_delta_bytes": 1565016,
+        "rss_after_gc_delta_bytes": 33865920,
+        "rss_bytes": 101781608
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 1000,
+        "replay_ms": 130.823,
+        "cpu_user_ms": 210.403,
+        "cpu_system_ms": 3.655,
+        "heap_used_delta_bytes": 5726728,
+        "rss_delta_bytes": 35209864,
+        "heap_used_after_gc_delta_bytes": 1601600,
+        "rss_after_gc_delta_bytes": 35373752,
+        "rss_bytes": 102552040
+      }
+    },
+    {
+      "entries": 5000,
+      "generation_ms": 2269.2,
+      "checkpoint_rebuild_ms": 43.2,
+      "segments": 79,
+      "storage": {
+        "canonical_payload_bytes": 1117206,
+        "canonical_only_file_bytes": 1220608,
+        "checkpoint_payload_bytes": 1122285,
+        "checkpoint_entries_text_bytes": 1122285,
+        "with_checkpoints_file_bytes": 2498560
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 5000,
+        "replay_ms": 2015.273,
+        "cpu_user_ms": 2137.188,
+        "cpu_system_ms": 9.798,
+        "heap_used_delta_bytes": 3263552,
+        "rss_delta_bytes": 42893960,
+        "heap_used_after_gc_delta_bytes": 1568200,
+        "rss_after_gc_delta_bytes": 42893960,
+        "rss_bytes": 110449296
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 5000,
+        "replay_ms": 1995.232,
+        "cpu_user_ms": 2126.091,
+        "cpu_system_ms": 12.939,
+        "heap_used_delta_bytes": 7135504,
+        "rss_delta_bytes": 57264432,
+        "heap_used_after_gc_delta_bytes": 1609096,
+        "rss_after_gc_delta_bytes": 57280816,
+        "rss_bytes": 124770520
+      }
+    },
+    {
+      "entries": 20000,
+      "generation_ms": 35341.6,
+      "checkpoint_rebuild_ms": 506.4,
+      "segments": 313,
+      "storage": {
+        "canonical_payload_bytes": 4469706,
+        "canonical_only_file_bytes": 4845568,
+        "checkpoint_payload_bytes": 4490019,
+        "checkpoint_entries_text_bytes": 4490019,
+        "with_checkpoints_file_bytes": 9965568
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 20000,
+        "replay_ms": 33391.679,
+        "cpu_user_ms": 33362.34,
+        "cpu_system_ms": 139.775,
+        "heap_used_delta_bytes": 5555800,
+        "rss_delta_bytes": 8553648,
+        "heap_used_after_gc_delta_bytes": 1561520,
+        "rss_after_gc_delta_bytes": 8570032,
+        "rss_bytes": 77337688
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 20000,
+        "replay_ms": 34221.082,
+        "cpu_user_ms": 34214.865,
+        "cpu_system_ms": 141.312,
+        "heap_used_delta_bytes": 9680200,
+        "rss_delta_bytes": 32148240,
+        "heap_used_after_gc_delta_bytes": 1611592,
+        "rss_after_gc_delta_bytes": 32148240,
+        "rss_bytes": 99441336
+      }
+    }
+  ],
+  "bench2": [
+    {
+      "entries": 1000,
+      "generation_ms": 189,
+      "checkpoint_rebuild_ms": 12.2,
+      "segments": 16,
+      "storage": {
+        "canonical_payload_bytes": 223206,
+        "canonical_only_file_bytes": 253952,
+        "checkpoint_payload_bytes": 224222,
+        "checkpoint_entries_text_bytes": 224222,
+        "with_checkpoints_file_bytes": 507904
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 1000,
+        "replay_ms": 128.883,
+        "cpu_user_ms": 199.578,
+        "cpu_system_ms": 3.673,
+        "heap_used_delta_bytes": 4059672,
+        "rss_delta_bytes": 32850112,
+        "heap_used_after_gc_delta_bytes": 1564040,
+        "rss_after_gc_delta_bytes": 33095872,
+        "rss_bytes": 99487656
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 1000,
+        "replay_ms": 136.406,
+        "cpu_user_ms": 225.1,
+        "cpu_system_ms": 4.838,
+        "heap_used_delta_bytes": 3741856,
+        "rss_delta_bytes": 36602192,
+        "heap_used_after_gc_delta_bytes": 1602920,
+        "rss_after_gc_delta_bytes": 36602192,
+        "rss_bytes": 105402616
+      }
+    },
+    {
+      "entries": 5000,
+      "generation_ms": 2358,
+      "checkpoint_rebuild_ms": 47.9,
+      "segments": 79,
+      "storage": {
+        "canonical_payload_bytes": 1117206,
+        "canonical_only_file_bytes": 1220608,
+        "checkpoint_payload_bytes": 1122285,
+        "checkpoint_entries_text_bytes": 1122285,
+        "with_checkpoints_file_bytes": 2498560
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 5000,
+        "replay_ms": 2052.137,
+        "cpu_user_ms": 2172.317,
+        "cpu_system_ms": 12.267,
+        "heap_used_delta_bytes": 3780344,
+        "rss_delta_bytes": 43385600,
+        "heap_used_after_gc_delta_bytes": 1557448,
+        "rss_after_gc_delta_bytes": 43385600,
+        "rss_bytes": 110826032
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 5000,
+        "replay_ms": 2065.209,
+        "cpu_user_ms": 2198.585,
+        "cpu_system_ms": 13.05,
+        "heap_used_delta_bytes": 11231040,
+        "rss_delta_bytes": 56510768,
+        "heap_used_after_gc_delta_bytes": 1598960,
+        "rss_after_gc_delta_bytes": 56510768,
+        "rss_bytes": 123557960
+      }
+    },
+    {
+      "entries": 20000,
+      "generation_ms": 34647.7,
+      "checkpoint_rebuild_ms": 480.3,
+      "segments": 313,
+      "storage": {
+        "canonical_payload_bytes": 4469706,
+        "canonical_only_file_bytes": 4845568,
+        "checkpoint_payload_bytes": 4490019,
+        "checkpoint_entries_text_bytes": 4490019,
+        "with_checkpoints_file_bytes": 9965568
+      },
+      "full_replay": {
+        "mode": "full",
+        "version": 20000,
+        "replay_ms": 33762.389,
+        "cpu_user_ms": 33863.524,
+        "cpu_system_ms": 77.583,
+        "heap_used_delta_bytes": 5677832,
+        "rss_delta_bytes": 11453760,
+        "heap_used_after_gc_delta_bytes": 1561176,
+        "rss_after_gc_delta_bytes": 11453760,
+        "rss_bytes": 78664840
+      },
+      "checkpoint_replay": {
+        "mode": "checkpoint",
+        "version": 20000,
+        "replay_ms": 33575.351,
+        "cpu_user_ms": 33682.017,
+        "cpu_system_ms": 87.567,
+        "heap_used_delta_bytes": 9158744,
+        "rss_delta_bytes": 27560936,
+        "heap_used_after_gc_delta_bytes": 1611632,
+        "rss_after_gc_delta_bytes": 27560936,
+        "rss_bytes": 94952264
+      }
+    }
+  ]
+}

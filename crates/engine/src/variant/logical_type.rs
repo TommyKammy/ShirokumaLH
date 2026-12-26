@@ -15,6 +15,7 @@ use crate::engine::{
     ViewBinding as EngineViewBinding,
 };
 use crate::error::{EngineError, Result};
+use crate::policy::{ResolvedTable, ResolvedView};
 
 use super::rewrite::{
     CastTarget, cast_function_name, cast_is_try, function_parts, is_flatten, make_call,
@@ -40,6 +41,86 @@ pub(crate) fn variant_kind_of(ty: &str) -> Option<&'static str> {
         "OBJECT" => Some("OBJECT"),
         "ARRAY" => Some("ARRAY"),
         _ => None,
+    }
+}
+
+fn arrow_logical_name(ty: &datafusion::arrow::datatypes::DataType) -> &'static str {
+    use datafusion::arrow::datatypes::DataType;
+    match ty {
+        DataType::Boolean => "BOOLEAN",
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => "BIGINT",
+        DataType::Float32 | DataType::Float64 => "DOUBLE",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
+        DataType::Date32 | DataType::Date64 => "DATE",
+        DataType::Time32(_) | DataType::Time64(_) => "TIME",
+        DataType::Timestamp(_, Some(_)) => "TIMESTAMP_TZ",
+        DataType::Timestamp(_, None) => "TIMESTAMP_NTZ",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BINARY",
+        _ => "UNKNOWN",
+    }
+}
+
+fn temporal_type_of(ty: &str) -> Option<&'static str> {
+    let base = ty
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    Some(match base.as_str() {
+        "DATE" => "date",
+        "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => "timestamp_ntz",
+        "TIMESTAMP_LTZ" => "timestamp_ltz",
+        "TIMESTAMP_TZ" => "timestamp_tz",
+        _ => return None,
+    })
+}
+
+fn date_part_from_expr(expr: &Expr) -> Option<&'static str> {
+    let text = match expr {
+        Expr::Identifier(i) => i.value.as_str(),
+        Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => s.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let lower = text.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "year" | "y" | "yy" | "yyyy" => "year",
+        "quarter" | "q" | "qtr" | "qq" => "quarter",
+        "month" | "mon" | "mm" | "m" => "month",
+        "week" | "w" | "wk" | "ww" => "week",
+        "day" | "d" | "dd" | "dayofmonth" => "day",
+        "hour" | "h" | "hh" | "hr" => "hour",
+        "minute" | "mi" | "min" => "minute",
+        "second" | "s" | "sec" | "ss" => "second",
+        "millisecond" | "ms" => "millisecond",
+        "microsecond" | "us" => "microsecond",
+        "nanosecond" | "ns" => "nanosecond",
+        _ => return None,
+    })
+}
+
+fn dateadd_logical_type(part: &str, input: &str) -> String {
+    let subday = matches!(
+        part,
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond"
+    );
+    match temporal_type_of(input) {
+        Some("date") if subday => "TIMESTAMP_NTZ".into(),
+        Some("date") => "DATE".into(),
+        Some("timestamp_ntz") => "TIMESTAMP_NTZ".into(),
+        Some("timestamp_ltz") => "TIMESTAMP_LTZ".into(),
+        Some("timestamp_tz") => "TIMESTAMP_TZ".into(),
+        _ => "UNKNOWN".into(),
     }
 }
 
@@ -166,6 +247,68 @@ impl TypeCatalog {
         streams: &[EngineStreamBinding],
     ) -> Self {
         Self::from_scope_with_streams_mode(bindings, views, streams, true)
+    }
+
+    /// Build a logical type catalog from the engine's resolved runtime
+    /// tables and views. Used when planning view definitions and EXPLAIN so
+    /// declared VARIANT/OBJECT/ARRAY and temporal types survive rewriting.
+    pub(crate) fn from_resolved(tables: &[ResolvedTable], views: &[ResolvedView]) -> Self {
+        let mut catalog = Self::default();
+        catalog.collect_resolved(tables, views);
+        catalog
+    }
+
+    fn collect_resolved(&mut self, tables: &[ResolvedTable], views: &[ResolvedView]) {
+        for table in tables {
+            let mut columns: Vec<ColumnInfo> = table
+                .policies
+                .column_types
+                .iter()
+                .map(|(name, ty)| ColumnInfo {
+                    name: name.clone(),
+                    logical_type: ty.clone(),
+                })
+                .collect();
+            if columns.is_empty() {
+                columns = table
+                    .provider
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| ColumnInfo {
+                        name: field.name().clone(),
+                        logical_type: field
+                            .metadata()
+                            .get("shirokuma.logical_type")
+                            .cloned()
+                            .unwrap_or_else(|| arrow_logical_name(field.data_type()).to_string()),
+                    })
+                    .collect();
+            }
+            if !columns.is_empty() && !table.name.is_empty() {
+                self.tables.insert(table.name.clone(), columns);
+            }
+        }
+        for view in views {
+            self.collect_resolved(&view.tables, &view.views);
+            let columns: Vec<ColumnInfo> = view
+                .column_types
+                .iter()
+                .map(|(name, ty)| ColumnInfo {
+                    name: name.clone(),
+                    logical_type: ty.clone(),
+                })
+                .collect();
+            let inferred = if view.sql.trim().is_empty() {
+                None
+            } else {
+                infer_query_columns(&view.sql, self)
+            };
+            let columns = merge_view_columns(columns, inferred);
+            if !columns.is_empty() {
+                self.views.insert(view.name.clone(), columns);
+            }
+        }
     }
 
     fn from_scope_with_streams_mode(
@@ -423,9 +566,8 @@ fn cast_type_name(text: &str) -> String {
     let base = upper.split('(').next().unwrap_or("").trim();
     match base {
         "VARIANT" | "OBJECT" | "ARRAY" => base.to_string(),
-        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => {
-            "VARCHAR".into()
-        }
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHAR VARYING"
+        | "CHARACTER VARYING" => "VARCHAR".into(),
         "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => "BIGINT".into(),
         _ => upper,
     }
@@ -650,6 +792,18 @@ impl<'a> ScopeCastPass<'a> {
                     .chain(else_result.iter().map(|e| self.expr_type(e).0));
                 (merge_logical_types(types, self.catalog.ai_semi), true)
             }
+            Expr::TypedString(typed) => {
+                let text = typed.data_type.to_string().to_ascii_uppercase();
+                let ty = match text.split('(').next().unwrap_or("").trim() {
+                    "DATE" => "DATE",
+                    "TIME" => "TIME",
+                    "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => "TIMESTAMP_NTZ",
+                    "TIMESTAMP_LTZ" => "TIMESTAMP_LTZ",
+                    "TIMESTAMP_TZ" => "TIMESTAMP_TZ",
+                    _ => "UNKNOWN",
+                };
+                (ty.into(), true)
+            }
             Expr::Value(value) => {
                 let ty = match &value.value {
                     ast::Value::Null => "NULL",
@@ -704,10 +858,94 @@ impl<'a> ScopeCastPass<'a> {
                         "__LH_FLAT_VALUE" | "__LH_FLAT_THIS" => Some("VARIANT"),
                         "__LH_FLAT_KEY" | "__LH_FLAT_PATH" => Some("VARCHAR"),
                         "__LH_FLAT_SEQ" | "__LH_FLAT_INDEX" => Some("BIGINT"),
+                        "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN"),
+                        "LISTAGG" | "STRING_AGG" | "__LH_LISTAGG" => Some("VARCHAR"),
+                        "DATEDIFF" => Some("BIGINT"),
                         _ => None,
                     };
                     if let Some(ty) = ty {
                         return (ty.to_string(), true);
+                    }
+                    if matches!(name.as_str(), "RLIKE" | "REGEXP_LIKE") {
+                        return ("BOOLEAN".into(), true);
+                    }
+                    if matches!(name.as_str(), "LISTAGG" | "STRING_AGG" | "__LH_LISTAGG") {
+                        return ("VARCHAR".into(), true);
+                    }
+                    if name.as_str() == "DATEDIFF" || name.as_str().starts_with("__LH_DATEDIFF_") {
+                        return ("BIGINT".into(), true);
+                    }
+                    if name.as_str().starts_with("__LH_DATEADD_") {
+                        let part = name
+                            .strip_prefix("__LH_DATEADD_")
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if let FunctionArguments::List(list) = &f.args
+                            && let Some(arg) = list.args.get(1).and_then(unnamed_function_arg)
+                        {
+                            let input = self.expr_type(arg).0;
+                            return (dateadd_logical_type(&part, &input), true);
+                        }
+                        return ("UNKNOWN".into(), true);
+                    }
+                    if name.as_str() == "DATEADD" {
+                        if let FunctionArguments::List(list) = &f.args
+                            && let [p, _, value] = list.args.as_slice()
+                            && let FunctionArg::Unnamed(FunctionArgExpr::Expr(p)) = p
+                            && let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = value
+                            && let Some(part) = date_part_from_expr(p)
+                        {
+                            let input = self.expr_type(value).0;
+                            return (dateadd_logical_type(part, &input), true);
+                        }
+                        return ("UNKNOWN".into(), true);
+                    }
+                    if matches!(name.as_str(), "DECODE" | "__LH_DECODE") {
+                        if let FunctionArguments::List(list) = &f.args {
+                            let count = list.args.len();
+                            if count >= 3
+                                && list.args.iter().all(|a| unnamed_function_arg(a).is_some())
+                            {
+                                let pairs = (count - 1) / 2;
+                                let mut types = Vec::new();
+                                for i in 0..pairs {
+                                    if let Some(arg) =
+                                        list.args.get(2 + 2 * i).and_then(unnamed_function_arg)
+                                    {
+                                        types.push(self.expr_type(arg).0);
+                                    }
+                                }
+                                if count % 2 == 0
+                                    && let Some(arg) =
+                                        list.args.get(count - 1).and_then(unnamed_function_arg)
+                                {
+                                    types.push(self.expr_type(arg).0);
+                                }
+                                if !types.is_empty() {
+                                    return (
+                                        merge_logical_types(types, self.catalog.ai_semi),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        return ("UNKNOWN".into(), true);
+                    }
+                    if name.as_str() == "IFF" {
+                        if let FunctionArguments::List(list) = &f.args
+                            && let [_, when_true, when_false] = list.args.as_slice()
+                            && let Some(when_true) = unnamed_function_arg(when_true)
+                            && let Some(when_false) = unnamed_function_arg(when_false)
+                        {
+                            return (
+                                merge_logical_types(
+                                    [self.expr_type(when_true).0, self.expr_type(when_false).0],
+                                    self.catalog.ai_semi,
+                                ),
+                                true,
+                            );
+                        }
+                        return ("UNKNOWN".into(), true);
                     }
                     if name.as_str() == "NULLIF"
                         && let FunctionArguments::List(list) = &f.args

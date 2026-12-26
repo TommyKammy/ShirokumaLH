@@ -81,6 +81,8 @@ jobs:
           key: edge-core-wasm
       - name: core.wasm のビルド
         run: apps/edge/scripts/build-core.sh
+      - name: エンジンサーバーのビルド（Node・プロセス試験用）
+        run: cargo build -p shirokuma-server
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -410,3 +412,142 @@ jobs:
       - name: Compose の新規起動・再起動・暗号化バックアップ・別環境への復元
         timeout-minutes: 12
         run: deploy/native/test.sh
+
+  stage3-unit:
+    name: 段階3単体（Node・Python・CI定義）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Python 試験依存（バイナリwheelのみ）
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: \
+            pytest==9.2.0 pyarrow==27.0.0 fastavro==1.14.0
+      - name: DuckDB CLI（3B物理検証の必須試験用）
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb-cli"
+          tarball="$RUNNER_TEMP/duckdb-cli/duckdb-cli-linux-amd64.tar.gz"
+          curl -fsSL -o "$tarball" \
+            https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/duckdb-cli"
+          "$RUNNER_TEMP/duckdb-cli/duckdb" --version
+          echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"
+      - name: CI 定義の単体回帰
+        run: node --test scripts/ci-stage3*.test.mjs
+      - name: 段階3 Node 単体試験（隔離スタック不要・必須全件）
+        env:
+          SHIROKUMA_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/ci-stage3-run.mjs node unit --min-tests 99
+      - name: 段階3 Python 単体試験（3B物理）
+        run: node scripts/ci-stage3-run.mjs unittest stage3b-physical --min 5 -- "${{ steps.python.outputs.python-path }}" -B scripts/stage3b-physical.test.py -v
+      - name: 段階3 Python 単体試験（3Cマトリクス補助）
+        run: node scripts/ci-stage3-run.mjs unittest stage3c-matrix-probe --min 17 -- "${{ steps.python.outputs.python-path }}" -B scripts/stage3c-matrix-probe.test.py -v
+      - name: Python クライアント単体試験
+        env:
+          PYTHONPATH: clients/python
+        run: node scripts/ci-stage3-run.mjs pytest python-client --min 68 -- "${{ steps.python.outputs.python-path }}" -m pytest -q clients/python/tests
+
+  # scripts/stage3b-catalog.test.mjs は隔離スタック（127.0.0.1:28181 と
+  # 127.0.0.1:28333）で実行し、scripts/stage3b-restore*.test.mjs は単体側で実行する。
+  stage3-isolated:
+    name: 段階3隔離スタック統合（Lakekeeper・SeaweedFS・実エンジン）
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: stage3-isolated
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
+      - run: pnpm install --frozen-lockfile
+      - name: core.wasm のビルド
+        run: apps/edge/scripts/build-core.sh
+      - name: エンジンサーバーのビルド
+        run: cargo build -p shirokuma-server
+      - name: Node版エッジのビルド
+        run: pnpm --dir apps/edge build:node
+      - name: 隔離restore用uvの導入とオフライン事前検証
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: uv==0.9.28
+          uv run --with fastavro==1.14.0 python -B -c 'import fastavro'
+          uv run --offline --with fastavro==1.14.0 python -B -c 'import fastavro'
+      - name: 隔離スタック起動・Node統合試験・撤去
+        run: bash scripts/ci-stage3-isolated.sh
+
+  stage3-adbc:
+    name: 独立ADBC（Rust・Python fixture）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ツールチェーン（rust-toolchain.toml）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/adbc
+          key: stage3-adbc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Python ADBC 試験依存
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: \
+            pytest==9.2.0 pyarrow==27.0.0 adbc-driver-manager==1.13.0
+      - name: Rust 単体試験（独立 ADBC ワークスペース）
+        run: node scripts/ci-stage3-run.mjs cargo adbc-rust --min 11 -- cargo test --manifest-path clients/adbc/Cargo.toml --locked
+      - name: ADBC ライブラリのビルド（デバッグ）
+        run: cargo build --manifest-path clients/adbc/Cargo.toml --locked
+      - name: ADBC Python fixture 試験（実ライブラリロード・必須全件）
+        env:
+          LH_ADBC_LIB: ${{ github.workspace }}/clients/adbc/target/debug/libadbc_driver_shirokumalh.so
+        run: node scripts/ci-stage3-run.mjs pytest adbc-python --min 22 -- "${{ steps.python.outputs.python-path }}" -m pytest -q clients/adbc/tests
+
+  stage3-flightsql:
+    name: Flight SQL（Goサイドカー・Python実クライアント）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/flight/go.mod
+          cache-dependency-path: native/flight/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Python Flight SQL 試験依存
+        run: |
+          "${{ steps.python.outputs.python-path }}" -m pip install --only-binary=:all: \
+            pytest==9.2.0 pyarrow==27.0.0 adbc-driver-manager==1.13.0 adbc-driver-flightsql==1.13.0
+      - name: Go 単体・契約試験（実サイドカー）
+        run: node scripts/ci-stage3-run.mjs go flightsql-go --min 16 --cwd native/flight -- go test -count=1 -v ./...
+      - name: Flight SQL Python 試験（実 Go サイドカー・必須全件）
+        run: node scripts/ci-stage3-run.mjs pytest flightsql-python --min 9 --cwd native/flight/tests -- "${{ steps.python.outputs.python-path }}" -m pytest -q test_flightsql.py
