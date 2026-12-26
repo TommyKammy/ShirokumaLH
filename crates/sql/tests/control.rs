@@ -4,8 +4,8 @@ use shirokuma_contracts::capability::Route;
 use shirokuma_contracts::result::{ResultSet, Value};
 use shirokuma_contracts::scope::WarehouseRequest;
 use shirokuma_core::catalog::{
-    BootstrapConfig, Catalog, Detail, FirstAdmin, LoginOutcome, NameContext, NewObject,
-    SystemRoles, UserDetail,
+    BootstrapConfig, Catalog, CloneSpec, CreateMode, CreateOutcome, Detail, FirstAdmin,
+    LoginOutcome, NameContext, NewObject, SystemRoles, UserDetail,
 };
 use shirokuma_core::error::{ErrorCode, Result};
 use shirokuma_core::id::{
@@ -3387,7 +3387,7 @@ fn audit_history_filters_escaped_usernames_before_limiting_even_for_admins() {
         let view = &request.views[0];
         assert!(view.secure && !view.visible);
         let expected = format!(
-            r#" AND "user_name" = CAST(decode('{hex}', 'hex') AS VARCHAR) QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC, "event_id" DESC) <= 1 ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#
+            r#" AND "user_name" = CAST(__lh_text_from_hex('{hex}') AS VARCHAR) QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC, "event_id" DESC) <= 1 ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#
         );
         let rendered = parse_statement(&view.sql).unwrap().to_string();
         assert!(rendered.ends_with(&expected), "{rendered}");
@@ -3449,6 +3449,61 @@ fn audit_history_limits_rows_after_auth_for_every_query_history_consumer() {
             assert!(!select_list.contains("delivery_rank"), "{rendered}");
             assert!(select_list.ends_with(r#"AS "END_TIME""#), "{rendered}");
         }
+    }
+}
+
+#[test]
+fn query_history_by_user_query_id_filters_within_period_and_auth_before_limit() {
+    use shirokuma_sql::query::parse_statement;
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all("GRANT MONITOR ON WAREHOUSE wh TO ROLE analyst; USE ROLE analyst");
+    let id = "00000000-0000-4000-8000-000000000001";
+    let request = fx.request(&format!(
+        "SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'ADMIN', QUERY_ID => '{id}', RESULT_LIMIT => 1))"
+    ));
+    let view = &request.views[0];
+    assert!(view.secure && !view.visible);
+    let rendered = parse_statement(&view.sql).unwrap().to_string();
+    assert_eq!(parse_statement(&rendered).unwrap().to_string(), rendered);
+    let period = rendered.find("604800").unwrap();
+    let auth = rendered
+        .find(r#"AND ("user_id" = '0000000000000000000000000000000a'"#)
+        .unwrap();
+    let user = rendered.find(r#"AND "user_name" = 'ADMIN'"#).unwrap();
+    let query = rendered
+        .find(&format!(r#"AND "query_id" = '{id}'"#))
+        .unwrap();
+    let qualify = rendered
+        .find(r#"QUALIFY ROW_NUMBER() OVER (ORDER BY "end_time" DESC, "event_id" DESC) <= 1"#)
+        .unwrap();
+    let limit = rendered
+        .find(r#"ORDER BY "end_time" DESC, "EVENT_ID" DESC LIMIT 1"#)
+        .unwrap();
+    assert!(
+        period < auth && auth < user && user < query && query < qualify && qualify < limit,
+        "{rendered}"
+    );
+    let select_list = rendered.split(" FROM (").next().unwrap();
+    assert!(!select_list.contains("ROW_NUMBER"), "{rendered}");
+
+    let request = fx.request(
+        "SELECT QUERY_ID FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => 'a''b'))",
+    );
+    let rendered = parse_statement(&request.views[0].sql).unwrap().to_string();
+    assert!(
+        rendered.contains(r#"AND "query_id" = CAST(__lh_text_from_hex('612762') AS VARCHAR)"#),
+        "{rendered}"
+    );
+
+    for sql in [
+        "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY(QUERY_ID => 'x'))",
+        "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_WAREHOUSE(WAREHOUSE_NAME => 'WH', QUERY_ID => 'x'))",
+        "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => 'a', QUERY_ID => 'b'))",
+        "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(USER_NAME => 'a', QUERY_ID => 'b' || 'c'))",
+        "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_USER(QUERY_ID => 'a\0b'))",
+    ] {
+        assert_eq!(fx.err(sql), ErrorCode::InvalidParameterValue, "{sql}");
     }
 }
 
@@ -3703,7 +3758,8 @@ fn task_control_plane_state_history_and_dependencies() {
             "RUN_ID",
             "SCHEDULED_TIME",
             "STATE",
-            "ERROR_CODE"
+            "ERROR_CODE",
+            "TASK_ID"
         ]
     );
     assert!(rows.columns.iter().all(|c| !c.name.contains("QUERY_TEXT")));
@@ -3715,7 +3771,478 @@ fn task_control_plane_state_history_and_dependencies() {
     assert!(
         rows.rows
             .iter()
+            .any(|r| { r.last() == Some(&Value::Text(format!("{:032x}", task.0))) })
+    );
+    assert!(
+        rows.rows
+            .iter()
             .any(|r| r.contains(&Value::Text("RUNNING".into())))
+    );
+}
+
+#[test]
+fn task_ownership_change_and_role_drop_suspend_until_resume() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "USE SCHEMA sales.raw;
+         CREATE TABLE dst (id NUMBER);
+         CREATE TASK t WAREHOUSE = wh SCHEDULE = '1 MINUTE' AS INSERT INTO dst VALUES (1);
+         ALTER TASK t RESUME;
+         CREATE ROLE r_own;
+         GRANT ROLE r_own TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE r_own;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE r_own;
+         GRANT USAGE ON WAREHOUSE wh TO ROLE r_own",
+    );
+    let task = fx
+        .cat
+        .objects()
+        .find(|o| o.kind == ObjectKind::Task && o.name == Ident::unquoted("T").unwrap())
+        .unwrap()
+        .id;
+    let due = fx.cat.task_detail(task).unwrap().next_run_at.unwrap();
+    fx.rows("GRANT OWNERSHIP ON TASK t TO ROLE r_own");
+    let detail = fx.cat.task_detail(task).unwrap().clone();
+    assert_eq!(detail.state, shirokuma_core::catalog::TaskState::Suspended);
+    assert_eq!(detail.next_run_at, None);
+    assert_eq!(
+        fx.cat.object(task).unwrap().owner,
+        fx.cat
+            .lookup(ObjectKind::Role, None, &Ident::unquoted("R_OWN").unwrap())
+            .unwrap()
+    );
+    assert!(fx.cat.task_tick(due).unwrap().is_empty());
+    assert!(fx.try_run("ALTER TASK t RESUME").is_err());
+
+    // 新所有者の明示再開でのみ予約と実行が再開する。
+    fx.all("USE ROLE r_own; ALTER TASK t RESUME");
+    let due = fx.cat.task_detail(task).unwrap().next_run_at.unwrap();
+    assert_eq!(fx.cat.task_tick(due).unwrap().len(), 1);
+    assert_eq!(fx.cat.task_runs().count(), 1);
+
+    // ロール削除で所有が戻っても停止し、再承認が要る。
+    fx.all("USE ROLE ACCOUNTADMIN; DROP ROLE r_own");
+    let detail = fx.cat.task_detail(task).unwrap().clone();
+    assert_eq!(detail.state, shirokuma_core::catalog::TaskState::Suspended);
+    assert_eq!(detail.next_run_at, None);
+    assert_eq!(
+        fx.cat.object(task).unwrap().owner,
+        fx.cat.system_roles().accountadmin
+    );
+    assert!(
+        fx.cat
+            .task_tick(Timestamp(due.0.saturating_add(60_000_000)))
+            .unwrap()
+            .is_empty()
+    );
+    fx.rows("ALTER TASK t RESUME");
+    assert_eq!(
+        fx.cat.task_detail(task).unwrap().state,
+        shirokuma_core::catalog::TaskState::Resumed
+    );
+    assert!(fx.cat.task_detail(task).unwrap().next_run_at.is_some());
+}
+
+#[test]
+fn show_tasks_reports_state_schedule_history_permissions_and_clone_source() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "USE SCHEMA sales.raw;
+         CREATE TABLE dst (id NUMBER);
+         CREATE TASK t WAREHOUSE = wh SCHEDULE = '5 MINUTES' AS INSERT INTO dst VALUES (1)",
+    );
+    let task = fx
+        .cat
+        .objects()
+        .find(|o| o.kind == ObjectKind::Task && o.name.as_str() == "T")
+        .unwrap()
+        .id;
+    let wh = fx
+        .cat
+        .lookup(ObjectKind::Warehouse, None, &Ident::unquoted("WH").unwrap())
+        .unwrap();
+    let warehouse_before = fx.cat.object(wh).unwrap().clone();
+    let runs_before = fx.cat.task_runs().count();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(fx.cat.object(wh).unwrap(), &warehouse_before);
+    assert_eq!(fx.cat.task_runs().count(), runs_before);
+    assert_eq!(
+        r.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "name",
+            "database_name",
+            "schema_name",
+            "owner",
+            "state",
+            "next_scheduled_time",
+            "last_state",
+            "last_scheduled_time",
+            "last_error_code",
+            "can_operate",
+            "clone_source",
+            "run_counts_utc",
+            "task_id",
+        ]
+    );
+    assert_eq!(texts(&r, "name"), ["T"]);
+    assert_eq!(texts(&r, "task_id"), [format!("{:032x}", task.0)]);
+    assert_eq!(texts(&r, "database_name"), ["SALES"]);
+    assert_eq!(texts(&r, "schema_name"), ["RAW"]);
+    assert_eq!(texts(&r, "owner"), ["ACCOUNTADMIN"]);
+    assert_eq!(texts(&r, "state"), ["SUSPENDED"]);
+    assert_eq!(*r.column("next_scheduled_time").unwrap()[0], Value::Null);
+    assert_eq!(*r.column("last_state").unwrap()[0], Value::Null);
+    assert_eq!(*r.column("last_scheduled_time").unwrap()[0], Value::Null);
+    assert_eq!(*r.column("last_error_code").unwrap()[0], Value::Null);
+    assert_eq!(*r.column("can_operate").unwrap()[0], Value::Bool(true));
+    assert_eq!(*r.column("clone_source").unwrap()[0], Value::Null);
+    assert_eq!(texts(&r, "run_counts_utc"), ["{}"]);
+
+    // 再開で次回予定の実値が入り、停止で NULL に戻る。
+    fx.rows("ALTER TASK t RESUME");
+    let next = fx.cat.task_detail(task).unwrap().next_run_at.unwrap();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "state"), ["STARTED"]);
+    assert_eq!(
+        *r.column("next_scheduled_time").unwrap()[0],
+        Value::Int(next.0)
+    );
+    fx.rows("EXECUTE TASK t");
+    let run = fx
+        .cat
+        .task_runs()
+        .max_by_key(|run| (run.scheduled_at.0, run.run_id.0))
+        .unwrap()
+        .clone();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "last_state"), ["RUNNING"]);
+    assert_eq!(
+        *r.column("last_scheduled_time").unwrap()[0],
+        Value::Int(run.scheduled_at.0)
+    );
+    assert_eq!(*r.column("last_error_code").unwrap()[0], Value::Null);
+    fx.cat.task_fail(run.run_id, "TASK_FAILED").unwrap();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "last_state"), ["FAILED"]);
+    assert_eq!(texts(&r, "last_error_code"), ["TASK_FAILED"]);
+    assert_eq!(texts(&r, "run_counts_utc"), [r#"{"2027-01-15":1}"#]);
+    fx.rows("ALTER TASK t SUSPEND");
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "state"), ["SUSPENDED"]);
+    assert_eq!(*r.column("next_scheduled_time").unwrap()[0], Value::Null);
+    assert_eq!(texts(&r, "last_state"), ["FAILED"]);
+    fx.rows("ALTER TASK t RESUME");
+    let next = fx.cat.task_detail(task).unwrap().next_run_at.unwrap();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "state"), ["STARTED"]);
+    assert_eq!(
+        *r.column("next_scheduled_time").unwrap()[0],
+        Value::Int(next.0)
+    );
+    assert_eq!(texts(&r, "last_state"), ["FAILED"]);
+
+    // 権限別の表示。MONITOR は閲覧できるが操作できない。
+    fx.all(
+        "CREATE ROLE task_obs;
+         GRANT ROLE task_obs TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE task_obs;
+         GRANT USAGE ON SCHEMA sales.raw TO ROLE task_obs;
+         GRANT MONITOR ON TASK t TO ROLE task_obs;
+         USE ROLE task_obs",
+    );
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "name"), ["T"]);
+    assert_eq!(*r.column("can_operate").unwrap()[0], Value::Bool(false));
+    assert_eq!(texts(&r, "last_state"), ["FAILED"]);
+    assert_eq!(texts(&r, "last_error_code"), ["TASK_FAILED"]);
+    assert_eq!(texts(&r, "run_counts_utc"), [r#"{"2027-01-15":1}"#]);
+    fx.rows("USE ROLE analyst");
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert!(r.rows.is_empty());
+    assert_eq!(r.columns.len(), 13);
+    fx.rows("USE ROLE ACCOUNTADMIN");
+
+    // CLONE した Task は停止・予定なし・履歴なしで、複製元を表示する。
+    let source_before = fx.cat.task_detail(task).unwrap().clone();
+    let admin = fx.cat.principal(&fx.session);
+    let ctx = fx.session.name_context();
+    let spec = CloneSpec {
+        kind: ObjectKind::Schema,
+        source: ObjectName::parse("SALES.RAW", false).unwrap(),
+        target: ObjectName::parse("SALES.CLONE", false).unwrap(),
+        mode: CreateMode::Create,
+        copy_grants: false,
+    };
+    let now = Timestamp(1_800_000_200 * Timestamp::MICROS_PER_SECOND);
+    let outcome = fx
+        .cat
+        .clone_object(&admin, ctx, None, &spec, &mut fx.ids, now)
+        .unwrap();
+    assert!(matches!(outcome, CreateOutcome::Created(_)));
+    assert_eq!(fx.cat.task_detail(task).unwrap(), &source_before);
+    let db = fx
+        .cat
+        .lookup(
+            ObjectKind::Database,
+            None,
+            &Ident::unquoted("SALES").unwrap(),
+        )
+        .unwrap();
+    let schema = fx
+        .cat
+        .lookup(
+            ObjectKind::Schema,
+            Some(db),
+            &Ident::unquoted("CLONE").unwrap(),
+        )
+        .unwrap();
+    let cloned = fx
+        .cat
+        .lookup(
+            ObjectKind::Task,
+            Some(schema),
+            &Ident::unquoted("T").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        fx.cat.task_detail(cloned).unwrap().state,
+        shirokuma_core::catalog::TaskState::Suspended
+    );
+    assert_eq!(fx.cat.task_detail(cloned).unwrap().next_run_at, None);
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("CLONE".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("state")], Value::Text("SUSPENDED".into()));
+    assert_eq!(cloned_row[col("next_scheduled_time")], Value::Null);
+    assert_eq!(cloned_row[col("last_state")], Value::Null);
+    assert_eq!(cloned_row[col("last_scheduled_time")], Value::Null);
+    assert_eq!(cloned_row[col("last_error_code")], Value::Null);
+    assert_eq!(cloned_row[col("can_operate")], Value::Bool(true));
+    assert_eq!(
+        cloned_row[col("clone_source")],
+        Value::Text("SALES.RAW.T".into())
+    );
+    assert_eq!(cloned_row[col("run_counts_utc")], Value::Text("{}".into()));
+    let source_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("RAW".into()))
+        .unwrap();
+    assert_eq!(source_row[col("clone_source")], Value::Null);
+    assert_eq!(source_row[col("last_state")], Value::Text("FAILED".into()));
+
+    // 複製元が見えないロールには、複製先だけを見せ、複製元名を返さない。
+    fx.all(
+        "CREATE ROLE task_target_obs;
+         GRANT ROLE task_target_obs TO USER admin;
+         GRANT USAGE ON DATABASE sales TO ROLE task_target_obs;
+         GRANT USAGE ON SCHEMA sales.clone TO ROLE task_target_obs;
+         GRANT MONITOR ON TASK sales.clone.t TO ROLE task_target_obs;
+         USE ROLE task_target_obs",
+    );
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&r, "name"), ["T"]);
+    assert_eq!(texts(&r, "schema_name"), ["CLONE"]);
+    assert_eq!(*r.column("clone_source").unwrap()[0], Value::Null);
+    assert_eq!(*r.column("can_operate").unwrap()[0], Value::Bool(false));
+    assert_eq!(*r.column("last_state").unwrap()[0], Value::Null);
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         GRANT OPERATE ON TASK sales.clone.t TO ROLE task_target_obs;
+         USE ROLE task_target_obs",
+    );
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(*r.column("can_operate").unwrap()[0], Value::Bool(true));
+
+    // 複製先の再開は予定を作るが、複製元の履歴は引き継がない。
+    fx.all(
+        "USE ROLE ACCOUNTADMIN;
+         USE SCHEMA sales.clone;
+         ALTER TASK t RESUME",
+    );
+    let cloned_next = fx.cat.task_detail(cloned).unwrap().next_run_at.unwrap();
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("CLONE".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("state")], Value::Text("STARTED".into()));
+    assert_eq!(
+        cloned_row[col("next_scheduled_time")],
+        Value::Int(cloned_next.0)
+    );
+    assert_eq!(cloned_row[col("last_state")], Value::Null);
+    assert_eq!(cloned_row[col("last_error_code")], Value::Null);
+
+    // 複製元を消すと複製元名は出せず、同名で作り直した Task に古い履歴は付かない。
+    fx.all(
+        "USE SCHEMA sales.raw;
+         DROP TASK t;
+         CREATE TASK t WAREHOUSE = wh SCHEDULE = '5 MINUTES' AS INSERT INTO dst VALUES (1)",
+    );
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("CLONE".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("clone_source")], Value::Null);
+    let recreated = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("RAW".into()))
+        .unwrap();
+    assert_eq!(recreated[col("state")], Value::Text("SUSPENDED".into()));
+    assert_eq!(recreated[col("last_state")], Value::Null);
+    assert_eq!(recreated[col("last_scheduled_time")], Value::Null);
+    assert_eq!(recreated[col("last_error_code")], Value::Null);
+    assert_eq!(recreated[col("run_counts_utc")], Value::Text("{}".into()));
+    assert_ne!(
+        recreated[col("task_id")],
+        Value::Text(format!("{:032x}", task.0))
+    );
+
+    // UTC 日付ごとの件数。状態を問わず、記録のある日だけ、直近28暦日に限る。
+    let admin = fx.cat.principal(&fx.session);
+    let ctx = fx.session.name_context();
+    let clone_name = ObjectName::parse("SALES.CLONE.T", false).unwrap();
+    let day0 = 1_800_000_000 * Timestamp::MICROS_PER_SECOND;
+    let today_start = day0.div_euclid(Timestamp::MICROS_PER_DAY) * Timestamp::MICROS_PER_DAY;
+    let runs = [
+        (
+            OperationId(99_001),
+            Timestamp(today_start - 28 * Timestamp::MICROS_PER_DAY),
+            "fail",
+        ),
+        (
+            OperationId(99_002),
+            Timestamp(today_start - 27 * Timestamp::MICROS_PER_DAY),
+            "skip",
+        ),
+        (OperationId(99_003), Timestamp(today_start - 1), "succeed"),
+        (OperationId(99_004), Timestamp(today_start), "fail"),
+        (
+            OperationId(99_005),
+            Timestamp(today_start + 100 * Timestamp::MICROS_PER_SECOND - 1),
+            "running",
+        ),
+    ];
+    for (id, at, outcome) in runs {
+        fx.cat
+            .start_manual_task(&admin, ctx, &clone_name, id, at)
+            .unwrap();
+        match outcome {
+            "fail" => {
+                assert!(fx.cat.task_fail(id, "COUNT_TEST").unwrap());
+            }
+            "skip" => {
+                assert!(fx.cat.task_skip(id).unwrap());
+            }
+            "succeed" => {
+                fx.cat.task_succeed(id, at).unwrap();
+            }
+            _ => {}
+        }
+    }
+    let r = fx.rows("SHOW TASKS IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("CLONE".into()))
+        .unwrap();
+    assert_eq!(
+        cloned_row[col("run_counts_utc")],
+        Value::Text(r#"{"2026-12-19":1,"2027-01-14":1,"2027-01-15":2}"#.into())
+    );
+    assert_eq!(cloned_row[col("last_state")], Value::Text("RUNNING".into()));
+}
+
+#[test]
+fn task_history_task_id_separates_recreated_task_generations() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "USE SCHEMA sales.raw;
+         CREATE TABLE dst (id NUMBER);
+         CREATE TASK t WAREHOUSE = wh SCHEDULE = '5 MINUTES' AS INSERT INTO dst VALUES (1)",
+    );
+    let task_id = |fx: &Fx, name: &str| {
+        fx.cat
+            .objects()
+            .find(|o| o.kind == ObjectKind::Task && o.name.as_str() == name)
+            .unwrap()
+            .id
+    };
+    let first = task_id(&fx, "T");
+    fx.rows("EXECUTE TASK t");
+    let first_run = fx.cat.task_runs().next().unwrap().run_id;
+    assert!(fx.cat.task_fail(first_run, "FIRST_GENERATION").unwrap());
+    fx.all(
+        "DROP TASK t;
+         CREATE TASK t WAREHOUSE = wh SCHEDULE = '5 MINUTES' AS INSERT INTO dst VALUES (2)",
+    );
+    let second = task_id(&fx, "T");
+    assert_ne!(first, second);
+
+    let show = fx.rows("SHOW TASKS IN ACCOUNT");
+    assert_eq!(texts(&show, "task_id"), [format!("{:032x}", second.0)]);
+
+    let first_id = Value::Text(format!("{:032x}", first.0));
+    let second_id = Value::Text(format!("{:032x}", second.0));
+    let history = fx.request("SELECT NAME, TASK_ID FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())");
+    let rows = history.views[0].metadata.as_ref().unwrap();
+    assert_eq!(rows.columns.last().unwrap().name, "TASK_ID");
+    let task_col = rows
+        .columns
+        .iter()
+        .position(|c| c.name == "TASK_ID")
+        .unwrap();
+    assert_eq!(
+        rows.rows
+            .iter()
+            .filter(|row| row[task_col] == first_id)
+            .count(),
+        1
+    );
+    assert!(
+        rows.rows.iter().all(|row| row[task_col] != second_id),
+        "再作成直後の新世代には実行履歴がない"
+    );
+
+    fx.rows("EXECUTE TASK t");
+    let history = fx.request("SELECT NAME, TASK_ID FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY())");
+    let rows = history.views[0].metadata.as_ref().unwrap();
+    let task_col = rows
+        .columns
+        .iter()
+        .position(|c| c.name == "TASK_ID")
+        .unwrap();
+    assert_eq!(
+        rows.rows
+            .iter()
+            .filter(|row| row[task_col] == first_id)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.rows
+            .iter()
+            .filter(|row| row[task_col] == second_id)
+            .count(),
+        1
     );
 }
 
@@ -3738,6 +4265,8 @@ fn show_empty_results_for_unprivileged_role_keep_columns() {
         "SHOW COLUMNS IN SCHEMA sales.raw",
         "SHOW TERSE TABLES",
         "SHOW TERSE COLUMNS IN SCHEMA sales.raw",
+        "SHOW TASKS IN ACCOUNT",
+        "SHOW PIPES IN ACCOUNT",
     ];
     let columns = |fx: &mut Fx, sql: &str| -> Vec<String> {
         fx.rows(sql).columns.into_iter().map(|c| c.name).collect()

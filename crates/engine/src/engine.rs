@@ -1135,7 +1135,10 @@ impl Engine {
                     .collect();
             }
             let policies = match &b.policies {
-                None => ResolvedPolicies::none(),
+                None => ResolvedPolicies {
+                    column_types,
+                    ..ResolvedPolicies::none()
+                },
                 Some(p) => {
                     let mut policies = ResolvedPolicies {
                         row_access: p.row_access.clone(),
@@ -2282,6 +2285,8 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     opts.sql_parser.dialect = datafusion::config::Dialect::Snowflake;
     // 識別子の正規化（引用符なしは大文字。仕様書 §3.4）は計画11の crates/sql で入れる。ここでは書いたまま扱う。
     opts.sql_parser.enable_ident_normalization = false;
+    // 小数を含む数値リテラルを浮動小数点に変換せず、十進数として桁を保つ。
+    opts.sql_parser.parse_float_as_decimal = true;
     // 数値演算の規則は、DataFusionの型の強制（AVG の引数を浮動小数点にするなど）より前に置く。
     let mut rules = Analyzer::new().rules;
     let at = rules
@@ -2294,6 +2299,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         .with_runtime_env(crate::runtime::env())
         .with_default_features()
         .with_analyzer_rules(rules)
+        .with_type_planner(Arc::new(crate::numeric::SnowflakeTypePlanner))
         .with_query_planner(Arc::new(ShirokumaQueryPlanner))
         .build();
     let ctx = SessionContext::new_with_state(state);
@@ -2301,6 +2307,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     crate::context::register(&ctx, security);
     crate::variant::register(&ctx);
     crate::vector::register(&ctx);
+    crate::functions::register(&ctx);
     ctx
 }
 
@@ -3458,6 +3465,15 @@ fn run_query(
     })
 }
 
+fn check_writable_partitioning(table: &Table) -> Result<()> {
+    if !table.metadata().default_partition_spec().is_unpartitioned() {
+        return Err(EngineError::unsupported(
+            "writing to a partitioned table is not supported yet",
+        ));
+    }
+    Ok(())
+}
+
 /// 文を実行するか、書き込みをコミットの直前まで進める。
 fn run_statement<'a>(
     stmt: DFStatement,
@@ -3472,6 +3488,9 @@ fn run_statement<'a>(
         let is_write = target_name.is_some();
         if is_write && evidence.is_none() {
             return Err(EngineError::internal("a write needs an operation ID"));
+        }
+        if let Some(target) = target {
+            check_writable_partitioning(target.pinned.table())?;
         }
         if !resolved.streams.is_empty()
             && is_write
@@ -3594,7 +3613,7 @@ fn run_statement<'a>(
                 } else {
                     resolved.session_untracked().await?
                 };
-                let (schema, batches) = crate::explain::explain(
+                let (schema, batches) = crate::explain::explain_prepared(
                     &ctx,
                     &e.statement.to_string(),
                     e.analyze,
@@ -4634,6 +4653,69 @@ fn prepare_insert<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_from_and_delete_using_are_explicitly_unsupported() {
+        for sql in [
+            "UPDATE DB.S.T SET A = 1 FROM DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
+            "DELETE FROM DB.S.T USING DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
+        ] {
+            let stmt = parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let DFStatement::Statement(stmt) = stmt else {
+                panic!("{sql}: expected statement");
+            };
+            let err = match stmt.as_ref() {
+                Statement::Update(u) => update_table(u).unwrap_err(),
+                Statement::Delete(d) => delete_table(d).unwrap_err(),
+                other => panic!("{sql}: unexpected {other}"),
+            };
+            assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partitioned_table_writes_are_rejected_before_rewriting() {
+        use iceberg::spec::{
+            FormatVersion, PrimitiveType, SortOrder, TableMetadataBuilder, Transform,
+            UnboundPartitionSpec,
+        };
+        let schema = Schema::builder()
+            .with_fields(vec![Arc::new(NestedField::optional(
+                1,
+                "K",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(1, "K_IDENTITY", Transform::Identity)
+            .unwrap()
+            .build();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            spec,
+            SortOrder::unsorted_order(),
+            "memory://partitioned".into(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::new(
+                NamespaceIdent::new("ns".into()),
+                "t".into(),
+            ))
+            .file_io(iceberg::io::FileIO::new_with_memory())
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .unwrap();
+        let err = check_writable_partitioning(&table).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
+    }
 
     fn ml_select_result() -> StatementResult {
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -6433,5 +6515,221 @@ mod tests {
         );
         let err = Engine::pin_loaded(table, &binding).unwrap_err();
         assert_eq!(err.code, ErrorCode::CatalogVersionChanged);
+    }
+
+    fn decimal_insert_target(dir: &tempfile::TempDir) -> (WriteTarget, iceberg::io::FileIO) {
+        use iceberg::spec::{
+            FormatVersion, PrimitiveType, TableMetadataBuilder, UnboundPartitionSpec,
+        };
+        let location = format!("{}/table", dir.path().display());
+        let schema = Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "ID",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "DEC_VALUE",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 38,
+                        scale: 10,
+                    }),
+                )),
+            ])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            location,
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let file_io = iceberg::io::FileIO::new_with_fs();
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::new(
+                NamespaceIdent::new("ns".to_owned()),
+                "t".to_owned(),
+            ))
+            .file_io(file_io.clone())
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .unwrap();
+        let pinned = PinnedTable::pin(table, None, None).unwrap();
+        (
+            WriteTarget {
+                string_limits: vec![],
+                timestamp_zones: vec![],
+                variants: vec![],
+                name: "DB.S.T".into(),
+                namespace: "ns".into(),
+                table: "t".into(),
+                pinned,
+                policies: ResolvedPolicies::none(),
+                wap_branch: None,
+            },
+            file_io,
+        )
+    }
+
+    fn decimal_insert(sql: &str) -> Insert {
+        let mut stmt = parse_bound(sql, &SecurityContext::default()).unwrap();
+        crate::vector::rewrite_statement(&mut stmt).unwrap();
+        crate::variant::rewrite_statement(&mut stmt, &crate::variant::TypeCatalog::empty())
+            .unwrap();
+        match stmt {
+            DFStatement::Statement(statement) => match *statement {
+                Statement::Insert(insert) => insert,
+                other => panic!("expected INSERT, got {other}"),
+            },
+            other => panic!("expected INSERT, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn decimal_insert_literals_casts_and_boundaries_round_trip_in_arrow() {
+        use datafusion::arrow::array::{Array, Decimal128Array};
+        let dir = tempfile::tempdir().unwrap();
+        let (target, file_io) = decimal_insert_target(&dir);
+        let security = SecurityContext::default();
+        let ctx = base_session(&security);
+        let value = "12345678901234567890.1234567890";
+        let max = "9999999999999999999999999999.9999999999";
+        let sql = format!(
+            "INSERT INTO DB.S.T VALUES \
+             (1, {value}), (2, CAST('{value}' AS NUMBER(38,10))), \
+             (3, -{value}), (4, CAST('-{value}' AS NUMBER(38,10))), \
+             (5, {max}), (6, CAST('-{max}' AS NUMBER(38,10)))"
+        );
+        let insert = decimal_insert(&sql);
+        let prepared = prepare_insert(
+            &ctx,
+            &target,
+            &insert,
+            Evidence {
+                operation: shirokuma_core::id::OperationId(100),
+                child: 0,
+            },
+            &security,
+            &[],
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.rows, Some(6));
+        let body = prepared.body.expect("commit body");
+        let updates: Vec<TableUpdate> = serde_json::from_value(body.updates).unwrap();
+        let mut builder = iceberg::spec::TableMetadataBuilder::new_from_metadata(
+            target.pinned.table().metadata().clone(),
+            None,
+        );
+        for update in updates {
+            builder = update.apply(builder).unwrap();
+        }
+        let metadata = builder.build().unwrap().metadata;
+        let table = Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::new(
+                NamespaceIdent::new("ns".to_owned()),
+                "t".to_owned(),
+            ))
+            .file_io(file_io)
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .unwrap();
+        let pinned = PinnedTable::pin(table, None, None).unwrap();
+        let read_ctx = crate::policy::build_session(
+            security.clone(),
+            Scope {
+                tables: vec![ResolvedTable {
+                    name: "DB.S.T".into(),
+                    provider: Arc::new(pinned),
+                    policies: ResolvedPolicies::none(),
+                    origin: Origin::Managed,
+                }],
+                views: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let batches = read_ctx
+            .sql("SELECT ID, DEC_VALUE FROM DB.S.T ORDER BY ID")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let decimals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert_eq!(decimals.data_type(), &DataType::Decimal128(38, 10));
+            for i in 0..batch.num_rows() {
+                rows.push((ids.value(i), decimals.value(i)));
+            }
+        }
+        let positive = 123_456_789_012_345_678_901_234_567_890_i128;
+        let max_value = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+        assert_eq!(
+            rows,
+            vec![
+                (1, positive),
+                (2, positive),
+                (3, -positive),
+                (4, -positive),
+                (5, max_value),
+                (6, -max_value),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn decimal_insert_overflow_is_numeric_out_of_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, _) = decimal_insert_target(&dir);
+        let security = SecurityContext::default();
+        let ctx = base_session(&security);
+        for (index, sql) in [
+            "INSERT INTO DB.S.T VALUES (1, 10000000000000000000000000000.0000000000)",
+            "INSERT INTO DB.S.T VALUES (1, -10000000000000000000000000000.0000000000)",
+            "INSERT INTO DB.S.T VALUES (1, CAST('10000000000000000000000000000.0000000000' AS NUMBER(38,10)))",
+            "INSERT INTO DB.S.T VALUES (1, CAST('-10000000000000000000000000000.0000000000' AS NUMBER(38,10)))",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let insert = decimal_insert(sql);
+            let err = prepare_insert(
+                &ctx,
+                &target,
+                &insert,
+                Evidence {
+                    operation: shirokuma_core::id::OperationId(101 + index as u128),
+                    child: 0,
+                },
+                &security,
+                &[],
+                vec![],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NumericValueOutOfRange, "{sql}: {err}");
+        }
     }
 }

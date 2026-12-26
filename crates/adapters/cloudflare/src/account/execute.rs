@@ -80,10 +80,46 @@ impl Account {
         let Statement::Command(cmd) = &analysis.statement else {
             return Err(internal("invalid route"));
         };
+        if let Some(session) = self.sessions.get(call.session)
+            && session.read_only
+            && !cmd.capabilities().is_subset_of(Capabilities::READ)
+        {
+            return Err(Error::new(
+                ErrorCode::InsufficientPrivileges,
+                "The session is read-only.",
+            ));
+        }
         // 台帳の時刻は、記録の形式によらず本当のマイクロ秒（エッジの `now` はミリ秒。操作IDの時刻と比べる）。
         let ledger_now = Timestamp(call.now.saturating_mul(1000));
         if let Some(applied) = self.execute_early(&call, cmd, ledger_now)? {
             return Ok(applied);
+        }
+        // Legacy unjournaled CREATE TABLE / column entries bypass the ledger.
+        // Once such a reservation has been migrated, a same-ID resend must not
+        // create a second pending object or repeat a physical change.
+        if !call.durable_columns
+            && matches!(
+                cmd,
+                Command::CreateTable { .. }
+                    | Command::CreateTableLike { .. }
+                    | Command::AlterColumns { .. }
+            )
+            && let Some(op) = self.ledger.operation(OperationId(call.operation.0))
+        {
+            if let Some(reply) = op
+                .result
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<Json>(r).ok())
+            {
+                return Ok(Applied {
+                    changed: false,
+                    reply,
+                });
+            }
+            return Err(Error::new(
+                ErrorCode::OperationIdConflict,
+                "The operation ID is already in use.",
+            ));
         }
         let traits = command_traits(cmd, call.durable_columns);
         self.check_control_admission(&call, cmd, traits)?;
@@ -401,9 +437,9 @@ impl Account {
             Outcome::ExecuteTask { rows, runs } => {
                 self.finish_task(call, rows, runs, changed, state)
             }
-            Outcome::CreateTable(pending) => self.finish_create_table(pending),
+            Outcome::CreateTable(pending) => self.finish_create_table(call, pending),
             Outcome::CreateStream(pending) => self.finish_create_stream(call, pending),
-            Outcome::AlterColumns(pending) => self.finish_alter_columns(pending, state),
+            Outcome::AlterColumns(pending) => self.finish_alter_columns(call, pending, state),
         }
     }
 
@@ -583,11 +619,34 @@ impl Account {
         Ok(Applied { changed, reply })
     }
 
-    fn finish_create_table(&mut self, pending: PendingTable) -> Result<Applied> {
+    fn remember_legacy_session(&mut self, session: &str, operation: OperationId) {
+        if self.create_sessions.contains_key(&operation) {
+            return;
+        }
+        let Some(original) = self.session(session).cloned().ok() else {
+            return;
+        };
+        let Some(identity) = self
+            .catalog()
+            .ok()
+            .and_then(|catalog| catalog.user_detail(original.user))
+            .map(|detail| detail.external_id.clone())
+        else {
+            return;
+        };
+        self.create_sessions.insert(operation, (original, identity));
+    }
+
+    fn finish_create_table(
+        &mut self,
+        call: &ExecuteCall<'_>,
+        pending: PendingTable,
+    ) -> Result<Applied> {
         let reply = json!({
             "kind": "create_table",
             "pending": pending_json(&pending),
         });
+        self.remember_legacy_session(call.session, pending.operation);
         self.gc_owned.insert(
             pending.table,
             (
@@ -622,6 +681,7 @@ impl Account {
 
     fn finish_alter_columns(
         &mut self,
+        call: &ExecuteCall<'_>,
         pending: PendingColumns,
         state: OutcomeState,
     ) -> Result<Applied> {
@@ -634,6 +694,7 @@ impl Account {
                 reply,
             });
         }
+        self.remember_legacy_session(call.session, pending.operation);
         let reply = json!({
             "kind": "alter_columns",
             "pending": pending_columns_json(&pending),

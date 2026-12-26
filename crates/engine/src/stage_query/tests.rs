@@ -50,7 +50,6 @@ async fn stage_query_rejects_unsupported_options_before_reads() {
     let invalid = vec![
         vec![("TYPE", "JSON")],
         vec![("TYPE", "PARQUET")],
-        vec![("TYPE", "CSV"), ("COMPRESSION", "GZIP")],
         vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "FALSE")],
         vec![("TYPE", "CSV"), ("SKIP_BLANK_LINES", "YES")],
         vec![("TYPE", "CSV"), ("SKIP_BYTE_ORDER_MARK", "1")],
@@ -73,6 +72,7 @@ async fn stage_query_accepts_supported_named_and_inline_options() {
         vec![("TYPE", "CSV")],
         vec![("TYPE", "CSV"), ("COMPRESSION", "AUTO")],
         vec![("TYPE", "CSV"), ("COMPRESSION", "NONE")],
+        vec![("TYPE", "CSV"), ("COMPRESSION", "GZIP")],
         vec![
             ("TYPE", "CSV"),
             ("FIELD_DELIMITER", "|"),
@@ -605,4 +605,41 @@ async fn stage_query_enforces_post_rectangularization_cell_limit() {
     };
     assert_eq!(error.code, ErrorCode::ResourceLimitExceeded);
     assert!(error.message.contains("(cells)"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn stage_query_reads_gzip_csv_with_auto_and_explicit_compression() {
+    use std::io::Write;
+    let plain = b"id,value\n1,alpha\n2,beta\n";
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plain).unwrap();
+    let compressed = encoder.finish().unwrap();
+    for compression in ["AUTO", "GZIP"] {
+        let (base, _requests) = spawn_stage_server([(
+            "/data.csv.gz",
+            StageReply::ok(compressed.as_slice(), "\"gz\""),
+        )])
+        .await;
+        let stage = stage_binding(
+            &[
+                ("TYPE", "CSV"),
+                ("COMPRESSION", compression),
+                ("SKIP_HEADER", "1"),
+            ],
+            vec![stage_source(
+                &format!("{base}/data.csv.gz"),
+                "\"gz\"",
+                compressed.len() as u64,
+            )],
+        );
+        let provider = stage_provider(&stage).await.unwrap();
+        assert_eq!(
+            stage_arrow_rows(&provider).await,
+            vec![
+                vec![Some("1".to_string()), Some("alpha".to_string())],
+                vec![Some("2".to_string()), Some("beta".to_string())],
+            ],
+            "{compression}"
+        );
+    }
 }

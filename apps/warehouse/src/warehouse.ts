@@ -75,7 +75,7 @@ export class Warehouse extends DurableObject<Env> {
       {
         acquire: (w, t) => budget.acquire(w, t),
         heartbeat: (id) => budget.heartbeat(id),
-        release: (id) => budget.release(id),
+        release: (id, stoppedAt) => budget.release(id, stoppedAt),
       },
       {
         running: () => this.ctx.container?.running ?? false,
@@ -205,14 +205,21 @@ export class Warehouse extends DurableObject<Env> {
         return json({ ok: true, snapshot: snap, elapsedMs: Date.now() - t0 }, 201);
       }
       case "/_control/stop":
-        await c.stop();
-        return json({ ok: true });
+        try {
+          await c.stop();
+          return json({ ok: true });
+        } catch (e) {
+          console.warn(JSON.stringify({ event: "warehouse_stop_failed", warehouse, error: String(e) }));
+          return json({ ok: false, reason: "stop_failed", detail: String(e) }, 503);
+        }
       case "/_control/status":
         return json({
           running: this.ctx.container?.running ?? false,
           lease: (await this.ctx.storage.get<StoredLease>(LEASE_KEY)) ?? null,
           schedules: (await this.ctx.storage.get<ScheduleEntry[]>(SCHEDULES_KEY)) ?? [],
           snapshot: (await this.ctx.storage.get<ContainerSnapshot>(SNAPSHOT_KEY)) ?? null,
+          // 停止失敗の検知と回復（解決するまで残る）。
+          stopFailure: c.lastStopFailure(),
           // カタログを渡して起動するか（計画06c）。値は出さない。
           catalog: catalogFromEnv(this.env) !== null,
         });

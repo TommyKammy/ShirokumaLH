@@ -1,5 +1,5 @@
 // DO間・エッジとDOの間の受け渡し。DOのRPCはErrorのcodeなどを運ばないので、エラーも値で返す。
-import { CoreFailure, errorBody } from "./core/wasm";
+import { CoreFailure, edgeError, errorBody } from "./core/wasm";
 import type { CoreError, ResultSet } from "./core/types";
 import type { GateResult } from "./warehouse/gate";
 
@@ -37,6 +37,73 @@ export function decodeHeaderName(value: string | null): string | null {
 }
 
 export const ARROW_STREAM = "application/vnd.apache.arrow.stream";
+
+/** 文ごとの照合補助ID（小文字のUUIDv4）。クエリIDや権限判定には使わない。 */
+export const LOWER_UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function isLowerUuidV4(value: unknown): value is string {
+  return typeof value === "string" && LOWER_UUID_V4_PATTERN.test(value);
+}
+
+const GATE_SUBMIT_PREFIX = "shirokuma-gate-submit:1:";
+const ACTIVE_SCOPE_PREFIX = "shirokuma-active-scope:1:";
+
+/** 通常SQLの発行元セッションと照合補助IDを門へ内部で運ぶ。公開応答・監査には出さない。 */
+export interface GateSubmitSession {
+  session: string;
+  clientRequestId?: string;
+}
+
+export function encodeGateSubmitSession(session: string, clientRequestId: string | undefined): string {
+  if (clientRequestId === undefined) return session;
+  return GATE_SUBMIT_PREFIX + JSON.stringify({ session, client_request_id: clientRequestId });
+}
+
+export function decodeGateSubmitSession(value: string): GateSubmitSession {
+  if (!value.startsWith(GATE_SUBMIT_PREFIX)) return { session: value };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value.slice(GATE_SUBMIT_PREFIX.length));
+  } catch {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid internal gate session.");
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid internal gate session.");
+  }
+  const { session, client_request_id: clientRequestId } = parsed as { session?: unknown; client_request_id?: unknown };
+  if (typeof session !== "string" || session.length === 0 || !isLowerUuidV4(clientRequestId)) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid internal gate session.");
+  }
+  return { session, clientRequestId };
+}
+
+/** 限定スコープの照会を、認証済みセッション自身が発行した通常SQLだけに絞る内部の目印。 */
+export interface ActiveQueryScope {
+  user: string;
+  session: string;
+}
+
+export function encodeActiveQueryScope(user: string, session: string): string {
+  return ACTIVE_SCOPE_PREFIX + JSON.stringify({ user, session });
+}
+
+export function decodeActiveQueryScope(value: string): ActiveQueryScope | null {
+  if (!value.startsWith(ACTIVE_SCOPE_PREFIX)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value.slice(ACTIVE_SCOPE_PREFIX.length));
+  } catch {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid active query scope.");
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid active query scope.");
+  }
+  const { user, session } = parsed as { user?: unknown; session?: unknown };
+  if (typeof user !== "string" || user.length === 0 || typeof session !== "string" || session.length === 0) {
+    throw edgeError("INVALID_PARAMETER_VALUE", "Invalid active query scope.");
+  }
+  return { user, session };
+}
 
 /** 文の後のセッションのウェアハウス（名前と、ウェアハウスのDOを引くオブジェクトID）。 */
 export interface SessionWarehouse {

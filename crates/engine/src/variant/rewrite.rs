@@ -193,9 +193,8 @@ pub(super) fn parse_cast_target(data_type: &ast::DataType) -> Result<CastTarget>
         }));
     }
     Ok(match base {
-        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => {
-            CastTarget::Varchar
-        }
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHAR VARYING"
+        | "CHARACTER VARYING" => CastTarget::Varchar,
         "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => CastTarget::Bigint,
         _ => CastTarget::Other,
     })

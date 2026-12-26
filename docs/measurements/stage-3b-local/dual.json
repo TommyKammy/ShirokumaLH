@@ -1,0 +1,556 @@
+{
+  "ok": true,
+  "mode": "local-only",
+  "targets": [
+    {
+      "target": "native",
+      "status": "ok",
+      "runtime": "node dist/node-server.mjs",
+      "accountSchema": 1,
+      "source": {
+        "ledger": 14,
+        "lastVersion": 14,
+        "auditCutoff": 25,
+        "auth": {
+          "user": 2,
+          "account": 2,
+          "session": 2,
+          "verification": 0,
+          "jwks": 0,
+          "oauthAccessToken": 0,
+          "oauthRefreshToken": 0,
+          "oauthClient": 0,
+          "cli_device": 0,
+          "cli_attempts": 0
+        }
+      },
+      "transfers": [
+        {
+          "from": "source",
+          "to": "dest1",
+          "restoreId": "9ecf50c1086b76ec30d8df10fb66a85a",
+          "mode": "split-parts",
+          "parts": 5,
+          "rowsPerPart": 3,
+          "rows": 14,
+          "ledgerSha256": "0a94d168bcd11bec46596f9741863b4be3e044752772d8305124971826a89166",
+          "stopPoint": {
+            "accountSchema": 1,
+            "audit": {
+              "namespace": "audit_7483a8e70ba24e2b9cf271bd023dc957",
+              "cutoff": 25
+            },
+            "queues": {
+              "outbox": 0,
+              "inflight": 0
+            },
+            "gcReaders": 0,
+            "freeze": {
+              "variable": "ACCOUNT_MAINTENANCE_FROZEN",
+              "value": "1"
+            }
+          },
+          "invalidation": {
+            "version": 15,
+            "appliedBy": "native runtime ACCOUNT_RESTORE_ID",
+            "frozenNoChange": true
+          },
+          "clearAuth": {
+            "user": 2,
+            "account": 2,
+            "session": 0,
+            "verification": 0,
+            "jwks": 0,
+            "oauthAccessToken": 0,
+            "oauthRefreshToken": 0,
+            "oauthClient": 0,
+            "cli_device": 0,
+            "cli_attempts": 0
+          }
+        },
+        {
+          "from": "dest1",
+          "to": "dest2",
+          "restoreId": "52bda2186d487001bdc4fe569359520c",
+          "mode": "split-parts",
+          "parts": 8,
+          "rowsPerPart": 3,
+          "rows": 22,
+          "ledgerSha256": "4bed6c00e3df65518ee322337d471ebb7fa7dd3f9f6e4552cdf798c94b0728d6",
+          "stopPoint": {
+            "accountSchema": 1,
+            "audit": {
+              "namespace": "audit_7483a8e70ba24e2b9cf271bd023dc957",
+              "cutoff": 28
+            },
+            "queues": {
+              "outbox": 0,
+              "inflight": 0
+            },
+            "gcReaders": 0,
+            "freeze": {
+              "variable": "ACCOUNT_MAINTENANCE_FROZEN",
+              "value": "1"
+            }
+          },
+          "invalidation": {
+            "version": 23,
+            "appliedBy": "native runtime ACCOUNT_RESTORE_ID",
+            "frozenNoChange": true
+          },
+          "clearAuth": {
+            "user": 2,
+            "account": 2,
+            "session": 0,
+            "verification": 0,
+            "jwks": 0,
+            "oauthAccessToken": 0,
+            "oauthRefreshToken": 0,
+            "oauthClient": 0,
+            "cli_device": 0,
+            "cli_attempts": 0
+          }
+        }
+      ],
+      "checks": {
+        "oldSqlSessionsRejected": true,
+        "oldAuthCookiesRejected": true,
+        "relogin": true,
+        "permissions": true,
+        "ledgerAndOperations": true,
+        "resendWithoutDoubleApply": true,
+        "restoreIdFrozenNoChange": true,
+        "restoreIdAppliedOnceOnUnfreeze": true,
+        "sameRestoreIdRestartKeepsSession": true,
+        "frozenHttp503": true,
+        "frozenExecutionZero": true,
+        "secondTransfer": true,
+        "postRestoreOperation": "replayed"
+      },
+      "frozen": {
+        "beforeUnfreeze": {
+          "dest1": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": false,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          },
+          "dest2": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": false,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          }
+        },
+        "afterRestore": {
+          "dest1": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": true,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          },
+          "dest2": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": true,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          }
+        }
+      },
+      "auditStub": {
+        "auditRequests": 3,
+        "acceptedEvents": 77,
+        "engineRequests": 0,
+        "enginePaths": []
+      },
+      "elapsedMs": 18577
+    },
+    {
+      "target": "wrangler",
+      "status": "ok",
+      "runtime": "wrangler dev --local",
+      "accountSchema": 1,
+      "source": {
+        "ledger": 14,
+        "lastVersion": 14,
+        "auditCutoff": 25,
+        "auth": {
+          "user": 2,
+          "account": 2,
+          "session": 2,
+          "verification": 0,
+          "jwks": 0,
+          "oauthAccessToken": 0,
+          "oauthRefreshToken": 0,
+          "oauthClient": 0,
+          "cli_device": 0,
+          "cli_attempts": 0
+        }
+      },
+      "transfers": [
+        {
+          "from": "source",
+          "to": "dest1",
+          "restoreId": "cd23553a758dc8f944b344cca3282c49",
+          "mode": "split-parts",
+          "parts": 5,
+          "rowsPerPart": 3,
+          "rows": 14,
+          "ledgerSha256": "461e0764d6fe8e5a5e23ab195795e4e6334938faf853a0259ce34c4eb59e572b",
+          "stopPoint": {
+            "accountSchema": 1,
+            "audit": {
+              "namespace": "audit_dbef5c48be2842df8d99b4584c21ff8c",
+              "cutoff": 25
+            },
+            "queues": {
+              "outbox": 0,
+              "inflight": 0
+            },
+            "gcReaders": 0,
+            "freeze": {
+              "variable": "ACCOUNT_MAINTENANCE_FROZEN",
+              "value": "1"
+            }
+          },
+          "invalidation": {
+            "version": 15,
+            "appliedBy": "AccountDO ACCOUNT_RESTORE_ID",
+            "frozenNoChange": true
+          },
+          "clearAuth": {
+            "user": 2,
+            "account": 2,
+            "session": 0,
+            "verification": 0,
+            "jwks": 0,
+            "oauthAccessToken": 0,
+            "oauthRefreshToken": 0,
+            "oauthClient": 0,
+            "cli_device": 0,
+            "cli_attempts": 0
+          }
+        },
+        {
+          "from": "dest1",
+          "to": "dest2",
+          "restoreId": "8a1338cb4406d71eae54d337eed5d6f6",
+          "mode": "split-parts",
+          "parts": 8,
+          "rowsPerPart": 3,
+          "rows": 22,
+          "ledgerSha256": "e82010e763843bc916a927326a482be001d2a5037a6b6c379503f30228f7c158",
+          "stopPoint": {
+            "accountSchema": 1,
+            "audit": {
+              "namespace": "audit_dbef5c48be2842df8d99b4584c21ff8c",
+              "cutoff": 28
+            },
+            "queues": {
+              "outbox": 0,
+              "inflight": 0
+            },
+            "gcReaders": 0,
+            "freeze": {
+              "variable": "ACCOUNT_MAINTENANCE_FROZEN",
+              "value": "1"
+            }
+          },
+          "invalidation": {
+            "version": 23,
+            "appliedBy": "AccountDO ACCOUNT_RESTORE_ID",
+            "frozenNoChange": true
+          },
+          "clearAuth": {
+            "user": 2,
+            "account": 2,
+            "session": 0,
+            "verification": 0,
+            "jwks": 0,
+            "oauthAccessToken": 0,
+            "oauthRefreshToken": 0,
+            "oauthClient": 0,
+            "cli_device": 0,
+            "cli_attempts": 0
+          }
+        }
+      ],
+      "checks": {
+        "oldSqlSessionsRejected": true,
+        "oldAuthCookiesRejected": true,
+        "relogin": true,
+        "permissions": true,
+        "ledgerAndOperations": true,
+        "resendWithoutDoubleApply": true,
+        "restoreIdFrozenNoChange": true,
+        "restoreIdAppliedOnceOnUnfreeze": true,
+        "sameRestoreIdRestartKeepsSession": true,
+        "frozenHttp503": true,
+        "frozenExecutionZero": true,
+        "secondTransfer": true,
+        "postRestoreOperation": "replayed"
+      },
+      "frozen": {
+        "beforeUnfreeze": {
+          "dest1": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": false,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          },
+          "dest2": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": false,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          }
+        },
+        "afterRestore": {
+          "dest1": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": true,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          },
+          "dest2": {
+            "requests": [
+              {
+                "request": "POST /v1/sessions",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/sql",
+                "status": 503
+              },
+              {
+                "request": "GET /v1/session",
+                "status": 503
+              },
+              {
+                "request": "POST /api/auth/sign-in/email",
+                "status": 503
+              },
+              {
+                "request": "POST /v1/dev/users",
+                "status": 503
+              }
+            ],
+            "restoreIdRecorded": true,
+            "execution": {
+              "ledgerRowsDelta": 0,
+              "auditOutboxDelta": 0,
+              "auditInflightDelta": 0,
+              "accountRestoresDelta": 0,
+              "sessionRowsDelta": 0,
+              "auditRequestsDelta": 0,
+              "engineRequestsDelta": 0
+            }
+          }
+        }
+      },
+      "auditStub": {
+        "auditRequests": 3,
+        "acceptedEvents": 77,
+        "engineRequests": 0,
+        "enginePaths": []
+      },
+      "elapsedMs": 26137
+    }
+  ]
+}

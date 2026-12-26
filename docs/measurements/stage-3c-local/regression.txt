@@ -1,0 +1,130 @@
+[rust3] exit 0
+stage2_coverage-86d50706fb649b0f 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+sample_result_cache-ecb1c77c0d29d9c4 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+result_cache-06e34850aceec3b8 0 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+maintenance-d54209882bca802a 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+sqlparser_coverage-fd00de4229d1fb48 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+wap-64b4688645a49b25 0 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+tag-a89ba2026c9d3b90 0 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+control-f02d787bc21858f7 0 test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+smoke-3837fd232213ab63 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+variant-e648cda650e6d125 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+model_commands-bbf994d2d60f90ff 0 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+vector-3eeb9207a80ef58f 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+parse-db633334238aff1c 0 test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+resource_monitor-a6db41f7ec41b871 0 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+usage-234b9bf79fa9aa09 0 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+operation-997351933efad6f3 0 test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ai_ml-3e7f58fdb2d76e03 0 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+resource_monitor-e2ca951e52532379 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+admin-2165f524d108b6c8 0 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ingest-c01b9c8d5bb458f7 0 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+stream-7e2b393b5518a6e7 0 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+rules-ff9f13b470b24d93 0 test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+ai_sql-f97e176bd3c47fd1 0 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+wap-211a81912905cf57 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+model-915e0b606c9c6583 0 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+session-301cd4879e4354ff 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+tag-d6de0667265daaf2 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+objects-ff77b7a8a0f322b4 0 test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+variant-51e0acbef9576f14 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+classify-cedf34e18a5e741a 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+smoke-a92d6e70b4ef3a9c 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+task-b2d48082b815a6c3 0 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+result_cache-814ac67529019347 0 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+decision_timing-28c676017c693711 0 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_core-f506f50a516c368d 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+status-e27ac4eb1d24b792 0 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+wap-049606192ddda09f 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+variant-6984ff820526d7ec 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_contracts-12944d501d0fb7ef 0 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_adapters_native-f5e7cee75338aa28 0 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_application-5f60b18301cea29c 0 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_sql-b9c1aa7c37515610 0 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ingest-08a5d2cba98c2b0c 0 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+result_cache-936632f9a6894bbd 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+shirokuma_adapters_cloudflare-9bac27a94e0a09f0 0 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+variant-520c514c82fd71ac 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+resource_monitor-1430343ecee92a64 0 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+tag-fe35c561034325f8 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+ingest-d202218d9e8a3fee 0 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+shirokuma_engine-2e674b3fe516af19 0 test result: ok. 183 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+statement_snapshots-c3048ff6adccff94 0 test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+recovery-c09edf1c064bb85c 0 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+wap-ea7171d1db1c206f 0 test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+ml-16c188b378abe6f2 0 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+replica-cd30999c349373cd 0 test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+vector_math-6cae37bdc433fd0a 0 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+variant-f9d1bc6ebac46170 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+runtime-fa58446d689edbbc 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.19s
+numeric-ff33174e29727d3b 0 test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+recovery-7af61979cb031e52 0 test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+wap-6e712508c58b2e55 0 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+policy-04468e562c578c78 0 test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+stream-7e793fd1a104158b 0 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+catalog-849b410ee1067117 0 test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+scan_pruning-d4aaf8c60946b324 0 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+clone_ledger-2280f2c17b448811 0 test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+clone-b4bf6fbd59748b40 0 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+dml-943cd5ea104a323b 0 test result: ok. 22 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+recovery_resend-3d07c1866c7fa474 0 test result: ok. 15 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+tpch_replay-419fc17855e7a907 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+shirokuma_server-91fef1fd66e81b74 0 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+shirokuma_server-d54fc58ea3304a28 0 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+maintenance_lifetime-0ee4d4b3b96c5001 0 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+lifetime-76289ec762bc1d1e 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+tpch-0c125ede0f0d539e 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+wap-652c5fbcb4e42cc4 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+sql-2881acf0930c9cae 0 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+http-db324ad74b6fba33 0 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[pn3] exit 0
+apps/cli test:       Tests  32 passed (32)
+apps/warehouse test:       Tests  82 passed (82)
+apps/web test:       Tests  70 passed (70)
+tests/contracts test:       Tests  9 passed | 7 skipped (16)
+apps/edge test:       Tests  642 passed | 3 skipped (645)
+ℹ pass 24
+Ran 17 tests in 0.157s
+[contracts2] exit 0
+      Tests  16 passed (16)
+OK workers tag masking, TAG/POLICY_REFERENCES, ACCESS_HISTORY columns/writes/visibility
+      Tests  16 passed (16)
+OK native tag masking, TAG/POLICY_REFERENCES, ACCESS_HISTORY columns/writes/visibility
+OK: both targets gave the same results (542 steps)
+OK: both targets gave the same oidc results (19 steps)
+OK: both targets gave the same admin results (19 steps)
+OK: Wrangler recovered audit receipt stop UNKNOWN
+OK: native recovered audit receipt stop UNKNOWN
+OK: Wrangler recovered audit receipt resume SUCCESS
+OK: native recovered audit receipt resume SUCCESS
+OK: http://localhost:8799 MCP six tools, SHOW, DESCRIBE, text/JSON plans, secure view, 1000 rows and 64 columns
+OK: http://localhost:8798 MCP six tools, SHOW, DESCRIBE, text/JSON plans, secure view, 1000 rows and 64 columns
+OK Wrangler TRUNCATE replay: one commit, later row ID, files and snapshot preserved
+OK native TRUNCATE replay: one commit, later row ID, files and snapshot preserved
+[adb3] exit 0
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+22 passed in 14.65s
+[py2] exit 0
+68 passed in 1.76s
+[go4] exit 0
+ok  	shirokumalh.local/native/flight	0.428s
+9 passed in 6.60s
+[bifinal] exit 0
+Ran 12 tests in 10.925s
+OK
+Ran 3 tests in 1.729s
+OK
+[image2] exit 0
+image size: 44068428 bytes
+okhealth-success
+shirokuma-server: max lifetime reached during startup; exiting
+[cf3] exit 0
+OK split round trip x2: 2999 rows
+OK split round trip x2: 3000 rows
+OK split round trip x2: 3001 rows
+OK split round trip x2: 20000 rows
+OK split file transfer and atomic manifest
+OK split failure rollback and retry
+OK stopped transfer ledger regression suite
+OK Wrangler local Account DO restore revoked old session exactly once and froze new work

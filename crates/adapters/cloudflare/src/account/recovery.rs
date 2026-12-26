@@ -4,6 +4,10 @@ use shirokuma_core::operation::{
 };
 use shirokuma_sql::operations::parse_operation_id;
 
+/// Ledger principal for a migrated legacy reservation whose original executor
+/// session is absent. It is never a real user and must never authorize publication.
+pub(super) const LEGACY_UNKNOWN_PRINCIPAL: &str = "legacy:unknown";
+
 /// Internal input to the account log. Keep Iceberg JSON opaque across JS (i64 snapshot IDs).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DataIntent {
@@ -222,12 +226,6 @@ impl Account {
             && !self.data_intents.contains_key(&id)
             && let Some(op) = self.ledger.operation(id).cloned()
             && op.state == OperationState::Running
-            && (saved.batch().is_some()
-                || !saved.streams.is_empty()
-                || self
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|c| c.task_run(id).is_some()))
             && op
                 .children
                 .iter()
@@ -236,9 +234,17 @@ impl Account {
             let copying = saved.batch().is_some();
             let streams = saved.streams.clone();
             let time = Timestamp(now.saturating_mul(1000));
+            let is_task = self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.task_run(id).is_some());
+            let is_pipe = self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.pipe_run(id).is_some());
             let reason = if copying {
                 "COPY abandoned before send.".to_string()
-            } else {
+            } else if !streams.is_empty() || is_task || is_pipe {
                 json!({
                     "status": 409,
                     "body": {
@@ -248,18 +254,20 @@ impl Account {
                     }
                 })
                 .to_string()
+            } else {
+                json!({
+                    "status": 409,
+                    "body": {
+                        "code": "COMMIT_CONFLICT",
+                        "sqlstate": "40001",
+                        "message": "The write was abandoned before send.",
+                    }
+                })
+                .to_string()
             };
             let mut ledger = self.ledger.clone();
             ledger.fail_before_send(id, op.epoch, Some(reason), time)?;
             ledger.release_lease(id, time)?;
-            let is_task = self
-                .catalog
-                .as_ref()
-                .is_some_and(|c| c.task_run(id).is_some());
-            let is_pipe = self
-                .catalog
-                .as_ref()
-                .is_some_and(|c| c.pipe_run(id).is_some());
             let mut catalog_update = None;
             if !streams.is_empty() || is_task || is_pipe {
                 let mut catalog = self.catalog()?.clone();
@@ -305,43 +313,64 @@ impl Account {
                 reply: res.reply(id, false, Some(actor)),
             });
         }
-        if self.column_plans.contains_key(&id) {
+        if let Some(plan) = self.column_plans.get(&id) {
+            if plan.legacy_awaiting_uuid() {
+                let pending = self
+                    .pending_columns
+                    .get(&id.0)
+                    .ok_or_else(|| internal("Missing column intent"))?;
+                return Ok(Applied {
+                    changed: false,
+                    reply: json!({
+                        "kind":"column_step", "actor":actor,
+                        "warehouse":self.usable_warehouse(session)?,
+                        "pending":pending_columns_json(pending), "plan": Json::Null,
+                    }),
+                });
+            }
             let mut result = self.pending_column_reply(session, id)?;
             result.reply["actor"] = json!(actor);
             return Ok(result);
         }
-        if let Some(ctas) = self.ctas.get(&id) {
-            // A reservation alone is not evidence that the creator sent anything.
-            if self
-                .ledger
-                .operation(id)
-                .and_then(|op| op.child(0))
-                .is_none()
+        if self.pending_columns.contains_key(&id.0) {
+            if let Some(op) = self.ledger.operation(id)
+                && op.kind == OperationKind::SchemaChange
+                && op.state == OperationState::Running
+                && op.children.is_empty()
             {
-                return self.operation_rows(session, id);
+                // A durable column admission is journaled before the client prepares or
+                // claims a send. With no child or intent recorded, nothing was sent.
+                let time = Timestamp(now.saturating_mul(1000));
+                let failure = error_json(&Error::new(
+                    ErrorCode::CatalogVersionChanged,
+                    "The column change was abandoned before send.",
+                ));
+                let epoch = op.epoch;
+                let mut ledger = self.ledger.clone();
+                ledger.fail_before_send(id, epoch, Some(failure.to_string()), time)?;
+                let mut catalog = self.catalog()?.clone();
+                catalog.abandon_column_change(id, None)?;
+                self.ledger = ledger;
+                self.catalog = Some(catalog);
+                self.pending_columns.remove(&id.0);
+                let mut r = self.operation_rows(session, id)?;
+                r.changed = true;
+                return Ok(r);
             }
-            return Ok(Applied {
-                changed: false,
-                reply: json!({"kind":"reconcile_ctas", "actor":actor,
-                    "warehouse":self.usable_warehouse(session)?, "reservation":ctas.reply()}),
-            });
+            return self.reconcile_legacy_column(session, actor, id, now);
         }
-        if self.create_sessions.contains_key(&id) {
-            let pending = self
-                .pending
-                .get(&id.0)
-                .ok_or_else(|| internal("missing CREATE reservation"))?;
-            return Ok(Applied {
-                changed: false,
-                reply: json!({
-                    "kind":"reconcile_create", "actor":actor, "pending":pending_json(pending),
-                    "warehouse":self.usable_warehouse(session)?,
-                }),
-            });
+        if self.ctas.contains_key(&id) {
+            return self.reconcile_ctas(session, actor, id, now);
+        }
+        if self.pending.contains_key(&id.0) {
+            return self.reconcile_legacy_create(session, actor, id, now);
+        }
+        if self.exports.contains_key(&id) {
+            return self.reconcile_export(session, actor, id, now);
         }
         if let Some(intent) = self.data_intents.get(&id) {
             Ok(Applied {
-                changed: true,
+                changed: false,
                 reply: json!({"kind":"reconcile_data","actor":actor,"intent":intent,"warehouse":self.usable_warehouse(session)?}),
             })
         } else {
@@ -364,6 +393,15 @@ impl Account {
             ));
         }
         if !self.data_intents.contains_key(&id) {
+            return self.operation_rows(session, id);
+        }
+        if serde_json::from_str::<CatalogProof>(proof)
+            .is_ok_and(|p| matches!(p, CatalogProof::Unknown))
+            && self.ledger.operation(id).is_some_and(|op| {
+                op.state == OperationState::Unknown
+                    && op.child(0).is_some_and(|c| c.state == ChildState::Unknown)
+            })
+        {
             return self.operation_rows(session, id);
         }
         self.record_data_proof(id, proof, ms)?;
@@ -544,5 +582,305 @@ impl Account {
         self.ledger = ledger;
         self.refresh_quarantine();
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TEST_NOW: i64 = 1_800_000_000_000;
+
+    fn execute_sql(account: &mut Account, sql: &str, now: i64, serial: u128) -> Json {
+        let reply = account
+            .apply(&Entry::Execute {
+                ddl_v2: true,
+                session: "admin".into(),
+                sql: sql.into(),
+                operation: U128(serial),
+                seed: U128(serial + 1000),
+                now,
+                client_operation: false,
+            })
+            .unwrap()
+            .reply;
+        assert!(reply.get("error").is_none(), "{sql}: {reply}");
+        reply
+    }
+
+    fn test_account() -> Account {
+        let mut account = Account::new();
+        account
+            .apply(&Entry::Bootstrap {
+                account: "ACME".into(),
+                admin_user: "ADMIN".into(),
+                issuer: "test".into(),
+                seed: U128(0xabc << 64),
+                now: TEST_NOW - 100,
+                setup_credential: false,
+                format: LOG_FORMAT,
+                admin_subject: None,
+            })
+            .unwrap();
+        account
+            .apply(&Entry::OpenSession {
+                key: "admin".into(),
+                user: "ADMIN".into(),
+            })
+            .unwrap();
+        for (i, sql) in [
+            "USE ROLE ACCOUNTADMIN",
+            "USE SECONDARY ROLES NONE",
+            "CREATE WAREHOUSE wh",
+            "USE WAREHOUSE wh",
+            "CREATE DATABASE d",
+            "CREATE SCHEMA d.s",
+            "USE SCHEMA d.s",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            execute_sql(&mut account, sql, TEST_NOW, i as u128 + 1);
+        }
+        account
+    }
+
+    fn reconcile(account: &mut Account, target: U128, now: i64) -> Applied {
+        account
+            .apply(&Entry::Execute {
+                ddl_v2: true,
+                session: "admin".into(),
+                sql: format!("ALTER OPERATION '{}' RECONCILE", uuid_string(target.0)),
+                operation: U128(900_000 + (now as u128 % 1000)),
+                seed: U128(901_000),
+                now,
+                client_operation: false,
+            })
+            .unwrap()
+    }
+
+    fn admin_actor(account: &Account) -> U128 {
+        serde_json::from_value(account.session_info("admin").unwrap()["user_id"].clone()).unwrap()
+    }
+
+    #[test]
+    fn legacy_create_without_executor_info_never_publishes_as_reconciler() {
+        let mut account = test_account();
+        let operation = U128((TEST_NOW as u128) << 80 | (7u128 << 76) | (2u128 << 62) | 701);
+        let created = account
+            .apply(&Entry::Execute {
+                ddl_v2: true,
+                session: "admin".into(),
+                sql: "CREATE TABLE d.s.missing_executor (id BIGINT)".into(),
+                operation,
+                seed: U128(701),
+                now: TEST_NOW,
+                client_operation: false,
+            })
+            .unwrap()
+            .reply;
+        assert_eq!(created["kind"], "create_table");
+        account.create_sessions.remove(&OperationId(operation.0));
+        let migrated = reconcile(&mut account, operation, TEST_NOW + 1);
+        assert!(migrated.changed);
+        assert_eq!(migrated.reply["kind"], "reconcile_create");
+        let op = account
+            .ledger
+            .operation(OperationId(operation.0))
+            .unwrap()
+            .clone();
+        let admin_user = u128::from_str_radix(
+            account.session_info("admin").unwrap()["user_id"]
+                .as_str()
+                .unwrap(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(op.principal, LEGACY_UNKNOWN_PRINCIPAL);
+        assert_ne!(
+            op.principal,
+            principal_key(shirokuma_core::id::ObjectId(admin_user))
+        );
+        assert!(
+            !account
+                .create_sessions
+                .contains_key(&OperationId(operation.0))
+        );
+
+        let actor = admin_actor(&account);
+        let unknown = account
+            .apply(&Entry::AdminCreateProof {
+                session: "admin".into(),
+                actor,
+                operation,
+                proof: None,
+                now: TEST_NOW + 2,
+            })
+            .unwrap();
+        assert_eq!(
+            unknown.reply["rows"]["rows"][0][1],
+            json!("UNKNOWN"),
+            "{}",
+            unknown.reply
+        );
+        assert!(
+            account
+                .gc_inventory(TEST_NOW + 2)
+                .unwrap()
+                .get("busy")
+                .is_some()
+        );
+
+        let proof: Entry = serde_json::from_value(json!({
+            "type":"admin_create_proof", "session":"admin", "actor":actor,
+            "operation":operation,
+            "proof":{"table_uuid":"00000000-0000-0000-0000-000000000701","schema_id":0},
+            "now":TEST_NOW + 3,
+        }))
+        .unwrap();
+        let done = account.apply(&proof).unwrap();
+        assert_eq!(
+            done.reply["rows"]["rows"][0][1],
+            json!("ENDED_UNPUBLISHED"),
+            "{}",
+            done.reply
+        );
+        assert!(!account.pending.contains_key(&operation.0));
+        assert!(
+            account
+                .catalog()
+                .unwrap()
+                .pending_operations()
+                .next()
+                .is_none()
+        );
+        assert!(
+            account
+                .bind(
+                    "admin",
+                    "SELECT id FROM d.s.missing_executor",
+                    U128(1),
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            account
+                .gc_inventory(TEST_NOW + 3)
+                .unwrap()
+                .get("busy")
+                .is_none()
+        );
+        assert_eq!(
+            account
+                .ledger
+                .operation(OperationId(operation.0))
+                .unwrap()
+                .principal,
+            LEGACY_UNKNOWN_PRINCIPAL
+        );
+    }
+
+    #[test]
+    fn legacy_column_without_executor_info_uses_sentinel_and_original_catalog_authority() {
+        let mut account = test_account();
+        let create_op = U128((TEST_NOW as u128) << 80 | (7u128 << 76) | (2u128 << 62) | 711);
+        let created = account
+            .apply(&Entry::Execute {
+                ddl_v2: true,
+                session: "admin".into(),
+                sql: "CREATE TABLE d.s.legacy_col (id BIGINT)".into(),
+                operation: create_op,
+                seed: U128(711),
+                now: TEST_NOW,
+                client_operation: false,
+            })
+            .unwrap()
+            .reply;
+        let table =
+            U128(u128::from_str_radix(created["pending"]["table"].as_str().unwrap(), 16).unwrap());
+        account
+            .apply(&Entry::PublishTable {
+                session: "admin".into(),
+                operation: create_op,
+                now: TEST_NOW + 1,
+                schema_id: Some(0),
+            })
+            .unwrap();
+        let table_uuid = uuid_string(create_op.0);
+        account
+            .apply(&Entry::RegisterTableData {
+                table,
+                table_uuid: table_uuid.clone(),
+            })
+            .unwrap();
+
+        let operation = U128((TEST_NOW as u128) << 80 | (7u128 << 76) | (2u128 << 62) | 712);
+        let altered = account
+            .apply(&Entry::Execute {
+                ddl_v2: true,
+                session: "admin".into(),
+                sql: "ALTER TABLE d.s.legacy_col ADD COLUMN flag BIGINT".into(),
+                operation,
+                seed: U128(712),
+                now: TEST_NOW,
+                client_operation: false,
+            })
+            .unwrap()
+            .reply;
+        assert_eq!(altered["kind"], "alter_columns");
+        account.create_sessions.remove(&OperationId(operation.0));
+
+        let migrated = reconcile(&mut account, operation, TEST_NOW + 2);
+        assert_eq!(migrated.reply["kind"], "column_step");
+        assert_eq!(migrated.reply["plan"]["table_uuid"], json!(table_uuid));
+        assert_eq!(
+            account
+                .ledger
+                .operation(OperationId(operation.0))
+                .unwrap()
+                .principal,
+            LEGACY_UNKNOWN_PRINCIPAL
+        );
+        let actor = admin_actor(&account);
+        let proof: Entry = serde_json::from_value(json!({
+            "type":"column_proof", "actor":actor, "session":"admin",
+            "operation":operation,
+            "proof":{
+                "table_uuid":table_uuid, "base_schema_id":0,
+                "schema_id":1, "added_field_id":7
+            },
+            "now":TEST_NOW + 3,
+        }))
+        .unwrap();
+        let done = account.apply(&proof).unwrap();
+        assert_eq!(
+            done.reply["rows"]["rows"][0][1],
+            json!("COMMITTED"),
+            "{}",
+            done.reply
+        );
+        let description = execute_sql(
+            &mut account,
+            "DESCRIBE TABLE d.s.legacy_col",
+            TEST_NOW + 4,
+            950,
+        );
+        assert!(
+            description["rows"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == "FLAG"),
+            "{description}"
+        );
+        assert!(
+            account
+                .gc_inventory(TEST_NOW + 4)
+                .unwrap()
+                .get("busy")
+                .is_none()
+        );
     }
 }

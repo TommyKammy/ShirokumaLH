@@ -193,6 +193,7 @@ fn arguments(f: &Function, kind: &str) -> Result<(u32, String)> {
     }
     let mut limit = None;
     let mut filter = String::new();
+    let mut filtered_columns = std::collections::BTreeSet::new();
     for arg in &list.args {
         let FunctionArg::Named {
             name,
@@ -212,12 +213,16 @@ fn arguments(f: &Function, kind: &str) -> Result<(u32, String)> {
                         .ok_or_else(invalid)?,
                 );
             }
-            (_, Value::SingleQuotedString(s)) if filter.is_empty() && !s.contains('\0') => {
+            (_, Value::SingleQuotedString(s)) if !s.contains('\0') => {
                 let column = match (kind, key.as_str()) {
                     ("QUERY_HISTORY_BY_USER", "USER_NAME") => "user_name",
+                    ("QUERY_HISTORY_BY_USER", "QUERY_ID") => "query_id",
                     ("QUERY_HISTORY_BY_WAREHOUSE", "WAREHOUSE_NAME") => "warehouse_name",
                     _ => return Err(invalid()),
                 };
+                if !filtered_columns.insert(column) {
+                    return Err(invalid());
+                }
                 // 生成したビューはエンジンでも再パースされる。引用符とバックスラッシュが
                 // 再解釈されないよう、これらを含む名前は UTF-8 のバイト列から復元する。
                 let value = if s.contains(['\'', '\\']) {
@@ -225,11 +230,11 @@ fn arguments(f: &Function, kind: &str) -> Result<(u32, String)> {
                     for byte in s.bytes() {
                         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
                     }
-                    format!("CAST(decode('{hex}', 'hex') AS VARCHAR)")
+                    format!("CAST(__lh_text_from_hex('{hex}') AS VARCHAR)")
                 } else {
                     format!("'{s}'")
                 };
-                filter = format!(r#" AND "{column}" = {value}"#);
+                filter.push_str(&format!(r#" AND "{column}" = {value}"#));
             }
             _ => return Err(invalid()),
         }

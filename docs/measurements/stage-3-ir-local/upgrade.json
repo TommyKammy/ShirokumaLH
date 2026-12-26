@@ -1,0 +1,290 @@
+{
+  "requiredTotal": 58,
+  "requiredPassed": 58,
+  "failures": [],
+  "checks": [
+    {
+      "name": "native: previous engine started for writes",
+      "ok": true
+    },
+    {
+      "name": "native: previous version creates real SQL synthetic tables",
+      "ok": true
+    },
+    {
+      "name": "native: previous version creates baseline role and grants",
+      "ok": true
+    },
+    {
+      "name": "native: previous edge stopped before cold backup",
+      "ok": true
+    },
+    {
+      "name": "native: previous engine stopped before current engine start",
+      "ok": true
+    },
+    {
+      "name": "native: cold backup copied stopped state into dedicated temp directory",
+      "ok": true
+    },
+    {
+      "name": "native: current engine started after previous engine stopped",
+      "ok": true
+    },
+    {
+      "name": "native: current version restarts same state and matches previous snapshot",
+      "ok": true
+    },
+    {
+      "name": "native: previous operation id replay does not double-apply",
+      "ok": true
+    },
+    {
+      "name": "native: resumed writes contain only the expected added rows",
+      "ok": true
+    },
+    {
+      "name": "native: resumed writes add only the expected role and grants",
+      "ok": true
+    },
+    {
+      "name": "native: source resumed state stopped before restore",
+      "ok": true
+    },
+    {
+      "name": "native: cold backup metadata reloads from disk",
+      "ok": true
+    },
+    {
+      "name": "native: cold backup restored into empty destination and manifest matches",
+      "ok": true
+    },
+    {
+      "name": "native: restored destination control state matches backup",
+      "ok": true
+    },
+    {
+      "name": "native: restored backup tables match cold backup snapshot",
+      "ok": true
+    },
+    {
+      "name": "native: diff between resumed source and restored backup is exactly added rows",
+      "ok": true
+    },
+    {
+      "name": "native: delta rows replayed into restored tables match resumed source",
+      "ok": true
+    },
+    {
+      "name": "native: second delta replay does not double-apply",
+      "ok": true
+    },
+    {
+      "name": "native: management diff between restored backup and resumed source is only added role and grants",
+      "ok": true
+    },
+    {
+      "name": "native: management delta replay matches resumed source without duplicates",
+      "ok": true
+    },
+    {
+      "name": "native: restore replay leaves source original tables untouched",
+      "ok": true
+    },
+    {
+      "name": "native: real SQL mixed update/delete scenario is applied to source",
+      "ok": true
+    },
+    {
+      "name": "native: mixed addition-only diff passes guard with independent mixed expectations",
+      "ok": true
+    },
+    {
+      "name": "native: mixed scenario has one actual changed row and one actual removed row",
+      "ok": true
+    },
+    {
+      "name": "native: mixed update/delete diff is rejected before add-only replay",
+      "ok": true
+    },
+    {
+      "name": "native: rejected mixed replay leaves restored destination rows unchanged",
+      "ok": true
+    },
+    {
+      "name": "native: rejected mixed replay leaves source rows unchanged",
+      "ok": true
+    },
+    {
+      "name": "native: own synthetic SQL resources cleaned up",
+      "ok": true
+    },
+    {
+      "name": "workers: previous engine started for writes",
+      "ok": true
+    },
+    {
+      "name": "workers: previous version creates real SQL synthetic tables",
+      "ok": true
+    },
+    {
+      "name": "workers: previous version creates baseline role and grants",
+      "ok": true
+    },
+    {
+      "name": "workers: previous edge stopped before cold backup",
+      "ok": true
+    },
+    {
+      "name": "workers: previous engine stopped before current engine start",
+      "ok": true
+    },
+    {
+      "name": "workers: cold backup copied stopped state into dedicated temp directory",
+      "ok": true
+    },
+    {
+      "name": "workers: current engine started after previous engine stopped",
+      "ok": true
+    },
+    {
+      "name": "workers: current version restarts same state and matches previous snapshot",
+      "ok": true
+    },
+    {
+      "name": "workers: previous operation id replay does not double-apply",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed writes contain only the expected added rows",
+      "ok": true
+    },
+    {
+      "name": "workers: resumed writes add only the expected role and grants",
+      "ok": true
+    },
+    {
+      "name": "workers: source resumed state stopped before restore",
+      "ok": true
+    },
+    {
+      "name": "workers: cold backup metadata reloads from disk",
+      "ok": true
+    },
+    {
+      "name": "workers: cold backup restored into empty destination and manifest matches",
+      "ok": true
+    },
+    {
+      "name": "workers: restored destination control state matches backup",
+      "ok": true
+    },
+    {
+      "name": "workers: restored backup tables match cold backup snapshot",
+      "ok": true
+    },
+    {
+      "name": "workers: diff between resumed source and restored backup is exactly added rows",
+      "ok": true
+    },
+    {
+      "name": "workers: delta rows replayed into restored tables match resumed source",
+      "ok": true
+    },
+    {
+      "name": "workers: second delta replay does not double-apply",
+      "ok": true
+    },
+    {
+      "name": "workers: management diff between restored backup and resumed source is only added role and grants",
+      "ok": true
+    },
+    {
+      "name": "workers: management delta replay matches resumed source without duplicates",
+      "ok": true
+    },
+    {
+      "name": "workers: restore replay leaves source original tables untouched",
+      "ok": true
+    },
+    {
+      "name": "workers: real SQL mixed update/delete scenario is applied to source",
+      "ok": true
+    },
+    {
+      "name": "workers: mixed addition-only diff passes guard with independent mixed expectations",
+      "ok": true
+    },
+    {
+      "name": "workers: mixed scenario has one actual changed row and one actual removed row",
+      "ok": true
+    },
+    {
+      "name": "workers: mixed update/delete diff is rejected before add-only replay",
+      "ok": true
+    },
+    {
+      "name": "workers: rejected mixed replay leaves restored destination rows unchanged",
+      "ok": true
+    },
+    {
+      "name": "workers: rejected mixed replay leaves source rows unchanged",
+      "ok": true
+    },
+    {
+      "name": "workers: own synthetic SQL resources cleaned up",
+      "ok": true
+    }
+  ],
+  "engines": {
+    "previous": {
+      "relativePath": "target/debug/shirokuma-server",
+      "sha256": "4c866da94ed713ec562dc1c47f60998848a3d46c51909b72e6e211fac13f3597",
+      "bytes": 533257136
+    },
+    "current": {
+      "relativePath": "target/debug/shirokuma-server",
+      "sha256": "7568c3ca616318393287e4da1f90849953ed78718d88bb4aca188d894df2000a",
+      "bytes": 533196896
+    },
+    "sameBinary": false,
+    "stages": [
+      {
+        "target": "native",
+        "stage": "previous-write",
+        "binary": "previous",
+        "sha256": "4c866da94ed713ec562dc1c47f60998848a3d46c51909b72e6e211fac13f3597"
+      },
+      {
+        "target": "native",
+        "stage": "previous-stopped",
+        "binary": "previous",
+        "sha256": "4c866da94ed713ec562dc1c47f60998848a3d46c51909b72e6e211fac13f3597"
+      },
+      {
+        "target": "native",
+        "stage": "current-restart",
+        "binary": "current",
+        "sha256": "7568c3ca616318393287e4da1f90849953ed78718d88bb4aca188d894df2000a"
+      },
+      {
+        "target": "workers",
+        "stage": "previous-write",
+        "binary": "previous",
+        "sha256": "4c866da94ed713ec562dc1c47f60998848a3d46c51909b72e6e211fac13f3597"
+      },
+      {
+        "target": "workers",
+        "stage": "previous-stopped",
+        "binary": "previous",
+        "sha256": "4c866da94ed713ec562dc1c47f60998848a3d46c51909b72e6e211fac13f3597"
+      },
+      {
+        "target": "workers",
+        "stage": "current-restart",
+        "binary": "current",
+        "sha256": "7568c3ca616318393287e4da1f90849953ed78718d88bb4aca188d894df2000a"
+      }
+    ]
+  }
+}

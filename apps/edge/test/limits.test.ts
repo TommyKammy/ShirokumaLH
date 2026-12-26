@@ -1,6 +1,6 @@
 // 費用の上限（計画1A-03のステップ4。仕様書 §6.4）。同時に動くインスタンスの数・1日の実行時間・保存量。上限は
 // デプロイの設定（limitsFromEnv）からアカウントに記録し、門が起動の前に許可を求める。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { limitsFromEnv, NO_LIMITS } from "../src/account/service";
 import type { Limits } from "../src/core/types";
 import { sessionKey } from "../src/app";
@@ -211,25 +211,41 @@ describe("同時に動くインスタンスの数", () => {
 
 describe("1日の実行時間", () => {
   it("使い切ったら、動いているウェアハウスを止め、新しい起動を断る", async () => {
-    const { h, admin } = await setup({ daily_run_seconds: 1 });
-    const engine = h.engine("WH");
-    const hold = deferred();
-    engine.execHold = hold.promise;
-    const running = h.sql(admin, SELECT);
-    await eventually(() => engine.received.length === 1);
-    // 実行中の文が終わるのを待ってから止める（SUSPENDING）。止める途中に来たクエリで起動し直さない。
-    const id = h.account.warehouseId("WH")!;
-    await eventually(() => h.account.warehouse(id)?.state === "SUSPENDING");
-    expect(engine.running).toBe(true);
-    expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
-    expect(engine.received.length).toBe(1);
-    hold.resolve();
-    expect((await running).status).toBe(200);
-    await eventually(() => !engine.running);
-    expect(h.link("WH").usageCalls).toContain("renew");
-    const res = await h.sql(admin, SELECT);
-    expect(await errorCode(res)).toBe("RESOURCE_LIMIT_EXCEEDED");
-    expect(engine.starts).toBe(1);
+    vi.useFakeTimers();
+    try {
+      const { h, admin } = await setup({ daily_run_seconds: 1 });
+      const engine = h.engine("WH");
+      const hold = deferred();
+      engine.execHold = hold.promise;
+      const running = h.sql(admin, SELECT);
+      const until = async (cond: () => boolean | Promise<boolean>) => {
+        for (let i = 0; i < 100; i++) {
+          if (await cond()) return;
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        throw new Error("timed out");
+      };
+      await until(() => engine.received.length === 1);
+      const id = h.account.warehouseId("WH")!;
+      // 使い切る時刻（1秒）の直前までは続けてよい。時刻になると、実行中の文を待つ SUSPENDING になる。
+      expect(h.account.warehouse(id)?.state).toBe("STARTED");
+      await vi.advanceTimersByTimeAsync(999);
+      expect(h.account.warehouse(id)?.state).toBe("STARTED");
+      await vi.advanceTimersByTimeAsync(1);
+      await until(() => h.account.warehouse(id)?.state === "SUSPENDING");
+      expect(engine.running).toBe(true);
+      expect(await errorCode(await h.sql(admin, SELECT))).toBe("RESOURCE_LIMIT_EXCEEDED");
+      expect(engine.received.length).toBe(1);
+      hold.resolve();
+      expect((await running).status).toBe(200);
+      await until(() => !engine.running);
+      expect(h.link("WH").usageCalls).toContain("renew");
+      const res = await h.sql(admin, SELECT);
+      expect(await errorCode(res)).toBe("RESOURCE_LIMIT_EXCEEDED");
+      expect(engine.starts).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("門が作り直された後（確かめ直す時刻を忘れた）も、alarmで確かめ直して止める", async () => {

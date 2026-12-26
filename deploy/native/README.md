@@ -54,6 +54,26 @@ node deploy/native/stack.mjs status "$restored"
 - エラー終了したアーカイブは使用しない。復元中の `RESTORING` を消して起動せず、原因を解消して別の空の名前で再試行する。異常終了時の `.busy` と `.staging-*` は管理プロセスの停止を確認してから扱う。作業領域には平文の tar が残りうる。
 - 入口を管理者だけに制限して再ログインし、事前に控えた表と行、読み取りと書き込み拒否、履歴を照合する。`SHOW OPERATIONS` と Iceberg の証跡を照らし、必要なら `ALTER OPERATION '<ID>' RECONCILE` を実行する。元の操作IDで再送する際は文と実行条件を変えない。未決着やカタログとの不一致があれば公開と回収を保留する。配布構成に自動回収ジョブは含めていない。外部の削除・期限切れ処理も照合後に再開する。
 
+## 3D-02 配布物と Compose 再現
+
+ステージ3D-02 では、ネイティブ用の版固定ローカル配布物と Compose 設定の検証を追加した。今回のローカル実装・検証では実 Docker 起動・実配備を行っていない。**本番リリース・一般公開は未公開**。3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照する（配布物に同梱しない）。標準経路は [ADR-0001](../../docs/adr/0001-platform-and-dependencies.md) のとおり Cloudflare で、ネイティブは第二ターゲット。
+
+```bash
+# リポジトリ外へ配布物を生成し、許可リスト・SHA-256・Apache-2.0・必須ファイルを検証する
+out="$(mktemp -d /tmp/shirokumalh-stage3d.XXXXXX)"
+node scripts/stage3d-package.mjs build --env all --out "$out"
+node scripts/stage3d-package.mjs verify --dir "$out"
+
+# 配布用 stack.yaml のサービス・必須変数・127.0.0.1 公開・秘密バインド・固定イメージを確認する（ローカル dry-run、Docker 非操作）
+node scripts/stage3d-package-guide.mjs native --step compose
+node scripts/stage3d-package-guide.mjs native --step compose --json
+```
+
+- 配布用 Compose は `stack.yaml`。開発用の `compose.yaml`・`up.sh`・`env.sh`・`s3.json`・`setup-lakekeeper.sh` は固定資格情報を含むため配布物から除外し、配布先で使わない。`stack.yaml` は `${VAR:?}` で必須設定を要求し、`stack.mjs init` が 0700 のディレクトリと 0600 の秘密ファイルを生成する。`node scripts/stage3d-package-guide.mjs native --instance "$HOME/lake" --step compose` は config.json の中身を読まずに権限だけを確認する。
+- 既存の `init` → `up` → `status` → `curl` の手順は上記「初回」、バックアップ・更新・空環境への復元は「バックアップと更新」「空の環境へ復元」をそのまま使う。書込み再開後の差分照合（旧環境へ単純に戻さない）と安全な撤去は [更新・復旧・書込み再開後照合・撤去](../../docs/ops/stage3d-update-restore.md) を参照。
+- 配布物の許可リスト（git 未追跡の実装も含め、秘密・作業成果物・開発用固定資格情報を除外）と検証失敗時の扱いは [配布物と検証](../../docs/ops/stage3d-package.md) を参照。
+- 3D-03 の版固定サンプル（[samples/stage3d](../../samples/stage3d/README.md)）と [配布用ローカルシナリオ](../../docs/ops/stage-3d-scenario.md)、シナリオ本体・オフライン回帰試験は両環境の配布物に必須で含まれる。開発用固定資格情報（`env.sh` 等）は引き続き配布せず、`scripts/stage3c-live.sh` は `deploy/native/env.sh` を必須とする開発用ハーネスのため、3D-03 の開発用ローカル統合試験は元ソースツリーから実行する。配布先では固定資格情報や `stage3c-live.sh` を前提にせず、サンプルとシナリオ手順を利用者環境で参照する。
+
 ## 使い捨ての試験
 
 `LH_IMAGE` を指定し `deploy/native/test.sh` を実行する。Docker から見えるリポジトリと空きポート 19879 が要る。任意で `LH_PREVIOUS_IMAGE` に同じコンテナ配置の旧イメージを指定できる。試験専用 IdP はコンテナ内のループバックで起動する。試験で払い出したプロジェクトだけを終了時に削除する。

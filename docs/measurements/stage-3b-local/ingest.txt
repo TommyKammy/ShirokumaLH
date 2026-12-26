@@ -1,0 +1,12 @@
+OK native implicit user/table stages, isolation, rename/recreate and parent usage
+OK native storage integration permissions, prefix boundaries, disable, dependents and no secret leaks
+OK native typed CSV round-trip, NULL_IF safety, binary rejection and direct stage limits
+OK native export readback, direct SELECT, policies, permissions, replay and stage recreation
+OK native pipe auto ingest, pause/resume, dedup, JSON, ID pinning, permission retry and audit
+OK native stage expansion and auto-ingest contract completed
+OK workers implicit user/table stages, isolation, rename/recreate and parent usage
+OK workers storage integration permissions, prefix boundaries, disable, dependents and no secret leaks
+OK workers typed CSV round-trip, NULL_IF safety, binary rejection and direct stage limits
+OK workers export readback, direct SELECT, policies, permissions, replay and stage recreation
+OK workers pipe auto ingest, pause/resume, dedup, JSON, ID pinning, permission retry and audit
+OK workers stage expansion and auto-ingest contract completed

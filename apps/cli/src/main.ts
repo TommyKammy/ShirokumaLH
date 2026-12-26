@@ -6,6 +6,7 @@ import { login, logout } from "./auth";
 import { execute } from "./client";
 import { CliError, help, options, type Options } from "./options";
 import { csv, json, table } from "./output";
+import { issuePat, patFromEnv, revokePat } from "./pat";
 import { split } from "./sql";
 import { State } from "./state";
 
@@ -22,13 +23,15 @@ async function print(text: string) {
   });
 }
 
-async function batch(o: Options, state: State, statements: string[], signal?: AbortSignal) {
+async function batch(
+  o: Options, state: State | undefined, statements: string[], signal?: AbortSignal, pat?: string,
+) {
   if (!statements.length) throw new CliError("SQL を入力してください。");
   if (o.operationId && statements.length !== 1) throw new CliError("操作 ID と一緒に指定できるのは1文だけです。");
   const results = [];
   for (const sql of statements) {
     if (signal?.aborted) return;
-    const result = await execute(o, state, sql, console.error, signal);
+    const result = await execute(o, state, sql, console.error, signal, pat);
     if (signal?.aborted) return;
     if (o.format === "json") results.push(json(result));
     else await print(o.format === "csv" ? csv(result) : table(result));
@@ -39,7 +42,7 @@ async function batch(o: Options, state: State, statements: string[], signal?: Ab
   }
 }
 
-async function interactive(o: Options, state: State) {
+async function interactive(o: Options, state: State | undefined, pat?: string) {
   const input = createInterface({ input: process.stdin, output: process.stderr, terminal: true, historySize: 0 });
   const controller = new AbortController();
   const { signal } = controller;
@@ -61,7 +64,7 @@ async function interactive(o: Options, state: State) {
       pending = rest;
       if (statements.length) {
         try {
-          await batch(o, state, statements, signal);
+          await batch(o, state, statements, signal, pat);
         } catch (error) {
           if (!signal.aborted) console.error(message(error));
           pending = "";
@@ -97,10 +100,32 @@ async function main() {
     throw new CliError("引数を解釈できません。--help を参照してください。");
   }
   if (!o) return console.log(help);
+  if (o.command === "login" || o.command === "logout") {
+    const state = new State(o.origin);
+    try {
+      if (o.command === "login") return await login(o.origin, state, o.scope);
+      return await logout(o.origin, state);
+    } finally {
+      state.close();
+    }
+  }
+  if (o.command === "pat-issue") return await issuePat(o);
+  if (o.command === "pat-revoke") return await revokePat(o);
+  const pat = patFromEnv();
+  if (o.command === "resume" && pat !== undefined)
+    throw new CliError("SHIROKUMA_PAT では書き込みの再送はできません。login で取得したセッションを使用してください。");
+  if (pat !== undefined) {
+    if (o.command === "status")
+      return await batch(o, undefined, ["SHOW OPERATIONS ID = '" + o.operationId + "'"], undefined, pat);
+    if (o.execute === undefined && o.file === undefined && process.stdin.isTTY) {
+      if (o.operationId) throw new CliError("操作 ID を使う場合は -e または -f で1文を指定してください。");
+      return await interactive(o, undefined, pat);
+    }
+    await batch(o, undefined, split(source(o)).statements, undefined, pat);
+    return;
+  }
   const state = new State(o.origin);
   try {
-    if (o.command === "login") return await login(o.origin, state, o.scope);
-    if (o.command === "logout") return await logout(o.origin, state);
     if (!state.token()) throw new CliError("有効なセッションがありません。login を実行してください。");
     if (o.command === "status") return await batch(o, state, ["SHOW OPERATIONS ID = '" + o.operationId + "'"]);
     if (o.execute === undefined && o.file === undefined && process.stdin.isTTY) {

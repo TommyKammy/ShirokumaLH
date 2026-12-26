@@ -22,6 +22,47 @@ pub struct Options {
     pub max_lifetime: Option<Duration>,
 }
 
+fn lifetime_from_value(value: &str) -> Result<Duration, String> {
+    let secs: u64 = value
+        .parse()
+        .map_err(|_| format!("--max-lifetime must be a positive integer (seconds): {value}"))?;
+    if secs == 0 {
+        return Err("--max-lifetime must be at least 1 second".into());
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// `--gc-http` の後ろに付ける保守専用の寿命を読む。
+///
+/// 引数なしは従来の外部経路（寿命なし）のまま互換とし、`--max-lifetime <秒>` または
+/// `--max-lifetime=<秒>` を1回だけ受ける。それ以外の引数・値・重複は拒否する。
+pub fn parse_maintenance_args<I, S>(args: I) -> Result<Option<Duration>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut it = args.into_iter();
+    let mut lifetime = None;
+    while let Some(arg) = it.next() {
+        let arg = arg.as_ref();
+        let value = if arg == "--max-lifetime" {
+            match it.next() {
+                Some(v) => v.as_ref().to_string(),
+                None => return Err("--max-lifetime needs a value in seconds".into()),
+            }
+        } else if let Some(v) = arg.strip_prefix("--max-lifetime=") {
+            v.to_string()
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        };
+        if lifetime.is_some() {
+            return Err("--max-lifetime may be given only once".into());
+        }
+        lifetime = Some(lifetime_from_value(&value)?);
+    }
+    Ok(lifetime)
+}
+
 /// 引数を読む（プログラム名を除いたもの）。`--max-lifetime <秒>` と `--max-lifetime=<秒>` を受ける。
 pub fn parse_args<I, S>(args: I) -> Result<Options, String>
 where
@@ -42,13 +83,7 @@ where
         } else {
             return Err(format!("unknown argument: {arg}"));
         };
-        let secs: u64 = value
-            .parse()
-            .map_err(|_| format!("--max-lifetime must be a positive integer (seconds): {value}"))?;
-        if secs == 0 {
-            return Err("--max-lifetime must be at least 1 second".into());
-        }
-        opts.max_lifetime = Some(Duration::from_secs(secs));
+        opts.max_lifetime = Some(lifetime_from_value(&value)?);
     }
     Ok(opts)
 }
@@ -162,5 +197,39 @@ mod tests {
         assert!(parse_args(["--max-lifetime", "-1"]).is_err());
         assert!(parse_args(["--max-lifetime", "1.5"]).is_err());
         assert!(parse_args(["--verbose"]).is_err());
+    }
+
+    #[test]
+    fn parses_maintenance_lifetime() {
+        assert_eq!(parse_maintenance_args(Vec::<String>::new()), Ok(None));
+        assert_eq!(
+            parse_maintenance_args(["--max-lifetime", "60"]),
+            Ok(Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            parse_maintenance_args(["--max-lifetime=60"]),
+            Ok(Some(Duration::from_secs(60)))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_maintenance_arguments() {
+        for args in [
+            vec!["--max-lifetime"],
+            vec!["--max-lifetime", "0"],
+            vec!["--max-lifetime", "-1"],
+            vec!["--max-lifetime", "1.5"],
+            vec!["--max-lifetime", "seconds"],
+            vec!["--max-lifetime=0"],
+            vec!["--max-lifetime", "60", "--max-lifetime", "61"],
+            vec!["--max-lifetime=60", "--max-lifetime=61"],
+            vec!["--max-lifetime", "60", "--verbose"],
+            vec!["--gc-http"],
+        ] {
+            assert!(
+                parse_maintenance_args(args.clone()).is_err(),
+                "must reject {args:?}"
+            );
+        }
     }
 }

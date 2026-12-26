@@ -37,13 +37,26 @@
       "images": {
         "engine": { "dockerfile": "./container/Dockerfile", "build_context": "./container" }
       }
+    },
+    // 管理用のオンデマンドContainer（ADR-0003、3B-01）。SQL実行用のWarehouseと別のDO・別イメージ。
+    // 起動は内部のサービスバインディング（POST /gc、GC_TOKEN）からだけで、--gc-http のみを起動する。
+    {
+      "class_name": "MaintenanceDO",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "maintenance": { "dockerfile": "./container/Dockerfile.maintenance", "build_context": "./container" }
+      }
     }
   ],
   "durable_objects": {
     "bindings": [
       { "name": "BUDGET", "class_name": "BudgetDO" },
-      { "name": "WAREHOUSE", "class_name": "Warehouse" }
+      { "name": "WAREHOUSE", "class_name": "Warehouse" },
+      { "name": "MAINTENANCE", "class_name": "MaintenanceDO" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BudgetDO", "Warehouse"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["BudgetDO", "Warehouse"] },
+    { "tag": "v2", "new_sqlite_classes": ["MaintenanceDO"] }
+  ]
 }

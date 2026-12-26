@@ -970,3 +970,179 @@ fn drop_and_replace_protect_inherited_tag_policy_mapping_tables() {
     );
     fx.invariants();
 }
+
+#[test]
+fn column_masked_tracks_direct_tag_policies_and_cloned_field_ids() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    let db = fx.database(&admin, "DB");
+    fx.schema(&admin, "DB.S", false);
+    let table = fx.ok(
+        &admin,
+        ObjectKind::Table,
+        "DB.S.T",
+        Detail::Table {
+            keys: Vec::new(),
+            columns: vec![
+                Column {
+                    field_id: 1,
+                    name: n("ID"),
+                    logical_type: "NUMBER".into(),
+                    nullable: true,
+                    comment: None,
+                },
+                Column {
+                    field_id: 2,
+                    name: n("EMAIL"),
+                    logical_type: "VARCHAR".into(),
+                    nullable: true,
+                    comment: None,
+                },
+                Column {
+                    field_id: 3,
+                    name: n("NOTE"),
+                    logical_type: "VARCHAR".into(),
+                    nullable: true,
+                    comment: None,
+                },
+            ],
+        },
+    );
+    let hide = masking(&mut fx, "DB.S.HIDE", "VARCHAR");
+    let tag_id = tag(&mut fx, "DB.S.TAG");
+    assert!(!fx.cat.column_masked(table, 2));
+    fx.cat
+        .set_masking_policy(
+            &admin,
+            ctx(),
+            &name("DB.S.T"),
+            &n("EMAIL"),
+            &name("DB.S.HIDE"),
+            &[],
+        )
+        .unwrap();
+    assert!(fx.cat.column_masked(table, 2));
+    assert!(!fx.cat.column_masked(table, 3));
+    fx.cat
+        .unset_masking_policy(&admin, ctx(), &name("DB.S.T"), &n("EMAIL"))
+        .unwrap();
+    assert!(!fx.cat.column_masked(table, 2));
+
+    // タグは型の合う VARCHAR 列だけをマスクし、NUMBER 列は対象にしない。
+    fx.cat
+        .set_tags(
+            &admin,
+            ctx(),
+            &name("DB.S.T"),
+            None,
+            &[(name("DB.S.TAG"), "internal".into())],
+        )
+        .unwrap();
+    fx.cat
+        .set_tag_masking_policy(
+            &admin,
+            ctx(),
+            &name("DB.S.TAG"),
+            &name("DB.S.HIDE"),
+            "TEXT".into(),
+        )
+        .unwrap();
+    assert_eq!(fx.cat.tag_masking_policy(tag_id, "TEXT"), Some(hide));
+    assert!(!fx.cat.column_masked(table, 1));
+    assert!(fx.cat.column_masked(table, 2));
+    assert!(fx.cat.column_masked(table, 3));
+
+    // スキーマ CLONE は同じ field ID の割り当てを継承し、検出も同じ。
+    let spec = Fx::clone_spec(ObjectKind::Schema, "DB.S", "DB.C");
+    fx.cat
+        .clone_object(&admin, ctx(), None, &spec, &mut fx.ids, fx.now)
+        .unwrap();
+    let clone_schema = fx
+        .cat
+        .lookup(ObjectKind::Schema, Some(db), &n("C"))
+        .unwrap();
+    let cloned = fx
+        .cat
+        .lookup(ObjectKind::Table, Some(clone_schema), &n("T"))
+        .unwrap();
+    assert!(!fx.cat.column_masked(cloned, 1));
+    assert!(fx.cat.column_masked(cloned, 2));
+    assert!(fx.cat.column_masked(cloned, 3));
+    // 元表の状態も変わらない。
+    assert!(fx.cat.column_masked(table, 2));
+    fx.invariants();
+}
+
+#[test]
+fn tag_masking_policy_argument_cannot_match_a_column() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "DB");
+    fx.schema(&admin, "DB.S", false);
+    fx.table(&admin, "DB.S.T", &["EMAIL", "NOTE"]);
+    let tag_id = tag(&mut fx, "DB.S.TAG");
+    fx.ok(
+        &admin,
+        ObjectKind::MaskingPolicy,
+        "DB.S.HIDE_EMAIL",
+        Detail::MaskingPolicy(PolicyDetail {
+            signature: "EMAIL VARCHAR".into(),
+            return_type: "VARCHAR".into(),
+            body: "'***'".into(),
+            referenced_tables: Vec::new(),
+        }),
+    );
+    let hide_val = masking(&mut fx, "DB.S.HIDE_VAL", "VARCHAR");
+    fx.cat
+        .set_tags(
+            &admin,
+            ctx(),
+            &name("DB.S.T"),
+            None,
+            &[(name("DB.S.TAG"), "internal".into())],
+        )
+        .unwrap();
+    assert_eq!(
+        fx.cat
+            .set_tag_masking_policy(
+                &admin,
+                ctx(),
+                &name("DB.S.TAG"),
+                &name("DB.S.HIDE_EMAIL"),
+                "TEXT".into(),
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParameterValue
+    );
+    assert!(fx.cat.tag_masking_policies(tag_id).is_empty());
+    // 予約語でない引数名なら設定できる。
+    fx.cat
+        .set_tag_masking_policy(
+            &admin,
+            ctx(),
+            &name("DB.S.TAG"),
+            &name("DB.S.HIDE_VAL"),
+            "TEXT".into(),
+        )
+        .unwrap();
+    assert_eq!(fx.cat.tag_masking_policy(tag_id, "TEXT"), Some(hide_val));
+
+    // 列名が引数名と一致する表へタグを付け直すこともできない。
+    let other = fx.table(&admin, "DB.S.OTHER", &["ID", "VAL"]);
+    assert_eq!(
+        fx.cat
+            .set_tags(
+                &admin,
+                ctx(),
+                &name("DB.S.OTHER"),
+                None,
+                &[(name("DB.S.TAG"), "x".into())],
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParameterValue
+    );
+    assert!(fx.cat.tag_assignments_on(other).is_empty());
+    fx.invariants();
+}

@@ -1,0 +1,43 @@
+{
+  "provider": "opencode-go",
+  "model": "deepseek-v4.1-flash",
+  "variant": "max",
+  "mismatch": 0,
+  "roles": {
+    "auth": {
+      "runs": 3,
+      "messages": 93,
+      "commands": 168
+    },
+    "entry": {
+      "runs": 2,
+      "messages": 17,
+      "commands": 41
+    },
+    "pack": {
+      "runs": 3,
+      "messages": 101,
+      "commands": 134
+    },
+    "scenario": {
+      "runs": 3,
+      "messages": 65,
+      "commands": 113
+    },
+    "sql": {
+      "runs": 2,
+      "messages": 80,
+      "commands": 36
+    },
+    "upgrade": {
+      "runs": 2,
+      "messages": 73,
+      "commands": 140
+    },
+    "web": {
+      "runs": 3,
+      "messages": 106,
+      "commands": 118
+    }
+  }
+}

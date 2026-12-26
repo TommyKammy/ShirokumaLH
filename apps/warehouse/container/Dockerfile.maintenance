@@ -1,0 +1,17 @@
+# 管理用のオンデマンドContainer（ADR-0003、3B-01）。SQL実行用の container/Dockerfile とは別に配布し、
+# --gc-http（既存の保守プロトコル: clone / plan / sweep）だけを既定の起動にする。
+#
+# 既存のエンジンと同じく、ビルド済みの static な shirokuma-server を container/ に置いてビルドする。
+# イメージ単体で起動しても SQL ルーターは立ち上げない（ctx.container.start も --gc-http を渡す）。
+# 待受は Container の外（Durable Object）から届くよう 0.0.0.0 にし、公開ルートは作らない。
+FROM alpine:3.22 AS certs
+RUN apk add --no-cache ca-certificates
+
+FROM scratch
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY shirokuma-server /shirokuma-server
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV SHIROKUMA_GC_LISTEN=0.0.0.0:18085
+EXPOSE 18085
+# ENTRYPOINTは置かない。DOは起動時に entrypoint: ["/shirokuma-server", "--gc-http", "--max-lifetime", "<秒>"] を渡す。
+CMD ["/shirokuma-server", "--gc-http", "--max-lifetime", "1200"]

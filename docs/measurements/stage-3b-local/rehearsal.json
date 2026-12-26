@@ -1,0 +1,831 @@
+{
+  "schema": "stage3b-observe-rehearsal/v1",
+  "evidence": "synthetic",
+  "note": "Synthetic fixtures only. This rehearses the verifier and its failure detection. It does not operate production and is not measured evidence.",
+  "passed": true,
+  "total": 74,
+  "failed": [],
+  "cases": [
+    {
+      "name": "synthetic_baseline",
+      "description": "Complete synthetic baseline must be REHEARSAL_PASS with production_eligible=false",
+      "expected": "REHEARSAL_PASS (production_eligible=false)",
+      "actual_verdict": "REHEARSAL_PASS",
+      "production_eligible": false,
+      "ok": true,
+      "failures": []
+    },
+    {
+      "name": "fixture_modeling_measured_shape",
+      "description": "Synthetic fixture that models a complete 24h measured-shaped capture; still fixture data, not a real measurement",
+      "expected": "PASS (production_eligible=true) for verifier logic only",
+      "actual_verdict": "PASS",
+      "production_eligible": true,
+      "ok": true,
+      "failures": []
+    },
+    {
+      "name": "missing_cron_workflow",
+      "description": "Remove one TaskWorkflow run for an expected cron minute",
+      "expected": "FAIL (missing_cron_slot)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_cron_slot",
+      "actual_failures": [
+        "missing_cron_slot"
+      ],
+      "ok": true
+    },
+    {
+      "name": "duplicate_workflow_run",
+      "description": "Add a second TaskWorkflow run for the same minute",
+      "expected": "FAIL (duplicate_cron_slot)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "duplicate_cron_slot",
+      "actual_failures": [
+        "duplicate_cron_slot"
+      ],
+      "ok": true
+    },
+    {
+      "name": "workflow_failed",
+      "description": "Mark one TaskWorkflow run as failed",
+      "expected": "FAIL (workflow_not_succeeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "workflow_not_succeeded",
+      "actual_failures": [
+        "workflow_not_succeeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "workflow_retry_limit",
+      "description": "Use more workflow attempts than the configured retry limit",
+      "expected": "FAIL (workflow_retry_limit_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "workflow_retry_limit_exceeded",
+      "actual_failures": [
+        "workflow_retry_limit_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_workflow_timing",
+      "description": "Remove the end time of a successful workflow run",
+      "expected": "FAIL (incomplete_workflow_timing)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "incomplete_workflow_timing",
+      "actual_failures": [
+        "incomplete_workflow_timing"
+      ],
+      "ok": true
+    },
+    {
+      "name": "unexpected_workflow_run",
+      "description": "Add a workflow run whose class has no cron expectation",
+      "expected": "FAIL (unexpected_workflow_run)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "unexpected_workflow_run",
+      "actual_failures": [
+        "unexpected_workflow_run"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_task_slot",
+      "description": "Remove one scheduled Task run without an explanation",
+      "expected": "FAIL (missing_task_slot)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_task_slot",
+      "actual_failures": [
+        "missing_task_slot"
+      ],
+      "ok": true
+    },
+    {
+      "name": "duplicate_task_slot",
+      "description": "Add a second scheduled Task run at the same timestamp",
+      "expected": "FAIL (duplicate_task_slot)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "duplicate_task_slot",
+      "actual_failures": [
+        "duplicate_task_run_id",
+        "duplicate_task_slot"
+      ],
+      "ok": true
+    },
+    {
+      "name": "task_when_false_skip_failed",
+      "description": "Mark an empty WHEN-false Task run as failed",
+      "expected": "FAIL (task_not_succeeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "task_not_succeeded",
+      "actual_failures": [
+        "task_not_succeeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "stream_double_apply",
+      "description": "Apply one Stream output key twice",
+      "expected": "FAIL (stream_duplicate_output)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stream_duplicate_output",
+      "actual_failures": [
+        "stream_duplicate_output"
+      ],
+      "ok": true
+    },
+    {
+      "name": "stream_missing_output",
+      "description": "Drop one expected Stream output row",
+      "expected": "FAIL (stream_missing_output)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stream_missing_output",
+      "actual_failures": [
+        "stream_missing_output"
+      ],
+      "ok": true
+    },
+    {
+      "name": "stream_diff_remaining",
+      "description": "Leave unconsumed Stream rows at the end of observation",
+      "expected": "FAIL (stream_diff_remaining)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stream_diff_remaining",
+      "actual_failures": [
+        "stream_diff_remaining"
+      ],
+      "ok": true
+    },
+    {
+      "name": "stream_empty_wakes_warehouse",
+      "description": "Start a warehouse while WHEN is false",
+      "expected": "FAIL (empty_start_warehouse)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "empty_start_warehouse",
+      "actual_failures": [
+        "empty_start_warehouse"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_child_task",
+      "description": "Drop the child Task runs produced by successful parents",
+      "expected": "FAIL (missing_child_task_run)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_child_task_run",
+      "actual_failures": [
+        "missing_child_task_run"
+      ],
+      "ok": true
+    },
+    {
+      "name": "duplicate_child_task",
+      "description": "Attach two child Task runs to the same parent",
+      "expected": "FAIL (duplicate_child_task_run)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "duplicate_child_task_run",
+      "actual_failures": [
+        "duplicate_child_task_run"
+      ],
+      "ok": true
+    },
+    {
+      "name": "retry_double_apply",
+      "description": "Record a retry that applied its effect twice",
+      "expected": "FAIL (retry_double_apply)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "retry_double_apply",
+      "actual_failures": [
+        "retry_double_apply"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_stop_recovery_automation",
+      "description": "Remove the Task stop-recovery record",
+      "expected": "FAIL (missing_stop_recovery_evidence)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_stop_recovery_evidence",
+      "actual_failures": [
+        "missing_stop_recovery_evidence"
+      ],
+      "ok": true
+    },
+    {
+      "name": "run_during_automation_stop",
+      "description": "Record a Task run during the stopped window",
+      "expected": "FAIL (stop_recovery_run_during_stop)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_recovery_run_during_stop",
+      "actual_failures": [
+        "stop_recovery_run_during_stop"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_retry_evidence",
+      "description": "Remove every explicit retry observation",
+      "expected": "FAIL (missing_retry_evidence)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_retry_evidence",
+      "actual_failures": [
+        "duplicate_pipe_file_success",
+        "missing_retry_scenario",
+        "missing_retry_evidence"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_r2_object",
+      "description": "Remove an R2 object referenced by a delivery",
+      "expected": "FAIL (missing_r2_object)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_r2_object",
+      "actual_failures": [
+        "missing_r2_object"
+      ],
+      "ok": true
+    },
+    {
+      "name": "delivery_not_delivered",
+      "description": "Leave a Pipelines delivery in failed state",
+      "expected": "FAIL (delivery_not_delivered)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "delivery_not_delivered",
+      "actual_failures": [
+        "delivery_not_delivered"
+      ],
+      "ok": true
+    },
+    {
+      "name": "missing_ingestion_output",
+      "description": "Drop one delivered event from the target output",
+      "expected": "FAIL (ingestion_missing_output)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "ingestion_missing_output",
+      "actual_failures": [
+        "ingestion_missing_output"
+      ],
+      "ok": true
+    },
+    {
+      "name": "double_apply_ingestion_output",
+      "description": "Apply one delivered event twice",
+      "expected": "FAIL (ingestion_duplicate_output)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "ingestion_duplicate_output",
+      "actual_failures": [
+        "ingestion_duplicate_output"
+      ],
+      "ok": true
+    },
+    {
+      "name": "coalesced_arrival_missing",
+      "description": "Disable the coalesced-arrival scenario evidence",
+      "expected": "FAIL (coalesced_arrival_missing)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "coalesced_arrival_missing",
+      "actual_failures": [
+        "coalesced_arrival_missing"
+      ],
+      "ok": true
+    },
+    {
+      "name": "partial_failure_double_load",
+      "description": "Double-load the successful part during partial failure recovery",
+      "expected": "FAIL (partial_failure_double_load)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "partial_failure_double_load",
+      "actual_failures": [
+        "partial_failure_double_load"
+      ],
+      "ok": true
+    },
+    {
+      "name": "partial_failure_unresolved",
+      "description": "Leave the failed file without a successful retry in LOAD_HISTORY",
+      "expected": "FAIL (unresolved_load_failure)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "unresolved_load_failure",
+      "actual_failures": [
+        "pipe_failure_unrecovered",
+        "unresolved_load_failure",
+        "partial_failure_file_not_in_load_history"
+      ],
+      "ok": true
+    },
+    {
+      "name": "ingestion_retry_double_apply",
+      "description": "Record a Pipe retry that applied twice",
+      "expected": "FAIL (retry_double_apply)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "retry_double_apply",
+      "actual_failures": [
+        "retry_double_apply"
+      ],
+      "ok": true
+    },
+    {
+      "name": "empty_idle_engine_start",
+      "description": "Start the ingestion engine while the Pipe is idle and empty",
+      "expected": "FAIL (empty_idle_engine_starts)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "empty_idle_engine_starts",
+      "actual_failures": [
+        "empty_idle_engine_starts"
+      ],
+      "ok": true
+    },
+    {
+      "name": "empty_idle_pipe_run",
+      "description": "Create a Pipe run on an empty idle cycle",
+      "expected": "FAIL (empty_idle_pipe_runs)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "empty_idle_pipe_runs",
+      "actual_failures": [
+        "empty_idle_pipe_runs"
+      ],
+      "ok": true
+    },
+    {
+      "name": "ingestion_run_during_stop",
+      "description": "Run a Pipe while ingestion is stopped",
+      "expected": "FAIL (ingestion_stop_recovery_run)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "ingestion_stop_recovery_run",
+      "actual_failures": [
+        "ingestion_stop_recovery_run"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_warm_pool_nonzero",
+      "description": "Configure a non-zero warm pool in the cost-capped environment",
+      "expected": "FAIL (warm_pool_not_zero)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "warm_pool_not_zero",
+      "actual_failures": [
+        "warm_pool_not_zero"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_end_still_running",
+      "description": "Leave a running instance at observation end",
+      "expected": "FAIL (limits_end_not_idle)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "limits_end_not_idle",
+      "actual_failures": [
+        "limits_end_not_idle"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_quarantined_storage",
+      "description": "Leave quarantined unresolved storage",
+      "expected": "FAIL (limits_end_not_idle)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "limits_end_not_idle",
+      "actual_failures": [
+        "limits_end_not_idle"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_delay",
+      "description": "Exceed the stop-time bound for auto-stop",
+      "expected": "FAIL (stop_delay_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_delay_exceeded",
+      "actual_failures": [
+        "stop_delay_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_left_running",
+      "description": "Leave an instance running after a stop",
+      "expected": "FAIL (stop_left_running_instance)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_left_running_instance",
+      "actual_failures": [
+        "stop_left_running_instance"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_left_lease",
+      "description": "Leave an active Budget lease after a stop",
+      "expected": "FAIL (stop_left_active_lease)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_left_active_lease",
+      "actual_failures": [
+        "stop_left_active_lease"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_missing_budget",
+      "description": "Omit the budget-stop observation",
+      "expected": "FAIL (missing_stop_scenario:budget_or_halt)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_stop_scenario:budget_or_halt",
+      "actual_failures": [
+        "missing_stop_scenario:budget_or_halt"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_missing_abnormal",
+      "description": "Omit the abnormal-exit observation",
+      "expected": "FAIL (missing_stop_scenario:abnormal_exit)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_stop_scenario:abnormal_exit",
+      "actual_failures": [
+        "missing_stop_scenario:abnormal_exit"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_budget_denial_missing",
+      "description": "Do not record the denial reason for the budget stop",
+      "expected": "FAIL (budget_denial_not_verified)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "budget_denial_not_verified",
+      "actual_failures": [
+        "budget_denial_not_verified"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_failure_not_detected",
+      "description": "Fail to detect a failed container stop",
+      "expected": "FAIL (stop_failure_not_detected)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_failure_not_detected",
+      "actual_failures": [
+        "stop_failure_not_detected"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_failure_no_independent",
+      "description": "Fail to use the independent stop after a stop failure",
+      "expected": "FAIL (missing_independent_stop)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_independent_stop",
+      "actual_failures": [
+        "missing_independent_stop"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_stop_failure_no_notify",
+      "description": "Fail to notify after a stop failure",
+      "expected": "FAIL (stop_failure_not_notified)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "stop_failure_not_notified",
+      "actual_failures": [
+        "stop_failure_not_notified"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_budget_overage",
+      "description": "Exceed the Budget DO overage allowance",
+      "expected": "FAIL (budget_overage_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "budget_overage_exceeded",
+      "actual_failures": [
+        "budget_overage_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_budget_active_after_stop",
+      "description": "Keep an active Budget lease in a halted snapshot",
+      "expected": "FAIL (budget_snapshot_active_after_stop)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "budget_snapshot_active_after_stop",
+      "actual_failures": [
+        "budget_snapshot_active_after_stop"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_reconcile_mismatch",
+      "description": "Make account, Budget and container seconds disagree",
+      "expected": "FAIL (usage_reconciliation_mismatch)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "usage_reconciliation_mismatch",
+      "actual_failures": [
+        "usage_reconciliation_mismatch"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_management_not_included",
+      "description": "Exclude management work from the usage reconciliation",
+      "expected": "FAIL (management_usage_not_included)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_usage_not_included",
+      "actual_failures": [
+        "management_usage_not_included"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_billing_over_limit",
+      "description": "Exceed the observation cost target",
+      "expected": "FAIL (billing_limit_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "billing_limit_exceeded",
+      "actual_failures": [
+        "billing_limit_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_billing_missing_basis",
+      "description": "Omit the billing basis (estimated vs confirmed)",
+      "expected": "FAIL (missing_billing_basis)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_billing_basis",
+      "actual_failures": [
+        "missing_billing_basis"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_billing_missing_r2",
+      "description": "Omit R2 traffic accounting",
+      "expected": "FAIL (missing_billing_field:r2_traffic_gb)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_billing_field:r2_traffic_gb",
+      "actual_failures": [
+        "missing_billing_field:r2_traffic_gb"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_teardown_residual",
+      "description": "Leave a resource after teardown",
+      "expected": "FAIL (teardown_residual_resources)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "teardown_residual_resources",
+      "actual_failures": [
+        "teardown_residual_resources"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_teardown_not_checked",
+      "description": "Skip a resource category in teardown verification",
+      "expected": "FAIL (teardown_resource_not_checked:workflows)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "teardown_resource_not_checked:workflows",
+      "actual_failures": [
+        "teardown_resource_not_checked:workflows"
+      ],
+      "ok": true
+    },
+    {
+      "name": "cost_teardown_not_revoked",
+      "description": "Leave trial tokens un-revoked after teardown",
+      "expected": "FAIL (teardown_tokens_not_revoked)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "teardown_tokens_not_revoked",
+      "actual_failures": [
+        "teardown_tokens_not_revoked"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_gc_failed",
+      "description": "Mark the GC run as not completed",
+      "expected": "FAIL (management_gc_not_completed)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_gc_not_completed",
+      "actual_failures": [
+        "management_gc_not_completed"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_gc_storage_not_reduced",
+      "description": "Keep storage unchanged after a GC that deleted files",
+      "expected": "FAIL (management_gc_storage_not_reduced)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_gc_storage_not_reduced",
+      "actual_failures": [
+        "management_gc_storage_not_reduced"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_clone_unreadable",
+      "description": "Make the CLONE shared rows unreadable",
+      "expected": "FAIL (management_clone_unreadable)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_clone_unreadable",
+      "actual_failures": [
+        "management_clone_unreadable"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_restore_mismatch",
+      "description": "Make restored rows/history differ from the source",
+      "expected": "FAIL (management_restore_mismatch)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_restore_mismatch",
+      "actual_failures": [
+        "management_restore_mismatch"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_old_session",
+      "description": "Leave an old session accepted in the restore target",
+      "expected": "FAIL (management_restore_old_session)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_restore_old_session",
+      "actual_failures": [
+        "management_restore_old_session"
+      ],
+      "ok": true
+    },
+    {
+      "name": "management_replay_slow",
+      "description": "Exceed the small-configuration audit/log replay limit",
+      "expected": "FAIL (management_replay_limit_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "management_replay_limit_exceeded",
+      "actual_failures": [
+        "management_replay_limit_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_missing_morning",
+      "description": "Remove the morning probe pair",
+      "expected": "FAIL (missing_p95_condition:morning:alone)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_p95_condition:morning:alone",
+      "actual_failures": [
+        "missing_p95_condition:morning:alone"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_missing_night_load",
+      "description": "Remove the night load probe",
+      "expected": "FAIL (missing_p95_condition:night:load)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_p95_condition:night:load",
+      "actual_failures": [
+        "missing_p95_condition:night:load"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_alone_over",
+      "description": "Exceed the 20 ms server-side alone p95 target",
+      "expected": "FAIL (p95_alone_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "p95_alone_exceeded",
+      "actual_failures": [
+        "p95_alone_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_load_over",
+      "description": "Exceed the 50 ms server-side load p95 target",
+      "expected": "FAIL (p95_load_exceeded)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "p95_load_exceeded",
+      "actual_failures": [
+        "p95_load_exceeded"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_pairs_short",
+      "description": "Use fewer than 1,000 pairs for one condition",
+      "expected": "FAIL (p95_pairs_insufficient)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "p95_pairs_insufficient",
+      "actual_failures": [
+        "p95_pairs_insufficient"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_wrong_hour",
+      "description": "Measure morning outside the 09:00 JST hour",
+      "expected": "FAIL (probe_outside_jst_window)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "probe_outside_jst_window",
+      "actual_failures": [
+        "probe_outside_jst_window",
+        "missing_p95_condition:morning:alone"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_missing_server",
+      "description": "Remove the server-side added p95 measurement",
+      "expected": "FAIL (missing_server_p95)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_server_p95",
+      "actual_failures": [
+        "missing_server_p95",
+        "missing_p95_condition:morning:alone"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_load_errors",
+      "description": "Record load-generator errors",
+      "expected": "FAIL (load_errors_nonzero)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "load_errors_nonzero",
+      "actual_failures": [
+        "load_errors_nonzero"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_wrong_concurrency",
+      "description": "Use a load concurrency other than 8",
+      "expected": "FAIL (load_concurrency_mismatch)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "load_concurrency_mismatch",
+      "actual_failures": [
+        "load_concurrency_mismatch",
+        "missing_p95_condition:morning:load"
+      ],
+      "ok": true
+    },
+    {
+      "name": "p95_missing_placement",
+      "description": "Omit the actual colo placement",
+      "expected": "FAIL (missing_placement_colo)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "missing_placement_colo",
+      "actual_failures": [
+        "missing_placement_colo"
+      ],
+      "ok": true
+    },
+    {
+      "name": "synthetic_marked_measured_local",
+      "description": "Claim measured provenance with a local environment",
+      "expected": "FAIL (measured_platform_not_cloudflare)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "measured_platform_not_cloudflare",
+      "actual_failures": [
+        "measured_platform_not_cloudflare",
+        "measured_environment_not_isolated",
+        "missing_cron_slot",
+        "measured_p95_base_not_production"
+      ],
+      "ok": true
+    },
+    {
+      "name": "measured_short_window",
+      "description": "Claim measured provenance with a window shorter than 24 hours",
+      "expected": "FAIL (measured_observation_too_short)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "measured_observation_too_short",
+      "actual_failures": [
+        "measured_observation_too_short"
+      ],
+      "ok": true
+    },
+    {
+      "name": "measured_local_probe",
+      "description": "Use a localhost probe base in a measured capture",
+      "expected": "FAIL (measured_p95_base_not_production)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "measured_p95_base_not_production",
+      "actual_failures": [
+        "measured_p95_base_not_production"
+      ],
+      "ok": true
+    },
+    {
+      "name": "invalid_provenance",
+      "description": "Use an unknown provenance value",
+      "expected": "FAIL (invalid_provenance)",
+      "actual_verdict": "FAIL",
+      "expected_failure": "invalid_provenance",
+      "actual_failures": [
+        "invalid_provenance"
+      ],
+      "ok": true
+    }
+  ]
+}

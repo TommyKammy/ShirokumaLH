@@ -1,0 +1,779 @@
+<!doctype html>
+<!--
+  参照元: Ingot UI — Loopo Overview (page 18743155)
+  URL: https://ingotui.com/components/loopo-overview-page-18743155
+  MCP 取得内容と実画面を照合し、配色・余白・カード構成・操作を単一HTMLモックへ再構成。
+  合成データのみ／外部通信なし。
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>運用概要 — ShirokumaLH 段階3D 受入モック</title>
+<style>
+:root{font:13px/1.55 Inter,"Noto Sans JP",-apple-system,BlinkMacSystemFont,"Hiragino Sans","Segoe UI",system-ui,sans-serif;color:#171717;background:#f5f5f5;--bg:#f5f5f5;--line:#e8e8e8;--line-soft:#efefed;--ink:#141414;--muted:#7b7b78;--muted-2:#9a9a97;--accent:#fc4b23;--accent-d:#e33f18;--blue:#0044ff;--green:#18b170;--pink:#ff5c9a;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,dl,dd,dt,pre,ol,ul{margin:0}
+body{background:var(--bg);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+button,select,input{font:inherit;color:inherit;max-width:100%}
+button,select{cursor:pointer}
+button{background:#fff;border:0}
+button:disabled,input:disabled{cursor:not-allowed;color:#8c8c89;background:#f4f4f3;border-color:#e6e6e4}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+h1,h2,h3,strong{font-weight:600}
+h1,h2{font-size:15px}h3{font-size:13px}
+.hint,.muted{color:var(--muted)}.hint{font-size:12px}
+.mono,code,pre{font:12px/1.65 var(--mono);overflow-wrap:anywhere}
+[hidden]{display:none!important}
+::selection{background:#ffe0d5;color:#3a160a}
+.shell{display:grid;grid-template-columns:215px minmax(0,1fr);min-height:100dvh;background:var(--bg)}
+.side{display:flex;flex-direction:column;gap:16px;background:var(--bg);padding:20px 14px 16px;position:sticky;top:0;height:100dvh;overflow:auto;border-inline-end:1px solid #ebebeb}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 6px 4px;font-size:15px;font-weight:700;letter-spacing:-.02em;color:#141414;min-width:0}
+.brand .logo{display:grid;place-items:center;flex:none;width:30px;height:30px;border-radius:9px;background:var(--accent);color:#fff;box-shadow:0 4px 10px rgba(252,75,35,.22)}
+.brand .logo svg{width:19px;height:19px;display:block}
+.side-navs{display:flex;flex-direction:column;gap:14px;min-width:0}
+.side-group{min-width:0}
+.side-sep{border:0;border-top:1px solid #e6e6e6;margin:0 6px}
+.side-spacer{flex:1;min-height:4px}
+.navh{padding:0 8px 6px;color:var(--muted-2);font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;min-height:36px;border-radius:9px;background:transparent;color:#555552;text-align:start;font-size:13px;font-weight:500;white-space:nowrap;transition:background .15s,color .15s}
+.nav-item svg{flex:none;width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;color:#8d8d8a}
+.nav-item:hover{background:#ececeb;color:#171717}
+.nav-item:hover svg{color:#555552}
+.nav-item[aria-current]{background:#ebebeb;color:#111;font-weight:600}
+.nav-item[aria-current] svg{color:#171717}
+.me{display:flex;align-items:center;gap:9px;padding:12px 6px 2px;border-top:1px solid #e6e6e6;font-size:12.5px;min-width:0}
+.me>div{min-width:0}
+.me strong{display:block;font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me .hint{display:block;font-size:10.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.av{display:grid;place-items:center;flex:none;width:31px;height:31px;border-radius:50%;background:#ffe5db;color:#b93812;font-weight:700;font-size:11.5px}
+.main{min-width:0;display:flex;flex-direction:column;padding:0 22px 24px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;min-height:62px;padding:12px 4px;background:transparent}
+.crumbs{display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;color:var(--muted)}
+.crumb-root{font-weight:700;letter-spacing:.08em;font-size:10.5px;color:#9a9a97;white-space:nowrap}
+.crumbs svg{width:14px;height:14px;color:#b3b3b0;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.crumbs strong{color:#2b2b29;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.topctl{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.synth{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid #e3e3e1;border-radius:999px;background:#fafafa;color:#777774;font-size:11px;font-weight:500;white-space:nowrap}
+.synth i{width:6px;height:6px;border-radius:50%;background:var(--accent);display:block}
+.role{display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--muted);white-space:nowrap}
+.sel{position:relative;display:inline-flex;align-items:center}
+.sel svg{position:absolute;right:9px;width:14px;height:14px;pointer-events:none;fill:none;stroke:#777774;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.inp{min-height:34px;padding:6px 10px;border:1px solid #dedede;border-radius:9px;background:#fff;font-size:12.5px;color:#1c1c1a;transition:border-color .15s,box-shadow .15s}
+.inp:hover:not(:disabled){border-color:#cdcdcd}
+.inp:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(252,75,35,.14)}
+select.inp{appearance:none;-webkit-appearance:none;padding-right:28px;min-width:104px;width:auto}
+#costInput{flex:1 1 100px;width:auto;min-width:96px;max-width:180px}
+.surface{background:#fff;border:1px solid #ececec;border-radius:24px;padding:26px 28px 30px;box-shadow:0 1px 2px rgba(17,17,17,.03),0 14px 36px -28px rgba(17,17,17,.14);min-width:0}
+.feedback{margin:0 0 18px;padding:10px 14px;border:1px solid #ffd8cb;border-radius:12px;background:#fff5f1;color:#9a3412;font-size:12.5px;overflow-wrap:anywhere}
+.feedback:empty{display:none}
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.page-head>div{min-width:0}
+.page-head h1,.section-head h2{font-size:24px;line-height:1.25;font-weight:700;letter-spacing:-.025em;color:#111}
+.sub{margin-top:5px;color:var(--muted);font-size:12.5px;max-width:64ch}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:7px 14px;border:1px solid #dedede;border-radius:10px;background:#fff;font-weight:600;font-size:12.5px;text-align:center;transition:background .15s,border-color .15s,box-shadow .15s,transform .05s}
+.btn:hover:not(:disabled){background:#f7f7f6;border-color:#d3d3d1}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn.pri:not(:disabled){background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 8px 16px -10px rgba(252,75,35,.65)}
+.btn.pri:hover:not(:disabled){background:var(--accent-d);border-color:var(--accent-d)}
+.btn.danger:not(:disabled){color:#b42318;border-color:#f1c9c4;background:#fff}
+.btn.danger:hover:not(:disabled){background:#fff5f4}
+.btn.sm{min-height:30px;padding:4px 10px;font-size:12px;border-radius:8px}
+.btn[aria-pressed=true]{border-color:#ffc9b7;background:#fff3ee;color:#b93812}
+.btn svg{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.kpi{min-width:0;display:flex;flex-direction:column;padding:13px 13px 12px;border:1px solid #e8e8e8;border-radius:12px;background:#fcfcfc;box-shadow:0 1px 2px rgba(17,17,17,.035)}
+.kpi-top{display:flex;align-items:center;gap:7px;color:#868683;font-size:12px;font-weight:500;line-height:1.3}
+.kpi-top svg{width:16px;height:16px;flex:none;fill:none;stroke:#9a9a97;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.kpi-vbox{margin-top:10px;padding:12px 13px 11px;border:1px solid #ececec;border-radius:10px;background:#fff;box-shadow:0 1px 2px rgba(17,17,17,.03)}
+.kpi-num{display:block;font-size:27px;line-height:1.12;font-weight:700;letter-spacing:-.035em;color:#111;font-variant-numeric:tabular-nums;white-space:nowrap}
+.kpi-num.sm{font-size:clamp(16px,1.6vw,22px)}
+.ticks{display:grid;grid-template-columns:repeat(48,minmax(0,1fr));gap:2px;align-items:end;height:16px;margin:11px 1px 9px}
+.ticks span{display:block;height:15px;border-radius:2px;background:#ebebeb}
+.ticks span.o{background:var(--accent)}
+.ticks span.b{background:var(--blue)}
+.ticks span.g{background:var(--green)}
+.ticks span.p{background:var(--pink)}
+.kpi-note{color:#8f8f8c;font-size:11px;line-height:1.4;margin-top:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dash{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;margin-bottom:22px;align-items:stretch}
+.panel{min-width:0;background:#fff;border:1px solid #e8e8e8;border-radius:20px;padding:20px 22px;box-shadow:0 1px 2px rgba(17,17,17,.03)}
+.panel-title{font-size:15px;font-weight:650;letter-spacing:-.01em;color:#141414}
+.panel-sub{margin-top:3px;color:var(--muted);font-size:11.5px}
+.panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:11.5px;color:#6f6f6c;padding-top:2px}
+.legend span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.lg-line{display:inline-block;width:18px;height:0;border-top:2.5px solid var(--accent);border-radius:2px}
+.lg-line.prev{border-top-color:#c4c4c1}
+.chart-body{display:grid;grid-template-columns:32px minmax(0,1fr);grid-template-rows:auto auto;column-gap:8px;row-gap:4px;margin-top:4px}
+.y-axis{grid-column:1;grid-row:1;position:relative;color:#9c9c99;font-size:10.5px;font-variant-numeric:tabular-nums}
+.y-axis span{position:absolute;right:0;transform:translateY(-50%);line-height:1;white-space:nowrap}
+.plot{grid-column:2;grid-row:1;position:relative;height:clamp(190px,20vw,236px)}
+.x-axis{grid-column:2;grid-row:2;position:relative;height:18px}
+.x-axis span{position:absolute;top:2px;transform:translateX(-50%);font-size:10.5px;color:#9c9c99;font-variant-numeric:tabular-nums;white-space:nowrap}
+.x-axis span:first-child{transform:none}
+.x-axis span:last-child{transform:translateX(-100%)}
+.plot-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;display:block}
+.plot-svg .grid-line{stroke:#ededeb;stroke-width:1;vector-effect:non-scaling-stroke}
+.plot-svg .grid-line.grid-base{stroke:#e3e3e0}
+.line-now{fill:none;stroke:var(--accent);stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.line-prev{fill:none;stroke:#c4c4c1;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.guide{position:absolute;top:0;bottom:0;width:0;border-left:1.5px dashed rgba(252,75,35,.6);pointer-events:none;z-index:2}
+.pts{position:absolute;inset:0;z-index:3}
+.pt{position:absolute;display:grid;place-items:center;width:26px;height:26px;margin:-13px 0 0 -13px;padding:0;border:0;border-radius:50%;background:transparent;cursor:pointer}
+.pt::after{content:"";display:block;width:7px;height:7px;border-radius:50%;background:var(--accent);border:2px solid #fff;box-shadow:0 0 0 1.5px var(--accent);transition:transform .12s,box-shadow .12s}
+.pt:hover::after,.pt.active::after{transform:scale(1.3);box-shadow:0 0 0 3px rgba(252,75,35,.22),0 0 0 1.5px var(--accent)}
+.pt:focus-visible{outline:none}
+.pt:focus-visible::after{transform:scale(1.3);box-shadow:0 0 0 4px rgba(252,75,35,.3),0 0 0 1.5px var(--accent)}
+.tip{position:absolute;z-index:5;min-width:142px;padding:9px 11px 8px;border-radius:11px;background:#171717;color:#fff;box-shadow:0 12px 28px -10px rgba(0,0,0,.45);font-size:11.5px;line-height:1.5;pointer-events:none;transform:translate(-50%,-100%);white-space:nowrap}
+.tip .tip-day{font-weight:650;font-size:12px;margin-bottom:4px;color:#fff}
+.tip .tip-row{display:flex;align-items:center;gap:6px;color:#c9c9c6}
+.tip .tip-row b{margin-left:auto;padding-left:16px;color:#fff;font-weight:600;font-variant-numeric:tabular-nums}
+.tip .tip-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+.tip .tip-dot.prev{background:#9c9c99}
+.tip .tip-up{color:#8be6bb;font-weight:600}
+.cost-panel{display:flex;flex-direction:column}
+.cost-total{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-top:2px}
+.cost-total strong{font-size:clamp(27px,2.6vw,34px);line-height:1.1;font-weight:700;letter-spacing:-.04em;color:#111;font-variant-numeric:tabular-nums}
+.cost-total span{font-size:11.5px;color:var(--muted)}
+.cost-cap{margin-top:8px;font-size:11.5px;color:var(--muted)}
+.cost-cap b{color:#333330;font-weight:650}
+.cost-list{list-style:none;margin:20px 0 0;padding:0;display:flex;flex-direction:column;gap:16px}
+.cost-row{min-width:0}
+.cost-meta{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:7px;font-size:12px}
+.cost-label{display:inline-flex;align-items:center;gap:7px;color:#4a4a47;font-weight:500}
+.cost-label i{width:8px;height:8px;border-radius:3px;flex:none;display:block}
+.cost-meta b{font-weight:650;color:#171717;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cost-meta small{color:#9a9a97;font-size:10.5px;margin-left:5px;font-weight:500}
+.cost-track{height:12px;border-radius:999px;background:#f1f1ef;overflow:hidden}
+.cost-fill{display:block;height:100%;border-radius:999px;min-width:8px}
+.cf-o{background:var(--accent)}.cf-p{background:var(--pink)}.cf-b{background:var(--blue)}
+.cost-foot{margin-top:auto;padding-top:18px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px;color:#9a9a97}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2.5px 8px;border-radius:999px;background:#f2f2f0;color:#4a4a47;font-size:10.5px;font-weight:600;line-height:1.45;white-space:nowrap}
+.b-green{background:#e7f6ee;color:#107a4b}.b-amber{background:#fff3e0;color:#a15c07}.b-blue{background:#edf1ff;color:#0044cc}.b-red{background:#fdecea;color:#b3261e}
+.linkbtn{padding:0;border:0;background:transparent;text-align:start;color:#171717;font-weight:600;cursor:pointer}
+.linkbtn:hover strong{text-decoration:underline;text-underline-offset:2px}
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.between{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.between>*{min-width:0}
+.list-section{margin-top:4px;padding-top:22px;border-top:1px solid #efefed}
+.list-head{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.list-head h2{font-size:17px;font-weight:650;letter-spacing:-.015em}
+.list-head .hint{font-size:12px}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(270px,310px);gap:16px;align-items:start}
+.grow{min-width:0}
+.scroll{overflow:auto;max-width:100%;max-height:56vh;border:1px solid #e9e9e7;border-radius:14px;background:#fff;overscroll-behavior:contain}
+.scroll:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.scroll::-webkit-scrollbar{width:10px;height:10px}
+.scroll::-webkit-scrollbar-thumb{background:#dededc;border-radius:99px;border:3px solid #fff}
+.tbl{width:100%;min-width:700px;border-collapse:separate;border-spacing:0;font-size:12px}
+.tbl th,.tbl td{padding:11px 12px;border-bottom:1px solid #f0f0ee;text-align:left;vertical-align:top}
+.tbl th{position:sticky;top:0;z-index:1;background:#fafafa;color:#868683;font-weight:600;font-size:11px;letter-spacing:.02em;white-space:nowrap;border-bottom:1px solid #ececea}
+.tbl tbody tr{transition:background .12s}
+.tbl tbody tr:hover{background:#fafafa}
+.tbl tbody tr[aria-selected=true]{background:#fff6f2;box-shadow:inset 3px 0 0 var(--accent)}
+.tbl tbody tr:last-child td{border-bottom:0}
+.tbl .mono{font-size:11.5px}
+.tbl .hint{font-size:11px;margin-top:2px}
+#opsBody td[data-open-cell]{cursor:pointer}
+.route{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.node{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border:1px solid #e9e9e7;border-radius:6px;background:#fafafa;max-width:100%;overflow-wrap:anywhere}
+.node b{font:600 9.5px/1.4 inherit;color:#9a9a97;letter-spacing:.04em}
+.node.dest{border-color:#ffd9cc;background:#fff5f1;color:#9a3412}
+.inspector{min-width:0;padding:18px;border:1px solid #e8e8e8;border-radius:16px;background:#fcfcfc;position:sticky;top:14px;scroll-margin-top:12px}
+.inspector h2{font-size:14px;font-weight:650;margin-bottom:10px}
+.inspector .between{margin-bottom:8px}
+.inspector .between strong{overflow-wrap:anywhere}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 12px;margin:12px 0;font-size:12px}
+.kv dt{color:#8a8a87;white-space:nowrap}
+.kv dd{min-width:0;overflow-wrap:anywhere}
+.kv .mono{font-size:11.5px}
+.history{list-style:none;margin:8px 0 0;padding:0}
+.history li{position:relative;margin-bottom:10px;padding-inline-start:12px;border-inline-start:2px solid #ffd3c5;font-size:11.5px;line-height:1.5;color:#3a3a37}
+.history li:last-child{margin-bottom:0}
+.history time{display:block;color:#9a9a97;font-size:10.5px;font-variant-numeric:tabular-nums;margin-bottom:1px}
+.sep{margin:14px 0;border:0;border-top:1px solid #e9e9e7}
+.section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.tabpane>.hint{margin-bottom:8px}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.card{min-width:0;padding:18px;border:1px solid #e8e8e8;border-radius:16px;background:#fff;box-shadow:0 1px 2px rgba(17,17,17,.03)}
+.card h2{font-size:14px;font-weight:650;margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.card h3{font-size:13.5px;font-weight:650;margin-bottom:10px}
+.meter{height:9px;margin:10px 0 6px;border-radius:999px;background:#ffebe4;overflow:hidden}
+.meter span{display:block;height:100%;border-radius:999px;background:var(--accent);transition:width .25s}
+.pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px 13px;border-radius:12px;background:#f7f7f6;border:1px solid #efefed;color:#2f2f3b;font:11.5px/1.65 var(--mono)}
+.tracebar{margin:12px 0 14px;align-items:center}
+.tracebar .inp{flex:1 1 240px;width:auto;min-width:0;max-width:400px}
+.tracebar .inp.mono{font-size:11.5px}
+.trace-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin:12px 0 14px}
+.consent-wrap{max-width:800px;margin:4px auto 8px;padding:0}
+.consent-card{padding:26px 28px;border:1px solid #e8e8e8;border-radius:20px;background:#fff;box-shadow:0 1px 2px rgba(17,17,17,.03)}
+.consent-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.consent-card h2{font-size:22px;line-height:1.3;font-weight:700;letter-spacing:-.02em;margin-bottom:6px}
+.consent-card .hint{font-size:12px}
+.seg{display:inline-flex;padding:3px;gap:2px;border:1px solid #e3e3e1;border-radius:10px;background:#f7f7f6}
+.seg button{padding:5px 13px;border-radius:7px;background:transparent;font-size:12px;font-weight:500;color:#6f6f6c}
+.seg button:hover{color:#171717}
+.seg button[aria-pressed=true]{background:#fff;color:#c2410c;font-weight:650;box-shadow:0 1px 2px rgba(17,17,17,.08)}
+.scopes{list-style:none;margin:8px 0 0;padding:0}
+.scopes li{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline;padding:9px 0;border-top:1px solid #efefed;font-size:12.5px}
+.check{color:#107a4b;font-weight:600}
+.result{margin-top:16px;padding:14px 16px;border:1px solid #bfe8d3;border-radius:14px;background:#f1faf5}
+.result.warn{border-color:#f3d7ad;background:#fff8ee}
+.result h3{margin-bottom:4px;font-size:13.5px}
+@media(max-width:1350px){.split{grid-template-columns:minmax(0,1fr)}.inspector{position:static}}
+@media(max-width:1120px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi-num.sm{font-size:22px}.dash{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){.cards{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:900px){
+  .shell{display:block}
+  .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 14px;border-inline-end:0;border-bottom:1px solid #e8e8e8;overflow:visible}
+  .brand{padding:0;margin-inline-end:auto}
+  .side-navs{flex-direction:row;align-items:center;gap:6px;order:3;flex:1 1 100%;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
+  .side-navs::-webkit-scrollbar{display:none}
+  .side .nav{flex-direction:row;gap:2px}
+  .side .navh,.side-sep,.side-spacer,.me{display:none}
+  .nav-item{width:auto;padding:6px 11px;min-height:34px}
+  .main{padding:0 12px 18px}
+  .top{padding:10px 2px;min-height:0}
+  .surface{padding:20px 18px 22px;border-radius:20px}
+}
+@media(max-width:560px){
+  .side{padding:10px 12px;gap:8px}
+  .side-navs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;flex:1 1 100%;width:100%;overflow:visible;padding-bottom:0}
+  .side-group,.side .nav{display:contents}
+  .side .nav-item{width:100%;min-width:0;padding:8px 10px;min-height:36px;justify-content:flex-start}
+  .main{padding:0 8px 14px}
+  .surface{padding:16px 13px 18px;border-radius:18px}
+  .topctl{width:100%;justify-content:space-between}
+  .page-head h1,.section-head h2{font-size:21px}
+  .kpis{grid-template-columns:minmax(0,1fr);gap:10px}
+  .kpi-num.sm{font-size:22px}
+  .dash{gap:12px}
+  .panel{padding:16px 15px;border-radius:18px}
+  .chart-body{grid-template-columns:26px minmax(0,1fr);column-gap:6px}
+  .trace-grid{grid-template-columns:minmax(0,1fr)}
+  .consent-wrap{margin:0}
+  .consent-card{padding:18px 15px;border-radius:16px}
+  .consent-card h2{font-size:19px}
+  .scroll{max-height:62vh}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m12 3 9 5-9 5-9-5 9-5Z" fill="#fff"/><path d="m3 12 9 5 9-5" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="m3 16 9 5 9-5" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity=".72"/></svg></span>
+      <span>ShirokumaLH</span>
+    </div>
+    <div class="side-navs">
+      <div class="side-group">
+        <div class="navh">Workspace</div>
+        <nav class="nav" aria-label="運用メニュー">
+          <button class="nav-item" type="button" data-view="ops" data-tab="list" aria-current="page" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/></svg>運用概要</button>
+          <button class="nav-item" type="button" data-view="ops" data-tab="infra" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 14.5 14.5 9.5"/><path d="M7.2 12.3 5.6 13.9a3.5 3.5 0 0 0 4.9 4.9l1.6-1.6"/><path d="M16.8 11.7l1.6-1.6a3.5 3.5 0 0 0-4.9-4.9l-1.6 1.6"/></svg>接続と復旧</button>
+          <button class="nav-item" type="button" data-view="ops" data-tab="trace" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/><path d="M11 8.5v5M8.5 11h5"/></svg>クエリ追跡</button>
+        </nav>
+      </div>
+      <hr class="side-sep">
+      <div class="side-group">
+        <div class="navh">General</div>
+        <nav class="nav" aria-label="接続メニュー">
+          <button class="nav-item" type="button" data-view="consent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.2 2.8 7.5 7 9 4.2-1.5 7-4.8 7-9V6l-7-3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>MCP同意</button>
+        </nav>
+      </div>
+    </div>
+    <div class="side-spacer"></div>
+    <div class="me"><span class="av" aria-hidden="true">SZ</span><div><strong>鈴木 一郎</strong><span class="hint">admin@example.com（合成）</span></div></div>
+  </aside>
+  <main class="main">
+    <header class="top">
+      <nav class="crumbs" aria-label="パンくず">
+        <span class="crumb-root">WORKSPACE</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        <strong id="pageTitle">運用概要</strong>
+      </nav>
+      <div class="topctl">
+        <span class="synth"><i aria-hidden="true"></i>合成データ</span>
+        <label class="role" for="role">担当権限
+          <span class="sel">
+            <select id="role" class="inp">
+              <option value="viewer">閲覧者</option>
+              <option value="operator" selected>運用担当</option>
+              <option value="admin">管理者</option>
+            </select>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </span>
+        </label>
+      </div>
+    </header>
+    <div class="surface">
+      <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+
+      <section id="view-ops" class="view">
+        <div id="tab-list" class="tabpane">
+          <div class="page-head">
+            <div>
+              <h1>運用概要</h1>
+              <p class="sub">Task・Pipe の稼働状況と実行件数、費用の内訳をひと目で確認できます。</p>
+            </div>
+            <button class="btn pri" type="button" data-jump="list" aria-controls="listSection">一覧へ <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v15M5.5 12.5 12 19l6.5-6.5"/></svg></button>
+          </div>
+
+          <div class="kpis" aria-label="運用サマリー">
+            <article class="kpi">
+              <div class="kpi-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-7 4 14 2.5-7h5"/></svg><span>稼働中</span></div>
+              <div class="kpi-vbox"><strong class="kpi-num" id="mRun">–</strong></div>
+              <div class="ticks" data-ticks="run" aria-hidden="true"></div>
+              <p class="kpi-note" id="kpiRunNote">–</p>
+            </article>
+            <article class="kpi">
+              <div class="kpi-top"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg><span>停止中</span></div>
+              <div class="kpi-vbox"><strong class="kpi-num" id="mStop">–</strong></div>
+              <div class="ticks" data-ticks="stop" aria-hidden="true"></div>
+              <p class="kpi-note" id="kpiStopNote">–</p>
+            </article>
+            <article class="kpi">
+              <div class="kpi-top"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/></svg><span>最終成功</span></div>
+              <div class="kpi-vbox"><strong class="kpi-num sm" id="kpiSuccess">–</strong></div>
+              <div class="ticks" data-ticks="ok" aria-hidden="true"></div>
+              <p class="kpi-note" id="kpiSuccessNote">–</p>
+            </article>
+            <article class="kpi">
+              <div class="kpi-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19v-6M11 19V7M17 19v-9"/><path d="M3 19h18"/></svg><span>費用消化率</span></div>
+              <div class="kpi-vbox"><strong class="kpi-num" id="kpiCost">–</strong></div>
+              <div class="ticks" data-ticks="cost" aria-hidden="true"></div>
+              <p class="kpi-note" id="kpiCostNote">–</p>
+            </article>
+          </div>
+
+          <div class="dash">
+            <section class="panel" aria-labelledby="trendTitle">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title" id="trendTitle">実行件数推移</h2>
+                  <p class="panel-sub">直近14日・Task / Pipe の実行件数（合成データ）</p>
+                </div>
+                <div class="legend" aria-hidden="true">
+                  <span><i class="lg-line"></i>実行件数</span>
+                  <span><i class="lg-line prev"></i>前14日間</span>
+                </div>
+              </div>
+              <div class="chart" id="trendChart" role="group" aria-label="実行件数推移チャート。各日の点をホバーまたはフォーカスで詳細を表示">
+                <div class="chart-body">
+                  <div class="y-axis" id="trendY" aria-hidden="true"></div>
+                  <div class="plot" id="trendPlot">
+                    <svg class="plot-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                      <defs>
+                        <linearGradient id="trendFill" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0" stop-color="#fc4b23" stop-opacity=".22"/>
+                          <stop offset=".65" stop-color="#fc4b23" stop-opacity=".06"/>
+                          <stop offset="1" stop-color="#fc4b23" stop-opacity="0"/>
+                        </linearGradient>
+                      </defs>
+                      <g id="trendGrid"></g>
+                      <path id="trendArea" fill="url(#trendFill)" d=""/>
+                      <path id="trendPrev" class="line-prev" d=""/>
+                      <path id="trendNow" class="line-now" d=""/>
+                    </svg>
+                    <div class="guide" id="trendGuide" hidden></div>
+                    <div class="pts" id="trendPts"></div>
+                    <div class="tip" id="trendTip" role="status" aria-live="polite" hidden></div>
+                  </div>
+                  <div class="x-axis" id="trendX" aria-hidden="true"></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel cost-panel" aria-labelledby="costTitle">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title" id="costTitle">費用合計</h2>
+                  <p class="panel-sub">12月・合成データ</p>
+                </div>
+                <span class="badge b-blue" id="costStatusBadge">予算内</span>
+              </div>
+              <div class="cost-total"><strong>¥18,420</strong><span>／ 月額上限 ¥<span id="costCapVal">50,000</span></span></div>
+              <p class="cost-cap" id="costCapNote">上限の <b id="costCapPct">36.8%</b> を消化（80% で通知 / 100% で中断）</p>
+              <ul class="cost-list">
+                <li class="cost-row">
+                  <div class="cost-meta"><span class="cost-label"><i style="background:#fc4b23"></i>コンピュート</span><b>¥9,840<small>53.4%</small></b></div>
+                  <div class="cost-track" role="img" aria-label="コンピュート ¥9,840（53.4%）"><span class="cost-fill cf-o" style="width:53.4%"></span></div>
+                </li>
+                <li class="cost-row">
+                  <div class="cost-meta"><span class="cost-label"><i style="background:#ff5c9a"></i>ストレージ</span><b>¥5,120<small>27.8%</small></b></div>
+                  <div class="cost-track" role="img" aria-label="ストレージ ¥5,120（27.8%）"><span class="cost-fill cf-p" style="width:27.8%"></span></div>
+                </li>
+                <li class="cost-row">
+                  <div class="cost-meta"><span class="cost-label"><i style="background:#0044ff"></i>MCP・転送</span><b>¥3,460<small>18.8%</small></b></div>
+                  <div class="cost-track" role="img" aria-label="MCP・転送 ¥3,460（18.8%）"><span class="cost-fill cf-b" style="width:18.8%"></span></div>
+                </li>
+              </ul>
+              <div class="cost-foot"><span>内訳合計 ¥18,420</span><span>実課金なし</span></div>
+            </section>
+          </div>
+
+          <section class="list-section" id="listSection" aria-labelledby="listTitle">
+            <div class="list-head"><h2 id="listTitle">Task・Pipe 一覧</h2><span class="hint">行を選ぶと右に詳細と履歴を表示</span></div>
+            <div class="split">
+              <div class="grow">
+                <div class="scroll" id="opsRegion" tabindex="0" role="region" aria-label="Task・Pipe一覧">
+                  <table class="tbl"><thead><tr><th>種別・名前</th><th>複製元 → 複製先</th><th>状態</th><th>次回予定</th><th>最終結果</th></tr></thead><tbody id="opsBody"></tbody></table>
+                </div>
+                <p class="hint" style="margin-top:8px">一覧・詳細の閲覧はメタデータのみ。ウェアハウス起動 0 回、費用への影響なし。</p>
+              </div>
+              <aside id="inspector" class="inspector" aria-label="選択項目の詳細"></aside>
+            </div>
+          </section>
+        </div>
+        <div id="tab-infra" class="tabpane" hidden></div>
+        <div id="tab-trace" class="tabpane" hidden></div>
+      </section>
+
+      <section id="view-consent" class="view" hidden>
+        <div class="consent-wrap"><div id="consentCard" class="consent-card"></div></div>
+      </section>
+    </div>
+  </main>
+</div>
+<script>
+"use strict";
+const ROLES={viewer:'閲覧者',operator:'運用担当',admin:'管理者'};
+const ITEMS=[
+ {id:'t1',kind:'TASK',name:'ANALYTICS.LOAD_DAILY',src:'RAW.INGEST_DAILY',dst:'ANALYTICS.LOAD_DAILY',owner:'DATA_OPS',schedule:'日次 06:00',state:'running',next:'12/27 06:00',resumeNext:'12/27 06:00',warehouse:'ETL_WH',last:{ok:true,text:'成功',at:'12/26 06:00',detail:'1,240 行を投入'},history:[['12/26 06:00','成功 — 1,240 行を投入'],['12/25 06:00','成功 — 1,180 行を投入'],['12/24 09:05','再開 — 次回予定 12/25 06:00 を復元'],['12/24 08:40','停止 — 予定を解除（日次 06:00）']]},
+ {id:'t2',kind:'TASK',name:'ANALYTICS.DQ_CHECK',src:'RAW.DQ_BASE',dst:'ANALYTICS.DQ_CHECK',owner:'QUALITY',schedule:'日次 07:00',state:'paused',next:null,resumeNext:'12/27 07:00',warehouse:'ETL_WH',last:{ok:false,text:'失敗',at:'12/25 07:04',detail:'NOT NULL 制約違反 12 件'},history:[['12/25 07:04','失敗 — NOT NULL 制約違反 12 件'],['12/25 06:58','停止 — 障害調査のため予定を解除'],['12/24 07:01','成功 — チェック完了']]},
+ {id:'p1',kind:'PIPE',name:'ANALYTICS.ORDERS_PIPE',src:'RAW.ORDERS_PIPE',dst:'ANALYTICS.ORDERS_PIPE',owner:'DATA_OPS',schedule:'15 分ごと',state:'running',next:'12/26 09:35',resumeNext:'12/26 09:35',warehouse:'INGEST_WH',last:{ok:true,text:'成功',at:'12/26 09:20',detail:'48 件を自動取込'},history:[['12/26 09:20','成功 — 48 件を自動取込'],['12/26 09:05','成功 — 52 件を自動取込'],['12/26 08:50','成功 — 41 件を自動取込']]},
+ {id:'p2',kind:'PIPE',name:'RAW.EVENTS_PIPE',src:'STAGING.EVENTS_PIPE',dst:'RAW.EVENTS_PIPE',owner:'PLATFORM',schedule:'5 分ごと',state:'paused',next:null,resumeNext:'12/26 09:30',warehouse:'INGEST_WH',last:{ok:true,text:'成功',at:'12/25 22:15',detail:'停止前に 310 件を取込'},history:[['12/25 22:16','停止 — 予定を解除（5 分ごと）'],['12/25 22:15','成功 — 310 件を取込'],['12/25 22:05','成功 — 288 件を取込']]}
+];
+const state={role:'operator',tab:'list',view:'ops',selected:'t1',traceId:'019b6c2a-8a21-7b4d-9e5f-2a3b4c5d6e7f',traceSource:'mcp',consentMode:'email',consentOutcome:null,consentHist:[],costCap:50000,costUsed:18420};
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const kindLabel=k=>k==='TASK'?'Task':'Pipe';
+const canOperate=()=>state.role!=='viewer';
+function setFeedback(msg){$('#feedback').textContent=msg||'';}
+const TICK_COLORS={run:'o',stop:'b',ok:'g',cost:'p'};
+function setTicks(key,ratio){
+  const el=document.querySelector(`.ticks[data-ticks="${key}"]`);
+  if(!el) return;
+  const n=Math.max(0,Math.min(48,Math.round(Math.max(0,Math.min(1,ratio))*48)));
+  const color=TICK_COLORS[key];
+  let html='';
+  for(let i=0;i<48;i++) html+=`<span${i<n?` class="${color}"`:''}></span>`;
+  el.innerHTML=html;
+}
+function renderKpis(){
+  const running=ITEMS.filter(i=>i.state==='running').length;
+  const stopped=ITEMS.filter(i=>i.state==='paused').length;
+  const okItems=ITEMS.filter(i=>i.last&&i.last.ok);
+  const latest=okItems.map(i=>i.last.at).sort().pop()||'—';
+  const ratio=state.costCap>0?state.costUsed/state.costCap*100:0;
+  const ratioText=`${ratio.toFixed(1)}%`;
+  const set=(sel,txt)=>{const el=$(sel);if(el)el.textContent=txt;};
+  set('#mRun',`${running} 件`);
+  set('#mStop',`${stopped} 件`);
+  set('#kpiSuccess',latest);
+  set('#kpiCost',ratioText);
+  set('#kpiRunNote',`全 ${ITEMS.length} 件中 ${running} 件が稼働`);
+  set('#kpiStopNote','予定を解除して停止中の項目');
+  set('#kpiSuccessNote',`成功 ${okItems.length} 件・失敗 ${ITEMS.length-okItems.length} 件の最終記録`);
+  set('#kpiCostNote',`使用 ¥${state.costUsed.toLocaleString('ja-JP')} ／ 上限 ¥${state.costCap.toLocaleString('ja-JP')}`);
+  set('#costCapVal',state.costCap.toLocaleString('ja-JP'));
+  set('#costCapPct',ratioText);
+  setTicks('run',ITEMS.length?running/ITEMS.length:0);
+  setTicks('stop',ITEMS.length?stopped/ITEMS.length:0);
+  setTicks('ok',ITEMS.length?okItems.length/ITEMS.length:0);
+  setTicks('cost',ratio/100);
+  const badge=$('#costStatusBadge');
+  if(badge){
+    const reached=state.costUsed>=state.costCap;
+    badge.textContent=reached?'上限到達':'予算内';
+    badge.className=`badge ${reached?'b-red':'b-blue'}`;
+  }
+}
+const TREND={
+ days:['12/13','12/14','12/15','12/16','12/17','12/18','12/19','12/20','12/21','12/22','12/23','12/24','12/25','12/26'],
+ now:[64,72,61,84,92,78,108,97,121,104,116,132,119,128],
+ prev:[52,58,63,67,71,74,82,79,90,86,95,99,97,103],
+ max:160,ticks:[160,120,80,40,0]
+};
+const trendX=i=>3+i*94/(TREND.days.length-1);
+const trendY=v=>96-(v/TREND.max)*92;
+function smoothPath(pts){
+  if(!pts.length) return '';
+  let d=`M${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)}`;
+  for(let i=0;i<pts.length-1;i++){
+    const p0=pts[Math.max(0,i-1)],p1=pts[i],p2=pts[i+1],p3=pts[Math.min(pts.length-1,i+2)];
+    const c1x=p1[0]+(p2[0]-p0[0])/6,c1y=p1[1]+(p2[1]-p0[1])/6;
+    const c2x=p2[0]-(p3[0]-p1[0])/6,c2y=p2[1]-(p3[1]-p1[1])/6;
+    d+=` C${c1x.toFixed(2)} ${c1y.toFixed(2)}, ${c2x.toFixed(2)} ${c2y.toFixed(2)}, ${p2[0].toFixed(2)} ${p2[1].toFixed(2)}`;
+  }
+  return d;
+}
+function renderTrend(){
+  const n=TREND.days.length;
+  const nowPts=TREND.now.map((v,i)=>[trendX(i),trendY(v)]);
+  const prevPts=TREND.prev.map((v,i)=>[trendX(i),trendY(v)]);
+  const grid=$('#trendGrid');
+  if(grid) grid.innerHTML=TREND.ticks.map(t=>`<line x1="0" y1="${trendY(t).toFixed(2)}" x2="100" y2="${trendY(t).toFixed(2)}" class="grid-line${t===0?' grid-base':''}" vector-effect="non-scaling-stroke"/>`).join('');
+  const area=$('#trendArea'),prev=$('#trendPrev'),now=$('#trendNow');
+  if(area) area.setAttribute('d',`${smoothPath(nowPts)} L${nowPts[n-1][0].toFixed(2)} 96 L${nowPts[0][0].toFixed(2)} 96 Z`);
+  if(prev) prev.setAttribute('d',smoothPath(prevPts));
+  if(now) now.setAttribute('d',smoothPath(nowPts));
+  const yAxis=$('#trendY');
+  if(yAxis) yAxis.innerHTML=TREND.ticks.map(t=>`<span style="top:${trendY(t).toFixed(2)}%">${t}</span>`).join('');
+  const xAxis=$('#trendX');
+  if(xAxis) xAxis.innerHTML=[0,3,6,9,n-1].map(i=>`<span style="left:${trendX(i).toFixed(2)}%">${TREND.days[i]}</span>`).join('');
+  const pts=$('#trendPts');
+  if(pts) pts.innerHTML=nowPts.map(([x,y],i)=>{
+    const diff=TREND.now[i]-TREND.prev[i];
+    const sign=diff>=0?'+':'';
+    return `<button type="button" class="pt" data-i="${i}" style="left:${x.toFixed(2)}%;top:${y.toFixed(2)}%" aria-label="${TREND.days[i]} 実行件数 ${TREND.now[i]} 件、前14日間 ${TREND.prev[i]} 件（${sign}${diff} 件）"></button>`;
+  }).join('');
+}
+let trendPinned=null;
+function showTrendTip(i){
+  const tip=$('#trendTip'),guide=$('#trendGuide'),plot=$('#trendPlot'),pts=$('#trendPts');
+  if(!tip||!guide||!plot||!pts||i<0||i>=TREND.days.length) return;
+  const diff=TREND.now[i]-TREND.prev[i];
+  const pct=Math.round(diff/TREND.prev[i]*1000)/10;
+  const sign=diff>=0?'+':'';
+  tip.innerHTML=`<div class="tip-day">${TREND.days[i]}</div><div class="tip-row"><i class="tip-dot"></i>実行件数<b>${TREND.now[i]} 件</b></div><div class="tip-row"><i class="tip-dot prev"></i>前14日間<b>${TREND.prev[i]} 件</b></div><div class="tip-row"><span class="tip-up">前14日間比</span><b>${sign}${pct.toFixed(1)}%</b></div>`;
+  const x=trendX(i),y=trendY(TREND.now[i]);
+  guide.style.left=`${x}%`;guide.hidden=false;
+  tip.hidden=false;
+  const W=plot.clientWidth||1,H=plot.clientHeight||1;
+  const tw=tip.offsetWidth||150,th=tip.offsetHeight||72;
+  const cx=x/100*W;
+  let left=cx;
+  if(W>tw+6) left=Math.min(W-tw/2-2,Math.max(tw/2+2,cx)); else left=W/2;
+  const cy=y/100*H;
+  const below=cy<th+16;
+  const top=below?Math.min(Math.max(0,H-th-2),cy+14):cy-12;
+  tip.style.left=`${left}px`;
+  tip.style.top=`${top}px`;
+  tip.style.transform=below?'translate(-50%,0)':'translate(-50%,-100%)';
+  tip.classList.toggle('below',below);
+  pts.querySelectorAll('.pt').forEach(p=>p.classList.toggle('active',+p.dataset.i===i));
+}
+function hideTrendTip(){
+  const tip=$('#trendTip'),guide=$('#trendGuide'),pts=$('#trendPts');
+  if(tip) tip.hidden=true;
+  if(guide) guide.hidden=true;
+  if(pts) pts.querySelectorAll('.pt.active').forEach(p=>p.classList.remove('active'));
+}
+function bindTrend(){
+  const pts=$('#trendPts'),plot=$('#trendPlot');
+  if(!pts||!plot) return;
+  pts.addEventListener('mouseover',e=>{const p=e.target.closest('.pt');if(p) showTrendTip(+p.dataset.i);});
+  pts.addEventListener('mouseleave',()=>{if(trendPinned===null&&!plot.contains(document.activeElement)) hideTrendTip();});
+  pts.addEventListener('focusin',e=>{const p=e.target.closest('.pt');if(p) showTrendTip(+p.dataset.i);});
+  pts.addEventListener('focusout',e=>{if(!pts.contains(e.relatedTarget)&&trendPinned===null) hideTrendTip();});
+  pts.addEventListener('click',e=>{
+    const p=e.target.closest('.pt');if(!p) return;
+    const i=+p.dataset.i;
+    trendPinned=trendPinned===i?null:i;
+    if(trendPinned===null){if(!p.matches(':hover')) hideTrendTip();}else showTrendTip(i);
+  });
+  document.addEventListener('click',e=>{
+    if(e.target.closest('#trendPlot')) return;
+    trendPinned=null;hideTrendTip();
+  });
+  window.addEventListener('resize',()=>{
+    const tip=$('#trendTip');
+    if(tip&&!tip.hidden){const p=pts.querySelector('.pt.active');if(p) showTrendTip(+p.dataset.i);}
+  });
+}
+function renderTable(){
+  $('#opsBody').innerHTML=ITEMS.map(it=>{
+    const on=it.state==='running';
+    return `<tr aria-selected="${it.id===state.selected}"><td><button class="linkbtn" type="button" data-open="${it.id}"><span class="badge ${it.kind==='TASK'?'b-blue':'b-green'}">${kindLabel(it.kind)}</span> <strong class="mono">${esc(it.name)}</strong></button><div class="hint">担当 ${esc(it.owner)}</div></td><td data-open-cell="${it.id}"><div class="route"><span class="node mono"><b>元</b>${esc(it.src)}</span><span aria-hidden="true">→</span><span class="node dest mono"><b>先</b>${esc(it.dst)}</span></div></td><td data-open-cell="${it.id}"><span class="badge ${on?'b-blue':'b-amber'}">${on?'稼働中':'停止中'}</span></td><td class="mono" data-open-cell="${it.id}">${on?esc(it.next):'<span class="muted">なし（停止中）</span>'}</td><td data-open-cell="${it.id}"><span class="badge ${it.last.ok?'b-green':'b-red'}">${esc(it.last.text)}</span> <span class="hint">${esc(it.last.at)}</span><div class="hint">${esc(it.last.detail)}</div></td></tr>`;
+  }).join('');
+  renderKpis();
+}
+function renderInspector(){
+  const it=ITEMS.find(i=>i.id===state.selected)||ITEMS[0];
+  const on=it.state==='running';
+  $('#inspector').innerHTML=`<h2>${kindLabel(it.kind)} 詳細</h2><div class="between" style="margin-bottom:4px"><strong class="mono">${esc(it.name)}</strong><span class="badge ${on?'b-blue':'b-amber'}">${on?'稼働中':'停止中'}</span></div>
+  <dl class="kv"><dt>複製元</dt><dd class="mono">${esc(it.src)}</dd><dt>複製先</dt><dd class="mono">${esc(it.dst)}</dd><dt>予定</dt><dd>${esc(it.schedule)} ／ 次回 <span class="mono">${on?esc(it.next):'なし'}</span></dd><dt>最終結果</dt><dd><span class="badge ${it.last.ok?'b-green':'b-red'}">${esc(it.last.text)}</span> ${esc(it.last.at)}<br><span class="hint">${esc(it.last.detail)}</span></dd><dt>実行WH</dt><dd class="mono">${esc(it.warehouse)} <span class="hint">（閲覧では起動しない）</span></dd></dl>
+  <div class="actions"><button type="button" class="${on?'btn danger':'btn pri'}" data-toggle="${it.id}" ${canOperate()?'':'disabled'}>${on?'停止する':'再開する'}</button><span class="hint">${canOperate()?'合成データ上で予定と履歴を更新':'閲覧者は状態変更できません'}</span></div>
+  <hr class="sep"><h3>履歴 <span class="hint">（${it.history.length} 件）</span></h3><ol class="history">${it.history.map(([at,t])=>`<li><time>${esc(at)}</time>${esc(t)}</li>`).join('')}</ol>`;
+}
+function toggleItem(id){
+  if(!canOperate()){setFeedback('閲覧者は停止・再開を実行できません。');return;}
+  const it=ITEMS.find(i=>i.id===id);
+  if(it.state==='running'){
+    it.state='paused';it.next=null;
+    it.history.unshift(['12/26 09:25',`停止 — 予定を解除（${it.schedule}）`]);
+    setFeedback(`${it.name} を停止しました。次回予定を解除し、履歴に記録しました。`);
+  }else{
+    it.state='running';it.next=it.resumeNext;
+    it.history.unshift(['12/26 09:25',`再開 — 次回予定 ${it.next} を復元`]);
+    setFeedback(`${it.name} を再開しました。次回予定 ${it.next} を復元し、履歴に記録しました。`);
+  }
+  renderTable();renderInspector();
+}
+function selectItem(id){
+  if(!ITEMS.some(i=>i.id===id)) return;
+  state.selected=id;
+  renderTable();renderInspector();
+  if(window.matchMedia&&window.matchMedia('(max-width:1350px)').matches){
+    const ins=$('#inspector');
+    if(ins){
+      const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      ins.scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});
+    }
+  }
+}
+function syncNav(){
+  document.querySelectorAll('.nav-item').forEach(b=>{
+    const active=state.view==='consent'?b.dataset.view==='consent':(b.dataset.view==='ops'&&b.dataset.tab===state.tab);
+    if(active) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
+  });
+}
+function renderTabs(){
+  document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-selected',String(state.view==='ops'&&b.dataset.tab===state.tab)));
+  ['list','infra','trace'].forEach(t=>$('#tab-'+t).hidden=t!==state.tab);
+  syncNav();
+}
+function renderInfra(){
+  const pct=Math.min(100,Math.round(state.costUsed/state.costCap*100));
+  const admin=state.role==='admin';
+  const last=state.consentHist[0];
+  const lastText=last?`${last.action}（sql:read ／ ${last.at}）`:'未実施';
+  $('#tab-infra').innerHTML=`<div class="section-head"><div><h2>接続と復旧</h2><p class="sub">合成アカウント acme-prod の接続・担当権限・費用上限・復旧先</p></div><span class="badge b-blue">${ROLES[state.role]}</span></div><div class="cards">
+  <section class="card"><h2>接続情報</h2><dl class="kv"><dt>アカウント</dt><dd class="mono">acme-prod</dd><dt>リージョン</dt><dd>ap-northeast-1（東京）</dd><dt>エンドポイント</dt><dd class="mono">https://shirokuma.example/accounts/acme-prod</dd><dt>認証</dt><dd>メール / OIDC 両対応</dd><dt>MCP同意（最新）</dt><dd>${esc(lastText)}</dd></dl><p class="hint">閲覧はメタデータのみ。倉庫起動 0 回。</p></section>
+  <section class="card"><h2>担当権限 <span class="badge b-blue">${ROLES[state.role]}</span></h2><dl class="kv"><dt>閲覧・履歴</dt><dd>可（全権限）</dd><dt>停止・再開</dt><dd>${canOperate()?'可':'不可（閲覧者のみ）'}</dd><dt>費用上限の変更</dt><dd>${admin?'可':'不可（管理者のみ）'}</dd><dt>MCP同意</dt><dd>可（利用者本人）</dd></dl><p class="hint">上部の「担当権限」で切り替え、表示と操作可否を確認できます。</p></section>
+  <section class="card"><h2>費用上限</h2><dl class="kv"><dt>月額上限</dt><dd>¥${state.costCap.toLocaleString('ja-JP')}</dd><dt>使用額</dt><dd>¥${state.costUsed.toLocaleString('ja-JP')}</dd></dl><div class="meter" role="img" aria-label="費用上限の使用率 ${pct}%"><span style="width:${pct}%"></span></div><div class="between"><span class="hint">使用率 ${pct}%</span><span class="hint">80% で通知 / 100% で中断</span></div><div class="actions" style="margin-top:10px"><label class="hint" for="costInput">月額上限（円）</label><input id="costInput" class="inp" type="number" inputmode="numeric" min="${state.costUsed}" max="1000000" step="1000" value="${state.costCap}" ${admin?'':'disabled'}><button id="saveCost" class="btn sm" type="button" ${admin?'':'disabled'}>保存</button></div><p class="hint" style="margin-top:6px">${admin?'管理者のみ変更可能（合成データ）。使用額以上・100 万円以下。':'変更は管理者のみ。上部の担当権限で切り替えます。'}</p></section>
+  <section class="card"><h2>復旧先</h2><dl class="kv"><dt>本番</dt><dd class="mono">acme-prod / 東京</dd><dt>復旧先</dt><dd class="mono">acme-restore / 大阪</dd><dt>最終検証</dt><dd><span class="badge b-green">成功</span> 12/24（合成）</dd><dt>目標</dt><dd>RPO 15 分 ／ 別アカウント</dd></dl><p class="hint">復旧は書き込み停止後の差分照合とセットで実施します。</p></section>
+  </div>`;
+}
+function saveCost(){
+  if(state.role!=='admin'){setFeedback('費用上限の変更は管理者のみ可能です。');return;}
+  const v=Number($('#costInput').value);
+  if(!Number.isFinite(v)||v<state.costUsed||v>1000000){setFeedback(`費用上限は使用額 ¥${state.costUsed.toLocaleString('ja-JP')} 以上、¥1,000,000 以下で入力してください。`);return;}
+  state.costCap=Math.round(v);
+  setFeedback(`月額上限を ¥${state.costCap.toLocaleString('ja-JP')} に更新しました（合成データ）。`);
+  renderInfra();renderKpis();
+}
+const TRACES={
+ '019b6c2a-7f10-7a3c-8d4e-1f2a3b4c5d6e':{ok:true,title:'成功',code:'OK',who:'analyst@example.com（メール）',role:'ANALYST',sql:'SELECT order_id, amount FROM ANALYTICS.ORDERS LIMIT 24',wh:'WH_BI_XS（自動起動）',time:'1.84 秒',rows:'24 行',cost:'¥12（合成）',summary:'成功 — 24 行を取得。スキャン 0.8 MB。',steps:[['09:12:04','MCP tools/call 受付'],['09:12:04','認可 OK — ANALYST'],['09:12:05','WH_BI_XS で実行 1.84 秒'],['09:12:06','完了 — 24 行']]},
+ '019b6c2a-8a21-7b4d-9e5f-2a3b4c5d6e7f':{ok:false,title:'権限エラー',code:'INSUFFICIENT_PRIVILEGE',who:'analyst@example.com（メール）',role:'ANALYST',sql:'SELECT * FROM ANALYTICS.ORDERS',wh:'起動なし',time:'0.02 秒',rows:'0 行',cost:'¥0',summary:'権限不足 — ANALYTICS.ORDERS への SELECT 権限がありません。行は返っていません。',steps:[['09:18:02','MCP tools/call 受付'],['09:18:02','認可 NG — ロール ANALYST に SELECT 権限なし'],['09:18:02','実行前に却下 — ウェアハウス起動 0 回'],['09:18:02','MCP/CLI へ同じ query_id を返却']]},
+ '019b6c2a-9b32-7c5e-af60-3b4c5d6e7f80':{ok:false,title:'費用上限',code:'COST_LIMIT',who:'ops@example.com（OIDC）',role:'OPS_ENGINEER',sql:'CALL ANALYTICS.REBUILD_MART()',wh:'ETL_WH（起動後に中断）',time:'0.40 秒',rows:'0 行',cost:'上限到達',summary:'費用上限 — 月額上限に達したため実行を中断しました。書き込みは確定していません。',steps:[['09:19:10','MCP tools/call 受付'],['09:19:10','認可 OK — OPS_ENGINEER / OIDC'],['09:19:10','費用判定 NG — 月額上限に到達'],['09:19:11','中断 — 0 行・書き込み未確定']]}
+};
+function renderTrace(){
+  const id=state.traceId;
+  const t=TRACES[id]||{ok:false,missing:true,title:'記録なし',code:'NOT_FOUND',who:'—',role:'—',sql:'—',wh:'起動なし',time:'—',rows:'0 行',cost:'¥0',summary:`クエリ ID ${id} に一致する実行記録はありません（合成モックの登録例は 3 件）。`,steps:[['—','query_id で検索'],['—','一致する記録なし'],['—','ウェアハウス起動 0 回']]};
+  const cli=t.missing?`（CLI 出力の抜粋例）\nERROR: NOT_FOUND\nquery_id: ${id}`:`（CLI 出力の抜粋例）\n${t.ok?'status: ok\nrows: '+t.rows:'ERROR: '+t.code}\nquery_id: ${id}`;
+  const mcp=JSON.stringify({isError:!t.ok,code:t.code,query_id:id,summary:t.summary,warehouse:t.wh},null,2);
+  $('#tab-trace').innerHTML=`<div class="section-head"><div><h2>クエリ追跡</h2><p class="sub">CLI と MCP の同じ query_id を入口違いで照合（合成データ）</p></div><span class="badge b-blue">倉庫起動 0 回</span></div><p class="hint">登録例を選ぶかクエリ ID を入力して「追跡」を押します。外部通信は行いません。</p>
+  <div class="actions tracebar"><label class="hint" for="traceInput">クエリ ID</label><input id="traceInput" class="inp mono" value="${esc(id)}" aria-label="クエリ ID"><button id="traceRun" class="btn pri" type="button">追跡</button><span class="hint">登録例:</span>${Object.entries(TRACES).map(([k,v])=>`<button class="btn sm" type="button" data-trace="${k}" aria-pressed="${id===k}">${esc(v.title)}</button>`).join('')}</div>
+  <div class="trace-grid"><div class="card"><h3>CLI の出力抜粋例</h3><pre class="pre mono">${esc(cli)}</pre><div class="actions" style="margin-top:8px"><button class="btn sm" type="button" data-trace-source="cli" aria-pressed="${state.traceSource==='cli'}">CLI 起点で追跡</button></div></div><div class="card"><h3>MCP の応答抜粋例</h3><pre class="pre mono">${esc(mcp)}</pre><div class="actions" style="margin-top:8px"><button class="btn sm" type="button" data-trace-source="mcp" aria-pressed="${state.traceSource==='mcp'}">MCP 起点で追跡</button></div></div></div>
+  <div class="card" aria-live="polite"><div class="between"><h3>追跡結果 <span class="mono">${esc(id)}</span></h3><span class="badge ${t.ok?'b-green':t.missing?'b-amber':'b-red'}">${esc(t.title)}</span></div><p style="margin-bottom:10px">${esc(t.summary)}</p><dl class="kv"><dt>実行者</dt><dd>${esc(t.who)}</dd><dt>ロール</dt><dd>${esc(t.role)}</dd><dt>SQL</dt><dd class="mono">${esc(t.sql)}</dd><dt>実行WH</dt><dd>${esc(t.wh)}</dd><dt>時間・結果</dt><dd>${esc(t.time)} ／ ${esc(t.rows)} ／ ${esc(t.cost)}</dd><dt>起点</dt><dd>${state.traceSource.toUpperCase()}（同じ query_id で照合）</dd></dl><h3 style="margin-top:10px">タイムライン</h3><ol class="history">${t.steps.map(([at,s])=>`<li><time>${esc(at)}</time>${esc(s)}</li>`).join('')}</ol><p class="hint" style="margin-top:8px">一覧・追跡の閲覧では倉庫を起動しません（起動 0 回）。クエリ履歴の詳細と同じ query_id で突合できます。</p></div>`;
+}
+function runTrace(){
+  const v=$('#traceInput').value.trim();
+  if(!v){setFeedback('追跡するクエリ ID を入力してください。');return;}
+  state.traceId=v;renderTrace();
+}
+function renderConsent(){
+  const email=state.consentMode==='email';
+  const dest='https://shirokuma.example/mcp';
+  const who=email?'suzuki@example.com（登録済みメールと一致）':'issuer: https://idp.example/realms/acme ／ subject: sub_82c1…（OIDC 登録と一致）';
+  const o=state.consentOutcome;
+  const outcome=o?`<div class="result ${o.action==='許可'?'':'warn'}" role="status"><h3>${esc(o.heading)}</h3><p>${esc(o.body)}</p><p class="hint" style="margin-top:6px">${esc(o.detail)}</p><div class="actions" style="margin-top:10px"><button class="btn pri" type="button" data-return-ops>運用画面へ戻る</button><button class="btn sm" type="button" data-consent-reset>もう一度試す</button></div></div>`:'';
+  $('#consentCard').innerHTML=`<div class="consent-head"><span class="badge b-blue">MCP 同意・合成モック</span><span class="hint mono">#consent</span></div>
+  <h2>アプリケーションの接続を許可しますか？</h2><p class="hint">登録内容と実際の接続先を照合してから選択してください。この画面は試作です。</p>
+  <div class="between" style="margin-top:14px"><strong>認証方法の切替</strong><div class="seg" role="group" aria-label="認証方法"><button type="button" data-auth="email" aria-pressed="${email}">メール</button><button type="button" data-auth="oidc" aria-pressed="${!email}">OIDC</button></div></div>
+  <dl class="kv"><dt>アプリ名</dt><dd><strong>分析ボード MCP クライアント</strong> <span class="badge b-green">登録と一致</span></dd><dt>接続先</dt><dd class="mono">${esc(dest)} <span class="badge b-green">登録と一致</span></dd><dt>クライアント ID</dt><dd class="mono">mcp_demo_7f3a91 <span class="badge b-green">登録と一致</span></dd><dt>認証（${email?'メール':'OIDC'}）</dt><dd>${esc(who)}</dd></dl>
+  <h3 style="margin-top:12px">要求範囲</h3><ul class="scopes"><li><span class="mono">sql:read</span><span>読み取り（費用発生の可能性あり）</span></li></ul>
+  <p class="hint" style="margin-top:10px">動作例 — 許可: sql:read を付与し同意 ID を記録 ／ 拒否: access_denied を返し sql:read なし ／ 中止: 記録を残さず戻る</p>
+  <div class="actions" style="margin-top:14px"><button class="btn pri" type="button" data-consent="allow">許可</button><button class="btn danger" type="button" data-consent="deny">拒否</button><button class="btn" type="button" data-consent="cancel">中止</button></div>${outcome}`;
+}
+function handleConsent(action){
+  const cfg={
+    allow:{action:'許可',heading:'許可しました',body:'要求された範囲（sql:read）を mcp_demo_7f3a91 に付与しました（合成）。読み取り実行時は費用が発生する場合があります。',detail:'同意 ID consent_3d01 ／ 12/26 09:26 ／ 次回接続は再同意不要（モック）。'},
+    deny:{action:'拒否',heading:'拒否しました',body:'sql:read は付与されていません。アプリには access_denied が返ります。',detail:'拒否 ID deny_3d01 ／ 12/26 09:26 ／ 拒否として記録します。'},
+    cancel:{action:'中止',heading:'中止しました',body:'同意を中止しました。sql:read は付与されず、アプリにはキャンセルが返ります。登録・権限付与・同意記録は行いません。',detail:'同意 ID なし ／ 記録なし。'}
+  }[action];
+  state.consentOutcome=cfg;
+  if(action!=='cancel') state.consentHist.unshift({action:cfg.action,at:'12/26 09:26'});
+  renderConsent();
+}
+function updateTitle(){
+  const heading={list:'運用概要',infra:'接続と復旧',trace:'クエリ追跡'}[state.tab]||'運用概要';
+  const pt=$('#pageTitle');
+  if(state.view==='consent'){
+    if(pt) pt.textContent='MCP同意';
+    document.title='MCP 同意 — 分析ボード MCP クライアント｜ShirokumaLH 運用モック';
+  }else{
+    if(pt) pt.textContent=heading;
+    document.title=`${heading}｜ShirokumaLH 運用モック`;
+  }
+}
+function go(view){
+  state.view=view==='consent'?'consent':'ops';
+  const consent=state.view==='consent';
+  $('#view-ops').hidden=consent;$('#view-consent').hidden=!consent;
+  syncNav();
+  updateTitle();
+}
+function goHash(view){const h=view==='consent'?'#consent':'#ops';if(location.hash===h)go(view);else location.hash=h;}
+function route(){
+  const view=location.hash==='#consent'?'consent':'ops';
+  go(view);
+  renderTabs();
+  if(view==='consent')renderConsent();else{renderInfra();if(state.tab==='trace')renderTrace();}
+  updateTitle();
+}
+function returnToOps(){
+  const o=state.consentOutcome;
+  const msg=o?(o.action==='許可'?'MCP同意: 許可しました（範囲: sql:read、同意 ID consent_3d01）。読み取り実行は費用が発生する可能性があります。':o.action==='拒否'?'MCP同意: 拒否しました（sql:read は未付与、access_denied）。':'MCP同意: 中止しました（sql:read 未付与・同意記録なし）。'):'運用画面へ戻りました。';
+  state.consentOutcome=null;goHash('ops');renderTabs();setFeedback(msg);renderInfra();
+}
+document.addEventListener('click',e=>{
+  const cell=e.target.closest('td[data-open-cell]');
+  if(cell){selectItem(cell.dataset.openCell);return;}
+  const b=e.target.closest('button');if(!b||b.disabled)return;
+  const d=b.dataset;
+  if(d.tab){
+    state.tab=d.tab;
+    if(state.view==='consent'){
+      if(location.hash!=='#ops') location.hash='#ops'; else {go('ops');renderTabs();renderInfra();}
+    }else{
+      renderTabs();updateTitle();
+      if(state.tab==='infra') renderInfra(); else if(state.tab==='trace') renderTrace();
+    }
+    return;
+  }
+  if(d.view){goHash(d.view);return;}
+  if(d.jump==='list'){
+    const sec=$('#listSection');
+    if(sec) sec.scrollIntoView({behavior:'smooth',block:'start'});
+    const reg=$('#opsRegion');
+    if(reg) reg.focus({preventScroll:true});
+    return;
+  }
+  if(d.open){selectItem(d.open);return;}
+  if(d.toggle){toggleItem(d.toggle);return;}
+  if(d.consent){handleConsent(d.consent);return;}
+  if('returnOps' in d){returnToOps();return;}
+  if('consentReset' in d){state.consentOutcome=null;renderConsent();return;}
+  if(d.auth){state.consentMode=d.auth;state.consentOutcome=null;renderConsent();setFeedback(`認証方法を「${d.auth==='email'?'メール':'OIDC'}」に切り替え、登録内容と共通の接続先 https://shirokuma.example/mcp を再照合しました。`);return;}
+  if(d.trace){state.traceId=d.trace;state.traceSource='mcp';renderTrace();return;}
+  if(d.traceSource){state.traceSource=d.traceSource;renderTrace();return;}
+  if(b.id==='traceRun'){runTrace();return;}
+  if(b.id==='saveCost'){saveCost();return;}
+});
+$('#role').addEventListener('change',e=>{
+  state.role=e.target.value;
+  renderTable();renderInspector();renderInfra();
+  setFeedback(`担当権限を「${ROLES[state.role]}」に切り替えました。${state.role==='viewer'?'閲覧のみ可能で、停止・再開と費用上限の変更はできません。':state.role==='operator'?'Task・Pipe の停止・再開が可能です。費用上限の変更は管理者のみ。':'すべての操作が可能です。'}`);
+});
+document.addEventListener('keydown',e=>{
+  if(e.target.id==='traceInput'&&e.key==='Enter'){e.preventDefault();runTrace();}
+});
+window.addEventListener('hashchange',route);
+renderTrend();bindTrend();renderTable();renderInspector();renderInfra();renderTrace();renderTabs();renderConsent();route();
+</script>
+</body>
+</html>

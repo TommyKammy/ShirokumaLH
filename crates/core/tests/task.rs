@@ -3,7 +3,7 @@ mod common;
 
 use common::*;
 use shirokuma_core::catalog::{
-    CreateOutcome, Detail, StreamDetail, TaskDetail, TaskRunState, TaskState,
+    CreateOutcome, Detail, FutureScope, StreamDetail, TaskDetail, TaskRunState, TaskState,
 };
 use shirokuma_core::error::ErrorCode;
 use shirokuma_core::id::{ObjectId, OperationId, Timestamp};
@@ -730,7 +730,46 @@ fn schema_clone_remaps_task_parent_and_isolates_child_runs() {
     assert_eq!(cloned_root_detail.when_stream, Some(cloned_stream));
     assert_eq!(cloned_root_detail.warehouse, wh);
     assert_eq!(cloned_child_detail.warehouse, wh);
-    assert_eq!(cloned_child_detail.state, TaskState::Resumed);
+    // 複製先の Task は停止し、明示再開まで定期実行を予約しない。元の状態は保つ。
+    assert_eq!(cloned_root_detail.state, TaskState::Suspended);
+    assert_eq!(cloned_child_detail.state, TaskState::Suspended);
+    assert_eq!(cloned_root_detail.next_run_at, None);
+    assert_eq!(cloned_child_detail.next_run_at, None);
+    let source_root = fx.cat.task_detail(root).unwrap().clone();
+    let source_child = fx.cat.task_detail(child).unwrap().clone();
+    assert_eq!(source_root.state, TaskState::Resumed);
+    assert_eq!(source_child.state, TaskState::Resumed);
+    assert_eq!(
+        source_root.next_run_at,
+        Some(now.saturating_add(fx.cat.task_minute_micros()))
+    );
+    assert_eq!(source_child.next_run_at, None);
+
+    // 明示再開前は元の Task だけが定期予約を作る。
+    let due = now.saturating_add(fx.cat.task_minute_micros());
+    let periodic = fx.cat.task_tick(due).unwrap();
+    assert_eq!(periodic.len(), 1);
+    assert_eq!(fx.cat.task_run(periodic[0]).unwrap().task, root);
+    assert!(fx.cat.task_skip(periodic[0]).unwrap());
+    // 複製先を明示再開すると、その Task の予約ができる。
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CLONE.ROOT"), true, false, now)
+        .unwrap();
+    assert_eq!(
+        fx.cat.task_detail(cloned_root).unwrap().state,
+        TaskState::Resumed
+    );
+    assert_eq!(
+        fx.cat.task_detail(cloned_root).unwrap().next_run_at,
+        Some(due)
+    );
+    let cloned_periodic = fx.cat.task_tick(due).unwrap();
+    assert_eq!(cloned_periodic.len(), 1);
+    assert_eq!(
+        fx.cat.task_run(cloned_periodic[0]).unwrap().task,
+        cloned_root
+    );
+    assert!(fx.cat.task_skip(cloned_periodic[0]).unwrap());
 
     let source_run = OperationId(20_001);
     fx.cat
@@ -744,12 +783,190 @@ fn schema_clone_remaps_task_parent_and_isolates_child_runs() {
     fx.cat
         .start_manual_task(&admin, ctx(), &name("SALES.CLONE.ROOT"), clone_run, now)
         .unwrap();
-    let cloned_launched = fx.cat.task_succeed(clone_run, now).unwrap();
+    // 複製先の子 Task も停止しているため、明示再開してから親の成功で起動する。
+    assert!(fx.cat.task_succeed(clone_run, now).unwrap().is_empty());
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CLONE.CHILD"), true, false, now)
+        .unwrap();
+    fx.cat
+        .start_manual_task(
+            &admin,
+            ctx(),
+            &name("SALES.CLONE.ROOT"),
+            OperationId(20_003),
+            now,
+        )
+        .unwrap();
+    let cloned_launched = fx.cat.task_succeed(OperationId(20_003), now).unwrap();
     assert_eq!(cloned_launched.len(), 1);
     assert_eq!(
         fx.cat.task_run(cloned_launched[0]).unwrap().task,
         cloned_child
     );
+}
+
+#[test]
+fn database_clone_suspends_cloned_tasks_and_preserves_source_schedule() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "SALES");
+    fx.schema(&admin, "SALES.CORE", false);
+    let wh = fx.warehouse(&admin, "WH");
+    let task = fx.ok(
+        &admin,
+        ObjectKind::Task,
+        "SALES.CORE.T",
+        task_detail(wh, Some(1)),
+    );
+    let now = fx.now;
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CORE.T"), true, false, now)
+        .unwrap();
+    let due = now.saturating_add(fx.cat.task_minute_micros());
+    let mut ids = Ids(91_000);
+    fx.cat
+        .clone_object(
+            &admin,
+            ctx(),
+            None,
+            &Fx::clone_spec(ObjectKind::Database, "SALES", "SALES2"),
+            &mut ids,
+            now,
+        )
+        .unwrap();
+    let db2 = fx
+        .cat
+        .lookup(ObjectKind::Database, None, &n("SALES2"))
+        .unwrap();
+    let schema2 = fx
+        .cat
+        .lookup(ObjectKind::Schema, Some(db2), &n("CORE"))
+        .unwrap();
+    let cloned = fx
+        .cat
+        .lookup(ObjectKind::Task, Some(schema2), &n("T"))
+        .unwrap();
+    let cloned_detail = fx.cat.task_detail(cloned).unwrap();
+    assert_eq!(cloned_detail.state, TaskState::Suspended);
+    assert_eq!(cloned_detail.next_run_at, None);
+    let source_detail = fx.cat.task_detail(task).unwrap();
+    assert_eq!(source_detail.state, TaskState::Resumed);
+    assert_eq!(source_detail.next_run_at, Some(due));
+    let launched = fx.cat.task_tick(due).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.task_run(launched[0]).unwrap().task, task);
+    assert!(fx.cat.task_skip(launched[0]).unwrap());
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES2.CORE.T"), true, false, now)
+        .unwrap();
+    let resumed_due = fx.cat.task_detail(cloned).unwrap().next_run_at.unwrap();
+    let after_resume = fx.cat.task_tick(resumed_due).unwrap();
+    assert_eq!(after_resume.len(), 1);
+    assert_eq!(fx.cat.task_run(after_resume[0]).unwrap().task, cloned);
+    fx.invariants();
+}
+
+#[test]
+fn task_ownership_change_and_role_drop_suspend_until_explicit_resume() {
+    let mut fx = Fx::new();
+    let admin = fx.admin("ACCOUNTADMIN");
+    fx.database(&admin, "SALES");
+    fx.schema(&admin, "SALES.CORE", false);
+    let wh = fx.warehouse(&admin, "WH");
+    fx.role_new("NEW_OWNER");
+    fx.user_new("NEW_U", &["NEW_OWNER"]);
+    let new_owner = fx.p("NEW_U", "NEW_OWNER");
+    for (kind, object) in [
+        (ObjectKind::Database, "SALES"),
+        (ObjectKind::Schema, "SALES.CORE"),
+        (ObjectKind::Warehouse, "WH"),
+    ] {
+        fx.grant(&admin, &[Privilege::Usage], kind, object, "NEW_OWNER")
+            .unwrap();
+    }
+    let task = fx.ok(
+        &admin,
+        ObjectKind::Task,
+        "SALES.CORE.T",
+        task_detail(wh, Some(1)),
+    );
+    let now = fx.now;
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CORE.T"), true, false, now)
+        .unwrap();
+    let version = fx.cat.object(task).unwrap().version;
+    let role = fx.role("NEW_OWNER");
+    fx.cat
+        .grant_ownership(
+            &admin,
+            ctx(),
+            ObjectKind::Task,
+            &name("SALES.CORE.T"),
+            &n("NEW_OWNER"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fx.cat.object(task).unwrap().owner, role);
+    assert!(fx.cat.object(task).unwrap().version > version);
+    let detail = fx.cat.task_detail(task).unwrap();
+    assert_eq!(detail.state, TaskState::Suspended);
+    assert_eq!(detail.next_run_at, None);
+    assert!(
+        fx.cat
+            .task_tick(now.saturating_add(fx.cat.task_minute_micros()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fx.cat
+            .alter_task_state(&admin, ctx(), &name("SALES.CORE.T"), true, false, now)
+            .is_err()
+    );
+    // 新しい所有ロールが明示再開して初めて予約と実行が再開する。
+    fx.cat
+        .alter_task_state(&new_owner, ctx(), &name("SALES.CORE.T"), true, false, now)
+        .unwrap();
+    let next = fx.cat.task_detail(task).unwrap().next_run_at.unwrap();
+    let launched = fx.cat.task_tick(next).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(fx.cat.task_run(launched[0]).unwrap().owner, role);
+    assert!(fx.cat.task_skip(launched[0]).unwrap());
+
+    // ロール削除でも所有ロールが変わるので停止し、再承認を要する。
+    fx.cat.drop_role(&admin, &n("NEW_OWNER"), false).unwrap();
+    assert_eq!(fx.cat.object(task).unwrap().owner, fx.role("ACCOUNTADMIN"));
+    let detail = fx.cat.task_detail(task).unwrap();
+    assert_eq!(detail.state, TaskState::Suspended);
+    assert_eq!(detail.next_run_at, None);
+    assert!(
+        fx.cat
+            .task_tick(Timestamp(next.0.saturating_add(10_000_000)))
+            .unwrap()
+            .is_empty()
+    );
+    fx.cat
+        .alter_task_state(&admin, ctx(), &name("SALES.CORE.T"), true, false, now)
+        .unwrap();
+    assert_eq!(fx.cat.task_detail(task).unwrap().state, TaskState::Resumed);
+    assert!(fx.cat.task_detail(task).unwrap().next_run_at.is_some());
+
+    // ON ALL TASKS IN SCHEMA の一括移転でも停止する。
+    fx.role_new("ALL_OWNER");
+    fx.cat
+        .grant_ownership_on_all(
+            &admin,
+            ctx(),
+            ObjectKind::Task,
+            &FutureScope::Schema(name("SALES.CORE")),
+            &n("ALL_OWNER"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fx.cat.object(task).unwrap().owner, fx.role("ALL_OWNER"));
+    let detail = fx.cat.task_detail(task).unwrap();
+    assert_eq!(detail.state, TaskState::Suspended);
+    assert_eq!(detail.next_run_at, None);
+    fx.invariants();
 }
 
 #[test]

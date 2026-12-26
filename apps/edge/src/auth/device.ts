@@ -2,8 +2,9 @@
 // 認証は Better Auth、許可の状態と一回限りの交換は同じ認証 DB の条件付き更新で扱う。
 import type { EdgeDeps } from "../app";
 import { auditEvent, auditFailure, auditSession, audited } from "../audit";
+import { PAT_TOKEN_PREFIX } from "../account/pat-store";
 import type { Capability } from "../core/types";
-import { edgeError } from "../core/wasm";
+import { CoreFailure, edgeError } from "../core/wasm";
 import { fromAccount } from "../statement";
 import { externalIdOf, OidcIdentityError } from "./auth";
 import { capabilitiesOf, SCOPE_CAPABILITY } from "./scopes";
@@ -20,6 +21,20 @@ const noStore = { "cache-control": "no-store", pragma: "no-cache" };
 
 function error(error: string, status = 400) {
   return Response.json({ error }, { status, headers: noStore });
+}
+
+/** SQL API が PAT の無効・失効・期限切れに返す共通のエラー（クライアントは code を解釈する）。 */
+function invalidPatToken() {
+  return Response.json(
+    {
+      code: "INVALID_TOKEN",
+      sqlstate: "28000",
+      message: "Invalid or expired token.",
+      error: "invalid_token",
+      query_id: null,
+    },
+    { status: 401, headers: noStore },
+  );
 }
 
 function origin(d: EdgeDeps) {
@@ -195,7 +210,22 @@ export async function deviceRequest(d: EdgeDeps, req: Request, action: string): 
 
 // CLI のセッション鍵は通常の SHA-256 の16進表記と異なる名前空間に置く。
 // SQL の経路ヘッダー、アップロード用の入口などからスコープ検査を回避できないようにする。
-export async function sqlAccess(d: EdgeDeps, token: string): Promise<{ key: string; allowed?: Capability[] } | Response> {
+export type SqlAccess =
+  | { key: string; allowed?: Capability[]; pat?: { id: string; role: string; user_id: string } }
+  | Response;
+
+export async function sqlAccess(d: EdgeDeps, token: string): Promise<SqlAccess> {
+  if (token.startsWith(PAT_TOKEN_PREFIX)) {
+    if (d.account.patAccess === undefined) return invalidPatToken();
+    const hash = await sessionKey(token);
+    const access = await fromAccount(() => d.account.patAccess!(hash));
+    if (access === null) return invalidPatToken();
+    return {
+      key: access.key,
+      allowed: ["read"],
+      pat: { id: access.id, role: access.role, user_id: access.user_id },
+    };
+  }
   const hash = await sessionKey(token);
   if (!token.startsWith(PREFIX)) return { key: hash };
   const row = await d.deviceDB(
@@ -210,6 +240,30 @@ export async function sqlAccess(d: EdgeDeps, token: string): Promise<{ key: stri
   if (!id || !names || await sessionKey(JSON.stringify([id.issuer, id.subject])) !== row.identity_hash ||
     !await fromAccount(() => d.account.ownsSession(key, id, user))) return error("invalid_token", 401);
   return { key, allowed: capabilitiesOf(names) };
+}
+
+/** PAT と CLI のトークンを発行・失効の入口に使わない（既存の対話 SQL セッションだけ）。 */
+export async function interactiveSqlAccess(d: EdgeDeps, token: string): Promise<{ key: string } | Response> {
+  if (token.startsWith(PAT_TOKEN_PREFIX) || token.startsWith(PREFIX)) {
+    return invalidPatToken();
+  }
+  const access = await sqlAccess(d, token);
+  if (access instanceof Response) return access;
+  if (access.allowed !== undefined || access.pat !== undefined || access.key.startsWith("cli:")) {
+    return invalidPatToken();
+  }
+  try {
+    await fromAccount(
+      () => d.account.sessionInfo(access.key),
+      d.accountLookupTimeoutMs ?? 5_000,
+    );
+  } catch (e) {
+    if (e instanceof CoreFailure && (e.code === "OBJECT_NOT_FOUND" || e.code === "INVALID_STATE")) {
+      return invalidPatToken();
+    }
+    throw e;
+  }
+  return { key: access.key };
 }
 
 export function checkPageScope(allowed?: Capability[]) {

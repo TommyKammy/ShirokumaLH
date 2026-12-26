@@ -268,12 +268,11 @@ export async function runClassificationContract(ctx) {
   const basicRows = makeBasicLabelRows([0, 1]);
   const nullFeatureRows = basicRows.map((row, i) => [row[0], i === 5 ? null : row[1], row[2]]);
   const nullLabelRows = basicRows.map((row, i) => [row[0], row[1], i === 5 ? null : row[2]]);
-  const nanRows = basicRows.map((row, i) =>
-    i === 5 ? [{ raw: "CAST('NaN' AS DOUBLE)" }, row[1], row[2]] : row,
-  );
-  const infRows = basicRows.map((row, i) =>
-    i === 5 ? [{ raw: "CAST('Infinity' AS DOUBLE)" }, row[1], row[2]] : row,
-  );
+  const nanRow = [{ raw: "CAST('NaN' AS DOUBLE)" }, basicRows[5][1], basicRows[5][2]];
+  const infRow = [{ raw: "CAST('Infinity' AS DOUBLE)" }, basicRows[5][1], basicRows[5][2]];
+  const nanRows = basicRows.map((row, i) => (i === 5 ? nanRow : row));
+  const infRows = basicRows.map((row, i) => (i === 5 ? infRow : row));
+  const finiteBasicRows = basicRows.filter((_, i) => i !== 5);
   const badFeatureTypeRows = Array.from({ length: 16 }, (_, i) => [
     `f${i % 2}`,
     rowNumber(i),
@@ -373,8 +372,29 @@ export async function runClassificationContract(ctx) {
   await insertRows(`${SC}.CLASS_RAP`, rapRows, 200);
   await insertRows(`${SC}.CLASS_NULL_FEATURE`, nullFeatureRows, 16);
   await insertRows(`${SC}.CLASS_NULL_LABEL`, nullLabelRows, 16);
-  await insertRows(`${SC}.CLASS_NAN`, nanRows, 16);
-  await insertRows(`${SC}.CLASS_INF`, infRows, 16);
+  // 小数リテラルは DECIMAL に解決されるため、DOUBLE の非有限値と同じ VALUES に
+  // 混在すると共通型が DECIMAL になり NUMERIC_VALUE_OUT_OF_RANGE で挿入が拒否される。
+  // 挿入時の拒否を確認し、学習時の拒否試験用には有限行と非有限行を分けて入れる。
+  await reject(
+    admin,
+    `INSERT INTO ${SC}.CLASS_NAN VALUES ${valuesSql(nanRows)}`,
+    /^NUMERIC_VALUE_OUT_OF_RANGE$/,
+    "classification NaN mixed numeric insert rejected",
+  );
+  await reject(
+    admin,
+    `INSERT INTO ${SC}.CLASS_INF VALUES ${valuesSql(infRows)}`,
+    /^NUMERIC_VALUE_OUT_OF_RANGE$/,
+    "classification Infinity mixed numeric insert rejected",
+  );
+  await insertRows(`${SC}.CLASS_NAN`, finiteBasicRows, 16);
+  await insertRows(`${SC}.CLASS_INF`, finiteBasicRows, 16);
+  await admin(`INSERT INTO ${SC}.CLASS_NAN VALUES ${valuesSql([nanRow])}`);
+  await admin(`INSERT INTO ${SC}.CLASS_INF VALUES ${valuesSql([infRow])}`);
+  for (const table of ["CLASS_NAN", "CLASS_INF"]) {
+    const count = await admin(`SELECT COUNT(*) FROM ${SC}.${table}`);
+    assert.equal(Number(count.rows[0][0]), 16, `${table} fixture must contain 16 rows`);
+  }
   await insertRows(`${SC}.CLASS_BAD_FEATURE_TYPE`, badFeatureTypeRows, 16);
   await insertRows(`${SC}.CLASS_BAD_LABEL_DOUBLE`, badLabelDoubleRows, 16);
   await insertRows(`${SC}.CLASS_BAD_LABEL_DECIMAL`, badLabelDecimalRows, 16);
@@ -1333,8 +1353,16 @@ export async function runClassificationContract(ctx) {
   console.log(target, "classification owner DROP removes model and inference fails");
 
   const regressionRows = [
-    ...Array.from({ length: 8 }, () => [-1e-200, 5.0, 0]),
-    ...Array.from({ length: 8 }, () => [1e-200, 5.0, 1]),
+    ...Array.from({ length: 8 }, () => [
+      { raw: "CAST('-1e-200' AS DOUBLE)" },
+      5.0,
+      0,
+    ]),
+    ...Array.from({ length: 8 }, () => [
+      { raw: "CAST('1e-200' AS DOUBLE)" },
+      5.0,
+      1,
+    ]),
   ];
   await runAll(
     admin,

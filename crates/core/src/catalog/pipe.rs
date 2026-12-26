@@ -94,8 +94,10 @@ impl Catalog {
             warehouse: Some(run.warehouse),
             database: Some(run.database_id),
             schema: Some(run.schema_id),
-            role_only: true,
             params: Params::new(),
+            role_only: true,
+            fixed_role: false,
+            read_only: false,
         }
     }
 
@@ -167,6 +169,16 @@ impl Catalog {
 
     /// 予定の来た Pipe を1回だけ起動し、次回確認時刻を進める。実行中の同じ Pipe は重ねない。
     pub fn pipe_tick(&mut self, now: Timestamp) -> Result<Vec<OperationId>> {
+        self.pipe_tick_selected(now, None)
+    }
+
+    /// 指定した Pipe のうち、予定の来たものだけを起動する。旧形式の `pipe_tick` は
+    /// `selected = None` で従来どおりすべての期限到来 Pipe を起動する。
+    pub fn pipe_tick_selected(
+        &mut self,
+        now: Timestamp,
+        selected: Option<&[ObjectId]>,
+    ) -> Result<Vec<OperationId>> {
         self.transact(|c| {
             let interval = c.task_minute_micros.max(1);
             let candidates: Vec<(ObjectId, PipeDetail)> = c
@@ -178,7 +190,10 @@ impl Catalog {
                     _ => None,
                 })
                 .filter(|(id, d)| {
-                    !d.paused && d.next_check_at.is_some_and(|at| at <= now) && !c.pipe_running(*id)
+                    selected.is_none_or(|pipes| pipes.contains(id))
+                        && !d.paused
+                        && d.next_check_at.is_some_and(|at| at <= now)
+                        && !c.pipe_running(*id)
                 })
                 .collect();
             let mut launched = Vec::new();
@@ -350,5 +365,27 @@ impl Catalog {
 
     pub fn pipe_run_millis(run: &PipeRun) -> Option<i64> {
         operation_id_millis(run.run_id)
+    }
+
+    /// 履歴を見せてよいか（所有者・MONITOR・OPERATE、またはアカウントの MONITOR EXECUTION）。
+    /// Task の履歴と同じく、削除済みで所有者でも監視者でもない Pipe の履歴は見せない。
+    pub fn pipe_run_visible(&self, run: &PipeRun, roles: &RoleSet) -> bool {
+        if roles.contains(run.owner)
+            || self.has_account_privilege(roles, Privilege::MonitorExecution)
+        {
+            return true;
+        }
+        if !self.is_live(run.pipe) {
+            return false;
+        }
+        self.holds(
+            roles.all(),
+            GrantTarget::Object(run.pipe),
+            Privilege::Monitor,
+        ) || self.holds(
+            roles.all(),
+            GrantTarget::Object(run.pipe),
+            Privilege::Operate,
+        )
     }
 }

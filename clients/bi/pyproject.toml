@@ -1,0 +1,25 @@
+[build-system]
+requires = []
+build-backend = "_build_backend"
+backend-path = ["."]
+
+[project]
+name = "shirokumalh-bi"
+version = "0.1.0"
+description = "SQLAlchemy 1.4 dialect and Apache Superset 6.x engine spec for ShirokumaLH"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "SQLAlchemy>=1.4,<2",
+  "pyarrow>=18",
+]
+
+[project.optional-dependencies]
+superset = ["apache-superset>=6,<7"]
+
+[project.entry-points."sqlalchemy.dialects"]
+shirokumalh = "shirokumalh_bi.dialect:ShirokumaDialect"
+"shirokumalh.pat" = "shirokumalh_bi.dialect:ShirokumaDialect"
+
+[project.entry-points."superset.db_engine_specs"]
+shirokumalh = "shirokumalh_bi.superset_engine:ShirokumaLHDBEngineSpec"

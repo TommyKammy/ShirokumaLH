@@ -1,0 +1,167 @@
+PASS native: real catalog mapping returned for first move
+PASS native: first move source files retained
+PASS native: external source source files retained
+PASS native: first move destination stage bucket is separate from table objects
+PASS native: first import manifest carries real physical mapping
+PASS native: first transfer excludes stage, S3 and AI credentials
+PASS native: faulted first import rolled back then retried
+PASS native: old session rejected (destination)
+PASS native: operation ledger restored
+PASS native: same operation ID resend returns original result
+PASS native: conflicting operation ID rejected
+PASS native: grants match
+PASS native: catalog counts/tables match
+PASS native: re-login denial matches
+PASS native: re-login read allowed matches
+PASS native: audit query ID restored
+PASS native: WAP control state matches
+PASS native: WAP rows match pre-publication state
+PASS native: paused Pipe definitions match
+PASS native: Task definition operation retained
+PASS native: external stage reconnect with restored sealed credentials
+PASS native: external stage reads original source bytes
+PASS native: internal stage files separately restored
+PASS native: internal stage reads separately stored bytes
+PASS native: Pipe stage files separately restored
+PASS native: Pipe stage file reads separately stored bytes
+PASS native: ML model metadata restored
+PASS native: AI model metadata restored
+PASS native: AI ledger usage/unsettled history restored
+PASS native: physical Time Travel rows restored
+PASS native: physical Stream unconsumed diff present
+PASS native: physical Stream diff rows restored
+PASS native: physical ML inference after restore
+PASS native: ML dependency retrain after restore
+PASS native: physical ML inference after retrain
+PASS native: destination AI budget zero blocks external send
+PASS native: physical WAP audit after restore
+PASS native: physical WAP publish after restore
+PASS native: WAP published state matches
+PASS native: WAP published rows visible
+PASS native: paused Task/Pipe execute zero work
+PASS native: resumed Task executes once
+PASS native: resumed Pipe ingests staged file once
+PASS native: repeated ticks after resume do not duplicate Task/Pipe
+PASS native: destination write before re-transfer succeeds
+PASS native: real catalog mapping returned for second move
+PASS native: second move source files retained
+PASS native: second move third stage bucket is separate from table objects
+PASS native: second import manifest carries real physical mapping
+PASS native: second transfer excludes stage, S3 and AI credentials
+PASS native: third destination invalidates old source session
+PASS native: old session rejected (third)
+PASS native: operation ledger restored
+PASS native: same operation ID resend returns original result
+PASS native: conflicting operation ID rejected
+PASS native: grants match
+PASS native: catalog counts/tables match
+PASS native: re-login denial matches
+PASS native: re-login read allowed matches
+PASS native: audit query ID restored
+PASS native: WAP control state matches
+PASS native: WAP rows match published state
+PASS native: paused Pipe definitions match
+PASS native: Task definition operation retained
+PASS native: external stage reconnect with restored sealed credentials
+PASS native: external stage reads original source bytes
+PASS native: internal stage files separately restored
+PASS native: internal stage reads separately stored bytes
+PASS native: Pipe stage files separately restored
+PASS native: Pipe stage file reads separately stored bytes
+PASS native: ML model metadata restored
+PASS native: AI model metadata restored
+PASS native: AI ledger usage/unsettled history restored
+PASS native: physical Time Travel rows restored
+PASS native: physical Stream unconsumed diff present
+PASS native: physical Stream diff rows restored
+PASS native: physical ML inference after restore
+PASS native: resumed Task rows preserved on second transfer
+PASS native: resumed Pipe rows preserved on second transfer
+PASS native: second transfer (re-transfer) preserves destination writes
+PASS native: re-transfer preserves destination operation ledger
+PASS native: re-transfer resend of destination operation returns original result
+PASS native: re-transfer rejects conflicting destination operation ID
+PASS native: source journal remains unchanged
+PASS workers: real catalog mapping returned for first move
+PASS workers: first move source files retained
+PASS workers: external source source files retained
+PASS workers: first move destination stage bucket is separate from table objects
+PASS workers: first import manifest carries real physical mapping
+PASS workers: first transfer excludes stage, S3 and AI credentials
+PASS workers: faulted first import rolled back then retried
+PASS workers: old session rejected (destination)
+PASS workers: operation ledger restored
+PASS workers: same operation ID resend returns original result
+PASS workers: conflicting operation ID rejected
+PASS workers: grants match
+PASS workers: catalog counts/tables match
+PASS workers: re-login denial matches
+PASS workers: re-login read allowed matches
+PASS workers: audit query ID restored
+PASS workers: WAP control state matches
+PASS workers: WAP rows match pre-publication state
+PASS workers: paused Pipe definitions match
+PASS workers: Task definition operation retained
+PASS workers: external stage reconnect with restored sealed credentials
+PASS workers: external stage reads original source bytes
+PASS workers: internal stage files separately restored
+PASS workers: internal stage reads separately stored bytes
+PASS workers: Pipe stage files separately restored
+PASS workers: Pipe stage file reads separately stored bytes
+PASS workers: ML model metadata restored
+PASS workers: AI model metadata restored
+PASS workers: AI ledger usage/unsettled history restored
+PASS workers: physical Time Travel rows restored
+PASS workers: physical Stream unconsumed diff present
+PASS workers: physical Stream diff rows restored
+PASS workers: physical ML inference after restore
+PASS workers: ML dependency retrain after restore
+PASS workers: physical ML inference after retrain
+PASS workers: destination AI budget zero blocks external send
+PASS workers: physical WAP audit after restore
+PASS workers: physical WAP publish after restore
+PASS workers: WAP published state matches
+PASS workers: WAP published rows visible
+PASS workers: paused Task/Pipe execute zero work
+PASS workers: resumed Task executes once
+PASS workers: resumed Pipe ingests staged file once
+PASS workers: repeated ticks after resume do not duplicate Task/Pipe
+PASS workers: destination write before re-transfer succeeds
+PASS workers: real catalog mapping returned for second move
+PASS workers: second move source files retained
+PASS workers: second move third stage bucket is separate from table objects
+PASS workers: second import manifest carries real physical mapping
+PASS workers: second transfer excludes stage, S3 and AI credentials
+PASS workers: third destination invalidates old source session
+PASS workers: old session rejected (third)
+PASS workers: operation ledger restored
+PASS workers: same operation ID resend returns original result
+PASS workers: conflicting operation ID rejected
+PASS workers: grants match
+PASS workers: catalog counts/tables match
+PASS workers: re-login denial matches
+PASS workers: re-login read allowed matches
+PASS workers: audit query ID restored
+PASS workers: WAP control state matches
+PASS workers: WAP rows match published state
+PASS workers: paused Pipe definitions match
+PASS workers: Task definition operation retained
+PASS workers: external stage reconnect with restored sealed credentials
+PASS workers: external stage reads original source bytes
+PASS workers: internal stage files separately restored
+PASS workers: internal stage reads separately stored bytes
+PASS workers: Pipe stage files separately restored
+PASS workers: Pipe stage file reads separately stored bytes
+PASS workers: ML model metadata restored
+PASS workers: AI model metadata restored
+PASS workers: AI ledger usage/unsettled history restored
+PASS workers: physical Time Travel rows restored
+PASS workers: physical Stream unconsumed diff present
+PASS workers: physical Stream diff rows restored
+PASS workers: physical ML inference after restore
+PASS workers: resumed Task rows preserved on second transfer
+PASS workers: resumed Pipe rows preserved on second transfer
+PASS workers: second transfer (re-transfer) preserves destination writes
+PASS workers: re-transfer preserves destination operation ledger
+PASS workers: re-transfer resend of destination operation returns original result
+PASS workers: re-transfer rejects conflicting destination operation ID

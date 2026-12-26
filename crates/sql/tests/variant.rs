@@ -227,4 +227,40 @@ fn variant_types_reject_parameters_and_views_keep_logical_types() {
             ("RAW".to_string(), "VARIANT".to_string()),
         ]
     );
+
+    fx.run(
+        "CREATE VIEW fn_view AS SELECT \
+         DECODE(payload, PARSE_JSON('null'), PARSE_JSON('1'), payload) AS d, \
+         IFF(TRUE, payload, PARSE_JSON('null')) AS i, \
+         CASE WHEN TRUE THEN payload ELSE NULL END AS c, \
+         DATEADD(day, 1, DATE '2025-01-01') AS da, \
+         DATEDIFF(day, DATE '2025-01-01', DATE '2025-01-02') AS dd, \
+         RLIKE('abc', 'a.*') AS r FROM events",
+    );
+    fx.run("CREATE VIEW agg_view AS SELECT LISTAGG(TO_JSON(payload), ',') AS l FROM events");
+    let mut type_of = |view: &str| -> Vec<(String, String)> {
+        let desc = fx.run(&format!("DESCRIBE VIEW {view}"));
+        desc.rows
+            .iter()
+            .filter_map(|r| match (r.first(), r.get(1)) {
+                (Some(Value::Text(n)), Some(Value::Text(t))) => Some((n.clone(), t.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        type_of("fn_view"),
+        [
+            ("D".to_string(), "VARIANT".to_string()),
+            ("I".to_string(), "VARIANT".to_string()),
+            ("C".to_string(), "VARIANT".to_string()),
+            ("DA".to_string(), "DATE".to_string()),
+            ("DD".to_string(), "BIGINT".to_string()),
+            ("R".to_string(), "BOOLEAN".to_string()),
+        ]
+    );
+    assert_eq!(
+        type_of("agg_view"),
+        [("L".to_string(), "VARCHAR".to_string())]
+    );
 }

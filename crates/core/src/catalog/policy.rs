@@ -69,6 +69,33 @@ pub fn tag_type_family(ty: &str) -> Option<&'static str> {
     })
 }
 
+/// ポリシー署名の最初の引数名（`VAL VARCHAR` または `(VAL VARCHAR)`）。正規化した識別子を返す。
+fn first_policy_argument(signature: &str) -> Option<String> {
+    let s = signature.trim();
+    let s = s.strip_prefix('(').map_or(s, str::trim_start);
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut chars = rest.chars().peekable();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    return (!out.is_empty()).then_some(out);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return None;
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
+        .unwrap_or(s.len());
+    (end > 0).then(|| s[..end].to_ascii_uppercase())
+}
+
 /// `SHOW POLICY REFERENCES` の1行。見えない対象の名前は返さない（`target_name = None`）。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PolicyReference {
@@ -176,6 +203,35 @@ impl Catalog {
             .get(&tag)
             .and_then(|o| o.detail.tag())
             .map_or(&EMPTY, |d| &d.masking_policies)
+    }
+
+    /// 列に直接のマスキングポリシーか、型の合うタグ由来のマスキングポリシーが掛かるか。
+    /// ポリシーの適用は列名ではなく、不変の field ID と論理型の系統で判定する。
+    pub fn column_masked(&self, table: ObjectId, field_id: u32) -> bool {
+        if self.assignments.contains_key(&AssignmentKey::Masking {
+            target: table,
+            column: field_id,
+        }) {
+            return true;
+        }
+        let Some(column) = self
+            .objects
+            .get(&table)
+            .and_then(|o| o.detail.columns())
+            .and_then(|columns| columns.iter().find(|c| c.field_id == field_id))
+        else {
+            return false;
+        };
+        let Some(key) = tag_type_family(&column.logical_type) else {
+            return false;
+        };
+        self.tag_assignments
+            .iter()
+            .any(|((tag, target, column), _)| {
+                *target == table
+                    && column.is_none_or(|field| field == field_id)
+                    && self.tag_masking_policy(*tag, key).is_some()
+            })
     }
 
     /// タグを表または列に設定する。`column` が `None` なら表全体。
@@ -444,8 +500,8 @@ impl Catalog {
     }
 
     /// 対象の列に、異なるタグ由来の異なるマスキングポリシーが競合していないか、
-    /// 循環していないかを確かめる。
-    fn validate_tag_masks(&self, target: ObjectId) -> Result<()> {
+    /// 循環していないか、ポリシーの引数名が対象の列名と重ならないかを確かめる。
+    pub(super) fn validate_tag_masks(&self, target: ObjectId) -> Result<()> {
         let Some(columns) = self.objects.get(&target).and_then(|o| o.detail.columns()) else {
             return Ok(());
         };
@@ -483,6 +539,19 @@ impl Catalog {
                         return Err(Error::new(
                             ErrorCode::InvalidState,
                             "The tag masking policy would create a cycle.",
+                        ));
+                    }
+                    if let Some(detail) = self.objects.get(&pol).and_then(|o| o.detail.policy())
+                        && let Some(arg) = first_policy_argument(&detail.signature)
+                        && columns.iter().any(|c| c.name.as_str() == arg)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::InvalidParameterValue,
+                            format!(
+                                "The argument {arg} of policy {} has the same name as a column of {}; rename the argument.",
+                                self.qualified_name(pol),
+                                self.qualified_name(target)
+                            ),
                         ));
                     }
                     policy = Some(pol);

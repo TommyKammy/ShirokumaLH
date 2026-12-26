@@ -1,0 +1,10 @@
+OK: [3d native] sample=stage3d-sample/v1 db=S3D_DB_S3D_MY4JARTW_AEAEAC6E_NATIVE checks=5 cleanup=own-database
+OK: [3d workers] sample=stage3d-sample/v1 db=S3D_DB_S3D_MY4JB4KC_1CD98A96_WORKERS checks=5 cleanup=own-database
+native TASK clone-stop-resume-visibility PASS
+native PIPE clone-stop-resume-visibility PASS
+native metadata warehouse START delta 0
+workers TASK clone-stop-resume-visibility PASS
+workers PIPE clone-stop-resume-visibility PASS
+workers metadata warehouse START delta 0
+OK: [3d native] sample=stage3d-sample/v1 db=S3D_DB_S3D_MY4JK10W_8412B5F7_NATIVE checks=5 cleanup=own-database
+OK: [3d workers] sample=stage3d-sample/v1 db=S3D_DB_S3D_MY4JKD4B_3BB14C91_WORKERS checks=5 cleanup=own-database

@@ -18,7 +18,7 @@ const base = "http://127.0.0.1:" + port;
 const epoch = randomBytes(16).toString("hex");
 const secret = randomBytes(32).toString("hex");
 writeFileSync(root + "/empty.env", "");
-async function run(restored, test) {
+async function run(restored, test, frozen = false) {
   const worker = spawn(
     process.execPath,
     [
@@ -41,6 +41,7 @@ async function run(restored, test) {
       "BETTER_AUTH_SECRET:" + secret,
       "--var",
       "ENGINE_URL:http://127.0.0.1:1",
+      ...(frozen ? ["--var", "ACCOUNT_MAINTENANCE_FROZEN:1"] : []),
       ...(restored ? ["--var", "ACCOUNT_RESTORE_ID:" + epoch] : []),
     ],
     { stdio: "ignore", env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "true" } },
@@ -108,7 +109,24 @@ try {
     await session(old, 404);
     await session(fresh, 200);
   });
-  console.log("OK Wrangler local Account DO restore revoked old session exactly once");
+  await run(false, async () => {
+    const health = await fetch(base + "/healthz");
+    assert.equal(health.status, 200);
+    const blocked = await fetch(base + "/v1/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user: "ADMIN" }),
+    });
+    assert.equal(blocked.status, 503);
+    const body = await blocked.json();
+    assert.equal(body.code, "ACCOUNT_MAINTENANCE_FROZEN");
+    assert.equal(body.sqlstate, "57P03");
+    const oldSession = await fetch(base + "/v1/session", {
+      headers: { authorization: "Bearer " + old },
+    });
+    assert.equal(oldSession.status, 503);
+  }, true);
+  console.log("OK Wrangler local Account DO restore revoked old session exactly once and froze new work");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

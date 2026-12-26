@@ -1,0 +1,25 @@
+{
+  "schema": "stage3d-sample/v1",
+  "name": "sales-distribution",
+  "table": "SALES",
+  "columns": [
+    { "name": "ID", "type": "BIGINT", "nullable": false },
+    { "name": "REGION", "type": "VARCHAR", "nullable": true },
+    { "name": "AMOUNT", "type": "BIGINT", "nullable": true }
+  ],
+  "rows": [
+    [1, "east", 10],
+    [2, "west", 20],
+    [3, "east", 15],
+    [4, "north", 5],
+    [5, "west", 25]
+  ],
+  "incremental": {
+    "steps": [
+      { "kind": "insert", "rows": [[6, "east", 12], [7, "north", 8]] },
+      { "kind": "update", "id": 2, "region": "west", "amount": 21 },
+      { "kind": "update", "id": 3, "region": "east", "amount": 16 },
+      { "kind": "delete", "id": 4 }
+    ]
+  }
+}

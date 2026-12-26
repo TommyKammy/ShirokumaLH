@@ -1,0 +1,61 @@
+[
+  {
+    "time": "2026-12-26T21:19:03.439Z",
+    "label": "old",
+    "last_state": "SUCCEEDED",
+    "run_counts_utc": "{\"2026-12-26\":1}",
+    "task_id": "7177ac2393a8d2794b84977451325f3f"
+  },
+  {
+    "time": "2026-12-26T21:19:03.447Z",
+    "label": "recreated",
+    "last_state": null,
+    "run_counts_utc": "{}",
+    "task_id": "a3d72eb64035c98a151351f03094e7ce"
+  },
+  {
+    "time": "2026-12-26T21:19:07.378Z",
+    "mode": "fresh",
+    "count": 0
+  },
+  {
+    "time": "2026-12-26T21:19:09.461Z",
+    "label": "new",
+    "last_state": "SUCCEEDED",
+    "run_counts_utc": "{\"2026-12-26\":1}",
+    "task_id": "a3d72eb64035c98a151351f03094e7ce"
+  },
+  {
+    "time": "2026-12-26T21:19:11.329Z",
+    "mode": "new",
+    "count": 1
+  },
+  {
+    "time": "2026-12-26T21:19:16.915Z",
+    "mode": "early",
+    "source": "CLI",
+    "id": "a08cdebc-3620-4b93-a4cf-3bd32ba3dc06",
+    "hit": true
+  },
+  {
+    "time": "2026-12-26T21:19:17.593Z",
+    "mode": "early",
+    "source": "MCP",
+    "id": "5c3395ee-8e76-420c-93bb-69a540cdf15e",
+    "hit": true
+  },
+  {
+    "time": "2026-12-26T21:19:23.341Z",
+    "mode": "late",
+    "source": "CLI",
+    "id": "a08cdebc-3620-4b93-a4cf-3bd32ba3dc06",
+    "hit": true
+  },
+  {
+    "time": "2026-12-26T21:19:24.525Z",
+    "mode": "late",
+    "source": "MCP",
+    "id": "5c3395ee-8e76-420c-93bb-69a540cdf15e",
+    "hit": true
+  }
+]

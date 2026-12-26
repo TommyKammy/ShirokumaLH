@@ -578,6 +578,7 @@ pub(super) fn task_history(
         ("SCHEDULED_TIME", Timestamp),
         ("STATE", Text),
         ("ERROR_CODE", Text),
+        ("TASK_ID", Text),
     ]);
     let mut runs: Vec<_> = c
         .task_runs()
@@ -593,6 +594,7 @@ pub(super) fn task_history(
             Value::Int(run.scheduled_at.0),
             Value::Text(run.state.name().to_string()),
             run.error_code.clone().into(),
+            Value::Text(format!("{:032x}", run.task.0)),
         ]);
     }
     Ok(table(

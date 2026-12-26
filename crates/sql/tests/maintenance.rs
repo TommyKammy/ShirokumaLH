@@ -400,6 +400,80 @@ fn maintenance_binding_runs_check_write_and_keeps_operation_id() {
 }
 
 #[test]
+fn clustering_rejects_direct_and_tag_masked_columns_and_keeps_compaction_binding() {
+    let mut fx = Fx::new();
+    fx.setup();
+    fx.all(
+        "CREATE MASKING POLICY m_text AS (val VARCHAR) RETURNS VARCHAR -> '***';
+         CREATE MASKING POLICY m_num AS (val NUMBER) RETURNS NUMBER -> 0;
+         ALTER TABLE orders MODIFY COLUMN email SET MASKING POLICY m_text;
+         CREATE TAG t_text;
+         ALTER TABLE orders SET TAG t_text = 'internal';
+         ALTER TAG t_text SET MASKING POLICY m_text;
+         ALTER TABLE orders RENAME COLUMN email TO contact",
+    );
+    // 直接付与も、タグ由来の実効マスクも、クラスタキーにできない。
+    assert_eq!(
+        fx.err("ALTER TABLE orders CLUSTER BY (contact)"),
+        ErrorCode::PolicyViolation
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders CLUSTER BY (region)"),
+        ErrorCode::PolicyViolation
+    );
+    // 型の合わないタグは別の列にマスクを掛けない。
+    fx.request("ALTER TABLE orders CLUSTER BY (id)");
+    // タグに合う型のポリシーを追加すると、その列もクラスタキーにできない。
+    fx.all(
+        "CREATE TAG t_num;
+         ALTER TAG t_num SET MASKING POLICY m_num;
+         ALTER TABLE orders SET TAG t_num = 'x'",
+    );
+    assert_eq!(
+        fx.err("ALTER TABLE orders CLUSTER BY (id)"),
+        ErrorCode::PolicyViolation
+    );
+    // 保護された表でも COMPACT とキー解除の束縛は利用でき、現在のポリシーを保つ。
+    let compact = fx.request("ALTER TABLE orders COMPACT");
+    let compact_policies = compact.bindings[0].policies.as_ref().expect("policies");
+    assert!(
+        compact_policies
+            .masks
+            .iter()
+            .any(|m| m.column == "CONTACT" && m.policy == "SALES.RAW.M_TEXT")
+    );
+    assert!(
+        compact_policies
+            .masks
+            .iter()
+            .any(|m| m.column == "REGION" && m.policy == "SALES.RAW.M_TEXT")
+    );
+    assert!(
+        compact_policies
+            .masks
+            .iter()
+            .any(|m| m.column == "ID" && m.policy == "SALES.RAW.M_NUM")
+    );
+    let drop = fx.request("ALTER TABLE orders DROP CLUSTERING KEY");
+    assert_eq!(drop.bindings.len(), 1);
+    assert!(drop.bindings[0].policies.is_some());
+
+    // 保護を外した列だけ、再びクラスタキーにできる。
+    fx.all(
+        "ALTER TABLE orders UNSET TAG t_num;
+         ALTER TABLE orders UNSET TAG t_text;
+         ALTER TABLE orders MODIFY COLUMN contact UNSET MASKING POLICY",
+    );
+    fx.request("ALTER TABLE orders CLUSTER BY (contact)");
+    // 非所有者は保護された表の保守もできない。
+    fx.all("USE ROLE analyst");
+    assert_eq!(
+        fx.err("ALTER TABLE orders CLUSTER BY (contact)"),
+        ErrorCode::InsufficientPrivileges
+    );
+}
+
+#[test]
 fn maintenance_requires_a_usable_warehouse() {
     let mut fx = Fx::new();
     fx.setup();

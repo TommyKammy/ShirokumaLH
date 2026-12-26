@@ -11,8 +11,10 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
       : table.endsWith("_CAST") ? "CAST(id AS VARCHAR)" : "*";
     return `INSERT INTO ${db}.${table} (id) SELECT ${columns} FROM ${db}.${source}${table.endsWith("_EMPTY") ? " WHERE id < 0" : ""}`;
   };
+  const usage = async () => Object.fromEntries((await sql("SHOW LIMITS")).rows
+    .filter(([key]) => ["storage", "quarantined_storage"].includes(key)).map(([key,, value]) => [key, Number(value)]));
   const cases = phase === "stop"
-    ? ["ADMIN", "FROZEN", "SELF", "LEASED", "FILES", "CHILD", "CLAIMED", "SENT", "REPLY", "VERSION", "EMPTY", "POLICY", "VIEW", "INVALID", "NULLS", "CAST"].map(name => ({ table: "RID_SELECT_" + name, operation: operationId() }))
+    ? ["ADMIN", "FROZEN", "SELF", "LEASED", "FILES", "CHILD", "CHILD_RESEND", "CLAIMED", "SENT", "REPLY", "VERSION", "EMPTY", "POLICY", "VIEW", "INVALID", "NULLS", "CAST"].map(name => ({ table: "RID_SELECT_" + name, operation: operationId() }))
     : JSON.parse(readFileSync(file));
   if (phase === "stop") {
     await sql(`CREATE TABLE ${db}.SELECT_SRC (id BIGINT)`);
@@ -51,8 +53,9 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
         await sql(`INSERT INTO ${db}.${c.table} VALUES (99)`, operationId());
         continue;
       }
+      const stage = point === "child_resend" ? "child" : point;
       const stop = point === "policy" ? "child"
-        : ["leased", "files", "child", "claimed", "sent"].includes(point) ? point : "admitted";
+        : ["leased", "files", "child", "claimed", "sent"].includes(stage) ? stage : "admitted";
       assert.equal(await probe({ ...c, stop }), "STOPPED", point);
       if (point === "version") await sql(`INSERT INTO ${db}.${c.table} VALUES (99)`, operationId());
     }
@@ -65,8 +68,6 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
       const point = c.table.slice("RID_SELECT_".length).toLowerCase();
       if (["admin", "sent", "claimed", "child"].includes(point)) {
         const command = `ALTER OPERATION '${c.operation}' RECONCILE`;
-        const usage = async () => Object.fromEntries((await sql("SHOW LIMITS")).rows
-          .filter(([key]) => ["storage", "quarantined_storage"].includes(key)).map(([key,, value]) => [key, Number(value)]));
         const before = await usage();
         if (point === "admin") {
           const writer = (await post("/v1/sessions", { user: "SELECT_WRITER" })).token;
@@ -77,7 +78,7 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
           await assert.rejects(sql(`INSERT INTO ${db}.${c.table} VALUES (0)`, operationId()), /OPERATION_OUTCOME_UNKNOWN/);
           assert.deepEqual(await usage(), before);
         }
-        const state = point === "child" ? "RUNNING" : point === "claimed" ? "FAILED" : "COMMITTED";
+        const state = point === "child" || point === "claimed" ? "FAILED" : "COMMITTED";
         assert.deepEqual((await sql(command)).rows, [[c.operation, state]]);
         const after = await usage();
         assert.deepEqual((await sql(command)).rows, [[c.operation, state]]);
@@ -96,18 +97,32 @@ export async function checkInsertSelect({ phase, dir, target, operationId, sql, 
           continue;
         }
       }
-      const failed = ["version", "claimed", "policy", "invalid", "nulls"].includes(point);
+      const failed = ["version", "claimed", "child", "policy", "invalid", "nulls"].includes(point);
       const count = point === "self" ? 100 : point === "empty" ? 0 : 2;
       const result = failed ? "FAILED" : `COMMITTED:${count}`;
       const query = statement(c.table);
+      const beforeRetries = await usage();
       const retries = [sql(query, c.operation), sql(query, c.operation.toUpperCase())];
       if (failed) {
         const errors = await Promise.allSettled(retries);
         assert.ok(errors.every(e => e.status === "rejected"), point);
         assert.equal(errors[0].reason.message, errors[1].reason.message);
+        if (point === "child" || point === "claimed") {
+          for (const error of errors) assert.match(error.reason.message, /COMMIT_CONFLICT/);
+          assert.deepEqual(await usage(), beforeRetries);
+          assert.deepEqual((await sql(`ALTER OPERATION '${c.operation}' RECONCILE`)).rows,
+            [[c.operation, "FAILED"]]);
+        }
       } else {
         assert.deepEqual(await Promise.all(retries), [[[count]], [[count]]], point);
         if (point === "self") await assert.rejects(sql(query + " LIMIT 1", c.operation), /OPERATION_ID_CONFLICT/);
+        if (point === "child_resend") {
+          const afterRetries = await usage();
+          assert.equal(afterRetries.quarantined_storage, beforeRetries.quarantined_storage);
+          assert.ok(afterRetries.storage > beforeRetries.storage);
+          assert.deepEqual((await sql(`ALTER OPERATION '${c.operation}' RECONCILE`)).rows,
+            [[c.operation, "COMMITTED"]]);
+        }
       }
       const expected = point === "self" ? Array.from({ length: 200 }, (_, i) => [Math.floor(i / 2)])
         : [...(failed || count === 0 ? [] : [[42], [42]]), ...(["reply","version"].includes(point) ? [[99]] : [])];

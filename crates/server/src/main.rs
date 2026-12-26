@@ -4,6 +4,8 @@
 //!
 //! 引数（計画06b）:
 //! - `--max-lifetime <秒>`: 起動からこの時間が経ったら、処理中のクエリを打ち切って終了する（終了コード0。lifecycle::Exit::code）。
+//! - `--gc-http [--max-lifetime <秒>]`: 保守専用HTTPプロセス。寿命を渡すと起動待ち・処理中でも期限でプロセスを終了する（終了コード0）。
+//!   寿命なしの `--gc-http` は従来の外部経路として互換のまま。
 //!
 //! `SHIROKUMA_CATALOG_URI` がなければ、生存確認だけに答える待機の状態で起動する（Containerの起動の確認用）。
 
@@ -23,15 +25,44 @@ async fn clone_once() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--clone") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--clone") {
         if clone_once().await.is_err() {
             std::process::exit(1);
         }
         return;
     }
-    if let Some(mode) = std::env::args().nth(1)
-        && matches!(mode.as_str(), "--gc-worker" | "--gc-http" | "--task-worker")
+    if let Some(mode) = args.first().map(String::as_str)
+        && matches!(mode, "--gc-worker" | "--gc-http" | "--task-worker")
     {
+        let started = Instant::now();
+        let lifetime = if mode == "--gc-http" {
+            match lifecycle::parse_maintenance_args(&args[1..]) {
+                Ok(lifetime) => lifetime,
+                Err(e) => {
+                    eprintln!("shirokuma-server: {e}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            if let Some(arg) = args.get(1) {
+                eprintln!("shirokuma-server: unknown argument: {arg}");
+                std::process::exit(2);
+            }
+            None
+        };
+        // 保守専用の独立寿命。待受前の接続待ちでも処理中の要求でも、期限でプロセスを終える。
+        if let Some(limit) = lifetime {
+            let remaining = limit.saturating_sub(started.elapsed());
+            tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                eprintln!(
+                    "shirokuma-server: maintenance max lifetime reached after {}s; exiting",
+                    limit.as_secs()
+                );
+                std::process::exit(lifecycle::Exit::LifetimeExpired.code());
+            });
+        }
         let result = if mode == "--task-worker" {
             gc::task_worker().await
         } else {
@@ -44,7 +75,7 @@ async fn main() {
         return;
     }
     let started = Instant::now();
-    let opts = match lifecycle::parse_args(std::env::args().skip(1)) {
+    let opts = match lifecycle::parse_args(args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("shirokuma-server: {e}");
