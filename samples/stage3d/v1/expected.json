@@ -1,0 +1,68 @@
+{
+  "schema": "stage3d-expected/v1",
+  "sample": "stage3d-sample/v1",
+  "initial": {
+    "rows": [
+      [1, "east", 10],
+      [2, "west", 20],
+      [3, "east", 15],
+      [4, "north", 5],
+      [5, "west", 25]
+    ]
+  },
+  "incremental": {
+    "finalRows": [
+      [1, "east", 10],
+      [2, "west", 21],
+      [3, "east", 16],
+      [5, "west", 25],
+      [6, "east", 12],
+      [7, "north", 8]
+    ],
+    "streamDiff": [
+      { "id": 2, "region": "west", "amount": 20, "action": "DELETE", "isUpdate": true },
+      { "id": 2, "region": "west", "amount": 21, "action": "INSERT", "isUpdate": true },
+      { "id": 3, "region": "east", "amount": 15, "action": "DELETE", "isUpdate": true },
+      { "id": 3, "region": "east", "amount": 16, "action": "INSERT", "isUpdate": true },
+      { "id": 4, "region": "north", "amount": 5, "action": "DELETE", "isUpdate": false },
+      { "id": 6, "region": "east", "amount": 12, "action": "INSERT", "isUpdate": false },
+      { "id": 7, "region": "north", "amount": 8, "action": "INSERT", "isUpdate": false }
+    ]
+  },
+  "reprocess": {
+    "finalRows": [
+      [1, "east", 10],
+      [2, "west", 21],
+      [3, "east", 16],
+      [5, "west", 25],
+      [6, "east", 12],
+      [7, "north", 8]
+    ],
+    "diff": { "sourceOnly": 0, "targetOnly": 0, "valueDiff": 0 }
+  },
+  "recovery": {
+    "preDiff": { "sourceOnly": 2, "targetOnly": 1, "valueDiff": 2 },
+    "postDiff": { "sourceOnly": 0, "targetOnly": 0, "valueDiff": 0 },
+    "finalRows": [
+      [1, "east", 10],
+      [2, "west", 21],
+      [3, "east", 16],
+      [5, "west", 25],
+      [6, "east", 12],
+      [7, "north", 8]
+    ]
+  },
+  "bi": {
+    "insertedRow": [6, "lh", 7],
+    "before": { "east": [2, 25], "north": [1, 5], "west": [2, 45] },
+    "after": { "east": [2, 25], "north": [1, 5], "west": [2, 45], "lh": [1, 7] },
+    "rowsAfter": [
+      [1, "east", 10],
+      [2, "west", 20],
+      [3, "east", 15],
+      [4, "north", 5],
+      [5, "west", 25],
+      [6, "lh", 7]
+    ]
+  }
+}

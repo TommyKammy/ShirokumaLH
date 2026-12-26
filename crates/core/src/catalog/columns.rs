@@ -404,6 +404,7 @@ impl Catalog {
                 *target != table
                     || column.is_none_or(|field| !before.contains(&field) || after.contains(&field))
             });
+            c.validate_tag_masks(table)?;
             c.published_schemas.insert(table, schema_id);
             c.bump_object_version(table);
             Ok(())

@@ -75,7 +75,25 @@ pub async fn explain(
     analyze: bool,
     format: Option<&str>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let df = ctx.sql(&crate::engine::rewrite_sql(inner_sql)?).await?;
+    explain_prepared(
+        ctx,
+        &crate::engine::rewrite_sql(inner_sql)?,
+        analyze,
+        format,
+    )
+    .await
+}
+
+/// EXPLAIN for an inner statement that was already rewritten with the bound
+/// logical type catalog. Re-rewriting it with an empty catalog would lose
+/// VARIANT/OBJECT/ARRAY knowledge and change IS_NULL_VALUE/CAST behavior.
+pub(crate) async fn explain_prepared(
+    ctx: &SessionContext,
+    inner_sql: &str,
+    analyze: bool,
+    format: Option<&str>,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let df = ctx.sql(inner_sql).await?;
     let lines = if analyze {
         let plan = df.create_physical_plan().await?;
         collect(Arc::clone(&plan), ctx.task_ctx()).await?;

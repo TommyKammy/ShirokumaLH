@@ -678,6 +678,26 @@ impl Ledger {
     /// 操作を受け付ける（§3.6.1）。同じ操作IDの記録があれば、内容が同じなら `Existing`、違えば
     /// `OPERATION_ID_CONFLICT`。記録がなければ、操作IDの時刻を確かめてから新しい操作として受け付ける。
     pub fn begin(&mut self, req: OperationRequest, now: Timestamp) -> Result<Begun> {
+        self.begin_with(req, now, false)
+    }
+
+    /// 旧版の孤立予約を台帳へ移行する専用の受付。既存の予約がある呼び出し側だけが使う。
+    /// UUIDv7の形式と未来時刻の検査は残し、重複防止期間の期限検査だけを移行に限って免除する。
+    /// 通常の文の受付は [`Ledger::begin`] の期限検査を通る。
+    pub fn begin_legacy_migration(
+        &mut self,
+        req: OperationRequest,
+        now: Timestamp,
+    ) -> Result<Begun> {
+        self.begin_with(req, now, true)
+    }
+
+    fn begin_with(
+        &mut self,
+        req: OperationRequest,
+        now: Timestamp,
+        legacy_migration: bool,
+    ) -> Result<Begun> {
         self.advance(now);
         if let Some(existing) = self.operations.get(&req.id) {
             if existing.principal != req.principal
@@ -700,7 +720,7 @@ impl Ledger {
                 "The operation ID must be a UUIDv7.",
             )
         })?;
-        if id_millis < self.oldest_accepted_millis {
+        if !legacy_migration && id_millis < self.oldest_accepted_millis {
             return Err(Error::new(
                 ErrorCode::OperationIdExpired,
                 "The operation ID is older than the duplicate protection period.",

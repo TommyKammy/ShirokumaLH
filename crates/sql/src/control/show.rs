@@ -1,4 +1,80 @@
 use super::*;
+use shirokuma_core::catalog::RoleSet;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct RunSummary {
+    latest_key: Option<(i64, u128)>,
+    last_state: Option<&'static str>,
+    last_scheduled: Option<Timestamp>,
+    last_error: Option<String>,
+    counts: BTreeMap<String, u64>,
+}
+
+impl RunSummary {
+    /// 1回の走査で最新の実行と UTC 日別件数の両方を更新する。
+    fn observe(
+        &mut self,
+        scheduled_at: Timestamp,
+        run_id: OperationId,
+        state: &'static str,
+        error_code: Option<&str>,
+        today: i64,
+    ) {
+        let day = scheduled_at.0.div_euclid(Timestamp::MICROS_PER_DAY);
+        if (today.saturating_sub(27)..=today).contains(&day) {
+            *self.counts.entry(utc_date(day)).or_insert(0) += 1;
+        }
+        let key = (scheduled_at.0, run_id.0);
+        if self.latest_key.is_none_or(|current| key > current) {
+            self.latest_key = Some(key);
+            self.last_state = Some(state);
+            self.last_scheduled = Some(scheduled_at);
+            self.last_error = error_code.map(str::to_owned);
+        }
+    }
+
+    fn latest(&self) -> (Value, Value, Value) {
+        match (self.last_state, self.last_scheduled) {
+            (Some(state), Some(scheduled)) => (
+                Value::Text(state.to_string()),
+                ts(scheduled),
+                self.last_error.clone().into(),
+            ),
+            _ => (Value::Null, Value::Null, Value::Null),
+        }
+    }
+
+    fn counts_json(&self) -> Value {
+        let mut out = String::from("{");
+        for (index, (day, count)) in self.counts.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(day);
+            out.push_str("\":");
+            out.push_str(&count.to_string());
+        }
+        out.push('}');
+        Value::Text(out)
+    }
+}
+
+/// 1970-01-01 からの日数を UTC の `YYYY-MM-DD` にする。
+fn utc_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
 
 struct Show<'a, 'b> {
     control: &'b Control<'a>,
@@ -96,6 +172,75 @@ impl Show<'_, '_> {
         self.pattern.is_none_or(|pat| like(pat, o.name.as_str()))
     }
 
+    fn can_operate(&self, id: ObjectId, roles: &RoleSet) -> Value {
+        let c: &Catalog = &*self.control.catalog;
+        Value::Bool(
+            c.holds(roles.all(), GrantTarget::Object(id), Privilege::Ownership)
+                || c.holds(roles.all(), GrantTarget::Object(id), Privilege::Operate),
+        )
+    }
+
+    fn clone_source(&self, o: &Object, roles: &RoleSet) -> Value {
+        let c: &Catalog = &*self.control.catalog;
+        let Some(id) = o.cloned_from else {
+            return Value::Null;
+        };
+        let Some(src) = c
+            .object(id)
+            .filter(|src| src.kind == o.kind && c.is_visible(roles.all(), id))
+        else {
+            return Value::Null;
+        };
+        Value::Text(c.qualified_name(src.id))
+    }
+
+    /// 同じオブジェクトIDの可視実行を1回だけ走査し、最新と UTC 日別件数を集める。
+    fn task_run_summaries(
+        &self,
+        roles: &RoleSet,
+        ids: &BTreeSet<ObjectId>,
+    ) -> BTreeMap<ObjectId, RunSummary> {
+        let c: &Catalog = &*self.control.catalog;
+        let today = self.control.now.0.div_euclid(Timestamp::MICROS_PER_DAY);
+        let mut summaries: BTreeMap<ObjectId, RunSummary> = BTreeMap::new();
+        for run in c.task_runs() {
+            if !ids.contains(&run.task) || !c.task_run_visible(run, roles) {
+                continue;
+            }
+            summaries.entry(run.task).or_default().observe(
+                run.scheduled_at,
+                run.run_id,
+                run.state.name(),
+                run.error_code.as_deref(),
+                today,
+            );
+        }
+        summaries
+    }
+
+    fn pipe_run_summaries(
+        &self,
+        roles: &RoleSet,
+        ids: &BTreeSet<ObjectId>,
+    ) -> BTreeMap<ObjectId, RunSummary> {
+        let c: &Catalog = &*self.control.catalog;
+        let today = self.control.now.0.div_euclid(Timestamp::MICROS_PER_DAY);
+        let mut summaries: BTreeMap<ObjectId, RunSummary> = BTreeMap::new();
+        for run in c.pipe_runs() {
+            if !ids.contains(&run.pipe) || !c.pipe_run_visible(run, roles) {
+                continue;
+            }
+            summaries.entry(run.pipe).or_default().observe(
+                run.scheduled_at,
+                run.run_id,
+                run.state.name(),
+                run.error_code.as_deref(),
+                today,
+            );
+        }
+        summaries
+    }
+
     fn rows(&self, kind: ShowKind, scope: &ShowIn) -> Result<ResultSet> {
         match kind {
             ShowKind::Users => self.users(),
@@ -106,6 +251,7 @@ impl Show<'_, '_> {
             ShowKind::AiModels => self.ai_models(),
             ShowKind::MlModels => self.ml_models(scope),
             ShowKind::Pipes => self.pipes(scope),
+            ShowKind::Tasks => self.tasks(scope),
             ShowKind::Databases => self.databases(),
             ShowKind::Schemas => self.schemas(scope),
             ShowKind::Tables
@@ -522,34 +668,134 @@ impl Show<'_, '_> {
             ("owner", ColumnType::Text),
             ("comment", ColumnType::Text),
             ("pipe_execution_paused", ColumnType::Bool),
+            ("state", ColumnType::Text),
+            ("next_scheduled_time", ColumnType::Timestamp),
+            ("last_state", ColumnType::Text),
+            ("last_scheduled_time", ColumnType::Timestamp),
+            ("last_error_code", ColumnType::Text),
+            ("can_operate", ColumnType::Bool),
+            ("clone_source", ColumnType::Text),
+            ("run_counts_utc", ColumnType::Text),
         ]);
         self.add_history(&mut r);
+        let roles = self.control.catalog.role_set(self.p)?;
+        let mut entries = Vec::new();
         for s in self.control.schemas_in(self.p, scope)? {
             let db = self.control.catalog.object(s).and_then(|o| o.parent);
-            let db_name = Value::Text(db.map(|d| self.control.name_of(d)).unwrap_or_default());
-            let schema_name = Value::Text(self.control.name_of(s));
+            let db_name = db.map(|d| self.control.name_of(d)).unwrap_or_default();
+            let schema_name = self.control.name_of(s);
             for o in self.control.visible(self.p, ObjectKind::Pipe, Some(s))? {
-                if !self.keep(&o) {
+                if !self.keep(&o) || !matches!(&o.detail, Detail::Pipe(_)) {
                     continue;
                 }
-                let Detail::Pipe(detail) = &o.detail else {
-                    continue;
-                };
-                self.push(
-                    &mut r,
-                    &o,
-                    vec![
-                        ts(o.created_at),
-                        Value::Text(o.name.as_str().into()),
-                        db_name.clone(),
-                        schema_name.clone(),
-                        Value::Text(detail.body.clone()),
-                        self.control.owner_name(&o),
-                        o.comment.clone().into(),
-                        Value::Bool(detail.paused),
-                    ],
-                );
+                entries.push((db_name.clone(), schema_name.clone(), o));
             }
+        }
+        let ids: BTreeSet<ObjectId> = entries.iter().map(|(_, _, o)| o.id).collect();
+        let summaries = self.pipe_run_summaries(&roles, &ids);
+        let empty = RunSummary::default();
+        for (db_name, schema_name, o) in entries {
+            let Detail::Pipe(detail) = &o.detail else {
+                continue;
+            };
+            let paused = detail.paused;
+            let next = if paused {
+                Value::Null
+            } else {
+                detail.next_check_at.map_or(Value::Null, ts)
+            };
+            let summary = summaries.get(&o.id).unwrap_or(&empty);
+            let (last_state, last_scheduled, last_error) = summary.latest();
+            self.push(
+                &mut r,
+                &o,
+                vec![
+                    ts(o.created_at),
+                    Value::Text(o.name.as_str().into()),
+                    Value::Text(db_name),
+                    Value::Text(schema_name),
+                    Value::Text(detail.body.clone()),
+                    self.control.owner_name(&o),
+                    o.comment.clone().into(),
+                    Value::Bool(paused),
+                    Value::Text(if paused { "SUSPENDED" } else { "STARTED" }.into()),
+                    next,
+                    last_state,
+                    last_scheduled,
+                    last_error,
+                    self.can_operate(o.id, &roles),
+                    self.clone_source(&o, &roles),
+                    summary.counts_json(),
+                ],
+            );
+        }
+        Ok(r)
+    }
+
+    fn tasks(&self, scope: &ShowIn) -> Result<ResultSet> {
+        let mut r = ResultSet::new(&[
+            ("name", ColumnType::Text),
+            ("database_name", ColumnType::Text),
+            ("schema_name", ColumnType::Text),
+            ("owner", ColumnType::Text),
+            ("state", ColumnType::Text),
+            ("next_scheduled_time", ColumnType::Timestamp),
+            ("last_state", ColumnType::Text),
+            ("last_scheduled_time", ColumnType::Timestamp),
+            ("last_error_code", ColumnType::Text),
+            ("can_operate", ColumnType::Bool),
+            ("clone_source", ColumnType::Text),
+            ("run_counts_utc", ColumnType::Text),
+            ("task_id", ColumnType::Text),
+        ]);
+        self.add_history(&mut r);
+        let roles = self.control.catalog.role_set(self.p)?;
+        let mut entries = Vec::new();
+        for s in self.control.schemas_in(self.p, scope)? {
+            let db = self.control.catalog.object(s).and_then(|o| o.parent);
+            let db_name = db.map(|d| self.control.name_of(d)).unwrap_or_default();
+            let schema_name = self.control.name_of(s);
+            for o in self.control.visible(self.p, ObjectKind::Task, Some(s))? {
+                if !self.keep(&o) || !matches!(&o.detail, Detail::Task(_)) {
+                    continue;
+                }
+                entries.push((db_name.clone(), schema_name.clone(), o));
+            }
+        }
+        let ids: BTreeSet<ObjectId> = entries.iter().map(|(_, _, o)| o.id).collect();
+        let summaries = self.task_run_summaries(&roles, &ids);
+        let empty = RunSummary::default();
+        for (db_name, schema_name, o) in entries {
+            let Detail::Task(detail) = &o.detail else {
+                continue;
+            };
+            let started = detail.state == TaskState::Resumed;
+            let next = if started {
+                detail.next_run_at.map_or(Value::Null, ts)
+            } else {
+                Value::Null
+            };
+            let summary = summaries.get(&o.id).unwrap_or(&empty);
+            let (last_state, last_scheduled, last_error) = summary.latest();
+            self.push(
+                &mut r,
+                &o,
+                vec![
+                    Value::Text(o.name.as_str().into()),
+                    Value::Text(db_name),
+                    Value::Text(schema_name),
+                    self.control.owner_name(&o),
+                    Value::Text(if started { "STARTED" } else { "SUSPENDED" }.into()),
+                    next,
+                    last_state,
+                    last_scheduled,
+                    last_error,
+                    self.can_operate(o.id, &roles),
+                    self.clone_source(&o, &roles),
+                    summary.counts_json(),
+                    Value::Text(format!("{:032x}", o.id.0)),
+                ],
+            );
         }
         Ok(r)
     }

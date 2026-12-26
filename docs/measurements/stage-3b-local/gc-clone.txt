@@ -1,0 +1,8 @@
+OK workers storage 6786 -> 2244 expired, unregistered, reclaimed, live row 2 wap maintenance
+OK native storage 6786 -> 2244 expired, unregistered, reclaimed, live row 2 wap maintenance
+OK workers historical, empty, hierarchy, independent writes, name reuse, atomic cross-database swap
+OK workers no warehouse, ownership, COPY/FUTURE grants, policy references, mapping, retention, DROP ROLE
+OK workers published schema at ADD, RENAME, empty and populated CLONE, before and after DML
+OK native historical, empty, hierarchy, independent writes, name reuse, atomic cross-database swap
+OK native no warehouse, ownership, COPY/FUTURE grants, policy references, mapping, retention, DROP ROLE
+OK native published schema at ADD, RENAME, empty and populated CLONE, before and after DML

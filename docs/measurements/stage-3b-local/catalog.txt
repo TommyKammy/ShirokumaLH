@@ -1,0 +1,26 @@
+✔ validates dedicated names before using network services (0.783ms)
+✔ creates dedicated warehouses and transfers all tables twice without changing sources (3170.886625ms)
+✔ synthetic baseline passes only as a rehearsal, never as production evidence (5.047209ms)
+✔ evaluating a bundle does not mutate it (1.126292ms)
+✔ measured fixture shape passes verifier logic with separate provenance labelling (12.932875ms)
+✔ p95 thresholds include their exact boundaries (0.46875ms)
+✔ all injected failure variants are detected with the expected code (36.7195ms)
+✔ provenance guards reject forged measured captures and unknown provenance (2.608958ms)
+✔ retry observations require a single effect, and missing retry evidence fails (0.566875ms)
+✔ collect normalizes local SQL exports, probes, and tail logs, then verify succeeds (7.438208ms)
+✔ collect accepts raw SHOW LIMITS results and Budget DO snapshots named by phase (4.48075ms)
+✔ collect refuses a provenance conflict instead of relabelling synthetic data (0.847167ms)
+✔ verify returns 1 for a failed bundle, 2 for usage errors, and never writes production state (1.467333ms)
+✔ rehearse CLI covers baseline, measured-shaped fixture, and every synthetic failure case (74.791625ms)
+✔ S3 URIs and physical table keys are validated (1.020625ms)
+✔ backup index normalizes a quiescent inventory and rejects unsafe shapes (6.09775ms)
+✔ sha256 matches Node's crypto digest (0.063917ms)
+✔ cleanup accepts only keys under the complete dedicated prefix (0.184083ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3347.638625

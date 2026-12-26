@@ -93,7 +93,7 @@ pub fn iceberg_type(logical: &str) -> Result<Type> {
             .collect()
     };
     let p = match base.as_str() {
-        "NUMBER" | "DECIMAL" | "NUMERIC" => {
+        "NUMBER" | "DECIMAL" | "NUMERIC" | "DEC" => {
             let n = nums()?;
             let precision = n.first().copied().unwrap_or(38);
             let scale = n.get(1).copied().unwrap_or(0);
@@ -108,7 +108,8 @@ pub fn iceberg_type(logical: &str) -> Result<Type> {
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => {
             PrimitiveType::Double
         }
-        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" => {
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHAR VARYING"
+        | "CHARACTER VARYING" => {
             if let Some(length) = args
                 && !matches!(length.trim().parse::<u32>(), Ok(1..))
             {

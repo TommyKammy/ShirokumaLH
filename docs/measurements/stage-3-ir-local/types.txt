@@ -1,0 +1,12 @@
+CREATE WAREHOUSE WH_I 1 Warehouse WH_IR successfully created.
+USE WAREHOUSE WH_IR 1 Statement executed successfully.
+CREATE DATABASE IR 1 Database IR successfully created.
+CREATE SCHEMA IR.S 1 Schema S successfully created.
+USE SCHEMA IR.S 1 Statement executed successfully.
+CREATE TABLE X(ID BIG 1 Table X successfully created.
+INSERT INTO X SELECT  1 1
+INSERT INTO X SELECT  1 1
+INSERT INTO X SELECT  1 1
+SELECT ID,IS_NULL_VAL 3 1,true,false,[1,0,0],2,null,true,[1,0,0],3,false,false,[1,0,0]
+EXPLAIN SELECT ID,IS_ 3 Sort: IR.S.X.ID ASC NULLS LAST,  Projection: IR.S.X.ID, is_null_value(IR.S.X.V) AS J, IR.S.X.V IS NULL AS S, FixedSizeList([1.0, 0.0, 0.0]) AS FV,    TableScan: IR.S.X project
+EXPLAIN ANALYZE SELEC 5 SortPreservingMergeExec: [ID@0 ASC NULLS LAST], output_rows=3,  SortExec: expr=[ID@0 ASC NULLS LAST], preserve_partitioning=[true], output_rows=3,    ProjectionExec: expr=[ID@

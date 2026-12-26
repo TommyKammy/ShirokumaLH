@@ -4,14 +4,16 @@ import { stageEnv } from "./stage";
 import { Readers } from "./gc";
 import { cloneHttp } from "./clone";
 import { invalidateAfterRestore, migrateAccount } from "./schema";
+import { CheckpointLog, isCheckpointEnabled } from "./checkpoint";
+import { createSqlPatStore } from "./pat-store";
 import type { AuditEvent } from "../audit";
 import { AuditStore } from "./audit-store";
 import { DurableObject } from "cloudflare:workers";
 import coreModule from "../../wasm/core.wasm";
+import { assertMaintenanceOpen, isMaintenanceFrozen, maintenanceFrozenFailure } from "../freeze";
 import type {
   ColumnChangeResult,
   CreateProof,
-  Entry,
   InstanceGrant,
   PendingColumns,
   PendingTable,
@@ -43,21 +45,14 @@ export const ACCOUNT_DO_NAME = "account";
 /** 調べたこのDOの地域（placement.ts）。"" は分からなかった。 */
 const REGION_KEY = "region";
 
-class SqlLog implements LogStore {
-  constructor(private readonly sql: SqlStorage) {
-    migrateAccount(statement => sql.exec(statement).toArray());
-  }
-  head(): number {
-    return this.sql.exec<{ v: number }>("SELECT COALESCE(MAX(version), 0) AS v FROM authz_log").one().v;
-  }
-  append(version: number, entry: Entry): void {
-    this.sql.exec("INSERT INTO authz_log (version, entry) VALUES (?, ?)", version, JSON.stringify(entry));
-  }
-  read(after: number, limit: number): Entry[] {
-    return this.sql
-      .exec<{ entry: string }>("SELECT entry FROM authz_log WHERE version > ? ORDER BY version LIMIT ?", after, limit)
-      .toArray()
-      .map((r) => JSON.parse(r.entry) as Entry);
+class SqlLog extends CheckpointLog implements LogStore {
+  constructor(sql: SqlStorage, transaction: <T>(work: () => T) => T, checkpoints: boolean) {
+    migrateAccount(statement => sql.exec(statement).toArray(), { checkpoints });
+    super(
+      (statement, ...args) => sql.exec(statement, ...args).toArray() as Record<string, unknown>[],
+      transaction,
+      { enabled: checkpoints },
+    );
   }
 }
 
@@ -71,9 +66,11 @@ export class AccountDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    const log = new SqlLog(ctx.storage.sql);
+    const frozen = isMaintenanceFrozen(env);
+    const checkpoints = isCheckpointEnabled(env);
+    const log = new SqlLog(ctx.storage.sql, work => ctx.storage.transactionSync(work), checkpoints);
     const restoreId = env.ACCOUNT_RESTORE_ID;
-    if (restoreId !== undefined) {
+    if (restoreId !== undefined && !frozen) {
       ctx.storage.transactionSync(() => invalidateAfterRestore(
         (sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray(), restoreId,
       ));
@@ -90,7 +87,7 @@ export class AccountDO extends DurableObject<Env> {
     const resourceTimer = {
       set: (at: number) => {
         this.resourceDueAt = at;
-        void this.armResourceAlarm();
+        if (!this.frozen()) void this.armResourceAlarm();
       },
       clear: () => {
         this.resourceDueAt = null;
@@ -126,6 +123,8 @@ export class AccountDO extends DurableObject<Env> {
           const taskMinuteMs = taskMinuteMsFromEnv(env);
           return taskMinuteMs === undefined ? {} : { taskMinuteMs };
         })(),
+        maintenanceFrozen: () => this.frozen(),
+        pats: createSqlPatStore((sql, ...args) => ctx.storage.sql.exec(sql, ...args).toArray()),
         ai: {
           env: () => ({
             AI_ROUTE_JSON: env.AI_ROUTE_JSON,
@@ -152,19 +151,28 @@ export class AccountDO extends DurableObject<Env> {
       },
       resourceTimer,
       (event) => {
+        if (this.frozen()) return;
         this.outbox.enqueue([event]);
         void this.scheduleAudit(5000).catch(() => {});
       },
     );
-    // 再起動後も、Resource Monitor の期限と監査の送信をalarmで予約する。
+    // 再起動後も、Resource Monitor の期限と監査の送信をalarmで予約する。凍結中は予約も書き込みも止める。
     ctx.blockConcurrencyWhile(async () => {
+      if (this.frozen()) {
+        if (typeof ctx.storage.deleteAlarm === "function") await ctx.storage.deleteAlarm();
+        return;
+      }
       this.service.refreshResourceTimer();
       await this.scheduleAudit(5000);
       await this.armResourceAlarm();
     });
-    if (env.GC_ENGINE_URL) {
+    if (env.GC_ENGINE_URL && !frozen) {
       this.service.enableCollection(new Readers((sql,...args) => ctx.storage.sql.exec(sql,...args).toArray()));
     }
+  }
+
+  private frozen(): boolean {
+    return isMaintenanceFrozen(this.env);
   }
 
   pendingReads(owner: string) {
@@ -172,7 +180,10 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   readLease(id: string, active: boolean, owner?: string) {
-    return capture(() => this.service.readLease(id, active, owner));
+    return capture(() => {
+      if (active) assertMaintenanceOpen(this.env);
+      this.service.readLease(id, active, owner);
+    });
   }
 
   private readonly maintenanceFetch: typeof fetch = (input, init) => {
@@ -181,6 +192,7 @@ export class AccountDO extends DurableObject<Env> {
   };
 
   async collect() {
+    if (this.frozen()) throw maintenanceFrozenFailure();
     const endpoint = this.env.GC_ENGINE_URL;
     const token = this.env.GC_TOKEN;
     if (!endpoint || !token || token.length < 32) throw Error("Maintenance is disabled");
@@ -222,6 +234,7 @@ export class AccountDO extends DurableObject<Env> {
     if (this.regionSeen !== undefined) return this.regionSeen;
     const stored = await this.ctx.storage.get<string>(REGION_KEY);
     if (stored !== undefined) return (this.regionSeen = stored === "" ? null : stored);
+    if (this.frozen()) return (this.regionSeen = null);
     const { loc, colo } = await whereAmI();
     // 調べられなければ覚えない（次に作り直されたDOが調べ直す）。このインスタンスでは繰り返し調べない。
     if (loc === null) return (this.regionSeen = null);
@@ -233,6 +246,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   private async scheduleAudit(delay: number): Promise<void> {
+    if (this.frozen()) return;
     if (!this.env.AUDIT_PIPELINE && !this.env.ENGINE_URL) return;
     const next = this.outbox.pending() ? Date.now() + delay : this.outbox.nextDeadline();
     if (next === null) return;
@@ -242,6 +256,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async beginAudit(event: AuditEvent): Promise<Outcome<null>> {
     return capture(async () => {
+      assertMaintenanceOpen(this.env);
       this.outbox.begin(event);
       await this.scheduleAudit(5000);
       return null;
@@ -250,6 +265,7 @@ export class AccountDO extends DurableObject<Env> {
 
   async audit(events: AuditEvent[]): Promise<Outcome<null>> {
     return capture(async () => {
+      assertMaintenanceOpen(this.env);
       this.outbox.enqueue(events);
       await this.scheduleAudit(5000);
       return null;
@@ -257,6 +273,7 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   private async armResourceAlarm(): Promise<void> {
+    if (this.frozen()) return;
     const at = this.resourceDueAt;
     if (at === null) return;
     const existing = await this.ctx.storage.getAlarm();
@@ -265,6 +282,7 @@ export class AccountDO extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     this.resourceDueAt = null;
+    if (this.frozen()) return;
     try {
       try {
         await this.service.resourceTick();
@@ -279,11 +297,15 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async auditNamespace(): Promise<string> {
+    if (this.frozen()) throw maintenanceFrozenFailure();
     return this.outbox.flush();
   }
 
   async openSession(session: string, user: string): Promise<Outcome<SessionInfo>> {
-    return capture(() => this.service.openSession(session, user));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.openSession(session, user);
+    });
   }
 
   async devCreateUser(
@@ -291,6 +313,7 @@ export class AccountDO extends DurableObject<Env> {
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>> {
     return capture(() => {
+      assertMaintenanceOpen(this.env);
       this.service.devCreateUser(session, user);
       return null;
     });
@@ -304,6 +327,27 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.ownsSession(session, id, userId));
   }
 
+  async patCreate(session: string, request: import("./pat-store").PatCreateRequest) {
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.patCreate(session, request);
+    });
+  }
+
+  async patAccess(tokenHash: string) {
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.patAccess(tokenHash);
+    });
+  }
+
+  async patRevoke(session: string, id: string) {
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.patRevoke(session, id);
+    });
+  }
+
   async workbenchSession(session: string) {
     return capture(() => this.service.workbenchSession(session));
   }
@@ -313,7 +357,10 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async invokeAssistant(session: string, request: import("../ai/assistant").AssistantRequest) {
-    return capture(() => this.service.invokeAssistant(session, request));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.invokeAssistant(session, request);
+    });
   }
 
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
@@ -321,7 +368,10 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async upload(session: string, request: UploadAdmission) {
-    return capture(() => this.service.upload(session, request));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.upload(session, request);
+    });
   }
 
   async execute(
@@ -335,21 +385,31 @@ export class AccountDO extends DurableObject<Env> {
     caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP",
     deadlineMs?: number,
   ): Promise<Outcome<ExecuteResult>> {
-    return capture(() => this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion, caller, deadlineMs));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.execute(session, sql, allowed, operationId, actor, queryId, expectedVersion, caller, deadlineMs);
+    });
   }
 
   async login(session: string, id: ExternalId, displayName: string | null): Promise<Outcome<LoginResult>> {
-    return capture(() => this.service.login(session, id, displayName));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.login(session, id, displayName);
+    });
   }
 
   async completeSetup(name: string, id: ExternalId, credential: string): Promise<Outcome<{ recovered: boolean }>> {
-    return capture(() => this.service.completeSetup(name, id, credential));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.completeSetup(name, id, credential);
+    });
   }
 
   /** 測定用（計画07の測定方法の経路(1)で、判定を外した側）。wasmも記録も触らずに返す。 */
   /** Task の予定・未決着の実行を進める（Workflow から呼ぶ）。 */
   async taskTick(): Promise<Outcome<null>> {
     return capture(async () => {
+      assertMaintenanceOpen(this.env);
       await this.service.taskTick();
       return null;
     });
@@ -365,7 +425,10 @@ export class AccountDO extends DurableObject<Env> {
   }
 
   async reserveSequences(ids: Record<string, number>) {
-    return capture(() => this.service.reserveSequences(ids));
+    return capture(() => {
+      assertMaintenanceOpen(this.env);
+      return this.service.reserveSequences(ids);
+    });
   }
 
   async sync(after: number, limit: number): Promise<Outcome<SyncPage>> {
@@ -377,7 +440,7 @@ export class AccountDO extends DurableObject<Env> {
     return capture(() => this.service.warehouse(id));
   }
 
-  /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。 */
+  /** ウェアハウスのDOが知らせる実体の出来事（計画1A-03）。停止側の出来事は凍結中も受け付ける。 */
   async warehouseEvent(id: string, event: WarehouseReport, gate: string): Promise<Outcome<WarehouseInfo>> {
     return capture(() => this.service.warehouseEvent(id, event, gate));
   }

@@ -10,12 +10,15 @@
 use std::sync::Arc;
 
 use datafusion::arrow::compute::kernels::numeric;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::datatype::DataTypeExt;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result};
 use datafusion::config::ConfigOptions;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::WindowFunctionDefinition;
 use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan, Operator,
 };
@@ -23,6 +26,9 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
+use datafusion::sql::sqlparser::ast::{DataType as SqlDataType, ExactNumberInfo, ObjectNamePart};
+
+use crate::error::EngineError;
 
 pub const SUM_TYPE: DataType = DataType::Decimal128(38, 0);
 pub const FRACTION_TYPE: DataType = DataType::Decimal128(38, 6);
@@ -30,6 +36,70 @@ pub const FRACTION_TYPE: DataType = DataType::Decimal128(38, 6);
 /// `decimal(34,2)` にすると結果がちょうど `decimal(38,6)` になる（外側の型変換が要らず、ウィンドウ関数でも使える）。
 /// 64ビット整数は19桁なので、整数部32桁に収まる。
 pub const AVG_ARG_TYPE: DataType = DataType::Decimal128(34, 2);
+
+fn invalid_decimal_type(sql_type: &SqlDataType) -> DataFusionError {
+    DataFusionError::External(Box::new(EngineError::syntax(format!(
+        "invalid precision or scale: {sql_type}"
+    ))))
+}
+
+fn is_number_name(name: &datafusion::sql::sqlparser::ast::ObjectName) -> bool {
+    name.0.len() == 1
+        && matches!(
+            &name.0[0],
+            ObjectNamePart::Identifier(ident) if ident.value.eq_ignore_ascii_case("NUMBER")
+        )
+}
+
+/// Snowflake の `NUMBER` / `DECIMAL` / `NUMERIC` / `DEC` を本文の規則で
+/// `DECIMAL(p,s)` に揃える。既定は `NUMBER(38,0)`、精度は最大38。
+fn decimal_type_info(sql_type: &SqlDataType) -> Result<Option<(u8, i8)>> {
+    let (precision, scale) = match sql_type {
+        SqlDataType::Custom(name, modifiers) if is_number_name(name) => {
+            if modifiers.len() > 2 {
+                return Err(invalid_decimal_type(sql_type));
+            }
+            let parse = |text: &str| {
+                text.trim()
+                    .parse::<i64>()
+                    .map_err(|_| invalid_decimal_type(sql_type))
+            };
+            let precision = modifiers.first().map_or(Ok(38), |text| parse(text))?;
+            let scale = modifiers.get(1).map_or(Ok(0), |text| parse(text))?;
+            (precision, scale)
+        }
+        SqlDataType::Numeric(info) | SqlDataType::Decimal(info) | SqlDataType::Dec(info) => {
+            match info {
+                ExactNumberInfo::None => (38, 0),
+                ExactNumberInfo::Precision(precision) => (
+                    i64::try_from(*precision).map_err(|_| invalid_decimal_type(sql_type))?,
+                    0,
+                ),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => (
+                    i64::try_from(*precision).map_err(|_| invalid_decimal_type(sql_type))?,
+                    *scale,
+                ),
+            }
+        }
+        _ => return Ok(None),
+    };
+    if precision == 0 || precision > 38 || scale < 0 || scale > precision {
+        return Err(invalid_decimal_type(sql_type));
+    }
+    Ok(Some((precision as u8, scale as i8)))
+}
+
+/// SQL の型名から DataFusion の型を決める。`NUMBER(p,s)` などの別名を解釈する。
+#[derive(Debug, Default)]
+pub struct SnowflakeTypePlanner;
+
+impl TypePlanner for SnowflakeTypePlanner {
+    fn plan_type_field(&self, sql_type: &SqlDataType) -> Result<Option<FieldRef>> {
+        Ok(decimal_type_info(sql_type)?.map(|(precision, scale)| {
+            DataType::Decimal128(precision, scale).into_nullable_field_ref()
+        }))
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct NumericRules;
@@ -154,6 +224,13 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         }
         Ok(Transformed::no(e))
     })
+}
+
+/// Apply the integer overflow and division rules to a standalone expression
+/// that is not part of a full LogicalPlan (MERGE evaluates assignments as
+/// physical expressions directly).
+pub(crate) fn rewrite_expr(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    Ok(rewrite_division(expr, schema)?.data)
 }
 
 /// 集約の `SUM(整数)` と `AVG(整数)` を書き換える。

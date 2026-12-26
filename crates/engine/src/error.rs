@@ -51,7 +51,11 @@ impl std::error::Error for EngineError {}
 
 fn is_overflow(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
-    m.contains("overflow") || m.contains("out of range") || m.contains("cannot be represented")
+    m.contains("overflow")
+        || m.contains("out of range")
+        || m.contains("cannot be represented")
+        || m.contains("too large to store in a decimal")
+        || m.contains("too small to store in a decimal")
 }
 
 impl From<ArrowError> for EngineError {

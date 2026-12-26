@@ -1,0 +1,11 @@
+manifest_version = 1
+name = "ShirokumaLH ADBC"
+version = "0.1.0"
+source = "https://github.com/TommyKammy/ShirokumaLH"
+
+[Driver]
+entrypoint = "AdbcDriverShirokumalhInit"
+# Use the absolute installed library path for the target platform. The driver
+# manager selects the entry matching its current platform/architecture keys:
+# macos_arm64, macos_amd64, linux_arm64, linux_amd64, windows_amd64.
+shared = { macos_arm64 = "/usr/local/lib/libadbc_driver_shirokumalh.dylib", macos_amd64 = "/usr/local/lib/libadbc_driver_shirokumalh.dylib", linux_arm64 = "/usr/local/lib/libadbc_driver_shirokumalh.so", linux_amd64 = "/usr/local/lib/libadbc_driver_shirokumalh.so", windows_amd64 = "C:\\Program Files\\ShirokumaLH\\adbc_driver_shirokumalh.dll" }

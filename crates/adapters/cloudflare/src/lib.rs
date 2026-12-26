@@ -13,6 +13,8 @@
 //! | `analyze` | 振り分け先と必要な能力 |
 //! | `bind` | ウェアハウスの文の束縛（名前の解決と認可の確定） |
 //! | `session_owner` | セッションの持ち主が今も外部ID `(issuer, subject)` の利用者か |
+//! | `session_identity` | セッションの利用者・外部ID・現在のロール（PAT の発行元の確認） |
+//! | `session_valid` | 固定ロール・読み取り専用のセッションが今のカタログでも有効か |
 //! | `usable_warehouse` | セッションのウェアハウスを使えるなら、そのオブジェクトID（ウェアハウスのDOを引く） |
 //! | `warehouse` | オブジェクトIDのウェアハウスの状態と属性（なければ `null`。ウェアハウスのDOが実体を合わせるのに使う） |
 //! | `active_warehouses` | 停止中でないウェアハウスのオブジェクトID（ネイティブ版のエッジの再起動の後に、門を作り直す） |
@@ -117,6 +119,12 @@ pub enum Request {
         issuer: String,
         subject: String,
     },
+    SessionIdentity {
+        session: String,
+    },
+    SessionValid {
+        session: String,
+    },
     TaskPending,
     TaskGet {
         run: U128,
@@ -191,6 +199,8 @@ pub fn call(account: &mut Account, request: &[u8]) -> Json {
         } => account
             .session_owner(&session, &issuer, &subject)
             .map(|owner| json!({ "owner": owner })),
+        Request::SessionIdentity { session } => account.session_identity(&session),
+        Request::SessionValid { session } => account.session_valid(&session),
         Request::UsableWarehouse { session } => account
             .usable_warehouse(&session)
             .map(|w| json!({ "warehouse": w })),

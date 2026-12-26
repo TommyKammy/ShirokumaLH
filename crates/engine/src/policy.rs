@@ -311,7 +311,8 @@ fn guard_inner(
             false,
         )
         .await?;
-        register_provider(&pctx, RAW, Arc::clone(&table.provider))?;
+        let raw = crate::scan_pruning::no_filter_pushdown(Arc::clone(&table.provider));
+        register_provider(&pctx, RAW, raw)?;
 
         let schema = table.provider.schema();
         let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
@@ -516,9 +517,10 @@ fn view_inner(
             false,
         )
         .await?;
+        let types = crate::variant::TypeCatalog::from_resolved(&v.tables, &v.views);
         let mut parsed = crate::engine::parse_bound(&v.sql, &security)?;
         crate::vector::rewrite_statement(&mut parsed)?;
-        crate::variant::rewrite_statement(&mut parsed, &crate::variant::TypeCatalog::empty())?;
+        crate::variant::rewrite_statement(&mut parsed, &types)?;
         let mut plan = dctx
             .state()
             .create_logical_plan(&parsed.to_string())

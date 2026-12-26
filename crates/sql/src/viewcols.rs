@@ -17,8 +17,9 @@ use shirokuma_core::ident::ObjectName;
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::vector::{VECTOR_ELEMENT_TYPE, VectorType};
 use sqlparser::ast::{
-    Expr, Ident as SqlIdent, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, TableAlias, TableFactor, WildcardAdditionalOptions,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident as SqlIdent, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
+    WildcardAdditionalOptions,
 };
 
 use crate::classify::{normalize_ident, normalize_name};
@@ -381,79 +382,8 @@ impl Deriver<'_> {
         // 列の型を引く。修飾子（`t`・`s.t`・`d.s.t`）は、項目の修飾子の末尾と比べる（`t.*` と同じ）。
         // 一致する列が複数あって型が違えば、型は分からないとする。
         // 列を引く。`Err` は見つからない（定義が読めないので公開しない）、`Ok(None)` は複数あって型が違う。
-        let find = |qualifier: &[String], name: &str| -> Result<Option<&OutCol>> {
-            let mut hits = from
-                .iter()
-                .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
-                .flat_map(|(_, c)| c.iter())
-                .filter(|c| c.name == name);
-            let Some(first) = hits.next() else {
-                let shown = qualifier
-                    .iter()
-                    .chain(std::iter::once(&name.to_string()))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(".");
-                return Err(Error::new(
-                    ErrorCode::ObjectNotFound,
-                    format!("SQL compilation error: invalid identifier '{shown}'"),
-                ));
-            };
-            if hits.any(|c| c.logical_type != first.logical_type || c.nullable != first.nullable) {
-                return Ok(None);
-            }
-            Ok(Some(first))
-        };
-        // 射影の式の型。列をそのまま出す式は列を引き（見つからなければエラー）、それ以外は型が分からない。
-        let typed = |e: &Expr| -> Result<(String, bool)> {
-            let col = match e {
-                Expr::Identifier(i) => find(&[], &normalize_ident(i))?,
-                Expr::JsonAccess { .. } => return Ok(("VARIANT".into(), true)),
-                Expr::Cast { data_type, .. } => {
-                    return Ok((cast_type_name(&data_type.to_string())?, true));
-                }
-                Expr::Function(f)
-                    if normalize_name(&f.name).is_some_and(|parts| {
-                        matches!(
-                            parts.as_slice(),
-                            [name] if matches!(name.as_str(), "PARSE_JSON" | "TRY_PARSE_JSON")
-                        )
-                    }) =>
-                {
-                    return Ok(("VARIANT".into(), true));
-                }
-                Expr::Function(f)
-                    if normalize_name(&f.name).is_some_and(
-                        |parts| matches!(parts.as_slice(), [name] if name == "TO_JSON"),
-                    ) =>
-                {
-                    return Ok(("VARCHAR".into(), true));
-                }
-                Expr::Function(f)
-                    if normalize_name(&f.name).is_some_and(|parts| parts == ["IS_NULL_VALUE"]) =>
-                {
-                    return Ok(("BOOLEAN".into(), true));
-                }
-                Expr::CompoundIdentifier(parts)
-                    if parts
-                        .last()
-                        .is_some_and(|i| normalize_ident(i) == "NEXTVAL") =>
-                {
-                    return Ok(("BIGINT".into(), false));
-                }
-                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-                    let qualifier: Vec<String> = parts[..parts.len() - 1]
-                        .iter()
-                        .map(normalize_ident)
-                        .collect();
-                    find(&qualifier, &normalize_ident(&parts[parts.len() - 1]))?
-                }
-                _ => None,
-            };
-            Ok(col
-                .map(|c| (c.logical_type.clone(), c.nullable))
-                .unwrap_or_else(|| (UNKNOWN.into(), true)))
-        };
+        let types = ExprTypes { from: &from };
+        let typed = |e: &Expr| -> Result<(String, bool)> { types.typed(e) };
         let mut out = Vec::new();
         for item in &s.projection {
             match item {
@@ -516,6 +446,286 @@ impl Deriver<'_> {
     }
 }
 
+fn merge_logical_types(types: impl IntoIterator<Item = String>) -> String {
+    let mut out: Option<String> = None;
+    let mut saw_null = false;
+    for ty in types {
+        if ty.is_empty() || ty.eq_ignore_ascii_case("NULL") {
+            saw_null = true;
+            continue;
+        }
+        if ty.eq_ignore_ascii_case(UNKNOWN) {
+            return UNKNOWN.into();
+        }
+        match &out {
+            None => out = Some(ty),
+            Some(existing) if existing.eq_ignore_ascii_case(&ty) => {}
+            Some(_) => return UNKNOWN.into(),
+        }
+    }
+    out.unwrap_or_else(|| {
+        if saw_null {
+            "NULL".into()
+        } else {
+            UNKNOWN.into()
+        }
+    })
+}
+
+fn temporal_kind(ty: &str) -> Option<&'static str> {
+    let base = ty
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    Some(match base.as_str() {
+        "DATE" => "date",
+        "TIME" => "time",
+        "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => "timestamp_ntz",
+        "TIMESTAMP_LTZ" => "timestamp_ltz",
+        "TIMESTAMP_TZ" => "timestamp_tz",
+        _ => return None,
+    })
+}
+
+fn date_part_name(expr: &Expr) -> Option<&'static str> {
+    let text = match expr {
+        Expr::Identifier(i) => i.value.as_str(),
+        Expr::Value(v) => match &v.value {
+            sqlparser::ast::Value::SingleQuotedString(s) => s.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(match text.to_ascii_lowercase().as_str() {
+        "year" | "y" | "yy" | "yyyy" => "year",
+        "quarter" | "q" | "qtr" | "qq" => "quarter",
+        "month" | "mon" | "mm" | "m" => "month",
+        "week" | "w" | "wk" | "ww" => "week",
+        "day" | "d" | "dd" | "dayofmonth" => "day",
+        "hour" | "h" | "hh" | "hr" => "hour",
+        "minute" | "mi" | "min" => "minute",
+        "second" | "s" | "sec" | "ss" => "second",
+        "millisecond" | "ms" => "millisecond",
+        "microsecond" | "us" => "microsecond",
+        "nanosecond" | "ns" => "nanosecond",
+        _ => return None,
+    })
+}
+
+fn dateadd_type(part: &str, input: &str) -> String {
+    let subday = matches!(
+        part,
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond"
+    );
+    match temporal_kind(input) {
+        Some("date") if subday => "TIMESTAMP_NTZ".into(),
+        Some("date") => "DATE".into(),
+        Some("timestamp_ntz") => "TIMESTAMP_NTZ".into(),
+        Some("timestamp_ltz") => "TIMESTAMP_LTZ".into(),
+        Some("timestamp_tz") => "TIMESTAMP_TZ".into(),
+        _ => UNKNOWN.into(),
+    }
+}
+
+fn function_exprs(f: &sqlparser::ast::Function) -> Option<Vec<&Expr>> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    list.args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+
+struct ExprTypes<'a> {
+    from: &'a [(Vec<String>, Vec<OutCol>)],
+}
+
+impl<'a> ExprTypes<'a> {
+    fn find(&self, qualifier: &[String], name: &str) -> Result<Option<&'a OutCol>> {
+        let mut hits = self
+            .from
+            .iter()
+            .filter(|(q, _)| qualifier.is_empty() || q.ends_with(qualifier))
+            .flat_map(|(_, c)| c.iter())
+            .filter(|c| c.name == name);
+        let Some(first) = hits.next() else {
+            let shown = qualifier
+                .iter()
+                .chain(std::iter::once(&name.to_string()))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(".");
+            return Err(Error::new(
+                ErrorCode::ObjectNotFound,
+                format!("SQL compilation error: invalid identifier '{shown}'"),
+            ));
+        };
+        if hits.any(|c| c.logical_type != first.logical_type || c.nullable != first.nullable) {
+            return Ok(None);
+        }
+        Ok(Some(first))
+    }
+
+    fn typed(&self, e: &Expr) -> Result<(String, bool)> {
+        match e {
+            Expr::Identifier(i) => Ok(self
+                .find(&[], &normalize_ident(i))?
+                .map(|c| (c.logical_type.clone(), c.nullable))
+                .unwrap_or_else(|| (UNKNOWN.into(), true))),
+            Expr::CompoundIdentifier(parts)
+                if parts
+                    .last()
+                    .is_some_and(|i| normalize_ident(i) == "NEXTVAL") =>
+            {
+                Ok(("BIGINT".into(), false))
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let qualifier: Vec<String> = parts[..parts.len() - 1]
+                    .iter()
+                    .map(normalize_ident)
+                    .collect();
+                Ok(self
+                    .find(&qualifier, &normalize_ident(&parts[parts.len() - 1]))?
+                    .map(|c| (c.logical_type.clone(), c.nullable))
+                    .unwrap_or_else(|| (UNKNOWN.into(), true)))
+            }
+            Expr::JsonAccess { .. } => Ok(("VARIANT".into(), true)),
+            Expr::Nested(inner) => self.typed(inner),
+            Expr::Cast { data_type, .. } => Ok((cast_type_name(&data_type.to_string())?, true)),
+            Expr::TypedString(typed) => {
+                let text = typed
+                    .data_type
+                    .to_string()
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                let ty = match text.as_str() {
+                    "DATE" => "DATE",
+                    "TIME" => "TIME",
+                    "TIMESTAMP" | "TIMESTAMP_NTZ" | "DATETIME" => "TIMESTAMP_NTZ",
+                    "TIMESTAMP_LTZ" => "TIMESTAMP_LTZ",
+                    "TIMESTAMP_TZ" => "TIMESTAMP_TZ",
+                    _ => UNKNOWN,
+                };
+                Ok((ty.into(), true))
+            }
+            Expr::Value(value) => {
+                let ty = match &value.value {
+                    sqlparser::ast::Value::Null => "NULL",
+                    sqlparser::ast::Value::Boolean(_) => "BOOLEAN",
+                    sqlparser::ast::Value::Number(..) => "BIGINT",
+                    _ if matches!(
+                        &value.value,
+                        sqlparser::ast::Value::SingleQuotedString(_)
+                            | sqlparser::ast::Value::DoubleQuotedString(_)
+                            | sqlparser::ast::Value::DollarQuotedString(_)
+                            | sqlparser::ast::Value::TripleSingleQuotedString(_)
+                            | sqlparser::ast::Value::TripleDoubleQuotedString(_)
+                            | sqlparser::ast::Value::EscapedStringLiteral(_)
+                            | sqlparser::ast::Value::UnicodeStringLiteral(_)
+                            | sqlparser::ast::Value::SingleQuotedByteStringLiteral(_)
+                            | sqlparser::ast::Value::DoubleQuotedByteStringLiteral(_)
+                            | sqlparser::ast::Value::TripleSingleQuotedByteStringLiteral(_)
+                            | sqlparser::ast::Value::TripleDoubleQuotedByteStringLiteral(_)
+                            | sqlparser::ast::Value::SingleQuotedRawStringLiteral(_)
+                            | sqlparser::ast::Value::DoubleQuotedRawStringLiteral(_)
+                            | sqlparser::ast::Value::TripleSingleQuotedRawStringLiteral(_)
+                            | sqlparser::ast::Value::TripleDoubleQuotedRawStringLiteral(_)
+                            | sqlparser::ast::Value::NationalStringLiteral(_)
+                            | sqlparser::ast::Value::QuoteDelimitedStringLiteral(_)
+                            | sqlparser::ast::Value::NationalQuoteDelimitedStringLiteral(_)
+                            | sqlparser::ast::Value::HexStringLiteral(_)
+                    ) =>
+                    {
+                        "VARCHAR"
+                    }
+                    _ => UNKNOWN,
+                };
+                Ok((ty.into(), true))
+            }
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => {
+                let types = conditions
+                    .iter()
+                    .map(|c| self.typed(&c.result).map(|(t, _)| t))
+                    .chain(else_result.iter().map(|e| self.typed(e).map(|(t, _)| t)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((merge_logical_types(types), true))
+            }
+            Expr::Function(f) => {
+                let Some(parts) = normalize_name(&f.name) else {
+                    return Ok((UNKNOWN.into(), true));
+                };
+                let [name] = parts.as_slice() else {
+                    return Ok((UNKNOWN.into(), true));
+                };
+                let args = function_exprs(f).unwrap_or_default();
+                let fixed = match name.as_str() {
+                    "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
+                    "TO_JSON" => Some("VARCHAR".to_string()),
+                    "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
+                    "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),
+                    "DATEDIFF" => Some("BIGINT".to_string()),
+                    "DATEADD" if args.len() == 3 => {
+                        let part = date_part_name(args[0]);
+                        let input = self.typed(args[2]).map(|(t, _)| t)?;
+                        Some(
+                            part.map(|p| dateadd_type(p, &input))
+                                .unwrap_or_else(|| UNKNOWN.into()),
+                        )
+                    }
+                    "IFF" if args.len() == 3 => {
+                        let a = self.typed(args[1]).map(|(t, _)| t)?;
+                        let b = self.typed(args[2]).map(|(t, _)| t)?;
+                        Some(merge_logical_types([a, b]))
+                    }
+                    "DECODE" if args.len() >= 3 => {
+                        let pairs = (args.len() - 1) / 2;
+                        let mut types = Vec::with_capacity(pairs + 1);
+                        for i in 0..pairs {
+                            types.push(self.typed(args[2 + 2 * i]).map(|(t, _)| t)?);
+                        }
+                        if args.len().is_multiple_of(2) {
+                            types.push(self.typed(args[args.len() - 1]).map(|(t, _)| t)?);
+                        }
+                        Some(merge_logical_types(types))
+                    }
+                    "COALESCE" | "IFNULL" | "NVL" => Some(merge_logical_types(
+                        args.iter()
+                            .map(|arg| self.typed(arg).map(|(t, _)| t))
+                            .collect::<Result<Vec<_>>>()?,
+                    )),
+                    "NVL2" if args.len() == 3 => {
+                        let a = self.typed(args[1]).map(|(t, _)| t)?;
+                        let b = self.typed(args[2]).map(|(t, _)| t)?;
+                        Some(merge_logical_types([a, b]))
+                    }
+                    "NULLIF" | "MIN" | "MAX" | "ANY_VALUE" | "FIRST_VALUE" | "LAST_VALUE"
+                    | "LAG" | "LEAD" | "NTH_VALUE"
+                        if !args.is_empty() =>
+                    {
+                        Some(self.typed(args[0]).map(|(t, _)| t)?)
+                    }
+                    _ => None,
+                };
+                Ok((fixed.unwrap_or_else(|| UNKNOWN.into()), true))
+            }
+            _ => Ok((UNKNOWN.into(), true)),
+        }
+    }
+}
+
 fn cast_type_name(text: &str) -> Result<String> {
     let upper = text.trim().to_ascii_uppercase();
     let (base, has_args) = match upper.split_once('(') {
@@ -567,9 +777,8 @@ fn cast_type_name(text: &str) -> Result<String> {
     }
     Ok(match base {
         "VARIANT" | "OBJECT" | "ARRAY" => base.to_string(),
-        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" => {
-            "VARCHAR".into()
-        }
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHAR VARYING"
+        | "CHARACTER VARYING" => "VARCHAR".into(),
         "BIGINT" | "INT" | "INTEGER" | "SMALLINT" | "TINYINT" | "BYTEINT" => "BIGINT".into(),
         _ => upper,
     })

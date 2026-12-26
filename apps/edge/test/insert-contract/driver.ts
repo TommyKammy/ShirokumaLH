@@ -18,7 +18,8 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
     ["RID_COL_ADD","ADD COLUMN extra BIGINT"], ["RID_COL_DROP","DROP COLUMN val"],
     ["RID_COL_RENAME","RENAME COLUMN val TO renamed"], ["RID_COL_NULL","ALTER COLUMN id DROP NOT NULL"],
     ["RID_COL_TYPE","ALTER COLUMN amount SET DATA TYPE NUMBER(12,2)"],
-    ["RID_COL_BEFORE","ADD COLUMN extra BIGINT"], ["RID_COL_NOPROOF","ADD COLUMN extra BIGINT"],
+    ["RID_COL_BEFORE","ADD COLUMN extra BIGINT"], ["RID_COL_RESEND","ADD COLUMN extra BIGINT"],
+    ["RID_COL_NOPROOF","ADD COLUMN extra BIGINT"],
   ]);
   const change=probe.table==="RID_COL_ADD" && probe.stop==="next" ? "ADD COLUMN more BIGINT" : changes.get(probe.table);
   if (change) {
@@ -87,9 +88,9 @@ export async function drive(account: AccountService, probe: Probe): Promise<stri
       throw e;
     }
   }
-  const updating = /^(RID_UPD_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|VIOLATION|REVOKED|ADMIN|NULLS|CAST)|LEGACY_UPD)$/.test(probe.table);
-  const deleting = /^(RID_DEL_(ADMITTED|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|POLICY_ZERO|REVOKED|ADMIN|ADMIN_ALL)|LEGACY_DEL)$/.test(probe.table);
-  const select = /^RID_SELECT_(ADMIN|FROZEN|SELF|LEASED|FILES|CHILD|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
+  const updating = /^(RID_UPD_(ADMITTED|LEASED|FILES|CHILD|CHILD_RESEND|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|VIOLATION|REVOKED|ADMIN|NULLS|CAST)|LEGACY_UPD)$/.test(probe.table);
+  const deleting = /^(RID_DEL_(ADMITTED|LEASED|FILES|CHILD|CHILD_RESEND|CLAIMED|SENT|REPLY|ALL|ZERO|VERSION|FILTER|POLICY|POLICY_ZERO|REVOKED|ADMIN|ADMIN_ALL)|LEGACY_DEL)$/.test(probe.table);
+  const select = /^RID_SELECT_(ADMIN|FROZEN|SELF|LEASED|FILES|CHILD|CHILD_RESEND|CLAIMED|SENT|REPLY|VERSION|EMPTY|POLICY|VIEW|INVALID|NULLS|CAST)$/.test(probe.table);
   const truncate = /^RID_TRUNC_(ADMITTED|CHILD|CLAIMED|SENT|VERSION|EMPTY|REPLY)$/.test(probe.table);
   const adminRecovery = ["SOLO", "RACE", "REVOKED", "NO_PROOF"].includes(probe.table);
   const likeSources = new Map([["LIKE_FROZEN", "SRC"], ["LIKE_REPLACED", "OLD_SRC"],

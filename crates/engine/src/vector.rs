@@ -202,16 +202,9 @@ pub(crate) fn rewrite_expr(expr: &mut Expr) -> Result<()> {
 pub(crate) fn rewrite_statement(stmt: &mut DFStatement) -> Result<()> {
     match stmt {
         DFStatement::Statement(statement) => rewrite_node(statement),
-        // `explain::explain` rewrites the inner query once. Here only reject
-        // direct calls to the generated functions.
-        DFStatement::Explain(explain) => {
-            if let DFStatement::Statement(statement) = explain.statement.as_mut()
-                && let ControlFlow::Break(err) = statement.visit(&mut RejectInternal)
-            {
-                return Err(err);
-            }
-            Ok(())
-        }
+        // `explain_prepared` must not rewrite the inner query again because that
+        // would lose bound VARIANT/OBJECT/ARRAY knowledge. Rewrite it here once.
+        DFStatement::Explain(explain) => rewrite_statement(&mut explain.statement),
         _ => Ok(()),
     }
 }
@@ -895,15 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_leaves_explain_cast_for_the_explain_rewriter() {
+    fn rewrite_turns_explain_casts_into_internal_call_once() {
         for sql in [
             "EXPLAIN SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
             "EXPLAIN ANALYZE SELECT CAST('[1,0,0]' AS VECTOR(FLOAT,3))",
         ] {
             let rewritten = rewrite_sql(sql).unwrap();
             let upper = rewritten.to_ascii_uppercase();
-            assert!(upper.contains("VECTOR(FLOAT"), "{rewritten}");
-            assert!(!upper.contains("__LH_VECTOR_CAST"), "{rewritten}");
+            assert_eq!(upper.matches("__LH_VECTOR_CAST").count(), 1, "{rewritten}");
+            assert!(!upper.contains("VECTOR(FLOAT"), "{rewritten}");
         }
     }
 

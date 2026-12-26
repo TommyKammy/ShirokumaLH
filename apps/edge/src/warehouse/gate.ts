@@ -71,7 +71,7 @@ import {
   type PageObjects,
 } from "../query/store";
 import { resultCacheKey, resultFingerprint, type SavedQueryAccess } from "../query/authorization";
-import { ARROW_STREAM } from "../wire";
+import { ARROW_STREAM, decodeActiveQueryScope, decodeGateSubmitSession } from "../wire";
 import type { PoolPort } from "./pool";
 
 export interface AccountPort extends UsagePort {
@@ -228,6 +228,12 @@ interface Run {
   auditNamespace?: string;
   user?: string;
   tag?: string;
+  /** 通常SQLを発行した認証済みセッションの鍵（照合専用。応答・監査に含めない）。 */
+  session?: string;
+  /** 文ごとの照合補助ID（通常SQLのsubmitだけ。クエリID・権限判定には使わない）。 */
+  clientRequestId?: string;
+  /** WarehouseGate.submitを通る通常SQL。AI・内部読み取り・書き込みと分ける。 */
+  normalSql?: boolean;
   /** 問い合わせID（エンジンでの中断に使う）。 */
   id: string;
   /** `ABORT ALL QUERIES` で中断する。 */
@@ -599,15 +605,21 @@ export class WarehouseGate {
   }
 
   async submit(session: string, sql: string, redirected = false, allowed?: Capability[], actor?: StatementActor, objects?: PageObjects, pageRows?: number, deadlineMs?: number): Promise<GateResult> {
+    // 通常SQLの照合補助IDは、セッション鍵を変えずに内部の封筒で運ぶ（QUERY_TAGは上書きしない）。
+    const envelope = decodeGateSubmitSession(session);
     const ticket = ++this.arrivals;
-    const run: Run = { id: crypto.randomUUID(), abort: new AbortController(), sent: false };
+    const run: Run = {
+      id: crypto.randomUUID(), abort: new AbortController(), sent: false,
+      normalSql: true, session: envelope.session,
+      ...(envelope.clientRequestId === undefined ? {} : { clientRequestId: envelope.clientRequestId }),
+    };
     if (actor) run.actor = actor;
     if (objects) run.objects = objects;
     if (deadlineMs !== undefined) run.deadlineMs = deadlineMs;
     const clearDeadline = this.armRunDeadline(run);
     this.runs.add(run);
     try {
-      return await this.runStatement(session, sql, redirected, allowed, ticket, run, pageRows);
+      return await this.runStatement(envelope.session, sql, redirected, allowed, ticket, run, pageRows);
     } finally {
       clearDeadline?.();
       this.runs.delete(run);
@@ -959,9 +971,23 @@ export class WarehouseGate {
    * `reason` が `"monitor"` なら Resource Monitor の `SUSPEND_IMMEDIATE` による中断。
    */
   async activeQueries(user: string, operate: boolean, cancel?: string): Promise<Response> {
-    const visible = Array.from(this.runs).filter(run => run.sent && (run.user === user || operate));
+    const scope = decodeActiveQueryScope(user);
+    const visible = Array.from(this.runs).filter(run => {
+      if (!run.sent) return false;
+      if (scope !== null) {
+        // 限定スコープは、認証済みセッション自身が client_request_id 付きで発行した通常SQLだけ。
+        return run.normalSql === true && run.session === scope.session && run.user === scope.user &&
+          run.clientRequestId !== undefined;
+      }
+      return run.user === user || operate;
+    });
     if (cancel === undefined) {
-      return Response.json({queries: visible.map(run => ({query_id: run.id, query_tag: run.tag, warehouse_id: this.warehouse}))});
+      return Response.json({queries: visible.map(run => ({
+        query_id: run.id,
+        query_tag: run.tag,
+        warehouse_id: this.warehouse,
+        ...(run.clientRequestId === undefined ? {} : { client_request_id: run.clientRequestId }),
+      }))});
     }
     const run = visible.find(run => run.id === cancel);
     if (!run || run.size === undefined) return new Response(null, {status: 404});
@@ -1623,7 +1649,7 @@ export class WarehouseGate {
     this.clearTimer();
     this.draining = false;
     if (this.instance === null && this.previous.size === 0 && this.orphans.size === 0) {
-      await this.engine.flush();
+      if (!(await this.engine.flush())) this.retryAlarm();
       return;
     }
     // 動いているサイズと前のサイズを止める。分からなければ（DOが作り直された後・止められなかった後）、すべてのサイズを。
@@ -1642,7 +1668,8 @@ export class WarehouseGate {
     // 止めた後の停止の知らせ（drained）で、カタログが同時に動いた時間を数え終える。
     this.overlapUnreported = false;
     this.instance = null;
-    await this.engine.flush();
+    // 知らせられなかった停止（Accountの記録）が残っていれば、少し後にもう一度知らせる。
+    if (!(await this.engine.flush())) this.retryAlarm();
   }
 
   /** 手元の写しだけでの確認（awaitしない）。 */

@@ -6,15 +6,17 @@
 //! 列の改名や追加はスナップショットを変えないので、スナップショットだけを固定しても列の名前は固定されない。
 //! そこで、列の名前と型は固定したschema IDのスキーマで決め、データはスナップショットから field ID で読む。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
@@ -54,6 +56,131 @@ pub struct PinnedTable {
 /// スナップショットから読んだ列も同じfield IDを持つので、論理プランと物理プランのスキーマが揃う。
 fn pinned_arrow_schema(schema: &iceberg::spec::Schema) -> Result<SchemaRef> {
     Ok(Arc::new(schema_to_arrow_schema(schema)?))
+}
+
+/// フィルタの押し下げに使える列の対応。同じfield IDで同じArrow型の列だけを入れる。
+#[derive(Clone, Debug)]
+struct SnapshotFilterColumn {
+    snapshot_name: String,
+    data_type: DataType,
+}
+
+/// 固定したスキーマの列名から、スナップショットのスキーマの列名への対応を作る。
+/// 型が一致しない列と、スナップショットにない列（後から追加した列）は含めない。
+fn snapshot_filter_columns(
+    metadata: &iceberg::spec::TableMetadata,
+    snapshot_id: i64,
+    pinned_schema: &IcebergSchemaRef,
+    pinned_arrow: &SchemaRef,
+) -> Option<HashMap<String, SnapshotFilterColumn>> {
+    let snapshot = metadata.snapshot_by_id(snapshot_id)?;
+    let snapshot_schema = snapshot.schema(metadata).ok()?;
+    let snapshot_arrow = schema_to_arrow_schema(&snapshot_schema).ok()?;
+    let snapshot_fields = snapshot_schema.as_struct().fields();
+    let mut columns = HashMap::new();
+    for (index, pinned_field) in pinned_schema.as_struct().fields().iter().enumerate() {
+        let Some(position) = snapshot_fields
+            .iter()
+            .position(|field| field.id == pinned_field.id)
+        else {
+            continue;
+        };
+        let pinned_field_arrow = pinned_arrow.fields().get(index)?;
+        let snapshot_field_arrow = snapshot_arrow.fields().get(position)?;
+        if pinned_field_arrow.data_type() != snapshot_field_arrow.data_type() {
+            continue;
+        }
+        columns.insert(
+            pinned_field.name.clone(),
+            SnapshotFilterColumn {
+                snapshot_name: snapshot_field_arrow.name().clone(),
+                data_type: pinned_field_arrow.data_type().clone(),
+            },
+        );
+    }
+    Some(columns)
+}
+
+/// Icebergの述語変換が列の値と同じ意味で比較できる、非NULLの同型リテラルか。
+fn supported_filter_literal(value: &ScalarValue) -> bool {
+    matches!(
+        value,
+        ScalarValue::Boolean(Some(_))
+            | ScalarValue::Int32(Some(_))
+            | ScalarValue::Int64(Some(_))
+            | ScalarValue::Float64(Some(_))
+            | ScalarValue::Utf8(Some(_))
+            | ScalarValue::LargeUtf8(Some(_))
+            | ScalarValue::Binary(Some(_))
+            | ScalarValue::LargeBinary(Some(_))
+            | ScalarValue::Date32(Some(_))
+            | ScalarValue::TimestampMicrosecond(Some(_), _)
+            | ScalarValue::TimestampNanosecond(Some(_), _)
+    )
+}
+
+/// 列とリテラルが同じ型で、変換なしにIcebergの述語にできる比較か。
+fn safe_column_literal_comparison(
+    column_expr: &Expr,
+    literal_expr: &Expr,
+    columns: &HashMap<String, SnapshotFilterColumn>,
+) -> bool {
+    let (Expr::Column(column), Expr::Literal(literal, _)) = (column_expr, literal_expr) else {
+        return false;
+    };
+    let Some(info) = columns.get(&column.name) else {
+        return false;
+    };
+    !literal.is_null() && literal.data_type() == info.data_type && supported_filter_literal(literal)
+}
+
+/// 押し下げてよい式か。同型の列と非NULLリテラルの比較と、そのANDだけを許す。
+/// OR、NOT、NULL判定、IN、LIKE、関数、算術、キャストなどは、変換の意味差を避けて
+/// DataFusionのFilterへ戻す。
+fn safe_filter_expr(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> bool {
+    match expr {
+        Expr::BinaryExpr(binary) => match binary.op {
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq => {
+                safe_column_literal_comparison(&binary.left, &binary.right, columns)
+                    || safe_column_literal_comparison(&binary.right, &binary.left, columns)
+            }
+            Operator::And => {
+                safe_filter_expr(&binary.left, columns) && safe_filter_expr(&binary.right, columns)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 固定したスキーマの式を、スナップショットの列名と型で解釈できる式に直す。
+/// 安全と確認できない式は押し下げない（`None`）。
+fn snapshot_filter(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> Option<Expr> {
+    if !safe_filter_expr(expr, columns) {
+        return None;
+    }
+    let rewritten = expr
+        .clone()
+        .transform_up(|node| match node {
+            Expr::Column(column) => match columns.get(&column.name) {
+                Some(info) if info.snapshot_name != column.name => Ok(Transformed::yes(
+                    Expr::Column(datafusion::common::Column::new(
+                        column.relation,
+                        info.snapshot_name.clone(),
+                    )),
+                )),
+                _ => Ok(Transformed::no(Expr::Column(column))),
+            },
+            other => Ok(Transformed::no(other)),
+        })
+        .ok()?
+        .data;
+    Some(rewritten)
 }
 
 impl PinnedTable {
@@ -163,6 +290,16 @@ impl PinnedTable {
     pub fn iceberg_schema(&self) -> &IcebergSchemaRef {
         &self.schema
     }
+
+    fn filter_columns(&self) -> Option<HashMap<String, SnapshotFilterColumn>> {
+        let snapshot_id = self.snapshot_id?;
+        snapshot_filter_columns(
+            self.table.metadata(),
+            snapshot_id,
+            &self.schema,
+            &self.arrow_schema,
+        )
+    }
 }
 
 #[async_trait]
@@ -175,11 +312,32 @@ impl TableProvider for PinnedTable {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        let columns = self.filter_columns();
+        Ok(filters
+            .iter()
+            .map(|expr| {
+                match columns
+                    .as_ref()
+                    .and_then(|columns| snapshot_filter(expr, columns))
+                {
+                    // 条件はスナップショットの述語としてファイル・行グループの省略に使うが、
+                    // 型や述語の解釈をDataFusionの条件と同じとみなさず、外側でも必ず再評価する。
+                    Some(_) => TableProviderFilterPushDown::Inexact,
+                    None => TableProviderFilterPushDown::Unsupported,
+                }
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let wanted: Vec<usize> = match projection {
@@ -198,6 +356,13 @@ impl TableProvider for PinnedTable {
         )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mapped_filters: Vec<Expr> = match self.filter_columns() {
+            Some(columns) => filters
+                .iter()
+                .filter_map(|filter| snapshot_filter(filter, &columns))
+                .collect(),
+            None => Vec::new(),
+        };
         let snapshot = self
             .table
             .metadata()
@@ -227,7 +392,7 @@ impl TableProvider for PinnedTable {
             }
         }
         let inner_plan = inner
-            .scan(state, Some(&inner_projection), &[], limit)
+            .scan(state, Some(&inner_projection), &mapped_filters, limit)
             .await?;
         let inner_schema = inner_plan.schema();
 

@@ -1,5 +1,5 @@
 // 文の結果（HTTPの応答）をMCPの結果にする。行数・列数・本文のUTF-8バイト数を上限で切る（docs/spec/mcp-safeguards.md）。
-import { type DataType, Type, tableFromIPC } from "apache-arrow";
+import { DataType, type Timestamp, Type, tableFromIPC, type Vector } from "apache-arrow";
 import { ARROW_STREAM } from "../wire";
 
 export const MCP_MAX_ROWS = 1000;
@@ -20,6 +20,46 @@ export function decimalString(words: Uint32Array, scale: number): string {
   } else if (scale < 0 && n !== 0n) digits += "0".repeat(-scale);
   return negative ? `-${digits}` : digits;
 }
+
+const TIMESTAMP_DIGITS = [0, 3, 6, 9] as const;
+
+/** ArrowのTimestampを、Webの結果表示（apps/web/src/client.ts）と同じ形式で秒未満の整数を保って表す。 */
+function timestampText(type: Timestamp): (raw: bigint) => string {
+  const digits = TIMESTAMP_DIGITS[type.unit]!;
+  const unit = 10n ** BigInt(digits);
+  // TZはUTC、LTZは実行時のTIMEZONEがArrowに付く。NTZは時差を付けない。
+  const zone = type.timezone && type.timezone !== "UTC"
+    ? new Intl.DateTimeFormat("en-US", { timeZone: type.timezone, timeZoneName: "longOffset" })
+    : null;
+  return (raw: bigint) => {
+    const remainder = ((raw % unit) + unit) % unit;
+    const ms = Number((raw - remainder) / unit) * 1000;
+    const fraction = digits ? "." + String(remainder).padStart(digits, "0") : "";
+    // 夏時間を含めて、その行の時点の時差を使う。longOffsetはGMTまたはGMT±hh:mm。
+    const offset =
+      zone?.formatToParts(ms).find((part) => part.type === "timeZoneName")?.value.slice(3) || "+00:00";
+    const [h, m, s = 0] = offset.slice(1).split(":").map(Number);
+    const shift = (h! * 3600 + m! * 60 + s) * (offset.startsWith("-") ? -1000 : 1000);
+    const local = new Date(ms + shift).toISOString().slice(0, -5).replace("T", " ");
+    return local + fraction + (type.timezone ? " " + offset.replaceAll(":", "") : "");
+  };
+}
+
+/** Timestampの生の64ビット値を、列ベクタのチャンクをまたいで位置から読む。 */
+function rawTimestamp(vector: Vector | null | undefined, index: number): bigint | null {
+  if (!vector || !vector.isValid(index)) return null;
+  let offset = index;
+  for (const chunk of vector.data) {
+    if (offset < chunk.length) {
+      const value = (chunk.values as ArrayLike<bigint | number>)[offset];
+      if (value === null || value === undefined) return null;
+      return typeof value === "bigint" ? value : BigInt(value);
+    }
+    offset -= chunk.length;
+  }
+  return null;
+}
+
 const bytes = (value: string): number => encoder.encode(value).length;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -266,6 +306,8 @@ function cell(v: unknown, type: DataType, limit: number): unknown {
   } else if (typeof v === "bigint") {
     const number = Number(v);
     converted = Number.isSafeInteger(number) ? number : v.toString();
+  } else if (DataType.isDate(type)) {
+    converted = new Date(Number(v)).toISOString().slice(0, 10);
   } else if (v instanceof Date) converted = v.toISOString();
   else if (v instanceof Uint8Array) {
     if (4 + 2 * v.length > limit) return TOO_LARGE;
@@ -286,6 +328,7 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
     const columns = fields.map((f) => ({ name: f.name, type: String(f.type) }));
     // 列は位置で読む（同じ名前の列が2つあっても取り違えない）。
     const vectors = fields.map((_, j) => table.getChildAt(j));
+    const timestamps = fields.map((f) => (DataType.isTimestamp(f.type) ? timestampText(f.type) : null));
     const arrowInput: Record<string, unknown> = {
       ...(queryId ? { query_id: queryId } : {}),
       route: "warehouse", columns, rows: [],
@@ -299,7 +342,14 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
       if (limit < minRowBytes) return TOO_LARGE;
       const row: unknown[] = [];
       for (let j = 0; j < fields.length; j++) {
-        const value = cell(vectors[j]?.get(index), fields[j]!.type, limit);
+        const format = timestamps[j];
+        let value: unknown;
+        if (format) {
+          const raw = rawTimestamp(vectors[j], index);
+          value = cell(raw === null ? null : format(raw), fields[j]!.type, limit);
+        } else {
+          value = cell(vectors[j]?.get(index), fields[j]!.type, limit);
+        }
         if (value === TOO_LARGE) return TOO_LARGE;
         row.push(value);
       }

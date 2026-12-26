@@ -1121,6 +1121,26 @@ fn user_and_role_statements() {
         );
     }
     assert_eq!(
+        command("SHOW TASKS IN ACCOUNT"),
+        Command::Show {
+            history: false,
+            kind: ShowKind::Tasks,
+            like: None,
+            scope: ShowIn::Account,
+            page: ShowPage::default(),
+        }
+    );
+    assert_eq!(
+        command("SHOW PIPES IN ACCOUNT"),
+        Command::Show {
+            history: false,
+            kind: ShowKind::Pipes,
+            like: None,
+            scope: ShowIn::Account,
+            page: ShowPage::default(),
+        }
+    );
+    assert_eq!(
         command("DESCRIBE USER bob"),
         Command::Describe {
             signature: None,
@@ -1811,4 +1831,27 @@ fn task_commands_and_validation() {
     ] {
         assert_eq!(err(sql), expected, "{sql}");
     }
+}
+
+#[test]
+fn type_aliases_parse_and_keep_declared_names() {
+    let Command::CreateTable { columns, .. } = command(
+        "CREATE TABLE t (a DEC, b CHAR VARYING(4), c CHARACTER VARYING, d DATETIME, e TIMESTAMP, f DOUBLE PRECISION)",
+    ) else {
+        panic!("expected CREATE TABLE")
+    };
+    assert_eq!(
+        columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("A", "DEC"),
+            ("B", "CHAR VARYING(4)"),
+            ("C", "CHARACTER VARYING"),
+            ("D", "DATETIME"),
+            ("E", "TIMESTAMP"),
+            ("F", "DOUBLE PRECISION"),
+        ]
+    );
 }

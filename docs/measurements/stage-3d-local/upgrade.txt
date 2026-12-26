@@ -1,0 +1,40 @@
+PASS native: previous version creates real SQL synthetic tables
+PASS native: previous version creates baseline role and grants
+PASS native: previous edge stopped before cold backup
+PASS native: cold backup copied stopped state into dedicated temp directory
+PASS native: current version restarts same state and matches previous snapshot
+PASS native: previous operation id replay does not double-apply
+PASS native: resumed writes contain only the expected added rows
+PASS native: resumed writes add only the expected role and grants
+PASS native: source resumed state stopped before restore
+PASS native: cold backup metadata reloads from disk
+PASS native: cold backup restored into empty destination and manifest matches
+PASS native: restored destination control state matches backup
+PASS native: restored backup tables match cold backup snapshot
+PASS native: diff between resumed source and restored backup is exactly added rows
+PASS native: delta rows replayed into restored tables match resumed source
+PASS native: second delta replay does not double-apply
+PASS native: management diff between restored backup and resumed source is only added role and grants
+PASS native: management delta replay matches resumed source without duplicates
+PASS native: restore replay leaves source original tables untouched
+PASS native: own synthetic SQL resources cleaned up
+PASS workers: previous version creates real SQL synthetic tables
+PASS workers: previous version creates baseline role and grants
+PASS workers: previous edge stopped before cold backup
+PASS workers: cold backup copied stopped state into dedicated temp directory
+PASS workers: current version restarts same state and matches previous snapshot
+PASS workers: previous operation id replay does not double-apply
+PASS workers: resumed writes contain only the expected added rows
+PASS workers: resumed writes add only the expected role and grants
+PASS workers: source resumed state stopped before restore
+PASS workers: cold backup metadata reloads from disk
+PASS workers: cold backup restored into empty destination and manifest matches
+PASS workers: restored destination control state matches backup
+PASS workers: restored backup tables match cold backup snapshot
+PASS workers: diff between resumed source and restored backup is exactly added rows
+PASS workers: delta rows replayed into restored tables match resumed source
+PASS workers: second delta replay does not double-apply
+PASS workers: management diff between restored backup and resumed source is only added role and grants
+PASS workers: management delta replay matches resumed source without duplicates
+PASS workers: restore replay leaves source original tables untouched
+PASS workers: own synthetic SQL resources cleaned up

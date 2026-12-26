@@ -51,6 +51,9 @@ async function checkWidth({phase,dir,target,operationId,sql,probe}) {
 
 export async function checkColumns({phase,dir,target,operationId,sql,probe,post}) {
   const file = `${dir}/columns-${target}.json`;
+  const usage = async () => Object.fromEntries((await sql("SHOW LIMITS")).rows
+    .filter(([key]) => ["storage", "quarantined_storage"].includes(key))
+    .map(([key,,value]) => [key, Number(value)]));
   if (phase==="stop") {
     const race="INSERT_CONTRACT_DB.S.RID_NN_RACE";
     await sql(`CREATE TABLE ${race} (id BIGINT, val BIGINT)`);
@@ -82,7 +85,7 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
     console.log(`OK: ${target} SET NOT NULL concurrent insert, hidden NULL, failed replay, empty and added column`);
   }
   await checkWidth({phase,dir,target,operationId,sql,probe});
-  const cases = phase === "stop" ? ["REQUIRED","CONTEXT","REJECT","ADD","DROP","RENAME","NULL","TYPE","BEFORE","NOPROOF","REVOKED"]
+  const cases = phase === "stop" ? ["REQUIRED","CONTEXT","REJECT","ADD","DROP","RENAME","NULL","TYPE","BEFORE","RESEND","NOPROOF","REVOKED"]
     .map(point => ({point, operation:operationId(),insert:operationId()})) : JSON.parse(readFileSync(file));
   for (const {point, operation,insert} of cases) {
     const table = "RID_COL_" + point;
@@ -124,7 +127,7 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
         continue;
       }
       if(point==="CONTEXT") await sql("CREATE SCHEMA INSERT_CONTRACT_DB.OTHER_COL");
-      assert.equal(await run(point==="BEFORE"?"admitted":point==="NOPROOF"?"claimed":"sent"),"STOPPED");
+      assert.equal(await run(["BEFORE","RESEND"].includes(point)?"admitted":point==="NOPROOF"?"claimed":"sent"),"STOPPED");
       if(point==="REVOKED"){
         await sql("REVOKE ROLE COLUMN_OWNER FROM USER COLUMN_WRITER");
         assert.deepEqual((await sql(reconcile)).rows,[[operation,"CHANGED_UNPUBLISHED"]]);
@@ -171,17 +174,32 @@ export async function checkColumns({phase,dir,target,operationId,sql,probe,post}
       assert.equal(writer.operation,operation);
       await assert.rejects(sql(`ALTER TABLE ${path} DROP COLUMN amount`,operation),/OPERATION_ID_CONFLICT/);
     }
-    if(point==="BEFORE") assert.deepEqual((await sql(reconcile)).rows,[[operation,"RUNNING"]]);
-    const expected = unknown ? "UNKNOWN" : operation;
+    const resendUsage = ["BEFORE","RESEND"].includes(point) ? await usage() : undefined;
+    if(point==="BEFORE") {
+      assert.deepEqual((await sql(reconcile)).rows,[[operation,"FAILED"]]);
+      assert.deepEqual((await sql(reconcile)).rows,[[operation,"FAILED"]]);
+      assert.deepEqual(await usage(),resendUsage);
+    }
+    const expected = unknown ? "UNKNOWN" : point==="BEFORE" ? "CATALOG_VERSION_CHANGED" : operation;
     assert.deepEqual(await Promise.all([run(),run()]),[expected,expected]);
     const state=(await sql(`SHOW OPERATIONS ID = '${operation}'`)).rows;
     assert.equal(state.length,1);
-    assert.equal(state[0][2],unknown?"UNKNOWN":"COMMITTED");
+    assert.equal(state[0][2],unknown?"UNKNOWN":point==="BEFORE"?"FAILED":"COMMITTED");
+    if(point==="BEFORE") {
+      assert.deepEqual(await usage(),resendUsage);
+      assert.deepEqual((await sql(reconcile)).rows,[[operation,"FAILED"]]);
+    }
+    if(point==="RESEND") {
+      assert.equal((await usage()).quarantined_storage,resendUsage.quarantined_storage);
+      assert.deepEqual((await sql(reconcile)).rows,[[operation,"COMMITTED"]]);
+    }
     const extra = ["EXTRA","BIGINT","Y"];
     if (["DROP","REVOKED"].includes(point)) {
       await checkRow([id,amount],[1,true]);
-    } else if (["CONTEXT","ADD","BEFORE"].includes(point)) {
+    } else if (["CONTEXT","ADD","RESEND"].includes(point)) {
       await checkRow([...old,extra],[1,77,true,null]);
+    } else if (point === "BEFORE") {
+      await checkRow(old,[1,77,true]);
     } else {
       const schema = {
         RENAME: [id,["RENAMED","BIGINT","Y"],amount],

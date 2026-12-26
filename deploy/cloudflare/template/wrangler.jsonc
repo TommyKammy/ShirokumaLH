@@ -1,0 +1,12 @@
+// 3D-02: Deploy ボタンで配備する導入ガイド専用の静的 Workers Assets テンプレート。
+// ShirokumaLH 本体（Worker / DO / D1 / R2 / Basin / Pipelines / ステージ / OIDC）や
+// 秘密・環境変数・外部サービス・バインディングは含めない。ガイドだけを配備する。
+{
+  "name": "shirokumalh-deploy-guide",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public"
+  }
+}

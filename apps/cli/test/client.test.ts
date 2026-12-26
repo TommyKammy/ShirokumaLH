@@ -130,3 +130,49 @@ it("実行条件の取得中に中断した書き込みは送信しない", asyn
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(report).not.toHaveBeenCalled();
 });
+
+it("PAT は SQL API へ直接 Bearer で提示し、状態なしでページを最後まで取得する", async () => {
+  classify();
+  fetcher.mockResolvedValueOnce(arrow(9007199254740993n, true, page + 1))
+    .mockResolvedValueOnce(arrow(2n));
+  const result = await execute({ ...choices, pageSize: 1 }, undefined, "SELECT N FROM T", report, undefined, "pat-token");
+  expect(result.rows).toEqual([["9007199254740993"], ["2"]]);
+  expect(result.queryId).toBe(query);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  for (const [, req] of fetcher.mock.calls) {
+    expect(req?.redirect).toBe("error");
+    expect(req?.headers).toMatchObject({ authorization: "Bearer pat-token", "x-shirokuma-client": "CLI" });
+  }
+});
+
+it("PAT の書き込みは送信せず拒否し、セッション状態を参照しない", async () => {
+  classify(true);
+  await expect(execute(choices, undefined, write, report, undefined, "pat-token")).rejects.toThrow(/読み取り専用/);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher.mock.calls[0]![0]).toBe(origin + "/v1/sql/classify");
+  expect(report).not.toHaveBeenCalled();
+});
+
+it("PAT の失効・エラーは途中結果を返さず、コードと query_id だけを示して秘密を出さない", async () => {
+  classify();
+  fetcher.mockResolvedValueOnce(arrow(1n, true, page + 1))
+    .mockResolvedValueOnce(Response.json({ code: "PAT_REVOKED", message: "secret pat-token" }, { status: 401 }));
+  const revoked = await execute(choices, undefined, "SELECT N FROM T", report, undefined, "pat-token")
+    .then(() => undefined, (error: unknown) => error as Error);
+  expect(revoked).toBeInstanceOf(Error);
+  expect(revoked!.message).toMatch(/SESSION_EXPIRED SHIROKUMA_PAT/);
+  expect(revoked!.message).not.toContain("pat-token");
+  expect(fetcher.mock.calls[2]![0]).toBe(origin + page + 1);
+  expect(fetcher.mock.calls[2]![1]!.headers).toMatchObject({ authorization: "Bearer pat-token" });
+
+  classify();
+  fetcher.mockResolvedValueOnce(Response.json(
+    { code: "INSUFFICIENT_PRIVILEGES", message: "private pat-token SELECT" },
+    { status: 403, headers: { "x-shirokuma-query-id": query } },
+  ));
+  const denied = await execute(choices, undefined, "SELECT secret", report, undefined, "pat-token")
+    .then(() => undefined, (error: unknown) => error as Error);
+  expect(denied).toBeInstanceOf(Error);
+  expect(denied!.message).toBe("INSUFFICIENT_PRIVILEGES (HTTP 403) query_id: " + query);
+  expect(denied!.message).not.toMatch(/pat-token|secret|private/);
+});

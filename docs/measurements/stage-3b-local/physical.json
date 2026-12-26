@@ -1,0 +1,638 @@
+{
+  "ok": true,
+  "run": "3c028af6e6",
+  "environment": {
+    "lakekeeper": "http://localhost:8181",
+    "s3": "http://localhost:8333",
+    "warehouse": "shirokuma",
+    "source_bucket": "warehouse",
+    "destination_buckets": [
+      "s3bphys-3c028af6e6-d1",
+      "s3bphys-3c028af6e6-d2"
+    ],
+    "destination_representation": "separate fresh empty local directories used as buckets",
+    "temporary_root_removed": true
+  },
+  "synthetic": {
+    "namespace": "d_cc9e74b67ac349eeb4ee77c8412c8a81",
+    "tables": {
+      "source": {
+        "namespace": "d_cc9e74b67ac349eeb4ee77c8412c8a81",
+        "table": "t_3df3fd9cc7524c0e829de3d23c4e1fe9",
+        "metadata": "s3://warehouse/01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/00003-01a2b1c2-de76-72eb-b68c-6c00142019a9.gz.metadata.json"
+      },
+      "clone": {
+        "namespace": "d_cc9e74b67ac349eeb4ee77c8412c8a81",
+        "table": "t_0b74c4cbb254462397569dcc87ac74eb",
+        "metadata": "s3://warehouse/01a2b1c2-de2b-70f2-93a4-4556b253d293/metadata/00000-01a2b1c2-de2b-70f2-93a4-4556b253d293.metadata.json"
+      }
+    },
+    "shared_clone_method": "engine registerTable",
+    "expected_rows": {
+      "source": 7,
+      "clone": 5
+    }
+  },
+  "destination_objects": {
+    "dest1": 14,
+    "dest2": 14
+  },
+  "verification": {
+    "checks": [
+      {
+        "detail": "warehouse",
+        "name": "source: backup bucket",
+        "ok": true
+      },
+      {
+        "name": "source: quiescent inventory",
+        "ok": true
+      },
+      {
+        "name": "source: non-empty object inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14
+        },
+        "name": "source: actual object bytes match inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": 7,
+          "source": 13
+        },
+        "name": "source: metadata/manifest closure parsed",
+        "ok": true
+      },
+      {
+        "name": "source: every inventory object is referenced exactly by role",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-snap-568282166702588133.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-snap-77667451807029965.avro"
+        ],
+        "name": "source: shared CLONE manifest list present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-568282166702588133-m1.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-77667451807029965-m1.avro"
+        ],
+        "name": "source: shared CLONE manifest present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet"
+        ],
+        "name": "source: shared CLONE Parquet present",
+        "ok": true
+      },
+      {
+        "name": "source: table metadata not shared",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": {
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          },
+          "source": {
+            "4455885006762847756": 3,
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          }
+        },
+        "name": "source: physical Parquet rows and manifest counts match",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": "01a2b1c2-de2b-70f2-93a4-4556b253d293",
+          "source": "01a2b1c2-dda2-7485-a11a-09fa7fe19824"
+        },
+        "name": "source: distinct table UUIDs",
+        "ok": true
+      },
+      {
+        "name": "source/source: location in bucket",
+        "ok": true
+      },
+      {
+        "name": "source/clone: location in bucket",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14,
+          "parquet_rows_read": 7,
+          "parts": null,
+          "shared": {
+            "data": 2,
+            "manifest": 2,
+            "manifest-list": 2,
+            "metadata": 0
+          },
+          "tables": 2
+        },
+        "name": "source: stage complete",
+        "ok": true
+      },
+      {
+        "detail": "s3bphys-3c028af6e6-d1",
+        "name": "dest1: backup bucket",
+        "ok": true
+      },
+      {
+        "name": "dest1: quiescent inventory",
+        "ok": true
+      },
+      {
+        "name": "dest1: non-empty object inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14
+        },
+        "name": "dest1: actual object bytes match inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "bytes": 27535,
+          "chunks": 14,
+          "items": 14,
+          "parts": 9
+        },
+        "name": "dest1: transfer parts cover all objects",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": 7,
+          "source": 13
+        },
+        "name": "dest1: metadata/manifest closure parsed",
+        "ok": true
+      },
+      {
+        "name": "dest1: every inventory object is referenced exactly by role",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-snap-568282166702588133.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-snap-77667451807029965.avro"
+        ],
+        "name": "dest1: shared CLONE manifest list present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-568282166702588133-m1.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-77667451807029965-m1.avro"
+        ],
+        "name": "dest1: shared CLONE manifest present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet"
+        ],
+        "name": "dest1: shared CLONE Parquet present",
+        "ok": true
+      },
+      {
+        "name": "dest1: table metadata not shared",
+        "ok": true
+      },
+      {
+        "name": "dest1: shared object keys preserved",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": {
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          },
+          "source": {
+            "4455885006762847756": 3,
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          }
+        },
+        "name": "dest1: physical Parquet rows and manifest counts match",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e",
+          "source": "ff4e5cb3-7767-57b4-ae59-64d80237d099"
+        },
+        "name": "dest1: distinct table UUIDs",
+        "ok": true
+      },
+      {
+        "name": "dest1/source: location in bucket",
+        "ok": true
+      },
+      {
+        "name": "dest1/clone: location in bucket",
+        "ok": true
+      },
+      {
+        "name": "dest1: stage index bucket",
+        "ok": true
+      },
+      {
+        "name": "dest1: stage index objects",
+        "ok": true
+      },
+      {
+        "detail": {
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824": "ff4e5cb3-7767-57b4-ae59-64d80237d099",
+          "01a2b1c2-de2b-70f2-93a4-4556b253d293": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e"
+        },
+        "name": "dest1: uuid mapping shape",
+        "ok": true
+      },
+      {
+        "detail": {
+          "mapped": "ff4e5cb3-7767-57b4-ae59-64d80237d099",
+          "new": "ff4e5cb3-7767-57b4-ae59-64d80237d099",
+          "old": "01a2b1c2-dda2-7485-a11a-09fa7fe19824"
+        },
+        "name": "dest1/source: uuid mapping rewritten",
+        "ok": true
+      },
+      {
+        "name": "dest1/source: uuid changed",
+        "ok": true
+      },
+      {
+        "detail": {
+          "mapped": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e",
+          "new": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e",
+          "old": "01a2b1c2-de2b-70f2-93a4-4556b253d293"
+        },
+        "name": "dest1/clone: uuid mapping rewritten",
+        "ok": true
+      },
+      {
+        "name": "dest1/clone: uuid changed",
+        "ok": true
+      },
+      {
+        "name": "dest1/source: metadata preserved except relocation",
+        "ok": true
+      },
+      {
+        "name": "dest1/source: uuid differs from previous stage",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+        "name": "dest1/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/c6b69435fc53471abff4f2690bc9c85d-01a2b1c2-de60-7185-a1cc-aeba4e186c39-00000.parquet",
+        "name": "dest1/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet",
+        "name": "dest1/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "name": "dest1/clone: metadata preserved except relocation",
+        "ok": true
+      },
+      {
+        "name": "dest1/clone: uuid differs from previous stage",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+        "name": "dest1/clone: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet",
+        "name": "dest1/clone: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14,
+          "parquet_rows_read": 7,
+          "parts": {
+            "bytes": 27535,
+            "chunks": 14,
+            "items": 14,
+            "parts": 9
+          },
+          "shared": {
+            "data": 2,
+            "manifest": 2,
+            "manifest-list": 2,
+            "metadata": 0
+          },
+          "tables": 2
+        },
+        "name": "dest1: stage complete",
+        "ok": true
+      },
+      {
+        "detail": "s3bphys-3c028af6e6-d2",
+        "name": "dest2: backup bucket",
+        "ok": true
+      },
+      {
+        "name": "dest2: quiescent inventory",
+        "ok": true
+      },
+      {
+        "name": "dest2: non-empty object inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14
+        },
+        "name": "dest2: actual object bytes match inventory",
+        "ok": true
+      },
+      {
+        "detail": {
+          "bytes": 27534,
+          "chunks": 14,
+          "items": 14,
+          "parts": 9
+        },
+        "name": "dest2: transfer parts cover all objects",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": 7,
+          "source": 13
+        },
+        "name": "dest2: metadata/manifest closure parsed",
+        "ok": true
+      },
+      {
+        "name": "dest2: every inventory object is referenced exactly by role",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-snap-568282166702588133.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-snap-77667451807029965.avro"
+        ],
+        "name": "dest2: shared CLONE manifest list present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/78f9d7e2f9b14e0a90e3306ab4eecb2a-568282166702588133-m1.avro",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/metadata/fdfa24cf11bd44ed80595bc461f284ee-77667451807029965-m1.avro"
+        ],
+        "name": "dest2: shared CLONE manifest present",
+        "ok": true
+      },
+      {
+        "detail": [
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+          "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet"
+        ],
+        "name": "dest2: shared CLONE Parquet present",
+        "ok": true
+      },
+      {
+        "name": "dest2: table metadata not shared",
+        "ok": true
+      },
+      {
+        "name": "dest2: shared object keys preserved",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": {
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          },
+          "source": {
+            "4455885006762847756": 3,
+            "568282166702588133": 2,
+            "77667451807029965": 1
+          }
+        },
+        "name": "dest2: physical Parquet rows and manifest counts match",
+        "ok": true
+      },
+      {
+        "detail": {
+          "clone": "84db814e-48db-5538-b3d3-1a585c373e1c",
+          "source": "b9831a70-2215-5fb7-9f20-a5471b962d7f"
+        },
+        "name": "dest2: distinct table UUIDs",
+        "ok": true
+      },
+      {
+        "name": "dest2/source: location in bucket",
+        "ok": true
+      },
+      {
+        "name": "dest2/clone: location in bucket",
+        "ok": true
+      },
+      {
+        "name": "dest2: stage index bucket",
+        "ok": true
+      },
+      {
+        "name": "dest2: stage index objects",
+        "ok": true
+      },
+      {
+        "detail": {
+          "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e": "84db814e-48db-5538-b3d3-1a585c373e1c",
+          "ff4e5cb3-7767-57b4-ae59-64d80237d099": "b9831a70-2215-5fb7-9f20-a5471b962d7f"
+        },
+        "name": "dest2: uuid mapping shape",
+        "ok": true
+      },
+      {
+        "detail": {
+          "mapped": "b9831a70-2215-5fb7-9f20-a5471b962d7f",
+          "new": "b9831a70-2215-5fb7-9f20-a5471b962d7f",
+          "old": "ff4e5cb3-7767-57b4-ae59-64d80237d099"
+        },
+        "name": "dest2/source: uuid mapping rewritten",
+        "ok": true
+      },
+      {
+        "name": "dest2/source: uuid changed",
+        "ok": true
+      },
+      {
+        "detail": {
+          "mapped": "84db814e-48db-5538-b3d3-1a585c373e1c",
+          "new": "84db814e-48db-5538-b3d3-1a585c373e1c",
+          "old": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e"
+        },
+        "name": "dest2/clone: uuid mapping rewritten",
+        "ok": true
+      },
+      {
+        "name": "dest2/clone: uuid changed",
+        "ok": true
+      },
+      {
+        "name": "dest2/source: metadata preserved except relocation",
+        "ok": true
+      },
+      {
+        "name": "dest2/source: uuid differs from previous stage",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+        "name": "dest2/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/c6b69435fc53471abff4f2690bc9c85d-01a2b1c2-de60-7185-a1cc-aeba4e186c39-00000.parquet",
+        "name": "dest2/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet",
+        "name": "dest2/source: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "name": "dest2/clone: metadata preserved except relocation",
+        "ok": true
+      },
+      {
+        "name": "dest2/clone: uuid differs from previous stage",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/78f9d7e2f9b14e0a90e3306ab4eecb2a-01a2b1c2-de09-76bd-97e1-f93a42ecc1e6-00000.parquet",
+        "name": "dest2/clone: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": "01a2b1c2-dda2-7485-a11a-09fa7fe19824/data/fdfa24cf11bd44ed80595bc461f284ee-01a2b1c2-ddcc-71ef-aa6b-4f0715ab9c46-00000.parquet",
+        "name": "dest2/clone: Parquet bytes unchanged",
+        "ok": true
+      },
+      {
+        "detail": {
+          "objects": 14,
+          "parquet_rows_read": 7,
+          "parts": {
+            "bytes": 27534,
+            "chunks": 14,
+            "items": 14,
+            "parts": 9
+          },
+          "shared": {
+            "data": 2,
+            "manifest": 2,
+            "manifest-list": 2,
+            "metadata": 0
+          },
+          "tables": 2
+        },
+        "name": "dest2: stage complete",
+        "ok": true
+      }
+    ],
+    "failures": [],
+    "limitations": [
+      {
+        "item": "alternate Lakekeeper registration and engine SQL re-read after transfer",
+        "reason": "This trial is limited to actual Iceberg file read-back in separate local destination directories. Catalog re-registration and SQL re-read on the isolated stack are handled by scripts/stage3b-catalog.mjs.",
+        "status": "out_of_scope"
+      }
+    ],
+    "metrics": {
+      "dest1": {
+        "bucket": "s3bphys-3c028af6e6-d1",
+        "objects": 14,
+        "parquet_rows_read": 7,
+        "parts": {
+          "bytes": 27535,
+          "chunks": 14,
+          "items": 14,
+          "parts": 9
+        },
+        "shared": {
+          "data": 2,
+          "manifest": 2,
+          "manifest-list": 2,
+          "metadata": 0
+        },
+        "uuids": {
+          "clone": "2c37275f-f23a-59a1-870a-0c4ba4a3aa5e",
+          "source": "ff4e5cb3-7767-57b4-ae59-64d80237d099"
+        }
+      },
+      "dest2": {
+        "bucket": "s3bphys-3c028af6e6-d2",
+        "objects": 14,
+        "parquet_rows_read": 7,
+        "parts": {
+          "bytes": 27534,
+          "chunks": 14,
+          "items": 14,
+          "parts": 9
+        },
+        "shared": {
+          "data": 2,
+          "manifest": 2,
+          "manifest-list": 2,
+          "metadata": 0
+        },
+        "uuids": {
+          "clone": "84db814e-48db-5538-b3d3-1a585c373e1c",
+          "source": "b9831a70-2215-5fb7-9f20-a5471b962d7f"
+        }
+      },
+      "source": {
+        "bucket": "warehouse",
+        "objects": 14,
+        "parquet_rows_read": 7,
+        "parts": null,
+        "shared": {
+          "data": 2,
+          "manifest": 2,
+          "manifest-list": 2,
+          "metadata": 0
+        },
+        "uuids": {
+          "clone": "01a2b1c2-de2b-70f2-93a4-4556b253d293",
+          "source": "01a2b1c2-dda2-7485-a11a-09fa7fe19824"
+        }
+      }
+    },
+    "ok": true
+  }
+}

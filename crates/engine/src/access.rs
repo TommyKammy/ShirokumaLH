@@ -13,7 +13,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::error::Result as DFResult;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use serde::Serialize;
 
@@ -179,6 +179,22 @@ impl TableProvider for AccessProvider {
 
     fn table_type(&self) -> TableType {
         self.inner.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        if self.domain.eq_ignore_ascii_case("VIEW") {
+            // ビューの参照列はscanの投影で記録する。条件をビューへ押し下げると条件専用列が
+            // 投影から外れ、ACCESS_HISTORYのdirect（VIEW）から条件列が消えるため従来どおり止める。
+            return Ok(vec![
+                TableProviderFilterPushDown::Unsupported;
+                filters.len()
+            ]);
+        }
+        // 参照の記録はscanの投影で行う。押し下げの可否は内側のプロバイダの契約に従う。
+        self.inner.supports_filters_pushdown(filters)
     }
 
     async fn scan(
@@ -459,6 +475,18 @@ mod tests {
         let mut both = collected(r#"SELECT "X", "C" FROM "DB"."S"."V""#).await;
         assert_eq!(columns(&both, "base", "DB.S.T"), ["A", "B", "C"]);
         both["modified"] = serde_json::json!([]);
+    }
+
+    #[tokio::test]
+    async fn access_history_view_records_filter_columns_without_pushdown() {
+        let access =
+            collected(r#"SELECT v."X" AS "ALIAS" FROM "DB"."S"."V" AS v WHERE v."C" = 'c2'"#).await;
+        let mut direct = columns(&access, "direct", "DB.S.V");
+        direct.sort();
+        assert_eq!(direct, ["C", "X"]);
+        let mut base = columns(&access, "base", "DB.S.T");
+        base.sort();
+        assert_eq!(base, ["A", "B", "C"]);
     }
 
     #[tokio::test]

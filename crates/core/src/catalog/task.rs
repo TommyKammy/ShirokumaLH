@@ -186,8 +186,10 @@ impl Catalog {
             warehouse: Some(run.warehouse),
             database: Some(run.database_id),
             schema: Some(run.schema_id),
-            role_only: true,
             params: Params::new(),
+            role_only: true,
+            fixed_role: false,
+            read_only: false,
         }
     }
 

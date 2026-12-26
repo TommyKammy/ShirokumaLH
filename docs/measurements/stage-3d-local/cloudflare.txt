@@ -1,0 +1,21 @@
+--dry-run: exiting now.
+--dry-run: exiting now.
+--dry-run: exiting now.
+--dry-run: exiting now.
+--dry-run: exiting now.
+OK Account DO SQL transfer, AI ledger restore, rollback and no overwrite
+OK freeze confirmation
+OK stop point, confirmation, GC readers and empty destination
+OK type-aware physical UUID and location mapping
+OK lossless JSON number, formatting and raw-string preservation
+OK ML artifact physical pins, re-transfer, preservation and rejection
+OK ML artifact fingerprint tracking, retrains, re-transfer and rejection
+OK split round trip x2: 2999 rows
+OK split round trip x2: 3000 rows
+OK split round trip x2: 3001 rows
+OK split round trip x2: 20000 rows
+OK split file transfer and atomic manifest
+OK split failure rollback and retry
+OK auth invalidation and history consistency
+OK stopped transfer ledger regression suite
+OK Wrangler local Account DO restore revoked old session exactly once and froze new work

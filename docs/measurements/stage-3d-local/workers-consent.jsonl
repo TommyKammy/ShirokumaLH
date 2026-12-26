@@ -1,0 +1,8 @@
+{"time":"2026-12-26T14:51:57.332Z","mode":"mail","action":"cancel-login","login":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:51:58.256Z","mode":"mail","action":"deny","login":true,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:51:59.731Z","mode":"mail","action":"cancel","login":false,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:52:00.705Z","mode":"mail","action":"allow","login":true,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":true,"error":null,"granted":"openid sql:read","whoami":{"user":"QAB13E93","capabilities":["read"],"scopes":["openid","sql:read"]}}
+{"time":"2026-12-26T14:52:23.366Z","mode":"oidc","action":"cancel-login","login":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:52:24.300Z","mode":"oidc","action":"deny","login":true,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:52:25.752Z","mode":"oidc","action":"cancel","login":false,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":false,"error":"access_denied"}
+{"time":"2026-12-26T14:52:26.700Z","mode":"oidc","action":"allow","login":true,"scopes":["openid","sql:read"],"matched":true,"returnedState":true,"codeIssued":true,"error":null,"granted":"openid sql:read","whoami":{"user":"ADMIN","capabilities":["read"],"scopes":["openid","sql:read"]}}

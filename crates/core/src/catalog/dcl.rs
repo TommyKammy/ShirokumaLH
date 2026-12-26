@@ -371,6 +371,7 @@ impl Catalog {
             for o in c.objects.values_mut() {
                 if o.owner == r {
                     o.owner = heir;
+                    super::stop_periodic_on_owner_change(o);
                 }
             }
             let regrant: Vec<(GrantKey, bool)> = c
@@ -1100,6 +1101,7 @@ impl Catalog {
             _ => {}
         }
         let target = GrantTarget::Object(id);
+        let old_owner = self.objects[&id].owner;
         let had_root: Vec<GrantKey> = self
             .grants_on(target)
             .map(|(k, _)| *k)
@@ -1125,6 +1127,9 @@ impl Catalog {
         }
         // 所有で得ていた READ がなくなり、WRITE だけが残る移転は拒否する（仕様書 §4.2）。
         self.check_stage_read_prerequisite(Some(target))?;
+        if old_owner != new_owner {
+            super::stop_periodic_on_owner_change(self.object_mut(id)?);
+        }
         Ok(())
     }
 

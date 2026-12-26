@@ -2,12 +2,14 @@
 
 use shirokuma_contracts::capability::{Capabilities, Route};
 use shirokuma_contracts::command::{Command, CopyFile, ObjectType, StageKind};
-use shirokuma_contracts::result::ResultSet;
+use shirokuma_contracts::result::{ResultSet, Value};
 use shirokuma_contracts::scope::{StageBinding, StageSource, WarehouseRequest};
-use shirokuma_core::catalog::{BootstrapConfig, Catalog, FirstAdmin, SystemRoles};
+use shirokuma_core::catalog::{
+    BootstrapConfig, Catalog, CloneSpec, CreateMode, CreateOutcome, FirstAdmin, SystemRoles,
+};
 use shirokuma_core::error::{ErrorCode, Result};
 use shirokuma_core::id::{ExternalId, IdAllocator, ObjectId, OperationId, Timestamp};
-use shirokuma_core::ident::Ident;
+use shirokuma_core::ident::{Ident, ObjectName};
 use shirokuma_core::kind::ObjectKind;
 use shirokuma_core::session::Session;
 use shirokuma_sql::bind::Bound;
@@ -131,6 +133,11 @@ fn ingest_parser_accepts_implicit_stages_integration_pipe_and_export() {
         Capabilities::READ
     );
     assert_eq!(command("SHOW PIPES").capabilities(), Capabilities::READ);
+    assert_eq!(command("SHOW TASKS").capabilities(), Capabilities::READ);
+    assert_eq!(
+        command("SHOW TASKS IN ACCOUNT").capabilities(),
+        Capabilities::READ
+    );
     let integration = command(
         "CREATE STORAGE INTEGRATION S3_CONN TYPE=EXTERNAL_STAGE STORAGE_PROVIDER='S3' ENABLED=TRUE STORAGE_ALLOWED_LOCATIONS=('s3://bucket/allowed/')",
     );
@@ -304,6 +311,388 @@ fn ingest_control_integration_and_pipe_lifecycle() {
     assert_eq!(fx.run("SHOW PIPES").rows.len(), 0);
     fx.run("DROP STAGE EXT");
     fx.run("DROP STORAGE INTEGRATION INT1");
+}
+
+#[test]
+fn pipe_ownership_change_and_role_drop_pause_until_resume() {
+    let mut fx = Fx::new();
+    fx.run("CREATE WAREHOUSE WH");
+    fx.run("USE WAREHOUSE WH");
+    fx.run("CREATE DATABASE D");
+    fx.run("CREATE SCHEMA D.S");
+    fx.run("USE SCHEMA D.S");
+    fx.run("CREATE TABLE T (ID BIGINT)");
+    fx.run("CREATE STAGE ST");
+    fx.run("CREATE PIPE P AUTO_INGEST=TRUE AS COPY INTO T FROM @ST/in");
+    fx.run("CREATE ROLE R_OWN");
+    fx.run("GRANT ROLE R_OWN TO USER ADMIN");
+    fx.run("GRANT USAGE ON DATABASE D TO ROLE R_OWN");
+    fx.run("GRANT USAGE ON SCHEMA D.S TO ROLE R_OWN");
+    fx.run("GRANT USAGE ON WAREHOUSE WH TO ROLE R_OWN");
+    let pipe = fx
+        .cat
+        .objects()
+        .find(|o| o.kind == ObjectKind::Pipe && o.name == Ident::unquoted("P").unwrap())
+        .unwrap()
+        .id;
+    let due = fx.cat.pipe_detail(pipe).unwrap().next_check_at.unwrap();
+    fx.run("GRANT OWNERSHIP ON PIPE P TO ROLE R_OWN");
+    let detail = fx.cat.pipe_detail(pipe).unwrap().clone();
+    assert!(detail.paused);
+    assert_eq!(detail.next_check_at, None);
+    assert_eq!(
+        fx.cat.object(pipe).unwrap().owner,
+        fx.cat
+            .lookup(ObjectKind::Role, None, &Ident::unquoted("R_OWN").unwrap())
+            .unwrap()
+    );
+    assert!(fx.cat.pipe_tick(due).unwrap().is_empty());
+    assert!(
+        fx.try_run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = FALSE")
+            .is_err()
+    );
+
+    // 新所有者の明示再開でのみ予約と実行が再開する。
+    fx.run("USE ROLE R_OWN");
+    fx.run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = FALSE");
+    let due = fx.cat.pipe_detail(pipe).unwrap().next_check_at.unwrap();
+    let launched = fx.cat.pipe_tick(due).unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(
+        fx.cat.pipe_run(launched[0]).unwrap().owner,
+        fx.cat
+            .lookup(ObjectKind::Role, None, &Ident::unquoted("R_OWN").unwrap())
+            .unwrap()
+    );
+
+    // ロール削除で所有が戻っても停止し、再承認が要る。
+    fx.run("USE ROLE ACCOUNTADMIN");
+    fx.run("DROP ROLE R_OWN");
+    let detail = fx.cat.pipe_detail(pipe).unwrap().clone();
+    assert!(detail.paused);
+    assert_eq!(detail.next_check_at, None);
+    assert_eq!(
+        fx.cat.object(pipe).unwrap().owner,
+        fx.cat.system_roles().accountadmin
+    );
+    assert!(
+        fx.cat
+            .pipe_tick(Timestamp(due.0.saturating_add(60_000_000)))
+            .unwrap()
+            .is_empty()
+    );
+    fx.run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = FALSE");
+    let detail = fx.cat.pipe_detail(pipe).unwrap();
+    assert!(!detail.paused);
+    assert!(detail.next_check_at.is_some());
+}
+
+#[test]
+fn show_pipes_reports_state_schedule_history_permissions_and_clone_source() {
+    let mut fx = Fx::new();
+    fx.run("CREATE WAREHOUSE WH");
+    fx.run("USE WAREHOUSE WH");
+    fx.run("CREATE DATABASE D");
+    fx.run("CREATE SCHEMA D.S");
+    fx.run("USE SCHEMA D.S");
+    fx.run("CREATE TABLE T (ID BIGINT)");
+    fx.run("CREATE STAGE ST");
+    fx.run("CREATE PIPE P AUTO_INGEST=TRUE AS COPY INTO T FROM @ST/in");
+    let pipe = fx
+        .cat
+        .objects()
+        .find(|o| o.kind == ObjectKind::Pipe && o.name.as_str() == "P")
+        .unwrap()
+        .id;
+    let wh = fx
+        .cat
+        .lookup(ObjectKind::Warehouse, None, &Ident::unquoted("WH").unwrap())
+        .unwrap();
+    let warehouse_before = fx.cat.object(wh).unwrap().clone();
+    let runs_before = fx.cat.pipe_runs().count();
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    assert_eq!(fx.cat.object(wh).unwrap(), &warehouse_before);
+    assert_eq!(fx.cat.pipe_runs().count(), runs_before);
+    assert_eq!(
+        r.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "created_on",
+            "name",
+            "database_name",
+            "schema_name",
+            "definition",
+            "owner",
+            "comment",
+            "pipe_execution_paused",
+            "state",
+            "next_scheduled_time",
+            "last_state",
+            "last_scheduled_time",
+            "last_error_code",
+            "can_operate",
+            "clone_source",
+            "run_counts_utc",
+        ]
+    );
+    assert_eq!(r.rows.len(), 1);
+    let row = &r.rows[0];
+    assert_eq!(row[1], Value::Text("P".into()));
+    assert_eq!(row[2], Value::Text("D".into()));
+    assert_eq!(row[3], Value::Text("S".into()));
+    assert_eq!(row[5], Value::Text("ACCOUNTADMIN".into()));
+    assert_eq!(row[7], Value::Bool(false));
+    assert_eq!(row[8], Value::Text("STARTED".into()));
+    let next = fx.cat.pipe_detail(pipe).unwrap().next_check_at.unwrap();
+    assert_eq!(row[9], Value::Int(next.0));
+    assert_eq!(row[10], Value::Null);
+    assert_eq!(row[11], Value::Null);
+    assert_eq!(row[12], Value::Null);
+    assert_eq!(row[13], Value::Bool(true));
+    assert_eq!(row[14], Value::Null);
+    assert_eq!(row[15], Value::Text("{}".into()));
+
+    // 停止で次回予定は NULL、再開で実値に戻る。履歴は停止中も保つ。
+    fx.run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = TRUE");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let row = &r.rows[0];
+    assert_eq!(row[7], Value::Bool(true));
+    assert_eq!(row[8], Value::Text("SUSPENDED".into()));
+    assert_eq!(row[9], Value::Null);
+    assert_eq!(row[10], Value::Null);
+    fx.run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = FALSE");
+    let next = fx.cat.pipe_detail(pipe).unwrap().next_check_at.unwrap();
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let row = &r.rows[0];
+    assert_eq!(row[7], Value::Bool(false));
+    assert_eq!(row[8], Value::Text("STARTED".into()));
+    assert_eq!(row[9], Value::Int(next.0));
+    let launched = fx.cat.pipe_tick(next).unwrap();
+    assert_eq!(launched.len(), 1);
+    let run = fx.cat.pipe_run(launched[0]).unwrap().clone();
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let row = &r.rows[0];
+    assert_eq!(row[10], Value::Text("RUNNING".into()));
+    assert_eq!(row[11], Value::Int(run.scheduled_at.0));
+    assert_eq!(row[12], Value::Null);
+    fx.cat
+        .pipe_fail(run.run_id, "PIPE_BROKEN", Timestamp(next.0 + 1))
+        .unwrap();
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let row = &r.rows[0];
+    assert_eq!(row[10], Value::Text("FAILED".into()));
+    assert_eq!(row[11], Value::Int(run.scheduled_at.0));
+    assert_eq!(row[12], Value::Text("PIPE_BROKEN".into()));
+    assert_eq!(row[15], Value::Text(r#"{"2027-01-15":1}"#.into()));
+
+    // 権限別の表示。MONITOR は閲覧できるが操作できない。
+    fx.run("CREATE ROLE p_obs");
+    fx.run("GRANT ROLE p_obs TO USER ADMIN");
+    fx.run("GRANT USAGE ON DATABASE D TO ROLE p_obs");
+    fx.run("GRANT USAGE ON SCHEMA D.S TO ROLE p_obs");
+    fx.run("GRANT MONITOR ON PIPE D.S.P TO ROLE p_obs");
+    fx.run("CREATE ROLE p_nobody");
+    fx.run("GRANT ROLE p_nobody TO USER ADMIN");
+    fx.run("GRANT USAGE ON DATABASE D TO ROLE p_nobody");
+    fx.run("GRANT USAGE ON SCHEMA D.S TO ROLE p_nobody");
+    fx.run("USE ROLE p_obs");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][1], Value::Text("P".into()));
+    assert_eq!(r.rows[0][10], Value::Text("FAILED".into()));
+    assert_eq!(r.rows[0][12], Value::Text("PIPE_BROKEN".into()));
+    assert_eq!(r.rows[0][13], Value::Bool(false));
+    assert_eq!(r.rows[0][15], Value::Text(r#"{"2027-01-15":1}"#.into()));
+    fx.run("USE ROLE p_nobody");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    assert!(r.rows.is_empty());
+    assert_eq!(r.columns.len(), 16);
+    fx.run("USE ROLE ACCOUNTADMIN");
+
+    // CLONE した Pipe は停止・次回確認なし・履歴なしで、複製元を表示する。
+    let source_before = fx.cat.pipe_detail(pipe).unwrap().clone();
+    let admin = fx.cat.principal(&fx.session);
+    let ctx = fx.session.name_context();
+    let spec = CloneSpec {
+        kind: ObjectKind::Schema,
+        source: ObjectName::parse("D.S", false).unwrap(),
+        target: ObjectName::parse("D.S2", false).unwrap(),
+        mode: CreateMode::Create,
+        copy_grants: false,
+    };
+    let now = Timestamp(1_800_000_200 * Timestamp::MICROS_PER_SECOND);
+    let outcome = fx
+        .cat
+        .clone_object(&admin, ctx, None, &spec, &mut fx.ids, now)
+        .unwrap();
+    assert!(matches!(outcome, CreateOutcome::Created(_)));
+    assert_eq!(fx.cat.pipe_detail(pipe).unwrap(), &source_before);
+    let db = fx
+        .cat
+        .lookup(ObjectKind::Database, None, &Ident::unquoted("D").unwrap())
+        .unwrap();
+    let schema = fx
+        .cat
+        .lookup(
+            ObjectKind::Schema,
+            Some(db),
+            &Ident::unquoted("S2").unwrap(),
+        )
+        .unwrap();
+    let cloned = fx
+        .cat
+        .lookup(
+            ObjectKind::Pipe,
+            Some(schema),
+            &Ident::unquoted("P").unwrap(),
+        )
+        .unwrap();
+    let cloned_detail = fx.cat.pipe_detail(cloned).unwrap();
+    assert!(cloned_detail.paused);
+    assert_eq!(cloned_detail.next_check_at, None);
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S2".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("pipe_execution_paused")], Value::Bool(true));
+    assert_eq!(cloned_row[col("state")], Value::Text("SUSPENDED".into()));
+    assert_eq!(cloned_row[col("next_scheduled_time")], Value::Null);
+    assert_eq!(cloned_row[col("last_state")], Value::Null);
+    assert_eq!(cloned_row[col("last_scheduled_time")], Value::Null);
+    assert_eq!(cloned_row[col("last_error_code")], Value::Null);
+    assert_eq!(cloned_row[col("can_operate")], Value::Bool(true));
+    assert_eq!(cloned_row[col("clone_source")], Value::Text("D.S.P".into()));
+    assert_eq!(cloned_row[col("run_counts_utc")], Value::Text("{}".into()));
+    let source_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S".into()))
+        .unwrap();
+    assert_eq!(source_row[col("clone_source")], Value::Null);
+    assert_eq!(source_row[col("last_state")], Value::Text("FAILED".into()));
+
+    // 複製元が見えないロールには、複製先だけを見せ、複製元名を返さない。
+    fx.run("CREATE ROLE p_target_obs");
+    fx.run("GRANT ROLE p_target_obs TO USER ADMIN");
+    fx.run("GRANT USAGE ON DATABASE D TO ROLE p_target_obs");
+    fx.run("GRANT USAGE ON SCHEMA D.S2 TO ROLE p_target_obs");
+    fx.run("GRANT MONITOR ON PIPE D.S2.P TO ROLE p_target_obs");
+    fx.run("USE ROLE p_target_obs");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    assert_eq!(r.rows.len(), 1);
+    let row = &r.rows[0];
+    assert_eq!(row[1], Value::Text("P".into()));
+    assert_eq!(row[3], Value::Text("S2".into()));
+    assert_eq!(row[10], Value::Null);
+    assert_eq!(row[13], Value::Bool(false));
+    assert_eq!(row[14], Value::Null);
+    fx.run("USE ROLE ACCOUNTADMIN");
+    fx.run("GRANT OPERATE ON PIPE D.S2.P TO ROLE p_target_obs");
+    fx.run("USE ROLE p_target_obs");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    assert_eq!(r.rows[0][13], Value::Bool(true));
+
+    // 複製先の再開は次回確認を作るが、複製元の履歴は引き継がない。
+    fx.run("USE ROLE ACCOUNTADMIN");
+    fx.run("USE SCHEMA D.S2");
+    fx.run("ALTER PIPE P SET PIPE_EXECUTION_PAUSED = FALSE");
+    let cloned_next = fx.cat.pipe_detail(cloned).unwrap().next_check_at.unwrap();
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S2".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("pipe_execution_paused")], Value::Bool(false));
+    assert_eq!(cloned_row[col("state")], Value::Text("STARTED".into()));
+    assert_eq!(
+        cloned_row[col("next_scheduled_time")],
+        Value::Int(cloned_next.0)
+    );
+    assert_eq!(cloned_row[col("last_state")], Value::Null);
+    assert_eq!(cloned_row[col("last_error_code")], Value::Null);
+
+    // 複製元を消すと複製元名は出せず、同名で作り直した Pipe に古い履歴は付かない。
+    fx.run("USE SCHEMA D.S");
+    fx.run("DROP PIPE P");
+    fx.run("CREATE PIPE P AUTO_INGEST=TRUE AS COPY INTO T FROM @ST/in");
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S2".into()))
+        .unwrap();
+    assert_eq!(cloned_row[col("clone_source")], Value::Null);
+    let recreated = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S".into()))
+        .unwrap();
+    assert_eq!(recreated[col("state")], Value::Text("STARTED".into()));
+    assert_eq!(recreated[col("last_state")], Value::Null);
+    assert_eq!(recreated[col("last_scheduled_time")], Value::Null);
+    assert_eq!(recreated[col("last_error_code")], Value::Null);
+    assert_eq!(recreated[col("run_counts_utc")], Value::Text("{}".into()));
+
+    // UTC 日付ごとの件数。状態を問わず、記録のある日だけ、直近28暦日に限る。
+    let admin = fx.cat.principal(&fx.session);
+    let ctx = fx.session.name_context();
+    let pipe_name = ObjectName::parse("D.S2.P", false).unwrap();
+    let day0 = 1_800_000_000 * Timestamp::MICROS_PER_SECOND;
+    let today_start = day0.div_euclid(Timestamp::MICROS_PER_DAY) * Timestamp::MICROS_PER_DAY;
+    let times = [
+        (
+            Timestamp(today_start - 28 * Timestamp::MICROS_PER_DAY),
+            true,
+        ),
+        (
+            Timestamp(today_start - 27 * Timestamp::MICROS_PER_DAY),
+            false,
+        ),
+        (Timestamp(today_start - 1), true),
+        (Timestamp(today_start), false),
+        (
+            Timestamp(today_start + 100 * Timestamp::MICROS_PER_SECOND - 1),
+            false,
+        ),
+    ];
+    for (at, fail) in times {
+        assert!(
+            fx.cat
+                .alter_pipe_paused(&admin, ctx, &pipe_name, true, false, at)
+                .unwrap()
+        );
+        assert!(
+            fx.cat
+                .alter_pipe_paused(&admin, ctx, &pipe_name, false, false, at)
+                .unwrap()
+        );
+        let launched = fx.cat.pipe_tick_selected(at, Some(&[cloned])).unwrap();
+        assert_eq!(launched.len(), 1);
+        if fail {
+            assert!(fx.cat.pipe_fail(launched[0], "PIPE_COUNT_ERR", at).unwrap());
+        } else {
+            assert!(fx.cat.pipe_succeed(launched[0], at).unwrap());
+        }
+    }
+    let r = fx.run("SHOW PIPES IN ACCOUNT");
+    let col = |name: &str| r.columns.iter().position(|c| c.name == name).unwrap();
+    let cloned_row = r
+        .rows
+        .iter()
+        .find(|row| row[col("schema_name")] == Value::Text("S2".into()))
+        .unwrap();
+    assert_eq!(
+        cloned_row[col("run_counts_utc")],
+        Value::Text(r#"{"2026-12-19":1,"2027-01-14":1,"2027-01-15":2}"#.into())
+    );
 }
 
 #[test]
@@ -585,6 +974,8 @@ fn ingest_stage_permissions_roots_and_integration_boundaries() {
         schema: fx.session.schema,
         params: Default::default(),
         role_only: false,
+        fixed_role: false,
+        read_only: false,
     };
     let other_user = resolve_stage(
         &fx.cat,

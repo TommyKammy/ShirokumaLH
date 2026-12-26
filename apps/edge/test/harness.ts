@@ -7,6 +7,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { deviceDB } from "../src/node/device-db";
 import { BASE_URL } from "./base-url";
 import { AccountService, MemoryLog, type PhysicalTables } from "../src/account/service";
+import { MemoryPatStore } from "../src/account/pat-store";
 import type { AuditEvent } from "../src/audit";
 import { type AccountApi, createApp } from "../src/app";
 import { type Auth, type ExternalId, authIssuer, createAuth, mcpResource } from "../src/auth/auth";
@@ -372,10 +373,13 @@ export interface HarnessOptions {
   resourceTimer?: boolean;
   /** AI の配備設定と台帳（アシスタントの試験用）。 */
   ai?: import("../src/ai/governance").AiAccountConfig;
+  /** PAT の凍結状態（3B-03 の保守停止の試験用）。 */
+  maintenanceFrozen?: boolean | (() => boolean);
 }
 
 export class Harness {
   readonly log = new MemoryLog();
+  readonly patStore = new MemoryPatStore();
   account: AccountService;
   readonly engines = new Map<string, FakeEngine>();
   readonly links = new Map<string, AccountLink>();
@@ -469,6 +473,9 @@ export class Harness {
           }),
         queryTargets: (s, actor, cancel) => capture(() => this.account.queryTargets(s, actor, cancel)),
         ownsSession: (s, id, user) => capture(() => this.account.ownsSession(s, id, user)),
+        patCreate: (s, request) => capture(() => this.account.patCreate(s, request)),
+        patAccess: (hash) => capture(() => this.account.patAccess(hash)),
+        patRevoke: (s, id) => capture(() => this.account.patRevoke(s, id)),
         workbenchSession: (s) => capture(() => this.account.workbenchSession(s)),
         assistantStatus: (s) => capture(() => this.account.assistantStatus(s)),
         invokeAssistant: (s, request) => capture(() => this.account.invokeAssistant(s, request)),
@@ -538,6 +545,8 @@ export class Harness {
         ...(this.options.firstAdmin === undefined ? {} : { firstAdmin: this.options.firstAdmin }),
         ...(this.options.limits === undefined ? {} : { limits: this.options.limits }),
         ...(this.options.ai === undefined ? {} : { ai: this.options.ai }),
+        ...(this.options.maintenanceFrozen === undefined ? {} : { maintenanceFrozen: this.options.maintenanceFrozen }),
+        pats: this.patStore,
       },
       () => (this.options.clock ?? Date.now)(),
       this.options.reconcile === true

@@ -7,6 +7,12 @@
 import { rememberQuery, rememberShow } from "./query/store";
 import { Table, Utf8, makeData, makeVector, tableFromArrays, tableToIPC } from "apache-arrow";
 import { type ExecuteResult, type UploadAdmission, type UploadResult, isOperationId, operationIdsForWarehouse } from "./account/service";
+import type {
+  PatAccess,
+  PatCreateRequest,
+  PatIssued,
+  PatRevokeResult,
+} from "./account/pat-store";
 import { base64ToBytes } from "./account/export";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
@@ -14,7 +20,7 @@ import type { AssistantRequest, AssistantStatus } from "./ai/assistant";
 import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
 import { type CoreWasm, type StatementActor, edgeError, uuid7 } from "./core/wasm";
 import { checkDeadline, deadlineError, expiredDeadline } from "./mcp/deadline";
-import { ARROW_STREAM, type Outcome, encodeHeaderName, decodeHeaderName, rowsResponse, unwrap } from "./wire";
+import { ARROW_STREAM, type Outcome, decodeHeaderName, encodeActiveQueryScope, encodeGateSubmitSession, encodeHeaderName, isLowerUuidV4, rowsResponse, unwrap } from "./wire";
 
 /** Construct the single non-null UTF-8 status without Arrow's dynamic builder on Workers. */
 function statusTable(status: string): Table {
@@ -38,6 +44,12 @@ export interface AccountApi {
     user: { name: string; subject: string; defaultRole?: string; noSecondaryRoles?: boolean },
   ): Promise<Outcome<null>>;
   ownsSession(session: string, id: ExternalId, userId: string): Promise<Outcome<boolean>>;
+  /** 対話セッションの本人が固定ロールの PAT を発行する。 */
+  patCreate?(session: string, request: PatCreateRequest): Promise<Outcome<PatIssued>>;
+  /** PAT の要約を今の時刻・権限で確認し、使えるセッションを返す。 */
+  patAccess?(tokenHash: string): Promise<Outcome<PatAccess | null>>;
+  /** 本人の PAT を失効させる。 */
+  patRevoke?(session: string, id: string): Promise<Outcome<PatRevokeResult>>;
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
@@ -153,6 +165,8 @@ interface StatementOptions {
   session?: SessionInfo;
   /** MCPのツール呼び出しの期限（絶対時刻。内部のみ）。通常のHTTP SQLでは未指定。 */
   deadlineMs?: number;
+  /** クライアントが文ごとに付ける照合補助ID（小文字のUUIDv4）。 */
+  clientRequestId?: string;
 }
 
 /**
@@ -242,9 +256,15 @@ async function executeStatement(
   if ((command.stage_select || aiSql || mlStatement) && operationId !== undefined) throw operationIdsForWarehouse();
   if (cancel_query !== undefined) {
     if (operationId !== undefined) throw operationIdsForWarehouse();
-    if (options.allowed && (!options.allowed.includes("admin") || !options.allowed.includes("read"))) throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
+    const allowed = options.allowed;
+    const broad = allowed === undefined || (allowed.includes("admin") && allowed.includes("read"));
+    // PAT とデバイスの sql:read は、自分の認証済みセッションが発行した
+    // client_request_id 付き通常SQLだけを中止できる。admin+read の現行権限は変えない。
+    if (allowed !== undefined && !broad && (!allowed.includes("read") || allowed.includes("admin"))) {
+      throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
+    }
     checkDeadline(options.deadlineMs);
-    return queryControl(d, key, cancel_query, auditActor(event));
+    return queryControl(d, key, cancel_query, auditActor(event), allowed);
   }
   if (ctas || route === "control" || dataWrite || command.stage_select || aiSql || mlStatement) {
     checkDeadline(options.deadlineMs);
@@ -309,7 +329,7 @@ async function executeStatement(
     }
     if (operationId !== undefined) throw operationIdsForWarehouse();
     checkDeadline(options.deadlineMs);
-    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows, event, options.session, options.deadlineMs);
+    return runOnWarehouse(d, key, sql, r.warehouse_id, options.allowed, options.pageRows, event, options.session, options.deadlineMs, options.clientRequestId);
   }
   if (operationId !== undefined) throw operationIdsForWarehouse();
   // ウェアハウスのDOが写しのセッションと照らし合わせ、違えば正しいウェアハウスを返す。
@@ -320,16 +340,36 @@ async function executeStatement(
     )
   ).warehouse_id;
   checkDeadline(options.deadlineMs);
-  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows, event, options.session, options.deadlineMs);
+  return runOnWarehouse(d, key, sql, warehouse, options.allowed, options.pageRows, event, options.session, options.deadlineMs, options.clientRequestId);
 }
 
-/** Resolve the active ID across warehouses; visibility and cancellation use the same current actor. */
-export async function queryControl(d: StatementDeps, session: string, cancel?: string, expected?: StatementActor): Promise<Response> {
+/**
+ * Resolve the active ID across warehouses; visibility and cancellation use the same current actor.
+ * 限定スコープ（allowed が admin+read ではない）は、自セッションが発行した照合補助ID付き通常SQLだけを
+ * 照会・中止の対象にする。返す値にセッション鍵を含めない。
+ */
+export async function queryControl(
+  d: StatementDeps,
+  session: string,
+  cancel?: string,
+  expected?: StatementActor,
+  allowed?: Capability[],
+): Promise<Response> {
   if (!d.account.queryTargets || !d.activeQueries) throw edgeError("INTERNAL_ERROR", "Query control unavailable.");
-  if (cancel !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
-  const actor = await fromAccount(() => d.account.queryTargets!(session, expected, cancel), ACCOUNT_LOOKUP_TIMEOUT_MS);
+  if (cancel !== undefined && !isLowerUuidV4(cancel)) throw edgeError("OBJECT_NOT_FOUND", "Active query not found.");
+  const broad = allowed === undefined || (allowed.includes("admin") && allowed.includes("read"));
+  const scoped = !broad;
+  if (scoped && cancel !== undefined && allowed !== undefined &&
+      (!allowed.includes("read") || allowed.includes("admin"))) {
+    throw edgeError("INSUFFICIENT_PRIVILEGES", "Administrative scope is required.");
+  }
+  // AI は限定スコープの対象外。cancel を渡して AI だけを先に止めない。
+  const actor = await fromAccount(
+    () => d.account.queryTargets!(session, expected, scoped ? undefined : cancel),
+    ACCOUNT_LOOKUP_TIMEOUT_MS,
+  );
   const targets = [...actor.targets];
-  const aiQueries = actor.ai ?? [];
+  const aiQueries = scoped ? [] : actor.ai ?? [];
   if (cancel !== undefined) {
     // The AI query may still be reading on a warehouse not listed for this actor; cancel the gate read as well.
     for (const query of aiQueries) {
@@ -339,6 +379,8 @@ export async function queryControl(d: StatementDeps, session: string, cancel?: s
       }
     }
   }
+  // 限定スコープの目印は内部の照会だけに使い、応答にはセッション鍵を出さない。
+  const activeUser = scoped ? encodeActiveQueryScope(actor.user, session) : actor.user;
   const queries: unknown[] = [];
   const seen = new Set<string>();
   const add = (query: unknown): void => {
@@ -352,14 +394,14 @@ export async function queryControl(d: StatementDeps, session: string, cancel?: s
     queries.push(query);
   };
   for (const {warehouse, operate} of targets) {
-    const response = await d.activeQueries(warehouse, actor.user, operate, cancel);
+    const response = await d.activeQueries(warehouse, activeUser, operate, cancel);
     if (cancel !== undefined && response.status === 404) continue;
     if (cancel !== undefined || !response.ok) return response;
     const body = await response.json() as {queries?: unknown[]};
     for (const query of body.queries ?? []) add(query);
   }
   if (cancel !== undefined) {
-    if (actor.cancelled === true) {
+    if (!scoped && actor.cancelled === true) {
       return Response.json({
         route: "control",
         columns: [{ name: "SYSTEM$CANCEL_QUERY", type: "VARCHAR" }],
@@ -382,6 +424,7 @@ async function runOnWarehouse(
   event?: AuditEvent,
   session?: SessionInfo,
   deadlineMs?: number,
+  clientRequestId?: string,
 ): Promise<Response> {
   if (warehouse === null) throw edgeError("NO_CURRENT_WAREHOUSE", "No active warehouse selected in the current session.");
   const actor = auditActor(event);
@@ -391,16 +434,18 @@ async function runOnWarehouse(
     ...(pageRows === undefined ? {} : { pageRows }),
     ...(deadlineMs === undefined ? {} : { deadlineMs }),
   };
+  // 照合補助IDは通常SQLの門へだけ渡す（監査・QUERY_TAG・クエリIDには使わない）。
+  const gateSession = encodeGateSubmitSession(key, clientRequestId);
   // 送り直しには2回まで従う（手元の写しでの早い送り直しが古かった場合に、照合した側がもう一度送り直す）。
   checkDeadline(deadlineMs);
-  let res = await d.warehouse(warehouse, key, sql, base);
+  let res = await d.warehouse(warehouse, gateSession, sql, base);
   for (let i = 0; i < 2; i++) {
     const redirect = decodeHeaderName(res.headers.get("x-shirokuma-redirect"));
     if (res.status !== 307 || !isWarehouseId(redirect)) break;
     // 期限切れの後に、送り直し先で新しい実行を始めない。
     checkDeadline(deadlineMs);
     warehouse = redirect;
-    res = await d.warehouse(redirect, key, sql, { ...base, redirected: true });
+    res = await d.warehouse(redirect, gateSession, sql, { ...base, redirected: true });
   }
   if (event && warehouse !== null && res.headers.get("x-shirokuma-internal-profile") === null && d.profile && !expiredDeadline(deadlineMs)) {
     const queryId = res.headers.get("x-shirokuma-query-id");
