@@ -1,0 +1,85 @@
+{
+  "dateJST": "2026-12-27",
+  "scope": "local-only",
+  "source": "7c18b3e93dbbf4512602df81e3e3da1f391fa9a4",
+  "version": "0.0.0-stage3d.7c18b3e93dbb.bf54b4d3c177",
+  "checksums": "rc1.sha256",
+  "engineSha256": {
+    "previous": "7568c3ca616318393287e4da1f90849953ed78718d88bb4aca188d894df2000a",
+    "rc1Upgrade": "7d49be5e6b9e16bda15f0362a971d5c23dc3b9ec9a7c5f3dcaf3c28198b07983",
+    "rc1Container": "6db2996106d67aed42c5e72730bb62f337ca7a8ad7927b63a366df3b68866ee0"
+  },
+  "workspace": {
+    "passed": 882,
+    "failed": 0,
+    "ignored": 7
+  },
+  "wasi": {
+    "passed": 383,
+    "failed": 0,
+    "ignored": 1
+  },
+  "realExpirySeconds": 1801.32,
+  "appsPassed": {
+    "cli": 32,
+    "edge": 644,
+    "warehouse": 82,
+    "web": 89,
+    "contracts": 9
+  },
+  "localLive": 1,
+  "stage3": {
+    "unit": 99,
+    "isolated": 2,
+    "ci": 9,
+    "physicalPython": 5,
+    "matrixPython": 17,
+    "iceberg": 15
+  },
+  "clients": {
+    "python": 75,
+    "biDialect": 13,
+    "biSql": 3,
+    "biFlow": 2,
+    "adbcRust": 11,
+    "adbcPython": 28,
+    "flightGo": 16,
+    "flightPython": 9
+  },
+  "contractStepsPerTarget": [
+    542,
+    19,
+    19
+  ],
+  "supplementalContracts": [
+    "stream",
+    "task",
+    "resource-monitor",
+    "ml",
+    "routines",
+    "clone",
+    "merge",
+    "metadata",
+    "gc",
+    "stage",
+    "ingest",
+    "copy",
+    "ai-sql",
+    "ai",
+    "assistant"
+  ],
+  "matrix": {
+    "native": 14,
+    "workers": 12
+  },
+  "scenarioPerTarget": 5,
+  "upgradePerTarget": 29,
+  "restore": 185,
+  "restoreIncludingRetention": 203,
+  "syntheticCases": 74,
+  "localStops": [
+    "max-lifetime",
+    "docker stop"
+  ],
+  "productionObserved": false
+}
