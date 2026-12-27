@@ -4,8 +4,9 @@
 |---|---|
 | 状態 | 2026-12-26 策定。同日に利用者が[3A](../measurements/stage-3a-exit.md)、[3B のローカル成果](../measurements/stage-3b-exit.md)、[3C のローカル成果](../measurements/stage-3c-exit.md)を正式受入。[Loopo 版モック](../ui/mockups/stage-3d.html)も同日受入。**2026-12-27 JST に利用者が[3D のローカル成果](../measurements/stage-3d-exit.md)を正式受入。** |
 | 追加是正 | 2026-12-27 JST に利用者が[追加是正版 `923511a50f24` のローカル成果](../measurements/stage-3-ir-exit.md)を正式受入。IR-01〜05 と全体回帰で検出した2件の是正を完了。 |
+| 統合 | 2026-12-27 JST に #130・#131・#134 を main にマージ。Codex 指摘9件を是正済み。[総合判定の指摘別記録](../measurements/stage-3-exit.md)を参照。 |
 | [段階3 総合判定](../measurements/stage-3-exit.md) | 段階3全体は保留、一般公開は不可。本番観測・本番接続・SF10 性能測定・本番初回導入・役割別の受入は別途合意する。 |
-| 基準 | PR #129 後の `bbc99d8`。[着手前の再現記録と観測コード](../measurements/stage-3-baseline.md) |
+| 着手基準 | PR #129 後の `bbc99d8`。[着手前の再現記録と観測コード](../measurements/stage-3-baseline.md) |
 | 根拠 | [ADR-0001](../adr/0001-platform-and-dependencies.md)、[ADR-0002](../adr/0002-ai-and-ml.md)、[Snowflake 互換仕様](../spec/snowflake-compat.md) |
 | 前の段階 | [段階2](stage-2.md) は [出口再判定](../measurements/stage-2-exit-rereview.md) で5項目中3項目合格、2項目保留。全体は未通過 |
 | 公開対象 | 利用者のアカウントで動く Cloudflare 版とネイティブ版。外部 AI は既定無効で初回のサポート対象から除く |
@@ -163,4 +164,14 @@ Snowflake に慣れた利用者が、自分の環境に導入し、データを�
 
 全体回帰で見つかった関連不具合も完了前に是正する。実カタログで再現した EXPLAIN の VECTOR 型変換を追加確認項目とし、通常・ANALYZE とも変換が一度だけ行われ、内部関数の直接呼び出しを拒否し、VARIANT の型情報も保持することを確認する。機械学習の回帰では、異なる数値型の混在による挿入拒否と、非有限値を含む学習データの拒否を独立に確認する。元の独立レビュー指摘は5件のままとする。
 
-実装担当とは別に変更差分、試験の失敗検知、全体回帰、配布物を再確認し、[追加是正の完了判定](../measurements/stage-3-ir-exit.md) に独立再レビューと正式受入を記録した。CI はローカルで検証し、GitHub Actions 上では未実行。
+実装担当とは別に変更差分、試験の失敗検知、全体回帰、配布物を再確認し、[追加是正の完了判定](../measurements/stage-3-ir-exit.md) に独立再レビューと正式受入を記録した。受入時点の CI 検証はローカルで実施。統合時の結果を以下に記録する。
+
+## 統合後の基準と残作業
+
+| PR | マージ時刻（2026-12-27 JST） | 検証した先頭コミット → main | GitHub Actions | 内容 |
+|---|---|---|---|---|
+| [#130](https://github.com/TommyKammy/ShirokumaLH/pull/130) | 07:18 | `4d0bed3790` → `12dceb9` | 14/14 成功 | 3A〜3D・追加是正 IR-01〜05 と回帰対応を統合 |
+| [#131](https://github.com/TommyKammy/ShirokumaLH/pull/131) | 07:55 | `cca6a026f6` → `670fea2` | 14/14 成功 | PR #130 の後半4件を是正 |
+| [#134](https://github.com/TommyKammy/ShirokumaLH/pull/134) | 09:16 | `4dee2c907f` → `1dbd748` | 14/14 成功 | PR #130 の前半4件と PR #134 の追加1件を是正 |
+
+Codex 指摘は #130 の8件と #134 の1件を是正済み。IR 工程とは別に[総合出口判定書](../measurements/stage-3-exit.md)で追跡する。次の公開候補は `1dbd748` をソース基準に版とハッシュを再確定し、BI・Python・ADBC・数値型の変更を含めて影響範囲を再検証する。公開判定は保留を継続し、本番作業と役割別受入は冒頭の5項目について別途合意後に進める。
