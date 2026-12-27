@@ -8,6 +8,7 @@ import { type Auth, createAuth, mcpResource, oidcFromEnv } from "./auth/auth";
 import { CoreWasm } from "./core/wasm";
 import type { Env } from "./env";
 import { maintenanceFrozenResponseFor } from "./freeze";
+import { observationConfigFromEnv } from "./observation";
 import { accountStub, gateStub, placementHint, whereAmI } from "./placement";
 
 export { AccountDO } from "./account/do";
@@ -42,6 +43,7 @@ function authOf(env: Env): Auth {
 
 const app = createApp<Env>((env) => {
   if (edgeCore === undefined || edgeCore.isBroken) edgeCore = new CoreWasm(coreModule);
+  const observation = observationConfigFromEnv(env);
   return {
     core: edgeCore,
     results: {
@@ -81,6 +83,7 @@ const app = createApp<Env>((env) => {
     },
     resource: mcpResource(env.PUBLIC_URL ?? "http://localhost:8799"),
     allowDevSessions: env.ALLOW_DEV_SESSIONS === "1",
+    ...(observation === undefined ? {} : { observation }),
     placement: async (warehouse) => {
       const hint = (await placementHint(env)) ?? null;
       return {

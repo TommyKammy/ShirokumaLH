@@ -536,6 +536,20 @@ export interface SessionInfo {
   statement_queued_timeout_in_seconds: number;
 }
 
+/** セッションの本人・外部ID・現在のロール（PAT の発行元と隔離観測の検証に使う）。 */
+export interface SessionIdentity {
+  user_id: string;
+  user_name: string;
+  issuer: string;
+  subject: string;
+  role: string;
+  fixed_role: boolean;
+  read_only: boolean;
+  warehouse_id: string | null;
+  database_id: string | null;
+  schema_id: string | null;
+}
+
 /** ウェアハウスに送る文と束縛（crates/contracts の WarehouseRequest。エンジンの POST /v1/statements の本文）。 */
 export interface StageSource {
   file: CopyFile;
@@ -834,18 +848,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
               : R extends { op: "session_owner" }
                 ? { owner: boolean }
                 : R extends { op: "session_identity" }
-                  ? {
-                      user_id: string;
-                      user_name: string;
-                      issuer: string;
-                      subject: string;
-                      role: string;
-                      fixed_role: boolean;
-                      read_only: boolean;
-                      warehouse_id: string | null;
-                      database_id: string | null;
-                      schema_id: string | null;
-                    }
+                  ? SessionIdentity
                   : R extends { op: "session_valid" }
                     ? { valid: boolean }
                 : R extends { op: "task_pending" }

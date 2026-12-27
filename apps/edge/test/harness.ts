@@ -375,6 +375,12 @@ export interface HarnessOptions {
   ai?: import("../src/ai/governance").AiAccountConfig;
   /** PAT の凍結状態（3B-03 の保守停止の試験用）。 */
   maintenanceFrozen?: boolean | (() => boolean);
+  /** 開発用セッションを許すか（既定は真。既存の試験を変えない）。 */
+  allowDevSessions?: boolean;
+  /** 隔離観測用APIの設定。 */
+  observation?: import("../src/observation").ObservationConfig;
+  /** 隔離観測用の配置の偽物。 */
+  placement?: (warehouseId?: string) => Promise<unknown>;
 }
 
 export class Harness {
@@ -484,6 +490,11 @@ export class Harness {
           if (this.accountFault === "hang") return new Promise(() => {});
           return capture(() => this.account.sessionInfo(s));
         },
+        sessionIdentity: (s) => {
+          if (this.accountFault === "down") return Promise.reject(new Error("connection refused"));
+          if (this.accountFault === "hang") return new Promise(() => {});
+          return capture(() => this.account.sessionIdentity(s));
+        },
         upload: (s, request) => capture(() => this.account.upload(s, request)),
         execute: (s, q, allowed, op, actor, queryId, _version, _caller, deadlineMs) =>
           capture(() => this.account.execute(s, q, allowed, op, actor, queryId, undefined, undefined, deadlineMs)),
@@ -502,11 +513,13 @@ export class Harness {
           return errorResponse(e);
         }
       },
-      allowDevSessions: true,
+      allowDevSessions: options.allowDevSessions ?? true,
       accountLookupTimeoutMs: 100,
       auth: this.auth,
       resource: mcpResource(BASE_URL),
       ...(options.setupToken === undefined ? {} : { setupToken: options.setupToken }),
+      ...(options.observation === undefined ? {} : { observation: options.observation }),
+      ...(options.placement === undefined ? {} : { placement: options.placement }),
     }));
   }
 

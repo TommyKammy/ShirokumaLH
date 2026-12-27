@@ -38,6 +38,7 @@ import { deviceDB } from "./device-db";
 import { EngineProcesses, engineEnvFrom } from "./processes";
 import { capture, decodeGateSubmitSession, errorResponse, gateResponse } from "../wire";
 import { isMaintenanceFrozen, maintenanceFrozenFailure, maintenanceFrozenResponseFor } from "../freeze";
+import { observationConfigFromEnv, type ObservationConfig } from "../observation";
 
 export interface NodeEdgeConfig {
   /** 記録と認証のSQLiteのファイルを置くディレクトリ（`:memory:` ならメモリ）。 */
@@ -90,6 +91,8 @@ export interface NodeEdgeConfig {
   accountRestoreId?: string;
   /** accountRestoreId の別名（ACCOUNT_RESTORE_ID）。 */
   restoreId?: string;
+  /** 隔離観測用APIの設定。省略時は process.env の OBSERVATION_* を見る。 */
+  observation?: ObservationConfig;
 }
 
 const MAX_GATES = 64;
@@ -470,6 +473,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
       return account.invokeAssistant(s, request);
     }),
     sessionInfo: (s) => capture(() => account.sessionInfo(s)),
+    sessionIdentity: (s) => capture(() => account.sessionIdentity(s)),
     upload: (s, request) => capture(() => {
       if (frozen()) throw maintenanceFrozenFailure();
       return account.upload(s, request);
@@ -488,6 +492,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     }),
     ping: async () => ({ ok: null }),
   };
+  const observation = config.observation ?? observationConfigFromEnv(process.env);
   const deps = {
     core: new CoreWasm(coreModule),
     account: accountApi,
@@ -527,6 +532,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
     auth,
     resource: mcpResource(config.publicUrl),
     allowDevSessions: config.allowDevSessions,
+    ...(observation === undefined ? {} : { observation }),
     ...(config.setupToken === undefined ? {} : { setupToken: config.setupToken }),
   };
   const app = createApp(() => {

@@ -70,6 +70,14 @@ export interface Env extends StageEnv {
   DEV_TASK_MINUTE_MS?: string;
   /** "1" で開発用のセッションと利用者の作成を許す。 */
   ALLOW_DEV_SESSIONS?: string;
+  /** 隔離観測用API（段階3E-01B-0）。"1" で有効。既定は無効。ALLOW_DEV_SESSIONS が明示的な "0" のときだけ動く（未指定は無効）。 */
+  OBSERVATION_ENABLED?: string;
+  /** 隔離観測用APIの期限（Unix ミリ秒、明示必須、今から24時間以内）。 */
+  OBSERVATION_EXPIRES_AT?: string;
+  /** 隔離観測用APIを許可する1人の SQL ユーザーID（32桁の16進）。 */
+  OBSERVATION_USER_ID?: string;
+  /** 隔離観測用APIを許可する1つのウェアハウスのオブジェクトID（32桁の16進）。 */
+  OBSERVATION_WAREHOUSE_ID?: string;
   ACCOUNT_NAME?: string;
   ADMIN_USER?: string;
   /**

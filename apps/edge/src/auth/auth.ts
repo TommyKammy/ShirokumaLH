@@ -331,6 +331,42 @@ export async function externalIdOf(auth: Auth, userId: string): Promise<External
 /** OIDCの利用者の外部IDが決められない（IdPの設定が変わった、など）。 */
 export class OidcIdentityError extends Error {}
 
+/**
+ * 外部IDが今の認証DBの通常ログイン（メールとパスワード、または設定したOIDC）に結び付いているか。
+ * 隔離観測のAPIで、開発用に作った利用者のセッションを利用者として認めないために使う。
+ */
+export async function isNormalLoginIdentity(auth: Auth, id: ExternalId): Promise<boolean> {
+  try {
+    const config = configOf(auth);
+    const context = await auth.$context;
+    let userId: string | null = null;
+    if (id.issuer === authIssuer(config.baseURL)) {
+      const user = await context.internalAdapter.findUserById(id.subject);
+      if (user !== null && user !== undefined) userId = user.id;
+    } else if (config.oidc !== undefined && id.issuer === config.oidc.issuer) {
+      const adapter = context.adapter as unknown as ConsentAdapter;
+      const account = await adapter.findOne({
+        model: "account",
+        where: [
+          { field: "providerId", value: OIDC_PROVIDER_ID },
+          { field: "accountId", value: id.subject },
+        ],
+      });
+      if (account !== null && typeof account.userId === "string") userId = account.userId;
+    } else {
+      return false;
+    }
+    if (userId === null) return false;
+    const user = await context.internalAdapter.findUserById(userId);
+    if (user === null || user === undefined) return false;
+    const expected = await externalIdOf(auth, userId);
+    return expected.issuer === id.issuer && expected.subject === id.subject;
+  } catch (error) {
+    if (error instanceof OidcIdentityError) return false;
+    throw error;
+  }
+}
+
 export function createAuth(config: AuthConfig) {
   const auth = buildAuth(config);
   configs.set(auth, config);

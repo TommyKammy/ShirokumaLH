@@ -1,0 +1,61 @@
+{
+  "scope": "local-workers-fixture",
+  "production": false,
+  "cloudflareArchiveSHA256": "195ddbe9183b0698beb3e292c9f518058eae6ecfb130a844fa6af37e919699d5",
+  "hostToolSHA256": "a547893aa80c2493ee6ea43cb895f0ad1fa79d73255069e94b0f41b13af90aa0",
+  "fixtureSHA256": "caad6fbc2715f7aa8ae80d7dab34936491367bc78793363fe5bc57f801f7b731",
+  "model": "gemini-4-neon-medium",
+  "requestedEffort": "medium",
+  "runs": [
+    {
+      "case": "expired",
+      "requestCount": 2,
+      "hostExitCodes": [
+        65,
+        75
+      ],
+      "firstResult": {
+        "tool": "restore-workers-once",
+        "version": 1,
+        "status": "failed",
+        "reason": "approval_expired",
+        "startedAt": "2026-12-27T10:07:37.257Z",
+        "finishedAt": "2026-12-27T10:07:37.276Z",
+        "verify": {
+          "attempted": false,
+          "exitCode": null,
+          "requiredPassed": null,
+          "requiredTotal": null,
+          "failureCount": null,
+          "gapCount": null,
+          "passed": false
+        }
+      }
+    },
+    {
+      "case": "approved",
+      "requestCount": 2,
+      "hostExitCodes": [
+        0,
+        75
+      ],
+      "firstResult": {
+        "tool": "restore-workers-once",
+        "version": 1,
+        "status": "verified",
+        "reason": "workers_fixture_passed",
+        "startedAt": "2026-12-27T10:08:14.656Z",
+        "finishedAt": "2026-12-27T10:08:58.929Z",
+        "verify": {
+          "attempted": true,
+          "exitCode": 0,
+          "requiredPassed": 92,
+          "requiredTotal": 92,
+          "failureCount": 0,
+          "gapCount": 0,
+          "passed": true
+        }
+      }
+    }
+  ]
+}

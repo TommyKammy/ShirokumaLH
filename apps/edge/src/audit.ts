@@ -9,7 +9,7 @@ export type AuditRoute = "SQL" | "WEB" | "CLI" | "MCP";
 
 export interface AuditEvent {
   event_id: string;
-  event_type: "QUERY" | "UPLOAD" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE" | "PAT_ISSUE" | "PAT_REVOKE";
+  event_type: "QUERY" | "UPLOAD" | "LOGIN" | "SETUP" | "ADMIN_RECOVERED" | "GRANT_ROLE" | "GRANT_USER" | "REVOKE_ROLE" | "REVOKE_USER" | "RECONCILE" | "PAT_ISSUE" | "PAT_REVOKE" | "OBSERVATION";
   route: AuditRoute;
   query_id: string;
   operation_id: string;
@@ -31,7 +31,7 @@ export interface AuditEvent {
   bytes_scanned: number;
 }
 
-export function auditEvent(type: "QUERY" | "LOGIN" | "SETUP" | "PAT_ISSUE" | "PAT_REVOKE", route: AuditRoute): AuditEvent {
+export function auditEvent(type: "QUERY" | "LOGIN" | "SETUP" | "PAT_ISSUE" | "PAT_REVOKE" | "OBSERVATION", route: AuditRoute): AuditEvent {
   const event_id = crypto.randomUUID();
   return {
     event_id, event_type: type, route, query_id: type === "QUERY" ? event_id : "", operation_id: "",

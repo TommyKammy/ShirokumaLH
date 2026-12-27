@@ -18,6 +18,7 @@
 // | `OIDC_ISSUER`・`OIDC_CLIENT_ID`・`OIDC_CLIENT_SECRET` | なし | 汎用のOIDCのIdP |
 // | `DEV_WAREHOUSE_SECOND_MS` | なし | 開発用: `AUTO_SUSPEND` の1秒の長さ（ミリ秒。契約テストで縮める） |
 // | `ACCOUNT_MAINTENANCE_FROZEN` | `0` | `1` なら停止移送のため入口を凍結する（`/healthz` 以外の要求を 503 で断る） |
+// | `OBSERVATION_ENABLED`・`OBSERVATION_EXPIRES_AT`・`OBSERVATION_USER_ID`・`OBSERVATION_WAREHOUSE_ID` | なし | 隔離観測用API（既定無効。`ALLOW_DEV_SESSIONS=0` と短い期限、1人・1WHの明示が必要） |
 import { stageEnv } from "../account/stage";
 import { readFile } from "node:fs/promises";
 import { serve } from "@hono/node-server";

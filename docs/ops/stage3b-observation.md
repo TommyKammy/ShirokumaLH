@@ -1,6 +1,6 @@
 # 3B-06 本番観測とローカル予行の収集・照合手順
 
-段階3の **3B-06（本番継続運転）** のための手順書。本番では既存 Workers Paid アカウントの隔離環境に合成データだけを置き、24時間（必要なら合意のうえ最長72時間）観測する。この文書と `scripts/stage3b-observe.mjs` は**本番を操作しない**。運用者が取得したローカルのキャプチャファイルを読み、機械判定のレポートを書く。ネットワーク、資格情報、環境ファイルには触れない。
+段階3の **3B-06（本番継続運転）** のための手順書。**[3E-01B](../plans/stage-3e-01b.md) は日程未定、Cloudflare 本番検証・課金は保留。** [3F](../plans/stage-3f.md) 合格、候補再固定と各回の別途合意が前提。既存 Workers Paid アカウントの隔離先で合成データだけを使う。B-1 は最大2時間、B-2 は24時間固定。下記の24〜72時間は汎用ツールの機械判定範囲で、PASS でも延長不可。この文書と `scripts/stage3b-observe.mjs` は**本番を操作しない**。運用者が取得したローカルのキャプチャファイルを読み、機械判定のレポートを書く。ネットワーク、資格情報、環境ファイルには触れない。
 
 判定基準とローカル検証結果は [docs/measurements/3b-06.md](../measurements/3b-06.md) にあり、実測の記録は本番観測後に追記する。現時点の証跡はすべて合成データによる予行であり、本番観測の代わりにはならない。
 
@@ -29,7 +29,7 @@
 | Pipelines → R2 → Pipe | Pipelines の配信結果と R2 オブジェクト（key・etag・size）、`SHOW PIPES`、`INFORMATION_SCHEMA.LOAD_HISTORY` の `TABLE_NAME, FILE_NAME, STATUS, ROW_COUNT, ROW_PARSED, ERROR_COUNT, QUERY_ID`（[information.rs](../../crates/sql/src/information.rs)）、`ACCOUNT_USAGE.QUERY_HISTORY` / 操作台帳の Pipe 実行、対象表の行 | `ingestion.deliveries` / `r2_objects` / `pipe_runs` / `load_history` / `outputs` / `expected_outputs` / `empty_idle` / `scenarios` |
 | 費用停止・撤去 | `SHOW LIMITS`（`running_instances, daily_run_time, storage, quarantined_storage, oldest_unsettled_operation, warm_pool`、[account.rs](../../crates/adapters/cloudflare/src/account.rs)）、`GET /v1/budget`（[budget.ts](../../apps/warehouse/src/budget.ts)）、Container の停止・再起動・エラーのダッシュボード/ログ、`GC completed` / `warehouse_stop_failed` / `instance_stop_report_failed`、Cloudflare の使用量・請求画面 | `cost.limits` / `budget` / `usage_reconciliation` / `billing` / `stops` / `teardown` |
 | GC・CLONE・復元（参照） | 3B-01、3B-03、3B-04 の既存の観測（GC の `expired/unregistered/deleted/deferred`、共有行、別隔離先の復元、監査照会・ログ再生） | `management.gc` / `clone` / `restore` / `audit_replay` |
-| 朝夜の認可 p95 | 既存の `apps/edge/scripts/measure-authz.sh` と `apps/edge/scripts/authz-probe.mjs`。`server.added_ms.p95`（応答ヘッダー `x-shirokuma-server-ms` を基にしたサーバー内計測）、`load`、`pairs`、`placement` の実際の colo | `p95.criteria` と `probes/*.json`（`authz-probe.mjs` の JSON をそのまま置く） |
+| 朝夜の認可 p95 | 3E-01B では[観測専用クライアント](../../apps/edge/scripts/observation-probe.md)を使用。`server.added_ms.p95`（応答ヘッダー `x-shirokuma-server-ms` を基にしたサーバー内計測）、`load`、`pairs`、`placement` の実際の colo | `p95.criteria` と `probes/*.json`（計測成功時の JSON をそのまま置く） |
 | ログ補助 | `wrangler tail --format json` の `logs`・`exceptions`・`outcome`・`cpuTime` | `tail*.jsonl`。`collect` がテレメトリー要約（`GC completed`、遅延監査、停止失敗など）を作る。判定の主根拠は上記の照合済みデータで、ログは記録・確認用 |
 
 ## 3. 機械判定の条件（概要）
@@ -50,7 +50,7 @@
 ### 4.1 開始前
 
 1. 対象を既存 Workers Paid アカウント内の隔離環境（専用の Worker・Workflow・D1・R2・DO・Container・Pipelines・監査先）に限る。AI は無効、待機プールは0、上限は同時1台・日次・保存上限を隔離用に設定する。既存の環境や共有制限を緩めない。
-2. 開始・終了時刻（UTC、分単位で揃える）、観測窓（初回24時間、延長は合意のうえ最大72時間）、追加費用の目標（3 USD 未満）、停止しきい値、担当、撤去対象を記録する。秘密・アカウントID・非公開URLはキャプチャに書かない。
+2. 開始・終了時刻（UTC、分単位で揃える）、B-2 の観測窓（24時間、延長なし）、追加費用の目標（B-1・B-2 合計 USD 3 未満）、停止しきい値、担当、撤去対象を記録する。秘密・アカウントID・非公開URLはキャプチャに書かない。
 3. ローカルに非公開の作業ディレクトリ（例: `target/stage3b-observe/<label>/`。`target/` は追跡しない）を作る。
 4. `meta.json` を作る。値は実測の事実だけを書く。
 
@@ -146,7 +146,7 @@ ORDER BY END_TIME DESC LIMIT 1000;
 
 ### 4.7 朝9時台・夜23時台（日本時間）の p95
 
-既存の `apps/edge/scripts/measure-authz.sh`（内部で `authz-probe.mjs`）を使う。
+**3E-01B は[正式計画](../plans/stage-3e-01b.md)と[観測専用クライアント](../../apps/edge/scripts/observation-probe.md)を使う。以下の開発用コマンドは旧手順で、3E-01B では使用しない。**
 
 ```bash
 # JST 9時台（UTC 0時台）と JST 23時台（UTC 14時台）に、それぞれ実行する
@@ -175,7 +175,7 @@ node scripts/stage3b-observe.mjs verify \
 `collect` が直接正規化するファイル名は固定である。
 
 - ルート: `meta.json`、`automation.json`、`tasks.json`、`task-history.json`、`streams.json`、`ingestion.json`、`deliveries.json`、`r2-objects.json`、`pipe-runs.json`、`load-history.json`、`ingestion-outputs.json`、`expected-ingestion-outputs.json`、`ingestion-scenarios.json`、`empty-idle.json`、`cost.json`、`limits-start.json` / `limits-end.json`（または `limits-<phase>.json`）、`budget-<phase>.json`、`usage-reconciliation.json`、`billing.json`、`stops.json`、`teardown.json`、`management.json`、`p95.json`、`tail*.jsonl`。
-- `probes/*.json` またはルートの `probe*.json` / `*authz*.json`: `authz-probe.mjs` の JSON。
+- `probes/*.json` またはルートの `probe*.json` / `*authz*.json` はプローブの JSON。3E-01B では[観測専用クライアント](../../apps/edge/scripts/observation-probe.md)の出力を使う。
 - 判定レポートは `verdict`、`evidence`、`production_eligible`、`summary`、`checks[]`、`failures[]` を持つ。キャプチャの秘密・URL・アカウントIDはレポートに出力しない。バンドルにはプローブの接続先 `base` が含まれ得るため、`target/` に置いて追跡・共有しない。
 
 ### 4.9 記録と中止条件
