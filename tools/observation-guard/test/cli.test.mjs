@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { baseConfig, makeState, T0_ISO } from "./helpers.mjs";
+import { baseConfig, launchPayload, makeState, prime, setupObservation, T0_ISO } from "./helpers.mjs";
 
 const CLI = fileURLToPath(new URL("../cli.mjs", import.meta.url));
 const DEMO = fileURLToPath(new URL("../demo.mjs", import.meta.url));
@@ -34,6 +34,42 @@ function writeJson(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   return path;
 }
+
+test("CLI launch without --now uses the evaluation clock only when at is omitted", (t) => {
+  const now = Date.now();
+  const ctx = setupObservation(t, {
+    config: { window: { start: now - 60000, deadline: now + 600000 } },
+    heartbeatAt: now, now,
+  });
+  prime(ctx, { at: now });
+  const args = ["--state", ctx.state, "--observation", ctx.observationId];
+  const path = join(ctx.state, "launch.json");
+  const launch = launchPayload();
+  delete launch.at;
+  writeJson(path, launch);
+  const result = runCli(["launch", ...args, "--launch", path]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.json.recorded, true);
+  const { evaluatedAt, activeLaunches, stopLatched } = result.json.evaluation;
+  assert.equal(stopLatched, false);
+  assert.equal(activeLaunches[0].at, evaluatedAt);
+  assert.ok(Date.parse(evaluatedAt) >= now && Date.parse(evaluatedAt) <= Date.now());
+  assert.equal(ctx.status(Date.now()).activeLaunches[0].at, evaluatedAt);
+});
+
+test("CLI launch without --now still stops on a stale explicit timestamp", (t) => {
+  const now = Date.now();
+  const ctx = setupObservation(t, {
+    config: { window: { start: now - 60000, deadline: now + 600000 } },
+    heartbeatAt: now, now,
+  });
+  prime(ctx, { at: now });
+  const path = writeJson(join(ctx.state, "launch.json"), launchPayload({ at: now - 1 }));
+  const result = runCli(["launch", "--state", ctx.state, "--observation", ctx.observationId, "--launch", path]);
+  assert.equal(result.status, 1);
+  assert.equal(result.json.reason, "retroactive_launch");
+  assert.equal(ctx.status(Date.now()).stopLatched, true);
+});
 
 test("CLI persists ledger across separate process invocations and dedupes duplicates", (t) => {
   const state = makeState(t);

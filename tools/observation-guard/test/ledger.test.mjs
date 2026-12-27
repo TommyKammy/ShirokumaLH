@@ -1876,3 +1876,19 @@ test("chained carryover counts each original observation/event once, independent
   assert.throws(() => carry("obs-d", "obs-a"), { code: "carryover_cycle" });
   assert.equal(totals("obs-a").seconds, 10);
 });
+
+test("only a new launch may omit at, never a null input or an incomplete journal", (t) => {
+  const ctx = setupObservation(t);
+  prime(ctx);
+  const params = { stateDir: ctx.state, observationId: ctx.observationId, now: T0 };
+  const launch = launchPayload();
+  assert.throws(() => recordLaunch({ ...params, launch: { ...launch, at: null } }), GuardError);
+  delete launch.at;
+  const result = recordLaunch({ ...params, launch });
+  assert.equal(result.allowed, true);
+  assert.equal(result.evaluation.activeLaunches[0].at, T0_ISO);
+  assert.equal(Object.hasOwn(launch, "at"), false);
+  const paths = observationPaths(ctx.state, ctx.observationId);
+  writeFileSync(paths.ledger, JSON.stringify({ recordType: "launch", ...launch }) + "\n");
+  expectGuardError(() => ctx.status(), "invalid_stored_launch_keys");
+});

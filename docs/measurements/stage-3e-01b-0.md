@@ -91,12 +91,20 @@ OpenCode が実装・是正、Codex が進行管理、結合・回帰試験と�
 
 ### 追加是正のローカル再試験
 
-`4963151` に本追補と同じ変更を適用した作業ツリーで計188件合格、失敗・スキップ0。
+初回の3件を是正した `42f54f0` で計188件合格、失敗・スキップ0。
 
 - `node --test tools/observation-guard/test/*.test.mjs tools/observation-evidence/*.test.mjs tools/restore-workers-once/run.test.mjs scripts/stage3d-package.test.mjs scripts/stage3b-observe.test.mjs` で166件（うち3ツール137件）。
 - `apps/edge` で `pnpm exec vitest run scripts/observation-probe.test.mjs test/observation.test.ts` を実行し22件。
 - 復元の合成 CLI では macOS で子孫終了時の存在確認が一時的に `EPERM` となる事象を確認。消滅を確認できるまで待ち、期限内に確認できなければ不合格とした。修正後は4ケースを3回連続で通過。反復分は上記件数に重複加算していない。
 
 ツールと計画を別々に独立レビューした。終了後の子孫・一時領域の確認、旧台帳の取扱い、予算上限より早く保留・停止に達する場合の判定、最低限の SQL 成功条件、旧観測手順との区別を補強。修正後の再レビューで対象範囲の必須指摘は0件。GitHub のスレッド状態や3Fの製品判定は別に扱う。
+
+### 起動登録の追加是正
+
+[初回是正後の追加指摘](https://github.com/TommyKammy/ShirokumaLH/pull/139#discussion_r5065910110)では、ファイル作成時の時刻を指定して通常起動すると評価時刻より古くなり、停止が継続することを再現した。修正前は時刻省略も入力エラーになった。
+
+[通常の起動申請](../../tools/observation-guard/README.md#起動の登録)では `at` と `--now` を省略する。ロック内で取得した同じ時刻を判定と保存に使う。明示した過去・未来の時刻は引き続き拒否する。保存済み記録の欠落は補完しない。
+
+上記2コマンドに起動登録の回帰3件を加えて再実行し、169件（うち3ツール140件）と22件の計191件合格、失敗・スキップ0。初回188件との重複加算はしない。起動時刻の追加修正も独立再レビューし、必須指摘0件。
 
 **現在の判断**　B-0 の正式受入は維持。[3F](../plans/stage-3f.md) でローカル製品の完成度を確認し、統合候補で再試験する。B-1 は開始保留。B-2 は[最小係数でも暫定枠を超える](../plans/stage-3e-01b.md#観測再設計の完了条件)ため現行案では開始不可。日程未定。Cloudflare 本番検証・課金は引き続き保留。

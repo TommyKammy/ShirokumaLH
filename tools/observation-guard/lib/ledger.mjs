@@ -521,12 +521,15 @@ function normalizeUsageEvent(raw, config, { stored = false, carryoverFrom } = {}
   };
 }
 
-function normalizeLaunchRecord(raw, config, { stored = false } = {}) {
+function normalizeLaunchRecord(raw, config, { stored = false, nowMs } = {}) {
   assertPlainObject(raw, stored ? "stored_launch" : "launch");
   const required = ["observationId", "launchId", "kind", "at", "isolation"];
   if (stored) {
     assertExactKeys(raw, [...required, "recordType", "plannedSeconds"], "stored_launch");
   } else {
+    // A live request has no timestamp until admission. Never rewrite an
+    // explicit timestamp or fill a missing field in a persisted record.
+    if (!Object.hasOwn(raw, "at")) raw = { ...raw, at: nowMs };
     assertAllowedKeys(raw, required, ["plannedSeconds"], "launch");
   }
   if (stored && raw.recordType !== "launch") throw new GuardError("journal_corrupt");
@@ -1690,11 +1693,11 @@ export function recordUsage({ stateDir, observationId, event, now }) {
 }
 
 export function recordLaunch({ stateDir, observationId, launch, now }) {
-  const nowMs = parseNowOrThrow(now);
   return withObservationLock(stateDir, observationId, (paths) => {
     const config = loadConfigAt(paths, observationId);
     const journal = loadJournal(paths, config);
-    const normalized = normalizeLaunchRecord(launch, config);
+    const nowMs = parseNowOrThrow(now);
+    const normalized = normalizeLaunchRecord(launch, config, { nowMs });
     const startMs = Date.parse(config.window.start);
     const deadlineMs = Date.parse(config.window.deadline);
     const launchAtMs = Date.parse(normalized.at);

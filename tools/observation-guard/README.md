@@ -119,14 +119,13 @@
 
 ### 起動の登録
 
-`launch --launch FILE|-` の JSON:
+`launch --launch FILE|-` の通常の起動申請では `at` と `--now` を省略する。台帳のロック取得と読み込み後に一度だけ取得した評価時刻を起動時刻として保存する。以下は起動前に渡す申請例。
 
 ```json
 {
   "observationId": "obs-3e01b-001",
   "launchId": "launch-001",
   "kind": "original",
-  "at": "2026-12-31T23:58:30.000Z",
   "isolation": "synthetic-isolated",
   "plannedSeconds": 600
 }
@@ -135,7 +134,7 @@
 `finish --finish FILE|-` は `{ "observationId": "...", "launchId": "launch-001", "at": "..." }`。
 
 - **期間開始前の起動は禁止**。評価時刻または起動時刻が `window.start` より前なら `before_window_start` を記録して拒否・停止する。開始前の `status` は `hold`（`before_window_start`）で許可しない。
-- **未来・遡及起動の拒否**: 起動時刻 `at` は評価時刻と一致しなければならない。未来なら `future_launch`、過去なら `retroactive_launch` を記録して拒否・停止する。
+- **未来・遡及起動の拒否**: 時刻指定の予行で明示した起動時刻 `at` は評価時刻と一致しなければならない。保存済み記録の `at` は必須。未来なら `future_launch`、過去なら `retroactive_launch` を記録して拒否・停止する。
 - `plannedSeconds`（見込秒）は `0 < x <= maxRunSeconds`。省略時は保守的に `maxRunSeconds`（既定 900）を使う。
 - **起動前の見込照合**: 起動を記録する前に、(1) `plannedSeconds + stopMarginSeconds(300)` が `deadline` までの残り時間に収まるか（`planned_exceeds_window`）、(2) 現在の有効秒数 + 見込秒 + 停止余裕 300 が `maxTotalSeconds` に収まるか（`planned_exceeds_total`）、(3) 見込秒を UTC 日別に按分した値が当日の累積と合わせて `dailyRunSeconds` に収まるか（`planned_exceeds_daily`）を照合し、収まらなければ起動を拒否する。
 - 同時に有効な起動は 1 まで。同じ `launchId` の再登録、同時 2 件目、隔離ラベル不一致、期限後の起動はフェイルクローズ（`duplicate_launch_id` / `concurrency_exceeded` / `isolation_escape` / `deadline_exceeded`）。
