@@ -181,9 +181,9 @@ class Cursor:
         self._table = None
 
 
-def connect(url: str, *, token: str) -> Connection:
+def connect(url: str, *, token: str, path_prefix: str = "") -> Connection:
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ShirokumaClientError("url must be http(s)", code="INVALID_PARAMETER_VALUE")
     if not isinstance(token, str) or not token:
         raise ShirokumaClientError("token is required", code="INVALID_PARAMETER_VALUE")
-    return Connection(url, token)
+    return Connection(url + path_prefix, token)

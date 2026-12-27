@@ -204,7 +204,11 @@ def connect(
     if not callable(connect_fn):
         raise InterfaceError(f"{client_module}.connect is not callable")
     try:
-        client_conn = connect_fn(base_url, token=pat)
+        prefix = urlparse(base_url).path
+        if prefix:
+            client_conn = connect_fn(base_url.removesuffix(prefix), token=pat, path_prefix=prefix)
+        else:
+            client_conn = connect_fn(base_url, token=pat)
     except BaseException as exc:
         raise _as_dbapi_error(exc, [pat]) from None
     return Connection(
@@ -350,7 +354,7 @@ def _rows_from_table(table: _pa.Table) -> list[tuple[Any, ...]]:
 # simple positional parameters makes ordinary SQLAlchemy Core use safe.
 # ---------------------------------------------------------------------------
 def _sql_string(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def _sql_literal(value: Any) -> str:
@@ -483,6 +487,16 @@ class Cursor:
         if self._connection.closed:
             raise InterfaceError("connection is closed")
 
+    def _reset_result(self, sql: str | None) -> None:
+        self._close_wrapped()
+        self.sql = sql
+        self._table = None
+        self._rows = []
+        self._position = 0
+        self.description = None
+        self.rowcount = -1
+        self.query_id = None
+
     def execute(
         self,
         operation: str,
@@ -492,13 +506,7 @@ class Cursor:
         if not isinstance(operation, str) or not operation.strip():
             raise ProgrammingError("SQL statement must be a non-empty string")
         sql = _bind_qmark(operation, parameters) if parameters is not None else operation
-        self.sql = sql
-        self._table = None
-        self._rows = []
-        self._position = 0
-        self.description = None
-        self.rowcount = -1
-        self.query_id = None
+        self._reset_result(sql)
         secrets = self._connection._secrets
         try:
             cursor = getattr(self._connection._client, "cursor", None)
@@ -530,15 +538,12 @@ class Cursor:
 
     def executemany(self, operation: str, seq_of_parameters: Iterable[Any]) -> "Cursor":
         self._check_open()
-        last: Cursor | None = None
+        self._reset_result(None)
         total = 0
         for parameters in seq_of_parameters:
-            last = self.execute(operation, parameters)
-            total += max(last.rowcount, 0)
+            self.execute(operation, parameters)
+            total += max(self.rowcount, 0)
         self.rowcount = total
-        if last is None:
-            # No rows supplied: still validate the statement once.
-            self.execute(operation)
         return self
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -590,6 +595,9 @@ class Cursor:
         if self.closed:
             return
         self.closed = True
+        self._close_wrapped()
+
+    def _close_wrapped(self) -> None:
         wrapped = self._wrapped
         self._wrapped = None
         if wrapped is None:

@@ -186,6 +186,7 @@ class FixtureSqlApi:
         self._db.commit()
         self._read_tokens: set[str] = set()
         self._admin_tokens: set[str] = set()
+        self.path_prefix = ""
         self.requests: list[dict[str, Any]] = []
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -237,7 +238,7 @@ class FixtureSqlApi:
 
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
-                if parsed.path != "/v1/sql":
+                if parsed.path != fixture.path_prefix + "/v1/sql":
                     self._json(404, {"code": "OBJECT_NOT_FOUND", "sqlstate": "42S02", "message": "Not found."})
                     return
                 auth = self.headers.get("Authorization", "")

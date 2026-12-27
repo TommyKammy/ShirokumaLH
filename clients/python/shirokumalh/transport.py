@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 from typing import Any, Callable, Mapping
@@ -144,8 +145,13 @@ class Response:
 class Transport:
     """Minimal stateless HTTP client bound to an origin and optional token."""
 
-    def __init__(self, origin: str, token: str | None = None, *, timeout: float = 300.0) -> None:
+    def __init__(self, origin: str, token: str | None = None, *, timeout: float = 300.0, path_prefix: str = "") -> None:
         self.origin = normalize_origin(origin)
+        if not isinstance(path_prefix, str) or not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)*/?", path_prefix) or any(
+            part in (".", "..") for part in path_prefix.split("/")
+        ):
+            raise client_error(InterfaceError, "Invalid URL path prefix.")
+        self.path_prefix = path_prefix.rstrip("/")
         parts = urlsplit(self.origin)
         self._scheme = parts.scheme.lower()
         self._host = parts.hostname or ""
@@ -219,7 +225,7 @@ class Transport:
             )
 
         try:
-            connection.request(method, path, body=data, headers=request_headers)
+            connection.request(method, self.path_prefix + path, body=data, headers=request_headers)
             response = connection.getresponse()
             status = int(response.status)
             response_headers: dict[str, str] = {}

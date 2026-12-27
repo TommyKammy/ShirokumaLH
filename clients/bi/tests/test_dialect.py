@@ -17,6 +17,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -327,6 +328,40 @@ class DialectTests(unittest.TestCase):
                 sys.modules.pop("shirokumalh", None)
             else:
                 sys.modules["shirokumalh"] = old_module
+
+    def test_bi_backslash_binding(self) -> None:
+        self.assertEqual(
+            dbapi._bind_qmark("SELECT ?", (r"C:\new\report's",)),
+            r"SELECT 'C:\\new\\report''s'",
+        )
+
+    def test_bi_empty_batch(self) -> None:
+        conn = dbapi.connect(host="127.0.0.1", port=self.port, token=self.pat)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            before = len(self.fixture.requests)
+            for sql, batch in (("SELECT 2", []), ("SELECT ?", iter(()))):
+                self.assertIs(cur.executemany(sql, batch), cur)
+                self.assertEqual(len(self.fixture.requests), before)
+                self.assertEqual(cur.rowcount, 0)
+                self.assertIsNone(cur.description)
+                self.assertIsNone(cur.fetchone())
+        finally:
+            conn.close()
+
+    def test_bi_real_client_prefix(self) -> None:
+        self.fixture.path_prefix = "/proxy/lake"
+        # Load the real package instead of the dialect suite's stub.
+        with patch.dict(sys.modules), patch.object(sys, "path", [str(HERE.parents[1] / "python"), *sys.path]):
+            sys.modules.pop("shirokumalh", None)
+            conn = dbapi.connect(host="127.0.0.1", port=self.port, token=self.pat, path="/proxy/lake/")
+            try:
+                self.assertEqual(conn._client.origin, self.fixture.url)
+                self.assertEqual(conn.cursor().execute("SELECT 1").fetchone(), (1,))
+                self.assertEqual(self.fixture.requests[-1]["path"], "/proxy/lake/v1/sql")
+            finally:
+                conn.close()
 
     def test_parameter_binding_and_logical_type_parser(self) -> None:
         self.assertEqual(

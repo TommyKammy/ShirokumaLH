@@ -161,6 +161,7 @@ def login(
     show: Callable[[str], Any] | None = None,
     sleep: Callable[[float], Any] | None = None,
     timeout: float = 30.0,
+    path_prefix: str = "",
 ) -> str:
     """Run the RFC 8628 device authorization flow and return a bearer token.
 
@@ -179,7 +180,7 @@ def login(
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (timeout > 0):
         raise client_error(ProgrammingError, "timeout must be a positive number.", code="INVALID_PARAMETER_VALUE")
 
-    transport = Transport(origin, timeout=min(float(timeout), 30.0))
+    transport = Transport(origin, timeout=min(float(timeout), 30.0), path_prefix=path_prefix)
     issued = transport.request(
         "POST",
         "/v1/cli/device",
@@ -253,11 +254,11 @@ def login(
         raise error
 
 
-def logout(url: str, token: str, *, timeout: float = 30.0) -> None:
+def logout(url: str, token: str, *, timeout: float = 30.0, path_prefix: str = "") -> None:
     """Revoke a device-login token. Already-revoked tokens are treated as success."""
     origin = normalize_origin(url)
     clean_token = validate_bearer_token(token)
-    transport = Transport(origin, token=clean_token, timeout=timeout)
+    transport = Transport(origin, token=clean_token, timeout=timeout, path_prefix=path_prefix)
     response = transport.request(
         "POST",
         "/v1/cli/logout",
@@ -323,6 +324,7 @@ def create_pat(
     purpose: str = "read",
     *,
     timeout: float = 60.0,
+    path_prefix: str = "",
 ) -> dict[str, Any]:
     """Issue a read-only personal access token.
 
@@ -338,7 +340,7 @@ def create_pat(
     validated_role = _validate_role(role)
     expires_ms = _expires_at_ms(expires_at)
     validated_purpose = _validate_purpose(purpose)
-    transport = Transport(origin, token=session_token, timeout=timeout)
+    transport = Transport(origin, token=session_token, timeout=timeout, path_prefix=path_prefix)
     response = transport.request(
         "POST",
         "/v1/pats",
@@ -392,6 +394,7 @@ def revoke_pat(
     *,
     id: str | None = None,
     timeout: float = 60.0,
+    path_prefix: str = "",
 ) -> None:
     """Revoke a PAT with ``DELETE /v1/pats/:id``."""
     if pat_id is not None and id is not None and pat_id != id:
@@ -400,7 +403,7 @@ def revoke_pat(
     validated_id = _validate_pat_id(chosen)
     origin = normalize_origin(url)
     bearer = validate_bearer_token(token)
-    transport = Transport(origin, token=bearer, timeout=timeout)
+    transport = Transport(origin, token=bearer, timeout=timeout, path_prefix=path_prefix)
     path = "/v1/pats/" + quote(validated_id, safe="")
     response = transport.request(
         "DELETE",

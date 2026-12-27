@@ -184,6 +184,7 @@ class Connection:
         page_size: int | None = None,
         warehouse_id: str | None = None,
         cancel_timeout: float = 10.0,
+        path_prefix: str = "",
     ) -> None:
         self._origin = normalize_origin(origin)
         self._token = validate_bearer_token(token)
@@ -193,7 +194,7 @@ class Connection:
             raise client_error(InterfaceError, "warehouse_id must be a non-empty string.")
         self.warehouse_id = warehouse_id
         self.cancel_timeout = _validate_timeout(cancel_timeout, "cancel_timeout", cls=InterfaceError)
-        self._transport = Transport(self._origin, self._token, timeout=self.timeout)
+        self._transport = Transport(self._origin, self._token, timeout=self.timeout, path_prefix=path_prefix)
         self._closed = False
         self._lock = threading.RLock()
         self._cursors: weakref.WeakSet[Cursor] = weakref.WeakSet()
@@ -290,6 +291,7 @@ class Connection:
             expires_at,
             purpose,
             timeout=min(self.timeout, 60.0),
+            path_prefix=self._transport.path_prefix,
         )
 
     def revoke_pat(self, pat_id: str | None = None, *, id: str | None = None) -> None:
@@ -300,6 +302,7 @@ class Connection:
             pat_id,
             id=id,
             timeout=min(self.timeout, 60.0),
+            path_prefix=self._transport.path_prefix,
         )
 
     def _request(
@@ -985,6 +988,7 @@ def connect(
     warehouse_id: str | None = None,
     cancel_timeout: float = 10.0,
     login_timeout: float = 30.0,
+    path_prefix: str = "",
 ) -> Connection:
     """Connect to a ShirokumaLH origin using a PAT/session bearer token.
 
@@ -997,7 +1001,7 @@ def connect(
             raise client_error(InterfaceError, "Specify either token or pat, not both.")
         token = pat
     if token is None:
-        token = _login(origin, scope=scope, show=show, sleep=sleep, timeout=login_timeout)
+        token = _login(origin, scope=scope, show=show, sleep=sleep, timeout=login_timeout, path_prefix=path_prefix)
     return Connection(
         origin,
         token,
@@ -1005,4 +1009,5 @@ def connect(
         page_size=page_size,
         warehouse_id=warehouse_id,
         cancel_timeout=cancel_timeout,
+        path_prefix=path_prefix,
     )
