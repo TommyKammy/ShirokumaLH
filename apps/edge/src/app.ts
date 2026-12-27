@@ -21,6 +21,8 @@
 // | `POST /v1/sql`（本文 `{"sql","warehouse_id"?,"client_request_id"?}`、`Authorization: Bearer <token>`） | SQL文を1つ実行する（`warehouse_id` は前の応答のもの） |
 // | `POST /v1/dev/authz-probe`（本文 `{"path":1|2,"check":bool,"sql","warehouse_id"?}`） | 認可の遅延の測定（開発用。docs/plans/stage-0.md「計画07の測定方法」） |
 // | `POST /v1/dev/placement`（本文 `{"warehouse_id"?}`） | エッジ・Account DO・ウェアハウスのDOの実際の場所（開発用。計画07【本番】） |
+// | `POST /v1/observation/authz-probe`（本文 `{"check":bool,"warehouse_id"}`） | 隔離した観測専用の認可遅延の測定（既定無効。段階3E-01B-0） |
+// | `POST /v1/observation/placement`（本文 `{"warehouse_id"}`） | 隔離した観測専用の配置の記録（既定無効。段階3E-01B-0） |
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata } from "@better-auth/oauth-provider";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -33,6 +35,7 @@ import { type DeviceDB, checkPageScope, deviceRequest, interactiveSqlAccess, sql
 import { pageHeaders, renderConsentPage, renderErrorPage, renderLoginPage } from "./auth/pages";
 import { edgeError } from "./core/wasm";
 import { createMcpRoute } from "./mcp/server";
+import { type ObservationConfig, observationAuditEvent, observationAuthzProbe, observationPlacement, observationSessionToken } from "./observation";
 import { ACCOUNT_LOOKUP_TIMEOUT_MS, type AccountApi, type StatementDeps, fromAccount, isWarehouseId, queryControl, runStatement } from "./statement";
 import {
   ASSISTANT_MAX_BODY_BYTES,
@@ -60,6 +63,8 @@ export interface EdgeDeps extends StatementDeps {
   setupToken?: string;
   /** 測定用（計画07【本番】）: エッジ・Account DO・ウェアハウスのDOの実際の場所。Workersでだけ与える。 */
   placement?: (warehouseId?: string) => Promise<unknown>;
+  /** 隔離観測用APIの設定（段階3E-01B-0）。なければ無効。 */
+  observation?: ObservationConfig;
 }
 
 export { sessionKey } from "./auth/token";
@@ -434,13 +439,20 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const client = c.req.header("x-shirokuma-client");
     const event = auditEvent("LOGIN", clientRoute(client, c.req.header("cookie") ? "WEB" : "SQL"));
     return audited(d.account, event, async () => {
-      const token = newToken();
-      const id = await sessionKey(token);
       const signedIn = await d.auth.api.getSession({ headers: c.req.raw.headers });
       event.route = clientRoute(client, signedIn ? "WEB" : "SQL");
       if (signedIn !== null) {
         const who = await identity(d, signedIn.user.id);
         if (who === null) return c.json({ error: "login rejected", reason: OIDC_MISMATCH }, 403);
+        // 隔離観測用のSQLセッションは、設定有効・dev無効・正規ログインかつ明示ヘッダーのときだけ発行する。
+        // 通常の発行（ヘッダーなし）は従来どおり。全体のトークンを sessionKey にして login する。
+        const observationToken = observationSessionToken(
+          d,
+          c.req.header("x-shirokuma-observation") === "1",
+          Date.now(),
+        );
+        const token = observationToken ?? newToken();
+        const id = await sessionKey(token);
         const r = await fromAccount(() => d.account.login(id, who, signedIn.user.name ?? null));
         if (r.kind === "session") {
           auditSession(event, r.session);
@@ -456,6 +468,8 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
       const body = (await c.req.json().catch(() => null)) as { user?: unknown } | null;
       if (typeof body?.user !== "string") return c.json({ error: "user must be a string" }, 400);
       const user = body.user;
+      const token = newToken();
+      const id = await sessionKey(token);
       const session = await fromAccount(() => d.account.openSession(id, user));
       auditSession(event, session);
       return c.json({ token, session }, 201);
@@ -529,6 +543,24 @@ export function createApp<E extends object = object>(deps: (env: E) => EdgeDeps)
     const warehouse = isWarehouseId(id) ? id : undefined;
     const cf = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
     return c.json({ request_colo: cf?.colo ?? null, ...((await d.placement(warehouse)) as object) });
+  });
+
+  app.post("/v1/observation/authz-probe", async (c) => {
+    const d = deps(c.env);
+    if (d.observation?.enabled !== true) {
+      return c.json({ error: "observation endpoints are disabled" }, 403);
+    }
+    const event = observationAuditEvent("AUTHZ_PROBE");
+    return audited(d.account, event, () => observationAuthzProbe(d, c.req.raw, event));
+  });
+
+  app.post("/v1/observation/placement", async (c) => {
+    const d = deps(c.env);
+    if (d.observation?.enabled !== true) {
+      return c.json({ error: "observation endpoints are disabled" }, 403);
+    }
+    const event = observationAuditEvent("PLACEMENT");
+    return audited(d.account, event, () => observationPlacement(d, c.req.raw, event));
   });
 
   app.get("/v1/session", async (c) => {

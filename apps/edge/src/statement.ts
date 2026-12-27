@@ -17,7 +17,7 @@ import { base64ToBytes } from "./account/export";
 import { type AuditEvent, type AuditRoute, auditCommand, auditEvent, auditSession, auditStatement, audited, beginAudit } from "./audit";
 import type { ExternalId } from "./auth/auth";
 import type { AssistantRequest, AssistantStatus } from "./ai/assistant";
-import type { Capability, SessionInfo, WorkbenchSession } from "./core/types";
+import type { Capability, SessionIdentity, SessionInfo, WorkbenchSession } from "./core/types";
 import { type CoreWasm, type StatementActor, edgeError, uuid7 } from "./core/wasm";
 import { checkDeadline, deadlineError, expiredDeadline } from "./mcp/deadline";
 import { ARROW_STREAM, type Outcome, decodeHeaderName, encodeActiveQueryScope, encodeGateSubmitSession, encodeHeaderName, isLowerUuidV4, rowsResponse, unwrap } from "./wire";
@@ -52,6 +52,8 @@ export interface AccountApi {
   patRevoke?(session: string, id: string): Promise<Outcome<PatRevokeResult>>;
   workbenchSession(session: string): Promise<Outcome<WorkbenchSession>>;
   sessionInfo(session: string): Promise<Outcome<SessionInfo>>;
+  /** 隔離観測用のセッション検証（本人・外部ID・固定ロールか）。 */
+  sessionIdentity?(session: string): Promise<Outcome<SessionIdentity>>;
   upload(session: string, request: UploadAdmission): Promise<Outcome<UploadResult>>;
   execute(session: string, sql: string, allowed?: Capability[], operationId?: string, actor?: StatementActor, queryId?: string, expectedVersion?: number, caller?: "SQL" | "WORKBENCH" | "CLI" | "MCP", deadlineMs?: number): Promise<Outcome<ExecuteResult>>;
   /** 認証済みの外部IDでセッションを開く（同じ鍵のセッションがあればそれを使う）。 */

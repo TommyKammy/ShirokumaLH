@@ -78,6 +78,7 @@ import type {
   PipeRunInfo,
   QueryTargets,
   ResultSet,
+  SessionIdentity,
   SessionInfo,
   StreamSourceProof,
   SyncPage,
@@ -1485,6 +1486,11 @@ export class AccountService {
 
   sessionInfo(session: string): SessionInfo {
     return this.state().call({ op: "session", session });
+  }
+
+  /** 会話の本人・外部ID・現在のロール（固定ロール・読み取り専用も返す）。 */
+  sessionIdentity(session: string): SessionIdentity {
+    return this.state().call({ op: "session_identity", session });
   }
 
   /** オブジェクトIDのウェアハウスの状態（ウェアハウスのDOが実体を合わせるのに使う。なければ null）。 */

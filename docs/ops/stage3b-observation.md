@@ -146,7 +146,7 @@ ORDER BY END_TIME DESC LIMIT 1000;
 
 ### 4.7 朝9時台・夜23時台（日本時間）の p95
 
-既存の `apps/edge/scripts/measure-authz.sh`（内部で `authz-probe.mjs`）を使う。
+**3E-01B は[正式計画](../plans/stage-3e-01b.md)と[観測専用クライアント](../../apps/edge/scripts/observation-probe.md)を使う。以下の開発用コマンドは旧手順で、3E-01B では使用しない。**
 
 ```bash
 # JST 9時台（UTC 0時台）と JST 23時台（UTC 14時台）に、それぞれ実行する

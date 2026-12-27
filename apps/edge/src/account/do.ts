@@ -17,6 +17,7 @@ import type {
   InstanceGrant,
   PendingColumns,
   PendingTable,
+  SessionIdentity,
   SessionInfo,
   SyncPage,
   WarehouseInfo,
@@ -365,6 +366,10 @@ export class AccountDO extends DurableObject<Env> {
 
   async sessionInfo(session: string): Promise<Outcome<SessionInfo>> {
     return capture(() => this.service.sessionInfo(session));
+  }
+
+  async sessionIdentity(session: string): Promise<Outcome<SessionIdentity>> {
+    return capture(() => this.service.sessionIdentity(session));
   }
 
   async upload(session: string, request: UploadAdmission) {
