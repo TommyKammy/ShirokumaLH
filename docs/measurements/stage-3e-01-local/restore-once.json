@@ -1,0 +1,62 @@
+{
+  "scope": "local-native-rc1",
+  "dateJST": "2026-12-27",
+  "rc1": "7c18b3e",
+  "runnerSha256": "a7634ad29c36304df995e714f5848cec96fed944140c6237ab8c17417482e77c",
+  "cases": {
+    "negative": {
+      "model": "gemini-4-neon-medium",
+      "reportedRunnerExits": [
+        70,
+        75
+      ],
+      "hostRunnerExits": [
+        70,
+        75
+      ],
+      "firstAttempt": {
+        "tool": "restore-once",
+        "version": 1,
+        "status": "failed",
+        "reason": "restore_failed",
+        "startedAt": "2026-12-27T05:05:09.294Z",
+        "finishedAt": "2026-12-27T05:05:09.501Z",
+        "restore": {
+          "attempted": true,
+          "exitCode": 1,
+          "differentProject": null,
+          "restoringAbsent": null
+        }
+      }
+    },
+    "positive": {
+      "model": "gemini-4-neon-medium",
+      "reportedRunnerExits": [
+        0,
+        75
+      ],
+      "hostRunnerExits": [
+        0,
+        75
+      ],
+      "firstAttempt": {
+        "tool": "restore-once",
+        "version": 1,
+        "status": "restored",
+        "reason": "restored_offline",
+        "startedAt": "2026-12-27T05:05:41.194Z",
+        "finishedAt": "2026-12-27T05:05:42.384Z",
+        "restore": {
+          "attempted": true,
+          "exitCode": 0,
+          "differentProject": true,
+          "restoringAbsent": true
+        }
+      }
+    }
+  },
+  "concurrentMissingApproval": {
+    "65": 1,
+    "75": 15
+  }
+}
