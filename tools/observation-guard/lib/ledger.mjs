@@ -1893,11 +1893,17 @@ export function carryoverUsage({ stateDir, fromObservationId, toObservationId, n
       throw new GuardError("guard_stopped", "carryover rejected after stop latch", EXIT.BLOCKED);
     }
     const journal = loadJournal(paths, config);
+    // A carried ID already identifies the original observation/event pair.
+    // Reject a return to its origin before appending any of the batch.
+    if (sourceEvents.some((event) => event.carryoverFrom === toId)) {
+      throw new GuardError("carryover_cycle", "cannot carry usage back to its origin", EXIT.BLOCKED);
+    }
     let copied = 0;
     let duplicates = 0;
     for (const source of sourceEvents) {
-      const digest = createHash("sha256").update(`${fromId}\0${source.eventId}`).digest("hex").slice(0, 40);
-      const eventId = `carry-${digest}`;
+      const eventId = source.carryoverFrom === null
+        ? "carry-" + createHash("sha256").update(`${fromId}\0${source.eventId}`).digest("hex").slice(0, 40)
+        : source.eventId;
       const normalized = normalizeUsageEvent(
         {
           eventId,

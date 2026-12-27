@@ -17,6 +17,7 @@
 - `measured` / `synthetic` の矛盾・混同（合成の実測扱い、実測への合成記載混入、meta と bundle の provenance 衝突）。`--expect` は**照合専用**で、欠落した provenance を補完しない
 - 実測の B-2 固定 p95 条件を入力側 `p95.criteria` から独立に強制する。観測窓内の時刻、経路2、負荷0/8、暖機100対、1,000対以上、単独20 ms・並行8本50 ms以下、`formal: true`（false/欠落を拒否）、合成記載と `.invalid` 等の予約ドメインを拒否する
 - 実測プローブは `started_at` と `at`（終了）の両方を必須とし、両方が観測窓内、同じJSTの朝9時台または夜23時台かつ同じ日、`started_at <= at` であることを確認する。`probe.provenance` が `synthetic`（measured以外）の場合は拒否し、全プローブの `base` が同一 origin であること、`account` / `gate` などの colo が実在形式（3文字大文字、`unk`/`unknown` 等を拒否）であることも確認する
+- `.jsonl` は1行ごとの記録と、複数行に整形された記録を扱う。各記録全体を検査し、未完・不正な JSON も検査不能として同じ固定理由で拒否する。
 - 秘密情報らしきキー・値の混入（`secret_contamination`）。専用観測トークン `lho.<13桁>.<43文字>`、`CF-Access-Client-Secret` 等の Access ヘッダー名、Bearer、秘密鍵、各種トークン、URL 認証情報を、文字列・配列・オブジェクトについてファイルとメモリで共通の走査経路で検出する。検出時およびシンボリックリンク検出時は **collect/evaluate を実行する前に** 固定の失敗理由と件数だけを返す。`secret_scan` は `status: "FAIL"`, `reason: "secret_contamination"`, `count` のみで、検出値・項目パス・既存判定の生レポートを出力しない
 - 入力のシンボリックリンクは拒否する。入力ディレクトリ内の隠しファイル・未知ファイルも走査対象にする。CLI の JSON パース失敗時も入力抜粋を表示しない
 - `skipSecretScan` 相当のスキップ指定は持たず、常に秘密走査を行う

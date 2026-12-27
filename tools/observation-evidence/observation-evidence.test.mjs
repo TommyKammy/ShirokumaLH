@@ -1044,3 +1044,22 @@ test("local demo uses existing observation fixtures and simulated teardown end t
     assert.match(io.stdoutText, /"passed": true/);
   });
 });
+
+test("JSONL checks whole compact and multiline records and rejects incomplete input", () => {
+  withTempDir((dir) => {
+    const capture = join(dir, "capture");
+    makeSyntheticCapture(capture);
+    const file = join(capture, "extra.jsonl");
+    const clean = JSON.stringify({ rows: [{ text: 'braces } [ and "quotes"' }] }, null, 2);
+    writeFileSync(file, [clean, "", clean].join("\r\n"));
+    assert.equal(preflightPath(capture).secret_scan.status, "PASS");
+    const value = { nested: [{ cookie: "FAKE_JSONL_SENTINEL" }] };
+    for (const record of [JSON.stringify(value), JSON.stringify(value, null, 2), '{"unfinished":']) {
+      writeFileSync(file, [clean, record, clean].join("\r\n"));
+      const result = preflightPath(capture);
+      assert.equal(result.verdict, "FAIL");
+      assert.equal(result.secret_scan.status, "FAIL");
+      assert.equal(JSON.stringify(result).includes("FAKE_JSONL_SENTINEL"), false);
+    }
+  });
+});

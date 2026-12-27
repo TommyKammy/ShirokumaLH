@@ -75,7 +75,8 @@ node run.mjs
   2. `expiresAt` が有効かつ現在時刻より未来（SHA-256 確認後、起動直前にも再確認）
   3. `jobId`、異なる `source`／`destination`、許可範囲 `local-workers-fixture`、環境 `local` がすべて承認と一致
   4. `rcRoot`、`rcRoot/scripts`、`scripts/stage3b-restore-verify.mjs` がシンボリックリンクでない所定の種類で、スクリプトの SHA-256 が固定値と一致
-- 起動は固定の Node 実行ファイル（`process.execPath`）で `node <rcRoot>/scripts/stage3b-restore-verify.mjs --only workers` のみ。シェル不使用、標準出力・標準エラーは `pipe` で捕獲する（`ignore` にしない）。子プロセスの終了待ちは 30 分を上限とし、超過時は `SIGKILL` で打ち切り、`verify_timeout`（終了コード 70）の失敗として扱う。
+- 起動は固定の Node 実行ファイル（`process.execPath`）で `node <rcRoot>/scripts/stage3b-restore-verify.mjs --only workers` のみ。シェル不使用、標準出力・標準エラーは `pipe` で捕獲する（`ignore` にしない）。検証器は専用の POSIX プロセスグループで起動する。Windows は非対応。標準出力と標準エラーの合計上限は16 MiB。30分の期限超過、出力超過、中断（SIGINT・SIGTERM・SIGHUP）では同じグループに `SIGKILL` を送り、親の終了とグループの消滅を確認する。失敗理由は `verify_timeout`、`verify_output_limit`、`verify_interrupted`（終了コード70）。
+- 検証器の `TMPDIR`・`TMP`・`TEMP` は専用の一時ディレクトリに統一し、正常・異常終了時に削除する。検証器だけが終了して子孫が残った場合も停止し、正常な報告があっても成功にしない。残存や削除失敗は `verify_cleanup_failed`（70）。別グループへ離脱したプロセス、管理ツール自体の強制終了、外部の永続データはこの処理の対象外。異常時は残存を照合し、同じ承認で再実行しない。
 - 子出力は解析のためだけに使い、生の標準出力・標準エラーは画面にも結果にも書かない。最終 JSON 報告から件数と成否だけを取り出し、次をすべて満たした場合だけ成功とする。
   - 子プロセスが終了コード 0（シグナルなし）
   - 報告の `target` が `["workers"]` だけ

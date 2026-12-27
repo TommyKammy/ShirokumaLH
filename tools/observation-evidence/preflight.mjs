@@ -158,14 +158,33 @@ function scanEvidenceFile(file, displayName, findings) {
   const text = readFileSync(file, "utf8");
   const ext = extname(file).toLowerCase();
   if (ext === ".jsonl") {
-    const lines = text.split(/\r?\n/);
-    lines.forEach((line, index) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const parsed = parseJson(trimmed);
-      if (parsed.ok) scanEvidenceValue(parsed.value, displayName, `line:${index + 1}`, findings);
-      else scanTextPatterns(trimmed, displayName, `line:${index + 1}`, findings);
-    });
+    // tail.jsonl can contain pretty-printed records. Delimit at a newline
+    // outside a structured value, then parse each record exactly once.
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    let start = 0;
+    for (let i = 0; i <= text.length; i++) {
+      const ch = text[i];
+      if (i === text.length || (ch === "\n" && depth === 0)) {
+        const record = text.slice(start, i).trim();
+        if (record) {
+          const parsed = parseJson(record);
+          if (!parsed.ok) {
+            addFinding(findings, displayName, `offset:${start}`, "invalid_jsonl");
+            return;
+          }
+          scanEvidenceValue(parsed.value, displayName, `offset:${start}`, findings);
+        }
+        start = i + 1;
+      } else if (quoted) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') quoted = false;
+      } else if (ch === '"') quoted = true;
+      else if (ch === "{" || ch === "[") depth++;
+      else if (ch === "}" || ch === "]") depth--;
+    }
     return;
   }
   const parsed = parseJson(text);

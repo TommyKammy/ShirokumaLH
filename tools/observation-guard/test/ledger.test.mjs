@@ -1847,3 +1847,32 @@ test("ledger corruption is surfaced as an error (fail closed)", (t) => {
     "journal_corrupt",
   );
 });
+
+test("chained carryover counts each original observation/event once, independent of path", (t) => {
+  const stateDir = makeState(t);
+  for (const observationId of ["obs-a", "obs-b", "obs-c", "obs-d"]) {
+    initObservation({ stateDir, config: baseConfig({ observationId }) });
+    writeHeartbeat({ stateDir, observationId, at: T0 });
+  }
+  const carry = (fromObservationId, toObservationId) =>
+    carryoverUsage({ stateDir, fromObservationId, toObservationId, now: T0 });
+  const totals = (observationId) => getStatus({ stateDir, observationId, now: T0 }).totals;
+  for (const observationId of ["obs-a", "obs-b"]) {
+    recordUsage({ stateDir, observationId, now: T0, event: usageEvent({
+      observationId, eventId: "same-id", durationSeconds: 10,
+      counters: { doRequests: 100 }, additionalCostsUsd: { workers: 0.01 },
+    }) });
+  }
+  carry("obs-a", "obs-b");
+  carry("obs-a", "obs-c");
+  assert.equal(carry("obs-b", "obs-c").duplicates, 1);
+  assert.equal(totals("obs-c").seconds, 20);
+  assert.equal(totals("obs-c").counters.doRequests, 200);
+  assert.equal(totals("obs-c").additionalCostUsd, 0.02);
+  assert.equal(carry("obs-c", "obs-d").copied, 2);
+  assert.equal(carry("obs-a", "obs-d").duplicates, 1);
+  assert.equal(carry("obs-b", "obs-d").duplicates, 2);
+  assert.equal(totals("obs-d").bySource["obs-a"].seconds, 10);
+  assert.throws(() => carry("obs-d", "obs-a"), { code: "carryover_cycle" });
+  assert.equal(totals("obs-a").seconds, 10);
+});

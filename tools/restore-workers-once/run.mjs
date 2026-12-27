@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Local-only Cloudflare Workers restore rehearsal once. Node.js standard library only.
 // The directory containing this file is the approval/consumption directory.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -9,12 +9,16 @@ import {
   fsyncSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  rmSync,
   openSync,
   readFileSync,
   readSync,
   realpathSync,
   writeSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -291,24 +295,110 @@ function parseReport(stdout) {
   return null;
 }
 
-function runVerifyCommand(approval, scriptPath, spawn, env, verify) {
+// The fixed verifier starts servers in its own process group. A synchronous
+// timeout on its PID alone leaves those servers and the fixture tree alive.
+function signalGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    // macOS can report EPERM on the zero-signal probe while the last
+    // descendant is exiting. Keep waiting, never infer absence from EPERM.
+    if (signal === 0 && error.code === "EPERM") return true;
+    throw error;
+  }
+}
+
+async function runManaged(command, args, { cwd, env, timeout, maxBuffer, stdio }) {
+  if (process.platform === "win32") fail("verify_group_unsupported", EXIT_CODES.VERIFY);
+  const scratch = mkdtempSync(join(tmpdir(), "lh-"));
+  const interrupts = ["SIGINT", "SIGTERM", "SIGHUP"];
+  let child;
+  let timer;
+  let error;
+  const abort = (code) => {
+    if (error) return;
+    error = { code };
+    if (child.pid) {
+      try {
+        signalGroup(child.pid, "SIGKILL");
+      } catch {
+        error = { code: "CLEANUP" };
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
+    }
+  };
+  const interrupt = () => abort("EINTR");
+  try {
+    child = spawn(command, args, {
+      cwd, stdio, detached: true,
+      env: { ...env, TMPDIR: scratch, TMP: scratch, TEMP: scratch },
+    });
+    for (const signal of interrupts) process.on(signal, interrupt);
+    const chunks = [];
+    let bytes = 0;
+    const consume = (chunk, keep) => {
+      bytes += chunk.length;
+      if (bytes > maxBuffer) abort("ENOBUFS");
+      else if (keep) chunks.push(chunk);
+    };
+    child.stdout.on("data", (chunk) => consume(chunk, true));
+    child.stderr.on("data", (chunk) => consume(chunk, false));
+    for (const stream of [child.stdout, child.stderr]) stream.on("error", () => abort("EIO"));
+    child.once("error", () => abort("EIO"));
+    timer = setTimeout(() => abort("ETIMEDOUT"), timeout);
+    const result = await new Promise((resolve) => {
+      // A leftover descendant can hold the pipes open after the leader exits.
+      child.once("exit", () => {
+        if (child.pid && !error) {
+          try {
+            if (signalGroup(child.pid, 0)) abort("CLEANUP");
+          } catch {
+            abort("CLEANUP");
+          }
+        }
+      });
+      child.once("close", (status, signal) => resolve({ status, signal }));
+    });
+    clearTimeout(timer);
+    if (child.pid && error) {
+      for (let i = 0; i < 100 && signalGroup(child.pid, 0); i++) await delay(20);
+      if (signalGroup(child.pid, 0)) error = { code: "CLEANUP" };
+    }
+    return { ...result, error, stdout: Buffer.concat(chunks).toString("utf8") };
+  } finally {
+    clearTimeout(timer);
+    for (const signal of interrupts) process.off(signal, interrupt);
+    try {
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      fail("verify_cleanup_failed", EXIT_CODES.VERIFY);
+    }
+  }
+}
+
+async function runVerifyCommand(approval, scriptPath, run, env, verify) {
   verify.attempted = true;
   let result;
   try {
-    result = spawn(process.execPath, [scriptPath, "--only", "workers"], {
+    result = await run(process.execPath, [scriptPath, "--only", "workers"], {
       cwd: approval.rcRoot,
-      encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       env: localChildEnv(env),
       maxBuffer: MAX_CHILD_OUTPUT,
       timeout: VERIFY_TIMEOUT_MS,
-      killSignal: "SIGKILL",
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Stop) throw error;
     fail("verify_spawn_failed", EXIT_CODES.VERIFY);
   }
   if (!result || result.error) {
     const code = result?.error?.code;
+    if (code === "CLEANUP") fail("verify_cleanup_failed", EXIT_CODES.VERIFY);
+    if (code === "EINTR") fail("verify_interrupted", EXIT_CODES.VERIFY);
     if (code === "ETIMEDOUT") fail("verify_timeout", EXIT_CODES.VERIFY);
     fail(code === "ENOBUFS" ? "verify_output_limit" : "verify_spawn_failed", EXIT_CODES.VERIFY);
   }
@@ -337,11 +427,11 @@ function runVerifyCommand(approval, scriptPath, spawn, env, verify) {
   verify.passed = true;
 }
 
-export function runRestoreWorkersOnce(options = {}) {
+export async function runRestoreWorkersOnce(options = {}) {
   const scriptDir = options.scriptDir ?? SCRIPT_DIR;
   const args = options.args ?? [];
   const now = options.now ?? Date.now;
-  const spawn = options.spawnSync ?? spawnSync;
+  const run = options.runCommand ?? runManaged;
   const env = options.env ?? process.env;
   const syncDir = options.syncDirectory ?? syncDirectory;
   const writeJson = options.writePrivateJson ?? writePrivateJson;
@@ -407,7 +497,7 @@ export function runRestoreWorkersOnce(options = {}) {
     // Hashing can take time. Re-check expiry immediately before the fixed launch.
     if (now() >= approval.expiresAtMs) fail("approval_expired");
 
-    runVerifyCommand(approval, scriptPath, spawn, env, verify);
+    await runVerifyCommand(approval, scriptPath, run, env, verify);
 
     status = "verified";
     reason = "workers_fixture_passed";
@@ -477,7 +567,7 @@ if (isMainModule()) {
     process.stderr.write("restore-workers-once: symlinked entrypoint is not allowed\n");
     process.exitCode = EXIT_CODES.USAGE;
   } else {
-    process.exitCode = runRestoreWorkersOnce({
+    process.exitCode = await runRestoreWorkersOnce({
       scriptDir: SCRIPT_DIR,
       args: process.argv.slice(2),
     });

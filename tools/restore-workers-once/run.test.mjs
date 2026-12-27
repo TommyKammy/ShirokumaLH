@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
   appendFileSync,
@@ -22,6 +23,7 @@ import {
   ALLOWED_ENVIRONMENT,
   ALLOWED_SCOPE,
   EXIT_CODES,
+  EXPECTED_VERIFY_SHA256,
   MIN_REQUIRED,
   VERIFY_TIMEOUT_MS,
   runRestoreWorkersOnce,
@@ -154,7 +156,7 @@ function runUnit(fixture, mock, env = {}) {
     scriptDir: fixture.trusted,
     args: [],
     now: () => NOW_MS,
-    spawnSync: mock.spawn,
+    runCommand: mock.spawn,
     env,
   });
 }
@@ -164,7 +166,7 @@ function sequenceNow(values) {
   return () => values[Math.min(index++, values.length - 1)];
 }
 
-function captureOutput(work) {
+async function captureOutput(work) {
   const stdout = [];
   const stderr = [];
   const originalStdout = process.stdout.write;
@@ -178,7 +180,7 @@ function captureOutput(work) {
     return true;
   };
   try {
-    const code = work();
+    const code = await work();
     return { code, stdout: stdout.join(""), stderr: stderr.join("") };
   } finally {
     process.stdout.write = originalStdout;
@@ -191,12 +193,12 @@ function writeTestPrivateJson(path, value) {
   chmodSync(path, 0o600);
 }
 
-test("正常: 固定コマンドだけを起動し、件数と成否だけを記録して消費を残す", (t) => {
+test("正常: 固定コマンドだけを起動し、件数と成否だけを記録して消費を残す", async (t) => {
   const fixture = makeFixture(t);
   const mock = createMockSpawn(fixture, { report: "default", status: 0 });
   const env = { PATH: "/test/bin", KEEP: "keep-me" };
 
-  const output = captureOutput(() => runUnit(fixture, mock, env));
+  const output = await captureOutput(() => runUnit(fixture, mock, env));
   assert.equal(output.code, EXIT_CODES.OK);
   assert.equal(output.stdout, "WORKERS_RESTORE_REHEARSAL_OK\n");
   assert.equal(output.stderr, "");
@@ -234,18 +236,16 @@ test("正常: 固定コマンドだけを起動し、件数と成否だけを記
   assert.equal(call.options.shell, undefined);
   assert.equal(call.options.cwd, fixture.rcRoot);
   assert.deepEqual(call.options.stdio, ["ignore", "pipe", "pipe"]);
-  assert.equal(call.options.encoding, "utf8");
   assert.equal(call.options.timeout, VERIFY_TIMEOUT_MS);
-  assert.equal(call.options.killSignal, "SIGKILL");
   assert.deepEqual(call.options.env, { PATH: "/test/bin" });
 
-  const second = captureOutput(() => runUnit(fixture, mock, env));
+  const second = await captureOutput(() => runUnit(fixture, mock, env));
   assert.equal(second.code, EXIT_CODES.CONSUMED);
   assert.match(second.stderr, /already consumed/);
   assert.equal(mock.calls.length, 1);
 });
 
-test("秘密を除外し、子出力の生内容や承認のパス・論理名・job id を記録しない", (t) => {
+test("秘密を除外し、子出力の生内容や承認のパス・論理名・job id を記録しない", async (t) => {
   const fixture = makeFixture(t);
   const report = defaultReport({
     checks: [{ name: "DUMMY-REPORT-DETAIL-SECRET", ok: true }],
@@ -257,7 +257,7 @@ test("秘密を除外し、子出力の生内容や承認のパス・論理名�
     status: 0,
   });
 
-  const output = captureOutput(() => runUnit(fixture, mock));
+  const output = await captureOutput(() => runUnit(fixture, mock));
   assert.equal(output.code, 0);
   const recorded = readFileSync(fixture.resultPath, "utf8");
   for (const secret of [
@@ -276,7 +276,7 @@ test("秘密を除外し、子出力の生内容や承認のパス・論理名�
   }
 });
 
-test("子環境は明示許可されたローカル変数だけを継承し、その他を排除する", (t) => {
+test("子環境は明示許可されたローカル変数だけを継承し、その他を排除する", async (t) => {
   const fixture = makeFixture(t);
   const mock = createMockSpawn(fixture, { report: "default" });
   const env = {
@@ -291,7 +291,7 @@ test("子環境は明示許可されたローカル変数だけを継承し、�
     CF_API_KEY: "dummy-cf-key",
     NODE_OPTIONS: "--require=/tmp/nope.cjs",
   };
-  const code = runUnit(fixture, mock, env);
+  const code = await runUnit(fixture, mock, env);
   assert.equal(code, 0);
   assert.deepEqual(mock.calls[0].options.env, {
     HOME: "/home/operator",
@@ -300,12 +300,12 @@ test("子環境は明示許可されたローカル変数だけを継承し、�
   });
 });
 
-test("設定読込より前に消費し、approval.json が無い失敗後も再利用できない", (t) => {
+test("設定読込より前に消費し、approval.json が無い失敗後も再利用できない", async (t) => {
   const fixture = makeFixture(t);
   unlinkSync(fixture.approvalPath);
   const mock = createMockSpawn(fixture, { report: "default" });
 
-  const first = runUnit(fixture, mock);
+  const first = await runUnit(fixture, mock);
   assert.equal(first, EXIT_CODES.APPROVAL);
   assert.equal(existsSync(fixture.claimDir), true);
   assert.equal(mock.calls.length, 0);
@@ -315,44 +315,44 @@ test("設定読込より前に消費し、approval.json が無い失敗後も再
     mode: 0o600,
   });
   chmodSync(fixture.approvalPath, 0o600);
-  const second = runUnit(fixture, mock);
+  const second = await runUnit(fixture, mock);
   assert.equal(second, EXIT_CODES.CONSUMED);
   assert.equal(mock.calls.length, 0);
 });
 
-test("クラッシュ後に残った消費ディレクトリでも再起動後は 75 で再利用不可", (t) => {
+test("クラッシュ後に残った消費ディレクトリでも再起動後は 75 で再利用不可", async (t) => {
   const fixture = makeFixture(t, { claimExists: true });
   const mock = createMockSpawn(fixture, { report: "default" });
-  const output = captureOutput(() => runUnit(fixture, mock));
+  const output = await captureOutput(() => runUnit(fixture, mock));
   assert.equal(output.code, EXIT_CODES.CONSUMED);
   assert.match(output.stderr, /already consumed/);
   assert.equal(mock.calls.length, 0);
   assert.equal(existsSync(fixture.resultPath), false);
 });
 
-test("期限切れの承認は起動せず拒否し、消費を残して再実行は 75", (t) => {
+test("期限切れの承認は起動せず拒否し、消費を残して再実行は 75", async (t) => {
   const fixture = makeFixture(t, { expiresAt: "2026-01-01T00:00:00.000Z" });
   const mock = createMockSpawn(fixture, { report: "default" });
-  const output = captureOutput(() => runUnit(fixture, mock));
+  const output = await captureOutput(() => runUnit(fixture, mock));
   assert.equal(output.code, EXIT_CODES.APPROVAL);
   assert.match(output.stderr, /approval_expired/);
   assert.equal(mock.calls.length, 0);
   assert.equal(existsSync(fixture.claimDir), true);
   assert.equal(readJson(fixture.resultPath).reason, "approval_expired");
-  assert.equal(runUnit(fixture, mock), EXIT_CODES.CONSUMED);
+  assert.equal(await runUnit(fixture, mock), EXIT_CODES.CONSUMED);
   assert.equal(mock.calls.length, 0);
 });
 
-test("SHA 確認後の期限再確認で期限切れなら起動しない", (t) => {
+test("SHA 確認後の期限再確認で期限切れなら起動しない", async (t) => {
   const fixture = makeFixture(t);
   const mock = createMockSpawn(fixture, { report: "default" });
   const expiredDuringHash = Date.parse("2099-02-01T00:00:00.000Z");
-  const output = captureOutput(() =>
+  const output = await captureOutput(() =>
     runRestoreWorkersOnce({
       scriptDir: fixture.trusted,
       args: [],
       now: sequenceNow([NOW_MS, NOW_MS, expiredDuringHash, expiredDuringHash]),
-      spawnSync: mock.spawn,
+      runCommand: mock.spawn,
       env: {},
     }),
   );
@@ -462,11 +462,11 @@ test("承認・期限・対象・許可範囲・RC スクリプトの事前確�
   ];
 
   for (const item of cases) {
-    await t.test(item.name, (st) => {
+    await t.test(item.name, async (st) => {
       const fixture = makeFixture(st, item.options ?? {});
       if (item.setup) item.setup(fixture);
       const mock = createMockSpawn(fixture, { report: "default" });
-      const code = runUnit(fixture, mock);
+      const code = await runUnit(fixture, mock);
       assert.notEqual(code, EXIT_CODES.OK);
       assert.notEqual(code, EXIT_CODES.CONSUMED);
       assert.equal(mock.calls.length, 0);
@@ -567,10 +567,10 @@ test("検証の失敗・件数不足・対象違い・不正出力は成功に�
   ];
 
   for (const item of cases) {
-    await t.test(item.name, (st) => {
+    await t.test(item.name, async (st) => {
       const fixture = makeFixture(st);
       const mock = createMockSpawn(fixture, item.behavior);
-      const output = captureOutput(() => runUnit(fixture, mock));
+      const output = await captureOutput(() => runUnit(fixture, mock));
       assert.equal(output.code, EXIT_CODES.VERIFY);
       assert.equal(output.stdout.includes("WORKERS_RESTORE_REHEARSAL_OK"), false);
       assert.match(output.stderr, /failed \(/);
@@ -592,37 +592,37 @@ test("検証の失敗・件数不足・対象違い・不正出力は成功に�
         assert.equal(result.verify.failureCount, item.counts.failureCount);
         assert.equal(result.verify.gapCount, item.counts.gapCount);
       }
-      const second = runUnit(fixture, mock);
+      const second = await runUnit(fixture, mock);
       assert.equal(second, EXIT_CODES.CONSUMED);
       assert.equal(mock.calls.length, 1);
     });
   }
 });
 
-test("実在するうるう日 2028-02-29 の期限は有効として扱う", (t) => {
+test("実在するうるう日 2028-02-29 の期限は有効として扱う", async (t) => {
   const fixture = makeFixture(t, { expiresAt: "2028-02-29T00:00:00.000Z" });
   const mock = createMockSpawn(fixture, { report: "default" });
-  assert.equal(runUnit(fixture, mock), EXIT_CODES.OK);
+  assert.equal(await runUnit(fixture, mock), EXIT_CODES.OK);
   assert.equal(mock.calls.length, 1);
 });
 
-test("必須合格数ちょうど 92 件で failures/gaps なしのときだけ成功する", (t) => {
+test("必須合格数ちょうど 92 件で failures/gaps なしのときだけ成功する", async (t) => {
   const fixture = makeFixture(t);
   const mock = createMockSpawn(fixture, {
     report: defaultReport({ requiredTotal: MIN_REQUIRED, requiredPassed: MIN_REQUIRED }),
   });
-  assert.equal(runUnit(fixture, mock), 0);
+  assert.equal(await runUnit(fixture, mock), 0);
   assert.equal(readJson(fixture.resultPath).verify.passed, true);
 });
 
-test("引数付き実行は拒否し、承認を消費しない", (t) => {
+test("引数付き実行は拒否し、承認を消費しない", async (t) => {
   const fixture = makeFixture(t);
   const mock = createMockSpawn(fixture, { report: "default" });
-  const code = runRestoreWorkersOnce({
+  const code = await runRestoreWorkersOnce({
     scriptDir: fixture.trusted,
     args: ["--only", "workers"],
     now: () => NOW_MS,
-    spawnSync: mock.spawn,
+    runCommand: mock.spawn,
     env: {},
   });
   assert.equal(code, EXIT_CODES.USAGE);
@@ -631,14 +631,14 @@ test("引数付き実行は拒否し、承認を消費しない", (t) => {
 });
 
 test("消費印の fsync 失敗・attempt 書込失敗は 74 で起動しない", async (t) => {
-  await t.test("claim fsync", (st) => {
+  await t.test("claim fsync", async (st) => {
     const fixture = makeFixture(st);
     const mock = createMockSpawn(fixture, { report: "default" });
-    const code = runRestoreWorkersOnce({
+    const code = await runRestoreWorkersOnce({
       scriptDir: fixture.trusted,
       args: [],
       now: () => NOW_MS,
-      spawnSync: mock.spawn,
+      runCommand: mock.spawn,
       env: {},
       syncDirectory: (path) => {
         if (path === fixture.trusted) throw new Error("fsync failed");
@@ -651,14 +651,14 @@ test("消費印の fsync 失敗・attempt 書込失敗は 74 で起動しない"
     assert.equal(readJson(fixture.resultPath).reason, "claim_fsync_failed");
   });
 
-  await t.test("attempt.json 書込", (st) => {
+  await t.test("attempt.json 書込", async (st) => {
     const fixture = makeFixture(st);
     const mock = createMockSpawn(fixture, { report: "default" });
-    const code = runRestoreWorkersOnce({
+    const code = await runRestoreWorkersOnce({
       scriptDir: fixture.trusted,
       args: [],
       now: () => NOW_MS,
-      spawnSync: mock.spawn,
+      runCommand: mock.spawn,
       env: {},
       writePrivateJson: (path, value) => {
         if (path.endsWith("attempt.json")) throw new Error("attempt write failed");
@@ -674,15 +674,15 @@ test("消費印の fsync 失敗・attempt 書込失敗は 74 で起動しない"
 });
 
 test("result.json 記録失敗は 74 にし、成功表示を出さず要確認にする", async (t) => {
-  await t.test("成功後の記録失敗", (st) => {
+  await t.test("成功後の記録失敗", async (st) => {
     const fixture = makeFixture(st);
     const mock = createMockSpawn(fixture, { report: "default" });
-    const output = captureOutput(() =>
+    const output = await captureOutput(() =>
       runRestoreWorkersOnce({
         scriptDir: fixture.trusted,
         args: [],
         now: () => NOW_MS,
-        spawnSync: mock.spawn,
+        runCommand: mock.spawn,
         env: {},
         writePrivateJson: (path, value) => {
           if (path.endsWith("result.json")) throw new Error("result write failed");
@@ -700,15 +700,15 @@ test("result.json 記録失敗は 74 にし、成功表示を出さず要確認�
     assert.equal(existsSync(fixture.resultPath), false);
   });
 
-  await t.test("事前確認失敗後の記録失敗も 74", (st) => {
+  await t.test("事前確認失敗後の記録失敗も 74", async (st) => {
     const fixture = makeFixture(st, { expiresAt: "2026-01-01T00:00:00.000Z" });
     const mock = createMockSpawn(fixture, { report: "default" });
-    const output = captureOutput(() =>
+    const output = await captureOutput(() =>
       runRestoreWorkersOnce({
         scriptDir: fixture.trusted,
         args: [],
         now: () => NOW_MS,
-        spawnSync: mock.spawn,
+        runCommand: mock.spawn,
         env: {},
         writePrivateJson: (path, value) => {
           if (path.endsWith("result.json")) throw new Error("result write failed");
@@ -792,11 +792,11 @@ test("CLI 並行: モック起動でも片方だけ成功し、敗者は 75", as
         stderr: "",
       };
     };
-    process.exit(runRestoreWorkersOnce({
+    process.exit(await runRestoreWorkersOnce({
       scriptDir: ${JSON.stringify(fixture.trusted)},
       args: [],
       now: () => ${NOW_MS},
-      spawnSync: run,
+      runCommand: run,
       env: {},
     }));
   `;
@@ -829,3 +829,44 @@ test("CLI 並行: モック起動でも片方だけ成功し、敗者は 75", as
   assert.equal(result.verify.requiredTotal, 92);
   assert.equal(result.verify.passed, true);
 });
+
+for (const reason of ["verify_timeout", "verify_output_limit", "verify_cleanup_failed", "workers_fixture_passed"]) {
+  test(`CLI: ${reason} checks descendants, removes private temporary data and keeps claim`, { timeout: 15000 }, (t) => {
+    const f = makeFixture(t);
+    const success = reason === "workers_fixture_passed";
+    const worker = `
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { tmpdir } from "node:os";
+      import { join } from "node:path";
+      const file = join(tmpdir(), "restore-temp-" + process.pid);
+      writeFileSync(file, "fixture");
+      const sub = ${success} ? null : spawn(process.execPath, ["-e", "setTimeout(()=>{}, 12000)"], { stdio: "ignore" });
+      writeFileSync("children.json", JSON.stringify({ pid: sub?.pid, file }));
+      if (${reason === "verify_output_limit"}) process.stderr.write("A".repeat(100000));
+      if (${reason === "verify_cleanup_failed" || success}) {
+        sub?.unref();
+        console.log(JSON.stringify(${JSON.stringify(defaultReport())}));
+      } else {
+        setInterval(() => {}, 1000);
+      }
+    `;
+    writeFileSync(f.verifyScript, worker);
+    // Only the isolated test copy is pinned to the synthetic verifier.
+    const local = readFileSync(RUN_SOURCE, "utf8")
+      .replace(EXPECTED_VERIFY_SHA256, createHash("sha256").update(worker).digest("hex"))
+      .replace("30 * 60 * 1000", "2000")
+      .replace("16 * 1024 * 1024", "4096");
+    writeFileSync(join(f.trusted, "run.mjs"), local);
+    const run = () => spawnSync(process.execPath, ["run.mjs"], {
+      cwd: f.trusted, env: { TMPDIR: f.root }, timeout: 10000, encoding: "utf8",
+    });
+    const result = run();
+    const { pid, file } = readJson(join(f.rcRoot, "children.json"));
+    assert.equal(result.status, success ? EXIT_CODES.OK : EXIT_CODES.VERIFY, result.stderr);
+    assert.equal(readJson(f.resultPath).reason, reason);
+    if (!success) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.equal(existsSync(file), false);
+    assert.equal(run().status, EXIT_CODES.CONSUMED);
+  });
+}
