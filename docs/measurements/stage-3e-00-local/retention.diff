@@ -1,0 +1,90 @@
+--- a/scripts/stage3b-restore-verify.mjs
++++ b/scripts/stage3b-restore-verify.mjs
+@@ -2241,2 +2241,19 @@ async function verifyTarget(
+     await assertMappingManifest(second, mapping2, "second");
++    // Test-only: after sealing the copy, delete on its predecessor before import.
++    {
++      engine = await startEngine("destination", names.destination);
++      edge = target === "native"
++        ? await startNative("destination", ports.nativeDestination, stageBuckets.destination, engine.url, "0", restoreIdDest, false)
++        : await startWorkersNormal("destination", ports.workersDestination, stageBuckets.destination, engine.url, "0", restoreIdDest);
++      const actor = await destClient.session("ADMIN");
++      await destClient.run(actor, "USE ROLE ACCOUNTADMIN", "USE SECONDARY ROLES NONE",
++        "USE WAREHOUSE " + whName, "USE DATABASE " + dbName, "USE SCHEMA " + dbName + ".S",
++        "DELETE FROM src2 WHERE id=1");
++      const now = rowsText((await destClient.ok(actor, "SELECT id FROM src2 ORDER BY id")).rows);
++      c.check(target + ": retention deletion after export", now === JSON.stringify([["2"],["3"]]), now);
++      console.error("RETENTION", target, "source after export and delete", now);
++      await sleep(6500);
++      await stopProcess(edge);
++      await stopProcess(engine.proc);
++    }
+     await importAccount(
+@@ -2306,2 +2323,23 @@ async function verifyTarget(
+     );
++
++    // Additive assertions after the original two physical transfers, on disposable data only.
++    {
++      const checkRows = async (label, sql, expected) => {
++        const actual = rowsText((await thirdClient.ok(thirdObserved.admin, sql)).rows);
++        c.check(target + ": retention " + label, actual === JSON.stringify(expected), actual);
++        console.error("RETENTION", target, label, actual);
++      };
++      const ids = "SELECT id FROM src2 ORDER BY id";
++      await checkRows("restored current", ids, [["1"],["2"],["3"]]);
++      await thirdClient.ok(thirdObserved.admin, "DELETE FROM src2 WHERE id=1");
++      await checkRows("after delete", ids, [["2"],["3"]]);
++      await checkRows("time travel", "SELECT id FROM src2 AT(STATEMENT => '" + facts.secondInsertId + "') ORDER BY id", [["1"],["2"]]);
++      await checkRows("clone", "SELECT id FROM clone_t ORDER BY id", [["1"]]);
++      await checkRows("stage", "SELECT $1 AS id FROM @INT_ST/in/data.csv", [["1"]]);
++      await thirdClient.ok(thirdObserved.admin, "CREATE TABLE old_copy CLONE src2 AT(STATEMENT => '" + facts.secondInsertId + "')");
++      await checkRows("prior copy", "SELECT id FROM old_copy ORDER BY id", [["1"],["2"]]);
++      await thirdClient.ok(thirdObserved.admin, "DELETE FROM old_copy WHERE id=1");
++      await checkRows("reapplied deletion", "SELECT id FROM old_copy ORDER BY id", [["2"]]);
++      await checkRows("unrelated rows", ids, [["2"],["3"]]);
++    }
+     await stopProcess(edge);
+@@ -2456,2 +2494,19 @@ async function verifyTarget(
+     await assertMappingManifest(second, mapping2, "second");
++    // Test-only: after sealing the copy, delete on its predecessor before import.
++    {
++      engine = await startEngine("destination", names.destination);
++      edge = target === "native"
++        ? await startNative("destination", ports.nativeDestination, stageBuckets.destination, engine.url, "0", restoreIdDest, false)
++        : await startWorkersNormal("destination", ports.workersDestination, stageBuckets.destination, engine.url, "0", restoreIdDest);
++      const actor = await destClient.session("ADMIN");
++      await destClient.run(actor, "USE ROLE ACCOUNTADMIN", "USE SECONDARY ROLES NONE",
++        "USE WAREHOUSE " + whName, "USE DATABASE " + dbName, "USE SCHEMA " + dbName + ".S",
++        "DELETE FROM src2 WHERE id=1");
++      const now = rowsText((await destClient.ok(actor, "SELECT id FROM src2 ORDER BY id")).rows);
++      c.check(target + ": retention deletion after export", now === JSON.stringify([["2"],["3"]]), now);
++      console.error("RETENTION", target, "source after export and delete", now);
++      await sleep(6500);
++      await stopProcess(edge);
++      await stopProcess(engine.proc);
++    }
+     await importAccount(
+@@ -2520,2 +2575,23 @@ async function verifyTarget(
+     );
++
++    // Additive assertions after the original two physical transfers, on disposable data only.
++    {
++      const checkRows = async (label, sql, expected) => {
++        const actual = rowsText((await thirdClient.ok(thirdObserved.admin, sql)).rows);
++        c.check(target + ": retention " + label, actual === JSON.stringify(expected), actual);
++        console.error("RETENTION", target, label, actual);
++      };
++      const ids = "SELECT id FROM src2 ORDER BY id";
++      await checkRows("restored current", ids, [["1"],["2"],["3"]]);
++      await thirdClient.ok(thirdObserved.admin, "DELETE FROM src2 WHERE id=1");
++      await checkRows("after delete", ids, [["2"],["3"]]);
++      await checkRows("time travel", "SELECT id FROM src2 AT(STATEMENT => '" + facts.secondInsertId + "') ORDER BY id", [["1"],["2"]]);
++      await checkRows("clone", "SELECT id FROM clone_t ORDER BY id", [["1"]]);
++      await checkRows("stage", "SELECT $1 AS id FROM @INT_ST/in/data.csv", [["1"]]);
++      await thirdClient.ok(thirdObserved.admin, "CREATE TABLE old_copy CLONE src2 AT(STATEMENT => '" + facts.secondInsertId + "')");
++      await checkRows("prior copy", "SELECT id FROM old_copy ORDER BY id", [["1"],["2"]]);
++      await thirdClient.ok(thirdObserved.admin, "DELETE FROM old_copy WHERE id=1");
++      await checkRows("reapplied deletion", "SELECT id FROM old_copy ORDER BY id", [["2"]]);
++      await checkRows("unrelated rows", ids, [["2"],["3"]]);
++    }
+     await stopProcess(edge);
