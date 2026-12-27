@@ -7,6 +7,8 @@
 | 標準経路 | [ADR-0001](../adr/0001-platform-and-dependencies.md) を変更しない。Cloudflare（Workers/DO/D1/Containers/Basin Catalog/Pipelines/ステージ/OIDC）が標準、ネイティブ（単一ホストの Docker Compose）が第二ターゲット |
 | 併設文書 | [配布物と検証](stage3d-package.md)、[更新・復旧・書込み再開後照合・撤去](stage3d-update-restore.md)、[3D-03 配布用ローカルシナリオ](stage-3d-scenario.md)、[版固定サンプル](../../samples/stage3d/README.md) |
 
+配備を始める前に[保持期間表と個人 PAT の制約](stage3e-data-and-pat.md)を確認する。評価には合成データを使用し、期限内の完全消去や独立した連携アプリ主体を必要とする場合は導入判断を保留する。
+
 ## Cloudflare（標準経路）
 
 ### Deploy ボタン

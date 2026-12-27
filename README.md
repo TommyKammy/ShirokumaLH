@@ -8,6 +8,8 @@ ShirokumaLH は、Snowflake に慣れた利用者が自分の環境に導入し�
 
 **本番リリース・一般公開は未公開です。** 正式なリリース・一般公開は未実施です。3D ローカル判定はソース版の `docs/measurements/stage-3d-exit.md` を参照してください（判定記録は配布物に同梱しません）。このリポジトリの配布物・導入ガイド・ローカル回帰試験はローカル検証の範囲であり、本番配備・運用・公開を保証しません。今回のローカル実装・検証では実デプロイ・実アカウント操作を行っていません。計画は[段階3 実装計画](docs/plans/stage-3.md)を参照してください。
 
+**導入前に** [データ保持・削除と個人 PAT の制約](docs/ops/stage3e-data-and-pat.md)を確認してください。初回の評価は合成データに限ります。個人データの完全消去保証と、個人に依存しないアプリの常時連携は初回サポート対象外です。
+
 ## Cloudflare へ導入する（標準経路）
 
 [![Deploy to Cloudflare](deploy/cloudflare/deploy-button.svg)](https://deploy.workers.cloudflare.com/?url=https://github.com/TommyKammy/ShirokumaLH/tree/main/deploy/cloudflare/template)
