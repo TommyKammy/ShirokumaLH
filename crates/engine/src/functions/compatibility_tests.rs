@@ -456,6 +456,12 @@ async fn try_boolean_and_double() {
         &[Some("NaN"), Some("inf"), Some("-inf")],
     )
     .await;
+    check(
+        "SELECT TRY_TO_DOUBLE('-nan'),TRY_TO_DOUBLE('+NaN'),TRY_TO_DOUBLE('　1　'),
+                TRY_TO_DOUBLE(' 1.25 '), TRY_TO_DOUBLE(' NaN ')",
+        &[None, None, None, Some("1.25"), Some("NaN")],
+    )
+    .await;
     for sql in [
         "SELECT TRY_TO_BOOLEAN(1)",
         "SELECT TRY_TO_DOUBLE('1','99')",

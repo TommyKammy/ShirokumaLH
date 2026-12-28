@@ -43,7 +43,7 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 | [STRTOK](https://docs.snowflake.com/en/sql-reference/functions/strtok) | 区切り文字集合で分割し、空要素を除いて1から数える。既定は半角空白と先頭。範囲外・NULL入力はNULL |
 | [STARTSWITH](https://docs.snowflake.com/en/sql-reference/functions/startswith)・[ENDSWITH](https://docs.snowflake.com/en/sql-reference/functions/endswith) | 文字列の前方・後方一致。大文字小文字を区別。バイナリや照合順序指定は今回の検証対象外 |
 | [TRY_TO_BOOLEAN](https://docs.snowflake.com/en/sql-reference/functions/try_to_boolean) | true/t/yes/y/on/1、false/f/no/n/off/0を大文字小文字を区別せず判定。その他はNULL |
-| [TRY_TO_DOUBLE](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | 文字列の小数・指数・NaN・無限大をDOUBLEに変換。不正値・数値の桁あふれはNULL。書式指定は未対応 |
+| [TRY_TO_DOUBLE](https://docs.snowflake.com/en/sql-reference/functions/try_to_double) | 文字列の小数・指数・NaN・無限大をDOUBLEに変換。不正値・数値の桁あふれはNULL。書式指定は未対応。今回の対応範囲では前後の空白はASCIIのみ除去し、符号付きNaNはNULLとする |
 | [LAST_DAY](https://docs.snowflake.com/en/sql-reference/functions/last_day) | DATE・TIMESTAMPから月末、四半期末、年末のDATEを返す。既定は月末。週末は未対応 |
 | [DAYNAME](https://docs.snowflake.com/en/sql-reference/functions/dayname)・[MONTHNAME](https://docs.snowflake.com/en/sql-reference/functions/monthname) | DATE・TIMESTAMPから英語の3文字略称を取得 |
 | [TRY_TO_DATE](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | 年月日（YYYY-MM-DD）と整数文字列に対応。整数は行ごとに秒・ミリ秒・マイクロ秒・ナノ秒を判定。年は1〜9999。不正な値はNULL。書式リテラルはAUTO、YYYY-MM-DD、YYYYMMDD、YYYY/MM/DD、MM/DD/YYYYに対応。AUTOの全形式には未対応 |

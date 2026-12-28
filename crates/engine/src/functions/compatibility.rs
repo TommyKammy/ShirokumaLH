@@ -315,8 +315,11 @@ impl ScalarUDFImpl for Compatible {
                 }
                 Operation::TryDouble => {
                     ScalarValue::Float64(input.try_as_str().flatten().and_then(|s| {
-                        let s = s.trim();
+                        let s = s.trim_ascii();
                         let value = s.parse::<f64>().ok()?;
+                        if value.is_nan() {
+                            return s.eq_ignore_ascii_case("nan").then_some(value);
+                        }
                         // An overflowing numeric literal is not explicit infinity.
                         let literal = s.trim_start_matches(['+', '-']);
                         (!value.is_infinite()
