@@ -23,7 +23,7 @@ it.each(["POLICY_VIOLATION", "INVALID_VALUE_FOR_TYPE", "OPERATION_OUTCOME_UNKNOW
       await send("a", "BEGIN");
       await send("a", update);
       await expect(send("a", "COMMIT")).rejects.toMatchObject({ code });
-      dispatch = transactions(db);
+      dispatch = transactions(db, () => Date.now() + 3600000);
       await send("b", "BEGIN");
       if (code === "OPERATION_OUTCOME_UNKNOWN") {
         await expect(send("a", "ROLLBACK")).rejects.toThrow("Resolve pending");
@@ -59,6 +59,28 @@ it("replays a completed COMMIT through the original MERGE ledger after restart",
     await send("BEGIN");
     await expect(send("COMMIT", "original")).rejects.toThrow("Cannot reuse");
     await send("ROLLBACK");
+  } finally {
+    db.close();
+  }
+});
+
+
+it("expires abandoned reservations without silently resuming autocommit", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    let now = 0;
+    const dispatch = transactions(db, () => now);
+    const core = { call: () => ({ table: "T", keys: ["1"], sql: "MERGE" }) } as unknown as CoreWasm;
+    const send = (key: string, sql: string) =>
+      dispatch(core, key, sql, {} as SessionInfo, undefined, async () => new Response());
+    await send("a", "BEGIN");
+    await send("a", "DELETE FROM t WHERE id=1");
+    now += 1800000;
+    await send("b", "BEGIN");
+    await send("b", "DELETE FROM t WHERE id=1");
+    await expect(send("a", "COMMIT")).rejects.toThrow("Transaction aborted");
+    await send("a", "ROLLBACK");
+    await send("b", "ROLLBACK");
   } finally {
     db.close();
   }

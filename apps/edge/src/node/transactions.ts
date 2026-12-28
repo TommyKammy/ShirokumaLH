@@ -11,9 +11,17 @@ interface Batch {
   locks: string[];
   pending?: string;
   aborted?: boolean;
+  touched?: number;
 }
 
-export function transactions(db: DatabaseSync) {
+// Only unsubmitted batches may expire. Keep the aborted record so a resumed
+// client cannot silently continue in autocommit mode.
+const idleLimit = 30 * 60 * 1000;
+function expired(batch: Batch, now: number) {
+  return !batch.pending && batch.touched !== undefined && now - batch.touched >= idleLimit;
+}
+
+export function transactions(db: DatabaseSync, clock = Date.now) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
   const commits = new Map<string, Promise<void>>();
@@ -28,7 +36,7 @@ export function transactions(db: DatabaseSync) {
     if (!row && !begin && !(cmd === "COMMIT" && operation)) return run(sql, operation);
     busy.add(key);
     const save = (batch: Batch) => {
-      db.prepare("INSERT OR REPLACE INTO point_batches VALUES (?,?)").run(key, JSON.stringify(batch));
+      db.prepare("INSERT OR REPLACE INTO point_batches VALUES (?,?)").run(key, JSON.stringify({ ...batch, touched: clock() }));
     };
     const clear = () => db.prepare("DELETE FROM point_batches WHERE id=?").run(key);
     const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
@@ -54,6 +62,10 @@ export function transactions(db: DatabaseSync) {
         if (result.ok) clear();
         return result;
       }
+      if (expired(state, clock())) {
+        state.aborted = true;
+        save(state);
+      }
       if (state.pending && state.context !== context)
         throw edgeError("COMMIT_CONFLICT", "Restore original session context and retry COMMIT.");
       if (state.context !== context || state.aborted)
@@ -76,12 +88,13 @@ export function transactions(db: DatabaseSync) {
           try {
             await prior;
             result = await run(plan.sql, state.pending);
-            if (result.ok) {
-              // Record before clearing. A crash between these writes must
-              // leave the pending batch available for the same ledger replay.
-              db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)")
-                .run(key, state.pending, context, plan.sql);
-            }
+            // executeStatement converts known MERGE failures to CoreFailure.
+            // An unexpected transport response does not prove non-publication.
+            if (!result.ok) throw edgeError("OPERATION_OUTCOME_UNKNOWN", "Retry COMMIT with the original operation.");
+            // Record before clearing. A crash between these writes must
+            // leave the pending batch available for the same ledger replay.
+            db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)")
+              .run(key, state.pending, context, plan.sql);
           } catch (error) {
             if (error instanceof CoreFailure && ["COMMIT_CONFLICT","INVALID_PARAMETER_VALUE",
               "INSUFFICIENT_PRIVILEGES","SYNTAX_ERROR","OBJECT_NOT_FOUND","FEATURE_NOT_SUPPORTED",
@@ -104,11 +117,18 @@ export function transactions(db: DatabaseSync) {
         if (sql.length > 2048) throw edgeError("INVALID_PARAMETER_VALUE","Transaction statement too long.");
         const statements = [...state.statements, sql];
         const plan = core.call({op:"session_batch", statements});
-        if (plan.read) return await run(plan.sql);
+        if (plan.read) {
+          save(state);
+          return await run(plan.sql);
+        }
         const locks = plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]));
         // No await between conflict check and reservation.
-        for (const other of db.prepare("SELECT payload FROM point_batches WHERE id<>?").all(key)) {
+        for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {
           const batch: Batch = JSON.parse(String(other.payload));
+          if (!batch.aborted && !busy.has(String(other.id)) && expired(batch, clock())) {
+            batch.aborted = true;
+            db.prepare("UPDATE point_batches SET payload=? WHERE id=?").run(JSON.stringify(batch), other.id!);
+          }
           if (!batch.aborted && batch.locks.some(k => locks.includes(k)))
             throw edgeError("COMMIT_CONFLICT","Another transaction has reserved this key.");
         }
