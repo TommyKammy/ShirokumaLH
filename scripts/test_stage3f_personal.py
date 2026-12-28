@@ -234,6 +234,26 @@ class Personal(unittest.TestCase):
         self.assertEqual(self.fx.verify(index, None), len(self.f.rows))
         self.assertEqual(len([r for r in self.f.scope if r[1] == "06c-257"]), 8)
 
+    def test_absent_profiles_are_not_null(self):
+        doc = {"candidate": draft.BASE}
+        rows = list(draft.trials(c.audit()["00a"]))
+        c.comparison_trials(doc, {"config": {}}, rows)
+        for extra, config in (({"comparison_profiles": None}, {}), ({}, {"expanded": None})):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                c.comparison_trials({**doc, **extra}, {"config": config}, rows)
+
+    def test_profiles_even_when_not_in_origins(self):
+        self.f.make_bundle(None)
+        folder = self.f.root
+        meta = c.baselines(c.read_rows(self.f.manifest.read_bytes(), c.EXPECTED), folder)
+        release = c.parse((folder / "release.json").read_bytes())
+        meta["00a"]["comparison_profiles"] = {
+            e: spec["configs"] for e, spec in release["environments"].items()}
+        c.personal_roles(folder, meta)
+        meta["00a"]["comparison_profiles"]["Native"]["extra"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "00a release profiles"):
+            c.personal_roles(folder, meta)
+
     def test_expanded_comparison(self):
         configs = {e: {"small": {"cores": 2}, "large": {"cores": 4}} for e in c.ENVS}
         stamps = {e: {k: c.fingerprint(v) for k, v in group.items()} for e, group in configs.items()}

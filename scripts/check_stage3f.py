@@ -19,7 +19,7 @@ EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
 SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
-SOURCES = "400656aeda2108c75da1f46feba86bc8b20d5e2a6b01423f69077b224e0e5b08"
+SOURCES = "6ce47d163c8e56c3a718148248ff04c9634d111d5196a838c548690d71e6a49c"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -1049,11 +1049,13 @@ def personal_roles(folder, meta):
         impact = parse(hashed(folder / "impact.json", release["impact"]))
         human(impact)
         origins = read_rows(hashed(folder / "origins.tsv", release["origins"]), EXPECTED)
+        profiles = {e: cfg["configs"] for e, cfg in release["environments"].items()}
+        if "comparison_profiles" in meta.get("00a", {}):
+            require(meta["00a"]["comparison_profiles"] == profiles, "00a release profiles")
         for name, source in unit_rows(origins).items():
             origin = parse(hashed(folder / "baselines" / (name + ".json"), source[0][5]))
             human(origin)
             if name == "00a":
-                profiles = {e: cfg["configs"] for e, cfg in release["environments"].items()}
                 require(origin.get("comparison_profiles") == profiles, "00a release profiles")
             require(all(row[10:] == ["codex", "gemini"] for row in source), "origin roles")
         for receipt in impact["prior"].values():
@@ -1106,14 +1108,16 @@ def comparison_trials(doc, data, rows):
     require(doc["candidate"] == "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb", "00a base")
     profiles = doc.get("comparison_profiles")
     configs = data["config"].get("expanded")
-    if profiles is None:
-        require(configs is None and fingerprint([r[1:4] + r[6:10] for r in rows]) == TRIALS,
+    if "comparison_profiles" not in doc:
+        require("expanded" not in data["config"] and fingerprint([r[1:4] + r[6:10] for r in rows]) == TRIALS,
                 "00a trials")
         return
-    require(isinstance(profiles, dict) and set(profiles) == set(configs) == set(ENVS),
+    require(isinstance(profiles, dict) and isinstance(configs, dict) and
+            set(profiles) == set(configs) == set(ENVS),
             "00a profile environments")
     for env in ENVS:
-        require(profiles[env] and set(profiles[env]) == set(configs[env]), "00a profile coverage")
+        require(isinstance(profiles[env], dict) and isinstance(configs[env], dict) and
+                profiles[env] and set(profiles[env]) == set(configs[env]), "00a profile coverage")
         actual = {}
         for r in rows:
             if r[2] == env:
