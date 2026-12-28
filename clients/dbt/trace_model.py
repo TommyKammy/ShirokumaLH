@@ -16,7 +16,7 @@ def record(directory):
     events = []
     for result in results["results"]:
         node = manifest["nodes"][result["unique_id"]]
-        parents = node["depends_on"]["nodes"]
+        parents = node["depends_on"].get("nodes", [])
         event = dict(node=node["unique_id"], parents=parents, status=result["status"],
                      query=result["adapter_response"]["query_id"])
         if node["resource_type"] == "model":
