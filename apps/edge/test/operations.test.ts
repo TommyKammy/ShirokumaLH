@@ -388,3 +388,26 @@ it("expires a queued rewrite on time without opening a gap in the table queue", 
     vi.useRealTimers();
   }
 });
+
+it.each(["admitted", "leased", "child"])("persists a pre-send rejection on resuming %s", async (point) => {
+  const { h, run, counts } = await rewriteHarness();
+  const id = uuid7();
+  await expect(run(id, point)).rejects.toThrow("stopped");
+  await expect(run(uuid7(), "claimed")).rejects.toThrow("stopped");
+  h.restartAccount();
+  const error = { code: "COMMIT_CONFLICT", sqlstate: "40001" };
+  if (point === "child") expect(await run(id)).toMatchObject({ state: "FAILED", error });
+  else await expect(run(id)).rejects.toMatchObject(error);
+  h.restartAccount();
+  expect(await run(id)).toMatchObject({ state: "FAILED", error });
+  expect(counts()).toEqual([2, 0]);
+});
+
+it("never sends again after transport loss even across a restart", async () => {
+  const { h, run, counts } = await rewriteHarness(async () => { throw new Error("lost reply"); });
+  const id = uuid7();
+  expect(await run(id)).toMatchObject({ state: "UNKNOWN" });
+  h.restartAccount();
+  expect(await run(id)).toMatchObject({ state: "UNKNOWN" });
+  expect(counts()).toEqual([1, 1]);
+});
