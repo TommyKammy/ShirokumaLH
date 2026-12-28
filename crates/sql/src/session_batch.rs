@@ -22,7 +22,10 @@ fn number(t: &Token) -> Result<i64> {
     let Kind::Number(n) = &t.kind else {
         return Err(invalid());
     };
-    n.parse().map_err(|_| invalid())
+    n.parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or_else(invalid)
 }
 pub struct Plan {
     pub table: String,
@@ -51,7 +54,7 @@ fn predicate(tokens: &[Token]) -> Result<(&[Token], i64, i64)> {
         }
         _ => return Err(invalid()),
     };
-    if !key.is_word("ID") || hi < lo || hi - lo >= 64 {
+    if !key.is_word("ID") || hi < lo || hi.abs_diff(lo) >= 64 {
         return Err(invalid());
     }
     Ok((head, lo, hi))
@@ -329,6 +332,8 @@ mod tests {
         assert!(crate::parse(&batch.sql).is_ok());
         for invalid in [
             "DELETE FROM sales WHERE id BETWEEN 1 AND 65",
+            "DELETE FROM sales WHERE id BETWEEN -1 AND 2",
+            "DELETE FROM sales WHERE id BETWEEN 0 AND 9223372036854775807",
             "DELETE FROM sales",
             "DELETE FROM other WHERE id=3",
             "UPDATE sales SET id=2 WHERE id=4",
