@@ -261,3 +261,81 @@ it("送信前に中断した列変更は別操作を妨げず、版の変わっ�
   }
   expect(h.altered).toHaveLength(1);
 });
+
+const rewrite = "UPDATE sales.raw.orders SET id=id+1 WHERE id=1";
+
+async function rewriteHarness(send = async () => '{"kind":"unknown"}') {
+  let sends = 0;
+  let inspections = 0;
+  let onPrepare = async () => {};
+  let onCheck = async () => {};
+  const h = new Harness({ insert: {
+    async insertStep(_, step) {
+      switch (step.stage) {
+        case "inspect":
+          inspections++;
+          return JSON.stringify({ table: step.table, namespace: step.namespace, table_uuid: "test",
+            schema_id: 0, snapshot_id: "1", prefixes: ["test/data/op"], input: { request: step.request, plan: "{}" } });
+        case "prepare": {
+          await onPrepare();
+          const marker = "shirokuma.op." + step.operation.replaceAll("-", "") + ".0";
+          const snapshot = { "parent-snapshot-id": 1, "schema-id": 0, "snapshot-id": 2, "timestamp-ms": 1000,
+            summary: { [marker]: "update", "added-files-size": "1" } };
+          return JSON.stringify({ rows: "1", body: JSON.stringify({ updates: [{ snapshot }] }) });
+        }
+        case "check_ctas_mappings": await onCheck(); return "true";
+        case "send": sends++; return send();
+        default: throw new Error(step.stage);
+      }
+    },
+    async reconcileData() { return '{"kind":"unknown"}'; },
+  } });
+  await standardSetup(h);
+  const record = h.log.entries.find((entry) => entry.type === "execute" && entry.sql === "CREATE WAREHOUSE wh");
+  if (record?.type !== "execute") throw new Error("missing admin session");
+  const run = (id: string, stop?: string) => h.account.durableWrite(record.session, rewrite, id,
+    (point) => { if (point === stop) throw new Error("stopped"); });
+  const block = (point: string, fn: () => Promise<void>) => {
+    if (point === "prepared") onPrepare = fn;
+    else onCheck = fn;
+  };
+  return { h, run, block, counts: () => [inspections, sends] };
+}
+
+it.each(["prepared", "claim"])("settles an unsent rewrite at %s, never resends a claimed write", async (point) => {
+  const { h, run, block, counts } = await rewriteHarness();
+  const owner = uuid7(), rejected = uuid7();
+  block(point, async () => {
+    block(point, async () => {});
+    await expect(run(owner, "claimed")).rejects.toThrow("stopped");
+  });
+  const failed = { state: "FAILED", error: { code: "COMMIT_CONFLICT", sqlstate: "40001" } };
+  expect(await run(rejected)).toMatchObject(failed);
+  await expect(run(uuid7())).rejects.toMatchObject(failed.error);
+  h.restartAccount();
+  expect(await run(rejected)).toMatchObject(failed);
+  expect(await run(owner)).toMatchObject({ state: "UNKNOWN" });
+  await expect(run(uuid7())).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN", sqlstate: "40003" });
+  expect(counts()).toEqual([2, 0]);
+});
+
+it("retries the admission probe after another sender finishes, without repeating its own send", async () => {
+  let started!: () => void, release!: () => void;
+  const ready = new Promise<void>(r => { started = r; });
+  const gate = new Promise<void>(r => { release = r; });
+  const { run, counts } = await rewriteHarness(async () => {
+    started();
+    await gate;
+    return '{"kind":"invalidated","main":3}';
+  });
+  const a = run(uuid7());
+  await ready;
+  const id = uuid7();
+  const b = run(id);
+  expect(counts()).toEqual([1, 1]);
+  release();
+  expect((await a).state).toBe("FAILED");
+  expect((await b).state).toBe("FAILED");
+  expect((await run(id)).state).toBe("FAILED");
+  expect(counts()).toEqual([2, 2]);
+});

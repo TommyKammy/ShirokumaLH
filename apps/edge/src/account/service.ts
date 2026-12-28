@@ -3031,8 +3031,26 @@ export class AccountService {
           ? { type: "admit_insert", ...request }
           : { type: "admit_upload", object_id: uploadTarget, ...request });
       };
-      let state = admit(null);
-      if ("error" in state) throw new CoreFailure(state.error);
+      const probe = () => {
+        const reply = admit(null);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        return reply;
+      };
+      // Retry only a read-only admission probe. No reservation, preparation
+      // or catalog send has occurred. A replay of an existing ID returns
+      // insert_state directly and always follows the durable ledger.
+      let state: ApplyReply;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          state = probe();
+          break;
+        } catch (e) {
+          if (!(e instanceof CoreFailure) || e.code !== "COMMIT_CONFLICT" ||
+              e.sqlstate !== "40001" || attempt >= 3) throw e;
+          await new Promise<void>((resolve) => setTimeout(resolve, 20 * 2 ** attempt));
+          checkDeadline(deadlineMs);
+        }
+      }
       if (state.kind === "inspect_insert") state = admit(await inspect(state));
       if ("error" in state) throw new CoreFailure(state.error);
       if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
@@ -3157,7 +3175,7 @@ export class AccountService {
           }
           const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
-          if (saved.state === "COMMITTED") return writeOutcome(saved, profile);
+          if (saved.state === "COMMITTED" || saved.state === "FAILED") return writeOutcome(saved, profile);
           checkpoint?.("child");
         }
         // Once claimed, reconcile only. Before the first send recheck policy data,
