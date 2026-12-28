@@ -141,6 +141,19 @@ def test_arrays(cur):
     assert cur.execute("SELECT n,ARRAY_SIZE(labels),ok FROM basket_summary").fetchall() == [(3, 1, True)]
 
 
+def test_analytics_functions(cur):
+    cur.execute("""CREATE TABLE adjusted AS SELECT ADD_MONTHS(d,1) AS closed_at,
+        NEXT_DAY(d,'mo') AS first_mon, PREVIOUS_DAY(d,'FRI') AS last_fri,
+        ARRAY_COMPACT(items) AS cleaned FROM basket""")
+    assert [r[1] for r in cur.execute("DESC TABLE adjusted").fetchall()] == ["DATE","DATE","DATE","ARRAY"]
+    assert cur.execute("SELECT closed_at,first_mon,last_fri,TO_JSON(cleaned) FROM adjusted").fetchall() == [
+        (date(2024,3,31), date(2024,3,4), date(2024,2,23), "[2,9007199254740993]")]
+    cur.execute("""CREATE VIEW summary_flags AS SELECT BOOLAND_AGG(ARRAY_SIZE(cleaned)=2) AS valid_rows,
+        BOOLOR_AGG(first_mon < closed_at) AS early FROM adjusted""")
+    assert cur.execute("SELECT valid_rows,early FROM summary_flags").fetchall() == [(True,True)]
+    print("OK native calendar, compact array and boolean aggregate functions")
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -189,6 +202,7 @@ def main(port, bi, million, dashboard):
                     return
                 test_ctas(port, cur, db, wh)
                 test_arrays(cur)
+                test_analytics_functions(cur)
                 test_sparse_dates(cur)
                 if bi:
                     from stage3f_mart import verify_mart
