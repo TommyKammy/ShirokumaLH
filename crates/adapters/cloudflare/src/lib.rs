@@ -73,7 +73,9 @@ pub enum Request {
         pattern: String,
         keys: Vec<String>,
     },
-    SessionBatch { statements: Vec<String> },
+    SessionBatch {
+        statements: Vec<String>,
+    },
     ClassifyOperation {
         sql: String,
     },
