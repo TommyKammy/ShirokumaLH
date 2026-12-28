@@ -4402,25 +4402,43 @@ fn prepare_rewrite<'a>(
         let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
         let mut change = SnapshotChange::default();
         let mut updated: Vec<RecordBatch> = Vec::new();
-        for (file, file_hits) in &hits.rows {
-            let task = tasks
-                .get(*file as usize)
-                .ok_or_else(|| EngineError::internal("unknown data file"))?;
-            let batches = raw.rewrite_batches(*file, &rewrite_schema).await?;
-            let rewritten = dml::rewrite_file(
-                batches,
-                file_hits,
-                &hits.values,
-                is_update.then_some(physical_assign.as_slice()),
-            )?;
-            dml::check_not_null(&rewritten.updated)?;
-            for batch in rewritten.updated {
-                updated.push(batch.project(&projection)?);
+        // Overlap at most two independent file operations. Poll them inside
+        // the statement (no detached writers) and consume in original order.
+        {
+            let work = futures::stream::iter(hits.rows.keys().copied())
+                .map(|file| {
+                    let (raw, tasks, schema, hits) = (&raw, &tasks, &rewrite_schema, &hits);
+                    let (assign, evidence) = (&physical_assign, &evidence);
+                    async move {
+                        let task = tasks
+                            .get(file as usize)
+                            .ok_or_else(|| EngineError::internal("unknown data file"))?;
+                        let batches = raw.rewrite_batches(file, schema).await?;
+                        let rewritten = dml::rewrite_file(
+                            batches,
+                            &hits.rows[&file],
+                            &hits.values,
+                            is_update.then_some(assign.as_slice()),
+                        )?;
+                        dml::check_not_null(&rewritten.updated)?;
+                        let added = dml::write_data_files(table, rewritten.kept, evidence).await?;
+                        Ok::<_, EngineError>((
+                            task.data_file_path().to_string(),
+                            added,
+                            rewritten.updated,
+                        ))
+                    }
+                })
+                .buffered(2);
+            futures::pin_mut!(work);
+            while let Some(result) = work.next().await {
+                let (path, added, changed) = result?;
+                for batch in changed {
+                    updated.push(batch.project(&projection)?);
+                }
+                change.added_data.extend(added);
+                change.removed.insert(path);
             }
-            change
-                .added_data
-                .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);
-            change.removed.insert(task.data_file_path().to_string());
         }
         // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
         // 残り、操作の決着の後に回収の手順に渡る）。

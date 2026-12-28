@@ -219,7 +219,12 @@ pub async fn read_file(
 // Per statement, publish only an entire raw file at EOF. No projected,
 // masked or partially consumed batch may become the basis for a rewrite.
 #[derive(Default)]
-struct CompleteFile(std::sync::OnceLock<(u32, Vec<RecordBatch>)>);
+struct CompleteFile(std::sync::OnceLock<Vec<RecordBatch>>);
+
+// A statement only captures the first eligible scan. Keep raw file IDs stable
+// even if pruning skips partitions or streams finish out of order.
+type CompleteFiles = std::sync::OnceLock<BTreeMap<u32, Arc<CompleteFile>>>;
+const REUSE_FILES: usize = 4;
 
 impl std::fmt::Debug for CompleteFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -235,7 +240,7 @@ pub struct RawFiles {
     schema: SchemaRef,
     partitions: Vec<Arc<FilePart>>,
     candidates: Option<crate::pinned::PinnedTable>,
-    complete: Option<Arc<CompleteFile>>,
+    complete: Option<Arc<CompleteFiles>>,
 }
 
 impl RawFiles {
@@ -300,8 +305,12 @@ impl RawFiles {
             .partitions
             .get(index as usize)
             .ok_or_else(|| EngineError::internal("Unknown rewrite file"))?;
-        if let Some((file, batches)) = self.complete.as_ref().and_then(|slot| slot.0.get())
-            && *file == index
+        if let Some(batches) = self
+            .complete
+            .as_ref()
+            .and_then(|slots| slots.get())
+            .and_then(|files| files.get(&index))
+            .and_then(|slot| slot.0.get())
         {
             return batches.iter().map(|batch| align(batch, schema)).collect();
         }
@@ -393,11 +402,17 @@ impl TableProvider for RawFiles {
                     .is_none_or(|paths| paths.contains(p.task.data_file_path()))
             })
             .collect();
-        let single = selected.len() == 1 && limit.is_none();
+        let capture = self
+            .complete
+            .as_ref()
+            .filter(|_| limit.is_none() && (1..=REUSE_FILES).contains(&selected.len()))
+            .map(|slots| {
+                slots.get_or_init(|| selected.iter().map(|p| (p.index, Arc::default())).collect())
+            });
         let partitions: Vec<Arc<dyn PartitionStream>> = selected
             .into_iter()
             .map(|p| -> Arc<dyn PartitionStream> {
-                if single && let Some(slot) = &self.complete {
+                if let Some(slot) = capture.and_then(|files| files.get(&p.index)) {
                     Arc::new(FilePart {
                         capture: Some(slot.clone()),
                         ..(**p).clone()
@@ -466,7 +481,7 @@ impl PartitionStream for FilePart {
                 async move {
                     let Some(batch) = inner.next().await else {
                         if let Some((slot, _, batches)) = capture {
-                            let _ = slot.0.set((index, batches));
+                            let _ = slot.0.set(batches);
                         }
                         return Ok(None);
                     };

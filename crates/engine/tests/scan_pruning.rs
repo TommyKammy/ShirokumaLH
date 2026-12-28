@@ -1515,3 +1515,41 @@ async fn packed_appends_preserve_snapshot_and_sequence_for_each_file() {
         assert_eq!(e.file_sequence_number, e.sequence_number());
     }
 }
+
+#[tokio::test]
+async fn two_nonadjacent_rewrite_candidates_reuse_separate_complete_files() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://two-complete").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (tasks, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden {
+            file: "F".into(),
+            row: "R".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let raw = Arc::new(raw);
+    ctx.register_table("target", raw.clone()).unwrap();
+    counters.reset();
+    let rows = batches(&ctx, "SELECT ID FROM target WHERE K IN (3,207) ORDER BY ID").await;
+    assert_eq!(ids(&rows), [3, 27]);
+    assert_eq!(counters.path(&paths[1]), 0);
+    counters.reset();
+    for i in [2, 0] {
+        let idx = tasks
+            .iter()
+            .position(|t| t.data_file_path() == paths[i])
+            .unwrap();
+        let saved = raw
+            .rewrite_batches(idx as u32, &pinned.schema())
+            .await
+            .unwrap();
+        let start = (i as i64) * 10;
+        assert_eq!(ids(&saved), (start..start + 10).collect::<Vec<_>>());
+        assert_eq!(counters.path(&paths[i]), 0);
+    }
+}
