@@ -118,7 +118,8 @@ class TestEvidence(unittest.TestCase):
         metrics = check.policy_table("limits")
         metrics.update({t: metrics[src] for t, src in mapping.items() if src in metrics})
         trials = ["1", "2"] if unit else [k + ":1" for k in profiles]
-        configs = {k: ("c" if k == "small" else "f")*64 for k in profiles}
+        configs = getattr(self, "profile_hashes", None) or {
+            k: ("c" if k == "small" else "f")*64 for k in profiles}
 
         def thresholds(code):
             specs = [s.split() for s in metrics[code].split(",")]
@@ -142,11 +143,11 @@ class TestEvidence(unittest.TestCase):
                      index[code][3], index[code][4], "counter", index[code][5], "A", "B"]
                     for code in [*mapping.values(), *additional]
                     for env in check.ENVS for profile in profiles])
-                self.artifacts = {env: {"package": str(i)*64, "guard": "d"*64, "config": "c"*64,
+                self.artifacts = {env: {"package": str(i)*64, "guard": "d"*64, "config": configs["small"],
                                         "profile": "small"}
                                   for i, env in enumerate(check.ENVS)}
                 specs = {env: {"package": spec["package"], "guard": spec["guard"],
-                               "configs": {k: ("c" if k == "small" else "f")*64 for k in profiles}}
+                               "configs": configs}
                          for env, spec in self.artifacts.items()}
                 units = {}
                 for k in self.conditions:
@@ -202,7 +203,7 @@ class TestEvidence(unittest.TestCase):
                             "source": [source[0], env, original_case], "guard_active": True,
                             "artifacts": dict(self.artifacts[env])}
                         if case.startswith("large:"):
-                            extras["execution"]["artifacts"].update(profile="large", config="f"*64)
+                            extras["execution"]["artifacts"].update(profile="large", config=configs["large"])
                     row = [check.LOCK, code, env, case, candidate, self.version[code[:3]],
                            source[3], source[4], "counter", condition[5], "A", "B"]
                     self.scope.append(row)

@@ -19,7 +19,7 @@ EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
 SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
-SOURCES = "69fb0e8f8279403417ba0ae171502b1ea71cfb2910d16680749d49b6adb03f8c"
+SOURCES = "400656aeda2108c75da1f46feba86bc8b20d5e2a6b01423f69077b224e0e5b08"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -820,6 +820,10 @@ def records(expected, recorded, results, hashes, version, meta=None):
             doc = meta[k[0][:3]]
             record = parse(body)
             measurements(record, effective(doc, k))
+            if k[0].startswith("00a-") and "comparison_profiles" in doc:
+                name = k[2].partition(":")[0]
+                require(record.get("profile_config") == doc["comparison_profiles"][k[1]][name],
+                        "00a profile proof")
             if k[0] in resources:
                 profile = k[2].split(":", 1)[0]
                 require(record.get("profile_config") == doc["profiles"][k[1]][profile],
@@ -1004,6 +1008,10 @@ def check_decisions(review, expected, meta, carried):
 
 # v8.2. These records describe a personal development workflow, not third-party attestation.
 TRIALS = "84f80e565d4e3fe3a1635c704b2c38f14930b437fe804b3de79db4600a982e04"
+TRIALS_BY_ENV = {
+    "Native": "812eca8cb7a559e8455a71bf12a7aa6bf5764618d8750d254725de9cd5e5c458",
+    "Workersローカル": "01055d453d90b233f91f3cf5e5268a248ae7d1061d54c32c16bdc2cf38a89f21"
+}
 ROLES = ("codex", "gemini", "archive", "maintainer")
 GATES = [f"G82-{i:02}" for i in range(1, 9)]
 
@@ -1042,7 +1050,11 @@ def personal_roles(folder, meta):
         human(impact)
         origins = read_rows(hashed(folder / "origins.tsv", release["origins"]), EXPECTED)
         for name, source in unit_rows(origins).items():
-            human(parse(hashed(folder / "baselines" / (name + ".json"), source[0][5])))
+            origin = parse(hashed(folder / "baselines" / (name + ".json"), source[0][5]))
+            human(origin)
+            if name == "00a":
+                profiles = {e: cfg["configs"] for e, cfg in release["environments"].items()}
+                require(origin.get("comparison_profiles") == profiles, "00a release profiles")
             require(all(row[10:] == ["codex", "gemini"] for row in source), "origin roles")
         for receipt in impact["prior"].values():
             human(receipt)
@@ -1057,7 +1069,7 @@ def note(folder, stamp, kind, actor, subject):
     attachment(folder, item["content"])
 
 
-def comparison_context(data):
+def comparison_context(data, count=288):
     root = ROOT / "docs/measurements/stage-3f-00a"
     spec = (root / "profile.json").read_bytes()
     profile = parse(spec)
@@ -1073,7 +1085,7 @@ def comparison_context(data):
         "toolchain": {"artifacts": profile["files"], "build": profile["build"],
                       "tools": profile["tools"], "runtime": profile["runtime"]},
         "sampling": {"trials": digest((root / "trials.tsv").read_bytes()),
-                     "expanded_rows": 288, "prior_evidence": 0},
+                     "expanded_rows": count, "prior_evidence": 0},
         "inputs": {"seed": 810033, "sha256":
                    "7c63ae6d324da2bd36915d231510644f3ff5541e6d216e33947fb197ebebf8c8"},
     }
@@ -1088,6 +1100,32 @@ def comparison_context(data):
                  "../test_stage3f_personal.py"):
         require(tools.get(name) == digest((ROOT / "scripts/stage3f_00a" / name).read_bytes()),
                 "00a instruments")
+
+
+def comparison_trials(doc, data, rows):
+    require(doc["candidate"] == "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb", "00a base")
+    profiles = doc.get("comparison_profiles")
+    configs = data["config"].get("expanded")
+    if profiles is None:
+        require(configs is None and fingerprint([r[1:4] + r[6:10] for r in rows]) == TRIALS,
+                "00a trials")
+        return
+    require(isinstance(profiles, dict) and set(profiles) == set(configs) == set(ENVS),
+            "00a profile environments")
+    for env in ENVS:
+        require(profiles[env] and set(profiles[env]) == set(configs[env]), "00a profile coverage")
+        actual = {}
+        for r in rows:
+            if r[2] == env:
+                prefix, separator, rest = r[3].partition(":")
+                require(separator and prefix in profiles[env], "00a trial prefix")
+                actual.setdefault(prefix, []).append([r[1], env, "local:" + rest] + r[6:10])
+        require(actual.keys() == profiles[env].keys(), "00a missing profile")
+        for prefix, group in actual.items():
+            config = configs[env][prefix]
+            require(valid(prefix) and isinstance(config, dict) and config and
+                    fingerprint(config) == profiles[env][prefix], "00a expanded config")
+            require(fingerprint(group) == TRIALS_BY_ENV[env], "00a profile trials")
 
 
 def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, now):
@@ -1116,22 +1154,23 @@ def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, no
     context_data = parse(attachment(folder, pre["context"]))
     require({k: fingerprint(v) for k, v in context_data.items()} == doc["context"], "context drift")
     if unit == "00a":
-        comparison_context(context_data)
+        comparison_context(context_data, len(rows))
         for code, rules in doc["rules"].items():
             required = {"unexpected": ["count", "eq", 0]}
             if code in ("00a-001", "00a-002"):
                 required.update(rows=["rows", "eq", 12], differing_fields=["count", "eq", 0])
             require(all(rules.get(k) == v for k, v in required.items()), "00a rules")
-        require(fingerprint([r[1:4] + r[6:10] for r in rows]) == TRIALS and
-                doc["candidate"] == "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb", "00a trials")
+        comparison_trials(doc, context_data, rows)
     subject = fingerprint([unit, gen, pre["baseline"], pre["scope"], pre["run"], pre["session"]])
     note(folder, pre["assessment"], "assessment", "gemini", subject)
     note(folder, pre["restore_test"], "restore_test", "archive", subject)
     require(pre["assessment"] != pre["restore_test"] and pre["verdict"] == "APPROVE"
             and pre["restored"] is True and pre["private"] is True, "preflight")
     checked = moment(pre["reviewed_at"])
-    require(approval(doc, "approved_by") <= checked <= now < moment(pre["expires"]), "validity")
+    deadline = moment(pre["expires"])
+    require(approval(doc, "approved_by") <= checked <= now and checked < deadline, "validity")
     if proof is None:
+        require(now < deadline, "expired authorization window")
         require(set(record) == {"pre"}, "preflight only")
         return
     require(set(record) == {"pre", "start", "end"}, "unit record")
@@ -1139,6 +1178,13 @@ def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, no
     require(start["pre"] == fingerprint(pre) and start["action"] == "authorize-local"
             and start["approved_by"] == "maintainer", "local authorization")
     started = moment(start["started_at"])
+    require(started < deadline, "expired at start")
+    consent = parse(attachment(folder, start["consent"]))
+    require(consent == {k: start[k] for k in ("pre", "action", "approved_by", "approved_at")},
+            "consent binding")
+    log = parse(attachment(folder, start["log"]))
+    require(log == {"consent": start["consent"], "run": pre["run"], "started_at": start["started_at"]},
+            "start log binding")
     end = record["end"]
     require(end["start"] == record["start"] and end["proofs"] == proof and
             end["decision"] == "accept-local" and end["approved_by"] == "maintainer",

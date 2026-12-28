@@ -33,16 +33,30 @@
 | 索引 | `version` は文字列 `8.2`、`status=active`、`stage` は単位IDまたは `through-06c`、`all`。`scope` は一覧ファイルSHA。`units` は対象全単位ID→各記録。`outcome` は目録時null、実績時は `capture,results,review` 各ファイルのSHAの辞書 |
 | 単位記録 | 目録時は `pre` のみ。実績時は同じ `pre` と `start` の証憑SHA、`end` を保持 |
 | pre | `unit,generation,previous,candidate,baseline,scope,sources`。正の整数世代、初回previousはnull、以後は同一単位直前世代の失効票SHA（unit,generation,status=revoked又はsuperseded,reason）。scopeは当該12列の整列配列H、baselineは目録ファイルSHA、sourcesは[適用文書一覧](stage-3f-v82-sources.tsv)のSHA |
-| pre の実行・確認 | `roles` は上表の順の固定ID配列。`executor_model` は実際のgpt系モデル、`run` は実行ID、`review_model=gemini-4-neon-xhigh`、`session` は別の確認セッションID、`read_only=true`。`reconstructed` は当該単位の再構成一覧ファイルSHA（ヘッダ有、LF）、`assessment,restore_test` は独立技術報告・別媒体復元検査の証憑SHA。`verdict=APPROVE,restored=true,private=true`。`reviewed_at,expires` は目録承認以降の確認日時と失効期限 |
+| pre の実行・確認 | `roles` は上表の順の固定ID配列。`executor_model` は実際のgpt系モデル、`run` は実行ID、`review_model=gemini-4-neon-xhigh`、`session` は別の確認セッションID、`read_only=true`。`reconstructed` は当該単位の再構成一覧ファイルSHA（ヘッダ有、LF）、`assessment,restore_test` は独立技術報告・別媒体復元検査の証憑SHA。`verdict=APPROVE,restored=true,private=true`。`reviewed_at,expires` は目録承認以降の確認日時と開始可能期限 |
 | start証憑 | `pre` は事前票H、`action=authorize-local,approved_by=maintainer`。`approved_at` は事前確認以降、`started_at` は承認より後。承認原文と開始ログを別保存 |
 | end | `start` は開始証憑SHA、`proofs` は当該単位の原票4列の整列配列H、`stored_at` は保管日時。`session,model,read_only,verdict,reviewed_at` は事前と別セッションの技術判定。`report,backup` は技術報告・バックアップ検査の証憑SHA。`decision=accept-local,approved_by=maintainer,approved_at` は本人の別判断 |
 | 結合 | 35・42とも開始と本人完了日時を元票と一致させ、結合確認はそれ以降。07aを含む場合、`gate.json` の `ledger` に承認時点の35単位索引SHA、索引側に `checkpoint.json`、技術資料側に `checkpoint/` の原本一式を保持。許可後に世代・範囲が変われば再承認 |
+
+### 有効期間と開始記録
+
+`pre.expires` は新しい採取を開始できる上限時刻。事前確認時は確認日時≦現在＜期限、実績では確認日時≦本人承認＜実開始＜期限を要求する。期限内開始済みの単位には期限後も完了・結合・復元再照合を認める。開始可能期限の経過と原票・世代の失効は区別し、後者は現行台帳で引き続き拒否する。
+
+1. 本人承認を受けた専用処理が `pre,action,approved_by,approved_at` の4項目のみの承認原文を保存。開始前にこの原文を保管側から照合。許可なしのまま開始を記録しない。
+2. 実際の開始時に `consent`（承認原文のファイルSHA）、`run`（pre.run）、`started_at` の3項目のみのログを保存。両者を保存後、承認4項目に `consent,started_at,log`（開始ログのファイルSHA）を加えた開始証憑を作り、そのSHAで完了記録と結ぶ。開始証憑の作成から許可を逆算しない。
+
+### 00aの比較元と影響追加
+
+- 比較候補は `f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb` に固定。調査器や世代を改めても、比較元を新しい実装へすり替えない。比較元自体に訂正が必要なら計画・固定値・照合器を改版し再承認する。統合候補の再試験は06c側に別記する。
+- 001・002の全原票（負例を含む）に非改変の正常対照の `rows=12`、`differing_fields=0` と `unexpected=0` が必要。注入後の実測値・差分・拒否理由は別添。正常対照値を注入後の値として扱わない。
+- 通常は `local` の288行。準備用の `draft.py` と `handoff.compare_scope` は初回案専用。拡張世代の事前票と実績は全構成対応の `check_stage3f.py` を用いる。00aが影響追加される場合は当初の票を流用せず、再承認の上、00a単位全体を構成別に新規採取する。候補と原仕様を変えず、各環境の構成ごとに先頭 `local:` だけを構成IDに置換し、各144行の相対順を維持。試行数は144×（Nativeの構成数＋Workersローカルの構成数）。`sampling.expanded_rows` を実数にする。
+- 展開時は `config.expanded` に環境→構成ID→実効構成の辞書、目録の `comparison_profiles` にその各構成のHを登録。各原票の `profile_config` と照合し、統合時にreleaseの環境別configsと完全一致させる。比較元の計器・参照用基準構成と実行する各構成を区別し、構成ごとに測定可能性・実効制限を実証する。成立しなければ保留。06c-257は指定した条件の全試行を新しく採取する。
 
 ### 添付と結合の照合
 
 - `pre.context` は6資料をキーとするJSONの保存SHA。各値のHを目録と比較。00aでは6資料の固定項目、計器の実ファイルSHA、参照本体からのH再計算、固定された両環境の実効上限、構成票SHA、seedと参照SHA、全IDのunexpected=0と001・002の正常12行・差0も照合する。
 - `assessment,restore_test,report,backup` は各添付索引のファイルSHA。各索引の `kind` は当該フィールド名、`actor` は評価・報告がgemini、復元・保管がarchive、`content` は添付本文の保存SHA。事前2件の `subject` は H([unit,generation,baseline,scope,run,session])。事後2件は H([start,proofs,end.session,end.original_review])。
-- `end.original_review` は元の単独審査JSONの保存SHA。元単位のscope、proofs、全試行decisionsを保存。採取保存≦全行判定≦技術報告＜本人完了。単独時は全行の判断をreview.jsonと一致させる。単位指定では先行全部の承認を推定しない。正式な開始前に本人が先行票と有効版を確認する。
+- `end.original_review` は元の単独審査JSONの保存SHA。元単位の `pre.scope`（12列の整列配列H。`review.json.scope` は一覧ファイルSHA）、proofs、全試行decisionsを保存。採取保存≦全行判定≦技術報告＜本人完了。単独時は全行の判断をreview.jsonと一致させる。単位指定では先行全部の承認を推定しない。正式な開始前に本人が先行票と有効版を確認する。
 - 06c・08cの本人判断と正式単独照合が済んでから、各々35・42単位の結合確認を別途実施。結合の全行判定は対象全単位の完了後。35単位の元記録は42単位の索引でも完全一致が必要。変われば35単位の照合と07a許可から再審査する。技術確認側は判断を返し、書込みは専用保管処理が行う。
 - 全単位で未実施の形式検証は `python3 -B scripts/test_stage3f_personal.py -v` の一時合成データだけで行える。これを実績へ転用しない。
 

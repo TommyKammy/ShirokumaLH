@@ -60,6 +60,8 @@ class Synthetic:
             obj.update(approved_at=t(u, 0), context={k: c.fingerprint(v) for k, v in self.context.items()})
             if u == "00a":
                 obj.update(candidate=draft.BASE)
+                if hasattr(self.data, "profile_hashes"):
+                    obj["comparison_profiles"] = {env: self.data.profile_hashes for env in c.ENVS}
                 for code, rules in obj["rules"].items():
                     rules.clear()
                     rules.update(unexpected=["count", "eq", 0])
@@ -92,17 +94,42 @@ class Synthetic:
         f = self.data
         rest = [r for r in f.rows if not r[1].startswith("00a")]
         f.scope, f.rows = [], []
-        for i, row in enumerate(draft.trials(f.conditions["00a"])):
+        profiles = getattr(f, "profile_hashes", {})
+        matrix = [(profile, row) for profile in (list(profiles) or ["local"])
+                  for row in draft.trials(f.conditions["00a"])]
+        for i, (profile, row) in enumerate(matrix):
+            row[3] = profile + ":" + row[3].partition(":")[2]
             row[5] = f.version["00a"]
             row[10:] = ["codex", "gemini"]
             metrics = {"unexpected": ["count", 0]}
             if row[1] in ("00a-001", "00a-002"):
                 metrics.update(rows=["rows", 12], differing_fields=["count", 0])
             name = f"trial-{i}.txt"
-            raw = ("\t".join(row) + "\n").encode() + encode(dict(observation=name, metrics=metrics))
+            raw = ("\t".join(row) + "\n").encode() + encode(dict(
+                observation=name, metrics=metrics,
+                **({"profile_config": profiles[profile]} if profiles else {})))
             (f.root / name).write_bytes(raw)
             f.scope.append(row)
             f.rows.append(row + ["PASS", name, c.digest(raw)])
+        if profiles:
+            # Expand the added 00a-004 case and its 06c replay in every release configuration.
+            origins = f.root / "origins.tsv"
+            existing = list(c.read_rows(origins.read_bytes(), c.EXPECTED).values())
+            added = [r for r in f.scope if r[1] == "00a-004"]
+            origins.write_bytes(tsv([r for r in existing if r[1] != "00a-004"] + added))
+            replays = {(r[2], r[3].split(":")[0]): r for r in rest if r[1] == "06c-257"}
+            rest = [r for r in rest if r[1] != "06c-257"]
+            for i, source in enumerate(added):
+                profile, _, sample = source[3].partition(":")
+                row = replays[source[2], profile].copy()
+                row[3] = f"{profile}:00a-004:{sample}"
+                row[6:9] = source[6:9]
+                body = c.parse((f.root / row[-2]).read_bytes().split(b"\n", 1)[1])
+                body["execution"].update(key=row[1:4], source=source[1:4])
+                body["replay"]["metrics"] = {"unexpected": ["count", 0]}
+                row[-2] = f"added-{i}.txt"
+                (f.root / row[-2]).write_bytes(b"\n" + encode(body))
+                rest.append(row)
         for row in rest:
             row[10:12] = ["codex", "gemini"]
             path = f.root / row[-2]
@@ -118,17 +145,19 @@ class Synthetic:
         self.prepare()
         old.TestEvidence.seal(self.data)
 
-    def record(self, u, rows, proof):
+    def record(self, u, rows, proof, expires=None):
         pre = dict(unit=u, generation=1, previous=None, candidate=rows[0][4], baseline=rows[0][5],
                    scope=c.scope_hash(rows), sources=c.SOURCES, roles=list(c.ROLES), executor_model="gpt-test",
                    review_model="gemini-4-neon-xhigh", run="run-"+u, session="pre-"+u, read_only=True,
                    reconstructed=self.put(tsv(rows)), context=self.put(self.context), restored=True,
-                   verdict="APPROVE", private=True, reviewed_at=t(u, 1), expires="2099-01-01T00:00:00+00:00")
+                   verdict="APPROVE", private=True, reviewed_at=t(u, 1), expires=expires or "2099-01-01T00:00:00+00:00")
         subject = c.fingerprint([u, 1, pre["baseline"], pre["scope"], pre["run"], pre["session"]])
         pre.update(assessment=self.note("assessment", "gemini", subject),
                    restore_test=self.note("restore_test", "archive", subject))
-        start = self.put(dict(pre=c.fingerprint(pre), action="authorize-local", approved_by="maintainer",
-                              approved_at=t(u, 2), started_at=t(u, 5)))
+        consent = dict(pre=c.fingerprint(pre), action="authorize-local", approved_by="maintainer",
+                       approved_at=t(u, 2))
+        log = dict(consent=self.put(consent), run=pre["run"], started_at=t(u, 5))
+        start = self.put(dict(**consent, consent=log["consent"], log=self.put(log), started_at=t(u, 5)))
         original = self.put(dict(scope=pre["scope"], proofs=proof, decisions=[
             dict(key=r[1:4], reviewer="gemini", decision="PASS", reason="fixture", approved_at=t(u, 10))
             for r in rows]))
@@ -143,10 +172,11 @@ class Synthetic:
         f = self.data
         proofs = {tuple(r[1:4]): r[-1] for r in f.rows}
         groups = c.unit_rows({tuple(r[1:4]): r for r in f.scope})
-        items = {u: self.record(u, rows, c.proof_hash(rows, proofs)) for u, rows in groups.items()}
-        if stage == "00a":
+        items = {u: self.record(u, rows, c.proof_hash(rows, proofs),
+                                t(u, 8) if stage in ("all", "through-06c") else None) for u, rows in groups.items()}
+        if stage not in ("all", "through-06c"):
             f.save(f.results, [c.ACTUAL] + f.rows)
-            review = c.parse(c.attachment(self.root, items["00a"]["end"]["original_review"]))
+            review = c.parse(c.attachment(self.root, items[stage]["end"]["original_review"]))
             review.update(scope=f.approved, capture=f.recorded, inherit=None, results=draft.sha(f.results))
             (f.root / "review.json").write_bytes(encode(review))
         outcome = dict(capture=f.recorded, results=draft.sha(f.results), review=draft.sha(f.root / "review.json"))
@@ -177,6 +207,7 @@ class Personal(unittest.TestCase):
         self.f.verify(self.f.rows, None)
         index, _ = self.fx.ledger("all")
         self.assertEqual(self.fx.verify(index, None), 4520-66+288)
+        # The original starts were in 2001, all inside their (now expired) windows.
         index["units"]["00a"]["end"]["extra"] = "replaced"
         with self.assertRaisesRegex(ValueError, "checkpoint generation changed"):
             self.fx.verify(index, None)
@@ -191,6 +222,48 @@ class Personal(unittest.TestCase):
             changed[group][field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 c.comparison_context(changed)
+
+    def test_comparison_impact(self):
+        configs = {"small": {"cpu": 2}, "large": {"cpu": 4}}
+        self.f.profile_hashes = {k: c.fingerprint(v) for k, v in configs.items()}
+        self.fx.context["config"]["expanded"] = {env: configs for env in c.ENVS}
+        self.fx.context["sampling"]["expanded_rows"] = 576
+        self.f.make_bundle(None, profiles=tuple(configs), additional=["00a-004"])
+        self.f.verify(self.f.rows, None)
+        index, _ = self.fx.ledger("all")
+        self.assertEqual(self.fx.verify(index, None), len(self.f.rows))
+        self.assertEqual(len([r for r in self.f.scope if r[1] == "06c-257"]), 8)
+
+    def test_expanded_comparison(self):
+        configs = {e: {"small": {"cores": 2}, "large": {"cores": 4}} for e in c.ENVS}
+        stamps = {e: {k: c.fingerprint(v) for k, v in group.items()} for e, group in configs.items()}
+        rows = []
+        for profile in ("small", "large"):
+            for r in draft.trials(c.audit()["00a"]):
+                r[3] = profile + ":" + r[3].split(":", 1)[1]
+                rows.append(r)
+        data = {"config": {"expanded": configs}}
+        doc = {"candidate": draft.BASE, "comparison_profiles": stamps}
+        c.comparison_trials(doc, data, rows)
+        for changed in (rows[:-1], rows[288:], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                c.comparison_trials(doc, data, changed)
+        configs["Native"]["large"]["cores"] = 3
+        with self.assertRaisesRegex(ValueError, "expanded config"):
+            c.comparison_trials(doc, data, rows)
+
+    def test_single_gate_and_aggregate_scope(self):
+        self.f.make_bundle("07a")
+        index, _ = self.fx.ledger("07a")
+        self.assertEqual(self.fx.verify(index, "07a"), len(self.f.scope))
+        pre = index["units"]["07a"]["pre"]
+        pre["expires"] = "2099-01-01T00:00:00+00:00"
+        index.update(outcome=None, units={"07a": {"pre": pre}})
+        self.assertEqual(self.fx.verify(index, "07a"), len(self.f.scope))
+        for through in (True, False):
+            with self.assertRaisesRegex(ValueError, "aggregate requires results"):
+                c.evidence(self.f.conditions, self.f.manifest, self.f.approved, through=through,
+                           ledger=self.f.root / "index.json", ledger_hash="x")
 
     def test_00a_metrics(self):
         self.f.make_bundle("00a")
@@ -211,6 +284,22 @@ class Personal(unittest.TestCase):
         self.assertEqual(self.fx.verify(index), 288)
         with self.assertRaisesRegex(ValueError, "ledger required"):
             c.evidence(self.f.conditions, self.f.manifest, self.f.approved, unit="00a")
+        proof = index["units"]["00a"]["end"]["proofs"]
+        for limit in (4, 5, 6):
+            entry = self.fx.record("00a", self.f.scope, proof, t("00a", limit))
+            changed = {**index, "units": {"00a": entry}}
+            if limit == 6:
+                self.assertEqual(self.fx.verify(changed), 288)
+            else:
+                with self.assertRaisesRegex(ValueError, "expired at start"):
+                    self.fx.verify(changed)
+        for field in ("consent", "log"):
+            invalid = deepcopy(index)
+            item = invalid["units"]["00a"]
+            start = c.parse(c.attachment(self.f.root, item["start"]))
+            item["start"] = self.fx.put({**start, field: self.fx.put({})})
+            with self.assertRaisesRegex(ValueError, "binding"):
+                self.fx.verify(invalid)
         for key, value in (("status", "revoked"), ("scope", "stale"), ("version", "8.1")):
             with self.assertRaises(ValueError):
                 self.fx.verify({**index, key: value})
