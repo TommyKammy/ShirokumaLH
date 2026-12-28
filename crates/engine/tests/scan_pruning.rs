@@ -1438,3 +1438,80 @@ async fn unfinished_or_oversized_scans_cannot_supply_a_rewrite() {
         assert!(counters.path(tasks[0].data_file_path()) > 0);
     }
 }
+
+#[tokio::test]
+async fn packed_appends_preserve_snapshot_and_sequence_for_each_file() {
+    let counters = ReadCounters::default();
+    let mut table = table_on(
+        metadata("memory://packed"),
+        counting_file_io(counters.clone()),
+    );
+    let mut paths = vec![];
+    let mut history = vec![];
+    for n in 1..=16 {
+        let batch = input_batch(&arrow_schema(&table), &[n], &[n], [n.to_string()]);
+        let files = dml::write_data_files(&table, vec![batch], &evidence(n as u128))
+            .await
+            .unwrap();
+        paths.push(files[0].file_path().to_owned());
+        table = commit_added(&table, files, n as u128).await;
+        history.push(table.clone());
+    }
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    assert_eq!(list.entries().len(), 1);
+    let m = &list.entries()[0];
+    assert_eq!(
+        (m.added_files_count, m.existing_files_count),
+        (Some(1), Some(15))
+    );
+    assert_eq!((m.min_sequence_number, m.sequence_number), (1, 16));
+    let manifest = table.manifest_reader().read(m).await.unwrap();
+    for entry in manifest.entries() {
+        let i = paths.iter().position(|p| p == entry.file_path()).unwrap();
+        assert_eq!(
+            entry.snapshot_id(),
+            history[i].metadata().current_snapshot_id()
+        );
+        assert_eq!(entry.sequence_number(), Some(i as i64 + 1));
+        assert_eq!(entry.file_sequence_number, entry.sequence_number());
+    }
+    assert_eq!(dml::file_tasks(&history[14]).await.unwrap().len(), 15);
+    counters.reset();
+    let tasks = dml::file_tasks(&table).await.unwrap();
+    assert_eq!(tasks.len(), 16);
+    assert!(counters.path(&m.manifest_path) > 0);
+    let mut change = SnapshotChange::default();
+    change.removed.insert(paths[0].clone());
+    let deleted = apply_commit(
+        &table,
+        build_commit(&table, change, &evidence(17), "delete")
+            .await
+            .unwrap(),
+    );
+    let live = dml::file_tasks(&deleted).await.unwrap();
+    assert_eq!(live.len(), 15);
+    assert!(live.iter().all(|t| t.data_file_path() != paths[0]));
+    let next = deleted
+        .manifest_list_reader(deleted.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    let rewritten = deleted
+        .manifest_reader()
+        .read(&next.entries()[0])
+        .await
+        .unwrap();
+    let retained = rewritten
+        .entries()
+        .iter()
+        .filter(|e| e.is_alive())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 15);
+    for e in retained {
+        let i = paths.iter().position(|p| p == e.file_path()).unwrap();
+        assert_eq!(e.snapshot_id(), history[i].metadata().current_snapshot_id());
+        assert_eq!(e.sequence_number(), Some(i as i64 + 1));
+        assert_eq!(e.file_sequence_number, e.sequence_number());
+    }
+}

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestFile,
     ManifestListWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotReference,
@@ -196,6 +196,57 @@ pub(crate) async fn build_replace_commit(
     .await
 }
 
+// Amortize discovery over successive small INSERTs. Only the final 15 singleton
+// manifests are eligible. Never move files between specs/schemas or snapshots
+// in history; retained entries carry their original data and file sequences.
+async fn pack_append_tail(
+    table: &Table,
+    manifests: &mut Vec<ManifestFile>,
+) -> Result<Vec<iceberg::spec::ManifestEntryRef>> {
+    // build_commit_inner has already rejected partitioned and non-V2 tables.
+    // A V2 table can still reference manifests written before an upgrade.
+    const TAIL: usize = 15;
+    let Some(start) = manifests.len().checked_sub(TAIL) else {
+        return Ok(vec![]);
+    };
+    let tail = &manifests[start..];
+    let metadata = table.metadata();
+    if !tail.iter().all(|m| {
+        m.content == ManifestContentType::Data
+            && m.partition_spec_id == metadata.default_partition_spec().spec_id()
+            && m.added_files_count == Some(1)
+            && m.existing_files_count == Some(0)
+            && m.deleted_files_count == Some(0)
+            && m.key_metadata.is_none()
+            && (1..=65536).contains(&m.manifest_length)
+    }) {
+        return Ok(vec![]);
+    }
+    let sources: Vec<_> = stream::iter(tail.to_vec())
+        .map(|m| async move { table.manifest_reader().read(&m).await })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    let mut entries = Vec::with_capacity(TAIL);
+    for source in sources {
+        let [entry] = source.entries() else {
+            return Ok(vec![]);
+        };
+        if source.metadata().format_version() != &FormatVersion::V2
+            || source.metadata().schema_id() != metadata.current_schema_id()
+            || entry.status() != iceberg::spec::ManifestStatus::Added
+            || entry.snapshot_id().is_none()
+            || !matches!(entry.sequence_number(), Some(0..))
+            || !matches!(entry.file_sequence_number, Some(0..))
+        {
+            return Ok(vec![]);
+        }
+        entries.push(entry.clone());
+    }
+    manifests.truncate(start);
+    Ok(entries)
+}
+
 async fn build_commit_inner(
     table: &Table,
     change: SnapshotChange,
@@ -240,7 +291,7 @@ async fn build_commit_inner(
     let mut removed_deletes = 0u64;
     if let Some(parent) = &parent {
         let list = table.manifest_list_reader(parent).load().await?;
-        // Append only needs the parent list. For overwrites read a bounded
+        // Ordinary appends reuse the list. For overwrites read a bounded
         // window of manifests, preserving list order and serializing writes.
         let inspect = change.remove_all || !change.removed.is_empty();
         let sequences = sequences.as_ref();
@@ -325,6 +376,23 @@ async fn build_commit_inner(
         let mut writer =
             ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), spec.clone())
                 .build_v2_data();
+        if statement == "insert"
+            && branch.is_none()
+            && operation_override.is_none()
+            && !change.remove_all
+            && change.removed.is_empty()
+            && change.added_deletes.is_empty()
+            && change.added_data.len() == 1
+        {
+            for e in pack_append_tail(table, &mut manifests).await? {
+                writer.add_existing_file(
+                    e.data_file().clone(),
+                    e.snapshot_id().expect("checked snapshot"),
+                    e.sequence_number().expect("checked sequence"),
+                    e.file_sequence_number,
+                )?;
+            }
+        }
         for df in &change.added_data {
             if df.content_type() != DataContentType::Data {
                 return Err(EngineError::internal("expected a data file"));
