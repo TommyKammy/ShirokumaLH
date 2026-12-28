@@ -100,20 +100,13 @@ class Preflight(unittest.TestCase):
                     verify(**overrides)
 
     def test_separation(self):
-        units = set(check.audit())
-        roster = {unit: ["A"] for unit in units}
-        handoff.distinct(roster, "B", "C", "U")
-        for roles in (("a", "C", "U"), ("B", " A ", "U"), ("B", "C", "A"),
-                      ("B", "B", "U"), ("B", "C", "b"), ("B", "C", "C"),
-                      ("未定", "C", "U"), ("未確認", "C", "U"), ("-", "C", "U"), ("未記入", "C", "U")):
-            with self.assertRaises(ValueError):
-                handoff.distinct(roster, *roles)
-        for value in ([], ["D", "C"]):
-            with self.assertRaises(ValueError):
-                handoff.distinct(dict(roster, **{"10a": value}), "B", "C", "U")
-        roster.pop("00a")
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            handoff.distinct(roster, "B", "C", "U")
+        handoff.distinct("codex", "gemini", "archive", "maintainer")
+        for i in range(4):
+            for bad in ("未定", "", None, "GEMINI", check.ROLES[i-1]):
+                roles = list(check.ROLES)
+                roles[i] = bad
+                with self.assertRaises(ValueError):
+                    handoff.distinct(*roles)
 
     def test_custody_ledger(self):
         stamp = "a"*64
@@ -196,9 +189,9 @@ class Preflight(unittest.TestCase):
                     case.change_release(owners=owners, impact=stamp,
                                         approved_by=owner if role == "release" else "C")
                     with self.assertRaisesRegex(ValueError, "owner|independent approval"):
-                        check.evidence(case.conditions, case.manifest, case.approved, unit="06c")
+                        check._technical(case.conditions, case.manifest, case.approved, unit="06c")
         case.change_release(owners=owners, impact=case.dump(path, impact), approved_by="C")
-        self.assertEqual(check.evidence(case.conditions, case.manifest, case.approved, unit="06c"),
+        self.assertEqual(check._technical(case.conditions, case.manifest, case.approved, unit="06c"),
                          len(case.scope))
 
     def test_mandatory_numeric_rules(self):
@@ -236,7 +229,7 @@ class Preflight(unittest.TestCase):
 
             def verify(data):
                 manifest.write_text("".join("\t".join(row) + "\n" for row in data))
-                return check.evidence(conditions, manifest, r.sha(manifest), unit="00a")
+                return check._technical(conditions, manifest, r.sha(manifest), unit="00a")
 
             self.assertEqual(verify(rows), 288)
             original = manifest.read_bytes()

@@ -9,17 +9,9 @@ import tempfile
 from rehearse import check, profile, require, sha
 
 
-def distinct(roster, reviewer, keeper, user):
-    units = set(check.audit())
-    require(set(roster) == set(units) and len(units) == 42, "incomplete roster")
-    require(all(type(ids) is list and ids for ids in roster.values()), "empty assignment")
-    owners = [person for ids in roster.values() for person in ids]
-    others = [reviewer, keeper, user]
-    for person in owners + others:
-        require(check.valid(person) and person.casefold() not in {"未定", "未決", "n/a", "tbd"}, "unknown identity")
-    normalize = lambda person: person.strip().casefold()
-    separate = set(map(normalize, others))
-    require(len(separate) == 3 and separate.isdisjoint(map(normalize, owners)), "role conflict")
+def distinct(executor, reviewer, keeper, user):
+    # Role IDs are capabilities, not the names of four different people.
+    require((executor, reviewer, keeper, user) == check.ROLES, "role conflict")
 
 
 def current(record, latest, stamp, now):

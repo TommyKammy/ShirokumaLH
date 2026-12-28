@@ -55,7 +55,7 @@ node scripts/stage3d-package.mjs verify --dir "$out"
    - 操作 ID・クエリ ID・監査イベント ID と時刻、未決着操作（`SHOW OPERATIONS`）。
    - Iceberg の表 UUID・メタデータ位置・スナップショット、参照中のファイル、行数と決定的なチェックサム。
    - Cloudflare は Account DO 正本、D1 の認証・権限・操作台帳、監査名前空間、Pipelines の配送遅延。ネイティブは SQLite/PostgreSQL の正本と認証、S3/Lakekeeper のカタログ、監査履歴。
-   - 3F第8.1版の検証では[復旧手順](../adr/0007-runtime-recovery.md#第8版の復旧と終了判断)を適用。未決着・復元損失・消去対象の自動再投入は禁止。中間版だけなら再消費せず公開義務を照合。打切り後は同一配備を再開しない。現行版の保証外。
+   - 3F第8.2版の検証では[復旧手順](../adr/0007-runtime-recovery.md#第8版の復旧と終了判断)を適用。未決着・復元損失・消去対象の自動再投入は禁止。中間版だけなら再消費せず公開義務を照合。打切り後は同一配備を再開しない。現行版の保証外。
 3. **操作を分類して確定する**。再開時刻より後の書き込みがどちらにあり、欠落・重複・不明がないかを分類する。
    - 正本に確定した書き込みだけがある場合は、旧環境を不用意に再開せず保持・凍結する。
    - 通常の再送条件を満たし、再送が必要な場合は、同じ操作 ID・同じ SQL・同じ実行条件で再送し、二重反映がないことを結果・Iceberg 証跡・監査で確認する。未決着は `SHOW OPERATIONS` と物理証跡を照合し、必要なら `ALTER OPERATION '<ID>' RECONCILE` を実行する。
@@ -95,4 +95,6 @@ node --test scripts/stage3d-package.test.mjs
 
 ## 3Fの開始と受入
 
-復元時間と実効構成を09cの試行ごとに固定する。[第8.1版の証跡手順](../measurements/stage-3f-controls.md)を適用する。Cloudflare本番検証・課金は保留。
+復元時間と実効構成を09cの試行ごとに固定する。[第8.2版の証跡手順](../measurements/stage-3f-controls.md)を適用する。Cloudflare本番検証・課金は保留。
+
+[第8.2版の個人開発手順](../measurements/stage-3f-personal.md)に従い、開発者本人が開始と完了を別々に承認する。既存の受入範囲と製品要件を維持し、00a正式採取・Cloudflareの本番検証と課金は保留する。

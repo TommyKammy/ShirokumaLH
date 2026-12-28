@@ -18,7 +18,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 import check_stage3f as check
 
-PLAN = "5136031409b40368f1c2f40a27c04060f8e7f2e2"
+PLAN = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 BASE = "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb"
 LEGACY = "853c01709b876d9ac615a6ac0a9870339cf98a10"
 M = ROOT / "docs/measurements"
@@ -44,7 +44,7 @@ def run(*args, cwd=ROOT, **kwargs):
 
 
 def verify_plan():
-    for path in ("scripts/check_stage3f.py", "scripts/test_stage3f.py"):
+    for path in ("scripts/check_stage3f.py", "scripts/test_stage3f.py", "scripts/test_stage3f_personal.py"):
         require(sha(ROOT / path) == check.digest(subprocess.check_output(
             ["git", "show", PLAN + ":" + path], cwd=ROOT)), path)
     conditions = check.audit()

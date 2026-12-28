@@ -43,6 +43,7 @@ def draft():
         cases = [r[3] for r in rows if r[2] == env]
         require(len(cases) == 144 and sum(":ok" in x for x in cases) == 37, "branch coverage")
     spec = profile()
+    require(check.fingerprint([r[1:4] + r[6:10] for r in rows]) == check.TRIALS, "00a trial drift")
     stream = io.StringIO()
     writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
     writer.writerow(check.EXPECTED)
@@ -55,7 +56,7 @@ def draft():
     # Rows/count refer to the unmodified control. Negative cases assert the expected diagnosis.
     context = {
         "requirements": {"controls": check.SOURCES, "proposal": sha(DOCS / "README.md"),
-                         "custody": sha(DOCS / "custody.md"), "adr": "00a 適用なし"},
+                         "custody": sha(DOCS / "custody.md"), "role_ids": check.ROLES, "adr": "00a 適用なし"},
         "dependencies": {"local_acceptance": sha(M / "stage-3e-01b-0.md"),
                          "base": BASE, "plan": PLAN, "business_reference": LEGACY},
         "inputs": {"seed": SEED, "reference": reference(), "sha256": ORACLE},
@@ -65,7 +66,7 @@ def draft():
         "toolchain": {"artifacts": spec["files"], "build": spec["build"], "tools": spec["tools"],
                       "runtime": spec["runtime"], "instruments": {p: sha(HERE / p) for p in
                       ("rehearse.py", "probe.mjs", "runtime.mjs", "draft.py", "handoff.py",
-                       "test_preflight.py", "../check_stage3f.py", "../test_stage3f.py")}},
+                       "test_preflight.py", "../check_stage3f.py", "../test_stage3f.py", "../test_stage3f_personal.py")}},
         "sampling": {"trials": sha(DOCS / "trials.tsv"), "expanded_rows": len(rows),
                      "prior_evidence": 0},
     }

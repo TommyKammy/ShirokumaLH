@@ -1,4 +1,4 @@
-"""Offline mutations of the v8.1 templates and a synthetic evidence bundle."""
+"""Offline mutations of the v8.2 templates and a synthetic evidence bundle."""
 from pathlib import Path
 import json
 import shutil
@@ -13,7 +13,7 @@ class TestPlan(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        index = Path("docs/measurements/stage-3f-v81-sources.tsv")
+        index = Path("docs/measurements/stage-3f-v82-sources.tsv")
         for name in [index] + [Path(r.split("\t")[0]) for r in
                                (check.ROOT / index).read_text().splitlines()]:
             (self.root / name.parent).mkdir(exist_ok=True, parents=True)
@@ -322,7 +322,7 @@ class TestEvidence(unittest.TestCase):
             "capture": self.recorded, "inherit": self.ih,
             "decisions": [{"key": row[1:4], "reviewer": "B", "approved_at": self.date,
                            "reason": "observed", "decision": "PASS"} for row in self.scope]})
-        return check.evidence(self.conditions, self.manifest, self.approved, self.results, unit,
+        return check._technical(self.conditions, self.manifest, self.approved, self.results, unit,
                               self.capture, self.recorded, self.inherit, self.ih, rh, through)
 
     def carry(self, unit="00a"):
@@ -384,7 +384,7 @@ class TestEvidence(unittest.TestCase):
         self.refresh(unit, rules=original["rules"])
         self.freeze()
         with self.assertRaisesRegex(ValueError, "completion binding"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
         self.seal()
         self.freeze()
         self.recapture(self.rows)
@@ -427,16 +427,16 @@ class TestEvidence(unittest.TestCase):
             data["prior"]["05c"].update(change)
             self.change_release(impact=self.dump(path, data))
             with self.assertRaisesRegex(ValueError, problem):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+                check._technical(self.conditions, self.manifest, self.approved, unit="06c")
 
     def test_roster_includes_future_and_original_owners(self):
         self.make_bundle("06c")
         for approver, problem in (("D", "independent approval"), ("A", "release owner")):
             self.change_release(owners=["A", "D"], approved_by=approver)
             with self.assertRaisesRegex(ValueError, problem):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+                check._technical(self.conditions, self.manifest, self.approved, unit="06c")
         self.change_release(owners=["A", "D"], approved_by="E")
-        self.assertEqual(check.evidence(self.conditions, self.manifest, self.approved,
+        self.assertEqual(check._technical(self.conditions, self.manifest, self.approved,
                                         unit="06c"), len(self.scope))
 
     def test_gate_and_checkpoint_time(self):
@@ -447,10 +447,10 @@ class TestEvidence(unittest.TestCase):
         self.refresh("07a", gate=self.dump(path, gate))
         self.freeze()
         with self.assertRaisesRegex(ValueError, "07a gate"):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+            check._technical(self.conditions, self.manifest, self.approved, unit="07a")
         path.unlink()
         with self.assertRaises(OSError):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+            check._technical(self.conditions, self.manifest, self.approved, unit="07a")
 
     def test_single_gate_requires_complete_review(self):
         self.make_bundle("07a")
@@ -473,7 +473,7 @@ class TestEvidence(unittest.TestCase):
                                                      "review": stamp}))
             self.freeze()
             with self.assertRaisesRegex(ValueError, problem):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+                check._technical(self.conditions, self.manifest, self.approved, unit="07a")
 
     def test_combined_format(self):
         for data in (b"row", b"row\n\n", b"row\r\n", b"a\vb\n", "a\u2028b\n".encode()):
@@ -508,7 +508,7 @@ class TestEvidence(unittest.TestCase):
                 row = self.scope.pop(index)
                 self.freeze()
                 with self.assertRaisesRegex(ValueError, "resource coverage"):
-                    check.evidence(self.conditions, self.manifest, self.approved, through=through)
+                    check._technical(self.conditions, self.manifest, self.approved, through=through)
                 self.scope.insert(index, row)
 
     def test_decision_separate_and_mixed_revisions(self):
@@ -557,7 +557,7 @@ class TestEvidence(unittest.TestCase):
             self.refresh("10b", route=stamp)
             self.freeze()
             with self.assertRaisesRegex(ValueError, error):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="10b")
+                check._technical(self.conditions, self.manifest, self.approved, unit="10b")
 
     def test_route_basis_and_approval_separation(self):
         self.make_bundle(None)
@@ -702,7 +702,7 @@ class TestEvidence(unittest.TestCase):
             self.scope[2][col] = bad
             self.freeze()
             with self.assertRaisesRegex(ValueError, "version"):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="00a")
+                check._technical(self.conditions, self.manifest, self.approved, unit="00a")
             self.scope[2][col] = old
 
     def test_mixed_integration(self):
@@ -716,7 +716,7 @@ class TestEvidence(unittest.TestCase):
                 row[4:6] = [value["candidate"], stamp]
         self.freeze()
         with self.assertRaisesRegex(ValueError, "integrated candidate"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
 
     def test_independent_review(self):
         self.verify(self.rows)
@@ -724,7 +724,7 @@ class TestEvidence(unittest.TestCase):
         record = json.loads(path.read_text())
         record["decisions"][0]["reviewer"] = "A"
         with self.assertRaisesRegex(ValueError, "independent review"):
-            check.evidence(self.conditions, self.manifest, self.approved, self.results, "00a",
+            check._technical(self.conditions, self.manifest, self.approved, self.results, "00a",
                            self.capture, self.recorded, review_hash=self.dump(path, record))
 
 
@@ -749,7 +749,7 @@ class TestEvidence(unittest.TestCase):
             row[5] = stamp
         self.freeze()
         with self.assertRaisesRegex(ValueError, "required metric"):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+            check._technical(self.conditions, self.manifest, self.approved, unit="06c")
 
     def test_teardown_and_negative_controls(self):
         fixed = check.mandatory()
@@ -827,7 +827,7 @@ class TestEvidence(unittest.TestCase):
                         ["00a-001", "Native", 1], ["00a-001", "Native"]):
             record["decisions"][0]["key"] = invalid
             with self.assertRaisesRegex(ValueError, "review key"):
-                check.evidence(self.conditions, self.manifest, self.approved, self.results, "00a",
+                check._technical(self.conditions, self.manifest, self.approved, self.results, "00a",
                                self.capture, self.recorded, review_hash=self.dump(path, record))
 
     def test_final_execution(self):
@@ -860,12 +860,12 @@ class TestEvidence(unittest.TestCase):
             row[field] = "small:changed"
             self.freeze()
             with self.assertRaisesRegex(ValueError, "retest cases|retest input"):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+                check._technical(self.conditions, self.manifest, self.approved, unit="06c")
             row[field] = old
         self.scope.remove(row)
         self.freeze()
         with self.assertRaisesRegex(ValueError, "manifest coverage"):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+            check._technical(self.conditions, self.manifest, self.approved, unit="06c")
 
     def test_final_baseline(self):
         self.make_bundle("06c")
@@ -877,7 +877,7 @@ class TestEvidence(unittest.TestCase):
             row[5] = stamp
         self.freeze()
         with self.assertRaisesRegex(ValueError, "retest thresholds"):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+            check._technical(self.conditions, self.manifest, self.approved, unit="06c")
 
     def test_origin_and_release(self):
         self.make_bundle(None)
@@ -886,13 +886,13 @@ class TestEvidence(unittest.TestCase):
             original = path.read_bytes()
             path.write_bytes(original + b"\n")
             with self.assertRaisesRegex(ValueError, "digest"):
-                check.evidence(self.conditions, self.manifest, self.approved)
+                check._technical(self.conditions, self.manifest, self.approved)
             path.write_bytes(original)
         row = next(r for r in self.scope if r[1] in check.retests().values())
         row[6] = "changed"
         self.freeze()
         with self.assertRaisesRegex(ValueError, "origin version"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
 
     def test_standalone_later(self):
         self.make_bundle("07c", ("small", "large"))
@@ -905,7 +905,7 @@ class TestEvidence(unittest.TestCase):
         self.scope.remove(next(r for r in self.scope if r[1] == "06c-100" and r[3] == "large:1"))
         self.freeze()
         with self.assertRaisesRegex(ValueError, "profile coverage"):
-            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+            check._technical(self.conditions, self.manifest, self.approved, unit="06c")
 
     def test_unselected_old_measurement(self):
         self.carry()
@@ -959,7 +959,7 @@ class TestEvidence(unittest.TestCase):
             self.freeze()
             with self.subTest(field=field), self.assertRaisesRegex(
                     ValueError, "origin rules|context|digest|trial profile|impact report|origin coverage"):
-                check.evidence(self.conditions, self.manifest, self.approved, unit="07c")
+                check._technical(self.conditions, self.manifest, self.approved, unit="07c")
             origins.write_bytes(before)
             self.dump(original, parent)
 
@@ -984,7 +984,7 @@ class TestEvidence(unittest.TestCase):
         self.scope.remove(row[:-3])
         self.freeze()
         with self.assertRaisesRegex(ValueError, "impact cases"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
 
     def test_impact_decision(self):
         units = {k: {"mode": "integrated" if check.integrated(k) else "none",
@@ -1014,7 +1014,7 @@ class TestEvidence(unittest.TestCase):
 
     def test_excluded_owner_and_source_profiles(self):
         self.make_bundle(None, ("small", "large"))
-        check.evidence(self.conditions, self.manifest, self.approved)
+        check._technical(self.conditions, self.manifest, self.approved)
         path = self.root / "baselines/00a.json"
         meta = json.loads(path.read_text())
         version = self.dump(path, {**meta, "approved_by": "D"})
@@ -1024,23 +1024,23 @@ class TestEvidence(unittest.TestCase):
         self.scope[0][10] = "C"
         self.freeze()
         with self.assertRaisesRegex(ValueError, "impact owner"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
         self.scope[0][10] = "A"
         self.scope.remove(next(r for r in self.scope if r[1] == "05c-001" and r[3] == "large:1"))
         self.freeze()
         with self.assertRaisesRegex(ValueError, "profile coverage"):
-            check.evidence(self.conditions, self.manifest, self.approved)
+            check._technical(self.conditions, self.manifest, self.approved)
 
     def test_late_impact_requires_qualified_unit(self):
         self.make_bundle(None, additional=("01c-001",))
-        check.evidence(self.conditions, self.manifest, self.approved)
+        check._technical(self.conditions, self.manifest, self.approved)
         for code in ("01c-001", "01c-002"):
             row = next(r for r in self.scope if r[1] == code)
             original = row[3]
             row[3] = "1"
             self.freeze()
             with self.assertRaisesRegex(ValueError, "trial profile"):
-                check.evidence(self.conditions, self.manifest, self.approved)
+                check._technical(self.conditions, self.manifest, self.approved)
             row[3] = original
         self.freeze()
         self.assertEqual(self.verify(self.rows, None), 4520)

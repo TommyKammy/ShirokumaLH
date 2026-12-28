@@ -18,8 +18,8 @@ FIELDS = ["条件ID", "由来", "指摘", "入力・着眼点", "期待結果", 
 EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
-SUMMARY = "15a2d617cbec464f142daddedfeaaff170a9578ed6c007907f29be392d5a07cf"
-SOURCES = "59b18c3b66f204eff82d1cb9075e236730fb29c7cbaf51ba008fc821e3721662"
+SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
+SOURCES = "f693a73b76215e8c5cda166b67e54b7f88d0184192956ce265519b94321cc0d4"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -38,9 +38,9 @@ def md(fields):
 
 def document(path, units, conditions, ticket):
     text = path.read_text(encoding="utf-8")
-    require("第8.1版 ｜" in text, path)
+    require("第8.2版 ｜" in text, path)
     if ticket:
-        require(text.splitlines()[2].startswith("第8.1版 ｜ **未実施・保留** ｜") and
+        require(text.splitlines()[2].startswith("第8.2版 ｜ **未実施・保留** ｜") and
                 "**結論**　両環境の全行合格と独立確認まで保留。" in text, f"{path} status")
     headings = re.findall(r"^### (.+)$", text, re.M)
     require(headings == [k + "　" + units[k][0] for k in units], f"{path} titles")
@@ -49,6 +49,8 @@ def document(path, units, conditions, ticket):
     checks = []
     for key, section in zip(units, text.split("\n### ")[1:]):
         title, deps, proof = units[key]
+        require(section.count(f"**{key} 個人開発**") == 1 and "G82-01〜08" in section and
+                ("本人受入未取得" if ticket else "本人開始承認") in section, f"{key} governance")
         rows = conditions[key]
         label = f"{rows[0][0]}〜{rows[-1][0]}（{len(rows)}件）"
         columns = FIELDS + (ENVS if ticket else [])
@@ -102,7 +104,7 @@ def audit(root=ROOT, vault=None):
     require("合格0/11。" in plan and "23単位。03d" in plan and
             "10b・09b・01c・05a → 10c" in plan, "plan status or dependencies")
     for text in [master, plan]:
-        require("改訂第8.1版" in text and "4,520" in text, "summary")
+        require("改訂第8.2版" in text and "4,520" in text, "summary")
     for prefix, n in [("V3", 14), ("R4", 16), ("V4", 11), ("R5", 12), ("V5", 8), ("R7", 6), ("R8", 7), ("R81", 7)]:
         ids = [f"{prefix}-{i:02}" for i in range(1, n + 1)]
         require(set(ids) <= tags, prefix + " coverage")
@@ -162,15 +164,20 @@ def audit(root=ROOT, vault=None):
         for k, title, prior in rows:
             require(title == units[k][0] and re.findall(r"\d\d[a-e]", prior) == dag[k],
                     f"Vault {k}")
-        require("第8.1版" in note and "4,520" in note and
+        require("第8.2版" in note and "4,520" in note and
                 list(map(int, re.findall(r"\*\*条件(\d+)件\*\*", note))) ==
                 [sum(len(rs) for k, rs in conditions.items() if k.startswith(f"{n:02}"))
                  for n in (0, 1, 2, 3, 4, 5, 9, 10, 6, 7, 8)], "Vault totals")
-    index = (docs / "measurements/stage-3f-v81-sources.tsv").read_bytes()
+    index = (docs / "measurements/stage-3f-v82-sources.tsv").read_bytes()
     require(digest(index) == SOURCES, "sources digest")
     for line in index.decode().splitlines():
         name, value = line.split("\t")
         require(digest((root / name).read_bytes()) == value, name)
+    gates = (docs / "measurements/stage-3f-v82.tsv").read_text().splitlines()
+    require(gates == ["unit\tdependencies\tcontrols\tstatus"] + [
+        "\t".join((u, fields[1], " ".join(GATES), "hold")) for u, fields in units.items()],
+        "governance mapping")
+    require([r for r in re.findall(r"^\| (G82-\d+) \|", master, re.M)] == GATES, "governance IDs")
     legacy = previous(root)
     changes = migration(root)
     flat = {r[0]: r for rs in conditions.values() for r in rs}
@@ -518,7 +525,7 @@ def verify_checkpoint(folder, meta, conditions):
             "35 review order")
     require(review["receipts"]["06c"]["status"] == "complete", "06c incomplete")
     hashed(archive / "release.json", meta["07a"]["release"])
-    evidence(conditions, archive / "scope.tsv", review["scope"], archive / "results.tsv",
+    _technical(conditions, archive / "scope.tsv", review["scope"], archive / "results.tsv",
              capture=archive / "capture.tsv", capture_hash=review["capture"],
              inherit=archive / "inherit.json" if review["inherit"] else None,
              inherit_hash=review["inherit"], review_hash=digest(saved.read_bytes()), through=True)
@@ -912,7 +919,7 @@ def inherited(path, value, expected, meta, conditions, hashes, scope_hash, proof
     return used
 
 
-def evidence(conditions, manifest, approved_hash, results=None, unit=None,
+def _technical(conditions, manifest, approved_hash, results=None, unit=None,
              capture=None, capture_hash=None, inherit=None, inherit_hash=None, review_hash=None, through=False):
     data = manifest.read_bytes()
     require(digest(data) == approved_hash, "manifest digest")
@@ -995,9 +1002,208 @@ def check_decisions(review, expected, meta, carried):
     return latest
 
 
+# v8.2. These records describe a personal development workflow, not third-party attestation.
+TRIALS = "84f80e565d4e3fe3a1635c704b2c38f14930b437fe804b3de79db4600a982e04"
+ROLES = ("codex", "gemini", "archive", "maintainer")
+GATES = [f"G82-{i:02}" for i in range(1, 9)]
+
+
+def moment(value):
+    require(isinstance(value, str), "event time")
+    when = datetime.fromisoformat(value)
+    require(when.tzinfo is not None, "event timezone")
+    return when
+
+
+def attachment(folder, stamp):
+    require(isinstance(stamp, str) and re.fullmatch("[0-9a-f]{64}", stamp), "attachment digest")
+    raw = hashed(folder / "objects" / stamp, stamp)
+    require(raw.strip(), "empty attachment")
+    return raw
+
+
+def personal_roles(folder, meta):
+    def human(doc):
+        require(doc["approved_by"] == "maintainer", "human decision required")
+
+    for doc in meta.values():
+        human(doc)
+        for stamp in list(doc["decisions"].values()) + ([doc["route"]] if "route" in doc else []):
+            decision = parse(hashed(folder / "decisions" / (stamp + ".json"), stamp))
+            human(decision)
+            for receipt in decision.get("basis", {}).values():
+                human(receipt)
+    if any(integrated(k) for k in meta):
+        release = parse(hashed(folder / "release.json", next(v["release"] for k, v in meta.items()
+                                                          if integrated(k))))
+        human(release)
+        require(release["owners"] == ["codex"], "execution roster")
+        impact = parse(hashed(folder / "impact.json", release["impact"]))
+        human(impact)
+        origins = read_rows(hashed(folder / "origins.tsv", release["origins"]), EXPECTED)
+        for name, source in unit_rows(origins).items():
+            human(parse(hashed(folder / "baselines" / (name + ".json"), source[0][5])))
+            require(all(row[10:] == ["codex", "gemini"] for row in source), "origin roles")
+        for receipt in impact["prior"].values():
+            human(receipt)
+    if "07a" in meta:
+        human(parse(hashed(folder / "gate.json", meta["07a"]["gate"])))
+
+
+def note(folder, stamp, kind, actor, subject):
+    item = parse(attachment(folder, stamp))
+    require((item["kind"], item["actor"], item["subject"]) == (kind, actor, subject),
+            "attachment binding")
+    attachment(folder, item["content"])
+
+
+def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, now):
+    pre = record["pre"]
+    gen = pre["generation"]
+    require(type(gen) is int and gen >= 1 and pre["unit"] == unit and
+            pre["candidate"] == doc["candidate"] and pre["baseline"] == rows[0][5] and
+            pre["scope"] == scope_hash(rows) and pre["sources"] == SOURCES, "plan binding")
+    if gen == 1:
+        require(pre["previous"] is None, "initial generation")
+    else:
+        prior = parse(attachment(folder, pre["previous"]))
+        require(prior["unit"] == unit and type(prior["generation"]) is int
+                and prior["generation"] == gen - 1 and prior["status"] in ("revoked", "superseded")
+                and valid(prior["reason"]), "previous generation")
+    require(pre["roles"] == list(ROLES) and all(r[10:] == ["codex", "gemini"] for r in rows),
+            "role separation")
+    require(re.fullmatch(r"gpt-[a-zA-Z0-9.-]+", pre["executor_model"]) and
+            pre["review_model"] == "gemini-4-neon-xhigh" and pre["read_only"] is True,
+            "independent model")
+    require(all(valid(pre[k]) for k in ("run", "session")) and pre["run"] != pre["session"],
+            "separate session")
+    independent = attachment(folder, pre["reconstructed"])
+    canonical_tsv(independent)
+    require(list(read_rows(independent, EXPECTED).values()) == rows, "independent scope")
+    context_data = parse(attachment(folder, pre["context"]))
+    require({k: fingerprint(v) for k, v in context_data.items()} == doc["context"], "context drift")
+    if unit == "00a":
+        spec = ROOT / "docs/measurements/stage-3f-00a/profile.json"
+        config = context_data["config"]
+        require(config["profile_sha256"] == digest(spec.read_bytes()) and
+                config["effective_limits"] == parse(spec.read_bytes())["limits"] and
+                context_data["inputs"]["seed"] == 810033 and
+                context_data["inputs"]["sha256"] ==
+                "7c63ae6d324da2bd36915d231510644f3ff5541e6d216e33947fb197ebebf8c8", "00a inputs")
+        for code, rules in doc["rules"].items():
+            required = {"unexpected": ["count", "eq", 0]}
+            if code in ("00a-001", "00a-002"):
+                required.update(rows=["rows", "eq", 12], differing_fields=["count", "eq", 0])
+            require(all(rules.get(k) == v for k, v in required.items()), "00a rules")
+        require(fingerprint([r[1:4] + r[6:10] for r in rows]) == TRIALS and
+                doc["candidate"] == "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb", "00a trials")
+    subject = fingerprint([unit, gen, pre["baseline"], pre["scope"], pre["run"], pre["session"]])
+    note(folder, pre["assessment"], "assessment", "gemini", subject)
+    note(folder, pre["restore_test"], "restore_test", "archive", subject)
+    require(pre["assessment"] != pre["restore_test"] and pre["verdict"] == "APPROVE"
+            and pre["restored"] is True and pre["private"] is True, "preflight")
+    checked = moment(pre["reviewed_at"])
+    require(approval(doc, "approved_by") <= checked <= now < moment(pre["expires"]), "validity")
+    if proof is None:
+        require(set(record) == {"pre"}, "preflight only")
+        return
+    require(set(record) == {"pre", "start", "end"}, "unit record")
+    start = parse(attachment(folder, record["start"]))
+    require(start["pre"] == fingerprint(pre) and start["action"] == "authorize-local"
+            and start["approved_by"] == "maintainer", "local authorization")
+    started = moment(start["started_at"])
+    end = record["end"]
+    require(end["start"] == record["start"] and end["proofs"] == proof and
+            end["decision"] == "accept-local" and end["approved_by"] == "maintainer",
+            "completion binding")
+    require(end["verdict"] == "APPROVE" and valid(end["session"]) and
+            end["session"] not in (pre["run"], pre["session"]) and
+            end["model"] == pre["review_model"] and end["read_only"] is True, "post review")
+    subject = fingerprint([record["start"], proof, end["session"], end["original_review"]])
+    note(folder, end["report"], "report", "gemini", subject)
+    note(folder, end["backup"], "backup", "archive", subject)
+    original = parse(attachment(folder, end["original_review"]))
+    require(original["scope"] == pre["scope"] and original["proofs"] == proof, "original binding")
+    expected = {tuple(r[1:4]): r for r in rows}
+    check_decisions(original, expected, {unit: doc}, {})
+    require(all(moment(end["stored_at"]) <= approval(item, "reviewer") <= moment(end["reviewed_at"])
+                for item in original["decisions"]), "original review order")
+    require(len({end["report"], end["backup"], pre["assessment"], pre["restore_test"]}) == 4,
+            "distinct records")
+    accepted = approval(end, "approved_by")
+    require(checked <= approval(start, "approved_by") < started <= moment(end["stored_at"])
+            <= moment(end["reviewed_at"]) < accepted <= now, "authorization order")
+    if receipt is None:
+        require(decisions == original["decisions"], "trial review drift")
+    else:
+        require(receipt["approved_by"] == "maintainer" and
+                moment(receipt["started_at"]) == started and approval(receipt, "approved_by") == accepted
+                and all(accepted <= approval(d, "reviewer") <= now for d in decisions), "aggregate receipt")
+
+
+def evidence(conditions, manifest, approved_hash, results=None, unit=None, capture=None,
+             capture_hash=None, inherit=None, inherit_hash=None, review_hash=None, through=False,
+             ledger=None, ledger_hash=None):
+    """The ledger digest must be obtained separately from the latest private store."""
+    require(ledger and ledger_hash, "external ledger required")
+    index = parse(hashed(ledger, ledger_hash))
+    require(index["status"] == "active" and index["scope"] == approved_hash
+            and index["stage"] == (unit or ("through-06c" if through else "all"))
+            and index["version"] == "8.2", "ledger binding")
+    require(not inherit and not inherit_hash, "no prior private receipts")
+    require(results or not any((capture, capture_hash, review_hash, through)), "incomplete bundle")
+    count = _technical(conditions, manifest, approved_hash, results, unit, capture, capture_hash,
+                       inherit, inherit_hash, review_hash, through)
+    data = hashed(manifest, approved_hash)
+    canonical_tsv(data)
+    expected = read_rows(data, EXPECTED)
+    groups = unit_rows(expected)
+    require(groups.keys() == index["units"].keys(), "ledger coverage")
+    meta = baselines(expected, manifest.parent)
+    personal_roles(manifest.parent, meta)
+    receipts, proofs, times = {}, {}, {k: [] for k in groups}
+    if results:
+        review = parse(hashed(results.parent / "review.json", review_hash))
+        require(index["outcome"] == {"capture": capture_hash, "review": review_hash,
+                "results": digest(results.read_bytes())}, "result binding")
+        proofs = {k: r[-1] for k, r in read_rows(hashed(capture, capture_hash), CAPTURE).items()}
+        for item in review["decisions"]:
+            times[item["key"][0][:3]].append(item)
+        if not unit:
+            prior = parse((manifest.parent / "impact.json").read_bytes())["prior"]
+            receipts = {**prior, **review["receipts"]}
+            closed = max(approval(r, "approved_by") for r in receipts.values())
+            require(all(approval(d, "reviewer") >= closed for d in review["decisions"]),
+                    "premature aggregation")
+    else:
+        require(index["outcome"] is None, "unexpected result")
+    now = datetime.now().astimezone()
+    for name, rows in groups.items():
+        personal_unit(ledger.parent, name, index["units"][name], rows, meta[name],
+                      proof_hash(rows, proofs) if results else None, times[name],
+                      receipts.get(name), now)
+    if "07a" in groups:
+        gate = parse(hashed(manifest.parent / "gate.json", meta["07a"]["gate"]))
+        checkpoint = manifest.parent / "checkpoint"
+        saved = parse(hashed(manifest.parent / "review35.json", gate["review"]))
+        require(not saved["inherit"], "checkpoint inheritance")
+        pinned = parse(hashed(ledger.parent / "checkpoint.json", gate["ledger"]))
+        if not unit:
+            require(all(index["units"][k] == entry for k, entry in pinned["units"].items()),
+                    "checkpoint generation changed")
+        evidence(conditions, checkpoint / "scope.tsv", saved["scope"], checkpoint / "results.tsv",
+                 capture=checkpoint / "capture.tsv", capture_hash=saved["capture"],
+                 review_hash=gate["review"], through=True, ledger=ledger.parent / "checkpoint.json",
+                 ledger_hash=gate["ledger"])
+    return count
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path)
+    parser.add_argument("--ledger", type=Path)
+    parser.add_argument("--ledger-hash")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--approved-hash")
     parser.add_argument("--results", type=Path)
@@ -1013,11 +1219,12 @@ def main():
     if args.manifest:
         count = evidence(conditions, args.manifest, args.approved_hash, args.results,
                          args.unit, args.capture, args.capture_hash,
-                         args.inherit, args.inherit_hash, args.review_hash, args.through_06c)
+                         args.inherit, args.inherit_hash, args.review_hash, args.through_06c,
+                         args.ledger, args.ledger_hash)
         print("Evidence checks OK" if args.results else "Manifest coverage only", args.unit or ("through-06c" if args.through_06c else "all"), count)
     elif any(v for k, v in vars(args).items() if k != "vault"):
         parser.error("--manifest and --approved-hash required")
-    print("Plan v8.1 OK: 11 stages, 42 units, 2260 IDs, 4520 slots, depth 22. No sign-off.")
+    print("Plan v8.2 OK: 11 stages, 42 units, 2260 IDs, 4520 slots, depth 22. No sign-off.")
 
 
 if __name__ == "__main__":
