@@ -1,5 +1,6 @@
 """Sales mart through the local SQL API and a disposable Apache Superset server."""
 import calendar
+from contextlib import contextmanager
 import sys
 import time
 from datetime import date, datetime
@@ -80,32 +81,41 @@ def check_chart(api, chart_id, profile, parts, expected):
     print(f"OK sales mart: Python + Superset ({elapsed:.3f}s chart API), {actual}")
 
 
-def run_chart(origin, pat, cur, db):
-    parts = (db, "S", "MART_SALES")
+@contextmanager
+def saved_chart(origin, pat, parts, fields, identifier):
+    db = parts[0]
     server = bi.SupersetFixtureServer(
         bi_python=sys.executable, pat=pat,
         shirokumalh_pythonpaths=[Path("clients/python").resolve()],
     )
     try:
-        with lh.connect(origin, token=pat) as conn:
-            reader = conn.cursor()
-            expected = check_python(reader, parts, SALES)
-            server.start()
-            api = bi.SupersetApi(server.base_url, server.admin_user, server.admin_password)
-            api.login()
-            uri = bi.build_live_uri(origin, parts)
-            db_id = int(api.create_database("ShirokumaLH sales", uri)["id"])
-            assert parts[2] in api.tables(db_id, db, "S")
-            dataset = api.create_dataset(db_id, *parts)
-            ds_id = int(dataset["id"])
-            columns = {c["column_name"]: c["type"] for c in dataset["data"]["columns"]}
-            assert set(columns) == {"MONTH_END", "CATEGORY", "LINES", "NET_SALES",
-                                    "TOTAL_UNITS", "AVG_PRICE"}, columns
-            profile = bi.choose_profile([{"name": k, "type": columns[k]}
-                                         for k in ("LINES", "NET_SALES", "CATEGORY")])
-            assert profile["metric_label"] == "SUM(NET_SALES)"
-            params, context = bi.build_chart_payload(ds_id, profile)
-            chart_id = api.create_chart(ds_id, "Sales by category", params, context)
+        server.start()
+        api = bi.SupersetApi(server.base_url, server.admin_user, server.admin_password)
+        api.login()
+        uri = bi.build_live_uri(origin, parts)
+        db_id = int(api.create_database("ShirokumaLH sales", uri)["id"])
+        assert parts[2] in api.tables(db_id, db, "S")
+        dataset = api.create_dataset(db_id, *parts)
+        ds_id = int(dataset["id"])
+        columns = {c["column_name"]: c["type"] for c in dataset["data"]["columns"]}
+        assert set(columns) == fields, columns
+        profile = bi.choose_profile([{"name": k, "type": columns[k]}
+                                     for k in (identifier, "NET_SALES", "CATEGORY")])
+        assert profile["metric_label"] == "SUM(NET_SALES)"
+        params, context = bi.build_chart_payload(ds_id, profile)
+        chart_id = api.create_chart(ds_id, "Sales by category", params, context)
+        yield api, chart_id, profile
+    finally:
+        server.stop()
+
+
+def run_chart(origin, pat, cur, db):
+    parts = (db, "S", "MART_SALES")
+    fields = {"MONTH_END", "CATEGORY", "LINES", "NET_SALES", "TOTAL_UNITS", "AVG_PRICE"}
+    with lh.connect(origin, token=pat) as conn:
+        reader = conn.cursor()
+        expected = check_python(reader, parts, SALES)
+        with saved_chart(origin, pat, parts, fields, "LINES") as (api, chart_id, profile):
             check_chart(api, chart_id, profile, parts, expected)
 
             # A late correction must be visible to the same reader and saved chart.
@@ -115,8 +125,6 @@ def run_chart(origin, pat, cur, db):
             refreshed = check_python(reader, parts, corrected)
             assert expected != refreshed
             check_chart(api, chart_id, profile, parts, refreshed)
-    finally:
-        server.stop()
 
 
 def verify_mart(port, cur, db, wh, local_api, token):
@@ -130,6 +138,12 @@ def verify_mart(port, cur, db, wh, local_api, token):
         cur.execute("INSERT INTO sales_raw VALUES " + ",".join(["(?,?,?,?,?)"] * len(chunk)),
                     [x for row in chunk for x in row])
     cur.execute("CREATE TABLE mart_sales AS " + MART)
+    with read_token(port, cur, db, wh, local_api, token) as pat:
+        run_chart(f"http://localhost:{port}", pat, cur, db)
+
+
+@contextmanager
+def read_token(port, cur, db, wh, local_api, token):
     # This account is local to the temporary Node process.
     cur.execute("CREATE ROLE BI_READ")
     cur.execute("GRANT ROLE BI_READ TO USER ADMIN")
@@ -142,6 +156,6 @@ def verify_mart(port, cur, db, wh, local_api, token):
         "role": "BI_READ", "purpose": "read", "expires_at": int(time.time()*1000) + 3600000,
     }, token)
     try:
-        run_chart(f"http://localhost:{port}", pat["token"], cur, db)
+        yield pat["token"]
     finally:
         local_api(port, "DELETE", f"/v1/pats/{pat['id']}", token=token)
