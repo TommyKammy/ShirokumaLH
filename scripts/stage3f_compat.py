@@ -11,6 +11,10 @@ from stage3f_restart import admin_token
 def second_gap(cur, dest):
     """Local acceptance probes. Keep errors and mismatches visible."""
     cases = [
+        ("CAST('99999999999999999999999999999999999999' AS NUMBER(38,0))", 10**38 - 1),
+        ("TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')", "2024-01-01 09:00:00+09:00"),
+        ("WEEKISO(DATE '2021-01-01')", 53),
+        ("YEAROFWEEKISO(DATE '2021-01-01')", 2020),
         ("DIV0NULL(7,NULL)", 0),
         ("DIV0NULL(7,0)", 0),
         ("EQUAL_NULL(NULL,NULL)", True),
@@ -45,6 +49,15 @@ def second_gap(cur, dest):
     dest.with_suffix(".gap2.json").write_text(
         json.dumps(results, default=str, indent=2)
     )
+
+    for row in results:
+        if not row["match"] and not (
+            row["expression"] == "TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')"
+            and str(row.get("actual")) == "2024-01-01 00:00:00+00:00"
+            or row["expression"] == "REGEXP_SUBSTR('a12b34','[0-9]+',1,2)"
+            and row.get("error") == "FEATURE_NOT_SUPPORTED"
+        ):
+            raise AssertionError(row)
 
 
 def verify(results):
