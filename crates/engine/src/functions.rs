@@ -299,6 +299,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     match name.as_str() {
+        n if crate::functions::is_calendar_extractor(n) => compatibility::rewrite(f, n)?,
         "BOOLAND_AGG" | "BOOLOR_AGG" | "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL"
         | "LAST_DAY" | "SPLIT" | "DAYNAME" | "DIV0" | "DIV0NULL" | "TRY_TO_TIMESTAMP"
         | "MONTHNAME" | "TRY_TO_DATE" | "SPLIT_PART" | "NULLIFZERO" | "ZEROIFNULL" | "STRTOK"
@@ -441,6 +442,26 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         _ => {}
     }
     Ok(())
+}
+
+/// DATE/TIMESTAMP extractors returning integral calendar fields.
+pub(crate) fn is_calendar_extractor(name: &str) -> bool {
+    matches!(
+        name,
+        "DAY"
+            | "DAYOFMONTH"
+            | "DAYOFYEAR"
+            | "DAYOFWEEK"
+            | "DAYOFWEEKISO"
+            | "WEEK"
+            | "WEEKOFYEAR"
+            | "WEEKISO"
+            | "YEAROFWEEK"
+            | "YEAROFWEEKISO"
+            | "YEAR"
+            | "MONTH"
+            | "QUARTER"
+    )
 }
 
 /// Rewrite Snowflake function forms into engine-private, unambiguous calls.

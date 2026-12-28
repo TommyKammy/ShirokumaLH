@@ -867,6 +867,12 @@ impl<'a> ScopeCastPass<'a> {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
                         "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
+                        n if crate::functions::is_calendar_extractor(
+                            n.strip_prefix("__LH_").unwrap_or(n),
+                        ) =>
+                        {
+                            Some("BIGINT")
+                        }
                         "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
                         "ARRAY_COMPACT" | "__LH_ARRAY_COMPACT" | "ARRAY_REVERSE"
                         | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS" | "__LH_OBJECT_KEYS" => {

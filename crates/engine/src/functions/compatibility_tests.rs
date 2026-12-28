@@ -626,3 +626,24 @@ async fn array_compact_removes_only_top_level_json_nulls() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn calendar_fields_use_default_week_policy_and_local_date() {
+    check("SELECT YEAR(d), QUARTER(d), MONTH(d), DAY(d), DAYOFMONTH(d), DAYOFYEAR(d),
+        DAYOFWEEK(d), DAYOFWEEKISO(d), WEEK(d), WEEKOFYEAR(d), WEEKISO(d), YEAROFWEEK(d), YEAROFWEEKISO(d)
+        FROM (VALUES (DATE '2021-01-03')) t(d)",
+        &[Some("2021"),Some("1"),Some("1"),Some("3"),Some("3"),Some("3"),Some("0"),Some("7"),
+          Some("53"),Some("53"),Some("53"),Some("2020"),Some("2020")]).await;
+    check("SELECT DAYOFYEAR(DATE '2024-12-31'), QUARTER(DATE '2024-12-31'),
+        WEEKISO(TIMESTAMP '2019-12-30 00:01:00'), YEAROFWEEK(DATE '2019-12-30'),
+        DAYOFWEEK(DATE '2019-12-30'), DAYOFWEEKISO(DATE '2019-12-30'), MONTH(NULL), YEAR(CAST(NULL AS DATE))",
+        &[Some("366"),Some("4"),Some("1"),Some("2020"),Some("1"),Some("1"),None,None]).await;
+    for sql in [
+        "SELECT YEAR(1)",
+        "SELECT MONTH()",
+        "SELECT DAY(NULL,NULL)",
+        "SELECT WEEK('2024-01-01')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

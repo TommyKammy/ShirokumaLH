@@ -12,6 +12,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
     let args = positional_exprs(f)
         .ok_or_else(|| syntax(format!("{name} expects positional arguments")))?;
     match (name, args.as_slice()) {
+        (n, [_]) if crate::functions::is_calendar_extractor(n) => {
+            set_name(f, &format!("__lh_{}", n.to_ascii_lowercase()))?
+        }
         ("BOOLAND_AGG" | "BOOLOR_AGG", [_]) => {
             if let Some(window) = &window
                 && !matches!(window, ast::WindowType::WindowSpec(spec)
@@ -160,7 +163,38 @@ fn decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+enum CalendarField {
+    Day,
+    Ordinal,
+    SundayZero,
+    MondayOne,
+    Week,
+    WeekYear,
+    Year,
+    Month,
+    Quarter,
+}
+
+// WEEK_START=0, WEEK_OF_YEAR_POLICY=0. Only DAYOFWEEK differs from ISO.
+impl CalendarField {
+    fn extract(&self, d: NaiveDate) -> i64 {
+        match self {
+            Self::Day => i64::from(d.day()),
+            Self::Ordinal => i64::from(d.ordinal()),
+            Self::SundayZero => i64::from(d.weekday().num_days_from_sunday()),
+            Self::MondayOne => i64::from(d.weekday().number_from_monday()),
+            Self::Week => i64::from(d.iso_week().week()),
+            Self::WeekYear => i64::from(d.iso_week().year()),
+            Self::Year => i64::from(d.year()),
+            Self::Month => i64::from(d.month()),
+            Self::Quarter => i64::from(d.month().div_ceil(3)),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 enum Operation {
+    Calendar(CalendarField),
     AggregateBool,
     CountIf,
     Number,
@@ -211,6 +245,15 @@ impl ScalarUDFImpl for Compatible {
     fn return_type(&self, types: &[DataType]) -> DFResult<DataType> {
         let text = |ty: &DataType| is_string_like(ty) || *ty == DataType::Null;
         match (&self.op, types) {
+            (
+                Operation::Calendar(_),
+                [
+                    DataType::Date32
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Null,
+                ],
+            ) => Ok(DataType::Int64),
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
             {
@@ -329,6 +372,11 @@ impl ScalarUDFImpl for Compatible {
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
+                Operation::Calendar(ref field) => {
+                    let value =
+                        decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
+                    ScalarValue::Int64(value.map(|v| field.extract(v.date())))
+                }
                 Operation::AddMonths | Operation::NextDay | Operation::PreviousDay => {
                     let arg = ScalarValue::try_from_array(&arrays[1], i)?;
                     if input.is_null() || arg.is_null() {
@@ -763,6 +811,51 @@ fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
 
 pub(super) fn register(ctx: &SessionContext) {
     for (name, op, arity) in [
+        ("__lh_day", Operation::Calendar(CalendarField::Day), 1),
+        (
+            "__lh_dayofmonth",
+            Operation::Calendar(CalendarField::Day),
+            1,
+        ),
+        (
+            "__lh_dayofyear",
+            Operation::Calendar(CalendarField::Ordinal),
+            1,
+        ),
+        (
+            "__lh_dayofweek",
+            Operation::Calendar(CalendarField::SundayZero),
+            1,
+        ),
+        (
+            "__lh_dayofweekiso",
+            Operation::Calendar(CalendarField::MondayOne),
+            1,
+        ),
+        ("__lh_week", Operation::Calendar(CalendarField::Week), 1),
+        (
+            "__lh_weekofyear",
+            Operation::Calendar(CalendarField::Week),
+            1,
+        ),
+        ("__lh_weekiso", Operation::Calendar(CalendarField::Week), 1),
+        (
+            "__lh_yearofweek",
+            Operation::Calendar(CalendarField::WeekYear),
+            1,
+        ),
+        (
+            "__lh_yearofweekiso",
+            Operation::Calendar(CalendarField::WeekYear),
+            1,
+        ),
+        ("__lh_year", Operation::Calendar(CalendarField::Year), 1),
+        ("__lh_month", Operation::Calendar(CalendarField::Month), 1),
+        (
+            "__lh_quarter",
+            Operation::Calendar(CalendarField::Quarter),
+            1,
+        ),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (

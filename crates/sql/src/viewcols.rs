@@ -680,6 +680,13 @@ impl<'a> ExprTypes<'a> {
                     "ARRAY_COMPACT" | "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => {
                         Some("ARRAY".to_string())
                     }
+                    "YEAR" | "MONTH" | "DAY" | "DAYOFYEAR" | "DAYOFMONTH" | "DAYOFWEEK"
+                    | "DAYOFWEEKISO" | "WEEK" | "WEEKISO" | "WEEKOFYEAR" | "YEAROFWEEK"
+                    | "YEAROFWEEKISO" | "QUARTER"
+                        if args.len() == 1 =>
+                    {
+                        Some("BIGINT".to_string())
+                    }
                     "ARRAY_SIZE" => Some("BIGINT".to_string()),
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "NEXT_DAY" | "PREVIOUS_DAY" | "DATE_FROM_PARTS" => Some("DATE".to_string()),

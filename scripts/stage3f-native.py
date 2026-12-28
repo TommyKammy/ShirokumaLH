@@ -154,6 +154,21 @@ def test_analytics_functions(cur):
     print("OK native calendar, compact array and boolean aggregate functions")
 
 
+def test_calendar_fields(cur):
+    cur.execute("""CREATE TABLE week_boundary AS
+        SELECT DATE '2021-01-03' AS d, TIMESTAMP '2019-12-30 00:01:00' AS ts""")
+    cur.execute("""CREATE VIEW date_parts AS SELECT YEAR(d) AS yr, QUARTER(d) AS qtr,
+        MONTH(d) AS mo, DAY(d) AS dy, DAYOFMONTH(d) AS dom, DAYOFYEAR(d) AS doy,
+        DAYOFWEEK(d) AS dow_sun, DAYOFWEEKISO(d) AS dow_mon, WEEK(d) AS wk,
+        WEEKOFYEAR(d) AS woy, WEEKISO(d) AS iso_wk, YEAROFWEEK(d) AS wk_year,
+        YEAROFWEEKISO(ts) AS week_yr_ts FROM week_boundary""")
+    cur.execute("CREATE TABLE persisted_dates AS SELECT * FROM date_parts")
+    assert cur.execute("SELECT * FROM persisted_dates").fetchall() == [
+        (2021, 1, 1, 3, 3, 3, 0, 7, 53, 53, 53, 2020, 2020)]
+    assert cur.execute("SELECT YEAR(NULL), DAYOFYEAR(DATE '2024-12-31')").fetchall() == [(None, 366)]
+    print("OK native calendar fields, ISO week boundaries, VIEW and CTAS")
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -210,6 +225,7 @@ def main(port, bi, million, dashboard, ten_million, layout, batch_rows, join_fir
                 test_ctas(port, cur, db, wh)
                 test_arrays(cur)
                 test_analytics_functions(cur)
+                test_calendar_fields(cur)
                 test_sparse_dates(cur)
                 if bi:
                     from stage3f_mart import verify_mart
