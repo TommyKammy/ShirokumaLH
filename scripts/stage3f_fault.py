@@ -1,7 +1,7 @@
 """One-shot lost catalog response on a disposable Lakekeeper stack."""
 
-import json
 import http.client
+import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,7 +15,9 @@ class Proxy(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
         try:
             data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            headers = dict(self.headers)
+            headers = {
+                k: v for k, v in self.headers.items() if k.lower() != "accept-encoding"
+            }
             headers["Accept-Encoding"] = "identity"
             conn.request(
                 self.command,
@@ -40,11 +42,14 @@ class Proxy(BaseHTTPRequestHandler):
                 and "/tables/" in self.path
                 and response.status == 200
                 and b"add-snapshot" in data
-                and arm.exists()
             ):
-                arm.rename(arm.with_suffix(".lost"))
-                self.close_connection = True
-                return
+                try:
+                    arm.rename(arm.with_suffix(".lost"))
+                except FileNotFoundError:
+                    pass
+                else:
+                    self.close_connection = True
+                    return
             self.send_response(response.status)
             for k, v in response.getheaders():
                 if k.lower() not in (

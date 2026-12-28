@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+import sys
 import time
 import uuid
+import warnings
 from contextlib import contextmanager
 
-from .errors import OperationalError, ProgrammingError, client_error
+from .errors import Error, OperationalError, ProgrammingError, client_error
 
 
 def revision(conn, table):
@@ -48,9 +50,11 @@ class TableSession:
                 + re.escape(self._table)
                 + r"(?=\s|$)([^;]*)",
                 sql,
-                re.I,
+                re.IGNORECASE,
             )
-            if not m or re.search(r"\b(SELECT|FROM|USING|JOIN)\b|--|/\*", m[2], re.I):
+            if not m or re.search(
+                r"\b(SELECT|FROM|USING|JOIN)\b|--|/\*", m[2], re.IGNORECASE
+            ):
                 raise client_error(
                     ProgrammingError, "Unsupported transaction statement."
                 )
@@ -71,10 +75,23 @@ class TableSession:
                 OperationalError, "Base snapshot changed. Rebuild transaction."
             )
         self.state = "pending"
-        self._conn.execute(
-            f"INSERT OVERWRITE INTO {self._table} SELECT * FROM {self._stage}",
-            operation_id=self.operation_id,
-        )
+        try:
+            self._conn.execute(
+                f"INSERT OVERWRITE INTO {self._table} SELECT * FROM {self._stage}",
+                operation_id=self.operation_id,
+            )
+        except Error as exc:
+            # Only definite rejections allow discarding the candidate.
+            if exc.code in {
+                "SYNTAX_ERROR",
+                "COMMIT_CONFLICT",
+                "CATALOG_VERSION_CHANGED",
+                "INSUFFICIENT_PRIVILEGES",
+                "INVALID_PARAMETER_VALUE",
+                "OBJECT_NOT_FOUND",
+            }:
+                self.state = "aborted"
+            raise
         self.state = "committed"
 
 
@@ -95,13 +112,26 @@ def transaction(conn, table):
         base = revision(conn, table)
         conn.execute(f"CREATE TABLE {stage} AS SELECT * FROM {table}")
         tx = TableSession(conn, table, stage, base)
+        if revision(conn, table) != base:
+            raise client_error(OperationalError, "Base changed while staging.")
         yield tx
     finally:
         try:
             if tx and tx.state != "pending":
                 if tx.state == "active":
                     tx.rollback()
-                conn.execute(f"DROP TABLE {stage}")
+                original = sys.exc_info()[1]
+                try:
+                    conn.execute(f"DROP TABLE {stage}")
+                except Error:
+                    if original is None:
+                        warnings.warn(
+                            f"Could not drop transaction table {stage}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                    elif hasattr(original, "add_note"):
+                        original.add_note(f"Could not drop transaction table {stage}")
         finally:
             with conn._lock:
                 conn.in_transaction = False
