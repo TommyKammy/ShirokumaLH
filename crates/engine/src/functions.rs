@@ -39,6 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use crate::error::{EngineError, ErrorCode, Result};
 
 mod compatibility;
+mod discrete;
 
 fn engine_error(err: EngineError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
@@ -299,6 +300,69 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     match name.as_str() {
+        "MODE" => {
+            let a = positional_exprs(f).ok_or_else(|| syntax("Invalid MODE"))?;
+            let [x] = a.as_slice() else {
+                return Err(syntax("MODE expects one argument"));
+            };
+            *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}))"))?;
+        }
+        "UNIFORM" => set_name(f, "__lh_uniform")?,
+        "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
+        "PERCENTILE_DISC" => {
+            let order = std::mem::take(&mut f.within_group);
+            let [order] = order.as_slice() else {
+                return Err(syntax("Expected one ordering"));
+            };
+            let args = positional_exprs(f).ok_or_else(|| syntax("Invalid percentile"))?;
+            let [Expr::Value(v)] = args.as_slice() else {
+                return Err(syntax("Expected literal percentile"));
+            };
+            let p = v
+                .to_string()
+                .parse::<f64>()
+                .map_err(|_| syntax("Invalid percentile"))?;
+            if !(0.0..=1.0).contains(&p) {
+                return Err(syntax("Invalid percentile"));
+            }
+            let x = &order.expr;
+            let direction = if order.options.asc == Some(false) {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            *expr = parse_expr_sql(&format!(
+                "array_element(array_agg({x} ORDER BY ({x}) {direction} NULLS LAST), greatest(1, CAST(ceil(count({x}) * {p}) AS BIGINT)))"
+            ))?;
+        }
+        "ANY_VALUE" => set_name(f, "first_value")?,
+        "APPROX_COUNT_DISTINCT" => set_name(f, "approx_distinct")?,
+        "LEN" => set_name(f, "character_length")?,
+        "VARIANCE" => set_name(f, "var_samp")?,
+        "CEILING" => set_name(f, "ceil")?,
+        "SIGN" => set_name(f, "signum")?,
+        "TRUNCATE" => set_name(f, "trunc")?,
+        "UUID_STRING" => set_name(f, "uuid")?,
+        "GETDATE" | "SYSDATE" => set_name(f, "now")?,
+        "TO_NUMBER" | "TO_NUMERIC" | "TO_DECIMAL" | "TO_BOOLEAN" | "TO_DOUBLE" | "EQUAL_NULL"
+        | "MOD" | "REGEXP_SUBSTR" => {
+            let args =
+                positional_exprs(f).ok_or_else(|| syntax("Expected positional arguments"))?;
+            let sql = match (name.as_str(), args.as_slice()) {
+                ("TO_BOOLEAN", [x]) => format!("CAST(({x}) AS BOOLEAN)"),
+                ("TO_DOUBLE", [x]) => format!("CAST(({x}) AS DOUBLE)"),
+                ("TO_DECIMAL" | "TO_NUMBER" | "TO_NUMERIC", [x]) => {
+                    format!("CAST(({x}) AS DECIMAL(38,0))")
+                }
+                ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
+                ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
+                ("REGEXP_SUBSTR", [x, y]) => {
+                    format!("array_element(regexp_match(({x}), '(' || ({y}) || ')'), 1)")
+                }
+                _ => return Err(unsupported(format!("Unsupported {name} arguments"))),
+            };
+            *expr = parse_expr_sql(&sql)?;
+        }
         n if crate::functions::is_calendar_extractor(n) => compatibility::rewrite(f, n)?,
         "BOOLAND_AGG"
         | "BOOLOR_AGG"
@@ -388,7 +452,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
             }
             set_name(f, "__lh_decode")?;
         }
-        "DATEADD" | "DATEDIFF" => {
+        "DATEADD" | "DATEDIFF" | "TIMESTAMPADD" | "TIMESTAMPDIFF" | "TIMEADD" | "TIMEDIFF" => {
             let Some(args) = positional_exprs(f) else {
                 return Err(syntax(format!(
                     "{name} expects three positional arguments."
@@ -400,7 +464,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 )));
             };
             let part = date_part_arg(part_expr)?;
-            let private = if name == "DATEADD" {
+            let private = if name.ends_with("ADD") {
                 format!("__lh_dateadd_{}", part.canonical())
             } else {
                 format!("__lh_datediff_{}", part.canonical())
@@ -1443,6 +1507,16 @@ fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<Tempo
         return Ok(None);
     }
     match dtype {
+        DataType::Time64(unit) => {
+            let raw = match value {
+                ScalarValue::Time64Microsecond(Some(v))
+                | ScalarValue::Time64Nanosecond(Some(v)) => *v,
+                _ => return Err(invalid_type("Expected time")),
+            };
+            Ok(Some(TemporalValue::Naive(naive_from_epoch_nanos(
+                raw_to_epoch_nanos(raw, *unit),
+            )?)))
+        }
         DataType::Date32 => {
             let days = match value {
                 ScalarValue::Date32(Some(v)) => i64::from(*v),
@@ -1509,6 +1583,18 @@ fn local_to_epoch_nanos(local: NaiveDateTime, zone: Option<Tz>) -> Result<i128> 
 
 fn encode_temporal(value: &TemporalValue, dtype: &DataType) -> Result<ScalarValue> {
     match dtype {
+        DataType::Time64(unit) => {
+            let t = value.local().time();
+            let n = t
+                .signed_duration_since(chrono::NaiveTime::MIN)
+                .num_nanoseconds()
+                .unwrap_or_default();
+            Ok(if *unit == TimeUnit::Nanosecond {
+                ScalarValue::Time64Nanosecond(Some(n))
+            } else {
+                ScalarValue::Time64Microsecond(Some(n / 1000))
+            })
+        }
         DataType::Date32 => {
             let days = value.date().signed_duration_since(epoch_date()).num_days();
             let days = i32::try_from(days).map_err(|_| {
@@ -1695,6 +1781,7 @@ fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -
 
 fn dateadd_return_type(part: DatePart, input: &DataType) -> Result<DataType> {
     match input {
+        DataType::Time64(_) if part.is_subday() => Ok(input.clone()),
         DataType::Date32 | DataType::Date64 => {
             if part.is_subday() {
                 Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
@@ -1845,6 +1932,13 @@ impl ScalarUDFImpl for DateDiffFn {
         if arg_types.len() != 2 {
             return Err(engine_error(syntax("DATEDIFF expects three arguments.")));
         }
+        if self.part.is_subday()
+            && arg_types
+                .iter()
+                .all(|t| matches!(t, DataType::Time64(_) | DataType::Null))
+        {
+            return Ok(datediff_return_type());
+        }
         for ty in arg_types {
             if !matches!(
                 ty,
@@ -1889,6 +1983,39 @@ impl ScalarUDFImpl for DateDiffFn {
 /// does not shadow DataFusion's internal binary hex decode.
 pub(crate) fn register(ctx: &SessionContext) {
     compatibility::register(ctx);
+    for (name, signature) in [
+        ("__lh_mode", Signature::any(1, Volatility::Immutable)),
+        (
+            "__lh_convert_timezone",
+            Signature::one_of(
+                [
+                    TimeUnit::Nanosecond,
+                    TimeUnit::Microsecond,
+                    TimeUnit::Millisecond,
+                    TimeUnit::Second,
+                ]
+                .into_iter()
+                .map(|unit| {
+                    TypeSignature::Exact(vec![
+                        DataType::Utf8,
+                        DataType::Utf8,
+                        DataType::Timestamp(unit, None),
+                    ])
+                })
+                .collect(),
+                Volatility::Immutable,
+            ),
+        ),
+        (
+            "__lh_uniform",
+            Signature::exact(vec![DataType::Int64; 3], Volatility::Immutable),
+        ),
+    ] {
+        ctx.register_udf(ScalarUDF::new_from_impl(discrete::Discrete {
+            name,
+            signature,
+        }));
+    }
     ctx.register_udf(ScalarUDF::new_from_impl(DecodeFn::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(IffFn::new()));
     for part in DatePart::ALL {
