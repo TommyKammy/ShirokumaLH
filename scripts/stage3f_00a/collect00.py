@@ -1,22 +1,22 @@
 """00a keeper entry point. No implicit authorization, test switch or review issuance."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 import draft
 import independent
-import instrument00
+import worker00
 import qualify00
 import rehearse as r
 from rehearse import check as c
-import trials00
 import vault00 as v
 from vault00 import need
 
 PLAN = qualify00.PLAN
 TOOLS = ("collect00.py", "vault00.py", "instrument00.py", "trials00.py", "qualify00.py",
-         "independent.py", "restore_drill.py")
+         "independent.py", "restore_drill.py", "worker00.py")
 
 
 def pins():
@@ -26,6 +26,9 @@ def pins():
         f = (r.HERE / name).resolve()
         need(r.sha(f) == c.digest(subprocess.check_output(
             ["git", "show", PLAN + ":" + str(f.relative_to(r.ROOT))], cwd=r.ROOT)), "frozen " + name)
+    spec = r.M / "stage-3f-00a/profile.json"
+    need(r.sha(spec) == c.digest(subprocess.check_output(
+        ["git", "show", PLAN + ":" + str(spec.relative_to(r.ROOT))], cwd=r.ROOT)), "profile pin")
     return {name: r.sha(r.HERE / name) for name in TOOLS}
 
 
@@ -83,6 +86,9 @@ def admit(bundle, generation, previous, ledger_pin, consent_pin):
     c.attachment(bundle, restored["report"])
     qualification = (bundle / "qualification.json").read_bytes()
     doc, context = proposal(qualification)
+    need(restored.get("unit") == "00a" and restored.get("baseline") == pre["baseline"]
+         and restored.get("keeper_sha256") == context["toolchain"]["operations"]["vault00.py"],
+         "restoration binding")
     baseline = c.parse(c.hashed(bundle / "baselines/00a.json", pre["baseline"]))
     approved = c.approval(baseline, "approved_by")
     need(c.moment(c.parse(qualification)["finished"]) <= approved, "late qualification")
@@ -124,7 +130,6 @@ def facts_for(pre, consent, start, context, rows):
 def capture(out, rows, facts, reader, alive):
     """No PASS column. Every trial is written before any technical disposition."""
     raw = out / "raw"
-    raw.mkdir(mode=0o700)
     capture_rows = [c.CAPTURE]
     aborted = False
     for index, row in enumerate(rows):
@@ -132,9 +137,10 @@ def capture(out, rows, facts, reader, alive):
         if not aborted:
             try:
                 alive()
-                sample = reader(row[2]) if int(row[1][-3:]) <= 6 else None
-                observation = trials00.trial(row, facts, sample)
-            except Exception as exc:
+                observation = reader(row)
+                need(observation["detail"]["id"] == row[1:4] and
+                     observation["detail"]["qualification"] == facts["qualification"], "trial identity")
+            except BaseException as exc:
                 aborted = True
                 error = dict(type=type(exc).__name__, detail=str(exc)[:1024])
         if aborted:
@@ -142,8 +148,12 @@ def capture(out, rows, facts, reader, alive):
                                metrics={"unexpected": ["count", 1]})
         observation["pre"] = facts["pre"]
         item = "\t".join(row).encode() + b"\n" + v.blob(observation)
+        if index == 0:
+            raw.mkdir(mode=0o700)
         stamp = v.write(raw / f"{index:04}.txt", item)
         capture_rows.append(row + [stamp])
+        if observation.get("detail", {}).get("skipped_injection"):
+            aborted = True
     data = "".join("\t".join(row) + "\n" for row in capture_rows).encode()
     pin = v.write(out / "capture.tsv", data)
     need(not aborted, "interrupted; remaining cases marked not-run")
@@ -152,6 +162,9 @@ def capture(out, rows, facts, reader, alive):
 
 def hold_failure(root, ticket, gen, inbox):
     """Never undo a concurrent revocation or silently discard partial files."""
+    raw = inbox / "raw"
+    if raw.is_dir() and not any(raw.iterdir()):
+        v.write(raw / "interrupted.txt", b"Interrupted before first proof.\n")
     try:
         with v.lock(root):
             return v.append(root, v.history(root, ticket), "failed", gen, "interrupted", inbox)
@@ -214,7 +227,23 @@ def complete(root, head, source, ledger_pin):
                         "verified external completion", source, expected=before)
 
 
-def collect(root, head, ledger_pin, consent_pin):
+def request_trial(channel, row):
+    channel.send(next=row[1:4])
+    reply = channel.read()
+    need("failure" not in reply, "worker interruption: " + str(reply.get("failure")))
+    return reply["observation"]
+
+
+def collect(root, head, ledger_pin, consent_pin, path, uid):
+    with v.lock(root, shared=True):
+        chain = v.history(root, head)
+        need(chain and chain[-1]["kind"] == "ready" and not any(
+            item["kind"] == "synthetic" for item in chain), "no current ready generation")
+    with worker00.accept(path, uid) as channel:
+        dispatch(root, head, ledger_pin, consent_pin, channel, uid)
+
+
+def dispatch(root, head, ledger_pin, consent_pin, channel, uid):
     """Custodian owns archive/lock; runtime guests see only isolated build inputs."""
     root = v.clean(root)
     v.apart(root, r.ROOT.resolve())
@@ -226,6 +255,7 @@ def collect(root, head, ledger_pin, consent_pin):
         previous = ready["previous"] if gen > 1 else None
         bundle = root / f"{len(chain):08d}" / "payload"
         pre, consent, rows, context = admit(bundle, gen, previous, ledger_pin, consent_pin)
+        need(pre["worker_uid"] == uid and pre["keeper_uid"] == os.geteuid(), "role identity")
         need(not any(x["kind"] == "started" and x["reason"] == pre["run"] for x in chain),
              "run already consumed")
         # A durable start consumes this head even on a hard crash.
@@ -236,14 +266,17 @@ def collect(root, head, ledger_pin, consent_pin):
         print("started receipt", ticket, "inbox", inbox, flush=True)
 
     def live():
-        need(v.history(root, ticket)[-1]["kind"] == "started", "revoked run")
+        with v.lock(root, shared=True):
+            need(v.history(root, ticket)[-1]["kind"] == "started", "revoked run")
+        need(r.instruments()["profile.json"] == context["config"]["profile_sha256"], "profile drift")
 
     try:
         live()
         facts = facts_for(pre, consent, start.isoformat(), context, rows)
-        with instrument00.prepare() as guest:
-            stores = []
-            capture_pin = capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
+        channel.send(rows=rows, facts=facts, profile=context["config"]["profile_sha256"])
+        need(channel.read() == {"prepared": facts["pre"]}, "worker build incomplete")
+        capture_pin = capture(inbox, rows, facts, lambda row: request_trial(channel, row), live)
+        need(channel.read() == {"done": facts["pre"]}, "incomplete measurement")
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()
         print("unreviewed receipt", submit(root, ticket, gen, inbox, rows, capture_pin))
@@ -266,6 +299,8 @@ def main():
     close.add_argument("--ledger", required=True)
     formal = cmd.add_parser("collect")
     formal.add_argument("private_archive", type=Path)
+    formal.add_argument("--socket", type=Path, required=True)
+    formal.add_argument("--worker-uid", type=int, required=True)
     for key in ("head", "ledger", "consent"):
         formal.add_argument("--" + key, required=True)
     args = parser.parse_args()
@@ -280,7 +315,7 @@ def main():
         v.write(dest / "scope.draft.tsv", draft.draft()[0].encode())
         print("UNAPPROVED 00a proposal. No start.")
     else:
-        collect(args.private_archive, args.head, args.ledger, args.consent)
+        collect(args.private_archive, args.head, args.ledger, args.consent, args.socket, args.worker_uid)
 
 
 if __name__ == "__main__":

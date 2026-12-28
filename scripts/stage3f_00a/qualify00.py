@@ -22,6 +22,7 @@ SUITES = {
 
 
 def validate(data):
+    need(check.moment(data["finished"]) <= now(), "qualification time")
     need(data["kind"] == "synthetic" and set(data["suites"]) == set(SUITES), "suite coverage")
     for name, (commit, path, count) in SUITES.items():
         info = data["suites"][name]

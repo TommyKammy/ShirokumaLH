@@ -164,6 +164,8 @@ def record(root, pin, kind, reason, source=None):
         if kind in ("ready", "synthetic"):
             need(not last or last["kind"] == "revoked", "previous generation still live")
             need(source, "submission required")
+            need(all(item["kind"] == kind for item in chain if item["kind"] in ("synthetic", "ready")),
+                 "mixed archive purpose")
             gen += 1
         elif kind == "revoked":
             need(last and last["kind"] != kind and not source, "no current generation")
@@ -182,7 +184,7 @@ def quarantine(root, pin, reason):
         parked = Path(tempfile.mkdtemp(prefix="invalid-", dir=root.parent))
         pending[0].rename(parked / "interrupted")
         # An unfinished copy cannot authorize work. Revoke a live generation too.
-        gen = chain[-1]["generation"] if chain else 1
+        gen = chain[-1]["generation"] + int(chain[-1]["kind"] == "revoked") if chain else 1
         return append(root, chain, "revoked", gen, f"{reason} | {parked.name}")
 
 
@@ -217,7 +219,8 @@ def main():
         need(args.reason, "reason required")
         print(quarantine(args.root, args.head, args.reason))
     elif args.action == "verify":
-        entries = history(args.root, args.head)
+        with lock(args.root, shared=True):
+            entries = history(args.root, args.head)
         need(entries, "empty")
         print(len(entries), entries[-1]["kind"], entries[-1]["recorded"])
     elif args.action in ("backup", "restore"):

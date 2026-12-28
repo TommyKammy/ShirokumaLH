@@ -7,6 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import socket
+import worker00
 
 import collect00 as job
 import independent
@@ -116,13 +118,15 @@ class Temporary(unittest.TestCase):
 
     def test_hold(self):
         with patch.object(instrument00, "prepare") as build:
-            self.assertRaises(ValueError, job.collect, self.root, self.create(), "x", "y")
+            self.assertRaises(ValueError, job.collect, self.root, self.create(), "x", "y", self.parent / "sock", 0)
             build.assert_not_called()
         self.assertFalse(list(self.parent.glob("00a-inbox-*")))
 
     def test_only_raw_rows(self):
         rows = matrix()
-        job.capture(self.root, rows, inputs(rows), healthy, lambda: None)
+        facts = inputs(rows)
+        job.capture(self.root, rows, facts, lambda row: trials00.trial(
+            row, facts, healthy(row[2])), lambda: None)
         captured = c.read_rows((self.root / "capture.tsv").read_bytes(), c.CAPTURE)
         self.assertEqual(len(captured), 288)
         self.assertFalse((self.root / "results.tsv").exists())
@@ -193,11 +197,14 @@ class Temporary(unittest.TestCase):
         rows = matrix()
         first = healthy("Native")
         first["rows"].reverse()
-        with self.assertRaisesRegex(ValueError, "invalid unmodified"):
-            trials00.trial(rows[0], inputs(rows), first)
+        for row in (rows[0], rows[2]):
+            evidence = trials00.trial(row, inputs(rows), first)
+            self.assertEqual(evidence["metrics"]["unexpected"][1], 1)
+            self.assertEqual(evidence["detail"]["normal"], first)
+            self.assertEqual(evidence["detail"]["observed"], "order")
 
     def test_unqualified(self):
-        self.assertRaises(ValueError, qualify00.validate, {"kind": "synthetic", "suites": {}})
+        self.assertRaises(ValueError, qualify00.validate, {"kind": "synthetic", "suites": {}, "finished": v.now().isoformat()})
 
 
     def test_detach_on_revocation(self):
@@ -230,7 +237,7 @@ class Temporary(unittest.TestCase):
                 log = "".join(f"test_{t} (fixture) ... ok\n" for t in tests) + f"Ran {count} tests\nOK\n"
                 suites[suite] = dict(commit=commit, path=path, returncode=0, log=log,
                                      checker=c.V7_CHECKER if suite == "v7" else qualify00.CHECKER)
-            sample = dict(kind="synthetic", suites=suites)
+            sample = dict(kind="synthetic", suites=suites, finished=v.now().isoformat())
             qualify00.validate(sample)
             del suites[name]["checker"]
             self.assertRaisesRegex(ValueError, "checker pin", qualify00.validate, sample)
@@ -256,7 +263,7 @@ class Temporary(unittest.TestCase):
 
         _, doc, context = job.draft.expand(c.audit()["00a"])
         context["dependencies"]["plan"] = job.PLAN
-        context["toolchain"]["operations"] = {"fixture": "only"}
+        context["toolchain"]["operations"] = {"vault00.py": "fixture"}
         qualification = v.blob(dict(finished=clock(), synthetic=True))
         context["requirements"]["qualification"] = v.write(payload / "qualification.json", qualification)
         doc["context"] = {k: c.fingerprint(x) for k, x in context.items()}
@@ -272,7 +279,7 @@ class Temporary(unittest.TestCase):
                        scope=c.scope_hash(rows), candidate=r.BASE, review_model="gemini-4-neon-xhigh")
         report = (reply() + "\nBINDING " + json.dumps(binding) + "\nVERDICT: APPROVE").encode()
         subject = c.fingerprint(["00a", 1, base, binding["scope"], binding["run"], binding["session"]])
-        restore = v.blob(dict(kind="separate-physical-media", verified=True, generation=1, plan=job.PLAN,
+        restore = v.blob(dict(unit="00a", baseline=base, keeper_sha256="fixture", kind="separate-physical-media", verified=True, generation=1, plan=job.PLAN,
                               report=put(b"temporary test fixture only"), clock_source="fixture"))
         pre = dict(binding, previous=None, sources=c.SOURCES, roles=list(c.ROLES), executor_model="gpt-test",
                    read_only=True, reconstructed=put(data), context=put(v.blob(context)), private=True,
@@ -295,7 +302,9 @@ class Temporary(unittest.TestCase):
         at = v.now()
         start = job.start_files(inbox, consent, v.blob(consent), pre, at)
         opened = v.append(self.root, v.history(self.root, ready), "started", 1, "fixture", inbox)
-        original_pin = job.capture(inbox, rows, job.facts_for(pre, consent, at.isoformat(), context, rows), healthy, lambda: None)
+        facts = job.facts_for(pre, consent, at.isoformat(), context, rows)
+        original_pin = job.capture(inbox, rows, facts, lambda row: trials00.trial(
+            row, facts, healthy(row[2])), lambda: None)
         file = inbox / "start.json"
         saved = file.read_bytes()
         file.unlink()
@@ -335,6 +344,73 @@ class Temporary(unittest.TestCase):
         self.assertRaises(ValueError, job.complete, self.root, sealed, payload, "wrong")
         pin = job.complete(self.root, sealed, payload, final)
         self.assertEqual(v.history(self.root, pin)[-1]["kind"], "completed")
+
+
+    def test_first_interrupt_and_seal(self):
+        rows = matrix()
+        pin = self.create()
+        def interrupt(row):
+            raise KeyboardInterrupt()
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            job.capture(self.input, rows, inputs(rows), interrupt, lambda: None)
+        failed = job.hold_failure(self.root, pin, 1, self.input)
+        self.assertEqual(v.history(self.root, failed)[-1]["kind"], "failed")
+        dest = self.root / "00000002/payload"
+        self.assertIn(b"KeyboardInterrupt", (dest / "raw/0000.txt").read_bytes())
+        self.assertIn(b"not-run", (dest / "raw/0287.txt").read_bytes())
+        self.assertEqual(len(c.read_rows((dest / "capture.tsv").read_bytes(), c.CAPTURE)), 288)
+
+    def test_quarantine_after_revocation(self):
+        pin = v.record(self.root, self.create(), "revoked", "old")
+        (self.root / ".pending-first").mkdir()
+        next_pin = v.quarantine(self.root, pin, "interrupted")
+        self.assertEqual(v.history(self.root, next_pin)[-1]["generation"], 2)
+        self.assertRaisesRegex(ValueError, "mixed archive", v.record, self.root, next_pin,
+                               "ready", "new", self.input)
+        new = v.record(self.root, next_pin, "synthetic", "new", self.input)
+        self.assertEqual(v.history(self.root, new)[-1]["generation"], 3)
+
+    def test_ordinal_and_impact(self):
+        rows = matrix()
+        facts = inputs(rows)
+        for code, key, value in ((27, "candidate", "original"), (28, "aggregate", 5)):
+            row = next(x for x in rows if x[1] == f"00a-{code:03}" and "ng02" in x[3])
+            self.assertEqual(trials00.trial(row, facts)["detail"]["normal"][key], value)
+        self.assertEqual(trials00.controls(22, 2, 0, facts, "Native")["observed"], "added")
+        self.assertEqual(trials00.controls(33, 1, 0, facts, "Native")["approved_ms"], 100)
+        self.assertEqual(trials00.controls(33, 2, 0, facts, "Native")["approved_ms"], 200)
+
+    def test_peer_identity(self):
+        conn, other = socket.socketpair()
+        with conn, other:
+            self.assertEqual(worker00.peer_uid(conn), os.geteuid())
+            with self.assertRaisesRegex(ValueError, "separate"):
+                worker00.separated(conn, os.geteuid())
+
+    def test_local_channel(self):
+        # No actual peer account or archive. Test messages over a transient socket only.
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+        rows = matrix()
+        facts = inputs(rows)
+        profile = r.instruments()["profile.json"]
+        a, b = socket.socketpair()
+        with a, b, patch.object(instrument00, "prepare", return_value=nullcontext(None)), \
+                patch.object(instrument00, "measure", side_effect=lambda guest, env, stores: healthy(env)), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            keeper = worker00.Channel(a)
+            worker = worker00.Channel(b)
+            a.settimeout(10)
+            b.settimeout(10)
+            with keeper.reader, worker.reader:
+                future = pool.submit(worker00.serve, worker, lambda: facts["tools"])
+                keeper.send(rows=rows, facts=facts, profile=profile)
+                self.assertEqual(keeper.read(), {"prepared": facts["pre"]})
+                for row in rows:
+                    actual = job.request_trial(keeper, row)
+                    self.assertEqual(actual["detail"]["id"], row[1:4])
+                future.result(timeout=10)
+                self.assertEqual(keeper.read(), {"done": facts["pre"]})
 
 
 if __name__ == "__main__":

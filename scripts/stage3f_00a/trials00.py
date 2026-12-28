@@ -48,7 +48,11 @@ def inspect(sample, env):
 
 
 def measured(code, env, branch, control):
-    need(inspect(control, env) == "ok", "invalid unmodified control")
+    normal = inspect(control, env)
+    if normal != "ok":
+        # No rejection credit if the matching positive control is broken.
+        return dict(normal=control, injected=None, expected="ok", observed=normal,
+                    invalid_control=True, skipped_injection=bool(branch))
     x = deepcopy(control)
     reason = "ok"
     if branch:
@@ -190,7 +194,7 @@ def controls(code, branch, ordinal, facts, env):
              [("candidate", old), ("trial", "small:2"), ("bound", 120)]),
         27: (dict.fromkeys(("candidate", "rules", "scope", "receipt", "proof"), updated),
              [(k, "unapproved") for k in ("candidate", "rules", "scope", "receipt", "proof")]),
-        28: (dict(parent_end=1, parent="p", impact=4, aggregate=5 if ordinal == 1 else 8),
+        28: (dict(parent_end=1, parent="p", impact=4, aggregate=8 if ordinal == 2 else 5),
              [("parent_end", 3), ("parent", "q"), ("impact", 0)]),
         30: (dict(configs=["a", "b"], inherit=[], completed=35, snapshot="original", gate=2),
              [("configs", ["a"]), ("inherit", [old]), ("completed", 34),
@@ -244,7 +248,7 @@ def trial(row, facts, sample=None):
     _, label, repeat = row[3].split(":")
     branch = int(label[2:]) if label.startswith("ng") else 0
     observation = (measured(code, row[2], branch, sample) if code <= 6
-                   else controls(code, branch, int(label[2:]), facts, row[2]))
+                   else controls(code, branch, 0 if branch else int(label[2:]), facts, row[2]))
     if code in REGRESSIONS:
         observation["checker_tests"] = REGRESSIONS[code].split()
     observation["id"] = row[1:4]
