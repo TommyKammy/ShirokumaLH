@@ -2,6 +2,8 @@
 
 import json
 import os
+import signal
+import sys
 import subprocess
 import time
 from collections import defaultdict
@@ -144,18 +146,28 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         }
         check("unpublished", False)
 
-        def lost_response():
-            raise ConnectionError("simulated interruption after commit")
-
-        try:
-            publish(cur, journal, batch, lost_response)
-        except ConnectionError:
-            pass
-        else:
-            raise AssertionError("interruption not exercised")
+        worker = [
+            sys.executable,
+            str(root / "scripts/stage3f_publish.py"),
+            str(journal),
+        ]
+        stopped = subprocess.run(
+            worker + ["--interrupt-after-commit"],
+            env=dict(env, LH_BATCH=json.dumps(batch)),
+            timeout=90,
+        )
+        pending = json.loads(journal.read_text())
+        if stopped.returncode != -signal.SIGKILL or pending["pending"] != batch:
+            raise RuntimeError("publication worker did not stop with pending batch")
         started = time.perf_counter()
-        recovered = publish(cur, journal, batch)
-        timings["reconciliation"] = time.perf_counter() - started
+        subprocess.run(worker, env=env, check=True, timeout=90)
+        recovered = json.loads(journal.read_text())
+        if (
+            recovered["operation"] != pending["operation"]
+            or recovered["published"] != batch
+        ):
+            raise RuntimeError("unexpected recovery")
+        timings["restart_reconciliation"] = time.perf_counter() - started
         if publish(cur, journal, batch) != recovered or recovered["high"] != 2:
             raise RuntimeError("checkpoint mismatch")
         check("after", True)

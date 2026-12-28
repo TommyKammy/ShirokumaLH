@@ -52,3 +52,31 @@ def publish(cur, path, batch, after_send=None):
     state = {"published": batch, "operation": op, "high": batch["high"]}
     save(path, state)
     return state
+
+
+def worker(path, interrupt):
+    """Fresh client process. Recover solely from the local journal."""
+    import signal
+    import shirokumalh as lh
+
+    def stop():
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    with lh.connect(
+        "http://localhost:" + str(int(os.environ["LH_PORT"])),
+        token=os.environ["LH_TOKEN"],
+    ) as conn:
+        state = json.loads(path.read_text())
+        batch = json.loads(os.environ["LH_BATCH"]) if interrupt else state["pending"]
+        publish(conn.cursor(), path, batch, stop if interrupt else None)
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("journal", type=Path)
+    parser.add_argument("--interrupt-after-commit", action="store_true")
+    args = parser.parse_args()
+    worker(args.journal, args.interrupt_after_commit)
