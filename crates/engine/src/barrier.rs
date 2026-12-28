@@ -275,8 +275,9 @@ impl QueryPlanner for ShirokumaQueryPlanner {
         logical_plan: &LogicalPlan,
         session_state: &SessionState,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let optimized = crate::early_aggregate::optimize(logical_plan.clone())?;
         let plan = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(BarrierPlanner)])
-            .create_physical_plan(logical_plan, session_state)
+            .create_physical_plan(&optimized, session_state)
             .await?;
         // 文の中断（計画1A-03のステップ2）。crate::cancel::scope の中で実行する文だけを包む。
         crate::cancel::wrap(plan)

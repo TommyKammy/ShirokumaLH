@@ -24,6 +24,7 @@ pub mod clone;
 pub mod context;
 pub(crate) mod csv;
 pub mod dml;
+mod early_aggregate;
 pub mod engine;
 pub mod error;
 pub mod explain;
