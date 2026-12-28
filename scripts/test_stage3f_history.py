@@ -39,3 +39,38 @@ class HistoryTests(unittest.TestCase):
                 latest(cur)
         with self.assertRaises(ValueError):
             totals(cur, "bad cursor")
+
+    def test_stream_restart(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "intent.json"
+            cur = Mock()
+            cur.execute.return_value.fetchall.return_value = [(3, "now")]
+            cur.execute.return_value.fetchone.side_effect = [
+                RuntimeError("stop"),
+                (0,),
+                (1,),
+            ]
+
+            def resume():
+                return extract(cur, "prev", 2, stream=True, journal=path)
+
+            with self.assertRaises(RuntimeError):
+                resume()
+            op = json.loads(path.read_text())["operation"]
+            self.assertEqual(resume(), ("now", 1))
+            self.assertEqual(resume(), ("now", 1))
+            self.assertEqual(
+                [
+                    c.kwargs["operation_id"]
+                    for c in cur.execute.call_args_list
+                    if c.kwargs
+                ],
+                [op, op],
+            )
+            cur.execute.return_value.fetchall.return_value = [(4, "later")]
+            with self.assertRaises(RuntimeError):
+                resume()

@@ -2,8 +2,8 @@
 
 import http.client
 import json
-import sys
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
