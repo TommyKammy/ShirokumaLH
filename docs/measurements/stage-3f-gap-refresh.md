@@ -20,3 +20,46 @@
 4. 旧調査の入力を[78式](../../scripts/stage3f_78.sql)として復元。`bash scripts/stage3f-native.sh --isolated --compat78 /tmp/new-report.json` で空きパスに記録する。cb70527で52式成功・26式実行エラー、修正後は78式の値とDB-API型区分を確認。乱数は範囲、UUIDは形式、現在時刻は型を確認。東京→UTC、時刻の日跨ぎ、複数行のMODEとPERCENTILE_DISCも検査。旧観測は束縛済みSQLのエンジン直実行で今回のAPI経路とは異なる。型精度・全引数組合せやSnowflakeとの完全一致は未判定。時差変換は3引数・タイムゾーンなし入力、出力はマイクロ秒。数値変換は1引数、REGEXP_SUBSTRは2引数、UNIFORMは整数の独自系列。集計2種は配列化するため大きなグループでのメモリ使用量を要測定。
 
 次は条件付き確定と同時書込み、カタログ確定前の障害、増分抽出の再開を優先する。00a正式採取とCloudflareの本番検証・課金は保留。
+
+## SQL互換性の第二次調査とローカルセッション
+
+`bash scripts/stage3f-native.sh --isolated --compat78 /tmp/probes.json` により、従来78式の値とDB-API型を確認し、追加16式を別ファイル `/tmp/probes.gap2.json` に出力した。ローカルの期待値との比較であり、Snowflake実機との比較や全SQLの互換率を表さない。
+
+- 既存78式は全件合格。追加は14/16一致。38桁整数の変換、ISO年境界2式、NULLと除算4式、TRY_TO_DECIMALの失敗と丸め、うるう年と四半期末4式、正規表現の不一致を確認。週のセッション設定や38桁の算術は別途検証する。
+- 優先1。TO_TIMESTAMP_TZで09時+09:00の入力がPythonでは00時UTCになる。同一時刻だが元の時差を復元できない。式評価、Arrow転送、クライアントの順に調べ、異なる時差の複数行で日付境界も確認する。[Snowflakeの時差保持仕様](https://docs.snowflake.com/en/sql-reference/data-types-datetime)
+- 優先2。REGEXP_SUBSTRの位置1・第2一致を指定するとFEATURE_NOT_SUPPORTED。a12b34から34を取り出すケースを起点に、Unicodeの開始位置と一致なしを追加する。[Snowflakeの引数仕様](https://docs.snowflake.com/en/sql-reference/functions/regexp_substr)
+- 上の2件は既知の出力だけ許容し、予期しない差分は試験を失敗させる。
+
+### 対応範囲
+
+ローカルNodeで `SHIROKUMA_SESSION_TX=1` を指定する。Rust SQLコアが単一表の異なる非負整数IDへの最大64文を1回のMERGEに変換する。例は以下の各文を同じセッションから順番に送る。
+
+```sql
+BEGIN;
+UPDATE points SET amount=amount+5 WHERE id=1;
+DELETE FROM points WHERE id=2;
+SELECT id, amount FROM points WHERE id=1;
+COMMIT;
+```
+
+未確定の変更は限定した点参照に反映する。表名は引用なし、代入は非負整数定数または同列との加減算。IDの一意性はデータ側の前提。権限と型は実行時に検査する。NodeのSQLiteに予約と確定中の操作IDを記録し、同じIDを予約する別セッションを拒否する。同一表では確定要求を直列化し、各MERGE内は変更ファイルを最大2本ずつ並行して書く。失敗時に未参照ファイルが残り得る。
+
+単一Node・1セッション1要求で試験した。直接DML・DDLとの競合防止、放棄した予約の自動回収、複数表、任意SELECT、スナップショット分離は未対応。結果不明なら元の文脈と操作IDでCOMMITを再照合する。
+
+`SHIROKUMA_SESSION_TX=1 bash scripts/stage3f-native.sh --isolated --before-commit --restart` ではINSERTのカタログ要求を転送前に破棄した。結果不明を受けた後にエンジンを停止・再起動し、元の操作の失敗とRETRY_WITH_NEW_ID、0行を確認してから新しいIDで再試行した。Edge再起動後も1行。MERGE中の個々の命令位置での電源断は対象外。
+
+### 1,000万件の統合測定
+
+[再現方法](../../clients/dbt/README.md#ローカルの並行更新と再開試験)。ローカル1回。投入68.110秒。初回の試行ではID 23の初回加算を検査側の累計から漏らした。期待値を直し、新規環境で全工程を再実行した。
+
+| 項目 | 結果 |
+| --- | --- |
+| dbt初期・増分1・増分2 | 4.600秒・3.318秒・3.403秒。増分1再適用は0行 |
+| 公開ワーカー停止後の再照合 | 0.807秒 |
+| 2セッションの未確定中のdbt検査 | 2.911秒、2件成功 |
+| 同時要求したCOMMIT | 2キー0.742秒、1キー0.330秒。待ち時間込み。旧版との速度比は未測定 |
+| 第2増分のStream抽出 | 応答喪失、プロセス強制終了、同じ操作IDでの再開を含め2.769秒。1グループ、残件0 |
+| 公開表のPython参照 | 2区間合計270回、最大68.4ms |
+| 保存済みSupersetチャート強制取得 | 2ユーザー合計399回、最大242.1ms |
+
+各区間で全読者が公開前後の完全な集計を取得し、中間値・版の逆行は観測しなかった。チャートAPIの測定で、画面描画は含まない。
