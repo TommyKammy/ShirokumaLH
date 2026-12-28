@@ -8,6 +8,45 @@ import shirokumalh as lh
 from stage3f_restart import admin_token
 
 
+def second_gap(cur, dest):
+    """Local acceptance probes. Keep errors and mismatches visible."""
+    cases = [
+        ("DIV0NULL(7,NULL)", 0),
+        ("DIV0NULL(7,0)", 0),
+        ("EQUAL_NULL(NULL,NULL)", True),
+        ("EQUAL_NULL(3,NULL)", False),
+        ("TRY_TO_DECIMAL('bad',10,2)", None),
+        ("TRY_TO_DECIMAL('123.456',10,2)", "123.46"),
+        ("ADD_MONTHS(DATE '2024-02-29',1)", "2024-03-31"),
+        ("ADD_MONTHS(DATE '2024-03-31',-1)", "2024-02-29"),
+        ("LAST_DAY(DATE '2024-02-01')", "2024-02-29"),
+        ("LAST_DAY(DATE '2024-05-01','quarter')", "2024-06-30"),
+        ("REGEXP_SUBSTR('a12b34','[0-9]+',1,2)", "34"),
+        ("REGEXP_SUBSTR('abc','[0-9]+')", None),
+    ]
+    results = []
+    for expression, expected in cases:
+        row = {"expression": expression, "expected": expected, "match": False}
+        try:
+            [(actual,)] = cur.execute("SELECT " + expression).fetchall()
+            row.update(actual=actual, type=str(cur.description[0][1]))
+            row["match"] = (
+                actual is expected
+                if expected is None or isinstance(expected, bool)
+                else (
+                    str(actual) == expected
+                    if isinstance(expected, str)
+                    else actual == expected and type(actual) != bool
+                )
+            )
+        except lh.Error as error:
+            row["error"] = error.code
+        results.append(row)
+    dest.with_suffix(".gap2.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+
+
 def verify(results):
     """Value and broad DB-API type expectations in original fixture order."""
     from datetime import datetime
@@ -139,6 +178,7 @@ def measure(port, dest):
                 results.append({"sql": sql, "error": e.code, "message": str(e)[:220]})
         dest.write_text(json.dumps(results, default=str, indent=2))
         verify(results)
+        second_gap(cur, dest)
         assert cur.execute(
             "SELECT MODE(x), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1),(2),(3),(3),(NULL)) t(x)"
         ).fetchall() == [(3, 2)]
