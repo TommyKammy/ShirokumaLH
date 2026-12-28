@@ -58,6 +58,9 @@ def probe(port, phase, path):
             path.write_text(op)
             cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
             print("OK precommit failure confirmed before new operation", flush=True)
+        else:
+            if phase == "engine" and os.getenv("LH_BEFORE"):
+                raise AssertionError("expected precommit failure on replay")
         assert cur.execute("SELECT id FROM sales").fetchall() == [(1,)]
         assert cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchone()[2] == "COMMITTED"
         if phase == "edge":

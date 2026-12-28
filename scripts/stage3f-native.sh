@@ -84,6 +84,7 @@ if [[ "${1:-}" == --stream-tests ]]; then
   exit 0
 fi
 if [[ "${1:-}" == --before-commit ]]; then
+  [[ "${2:-}" == --restart ]] || { echo "--before-commit requires --restart" >&2; exit 2; }
   export LH_BEFORE=1
   shift
   set -- --lost-commit "$@"
