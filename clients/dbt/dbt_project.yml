@@ -1,0 +1,6 @@
+name: lh_sales
+version: '1.0'
+profile: lh_sales
+models:
+  lh_sales:
+    +materialized: lh_merge

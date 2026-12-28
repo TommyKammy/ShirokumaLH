@@ -1,0 +1,8 @@
+lh_sales:
+  target: local
+  outputs:
+    local:
+      type: duckdb
+      path: ':memory:'
+      schema: main
+      threads: 1
