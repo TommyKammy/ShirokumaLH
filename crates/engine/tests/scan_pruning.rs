@@ -1011,7 +1011,8 @@ async fn sparse_dates_keep_duplicate_rows_and_files_with_unknown_stats() {
     }
     let paths: Vec<_> = files.iter().map(|f| f.file_path().to_owned()).collect();
     let table = commit_added(&base, files, 10).await;
-    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned.clone()).await;
     for (filter, expected) in [
         ("K = DATE '1969-12-31'", vec![0, 0]),
         (
@@ -1034,6 +1035,26 @@ async fn sparse_dates_keep_duplicate_rows_and_files_with_unknown_stats() {
             "missing file metrics must not exclude a candidate"
         );
     }
+    let (_, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    ctx.register_table("date_target", Arc::new(raw)).unwrap();
+    counters.reset();
+    let df = ctx
+        .sql(
+            "SELECT t.ID FROM (VALUES (DATE '1969-12-31'),(DATE '1970-01-02')) s(d)
+                      LEFT JOIN date_target t ON t.K=s.d",
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&dml::collect_merge(df).await.unwrap()), [0, 0, 2, 2]);
+    let reads = path_bytes(&counters, &paths);
+    assert_eq!(reads[1], 0);
+    assert!(reads[3] > 0);
 }
 
 #[tokio::test]
