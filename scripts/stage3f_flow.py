@@ -102,7 +102,9 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     fields = {"SOLD_MONTH", "CATEGORY", "CODE", "LINES", "NET_SALES"}
 
     def oracle(changed):
-        ref = reference(0, count, {0: None, 23: 100} if changed else {0: None})[0]
+        ref = reference(
+            0, count, {0: None, 23: 100 * int(changed)} if changed else {0: None}
+        )[0]
         expected = {k: (v[1], v[2]) for k, v in ref.items()}
         if not changed:
             expected[date(2026, 1, 1), "Books"] = (1, Decimal("0.01"))
@@ -112,7 +114,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             totals[category] = n + 1, v + amount
         return expected, totals
 
-    versions = (oracle(False), oracle(True))
+    versions = (oracle(False), oracle(True), oracle(2))
     from stage3f_readers import readers
 
     def check(label, changed):
@@ -126,7 +128,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             len(rows) == len(expected)
             and {(m, c): (n, v) for m, c, n, v in rows} == expected
         )
-        if label == "unpublished":
+        if label in ("unpublished", "second_before"):
             return
         started = time.perf_counter()
         check_chart(api, cid, profile, parts, totals)
@@ -216,5 +218,41 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             if publish(cur, journal, batch) != recovered or recovered["high"] != 2:
                 raise RuntimeError("checkpoint mismatch")
         check("after", True)
+        timings["second_readers"] = {}
+        with (
+            readers(
+                origin,
+                pat,
+                parts,
+                (api, other),
+                cid,
+                profile,
+                versions[1:],
+                timings["second_readers"],
+            ) as verify_second,
+            monthly_transaction(cur, journal),
+        ):
+            cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
+            started = time.perf_counter()
+            source, groups = extract(cur, recovered["source"], 3, stream=True)
+            timings["next_history"] = time.perf_counter() - started
+            assert groups == 1
+            run = invoke("second", "run", 2, 3)
+            assert run["results"][-1]["adapter_response"]["rows_affected"] == 1
+            checks = invoke("second_test", "test", 2, 3)
+            if latest(cur) != source:
+                raise RuntimeError("source advanced")
+            check("second_before", True)
+            batch = {
+                "low": 2,
+                "high": 3,
+                "source": source,
+                "model": run["metadata"]["invocation_id"],
+                "tests": checks["metadata"]["invocation_id"],
+            }
+            state = publish(cur, journal, batch)
+            assert state["high"] == 3
+            verify_second()
+        check("second_after", 2)
     (dest / "timings.json").write_text(json.dumps(timings, indent=2))
     print("OK integrated", timings)

@@ -1,6 +1,8 @@
 """Iceberg time travel for the monthly count and net sales model."""
 
+import os
 import re
+from pathlib import Path
 
 
 def latest(cur):
@@ -8,7 +10,7 @@ def latest(cur):
         "SELECT committed_at, query_id FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('MART_SALES')) "
         "ORDER BY committed_at DESC LIMIT 2"
     ).fetchall()
-    if not rows or (len(rows) > 1 and rows[0][0] == rows[1][0]):
+    if not rows or not rows[0][1] or (len(rows) > 1 and rows[0][0] == rows[1][0]):
         raise RuntimeError("missing or ambiguous sales history")
     return rows[0][1]
 
@@ -33,14 +35,33 @@ def extract(cur, previous, seq, *, stream=False):
     current = latest(cur)
     if current == previous:
         return current, 0
-    # The disposable flow creates this standard stream at the initial checkpoint.
-    # Include both DELETE and INSERT images, so moved keys invalidate both groups.
     if stream:
-        keys = cur.execute(
-            "SELECT DISTINCT sold_month, category FROM sales_delta"
-        ).fetchall()
-    else:
-        keys = changed(totals(cur, previous), totals(cur, current))
+        import shirokumalh as lh
+        from stage3f_publish import operation
+
+        if type(seq) is not int or seq < 1:
+            raise ValueError("invalid batch")
+        sql = f"INSERT INTO changed_groups SELECT DISTINCT {seq}, sold_month, category FROM sales_delta"
+        op = operation()
+        if seq == 3 and "LH_ARM" in os.environ:
+            arm = Path(os.environ["LH_ARM"])
+            arm.touch()
+            try:
+                cur.execute(sql, operation_id=op)
+            except lh.Error as error:
+                if error.code != "OPERATION_OUTCOME_UNKNOWN":
+                    raise
+            else:
+                raise RuntimeError("loss was not observed")
+            assert arm.with_suffix(".lost").exists()
+            print("OK stream response lost", flush=True)
+        cur.execute(sql, operation_id=op)
+        if cur.execute("SELECT COUNT(*) FROM sales_delta").fetchone() != (0,):
+            raise RuntimeError("stream not drained")
+        return current, cur.execute(
+            f"SELECT COUNT(*) FROM changed_groups WHERE seq={seq}"
+        ).fetchone()[0]
+    keys = changed(totals(cur, previous), totals(cur, current))
     for month, category in keys:
         cur.execute(
             "INSERT INTO changed_groups VALUES (?, CAST(? AS DATE), ?)",

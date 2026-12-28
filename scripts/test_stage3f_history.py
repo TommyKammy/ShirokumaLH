@@ -1,5 +1,4 @@
 import unittest
-from datetime import date
 from unittest.mock import Mock
 
 from stage3f_history import changed, extract, latest, totals
@@ -13,18 +12,20 @@ class HistoryTests(unittest.TestCase):
 
     def test_stream_uses_both_images_without_time_travel(self):
         cur = Mock()
-        cur.execute.return_value.fetchall.side_effect = [
-            [(3, "current")],
-            [(date(2025, 1, 1), "Books"), (date(2025, 2, 1), "Food")],
-        ]
+        cur.execute.return_value.fetchall.return_value = [(3, "current")]
+        cur.execute.return_value.fetchone.side_effect = [(0,), (2,)]
         self.assertEqual(extract(cur, "prior", 2, stream=True), ("current", 2))
         calls = cur.execute.call_args_list
         self.assertEqual(len(calls), 4)
         self.assertEqual(
-            calls[1].args[0], "SELECT DISTINCT sold_month, category FROM sales_delta"
+            calls[1].args[0],
+            "INSERT INTO changed_groups SELECT DISTINCT 2, sold_month, category FROM sales_delta",
         )
-        self.assertEqual(calls[2].args[1], (2, "2025-01-01", "Books"))
-        self.assertEqual(calls[3].args[1], (2, "2025-02-01", "Food"))
+        self.assertTrue(calls[1].kwargs["operation_id"])
+        self.assertIn("COUNT(*) FROM sales_delta", calls[2].args[0])
+        cur.execute.return_value.fetchone.side_effect = [(1,)]
+        with self.assertRaises(RuntimeError):
+            extract(cur, "prior", 2, stream=True)
 
     def test_no_change_or_unusable_history(self):
         cur = Mock()
