@@ -5,6 +5,10 @@ import os
 import time
 import uuid
 
+# SHOW OPERATIONS stores the statement label, not the original SQL text.
+PUBLISH_KIND = "INSERT OVERWRITE"
+PUBLISH_SQL = PUBLISH_KIND + " INTO released SELECT * FROM monthly"
+
 
 def save(path, state):
     tmp = path.with_suffix(".tmp")
@@ -33,7 +37,7 @@ def publish(cur, path, batch, after_send=None):
             raise RuntimeError("resolve the earlier publication first")
         op = str(uuid.UUID(state["operation"]))
         rows = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
-        if len(rows) != 1 or tuple(rows[0][:3]) != (op, "INSERT OVERWRITE", "COMMITTED"):
+        if len(rows) != 1 or tuple(rows[0][:3]) != (op, PUBLISH_KIND, "COMMITTED"):
             raise RuntimeError("no commit proof; publication remains pending")
     elif state.get("published") == batch:
         return state
@@ -42,9 +46,7 @@ def publish(cur, path, batch, after_send=None):
             raise ValueError("overlap or gap in change interval")
         op = operation()
         save(path, {**state, "pending": batch, "operation": op})
-        cur.execute(
-            "INSERT OVERWRITE INTO released SELECT * FROM monthly", operation_id=op
-        )
+        cur.execute(PUBLISH_SQL, operation_id=op)
         if after_send:
             after_send()
     state = {"published": batch, "operation": op, "high": batch["high"]}
