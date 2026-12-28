@@ -3,6 +3,7 @@
 import http.client
 import json
 import sys
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -10,6 +11,14 @@ from pathlib import Path
 class Proxy(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def consume_fault(self):
+        try:
+            arm.rename(arm.with_suffix(".lost"))
+        except FileNotFoundError:
+            return False
+        self.close_connection = True
+        return True
 
     def forward(self):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
@@ -19,6 +28,13 @@ class Proxy(BaseHTTPRequestHandler):
                 k: v for k, v in self.headers.items() if k.lower() != "accept-encoding"
             }
             headers["Accept-Encoding"] = "identity"
+            snapshot = (
+                self.command == "POST"
+                and "/tables/" in self.path
+                and b"add-snapshot" in data
+            )
+            if snapshot and os.getenv("LH_BEFORE") and self.consume_fault():
+                return
             conn.request(
                 self.command,
                 self.path,
@@ -38,18 +54,12 @@ class Proxy(BaseHTTPRequestHandler):
                 config.get("defaults", {}).pop("uri", None)
                 body = json.dumps(config).encode()
             if (
-                self.command == "POST"
-                and "/tables/" in self.path
+                snapshot
                 and response.status == 200
-                and b"add-snapshot" in data
+                and not os.getenv("LH_BEFORE")
+                and self.consume_fault()
             ):
-                try:
-                    arm.rename(arm.with_suffix(".lost"))
-                except FileNotFoundError:
-                    pass
-                else:
-                    self.close_connection = True
-                    return
+                return
             self.send_response(response.status)
             for k, v in response.getheaders():
                 if k.lower() not in (

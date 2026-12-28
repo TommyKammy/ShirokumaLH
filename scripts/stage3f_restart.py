@@ -42,7 +42,22 @@ def probe(port, phase, path):
                 print("Lost acknowledgement", error.code, flush=True)
             assert arm.with_suffix(".lost").exists()
             return
-        cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
+        try:
+            cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
+        except lh.Error:
+            if phase != "engine" or not os.getenv("LH_BEFORE"):
+                raise
+            proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+            assert (
+                len(proof) == 1
+                and proof[0][:3] == (op, "INSERT", "FAILED")
+                and proof[0][-1] == "RETRY_WITH_NEW_ID"
+            ), proof
+            assert cur.execute("SELECT id FROM sales").fetchall() == []
+            op = operation()
+            path.write_text(op)
+            cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
+            print("OK precommit failure confirmed before new operation", flush=True)
         assert cur.execute("SELECT id FROM sales").fetchall() == [(1,)]
         assert cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchone()[2] == "COMMITTED"
         if phase == "edge":
@@ -107,6 +122,34 @@ def probe(port, phase, path):
                     else:
                         raise AssertionError("stale write succeeded")
                 assert reader.execute(select).fetchall() == [(4,), (5,), (10,), (11,)]
+                if os.getenv("SHIROKUMA_SESSION_TX") == "1":
+                    cur.execute("CREATE TABLE points (id BIGINT, amount BIGINT)")
+                    cur.execute("INSERT INTO points VALUES (1,10), (2,20), (3,30)")
+                    cur.execute("BEGIN TRANSACTION")
+                    cur.execute("UPDATE points SET amount=amount+5 WHERE id=1")
+                    cur.execute("DELETE FROM points WHERE id=2")
+                    assert cur.execute(
+                        "SELECT id, amount FROM points WHERE id=1"
+                    ).fetchall() == [(1, 15)]
+                    assert not cur.execute(
+                        "SELECT id, amount FROM points WHERE id=2"
+                    ).fetchall()
+                    assert reader.execute(
+                        "SELECT amount FROM points WHERE id=1"
+                    ).fetchall() == [(10,)]
+                    reader.execute("BEGIN")
+                    try:
+                        reader.execute("DELETE FROM points WHERE id=1")
+                    except lh.Error as e:
+                        assert e.code == "COMMIT_CONFLICT", e.code
+                    else:
+                        raise AssertionError("conflict was missed")
+                    reader.execute("ROLLBACK")
+                    cur.execute("COMMIT", operation_id=operation())
+                    assert reader.execute(
+                        "SELECT * FROM points ORDER BY id"
+                    ).fetchall() == [(1, 15), (3, 30)]
+                    print("OK native point transaction", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
 

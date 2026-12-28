@@ -83,6 +83,11 @@ if [[ "${1:-}" == --stream-tests ]]; then
   cargo test --offline --locked -p shirokuma-engine --test stream
   exit 0
 fi
+if [[ "${1:-}" == --before-commit ]]; then
+  export LH_BEFORE=1
+  shift
+  set -- --lost-commit "$@"
+fi
 if [[ "${1:-}" == --lost-commit ]]; then
   [[ -n "$project" ]] || exit 2
   shift
