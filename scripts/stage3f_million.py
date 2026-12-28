@@ -16,7 +16,8 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur, months=12):
+def load_sales(cur, months=12, count=N):
+    assert count > 0 and count % 50000 == 0
     cur.execute("""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
                  units BIGINT, net_sales NUMBER(12,2))""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")
@@ -25,7 +26,7 @@ def load_sales(cur, months=12):
     digits = ",".join(f"({i})" for i in range(10))
     case = " ".join(f"WHEN {i} THEN '{s}'" for i, s in enumerate(CATEGORIES))
     start = time.perf_counter()
-    for offset in range(0, N, 50000):
+    for offset in range(0, count, 50000):
         cur.execute(f"""INSERT INTO mart_sales
             WITH digits AS (SELECT * FROM (VALUES {digits}) t(n)),
             sales AS (SELECT {offset}+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n AS id
@@ -36,7 +37,9 @@ def load_sales(cur, months=12):
                    CAST((id%997+1)*0.01 AS NUMBER(12,2)) FROM sales""")
         if offset % 250000 == 0:
             print("Loaded", offset + 50000, flush=True)
-    print(f"Load {N} rows: {time.perf_counter()-start:.3f}s", flush=True)
+    seconds = round(time.perf_counter()-start, 3)
+    print(f"Load {count} rows: {seconds}s", flush=True)
+    return seconds
 
 
 def reference():

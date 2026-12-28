@@ -53,4 +53,5 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
-PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f-native.py "$edge" "$@"
+LH_ENGINE_PID="${pids[0]}" LH_EDGE_PID="${pids[1]}" \
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f-native.py "$edge" "$@"

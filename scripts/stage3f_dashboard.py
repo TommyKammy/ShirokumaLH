@@ -33,14 +33,21 @@ FROM trends
 """
 
 
-def reference(correction):
+def reference(correction, count=N, changes=None):
     # Independent integer-cent model, including the first two partial windows.
     counts, cents = defaultdict(int), defaultdict(int)
-    for i in range(N):
+    for i in range(count):
         key = i % 24, i % 5
         counts[key] += 1
         cents[key] += i % 997 + 1
     cents[23, 3] += correction
+    for i, delta in (changes or {}).items():
+        key = i % 24, i % 5
+        if delta is None:
+            counts[key] -= 1
+            cents[key] -= i % 997 + 1
+        else:
+            cents[key] += delta
     rows, categories, departments = {}, {}, {}
     for (m, k), value in cents.items():
         change = Decimal(value - cents[m-12, k]) / 100 if m >= 12 else None
@@ -83,7 +90,7 @@ def december(params, context, columns):
                     aggregate="MAX", label=label, hasCustomLabel=True, optionName="metric_" + col)
                for col, label in KPI.items()]
     params.update(metrics=metrics, show_cell_bars=False, order_desc=False, timeseries_limit_metric=metrics[0],
-                  column_config={label: {"d3NumberFormat": ",.0f" if col == "SALES_RANK" else ",.2f"}
+                  column_config={label: {"d3NumberFormat": ",.0f" if col == "SALES_RANK" else ",.4f" if col == "YOY_PCT" else ",.2f"}
                                  for col, label in KPI.items()},
                   adhoc_filters=[dict(expressionType="SIMPLE", subject="PERIOD_ID",
                                       operator="==", comparator=202512, clause="WHERE")])
@@ -139,17 +146,23 @@ def save_dashboard(api, db_id, db):
     return did, saved
 
 
-def check_dashboard(api, saved, expected):
+def check_dashboard(api, saved, expected, api_times):
+    def fetch(cid):
+        start = time.perf_counter()
+        data = api.chart_data(cid, force=True)
+        api_times.append(round((time.perf_counter()-start)*1000, 2))
+        return data
+
     visible = []
     for (cid, profile, parts), totals in zip(saved[:2], expected[1:], strict=True):
-        data = api.chart_data(cid, force=True)
+        data = fetch(cid)
         assert bi.qualified_sql(parts) in data["query"]
         actual = bi.chart_aggregate(data, profile)
         assert actual == totals, (actual, totals)
         for name, (count, revenue) in totals.items():
             visible.append(f"{name} {count:,} {revenue:,.2f}")
     cid, _, parts = saved[2]
-    data = api.chart_data(cid, force=True)
+    data = fetch(cid)
     assert bi.qualified_sql(parts) in data["query"]
     assert len(data["data"]) == 5
     assert {r["CATEGORY"] for r in data["data"]} == set(CATEGORIES)
@@ -157,20 +170,25 @@ def check_dashboard(api, saved, expected):
         _, _, sales, change, pct, ma, rank = expected[0][date(2025, 12, 1), row["CATEGORY"]]
         for col, value in zip(KPI.values(), (rank, sales, change, pct, ma), strict=True):
             assert abs(float(row[col])-float(value)) < 1e-6, (col, value, row)
-        visible.append(f"{row['CATEGORY']} {rank} {sales:,.2f} {change:,.2f} {pct:,.2f} {ma:,.2f}")
+        visible.append(f"{row['CATEGORY']} {rank} {sales:,.2f} {change:,.2f} {pct:,.4f} {ma:,.2f}")
     return visible
 
 
-def run_dashboard(port, cur, db, wh, local_api, token, output):
-    out = Path(output).resolve()
-    out.mkdir(parents=True, exist_ok=True)
+def _measure(port, cur, db, wh, local_api, token, out, count, memory):
+    def phase_name(name):
+        if memory:
+            memory.enter(name)
+
     cur.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
-    load_sales(cur, months=24)
-    assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(N, N)]
+    phase_name("load")
+    load_seconds = load_sales(cur, months=24, count=count)
+    phase_name("verify")
+    assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(count, count)]
     cur.execute("CREATE TABLE dim_category (category VARCHAR, dept VARCHAR)")
     cur.execute("INSERT INTO dim_category VALUES " + ",".join(["(?,?)"] * len(DEPTS)),
                 [v for pair in zip(CATEGORIES, DEPTS, strict=True) for v in pair])
-    initial = reference(0)
+    initial = reference(0, count)
+    phase_name("analysis")
     verify(cur.execute(ANALYSIS).fetchall(), initial[0])
     samples = []
     for _ in range(5):
@@ -179,8 +197,10 @@ def run_dashboard(port, cur, db, wh, local_api, token, output):
         samples.append(round((time.perf_counter() - start) * 1000, 2))
         verify(rows, initial[0])
     print("Verified analytic SQL (ms)", samples, flush=True)
+    phase_name("ctas")
     cur.execute("CREATE TABLE analytics AS " + ANALYSIS)
-    report = dict(rows=N, months=24, analysis_ms=samples, renders=[])
+    phase_name("superset_setup")
+    report = dict(rows=count, months=24, load_seconds=load_seconds, analysis_ms=samples, renders=[])
     with read_token(port, cur, db, wh, local_api, token) as pat:
         cur.execute(f"GRANT SELECT ON TABLE {db}.S.ANALYTICS TO ROLE BI_READ")
         server = bi.SupersetFixtureServer(
@@ -189,6 +209,8 @@ def run_dashboard(port, cur, db, wh, local_api, token, output):
         )
         try:
             server.start()
+            if memory:
+                memory.enter("superset_setup", server.process)
             api = bi.SupersetApi(server.base_url, server.admin_user, server.admin_password)
             api.login()
             uri = bi.build_live_uri(f"http://localhost:{port}", (db, "S", "MART_SALES"))
@@ -198,21 +220,52 @@ def run_dashboard(port, cur, db, wh, local_api, token, output):
                 if phase == "before":
                     expected = initial
                 else:
+                    phase_name("refresh")
                     cur.execute("UPDATE mart_sales SET net_sales=net_sales+1234.56 WHERE id=23")
                     cur.execute("INSERT OVERWRITE INTO analytics " + ANALYSIS)
-                    expected = reference(123456)
+                    expected = reference(123456, count)
                     assert initial[1] != expected[1] and initial[2] != expected[2]
                 verify(cur.execute("SELECT * FROM analytics").fetchall(), expected[0])
-                visible = check_dashboard(api, saved, expected)
+                phase_name("charts")
+                api_times = []
+                visible = check_dashboard(api, saved, expected, api_times)
+                phase_name("browser")
                 print(phase, "verified three saved charts", flush=True)
                 view = bi.run_browser_evidence(
                     base_url=server.base_url, user=server.admin_user, password=server.admin_password,
                     chart_id=saved[0][0], dashboard_id=did, phase=phase, evidence_dir=out,
                     expected=visible, secrets_list=[pat, token, server.admin_password, server.secret_key])
-                report["renders"].append(dict(phase=phase, display_ms=view["display_ms"],
+                report["renders"].append(dict(phase=phase, api_ms=api_times, display_ms=view["display_ms"],
                                               expected=visible, sha256=view["screenshot_sha256"]))
                 print(phase, "display (ms)", view["display_ms"], flush=True)
         finally:
-            server.stop()
+            try:
+                if memory:
+                    memory.enter("shutdown")
+            finally:
+                server.stop()
+    if memory:
+        from stage3f_scale import measure_writes
+        report["writes_ms"], changes = measure_writes(cur, memory)
+        verify(cur.execute(ANALYSIS).fetchall(), reference(123456, count, changes)[0])
+        assert cur.execute("SELECT COUNT(*) FROM mart_sales").fetchall() == [(count-6,)]
+    return report
+
+
+def run_dashboard(port, cur, db, wh, local_api, token, output, *, count=N):
+    out = Path(output).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if count == 10_000_000:
+        from stage3f_scale import ResidentMemory
+        with ResidentMemory().monitor() as memory:
+            report = _measure(port, cur, db, wh, local_api, token, out, count, memory)
+        report["executables"] = memory.commands
+        report["rss_kib"] = dict(memory.peaks)
+        report["samples"] = dict(memory.samples)
+        for name in ("load", "analysis", "update", "delete", "merge", "charts", "browser"):
+            assert memory.peaks[name].get("engine", 0) > 0, name
+        assert memory.peaks["browser"].get("superset", 0) > 0
+    else:
+        report = _measure(port, cur, db, wh, local_api, token, out, count, None)
     (out / "dashboard.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print("OK dashboard: 120 monthly groups, 3 saved charts, before and after correction")
