@@ -12,7 +12,9 @@ from source00 import private_clone
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("socket", type=Path)
-    parser.add_argument("--keeper-uid", type=int, required=True)
+    peer = parser.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--keeper-uid", type=int)
+    peer.add_argument("--personal", action="store_true", help="same-user local development")
     args = parser.parse_args()
     # Before any application module reads Git metadata.
     private_clone(Path(__file__).resolve().parents[2])
@@ -38,6 +40,14 @@ def separated(sock, expected):
          and peer_uid(sock) == expected, "separate non-root operating system users required")
 
 
+def check_peer(sock, uid):
+    # Only the explicit --personal alternative omits the other user's UID.
+    if uid is None:
+        need(os.geteuid() > 0 and peer_uid(sock) == os.geteuid(), "personal peer identity")
+    else:
+        separated(sock, uid)
+
+
 class Channel:
     def __init__(self, conn):
         conn.settimeout(1800)
@@ -57,16 +67,19 @@ class Channel:
 def accept(path, uid):
     need(not path.exists() and path.parent.stat().st_uid == os.geteuid()
          and not path.parent.stat().st_mode & 0o022, "keeper-controlled socket directory")
+    if uid is None:
+        need(not path.parent.stat().st_mode & 0o077, "private socket directory required")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(path))
         try:
-            path.chmod(0o660)
-            need(path.stat().st_gid == path.parent.stat().st_gid and
-                 (path.stat().st_mode & 0o777) == 0o660, "socket group or mode")
+            mode = 0o600 if uid is None else 0o660
+            path.chmod(mode)
+            need((uid is None or path.stat().st_gid == path.parent.stat().st_gid) and
+                 (path.stat().st_mode & 0o777) == mode, "socket group or mode")
             server.listen(1)
             server.settimeout(300)
             with server.accept()[0] as conn:
-                separated(conn, uid)
+                check_peer(conn, uid)
                 channel = Channel(conn)
                 try:
                     yield channel
@@ -105,7 +118,7 @@ def main(args):
     from collect00 import pins
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.connect(str(args.socket))
-        separated(conn, args.keeper_uid)
+        check_peer(conn, args.keeper_uid)
         channel = Channel(conn)
         try:
             serve(channel, pins)

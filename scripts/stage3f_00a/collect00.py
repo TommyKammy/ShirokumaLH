@@ -79,7 +79,21 @@ def validate_assessment(reply, pre):
     return independent.expand(reply, pre["baseline"])
 
 
-def admit(bundle, generation, previous, ledger_pin, consent_pin):
+def check_custody(pre, recovery_kind, worker_uid):
+    """The consent covers pre, including the choice of local or separate users."""
+    personal = worker_uid is None
+    keeper = os.geteuid()
+    need(pre.get("custody", "separate-users") ==
+         ("personal-local" if personal else "separate-users"), "custody mode")
+    need(keeper > 0 and type(pre.get("keeper_uid")) is int and pre["keeper_uid"] == keeper
+         and type(pre.get("worker_uid")) is int and pre["worker_uid"] > 0
+         and pre["worker_uid"] == (keeper if personal else worker_uid)
+         and (personal or worker_uid != keeper), "role identity")
+    need(recovery_kind == "separate-physical-media" or
+         (personal and recovery_kind == "local-restore"), "recovery method")
+
+
+def admit(bundle, generation, previous, ledger_pin, consent_pin, worker_uid):
     ledger, scope = bundle / "index.json", bundle / "scope.tsv"
     index = c.parse(c.hashed(ledger, ledger_pin))
     need(c.evidence(c.audit(), scope, index["scope"], unit="00a", ledger=ledger,
@@ -91,9 +105,10 @@ def admit(bundle, generation, previous, ledger_pin, consent_pin):
     reply = subject(bundle, pre, "assessment").decode()
     need(validate_assessment(reply, pre) == scope.read_bytes(), "independent trial matrix")
     restored = c.parse(subject(bundle, pre, "restore_test"))
-    need(restored["kind"] == "separate-physical-media" and restored["verified"] is True
+    check_custody(pre, restored["kind"], worker_uid)
+    need(restored["verified"] is True
          and restored["generation"] == generation and restored["plan"] == PLAN
-         and c.valid(restored["report"]) and c.valid(restored["clock_source"]), "physical recovery")
+         and c.valid(restored["report"]) and c.valid(restored["clock_source"]), "verified recovery")
     c.attachment(bundle, restored["report"])
     qualification = (bundle / "qualification.json").read_bytes()
     doc, context = proposal(qualification)
@@ -287,8 +302,7 @@ def dispatch(root, head, ledger_pin, consent_pin, channel, uid):
         gen = ready["generation"]
         previous = ready["previous"] if gen > 1 else None
         bundle = root / f"{len(chain):08d}" / "payload"
-        pre, consent, rows, context = admit(bundle, gen, previous, ledger_pin, consent_pin)
-        need(pre["worker_uid"] == uid and pre["keeper_uid"] == os.geteuid(), "role identity")
+        pre, consent, rows, context = admit(bundle, gen, previous, ledger_pin, consent_pin, uid)
         need(not any(x["kind"] == "started" and x["reason"] == pre["run"] for x in chain),
              "run already consumed")
         # A durable start consumes this head even on a hard crash.
@@ -336,7 +350,9 @@ def main():
     formal = cmd.add_parser("collect")
     formal.add_argument("private_archive", type=Path)
     formal.add_argument("--socket", type=Path, required=True)
-    formal.add_argument("--worker-uid", type=int, required=True)
+    peer = formal.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--worker-uid", type=int)
+    peer.add_argument("--personal", action="store_true", help="same-user local development")
     for key in ("head", "ledger", "consent"):
         formal.add_argument("--" + key, required=True)
     args = parser.parse_args()

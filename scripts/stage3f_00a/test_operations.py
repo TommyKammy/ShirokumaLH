@@ -259,7 +259,28 @@ class Temporary(unittest.TestCase):
             suites[name]["checker"] = "a"*64
             self.assertRaisesRegex(ValueError, "checker pin", qualify00.validate, sample)
 
+    def test_personal_custody(self):
+        with patch("os.geteuid", return_value=501):
+            local = dict(custody="personal-local", worker_uid=501, keeper_uid=501)
+            separate = dict(worker_uid=502, keeper_uid=501)
+            job.check_custody(local, "local-restore", None)
+            job.check_custody(separate, "separate-physical-media", 502)
+            for pre, method, uid in [
+                (separate, "local-restore", 502), (separate, "local-restore", None),
+                (local, "local-restore", 501), (local, "skipped", None),
+                (dict(local, worker_uid=502), "local-restore", None),
+                (dict(local, keeper_uid=501.0), "local-restore", None),
+                (dict(local, worker_uid=None), "local-restore", None),
+            ]:
+                self.assertRaises(ValueError, job.check_custody, pre, method, uid)
+
+    def test_personal_integration_synthetic_only(self):
+        self.integration(personal=True)
+
     def test_integration_synthetic_only(self):
+        self.integration(personal=False)
+
+    def integration(self, personal):
         """Use the real offline plan checker with isolated toy actors and a fake runtime."""
         import shutil
         payload = self.input
@@ -294,13 +315,17 @@ class Temporary(unittest.TestCase):
                        scope=c.scope_hash(rows), candidate=r.BASE, review_model="gemini-4-neon-xhigh")
         report = (reply() + "\nBINDING " + json.dumps(binding) + "\nVERDICT: APPROVE").encode()
         subject = c.fingerprint(["00a", 1, base, binding["scope"], binding["run"], binding["session"]])
-        restore = v.blob(dict(unit="00a", baseline=base, keeper_sha256="fixture", kind="separate-physical-media", verified=True, generation=1, plan=job.PLAN,
+        kind = "local-restore" if personal else "separate-physical-media"
+        restore = v.blob(dict(unit="00a", baseline=base, keeper_sha256="fixture", kind=kind, verified=True, generation=1, plan=job.PLAN,
                               report=put(b"temporary test fixture only"), clock_source="fixture"))
         pre = dict(binding, previous=None, sources=c.SOURCES, roles=list(c.ROLES), executor_model="gpt-test",
                    read_only=True, reconstructed=put(data), context=put(v.blob(context)), private=True,
                    assessment=note("assessment", "gemini", subject, report), restored=True,
                    restore_test=note("restore_test", "archive", subject, restore),
                    verdict="APPROVE", reviewed_at=clock(), expires=(v.now()+timedelta(minutes=2)).isoformat())
+        pre.update(keeper_uid=501, worker_uid=501 if personal else 502)
+        if personal:
+            pre["custody"] = "personal-local"
         index = dict(status="active", scope=scope, version="8.2", stage="00a",
                      units={"00a": {"pre": pre}}, outcome=None)
         ledger = v.write(payload / "index.json", v.blob(index))
@@ -308,10 +333,13 @@ class Temporary(unittest.TestCase):
                        approved_at=clock())
         auth = v.write(payload / "consent.json", v.blob(consent))
         ready = v.record(self.root, v.EMPTY, "ready", "fixture", payload)
-        with patch.object(job, "proposal", return_value=unsigned):
-            actual = job.admit(payload, 1, None, ledger, auth)
+        uid = None if personal else 502
+        with patch.object(job, "proposal", return_value=unsigned), patch("os.geteuid", return_value=501):
+            actual = job.admit(payload, 1, None, ledger, auth, uid)
             self.assertEqual(actual[2], rows)
-            self.assertRaises(ValueError, job.admit, payload, 2, ready, ledger, auth)
+            self.assertRaises(ValueError, job.admit, payload, 2, ready, ledger, auth, uid)
+            self.assertRaisesRegex(ValueError, "custody mode", job.admit, payload, 1,
+                                   None, ledger, auth, 502 if personal else None)
         inbox = self.parent / "toy"
         inbox.mkdir()
         at = v.now()
@@ -399,11 +427,11 @@ class Temporary(unittest.TestCase):
         root = self.parent / "clone"
         root.mkdir(mode=0o700)
         git = root / ".git"
-        git.mkdir()
+        git.mkdir(mode=0o700)
         tools = root / "scripts/stage3f_00a"
-        tools.mkdir(parents=True)
         profile = root / "docs/measurements/stage-3f-00a/profile.json"
-        profile.parent.mkdir(parents=True)
+        for folder in (tools.parent, tools, root / "docs", profile.parent.parent, profile.parent):
+            folder.mkdir(mode=0o700)
         profile.touch(mode=0o600)
         with patch.dict(os.environ, {}, clear=True):
             job.private_clone(root)
@@ -417,7 +445,7 @@ class Temporary(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "private clone", job.private_clone, root)
             with patch.dict(os.environ, {"GIT_DIR": "other"}):
                 self.assertRaisesRegex(ValueError, "external Git", job.private_clone, root)
-            (git / "commondir").touch()
+            (git / "commondir").touch(mode=0o600)
             self.assertRaisesRegex(ValueError, "shared Git", job.private_clone, root)
 
     def test_before_start_peer_mismatch(self):
@@ -434,7 +462,8 @@ class Temporary(unittest.TestCase):
     def test_worker_option_order(self):
         import runpy
         script = str(Path(worker00.__file__))
-        for options in (["local", "--keeper-uid", "1001"], ["--keeper-uid", "1001", "local"]):
+        for options in (["local", "--keeper-uid", "1001"], ["--keeper-uid", "1001", "local"],
+                        ["--personal", "local"]):
             with patch("sys.argv", [script, *options]), patch(
                     "source00.private_clone", side_effect=ValueError("checked clone")):
                 self.assertRaisesRegex(ValueError, "checked clone", runpy.run_path, script, run_name="__main__")
@@ -445,6 +474,10 @@ class Temporary(unittest.TestCase):
             self.assertEqual(worker00.peer_uid(conn), os.geteuid())
             with self.assertRaisesRegex(ValueError, "separate"):
                 worker00.separated(conn, os.geteuid())
+            if os.geteuid() > 0:
+                worker00.check_peer(conn, None)
+            with patch.object(worker00, "peer_uid", return_value=os.geteuid()+1):
+                self.assertRaises(ValueError, worker00.check_peer, conn, None)
 
     def test_stale_worker(self):
         from unittest.mock import Mock
