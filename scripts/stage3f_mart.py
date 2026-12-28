@@ -151,7 +151,7 @@ def verify_mart(port, cur, db, wh, local_api, token):
 
 
 @contextmanager
-def read_token(port, cur, db, wh, local_api, token):
+def read_token(port, cur, db, wh, local_api, token, *, released=False):
     # This account is local to the temporary Node process.
     cur.execute("CREATE ROLE BI_READ")
     cur.execute("GRANT ROLE BI_READ TO USER ADMIN")
@@ -159,7 +159,8 @@ def read_token(port, cur, db, wh, local_api, token):
     cur.execute(f"ALTER USER ADMIN SET DEFAULT_WAREHOUSE = {wh}")
     cur.execute(f"GRANT USAGE ON DATABASE {db} TO ROLE BI_READ")
     cur.execute(f"GRANT USAGE ON SCHEMA {db}.S TO ROLE BI_READ")
-    cur.execute(f"GRANT SELECT ON TABLE {db}.S.MART_SALES TO ROLE BI_READ")
+    table = "RELEASED" if released else "MART_SALES"
+    cur.execute(f"GRANT SELECT ON TABLE {db}.S.{table} TO ROLE BI_READ")
     pat = local_api(port, "POST", "/v1/pats", {
         "role": "BI_READ", "purpose": "read", "expires_at": int(time.time()*1000) + 3600000,
     }, token)

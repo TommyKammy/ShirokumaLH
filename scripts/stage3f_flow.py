@@ -1,0 +1,88 @@
+"""Disposable dbt + Python + saved Superset chart integration."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+from decimal import Decimal
+from collections import defaultdict
+
+
+def run_flow(port, token, cur, db, wh, local_api, directory):
+    from stage3f_million import load_sales, CATEGORIES
+    from stage3f_mart import read_token, saved_chart, check_chart
+    root = Path(__file__).resolve().parents[1]
+    project = root / 'clients/dbt'
+    dest = Path(directory).resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', LH_PORT=str(port), LH_TOKEN=token,
+               PYTHONPATH=str(root/'clients/python'), DBT_SEND_ANONYMOUS_USAGE_STATS='false')
+    timings = {}
+
+    def invoke(name, command, low, high):
+        started = time.perf_counter()
+        folder = dest/name
+        args = [os.environ['LH_DBT_PYTHON'], str(project/'run.py'), command,
+                '--profiles-dir', str(project), '--target-path', str(folder),
+                '--log-path', str(folder/'logs'), '--vars',
+                json.dumps(dict(initial=low == 0, low=low, high=high))]
+        subprocess.run(args, cwd=project/'mart', env=env, check=True)
+        result = json.loads((folder/'run_results.json').read_text())
+        timings[name] = round(time.perf_counter()-started, 3)
+        expected = {'seed': ['category_map'], 'run': ['delta_months','monthly'],
+                    'test': ['keys','reconcile']}[command]
+        if sorted(r['unique_id'].split('.')[-1] for r in result['results']) != expected:
+            raise RuntimeError('incomplete dbt invocation')
+        if not all(r['status'] == ('pass' if command=='test' else 'success')
+                   and r['adapter_response']['query_id'] for r in result['results']):
+            raise RuntimeError('unverified dbt result')
+        return result
+
+    invoke('seed','seed',0,1)
+    assert cur.execute("SELECT category FROM category_map ORDER BY code").fetchall() == [(x,) for x in CATEGORIES]
+    count = int(os.environ.get("LH_FLOW_ROWS", "10000000"))
+    timings['load'] = load_sales(cur,24,count)
+    cur.execute("UPDATE mart_sales SET sold_month=DATE '2026-01-01' WHERE id=0")
+    cur.execute("CREATE TABLE changed_groups AS SELECT DISTINCT 1 AS seq,sold_month,category FROM mart_sales")
+    invoke('initial','run',0,1)
+    invoke('quality','test',0,1)
+    cur.execute("CREATE TABLE released AS SELECT * FROM monthly")
+
+    from stage3f_dashboard import reference
+    from datetime import date
+    origin = f"http://localhost:{port}"
+    parts = db, "S", "RELEASED"
+    fields = {"SOLD_MONTH","CATEGORY","CODE","LINES","NET_SALES"}
+
+    def check(label, changed):
+        ref = reference(0, count, {0:None, 23:100} if changed else {0:None})[0]
+        expected = {k:(v[1],v[2]) for k,v in ref.items()}
+        if not changed:
+            expected[date(2026,1,1),"Books"] = (1,Decimal("0.01"))
+        started = time.perf_counter()
+        rows = cur.execute("SELECT sold_month,category,lines,net_sales FROM released").fetchall()
+        timings[label+"_python"] = time.perf_counter()-started
+        assert len(rows)==len(expected) and {(m,c):(n,v) for m,c,n,v in rows} == expected
+        totals = defaultdict(lambda: (0, Decimal(0)))
+        for (_,category), (_,amount) in expected.items():
+            n,v = totals[category]
+            totals[category] = n+1,v+amount
+        started = time.perf_counter()
+        check_chart(api, cid, profile, parts, totals)
+        timings[label+"_bi"] = time.perf_counter()-started
+
+    with read_token(port, cur, db, wh, local_api, token, released=True) as pat, \
+            saved_chart(origin, pat, parts, fields, "LINES") as (api,cid,profile):
+        check("before",False)
+        cur.execute("INSERT INTO changed_groups SELECT 2,sold_month,category FROM mart_sales WHERE id IN (0,23)")
+        cur.execute("DELETE FROM mart_sales WHERE id=0")
+        cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
+        for label, affected in (("delta",2),("retry",0)):
+            report = invoke(label,'run',1,2)
+            assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone()==(2,)
+            assert report["results"][-1]["adapter_response"]["rows_affected"]==affected
+        invoke('final_test','test',1,2)
+        cur.execute("INSERT OVERWRITE INTO released SELECT * FROM monthly")
+        check("after",True)
+    (dest/'timings.json').write_text(json.dumps(timings, indent=2))
+    print("OK integrated",timings)
