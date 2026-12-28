@@ -1025,8 +1025,8 @@ async fn merge_single_key_keeps_unmatched_nulls_and_rolls_back_duplicates() {
     assert_eq!(before, f.snapshot().await);
     f.owner(
         "MERGE INTO DB.S.T T USING (SELECT 101 AS ID UNION ALL SELECT 103 UNION ALL SELECT NULL) S
-        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=T.V+1
-        WHEN NOT MATCHED THEN INSERT VALUES(CASE WHEN S.ID IS NULL THEN 104 ELSE S.ID END, 50)",
+        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=COALESCE(T.V,0)+1
+        WHEN NOT MATCHED THEN INSERT VALUES(COALESCE(S.ID, 104), 50)",
     )
     .await;
     assert_eq!(

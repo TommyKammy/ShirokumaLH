@@ -126,6 +126,24 @@ fn arm(
         .map(|e| {
             let expr = df.parse_sql_expr(&e.to_string())?;
             let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
+            // Standalone physical expressions skip the SELECT optimizer.
+            // DataFusion's COALESCE requires lowering to CASE. Do only this
+            // rewrite, without evaluating constants in unreachable arms.
+            use datafusion::common::tree_node::{Transformed, TreeNode};
+            use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+            let expr = expr
+                .transform_up(|node| {
+                    if let datafusion::logical_expr::Expr::ScalarFunction(f) = &node
+                        && f.func.name() == "coalesce"
+                        && let ExprSimplifyResult::Simplified(case) = f
+                            .func
+                            .simplify(f.args.clone(), &SimplifyContext::default())?
+                    {
+                        return Ok(Transformed::yes(case));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data;
             Ok(state.create_physical_expr(expr, df.schema())?)
         })
         .collect::<Result<_>>()?;
