@@ -288,6 +288,23 @@ def _measure(port, cur, db, wh, local_api, token, out, count, memory):
                 report["renders"].append(dict(phase=phase, api_ms=api_times, display_ms=view["display_ms"],
                                               expected=visible, sha256=view["screenshot_sha256"]))
                 print(phase, "display (ms)", view["display_ms"], flush=True)
+            if memory:
+                from stage3f_scale import measure_concurrent
+                cid, profile, parts = saved[0]
+                saved_context = api.get_chart(cid)["query_context"]
+
+                def chart(upper):
+                    # Same set of IDs, distinct SQL each time, no saved-chart mutation.
+                    return api.post_chart_data(saved_context, force=True, where=f"ID < {upper}")
+
+                def verify_chart(data, upper):
+                    assert bi.qualified_sql(parts) in data["query"]
+                    assert str(upper) in data["query"] and not data.get("is_cached")
+                    assert bi.chart_aggregate(data, profile) == expected[1]
+
+                report["concurrency"] = measure_concurrent(
+                    memory, count, lambda: cur.execute(ANALYSIS).fetchall(),
+                    lambda rows: verify(rows, expected[0]), chart, verify_chart)
         finally:
             try:
                 if memory:
@@ -312,7 +329,7 @@ def run_dashboard(port, cur, db, wh, local_api, token, output, *, count=N):
         report["executables"] = memory.commands
         report["rss_kib"] = dict(memory.peaks)
         report["samples"] = dict(memory.samples)
-        for name in ("load", "analysis", "update", "delete", "merge", "charts", "browser"):
+        for name in ("load", "analysis", "update", "delete", "merge", "charts", "browser", "concurrent"):
             assert memory.peaks[name].get("engine", 0) > 0, name
         assert memory.peaks["browser"].get("superset", 0) > 0
     else:

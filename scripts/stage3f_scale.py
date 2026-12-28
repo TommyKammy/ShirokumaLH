@@ -114,3 +114,50 @@ def measure_writes(cur, memory):
         expected = sorted((k, Decimal(k % 997 + 1 + changes[k])/100) for k in keys if k != j)
         assert rows == expected, (rows, expected)
     return timings, changes
+
+
+def measure_concurrent(memory, count, analysis, verify_sql, chart, verify_chart):
+    """Compare standalone and overlapping client calls on the same corrected data."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def timed(call, barrier=None):
+        if barrier:
+            barrier.wait(timeout=15)
+        start = time.perf_counter()
+        rows = call()
+        return start, time.perf_counter(), rows
+
+    def ms(seconds):
+        return round(seconds * 1000, 2)
+
+    def run_pair(pool, upper):
+        barrier = threading.Barrier(2)
+        # Superset owns the worker thread. Keep the Python DB-API cursor on its caller.
+        future = pool.submit(timed, lambda: chart(upper), barrier)
+        a, b, rows = timed(analysis, barrier)
+        c, d, data = future.result()
+        verify_sql(rows)
+        verify_chart(data, upper)
+        overlap = min(b, d) - max(a, c)
+        assert overlap > 0, "client requests did not overlap"
+        return dict(python_ms=ms(b-a), superset_ms=ms(d-c), overlap_ms=ms(overlap),
+                    elapsed_ms=ms(max(b, d)-min(a, c)))
+
+    def run_solo(upper):
+        a, b, rows = timed(analysis)
+        verify_sql(rows)
+        c, d, data = timed(lambda: chart(upper))
+        verify_chart(data, upper)
+        return dict(python_ms=ms(b-a), superset_ms=ms(d-c))
+
+    results = {"solo": [], "concurrent": []}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for i in range(6):
+            for mode in (("solo", "concurrent") if i % 2 == 0 else ("concurrent", "solo")):
+                memory.enter(mode)
+                upper = count + 2*i + 1
+                sample = run_solo(upper) if mode == "solo" else run_pair(pool, upper+1)
+                print(mode, i, sample, flush=True)
+                if i:
+                    results[mode].append(sample)
+    return results

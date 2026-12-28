@@ -340,8 +340,14 @@ class SupersetApi:
         return self.request("GET", f"/api/v1/chart/{chart_id}")["result"]
 
     def chart_data(self, chart_id: int, *, force: bool = True) -> dict[str, Any]:
-        chart = self.get_chart(chart_id)
-        query_context = json.loads(chart["query_context"])
+        return self.post_chart_data(self.get_chart(chart_id)["query_context"], force=force)
+
+    def post_chart_data(self, saved_context: str, *, force: bool, where: str | None = None) -> dict[str, Any]:
+        query_context = json.loads(saved_context)
+        if where is not None:
+            query, = query_context["queries"]
+            require(not query["extras"].get("where"), "cannot replace a saved filter")
+            query["extras"]["where"] = where
         query_context["force"] = force
         query_context["result_type"] = "full"
         query_context["result_format"] = "json"
