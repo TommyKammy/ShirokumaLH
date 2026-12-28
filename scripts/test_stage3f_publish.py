@@ -1,7 +1,7 @@
 import json
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -14,7 +14,7 @@ class PublicationTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "state.json"
         save(self.path, {"high": 1})
-        self.batch = dict(low=1, high=2, model="build", tests="checks")
+        self.batch = {"low": 1, "high": 2, "model": "build", "tests": "checks"}
         self.cur = Mock()
 
     def run_batch(self):
@@ -29,22 +29,34 @@ class PublicationTest(unittest.TestCase):
         op = pending["operation"]
         self.assertEqual(UUID(op).version, 7)
         self.cur.execute.side_effect = None
-        for rows in ([], [(op,"INSERT OVERWRITE","RUNNING")],
-                     [(op,"INSERT OVERWRITE","FAILED")], [("other","INSERT OVERWRITE","COMMITTED")]):
+        for rows in (
+            [],
+            [(op, "DELETE", "COMMITTED")],
+            [(op, "INSERT OVERWRITE", "RUNNING")],
+            [(op, "INSERT OVERWRITE", "FAILED")],
+            [("other", "INSERT OVERWRITE", "COMMITTED")],
+        ):
             self.cur.execute.return_value.fetchall.return_value = rows
             with self.assertRaises(RuntimeError):
                 self.run_batch()
-        self.cur.execute.return_value.fetchall.return_value = [(op,"INSERT OVERWRITE","COMMITTED")]
+        self.cur.execute.return_value.fetchall.return_value = [
+            (op, "INSERT OVERWRITE", "COMMITTED")
+        ]
         self.assertEqual(self.run_batch()["high"], 2)
         self.assertEqual(self.run_batch()["operation"], op)
-        self.assertEqual(sum(c.args[0].startswith("INSERT") for c in self.cur.execute.call_args_list),1)
+        self.assertEqual(
+            sum(
+                c.args[0].startswith("INSERT") for c in self.cur.execute.call_args_list
+            ),
+            1,
+        )
 
     def test_gaps_and_different_pending_batch_stop_before_sql(self):
         with self.assertRaises(ValueError):
-            publish(self.cur,self.path,dict(self.batch, low=3))
-        save(self.path, {"high":1,"pending":self.batch})
+            publish(self.cur, self.path, dict(self.batch, low=3))
+        save(self.path, {"high": 1, "pending": self.batch})
         with self.assertRaises(RuntimeError):
-            publish(self.cur,self.path,dict(self.batch, model="another"))
+            publish(self.cur, self.path, dict(self.batch, model="another"))
         self.cur.execute.assert_not_called()
 
 

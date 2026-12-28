@@ -1,4 +1,5 @@
 """Single-writer publication checkpoint. A missing proof never permits a resend."""
+
 import json
 import os
 import time
@@ -12,11 +13,16 @@ def save(path, state):
         stream.flush()
         os.fsync(stream.fileno())
     tmp.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def operation():
     value = (time.time_ns() // 1_000_000) << 80 | (7 << 76)
-    return str(uuid.UUID(int=value | (uuid.uuid4().int & ((1 << 76)-1))))
+    return str(uuid.UUID(int=value | (uuid.uuid4().int & ((1 << 76) - 1))))
 
 
 def publish(cur, path, batch, after_send=None):
@@ -27,7 +33,7 @@ def publish(cur, path, batch, after_send=None):
             raise RuntimeError("resolve the earlier publication first")
         op = str(uuid.UUID(state["operation"]))
         rows = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
-        if len(rows) != 1 or rows[0][0] != op or rows[0][2] != "COMMITTED":
+        if len(rows) != 1 or tuple(rows[0][:3]) != (op, "INSERT OVERWRITE", "COMMITTED"):
             raise RuntimeError("no commit proof; publication remains pending")
     elif state.get("published") == batch:
         return state
@@ -35,10 +41,12 @@ def publish(cur, path, batch, after_send=None):
         if state["high"] != batch["low"] or batch["high"] <= batch["low"]:
             raise ValueError("overlap or gap in change interval")
         op = operation()
-        save(path, {**state, "pending":batch, "operation":op})
-        cur.execute("INSERT OVERWRITE INTO released SELECT * FROM monthly", operation_id=op)
+        save(path, {**state, "pending": batch, "operation": op})
+        cur.execute(
+            "INSERT OVERWRITE INTO released SELECT * FROM monthly", operation_id=op
+        )
         if after_send:
             after_send()
-    state = {"published":batch, "operation":op, "high":batch["high"]}
-    save(path,state)
+    state = {"published": batch, "operation": op, "high": batch["high"]}
+    save(path, state)
     return state

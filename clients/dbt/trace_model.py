@@ -1,4 +1,5 @@
 """Value dependencies for the local dbt project's explicit, flat projections."""
+
 import json
 from pathlib import Path
 
@@ -8,8 +9,10 @@ from sqlglot.lineage import lineage
 
 def record(directory):
     directory = Path(directory)
-    manifest, results = [json.loads((directory / name).read_text())
-                         for name in ("manifest.json", "run_results.json")]
+    manifest, results = [
+        json.loads((directory / name).read_text())
+        for name in ("manifest.json", "run_results.json")
+    ]
     invocation = results["metadata"]["invocation_id"]
     if not invocation or invocation != manifest["metadata"]["invocation_id"]:
         raise ValueError("mixed dbt invocations")
@@ -17,16 +20,25 @@ def record(directory):
     for result in results["results"]:
         node = manifest["nodes"][result["unique_id"]]
         parents = node["depends_on"].get("nodes", [])
-        event = dict(node=node["unique_id"], parents=parents, status=result["status"],
-                     query=result["adapter_response"]["query_id"])
+        event = {
+            "node": node["unique_id"],
+            "parents": parents,
+            "status": result["status"],
+            "query": result["adapter_response"]["query_id"],
+        }
         if node["resource_type"] == "model":
             sql = node["compiled_code"]
             tree = parse_one(sql)
             columns = {}
             for name in tree.named_selects:
                 branches = lineage(name, sql, schema={}).walk()
-                columns[name] = sorted({n.expression.name + "." + n.name.split(".")[-1]
-                                        for n in branches if isinstance(n.expression, exp.Table)})
+                columns[name] = sorted(
+                    {
+                        n.expression.name + "." + n.name.split(".")[-1]
+                        for n in branches
+                        if isinstance(n.expression, exp.Table)
+                    }
+                )
             event.update(table=node["alias"], columns=columns)
         events.append(event)
     # Expand value dependencies across the models built by this invocation.
@@ -42,8 +54,11 @@ def record(directory):
 
     for event in events:
         if "table" in event:
-            event["origins"] = {field: sorted(origins(event["table"]+"."+field, set()))
-                                for field in event["columns"]}
-    (directory / "lineage.json").write_text(json.dumps(
-        dict(invocation=invocation, events=events), indent=2) + "\n")
+            event["origins"] = {
+                field: sorted(origins(event["table"] + "." + field, set()))
+                for field in event["columns"]
+            }
+    (directory / "lineage.json").write_text(
+        json.dumps({"invocation": invocation, "events": events}, indent=2) + "\n"
+    )
     return events
