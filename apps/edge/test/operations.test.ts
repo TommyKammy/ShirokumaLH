@@ -299,7 +299,7 @@ async function rewriteHarness(send = async () => '{"kind":"unknown"}') {
     if (point === "prepared") onPrepare = fn;
     else onCheck = fn;
   };
-  return { h, run, block, counts: () => [inspections, sends] };
+  return { h, session: record.session, run, block, counts: () => [inspections, sends] };
 }
 
 it.each(["prepared", "claim"])("settles an unsent rewrite at %s, never resends a claimed write", async (point) => {
@@ -338,4 +338,24 @@ it("retries the admission probe after another sender finishes, without repeating
   expect((await b).state).toBe("FAILED");
   expect((await run(id)).state).toBe("FAILED");
   expect(counts()).toEqual([2, 2]);
+});
+
+it("queues fresh rewrites by physical table before inspection and releases on failure", async () => {
+  const { h, session } = await rewriteHarness();
+  let release!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  const order: string[] = [];
+  const inspect = (label: string, sql: string) => h.account.withInsertLease(session, sql, uuid7(), async () => {
+    order.push(label);
+    if (label === "first") await hold;
+    throw new Error("inspection stopped");
+  }, async () => {}, undefined, undefined, undefined, undefined, undefined, undefined, () => {})
+    .catch(e => expect(e.message).toBe("inspection stopped"));
+  const first = inspect("first", rewrite);
+  const second = inspect("second", "DELETE FROM SALES.RAW.ORDERS WHERE id=2");
+  await inspect("other", "DELETE FROM sales.raw.regions WHERE region='EU'");
+  expect(order).toEqual(["first", "other"]);
+  release();
+  await Promise.all([first, second]);
+  expect(order).toEqual(["first", "other", "second"]);
 });

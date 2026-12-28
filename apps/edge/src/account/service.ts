@@ -2043,7 +2043,8 @@ export class AccountService {
     if (requiresJournal || classification.insert_values || classification.insert_select ||
         classification.simple_delete || classification.simple_update || classification.truncate || maintenance) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs,
+        classification.simple_update || classification.simple_delete);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) {
@@ -3021,8 +3022,10 @@ export class AccountService {
     uploadTarget?: string,
     queryId: string = crypto.randomUUID(),
     deadlineMs?: number,
+    rewriteWait?: (ms: number) => void,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
+      const started = this.clock();
       const admit = (pin: InsertPin | null) => {
         if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
@@ -3051,15 +3054,33 @@ export class AccountService {
           checkDeadline(deadlineMs);
         }
       }
-      if (state.kind === "inspect_insert") state = admit(await inspect(state));
-      if ("error" in state) throw new CoreFailure(state.error);
-      if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
-      admitted?.();
-      if (state.children || state.state !== "RUNNING") return work(state);
-      const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
-      if ("error" in lease) throw new CoreFailure(lease.error);
-      if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
-      return work(lease);
+      const proceed = async (state: ApplyReply) => {
+        if ("error" in state) throw new CoreFailure(state.error);
+        if (state.kind === "inspect_insert") state = admit(await inspect(state));
+        if ("error" in state) throw new CoreFailure(state.error);
+        if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
+        admitted?.();
+        if (state.children || state.state !== "RUNNING") return work(state);
+        const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
+        if ("error" in lease) throw new CoreFailure(lease.error);
+        if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
+        return work(lease);
+      };
+      // A rewrite must inspect the snapshot *after* its predecessor's proof.
+      // Keep this local slot separate from per-ID recovery. Readers, unrelated
+      // tables and existing operations do not wait here.
+      if (!rewriteWait || state.kind !== "inspect_insert") return proceed(state);
+      const target = state;
+      const key = "rewrite:" + JSON.stringify([target.namespace, target.table]);
+      return this.withOperation(key, async () => {
+        rewriteWait(Math.max(0, this.clock() - started));
+        const current = probe();
+        if (current.kind === "inspect_insert" &&
+            (current.table !== target.table || current.namespace !== target.namespace ||
+             current.warehouse !== target.warehouse || current.request !== target.request))
+          throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
+        return proceed(current);
+      }, deadlineMs);
     }, deadlineMs);
   }
 
@@ -3075,6 +3096,7 @@ export class AccountService {
     actor?: StatementActor,
     uploadTarget?: string,
     deadlineMs?: number,
+    sequenceRewrite = false,
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -3103,7 +3125,7 @@ export class AccountService {
       async ({ warehouse, namespace, table, request, copy }) => {
         const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table, ...(request ? { request } : {}) }, execution()));
         const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
-        queuedMs = queueUsedMs;
+        queuedMs += queueUsedMs;
         ranMs = runUsedMs;
         if (copy) {
           if (!pin.input) throw edgeError("INTERNAL_ERROR", "Missing COPY binding.");
@@ -3207,6 +3229,12 @@ export class AccountService {
       uploadTarget,
       queryId,
       deadlineMs,
+      sequenceRewrite ? (ms) => {
+        queuedMs += ms;
+        const seconds = this.sessionInfo(session).statement_queued_timeout_in_seconds;
+        if (seconds > 0 && queuedMs >= seconds * 1000)
+          throw edgeError("QUEUE_TIMEOUT", "Timed out waiting for a previous rewrite.");
+      } : undefined,
     );
   }
 
