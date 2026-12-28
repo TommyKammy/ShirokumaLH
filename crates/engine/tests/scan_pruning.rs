@@ -1432,6 +1432,15 @@ async fn unfinished_or_oversized_scans_cannot_supply_a_rewrite() {
             }
         }
         drop(stream);
+        if !large {
+            // A second scan must not start a second capture, even if it
+            // reaches EOF after the original plan was abandoned.
+            let again = raw.scan(&ctx.state(), None, &[], None).await.unwrap();
+            let mut other = again.execute(0, ctx.task_ctx()).unwrap();
+            while let Some(batch) = other.next().await {
+                batch.unwrap();
+            }
+        }
         counters.reset();
         let batches = raw.rewrite_batches(0, &pinned.schema()).await.unwrap();
         assert_eq!(ids(&batches), [1, 2]);

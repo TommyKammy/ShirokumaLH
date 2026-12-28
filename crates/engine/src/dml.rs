@@ -406,8 +406,13 @@ impl TableProvider for RawFiles {
             .complete
             .as_ref()
             .filter(|_| limit.is_none() && (1..=REUSE_FILES).contains(&selected.len()))
-            .map(|slots| {
-                slots.get_or_init(|| selected.iter().map(|p| (p.index, Arc::default())).collect())
+            .and_then(|slots| {
+                // Only the scan that installed the slots can fill them. If
+                // it is abandoned, prefer a reread over a second capture.
+                slots
+                    .set(selected.iter().map(|p| (p.index, Arc::default())).collect())
+                    .ok()?;
+                slots.get()
             });
         let partitions: Vec<Arc<dyn PartitionStream>> = selected
             .into_iter()
