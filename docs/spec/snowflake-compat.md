@@ -985,7 +985,7 @@ DROP TAG sensitivity;
 | `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
-- 1要求で完結する `BEGIN TRANSACTION; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); COMMIT` はSQL層で同じ表・同じ列へのリテラル追記を1文に統合し、1つの操作IDで確定する。末尾が `ROLLBACK` の場合は構文確認だけで破棄し、型変換や制約の実行時検査は行わない。要求をまたぐトランザクションは持たない（§11）。単独の`BEGIN`・`START TRANSACTION` は `FEATURE_NOT_SUPPORTED`。開いているトランザクションがないので、`COMMIT`・`ROLLBACK` は何もせず成功を返す（Snowflakeでも、トランザクションがないときの `COMMIT` は成功する）。
+- すべての文は自動コミット。複数の文にまたがるトランザクションは持たない（§11）。`BEGIN`・`START TRANSACTION` は `FEATURE_NOT_SUPPORTED`。開いているトランザクションがないので、`COMMIT`・`ROLLBACK` は何もせず成功を返す（Snowflakeでも、トランザクションがないときの `COMMIT` は成功する）。
 - 変換ツール（dbt、SQLMeshなど）が `BEGIN` を発行すると失敗する。変換ツールのADRでは、`BEGIN` を発行しない設定や実装が使えるかを確かめる。
 - 複数テーブルへの `INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする（段階は未定）。
 
@@ -1422,7 +1422,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 |---|---|---|---|
 | テナント | 組織の中に複数のアカウント | 1デプロイ＝1アカウント。ORGADMINはない | シングルテナント（ADR-0001 §1） |
 | 認証 | `PASSWORD`、キーペア、SSOをSQLで設定 | ログインはBetter Authが扱う。SQLではユーザーとログインIDの対応と属性だけを扱う | 認証はIdentity層に任せる |
-| トランザクション | 複数の文にまたがるトランザクション | 同一表のリテラルINSERTを1要求で一括確定・取消可能。単独の `BEGIN` はエラー、トランザクションのない `COMMIT`・`ROLLBACK` は成功 | Icebergのコミットはテーブル単位。段階3の後に再検討 |
+| トランザクション | 複数の文にまたがるトランザクション | 文ごとの自動コミットだけ。`BEGIN` はエラー、トランザクションのない `COMMIT`・`ROLLBACK` は成功 | Icebergのコミットはテーブル単位。段階3の後に再検討 |
 | 整数型 | `NUMBER(38,0)` の別名 | 64ビット整数。`SUM` は `NUMBER(38,0)` を返す（§10.2） | 性能 |
 | `TIMESTAMP_TZ` | オフセットを保持 | UTCに変換して保存し、UTCで表示 | Icebergに対応する型がない |
 | Fail-safe | 保持期間の後に7日間 | なし | 個人運用のスコープ外 |
