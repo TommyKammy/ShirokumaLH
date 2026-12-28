@@ -687,6 +687,11 @@ fn text_operation(
     let invalid = || engine_error(invalid_type("Invalid character position or length"));
     let text = |i: usize| args[i].try_as_str().flatten().ok_or_else(invalid);
     let number = |i: usize| -> DFResult<usize> {
+        if let ScalarValue::UInt64(Some(n)) = args[i] {
+            // Values above the addressable range also exceed any valid
+            // string offset or output budget on this target.
+            return Ok(usize::try_from(n).unwrap_or(usize::MAX));
+        }
         let n = i64::try_from(args[i].cast_to(&DataType::Int64)?)?;
         usize::try_from(n).map_err(|_| invalid())
     };
@@ -1147,4 +1152,32 @@ pub(super) fn register(ctx: &SessionContext) {
             signature,
         }));
     }
+}
+
+#[test]
+fn text_positions_handle_unsigned_limits_and_shared_budget() {
+    let large = ScalarValue::UInt64(Some(u64::MAX));
+    let string = ScalarValue::Utf8(Some("猫".into()));
+    let mut budget = 4;
+    assert_eq!(
+        text_operation(
+            &Operation::CharIndex,
+            &[string.clone(), string.clone(), large.clone()],
+            &mut budget
+        )
+        .unwrap(),
+        ScalarValue::Int64(Some(0))
+    );
+    assert!(text_operation(&Operation::Space, &[large], &mut budget).is_err());
+    let one = ScalarValue::Int64(Some(1));
+    text_operation(&Operation::Space, std::slice::from_ref(&one), &mut budget).unwrap();
+    assert!(
+        text_operation(
+            &Operation::Insert,
+            &[string.clone(), one, ScalarValue::Int64(Some(0)), string],
+            &mut budget
+        )
+        .is_err()
+    );
+    assert_eq!(budget, 3);
 }
