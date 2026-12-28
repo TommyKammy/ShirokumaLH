@@ -9,7 +9,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = "ed385f35ec1f234021d085b7530fc7a571d2e320df5f58306aeabbcb32f053f3"
+LOCK = "14eec48f78c10f35d59f31e23db2b32c7b1faf73e561605e415dcc13cbfa86cd"
 V7_CHECKER = "566dcbb248e5bfe465aadf06a6e9202e484ee5c70efe475cc91094420ee0ca7f"
 V7_SOURCES = "e566426f509fffa9c91ba361667171a8b977634fc0508e8468dd34aeca839d7e"
 V7 = "1cc1f030abdeb565127a092de50ed69a2c64bb65191b008a7eff953f3a619b25"
@@ -18,8 +18,8 @@ FIELDS = ["条件ID", "由来", "指摘", "入力・着眼点", "期待結果", 
 EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
-SUMMARY = "619acaaaea0a2f328f1f5371feaac067b929c5e11a79796f7abd6b1add13e884"
-SOURCES = "2e0fe3fb4b9e1c2f4e7025f22ccb43002b249942ca46cdee8ac585de3543b776"
+SUMMARY = "3ded9cb41da05ebaa5c47487aa8621475481b9df0ecac08bdcd1dcfe6cd8877b"
+SOURCES = "4c3ebe81f96fe7278ebfa97d484fc2870c8b6056fec03ee6ba2610504ec058e7"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -38,9 +38,9 @@ def md(fields):
 
 def document(path, units, conditions, ticket):
     text = path.read_text(encoding="utf-8")
-    require("第8版 ｜" in text, path)
+    require("第8.1版 ｜" in text, path)
     if ticket:
-        require(text.splitlines()[2].startswith("第8版 ｜ **未実施・保留** ｜") and
+        require(text.splitlines()[2].startswith("第8.1版 ｜ **未実施・保留** ｜") and
                 "**結論**　両環境の全行合格と独立確認まで保留。" in text, f"{path} status")
     headings = re.findall(r"^### (.+)$", text, re.M)
     require(headings == [k + "　" + units[k][0] for k in units], f"{path} titles")
@@ -77,7 +77,7 @@ def document(path, units, conditions, ticket):
 
 def audit(root=ROOT, vault=None):
     docs = root / "docs"
-    data = (docs / "measurements/stage-3f-v8.tsv").read_bytes()
+    data = (docs / "measurements/stage-3f-v81.tsv").read_bytes()
     require(digest(data) == LOCK, "registry digest")
     units, conditions, tags = {}, {}, set()
     for line in data.decode().splitlines():
@@ -93,7 +93,7 @@ def audit(root=ROOT, vault=None):
                     len(fields) == 5 and all(s.strip() for s in fields), key)
             tags.update(fields[1].split("・"))
             conditions[current].append([key] + fields)
-    require(len(units) == 42 and sum(map(len, conditions.values())) == 2253, "count")
+    require(len(units) == 42 and sum(map(len, conditions.values())) == 2260, "count")
     require(sum(len({r[1] for r in rows if r[1].startswith("5.")})
                 for rows in conditions.values()) == 393, "v5 coverage")
     master = (docs / "measurements/stage-3f-exit.md").read_text(encoding="utf-8")
@@ -102,8 +102,8 @@ def audit(root=ROOT, vault=None):
     require("合格0/11。" in plan and "23単位。03d" in plan and
             "10b・09b・01c・05a → 10c" in plan, "plan status or dependencies")
     for text in [master, plan]:
-        require("改訂第8版" in text and "4,506" in text, "summary")
-    for prefix, n in [("V3", 14), ("R4", 16), ("V4", 11), ("R5", 12), ("V5", 8), ("R7", 6), ("R8", 7)]:
+        require("改訂第8.1版" in text and "4,520" in text, "summary")
+    for prefix, n in [("V3", 14), ("R4", 16), ("V4", 11), ("R5", 12), ("V5", 8), ("R7", 6), ("R8", 7), ("R81", 7)]:
         ids = [f"{prefix}-{i:02}" for i in range(1, n + 1)]
         require(set(ids) <= tags, prefix + " coverage")
         require(re.findall(r"^\| (" + prefix + r"-\d+) \|", master, re.M) == ids, prefix)
@@ -162,11 +162,11 @@ def audit(root=ROOT, vault=None):
         for k, title, prior in rows:
             require(title == units[k][0] and re.findall(r"\d\d[a-e]", prior) == dag[k],
                     f"Vault {k}")
-        require("第8版" in note and "4,506" in note and
+        require("第8.1版" in note and "4,520" in note and
                 list(map(int, re.findall(r"\*\*条件(\d+)件\*\*", note))) ==
                 [sum(len(rs) for k, rs in conditions.items() if k.startswith(f"{n:02}"))
                  for n in (0, 1, 2, 3, 4, 5, 9, 10, 6, 7, 8)], "Vault totals")
-    index = (docs / "measurements/stage-3f-v8-sources.tsv").read_bytes()
+    index = (docs / "measurements/stage-3f-v81-sources.tsv").read_bytes()
     require(digest(index) == SOURCES, "sources digest")
     for line in index.decode().splitlines():
         name, value = line.split("\t")
@@ -174,7 +174,19 @@ def audit(root=ROOT, vault=None):
     legacy = previous(root)
     changes = migration(root)
     flat = {r[0]: r for rs in conditions.values() for r in rs}
-    require(list(flat) == [row[1] for row in changes] and legacy.keys() <= flat.keys(),
+    v8 = (docs / "measurements/stage-3f-v8.tsv").read_text().splitlines()
+    prior_rows = {r[1]: r[1:] for r in (l.split("\t") for l in v8) if r[0] == "C"}
+    delta = (docs / "measurements/stage-3f-v81-changes.tsv").read_text().splitlines()[1:]
+    require([l.split("\t")[1] for l in delta] == list(flat) and
+            all(flat[k] == v for k, v in prior_rows.items()) and
+            set(flat) - set(prior_rows) == {f"00a-{i:03}" for i in range(27, 34)}, "8.1 migration")
+    require(set(policy_table("adr", root)) == set(units) and
+            all(k in flat and k.startswith(u) for k, u in policy_table("resource", root).items()) and
+            set(policy_table("limits", root)) <= flat.keys(), "8.1 tables")
+    require({r[1] for r in (line.split("\t") for line in delta) if r[2] == "retest"} ==
+            {k for k in flat if k not in prior_rows or integrated(k[:3])} |
+            set(policy_table("resource", root)), "8.1 retest")
+    require(list(prior_rows) == [row[1] for row in changes] and legacy.keys() <= flat.keys(),
             "migration coverage")
     for prior, current, action, reason in changes:
         require(prior == (current if current in legacy else "-") and reason and
@@ -314,6 +326,211 @@ def artifacts(release, env, trial):
             "profile": profile, "config": spec["configs"][profile]}
 
 
+def fingerprint(obj):
+    return digest(json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                             separators=(",", ":"), allow_nan=False).encode())
+
+
+def dependencies():
+    table = ROOT / "docs/measurements/stage-3f-v81.tsv"
+    return {r[1]: ([] if r[3] == "B-0" else r[3].split())
+            for r in (line.split("\t") for line in table.read_text().splitlines())
+            if r[0] == "U"}
+
+
+def ancestors(unit):
+    dag = dependencies()
+    result, pending = set(), list(dag[unit])
+    while pending:
+        node = pending.pop()
+        if node not in result:
+            result.add(node)
+            pending.extend(dag[node])
+    return result
+
+
+def policy_table(name, root=ROOT):
+    path = root / f"docs/measurements/stage-3f-v81-{name}.tsv"
+    rows = path.read_text(encoding="utf-8").splitlines()[1:]
+    table = dict(row.split("\t") for row in rows)
+    require(len(table) == len(rows), name)
+    return table
+
+
+def check_decision_docs(folder, expected, meta):
+    policy = policy_table("adr")
+    adrs = {p.name[:4]: digest(p.read_bytes()) for p in (ROOT / "docs/adr").glob("000[4-8]-*")}
+    versions = {}
+    for unit, doc in meta.items():
+        refs = doc.get("decisions", {})
+        required = set(policy[unit].split()) - {"-"}
+        require(isinstance(refs, dict) and set(refs) == required, f"ADR scope {unit}")
+        owners = {r[10] for r in expected.values() if r[1].startswith(unit)}
+        for key, stamp in refs.items():
+            require(re.fullmatch("[0-9a-f]{64}", stamp) and
+                    versions.setdefault(key, stamp) == stamp, "ADR version")
+            item = parse(hashed(folder / "decisions" / (stamp + ".json"), stamp))
+            require(item["adr"] == key and item["source"] == adrs[key] and
+                    item["status"] == "adopted" and valid(item["choice"]) and
+                    valid(item["reason"]) and valid(item["revision"]) and
+                    isinstance(item["units"], list) and len(set(item["units"])) == len(item["units"]) and
+                    set(item["units"]) == {k for k, v in policy.items() if key in v.split()} and
+                    item["approved_by"] not in owners and
+                    approval(item, "approved_by") <= approval(doc, "approved_by"), "ADR approval")
+
+
+# Trial-specific limits augment, never replace, the fixed and per-ID rules.
+def effective(doc, key):
+    code, env, trial = key
+    limits = doc.get("limits", {}).get(code, {}).get(env, {}).get(trial, {})
+    return {**doc["rules"][code], **limits}
+
+
+def check_limits(doc, keys, complete=True):
+    limits = doc.get("limits", {})
+    require(isinstance(limits, dict) and set(limits) <= set(doc["rules"]), "limit IDs")
+    metrics = policy_table("limits")
+    mandatory_ids = set(metrics)
+    declared = set()
+    for code, by_env in limits.items():
+        require(set(by_env) == set(ENVS), "limit environments")
+        for env, cases in by_env.items():
+            require(isinstance(cases, dict) and cases, "limit cases")
+            for trial, rules in cases.items():
+                require(valid(trial) and rules and not set(rules) & set(doc["rules"][code]),
+                        "limit collision")
+                validate_rules(code, rules, {})
+                if code in mandatory_ids:
+                    for spec in metrics[code].split(","):
+                        name, unit, op = spec.split()
+                        require(rules.get(name, [])[:2] == [unit, op], "limit metric")
+                declared.add((code, env, trial))
+    required = {key for key in keys if key[0] in mandatory_ids or key[0] in limits}
+    if not complete:
+        ids = {k[0] for k in keys}
+        declared = {k for k in declared if k[0] in ids}
+    require(required == declared, "trial limits")
+
+
+def scope_hash(rows):
+    return fingerprint(sorted(rows))
+
+
+def unit_rows(expected):
+    groups = {}
+    for key, row in expected.items():
+        groups.setdefault(key[0][:3], []).append(row)
+    return groups
+
+
+def proof_hash(rows, proofs):
+    return fingerprint(sorted(row[1:4] + [proofs[tuple(row[1:4])]] for row in rows))
+
+
+def receipt_checks(receipts, expected, meta, before=None, proofs=None, carried=None):
+    """Bind original completions and starts. A later aggregate review is separate."""
+    dag = dependencies()
+    groups = unit_rows(expected)
+    for unit, item in receipts.items():
+        start = datetime.fromisoformat(item["started_at"])
+        end = approval(item, "approved_by")
+        require(start.tzinfo and start <= end and item["status"] == "complete" and
+                item["unit"] == unit and re.fullmatch("[0-9a-f]{40}", item["candidate"])
+                and all(re.fullmatch("[0-9a-f]{64}", item[k])
+                        for k in ("scope", "baseline", "proofs")), f"completion {unit}")
+        parents = {p: fingerprint(receipts[p]) for p in dag[unit]}
+        require(item["parents"] == parents and
+                all(approval(receipts[p], "approved_by") <= start for p in parents),
+                f"dependency order {unit}")
+        if before is not None:
+            require(end <= before, f"completion after impact {unit}")
+        if unit not in groups:
+            continue
+        rows = groups[unit]
+        require(item["approved_by"] not in {r[10] for r in rows} and
+                approval(meta[unit], "approved_by") <= start and
+                item["candidate"] == rows[0][4] and item["baseline"] == rows[0][5] and
+                item["scope"] == scope_hash(rows), f"completion binding {unit}")
+        if proofs is not None:
+            require(item["proofs"] == proof_hash(rows, proofs) and
+                    all(carried.get(tuple(r[1:4]), start) <= end for r in rows),
+                    f"completion proofs {unit}")
+
+
+def checkpoint_review(folder, meta):
+    doc = meta["07a"]
+    gate = parse(hashed(folder / "gate.json", doc["gate"]))
+    when = approval(gate, "approved_by")
+    require(gate["approved_by"] not in doc["_verified_release"]["owners"] and
+            gate["release"] == doc["release"] and gate["status"] == "passed" and
+            when <= approval(doc, "approved_by"), "07a gate")
+    review = parse(hashed(folder / "review35.json", gate["review"]))
+    prior = doc["_impact"]["prior"]
+    require(set(review["receipts"]) == {"06c"} and review["stage"] == "through-06c" and
+            review["snapshot"] == fingerprint({**prior, **review["receipts"]}) and
+            approval(review["receipts"]["06c"], "approved_by") <= when, "35 snapshot")
+    return review, when
+
+
+def verify_checkpoint(folder, meta, conditions):
+    # A 07a-only invocation cannot use the later, combined 42-unit bundle.
+    review, when = checkpoint_review(folder, meta)
+    archive = folder / "checkpoint"
+    saved = folder / "review35.json"
+    require(max(approval(d, "reviewer") for d in review["decisions"]) <= when,
+            "35 review order")
+    require(review["receipts"]["06c"]["status"] == "complete", "06c incomplete")
+    hashed(archive / "release.json", meta["07a"]["release"])
+    evidence(conditions, archive / "scope.tsv", review["scope"], archive / "results.tsv",
+             capture=archive / "capture.tsv", capture_hash=review["capture"],
+             inherit=archive / "inherit.json" if review["inherit"] else None,
+             inherit_hash=review["inherit"], review_hash=digest(saved.read_bytes()), through=True)
+
+
+def canonical_tsv(data):
+    require(b"\r" not in data and data.endswith(b"\n") and not data.endswith(b"\n\n") and
+            all(line.endswith("\n") for line in data.decode().splitlines(keepends=True)),
+            "combined TSV requires LF and one final newline")
+
+
+def projection(data, header, units):
+    rows = read_rows(data, header)
+    selected = [r for k, r in rows.items() if k[0][:3] in units]
+    return digest("".join("\t".join(r) + "\n" for r in [header] + selected).encode())
+
+
+def gate_checks(folder, meta, expected, receipts, prior, current, inputs):
+    checkpoint, when = checkpoint_review(folder, meta)
+    require(checkpoint["receipts"]["06c"] == receipts["06c"], "35 receipt")
+    units = set(prior) | {"06c"}
+    manifest, recorded, results, inherit = inputs
+    for field, data, header in (("scope", manifest, EXPECTED), ("capture", recorded, CAPTURE),
+                                ("results", results, ACTUAL)):
+        require(checkpoint[field] == projection(data, header, units), f"35 {field}")
+    if inherit:
+        archive = parse(hashed(folder / "inherit35.json", checkpoint["inherit"]))
+        require(archive["scope"] == checkpoint["scope"] and
+                archive["units"] == parse(inherit.read_bytes())["units"], "35 inheritance")
+    else:
+        require(checkpoint["inherit"] is None, "35 inheritance")
+    subset = {k: v for k, v in expected.items() if k[0][:3] in prior or k[0].startswith("06c")}
+    require(check_decisions(checkpoint, subset, meta, current) <= when, "35 review order")
+
+
+def finish_checks(folder, review, expected, meta, proofs, carried, through, inputs):
+    prior = meta["06c"]["_impact"]["prior"]
+    finals = set(meta) - set(prior)
+    require(set(review["receipts"]) == finals and
+            review["stage"] == ("through-06c" if through else "all"), "receipt coverage")
+    receipts = {**prior, **review["receipts"]}
+    require(review["snapshot"] == fingerprint(receipts), "completion snapshot")
+    receipt_checks(receipts, expected, meta, proofs=proofs, carried=carried)
+    current = {k: approval(receipts[k[0][:3]], "approved_by") for k in expected}
+    if not through:
+        gate_checks(folder, meta, expected, receipts, prior, current, inputs)
+    return current
+
+
 def impact_ids(impact, conditions, mandatory_ids):
     units = impact.get("units", {})
     require(set(units) == set(conditions), "impact report")
@@ -356,6 +573,10 @@ def release_checks(folder, expected, meta, conditions):
     extra = impact_ids(impact, conditions, sources)
     assessed = approval(impact, "approved_by")
     require(assessed <= ready, "impact order")
+    owners = release["owners"]
+    require(isinstance(owners, list) and owners and all(map(valid, owners))
+            and len(set(owners)) == len(owners), "owner roster")
+    require(set(impact["prior"]) == ancestors("06c"), "prior coverage")
     sources.update(extra)
     ledgers = release["ledgers"]
     require(set(ledgers) == set(ENVS) and
@@ -372,13 +593,23 @@ def release_checks(folder, expected, meta, conditions):
     expanded = any(len(spec["configs"]) > 1 for spec in release["environments"].values())
     # A newly assessed unit needs qualified, fresh records even with one profile.
     original_units = {code[:3] for code in (sources if expanded else extra)}
+    resources = set(policy_table("resource"))
     for k, row in expected.items():
         require(row[10] != impact["approved_by"], "impact owner")
-        if integrated(k[0][:3]) or k[0][:3] in original_units:
+        require(row[10] != release["approved_by"] and row[10] in owners, "release owner")
+        if integrated(k[0][:3]) or k[0][:3] in original_units or k[0] in resources:
             spec = artifacts(release, k[1], k[2])
             covered.add((k[0], k[1], spec["profile"]))
-            if integrated(k[0][:3]):
-                require(row[10] != release["approved_by"], "release owner")
+    require(not {impact["approved_by"], release["approved_by"]} & set(owners),
+            "independent approval")
+    for unit in set(meta) & {code[:3] for code in resources}:
+        for env in ENVS:
+            profiles = release["environments"][env]["configs"]
+            require(meta[unit]["profiles"][env] == profiles, f"resource profiles {unit}")
+            for code in resources:
+                if code.startswith(unit):
+                    require(all((code, env, profile) in covered for profile in profiles),
+                            f"resource coverage {code} {env}")
     for unit in set(meta) & (original_units | {"06c", "07a", "07b", "07c"}):
         for row in conditions[unit]:
             for env in ENVS:
@@ -387,6 +618,7 @@ def release_checks(folder, expected, meta, conditions):
                         f"profile coverage {row[0]} {env}")
     for unit in finals:
         meta[unit]["_verified_release"] = release
+        meta[unit]["_impact"] = impact
         meta[unit]["_fresh_units"] = original_units
     origins = read_rows(hashed(folder / "origins.tsv", release["origins"]), EXPECTED)
     require({(s, env, artifacts(release, env, trial)["profile"])
@@ -423,6 +655,7 @@ def release_checks(folder, expected, meta, conditions):
                     before["sources"] == SOURCES and approval(before, "approved_by") <= assessed,
                     "origin approval")
             context(before["context"])
+            check_limits(before, [k for k in origins if k[0].startswith(unit)], False)
             require(isinstance(before["rules"], dict) and
                     set(before["rules"]) == {r[0] for r in conditions[unit]}, "origin rules")
             for original, rules in before["rules"].items():
@@ -436,16 +669,31 @@ def release_checks(folder, expected, meta, conditions):
         target = inverse[code]
         again = expected[(target, env, trial)]
         require(again[6:9] == row[6:9], "retest input/oracle")
-        rules = before["rules"][code]
+        rules = effective(before, (code, env, trial))
+        repeated = effective(meta["06c"], (target, env, trial))
         for name, spec in rules.items():
-            require(meta["06c"]["rules"][target].get(name) == spec, "retest thresholds")
+            require(repeated.get(name) == spec, "retest thresholds")
 
     if "06c" in meta and extra:
         for key, source in additional.items():
             require(expected[key][6:9] == origins[source][6:9], "impact input/oracle")
             code = source[0]
-            rules = prior[code[:3]][1]["rules"][code]
+            rules = effective(prior[code[:3]][1], source)
             meta["06c"]["_additional"][key] = (source, rules)
+
+    require(all(row[10] in owners and row[10] != release["approved_by"]
+                for row in origins.values()), "origin owner")
+    require(all(impact["prior"][k[0][:3]]["approved_by"] != r[10]
+                for k, r in origins.items()), "origin approver")
+    if len(meta) == 1:
+        check_decision_docs(folder, {**expected, **origins},
+                            {**meta, **{u: entry[1] for u, entry in prior.items()}})
+    for unit, (pair, doc) in prior.items():
+        item = impact["prior"][unit]
+        require(pair == [item["candidate"], item["baseline"]] and
+                approval(doc, "approved_by") <= datetime.fromisoformat(item["started_at"]),
+                "origin receipt")
+    receipt_checks(impact["prior"], expected, meta, before=assessed)
 
 
 def check_execution(key, data, doc, mapping):
@@ -511,6 +759,7 @@ def records(expected, recorded, results, hashes, version, meta=None):
     require(observed.keys() == expected.keys(), "missing or extra results")
     bodies = {}
     mapping = retests()
+    resources = policy_table("resource")
     for k, row in observed.items():
         require(row[:-3] == expected[k] and row[-3] == "PASS", f"result {k}")
         require(actual[k] == expected[k] + [row[-1]], f"capture mismatch {k}")
@@ -526,14 +775,18 @@ def records(expected, recorded, results, hashes, version, meta=None):
         if version == LOCK:
             doc = meta[k[0][:3]]
             record = parse(body)
-            measurements(record, doc["rules"][k[0]])
+            measurements(record, effective(doc, k))
+            if k[0] in resources:
+                profile = k[2].split(":", 1)[0]
+                require(record.get("profile_config") == doc["profiles"][k[1]][profile],
+                        f"resource config {k}")
             if integrated(k[0][:3]):
                 check_execution(k, record, doc, mapping)
         bodies[k] = body
     return bodies
 
 
-def inherited(path, value, expected, meta, conditions, hashes, scope_hash):
+def inherited(path, value, expected, meta, conditions, hashes, scope_hash, proofs):
     if path is None:
         require(value is None, "missing inheritance")
         return {}
@@ -542,6 +795,7 @@ def inherited(path, value, expected, meta, conditions, hashes, scope_hash):
     old = previous()
     old_fixed = mandatory(version="v7")
     eligible = {i for _, i, action, _ in migration() if action == "review"}
+    eligible -= set(policy_table("resource"))
     used = {}
     fixed = mandatory()
     for unit, item in mapping["units"].items():
@@ -564,6 +818,8 @@ def inherited(path, value, expected, meta, conditions, hashes, scope_hash):
         ids = item["ids"]
         require(isinstance(ids, list) and ids and len(set(ids)) == len(ids) and
                 all(i in eligible and current.get(i) == old[i] for i in ids), "retest required")
+        require(not meta[unit].get("decisions") and not meta[unit].get("limits"),
+                "retest required for adopted decisions or new limits")
         keys = {k for k in expected if k[0] in ids}
         if "cases" in item:
             selection = item["cases"]
@@ -592,6 +848,8 @@ def inherited(path, value, expected, meta, conditions, hashes, scope_hash):
             rule = prior["rules"][key[0]]
             validate_rules(key[0], rule, old_fixed)
             measurements(parse(body), rule)
+            if key in keys:
+                proofs[key] = digest(("\t".join(before[key]) + "\n").encode() + body)
         prior_review = parse(hashed(directory / "review.json", item["review"]))
         require(prior_review["inherit"] is None and
                 all(prior_review[n] == item[n] for n in ("scope", "capture", "results")),
@@ -618,17 +876,43 @@ def inherited(path, value, expected, meta, conditions, hashes, scope_hash):
 
 
 def evidence(conditions, manifest, approved_hash, results=None, unit=None,
-             capture=None, capture_hash=None, inherit=None, inherit_hash=None, review_hash=None):
+             capture=None, capture_hash=None, inherit=None, inherit_hash=None, review_hash=None, through=False):
     data = manifest.read_bytes()
     require(digest(data) == approved_hash, "manifest digest")
-    targets = {(r[0], env) for k, rows in conditions.items() if unit is None or k == unit
+    require(not (through and unit), "unit or through-06c")
+    requested = ancestors("07a") if through else ({unit} if unit else set(conditions))
+    targets = {(r[0], env) for k, rows in conditions.items() if k in requested
                for r in rows for env in ENVS}
+    if unit is None:
+        canonical_tsv(data)
     expected = read_rows(data, EXPECTED)
     require(targets and targets == {k[:2] for k in expected}, "manifest coverage")
     meta = baselines(expected, manifest.parent)
     release_checks(manifest.parent, expected, meta, conditions)
-    hashes = set()
-    carried = inherited(inherit, inherit_hash, expected, meta, conditions, hashes, approved_hash)
+    if unit == "07a":
+        verify_checkpoint(manifest.parent, meta, conditions)
+    elif "07a" in meta:
+        checkpoint_review(manifest.parent, meta)
+    check_decision_docs(manifest.parent, expected, meta)
+    resources = policy_table("resource")
+    for code, unit_id in resources.items():
+        if unit_id not in meta:
+            continue
+        profiles = meta[unit_id]["profiles"]
+        require(set(profiles) == set(ENVS), "profile environment")
+        for env in ENVS:
+            configs = profiles[env]
+            require(configs and all(valid(key) and ":" not in key and
+                    re.fullmatch("[0-9a-f]{64}", value) for key, value in configs.items()),
+                    "profile registry")
+            trials = [trial.partition(":") for c, e, trial in expected if (c, e) == (code, env)]
+            require({p for p, _, _ in trials} == set(configs) and
+                    all(valid(sample) for _, _, sample in trials), f"resource trials {code}")
+    for name, doc in meta.items():
+        check_limits(doc, [k for k in expected if k[0].startswith(name)])
+    hashes, proofs = set(), {}
+    carried = inherited(inherit, inherit_hash, expected, meta, conditions, hashes, approved_hash,
+                        proofs)
     if "06c" in meta:
         require(not any(k[0][:3] in meta["06c"]["_fresh_units"] for k in carried),
                 "source units require fresh records")
@@ -638,13 +922,21 @@ def evidence(conditions, manifest, approved_hash, results=None, unit=None,
     require(capture and capture_hash, "independent capture required")
     recorded = capture.read_bytes()
     require(digest(recorded) == capture_hash, "capture digest")
+    if unit is None:
+        canonical_tsv(recorded)
+        canonical_tsv(results.read_bytes())
     fresh = {k: row for k, row in expected.items() if k not in carried}
     records(fresh, recorded, results, hashes, LOCK, meta)
     review = parse(hashed(results.parent / "review.json", review_hash))
     require(review["scope"] == approved_hash and review["capture"] == capture_hash and
             review["inherit"] == inherit_hash and review["results"] == digest(results.read_bytes()),
             "review version")
-    check_decisions(review, expected, meta, carried)
+    earliest = carried
+    if unit is None:
+        proofs.update({k: v[-1] for k, v in read_rows(recorded, CAPTURE).items()})
+        earliest = finish_checks(manifest.parent, review, expected, meta, proofs, carried, through,
+                                 (data, recorded, results.read_bytes(), inherit))
+    check_decisions(review, expected, meta, earliest)
     return len(expected)
 
 
@@ -678,16 +970,17 @@ def main():
     parser.add_argument("--inherit", type=Path)
     parser.add_argument("--inherit-hash")
     parser.add_argument("--unit")
+    parser.add_argument("--through-06c", action="store_true")
     args = parser.parse_args()
     conditions = audit(vault=args.vault)
     if args.manifest:
         count = evidence(conditions, args.manifest, args.approved_hash, args.results,
                          args.unit, args.capture, args.capture_hash,
-                         args.inherit, args.inherit_hash, args.review_hash)
-        print("Evidence checks OK" if args.results else "Manifest coverage only", args.unit or "all", count)
+                         args.inherit, args.inherit_hash, args.review_hash, args.through_06c)
+        print("Evidence checks OK" if args.results else "Manifest coverage only", args.unit or ("through-06c" if args.through_06c else "all"), count)
     elif any(v for k, v in vars(args).items() if k != "vault"):
         parser.error("--manifest and --approved-hash required")
-    print("Plan v8 OK: 11 stages, 42 units, 2253 IDs, 4506 slots, depth 22. No sign-off.")
+    print("Plan v8.1 OK: 11 stages, 42 units, 2260 IDs, 4520 slots, depth 22. No sign-off.")
 
 
 if __name__ == "__main__":

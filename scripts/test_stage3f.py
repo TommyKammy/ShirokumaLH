@@ -1,4 +1,4 @@
-"""Offline mutations of the v8 templates and a synthetic evidence bundle."""
+"""Offline mutations of the v8.1 templates and a synthetic evidence bundle."""
 from pathlib import Path
 import json
 import shutil
@@ -13,14 +13,14 @@ class TestPlan(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        index = Path("docs/measurements/stage-3f-v8-sources.tsv")
+        index = Path("docs/measurements/stage-3f-v81-sources.tsv")
         for name in [index] + [Path(r.split("\t")[0]) for r in
                                (check.ROOT / index).read_text().splitlines()]:
             (self.root / name.parent).mkdir(exist_ok=True, parents=True)
             shutil.copy(check.ROOT / name, self.root / name)
         self.plan = self.root / "docs/plans/stage-3f/00.md"
         self.ticket = self.root / "docs/measurements/stage-3f/00.md"
-        self.lock = self.root / "docs/measurements/stage-3f-v8.tsv"
+        self.lock = self.root / "docs/measurements/stage-3f-v81.tsv"
 
     def change(self, path, old, new):
         text = path.read_text(encoding="utf-8")
@@ -78,6 +78,7 @@ class TestEvidence(unittest.TestCase):
 
     def make_bundle(self, unit, profiles=("small",), additional=()):
         if unit and check.integrated(unit):
+            self.save_checkpoint = unit == "07a"
             self.make_bundle(None, profiles, additional)
             self.scope = [r for r in self.scope if r[1].startswith(unit)]
             self.rows = [r for r in self.rows if r[1].startswith(unit)]
@@ -100,6 +101,37 @@ class TestEvidence(unittest.TestCase):
         mapping = check.retests()
         index = {r[0]: r for r in selected}
         release_hash = None
+        directory = self.root / "decisions"
+        directory.mkdir(exist_ok=True)
+        policy = check.policy_table("adr")
+        stamps = {}
+        for path in (check.ROOT / "docs/adr").glob("000[4-8]-*"):
+            key = path.name[:4]
+            draft = directory / "draft"
+            stamps[key] = self.dump(draft, {
+                "adr": key, "source": check.digest(path.read_bytes()), "status": "adopted",
+                "approved_by": "C", "approved_at": self.date, "choice": "model",
+                "reason": "test", "revision": "1",
+                "units": [u for u, v in policy.items() if key in v.split()]})
+            draft.replace(directory / (stamps[key] + ".json"))
+        resources = check.policy_table("resource")
+        metrics = check.policy_table("limits")
+        metrics.update({t: metrics[src] for t, src in mapping.items() if src in metrics})
+        trials = ["1", "2"] if unit else [k + ":1" for k in profiles]
+        configs = {k: ("c" if k == "small" else "f")*64 for k in profiles}
+
+        def thresholds(code):
+            specs = [s.split() for s in metrics[code].split(",")]
+            return {env: {t: {n: [label, op, 100*(j+1)] for n, label, op in specs}
+                          for t in trials}
+                    for j, env in enumerate(check.ENVS)}
+
+        def measured(code):
+            if code not in metrics:
+                return {}
+            return {name: [label, 250 if op == "ge" else 50] for name, label, op in
+                    (s.split() for s in metrics[code].split(","))}
+
         candidates = {}
         for name in sorted({r[0][:3] for r in selected}, key=check.integrated):
             candidates[name] = ("b" if name in {"05c", "09c", "06b", "10c"} else "a")*40
@@ -127,10 +159,13 @@ class TestEvidence(unittest.TestCase):
                            for env in check.ENVS}
                 release_hash = self.dump(self.root / "release.json", {
                     "candidate": "a"*40, "approved_by": "C", "approved_at": self.date,
-                    "environments": specs, "impact": impact, "ledgers": ledgers,
+                    "owners": ["A"], "environments": specs, "impact": impact, "ledgers": ledgers,
                     "origins": check.digest(origins.read_bytes())})
             self.version[name] = self.dump(folder / (name + ".json"), {
                 **({"release": release_hash} if check.integrated(name) else {}),
+                "decisions": {k: stamps[k] for k in policy[name].split() if k != "-"},
+                "profiles": {env: configs for env in check.ENVS},
+                "limits": {k: thresholds(k) for k in metrics if k.startswith(name)},
                 "unit": name, "candidate": candidates[name], "registry": check.LOCK,
                 "sources": check.SOURCES, "approved_by": "C", "approved_at": self.date,
                 "context": {k: "a"*64 for k in ("requirements", "dependencies", "inputs",
@@ -149,6 +184,8 @@ class TestEvidence(unittest.TestCase):
                     candidate = candidates[code[:3]]
                     source = index[mapping.get(code, code)]
                     extras = {}
+                    if code in resources:
+                        extras["profile_config"] = configs[case.split(":")[0]]
                     if check.integrated(code[:3]):
                         original_case = case
                         if code == "06c-257" and additional:
@@ -156,7 +193,7 @@ class TestEvidence(unittest.TestCase):
                             original_case = profile + ":" + sample
                             source = index[source_id]
                             extras["replay"] = {"observation": "fresh", "metrics": {
-                                "count": ["rows", 1], **{k: [v[0], v[2]] for k, v in
+                                "count": ["rows", 1], **measured(source_id), **{k: [v[0], v[2]] for k, v in
                                                        fixed.get(source_id, {}).items()}}}
                         budget = "observation" if code.startswith("06c-") else "local"
                         extras["execution"] = {
@@ -172,12 +209,14 @@ class TestEvidence(unittest.TestCase):
                     name = str(len(self.scope)) + ".txt"
                     proof = ("\t".join(row) + "\n" + json.dumps({
                         **extras, "observation": name,
-                        "metrics": {"count": ["rows", 1], **{
+                        "metrics": {"count": ["rows", 1], **measured(code), **{
                             k: [spec[0], spec[2]] for k, spec in fixed.get(condition[0], {}).items()
                         }}})).encode()
                     (self.root / name).write_bytes(proof)
                     self.rows.append(row + ["PASS", name, check.digest(proof)])
         self.capture = self.root / "capture.tsv"
+        if not unit:
+            self.seal()
         self.save(self.capture, [check.CAPTURE] + [r[:-3] + [r[-1]] for r in self.rows])
         self.recorded = check.digest(self.capture.read_bytes())
         self.freeze()
@@ -193,15 +232,84 @@ class TestEvidence(unittest.TestCase):
         self.save(self.manifest, [check.EXPECTED] + self.scope)
         self.approved = check.digest(self.manifest.read_bytes())
 
-    def verify(self, rows, unit="00a"):
+    def refresh(self, unit, **updates):
+        path = self.root / "baselines" / (unit + ".json")
+        stamp = self.dump(path, {**json.loads(path.read_text()), **updates})
+        self.version[unit] = stamp
+        for row, actual in zip(self.scope, self.rows):
+            if row[1][:3] == unit:
+                row[5] = stamp
+                file = self.root / actual[-2]
+                body = file.read_bytes().split(b"\n", 1)[1]
+                file.write_bytes("\t".join(row).encode() + b"\n" + body)
+                actual[:12] = row
+                actual[-1] = check.digest(file.read_bytes())
+
+    def tickets(self, selected):
+        dag = check.dependencies()
+        receipts = {}
+        hashes = {tuple(r[1:4]): r[-1] for r in self.rows}
+        groups = check.unit_rows({tuple(r[1:4]): r for r in self.scope})
+        for u in check.graphlib.TopologicalSorter(dag).static_order():
+            if u in selected:
+                rows = groups[u]
+                receipts[u] = {
+                    "unit": u, "status": "complete", "started_at": self.date,
+                    "approved_by": "C", "approved_at": self.date,
+                    "candidate": rows[0][4], "baseline": rows[0][5],
+                    "scope": check.scope_hash(rows), "proofs": check.proof_hash(rows, hashes),
+                    "parents": {k: check.fingerprint(receipts[k]) for k in dag[u]}}
+        return receipts
+
+    def seal(self):
+        prior = self.tickets(check.ancestors("06c"))
+        impact = self.root / "impact.json"
+        release = self.root / "release.json"
+        ih = self.dump(impact, {**json.loads(impact.read_text()), "prior": prior})
+        rh = self.dump(release, {**json.loads(release.read_text()), "impact": ih})
+        for u in self.conditions.keys() - prior.keys():
+            self.refresh(u, release=rh)
+        subset = check.ancestors("07a")
+        self.completions = self.tickets(subset)
+        self.through()
+        self.verify(self.rows, None, True)
+        if getattr(self, "save_checkpoint", False):
+            shutil.copytree(self.root, self.root / "checkpoint", ignore=shutil.ignore_patterns(
+                "checkpoint"), copy_function=shutil.copyfile)
+        archive = self.root / "review35.json"
+        shutil.copy(self.root / "review.json", archive)
+        gate = self.dump(self.root / "gate.json", {
+            "release": rh, "status": "passed", "approved_by": "C",
+            "approved_at": self.date, "review": check.digest(archive.read_bytes())})
+        self.scope, self.rows = self.full
+        self.refresh("07a", gate=gate)
+        self.completions = self.tickets(self.conditions)
+
+    def through(self):
+        subset = check.ancestors("07a")
+        self.full = self.scope, self.rows
+        self.scope = [r for r in self.scope if r[1][:3] in subset]
+        self.rows = [r for r in self.rows if r[1][:3] in subset]
+        self.freeze()
+        self.recapture(self.rows)
+
+    def verify(self, rows, unit="00a", through=False):
         self.save(self.results, [check.ACTUAL] + rows)
-        rh = self.dump(self.root / "review.json", {
+        details = {}
+        if unit is None and hasattr(self, "completions"):
+            units = {r[1][:3] for r in self.scope}
+            selected = {u: r for u, r in self.completions.items() if u in units}
+            details = {"snapshot": check.fingerprint(selected),
+                       "stage": "through-06c" if through else "all",
+                       "receipts": {k: r for k, r in selected.items() if check.integrated(k)}}
+
+        rh = self.dump(self.root / "review.json", {**details,
             "scope": self.approved, "results": check.digest(self.results.read_bytes()),
             "capture": self.recorded, "inherit": self.ih,
             "decisions": [{"key": row[1:4], "reviewer": "B", "approved_at": self.date,
                            "reason": "observed", "decision": "PASS"} for row in self.scope]})
         return check.evidence(self.conditions, self.manifest, self.approved, self.results, unit,
-                              self.capture, self.recorded, self.inherit, self.ih, rh)
+                              self.capture, self.recorded, self.inherit, self.ih, rh, through)
 
     def carry(self, unit="00a"):
         directory = self.root / "v7" / unit
@@ -253,6 +361,205 @@ class TestEvidence(unittest.TestCase):
     def recapture(self, rows):
         self.save(self.capture, [check.CAPTURE] + [r[:-3] + [r[-1]] for r in rows])
         self.recorded = check.digest(self.capture.read_bytes())
+
+    def test_prior_binding_and_renewal(self):
+        self.make_bundle(None)
+        unit = "04d"
+        original = json.loads((self.root / "baselines/04d.json").read_text())
+        original["rules"]["04d-001"]["count"][2] += 1
+        self.refresh(unit, rules=original["rules"])
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "completion binding"):
+            check.evidence(self.conditions, self.manifest, self.approved)
+        self.seal()
+        self.freeze()
+        self.recapture(self.rows)
+        self.assertEqual(self.verify(self.rows, None), 4520)
+        row = next(r for r in self.rows if r[1] == "04d-001")
+        file = self.root / row[-2]
+        file.write_bytes(file.read_bytes() + b"\n")
+        row[-1] = check.digest(file.read_bytes())
+        self.recapture(self.rows)
+        with self.assertRaisesRegex(ValueError, "completion proofs"):
+            self.verify(self.rows, None)
+
+    def test_original_order_and_later_aggregation(self):
+        self.make_bundle(None)
+        self.date = self.date.replace("08:", "10:")
+        self.assertEqual(self.verify(self.rows, None), 4520)
+        receipt = self.completions["08b"]
+        receipt["approved_at"] = self.date
+        self.completions["08c"]["parents"]["08b"] = check.fingerprint(receipt)
+        with self.assertRaisesRegex(ValueError, "dependency order 08c"):
+            self.verify(self.rows, None)
+        receipt["approved_at"] = self.date.replace("10:", "08:")
+        with self.assertRaisesRegex(ValueError, "dependency order 08c"):
+            self.verify(self.rows, None)
+
+    def change_release(self, **changes):
+        path = self.root / "release.json"
+        stamp = self.dump(path, {**json.loads(path.read_text()), **changes})
+        for u in {r[1][:3] for r in self.scope if check.integrated(r[1][:3])}:
+            self.refresh(u, release=stamp)
+        self.freeze()
+
+    def test_original_approver_and_impact_time(self):
+        self.make_bundle("06c")
+        path = self.root / "impact.json"
+        initial = path.read_bytes()
+        for change, problem in (({"approved_by": "A"}, "origin approver"),
+                                ({"approved_at": self.date.replace("08:", "09:")}, "after impact")):
+            data = json.loads(initial)
+            data["prior"]["05c"].update(change)
+            self.change_release(impact=self.dump(path, data))
+            with self.assertRaisesRegex(ValueError, problem):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+
+    def test_roster_includes_future_and_original_owners(self):
+        self.make_bundle("06c")
+        for approver, problem in (("D", "independent approval"), ("A", "release owner")):
+            self.change_release(owners=["A", "D"], approved_by=approver)
+            with self.assertRaisesRegex(ValueError, problem):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+        self.change_release(owners=["A", "D"], approved_by="E")
+        self.assertEqual(check.evidence(self.conditions, self.manifest, self.approved,
+                                        unit="06c"), len(self.scope))
+
+    def test_gate_and_checkpoint_time(self):
+        self.make_bundle("07a")
+        path = self.root / "gate.json"
+        gate = json.loads(path.read_text())
+        gate["approved_at"] = self.date.replace("08:", "09:")
+        self.refresh("07a", gate=self.dump(path, gate))
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "07a gate"):
+            check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+        path.unlink()
+        with self.assertRaises(OSError):
+            check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+
+    def test_single_gate_requires_complete_review(self):
+        self.make_bundle("07a")
+        self.assertEqual(self.verify(self.rows, "07a"), len(self.scope))
+        archive = self.root / "review35.json"
+        original = archive.read_bytes()
+        gate = self.root / "gate.json"
+        for problem in ("35 review order", "06c incomplete", "digest"):
+            review = json.loads(original)
+            if problem == "35 review order":
+                review["decisions"][0]["approved_at"] = self.date.replace("08:", "09:")
+            elif problem == "06c incomplete":
+                review["receipts"]["06c"]["status"] = "pending"
+                prior = json.loads((self.root / "impact.json").read_text())["prior"]
+                review["snapshot"] = check.fingerprint({**prior, **review["receipts"]})
+            else:
+                review["decisions"].pop()
+            stamp = self.dump(archive, review)
+            self.refresh("07a", gate=self.dump(gate, {**json.loads(gate.read_text()),
+                                                     "review": stamp}))
+            self.freeze()
+            with self.assertRaisesRegex(ValueError, problem):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="07a")
+
+    def test_combined_format(self):
+        for data in (b"row", b"row\n\n", b"row\r\n", b"a\vb\n", "a\u2028b\n".encode()):
+            with self.assertRaisesRegex(ValueError, "combined TSV"):
+                check.canonical_tsv(data)
+        check.canonical_tsv(b"row\n")
+
+    def test_checkpoint_wrong_results(self):
+        self.make_bundle(None)
+        path = self.root / "review35.json"
+        stamp = self.dump(path, {**json.loads(path.read_text()), "results": "0"*64})
+        path = self.root / "gate.json"
+        gate = self.dump(path, {**json.loads(path.read_text()), "review": stamp})
+        self.refresh("07a", gate=gate)
+        self.completions = self.tickets(self.conditions)
+        self.freeze()
+        self.recapture(self.rows)
+        with self.assertRaisesRegex(ValueError, "35 results"):
+            self.verify(self.rows, None)
+
+    def test_resource_both_checkpoints(self):
+        self.make_bundle(None, ("small", "large"))
+        self.assertEqual(self.verify(self.rows, None), 9040)
+        for through in (False, True):
+            if through:
+                self.through()
+                self.assertEqual(len({r[1][:3] for r in self.scope}), 35)
+                self.assertEqual(self.verify(self.rows, None, True), len(self.scope))
+            for code in ("01c-005", "09c-103"):
+                index = next(i for i, r in enumerate(self.scope)
+                             if r[1:4] == [code, "Native", "large:1"])
+                row = self.scope.pop(index)
+                self.freeze()
+                with self.assertRaisesRegex(ValueError, "resource coverage"):
+                    check.evidence(self.conditions, self.manifest, self.approved, through=through)
+                self.scope.insert(index, row)
+
+    def test_decision_separate_and_mixed_revisions(self):
+        self.make_bundle(None)
+        path = self.root / "baselines/05c.json"
+        doc = json.loads(path.read_text())
+        key = "0004"
+        archive = self.root / "decisions"
+        item = json.loads((archive / (doc["decisions"][key] + ".json")).read_text())
+        stamp = self.dump(archive / "draft", {**item, "revision": "2"})
+        (archive / "draft").rename(archive / (stamp + ".json"))
+        self.assertEqual(self.verify(self.rows, None), 4520)
+        doc["decisions"][key] = stamp
+        other = json.loads((self.root / "baselines/06c.json").read_text())
+        with self.assertRaisesRegex(ValueError, "ADR version"):
+            check.check_decision_docs(self.root, {}, {"05c": doc, "06c": other})
+        for field, value in (("status", "expired"), ("source", "f"*64),
+                             ("units", item["units"]*2)):
+            stamp = self.dump(archive / "draft", {**item, field: value})
+            (archive / "draft").rename(archive / (stamp + ".json"))
+            doc["decisions"][key] = stamp
+            with self.assertRaisesRegex(ValueError, "ADR approval"):
+                check.check_decision_docs(self.root, {}, {"05c": doc})
+
+    def test_trial_specific_bounds_and_actual_config(self):
+        self.make_bundle(None, additional=("01c-005",))
+        doc = json.loads((self.root / "baselines/01c.json").read_text())
+        code = "01c-005"
+        keys = [tuple(r[1:4]) for r in self.scope if r[1].startswith("01c")]
+        record = {"observation": "sample", "metrics": {"count": ["rows", 1],
+                                                       "duration": ["ms", 150]}}
+        rules = [check.effective(doc, (code, env, "small:1")) for env in check.ENVS]
+        with self.assertRaisesRegex(ValueError, "threshold"):
+            check.measurements(record, rules[0])
+        check.measurements(record, rules[1])
+        record["metrics"]["duration"][1] = sorted([80, 90, 95, 110, 120])[2]
+        check.measurements(record, rules[0])
+        cases = doc["limits"][code]["Native"]
+        cases["small:2"] = cases["small:1"]
+        with self.assertRaisesRegex(ValueError, "trial limits"):
+            check.check_limits(doc, keys, False)
+        del cases["small:1"]
+        with self.assertRaisesRegex(ValueError, "trial limits"):
+            check.check_limits(doc, keys)
+        row = next(r for r in self.rows if r[1] == code)
+        path = self.root / row[-2]
+        path.write_bytes(path.read_bytes().replace(b"c"*64, b"f"*64))
+        row[-1] = check.digest(path.read_bytes())
+        self.recapture(self.rows)
+        with self.assertRaisesRegex(ValueError, "resource config"):
+            self.verify(self.rows, None)
+
+    def test_replay_keeps_original_trial_limit(self):
+        self.make_bundle("06c", additional=("01c-005",))
+        row = next(r for r in self.rows if r[1] == "06c-257")
+        path = self.root / row[-2]
+        header, body = path.read_bytes().split(b"\n", 1)
+        data = json.loads(body)
+        data["replay"]["metrics"]["duration"][1] = 150
+        path.write_bytes(header + b"\n" + json.dumps(data).encode())
+        row[-1] = check.digest(path.read_bytes())
+        self.recapture(self.rows)
+        with self.assertRaisesRegex(ValueError, "threshold duration"):
+            self.verify(self.rows, "06c")
+
 
     def test_partial_carry(self):
         self.carry()
@@ -595,7 +902,7 @@ class TestEvidence(unittest.TestCase):
 
     def test_impact_replays(self):
         self.make_bundle(None, additional=("01c-001", "02a-007", "04d-001"))
-        self.assertEqual(self.verify(self.rows, None), 4510)
+        self.assertEqual(self.verify(self.rows, None), 4524)
         row = next(r for r in self.rows if r[1] == "06c-257")
         path = self.root / row[-2]
         header, data = path.read_bytes().split(b"\n", 1)
@@ -673,11 +980,11 @@ class TestEvidence(unittest.TestCase):
                 check.evidence(self.conditions, self.manifest, self.approved)
             row[3] = original
         self.freeze()
-        self.assertEqual(self.verify(self.rows, None), 4506)
+        self.assertEqual(self.verify(self.rows, None), 4520)
 
     def test_all_slots(self):
         self.make_bundle(None)
-        self.assertEqual(self.verify(self.rows, None), 4506)
+        self.assertEqual(self.verify(self.rows, None), 4520)
 
     def test_complete_unit_not_full_exit(self):
         self.assertEqual(self.verify(self.rows), len(self.scope))
