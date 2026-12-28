@@ -175,6 +175,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("MONTH", R),
     ("MONTHNAME", R),
     ("NEXT_DAY", R),
+    ("PREVIOUS_DAY", R),
     ("QUARTER", R),
     ("SECOND", R),
     ("SYSDATE", R),

@@ -868,7 +868,12 @@ impl<'a> ScopeCastPass<'a> {
                         "IS_ARRAY" | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => {
                             Some("BOOLEAN")
                         }
-                        "DATE_FROM_PARTS" | "__LH_DATE_FROM_PARTS" => Some("DATE"),
+                        "PREVIOUS_DAY"
+                        | "__LH_PREVIOUS_DAY"
+                        | "NEXT_DAY"
+                        | "__LH_NEXT_DAY"
+                        | "DATE_FROM_PARTS"
+                        | "__LH_DATE_FROM_PARTS" => Some("DATE"),
                         "TRY_TO_BOOLEAN"
                         | "__LH_TRY_TO_BOOLEAN"
                         | "STARTSWITH"
@@ -934,6 +939,12 @@ impl<'a> ScopeCastPass<'a> {
                             return (dateadd_logical_type(&part, &input), true);
                         }
                         return ("UNKNOWN".into(), true);
+                    }
+                    if matches!(name.as_str(), "ADD_MONTHS" | "__LH_ADD_MONTHS")
+                        && let FunctionArguments::List(list) = &f.args
+                        && let Some(arg) = list.args.first().and_then(unnamed_function_arg)
+                    {
+                        return (self.expr_type(arg).0, true);
                     }
                     if name.as_str() == "DATEADD" {
                         if let FunctionArguments::List(list) = &f.args

@@ -33,6 +33,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             set_name(f, &format!("__lh_last_day_{}", part.canonical()))?;
             replace_args(f, vec![date.clone()])?;
         }
+        ("ADD_MONTHS" | "NEXT_DAY" | "PREVIOUS_DAY", [_, _]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
         ("DATE_FROM_PARTS", [_, _, _]) => set_name(f, "__lh_date_from_parts")?,
         ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
@@ -144,6 +147,9 @@ enum Operation {
     MonthName,
     TryDate,
     DateFromParts,
+    AddMonths,
+    NextDay,
+    PreviousDay,
     TryTimestamp,
     TryBoolean,
     TryDouble,
@@ -189,6 +195,28 @@ impl ScalarUDFImpl for Compatible {
             (Operation::Number, [first, ..]) if text(first) => Ok(DataType::Decimal128(38, 0)),
             (Operation::Split, [a, b]) if text(a) && text(b) => Ok(DataType::Utf8),
             (Operation::TryBoolean, [a]) if text(a) => Ok(DataType::Boolean),
+            (
+                Operation::AddMonths,
+                [
+                    first @ (DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)),
+                    amount,
+                ],
+            ) if amount.is_integer() || *amount == DataType::Null => Ok(first.clone()),
+            (Operation::AddMonths, [DataType::Null, amount])
+                if amount.is_integer() || *amount == DataType::Null =>
+            {
+                Ok(DataType::Date32)
+            }
+            (
+                Operation::NextDay | Operation::PreviousDay,
+                [
+                    DataType::Date32
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Null,
+                    day,
+                ],
+            ) if text(day) => Ok(DataType::Date32),
             (Operation::DateFromParts, [_, _, _])
                 if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
             {
@@ -273,6 +301,31 @@ impl ScalarUDFImpl for Compatible {
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
+                Operation::AddMonths | Operation::NextDay | Operation::PreviousDay => {
+                    let arg = ScalarValue::try_from_array(&arrays[1], i)?;
+                    if input.is_null() || arg.is_null() {
+                        null_scalar(ty).map_err(engine_error)?
+                    } else {
+                        let value = decode_temporal(&input, arrays[0].data_type())
+                            .map_err(engine_error)?
+                            .ok_or_else(|| {
+                                engine_error(invalid_type("Expected a date or timestamp"))
+                            })?;
+                        let result = if self.op == Operation::AddMonths {
+                            let amount = i64::try_from(arg.cast_to(&DataType::Int64)?)?;
+                            add_calendar_months(value, amount).map_err(engine_error)?
+                        } else {
+                            let day = arg.try_as_str().flatten().ok_or_else(|| {
+                                engine_error(invalid_type("Expected weekday name"))
+                            })?;
+                            TemporalValue::Date(
+                                adjacent_weekday(value.date(), day, self.op == Operation::NextDay)
+                                    .map_err(engine_error)?,
+                            )
+                        };
+                        encode_temporal(&result, ty).map_err(engine_error)?
+                    }
+                }
                 Operation::DateFromParts => {
                     // An untyped SQL NULL is an Arrow NullArray without a validity bitmap.
                     if arrays
@@ -622,6 +675,33 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+// Unlike DATEADD, a month-end input must stay at the end of the destination month.
+fn add_calendar_months(value: TemporalValue, amount: i64) -> Result<TemporalValue> {
+    let start = value.date();
+    let shifted = calendar_add_temporal(DatePart::Month, amount, &value)?;
+    if start.day() != days_in_month(start.year(), start.month())? {
+        return Ok(shifted);
+    }
+    let target = shifted.date();
+    let delta = days_in_month(target.year(), target.month())? - target.day();
+    calendar_add_temporal(DatePart::Day, i64::from(delta), &shifted)
+}
+
+fn adjacent_weekday(date: NaiveDate, name: &str, forward: bool) -> Result<NaiveDate> {
+    let prefix = name.trim_start().get(..2).unwrap_or_default();
+    let target = ["mo", "tu", "we", "th", "fr", "sa", "su"]
+        .iter()
+        .position(|d| d.eq_ignore_ascii_case(prefix))
+        .ok_or_else(|| invalid_type("Invalid weekday name"))? as i64;
+    let delta = target - i64::from(date.weekday().num_days_from_monday());
+    let days = if forward {
+        (delta - 1).rem_euclid(7) + 1
+    } else {
+        -((-delta - 1).rem_euclid(7) + 1)
+    };
+    add_days(date, days)
+}
+
 fn date_from_parts(year: i64, month: i64, day: i64) -> Option<NaiveDate> {
     // Normalize month before applying the (possibly non-positive) day offset.
     let months = i128::from(year) * 12 + i128::from(month) - 1;
@@ -668,6 +748,9 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_dayname", Operation::DayName, 1),
         ("__lh_monthname", Operation::MonthName, 1),
         ("__lh_try_to_date", Operation::TryDate, 1),
+        ("__lh_add_months", Operation::AddMonths, 2),
+        ("__lh_next_day", Operation::NextDay, 2),
+        ("__lh_previous_day", Operation::PreviousDay, 2),
         ("__lh_date_from_parts", Operation::DateFromParts, 3),
         ("__lh_try_to_timestamp", Operation::TryTimestamp, 1),
         (

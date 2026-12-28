@@ -532,3 +532,36 @@ async fn inspect_and_reverse_semi_structured_values() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn business_calendar_month_ends_and_strict_weekdays() {
+    check("SELECT ADD_MONTHS(DATE '2024-02-29',1), ADD_MONTHS(DATE '2024-02-29',-1),
+       ADD_MONTHS(DATE '2024-01-30',1), DATEADD(month,1,DATE '2024-02-29'),
+       ADD_MONTHS(TIMESTAMP '2024-02-29 12:34:56',1), ADD_MONTHS(NULL,1), ADD_MONTHS(CURRENT_DATE,NULL)",
+       &[Some("2024-03-31"),Some("2024-01-31"),Some("2024-02-29"),Some("2024-03-29"),
+         Some("2024-03-31T12:34:56"),None,None]).await;
+    check(
+        "SELECT NEXT_DAY(d,n), PREVIOUS_DAY(d,n) FROM (VALUES
+       (1,DATE '2024-03-01','FrIday'),(2,DATE '2024-03-01','  th'),
+       (3,NULL,'mo'),(4,DATE '2024-02-29',NULL)) t(i,d,n) ORDER BY i",
+        &[
+            Some("2024-03-08"),
+            Some("2024-02-23"),
+            Some("2024-03-07"),
+            Some("2024-02-29"),
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT NEXT_DAY(CURRENT_DATE,'月')",
+        "SELECT PREVIOUS_DAY(CURRENT_DATE,'F')",
+        "SELECT ADD_MONTHS(CURRENT_DATE,1.5)",
+        "SELECT ADD_MONTHS(CURRENT_DATE,9223372036854775807)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
