@@ -23,6 +23,7 @@ pub mod cancel;
 pub mod clone;
 pub mod context;
 pub(crate) mod csv;
+mod decoded;
 pub mod dml;
 mod early_aggregate;
 pub mod engine;

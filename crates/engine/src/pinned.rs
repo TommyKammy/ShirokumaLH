@@ -44,6 +44,7 @@ pub struct PinnedVersion {
 /// 固定したテーブル。
 #[derive(Debug, Clone)]
 pub struct PinnedTable {
+    pub(crate) decoded: Option<Arc<crate::decoded::Cache>>,
     pub(crate) lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     table: Table,
     snapshot_id: Option<i64>,
@@ -265,6 +266,7 @@ impl PinnedTable {
         let schema = crate::row_identity::logical_schema(metadata, schema)?;
         let arrow_schema = pinned_arrow_schema(&schema)?;
         Ok(PinnedTable {
+            decoded: None,
             lease: None,
             table,
             snapshot_id,
@@ -456,8 +458,12 @@ impl TableProvider for PinnedTable {
         let inner_plan = inner
             .scan(state, Some(&inner_projection), &mapped_filters, limit)
             .await?;
-        let inner_plan =
-            crate::parallel_scan::split(inner_plan, state.config().target_partitions()).await?;
+        let inner_plan = crate::parallel_scan::split(
+            inner_plan,
+            state.config().target_partitions(),
+            self.decoded.clone(),
+        )
+        .await?;
         let inner_schema = inner_plan.schema();
 
         let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(wanted.len());

@@ -20,6 +20,8 @@ fn external(e: iceberg::Error) -> DataFusionError {
 #[derive(Debug)]
 struct ParallelScan {
     groups: Vec<Vec<FileScanTask>>,
+    cache: Option<Arc<crate::decoded::Cache>>,
+    uuid: uuid::Uuid,
     io: FileIO,
     properties: Arc<PlanProperties>,
 }
@@ -27,6 +29,7 @@ struct ParallelScan {
 pub(crate) async fn split(
     plan: Arc<dyn ExecutionPlan>,
     partitions: usize,
+    cache: Option<Arc<crate::decoded::Cache>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let Some(scan) = plan.downcast_ref::<IcebergTableScan>() else {
         return Ok(plan);
@@ -62,6 +65,8 @@ pub(crate) async fn split(
     }
     Ok(Arc::new(ParallelScan {
         groups,
+        cache,
+        uuid: scan.table().metadata().uuid(),
         io: scan.table().file_io().clone(),
         properties: Arc::new(
             plan.properties()
@@ -108,29 +113,39 @@ impl ExecutionPlan for ParallelScan {
             ));
         }
         let files = files.clone();
-        let reader = ArrowReaderBuilder::new(self.io.clone(), Runtime::current())
-            .with_data_file_concurrency_limit(2)
-            // Amortize Arrow conversions and aggregate setup on narrow scans.
-            .with_batch_size(
-                if self.schema().fields().len() <= 8
-                    && files
-                        .iter()
-                        .all(|f| f.file_size_in_bytes() <= 4 * 1024 * 1024)
-                {
-                    16_384
-                } else {
-                    1024
-                },
-            )
-            // Avoid fetching half a MiB per footer on narrow projections.
-            .with_metadata_size_hint(16 * 1024)
-            .with_range_coalesce_bytes(16 * 1024)
-            .build();
-        let batches = reader
-            .read(Box::pin(futures::stream::iter(files.into_iter().map(Ok))))
-            .map_err(external)?
-            .stream()
-            .map(|b| b.map_err(external));
+        let io = self.io.clone();
+        let narrow = self.schema().fields().len() <= 8
+            && files
+                .iter()
+                .all(|f| f.file_size_in_bytes() <= 4 * 1024 * 1024);
+        let load = move |files: Vec<FileScanTask>| {
+            let reader = ArrowReaderBuilder::new(io.clone(), Runtime::current())
+                .with_data_file_concurrency_limit(2)
+                // Amortize Arrow conversions and aggregate setup on narrow scans.
+                .with_batch_size(if narrow { 16_384 } else { 1024 })
+                // Avoid fetching half a MiB per footer on narrow projections.
+                .with_metadata_size_hint(16 * 1024)
+                .with_range_coalesce_bytes(16 * 1024)
+                .build();
+            let batches = reader
+                .read(Box::pin(futures::stream::iter(files.into_iter().map(Ok))))
+                .map_err(external)?
+                .stream()
+                .map(|b| b.map_err(external));
+            Ok::<_, DataFusionError>(batches.boxed())
+        };
+        let batches = if let Some(cache) = self.cache.clone()
+            && narrow
+            && files.iter().all(crate::decoded::Cache::eligible)
+        {
+            let id = self.uuid;
+            futures::stream::iter(files)
+                .map(move |f| cache.read(id, f, |one| load(vec![one])))
+                .try_flatten()
+                .boxed()
+        } else {
+            load(files)?
+        };
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             batches,

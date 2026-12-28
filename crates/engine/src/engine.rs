@@ -344,6 +344,7 @@ pub use copy::CopyRead;
 pub use ctas::CtasPlan;
 
 pub struct Engine {
+    decoded: Option<Arc<crate::decoded::Cache>>,
     staged: dml::staged::Cache,
     preview_slot: tokio::sync::Mutex<()>,
     pub(crate) gc_fence: Arc<tokio::sync::RwLock<()>>,
@@ -397,6 +398,7 @@ impl Engine {
         )
         .await?;
         Ok(Engine {
+            decoded: crate::decoded::Cache::local(cfg.vended_credentials),
             staged: Default::default(),
             preview_slot: Default::default(),
             gc_fence: Arc::default(),
@@ -517,6 +519,7 @@ impl Engine {
             binding,
         )?;
         pinned.lease = Some(Arc::new(lease));
+        pinned.decoded = self.decoded.clone();
         Ok(pinned)
     }
 
