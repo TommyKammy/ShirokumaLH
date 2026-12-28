@@ -33,6 +33,8 @@ use datafusion::datasource::{MemTable, TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -839,13 +841,31 @@ pub(crate) async fn write_data_files_ordered_with_budget(
     Ok(files)
 }
 
+// UUIDs assigned to managed rows do not repeat. A dictionary would retain
+// every value and still have to encode an index per row. Resolve the exact
+// physical field by ID in the write schema, including after schema evolution.
+fn parquet_properties(schema: &Schema, identity: Option<i32>) -> WriterProperties {
+    let Some(field) =
+        identity.and_then(|id| schema.as_struct().fields().iter().find(|f| f.id == id))
+    else {
+        return WriterProperties::default();
+    };
+    WriterProperties::builder()
+        .set_column_dictionary_enabled(ColumnPath::new(vec![field.name.clone()]), false)
+        .build()
+}
+
+#[cfg(test)]
+mod encoding;
+
 async fn write_parquet_files(
     table: &Table,
     batches: Vec<RecordBatch>,
     evidence: &Evidence,
     schema: Arc<Schema>,
 ) -> Result<Vec<DataFile>> {
-    let parquet = ParquetWriterBuilder::new(Default::default(), schema);
+    let props = parquet_properties(&schema, crate::row_identity::field_id(table.metadata())?);
+    let parquet = ParquetWriterBuilder::new(props, schema);
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let file_name = DefaultFileNameGenerator::new(
         format!("{}-{}", operation_tag(evidence), uuid::Uuid::now_v7()),
