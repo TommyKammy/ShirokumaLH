@@ -710,33 +710,34 @@ impl ScalarUDFImpl for VariantFn {
                     .iter()
                     .map(|text| text.map(parse).transpose().map_err(|_| invalid_json()));
                 // Use the lossless JSON parser. Nested numbers must not pass through f64.
-                let result: ArrayRef = match self.name {
-                    "__lh_is_array" | "__lh_is_object" => {
-                        let array = self.name == "__lh_is_array";
-                        let rows = values
-                            .map(|v| {
-                                Ok(v?.map(|v| match v {
-                                    Json::Array(_) => array,
-                                    Json::Object(_) => !array,
-                                    _ => false,
-                                }))
-                            })
-                            .collect::<DFResult<Vec<_>>>()?;
-                        Arc::new(BooleanArray::from(rows))
-                    }
-                    "__lh_array_size" => {
-                        let rows = values
-                            .map(|v| {
-                                Ok(match v? {
-                                    Some(Json::Array(items)) => Some(items.len() as i64),
-                                    _ => None,
+                let result: ArrayRef =
+                    match self.name {
+                        "__lh_is_array" | "__lh_is_object" => {
+                            let array = self.name == "__lh_is_array";
+                            let rows = values
+                                .map(|v| {
+                                    Ok(v?.map(|v| match v {
+                                        Json::Array(_) => array,
+                                        Json::Object(_) => !array,
+                                        _ => false,
+                                    }))
                                 })
-                            })
-                            .collect::<DFResult<Vec<_>>>()?;
-                        Arc::new(Int64Array::from(rows))
-                    }
-                    name => {
-                        let rows = values
+                                .collect::<DFResult<Vec<_>>>()?;
+                            Arc::new(BooleanArray::from(rows))
+                        }
+                        "__lh_array_size" => {
+                            let rows = values
+                                .map(|v| {
+                                    Ok(match v? {
+                                        Some(Json::Array(items)) => Some(items.len() as i64),
+                                        _ => None,
+                                    })
+                                })
+                                .collect::<DFResult<Vec<_>>>()?;
+                            Arc::new(Int64Array::from(rows))
+                        }
+                        name => {
+                            let rows = values
                             .map(|v| {
                                 Ok(match (name, v?) {
                                     (_, None) => None,
@@ -768,9 +769,9 @@ impl ScalarUDFImpl for VariantFn {
                                 })
                             })
                             .collect::<DFResult<Vec<_>>>()?;
-                        Arc::new(StringArray::from(rows))
-                    }
-                };
+                            Arc::new(StringArray::from(rows))
+                        }
+                    };
                 finish(result, scalar)
             }
             "parse_json" | "try_parse_json" => {
