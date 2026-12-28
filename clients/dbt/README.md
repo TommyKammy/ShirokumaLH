@@ -19,3 +19,21 @@ LH_DBT_ARTIFACTS="$(mktemp -d)/sales" bash scripts/stage3f-native.sh --dbt
 - 候補表のキー重複、NULL・負額、元表との金額・行の一致をdbt testで検査する。3件の合格を確認してから公開表を作成・更新する。単一の実行者を想定し、検査中の別書込みや複数文の原子性は保証しない。
 - 各実行の manifest.json と run_results.json の実行IDを照合する。lineage.json は親ノード、クエリID、モデルのコンパイル済みSELECTから求めた値の列依存を保持する。対象は明示的な列を持つ付属モデルで、結合条件による行の選択や一般的なSQLの全依存は含まない。
 - good、reject、accept の publication.json は検査対象のモデル実行、検査実行、公開先、判定、成功時の公開クエリを記録する。Icebergの物理スナップショット単位の系譜は未対応。
+
+## 複数モデルと差分公開
+
+`--dbt-flow` は別のdbtプロジェクト `mart/` を使う。Superset 6.1.0とdbtで必要なsqlglotの版が異なるため、上のdbt用環境と別にBI用環境を用意する。ネイティブサーバー、Edge、ローカル依存イメージを準備したリポジトリ直下で実行する。
+
+```sh
+uv venv --python 3.11 /tmp/lh-bi-env
+uv pip install --python /tmp/lh-bi-env/bin/python ./clients/bi apache-superset==6.1.0
+out=$(mktemp -d)
+PATH="/tmp/lh-bi-env/bin:$PATH" LH_DBT_PYTHON=/tmp/lh-dbt-env/bin/python \
+SHIROKUMA_DECODED_CACHE_MIB=1024 bash scripts/stage3f-native.sh --isolated --dbt-flow "$out/run"
+```
+
+既定は1,000万行。予行は `LH_FLOW_ROWS=200000`。出力先は毎回新規にする。seedで分類コードを登録し、delta_monthsで変更通知の区間（下限を除き上限を含む）から重複しない月・分類を選ぶ。monthlyでは件数ゼロを削除、変更分を更新、新規分を追加する。同じ区間の再適用は変更ゼロを要求する。変更通知は試験側で作成し、キー変更時には新旧両方の通知が必要。汎用CDCや入力全体の走査回避を保証しない。
+
+公開前に分類コードとキーの一意性、元データとの全件照合をdbt testで検査する。公開は単一のINSERT OVERWRITE。対象表の読取りは文ごとのスナップショットで、複数文のBEGIN・ROLLBACKは提供しない。書込みと検査の間に別の処理が候補を変更しないことが前提。初回の表作成は別処理。差分公開の前に操作IDとモデル・検査の実行IDを保存し、公開後の記録直前に中断を模擬する。再開は同じローカル環境・同じ台帳で行い、確定を証明できなければ進捗を更新せず停止する。送信直前に停止して履歴が存在しない場合も自動再送しない。試験終了後は環境を破棄するので、出力先だけで別環境に再開はできない。
+
+各実行のlineage.jsonに直近の入力列と同一実行内で辿った入力元（origins）、checkpoint.jsonに公開済み区間、timings.jsonに秒単位の時間と行数を保存する。BIは保存チャートのAPI応答までを計測する。
