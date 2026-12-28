@@ -260,6 +260,13 @@ class Connection:
             warehouse_id=warehouse_id,
         )
 
+    def transaction(self, table: str):
+        """Explicit single-writer table session. Use the yielded handle for all SQL."""
+        from .transaction import transaction
+
+        self._ensure_open()
+        return transaction(self, table)
+
     def commit(self) -> None:
         self._ensure_open()
         # Statements are auto-committed by the server; COMMIT is a no-op.

@@ -60,6 +60,39 @@ def probe(port, phase, path):
                 "SELECT id FROM sale_changes ORDER BY id"
             ).fetchall() == [(1,), (4,), (5,)]
             print("OK stream", flush=True)
+            with lh.connect(
+                f"http://localhost:{port}", token=admin_token(port)
+            ) as reader:
+                reader.execute("USE WAREHOUSE TEST_WH")
+                reader.execute("USE SCHEMA TEST_DB.S")
+                select = "SELECT * FROM sales ORDER BY id"
+                for commit in (False, True):
+                    with conn.transaction("sales") as tx:
+                        tx.execute("UPDATE sales SET id=? WHERE id=2", (10,))
+                        tx.execute("DELETE FROM sales WHERE id=3")
+                        assert tx.execute(select).fetchall() == [(4,), (5,), (10,)]
+                        assert reader.execute(select).fetchall() == [
+                            (2,),
+                            (3,),
+                            (4,),
+                            (5,),
+                        ]
+                        if commit:
+                            tx.commit()
+                        else:
+                            tx.rollback()
+                assert reader.execute(select).fetchall() == [(4,), (5,), (10,)]
+                with conn.transaction("sales") as tx:
+                    tx.execute("DELETE FROM sales WHERE id=4")
+                    reader.execute("INSERT INTO sales VALUES (11)")
+                    try:
+                        tx.commit()
+                    except lh.OperationalError as error:
+                        assert "Base snapshot changed" in str(error)
+                    else:
+                        raise AssertionError("stale write succeeded")
+                assert reader.execute(select).fetchall() == [(4,), (5,), (10,), (11,)]
+                print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
 
 
