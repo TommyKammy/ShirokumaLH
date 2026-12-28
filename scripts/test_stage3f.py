@@ -76,9 +76,9 @@ class TestEvidence(unittest.TestCase):
         self.root = Path(tmp.name)
         self.make_bundle("00a")
 
-    def make_bundle(self, unit, profiles=("small",)):
+    def make_bundle(self, unit, profiles=("small",), additional=()):
         if unit and check.integrated(unit):
-            self.make_bundle(None, profiles)
+            self.make_bundle(None, profiles, additional)
             self.scope = [r for r in self.scope if r[1].startswith(unit)]
             self.rows = [r for r in self.rows if r[1].startswith(unit)]
             self.freeze()
@@ -108,17 +108,26 @@ class TestEvidence(unittest.TestCase):
                 self.save(origins, [check.EXPECTED] + [
                     [check.LOCK, code, env, profile + ":1", candidates[code[:3]], self.version[code[:3]],
                      index[code][3], index[code][4], "counter", index[code][5], "A", "B"]
-                    for code in mapping.values() for env in check.ENVS for profile in profiles])
+                    for code in [*mapping.values(), *additional]
+                    for env in check.ENVS for profile in profiles])
                 self.artifacts = {env: {"package": str(i)*64, "guard": "d"*64, "config": "c"*64,
                                         "profile": "small"}
                                   for i, env in enumerate(check.ENVS)}
                 specs = {env: {"package": spec["package"], "guard": spec["guard"],
                                "configs": {k: ("c" if k == "small" else "f")*64 for k in profiles}}
                          for env, spec in self.artifacts.items()}
-                impact = self.dump(self.root / "impact.json", {k: "checked" for k in self.conditions})
+                units = {}
+                for k in self.conditions:
+                    ids = [i for i in additional if i.startswith(k)]
+                    mode = "integrated" if check.integrated(k) else "selected" if ids else "none"
+                    units[k] = {"reason": "checked", "ids": ids, "mode": mode}
+                impact = self.dump(self.root / "impact.json", {
+                    "units": units, "approved_by": "C", "approved_at": self.date})
+                ledgers = {env: {"observation": env + "-obs", "local": env + "-local"}
+                           for env in check.ENVS}
                 release_hash = self.dump(self.root / "release.json", {
                     "candidate": "a"*40, "approved_by": "C", "approved_at": self.date,
-                    "environments": specs, "impact": impact,
+                    "environments": specs, "impact": impact, "ledgers": ledgers,
                     "origins": check.digest(origins.read_bytes())})
             self.version[name] = self.dump(folder / (name + ".json"), {
                 **({"release": release_hash} if check.integrated(name) else {}),
@@ -130,17 +139,32 @@ class TestEvidence(unittest.TestCase):
                           for r in self.conditions[name]}})
         for condition in selected:
             for env in check.ENVS:
-                for case in (["1", "2"] if unit else [k + ":1" for k in profiles]):
+                trials = ["1", "2"] if unit else [k + ":1" for k in profiles]
+                if condition[0] == "06c-257":
+                    trials = [f"{k}:{i}:1" for k in profiles for i in additional]
+                    if not additional:
+                        trials = [k + ":none" for k in profiles]
+                for case in trials:
                     code = condition[0]
                     candidate = candidates[code[:3]]
                     source = index[mapping.get(code, code)]
                     extras = {}
                     if check.integrated(code[:3]):
+                        original_case = case
+                        if code == "06c-257" and additional:
+                            profile, source_id, sample = case.split(":", 2)
+                            original_case = profile + ":" + sample
+                            source = index[source_id]
+                            extras["replay"] = {"observation": "fresh", "metrics": {
+                                "count": ["rows", 1], **{k: [v[0], v[2]] for k, v in
+                                                       fixed.get(source_id, {}).items()}}}
+                        budget = "observation" if code.startswith("06c-") else "local"
                         extras["execution"] = {
+                            "budget": budget, "ledger": ledgers[env][budget],
                             "candidate": candidate, "environment": env, "key": [code, env, case],
-                            "source": [source[0], env, case], "guard_active": True,
+                            "source": [source[0], env, original_case], "guard_active": True,
                             "artifacts": dict(self.artifacts[env])}
-                        if case == "large:1":
+                        if case.startswith("large:"):
                             extras["execution"]["artifacts"].update(profile="large", config="f"*64)
                     row = [check.LOCK, code, env, case, candidate, self.version[code[:3]],
                            source[3], source[4], "counter", condition[5], "A", "B"]
@@ -442,7 +466,8 @@ class TestEvidence(unittest.TestCase):
         row = next(r for r in self.rows if r[1] in check.retests())
         path = self.root / row[-2]
         header, data = path.read_bytes().split(b"\n", 1)
-        for key, bad in [("guard_active", False), ("candidate", "b"*40),
+        for key, bad in [("budget", "local"), ("ledger", row[2] + "-local"),
+                         ("guard_active", False), ("candidate", "b"*40),
                          ("source", row[1:4]), ("environment", check.ENVS[1]),
                          ("artifacts", self.artifacts[check.ENVS[1]]),
                          ("artifacts", {**self.artifacts[row[2]], "config": "f"*64}),
@@ -568,9 +593,77 @@ class TestEvidence(unittest.TestCase):
             origins.write_bytes(before)
             self.dump(original, parent)
 
+    def test_impact_replays(self):
+        self.make_bundle(None, additional=("01c-001", "02a-007", "04d-001"))
+        self.assertEqual(self.verify(self.rows, None), 4510)
+        row = next(r for r in self.rows if r[1] == "06c-257")
+        path = self.root / row[-2]
+        header, data = path.read_bytes().split(b"\n", 1)
+        for key, problem in (("candidate", "execution"), ("count", "threshold"),
+                             ("source", "impact source")):
+            body = json.loads(data)
+            if key == "count":
+                body["replay"]["metrics"][key][1] = 2
+            else:
+                body["execution"][key] = "b"*40
+            path.write_bytes(header + b"\n" + json.dumps(body).encode())
+            row[-1] = check.digest(path.read_bytes())
+            self.recapture(self.rows)
+            with self.assertRaisesRegex(ValueError, problem):
+                self.verify(self.rows, None)
+        self.scope.remove(row[:-3])
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "impact cases"):
+            check.evidence(self.conditions, self.manifest, self.approved)
+
+    def test_impact_decision(self):
+        units = {k: {"mode": "integrated" if check.integrated(k) else "none",
+                     "reason": "evidence", "ids": []} for k in self.conditions}
+        mandatory = set(check.retests().values())
+        for mode, ids in (("all", ["01c-001"]), ("selected", ["02a-001"]),
+                          ("none", ["01c-001"]), ("selected", ["01c-001"]*2)):
+            units["01c"].update(mode=mode, ids=ids)
+            with self.assertRaisesRegex(ValueError, "impact"):
+                check.impact_ids({"units": units}, self.conditions, mandatory)
+        codes = {row[0] for row in self.conditions["01c"]}
+        units["01c"].update(mode="all", ids=list(codes))
+        self.assertEqual(check.impact_ids({"units": units}, self.conditions, mandatory), codes)
+
+    def test_local_ledger(self):
+        self.make_bundle("07c")
+        row = self.rows[0]
+        path = self.root / row[-2]
+        header, data = path.read_bytes().split(b"\n", 1)
+        body = json.loads(data)
+        body["execution"].update(budget="observation", ledger=row[2] + "-obs")
+        path.write_bytes(header + b"\n" + json.dumps(body).encode())
+        row[-1] = check.digest(path.read_bytes())
+        self.recapture(self.rows)
+        with self.assertRaisesRegex(ValueError, "execution ledger"):
+            self.verify(self.rows, "07c")
+
+    def test_excluded_owner_and_source_profiles(self):
+        self.make_bundle(None, ("small", "large"))
+        check.evidence(self.conditions, self.manifest, self.approved)
+        path = self.root / "baselines/00a.json"
+        meta = json.loads(path.read_text())
+        version = self.dump(path, {**meta, "approved_by": "D"})
+        for row in self.scope:
+            if row[1].startswith("00a"):
+                row[5] = version
+        self.scope[0][10] = "C"
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "impact owner"):
+            check.evidence(self.conditions, self.manifest, self.approved)
+        self.scope[0][10] = "A"
+        self.scope.remove(next(r for r in self.scope if r[1] == "05c-001" and r[3] == "large:1"))
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "profile coverage"):
+            check.evidence(self.conditions, self.manifest, self.approved)
+
     def test_all_slots(self):
         self.make_bundle(None)
-        self.assertEqual(self.verify(self.rows, None), 4486)
+        self.assertEqual(self.verify(self.rows, None), 4506)
 
     def test_complete_unit_not_full_exit(self):
         self.assertEqual(self.verify(self.rows), len(self.scope))

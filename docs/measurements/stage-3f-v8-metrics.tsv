@@ -357,11 +357,17 @@ id	metric	unit	op	limit
 06c-250	guard_active	flag	eq	1
 06c-251	guard_active	flag	eq	1
 06c-252	guard_active	flag	eq	1
+06c-253	guard_active	flag	eq	1
+06c-254	guard_active	flag	eq	1
+06c-255	guard_active	flag	eq	1
+06c-256	misallocated	count	eq	0
 07c-001	continuous	ms	ge	259200000
 07c-002	anomalies	count	eq	0
 07c-003	anomalies	count	eq	0
 07c-004	anomalies	count	eq	0
 07c-005	anomalies	count	eq	0
+07c-056	misallocated	count	eq	0
+08a-038	misallocated	count	eq	0
 09a-026	remaining	count	eq	0
 09a-026	reopened	count	eq	0
 09a-026	stop	ms	le	300000

@@ -1247,6 +1247,9 @@ v7	v8	disposition	reason
 -	06b-207	retest	R8-02
 -	06b-208	retest	R8-02
 -	06b-209	retest	R8-02
+-	06b-210	retest	R8-01
+-	06b-211	retest	R8-01
+-	06b-212	retest	R8-07
 06c-001	06c-001	retest	R8-04
 06c-002	06c-002	retest	R8-04
 06c-003	06c-003	retest	R8-04
@@ -1499,6 +1502,11 @@ v7	v8	disposition	reason
 -	06c-250	retest	R8-04
 -	06c-251	retest	R8-04
 -	06c-252	retest	R8-04
+-	06c-253	retest	R8-04
+-	06c-254	retest	R8-04
+-	06c-255	retest	R8-04
+-	06c-256	retest	R8-04
+-	06c-257	retest	R8-04
 07a-001	07a-001	retest	R8-04
 07a-002	07a-002	retest	R8-04
 07a-003	07a-003	retest	R8-04
@@ -1598,6 +1606,7 @@ v7	v8	disposition	reason
 -	07c-053	retest	R8-05
 -	07c-054	retest	R8-05
 -	07c-055	retest	R8-05
+-	07c-056	retest	R8-04
 07d-001	07d-001	retest	R8-04
 07d-002	07d-002	retest	R8-04
 07d-003	07d-003	retest	R8-04
@@ -1652,6 +1661,7 @@ v7	v8	disposition	reason
 -	08a-035	retest	R8-04
 -	08a-036	retest	R8-04
 -	08a-037	retest	R8-04
+-	08a-038	retest	R8-04
 08b-001	08b-001	retest	R8-04
 08b-002	08b-002	retest	R8-04
 08b-003	08b-003	retest	R8-04
