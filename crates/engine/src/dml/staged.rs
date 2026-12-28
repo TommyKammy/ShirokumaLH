@@ -24,6 +24,8 @@ struct Entry {
     size: usize,
     evidence: Evidence,
     uuid: uuid::Uuid,
+    schema: Arc<Schema>,
+    spec_id: i32,
     task: FileScanTask,
     batches: Vec<RecordBatch>,
     files: Vec<(DataFile, bytes::Bytes)>,
@@ -97,6 +99,8 @@ impl Mode<'_> {
                     size,
                     evidence: *evidence,
                     uuid: meta.uuid(),
+                    schema: meta.current_schema().clone(),
+                    spec_id: meta.default_partition_spec().spec_id(),
                     task: task.clone(),
                     batches,
                     files,
@@ -107,6 +111,8 @@ impl Mode<'_> {
                 if simple
                     && let Some(entry) = cache.and_then(|c| c.take(task, evidence))
                     && entry.uuid == meta.uuid()
+                    && &entry.schema == meta.current_schema()
+                    && entry.spec_id == meta.default_partition_spec().spec_id()
                     && entry.batches == batches
                     && entry.files.iter().all(|(file, _)| {
                         file.file_path()
