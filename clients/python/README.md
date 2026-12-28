@@ -136,3 +136,19 @@ PYTHONPATH=clients/python python3 -m pytest -q clients/python/tests
 試験はローカルのループバックだけで動く独立した HTTP 契約サーバーを使い、外部サービスには
 接続しません。DB-API、型、長い結果、ページング、エラーとクエリ ID、PAT、対話デバイス
 ログイン、キャンセルを確認します。
+
+## Experimental single-writer table session
+
+Use a private development schema, one writer and one dedicated connection. The target must be a simple unprotected table with retained statement history. Use the yielded handle for **all** SQL inside the block.
+
+```python
+with conn.transaction("sales") as tx:
+    tx.execute("UPDATE sales SET units=? WHERE id=?", (12, 17))
+    tx.execute("DELETE FROM sales WHERE id=?", (18,))
+    rows = tx.execute("SELECT * FROM sales ORDER BY id").fetchall()
+    tx.commit()
+```
+
+The handle accepts simple UPDATE, DELETE, INSERT INTO and SELECT * on the named table. Use parameters for values. A separate CTAS work table holds edits. Explicit rollback or leaving without committing discards the edits. A failed statement aborts the session. Commit rewrites the whole target using INSERT OVERWRITE, so row identities and downstream Stream images can change even for unchanged rows. Allow for the cost of a full copy.
+
+This is a client-side API. Direct connection and cursor statements retain server autocommit behavior. The snapshot checks detect prior drift but cannot protect against writes racing the final overwrite. Do not share the connection or allow concurrent writers. On an uncertain result, inspect the operation identified by `tx.operation_id` before resolving the retained work table. A process crash can leave work tables behind.
