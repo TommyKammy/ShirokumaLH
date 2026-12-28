@@ -18,12 +18,17 @@ class DuckDBAdapter(BaseAdapter):
         with lh.connect("http://localhost:" + str(int(os.environ["LH_PORT"])),
                         token=os.environ["LH_TOKEN"]) as connection:
             cursor = connection.cursor()
-            cursor.execute(sql.lstrip()[len(marker):].strip())
+            statement = sql.lstrip()[len(marker):].strip()
+            cursor.execute(statement)
+            affected = cursor.rowcount
+            if statement.lower().startswith("merge into"):
+                inserted, updated, deleted = cursor.fetchone()
+                affected = inserted + updated + deleted
             data = empty_table()
             if fetch:
                 names = [col[0].lower() for col in cursor.description]
                 data = table_from_data_flat([dict(zip(names, row)) for row in cursor.fetchall()], names)
-            return AdapterResponse(_message="LH " + str(cursor.query_id), rows_affected=cursor.rowcount), data
+            return AdapterResponse(_message="LH OK", query_id=cursor.query_id, rows_affected=affected), data
 
 
 if __name__ == "__main__":

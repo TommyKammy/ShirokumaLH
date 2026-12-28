@@ -48,7 +48,9 @@ def verify(port, token, cur):
         cur.execute("INSERT INTO sales VALUES (3,50)")
         cur.execute("INSERT INTO refunds VALUES (2,10)")
         for name in ("incremental", "repeat"):
-            invoke(name, "run")
+            result = invoke(name, "run")
+            expected = 2 if name == "incremental" else 0
+            assert result["results"][0]["adapter_response"]["rows_affected"] == expected
             assert cur.execute(query).fetchall() == [(1,80),(2,70),(3,50)]
         print("OK dbt CTAS, MERGE and replay")
 

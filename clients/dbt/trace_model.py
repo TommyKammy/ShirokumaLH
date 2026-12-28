@@ -18,7 +18,7 @@ def record(directory):
         node = manifest["nodes"][result["unique_id"]]
         parents = node["depends_on"]["nodes"]
         event = dict(node=node["unique_id"], parents=parents, status=result["status"],
-                     query=result["adapter_response"].get("_message"))
+                     query=result["adapter_response"]["query_id"])
         if node["resource_type"] == "model":
             sql = node["compiled_code"]
             tree = parse_one(sql)
