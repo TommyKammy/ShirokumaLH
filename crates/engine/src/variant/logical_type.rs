@@ -896,6 +896,12 @@ impl<'a> ScopeCastPass<'a> {
                             Some("DOUBLE")
                         }
                         "CHARINDEX" | "__LH_CHARINDEX" => Some("BIGINT"),
+                        "BASE64_ENCODE"
+                        | "__LH_BASE64_ENCODE"
+                        | "BASE64_DECODE_STRING"
+                        | "__LH_BASE64_DECODE_STRING"
+                        | "TRY_BASE64_DECODE_STRING"
+                        | "__LH_TRY_BASE64_DECODE_STRING" => Some("VARCHAR"),
                         "SPACE" | "__LH_SPACE" | "INSERT" | "__LH_INSERT" => Some("VARCHAR"),
                         "STRTOK" | "__LH_STRTOK" | "DAYNAME" | "MONTHNAME" | "SPLIT_PART"
                         | "__LH_DAYNAME" | "__LH_MONTHNAME" | "__LH_SPLIT_PART" => Some("VARCHAR"),

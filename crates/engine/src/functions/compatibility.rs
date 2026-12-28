@@ -62,7 +62,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
-        ("CHARINDEX", [_, _] | [_, _, _])
+        ("BASE64_ENCODE", [_] | [_, _] | [_, _, _])
+        | ("BASE64_DECODE_STRING" | "TRY_BASE64_DECODE_STRING", [_] | [_, _])
+        | ("CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
         | ("SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
@@ -224,6 +226,8 @@ enum Operation {
     CharIndex,
     Insert,
     Space,
+    Base64Encode,
+    Base64Decode { tolerant: bool },
     Square,
     Divide { null_divisor_zero: bool },
     SplitPart,
@@ -264,6 +268,14 @@ impl ScalarUDFImpl for Compatible {
             (Operation::CharIndex, [a, b, pos]) if text(a) && text(b) && integer(pos) => {
                 Ok(DataType::Int64)
             }
+            (Operation::Base64Encode, [a, rest @ ..])
+                if (text(a) || is_binary_like(a))
+                    && rest.first().is_none_or(integer)
+                    && rest.get(1).is_none_or(text) =>
+            {
+                Ok(DataType::Utf8)
+            }
+            (Operation::Base64Decode { .. }, args) if args.iter().all(text) => Ok(DataType::Utf8),
             (Operation::Space, [n]) if integer(n) => Ok(DataType::Utf8),
             (Operation::Insert, [a, pos, len, b])
                 if text(a) && integer(pos) && integer(len) && text(b) =>
@@ -587,7 +599,11 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Float64(v.map(|x| x * x))
                 }
-                Operation::CharIndex | Operation::Insert | Operation::Space => {
+                Operation::Base64Encode
+                | Operation::Base64Decode { .. }
+                | Operation::CharIndex
+                | Operation::Insert
+                | Operation::Space => {
                     if arrays
                         .iter()
                         .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
@@ -679,6 +695,27 @@ impl ScalarUDFImpl for Compatible {
     }
 }
 
+// The optional alphabet replaces positions 62, 63 and padding, in order.
+fn base64_symbols(value: Option<&ScalarValue>) -> DFResult<[u8; 3]> {
+    let custom = value
+        .and_then(|v| v.try_as_str().flatten())
+        .unwrap_or("")
+        .as_bytes();
+    let mut symbols = *b"+/=";
+    if custom.len() <= 3
+        && custom
+            .iter()
+            .all(|c| c.is_ascii_graphic() && !c.is_ascii_alphanumeric())
+    {
+        symbols[..custom.len()].copy_from_slice(custom);
+        let [a, b, c] = symbols;
+        if a != b && a != c && b != c {
+            return Ok(symbols);
+        }
+    }
+    Err(engine_error(invalid_type("Invalid Base64 alphabet")))
+}
+
 fn text_operation(
     op: &Operation,
     args: &[ScalarValue],
@@ -740,6 +777,73 @@ fn text_operation(
             let (a, b) = (boundary(start)?, boundary(end)?);
             reserve(source.len() - (b - a) + replacement.len())?;
             [&source[..a], replacement, &source[b..]].concat()
+        }
+        Operation::Base64Encode => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let bytes = match &args[0] {
+                ScalarValue::Binary(Some(v))
+                | ScalarValue::BinaryView(Some(v))
+                | ScalarValue::LargeBinary(Some(v)) => v.as_slice(),
+                _ => text(0)?.as_bytes(),
+            };
+            let width = if args.len() > 1 { number(1)? } else { 0 };
+            let symbols = base64_symbols(args.get(2))?;
+            let len = base64::encoded_len(bytes.len(), true)
+                .ok_or_else(|| engine_error(unsupported("Base64 output too large")))?;
+            let breaks = len.saturating_sub(1).checked_div(width).unwrap_or(0);
+            reserve(len.saturating_add(breaks))?;
+            let encoded = STANDARD.encode(bytes);
+            if breaks == 0 && symbols == *b"+/=" {
+                encoded
+            } else {
+                let mut out = String::with_capacity(len + breaks);
+                for (i, c) in encoded.bytes().enumerate() {
+                    if breaks > 0 && i > 0 && i % width == 0 {
+                        out.push('\n');
+                    }
+                    out.push(match c {
+                        b'+' => symbols[0],
+                        b'/' => symbols[1],
+                        b'=' => symbols[2],
+                        _ => c,
+                    } as char);
+                }
+                out
+            }
+        }
+        Operation::Base64Decode { tolerant } => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let source = text(0)?;
+            let symbols = base64_symbols(args.get(1))?;
+            if source.len() > 24 * 1024 * 1024 {
+                return Err(engine_error(unsupported("Base64 input too large")));
+            }
+            let normalized = source
+                .bytes()
+                .filter(|c| !matches!(c, b'\r' | b'\n'))
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c
+                    } else {
+                        symbols
+                            .iter()
+                            .position(|&s| s == c)
+                            .map_or(0, |i| b"+/="[i])
+                    }
+                })
+                .collect::<Vec<_>>();
+            match STANDARD
+                .decode(normalized)
+                .ok()
+                .and_then(|v| String::from_utf8(v).ok())
+            {
+                Some(decoded) => {
+                    reserve(decoded.len())?;
+                    decoded
+                }
+                None if *tolerant => return Ok(ScalarValue::Utf8(None)),
+                None => return Err(engine_error(invalid_type("Invalid Base64 or UTF-8 input"))),
+            }
         }
         Operation::Space => {
             let n = number(0)?;
@@ -1085,6 +1189,17 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_charindex", Operation::CharIndex, 2),
         ("__lh_insert", Operation::Insert, 4),
         ("__lh_space", Operation::Space, 1),
+        ("__lh_base64_encode", Operation::Base64Encode, 1),
+        (
+            "__lh_base64_decode_string",
+            Operation::Base64Decode { tolerant: false },
+            1,
+        ),
+        (
+            "__lh_try_base64_decode_string",
+            Operation::Base64Decode { tolerant: true },
+            1,
+        ),
         ("__lh_square", Operation::Square, 1),
         ("__lh_split_part", Operation::SplitPart, 3),
         ("__lh_strtok", Operation::Strtok, 3),
@@ -1132,13 +1247,16 @@ pub(super) fn register(ctx: &SessionContext) {
             )
         } else if matches!(
             op,
-            Operation::CharIndex | Operation::TimeFromParts | Operation::TimestampFromParts
+            Operation::Base64Decode { .. }
+                | Operation::CharIndex
+                | Operation::TimeFromParts
+                | Operation::TimestampFromParts
         ) {
             Signature::one_of(
                 vec![TypeSignature::Any(arity), TypeSignature::Any(arity + 1)],
                 Volatility::Immutable,
             )
-        } else if op == Operation::Number {
+        } else if matches!(op, Operation::Number | Operation::Base64Encode) {
             Signature::one_of(
                 (1..=3).map(TypeSignature::Any).collect(),
                 Volatility::Immutable,

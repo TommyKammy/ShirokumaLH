@@ -397,6 +397,14 @@ fn later_ctes_do_not_hide_views_from_earlier_ctes() {
 #[test]
 fn analytics_functions_keep_the_capabilities_of_their_arguments() {
     assert_eq!(
+        caps("SELECT TRY_BASE64_DECODE_STRING(BASE64_ENCODE(v)) FROM t"),
+        R
+    );
+    assert_eq!(
+        caps("SELECT BASE64_DECODE_STRING(AI_COMPLETE('model', note)) FROM t"),
+        R.union(E)
+    );
+    assert_eq!(
         caps(
             "SELECT COUNT_IF(TRY_TO_NUMBER(v, 10, 2) > 0), LAST_DAY(MAX(d)), SPLIT(MAX(s), ',') FROM t"
         ),

@@ -721,3 +721,41 @@ async fn character_positions_spaces_and_numeric_square() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn base64_strings_binary_wrapping_and_errors() {
+    check(
+        "SELECT BASE64_ENCODE('雪'), BASE64_ENCODE('abcde',4),
+            BASE64_DECODE_STRING(BASE64_ENCODE('🚀',3,'-_%'),'-_%'),
+            BASE64_ENCODE('f',0,'+/%'),TRY_BASE64_DECODE_STRING('Zg%%','+/%'),
+            BASE64_ENCODE(''),BASE64_DECODE_STRING(''),BASE64_ENCODE(NULL),
+            TRY_BASE64_DECODE_STRING('/w=='),TRY_BASE64_DECODE_STRING('bad!'),
+            TRY_BASE64_DECODE_STRING('Zg==','+/%'),BASE64_DECODE_STRING(NULL)",
+        &[
+            Some("6Zuq"),
+            Some("YWJj\nZGU="),
+            Some("🚀"),
+            Some("Zg%%"),
+            Some("f"),
+            Some(""),
+            Some(""),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+    check("SELECT BASE64_ENCODE(x'fbff',0,'-_%')", &[Some("-_8%")]).await;
+    for sql in [
+        "SELECT BASE64_DECODE_STRING('!')",
+        "SELECT BASE64_DECODE_STRING('/w==')",
+        "SELECT BASE64_ENCODE('x',-1)",
+        "SELECT BASE64_ENCODE('x',0,'+++')",
+        "SELECT BASE64_DECODE_STRING('Zg==','1234')",
+        "SELECT BASE64_ENCODE(1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

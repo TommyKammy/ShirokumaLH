@@ -101,6 +101,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("ASCII", R),
     ("BASE64_DECODE_STRING", R),
     ("BASE64_ENCODE", R),
+    ("TRY_BASE64_DECODE_STRING", R),
     ("CHARINDEX", R),
     ("CHR", R),
     ("CONCAT", R),

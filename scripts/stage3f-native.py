@@ -82,6 +82,15 @@ def test_ctas(port, writer, db, wh):
     limits = writer.execute("""SELECT TRY_TO_DOUBLE('+inf'), TRY_TO_DOUBLE('-nan'),
         TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?)""", ("\u00a01\u00a0", "\t1.25\t")).fetchall()
     assert limits == [(float("inf"), None, None, 1.25)], limits
+    writer.execute("""CREATE TABLE encoded_labels AS
+        SELECT i, BASE64_ENCODE(v,0,'-_%') AS encoded,
+        BASE64_DECODE_STRING(BASE64_ENCODE(v,4)) AS decoded,
+        TRY_BASE64_DECODE_STRING(raw) AS imported
+        FROM (VALUES (1,'雪','6Zuq'),(2,'f','/w=='),(3,NULL,'!')) t(i,v,raw)""")
+    labels = writer.execute("SELECT encoded, decoded, imported FROM encoded_labels ORDER BY i").fetchall()
+    assert labels == [("6Zuq", "雪", "雪"), ("Zg%%", "f", None), (None, None, None)], labels
+    assert writer.fetch_arrow_table().schema.types == [pa.string()] * 3
+    check_error(writer, "SELECT BASE64_DECODE_STRING('!')", "INVALID_VALUE_FOR_TYPE")
     writer.execute("""CREATE TABLE parsed_sales AS SELECT STRTOK(label,'./',2) AS category,
         STARTSWITH(label,'JP') AS domestic, ENDSWITH(label,'csv') AS csv_file,
         TRY_TO_BOOLEAN(active) AS active, TRY_TO_DOUBLE(rate) AS rate
@@ -113,7 +122,7 @@ def test_ctas(port, writer, db, wh):
         cur.execute(f"USE WAREHOUSE {wh}")
         cur.execute(f"USE SCHEMA {db}.S")
         assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {
-            "CONVERTED", "EMPTY_RESULT", "MART", "PARSED_SALES"}
+            "CONVERTED", "EMPTY_RESULT", "MART", "PARSED_SALES", "ENCODED_LABELS"}
         rows = cur.execute("SELECT * FROM mart ORDER BY i").fetchall()
         assert rows == [(1, "Thu", "Feb", "a", Decimal("0.00"), None),
                         (2, None, None, "c", Decimal("0.00"), None),
