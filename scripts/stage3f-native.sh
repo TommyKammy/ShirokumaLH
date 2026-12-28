@@ -75,14 +75,35 @@ run_engine() {
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
 start engine "$engine" run_engine
+secret=$(openssl rand -hex 32)
 run_edge() {
   cd apps/edge
   exec env ENGINE_COMMAND="" ENGINE_URL="http://127.0.0.1:$engine" \
   PUBLIC_URL="http://localhost:$edge" SHIROKUMA_EDGE_LISTEN="127.0.0.1:$edge" \
-  SHIROKUMA_EDGE_DATA="$work/data" BETTER_AUTH_SECRET="$(openssl rand -hex 32)" \
+  SHIROKUMA_EDGE_DATA="$work/data" BETTER_AUTH_SECRET="$secret" \
   ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev ALLOW_SIGNUP=1 \
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --restart ]]; then
+  [[ -n "$project" ]] || { echo "--restart requires --isolated" >&2; exit 2; }
+  probe() {
+    PYTHONPATH=clients/python python3 -B scripts/stage3f_restart.py "$edge" "$1" "$work/op"
+  }
+  crash() {
+    kill -KILL "$1"
+    wait "$1" 2>/dev/null || true
+  }
+  probe init
+  crash "${pids[0]}"
+  pids=("${pids[1]}")
+  start engine "$engine" run_engine
+  probe engine
+  crash "${pids[0]}"
+  pids=("${pids[1]}")
+  start edge "$edge" run_edge
+  probe edge
+  exit 0
+fi
 LH_ENGINE_PID="${pids[0]}" LH_EDGE_PID="${pids[1]}" \
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f-native.py "$edge" "$@"
