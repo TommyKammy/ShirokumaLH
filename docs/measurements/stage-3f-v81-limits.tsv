@@ -28,8 +28,8 @@ id	metric
 07b-003	throughput rows/s ge
 07b-004	peak bytes le
 09c-004	duration ms le
-09c-028	scheduled ms le,accepted ms le
-09c-029	scheduled ms le,accepted ms le
+09c-028	scheduled ms le,accept_to_commit ms le
+09c-029	scheduled ms le,accept_to_commit ms le
 09c-044	duration ms le
 09c-103	recovery ms le,elapsed ms le
 09c-104	recovery ms le,elapsed ms le

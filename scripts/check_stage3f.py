@@ -18,8 +18,8 @@ FIELDS = ["条件ID", "由来", "指摘", "入力・着眼点", "期待結果", 
 EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
-SUMMARY = "3ded9cb41da05ebaa5c47487aa8621475481b9df0ecac08bdcd1dcfe6cd8877b"
-SOURCES = "4c3ebe81f96fe7278ebfa97d484fc2870c8b6056fec03ee6ba2610504ec058e7"
+SUMMARY = "15a2d617cbec464f142daddedfeaaff170a9578ed6c007907f29be392d5a07cf"
+SOURCES = "59b18c3b66f204eff82d1cb9075e236730fb29c7cbaf51ba008fc821e3721662"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -186,6 +186,13 @@ def audit(root=ROOT, vault=None):
     require({r[1] for r in (line.split("\t") for line in delta) if r[2] == "retest"} ==
             {k for k in flat if k not in prior_rows or integrated(k[:3])} |
             set(policy_table("resource", root)), "8.1 retest")
+    decisions = policy_table("adr", root)
+    for unit, parents in dag.items():
+        refs = set(decisions[unit].split()) - {"-"}
+        require(all(set(decisions[k].split()) - {"-"} <= refs for k in parents),
+                f"ADR dependency {unit}")
+    require({k for k in units if "10a" in ancestors[k]} ==
+            {k for k in units if k in ("10b", "10c") or integrated(k)}, "route dependency")
     require(list(prior_rows) == [row[1] for row in changes] and legacy.keys() <= flat.keys(),
             "migration coverage")
     for prior, current, action, reason in changes:
@@ -361,11 +368,14 @@ def check_decision_docs(folder, expected, meta):
     policy = policy_table("adr")
     adrs = {p.name[:4]: digest(p.read_bytes()) for p in (ROOT / "docs/adr").glob("000[4-8]-*")}
     versions = {}
+    owners = {r[10] for r in expected.values()}
+    for doc in meta.values():
+        if "_verified_release" in doc:
+            owners.update(doc["_verified_release"]["owners"])
     for unit, doc in meta.items():
         refs = doc.get("decisions", {})
         required = set(policy[unit].split()) - {"-"}
         require(isinstance(refs, dict) and set(refs) == required, f"ADR scope {unit}")
-        owners = {r[10] for r in expected.values() if r[1].startswith(unit)}
         for key, stamp in refs.items():
             require(re.fullmatch("[0-9a-f]{64}", stamp) and
                     versions.setdefault(key, stamp) == stamp, "ADR version")
@@ -377,6 +387,33 @@ def check_decision_docs(folder, expected, meta):
                     set(item["units"]) == {k for k, v in policy.items() if key in v.split()} and
                     item["approved_by"] not in owners and
                     approval(item, "approved_by") <= approval(doc, "approved_by"), "ADR approval")
+
+    # ADR-0008 is a common contract. Only descendants of 10a need a selected route.
+    required = {u for u in policy if u in ("10b", "10c") or integrated(u)}
+    selected = required & meta.keys()
+    require(all(("route" in d) == (u in selected) for u, d in meta.items()), "route scope")
+    if selected:
+        stamps = {meta[u]["route"] for u in selected}
+        require(len(stamps) == 1, "route version")
+        stamp = stamps.pop()
+        require(re.fullmatch("[0-9a-f]{64}", stamp), "route digest")
+        item = parse(hashed(folder / "decisions" / (stamp + ".json"), stamp))
+        approved = approval(item, "approved_by")
+        basis = item["basis"]
+        require(set(basis) == {"00a", "10a"}, "route basis")
+        receipt_checks(basis, {}, {}, before=approved)
+        contract = parse(hashed(folder / "decisions" / (versions["0008"] + ".json"),
+                                versions["0008"]))
+        require(item["source"] == adrs["0008"] and item["common"] == versions["0008"] and
+                item["status"] == "selected" and valid(item["choice"]) and
+                valid(item["revision"]) and valid(item["reason"]) and
+                item["approved_by"] not in owners and
+                approval(contract, "approved_by") <= approved, "route approval")
+        for unit in selected:
+            require(approved <= approval(meta[unit], "approved_by"), "route order")
+            if integrated(unit):
+                prior = meta[unit]["_impact"]["prior"]
+                require(all(prior[k] == v for k, v in basis.items()), "route completion")
 
 
 # Trial-specific limits augment, never replace, the fixed and per-ID rules.

@@ -77,7 +77,7 @@ class TestEvidence(unittest.TestCase):
         self.make_bundle("00a")
 
     def make_bundle(self, unit, profiles=("small",), additional=()):
-        if unit and check.integrated(unit):
+        if unit and (check.integrated(unit) or unit in ("10b", "10c")):
             self.save_checkpoint = unit == "07a"
             self.make_bundle(None, profiles, additional)
             self.scope = [r for r in self.scope if r[1].startswith(unit)]
@@ -262,13 +262,27 @@ class TestEvidence(unittest.TestCase):
         return receipts
 
     def seal(self):
+        common = json.loads((self.root / "baselines/10b.json").read_text())["decisions"]["0008"]
+        directory = self.root / "decisions"
+        source = json.loads((directory / (common + ".json")).read_text())["source"]
+        stamp = self.dump(directory / "draft", {
+            "revision": "1", "status": "selected", "choice": "local", "reason": "example",
+            "source": source, "common": common, "basis": self.tickets({"00a", "10a"}),
+            "approved_at": self.date, "approved_by": "C"})
+        (directory / "draft").replace(directory / (stamp + ".json"))
+        for unit in ("10b", "10c"):
+            self.refresh(unit, route=stamp)
+        origins = self.root / "origins.tsv"
+        keys = check.read_rows(origins.read_bytes(), check.EXPECTED)
+        self.save(origins, [check.EXPECTED] + [r for r in self.scope if tuple(r[1:4]) in keys])
         prior = self.tickets(check.ancestors("06c"))
         impact = self.root / "impact.json"
         release = self.root / "release.json"
         ih = self.dump(impact, {**json.loads(impact.read_text()), "prior": prior})
-        rh = self.dump(release, {**json.loads(release.read_text()), "impact": ih})
+        rh = self.dump(release, {**json.loads(release.read_text()), "impact": ih,
+                                 "origins": check.digest(origins.read_bytes())})
         for u in self.conditions.keys() - prior.keys():
-            self.refresh(u, release=rh)
+            self.refresh(u, release=rh, route=stamp)
         subset = check.ancestors("07a")
         self.completions = self.tickets(subset)
         self.through()
@@ -518,6 +532,55 @@ class TestEvidence(unittest.TestCase):
             doc["decisions"][key] = stamp
             with self.assertRaisesRegex(ValueError, "ADR approval"):
                 check.check_decision_docs(self.root, {}, {"05c": doc})
+
+    def test_named_wait_bounds(self):
+        for code in ("09c-028", "09c-029"):
+            self.assertEqual(check.policy_table("limits")[code],
+                             "scheduled ms le,accept_to_commit ms le")
+
+    def test_route_selection_and_time(self):
+        self.make_bundle("10b")
+        self.assertEqual(self.verify(self.rows, "10b"), len(self.scope))
+        path = self.root / "baselines/10b.json"
+        doc = json.loads(path.read_text())
+        directory = self.root / "decisions"
+        item = json.loads((directory / (doc["route"] + ".json")).read_text())
+        without = {k: v for k, v in doc.items() if k != "route"}
+        with self.assertRaisesRegex(ValueError, "route scope"):
+            check.check_decision_docs(self.root, {}, {"10b": without})
+        for change, error in (({"status": "pending"}, "route approval"),
+                              ({"common": "a"*64}, "route approval"),
+                              ({"approved_at": self.date.replace("08:", "09:")}, "route order"),
+                              ({"approved_at": self.date.replace("08:", "07:")}, "after impact")):
+            stamp = self.dump(directory / "draft", {**item, **change})
+            (directory / "draft").rename(directory / (stamp + ".json"))
+            self.refresh("10b", route=stamp)
+            self.freeze()
+            with self.assertRaisesRegex(ValueError, error):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="10b")
+
+    def test_route_basis_and_approval_separation(self):
+        self.make_bundle(None)
+        expected = check.read_rows(self.manifest.read_bytes(), check.EXPECTED)
+        meta = check.baselines(expected, self.root)
+        check.release_checks(self.root, expected, meta, self.conditions)
+        # C approved the ADRs. Even a future assignment or an uninvolved survey conflicts.
+        owners = meta["06c"]["_verified_release"]["owners"]
+        owners.append("C")
+        with self.assertRaisesRegex(ValueError, "ADR approval"):
+            check.check_decision_docs(self.root, expected, meta)
+        owners.pop()
+        row = next(r for r in self.scope if r[1].startswith("00d"))
+        with self.assertRaisesRegex(ValueError, "ADR approval"):
+            check.check_decision_docs(self.root, {"survey": row[:10] + ["C", "B"]}, meta)
+        self.assertEqual(set(meta["02d"]["decisions"]), {"0004", "0005", "0006"})
+        meta["02d"]["decisions"].pop("0006")
+        with self.assertRaisesRegex(ValueError, "ADR scope 02d"):
+            check.check_decision_docs(self.root, expected, meta)
+        meta["02d"]["decisions"]["0006"] = meta["05a"]["decisions"]["0006"]
+        meta["06c"]["_impact"]["prior"]["10a"]["proofs"] = "f"*64
+        with self.assertRaisesRegex(ValueError, "route completion"):
+            check.check_decision_docs(self.root, expected, meta)
 
     def test_trial_specific_bounds_and_actual_config(self):
         self.make_bundle(None, additional=("01c-005",))
