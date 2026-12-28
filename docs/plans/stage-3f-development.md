@@ -43,7 +43,7 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 | [LAST_DAY](https://docs.snowflake.com/en/sql-reference/functions/last_day) | DATE・TIMESTAMPから月末、四半期末、年末のDATEを返す。既定は月末。週末は未対応 |
 | CREATE TABLE AS SELECT | TIME・TIMESTAMP_NTZはマイクロ秒、UInt64の順位はBIGINTに変換。表現できない端数・範囲外の値はデータファイル書込前に拒否。タイムゾーン付き時刻列の保存は未対応 |
 
-比較用に固定した[従来の互換性表](../spec/snowflake-compat.md)のCTAS対応範囲は変更前のもの。[関数試験](../../crates/engine/src/functions/compatibility_tests.rs)と[CTAS試験](../../crates/engine/src/ctas.rs)は、外部カタログを使わずに実行する。SQL APIでの表の公開、Python・BIでの再読取や全関数の対応状況は別途確認する。
+比較用に固定した[従来の互換性表](../spec/snowflake-compat.md)のCTAS対応範囲は変更前のもの。[関数試験](../../crates/engine/src/functions/compatibility_tests.rs)と[CTAS試験](../../crates/engine/src/ctas.rs)は、外部カタログを使わずに実行する。ネイティブのSQL API・Python経由の検証は末尾の手順を使う。
 
 ## どこまで確認するか
 
@@ -54,3 +54,16 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 [00aの個人用手順](../measurements/stage-3f-00a/operations.md) では、G82-07の開発証跡の復元を同一ディスクの別領域で確認できる。書込みと検算を処理で分け、同じ非rootユーザーで実行できる。ディスク故障時には証跡を失う可能性がある。失った世代の合格は持ち越さず、必要な範囲を再採取する。製品のバックアップ・復元試験とは区別する。
 
 **00a正式採取は本人の明示承認まで保留。** Cloudflareの本番検証・課金・配備も別途保留する。
+
+### ネイティブ版のSQL APIから保存結果を確認する
+
+開発用のLakekeeper・SeaweedFSが起動済みで、Rust・Nodeの依存関係とPythonのpyarrowが利用できる場合に実行する。開発用の固定設定はローカル専用。既存のサービスを初期化しない。
+
+```sh
+cargo build --locked --offline -p shirokuma-server
+CARGO_NET_OFFLINE=true apps/edge/scripts/build-core.sh
+pnpm --filter @shirokumalh/edge build:node
+uv run --offline --with pyarrow bash scripts/stage3f-native.sh
+```
+
+[試験](../../scripts/stage3f-native.py)は一時的なNodeエッジとエンジンを起動し、Pythonクライアントから専用DBに書き込む。別セッションで10列の値・Arrow型・論理型と空結果を照合する。1マイクロ秒未満の端数は保存を拒否し、失敗した表が公開されていないことも確認する。終了時に試験用DBとウェアハウスをDROPする。物理ファイルの即時消去、BI、Workers環境の検証は含まない。
