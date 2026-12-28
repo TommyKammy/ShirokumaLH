@@ -300,6 +300,9 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     match name.as_str() {
+        "MODE" | "PERCENTILE_DISC" if f.over.is_some() => {
+            return Err(unsupported(format!("Windowed {name} is not supported")));
+        }
         "MODE" => {
             let a = positional_exprs(f).ok_or_else(|| syntax("Invalid MODE"))?;
             let [x] = a.as_slice() else {
@@ -2034,6 +2037,17 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, StringArray};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
+    #[test]
+    fn never_collapse_window_aggregates() {
+        for call in ["MODE(x)", "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x)"] {
+            rewrite_expr(&mut parse_expr_sql(call).unwrap()).unwrap();
+            for window in ["()", "(PARTITION BY k)"] {
+                let mut expr = parse_expr_sql(&format!("{call} OVER {window}")).unwrap();
+                assert!(rewrite_expr(&mut expr).is_err());
+            }
+        }
+    }
+
     fn session_with_table() -> SessionContext {
         let ctx = crate::engine::base_session(&crate::SecurityContext::default());
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
