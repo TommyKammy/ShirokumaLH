@@ -29,6 +29,21 @@ def record(directory):
                                         for n in branches if isinstance(n.expression, exp.Table)})
             event.update(table=node["alias"], columns=columns)
         events.append(event)
+    # Expand value dependencies across the models built by this invocation.
+    models = {e["table"]: e["columns"] for e in events if "table" in e}
+
+    def origins(column, path):
+        if column in path:
+            raise ValueError("cyclic column dependency")
+        table, field = column.split(".", 1)
+        if table not in models:
+            return {column}
+        return set().union(*(origins(c, path | {column}) for c in models[table][field]))
+
+    for event in events:
+        if "table" in event:
+            event["origins"] = {field: sorted(origins(event["table"]+"."+field, set()))
+                                for field in event["columns"]}
     (directory / "lineage.json").write_text(json.dumps(
         dict(invocation=invocation, events=events), indent=2) + "\n")
     return events
