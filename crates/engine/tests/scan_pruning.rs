@@ -271,6 +271,10 @@ async fn commit_added(base: &Table, files: Vec<DataFile>, operation: u128) -> Ta
     )
     .await
     .unwrap();
+    apply_commit(base, commit)
+}
+
+fn apply_commit(base: &Table, commit: shirokuma_engine::snapshot::BuiltCommit) -> Table {
     let updates: Vec<TableUpdate> = serde_json::from_value(commit.body.updates).unwrap();
     let mut builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
     for update in updates {
@@ -1357,4 +1361,80 @@ async fn rewrite_aligns_only_the_complete_file_from_raw_input() {
     assert_eq!(projected[0].num_columns(), 1);
     assert_eq!(ids(&projected), (10..20).collect::<Vec<_>>());
     assert_eq!(counters.path(&paths[1]), 0);
+}
+
+#[tokio::test]
+async fn repeated_truncate_discards_dead_manifests_without_reading_them() {
+    let counters = ReadCounters::default();
+    let (table, _) = three_file_table(counters.clone(), "memory://truncate-list").await;
+    let truncate = || SnapshotChange {
+        remove_all: true,
+        ..Default::default()
+    };
+    let first = build_commit(&table, truncate(), &evidence(21), "truncate")
+        .await
+        .unwrap();
+    let empty = apply_commit(&table, first);
+    let list = empty
+        .manifest_list_reader(empty.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert!(!list.entries().is_empty());
+    counters.reset();
+    let second = build_commit(&empty, truncate(), &evidence(22), "truncate")
+        .await
+        .unwrap();
+    let latest = apply_commit(&empty, second);
+    for mf in list.entries() {
+        assert_eq!(counters.path(&mf.manifest_path), 0);
+    }
+    let latest_list = latest
+        .manifest_list_reader(latest.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert!(latest_list.entries().is_empty());
+    assert_eq!(dml::file_tasks(&table).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn unfinished_or_oversized_scans_cannot_supply_a_rewrite() {
+    use futures::StreamExt;
+    for large in [false, true] {
+        let counters = ReadCounters::default();
+        let base = table_on(
+            metadata("memory://capture"),
+            counting_file_io(counters.clone()),
+        );
+        let text = "a".repeat(if large { 8 * 1024 * 1024 } else { 12 });
+        let batch = input_batch(&arrow_schema(&base), &[1, 2], &[1, 2], [text, "end".into()]);
+        let files = dml::write_data_files(&base, vec![batch], &evidence(1))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let table = commit_added(&base, files, 2).await;
+        let pinned = PinnedTable::pin(table, None, None).unwrap();
+        let (tasks, raw) = dml::RawFiles::for_rewrite(
+            &pinned,
+            &ResolvedPolicies::none(),
+            &dml::Hidden::choose(&Default::default()),
+        )
+        .await
+        .unwrap();
+        let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+        let plan = raw.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        if large {
+            while let Some(batch) = stream.next().await {
+                batch.unwrap();
+            }
+        }
+        drop(stream);
+        counters.reset();
+        let batches = raw.rewrite_batches(0, &pinned.schema()).await.unwrap();
+        assert_eq!(ids(&batches), [1, 2]);
+        assert!(counters.path(tasks[0].data_file_path()) > 0);
+    }
 }
