@@ -1299,7 +1299,7 @@ async fn append_reuses_parent_manifests_and_rewrite_still_checks_missing_files()
 }
 
 #[tokio::test]
-async fn rewrite_reuses_only_the_complete_file_with_matching_schema() {
+async fn rewrite_aligns_only_the_complete_file_from_raw_input() {
     let counters = ReadCounters::default();
     let (table, paths) = three_file_table(counters.clone(), "memory://cow-reuse").await;
     let pinned = PinnedTable::pin(table, None, None).unwrap();
@@ -1355,5 +1355,6 @@ async fn rewrite_reuses_only_the_complete_file_with_matching_schema() {
         .await
         .unwrap();
     assert_eq!(projected[0].num_columns(), 1);
-    assert!(counters.path(&paths[1]) > 0);
+    assert_eq!(ids(&projected), (10..20).collect::<Vec<_>>());
+    assert_eq!(counters.path(&paths[1]), 0);
 }

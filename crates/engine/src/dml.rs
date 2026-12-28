@@ -216,7 +216,15 @@ pub async fn read_file(
 
 // Per statement, publish only an entire raw file at EOF. No projected,
 // masked or partially consumed batch may become the basis for a rewrite.
-type CompleteFile = Arc<std::sync::OnceLock<(u32, Vec<RecordBatch>)>>;
+#[derive(Default)]
+struct CompleteFile(std::sync::OnceLock<(u32, Vec<RecordBatch>)>);
+
+impl std::fmt::Debug for CompleteFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompleteFile").finish_non_exhaustive()
+    }
+}
+
 const REUSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 生の読み込み（削除ファイルを適用した後、ポリシーを適用する前）を、隠れた列付きで返すテーブルプロバイダ。
@@ -225,7 +233,7 @@ pub struct RawFiles {
     schema: SchemaRef,
     partitions: Vec<Arc<FilePart>>,
     candidates: Option<crate::pinned::PinnedTable>,
-    complete: Option<CompleteFile>,
+    complete: Option<Arc<CompleteFile>>,
 }
 
 impl RawFiles {
@@ -279,7 +287,8 @@ impl RawFiles {
         Ok((tasks, raw))
     }
 
-    /// A physical schema with hidden row identities must still be read in full.
+    /// As in read_file, align from the original physical input. The logical
+    /// predicate projection omits internal fields such as the row UUID.
     pub async fn rewrite_batches(
         &self,
         index: u32,
@@ -289,11 +298,10 @@ impl RawFiles {
             .partitions
             .get(index as usize)
             .ok_or_else(|| EngineError::internal("Unknown rewrite file"))?;
-        if part.base == *schema
-            && let Some((file, batches)) = self.complete.as_ref().and_then(|slot| slot.get())
+        if let Some((file, batches)) = self.complete.as_ref().and_then(|slot| slot.0.get())
             && *file == index
         {
-            return Ok(batches.clone());
+            return batches.iter().map(|batch| align(batch, schema)).collect();
         }
         read_file(&part.task, &part.file_io, schema).await
     }
@@ -374,8 +382,7 @@ impl TableProvider for RawFiles {
             .candidate_paths(filters)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let single = paths.as_ref().map_or(self.partitions.len(), BTreeSet::len) == 1;
-        let partitions: Vec<Arc<dyn PartitionStream>> = self
+        let selected: Vec<_> = self
             .partitions
             .iter()
             .filter(|p| {
@@ -383,6 +390,10 @@ impl TableProvider for RawFiles {
                     .as_ref()
                     .is_none_or(|paths| paths.contains(p.task.data_file_path()))
             })
+            .collect();
+        let single = selected.len() == 1 && limit.is_none();
+        let partitions: Vec<Arc<dyn PartitionStream>> = selected
+            .into_iter()
             .map(|p| -> Arc<dyn PartitionStream> {
                 if single && let Some(slot) = &self.complete {
                     Arc::new(FilePart {
@@ -416,7 +427,7 @@ impl TableProvider for RawFiles {
 
 #[derive(Clone, Debug)]
 struct FilePart {
-    capture: Option<CompleteFile>,
+    capture: Option<Arc<CompleteFile>>,
     index: u32,
     task: FileScanTask,
     file_io: FileIO,
@@ -453,20 +464,21 @@ impl PartitionStream for FilePart {
                 async move {
                     let Some(batch) = inner.next().await else {
                         if let Some((slot, _, batches)) = capture {
-                            let _ = slot.set((index, batches));
+                            let _ = slot.0.set((index, batches));
                         }
                         return Ok(None);
                     };
-                    let batch = batch
+                    let raw = batch
                         .map_err(EngineError::from)
-                        .and_then(|batch| align(&batch, &base))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let batch =
+                        align(&raw, &base).map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let n = batch.num_rows();
                     let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
                     if let Some((_, size, batches)) = &mut capture {
-                        *size = size.saturating_add(batch.get_array_memory_size());
+                        *size = size.saturating_add(raw.get_array_memory_size());
                         if *size <= REUSE_BYTES && batches.len() < 1024 {
-                            batches.push(batch);
+                            batches.push(raw);
                         } else {
                             capture = None;
                         }
