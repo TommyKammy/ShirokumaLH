@@ -1123,4 +1123,15 @@ async fn rewrite_spans_disjoint_sequences_and_reuses_untouched_manifest() {
         pairs(&rows.batches),
         vec![(1, "11".into()), (2, "2".into())]
     );
+    // The surviving rows now come from a rewrite and an older untouched INSERT.
+    f.owner(
+        "MERGE INTO DB.S.T T USING (SELECT 1 AS ID UNION ALL SELECT 2) S
+        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=T.V+S.ID",
+    )
+    .await;
+    let rows = f.owner("SELECT ID,V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&rows.batches),
+        vec![(1, "12".into()), (2, "4".into())]
+    );
 }
