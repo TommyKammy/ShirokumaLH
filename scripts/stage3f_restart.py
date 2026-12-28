@@ -152,6 +152,19 @@ def probe(port, phase, path):
                     assert reader.execute(
                         "SELECT * FROM points ORDER BY id"
                     ).fetchall() == [(1, 15), (3, 30)]
+                    cur.execute("BEGIN")
+                    cur.execute("UPDATE points SET amount=amount+1 WHERE id=1")
+                    for direct in ("/*update*/ UPDATE TEST_DB.S.points SET amount=0", "DELETE FROM points WHERE id=3","INSERT INTO points VALUES (4,11)", "MERGE INTO points t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE"):
+                        try:
+                            reader.execute(direct)
+                        except lh.Error as err:
+                            assert err.code=="COMMIT_CONFLICT",err
+                        else:
+                            raise AssertionError(direct)
+                    reader.execute("UPDATE sales SET id=4 WHERE id=4")
+                    cur.execute("ROLLBACK")
+                    reader.execute("UPDATE points SET amount=15 WHERE id=1")
+                    print("OK direct DML exclusion",flush=True)
                     print("OK native point transaction", flush=True)
                     for action in ("ROLLBACK", "COMMIT"):
                         cur.execute("BEGIN")

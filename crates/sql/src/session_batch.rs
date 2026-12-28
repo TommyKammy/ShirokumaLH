@@ -362,3 +362,41 @@ fn range_and_insert() {
     ops.push("SELECT SUM(v) FROM t WHERE id BETWEEN 1 AND 3".into());
     crate::parse(&plan(&ops).unwrap().sql).unwrap();
 }
+
+/// Conservative name for direct-write exclusion. Unknown syntax uses a global fence.
+pub fn direct_name(tokens: &[Token]) -> Option<Vec<String>> {
+    let (first, mut rest) = tokens.split_first()?;
+    if first.is_word("DELETE") {
+        if !rest.first()?.is_word("FROM") {
+            return None;
+        }
+        rest = &rest[1..];
+    } else if first.is_word("INSERT")
+        || first.is_word("MERGE")
+        || first.is_word("TRUNCATE")
+        || first.is_word("COPY")
+    {
+        while rest.first().is_some_and(|t| {
+            ["INTO", "OVERWRITE", "TABLE"]
+                .iter()
+                .any(|kw| t.is_word(kw))
+        }) {
+            rest = &rest[1..];
+        }
+    } else if !first.is_word("UPDATE") {
+        return None;
+    }
+    let mut parts = vec![];
+    loop {
+        parts.push(match &rest.first()?.kind {
+            Kind::Word(w) => w.to_ascii_uppercase(),
+            Kind::Quoted(q) => q.clone(),
+            _ => return None,
+        });
+        if !rest.get(1).is_some_and(|t| t.is_symbol(".")) {
+            break;
+        }
+        rest = &rest[2..];
+    }
+    (parts.len() <= 3).then_some(parts)
+}

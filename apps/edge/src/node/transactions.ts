@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 import type { DatabaseSync } from "node:sqlite";
 import { CoreFailure, edgeError, uuid7, type CoreWasm } from "../core/wasm";
@@ -24,6 +25,8 @@ function expired(batch: Batch, now: number) {
 export function transactions(db: DatabaseSync, clock = Date.now) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
+  db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
+  const directBusy = new Set<string>();
   const commits = new Map<string, Promise<void>>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
@@ -33,7 +36,52 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
     const row = db.prepare("SELECT payload FROM point_batches WHERE id=?").get(key);
     if (busy.has(key)) throw edgeError("COMMIT_CONFLICT", "Concurrent transaction request.");
 
-    if (!row && !begin && !(cmd === "COMMIT" && operation)) return run(sql, operation);
+    if (!row && !begin && !(cmd === "COMMIT" && operation)) {
+      const c = core.call({op:"classify", sql});
+      if (/^SHOW\s+OPERATIONS\s+ID\s*=/i.test(cmd)) {
+        const result=await run(sql,operation);
+        if (result.ok) {
+          const data = await result.clone().json() as { rows?: unknown[][] };
+          const proof=data.rows?.[0];
+          if (data.rows?.length===1 && proof && typeof proof[0]==="string" &&
+              (proof[2]==="COMMITTED" || (proof[2]==="FAILED" && proof.at(-1)==="RETRY_WITH_NEW_ID")) &&
+              !directBusy.has(proof[0]))
+            db.prepare("DELETE FROM direct_fences WHERE operation=?").run(proof[0]);
+        }
+        return result;
+      }
+      if (!(c.simple_update || c.simple_delete || c.merge || c.overwrite || c.insert_select ||
+            c.insert_values || c.truncate || c.copy_into || c.maintenance || c.wap_publish))
+        return run(sql, operation);
+      const parts = c.write_table;
+      const target = parts?.length ? JSON.stringify([session.database,session.schema].slice(0,3-parts.length).concat(parts)) : "*";
+      const id = (operation ?? uuid7()).toLowerCase();
+      const digest = createHash("sha256").update(sql).digest("hex");
+      const existing = db.prepare("SELECT * FROM direct_fences WHERE operation=?").get(id);
+      if (directBusy.has(id) || (existing && (existing.digest !== digest || existing.target !== target)))
+        throw edgeError("COMMIT_CONFLICT","Resolve original direct operation first.");
+      for (const entry of db.prepare("SELECT id,payload FROM point_batches").all()) {
+        const b: Batch = JSON.parse(String(entry.payload));
+        if (b.aborted || (!busy.has(String(entry.id)) && expired(b,clock()))) continue;
+        if (b.locks.some(k => target === "*" || JSON.stringify(JSON.parse(k).slice(0,3)) === target))
+          throw edgeError("COMMIT_CONFLICT","A session reserved the target table.");
+      }
+      db.prepare("INSERT OR IGNORE INTO direct_fences VALUES (?,?,?)").run(id,target,digest);
+      busy.add(key);
+      directBusy.add(id);
+      const release = () => db.prepare("DELETE FROM direct_fences WHERE operation=?").run(id);
+      try {
+        const result = await run(sql, id);
+        if (result.ok) release();
+        return result;
+      } catch (e) {
+        if (e instanceof CoreFailure && e.code !== "OPERATION_OUTCOME_UNKNOWN" && !existing) release();
+        throw e;
+      } finally {
+        busy.delete(key);
+        directBusy.delete(id);
+      }
+    }
     busy.add(key);
     const save = (batch: Batch) => {
       db.prepare("INSERT OR REPLACE INTO point_batches VALUES (?,?)").run(key, JSON.stringify({ ...batch, touched: clock() }));
@@ -121,6 +169,9 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
           save(state);
           return await run(plan.sql);
         }
+        const target = JSON.stringify([session.database,session.schema,plan.table]);
+        if (db.prepare("SELECT 1 FROM direct_fences WHERE target IN (?, '*')").get(target))
+          throw edgeError("COMMIT_CONFLICT","Resolve direct write before reserving keys.");
         const locks = plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]));
         // No await between conflict check and reservation.
         for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {

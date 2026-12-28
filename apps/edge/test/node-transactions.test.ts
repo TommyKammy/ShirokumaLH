@@ -85,3 +85,30 @@ it("expires abandoned reservations without silently resuming autocommit", async 
     db.close();
   }
 });
+
+it("excludes direct DML and deferred reservations in both directions", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const core = {call: ({op}: {op:string}) => op === "classify"
+      ? {simple_update:true, write_table:["D","S","T"]}
+      : {table:"T", keys:["1"],sql:"MERGE"}} as unknown as CoreWasm;
+    const context = {database:"D",schema:"S"} as SessionInfo;
+    const dispatch = transactions(db);
+    const send = (key:string, sql:string, run = async () => new Response()) =>
+      dispatch(core,key,sql,context,"01947ca3-7ac6-7000-8000-000000000001",run);
+    const direct = "UPDATE D.S.T SET v=1";
+    await send("a","BEGIN");
+    await send("a","DELETE FROM t WHERE id=1");
+    await expect(send("b",direct)).rejects.toMatchObject({code:"COMMIT_CONFLICT"});
+    await send("a","ROLLBACK");
+    let finish!: (r: Response) => void;
+    const pending = send("b",direct,() => new Promise<Response>(res => { finish=res; }));
+    await send("a","BEGIN");
+    await expect(send("a","DELETE FROM t WHERE id=1")).rejects.toMatchObject({code:"COMMIT_CONFLICT"});
+    finish(new Response());
+    await pending;
+    await send("a","ROLLBACK");
+    await send("a","BEGIN");
+    await send("a","DELETE FROM t WHERE id=1");
+  } finally { db.close(); }
+});
