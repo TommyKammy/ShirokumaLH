@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import socket
+import time
 import worker00
 
 import collect00 as job
@@ -33,12 +34,13 @@ def sample_envelope(guest, env, stores):
     bundles = runtime.pop("bundles")
     limits = r.profile()["limits"][env].copy()
     limits.pop("runner_slots")
-    frames = dict(limits=limits, env=env, utc_ms=1234, runtime=runtime)
+    ms = time.time_ns() // 1_000_000
+    frames = dict(limits=limits, env=env, utc_ms=ms, runtime=runtime)
     toy = dict(healthy(env), storageEmpty=True, store=f"/data/lh00a-probe-{len(stores)}")
     data = [dict(frames, phase="enter"),
             dict(phase="before", wasm=r.profile()["files"]["apps/edge/wasm/core.wasm"], bundles=bundles),
             dict(kind="local-00a", seed=r.SEED, bundles=bundles, **{env: toy}), dict(frames, phase="leave")]
-    return instrument00.decode(list(map(json.dumps, data)), 1233, 1236, env, stores)
+    return instrument00.decode(list(map(json.dumps, data)), ms, ms, env, stores)
 
 
 def matrix():
@@ -413,6 +415,10 @@ class Temporary(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "response binding", job.request_trial, channel, row, facts, [])
         channel.read.return_value = {"observation": obs}
         self.assertRaisesRegex(ValueError, "missing runtime", job.request_trial, channel, row, facts, [])
+
+        obs["detail"]["normal"] = sample_envelope(None, row[2], [])
+        obs["detail"]["normal"]["bracket_ms"] = [1233, 1236]
+        self.assertRaisesRegex(ValueError, "outside request", job.request_trial, channel, row, facts, [])
 
     def test_local_channel(self):
         # No actual peer account or archive. Test messages over a transient socket only.

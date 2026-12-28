@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 import draft
 import independent
@@ -230,8 +231,10 @@ def complete(root, head, source, ledger_pin):
 
 
 def request_trial(channel, row, facts, stores):
+    sent_ms = time.time_ns() // 1_000_000
     channel.send(next=row[1:4])
     reply = channel.read()
+    received_ms = time.time_ns() // 1_000_000
     need("failure" not in reply, "worker interruption: " + str(reply.get("failure")))
     received = reply["observation"]
     need(received.get("pre") == facts["pre"] and received.get("run") == facts["run"]
@@ -242,11 +245,14 @@ def request_trial(channel, row, facts, stores):
         frames, bounds = normal.get("runtime"), normal.get("bracket_ms")
         need(isinstance(frames, list) and len(frames) == 4 and isinstance(bounds, list)
              and len(bounds) == 2 and all(type(n) is int for n in bounds), "missing runtime")
+        need(int(c.moment(facts["start"]).timestamp()*1000) <= sent_ms <= bounds[0] <=
+             bounds[1] <= received_ms, "observation outside request interval")
         control = instrument00.decode([json.dumps(x) for x in frames], *bounds, row[2], stores)
     # Preserve the worker's actual reply; compare against deterministic decoding.
     expected = trials00.trial(row, facts, control)
     expected.update(pre=facts["pre"], run=facts["run"], trial=c.fingerprint(row))
     need(c.fingerprint(received) == c.fingerprint(expected), "response mismatch")
+    received["keeper_interval_ms"] = [sent_ms, received_ms]
     return received
 
 
