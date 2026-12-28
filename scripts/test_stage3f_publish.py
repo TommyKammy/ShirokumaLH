@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 from uuid import UUID
 
-from stage3f_publish import publish, save
+from stage3f_publish import monthly_transaction, publish, save
 
 
 class PublicationTest(unittest.TestCase):
@@ -19,6 +19,36 @@ class PublicationTest(unittest.TestCase):
 
     def run_batch(self):
         return publish(self.cur, self.path, self.batch)
+
+    def test_rollback_and_no_reset_after_intent(self):
+        with self.assertRaises(ValueError), monthly_transaction(self.cur, self.path):
+            raise ValueError("quality check failed")
+        self.assertEqual(self.cur.execute.call_count, 2)
+        self.assertEqual(
+            self.cur.execute.call_args_list[0], self.cur.execute.call_args_list[1]
+        )
+        self.cur.reset_mock()
+        with self.assertRaises(TimeoutError), monthly_transaction(self.cur, self.path):
+            save(self.path, {"high": 1, "pending": self.batch})
+            raise TimeoutError
+        self.assertEqual(self.cur.execute.call_count, 1)
+        with self.assertRaises(RuntimeError), monthly_transaction(self.cur, self.path):
+            self.fail("pending intent allowed new writes")
+        self.assertEqual(self.cur.execute.call_count, 1)
+
+    def test_source_version_advanced_only_after_commit(self):
+        self.batch["source"] = "new"
+        save(self.path, {"high": 1, "source": "old"})
+        self.cur.execute.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.run_batch()
+        state = json.loads(self.path.read_text())
+        self.assertEqual(state["source"], "old")
+        self.cur.execute.side_effect = None
+        self.cur.execute.return_value.fetchall.return_value = [
+            (state["operation"], "INSERT OVERWRITE", "COMMITTED")
+        ]
+        self.assertEqual(self.run_batch()["source"], "new")
 
     def test_unknown_never_resends(self):
         self.cur.execute.side_effect = TimeoutError
