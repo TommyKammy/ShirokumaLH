@@ -62,7 +62,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
-        ("HOUR" | "MINUTE" | "SECOND", [_])
+        ("CHARINDEX", [_, _] | [_, _, _])
+        | ("INSERT", [_, _, _, _])
+        | ("SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
         | ("TIMESTAMP_FROM_PARTS", [_, _, _, _, _, _] | [_, _, _, _, _, _, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
@@ -219,6 +221,10 @@ enum Operation {
     TryBoolean,
     TryDouble,
     Strtok,
+    CharIndex,
+    Insert,
+    Space,
+    Square,
     Divide { null_divisor_zero: bool },
     SplitPart,
     NullIfZero,
@@ -252,7 +258,21 @@ impl ScalarUDFImpl for Compatible {
 
     fn return_type(&self, types: &[DataType]) -> DFResult<DataType> {
         let text = |ty: &DataType| is_string_like(ty) || *ty == DataType::Null;
+        let integer = |ty: &DataType| ty.is_integer() || *ty == DataType::Null;
         match (&self.op, types) {
+            (Operation::CharIndex, [a, b]) if text(a) && text(b) => Ok(DataType::Int64),
+            (Operation::CharIndex, [a, b, pos]) if text(a) && text(b) && integer(pos) => {
+                Ok(DataType::Int64)
+            }
+            (Operation::Space, [n]) if integer(n) => Ok(DataType::Utf8),
+            (Operation::Insert, [a, pos, len, b])
+                if text(a) && integer(pos) && integer(len) && text(b) =>
+            {
+                Ok(DataType::Utf8)
+            }
+            (Operation::Square, [a]) if is_numeric_type(a) || *a == DataType::Null => {
+                Ok(DataType::Float64)
+            }
             (
                 Operation::Calendar(_),
                 [
@@ -396,6 +416,8 @@ impl ScalarUDFImpl for Compatible {
             }
             _ => String::new(),
         };
+        // Bound generated text before allocating it, even for column arguments.
+        let mut remaining = 16 * 1024 * 1024usize;
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
@@ -559,6 +581,26 @@ impl ScalarUDFImpl for Compatible {
                         .then_some(value)
                     }))
                 }
+                Operation::Square => {
+                    let ScalarValue::Float64(v) = input.cast_to(&DataType::Float64)? else {
+                        return Err(engine_error(invalid_type("SQUARE expects numeric input")));
+                    };
+                    ScalarValue::Float64(v.map(|x| x * x))
+                }
+                Operation::CharIndex | Operation::Insert | Operation::Space => {
+                    if arrays
+                        .iter()
+                        .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+                    {
+                        null_scalar(ty).map_err(engine_error)?
+                    } else {
+                        let args = arrays
+                            .iter()
+                            .map(|a| ScalarValue::try_from_array(a, i))
+                            .collect::<DFResult<Vec<_>>>()?;
+                        text_operation(&self.op, &args, &mut remaining)?
+                    }
+                }
                 Operation::SplitPart | Operation::Strtok => {
                     let sep = ScalarValue::try_from_array(&arrays[1], i)?;
                     let pos = ScalarValue::try_from_array(&arrays[2], i)?;
@@ -635,6 +677,73 @@ impl ScalarUDFImpl for Compatible {
         }
         finish_values(values, scalar, ty)
     }
+}
+
+fn text_operation(
+    op: &Operation,
+    args: &[ScalarValue],
+    remaining: &mut usize,
+) -> DFResult<ScalarValue> {
+    let invalid = || engine_error(invalid_type("Invalid character position or length"));
+    let text = |i: usize| args[i].try_as_str().flatten().ok_or_else(invalid);
+    let number = |i: usize| -> DFResult<usize> {
+        let n = i64::try_from(args[i].cast_to(&DataType::Int64)?)?;
+        usize::try_from(n).map_err(|_| invalid())
+    };
+    let mut reserve = |size: usize| -> DFResult<()> {
+        *remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| engine_error(unsupported("Generated text exceeds 16 MiB per batch")))?;
+        Ok(())
+    };
+    let result = match op {
+        Operation::CharIndex => {
+            let (needle, haystack) = (text(0)?, text(1)?);
+            let start = if args.len() == 3 {
+                number(2)?.checked_sub(1).ok_or_else(invalid)?
+            } else {
+                0
+            };
+            // SQL positions count Unicode scalar values, never UTF-8 bytes.
+            let found = if needle.is_empty() {
+                1
+            } else {
+                haystack
+                    .char_indices()
+                    .nth(start)
+                    .and_then(|(offset, _)| {
+                        let tail = &haystack[offset..];
+                        tail.find(needle)
+                            .map(|pos| start + tail[..pos].chars().count() + 1)
+                    })
+                    .unwrap_or(0)
+            };
+            return Ok(ScalarValue::Int64(Some(found as i64)));
+        }
+        Operation::Insert => {
+            let (source, replacement) = (text(0)?, text(3)?);
+            let start = number(1)?.checked_sub(1).ok_or_else(invalid)?;
+            let end = start.checked_add(number(2)?).ok_or_else(invalid)?;
+            let boundary = |index| {
+                source
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(source.len()))
+                    .nth(index)
+                    .ok_or_else(invalid)
+            };
+            let (a, b) = (boundary(start)?, boundary(end)?);
+            reserve(source.len() - (b - a) + replacement.len())?;
+            [&source[..a], replacement, &source[b..]].concat()
+        }
+        Operation::Space => {
+            let n = number(0)?;
+            reserve(n)?;
+            " ".repeat(n)
+        }
+        _ => unreachable!(),
+    };
+    Ok(ScalarValue::Utf8(Some(result)))
 }
 
 fn split_part<'a>(s: &'a str, delimiter: &str, n: i128) -> &'a str {
@@ -968,6 +1077,10 @@ pub(super) fn register(ctx: &SessionContext) {
         ),
         ("__lh_last_day_year", Operation::LastDay(DatePart::Year), 1),
         ("__lh_split", Operation::Split, 2),
+        ("__lh_charindex", Operation::CharIndex, 2),
+        ("__lh_insert", Operation::Insert, 4),
+        ("__lh_space", Operation::Space, 1),
+        ("__lh_square", Operation::Square, 1),
         ("__lh_split_part", Operation::SplitPart, 3),
         ("__lh_strtok", Operation::Strtok, 3),
         ("__lh_try_to_boolean", Operation::TryBoolean, 1),
@@ -1012,7 +1125,10 @@ pub(super) fn register(ctx: &SessionContext) {
                 vec![TypeSignature::Any(1), TypeSignature::Any(2)],
                 Volatility::Immutable,
             )
-        } else if matches!(op, Operation::TimeFromParts | Operation::TimestampFromParts) {
+        } else if matches!(
+            op,
+            Operation::CharIndex | Operation::TimeFromParts | Operation::TimestampFromParts
+        ) {
             Signature::one_of(
                 vec![TypeSignature::Any(arity), TypeSignature::Any(arity + 1)],
                 Volatility::Immutable,

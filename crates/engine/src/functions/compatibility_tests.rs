@@ -700,3 +700,24 @@ async fn clock_parts_normalize_at_midnight_and_keep_microseconds() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn character_positions_spaces_and_numeric_square() {
+    check("SELECT CHARINDEX('猫','犬猫猫',3),CHARINDEX('🍵','朝🍵'),CHARINDEX('a','a',3),CHARINDEX('',''),
+        INSERT('あ🍵z',2,1,'猫'), INSERT('あ',2,0,'!'),INSERT('abc',2,1,''),
+        SPACE(0), SPACE(3), SQUARE(-1.5), CHARINDEX(NULL,'a'),INSERT('x',1,0,NULL),SPACE(NULL),SQUARE(NULL)",
+        &[Some("3"),Some("2"),Some("0"),Some("1"),Some("あ猫z"),Some("あ!"),Some("ac"),
+          Some(""),Some("   "),Some("2.25"),None,None,None,None]).await;
+    check("SELECT CHARINDEX('猫',s,n),INSERT(s,n,0,'!'),SPACE(n),SQUARE(n) FROM (VALUES ('犬猫',2), ('猫',1)) a(s,n) ORDER BY n",
+        &[Some("1"),Some("!猫"),Some(" "),Some("1.0"),Some("2"),Some("犬!猫"),Some("  "),Some("4.0")]).await;
+    for sql in [
+        "SELECT SPACE(-1)",
+        "SELECT SPACE(16777217)",
+        "SELECT INSERT('a',0,1,'x')",
+        "SELECT INSERT('a',2,1,'x')",
+        "SELECT SQUARE('a')",
+        "SELECT CHARINDEX('a','b',0)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

@@ -169,6 +169,14 @@ def test_calendar_fields(cur):
     print("OK native calendar fields, ISO week boundaries, VIEW and CTAS")
 
 
+def test_text_number(cur):
+    cur.execute("""CREATE VIEW text_number AS SELECT CHARINDEX('茶','緑茶茶',3) AS idx,
+        INSERT('箱🍵',2,1,'茶') AS word, SPACE(2) AS blanks, SQUARE(-1.5) AS squared""")
+    cur.execute("CREATE TABLE persisted_text AS SELECT * FROM text_number")
+    assert cur.execute("SELECT * FROM persisted_text").fetchall() == [(3, "箱茶", "  ", 2.25)]
+    print("OK native CHARINDEX, INSERT, SPACE, SQUARE, VIEW and CTAS")
+
+
 def test_clock(cur):
     cur.execute("""CREATE VIEW clock_values AS SELECT TIME_FROM_PARTS(23, 61, 2, 345000) AS t,
         TIMESTAMP_FROM_PARTS(2024, 3, 1, 0, 0, -1, 1000) AS ts""")
@@ -238,6 +246,7 @@ def main(port, bi, million, dashboard, ten_million, layout, batch_rows, join_fir
                 test_analytics_functions(cur)
                 test_calendar_fields(cur)
                 test_clock(cur)
+                test_text_number(cur)
                 test_sparse_dates(cur)
                 if bi:
                     from stage3f_mart import verify_mart

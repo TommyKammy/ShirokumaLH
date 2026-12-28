@@ -687,7 +687,9 @@ impl<'a> ExprTypes<'a> {
                     {
                         Some("BIGINT".to_string())
                     }
-                    "ARRAY_SIZE" => Some("BIGINT".to_string()),
+                    "ARRAY_SIZE" | "CHARINDEX" => Some("BIGINT".to_string()),
+                    "SPACE" | "INSERT" => Some("VARCHAR".to_string()),
+                    "SQUARE" => Some("DOUBLE".to_string()),
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
                     "TIME_FROM_PARTS" => Some("TIME".to_string()),

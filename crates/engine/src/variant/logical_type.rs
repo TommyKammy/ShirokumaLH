@@ -892,7 +892,11 @@ impl<'a> ScopeCastPass<'a> {
                         | "ENDSWITH"
                         | "STARTS_WITH"
                         | "ENDS_WITH" => Some("BOOLEAN"),
-                        "TRY_TO_DOUBLE" | "__LH_TRY_TO_DOUBLE" => Some("DOUBLE"),
+                        "TRY_TO_DOUBLE" | "__LH_TRY_TO_DOUBLE" | "SQUARE" | "__LH_SQUARE" => {
+                            Some("DOUBLE")
+                        }
+                        "CHARINDEX" | "__LH_CHARINDEX" => Some("BIGINT"),
+                        "SPACE" | "__LH_SPACE" | "INSERT" | "__LH_INSERT" => Some("VARCHAR"),
                         "STRTOK" | "__LH_STRTOK" | "DAYNAME" | "MONTHNAME" | "SPLIT_PART"
                         | "__LH_DAYNAME" | "__LH_MONTHNAME" | "__LH_SPLIT_PART" => Some("VARCHAR"),
                         "HOUR" | "MINUTE" | "SECOND" | "__LH_HOUR" | "__LH_MINUTE"
