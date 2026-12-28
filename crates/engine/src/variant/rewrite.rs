@@ -91,6 +91,8 @@ fn is_variant_function(name: &ObjectName) -> bool {
             name.as_str(),
             "PARSE_JSON"
                 | "TRY_PARSE_JSON"
+                | "SPLIT"
+                | "__LH_SPLIT"
                 | "__LH_VARIANT_GET"
                 | "__LH_VARIANT_CAST_VARIANT"
                 | "__LH_VARIANT_TRY_CAST_VARIANT"

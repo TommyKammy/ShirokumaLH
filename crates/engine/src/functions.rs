@@ -38,6 +38,8 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 
 use crate::error::{EngineError, ErrorCode, Result};
 
+mod compatibility;
+
 fn engine_error(err: EngineError) -> DataFusionError {
     DataFusionError::External(Box::new(err))
 }
@@ -246,15 +248,11 @@ fn date_part_arg(expr: &Expr) -> Result<DatePart> {
         Expr::Value(v) => match &v.value {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
             _ => {
-                return Err(syntax(
-                    "DATEADD/DATEDIFF date part must be an identifier or string literal.",
-                ));
+                return Err(syntax("Date part must be an identifier or string literal."));
             }
         },
         _ => {
-            return Err(syntax(
-                "DATEADD/DATEDIFF date part must be an identifier or string literal.",
-            ));
+            return Err(syntax("Date part must be an identifier or string literal."));
         }
     };
     DatePart::from_name(&text).ok_or_else(|| syntax(format!("Unsupported date part '{text}'.")))
@@ -301,6 +299,9 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     match name.as_str() {
+        "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "LAST_DAY" | "SPLIT" => {
+            compatibility::rewrite(f, &name)?;
+        }
         "IFF" => {
             let Some(args) = positional_exprs(f) else {
                 return Err(syntax("IFF expects exactly three positional arguments."));
@@ -1827,6 +1828,7 @@ impl ScalarUDFImpl for DateDiffFn {
 /// Register Snowflake-compatible functions. DECODE uses a private function and
 /// does not shadow DataFusion's internal binary hex decode.
 pub(crate) fn register(ctx: &SessionContext) {
+    compatibility::register(ctx);
     ctx.register_udf(ScalarUDF::new_from_impl(DecodeFn::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(IffFn::new()));
     for part in DatePart::ALL {
@@ -2381,3 +2383,6 @@ mod tests {
         assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{err}");
     }
 }
+
+#[cfg(test)]
+mod compatibility_tests;

@@ -838,6 +838,11 @@ impl<'a> ScopeCastPass<'a> {
                 {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
+                        "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
+                        "LAST_DAY"
+                        | "__LH_LAST_DAY_MONTH"
+                        | "__LH_LAST_DAY_QUARTER"
+                        | "__LH_LAST_DAY_YEAR" => Some("DATE"),
                         "TO_JSON" | "__LH_VARIANT_TO_JSON" => Some("VARCHAR"),
                         "IS_NULL_VALUE" | "__LH_VALUE_IS_NULL_VALUE" => Some("BOOLEAN"),
                         "__LH_VARIANT_GET" => Some("VARIANT"),

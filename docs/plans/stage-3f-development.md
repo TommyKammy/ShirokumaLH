@@ -17,10 +17,33 @@ ShirokumaLH は公開リポジトリで進める個人の実験プロジェク�
 | 変更対象 | 既存の回帰試験 |
 |---|---|
 | [03a SQLの機能判定](stage-3f/03.md) | `cargo test --locked --offline -p shirokuma-sql --test classify` |
+| 03a 関数の実行と境界値 | `cargo test --locked --offline -p shirokuma-engine --lib compatibility_tests` |
+| 03b CTASの型変換とParquet再読取 | `cargo test --locked --offline -p shirokuma-engine --lib ctas::tests` |
 | [01d 走査の絞り込みと結果の一致](stage-3f/01.md) | `cargo test --locked --offline -p shirokuma-engine --test scan_pruning` |
 | [03d 証拠のない更新競合を未確定と判定](stage-3f/03.md) | `cargo test --locked --offline -p shirokuma-engine --test recovery_resend basin_concurrent_update_without_proof_is_unknown` |
 
-例えば03aなら、まず1つのSQL関数について、機能表の記載、引数の解釈、実行結果、NULLの扱いを突き合わせる。上の分類試験だけでSQLの実行互換性を判断しない。03dの再送を実際に検証する場合はローカルカタログが必要。未設定時に早期終了する試験を実績に数えない。
+03dの再送を実際に検証する場合はローカルカタログが必要。未設定時に早期終了する試験を実績に数えない。
+
+## 03a・03b　共通SQLエンジンで確認できる範囲
+
+次の月別集計では、数値に変換できない行は集計に含まれない。2月は1件、3月は該当行がないためNULLとなる。
+
+```sql
+SELECT LAST_DAY(d) AS end_date, COUNT_IF(TRY_TO_NUMBER(v, 5, 2) > 0) AS n
+FROM (VALUES (DATE '2024-02-27', '9.99'), (DATE '2024-02-29', 'oops'),
+             (DATE '2024-03-01', '-0.50')) t(d, v)
+GROUP BY LAST_DAY(d) ORDER BY end_date
+```
+
+| SQLと照合先 | 今回の実装と制限 |
+|---|---|
+| [COUNT_IF](https://docs.snowflake.com/en/sql-reference/functions/count_if) | 真偽値を集計。OVER句も扱う。真の行がなければNULL |
+| [TRY_TO_NUMBER・TRY_TO_DECIMAL](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | 文字列の符号、小数、指数を扱い、既定はNUMBER(38,0)。精度は1〜38、スケールは0〜精度未満の整数リテラル。丸め後の桁あふれや不正な文字列はNULL。書式モデルは未対応 |
+| [SPLIT](https://docs.snowflake.com/en/sql-reference/functions/split) | ARRAYとして扱い、空要素を保持。区切り文字が空なら入力全体を1要素にする |
+| [LAST_DAY](https://docs.snowflake.com/en/sql-reference/functions/last_day) | DATE・TIMESTAMPから月末、四半期末、年末のDATEを返す。既定は月末。週末は未対応 |
+| CREATE TABLE AS SELECT | TIME・TIMESTAMP_NTZはマイクロ秒、UInt64の順位はBIGINTに変換。表現できない端数・範囲外の値はデータファイル書込前に拒否。タイムゾーン付き時刻列の保存は未対応 |
+
+比較用に固定した[従来の互換性表](../spec/snowflake-compat.md)のCTAS対応範囲は変更前のもの。[関数試験](../../crates/engine/src/functions/compatibility_tests.rs)と[CTAS試験](../../crates/engine/src/ctas.rs)は、外部カタログを使わずに実行する。SQL APIでの表の公開、Python・BIでの再読取や全関数の対応状況は別途確認する。
 
 ## どこまで確認するか
 

@@ -1,0 +1,222 @@
+use super::*;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::util::display::array_value_to_string;
+
+async fn query(sql: &str) -> Result<Vec<RecordBatch>> {
+    let sql = crate::variant::rewrite_sql_typed(sql, &crate::variant::TypeCatalog::empty())?;
+    let ctx = crate::engine::session(&[])?;
+    Ok(ctx.sql(&sql).await?.collect().await?)
+}
+
+async fn check(sql: &str, expected: &[Option<&str>]) {
+    let rows = query(sql).await.unwrap();
+    let actual = rows
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).flat_map(|i| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(move |a| (!a.is_null(i)).then(|| array_value_to_string(a, i).unwrap()))
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+        expected,
+        "{sql}"
+    );
+}
+
+#[tokio::test]
+async fn count_if_aggregate_and_window() {
+    check(
+        "SELECT COUNT_IF(x > 1), COUNT_IF(x < 0) FROM (VALUES (1), (2), (NULL), (3)) t(x)",
+        &[Some("2"), None],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(x > 1) OVER (ORDER BY x) FROM (VALUES (1), (2), (3)) t(x) ORDER BY x",
+        &[None, Some("1"), Some("2")],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(TRUE) FROM (SELECT 1) t WHERE FALSE",
+        &[None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn decimal_conversion() {
+    check("SELECT TRY_TO_NUMBER('12.6', 5)", &[Some("13")]).await;
+    check("SELECT TRY_TO_NUMBER('12.6'), TRY_TO_DECIMAL(' -1.235 ', 5, 2), TRY_TO_NUMBER('99.995', 4, 2),
+                  TRY_TO_NUMBER(NULL), TRY_TO_NUMBER('bad'), TRY_TO_NUMBER('99999999999999999999999999999999999999')",
+        &[Some("13"), Some("-1.24"), None, None, None, Some("99999999999999999999999999999999999999")]).await;
+    let rows = query(
+        "SELECT TRY_TO_NUMBER(s, 5, 2) AS v FROM (VALUES ('1.25'), ('1000'), ('e'), (NULL)) t(s)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].column(0).data_type(), &DataType::Decimal128(5, 2));
+    assert_eq!(
+        rows.iter().map(|b| b.column(0).null_count()).sum::<usize>(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn split_preserves_empty_fields() {
+    check(
+        "SELECT SPLIT('::a::::b::', '::'), SPLIT('東京', ''), SPLIT('a', NULL), SPLIT(NULL, ',')",
+        &[
+            Some(r#"["","a","","b",""]"#),
+            Some(r#"["東京"]"#),
+            None,
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn last_day_calendar() {
+    check("SELECT LAST_DAY(DATE '2024-02-05'), LAST_DAY(TIMESTAMP '2023-02-02 09:20:00'),
+                  LAST_DAY(DATE '2024-02-10', quarter), LAST_DAY(DATE '2024-01-31','year'), LAST_DAY(NULL)",
+        &[Some("2024-02-29"), Some("2023-02-28"), Some("2024-03-31"), Some("2024-12-31"), None]).await;
+}
+
+#[tokio::test]
+async fn decimal_conversion_boundaries() {
+    check(
+        "SELECT TRY_TO_NUMBER('-.005', 3, 2), TRY_TO_NUMBER('1.234e2', 4, 1),
+        TRY_TO_NUMBER('1e500'), TRY_TO_NUMBER('9.999',3,2), TRY_TO_NUMBER('+'),
+        TRY_TO_NUMBER('1.2.3'), TRY_TO_NUMBER('1.23a'), TRY_TO_NUMBER('1e-99999'),
+        TRY_TO_NUMBER('100000000000000000000000000000000000000')",
+        &[
+            Some("-0.01"),
+            Some("123.4"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0"),
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_forms_are_not_successes() {
+    for sql in [
+        "SELECT TRY_TO_NUMBER('12', 'XX')",
+        "SELECT TRY_TO_NUMBER('12.3', '99.9', 4, 1)",
+        "SELECT TRY_TO_DECIMAL('12.3', $$99.9$$)",
+        "SELECT TRY_TO_NUMBER('12', fmt) FROM (VALUES ('99')) t(fmt)",
+        "SELECT LAST_DAY(DATE '2024-01-01', week)",
+    ] {
+        let error = query(sql).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{sql}: {error}");
+    }
+    for sql in [
+        "SELECT TRY_TO_NUMBER('12', 0)",
+        "SELECT TRY_TO_NUMBER('12', 39)",
+        "SELECT TRY_TO_NUMBER('0.12', 2, 2)",
+        "SELECT TRY_TO_NUMBER('12', 3, 4)",
+        "SELECT TRY_TO_NUMBER('12', p) FROM (VALUES (2),(3)) t(p)",
+        "SELECT TRY_TO_NUMBER(123)",
+        "SELECT LAST_DAY(1)",
+        "SELECT SPLIT('a')",
+        "SELECT SPLIT(123, ',')",
+        "SELECT COUNT_IF()",
+        "SELECT COUNT_IF(DISTINCT TRUE)",
+        "SELECT COUNT_IF(1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn split_nested_json_and_real_delimiters() {
+    check(
+        "SELECT SPLIT('foo,bar', ',')[0]::VARCHAR, SPLIT('foo,bar', ',')[2]::VARCHAR",
+        &[Some("foo"), None],
+    )
+    .await;
+    check(
+        r#"SELECT SPLIT('a"b,c',','), SPLIT('',','), SPLIT('雪・森','・')"#,
+        &[
+            Some(r#"["a\"b","c"]"#),
+            Some(r#"[""]"#),
+            Some(r#"["雪","森"]"#),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grouped_mart() {
+    check(
+        "SELECT LAST_DAY(d) AS end_date, COUNT_IF(TRY_TO_NUMBER(v, 5, 2) > 0) AS n
+           FROM (VALUES (DATE '2024-02-27', '9.99'), (DATE '2024-02-29', 'oops'),
+                        (DATE '2024-03-01','-0.50')) t(d,v) GROUP BY LAST_DAY(d) ORDER BY end_date",
+        &[Some("2024-02-29"), Some("1"), Some("2024-03-31"), None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn same_window_peers_and_null_boolean() {
+    check(
+        "SELECT COUNT_IF(TRUE) OVER (ORDER BY TRY_TO_NUMBER(s) ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+         FROM (VALUES ('10'),('2'),('3')) t(s) ORDER BY s",
+        &[Some("2"), Some("1"), Some("2")],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(x > 0) OVER (ORDER BY x) FROM (VALUES (1),(1),(2)) t(x) ORDER BY x",
+        &[Some("2"), Some("2"), Some("3")],
+    )
+    .await;
+    check("SELECT COUNT_IF(NULL)", &[None]).await;
+}
+
+#[tokio::test]
+async fn month_end_uses_local_calendar_at_dst_boundary() {
+    use datafusion::arrow::array::TimestampMicrosecondArray;
+    let ctx = crate::engine::session(&[]).unwrap();
+    // UTC April 1, 03:30 is still March 31 in New York after the DST change.
+    let times = [
+        "2024-03-10T06:59:59Z",
+        "2024-03-10T07:00:00Z",
+        "2024-04-01T03:30:00Z",
+        "2024-04-01T04:00:00Z",
+    ]
+    .map(|s| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_micros()
+    });
+    let ts = TimestampMicrosecondArray::from(times.to_vec()).with_timezone("America/New_York");
+    ctx.register_batch(
+        "stamps",
+        RecordBatch::try_from_iter([("ts", Arc::new(ts) as ArrayRef)]).unwrap(),
+    )
+    .unwrap();
+    let sql = crate::variant::rewrite_sql_typed(
+        "SELECT LAST_DAY(ts) FROM stamps ORDER BY ts",
+        &crate::variant::TypeCatalog::empty(),
+    )
+    .unwrap();
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    let days = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows()).map(|i| array_value_to_string(b.column(0), i).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        days,
+        ["2024-03-31", "2024-03-31", "2024-03-31", "2024-04-30"]
+    );
+}
