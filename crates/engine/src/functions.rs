@@ -299,20 +299,32 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
     let Some(name) = single_name(&f.name) else {
         return Ok(());
     };
-    match name.as_str() {
-        "MODE" | "PERCENTILE_DISC" if f.over.is_some() => {
-            return Err(unsupported(format!("Windowed {name} is not supported")));
+    let over = match (name.as_str(), &f.over) {
+        ("MODE" | "PERCENTILE_DISC", Some(ast::WindowType::WindowSpec(spec)))
+            if spec.window_name.is_none()
+                && spec.order_by.is_empty()
+                && spec.window_frame.is_none() =>
+        {
+            format!(" OVER ({spec})")
         }
+        ("MODE" | "PERCENTILE_DISC", Some(_)) => {
+            return Err(unsupported("Only full partition windows are supported"));
+        }
+        _ => String::new(),
+    };
+    match name.as_str() {
         "MODE" => {
+            f.over = None;
             let a = positional_exprs(f).ok_or_else(|| syntax("Invalid MODE"))?;
             let [x] = a.as_slice() else {
                 return Err(syntax("MODE expects one argument"));
             };
-            *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}))"))?;
+            *expr = parse_expr_sql(&format!("__lh_mode(array_agg({x}){over})"))?;
         }
         "UNIFORM" => set_name(f, "__lh_uniform")?,
         "CONVERT_TIMEZONE" => set_name(f, "__lh_convert_timezone")?,
         "PERCENTILE_DISC" => {
+            f.over = None;
             let order = std::mem::take(&mut f.within_group);
             let [order] = order.as_slice() else {
                 return Err(syntax("Expected one ordering"));
@@ -335,7 +347,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 "ASC"
             };
             *expr = parse_expr_sql(&format!(
-                "array_element(array_agg({x} ORDER BY ({x}) {direction} NULLS LAST), greatest(1, CAST(ceil(count({x}) * {p}) AS BIGINT)))"
+                "array_element(array_sort(array_agg({x}){over}, '{direction}', 'NULLS LAST'), greatest(1, CAST(ceil(count({x}){over} * {p}) AS BIGINT)))"
             ))?;
         }
         "ANY_VALUE" => set_name(f, "first_value")?,
@@ -2095,15 +2107,19 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, StringArray};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
-    #[test]
-    fn never_collapse_window_aggregates() {
-        for call in ["MODE(x)", "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x)"] {
-            rewrite_expr(&mut parse_expr_sql(call).unwrap()).unwrap();
-            for window in ["()", "(PARTITION BY k)"] {
-                let mut expr = parse_expr_sql(&format!("{call} OVER {window}")).unwrap();
-                assert!(rewrite_expr(&mut expr).is_err());
-            }
+    #[tokio::test]
+    async fn window_aggregates_keep_rows() {
+        let rows=run("SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k").await.unwrap();
+        assert_eq!(rows.len(), 5);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0].as_deref(), Some("1"));
+            assert_eq!(row[1].as_deref(), Some(if i < 3 { "1" } else { "9" }));
         }
+        assert!(
+            run("SELECT MODE(x) OVER (ORDER BY x) FROM (VALUES (1)) t(x)")
+                .await
+                .is_err()
+        );
     }
 
     fn session_with_table() -> SessionContext {

@@ -188,6 +188,9 @@ def measure(port, dest):
         verify(results)
         second_gap(cur, dest)
         assert cur.execute(
+            "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"
+        ).fetchall() == [(1,1)]*3+[(1,9)]*2
+        assert cur.execute(
             "SELECT REGEXP_SUBSTR('雪1雪2','[0-9]',3), REGEXP_SUBSTR('a1','[0-9]',1,2)"
         ).fetchone() == ("2", None)
         assert str(cur.execute("SELECT TO_TIMESTAMP_TZ('2024-02-29T23:00:00-03:30')").fetchone()[0]) == "2024-02-29 23:00:00-03:30"
