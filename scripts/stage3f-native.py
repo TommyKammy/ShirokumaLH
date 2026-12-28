@@ -67,6 +67,12 @@ def test_ctas(port, writer, db, wh):
     verify(writer, QUERY + " ORDER BY i", EXPECTED, False)
     writer.execute("CREATE TABLE converted AS " + QUERY)
     writer.execute("CREATE TABLE empty_result AS " + QUERY + " WHERE FALSE")
+    writer.execute("""CREATE TABLE mart AS
+        SELECT i, DAYNAME(d) AS dow, MONTHNAME(d) AS mon, SPLIT_PART(label, '.', 0) AS tag,
+               ZEROIFNULL(amount) AS filled, NULLIFZERO(amount) AS nonzero
+        FROM (SELECT i, TRY_TO_DATE(s) AS d, label, TRY_TO_NUMBER(v, 5, 2) AS amount
+              FROM (VALUES (1,'2024-02-29','a.b','0'), (2,'invalid','c','bad'),
+                           (3,'-1',NULL,'-1.25')) src(i,s,label,v)) t""")
     for literal in ["TIME '00:00:00.000000001'", "TIMESTAMP '1969-12-31 23:59:59.999999999'"]:
         check_error(writer, f"CREATE TABLE bad AS SELECT {literal} AS v",
                     "NUMERIC_VALUE_OUT_OF_RANGE")
@@ -75,7 +81,12 @@ def test_ctas(port, writer, db, wh):
         cur = reader.cursor()
         cur.execute(f"USE WAREHOUSE {wh}")
         cur.execute(f"USE SCHEMA {db}.S")
-        assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {"CONVERTED", "EMPTY_RESULT"}
+        assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {"CONVERTED", "EMPTY_RESULT", "MART"}
+        rows = cur.execute("SELECT * FROM mart ORDER BY i").fetchall()
+        assert rows == [(1, "Thu", "Feb", "a", Decimal("0.00"), None),
+                        (2, None, None, "c", Decimal("0.00"), None),
+                        (3, "Wed", "Dec", None, Decimal("-1.25"), Decimal("-1.25"))], rows
+        assert cur.fetch_arrow_table().schema.types[-2:] == [pa.decimal128(5, 2)] * 2
         verify(cur, "SELECT * FROM converted ORDER BY i", EXPECTED, True)
         verify(cur, "SELECT * FROM empty_result", [], True)
         types = [r[1] for r in cur.execute("DESC TABLE converted").fetchall()]

@@ -41,6 +41,10 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 | [TRY_TO_NUMBER・TRY_TO_DECIMAL](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | 文字列の符号、小数、指数を扱い、既定はNUMBER(38,0)。精度は1〜38、スケールは0〜精度未満の整数リテラル。丸め後の桁あふれや不正な文字列はNULL。書式モデルは未対応 |
 | [SPLIT](https://docs.snowflake.com/en/sql-reference/functions/split) | ARRAYとして扱い、空要素を保持。区切り文字が空なら入力全体を1要素にする |
 | [LAST_DAY](https://docs.snowflake.com/en/sql-reference/functions/last_day) | DATE・TIMESTAMPから月末、四半期末、年末のDATEを返す。既定は月末。週末は未対応 |
+| [DAYNAME](https://docs.snowflake.com/en/sql-reference/functions/dayname)・[MONTHNAME](https://docs.snowflake.com/en/sql-reference/functions/monthname) | DATE・TIMESTAMPから英語の3文字略称を取得 |
+| [TRY_TO_DATE](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | 年月日（YYYY-MM-DD）と整数文字列に対応。整数は行ごとに秒・ミリ秒・マイクロ秒・ナノ秒を判定。年は1〜9999。不正な値はNULL。書式指定とAUTO全般は未対応 |
+| [SPLIT_PART](https://docs.snowflake.com/en/sql-reference/functions/split_part) | 文字列と整数の位置を指定。0を先頭、負数を末尾からの位置として扱い、範囲外は空文字 |
+| [ZEROIFNULL](https://docs.snowflake.com/en/sql-reference/functions/zeroifnull)・[NULLIFZERO](https://docs.snowflake.com/en/sql-reference/functions/nullifzero) | 数値のNULLとゼロを相互変換。小数の精度・スケールを保持。型のないNULLはBIGINTとする |
 | CREATE TABLE AS SELECT | TIME・TIMESTAMP_NTZはマイクロ秒、UInt64の順位はBIGINTに変換。表現できない端数・範囲外の値はデータファイル書込前に拒否。タイムゾーン付き時刻列の保存は未対応 |
 
 比較用に固定した[従来の互換性表](../spec/snowflake-compat.md)のCTAS対応範囲は変更前のもの。[関数試験](../../crates/engine/src/functions/compatibility_tests.rs)と[CTAS試験](../../crates/engine/src/ctas.rs)は、外部カタログを使わずに実行する。ネイティブのSQL API・Python経由の検証は末尾の手順を使う。

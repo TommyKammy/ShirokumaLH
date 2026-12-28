@@ -34,6 +34,11 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             replace_args(f, vec![date.clone()])?;
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
+        ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
+        ("DAYNAME" | "MONTHNAME" | "TRY_TO_DATE" | "ZEROIFNULL" | "NULLIFZERO", [_]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?;
+        }
+        ("TRY_TO_DATE", [_, _]) => return Err(unsupported("Date format models are not supported")),
         ("TRY_TO_NUMBER" | "TRY_TO_DECIMAL", [_, rest @ ..]) if rest.len() <= 3 => {
             // The four-argument form always includes a format model.
             if rest.len() == 3
@@ -87,6 +92,12 @@ enum Operation {
     Number,
     Split,
     LastDay(DatePart),
+    DayName,
+    MonthName,
+    TryDate,
+    SplitPart,
+    NullIfZero,
+    ZeroIfNull,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -123,15 +134,31 @@ impl ScalarUDFImpl for Compatible {
             )),
             (Operation::Number, [first, ..]) if text(first) => Ok(DataType::Decimal128(38, 0)),
             (Operation::Split, [a, b]) if text(a) && text(b) => Ok(DataType::Utf8),
+            (Operation::SplitPart, [a, b, pos])
+                if text(a) && text(b) && (pos.is_integer() || *pos == DataType::Null) =>
+            {
+                Ok(DataType::Utf8)
+            }
+            (Operation::TryDate, [a]) if text(a) => Ok(DataType::Date32),
+            (Operation::NullIfZero | Operation::ZeroIfNull, [DataType::Null]) => {
+                Ok(DataType::Int64)
+            }
+            (Operation::NullIfZero | Operation::ZeroIfNull, [ty]) if is_numeric_type(ty) => {
+                Ok(ty.clone())
+            }
             (
-                Operation::LastDay(_),
+                Operation::LastDay(_) | Operation::DayName | Operation::MonthName,
                 [
                     DataType::Date32
                     | DataType::Date64
                     | DataType::Timestamp(_, _)
                     | DataType::Null,
                 ],
-            ) => Ok(DataType::Date32),
+            ) => Ok(if matches!(self.op, Operation::LastDay(_)) {
+                DataType::Date32
+            } else {
+                DataType::Utf8
+            }),
             _ => Err(engine_error(invalid_type(format!(
                 "Invalid argument types for {}",
                 self.name
@@ -167,6 +194,49 @@ impl ScalarUDFImpl for Compatible {
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
+                Operation::ZeroIfNull | Operation::NullIfZero => {
+                    let zero = ScalarValue::new_zero(ty)?;
+                    if self.op == Operation::ZeroIfNull {
+                        if input.is_null() { zero } else { input }
+                    } else if input.is_null()
+                        || input == zero
+                        || matches!(input, ScalarValue::Float32(Some(x)) if x == 0.0)
+                        || matches!(input, ScalarValue::Float64(Some(x)) if x == 0.0)
+                    {
+                        ScalarValue::try_from(ty)?
+                    } else {
+                        input
+                    }
+                }
+                Operation::TryDate => {
+                    ScalarValue::Date32(input.try_as_str().flatten().and_then(try_date))
+                }
+                Operation::DayName | Operation::MonthName => {
+                    let date =
+                        decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
+                    let fmt = if self.op == Operation::DayName {
+                        "%a"
+                    } else {
+                        "%b"
+                    };
+                    ScalarValue::Utf8(date.map(|d| d.date().format(fmt).to_string()))
+                }
+                Operation::SplitPart => {
+                    let sep = ScalarValue::try_from_array(&arrays[1], i)?;
+                    let pos = ScalarValue::try_from_array(&arrays[2], i)?;
+                    let pair = input.try_as_str().flatten().zip(sep.try_as_str().flatten());
+                    let result = match (pair, pos) {
+                        (Some((s, delimiter)), pos) if !pos.is_null() => {
+                            let n = match pos {
+                                ScalarValue::UInt64(Some(n)) => i128::from(n),
+                                _ => i128::from(i64::try_from(pos.cast_to(&DataType::Int64)?)?),
+                            };
+                            Some(split_part(s, delimiter, n).to_owned())
+                        }
+                        _ => None,
+                    };
+                    ScalarValue::Utf8(result)
+                }
                 Operation::CountIf => ScalarValue::Int64(
                     matches!(input, ScalarValue::Boolean(Some(true))).then_some(1),
                 ),
@@ -211,6 +281,42 @@ impl ScalarUDFImpl for Compatible {
     }
 }
 
+fn split_part<'a>(s: &'a str, delimiter: &str, n: i128) -> &'a str {
+    if delimiter.is_empty() {
+        return s;
+    }
+    // Split from the left even for negative positions: delimiters can overlap.
+    let mut parts = s.split(delimiter);
+    let index = usize::try_from(n.unsigned_abs()).ok().and_then(|position| {
+        if n < 0 {
+            parts.clone().count().checked_sub(position)
+        } else {
+            Some(position.saturating_sub(1))
+        }
+    });
+    index.and_then(|i| parts.nth(i)).unwrap_or("")
+}
+
+fn try_date(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let date = if let Ok(epoch) = text.parse::<i128>() {
+        // Snowflake chooses the epoch unit independently for each input row.
+        let divisor = match epoch {
+            ..31_536_000_000 => 1,
+            ..31_536_000_000_000 => 1_000,
+            ..31_536_000_000_000_000 => 1_000_000,
+            _ => 1_000_000_000,
+        };
+        let secs = i64::try_from(epoch.div_euclid(divisor)).ok()?;
+        chrono::DateTime::from_timestamp(secs, 0)?.date_naive()
+    } else {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?
+    };
+    (1..=9999)
+        .contains(&date.year())
+        .then(|| (date - epoch_date()).num_days() as i32)
+}
+
 fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
     let month = match part {
         DatePart::Year => 12,
@@ -238,6 +344,12 @@ pub(super) fn register(ctx: &SessionContext) {
         ),
         ("__lh_last_day_year", Operation::LastDay(DatePart::Year), 1),
         ("__lh_split", Operation::Split, 2),
+        ("__lh_split_part", Operation::SplitPart, 3),
+        ("__lh_dayname", Operation::DayName, 1),
+        ("__lh_monthname", Operation::MonthName, 1),
+        ("__lh_try_to_date", Operation::TryDate, 1),
+        ("__lh_nullifzero", Operation::NullIfZero, 1),
+        ("__lh_zeroifnull", Operation::ZeroIfNull, 1),
         ("__lh_try_to_number", Operation::Number, 1),
     ] {
         let signature = if op == Operation::Number {

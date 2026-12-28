@@ -220,3 +220,94 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
         ["2024-03-31", "2024-03-31", "2024-03-31", "2024-04-30"]
     );
 }
+
+#[tokio::test]
+async fn calendar_names_and_try_date() {
+    check("SELECT DAYNAME(TRY_TO_DATE('2024-02-29')), MONTHNAME(TIMESTAMP '1969-12-31 20:00:00'),
+        TRY_TO_DATE('2023-02-29'), TRY_TO_DATE('bad'), TRY_TO_DATE(NULL), DAYNAME(NULL), MONTHNAME(NULL)",
+        &[Some("Thu"),Some("Dec"),None,None,None,None,None]).await;
+    check(
+        "SELECT TRY_TO_DATE(s) FROM (VALUES (0,'-1'), (1,'0'), (2,'31536000000'),
+        (3,'31536000000000'), (4,'31536000000000000'), (5,'999999999999999999999999999999'))
+        v(i,s) ORDER BY i",
+        &[
+            Some("1969-12-31"),
+            Some("1970-01-01"),
+            Some("1971-01-01"),
+            Some("1971-01-01"),
+            Some("1971-01-01"),
+            None,
+        ],
+    )
+    .await;
+    assert_eq!(
+        query("SELECT TRY_TO_DATE('01022025','DDMMYYYY')")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FeatureNotSupported
+    );
+}
+
+#[tokio::test]
+async fn part_numbers_are_one_based_in_both_directions() {
+    check(
+        "SELECT SPLIT_PART('foo.bar', '.', 0), SPLIT_PART('a::::b','::',2),
+        SPLIT_PART('a・雪・b','・',-2), SPLIT_PART('aaaaa','aa',-1), SPLIT_PART('abc','',3),
+        SPLIT_PART('abc',',',-9), SPLIT_PART('abc',',',NULL), SPLIT_PART(NULL,',',1),
+        SPLIT_PART('abc',NULL,1), SPLIT_PART('a,b',',',9223372036854775807)",
+        &[
+            Some("foo"),
+            Some(""),
+            Some("雪"),
+            Some("a"),
+            Some("abc"),
+            Some(""),
+            None,
+            None,
+            None,
+            Some(""),
+        ],
+    )
+    .await;
+    check(
+        "SELECT SPLIT_PART(s, d, n) FROM (VALUES (1,'a,b',',',-1),(2,'a/b','/',1)) t(i,s,d,n)
+           ORDER BY i",
+        &[Some("b"), Some("a")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn null_and_zero_keep_decimal_scale() {
+    let sql = "SELECT NULLIFZERO(x), ZEROIFNULL(x) FROM
+        (SELECT i, TRY_TO_NUMBER(s,5,2) x FROM (VALUES (1, '0'), (2, 'bad'), (3, '-2.75')) t(i,s))
+        ORDER BY i";
+    check(
+        sql,
+        &[
+            None,
+            Some("0.00"),
+            None,
+            Some("0.00"),
+            Some("-2.75"),
+            Some("-2.75"),
+        ],
+    )
+    .await;
+    let rows = query(sql).await.unwrap();
+    for col in rows[0].columns() {
+        assert_eq!(col.data_type(), &DataType::Decimal128(5, 2));
+    }
+    check("SELECT NULLIFZERO(NULL), ZEROIFNULL(NULL), NULLIFZERO(CAST('-0' AS DOUBLE)), NULLIFZERO(8)",
+        &[None, Some("0"), None, Some("8")]).await;
+    for q in [
+        "SELECT ZEROIFNULL('0')",
+        "SELECT NULLIFZERO(FALSE)",
+        "SELECT DAYNAME(1)",
+        "SELECT SPLIT_PART('a',',',1.5)",
+        "SELECT TRY_TO_DATE(1)",
+    ] {
+        assert!(query(q).await.is_err(), "{q}");
+    }
+}

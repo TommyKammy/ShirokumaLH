@@ -299,7 +299,8 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     match name.as_str() {
-        "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "LAST_DAY" | "SPLIT" => {
+        "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "LAST_DAY" | "SPLIT" | "DAYNAME"
+        | "MONTHNAME" | "TRY_TO_DATE" | "SPLIT_PART" | "NULLIFZERO" | "ZEROIFNULL" => {
             compatibility::rewrite(f, &name)?;
         }
         "IFF" => {
