@@ -20,7 +20,7 @@ class DuckDBAdapter(BaseAdapter):
             cursor = connection.cursor()
             statement = sql.lstrip()[len(marker):].strip()
             cursor.execute(statement)
-            affected = cursor.rowcount
+            affected = None
             if statement.lower().startswith("merge into"):
                 inserted, updated, deleted = cursor.fetchone()
                 affected = inserted + updated + deleted

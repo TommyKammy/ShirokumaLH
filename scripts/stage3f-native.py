@@ -227,8 +227,8 @@ def test_joined_changes(cur):
     cur.execute("CREATE TABLE js (id BIGINT, v BIGINT)")
     cur.execute("INSERT INTO jt VALUES (1,10),(2,20),(NULL,30)")
     cur.execute("INSERT INTO js VALUES (1,42),(3,33),(NULL,99)")
-    update = "UPDATE jt t SET v=s.v FROM js s WHERE t.id=s.id"
-    delete = "DELETE FROM jt t USING js s WHERE t.id=s.id"
+    update = "/* maintenance */ UPDATE jt t SET v=s.v FROM js s WHERE t.id=s.id"
+    delete = "-- cleanup\nDELETE FROM jt t USING js s WHERE t.id=s.id"
     assert cur.execute(update).fetchall() == [(1,)]
     assert cur.rowcount == 1
     assert cur.execute("UPDATE jt SET v=js.v FROM js WHERE js.id=jt.id").fetchall() == [(1,)]

@@ -19,7 +19,8 @@ def verify(port, token, cur):
     cur.execute("INSERT INTO refunds VALUES (1,20)")
     output = os.environ.get("LH_DBT_ARTIFACTS")
     if output:
-        Path(output).mkdir(parents=True, exist_ok=False)
+        output = Path(output).resolve()
+        output.mkdir(parents=True, exist_ok=False)
     with (nullcontext(output) if output else tempfile.TemporaryDirectory()) as tmp:
         history = []
         def invoke(name, *args, failures=0):
