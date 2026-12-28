@@ -79,6 +79,9 @@ def test_ctas(port, writer, db, wh):
     leap = datetime(2024, 2, 29, microsecond=123456)
     assert boundaries == [(Decimal(0), Decimal(0), leap, None, leap, None)], boundaries
     check_error(writer, "SELECT TRY_TO_TIMESTAMP('2024', 'YYYY')", "FEATURE_NOT_SUPPORTED")
+    limits = writer.execute("""SELECT TRY_TO_DOUBLE('+inf'), TRY_TO_DOUBLE('-nan'),
+        TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?)""", ("\u00a01\u00a0", "\t1.25\t")).fetchall()
+    assert limits == [(float("inf"), None, None, 1.25)], limits
     writer.execute("""CREATE TABLE parsed_sales AS SELECT STRTOK(label,'./',2) AS category,
         STARTSWITH(label,'JP') AS domestic, ENDSWITH(label,'csv') AS csv_file,
         TRY_TO_BOOLEAN(active) AS active, TRY_TO_DOUBLE(rate) AS rate
