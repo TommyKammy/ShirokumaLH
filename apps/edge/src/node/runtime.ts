@@ -19,6 +19,7 @@ import { createSqlPatStore } from "../account/pat-store";
 import { firstPage, readPage, type PageObjects } from "../query/store";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { transactions } from "./transactions";
 import { DatabaseSync } from "node:sqlite";
 import { AccountService, type FirstAdminMode, type LogStore, firstAdminConfig } from "../account/service";
 import type { AiEnvSettings } from "../ai/governance";
@@ -494,6 +495,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   };
   const observation = config.observation ?? observationConfigFromEnv(process.env);
   const deps = {
+    ...(process.env.SHIROKUMA_SESSION_TX === "1" && { transaction: transactions(accountDb) }),
     core: new CoreWasm(coreModule),
     account: accountApi,
     results: pages,

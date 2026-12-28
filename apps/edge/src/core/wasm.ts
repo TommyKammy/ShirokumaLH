@@ -111,6 +111,7 @@ export function uuid7(now = Date.now()): string {
 const EDGE_ERRORS = {
   INSUFFICIENT_PRIVILEGES: { sqlstate: "42501", status: 403 },
   STALE_TABLE_SELECTION: { sqlstate: "40001", status: 412 },
+  COMMIT_CONFLICT: { sqlstate: "40001", status: 409 },
   CATALOG_VERSION_CHANGED: { sqlstate: "40001", status: 409 },
   AUTHORIZATION_UNAVAILABLE: { sqlstate: "08006", status: 503 },
   NO_CURRENT_WAREHOUSE: { sqlstate: "57P03", status: 400 },

@@ -1,0 +1,75 @@
+{
+  "files": {
+    "Cargo.lock": "5d54932baddb0324adc98a7b4ff4b7108b3a4bf339a66a9cdbd2dacb26845ced",
+    "apps/edge/dist/node-server.mjs": "738d6b6d34882abc33b368c0746c122f317349ee113b5f97963f9a284bb85726",
+    "apps/edge/wasm/core.wasm": "505c43bf30591116aaea70ab98977ad3891ab2e09c06bffe4e9ea48a855ba1d0",
+    "pnpm-lock.yaml": "7dc07f20cc4eb2c3e8dfdd3a6a44620db0b23e9b8dc205994315e8173b2ed38a",
+    "target/debug/shirokuma-server": "5dbc9127e6e5d34439be4333a5e25da905f1b198cb95684e6027d38896275cb1"
+  },
+  "tools": {
+    "cargo": {
+      "sha256": "aeb4105778ca1bd3c6b0e75768f581c656633cd51368fa61289b6a71696ac7e1",
+      "toolchain_sha256": "7672ead309d505577c018fff2cafb3433601f073e38cbe87359ac1f7b944bbf5",
+      "version": "cargo 1.97.1 (c980f4866 2026-06-30)"
+    },
+    "node": {
+      "sha256": "64e4f47aef084a288c443ebe9a0091a34acba03ad176fb612b6e7d90784ff93d",
+      "version": "v26.13.0"
+    },
+    "pnpm": {
+      "sha256": "1edee5f2a20b7daf47923a55a03d4fee56a876aa6bd7497eaa2d436df99a6e5c",
+      "version": "12.23.0"
+    },
+    "python": {
+      "sha256": "4922e7e2cd78a2e2d1637b24f22e72f6ce9611fa41f2b37d09e73f51427f4e3a",
+      "version": "Python 3.9.6"
+    },
+    "rustc": {
+      "sha256": "aeb4105778ca1bd3c6b0e75768f581c656633cd51368fa61289b6a71696ac7e1",
+      "toolchain_sha256": "210df6794001b73ec3d453878707fa1e0bdcb63c427024a6e6574bbe5615a4da",
+      "version": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+    }
+  },
+  "host": "macOS-27.2.1-arm64-arm-64bit",
+  "build": {
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_INCREMENTAL": "0",
+    "SOURCE_DATE_EPOCH": "1798369200",
+    "RUSTFLAGS": "--remap-path-prefix={root}=/lh-source"
+  },
+  "image": "sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f",
+  "runtime": {
+    "node": "v24.24.0",
+    "arch": "arm64",
+    "kernel": "6.8.0-64-generic",
+    "node_sha256": "b8f5804352b9aa4f85b08680b5f0f9d98b3fa1f8962ba6666b81bc9d4e1bc04d",
+    "workerd_sha256": "bb62d82442e66e7a8108b696ecad65199f512b463bee837fb29e7264fdc296b0",
+    "esbuild_sha256": "90bd269553d258e80b19e3ccab4f98f0831f87442a2f056510ce24fd1b425fc2",
+    "bundles": [
+      "44db602a40f0301a6bdd108018a584705ffe7183fa7166b6c1d2edf6b5372da4",
+      "681b5bf0aeeed96a9d11bf65d73cb93a8159894d1e46944af136d75d5ae1b665"
+    ]
+  },
+  "limits": {
+    "Native": {
+      "cpu_max": "200000 100000",
+      "cpuset": "0-3",
+      "memory_bytes": 2147483648,
+      "swap_bytes": 0,
+      "pids": 128,
+      "data_bytes": 268435456,
+      "spill_bytes": 134217728,
+      "runner_slots": 1
+    },
+    "Workersローカル": {
+      "cpu_max": "200000 100000",
+      "cpuset": "0-3",
+      "memory_bytes": 2147483648,
+      "swap_bytes": 0,
+      "pids": 128,
+      "data_bytes": 268435456,
+      "spill_bytes": 134217728,
+      "runner_slots": 1
+    }
+  }
+}

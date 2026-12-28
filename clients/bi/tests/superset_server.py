@@ -189,6 +189,10 @@ def _prepare_database(app) -> None:
                 admin_password,
             )
 
+        if password := os.environ.get("LH_BI_SECOND_PASSWORD"):
+            security_manager.add_user("analyst2", "Second", "Analyst", "second@localhost.invalid",
+                                      security_manager.find_role("Admin"), password)
+
 
 class QuietRequestHandler:
     @classmethod

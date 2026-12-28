@@ -179,6 +179,10 @@ impl Storage for CountingStorage {
 // ---- 合成テーブル ----
 
 fn metadata(location: &str) -> TableMetadata {
+    metadata_with_key(location, PrimitiveType::Long)
+}
+
+fn metadata_with_key(location: &str, key: PrimitiveType) -> TableMetadata {
     let schema = Schema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -187,11 +191,7 @@ fn metadata(location: &str) -> TableMetadata {
                 "ID",
                 Type::Primitive(PrimitiveType::Long),
             )),
-            Arc::new(NestedField::optional(
-                2,
-                "K",
-                Type::Primitive(PrimitiveType::Long),
-            )),
+            Arc::new(NestedField::optional(2, "K", Type::Primitive(key))),
             Arc::new(NestedField::optional(
                 3,
                 "PAYLOAD",
@@ -271,6 +271,10 @@ async fn commit_added(base: &Table, files: Vec<DataFile>, operation: u128) -> Ta
     )
     .await
     .unwrap();
+    apply_commit(base, commit)
+}
+
+fn apply_commit(base: &Table, commit: shirokuma_engine::snapshot::BuiltCommit) -> Table {
     let updates: Vec<TableUpdate> = serde_json::from_value(commit.body.updates).unwrap();
     let mut builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
     for update in updates {
@@ -529,6 +533,10 @@ async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
         ],
     );
     let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let hidden = dml::Hidden::choose(&Default::default());
+    let (_, raw) = dml::RawFiles::for_rewrite(&pinned, &ResolvedPolicies::none(), &hidden)
+        .await
+        .unwrap();
     let ctx = unprotected_session(pinned).await;
 
     counters.reset();
@@ -548,6 +556,17 @@ async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
         per_path[2], 0,
         "renamed column filter must still skip the last file: {per_path:?}"
     );
+    counters.reset();
+    let rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K_RENAMED IN (1,201)").await);
+    assert_eq!(rows, [1, 21]);
+    assert_eq!(counters.path(&paths[1]), 0);
+
+    ctx.register_table("rewrite_target", Arc::new(raw)).unwrap();
+    counters.reset();
+    let rows = ids(&batches(&ctx, "SELECT ID FROM rewrite_target WHERE K_RENAMED = 107").await);
+    assert_eq!(rows, [17]);
+    let read = path_bytes(&counters, &paths);
+    assert!(read[0] == 0 && read[1] > 0 && read[2] == 0, "{read:?}");
 }
 
 #[tokio::test]
@@ -863,6 +882,10 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
         filtered_paths, all_paths,
         "masked-column filtering must read the same files as the unfiltered scan"
     );
+    counters.reset();
+    let rows = batches(&masked_ctx, "SELECT ID, K FROM DB.S.T WHERE K IN (1,201)").await;
+    assert!(ids(&rows).is_empty());
+    assert_eq!(path_bytes(&counters, &paths), all_paths);
 
     let pinned = PinnedTable::pin(table, None, None).unwrap();
     let measured = ResolvedPolicies {
@@ -883,6 +906,10 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
     counters.reset();
     let rows = ids(&batches(&protected_ctx, "SELECT ID FROM DB.S.T").await);
     let row_access_paths: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    counters.reset();
+    let sparse = batches(&protected_ctx, "SELECT ID FROM DB.S.T WHERE K IN (1,201)").await;
+    assert_eq!(ids(&sparse), [21]);
+    assert_eq!(path_bytes(&counters, &paths), row_access_paths);
     assert_eq!(rows, (10..30).collect::<Vec<_>>());
     assert!(
         row_access_paths.iter().all(|&bytes| bytes > 0),
@@ -893,4 +920,677 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
         "MEASURE protected masked_all={all_paths:?} masked_filtered={filtered_paths:?} \
          row_access={row_access_paths:?}"
     );
+}
+
+#[tokio::test]
+async fn sparse_equalities_skip_the_middle_file() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-sparse").await;
+    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    for predicate in [
+        "K IN (1, 201, 201)",
+        "K = 1 OR 201 = K",
+        "K IN (0,1,2,3,4,200,201,202,203,204)",
+        "K IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215)",
+    ] {
+        let sql = format!("SELECT ID, K FROM DB.S.T WHERE {predicate} ORDER BY ID");
+        counters.reset();
+        let reference = ids(&batches(
+            &ctx,
+            &sql.replacen("WHERE K", "WHERE ABS(K)", 1)
+                .replace("= K", "= ABS(K)"),
+        )
+        .await);
+        let full = path_bytes(&counters, &paths);
+        counters.reset();
+        let actual = ids(&batches(&ctx, &sql).await);
+        let filtered = path_bytes(&counters, &paths);
+        eprintln!("MEASURE {predicate} full={full:?} filtered={filtered:?}");
+        assert_eq!(actual, reference);
+        assert!(full.iter().all(|&n| n > 0));
+        assert_eq!(filtered[1], 0, "{sql}");
+        assert!(filtered[0] > 0 && filtered[2] > 0);
+    }
+}
+
+#[tokio::test]
+async fn one_percent_sparse_selection_skips_row_groups() {
+    let (pinned, path, counters) = row_group_table(ReadCounters::default()).await;
+    let ctx = unprotected_session(pinned).await;
+    let sql = "SELECT K, PAYLOAD FROM DB.S.T WHERE K IN (7, 87, 257)";
+    counters.reset();
+    let reference = batches(&ctx, &sql.replace("WHERE K", "WHERE ABS(K)")).await;
+    let full = counters.path(&path);
+    counters.reset();
+    let actual = batches(&ctx, sql).await;
+    let filtered = counters.path(&path);
+    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered}");
+    assert_eq!(row_keys(&actual), vec![7, 87, 257]);
+    assert_eq!(row_keys(&actual), row_keys(&reference));
+    assert!(filtered > 0 && filtered < full);
+}
+
+#[tokio::test]
+async fn sparse_dates_keep_duplicate_rows_and_files_with_unknown_stats() {
+    use datafusion::arrow::array::Date32Array;
+    use iceberg::spec::DataFileBuilder;
+
+    let counters = ReadCounters::default();
+    let base = table_on(
+        metadata_with_key("memory://scan-days", PrimitiveType::Date),
+        counting_file_io(counters.clone()),
+    );
+    let mut files = Vec::new();
+    for (index, day) in [-1, 0, 1, 2].into_iter().enumerate() {
+        let id = index as i64;
+        let batch = RecordBatch::try_new(
+            arrow_schema(&base),
+            vec![
+                Arc::new(Int64Array::from(vec![id, id, id])),
+                Arc::new(Date32Array::from(vec![Some(day), Some(day), None])),
+                Arc::new(StringArray::from(vec!["d"; 3])),
+            ],
+        )
+        .unwrap();
+        let mut written = dml::write_data_files(&base, vec![batch], &evidence(index as u128 + 1))
+            .await
+            .unwrap();
+        let file = written.pop().unwrap();
+        if day == 2 {
+            // The manifest cannot establish whether this file can be skipped.
+            files.push(
+                DataFileBuilder::default()
+                    .content(file.content_type())
+                    .file_path(file.file_path().to_owned())
+                    .file_format(file.file_format())
+                    .record_count(file.record_count())
+                    .file_size_in_bytes(file.file_size_in_bytes())
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+            );
+        } else {
+            files.push(file);
+        }
+    }
+    let paths: Vec<_> = files.iter().map(|f| f.file_path().to_owned()).collect();
+    let table = commit_added(&base, files, 10).await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let ctx = unprotected_session(pinned.clone()).await;
+    for (filter, expected) in [
+        ("K = DATE '1969-12-31'", vec![0, 0]),
+        (
+            "K IN (DATE '1969-12-31', DATE '1970-01-02')",
+            vec![0, 0, 2, 2],
+        ),
+        (
+            "K IN (DATE '1969-12-31', DATE '1970-01-03')",
+            vec![0, 0, 3, 3],
+        ),
+    ] {
+        counters.reset();
+        let sql = format!("SELECT ID FROM DB.S.T WHERE {filter}");
+        assert_eq!(ids(&batches(&ctx, &sql).await), expected);
+        let reads = path_bytes(&counters, &paths);
+        eprintln!("MEASURE {filter} data={reads:?}");
+        assert_eq!(reads[1], 0);
+        assert!(
+            reads[3] > 0,
+            "missing file metrics must not exclude a candidate"
+        );
+    }
+    let (_, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    ctx.register_table("date_target", Arc::new(raw)).unwrap();
+    counters.reset();
+    let df = ctx
+        .sql(
+            "SELECT t.ID FROM (VALUES (DATE '1969-12-31'),(DATE '1970-01-02')) s(d)
+                      LEFT JOIN date_target t ON t.K=s.d",
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&dml::collect_merge(df).await.unwrap()), [0, 0, 2, 2]);
+    let reads = path_bytes(&counters, &paths);
+    assert_eq!(reads[1], 0);
+    assert!(reads[3] > 0);
+}
+
+#[tokio::test]
+async fn sparse_filter_rejects_unsafe_or_excessive_sets() {
+    use datafusion::logical_expr::TableProviderFilterPushDown::{Inexact, Unsupported};
+    use datafusion::prelude::{ident, lit};
+    let (table, _) = three_file_table(ReadCounters::default(), "memory://set-limits").await;
+    let table = PinnedTable::pin(table, None, None).unwrap();
+    let list = |n: i64| ident("K").in_list((0..n).map(lit).collect(), false);
+    for (expr, expected) in [
+        (list(32), Inexact),
+        (list(33), Unsupported),
+        (list(0), Unsupported),
+        (
+            ident("K").in_list(vec![lit(1i64), lit(2i64)], true),
+            Unsupported,
+        ),
+        (
+            ident("K").in_list(
+                vec![lit(1i64), lit(datafusion::scalar::ScalarValue::Int64(None))],
+                false,
+            ),
+            Unsupported,
+        ),
+        (
+            ident("K").in_list(vec![lit(1i32), lit(2i32)], false),
+            Unsupported,
+        ),
+        (
+            ident("K").eq(lit(1i64)).or(ident("ID").eq(lit(1i64))),
+            Unsupported,
+        ),
+        (
+            ident("PAYLOAD").in_list(vec![lit("a"), lit("b")], false),
+            Unsupported,
+        ),
+    ] {
+        assert_eq!(
+            table.supports_filters_pushdown(&[&expr]).unwrap(),
+            vec![expected],
+            "{expr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rewrite_candidates_keep_original_file_and_row_numbers() {
+    use datafusion::arrow::array::{UInt32Array, UInt64Array};
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-candidates").await;
+    let pinned = PinnedTable::pin(table.clone(), None, None).unwrap();
+    let hidden = dml::Hidden {
+        file: "F".into(),
+        row: "R".into(),
+    };
+    let (tasks, raw) = dml::RawFiles::for_rewrite(&pinned, &ResolvedPolicies::none(), &hidden)
+        .await
+        .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let baseline = dml::RawFiles::new(&tasks, table.file_io(), &pinned.schema(), &hidden);
+    ctx.register_table("baseline", Arc::new(baseline)).unwrap();
+    // Match the owner DML path with no timezone conversions.
+    let target = AccessProvider::with_skip(
+        Arc::new(raw),
+        "TABLE",
+        "DB.S.T".to_owned(),
+        true,
+        true,
+        vec![hidden.file.clone(), hidden.row.clone()],
+    );
+    ctx.register_table("target", target).unwrap();
+    let wanted = tasks
+        .iter()
+        .position(|t| t.data_file_path() == paths[1])
+        .unwrap() as u32;
+
+    // UPDATE and DELETE use the first shape, MERGE uses a source-preserving left join.
+    for (label, sql) in [
+        ("update", "SELECT F,R,K+1 FROM target WHERE K=107"),
+        ("delete", "SELECT F,R FROM target WHERE K=107"),
+        (
+            "dynamic",
+            "SELECT t.F,t.R FROM (VALUES (107),(999)) s(v) LEFT JOIN target t ON s.v=t.K",
+        ),
+        (
+            "merge",
+            "SELECT t.F,t.R FROM (VALUES (107),(999)) s(v) LEFT JOIN target t ON t.K=s.v AND t.K=107 ORDER BY s.v",
+        ),
+    ] {
+        counters.reset();
+        let full = batches(&ctx, &sql.replace("target", "baseline")).await;
+        let total_before = counters.total();
+        let full_bytes = path_bytes(&counters, &paths);
+        counters.reset();
+        let selected = if label == "dynamic" {
+            dml::collect_merge(ctx.sql(sql).await.unwrap())
+                .await
+                .unwrap()
+        } else {
+            batches(&ctx, sql).await
+        };
+        let selected_bytes = path_bytes(&counters, &paths);
+        let positions = |rows: &[RecordBatch]| {
+            rows.iter()
+                .flat_map(|b| {
+                    let f = b.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+                    let r = b.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+                    f.iter().zip(r.iter())
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut actual = positions(&selected);
+        let mut expected = positions(&full);
+        actual.sort_by_key(|v| v.0.is_none());
+        expected.sort_by_key(|v| v.0.is_none());
+        assert_eq!(actual, expected);
+        assert_eq!(actual[0], (Some(wanted), Some(7)));
+        if label == "merge" || label == "dynamic" {
+            assert_eq!(actual[1], (None, None));
+        }
+        eprintln!(
+            "MEASURE cow {label} full={full_bytes:?} selected={selected_bytes:?} total={total_before}->{}",
+            counters.total()
+        );
+        assert!(full_bytes.iter().all(|n| *n > 0));
+        assert_eq!(selected_bytes, [0, full_bytes[1], 0]);
+    }
+    counters.reset();
+    assert!(
+        batches(&ctx, "SELECT F,R FROM target WHERE K=900")
+            .await
+            .iter()
+            .all(|b| b.num_rows() == 0)
+    );
+    assert_eq!(path_bytes(&counters, &paths), [0, 0, 0]);
+    let mut policies = ResolvedPolicies::none();
+    policies.row_access = Some(RowAccessSpec {
+        policy: "rap".into(),
+        body: "true".into(),
+        args: vec![],
+        visible: false,
+    });
+    let (_, raw) = dml::RawFiles::for_rewrite(&pinned, &policies, &hidden)
+        .await
+        .unwrap();
+    ctx.register_table("protected", Arc::new(raw)).unwrap();
+    counters.reset();
+    batches(&ctx, "SELECT F,R FROM protected WHERE K=107").await;
+    assert!(path_bytes(&counters, &paths).iter().all(|n| *n > 0));
+}
+
+#[tokio::test]
+async fn merge_source_over_budget_replays_prefix_and_tail_once() {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("K", DataType::Int64, true)]));
+    let batch = |keys: Vec<Option<i64>>| {
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(keys))]).unwrap()
+    };
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-budget").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (_, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    ctx.register_table("target", Arc::new(raw)).unwrap();
+    for (name, input, n, hits) in [
+        (
+            "many",
+            vec![
+                batch((0..33).map(Some).collect()),
+                batch(vec![Some(207), None]),
+            ],
+            35,
+            11,
+        ),
+        (
+            "repeated",
+            vec![batch(vec![Some(1); 4097]), batch(vec![Some(107)])],
+            4098,
+            4098,
+        ),
+        ("nulls", vec![batch(vec![None, None])], 2, 0),
+        ("empty_src", vec![batch(vec![])], 0, 0),
+    ] {
+        let src = MemTable::try_new(schema.clone(), vec![input]).unwrap();
+        ctx.register_table(name, Arc::new(src)).unwrap();
+        counters.reset();
+        let df = ctx
+            .sql(&format!(
+                "SELECT t.K FROM {name} s LEFT JOIN target t ON t.K=s.K"
+            ))
+            .await
+            .unwrap();
+        let result = dml::collect_merge(df).await.unwrap();
+        assert_eq!(result.iter().map(|b| b.num_rows()).sum::<usize>(), n);
+        assert_eq!(
+            result
+                .iter()
+                .map(|b| b.num_rows() - b.column(0).null_count())
+                .sum::<usize>(),
+            hits
+        );
+        if hits == 0 {
+            assert_eq!(path_bytes(&counters, &paths), [0, 0, 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn append_reuses_parent_manifests_and_rewrite_still_checks_missing_files() {
+    let counters = ReadCounters::default();
+    let (table, _) = three_file_table(counters.clone(), "memory://append-list").await;
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let batch = input_batch(&arrow_schema(&table), &[30], &[301], ["extra".to_owned()]);
+    let files = dml::write_data_files(&table, vec![batch], &evidence(11))
+        .await
+        .unwrap();
+    counters.reset();
+    let appended = commit_added(&table, files, 11).await;
+    assert!(counters.path(snapshot.manifest_list()) > 0);
+    for mf in list.entries() {
+        assert_eq!(counters.path(&mf.manifest_path), 0);
+    }
+    assert_eq!(dml::file_tasks(&appended).await.unwrap().len(), 4);
+    let mut change = SnapshotChange::default();
+    change.removed.insert("missing-file".into());
+    let err = build_commit(&appended, change, &evidence(12), "delete")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.code,
+        shirokuma_engine::error::ErrorCode::CatalogVersionChanged
+    );
+}
+
+#[tokio::test]
+async fn rewrite_aligns_only_the_complete_file_from_raw_input() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-reuse").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (tasks, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let raw = Arc::new(raw);
+    ctx.register_table("target", raw.clone()).unwrap();
+    let file = |path: &str| {
+        tasks
+            .iter()
+            .position(|t| t.data_file_path() == path)
+            .unwrap() as u32
+    };
+
+    // Only the ID is projected and only one row matches, but rewrite needs all rows/columns.
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM target WHERE K=107").await),
+        [17]
+    );
+    let first_read = counters.path(&paths[1]);
+    assert!(first_read > 0);
+    let saved = raw
+        .rewrite_batches(file(&paths[1]), &pinned.schema())
+        .await
+        .unwrap();
+    assert_eq!(ids(&saved), (10..20).collect::<Vec<_>>());
+    assert_eq!(counters.path(&paths[1]), first_read);
+    assert_eq!(
+        saved,
+        dml::read_file(
+            &tasks[file(&paths[1]) as usize],
+            pinned.table().file_io(),
+            &pinned.schema()
+        )
+        .await
+        .unwrap()
+    );
+
+    counters.reset();
+    raw.rewrite_batches(file(&paths[0]), &pinned.schema())
+        .await
+        .unwrap();
+    assert!(counters.path(&paths[0]) > 0);
+    let narrower = Arc::new(pinned.schema().project(&[0]).unwrap());
+    let projected = raw
+        .rewrite_batches(file(&paths[1]), &narrower)
+        .await
+        .unwrap();
+    assert_eq!(projected[0].num_columns(), 1);
+    assert_eq!(ids(&projected), (10..20).collect::<Vec<_>>());
+    assert_eq!(counters.path(&paths[1]), 0);
+}
+
+#[tokio::test]
+async fn repeated_truncate_discards_dead_manifests_without_reading_them() {
+    let counters = ReadCounters::default();
+    let (table, _) = three_file_table(counters.clone(), "memory://truncate-list").await;
+    let truncate = || SnapshotChange {
+        remove_all: true,
+        ..Default::default()
+    };
+    let first = build_commit(&table, truncate(), &evidence(21), "truncate")
+        .await
+        .unwrap();
+    let empty = apply_commit(&table, first);
+    let list = empty
+        .manifest_list_reader(empty.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert!(!list.entries().is_empty());
+    counters.reset();
+    let second = build_commit(&empty, truncate(), &evidence(22), "truncate")
+        .await
+        .unwrap();
+    let latest = apply_commit(&empty, second);
+    for mf in list.entries() {
+        assert_eq!(counters.path(&mf.manifest_path), 0);
+    }
+    let latest_list = latest
+        .manifest_list_reader(latest.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert!(latest_list.entries().is_empty());
+    assert_eq!(dml::file_tasks(&table).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn unfinished_or_oversized_scans_cannot_supply_a_rewrite() {
+    use futures::StreamExt;
+    for large in [false, true] {
+        let counters = ReadCounters::default();
+        let base = table_on(
+            metadata("memory://capture"),
+            counting_file_io(counters.clone()),
+        );
+        let text = "a".repeat(if large { 8 * 1024 * 1024 } else { 12 });
+        let batch = input_batch(&arrow_schema(&base), &[1, 2], &[1, 2], [text, "end".into()]);
+        let files = dml::write_data_files(&base, vec![batch], &evidence(1))
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let table = commit_added(&base, files, 2).await;
+        let pinned = PinnedTable::pin(table, None, None).unwrap();
+        let (tasks, raw) = dml::RawFiles::for_rewrite(
+            &pinned,
+            &ResolvedPolicies::none(),
+            &dml::Hidden::choose(&Default::default()),
+        )
+        .await
+        .unwrap();
+        let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+        let plan = raw.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        if large {
+            while let Some(batch) = stream.next().await {
+                batch.unwrap();
+            }
+        }
+        drop(stream);
+        if !large {
+            // A second scan must not start a second capture, even if it
+            // reaches EOF after the original plan was abandoned.
+            let again = raw.scan(&ctx.state(), None, &[], None).await.unwrap();
+            let mut other = again.execute(0, ctx.task_ctx()).unwrap();
+            while let Some(batch) = other.next().await {
+                batch.unwrap();
+            }
+        }
+        counters.reset();
+        let batches = raw.rewrite_batches(0, &pinned.schema()).await.unwrap();
+        assert_eq!(ids(&batches), [1, 2]);
+        assert!(counters.path(tasks[0].data_file_path()) > 0);
+    }
+}
+
+#[tokio::test]
+async fn packed_appends_preserve_snapshot_and_sequence_for_each_file() {
+    let counters = ReadCounters::default();
+    let mut table = table_on(
+        metadata("memory://packed"),
+        counting_file_io(counters.clone()),
+    );
+    let mut paths = vec![];
+    let mut history = vec![];
+    for n in 1..=16 {
+        let batch = input_batch(&arrow_schema(&table), &[n], &[n], [n.to_string()]);
+        let files = dml::write_data_files(&table, vec![batch], &evidence(n as u128))
+            .await
+            .unwrap();
+        paths.push(files[0].file_path().to_owned());
+        table = commit_added(&table, files, n as u128).await;
+        history.push(table.clone());
+    }
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    assert_eq!(list.entries().len(), 1);
+    let m = &list.entries()[0];
+    assert_eq!(
+        (m.added_files_count, m.existing_files_count),
+        (Some(1), Some(15))
+    );
+    assert_eq!((m.min_sequence_number, m.sequence_number), (1, 16));
+    let manifest = table.manifest_reader().read(m).await.unwrap();
+    for entry in manifest.entries() {
+        let i = paths.iter().position(|p| p == entry.file_path()).unwrap();
+        assert_eq!(
+            entry.snapshot_id(),
+            history[i].metadata().current_snapshot_id()
+        );
+        assert_eq!(entry.sequence_number(), Some(i as i64 + 1));
+        assert_eq!(entry.file_sequence_number, entry.sequence_number());
+    }
+    assert_eq!(dml::file_tasks(&history[14]).await.unwrap().len(), 15);
+    counters.reset();
+    let tasks = dml::file_tasks(&table).await.unwrap();
+    assert_eq!(tasks.len(), 16);
+    assert!(counters.path(&m.manifest_path) > 0);
+    let mut change = SnapshotChange::default();
+    change.removed.insert(paths[0].clone());
+    let deleted = apply_commit(
+        &table,
+        build_commit(&table, change, &evidence(17), "delete")
+            .await
+            .unwrap(),
+    );
+    let live = dml::file_tasks(&deleted).await.unwrap();
+    assert_eq!(live.len(), 15);
+    assert!(live.iter().all(|t| t.data_file_path() != paths[0]));
+    let next = deleted
+        .manifest_list_reader(deleted.metadata().current_snapshot().unwrap())
+        .load()
+        .await
+        .unwrap();
+    let rewritten = deleted
+        .manifest_reader()
+        .read(&next.entries()[0])
+        .await
+        .unwrap();
+    let retained = rewritten
+        .entries()
+        .iter()
+        .filter(|e| e.is_alive())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 15);
+    for e in retained {
+        let i = paths.iter().position(|p| p == e.file_path()).unwrap();
+        assert_eq!(e.snapshot_id(), history[i].metadata().current_snapshot_id());
+        assert_eq!(e.sequence_number(), Some(i as i64 + 1));
+        assert_eq!(e.file_sequence_number, e.sequence_number());
+    }
+}
+
+#[tokio::test]
+async fn two_nonadjacent_rewrite_candidates_reuse_separate_complete_files() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://two-complete").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (tasks, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden {
+            file: "F".into(),
+            row: "R".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let raw = Arc::new(raw);
+    ctx.register_table("target", raw.clone()).unwrap();
+    counters.reset();
+    let rows = batches(&ctx, "SELECT ID FROM target WHERE K IN (3,207) ORDER BY ID").await;
+    assert_eq!(ids(&rows), [3, 27]);
+    assert_eq!(counters.path(&paths[1]), 0);
+    counters.reset();
+    for i in [2, 0] {
+        let idx = tasks
+            .iter()
+            .position(|t| t.data_file_path() == paths[i])
+            .unwrap();
+        let saved = raw
+            .rewrite_batches(idx as u32, &pinned.schema())
+            .await
+            .unwrap();
+        let start = (i as i64) * 10;
+        assert_eq!(ids(&saved), (start..start + 10).collect::<Vec<_>>());
+        assert_eq!(counters.path(&paths[i]), 0);
+    }
+}
+
+#[tokio::test]
+async fn groups_files_across_partitions_without_duplicating_rows_or_pushing_per_partition_limits() {
+    let (table, _) = three_file_table(Default::default(), "memory://parallel-scan").await;
+    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    let sql = "SELECT ID FROM DB.S.T WHERE K >= 105 ORDER BY ID";
+    let physical = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let plan = datafusion::physical_plan::displayable(physical.as_ref())
+        .indent(false)
+        .to_string();
+    if ctx.state().config().target_partitions() > 1 {
+        assert!(plan.contains("ParallelIcebergScan partitions=2"), "{plan}");
+    }
+    assert_eq!(ids(&batches(&ctx, sql).await), (15..30).collect::<Vec<_>>());
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM DB.S.T LIMIT 7").await).len(),
+        7
+    );
+    assert!(ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K > 999").await).is_empty());
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K >= 200").await),
+        (20..30).collect::<Vec<_>>()
+    );
+    let sql = "SELECT COUNT(*) AS ID FROM DB.S.T";
+    assert_eq!(ids(&batches(&ctx, sql).await), [30]);
 }

@@ -7,10 +7,13 @@
 //!    読むと、削除済みの行が書き戻されて復活する。
 //! 2. **利用者の式**: 生の読み込みをポリシーで包んだもの（行アクセスで絞り、マスクを掛けた値）を、対象の名前で
 //!    登録し、利用者の `WHERE` と `SET` の右辺をそれに対して評価する。見えない行は該当しない。
-//! 3. **書き換え**: 該当した行を持つファイルだけを、生の読み込みでもう一度読み、該当した行を除く（`DELETE`）か、
+//! 3. **書き換え**: 該当した行を持つファイルだけを、生の読み込みから復元し、該当した行を除く（`DELETE`）か、
 //!    代入する列だけを新しい値に差し替える（`UPDATE`）。変更しない列は元の値のまま書き戻す。見えない行もそのまま残る。
 //! 4. **書き込み後の検査**: `UPDATE` 後の行と `INSERT` する行が、行アクセスポリシーを満たすこと（見えない範囲へ
 //!    移せない）。満たさない行があれば、文全体を `POLICY_VIOLATION` にし、何もコミットしない。
+
+mod merge_keys;
+pub use merge_keys::collect_merge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -29,7 +32,9 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{MemTable, TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -58,6 +63,8 @@ use crate::error::{EngineError, ErrorCode, Result};
 use crate::physical::Evidence;
 use crate::policy::{ResolvedPolicies, ResolvedTable, guard};
 use crate::snapshot::operation_tag;
+
+pub(crate) mod staged;
 
 pub(crate) const FIELD_ID_KEY: &str = "PARQUET:field_id";
 
@@ -211,11 +218,32 @@ pub async fn read_file(
     Ok(out)
 }
 
+// Per statement, publish only an entire raw file at EOF. No projected,
+// masked or partially consumed batch may become the basis for a rewrite.
+#[derive(Default)]
+struct CompleteFile(std::sync::OnceLock<Vec<RecordBatch>>);
+
+// A statement only captures the first eligible scan. Keep raw file IDs stable
+// even if pruning skips partitions or streams finish out of order.
+type CompleteFiles = std::sync::OnceLock<BTreeMap<u32, Arc<CompleteFile>>>;
+const REUSE_FILES: usize = 4;
+
+impl std::fmt::Debug for CompleteFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompleteFile").finish_non_exhaustive()
+    }
+}
+
+const REUSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// 生の読み込み（削除ファイルを適用した後、ポリシーを適用する前）を、隠れた列付きで返すテーブルプロバイダ。
 #[derive(Debug)]
 pub struct RawFiles {
     schema: SchemaRef,
-    partitions: Vec<Arc<dyn PartitionStream>>,
+    partitions: Vec<Arc<FilePart>>,
+    candidates: Option<crate::pinned::PinnedTable>,
+    complete: Option<Arc<CompleteFiles>>,
+    pub(crate) preview: bool,
 }
 
 impl RawFiles {
@@ -235,14 +263,95 @@ impl RawFiles {
             .map(|(i, t)| {
                 Arc::new(FilePart {
                     index: i as u32,
+                    capture: None,
                     task: t.clone(),
                     file_io: file_io.clone(),
                     base: Arc::clone(base),
                     schema: Arc::clone(&schema),
-                }) as Arc<dyn PartitionStream>
+                })
             })
             .collect();
-        RawFiles { schema, partitions }
+        RawFiles {
+            schema,
+            partitions,
+            candidates: None,
+            complete: None,
+            preview: false,
+        }
+    }
+
+    /// Keep task numbering tied to the same snapshot used for the second read.
+    pub async fn for_rewrite(
+        pinned: &crate::pinned::PinnedTable,
+        policies: &ResolvedPolicies,
+        hidden: &Hidden,
+    ) -> Result<(Vec<FileScanTask>, Self)> {
+        let table = pinned.table();
+        let tasks = file_tasks_at(table, pinned.version().snapshot_id, "rewritten").await?;
+        let mut raw = Self::new(&tasks, table.file_io(), &pinned.schema(), hidden);
+        if tasks.len() > 1 && policies.is_empty() {
+            raw.candidates = Some(pinned.clone());
+        }
+        if policies.is_empty() {
+            raw.complete = Some(Arc::default());
+        }
+        Ok((tasks, raw))
+    }
+
+    /// As in read_file, align from the original physical input. The logical
+    /// predicate projection omits internal fields such as the row UUID.
+    pub async fn rewrite_batches(
+        &self,
+        index: u32,
+        schema: &SchemaRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let part = self
+            .partitions
+            .get(index as usize)
+            .ok_or_else(|| EngineError::internal("Unknown rewrite file"))?;
+        if let Some(batches) = self
+            .complete
+            .as_ref()
+            .and_then(|slots| slots.get())
+            .and_then(|files| files.get(&index))
+            .and_then(|slot| slot.0.get())
+        {
+            return batches.iter().map(|batch| align(batch, schema)).collect();
+        }
+        read_file(&part.task, &part.file_io, schema).await
+    }
+
+    async fn candidate_paths(&self, filters: &[Expr]) -> Result<Option<BTreeSet<String>>> {
+        let Some(pinned) = &self.candidates else {
+            return Ok(None);
+        };
+        let Some(id) = pinned.version().snapshot_id else {
+            return Ok(None);
+        };
+        let mapped: Vec<_> = filters
+            .iter()
+            .filter_map(|e| pinned.rewrite_filter(e))
+            .collect();
+        let Some(predicate) =
+            iceberg_datafusion::physical_plan::convert_filters_to_predicate(&mapped)
+        else {
+            return Ok(None);
+        };
+        // The filtered plan supplies paths only. Reading its row groups would
+        // change the hidden row offsets and could overwrite unrelated rows.
+        let scan = pinned
+            .table()
+            .scan()
+            .snapshot_id(id)
+            .select_all()
+            .with_filter(predicate)
+            .build()?;
+        let mut stream = scan.plan_files().await?;
+        let mut paths = BTreeSet::new();
+        while let Some(task) = stream.next().await {
+            paths.insert(task?.data_file_path().to_owned());
+        }
+        Ok(Some(paths))
     }
 }
 
@@ -256,14 +365,76 @@ impl TableProvider for RawFiles {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if self
+                    .candidates
+                    .as_ref()
+                    .and_then(|p| p.rewrite_filter(filter))
+                    .is_some()
+                {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if self.partitions.is_empty() {
+        let paths = self
+            .candidate_paths(filters)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let selected: Vec<_> = self
+            .partitions
+            .iter()
+            .filter(|p| {
+                paths
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(p.task.data_file_path()))
+            })
+            .collect();
+        if self.preview && !staged::small_scan(&selected) {
+            return Err(DataFusionError::Plan("Skip speculative rewrite".into()));
+        }
+        let capture = self
+            .complete
+            .as_ref()
+            .filter(|_| limit.is_none() && (1..=REUSE_FILES).contains(&selected.len()))
+            .and_then(|slots| {
+                // Only the scan that installed the slots can fill them. If
+                // it is abandoned, prefer a reread over a second capture.
+                slots
+                    .set(selected.iter().map(|p| (p.index, Arc::default())).collect())
+                    .ok()?;
+                slots.get()
+            });
+        let partitions: Vec<Arc<dyn PartitionStream>> = selected
+            .into_iter()
+            .map(|p| -> Arc<dyn PartitionStream> {
+                if let Some(slot) = capture.and_then(|files| files.get(&p.index)) {
+                    Arc::new(FilePart {
+                        capture: Some(slot.clone()),
+                        ..(**p).clone()
+                    })
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        if partitions.is_empty() {
             let schema = match projection {
                 Some(p) => Arc::new(self.schema.project(p)?),
                 None => Arc::clone(&self.schema),
@@ -274,7 +445,7 @@ impl TableProvider for RawFiles {
         }
         Ok(Arc::new(StreamingTableExec::try_new(
             Arc::clone(&self.schema),
-            self.partitions.clone(),
+            partitions,
             projection,
             Vec::new(),
             false,
@@ -283,8 +454,9 @@ impl TableProvider for RawFiles {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FilePart {
+    capture: Option<Arc<CompleteFile>>,
     index: u32,
     task: FileScanTask,
     file_io: FileIO,
@@ -312,22 +484,43 @@ impl PartitionStream for FilePart {
             }
         };
         let out_schema = Arc::clone(&schema);
-        let stream = inner.scan(0u64, move |offset, batch| {
-            let result = (|| -> Result<RecordBatch> {
-                let batch = align(&batch.map_err(EngineError::from)?, &base)?;
-                let n = batch.num_rows();
-                let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-                cols.push(Arc::new(UInt32Array::from(vec![index; n])));
-                cols.push(Arc::new(UInt64Array::from_iter_values(
-                    (*offset..*offset + n as u64).collect::<Vec<_>>(),
-                )));
-                *offset += n as u64;
-                Ok(RecordBatch::try_new(Arc::clone(&out_schema), cols)?)
-            })();
-            futures::future::ready(Some(
-                result.map_err(|e| DataFusionError::External(Box::new(e))),
-            ))
-        });
+        let capture = self.capture.clone().map(|slot| (slot, 0usize, Vec::new()));
+        let stream = futures::stream::try_unfold(
+            (inner, 0u64, capture),
+            move |(mut inner, offset, mut capture)| {
+                let base = base.clone();
+                let out_schema = out_schema.clone();
+                async move {
+                    let Some(batch) = inner.next().await else {
+                        if let Some((slot, _, batches)) = capture {
+                            let _ = slot.0.set(batches);
+                        }
+                        return Ok(None);
+                    };
+                    let raw = batch
+                        .map_err(EngineError::from)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let batch =
+                        align(&raw, &base).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let n = batch.num_rows();
+                    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+                    if let Some((_, size, batches)) = &mut capture {
+                        *size = size.saturating_add(raw.get_array_memory_size());
+                        if *size <= REUSE_BYTES && batches.len() < 1024 {
+                            batches.push(raw);
+                        } else {
+                            capture = None;
+                        }
+                    }
+                    cols.push(Arc::new(UInt32Array::from(vec![index; n])));
+                    cols.push(Arc::new(UInt64Array::from_iter_values(
+                        offset..offset + n as u64,
+                    )));
+                    let out = RecordBatch::try_new(out_schema, cols)?;
+                    Ok(Some((out, (inner, offset + n as u64, capture))))
+                }
+            },
+        );
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
@@ -675,25 +868,49 @@ pub(crate) async fn write_data_files_ordered_with_budget(
     Ok(files)
 }
 
+// UUIDs assigned to managed rows do not repeat. A dictionary would retain
+// every value and still have to encode an index per row. Resolve the exact
+// physical field by ID in the write schema, including after schema evolution.
+fn parquet_properties(schema: &Schema, identity: Option<i32>) -> WriterProperties {
+    let Some(field) =
+        identity.and_then(|id| schema.as_struct().fields().iter().find(|f| f.id == id))
+    else {
+        return WriterProperties::default();
+    };
+    WriterProperties::builder()
+        .set_column_dictionary_enabled(ColumnPath::new(vec![field.name.clone()]), false)
+        .build()
+}
+
+#[cfg(test)]
+mod encoding;
+
 async fn write_parquet_files(
     table: &Table,
     batches: Vec<RecordBatch>,
     evidence: &Evidence,
     schema: Arc<Schema>,
 ) -> Result<Vec<DataFile>> {
-    let parquet = ParquetWriterBuilder::new(Default::default(), schema);
+    encode_parquet(table, batches, evidence, schema, table.file_io().clone()).await
+}
+
+async fn encode_parquet(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+    schema: Arc<Schema>,
+    io: FileIO,
+) -> Result<Vec<DataFile>> {
+    let props = parquet_properties(&schema, crate::row_identity::field_id(table.metadata())?);
+    let parquet = ParquetWriterBuilder::new(props, schema);
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let file_name = DefaultFileNameGenerator::new(
         format!("{}-{}", operation_tag(evidence), uuid::Uuid::now_v7()),
         None,
         DataFileFormat::Parquet,
     );
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        parquet,
-        table.file_io().clone(),
-        location,
-        file_name,
-    );
+    let rolling =
+        RollingFileWriterBuilder::new_with_default_file_size(parquet, io, location, file_name);
     let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
     for batch in batches {
         if batch.num_rows() > 0 {

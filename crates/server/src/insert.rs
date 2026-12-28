@@ -107,6 +107,8 @@ pub(super) enum Insert {
         request: String,
     },
     Inspect {
+        #[serde(default)]
+        preview: bool,
         request: Option<String>,
         #[serde(flatten)]
         execution: Execution,
@@ -661,6 +663,7 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
             json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_|invalid())?,"columns":plan.columns})
         }
         Insert::Inspect {
+            preview,
             request,
             execution,
             operation,
@@ -707,6 +710,9 @@ async fn run_bound(state: AppState, input: Insert, hidden: &mut bool) -> ApiResu
                             security: req.security,
                         };
                         let plan = engine.plan_frozen_dml(req.sql, scope, &version).await?;
+                        if preview {
+                            let _ = engine.preview_update(&handle, &plan, evidence).await;
+                        }
                         reply["input"] = json!({"request":request,"plan":serde_json::to_string(&plan).map_err(|_| EngineError::internal("Invalid INSERT plan"))?});
                     }
                     Ok(reply)

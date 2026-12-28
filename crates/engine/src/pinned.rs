@@ -44,6 +44,7 @@ pub struct PinnedVersion {
 /// 固定したテーブル。
 #[derive(Debug, Clone)]
 pub struct PinnedTable {
+    pub(crate) decoded: Option<Arc<crate::decoded::Cache>>,
     pub(crate) lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     table: Table,
     snapshot_id: Option<i64>,
@@ -134,9 +135,58 @@ fn safe_column_literal_comparison(
     !literal.is_null() && literal.data_type() == info.data_type && supported_filter_literal(literal)
 }
 
-/// 押し下げてよい式か。同型の列と非NULLリテラルの比較と、そのANDだけを許す。
-/// OR、NOT、NULL判定、IN、LIKE、関数、算術、キャストなどは、変換の意味差を避けて
-/// DataFusionのFilterへ戻す。
+/// Small IN sets and their optimizer-generated OR form. Iceberg 0.11 checks
+/// the two bounds of IN independently. Separate equalities also skip files
+/// and row groups that lie entirely *between* two requested keys.
+fn sparse_filter(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> Option<Expr> {
+    const MAX_KEYS: usize = 32;
+    let mut pending = vec![expr];
+    let mut key = None;
+    let mut terms = Vec::new();
+    while let Some(node) = pending.pop() {
+        let (col, values) = match node {
+            Expr::BinaryExpr(b) if b.op == Operator::Or => {
+                if pending.len() + terms.len() + 2 > MAX_KEYS {
+                    return None;
+                }
+                pending.extend([b.left.as_ref(), b.right.as_ref()]);
+                continue;
+            }
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+                let (col, value) = if matches!(b.left.as_ref(), Expr::Column(_)) {
+                    (&b.left, &b.right)
+                } else {
+                    (&b.right, &b.left)
+                };
+                (col.as_ref(), std::slice::from_ref(value.as_ref()))
+            }
+            Expr::InList(list) if !list.negated => (list.expr.as_ref(), list.list.as_slice()),
+            _ => return None,
+        };
+        let Expr::Column(column) = col else {
+            return None;
+        };
+        if key.get_or_insert(column) != &column
+            || !matches!(
+                columns.get(&column.name)?.data_type,
+                DataType::Int32 | DataType::Int64 | DataType::Date32
+            )
+            || values.is_empty()
+            || values.len() > MAX_KEYS - terms.len()
+        {
+            return None;
+        }
+        for value in values {
+            if !safe_column_literal_comparison(col, value, columns) {
+                return None;
+            }
+            terms.push(col.clone().eq(value.clone()));
+        }
+    }
+    terms.into_iter().reduce(Expr::or)
+}
+
+/// 同型の列と非NULLリテラルの比較と、そのANDを許す。
 fn safe_filter_expr(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> bool {
     match expr {
         Expr::BinaryExpr(binary) => match binary.op {
@@ -161,11 +211,12 @@ fn safe_filter_expr(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>
 /// 固定したスキーマの式を、スナップショットの列名と型で解釈できる式に直す。
 /// 安全と確認できない式は押し下げない（`None`）。
 fn snapshot_filter(expr: &Expr, columns: &HashMap<String, SnapshotFilterColumn>) -> Option<Expr> {
-    if !safe_filter_expr(expr, columns) {
-        return None;
-    }
-    let rewritten = expr
-        .clone()
+    let filter = if safe_filter_expr(expr, columns) {
+        expr.clone()
+    } else {
+        sparse_filter(expr, columns)?
+    };
+    let rewritten = filter
         .transform_up(|node| match node {
             Expr::Column(column) => match columns.get(&column.name) {
                 Some(info) if info.snapshot_name != column.name => Ok(Transformed::yes(
@@ -215,6 +266,7 @@ impl PinnedTable {
         let schema = crate::row_identity::logical_schema(metadata, schema)?;
         let arrow_schema = pinned_arrow_schema(&schema)?;
         Ok(PinnedTable {
+            decoded: None,
             lease: None,
             table,
             snapshot_id,
@@ -299,6 +351,18 @@ impl PinnedTable {
             &self.schema,
             &self.arrow_schema,
         )
+    }
+
+    // DML only uses exact integral/date bounds on fields known to both schemas.
+    pub(crate) fn rewrite_filter(&self, expr: &Expr) -> Option<Expr> {
+        let mut columns = self.filter_columns()?;
+        columns.retain(|_, c| {
+            matches!(
+                c.data_type,
+                DataType::Int32 | DataType::Int64 | DataType::Date32
+            ) && !c.snapshot_name.contains('.')
+        });
+        snapshot_filter(expr, &columns)
     }
 }
 
@@ -394,6 +458,12 @@ impl TableProvider for PinnedTable {
         let inner_plan = inner
             .scan(state, Some(&inner_projection), &mapped_filters, limit)
             .await?;
+        let inner_plan = crate::parallel_scan::split(
+            inner_plan,
+            state.config().target_partitions(),
+            self.decoded.clone(),
+        )
+        .await?;
         let inner_schema = inner_plan.schema();
 
         let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(wanted.len());

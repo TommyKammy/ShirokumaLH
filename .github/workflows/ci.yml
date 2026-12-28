@@ -442,6 +442,14 @@ jobs:
           tar -xzf "$tarball" -C "$RUNNER_TEMP/duckdb-cli"
           "$RUNNER_TEMP/duckdb-cli/duckdb" --version
           echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"
+      - name: 段階3Fの計画・判定票と照合器の回帰
+        run: |
+          python3 scripts/check_stage3f.py
+          python3 scripts/test_stage3f.py
+          python3 -B scripts/test_stage3f_personal.py
+          python3 -B scripts/stage3f_00a/test_preflight.py
+          python3 -B scripts/stage3f_00a/test_independent.py
+          python3 -B scripts/stage3f_00a/test_operations.py
       - name: CI 定義の単体回帰
         run: node --test scripts/ci-stage3*.test.mjs
       - name: 段階3 Node 単体試験（隔離スタック不要・必須全件）

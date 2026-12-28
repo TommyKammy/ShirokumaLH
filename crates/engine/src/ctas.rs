@@ -1,6 +1,10 @@
 //! Frozen query inputs and output columns for a new, unpublished table.
 use super::*;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::AsArray;
+use datafusion::arrow::datatypes::{
+    DataType, Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampNanosecondType,
+    UInt64Type,
+};
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 
@@ -282,14 +286,7 @@ impl Engine {
                     let mut col = if vectors.iter().any(|v| v.name == field.name().as_str()) {
                         crate::vector_storage::coerce_vector_array(column, field)?
                     } else {
-                        cast_with_options(
-                            column,
-                            field.data_type(),
-                            &CastOptions {
-                                safe: false,
-                                ..Default::default()
-                            },
-                        )?
+                        cast_ctas_column(column, field.data_type())?
                     };
                     if let Some(kind) = plan
                         .columns
@@ -322,13 +319,75 @@ impl Engine {
     }
 }
 
+// Iceberg TIME and TIMESTAMP use microseconds. Arrow's strict casts still
+// truncate nanoseconds, so check the remainder before converting any batch.
+fn cast_ctas_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    use DataType::*;
+    use TimeUnit::*;
+    let invalid = match (column.data_type(), target) {
+        (UInt64, Int64) => column
+            .as_primitive::<UInt64Type>()
+            .iter()
+            .flatten()
+            .any(|v| v > i64::MAX as u64),
+        (Time64(Nanosecond), Time64(Microsecond)) => column
+            .as_primitive::<Time64NanosecondType>()
+            .iter()
+            .flatten()
+            .any(|v| v % 1000 != 0),
+        (Timestamp(Nanosecond, None), Timestamp(Microsecond, None)) => column
+            .as_primitive::<TimestampNanosecondType>()
+            .iter()
+            .flatten()
+            .any(|v| v % 1000 != 0),
+        (Time32(_) | Time64(_), Time64(Microsecond))
+        | (Timestamp(_, None), Timestamp(Microsecond, None)) => false,
+        (_, Time64(_) | Timestamp(_, _)) => {
+            return Err(EngineError::unsupported(
+                "The CTAS temporal type differs from its planned type.",
+            ));
+        }
+        _ => false,
+    };
+    if invalid {
+        return Err(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            format!(
+                "CTAS cannot represent {} as {target} without loss",
+                column.data_type()
+            ),
+        ));
+    }
+    let converted = cast_with_options(
+        column,
+        target,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )?;
+    if target == &Time64(Microsecond)
+        && converted
+            .as_primitive::<Time64MicrosecondType>()
+            .iter()
+            .flatten()
+            .any(|us| !(0..86_400_000_000).contains(&us))
+    {
+        return Err(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "CTAS TIME outside one day",
+        ));
+    }
+    Ok(converted)
+}
+
 fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
     use DataType::*;
     if let Some(kind) = variant {
         return Ok(kind.to_string());
     }
     Ok(match f.data_type() {
-        Int8 | Int16 | Int32 | Int64 => "BIGINT".into(),
+        Int8 | Int16 | Int32 | Int64 | UInt64 => "BIGINT".into(),
         Float32 | Float64 => "DOUBLE".into(),
         Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => {
             format!("NUMBER({p},{s})")
@@ -337,6 +396,8 @@ fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
         Binary | LargeBinary | BinaryView => "BINARY".into(),
         Boolean => "BOOLEAN".into(),
         Date32 | Date64 => "DATE".into(),
+        Time32(_) | Time64(_) => "TIME".into(),
+        Timestamp(_, None) => "TIMESTAMP_NTZ".into(),
         FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
             let dimension = u32::try_from(*size).map_err(|_| {
                 EngineError::new(
@@ -350,7 +411,7 @@ fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
         }
         other => {
             return Err(EngineError::unsupported(format!(
-                "Unsupported CTAS output type {other}; CTAS supports DATE but not TIMESTAMP or TIME."
+                "Unsupported CTAS output type {other}."
             )));
         }
     })
@@ -445,17 +506,245 @@ mod tests {
             ctas_logical_type(&field(DataType::Date64), None).unwrap(),
             "DATE"
         );
-        for ty in [
-            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
-            DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond),
+        use TimeUnit::*;
+        for (ty, name) in [
+            (DataType::Timestamp(Microsecond, None), "TIMESTAMP_NTZ"),
+            (DataType::Time64(Microsecond), "TIME"),
+            (DataType::Time32(Second), "TIME"),
+            (DataType::UInt64, "BIGINT"),
         ] {
-            let err = ctas_logical_type(&field(ty.clone()), None).unwrap_err();
-            assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{ty}: {err}");
-            assert!(err.message.contains("TIMESTAMP or TIME"), "{err}");
+            assert_eq!(ctas_logical_type(&field(ty), None).unwrap(), name);
         }
+        let zoned = field(DataType::Timestamp(Microsecond, Some("UTC".into())));
+        assert_eq!(
+            ctas_logical_type(&zoned, None).unwrap_err().code,
+            ErrorCode::FeatureNotSupported
+        );
         assert_eq!(
             ctas_logical_type(&field(DataType::Utf8), Some("VARIANT")).unwrap(),
             "VARIANT"
         );
+    }
+    #[test]
+    fn ctas_checked_boundaries() {
+        use TimeUnit::Microsecond;
+        use datafusion::arrow::array::{
+            Time64NanosecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+        };
+        let ts = DataType::Timestamp(Microsecond, None);
+        let time = DataType::Time64(Microsecond);
+        let values: ArrayRef = Arc::new(UInt64Array::from(vec![Some(i64::MAX as u64), None]));
+        let result = cast_ctas_column(&values, &DataType::Int64).unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &Int64Array::from(vec![Some(i64::MAX), None])
+        );
+        let cases: Vec<(ArrayRef, DataType)> = vec![
+            (
+                Arc::new(UInt64Array::from(vec![1, i64::MAX as u64 + 1])),
+                DataType::Int64,
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![-1001])),
+                ts.clone(),
+            ),
+            (Arc::new(TimestampSecondArray::from(vec![i64::MAX])), ts),
+            (Arc::new(Time64NanosecondArray::from(vec![1])), time.clone()),
+            (
+                Arc::new(Time64NanosecondArray::from(vec![-1000])),
+                time.clone(),
+            ),
+            (
+                Arc::new(Time64NanosecondArray::from(vec![86_400_000_000_000])),
+                time,
+            ),
+        ];
+        for (input, target) in cases {
+            let error = cast_ctas_column(&input, &target).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::NumericValueOutOfRange,
+                "{input:?}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ctas_query_types_and_storage_values() {
+        use TimeUnit::Microsecond;
+        use datafusion::arrow::array::{Time64MicrosecondArray, TimestampMicrosecondArray};
+        let ctx = session(&[]).unwrap();
+        for filter in ["", " WHERE FALSE"] {
+            let sql = format!(
+                "SELECT t, stamp, DATEADD(second, 1, stamp) AS plus_one,
+                ROW_NUMBER() OVER (ORDER BY i) AS rn, RANK() OVER (ORDER BY i) AS rk,
+                SPLIT('a,b', ',') AS parts, TRY_TO_NUMBER('1.60',4,2) AS amount,
+                LAST_DAY(stamp) AS month_end, COALESCE(t, TIME '00:00:00') AS computed_time
+                FROM (VALUES (1, TIME '23:59:59.999999', TIMESTAMP '1969-12-31 23:59:59.999999'),
+                             (2, NULL, NULL)) src(i,t,stamp){filter} ORDER BY i"
+            );
+            let types = crate::variant::TypeCatalog::empty();
+            let mut stmt = parse_bound(&sql, &SecurityContext::default()).unwrap();
+            crate::variant::rewrite_statement(&mut stmt, &types).unwrap();
+            let DFStatement::Statement(stmt) = stmt else {
+                panic!()
+            };
+            let Statement::Query(mut query) = *stmt else {
+                panic!()
+            };
+            let inferred = crate::variant::query_columns(&mut query, &types).unwrap();
+            let df = ctx.sql(&query.to_string()).await.unwrap();
+            let schema = df.clone().create_physical_plan().await.unwrap().schema();
+            let names = schema
+                .fields()
+                .iter()
+                .zip(inferred)
+                .map(|(field, column)| {
+                    ctas_logical_type(field, crate::variant::variant_kind_of(&column.logical_type))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                [
+                    "TIME",
+                    "TIMESTAMP_NTZ",
+                    "TIMESTAMP_NTZ",
+                    "BIGINT",
+                    "BIGINT",
+                    "ARRAY",
+                    "NUMBER(4,2)",
+                    "DATE",
+                    "TIME"
+                ]
+            );
+            let batches = df.collect().await.unwrap();
+            let batch = datafusion::arrow::compute::concat_batches(&schema, &batches).unwrap();
+            let stored = write_and_read(&batch, &names).await;
+            if !filter.is_empty() {
+                assert_eq!(batch.num_rows(), 0);
+                assert!(stored.is_none());
+                continue;
+            }
+            let stored = stored.unwrap();
+            let ts = DataType::Timestamp(Microsecond, None);
+            for (i, target, expected) in [
+                (
+                    0,
+                    DataType::Time64(Microsecond),
+                    Arc::new(Time64MicrosecondArray::from(vec![
+                        Some(86_399_999_999),
+                        None,
+                    ])) as ArrayRef,
+                ),
+                (
+                    1,
+                    ts.clone(),
+                    Arc::new(TimestampMicrosecondArray::from(vec![Some(-1), None])),
+                ),
+                (
+                    2,
+                    ts,
+                    Arc::new(TimestampMicrosecondArray::from(vec![Some(999_999), None])),
+                ),
+                (3, DataType::Int64, Arc::new(Int64Array::from(vec![1, 2]))),
+                (4, DataType::Int64, Arc::new(Int64Array::from(vec![1, 2]))),
+                (
+                    8,
+                    DataType::Time64(Microsecond),
+                    Arc::new(Time64MicrosecondArray::from(vec![86_399_999_999, 0])),
+                ),
+            ] {
+                let actual = stored.column(i);
+                assert_eq!(*actual.data_type(), target);
+                assert_eq!(actual.as_ref(), expected.as_ref());
+            }
+        }
+    }
+    // Exercise the Iceberg schema, hidden row identity and production file writer
+    // without a catalog, external storage or a published table.
+    async fn write_and_read(batch: &RecordBatch, names: &[String]) -> Option<RecordBatch> {
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use iceberg::spec::{FormatVersion, TableMetadataBuilder, UnboundPartitionSpec};
+        let columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| ColumnSpec {
+                name: field.name().clone(),
+                logical_type: name.clone(),
+                nullable: field.is_nullable(),
+            })
+            .collect::<Vec<_>>();
+        let (fields, id) = initial_table_fields(&columns, true).unwrap();
+        let id = id.unwrap();
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let meta = TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::builder().build(),
+            SortOrder::unsorted_order(),
+            "/ctas".to_owned(),
+            FormatVersion::V2,
+            HashMap::from([(
+                crate::row_identity::FIELD_ID_PROPERTY.to_owned(),
+                id.to_string(),
+            )]),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = Table::builder()
+            .metadata(meta)
+            .identifier(TableIdent::new(
+                NamespaceIdent::new("ns".to_owned()),
+                "test".to_owned(),
+            ))
+            .file_io(iceberg::io::FileIO::new_with_memory())
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .unwrap();
+        let physical = table.metadata().current_schema();
+        let logical =
+            crate::row_identity::logical_schema(table.metadata(), physical.clone()).unwrap();
+        let target = Arc::new(iceberg::arrow::schema_to_arrow_schema(&logical).unwrap());
+        let data = batch
+            .columns()
+            .iter()
+            .zip(target.fields())
+            .map(|(a, f)| cast_ctas_column(a, f.data_type()).unwrap())
+            .collect();
+        let converted = RecordBatch::try_new(target, data).unwrap();
+        let batches = crate::row_identity::assign(physical, id, vec![converted.clone()]).unwrap();
+        let evidence = Evidence {
+            operation: shirokuma_core::id::OperationId(13),
+            child: 1,
+        };
+        let files = dml::write_data_files(&table, batches, &evidence)
+            .await
+            .unwrap();
+        if batch.num_rows() == 0 {
+            assert!(files.is_empty());
+            return None;
+        }
+        assert_eq!(files.len(), 1);
+        let bytes = table
+            .file_io()
+            .new_input(files[0].file_path())
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let restored = reader.next().unwrap().unwrap();
+        assert!(reader.next().is_none());
+        for (i, original) in converted.columns().iter().enumerate() {
+            assert_eq!(original.as_ref(), restored.column(i).as_ref());
+        }
+        Some(restored)
     }
 }

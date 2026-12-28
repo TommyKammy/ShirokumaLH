@@ -90,6 +90,7 @@ export interface WarehouseOptions {
 
 /** 文を実行するのに要るもの。 */
 export interface StatementDeps {
+  transaction?: ReturnType<typeof import("./node/transactions").transactions>;
   results?: import("./query/store").PageObjects;
   core: CoreWasm;
   account: AccountApi;
@@ -159,7 +160,7 @@ export function isWarehouseId(value: unknown): value is string {
 interface StatementOptions {
   warehouseId?: string | null;
   allowed?: Capability[];
-  operationId?: string;
+  operationId?: string | undefined;
   pageRows?: number;
   expectedVersion?: number;
   route?: AuditRoute;
@@ -190,7 +191,10 @@ export async function runStatement(
     );
     auditSession(event, session);
     auditStatement(event, sql, options.operationId);
-    const res = stripProfile(await executeStatement(d, key, sql, { ...options, session }, event), event);
+    const execute = (text: string, operationId?: string) => executeStatement(d, key, text, { ...options, session, operationId }, event);
+    const res = stripProfile(await (d.transaction
+      ? d.transaction(d.core,key,sql,session,options.operationId,execute)
+      : execute(sql,options.operationId)), event);
     if (d.results && res.ok && !expiredDeadline(options.deadlineMs)) {
       // A failed session bookmark must not turn a committed DML into a retry.
       try {

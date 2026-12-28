@@ -52,6 +52,7 @@ class SupersetFixtureServer:
         self.metadata_db: Path | None = None
         self.admin_user = "admin"
         self.admin_password = "pw_" + secrets.token_urlsafe(24)
+        self.second_password: str | None = None
         self.secret_key = secrets.token_hex(32)
         self.port = _free_port()
         self.process: subprocess.Popen[str] | None = None
@@ -90,6 +91,8 @@ class SupersetFixtureServer:
             "LH_BI_ADMIN_USER": self.admin_user,
             "LH_BI_ADMIN_PASSWORD": self.admin_password,
         }
+        if self.second_password:
+            env["LH_BI_SECOND_PASSWORD"] = self.second_password
         self.process = subprocess.Popen(
             [self.bi_python, str(server_script)],
             cwd=str(self.repo_root),

@@ -1,0 +1,214 @@
+"""Run the original 78 expressions through the local native SQL API."""
+
+import json
+import sys
+from pathlib import Path
+
+import shirokumalh as lh
+from stage3f_restart import admin_token
+
+
+def second_gap(cur, dest):
+    """Local acceptance probes. Keep errors and mismatches visible."""
+    cases = [
+        ("CAST('99999999999999999999999999999999999999' AS NUMBER(38,0))", 10**38 - 1),
+        ("TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')", "2024-01-01 09:00:00+09:00"),
+        ("WEEKISO(DATE '2021-01-01')", 53),
+        ("YEAROFWEEKISO(DATE '2021-01-01')", 2020),
+        ("DIV0NULL(7,NULL)", 0),
+        ("DIV0NULL(7,0)", 0),
+        ("EQUAL_NULL(NULL,NULL)", True),
+        ("EQUAL_NULL(3,NULL)", False),
+        ("TRY_TO_DECIMAL('bad',10,2)", None),
+        ("TRY_TO_DECIMAL('123.456',10,2)", "123.46"),
+        ("ADD_MONTHS(DATE '2024-02-29',1)", "2024-03-31"),
+        ("ADD_MONTHS(DATE '2024-03-31',-1)", "2024-02-29"),
+        ("LAST_DAY(DATE '2024-02-01')", "2024-02-29"),
+        ("LAST_DAY(DATE '2024-05-01','quarter')", "2024-06-30"),
+        ("REGEXP_SUBSTR('a12b34','[0-9]+',1,2)", "34"),
+        ("REGEXP_SUBSTR('abc','[0-9]+')", None),
+    ]
+    results = []
+    for expression, expected in cases:
+        row = {"expression": expression, "expected": expected, "match": False}
+        try:
+            [(actual,)] = cur.execute("SELECT " + expression).fetchall()
+            row.update(actual=actual, type=str(cur.description[0][1]))
+            row["match"] = (
+                actual is expected
+                if expected is None or isinstance(expected, bool)
+                else (
+                    str(actual) == expected
+                    if isinstance(expected, str)
+                    else actual == expected and type(actual) != bool
+                )
+            )
+        except lh.Error as error:
+            row["error"] = error.code
+        results.append(row)
+    dest.with_suffix(".gap2.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+
+    for row in results:
+        if not row["match"] and not (
+            row["expression"] == "TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')"
+            and str(row.get("actual")) == "2024-01-01 00:00:00+00:00"
+            or row["expression"] == "REGEXP_SUBSTR('a12b34','[0-9]+',1,2)"
+            and row.get("error") == "FEATURE_NOT_SUPPORTED"
+        ):
+            raise AssertionError(row)
+
+
+def verify(results):
+    """Value and broad DB-API type expectations in original fixture order."""
+    from datetime import datetime
+    from decimal import Decimal
+    from uuid import UUID
+
+    expected = [
+        1,
+        1,
+        1,
+        0,
+        1,
+        None,
+        True,
+        123,
+        123,
+        True,
+        12,
+        "2024-02-29",
+        "2024-03-01",
+        "2023-02-01 00:00:00",
+        "2020-01-01",
+        1,
+        '["a","b"]',
+        3,
+        2,
+        True,
+        True,
+        "a",
+        2020,
+        1,
+        1,
+        1,
+        "12:34:56",
+        "2024-01-01 00:00:00",
+        1,
+        1,
+        True,
+        False,
+        1,
+        1,
+        None,
+        2,
+        0,
+        1,
+        1,
+        9,
+        2,
+        "random",
+        "a",
+        "YQ==",
+        1,
+        "adc",
+        "   ",
+        "a",
+        "uuid",
+        "Mon",
+        1,
+        1,
+        1,
+        "now",
+        0,
+        0,
+        0,
+        "Jan",
+        "2024-01-05",
+        1,
+        "now",
+        "12:34:56",
+        "13:00:00",
+        1,
+        "2024-01-01 00:00:00",
+        "2024-01-02",
+        1,
+        1,
+        1,
+        1,
+        True,
+        "2024-01-01",
+        1,
+        1,
+        "2024-01-01 00:00:00",
+        1,
+        1,
+        1,
+    ]
+    for index, (entry, want) in enumerate(zip(results, expected, strict=True), 1):
+        assert "error" not in entry, entry
+        ((value,),) = entry["value"]
+        kind = "NUMBER"
+        if index in (12, 13, 14, 15, 27, 28, 54, 59, 61, 62, 63, 65, 66, 72, 75):
+            kind = "DATETIME"
+        elif isinstance(want, bool):
+            kind = "BOOLEAN"
+        elif isinstance(want, str) and want != "random":
+            kind = "STRING"
+        assert entry["type"] == f"DBAPITypeObject('{kind}')", entry
+        if want == "now":
+            assert isinstance(value, datetime)
+        elif want == "uuid":
+            assert UUID(value).version == 4
+        elif want == "random":
+            assert 1 <= value <= 9
+        elif kind == "NUMBER" and want is not None:
+            assert Decimal(str(value)) == want, entry
+        else:
+            assert str(value) == str(want), entry
+    print("OK 78 expressions: values and DB-API types")
+
+
+def measure(port, dest):
+    cases = Path(__file__).with_name("stage3f_78.sql").read_text().splitlines()
+    assert len(cases) == 78
+    results = []
+    with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE WAREHOUSE COMPAT_WH")
+        cur.execute("USE WAREHOUSE COMPAT_WH")
+        cur.execute("CREATE DATABASE COMPAT_DB")
+        cur.execute("CREATE SCHEMA COMPAT_DB.S")
+        cur.execute("USE SCHEMA COMPAT_DB.S")
+        for sql in cases:
+            try:
+                rows = cur.execute(sql).fetchall()
+                results.append(
+                    {"sql": sql, "value": rows, "type": str(cur.description[0][1])}
+                )
+            except lh.Error as e:
+                results.append({"sql": sql, "error": e.code, "message": str(e)[:220]})
+        dest.write_text(json.dumps(results, default=str, indent=2))
+        verify(results)
+        second_gap(cur, dest)
+        assert cur.execute(
+            "SELECT MODE(x), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1),(2),(3),(3),(NULL)) t(x)"
+        ).fetchall() == [(3, 2)]
+        assert (
+            str(
+                cur.execute(
+                    "SELECT CONVERT_TIMEZONE('Asia/Tokyo','UTC',TIMESTAMP '2024-01-01 09:00:00')"
+                ).fetchone()[0]
+            )
+            == "2024-01-01 00:00:00"
+        )
+        assert (
+            str(cur.execute("SELECT TIMEADD(hour,2,TIME '23:00:00')").fetchone()[0])
+            == "01:00:00"
+        )
+        print("OK grouped, Tokyo and midnight cases")
+
+
+if __name__ == "__main__":
+    measure(int(sys.argv[1]), Path(sys.argv[2]))

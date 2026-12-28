@@ -344,6 +344,9 @@ pub use copy::CopyRead;
 pub use ctas::CtasPlan;
 
 pub struct Engine {
+    decoded: Option<Arc<crate::decoded::Cache>>,
+    staged: dml::staged::Cache,
+    preview_slot: tokio::sync::Mutex<()>,
     pub(crate) gc_fence: Arc<tokio::sync::RwLock<()>>,
     pub(crate) recovery: shirokuma_core::operation::CatalogRecovery,
     catalog: Arc<RestCatalog>,
@@ -395,6 +398,9 @@ impl Engine {
         )
         .await?;
         Ok(Engine {
+            decoded: crate::decoded::Cache::local(cfg.vended_credentials),
+            staged: Default::default(),
+            preview_slot: Default::default(),
             gc_fence: Arc::default(),
             recovery: shirokuma_core::operation::CatalogRecovery::for_catalog(
                 cfg.catalog_type.as_deref(),
@@ -513,6 +519,7 @@ impl Engine {
             binding,
         )?;
         pinned.lease = Some(Arc::new(lease));
+        pinned.decoded = self.decoded.clone();
         Ok(pinned)
     }
 
@@ -1015,6 +1022,7 @@ impl Engine {
                     report.versions,
                     evidence,
                     query_types,
+                    lease.map(|_| &self.staged),
                 )
                 .await?
             };
@@ -1298,6 +1306,7 @@ impl Engine {
             versions,
             evidence,
             query_types,
+            None,
         )
         .await?
         {
@@ -3061,6 +3070,7 @@ pub(crate) fn parse_one(sql: &str) -> Result<DFStatement> {
         .ok_or_else(|| EngineError::syntax("exactly one statement is expected"))?;
     if let DFStatement::Statement(s) = &mut stmt {
         use datafusion::sql::sqlparser::ast::VisitMut;
+        shirokuma_sql::query::lower_joined_change(s);
         let _ = s.visit(&mut ColumnAliases);
     }
     Ok(stmt)
@@ -3475,6 +3485,7 @@ fn check_writable_partitioning(table: &Table) -> Result<()> {
 }
 
 /// 文を実行するか、書き込みをコミットの直前まで進める。
+#[allow(clippy::too_many_arguments)]
 fn run_statement<'a>(
     stmt: DFStatement,
     resolved: &'a Resolved,
@@ -3483,6 +3494,7 @@ fn run_statement<'a>(
     versions: Vec<(String, PinnedVersion)>,
     evidence: Option<Evidence>,
     query_types: Option<Vec<String>>,
+    staged: Option<&'a dml::staged::Cache>,
 ) -> BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let is_write = target_name.is_some();
@@ -3558,6 +3570,7 @@ fn run_statement<'a>(
                         d.selection.as_ref(),
                         evidence,
                         versions,
+                        dml::staged::Mode::Write(staged),
                     )
                     .await
                     .map(Prepared::Write)
@@ -3579,6 +3592,7 @@ fn run_statement<'a>(
                         u.selection.as_ref(),
                         evidence,
                         versions,
+                        dml::staged::Mode::Write(staged),
                     )
                     .await
                     .map(Prepared::Write)
@@ -4210,6 +4224,109 @@ fn physical_projection(target: &WriteTarget) -> Result<Vec<usize>> {
         .collect()
 }
 
+impl Engine {
+    /// Best effort only. The real lease still plans, authorizes, evaluates the
+    /// predicate and assignments and checks constraints on the latest snapshot.
+    pub async fn preview_update(
+        &self,
+        handle: &Table,
+        plan: &CtasPlan,
+        evidence: Evidence,
+    ) -> Result<()> {
+        use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value};
+        fn number(e: &Expr) -> bool {
+            matches!(e, Expr::Value(v) if matches!(v.value, Value::Number(..)))
+        }
+        fn column(e: &Expr) -> bool {
+            matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        }
+        let Ok(_slot) = self.preview_slot.try_lock() else {
+            return Ok(());
+        };
+        let scope = &plan.scope;
+        let [b] = scope.bindings.as_slice() else {
+            return Ok(());
+        };
+        if !scope.views.is_empty()
+            || !scope.stages.is_empty()
+            || !scope.streams.is_empty()
+            || b.history.is_some()
+            || b.policies.is_some()
+            || !b.variant_columns.is_empty()
+            || !handle.metadata().default_sort_order().fields.is_empty()
+            || !handle
+                .metadata()
+                .default_partition_spec()
+                .is_unpartitioned()
+        {
+            return Ok(());
+        }
+        let DFStatement::Statement(stmt) = parse_one(&plan.sql)? else {
+            return Ok(());
+        };
+        let Statement::Update(u) = *stmt else {
+            return Ok(());
+        };
+        let (name, alias) = update_table(&u)?;
+        let Some(filter) = u.selection.as_ref() else {
+            return Ok(());
+        };
+        let point = match filter {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => column(left) && number(right),
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } => column(expr) && list.len() <= 32 && list.iter().all(number),
+            _ => false,
+        };
+        if !point || !u.assignments.iter().all(|a| number(&a.value) || matches!(&a.value,
+            Expr::BinaryOp{left,op:BinaryOperator::Plus|BinaryOperator::Minus,right} if column(left) && number(right)))
+        {return Ok(());}
+        let pinned = Self::pin_loaded(handle.clone(), b)?;
+        if !pinned.vectors().is_empty() {
+            return Ok(());
+        }
+        let table = self
+            .resolve_table(b, Arc::new(pinned.clone()), &VersionReport::default())
+            .await?;
+        let target = WriteTarget {
+            string_limits: b.string_limits.clone(),
+            timestamp_zones: b.timestamp_zones.clone(),
+            variants: vec![],
+            name: b.name.clone(),
+            namespace: b.namespace.clone(),
+            table: b.table.clone(),
+            pinned,
+            policies: table.policies.clone(),
+            wap_branch: None,
+        };
+        let resolved = Resolved {
+            tables: vec![table],
+            streams: vec![],
+            views: vec![],
+            security: scope.security.clone(),
+        };
+        prepare_rewrite(
+            &resolved,
+            &target,
+            &name,
+            alias.as_ref(),
+            &u.assignments,
+            Some(filter),
+            evidence,
+            vec![],
+            dml::staged::Mode::Preview(&self.staged),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 /// `DELETE`・`UPDATE` のCopy-on-Write（[`crate::dml`]）。`assignments` が空なら `DELETE`。
 #[allow(clippy::too_many_arguments)]
 fn prepare_rewrite<'a>(
@@ -4221,6 +4338,7 @@ fn prepare_rewrite<'a>(
     selection: Option<&'a datafusion::sql::sqlparser::ast::Expr>,
     evidence: Evidence,
     pinned: Vec<(String, PinnedVersion)>,
+    mode: dml::staged::Mode<'a>,
 ) -> BoxFuture<'a, Result<PreparedWrite>> {
     Box::pin(async move {
         check_current(target)?;
@@ -4265,9 +4383,9 @@ fn prepare_rewrite<'a>(
             assign.push(pos);
         }
 
-        let tasks = dml::file_tasks(table).await?;
         let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
-        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+        let (tasks, mut raw) =
+            dml::RawFiles::for_rewrite(&target.pinned, &target.policies, &hidden).await?;
         // 外側の走査だけが隠れた名前の生の読み込みを使い、元の名前（またはその別名）で列を参照できるようにする。
         let mut reserved: std::collections::BTreeSet<String> =
             resolved.tables.iter().map(|t| t.name.clone()).collect();
@@ -4296,7 +4414,9 @@ fn prepare_rewrite<'a>(
             })
             .collect::<Result<Vec<_>>>()?;
         crate::access::record_modified(&target.name, modified);
-        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        raw.preview = matches!(mode, dml::staged::Mode::Preview(_));
+        let raw = Arc::new(raw);
+        let provider = crate::formats::timestamp_view(raw.clone(), &target.timestamp_zones)?;
         let provider = AccessProvider::with_skip(
             provider,
             "TABLE",
@@ -4401,25 +4521,44 @@ fn prepare_rewrite<'a>(
         let physical_assign: Vec<_> = assign.iter().map(|&pos| projection[pos]).collect();
         let mut change = SnapshotChange::default();
         let mut updated: Vec<RecordBatch> = Vec::new();
-        for (file, file_hits) in &hits.rows {
-            let task = tasks
-                .get(*file as usize)
-                .ok_or_else(|| EngineError::internal("unknown data file"))?;
-            let batches = dml::read_file(task, table.file_io(), &rewrite_schema).await?;
-            let rewritten = dml::rewrite_file(
-                batches,
-                file_hits,
-                &hits.values,
-                is_update.then_some(physical_assign.as_slice()),
-            )?;
-            dml::check_not_null(&rewritten.updated)?;
-            for batch in rewritten.updated {
-                updated.push(batch.project(&projection)?);
+        // Overlap at most two independent file operations. Poll them inside
+        // the statement (no detached writers) and consume in original order.
+        {
+            let mut work = hits.rows.keys().copied().map(|file| {
+                let (raw, tasks, schema, hits) = (&raw, &tasks, &rewrite_schema, &hits);
+                let (assign, evidence) = (&physical_assign, &evidence);
+                async move {
+                    let task = tasks
+                        .get(file as usize)
+                        .ok_or_else(|| EngineError::internal("unknown data file"))?;
+                    let batches = raw.rewrite_batches(file, schema).await?;
+                    let rewritten = dml::rewrite_file(
+                        batches,
+                        &hits.rows[&file],
+                        &hits.values,
+                        is_update.then_some(assign.as_slice()),
+                    )?;
+                    dml::check_not_null(&rewritten.updated)?;
+                    let added = mode.file(table, task, rewritten.kept, evidence).await?;
+                    Ok::<_, EngineError>((
+                        task.data_file_path().to_string(),
+                        added,
+                        rewritten.updated,
+                    ))
+                }
+            });
+            // Finish both in-flight writes even on error before returning
+            // the lease. No later pair starts if either operation failed.
+            while work.len() > 0 {
+                for result in futures::future::join_all(work.by_ref().take(2)).await {
+                    let (path, added, changed) = result?;
+                    for batch in changed {
+                        updated.push(batch.project(&projection)?);
+                    }
+                    change.added_data.extend(added);
+                    change.removed.insert(path);
+                }
             }
-            change
-                .added_data
-                .extend(dml::write_data_files(table, rewritten.kept, &evidence).await?);
-            change.removed.insert(task.data_file_path().to_string());
         }
         // 書き込み後の検査。満たさない行があれば、何もコミットしない（書いたファイルは借用のプレフィックスの下に
         // 残り、操作の決着の後に回収の手順に渡る）。
@@ -4433,11 +4572,24 @@ fn prepare_rewrite<'a>(
             )
             .await?;
         }
-        let built = build_commit(
+        if matches!(mode, dml::staged::Mode::Preview(_)) {
+            // Inspection produces only volatile Parquet bytes. No manifest,
+            // file upload or commit is allowed before durable admission.
+            return Ok(write_result(
+                target,
+                evidence,
+                None,
+                label,
+                Some(count),
+                pinned,
+            ));
+        }
+        let built = crate::snapshot::build_rewrite_commit(
             table,
             change,
             &evidence,
             if is_update { "update" } else { "delete" },
+            &tasks,
         )
         .await?;
         Ok(write_result(
@@ -4655,7 +4807,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_from_and_delete_using_are_explicitly_unsupported() {
+    fn joined_changes_use_checked_merge() {
         for sql in [
             "UPDATE DB.S.T SET A = 1 FROM DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
             "DELETE FROM DB.S.T USING DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
@@ -4664,12 +4816,7 @@ mod tests {
             let DFStatement::Statement(stmt) = stmt else {
                 panic!("{sql}: expected statement");
             };
-            let err = match stmt.as_ref() {
-                Statement::Update(u) => update_table(u).unwrap_err(),
-                Statement::Delete(d) => delete_table(d).unwrap_err(),
-                other => panic!("{sql}: unexpected {other}"),
-            };
-            assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+            assert!(matches!(stmt.as_ref(), Statement::Merge(_)));
         }
     }
 

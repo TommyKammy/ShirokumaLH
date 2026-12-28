@@ -674,6 +674,32 @@ impl<'a> ExprTypes<'a> {
                 let fixed = match name.as_str() {
                     "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
                     "TO_JSON" => Some("VARCHAR".to_string()),
+                    "BOOLAND_AGG" | "BOOLOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => {
+                        Some("BOOLEAN".to_string())
+                    }
+                    "ARRAY_COMPACT" | "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => {
+                        Some("ARRAY".to_string())
+                    }
+                    "YEAR" | "MONTH" | "DAY" | "DAYOFYEAR" | "DAYOFMONTH" | "DAYOFWEEK"
+                    | "DAYOFWEEKISO" | "WEEK" | "WEEKISO" | "WEEKOFYEAR" | "YEAROFWEEK"
+                    | "YEAROFWEEKISO" | "QUARTER"
+                        if args.len() == 1 =>
+                    {
+                        Some("BIGINT".to_string())
+                    }
+                    "INITCAP" | "TRANSLATE" => Some("VARCHAR".to_string()),
+                    "ARRAY_SIZE" | "EDITDISTANCE" | "CHARINDEX" => Some("BIGINT".to_string()),
+                    "BASE64_ENCODE"
+                    | "BASE64_DECODE_STRING"
+                    | "TRY_BASE64_DECODE_STRING"
+                    | "SPACE"
+                    | "INSERT" => Some("VARCHAR".to_string()),
+                    "SQUARE" => Some("DOUBLE".to_string()),
+                    "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
+                    "HOUR" | "MINUTE" | "SECOND" => Some("BIGINT".to_string()),
+                    "TIME_FROM_PARTS" => Some("TIME".to_string()),
+                    "TIMESTAMP_FROM_PARTS" => Some("TIMESTAMP_NTZ".to_string()),
+                    "NEXT_DAY" | "PREVIOUS_DAY" | "DATE_FROM_PARTS" => Some("DATE".to_string()),
                     "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
                     "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),
                     "DATEDIFF" => Some("BIGINT".to_string()),

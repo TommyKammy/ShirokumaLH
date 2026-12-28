@@ -87,3 +87,126 @@ pub(crate) fn arguments(f: &sqlparser::ast::Function) -> Option<&[FunctionArg]> 
         && matches!(f.parameters, FunctionArguments::None))
     .then_some(&list.args)
 }
+
+/// Lower a single-source joined change before binding, so MERGE checks both
+/// tables' privileges and rejects duplicate matches before writing any file.
+pub fn lower_joined_change(stmt: &mut sqlparser::ast::Statement) {
+    use sqlparser::ast::*;
+    let (target, sources, on, token, action) = match &*stmt {
+        Statement::Update(u)
+            if u.returning.is_none()
+                && u.output.is_none()
+                && u.or.is_none()
+                && u.limit.is_none()
+                && u.order_by.is_empty()
+                && u.optimizer_hints.is_empty() =>
+        {
+            let Some(UpdateTableFromKind::AfterSet(s)) = &u.from else {
+                return;
+            };
+            (
+                &u.table,
+                s,
+                &u.selection,
+                &u.update_token,
+                MergeAction::Update(MergeUpdateExpr {
+                    update_token: u.update_token.clone(),
+                    assignments: u.assignments.clone(),
+                    update_predicate: None,
+                    delete_predicate: None,
+                }),
+            )
+        }
+        Statement::Delete(d)
+            if d.tables.is_empty()
+                && d.returning.is_none()
+                && d.output.is_none()
+                && d.limit.is_none()
+                && d.order_by.is_empty()
+                && d.optimizer_hints.is_empty() =>
+        {
+            let (FromTable::WithFromKeyword(t), Some(s)) = (&d.from, &d.using) else {
+                return;
+            };
+            let [target] = t.as_slice() else { return };
+            (
+                target,
+                s,
+                &d.selection,
+                &d.delete_token,
+                MergeAction::Delete {
+                    delete_token: d.delete_token.clone(),
+                },
+            )
+        }
+        _ => return,
+    };
+    let (
+        [source],
+        Some(
+            on @ Expr::BinaryOp {
+                op: BinaryOperator::Eq,
+                left,
+                right,
+            },
+        ),
+    ) = (sources.as_slice(), on)
+    else {
+        return;
+    };
+    fn qualifier(table: &TableWithJoins) -> Option<&Ident> {
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &table.relation
+        else {
+            return None;
+        };
+        if !table.joins.is_empty() {
+            return None;
+        }
+        match alias {
+            Some(a) => Some(&a.name),
+            None => name.0.last()?.as_ident(),
+        }
+    }
+    let (Some(t), Some(s), Expr::CompoundIdentifier(l), Expr::CompoundIdentifier(r)) = (
+        qualifier(target),
+        qualifier(source),
+        left.as_ref(),
+        right.as_ref(),
+    ) else {
+        return;
+    };
+    let same = |a: &Ident, b: &Ident| {
+        if a.quote_style.is_none() && b.quote_style.is_none() {
+            a.value.eq_ignore_ascii_case(&b.value)
+        } else {
+            a.value == b.value && a.quote_style == b.quote_style
+        }
+    };
+    if l.len() < 2 || r.len() < 2 || same(t, s) {
+        return;
+    }
+    let (a, b) = (&l[l.len() - 2], &r[r.len() - 2]);
+    if !(same(a, t) && same(b, s) || same(a, s) && same(b, t)) {
+        return;
+    }
+    *stmt = Statement::Merge(Merge {
+        merge_token: token.clone(),
+        optimizer_hints: vec![],
+        into: true,
+        table: target.relation.clone(),
+        source: source.relation.clone(),
+        on: Box::new(on.clone()),
+        clauses: vec![MergeClause {
+            when_token: token.clone(),
+            clause_kind: MergeClauseKind::Matched,
+            predicate: None,
+            action,
+        }],
+        output: None,
+    });
+}

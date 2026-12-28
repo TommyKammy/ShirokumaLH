@@ -30,6 +30,7 @@ pub mod names;
 pub mod operations;
 pub mod parser;
 pub mod query;
+pub mod session_batch;
 pub mod stage;
 pub mod time_travel;
 pub mod viewcols;

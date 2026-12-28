@@ -1004,6 +1004,45 @@ async fn merge_rolls_back_duplicate_targets_and_postcheck_failures() {
 }
 
 #[tokio::test]
+async fn merge_single_key_keeps_unmatched_nulls_and_rolls_back_duplicates() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20)").await;
+    f.owner("INSERT INTO DB.S.T VALUES (101, 30), (102, 40)")
+        .await;
+    let before = f.snapshot().await;
+    let duplicate = "MERGE INTO DB.S.T T USING (SELECT 101 AS ID UNION ALL SELECT 101) S
+        ON T.ID=S.ID WHEN MATCHED THEN DELETE";
+    assert_eq!(
+        f.engine
+            .execute(duplicate, &[f.binding()], Some(evidence()))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(before, f.snapshot().await);
+    f.owner(
+        "MERGE INTO DB.S.T T USING (SELECT 101 AS ID UNION ALL SELECT 103 UNION ALL SELECT NULL) S
+        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=COALESCE(T.V,1/0)+1
+        WHEN NOT MATCHED THEN INSERT VALUES(COALESCE(S.ID, 104), 50)",
+    )
+    .await;
+    assert_eq!(
+        pairs(&f.owner("SELECT ID,V FROM DB.S.T").await.batches),
+        [
+            (1, "10".into()),
+            (2, "20".into()),
+            (101, "31".into()),
+            (102, "40".into()),
+            (103, "50".into()),
+            (104, "50".into())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn merge_concurrent_commits_require_the_same_parent() {
     let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
         return;
@@ -1049,4 +1088,50 @@ async fn merge_concurrent_commits_require_the_same_parent() {
             [winner]
         );
     }
+}
+
+#[tokio::test]
+async fn rewrite_spans_disjoint_sequences_and_reuses_untouched_manifest() {
+    let Some(f) = fixture_with_identity(&[("ID", "BIGINT"), ("V", "BIGINT")], true).await else {
+        return;
+    };
+    for id in 1..=3 {
+        f.owner(&format!("INSERT INTO DB.S.T VALUES ({id}, {id})"))
+            .await;
+    }
+    async fn manifests(f: &Fixture) -> Vec<String> {
+        let t = f.engine.load(&f.ns, &f.table).await.unwrap();
+        t.manifest_list_reader(t.metadata().current_snapshot().unwrap())
+            .load()
+            .await
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|m| m.manifest_path.clone())
+            .collect()
+    }
+    let before = manifests(&f).await;
+    assert_eq!(before.len(), 3);
+    let changed = f.owner("UPDATE DB.S.T SET V=V+10 WHERE ID=1 OR ID=3").await;
+    assert_eq!(count(&changed), 2);
+    let after = manifests(&f).await;
+    assert_eq!(before.iter().filter(|m| after.contains(m)).count(), 1);
+    let deleted = f.owner("DELETE FROM DB.S.T WHERE ID=3").await;
+    assert_eq!(count(&deleted), 1);
+    let rows = f.owner("SELECT ID,V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&rows.batches),
+        vec![(1, "11".into()), (2, "2".into())]
+    );
+    // The surviving rows now come from a rewrite and an older untouched INSERT.
+    f.owner(
+        "MERGE INTO DB.S.T T USING (SELECT 1 AS ID UNION ALL SELECT 2) S
+        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=T.V+S.ID",
+    )
+    .await;
+    let rows = f.owner("SELECT ID,V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&rows.batches),
+        vec![(1, "12".into()), (2, "4".into())]
+    );
 }

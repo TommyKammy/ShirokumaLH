@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Local development stack only. Run after building shirokuma-server and the Node edge.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+pids=()
+project=""
+proxy=""
+bench_compose() {
+  docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
+}
+cleanup() {
+  trap '' INT TERM
+  # Bash 3.2 treats an empty array as unset under nounset.
+  for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  if [[ -n "${proxy:-}" ]]; then kill "$proxy" || true; fi
+  wait || true
+  if [[ -n "$project" ]]; then
+    bench_compose down -v || echo "Could not remove temporary project $project" >&2
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Large repeated fixtures can exhaust the writable volumes in a shared dev stack.
+# Only the per-run random project is removed. Docker chooses free loopback ports.
+if [[ "${1:-}" == --isolated ]]; then
+  shift
+  cat >"$work/ports.yaml" <<'YAML'
+services:
+  seaweedfs:
+    ports: !override ["127.0.0.1::8333"]
+  lakekeeper:
+    ports: !override ["127.0.0.1::8181"]
+YAML
+  project="lh-3f-$(openssl rand -hex 12)"
+  bench_compose up -d --pull never
+  [[ "$(docker wait "$(bench_compose ps -aq lakekeeper-setup)")" == 0 ]]
+  catalog=$(bench_compose port lakekeeper 8181)
+  store=$(bench_compose port seaweedfs 8333)
+  [[ "$catalog" =~ ^127\.0\.0\.1:[0-9]+$ && "$store" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+fi
+start() {
+  local name=$1 port=$2
+  shift 2
+  ( "$@" ) >"$work/$name.log" 2>&1 &
+  local pid=$!
+  pids+=("$pid")
+  for _ in {1..120}; do
+    kill -0 "$pid" 2>/dev/null || break
+    if curl --noproxy '*' -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+      kill -0 "$pid"
+      return
+    fi
+    sleep 1
+  done
+  echo "$name failed to start locally on $port" >&2
+  return 1
+}
+# Reserve distinct ephemeral port numbers before starting the children.
+read -r engine edge < <(python3 - <<'PY'
+import socket
+with socket.socket() as a, socket.socket() as b:
+    for s in (a, b):
+        s.bind(("127.0.0.1", 0))
+    print(a.getsockname()[1], b.getsockname()[1])
+PY
+)
+run_engine() {
+  source deploy/native/env.sh
+  [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
+     "$SHIROKUMA_S3_ENDPOINT" == http://localhost:8333 ]]
+  if [[ -n "$project" ]]; then
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
+  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
+}
+if [[ "${1:-}" == --stream-tests ]]; then
+  [[ -n "$project" ]] || { echo "--stream-tests requires --isolated" >&2; exit 2; }
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  cargo test --offline --locked -p shirokuma-engine --test stream
+  exit 0
+fi
+if [[ "${1:-}" == --before-commit ]]; then
+  [[ "${2:-}" == --restart ]] || { echo "--before-commit requires --restart" >&2; exit 2; }
+  export LH_BEFORE=1
+  shift
+  set -- --lost-commit "$@"
+fi
+if [[ "${1:-}" == --lost-commit ]]; then
+  [[ -n "$project" ]] || exit 2
+  shift
+  export LH_ARM="$work/arm"
+  python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$LH_ARM.port")"
+fi
+start engine "$engine" run_engine
+secret=$(openssl rand -hex 32)
+run_edge() {
+  cd apps/edge
+  exec env ENGINE_COMMAND="" ENGINE_URL="http://127.0.0.1:$engine" \
+  PUBLIC_URL="http://localhost:$edge" SHIROKUMA_EDGE_LISTEN="127.0.0.1:$edge" \
+  SHIROKUMA_EDGE_DATA="$work/data" BETTER_AUTH_SECRET="$secret" \
+  ALLOW_DEV_SESSIONS=1 FIRST_ADMIN=dev ALLOW_SIGNUP=1 \
+  node dist/node-server.mjs
+}
+start edge "$edge" run_edge
+if [[ "${1:-}" == --compat78 ]]; then
+  [[ -n "$project" && ! -e "$2" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
+  exit 0
+fi
+if [[ "${1:-}" == --restart ]]; then
+  [[ -n "$project" ]] || { echo "--restart requires --isolated" >&2; exit 2; }
+  probe() {
+    PYTHONPATH=clients/python python3 -B scripts/stage3f_restart.py "$edge" "$1" "$work/op"
+  }
+  crash() {
+    kill -KILL "$1"
+    wait "$1" 2>/dev/null || true
+  }
+  probe init
+  crash "${pids[0]}"
+  pids=("${pids[1]}")
+  start engine "$engine" run_engine
+  probe engine
+  crash "${pids[0]}"
+  pids=("${pids[1]}")
+  start edge "$edge" run_edge
+  probe edge
+  exit 0
+fi
+LH_ENGINE_PID="${pids[0]}" LH_EDGE_PID="${pids[1]}" \
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f-native.py "$edge" "$@"

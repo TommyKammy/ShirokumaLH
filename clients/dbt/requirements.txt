@@ -1,0 +1,4 @@
+dbt-core==1.12.8
+dbt-duckdb==1.12.0
+pyarrow
+sqlglot==30.41.0

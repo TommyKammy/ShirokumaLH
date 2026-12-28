@@ -716,6 +716,34 @@ impl<'a> ScopeCastPass<'a> {
                 Ok(())
             }
             Expr::Function(f) => {
+                if let Some(parts) = function_parts(&f.name)
+                    && let [name] = parts.as_slice()
+                    && matches!(
+                        name.as_str(),
+                        "IS_ARRAY"
+                            | "IS_OBJECT"
+                            | "ARRAY_SIZE"
+                            | "ARRAY_COMPACT"
+                            | "ARRAY_REVERSE"
+                            | "OBJECT_KEYS"
+                    )
+                {
+                    let arg = single_function_arg(f).ok_or_else(|| {
+                        EngineError::syntax(format!("{name} expects one argument"))
+                    })?;
+                    let ty = self.expr_type(arg).0;
+                    if ty != "NULL" && !is_semi_structured_type(&ty) {
+                        return Err(EngineError::new(
+                            crate::error::ErrorCode::InvalidValueForType,
+                            format!("{name} requires a semi-structured argument"),
+                        ));
+                    }
+                    *expr = make_call(
+                        &format!("__lh_{}", name.to_ascii_lowercase()),
+                        std::slice::from_ref(arg),
+                    )?;
+                    return Ok(());
+                }
                 if function_parts(&f.name).is_some_and(|parts| parts == ["IS_NULL_VALUE"])
                     && let Some(arg) = single_function_arg(f)
                 {
@@ -838,6 +866,63 @@ impl<'a> ScopeCastPass<'a> {
                 {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
+                        "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
+                        n if crate::functions::is_calendar_extractor(
+                            n.strip_prefix("__LH_").unwrap_or(n),
+                        ) =>
+                        {
+                            Some("BIGINT")
+                        }
+                        "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
+                        "ARRAY_COMPACT" | "__LH_ARRAY_COMPACT" | "ARRAY_REVERSE"
+                        | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS" | "__LH_OBJECT_KEYS" => {
+                            Some("ARRAY")
+                        }
+                        "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOL_AND" | "BOOL_OR" | "IS_ARRAY"
+                        | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => Some("BOOLEAN"),
+                        "PREVIOUS_DAY"
+                        | "__LH_PREVIOUS_DAY"
+                        | "NEXT_DAY"
+                        | "__LH_NEXT_DAY"
+                        | "DATE_FROM_PARTS"
+                        | "__LH_DATE_FROM_PARTS" => Some("DATE"),
+                        "TRY_TO_BOOLEAN"
+                        | "__LH_TRY_TO_BOOLEAN"
+                        | "STARTSWITH"
+                        | "ENDSWITH"
+                        | "STARTS_WITH"
+                        | "ENDS_WITH" => Some("BOOLEAN"),
+                        "TRY_TO_DOUBLE" | "__LH_TRY_TO_DOUBLE" | "SQUARE" | "__LH_SQUARE" => {
+                            Some("DOUBLE")
+                        }
+                        "INITCAP" | "__LH_INITCAP" | "TRANSLATE" | "__LH_TRANSLATE" => {
+                            Some("VARCHAR")
+                        }
+                        "EDITDISTANCE" | "__LH_EDITDISTANCE" | "CHARINDEX" | "__LH_CHARINDEX" => {
+                            Some("BIGINT")
+                        }
+                        "BASE64_ENCODE"
+                        | "__LH_BASE64_ENCODE"
+                        | "BASE64_DECODE_STRING"
+                        | "__LH_BASE64_DECODE_STRING"
+                        | "TRY_BASE64_DECODE_STRING"
+                        | "__LH_TRY_BASE64_DECODE_STRING" => Some("VARCHAR"),
+                        "SPACE" | "__LH_SPACE" | "INSERT" | "__LH_INSERT" => Some("VARCHAR"),
+                        "STRTOK" | "__LH_STRTOK" | "DAYNAME" | "MONTHNAME" | "SPLIT_PART"
+                        | "__LH_DAYNAME" | "__LH_MONTHNAME" | "__LH_SPLIT_PART" => Some("VARCHAR"),
+                        "HOUR" | "MINUTE" | "SECOND" | "__LH_HOUR" | "__LH_MINUTE"
+                        | "__LH_SECOND" => Some("BIGINT"),
+                        "TIME_FROM_PARTS" | "__LH_TIME_FROM_PARTS" => Some("TIME"),
+                        "TIMESTAMP_FROM_PARTS"
+                        | "__LH_TIMESTAMP_FROM_PARTS"
+                        | "TRY_TO_TIMESTAMP"
+                        | "__LH_TRY_TO_TIMESTAMP" => Some("TIMESTAMP_NTZ"),
+                        "TRY_TO_DATE"
+                        | "__LH_TRY_TO_DATE"
+                        | "LAST_DAY"
+                        | "__LH_LAST_DAY_MONTH"
+                        | "__LH_LAST_DAY_QUARTER"
+                        | "__LH_LAST_DAY_YEAR" => Some("DATE"),
                         "TO_JSON" | "__LH_VARIANT_TO_JSON" => Some("VARCHAR"),
                         "IS_NULL_VALUE" | "__LH_VALUE_IS_NULL_VALUE" => Some("BOOLEAN"),
                         "__LH_VARIANT_GET" => Some("VARIANT"),
@@ -887,6 +972,12 @@ impl<'a> ScopeCastPass<'a> {
                             return (dateadd_logical_type(&part, &input), true);
                         }
                         return ("UNKNOWN".into(), true);
+                    }
+                    if matches!(name.as_str(), "ADD_MONTHS" | "__LH_ADD_MONTHS")
+                        && let FunctionArguments::List(list) = &f.args
+                        && let Some(arg) = list.args.first().and_then(unnamed_function_arg)
+                    {
+                        return (self.expr_type(arg).0, true);
                     }
                     if name.as_str() == "DATEADD" {
                         if let FunctionArguments::List(list) = &f.args

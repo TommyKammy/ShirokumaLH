@@ -106,7 +106,8 @@ pub struct CancelExec {
 
 impl CancelExec {
     fn new(input: Arc<dyn ExecutionPlan>, cancel: Arc<Cancel>) -> Self {
-        let scan = (input.name() == "IcebergTableScan").then(|| Arc::new(ScanStats::default()));
+        let scan = matches!(input.name(), "IcebergTableScan" | "ParallelIcebergScan")
+            .then(|| Arc::new(ScanStats::default()));
         CancelExec {
             input,
             cancel,

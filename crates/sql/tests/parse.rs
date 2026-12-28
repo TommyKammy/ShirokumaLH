@@ -1855,3 +1855,51 @@ fn type_aliases_parse_and_keep_declared_names() {
         ]
     );
 }
+
+#[test]
+fn joined_changes_only_lower_cross_table_equality() {
+    for sql in [
+        "UPDATE t SET a=u.b FROM u WHERE t.id=u.id",
+        "DELETE FROM t x USING u y WHERE y.id=x.id",
+    ] {
+        assert!(parse(sql).unwrap().is_merge());
+    }
+    for sql in [
+        "UPDATE t SET a=u.b FROM u WHERE t.id=t.id",
+        "DELETE FROM t USING u WHERE t.id>u.id",
+        "DELETE FROM t USING u",
+    ] {
+        assert!(!parse(sql).is_ok_and(|p| p.is_merge()));
+    }
+}
+
+#[test]
+fn closed_insert_transaction() {
+    let s = "BEGIN TRANSACTION; INSERT INTO t VALUES (1,'x;y'); INSERT INTO t VALUES (2,'z'); ";
+    let Statement::Query(stmt) = parse(&format!("{s}COMMIT;")).unwrap().statement else {
+        panic!()
+    };
+    assert_eq!(
+        stmt.to_string(),
+        "INSERT INTO t VALUES (1, 'x;y'), (2, 'z')"
+    );
+    assert_eq!(command(&format!("{s}ROLLBACK")), Command::Rollback);
+    for modifier in ["IGNORE", "OVERWRITE"] {
+        assert!(
+            parse(&format!(
+                "BEGIN; INSERT {modifier} INTO t VALUES (1); COMMIT"
+            ))
+            .is_err()
+        );
+    }
+    for tail in [
+        "",
+        "DELETE FROM t; COMMIT",
+        "INSERT INTO t SELECT 1; COMMIT",
+        "INSERT INTO u VALUES(2); COMMIT",
+        "COMMIT; SELECT 1",
+        "INSERT INTO t VALUES (1+1); COMMIT",
+    ] {
+        assert!(parse(&format!("{s}{tail}")).is_err(), "{tail}");
+    }
+}

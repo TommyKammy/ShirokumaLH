@@ -1,0 +1,85 @@
+"""One-shot lost catalog response on a disposable Lakekeeper stack."""
+
+import http.client
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+class Proxy(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def consume_fault(self):
+        try:
+            arm.rename(arm.with_suffix(".lost"))
+        except FileNotFoundError:
+            return False
+        self.close_connection = True
+        return True
+
+    def forward(self):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+        try:
+            data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            headers = {
+                k: v for k, v in self.headers.items() if k.lower() != "accept-encoding"
+            }
+            headers["Accept-Encoding"] = "identity"
+            snapshot = (
+                self.command == "POST"
+                and "/tables/" in self.path
+                and b"add-snapshot" in data
+            )
+            if snapshot and os.getenv("LH_BEFORE") and self.consume_fault():
+                return
+            conn.request(
+                self.command,
+                self.path,
+                data,
+                {
+                    k: v
+                    for k, v in headers.items()
+                    if k.lower() not in ("host", "connection")
+                },
+            )
+            response = conn.getresponse()
+            body = response.read()
+            # Lakekeeper supplies its own URI. Keep the client on the test proxy.
+            if "/v1/config" in self.path and response.status == 200:
+                config = json.loads(body)
+                config.get("overrides", {}).pop("uri", None)
+                config.get("defaults", {}).pop("uri", None)
+                body = json.dumps(config).encode()
+            if (
+                snapshot
+                and response.status == 200
+                and not os.getenv("LH_BEFORE")
+                and self.consume_fault()
+            ):
+                return
+            self.send_response(response.status)
+            for k, v in response.getheaders():
+                if k.lower() not in (
+                    "connection",
+                    "transfer-encoding",
+                    "content-length",
+                ):
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            conn.close()
+
+    do_GET = do_POST = do_DELETE = do_HEAD = do_PUT = forward
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1])
+    arm = Path(sys.argv[2])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    arm.with_suffix(".port").write_text(str(server.server_port))
+    server.serve_forever()

@@ -2588,7 +2588,11 @@ impl Account {
                             "A pending CTAS is replacing this table.",
                         ));
                     }
-                    self.check_physical_write(&physical)
+                    self.check_write_fence(
+                        &physical,
+                        (analysis.is_simple_update() || analysis.is_simple_delete())
+                            .then_some(OperationId(operation.0)),
+                    )
                 } else {
                     Ok(())
                 }

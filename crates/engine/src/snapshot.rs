@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestFile,
     ManifestListWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotReference,
@@ -128,7 +129,36 @@ pub async fn build_commit(
     evidence: &Evidence,
     statement: &str,
 ) -> Result<BuiltCommit> {
-    build_commit_inner(table, change, evidence, statement, None, None, Vec::new()).await
+    build_commit_inner(table, change, evidence, statement, None, None, None).await
+}
+
+/// The caller supplies all unsplit tasks from the same pinned snapshot. A
+/// missing sequence disables pruning for the entire statement. File paths
+/// remain authoritative and build_commit_inner still verifies removal count.
+pub(crate) async fn build_rewrite_commit(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+    tasks: &[iceberg::scan::FileScanTask],
+) -> Result<BuiltCommit> {
+    let mut found = 0;
+    let sequences: Option<BTreeSet<i64>> = tasks
+        .iter()
+        .filter(|t| change.removed.contains(t.data_file_path()))
+        .map(|task| {
+            found += 1;
+            task.data_sequence_number().filter(|n| *n >= 0)
+        })
+        .collect();
+    let sequences = sequences.filter(|_| !change.remove_all && found == change.removed.len());
+    build_commit_inner(table, change, evidence, statement, None, None, sequences).await
+}
+
+// V2 data files can retain an older sequence across rewrites. A manifest's
+// own sequence is an upper bound, not an equality key.
+fn may_contain_sequence(min: i64, max: i64, sequences: Option<&BTreeSet<i64>>) -> bool {
+    min < 0 || max < min || sequences.is_none_or(|s| s.range(min..=max).next().is_some())
 }
 
 /// WAP の監査用ブランチへスナップショットを積む。main は更新しない。
@@ -142,16 +172,7 @@ pub async fn build_branch_commit(
     if branch.is_empty() || branch == "main" {
         return Err(EngineError::internal("Invalid WAP branch name"));
     }
-    build_commit_inner(
-        table,
-        change,
-        evidence,
-        statement,
-        Some(branch),
-        None,
-        Vec::new(),
-    )
-    .await
+    build_commit_inner(table, change, evidence, statement, Some(branch), None, None).await
 }
 
 /// 保守（CLUSTER BY / DROP CLUSTERING KEY / COMPACT）の `replace` スナップショットを組み立てる。
@@ -169,10 +190,61 @@ pub(crate) async fn build_replace_commit(
         evidence,
         statement,
         None,
-        Some(Operation::Replace),
-        extra_updates,
+        Some(extra_updates),
+        None,
     )
     .await
+}
+
+// Amortize discovery over successive small INSERTs. Only the final 15 singleton
+// manifests are eligible. Never move files between specs/schemas or snapshots
+// in history; retained entries carry their original data and file sequences.
+async fn pack_append_tail(
+    table: &Table,
+    manifests: &mut Vec<ManifestFile>,
+) -> Result<Vec<iceberg::spec::ManifestEntryRef>> {
+    // build_commit_inner has already rejected partitioned and non-V2 tables.
+    // A V2 table can still reference manifests written before an upgrade.
+    const TAIL: usize = 15;
+    let Some(start) = manifests.len().checked_sub(TAIL) else {
+        return Ok(vec![]);
+    };
+    let tail = &manifests[start..];
+    let metadata = table.metadata();
+    if !tail.iter().all(|m| {
+        m.content == ManifestContentType::Data
+            && m.partition_spec_id == metadata.default_partition_spec().spec_id()
+            && m.added_files_count == Some(1)
+            && m.existing_files_count == Some(0)
+            && m.deleted_files_count == Some(0)
+            && m.key_metadata.is_none()
+            && (1..=65536).contains(&m.manifest_length)
+    }) {
+        return Ok(vec![]);
+    }
+    let sources: Vec<_> = stream::iter(tail.to_vec())
+        .map(|m| async move { table.manifest_reader().read(&m).await })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    let mut entries = Vec::with_capacity(TAIL);
+    for source in sources {
+        let [entry] = source.entries() else {
+            return Ok(vec![]);
+        };
+        if source.metadata().format_version() != &FormatVersion::V2
+            || source.metadata().schema_id() != metadata.current_schema_id()
+            || entry.status() != iceberg::spec::ManifestStatus::Added
+            || entry.snapshot_id().is_none()
+            || !matches!(entry.sequence_number(), Some(0..))
+            || !matches!(entry.file_sequence_number, Some(0..))
+        {
+            return Ok(vec![]);
+        }
+        entries.push(entry.clone());
+    }
+    manifests.truncate(start);
+    Ok(entries)
 }
 
 async fn build_commit_inner(
@@ -181,9 +253,11 @@ async fn build_commit_inner(
     evidence: &Evidence,
     statement: &str,
     branch: Option<&str>,
-    operation_override: Option<Operation>,
-    extra_updates: Vec<TableUpdate>,
+    replace_updates: Option<Vec<TableUpdate>>,
+    sequences: Option<BTreeSet<i64>>,
 ) -> Result<BuiltCommit> {
+    let operation_override = replace_updates.as_ref().map(|_| Operation::Replace);
+    let extra_updates = replace_updates.unwrap_or_default();
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V2 {
         return Err(EngineError::unsupported(
@@ -217,23 +291,41 @@ async fn build_commit_inner(
     let mut removed_deletes = 0u64;
     if let Some(parent) = &parent {
         let list = table.manifest_list_reader(parent).load().await?;
-        for mf in list.entries() {
-            if mf.content == ManifestContentType::Deletes {
-                if change.remove_all {
-                    removed_deletes += 1;
+        // Ordinary appends reuse the list. For overwrites read a bounded
+        // window of manifests, preserving list order and serializing writes.
+        let inspect = change.remove_all || !change.removed.is_empty();
+        let sequences = sequences.as_ref();
+        let mut entries = stream::iter(list.entries().iter().cloned())
+            .map(|mf| async move {
+                let manifest = if inspect
+                    && mf.content == ManifestContentType::Data
+                    && (mf.has_added_files() || mf.has_existing_files())
+                    && may_contain_sequence(mf.min_sequence_number, mf.sequence_number, sequences)
+                {
+                    Some(table.manifest_reader().read(&mf).await?)
                 } else {
-                    manifests.push(mf.clone());
+                    None
+                };
+                Ok::<_, EngineError>((mf, manifest))
+            })
+            .buffered(8);
+        while let Some(entry) = entries.next().await {
+            let (mf, manifest) = entry?;
+            let Some(manifest) = manifest else {
+                if change.remove_all {
+                    removed_deletes += u64::from(mf.content == ManifestContentType::Deletes);
+                } else {
+                    manifests.push(mf);
                 }
                 continue;
-            }
-            let manifest = table.manifest_reader().read(mf).await?;
+            };
             let touches = change.remove_all
                 || manifest
                     .entries()
                     .iter()
                     .any(|e| e.is_alive() && change.removed.contains(e.data_file().file_path()));
             if !touches {
-                manifests.push(mf.clone());
+                manifests.push(mf);
                 continue;
             }
             // 書き直すマニフェストは、元のマニフェストのパーティションの指定のまま書く（指定を変えた表で、
@@ -284,6 +376,23 @@ async fn build_commit_inner(
         let mut writer =
             ManifestWriterBuilder::new(output, Some(snapshot_id), schema.clone(), spec.clone())
                 .build_v2_data();
+        if statement == "insert"
+            && branch.is_none()
+            && operation_override.is_none()
+            && !change.remove_all
+            && change.removed.is_empty()
+            && change.added_deletes.is_empty()
+            && change.added_data.len() == 1
+        {
+            for e in pack_append_tail(table, &mut manifests).await? {
+                writer.add_existing_file(
+                    e.data_file().clone(),
+                    e.snapshot_id().expect("checked snapshot"),
+                    e.sequence_number().expect("checked sequence"),
+                    e.file_sequence_number,
+                )?;
+            }
+        }
         for df in &change.added_data {
             if df.content_type() != DataContentType::Data {
                 return Err(EngineError::internal("expected a data file"));
@@ -515,4 +624,21 @@ pub async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_invalid_bounds_keep_manifests_and_gaps_are_skipped() {
+        let removed = BTreeSet::from([3, 9]);
+        for (min, max) in [(3, 3), (1, 3), (3, 6), (6, 9), (0, 10), (-1, 2), (5, 4)] {
+            assert!(may_contain_sequence(min, max, Some(&removed)));
+        }
+        for (min, max) in [(0, 2), (4, 8), (10, 10)] {
+            assert!(!may_contain_sequence(min, max, Some(&removed)));
+            assert!(may_contain_sequence(min, max, None));
+        }
+    }
 }

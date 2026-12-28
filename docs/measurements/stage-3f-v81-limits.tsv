@@ -1,0 +1,36 @@
+id	metric
+01c-005	duration ms le
+01c-006	duration ms le
+01c-007	duration ms le
+01c-009	duration ms le
+01c-010	duration ms le
+01c-037	duration ms le
+01c-038	duration ms le
+02c-006	duration ms le
+02c-007	duration ms le
+02c-008	read bytes le
+02c-010	peak bytes le
+02c-011	peak bytes le
+06a-017	duration ms le
+06a-018	cpu ms le
+06a-019	peak bytes le
+06b-115	recovery ms le,elapsed ms le
+06b-116	recovery ms le,elapsed ms le
+06b-117	recovery ms le,elapsed ms le
+07a-005	duration ms le
+07a-006	read bytes le
+07a-009	duration ms le
+07a-010	duration ms le
+07a-011	duration ms le
+07a-012	duration ms le
+07b-001	duration ms le
+07b-002	duration ms le
+07b-003	throughput rows/s ge
+07b-004	peak bytes le
+09c-004	duration ms le
+09c-028	scheduled ms le,accept_to_commit ms le
+09c-029	scheduled ms le,accept_to_commit ms le
+09c-044	duration ms le
+09c-103	recovery ms le,elapsed ms le
+09c-104	recovery ms le,elapsed ms le
+09c-105	recovery ms le,elapsed ms le

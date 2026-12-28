@@ -98,6 +98,7 @@
 | `ALTER { MASKING \| ROW ACCESS } POLICY [ IF EXISTS ] <名前> { SET BODY -> <式> \| RENAME TO <名前> \| SET <コメント句> \| UNSET COMMENT }` | 済（`SET BODY` 以外は1A-02の5） |
 | `DROP { MASKING \| ROW ACCESS } POLICY [ IF EXISTS ] <名前>` | 済 |
 | `SHOW { MASKING \| ROW ACCESS } POLICIES [ LIKE ] [ IN ... ]`、`DESCRIBE { MASKING \| ROW ACCESS } POLICY <名前>` | 済 |
+| `BEGIN [ TRANSACTION ]; INSERT INTO t VALUES (...); ... COMMIT` または末尾に `ROLLBACK` | 1要求内で完結。同一表・同じ列指定のリテラルINSERTのみ。COMMITは1回のINSERTへ統合、ROLLBACKは書込みを実行しない |
 | `BEGIN [ TRANSACTION \| WORK ] [ NAME <識別子> ]`、`START TRANSACTION [ NAME <識別子> ]` | 済（`FEATURE_NOT_SUPPORTED`。仕様書 §9.11） |
 | `COMMIT [ WORK ]`、`ROLLBACK [ WORK ]` | 済（何もせず成功） |
 

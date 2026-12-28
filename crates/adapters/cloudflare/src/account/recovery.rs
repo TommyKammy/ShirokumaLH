@@ -37,6 +37,13 @@ struct Version {
     schema_id: i32,
 }
 
+pub(super) fn pending_commit() -> Error {
+    Error::new(
+        ErrorCode::OperationOutcomeUnknown,
+        "A pending commit on this table requires reconciliation.",
+    )
+}
+
 impl Account {
     pub(super) fn claim_data(
         &mut self,
@@ -113,18 +120,44 @@ impl Account {
     }
 
     pub(super) fn check_physical_write(&self, physical: &str) -> Result<()> {
+        self.check_write_fence(physical, None)
+    }
+
+    pub(super) fn check_write_fence(
+        &self,
+        physical: &str,
+        rewrite: Option<OperationId>,
+    ) -> Result<()> {
         if self.wap_blocks_physical(physical)
             || self.column_plans.keys().any(|id| {
                 self.pending_columns
                     .get(&id.0)
                     .is_some_and(|p| p.physical == physical)
             })
-            || self.data_intents.values().any(|i| i.table == physical)
         {
-            return Err(Error::new(
-                ErrorCode::OperationOutcomeUnknown,
-                "A pending commit on this table requires reconciliation.",
-            ));
+            return Err(pending_commit());
+        }
+        if let Some((owner, _)) = self.data_intents.iter().find(|(_, i)| i.table == physical) {
+            // Only report a serialization conflict for a different, unsent
+            // rewrite. Never turn recovery of the sender into a new write.
+            if let Some(id) = rewrite
+                && id != *owner
+                && !self.data_intents.contains_key(&id)
+                && self
+                    .ledger
+                    .operation(*owner)
+                    .is_some_and(|op| op.state == OperationState::Running)
+                && self.ledger.operation(id).is_none_or(|op| {
+                    op.state == OperationState::Running
+                        && op.children.iter().all(|c| c.state == ChildState::Unsent)
+                })
+            {
+                return Err(Error::new(
+                    ErrorCode::CommitConflict,
+                    "Another write is committing. This rewrite has not been sent.",
+                ));
+            }
+            return Err(pending_commit());
         }
         Ok(())
     }

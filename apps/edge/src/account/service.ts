@@ -39,7 +39,7 @@ import {
 import { runAiSql, type AiSqlHost } from "../ai/sql-service";
 import { runMlSql, type MlSqlHost } from "../ml/service";
 import type { MlAction } from "../ml/contracts";
-import { checkDeadline } from "../mcp/deadline";
+import { checkDeadline, scheduleDeadline } from "../mcp/deadline";
 import type { AiSqlPlan } from "../ai/sql-batch";
 import {
   ASSISTANT_DEADLINE_MS,
@@ -390,6 +390,9 @@ type WapReconcileReply = WapReply & {
 type WapSendOutcome = "committed" | "rejected" | "unknown";
 
 export class AccountService {
+  private readonly previews = new Set<string>();
+  private readonly activePredicates = new Map<string, string>();
+  private readonly sending = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
   private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
   private core: CoreWasm | undefined;
@@ -2043,7 +2046,8 @@ export class AccountService {
     if (requiresJournal || classification.insert_values || classification.insert_select ||
         classification.simple_delete || classification.simple_update || classification.truncate || maintenance) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
-      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs);
+      const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs,
+        classification.simple_update ? "update" : classification.simple_delete ? "delete" : undefined);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) {
@@ -2052,6 +2056,9 @@ export class AccountService {
         return maintenance ? { kind: "maintenance", ...base }
           : { kind: "truncate", ...base, missing: result.missing };
       }
+      if (result.merge && classification.joined) return { kind: classification.joined,
+        rows: result.merge[classification.joined === "update" ? 1 : 2]!, operation: operationId,
+        version: this.version(), queryId, queryTag, ...audit, ...(result.profile ? { profile: result.profile } : {}) };
       if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit,
         ...(result.profile ? { profile: result.profile } : {}) };
       if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit,
@@ -3021,27 +3028,103 @@ export class AccountService {
     uploadTarget?: string,
     queryId: string = crypto.randomUUID(),
     deadlineMs?: number,
+    rewriteWait?: (ms: number) => void,
+    preview?: (target: InsertTarget) => Promise<void>,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
+      const started = this.clock();
       const admit = (pin: InsertPin | null) => {
         if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
         const request = { session, operation, query_id: queryId, sql, pin, now: this.clock() };
-        return this.apply(uploadTarget === undefined
+        const reply = this.apply(uploadTarget === undefined
           ? { type: "admit_insert", ...request }
           : { type: "admit_upload", object_id: uploadTarget, ...request });
+        if (!("error" in reply) && reply.kind === "rewrite_busy") {
+          if (!this.sending.has(reply.owner.replaceAll("-", "")) || this.clock() >= reply.expires)
+            throw edgeError("OPERATION_OUTCOME_UNKNOWN", "A pending commit on this table requires reconciliation.");
+          if (pin) throw new CoreFailure(reply.error_info);
+        }
+        return reply;
       };
-      let state = admit(null);
-      if ("error" in state) throw new CoreFailure(state.error);
-      if (state.kind === "inspect_insert") state = admit(await inspect(state));
-      if ("error" in state) throw new CoreFailure(state.error);
-      if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
-      admitted?.();
-      if (state.children || state.state !== "RUNNING") return work(state);
-      const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
-      if ("error" in lease) throw new CoreFailure(lease.error);
-      if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
-      return work(lease);
+      const probe = () => {
+        const reply = admit(null);
+        if ("error" in reply) throw new CoreFailure(reply.error);
+        return reply;
+      };
+      // Retry only a read-only admission probe. No reservation, preparation
+      // or catalog send has occurred. A replay of an existing ID returns
+      // insert_state directly and always follows the durable ledger.
+      let state = probe();
+      const seconds = state.kind === "rewrite_busy" || rewriteWait
+        ? this.sessionInfo(session).statement_queued_timeout_in_seconds : 0;
+      const queueDeadline = seconds > 0 ? started + seconds * 1000 : undefined;
+      for (let attempt = 0; state.kind === "rewrite_busy"; attempt++) {
+        const busy = state;
+        if (attempt >= 3) throw new CoreFailure(busy.error_info);
+        // Only a live catalog send can be awaited. A crashed sender has no
+        // local slot even if its persisted lease is still valid.
+        await this.withOperation(busy.owner, async () => {}, deadlineMs,
+          Math.min(queueDeadline ?? Infinity, busy.expires));
+        state = probe();
+        if ((state.kind === "inspect_insert" || state.kind === "rewrite_busy") &&
+            (busy.table !== state.table || busy.namespace !== state.namespace))
+          throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
+      }
+      const proceed = async (state: ApplyReply) => {
+        if ("error" in state) throw new CoreFailure(state.error);
+        if (state.kind === "inspect_insert") state = admit(await inspect(state));
+        if ("error" in state) throw new CoreFailure(state.error);
+        if (state.kind !== "insert_state") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT admission reply.");
+        admitted?.();
+        if (state.children || state.state !== "RUNNING") return work(state);
+        const lease = this.apply({ type: "lease_insert", session, operation, epoch: state.epoch, now: this.clock() });
+        if ("error" in lease) throw new CoreFailure(lease.error);
+        if (lease.kind !== "prepare_insert") throw edgeError("INTERNAL_ERROR", "Unexpected INSERT lease reply.");
+        return work(lease);
+      };
+      // A rewrite must inspect the snapshot *after* its predecessor's proof.
+      // Keep this local slot separate from per-ID recovery. Readers, unrelated
+      // tables and existing operations do not wait here.
+      if (!rewriteWait || state.kind !== "inspect_insert") return proceed(state);
+      const target = state;
+      const key = "rewrite:" + JSON.stringify([target.namespace, target.table]);
+      // Only the first waiter can overlap its in-memory encoding with the
+      // active writer. No speculative pin is admitted or persisted.
+      const slot = key.replaceAll("-", "").toLowerCase();
+      // Scheduling hint only. Identical numeric point predicates usually
+      // replace the same file, making the preview wasted work. A false match
+      // merely selects the ordinary serial path, never authorizes reuse.
+      const predicate = /\bwhere\b[\s\S]*$/i.exec(sql)?.[0];
+      const same = predicate && !predicate.includes("?") && predicate === this.activePredicates.get(slot);
+      const pending = preview && !same && this.operations.has(slot) && !this.previews.has(slot);
+      if (pending) this.previews.add(slot);
+      const encoding = pending ? preview(target).then(() => null, (e: unknown) => ({ e }))
+        .finally(() => this.previews.delete(slot)) : undefined;
+      return this.withOperation(key, async () => {
+        rewriteWait(Math.max(0, this.clock() - started));
+        if (encoding) {
+          const failed = await encoding;
+          checkDeadline(deadlineMs);
+          // A stale plan or transport error during optional inspection is not
+          // evidence of a failed update. Cancellation and budgets still apply.
+          if (failed?.e instanceof CoreFailure &&
+              ["QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QUEUE_TIMEOUT"].includes(failed.e.code))
+            throw failed.e;
+        }
+        const current = probe();
+        if (current.kind === "rewrite_busy") throw new CoreFailure(current.error_info);
+        if (current.kind === "inspect_insert" &&
+            (current.table !== target.table || current.namespace !== target.namespace ||
+             current.warehouse !== target.warehouse || current.request !== target.request))
+          throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
+        if (predicate) this.activePredicates.set(slot, predicate);
+        try {
+          return await proceed(current);
+        } finally {
+          this.activePredicates.delete(slot);
+        }
+      }, deadlineMs, queueDeadline);
     }, deadlineMs);
   }
 
@@ -3057,6 +3140,7 @@ export class AccountService {
     actor?: StatementActor,
     uploadTarget?: string,
     deadlineMs?: number,
+    sequenceRewrite?: "update" | "delete",
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -3085,8 +3169,8 @@ export class AccountService {
       async ({ warehouse, namespace, table, request, copy }) => {
         const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table, ...(request ? { request } : {}) }, execution()));
         const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
-        queuedMs = queueUsedMs;
-        ranMs = runUsedMs;
+        queuedMs += queueUsedMs;
+        ranMs += runUsedMs;
         if (copy) {
           if (!pin.input) throw edgeError("INTERNAL_ERROR", "Missing COPY binding.");
           pin.input.copy = (await stage()).selection;
@@ -3157,7 +3241,7 @@ export class AccountService {
           }
           const saved = "status" in prepared ? apply({ stage: "prepared_status", ...prepared }) : apply({ stage: "prepared", ...prepared });
           if (saved.kind !== "insert_result") throw edgeError("INTERNAL_ERROR", "Missing INSERT preparation outcome.");
-          if (saved.state === "COMMITTED") return writeOutcome(saved, profile);
+          if (saved.state === "COMMITTED" || saved.state === "FAILED") return writeOutcome(saved, profile);
           checkpoint?.("child");
         }
         // Once claimed, reconcile only. Before the first send recheck policy data,
@@ -3171,12 +3255,16 @@ export class AccountService {
         if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");
         if (dispatch.send) checkpoint?.("claimed");
         let proof: string;
+        const key = operation.replaceAll("-", "").toLowerCase();
+        if (dispatch.send) this.sending.add(key);
         try {
           proof = dispatch.send
             ? await engine(dispatch.warehouse, { stage: "send", ...dispatch.intent })
             : await reconcile(dispatch.warehouse, dispatch.intent);
         } catch {
           proof = '{"kind":"unknown"}';
+        } finally {
+          if (dispatch.send) this.sending.delete(key);
         }
         if (dispatch.send) checkpoint?.("sent");
         const result = apply({ stage: "proof", proof });
@@ -3189,22 +3277,43 @@ export class AccountService {
       uploadTarget,
       queryId,
       deadlineMs,
+      sequenceRewrite ? (ms) => { queuedMs = Math.max(queuedMs, ms); } : undefined,
+      sequenceRewrite === "update" ? async ({ warehouse, namespace, table, request }) => {
+        if (!request) return;
+        const reply = await engine(warehouse, { stage: "inspect", operation, namespace, table, request, preview: true }, execution());
+        const { queueUsedMs = 0, runUsedMs = 0 } = JSON.parse(reply);
+        // The warehouse and predecessor waits overlap.
+        queuedMs = Math.max(queuedMs, queueUsedMs);
+        ranMs += runUsedMs;
+      } : undefined,
     );
   }
 
-  private async withOperation<T>(operationId: string, work: () => Promise<T>, deadlineMs?: number): Promise<T> {
+  private async withOperation<T>(operationId: string, work: () => Promise<T>, deadlineMs?: number, queueDeadline?: number): Promise<T> {
     const key = operationId.replaceAll("-", "").toLowerCase();
     const previous = this.operations.get(key);
     let release!: () => void;
-    const current = new Promise<void>((resolve) => { release = resolve; });
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    // A timed-out waiter must never let the next writer pass its predecessor.
+    const current = previous ? previous.then(() => done) : done;
     this.operations.set(key, current);
+    const timeout = () => edgeError("QUEUE_TIMEOUT", "Timed out waiting for a previous rewrite.");
     try {
-      if (previous) await previous;
+      if (previous && queueDeadline !== undefined) {
+        let cancel!: () => void;
+        const expiry = new Promise<never>((_, reject) => {
+          cancel = scheduleDeadline(queueDeadline, this.clock, () => reject(timeout()));
+        });
+        try { await Promise.race([previous, expiry]); } finally { cancel(); }
+      } else if (previous) await previous;
       checkDeadline(deadlineMs);
+      if (queueDeadline !== undefined && this.clock() >= queueDeadline) throw timeout();
       return await work();
     } finally {
       release();
-      if (this.operations.get(key) === current) this.operations.delete(key);
+      void current.then(() => {
+        if (this.operations.get(key) === current) this.operations.delete(key);
+      });
     }
   }
 

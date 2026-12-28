@@ -524,7 +524,46 @@ impl Account {
                 "Expected INSERT, COPY INTO, MERGE, DELETE, UPDATE, TRUNCATE or table maintenance.",
             ));
         }
-        let bound = self.bind(session, sql, operation, None)?;
+        let bound = match self.bind(session, sql, operation, None) {
+            Err(e)
+                if e.code == ErrorCode::CommitConflict
+                    && (analysis.is_simple_update() || analysis.is_simple_delete()) =>
+            {
+                // A journal can still say Running after a crash. Identify the
+                // blocker for the local edge, without granting a pin or lease.
+                let unknown = super::recovery::pending_commit;
+                let Bound::Request(request) = shirokuma_sql::bind::bind(
+                    self.catalog()?,
+                    &actor,
+                    &analysis.statement,
+                    Some(uuid_string(operation.0)),
+                )?
+                else {
+                    return Err(unknown());
+                };
+                let target = request.bindings.first().ok_or_else(unknown)?;
+                let (owner, _) = self
+                    .data_intents
+                    .iter()
+                    .find(|(_, i)| i.table == target.table)
+                    .ok_or_else(unknown)?;
+                let now = Timestamp(ms.saturating_mul(1000));
+                let lease = self
+                    .ledger
+                    .operation(*owner)
+                    .filter(|op| op.state == OperationState::Running)
+                    .and_then(|op| op.lease.as_ref())
+                    .filter(|l| l.expires_at > now)
+                    .ok_or_else(unknown)?;
+                return Ok(Applied {
+                    changed: false,
+                    reply: json!({"kind":"rewrite_busy", "owner":uuid_string(owner.0),
+                        "expires":lease.expires_at.0 / 1000, "table":target.table,
+                        "namespace":target.namespace, "error_info":error_json(&e)["error"]}),
+                });
+            }
+            other => other?,
+        };
         let mut req = bound["request"].clone();
         let string_limits = take_limits(&mut req);
         let warehouse = self.usable_warehouse(session)?;
@@ -756,7 +795,15 @@ impl Account {
             ));
         }
         saved.check_copy(self, session)?;
-        let bound = self.bind(session, &saved.sql, operation, None)?;
+        let bound = match self.bind(session, &saved.sql, operation, None) {
+            Ok(bound) => bound,
+            Err(e) if e.code == ErrorCode::CommitConflict => {
+                let mut failed = self.reject_unsent(session, operation, expected, e.clone(), ms)?;
+                failed.reply = error_json(&e);
+                return Ok(failed);
+            }
+            Err(e) => return Err(e),
+        };
         if !saved.matches_binding(&bound["request"])
             || self.usable_warehouse(session)? != saved.warehouse
         {
@@ -811,6 +858,30 @@ pub enum InsertAction {
 }
 
 impl Account {
+    // Finish the current ID in the same journal transition as the fence
+    // check. A new attempt must never race a later replay of an unsent child.
+    fn reject_unsent(
+        &mut self,
+        session: &str,
+        operation: U128,
+        epoch: u32,
+        error: Error,
+        ms: i64,
+    ) -> Result<Applied> {
+        if error.code != ErrorCode::CommitConflict {
+            return Err(error);
+        }
+        self.insert_step(
+            session,
+            operation,
+            epoch,
+            &InsertAction::Fail {
+                reason: error.message,
+            },
+            ms,
+        )
+    }
+
     pub(super) fn insert_step(
         &mut self,
         session: &str,
@@ -910,9 +981,11 @@ impl Account {
                 {
                     return Err(conflict());
                 }
-                check_binding()?;
                 if op.lease.is_none() || !op.children.is_empty() {
                     return Err(conflict());
+                }
+                if let Err(e) = check_binding() {
+                    return self.reject_unsent(session, operation, epoch, e, ms);
                 }
                 let Some(body) = body else {
                     if maintenance {
@@ -1038,12 +1111,14 @@ impl Account {
                 }
                 // A task run must not start a new send after the owner role lost EXECUTE TASK.
                 self.check_task_execute(session)?;
-                check_binding()?;
                 let child = op
                     .children
                     .first()
                     .filter(|c| c.state == ChildState::Unsent)
                     .ok_or_else(conflict)?;
+                if let Err(e) = check_binding() {
+                    return self.reject_unsent(session, operation, epoch, e, ms);
+                }
                 let body = child.body.as_ref().ok_or_else(conflict)?;
                 let parsed: Json =
                     serde_json::from_str(body).map_err(|_| internal("invalid saved INSERT"))?;

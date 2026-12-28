@@ -1,0 +1,780 @@
+use super::*;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::util::display::array_value_to_string;
+
+async fn query(sql: &str) -> Result<Vec<RecordBatch>> {
+    let sql = crate::variant::rewrite_sql_typed(sql, &crate::variant::TypeCatalog::empty())?;
+    let ctx = crate::engine::session(&[])?;
+    Ok(ctx.sql(&sql).await?.collect().await?)
+}
+
+async fn check(sql: &str, expected: &[Option<&str>]) {
+    let rows = query(sql).await.unwrap();
+    let actual = rows
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).flat_map(|i| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(move |a| (!a.is_null(i)).then(|| array_value_to_string(a, i).unwrap()))
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+        expected,
+        "{sql}"
+    );
+}
+
+#[tokio::test]
+async fn count_if_aggregate_and_window() {
+    check(
+        "SELECT COUNT_IF(x > 1), COUNT_IF(x < 0) FROM (VALUES (1), (2), (NULL), (3)) t(x)",
+        &[Some("2"), None],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(x > 1) OVER (ORDER BY x) FROM (VALUES (1), (2), (3)) t(x) ORDER BY x",
+        &[None, Some("1"), Some("2")],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(TRUE) FROM (SELECT 1) t WHERE FALSE",
+        &[None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn decimal_conversion() {
+    check("SELECT TRY_TO_NUMBER('12.6', 5)", &[Some("13")]).await;
+    check("SELECT TRY_TO_NUMBER('12.6'), TRY_TO_DECIMAL(' -1.235 ', 5, 2), TRY_TO_NUMBER('99.995', 4, 2),
+                  TRY_TO_NUMBER(NULL), TRY_TO_NUMBER('bad'), TRY_TO_NUMBER('99999999999999999999999999999999999999')",
+        &[Some("13"), Some("-1.24"), None, None, None, Some("99999999999999999999999999999999999999")]).await;
+    let rows = query(
+        "SELECT TRY_TO_NUMBER(s, 5, 2) AS v FROM (VALUES ('1.25'), ('1000'), ('e'), (NULL)) t(s)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].column(0).data_type(), &DataType::Decimal128(5, 2));
+    assert_eq!(
+        rows.iter().map(|b| b.column(0).null_count()).sum::<usize>(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn split_preserves_empty_fields() {
+    check(
+        "SELECT SPLIT('::a::::b::', '::'), SPLIT('東京', ''), SPLIT('a', NULL), SPLIT(NULL, ',')",
+        &[
+            Some(r#"["","a","","b",""]"#),
+            Some(r#"["東京"]"#),
+            None,
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn last_day_calendar() {
+    check("SELECT LAST_DAY(DATE '2024-02-05'), LAST_DAY(TIMESTAMP '2023-02-02 09:20:00'),
+                  LAST_DAY(DATE '2024-02-10', quarter), LAST_DAY(DATE '2024-01-31','year'), LAST_DAY(NULL)",
+        &[Some("2024-02-29"), Some("2023-02-28"), Some("2024-03-31"), Some("2024-12-31"), None]).await;
+}
+
+#[tokio::test]
+async fn decimal_conversion_boundaries() {
+    check(
+        "SELECT TRY_TO_NUMBER('-.005', 3, 2), TRY_TO_NUMBER('1.234e2', 4, 1),
+        TRY_TO_NUMBER('1e500'), TRY_TO_NUMBER('9.999',3,2), TRY_TO_NUMBER('+'),
+        TRY_TO_NUMBER('1.2.3'), TRY_TO_NUMBER('1.23a'), TRY_TO_NUMBER('1e-99999'),
+        TRY_TO_NUMBER('100000000000000000000000000000000000000')",
+        &[
+            Some("-0.01"),
+            Some("123.4"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0"),
+            None,
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_forms_are_not_successes() {
+    for sql in [
+        "SELECT TRY_TO_NUMBER('12', 'XX')",
+        "SELECT TRY_TO_NUMBER('12.3', '99.9', 4, 1)",
+        "SELECT TRY_TO_DECIMAL('12.3', $$99.9$$)",
+        "SELECT TRY_TO_NUMBER('12', fmt) FROM (VALUES ('99')) t(fmt)",
+        "SELECT LAST_DAY(DATE '2024-01-01', week)",
+    ] {
+        let error = query(sql).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{sql}: {error}");
+    }
+    for sql in [
+        "SELECT TRY_TO_NUMBER('12', 0)",
+        "SELECT TRY_TO_NUMBER('12', 39)",
+        "SELECT TRY_TO_NUMBER('0.12', 2, 2)",
+        "SELECT TRY_TO_NUMBER('12', 3, 4)",
+        "SELECT TRY_TO_NUMBER('12', p) FROM (VALUES (2),(3)) t(p)",
+        "SELECT TRY_TO_NUMBER(123)",
+        "SELECT LAST_DAY(1)",
+        "SELECT SPLIT('a')",
+        "SELECT SPLIT(123, ',')",
+        "SELECT COUNT_IF()",
+        "SELECT COUNT_IF(DISTINCT TRUE)",
+        "SELECT COUNT_IF(1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn split_nested_json_and_real_delimiters() {
+    check(
+        "SELECT SPLIT('foo,bar', ',')[0]::VARCHAR, SPLIT('foo,bar', ',')[2]::VARCHAR",
+        &[Some("foo"), None],
+    )
+    .await;
+    check(
+        r#"SELECT SPLIT('a"b,c',','), SPLIT('',','), SPLIT('雪・森','・')"#,
+        &[
+            Some(r#"["a\"b","c"]"#),
+            Some(r#"[""]"#),
+            Some(r#"["雪","森"]"#),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grouped_mart() {
+    check(
+        "SELECT LAST_DAY(d) AS end_date, COUNT_IF(TRY_TO_NUMBER(v, 5, 2) > 0) AS n
+           FROM (VALUES (DATE '2024-02-27', '9.99'), (DATE '2024-02-29', 'oops'),
+                        (DATE '2024-03-01','-0.50')) t(d,v) GROUP BY LAST_DAY(d) ORDER BY end_date",
+        &[Some("2024-02-29"), Some("1"), Some("2024-03-31"), None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn same_window_peers_and_null_boolean() {
+    check(
+        "SELECT COUNT_IF(TRUE) OVER (ORDER BY TRY_TO_NUMBER(s) ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+         FROM (VALUES ('10'),('2'),('3')) t(s) ORDER BY s",
+        &[Some("2"), Some("1"), Some("2")],
+    )
+    .await;
+    check(
+        "SELECT COUNT_IF(x > 0) OVER (ORDER BY x) FROM (VALUES (1),(1),(2)) t(x) ORDER BY x",
+        &[Some("2"), Some("2"), Some("3")],
+    )
+    .await;
+    check("SELECT COUNT_IF(NULL)", &[None]).await;
+}
+
+#[tokio::test]
+async fn month_end_uses_local_calendar_at_dst_boundary() {
+    use datafusion::arrow::array::TimestampMicrosecondArray;
+    let ctx = crate::engine::session(&[]).unwrap();
+    // UTC April 1, 03:30 is still March 31 in New York after the DST change.
+    let times = [
+        "2024-03-10T06:59:59Z",
+        "2024-03-10T07:00:00Z",
+        "2024-04-01T03:30:00Z",
+        "2024-04-01T04:00:00Z",
+    ]
+    .map(|s| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_micros()
+    });
+    let ts = TimestampMicrosecondArray::from(times.to_vec()).with_timezone("America/New_York");
+    ctx.register_batch(
+        "stamps",
+        RecordBatch::try_from_iter([("ts", Arc::new(ts) as ArrayRef)]).unwrap(),
+    )
+    .unwrap();
+    let sql = crate::variant::rewrite_sql_typed(
+        "SELECT LAST_DAY(ts), DAYOFWEEKISO(ts), WEEKISO(ts), QUARTER(ts),
+                HOUR(ts), MINUTE(ts), SECOND(ts) FROM stamps ORDER BY ts",
+        &crate::variant::TypeCatalog::empty(),
+    )
+    .unwrap();
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    let days = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows()).map(|i| array_value_to_string(b.column(0), i).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        days,
+        ["2024-03-31", "2024-03-31", "2024-03-31", "2024-04-30"]
+    );
+    // Midnight local time changes Sunday to Monday, the ISO week and the quarter.
+    let parts = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows()).map(|i| {
+                [1, 2, 3, 4, 5, 6].map(|col| array_value_to_string(b.column(col), i).unwrap())
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        [
+            ["7", "10", "1", "1", "59", "59"],
+            ["7", "10", "1", "3", "0", "0"],
+            ["7", "13", "1", "23", "30", "0"],
+            ["1", "14", "2", "0", "0", "0"]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn calendar_names_and_try_date() {
+    check(
+        "SELECT TRY_TO_DATE('01-02-24'), TRY_TO_DATE('24-02-29'), TRY_TO_DATE('+2024-02-29'),
+        TRY_TO_DATE('2024-1-1'), TRY_TO_DATE('2024- 1-01'), TRY_TO_DATE('0000-01-01'),
+        TRY_TO_DATE('0001-01-01'), TRY_TO_DATE('9999-12-31')",
+        &[
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0001-01-01"),
+            Some("9999-12-31"),
+        ],
+    )
+    .await;
+    check("SELECT DAYNAME(TRY_TO_DATE('2024-02-29')), MONTHNAME(TIMESTAMP '1969-12-31 20:00:00'),
+        TRY_TO_DATE('2023-02-29'), TRY_TO_DATE('bad'), TRY_TO_DATE(NULL), DAYNAME(NULL), MONTHNAME(NULL)",
+        &[Some("Thu"),Some("Dec"),None,None,None,None,None]).await;
+    check(
+        "SELECT TRY_TO_DATE(s) FROM (VALUES (0,'-1'), (1,'0'), (2,'31536000000'),
+        (3,'31536000000000'), (4,'31536000000000000'), (5,'999999999999999999999999999999'))
+        v(i,s) ORDER BY i",
+        &[
+            Some("1969-12-31"),
+            Some("1970-01-01"),
+            Some("1971-01-01"),
+            Some("1971-01-01"),
+            Some("1971-01-01"),
+            None,
+        ],
+    )
+    .await;
+    assert_eq!(
+        query("SELECT TRY_TO_DATE('01022025','DDMMYYYY')")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FeatureNotSupported
+    );
+}
+
+#[tokio::test]
+async fn part_numbers_are_one_based_in_both_directions() {
+    check(
+        "SELECT SPLIT_PART('abc', '', n) FROM (VALUES (-2),(-1),(0),(1),(2)) t(n) ORDER BY n",
+        &[Some(""), Some("abc"), Some("abc"), Some("abc"), Some("")],
+    )
+    .await;
+    check(
+        "SELECT SPLIT_PART('foo.bar', '.', 0), SPLIT_PART('a::::b','::',2),
+        SPLIT_PART('a・雪・b','・',-2), SPLIT_PART('aaaaa','aa',-1), SPLIT_PART('abc','',3),
+        SPLIT_PART('abc',',',-9), SPLIT_PART('abc',',',NULL), SPLIT_PART(NULL,',',1),
+        SPLIT_PART('abc',NULL,1), SPLIT_PART('a,b',',',9223372036854775807)",
+        &[
+            Some("foo"),
+            Some(""),
+            Some("雪"),
+            Some("a"),
+            Some(""),
+            Some(""),
+            None,
+            None,
+            None,
+            Some(""),
+        ],
+    )
+    .await;
+    check(
+        "SELECT SPLIT_PART(s, d, n) FROM (VALUES (1,'a,b',',',-1),(2,'a/b','/',1)) t(i,s,d,n)
+           ORDER BY i",
+        &[Some("b"), Some("a")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn null_and_zero_keep_decimal_scale() {
+    let sql = "SELECT NULLIFZERO(x), ZEROIFNULL(x) FROM
+        (SELECT i, TRY_TO_NUMBER(s,5,2) x FROM (VALUES (1, '0'), (2, 'bad'), (3, '-2.75')) t(i,s))
+        ORDER BY i";
+    check(
+        sql,
+        &[
+            None,
+            Some("0.00"),
+            None,
+            Some("0.00"),
+            Some("-2.75"),
+            Some("-2.75"),
+        ],
+    )
+    .await;
+    let rows = query(sql).await.unwrap();
+    for col in rows[0].columns() {
+        assert_eq!(col.data_type(), &DataType::Decimal128(5, 2));
+    }
+    check("SELECT NULLIFZERO(NULL), ZEROIFNULL(NULL), NULLIFZERO(CAST('-0' AS DOUBLE)), NULLIFZERO(8)",
+        &[None, Some("0"), None, Some("8")]).await;
+    for q in [
+        "SELECT ZEROIFNULL('0')",
+        "SELECT NULLIFZERO(FALSE)",
+        "SELECT DAYNAME(1)",
+        "SELECT SPLIT_PART('a',',',1.5)",
+        "SELECT TRY_TO_DATE(1)",
+    ] {
+        assert!(query(q).await.is_err(), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn zero_safe_division() {
+    check(
+        "SELECT DIV0(2,3),DIV0(-1,128),DIV0(4,0),DIV0(1,NULL),DIV0(NULL,2),DIV0NULL(1,NULL),
+           DIV0NULL(7,0), DIV0NULL(NULL,3), DIV0(CAST(1 AS DOUBLE),CAST('-0' AS DOUBLE))",
+        &[
+            Some("0.666667"),
+            Some("-0.007813"),
+            Some("0.000000"),
+            None,
+            None,
+            Some("0.000000"),
+            Some("0.000000"),
+            None,
+            Some("0.0"),
+        ],
+    )
+    .await;
+    let sql="SELECT DIV0(TRY_TO_NUMBER(s, 18, 2), TRY_TO_NUMBER(d,5,2))
+             FROM (VALUES (0,'10.25','3'),(1,'bad','2'),(2,'3','0'),(3,'-1','0.01')) t(i,s,d) ORDER BY i";
+    check(
+        sql,
+        &[
+            Some("3.41666667"),
+            None,
+            Some("0.00000000"),
+            Some("-100.00000000"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        query(sql).await.unwrap()[0].column(0).data_type(),
+        &DataType::Decimal128(38, 8)
+    );
+    check(
+        "SELECT DIV0(TRY_TO_NUMBER('9007199254740993'),1)",
+        &[Some("9007199254740993.000000")],
+    )
+    .await;
+    assert_eq!(
+        query("SELECT DIV0(TRY_TO_NUMBER('99999999999999999999999999999999999999'),1)")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NumericValueOutOfRange
+    );
+    assert!(query("SELECT DIV0('4',2)").await.is_err());
+}
+
+#[tokio::test]
+async fn explicit_date_and_timestamp_models() {
+    check(
+        "SELECT TRY_TO_DATE('20240229','YYYYMMDD'), TRY_TO_DATE('20230229','YYYYMMDD'),
+             TRY_TO_DATE('12/31/2025','mm/dd/yyyy'), TRY_TO_DATE('01/02/24','MM/DD/YYYY'),
+             TRY_TO_DATE('2024-03-04','AUTO'), TRY_TO_DATE('2024/03/04','YYYY/MM/DD')",
+        &[
+            Some("2024-02-29"),
+            None,
+            Some("2025-12-31"),
+            None,
+            Some("2024-03-04"),
+            Some("2024-03-04"),
+        ],
+    )
+    .await;
+    check(
+        "SELECT TRY_TO_TIMESTAMP('1969-12-31 23:59:59.999999'),TRY_TO_TIMESTAMP('2024-02-30'),
+        TRY_TO_TIMESTAMP('2024-02-29 14:23:45','YYYY-MM-DD HH24:MI:SS'),TRY_TO_TIMESTAMP(NULL),
+        TRY_TO_TIMESTAMP('2024-02-29 14:23:45.1234567'),TRY_TO_TIMESTAMP('24-01-01'),
+        TRY_TO_TIMESTAMP('2024-01-01 12:30:40.012','YYYY-MM-DD HH24:MI:SS.FF3')",
+        &[
+            Some("1969-12-31T23:59:59.999999"),
+            None,
+            Some("2024-02-29T14:23:45"),
+            None,
+            None,
+            None,
+            Some("2024-01-01T12:30:40.012"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tokenize_and_match_unicode() {
+    check(
+        "SELECT STRTOK('  one  two'), STRTOK('a..b@c','.@',2), STRTOK('a','','1'::BIGINT),
+        STRTOK('', ''), STRTOK('x/y','/',0), STRTOK('x/y','/',-1), STRTOK('x',NULL),
+        STRTOK('x','.',NULL), STRTOK('x', '.', 2), STRTOK('日・英／仏','・／',3),
+        STARTSWITH('日用品','日'), ENDSWITH('abc','C'), STARTSWITH(NULL,'x'), ENDSWITH('a','')",
+        &[
+            Some("one"),
+            Some("b"),
+            Some("a"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("仏"),
+            Some("true"),
+            Some("false"),
+            None,
+            Some("true"),
+        ],
+    )
+    .await;
+    check("SELECT STRTOK(s,d,n) FROM (VALUES (1,'x..z','.',2),(2,'a,b',',',1),(3,NULL,',',1)) v(i,s,d,n) ORDER BY i",
+          &[Some("z"),Some("a"),None]).await;
+}
+
+#[tokio::test]
+async fn try_boolean_and_double() {
+    check("SELECT TRY_TO_BOOLEAN(s),TRY_TO_DOUBLE(s) FROM
+        (VALUES (1,'YeS'),(2,'ofF'),(3,'0'),(4,'-3.5e1'),(5,'2'),(6,NULL),(7,'1e500'),(8,'bad')) v(i,s) ORDER BY i",
+        &[Some("true"),None, Some("false"),None,Some("false"),Some("0.0"),None,Some("-35.0"),
+          None,Some("2.0"),None,None,None,None,None,None]).await;
+    check(
+        "SELECT TRY_TO_DOUBLE('nan'),TRY_TO_DOUBLE('INF'),TRY_TO_DOUBLE('-Infinity')",
+        &[Some("NaN"), Some("inf"), Some("-inf")],
+    )
+    .await;
+    check(
+        "SELECT TRY_TO_DOUBLE('-nan'),TRY_TO_DOUBLE('+NaN'),TRY_TO_DOUBLE('　1　'),
+                TRY_TO_DOUBLE(' 1.25 '), TRY_TO_DOUBLE(' NaN ')",
+        &[None, None, None, Some("1.25"), Some("NaN")],
+    )
+    .await;
+    for sql in [
+        "SELECT TRY_TO_BOOLEAN(1)",
+        "SELECT TRY_TO_DOUBLE('1','99')",
+        "SELECT STRTOK('a','a','1')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn parts_normalize_before_applying_day_offset() {
+    check("SELECT DATE_FROM_PARTS(NULL,1,1), DATE_FROM_PARTS(2024,NULL,1), DATE_FROM_PARTS(2024,1,NULL)", &[None,None,None]).await;
+    check(
+        "SELECT DATE_FROM_PARTS(y,m,d) FROM (VALUES
+        (1,2024,3,0),(2,2024,0,1),(3,2023,14,29),(4,2024,-1,-1),(5,NULL,1,1)
+        ) t(i,y,m,d) ORDER BY i",
+        &[
+            Some("2024-02-29"),
+            Some("2023-12-01"),
+            Some("2024-02-29"),
+            Some("2023-10-30"),
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT DATE_FROM_PARTS(9999,13,1)",
+        "SELECT DATE_FROM_PARTS(2024,9223372036854775807,1)",
+        "SELECT DATE_FROM_PARTS('2024',1,1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn inspect_and_reverse_semi_structured_values() {
+    check(
+        r#"SELECT ARRAY_SIZE(PARSE_JSON('[]')), ARRAY_SIZE(PARSE_JSON('[1,null,3]')),
+          ARRAY_SIZE(PARSE_JSON('null')), IS_ARRAY(NULL), IS_OBJECT(PARSE_JSON('null')),
+          IS_ARRAY(SPLIT('a,b',',')), IS_OBJECT(PARSE_JSON('{}')),
+          ARRAY_SIZE(OBJECT_KEYS(PARSE_JSON('{"x":1,"y":{"z":2}}'))),
+          TO_JSON(ARRAY_REVERSE(PARSE_JSON('[9007199254740993,null,"日本"]'))),
+          ARRAY_REVERSE(NULL), OBJECT_KEYS(NULL)"#,
+        &[
+            Some("0"),
+            Some("3"),
+            None,
+            None,
+            Some("false"),
+            Some("true"),
+            Some("true"),
+            Some("2"),
+            Some(r#"["日本",null,9007199254740993]"#),
+            None,
+            None,
+        ],
+    )
+    .await;
+    check("SELECT IS_ARRAY(v), IS_OBJECT(v), ARRAY_SIZE(v) FROM
+        (SELECT i, TRY_PARSE_JSON(s) AS v FROM (VALUES (1,'[1]'),(2,'{}'),(3,'bad')) a(i,s)) t ORDER BY i",
+        &[Some("true"),Some("false"),Some("1"),Some("false"),Some("true"),None,None,None,None]).await;
+    for sql in [
+        "SELECT ARRAY_SIZE('[1]')",
+        "SELECT OBJECT_KEYS(PARSE_JSON('[]'))",
+        "SELECT ARRAY_REVERSE(PARSE_JSON('true'))",
+        "SELECT IS_ARRAY('[]')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn business_calendar_month_ends_and_strict_weekdays() {
+    check("SELECT ADD_MONTHS(DATE '2024-02-29',1), ADD_MONTHS(DATE '2024-02-29',-1),
+       ADD_MONTHS(DATE '2024-01-30',1), DATEADD(month,1,DATE '2024-02-29'),
+       ADD_MONTHS(TIMESTAMP '2024-02-29 12:34:56',1), ADD_MONTHS(NULL,1), ADD_MONTHS(CURRENT_DATE,NULL)",
+       &[Some("2024-03-31"),Some("2024-01-31"),Some("2024-02-29"),Some("2024-03-29"),
+         Some("2024-03-31T12:34:56"),None,None]).await;
+    check(
+        "SELECT NEXT_DAY(d,n), PREVIOUS_DAY(d,n) FROM (VALUES
+       (1,DATE '2024-03-01','FrIday'),(2,DATE '2024-03-01','  th'),
+       (3,NULL,'mo'),(4,DATE '2024-02-29',NULL)) t(i,d,n) ORDER BY i",
+        &[
+            Some("2024-03-08"),
+            Some("2024-02-23"),
+            Some("2024-03-07"),
+            Some("2024-02-29"),
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT NEXT_DAY(CURRENT_DATE,'月')",
+        "SELECT PREVIOUS_DAY(CURRENT_DATE,'F')",
+        "SELECT ADD_MONTHS(CURRENT_DATE,1.5)",
+        "SELECT ADD_MONTHS(CURRENT_DATE,9223372036854775807)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn boolean_groups_distinguish_zero_false_and_all_null() {
+    check(
+        "SELECT BOOLAND_AGG(v), BOOLOR_AGG(v) FROM
+        (VALUES (1,1),(1,NULL),(2,-1),(2,0),(3,NULL)) t(k,v) GROUP BY k ORDER BY k",
+        &[
+            Some("true"),
+            Some("true"),
+            Some("false"),
+            Some("true"),
+            None,
+            None,
+        ],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(v) OVER (PARTITION BY k), BOOLOR_AGG(v) OVER ()
+        FROM (VALUES (1,FALSE),(1,NULL),(2,TRUE)) t(k,v) ORDER BY k",
+        &[
+            Some("false"),
+            Some("true"),
+            Some("false"),
+            Some("true"),
+            Some("true"),
+            Some("true"),
+        ],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(NULL), BOOLOR_AGG(TRUE) FROM (SELECT 1) t WHERE FALSE",
+        &[None, None],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(CAST('0' AS NUMBER(5,2))),BOOLOR_AGG(CAST('-0' AS DOUBLE))",
+        &[Some("false"), Some("false")],
+    )
+    .await;
+    for sql in [
+        "SELECT BOOLAND_AGG('1')",
+        "SELECT BOOLOR_AGG(FALSE) OVER (ORDER BY 1)",
+        "SELECT BOOLAND_AGG(TRUE) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn array_compact_removes_only_top_level_json_nulls() {
+    check(r#"SELECT TO_JSON(ARRAY_COMPACT(PARSE_JSON('[null,[null],false,"null",0,9007199254740993,null]'))),
+        ARRAY_SIZE(ARRAY_COMPACT(PARSE_JSON('[null,null]'))),
+        TO_JSON(ARRAY_COMPACT(SPLIT('a,,b',','))), ARRAY_COMPACT(NULL)"#,
+        &[Some(r#"[[null],false,"null",0,9007199254740993]"#),Some("0"),Some(r#"["a","","b"]"#),None]).await;
+    for sql in [
+        "SELECT ARRAY_COMPACT('[1]')",
+        "SELECT ARRAY_COMPACT(PARSE_JSON('{}'))",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn calendar_fields_use_default_week_policy_and_local_date() {
+    check("SELECT YEAR(d), QUARTER(d), MONTH(d), DAY(d), DAYOFMONTH(d), DAYOFYEAR(d),
+        DAYOFWEEK(d), DAYOFWEEKISO(d), WEEK(d), WEEKOFYEAR(d), WEEKISO(d), YEAROFWEEK(d), YEAROFWEEKISO(d)
+        FROM (VALUES (DATE '2021-01-03')) t(d)",
+        &[Some("2021"),Some("1"),Some("1"),Some("3"),Some("3"),Some("3"),Some("0"),Some("7"),
+          Some("53"),Some("53"),Some("53"),Some("2020"),Some("2020")]).await;
+    check("SELECT DAYOFYEAR(DATE '2024-12-31'), QUARTER(DATE '2024-12-31'),
+        WEEKISO(TIMESTAMP '2019-12-30 00:01:00'), YEAROFWEEK(DATE '2019-12-30'),
+        DAYOFWEEK(DATE '2019-12-30'), DAYOFWEEKISO(DATE '2019-12-30'), MONTH(NULL), YEAR(CAST(NULL AS DATE))",
+        &[Some("366"),Some("4"),Some("1"),Some("2020"),Some("1"),Some("1"),None,None]).await;
+    for sql in [
+        "SELECT YEAR(1)",
+        "SELECT MONTH()",
+        "SELECT DAY(NULL,NULL)",
+        "SELECT WEEK('2024-01-01')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn clock_parts_normalize_at_midnight_and_keep_microseconds() {
+    check(
+        "SELECT HOUR(TIME '23:59:59'), MINUTE(TIMESTAMP '1969-12-31 23:58:59.999999'),
+        SECOND(TIME '00:00:07.999999'), HOUR(NULL), TIME_FROM_PARTS(0,100,0),
+        TIME_FROM_PARTS(0,0,-1,123456000), TIME_FROM_PARTS(NULL,0,0),
+        TIMESTAMP_FROM_PARTS(2024,3,1,0,0,-1), TIMESTAMP_FROM_PARTS(2024,2,29,24,0,0,1000),
+        TIMESTAMP_FROM_PARTS(2024,1,1,0,NULL,0)",
+        &[
+            Some("23"),
+            Some("58"),
+            Some("7"),
+            None,
+            Some("01:40:00"),
+            Some("23:59:59.123456"),
+            None,
+            Some("2024-02-29T23:59:59"),
+            Some("2024-03-01T00:00:00.000001"),
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT SECOND(1)",
+        "SELECT TIME_FROM_PARTS(0,1,2,1)",
+        "SELECT TIMESTAMP_FROM_PARTS(9999,12,31,24,0,0)",
+        "SELECT TIMESTAMP_FROM_PARTS(1,1,1,0,0,-1)",
+        "SELECT TIME_FROM_PARTS(1.1,0,0)",
+        "SELECT TIMESTAMP_FROM_PARTS(1,2)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn character_positions_spaces_and_numeric_square() {
+    check("SELECT CHARINDEX('猫','犬猫猫',3),CHARINDEX('🍵','朝🍵'),CHARINDEX('a','a',3),CHARINDEX('',''),
+        INSERT('あ🍵z',2,1,'猫'), INSERT('あ',2,0,'!'),INSERT('abc',2,1,''),
+        SPACE(0), SPACE(3), SQUARE(-1.5), CHARINDEX(NULL,'a'),INSERT('x',1,0,NULL),SPACE(NULL),SQUARE(NULL)",
+        &[Some("3"),Some("2"),Some("0"),Some("1"),Some("あ猫z"),Some("あ!"),Some("ac"),
+          Some(""),Some("   "),Some("2.25"),None,None,None,None]).await;
+    check("SELECT CHARINDEX('猫',s,n),INSERT(s,n,0,'!'),SPACE(n),SQUARE(n) FROM (VALUES ('犬猫',2), ('猫',1)) a(s,n) ORDER BY n",
+        &[Some("1"),Some("!猫"),Some(" "),Some("1.0"),Some("2"),Some("犬!猫"),Some("  "),Some("4.0")]).await;
+    for sql in [
+        "SELECT SPACE(-1)",
+        "SELECT SPACE(16777217)",
+        "SELECT INSERT('a',0,1,'x')",
+        "SELECT INSERT('a',2,1,'x')",
+        "SELECT SQUARE('a')",
+        "SELECT CHARINDEX('a','b',0)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn base64_strings_binary_wrapping_and_errors() {
+    check(
+        "SELECT BASE64_ENCODE('雪'), BASE64_ENCODE('abcde',4),
+            BASE64_DECODE_STRING(BASE64_ENCODE('🚀',3,'-_%'),'-_%'),
+            BASE64_ENCODE('f',0,'+/%'),TRY_BASE64_DECODE_STRING('Zg%%','+/%'),
+            BASE64_ENCODE(''),BASE64_DECODE_STRING(''),BASE64_ENCODE(NULL),
+            TRY_BASE64_DECODE_STRING('/w=='),TRY_BASE64_DECODE_STRING('bad!'),
+            TRY_BASE64_DECODE_STRING('Zg==','+/%'),BASE64_DECODE_STRING(NULL)",
+        &[
+            Some("6Zuq"),
+            Some("YWJj\nZGU="),
+            Some("🚀"),
+            Some("Zg%%"),
+            Some("f"),
+            Some(""),
+            Some(""),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .await;
+    check("SELECT BASE64_ENCODE(x'fbff',0,'-_%')", &[Some("-_8%")]).await;
+    for sql in [
+        "SELECT BASE64_DECODE_STRING('!')",
+        "SELECT BASE64_DECODE_STRING('/w==')",
+        "SELECT BASE64_ENCODE('x',-1)",
+        "SELECT BASE64_ENCODE('x',0,'+++')",
+        "SELECT BASE64_DECODE_STRING('Zg==','1234')",
+        "SELECT BASE64_ENCODE(1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn cleaning_unicode_labels_and_bounded_distance() {
+    check("SELECT INITCAP('a_B-X hi!foo+Z'), INITCAP('a_b-X hi!foo','_'), INITCAP('aB cD',''),
+        INITCAP('éTÉ雪hI','雪'), EDITDISTANCE('東京','京都'), EDITDISTANCE('abc','acb'),
+        EDITDISTANCE('kitten','sitting',2), EDITDISTANCE('snow','雪',-5),
+        EDITDISTANCE('🐻',''), TRANSLATE('x雪山y','雪山','熊'), TRANSLATE('aaba','aab','xyz'),
+        INITCAP('a',NULL), EDITDISTANCE(NULL,'x'), EDITDISTANCE('a','b',NULL), TRANSLATE('s',NULL,'')",
+        &[Some("A_B-X Hi!Foo+Z"),Some("A_B-x hi!foo"),Some("Ab cd"),Some("Été雪Hi"),
+          Some("2"),Some("2"),Some("2"),Some("0"),Some("1"),Some("x熊y"),Some("xxzx"),
+          None,None,None,None]).await;
+    for sql in [
+        "SELECT TRANSLATE('a','a','ab')",
+        "SELECT EDITDISTANCE('s','z',1.5)",
+        "SELECT INITCAP('a','b','c')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

@@ -126,6 +126,24 @@ fn arm(
         .map(|e| {
             let expr = df.parse_sql_expr(&e.to_string())?;
             let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
+            // Standalone physical expressions skip the SELECT optimizer.
+            // DataFusion's COALESCE requires lowering to CASE. Do only this
+            // rewrite, without evaluating constants in unreachable arms.
+            use datafusion::common::tree_node::{Transformed, TreeNode};
+            use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+            let expr = expr
+                .transform_up(|node| {
+                    if let datafusion::logical_expr::Expr::ScalarFunction(f) = &node
+                        && f.func.name() == "coalesce"
+                        && let ExprSimplifyResult::Simplified(case) = f
+                            .func
+                            .simplify(f.args.clone(), &SimplifyContext::default())?
+                    {
+                        return Ok(Transformed::yes(case));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data;
             Ok(state.create_physical_expr(expr, df.schema())?)
         })
         .collect::<Result<_>>()?;
@@ -220,15 +238,16 @@ pub(super) fn prepare<'a>(
         let table = target.pinned.table();
         let base = datafusion::catalog::TableProvider::schema(&target.pinned);
         let limits = target.bounded_strings()?;
-        let tasks = dml::file_tasks(table).await?;
         let tag = uuid::Uuid::now_v7().simple().to_string();
         let hidden = dml::Hidden {
             file: format!("file_{tag}"),
             row: format!("row_{tag}"),
         };
         let scan = format!("target_{tag}");
-        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
-        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        let (tasks, raw) =
+            dml::RawFiles::for_rewrite(&target.pinned, &target.policies, &hidden).await?;
+        let raw = Arc::new(raw);
+        let provider = crate::formats::timestamp_view(raw.clone(), &target.timestamp_zones)?;
         let provider = crate::access::AccessProvider::with_skip(
             provider,
             "TABLE",
@@ -302,7 +321,12 @@ pub(super) fn prepare<'a>(
         let mut affected = BTreeSet::new();
         let mut inserted = vec![];
         let mut counts = [0i64; 3];
-        for batch in df.collect().await? {
+        let batches = if tasks.len() > 1 && target.policies.is_empty() {
+            dml::collect_merge(df).await?
+        } else {
+            df.collect().await?
+        };
+        for batch in batches {
             let actions = batch
                 .column(batch.num_columns() - 1)
                 .as_any()
@@ -378,41 +402,55 @@ pub(super) fn prepare<'a>(
         )?);
         let projection = physical_projection(target)?;
         let mut changed = inserted.clone();
-        for file in affected {
-            let task = tasks
-                .get(file as usize)
-                .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
-            let mut batches = dml::read_file(task, table.file_io(), &physical).await?;
-            let mut deleted = std::collections::BTreeMap::new();
-            // Keep offsets stable across arms: apply disjoint updates first, then
-            // remove all deleted rows together. Row IDs stay in the physical batch.
-            for arm in &arms {
-                let Some(hits) = arm.hits.rows.get(&file) else {
-                    continue;
-                };
-                if matches!(arm.action, Action::Delete) {
-                    deleted.extend(hits);
-                    continue;
+        // Preserve file order and wait for both writes even if one fails.
+        let mut work = affected.into_iter().map(|file| {
+            let (tasks, raw, physical, arms, projection, evidence) =
+                (&tasks, &raw, &physical, &arms, &projection, &evidence);
+            async move {
+                let mut changed = Vec::new();
+                let task = tasks
+                    .get(file as usize)
+                    .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
+                let mut batches = raw.rewrite_batches(file, physical).await?;
+                let mut deleted = std::collections::BTreeMap::new();
+                // Keep offsets stable across arms: apply disjoint updates first, then
+                // remove all deleted rows together. Row IDs stay in the physical batch.
+                for arm in arms {
+                    let Some(hits) = arm.hits.rows.get(&file) else {
+                        continue;
+                    };
+                    if matches!(arm.action, Action::Delete) {
+                        deleted.extend(hits);
+                        continue;
+                    }
+                    let cols = arm
+                        .columns
+                        .iter()
+                        .map(|&i| projection[i])
+                        .collect::<Vec<_>>();
+                    let rewritten =
+                        dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
+                    for b in rewritten.updated {
+                        changed.push(b.project(projection)?);
+                    }
+                    batches = rewritten.kept;
                 }
-                let cols = arm
-                    .columns
-                    .iter()
-                    .map(|&i| projection[i])
-                    .collect::<Vec<_>>();
-                let rewritten = dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
-                for b in rewritten.updated {
-                    changed.push(b.project(&projection)?);
+                if !deleted.is_empty() {
+                    batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
                 }
-                batches = rewritten.kept;
+                let added = dml::write_data_files(table, batches, evidence).await?;
+                Ok::<_, EngineError>((task.data_file_path().to_string(), added, changed))
             }
-            if !deleted.is_empty() {
-                batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
+        });
+        while work.len() > 0 {
+            for result in futures::future::join_all(work.by_ref().take(2)).await {
+                let (path, added, updated) = result?;
+                change.added_data.extend(added);
+                change.removed.insert(path);
+                changed.extend(updated);
             }
-            change
-                .added_data
-                .extend(dml::write_data_files(table, batches, &evidence).await?);
-            change.removed.insert(task.data_file_path().to_string());
         }
+        drop(work);
         dml::check_row_access(
             &resolved.security,
             &target.policies,
@@ -433,7 +471,10 @@ pub(super) fn prepare<'a>(
         let built = if total == 0 {
             None
         } else {
-            Some(build_commit(table, change, &evidence, "merge").await?)
+            Some(
+                crate::snapshot::build_rewrite_commit(table, change, &evidence, "merge", &tasks)
+                    .await?,
+            )
         };
         let mut w = write_result(
             target,

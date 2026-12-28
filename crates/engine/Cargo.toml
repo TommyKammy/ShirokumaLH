@@ -12,6 +12,7 @@ workspace = true
 
 # 版は計画03で固定した（docs/measurements/03-native-engine.md）。iceberg-rust 0.11 は DataFusion 54・Arrow 58 に揃う。
 [dependencies]
+shirokuma-sql = { path = "../sql" }
 chrono = "0.4"
 chrono-tz = "0.10"
 base64 = "0.22"
