@@ -39,6 +39,10 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 |---|---|
 | [COUNT_IF](https://docs.snowflake.com/en/sql-reference/functions/count_if) | 真偽値を集計。OVER句も扱う。真の行がなければNULL |
 | [TRY_TO_NUMBER・TRY_TO_DECIMAL](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | 文字列の符号、小数、指数を扱い、既定はNUMBER(38,0)。精度は1〜38、スケールは0〜精度未満の整数リテラル。丸め後の桁あふれや不正な文字列はNULL。書式モデルは未対応 |
+| [IS_ARRAY](https://docs.snowflake.com/en/sql-reference/functions/is_array)・[IS_OBJECT](https://docs.snowflake.com/en/sql-reference/functions/is_object) | 半構造化値の種別を判定。SQLのNULLはNULL、JSONのnullは偽 |
+| [ARRAY_SIZE](https://docs.snowflake.com/en/sql-reference/functions/array_size)・[ARRAY_REVERSE](https://docs.snowflake.com/en/sql-reference/functions/array_reverse) | JSON配列の要素数と逆順配列。null要素を保持。配列以外のVARIANTでは前者はNULL、後者はエラー。疎配列は未対応 |
+| [OBJECT_KEYS](https://docs.snowflake.com/en/sql-reference/functions/object_keys) | オブジェクトの最上位キーをARRAYで返す。配列の順序に依存しないこと。上記5関数にJSON文字列を直接渡す場合は先にPARSE_JSONが必要 |
+| [DATE_FROM_PARTS](https://docs.snowflake.com/en/sql-reference/functions/date_from_parts) | 整数3引数。月を正規化してから月初に日数を加算。0日や負の月を受け付け、結果は1〜9999年に制限 |
 | [SPLIT](https://docs.snowflake.com/en/sql-reference/functions/split) | ARRAYとして扱い、空要素を保持。区切り文字が空なら入力全体を1要素にする |
 | [STRTOK](https://docs.snowflake.com/en/sql-reference/functions/strtok) | 区切り文字集合で分割し、空要素を除いて1から数える。既定は半角空白と先頭。範囲外・NULL入力はNULL |
 | [STARTSWITH](https://docs.snowflake.com/en/sql-reference/functions/startswith)・[ENDSWITH](https://docs.snowflake.com/en/sql-reference/functions/endswith) | 文字列の前方・後方一致。大文字小文字を区別。バイナリや照合順序指定は今回の検証対象外 |
@@ -150,3 +154,48 @@ Superset 6.1.0から同じローカルSQL APIに接続し、6列を認識して�
 最初の4項目はPythonのexecuteからfetchallまでで、当該セッションの結果キャッシュは無効。Supersetは保存済みチャートのGETとデータのPOST（force=true）を含み、毎回更新後の明細表を直接集計する。2つの集計はSQLも返す行数も異なる。投入・検算・サーバー起動・画面描画は所要時間から除いた。
 
 この配置でMERGEは中央値が28.6%短縮した。ほかの項目は測定範囲が重なり、速度改善とは判断しない。少数キーが狭い範囲にある単一クライアントの結果であり、キーの散在、統計の欠落、大規模差分、同時利用、本番環境で同じ短縮率を仮定しない。
+
+### UPDATE・DELETEの再読込みとコミットを改善した後の再計測
+
+同じ100万明細の `--million` で、旧版に一時的な区間計測を加えて調査した。5回の中央値で、該当行の再構成はUPDATE 4.7 ms・DELETE 2.1 ms。これに対し、対象ファイルの再読込みは54.3・53.5 ms、Parquetの生成・書込みは148.8・151.6 ms、スナップショット構築は119.6・113.2 msだった。各区間は別々に中央値を求めており、合計は応答時間と一致しない。
+
+- 追記では親リストを再利用する。上書きでは生存ファイルのないマニフェストの読込みを省き、残りを最大8件並行で読み、リスト順を維持する。全件置換では古い削除済みエントリを引き継がない。
+- 保護ポリシーがなく選択タスクが1件で走査上限もない場合、削除適用後、論理列への投影前のArrowバッチを保持。末尾まで取得した場合だけ同じ書込みで使う。再構成時に物理列IDで合わせるため、非公開の行UUIDを失わない。8 MiBまたは1,024バッチを超えた走査では再読込みに戻る。表全体やセッション間のキャッシュは作らない。
+- 再計測でファイル再取得に相当する処理は0.3・0.5 ms、スナップショット構築は82.2・79.1 ms。依然として1行の変更でも該当ファイルを書き直す。次の候補はParquet生成とストレージ転送の切り分け。
+
+一時計測を外し、同じローカル環境でRustエンジンを旧・新・新・旧の順に替えて計測。各版10回の中央値（最小〜最大）、単位はms。ホストに他の処理による負荷があり、前節の絶対時間とは直接比較しない。
+
+| 項目 | 0ee3a64 | 0f0ee02 | 中央値の変化 |
+|---|---:|---:|---:|
+| UPDATE | 688.0 (616.6–802.0) | 477.4 (446.6–502.4) | −30.6% |
+| DELETE | 684.8 (612.5–793.0) | 488.8 (444.5–569.5) | −28.6% |
+| MERGE | 746.7 (675.8–802.4) | 547.3 (508.5–605.9) | −26.7% |
+| Python集計 | 401.1 (382.7–601.3) | 402.0 (376.3–498.7) | +0.2% |
+| SupersetチャートAPI | 348.1 (318.7–705.7) | 354.8 (326.4–416.1) | +1.9% |
+
+この条件では書込み3種で計測範囲が分離した。集計・チャートAPIの改善は確認できない。各ラウンドの結果を照合し、3種の書込み結果がすべて反映されることを確認した。
+
+### 100万明細で分析SQLとダッシュボードを検算する
+
+上のBI環境に加え、[ブラウザ試験](../../clients/bi/tests/browser_evidence.mjs)が参照するPlaywrightとChromeを用意する。空の出力ディレクトリを指定する。
+
+```sh
+out=$(mktemp -d)
+PATH="$bi/bin:$PATH" bash scripts/stage3f-native.sh --dashboard "$out"
+```
+
+[分析試験](../../scripts/stage3f_dashboard.py)は2024〜2025年の24か月×5分類に売上を分配する。部門マスタとの結合、月別集計、LAGによる前年同月差・増減率、直近3か月の平均、月内順位を1クエリで計算。全120組についてPythonの整数セント計算と照合した。増減率と平均のみ絶対誤差を0.000001未満とする。欠損月はなく、前年なしはNULL、最初の2か月の平均は存在する月だけで計算する。
+
+ローカルのPythonから結果キャッシュを無効にし、予行1回後の5回の中央値は **789.55 ms**（778.02〜811.70 ms）。120行をCTASで保存し、読取専用の接続でSuperset 6.1.0から2つのデータセットを参照。明細の1行に1,234.56を加算し、月次表をINSERT OVERWRITEで再作成した。両時点とも同じ保存済みダッシュボードの3チャートをAPIとChromeで照合した。
+
+| チャートと指標 | 訂正前 | 訂正後 |
+|---|---:|---:|
+| 100万明細から集計したHomeの累計売上 | 997,993.12 | 999,227.68 |
+| 月次表から集計したHouseholdの年次売上差 | −0.21 | 1,234.35 |
+| 2025年12月のHomeの売上順位 | 3 | 1 |
+| 同月の前年同月比増減率 | −0.01% | +2.96% |
+| 同月までの3か月移動平均 | 41,585.71 | 41,997.23 |
+
+ログイン後、ダッシュボードへの遷移開始から全13行の分類名・部門名と値が表示されるまで、訂正前1,114 ms、訂正後853 ms。各1回、約100 ms間隔で確認。出力は `before.png`、`after.png`、`dashboard.json`。Supersetはローカルの一時環境で、実行後に終了する。
+
+単独利用で訂正後の数値を確認する用途には使える。APIの強制取得後にブラウザで開いており、初回のキャッシュなし表示、開いたままの自動更新、同時利用の性能は未確認。12か月前の行を前年同月として扱うため、欠損月のある実データには月の補完か前年同月との日付結合が必要。
