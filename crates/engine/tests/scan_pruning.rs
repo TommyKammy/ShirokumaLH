@@ -1067,3 +1067,87 @@ async fn sparse_filter_rejects_unsafe_or_excessive_sets() {
         );
     }
 }
+
+#[tokio::test]
+async fn rewrite_candidates_keep_original_file_and_row_numbers() {
+    use datafusion::arrow::array::{UInt32Array, UInt64Array};
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-candidates").await;
+    let pinned = PinnedTable::pin(table.clone(), None, None).unwrap();
+    let hidden = dml::Hidden {
+        file: "F".into(),
+        row: "R".into(),
+    };
+    let (tasks, raw) = dml::RawFiles::for_rewrite(&pinned, &ResolvedPolicies::none(), &hidden)
+        .await
+        .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let baseline = dml::RawFiles::new(&tasks, table.file_io(), &pinned.schema(), &hidden);
+    ctx.register_table("baseline", Arc::new(baseline)).unwrap();
+    ctx.register_table("target", Arc::new(raw)).unwrap();
+    let wanted = tasks
+        .iter()
+        .position(|t| t.data_file_path() == paths[1])
+        .unwrap() as u32;
+
+    // UPDATE and DELETE use the first shape, MERGE uses a source-preserving left join.
+    for (label, sql) in [
+        ("update", "SELECT F,R,K+1 FROM target WHERE K=107"),
+        ("delete", "SELECT F,R FROM target WHERE K=107"),
+        (
+            "merge",
+            "SELECT t.F,t.R FROM (VALUES (107),(999)) s(v) LEFT JOIN target t ON t.K=s.v AND t.K=107 ORDER BY s.v",
+        ),
+    ] {
+        counters.reset();
+        let full = batches(&ctx, &sql.replace("target", "baseline")).await;
+        let total_before = counters.total();
+        let full_bytes = path_bytes(&counters, &paths);
+        counters.reset();
+        let selected = batches(&ctx, sql).await;
+        let selected_bytes = path_bytes(&counters, &paths);
+        let positions = |rows: &[RecordBatch]| {
+            rows.iter()
+                .flat_map(|b| {
+                    let f = b.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+                    let r = b.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+                    f.iter().zip(r.iter())
+                })
+                .collect::<Vec<_>>()
+        };
+        let actual = positions(&selected);
+        assert_eq!(actual, positions(&full));
+        assert_eq!(actual[0], (Some(wanted), Some(7)));
+        if label == "merge" {
+            assert_eq!(actual[1], (None, None));
+        }
+        eprintln!(
+            "MEASURE cow {label} full={full_bytes:?} selected={selected_bytes:?} total={total_before}->{}",
+            counters.total()
+        );
+        assert!(full_bytes.iter().all(|n| *n > 0));
+        assert_eq!(selected_bytes, [0, full_bytes[1], 0]);
+    }
+    counters.reset();
+    assert!(
+        batches(&ctx, "SELECT F,R FROM target WHERE K=900")
+            .await
+            .iter()
+            .all(|b| b.num_rows() == 0)
+    );
+    assert_eq!(path_bytes(&counters, &paths), [0, 0, 0]);
+    let mut policies = ResolvedPolicies::none();
+    policies.row_access = Some(RowAccessSpec {
+        policy: "rap".into(),
+        body: "true".into(),
+        args: vec![],
+        visible: false,
+    });
+    let (_, raw) = dml::RawFiles::for_rewrite(&pinned, &policies, &hidden)
+        .await
+        .unwrap();
+    ctx.register_table("protected", Arc::new(raw)).unwrap();
+    counters.reset();
+    batches(&ctx, "SELECT F,R FROM protected WHERE K=107").await;
+    assert!(path_bytes(&counters, &paths).iter().all(|n| *n > 0));
+}

@@ -29,7 +29,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{MemTable, TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -215,7 +215,8 @@ pub async fn read_file(
 #[derive(Debug)]
 pub struct RawFiles {
     schema: SchemaRef,
-    partitions: Vec<Arc<dyn PartitionStream>>,
+    partitions: Vec<Arc<FilePart>>,
+    candidates: Option<crate::pinned::PinnedTable>,
 }
 
 impl RawFiles {
@@ -239,10 +240,62 @@ impl RawFiles {
                     file_io: file_io.clone(),
                     base: Arc::clone(base),
                     schema: Arc::clone(&schema),
-                }) as Arc<dyn PartitionStream>
+                })
             })
             .collect();
-        RawFiles { schema, partitions }
+        RawFiles {
+            schema,
+            partitions,
+            candidates: None,
+        }
+    }
+
+    /// Keep task numbering tied to the same snapshot used for the second read.
+    pub async fn for_rewrite(
+        pinned: &crate::pinned::PinnedTable,
+        policies: &ResolvedPolicies,
+        hidden: &Hidden,
+    ) -> Result<(Vec<FileScanTask>, Self)> {
+        let table = pinned.table();
+        let tasks = file_tasks_at(table, pinned.version().snapshot_id, "rewritten").await?;
+        let mut raw = Self::new(&tasks, table.file_io(), &pinned.schema(), hidden);
+        if tasks.len() > 1 && policies.is_empty() {
+            raw.candidates = Some(pinned.clone());
+        }
+        Ok((tasks, raw))
+    }
+
+    async fn candidate_paths(&self, filters: &[Expr]) -> Result<Option<BTreeSet<String>>> {
+        let Some(pinned) = &self.candidates else {
+            return Ok(None);
+        };
+        let Some(id) = pinned.version().snapshot_id else {
+            return Ok(None);
+        };
+        let mapped: Vec<_> = filters
+            .iter()
+            .filter_map(|e| pinned.rewrite_filter(e))
+            .collect();
+        let Some(predicate) =
+            iceberg_datafusion::physical_plan::convert_filters_to_predicate(&mapped)
+        else {
+            return Ok(None);
+        };
+        // The filtered plan supplies paths only. Reading its row groups would
+        // change the hidden row offsets and could overwrite unrelated rows.
+        let scan = pinned
+            .table()
+            .scan()
+            .snapshot_id(id)
+            .select_all()
+            .with_filter(predicate)
+            .build()?;
+        let mut stream = scan.plan_files().await?;
+        let mut paths = BTreeSet::new();
+        while let Some(task) = stream.next().await {
+            paths.insert(task?.data_file_path().to_owned());
+        }
+        Ok(Some(paths))
     }
 }
 
@@ -256,14 +309,49 @@ impl TableProvider for RawFiles {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if self
+                    .candidates
+                    .as_ref()
+                    .and_then(|p| p.rewrite_filter(filter))
+                    .is_some()
+                {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if self.partitions.is_empty() {
+        let paths = self
+            .candidate_paths(filters)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let partitions: Vec<Arc<dyn PartitionStream>> = self
+            .partitions
+            .iter()
+            .filter(|p| {
+                paths
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(p.task.data_file_path()))
+            })
+            .map(|p| p.clone() as Arc<dyn PartitionStream>)
+            .collect();
+        if partitions.is_empty() {
             let schema = match projection {
                 Some(p) => Arc::new(self.schema.project(p)?),
                 None => Arc::clone(&self.schema),
@@ -274,7 +362,7 @@ impl TableProvider for RawFiles {
         }
         Ok(Arc::new(StreamingTableExec::try_new(
             Arc::clone(&self.schema),
-            self.partitions.clone(),
+            partitions,
             projection,
             Vec::new(),
             false,

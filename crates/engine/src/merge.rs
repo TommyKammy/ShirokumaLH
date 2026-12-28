@@ -220,14 +220,14 @@ pub(super) fn prepare<'a>(
         let table = target.pinned.table();
         let base = datafusion::catalog::TableProvider::schema(&target.pinned);
         let limits = target.bounded_strings()?;
-        let tasks = dml::file_tasks(table).await?;
         let tag = uuid::Uuid::now_v7().simple().to_string();
         let hidden = dml::Hidden {
             file: format!("file_{tag}"),
             row: format!("row_{tag}"),
         };
         let scan = format!("target_{tag}");
-        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+        let (tasks, raw) =
+            dml::RawFiles::for_rewrite(&target.pinned, &target.policies, &hidden).await?;
         let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
         let provider = crate::access::AccessProvider::with_skip(
             provider,

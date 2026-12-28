@@ -41,7 +41,7 @@ run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
      "$SHIROKUMA_S3_ENDPOINT" == http://localhost:8333 ]]
-  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" ./target/debug/shirokuma-server
+  exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
 start engine "$engine" run_engine
 run_edge() {

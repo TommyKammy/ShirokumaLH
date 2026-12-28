@@ -113,6 +113,15 @@ def test_sparse_dates(cur):
         (1,), (2,), (3,)]
     assert cur.execute("SELECT id, cents FROM sales ORDER BY id").fetchall() == [
         (1, 10), (2, 10), (3, 10), (11, 20), (12, 20), (13, 20)]
+    cur.execute("DELETE FROM sales WHERE id = 12")
+    cur.execute("""MERGE INTO sales t USING (SELECT 3 AS id UNION ALL SELECT 4) s
+        ON t.id = s.id AND t.id IN (3,4)
+        WHEN MATCHED THEN UPDATE SET cents = t.cents + 5
+        WHEN NOT MATCHED THEN INSERT (id,d,cents) VALUES(s.id, DATE '1970-01-03', 30)""")
+    jan = date(1970, 1, 1)
+    assert cur.execute("SELECT * FROM sales ORDER BY id").fetchall() == [
+        (1, jan, 10), (2, jan, 10), (3, jan, 15), (4, date(1970, 1, 3), 30),
+        (11, None, 20), (13, None, 20)]
 
 
 def main(port):
@@ -132,7 +141,7 @@ def main(port):
         finally:
             cur.execute(f"DROP WAREHOUSE {wh}")
     print("OK native CTAS: SELECT, persisted and empty tables, schema, second session, precision rejection")
-    print("OK native sparse dates: three inserts, date correction, no missing or duplicated rows")
+    print("OK native sparse dates: INSERT, UPDATE, DELETE, MERGE, complete row comparison")
 
 
 if __name__ == "__main__":

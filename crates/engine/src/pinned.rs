@@ -350,6 +350,18 @@ impl PinnedTable {
             &self.arrow_schema,
         )
     }
+
+    // DML only uses exact integral/date bounds on fields known to both schemas.
+    pub(crate) fn rewrite_filter(&self, expr: &Expr) -> Option<Expr> {
+        let mut columns = self.filter_columns()?;
+        columns.retain(|_, c| {
+            matches!(
+                c.data_type,
+                DataType::Int32 | DataType::Int64 | DataType::Date32
+            ) && !c.snapshot_name.contains('.')
+        });
+        snapshot_filter(expr, &columns)
+    }
 }
 
 #[async_trait]

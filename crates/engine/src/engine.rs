@@ -4265,9 +4265,9 @@ fn prepare_rewrite<'a>(
             assign.push(pos);
         }
 
-        let tasks = dml::file_tasks(table).await?;
         let hidden = dml::Hidden::choose(&dml::reserved_names(&base, &target.policies));
-        let raw = dml::RawFiles::new(&tasks, table.file_io(), &base, &hidden);
+        let (tasks, raw) =
+            dml::RawFiles::for_rewrite(&target.pinned, &target.policies, &hidden).await?;
         // 外側の走査だけが隠れた名前の生の読み込みを使い、元の名前（またはその別名）で列を参照できるようにする。
         let mut reserved: std::collections::BTreeSet<String> =
             resolved.tables.iter().map(|t| t.name.clone()).collect();
