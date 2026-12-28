@@ -34,11 +34,7 @@ class Synthetic:
     def __init__(self, root):
         self.root = root
         (root / "objects").mkdir()
-        self.context = {k: {} for k in ("requirements", "inputs", "dependencies",
-                                        "config", "toolchain", "sampling")}
-        self.context["config"] = dict(profile_sha256=draft.sha(draft.DOCS / "profile.json"),
-                                      effective_limits=draft.profile()["limits"])
-        self.context["inputs"] = dict(seed=draft.SEED, sha256=draft.ORACLE)
+        self.context = draft.draft()[2]
         self.data = old.TestEvidence()
         self.data.root = root
         self.data.dump = self.dump
@@ -184,6 +180,17 @@ class Personal(unittest.TestCase):
         index["units"]["00a"]["end"]["extra"] = "replaced"
         with self.assertRaisesRegex(ValueError, "checkpoint generation changed"):
             self.fx.verify(index, None)
+
+    def test_context_contents(self):
+        for group in self.fx.context:
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                c.comparison_context({**self.fx.context, group: {}})
+        for group, field, value in (("inputs", "reference", []), ("toolchain", "artifacts", {}),
+                                    ("toolchain", "instruments", {}), ("dependencies", "plan", "bad")):
+            changed = deepcopy(self.fx.context)
+            changed[group][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                c.comparison_context(changed)
 
     def test_00a_metrics(self):
         self.f.make_bundle("00a")

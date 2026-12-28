@@ -19,7 +19,7 @@ EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
 SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
-SOURCES = "f693a73b76215e8c5cda166b67e54b7f88d0184192956ce265519b94321cc0d4"
+SOURCES = "69fb0e8f8279403417ba0ae171502b1ea71cfb2910d16680749d49b6adb03f8c"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -1057,6 +1057,39 @@ def note(folder, stamp, kind, actor, subject):
     attachment(folder, item["content"])
 
 
+def comparison_context(data):
+    root = ROOT / "docs/measurements/stage-3f-00a"
+    spec = (root / "profile.json").read_bytes()
+    profile = parse(spec)
+    expected = {
+        "requirements": {"controls": SOURCES, "proposal": digest((root / "README.md").read_bytes()),
+                         "custody": digest((root / "custody.md").read_bytes()),
+                         "role_ids": list(ROLES), "adr": "00a 適用なし"},
+        "dependencies": {"local_acceptance": digest((root.parent / "stage-3e-01b-0.md").read_bytes()),
+                         "base": "f9d63d40fba86b7b6c8046cd501d9d4a62ff7ddb",
+                         "business_reference": "853c01709b876d9ac615a6ac0a9870339cf98a10"},
+        "config": {"environments": ENVS, "effective_limits": profile["limits"],
+                   "profile_sha256": digest(spec), "image": profile["image"], "host": profile["host"]},
+        "toolchain": {"artifacts": profile["files"], "build": profile["build"],
+                      "tools": profile["tools"], "runtime": profile["runtime"]},
+        "sampling": {"trials": digest((root / "trials.tsv").read_bytes()),
+                     "expanded_rows": 288, "prior_evidence": 0},
+        "inputs": {"seed": 810033, "sha256":
+                   "7c63ae6d324da2bd36915d231510644f3ff5541e6d216e33947fb197ebebf8c8"},
+    }
+    for section, fields in expected.items():
+        require(all(fingerprint(data[section].get(k)) == fingerprint(v) for k, v in fields.items()),
+                "00a " + section)
+    require(re.fullmatch("[0-9a-f]{40}", data["dependencies"]["plan"]), "plan commit")
+    require(fingerprint(data["inputs"]["reference"]) == data["inputs"]["sha256"], "reference")
+    tools = data["toolchain"]["instruments"]
+    for name in ("rehearse.py", "probe.mjs", "runtime.mjs", "draft.py", "handoff.py",
+                 "test_preflight.py", "../check_stage3f.py", "../test_stage3f.py",
+                 "../test_stage3f_personal.py"):
+        require(tools.get(name) == digest((ROOT / "scripts/stage3f_00a" / name).read_bytes()),
+                "00a instruments")
+
+
 def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, now):
     pre = record["pre"]
     gen = pre["generation"]
@@ -1083,13 +1116,7 @@ def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, no
     context_data = parse(attachment(folder, pre["context"]))
     require({k: fingerprint(v) for k, v in context_data.items()} == doc["context"], "context drift")
     if unit == "00a":
-        spec = ROOT / "docs/measurements/stage-3f-00a/profile.json"
-        config = context_data["config"]
-        require(config["profile_sha256"] == digest(spec.read_bytes()) and
-                config["effective_limits"] == parse(spec.read_bytes())["limits"] and
-                context_data["inputs"]["seed"] == 810033 and
-                context_data["inputs"]["sha256"] ==
-                "7c63ae6d324da2bd36915d231510644f3ff5541e6d216e33947fb197ebebf8c8", "00a inputs")
+        comparison_context(context_data)
         for code, rules in doc["rules"].items():
             required = {"unexpected": ["count", "eq", 0]}
             if code in ("00a-001", "00a-002"):
@@ -1146,6 +1173,7 @@ def evidence(conditions, manifest, approved_hash, results=None, unit=None, captu
              ledger=None, ledger_hash=None):
     """The ledger digest must be obtained separately from the latest private store."""
     require(ledger and ledger_hash, "external ledger required")
+    require(unit or results, "aggregate requires results")
     index = parse(hashed(ledger, ledger_hash))
     require(index["status"] == "active" and index["scope"] == approved_hash
             and index["stage"] == (unit or ("through-06c" if through else "all"))

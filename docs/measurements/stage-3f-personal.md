@@ -26,7 +26,7 @@
 
 ## 照合器の入力
 
-[台帳形式](stage-3f-registry.md)の目録・実績コマンドすべてに `--ledger <非公開の索引JSON> --ledger-hash <別途取得した現行索引SHA-256>` を付ける。対象はローカルのみ。`H` は[規定の正規化](stage-3f-controls.md)を使用。日時は時差付きISO 8601。証憑は索引の隣の `objects/<ファイル全体のSHA-256>` へ保存する。ファイル内の値と保管側の値を別経路で照合する。以下の形式は実績を発行するものではない。
+[台帳形式](stage-3f-registry.md)の目録・実績コマンドすべてに `--ledger <非公開の索引JSON> --ledger-hash <別途取得した現行索引SHA-256>` を付ける。対象はローカルのみ。目録単独の照合は単位指定時に限り、35・42単位の結合には実績が必須。`H` は[規定の正規化](stage-3f-controls.md)を使用。日時は時差付きISO 8601。証憑は索引の隣の `objects/<ファイル全体のSHA-256>` へ保存する。ファイル内の値と保管側の値を別経路で照合する。以下の形式は実績を発行するものではない。
 
 | 対象 | 内容 |
 |---|---|
@@ -40,7 +40,7 @@
 
 ### 添付と結合の照合
 
-- `pre.context` は6資料をキーとするJSONの保存SHA。各値のHを目録と比較。00aでは固定された両環境の実効上限、構成票SHA、seedと参照SHA、全IDのunexpected=0と001・002の正常12行・差0も照合する。
+- `pre.context` は6資料をキーとするJSONの保存SHA。各値のHを目録と比較。00aでは6資料の固定項目、計器の実ファイルSHA、参照本体からのH再計算、固定された両環境の実効上限、構成票SHA、seedと参照SHA、全IDのunexpected=0と001・002の正常12行・差0も照合する。
 - `assessment,restore_test,report,backup` は各添付索引のファイルSHA。各索引の `kind` は当該フィールド名、`actor` は評価・報告がgemini、復元・保管がarchive、`content` は添付本文の保存SHA。事前2件の `subject` は H([unit,generation,baseline,scope,run,session])。事後2件は H([start,proofs,end.session,end.original_review])。
 - `end.original_review` は元の単独審査JSONの保存SHA。元単位のscope、proofs、全試行decisionsを保存。採取保存≦全行判定≦技術報告＜本人完了。単独時は全行の判断をreview.jsonと一致させる。単位指定では先行全部の承認を推定しない。正式な開始前に本人が先行票と有効版を確認する。
 - 06c・08cの本人判断と正式単独照合が済んでから、各々35・42単位の結合確認を別途実施。結合の全行判定は対象全単位の完了後。35単位の元記録は42単位の索引でも完全一致が必要。変われば35単位の照合と07a許可から再審査する。技術確認側は判断を返し、書込みは専用保管処理が行う。
