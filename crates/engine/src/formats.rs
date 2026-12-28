@@ -370,6 +370,34 @@ impl ScalarUDFImpl for Conversion {
             _ => DataType::Timestamp(TimeUnit::Microsecond, None),
         })
     }
+    // Arrow has one timezone per field. Only specialize a constant input;
+    // columns that may contain multiple offsets continue to use UTC.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs<'_>,
+    ) -> Result<Arc<datafusion::arrow::datatypes::Field>> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
+        let mut ty = self.return_type(&types)?;
+        if self.name == "to_timestamp_tz"
+            && types.len() == 1
+            && self
+                .setting("TIMESTAMP_INPUT_FORMAT", "AUTO")
+                .eq_ignore_ascii_case("AUTO")
+            && let Some(Some(value)) = args.scalar_arguments.first()
+            && let Some(Some(text)) = value.try_as_str()
+            && let Ok(dt) = DateTime::parse_from_rfc3339(text)
+                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
+        {
+            ty = DataType::Timestamp(TimeUnit::Microsecond, Some(dt.offset().to_string().into()));
+        }
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name, ty, true,
+        )))
+    }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let input = args.args[0].data_type();
         if input.is_numeric() {
@@ -397,7 +425,7 @@ impl ScalarUDFImpl for Conversion {
             }
         }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let ty = self.return_type(&[])?;
+        let ty = args.return_field.data_type().clone();
         let mut out = Vec::with_capacity(arrays[0].len());
         for i in 0..arrays[0].len() {
             if arrays.iter().any(|a| a.is_null(i)) {
@@ -408,10 +436,16 @@ impl ScalarUDFImpl for Conversion {
                 .get(1)
                 .map(|a| ScalarValue::try_from_array(a, i).map(|v| v.to_string()))
                 .transpose()?;
-            out.push(self.convert(
+            let mut converted = self.convert(
                 ScalarValue::try_from_array(&arrays[0], i)?,
                 model.as_deref(),
-            )?);
+            )?;
+            if let (ScalarValue::TimestampMicrosecond(_, zone), DataType::Timestamp(_, output)) =
+                (&mut converted, &ty)
+            {
+                zone.clone_from(output);
+            }
+            out.push(converted);
         }
         if args
             .args

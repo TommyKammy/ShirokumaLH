@@ -359,9 +359,9 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
-                ("REGEXP_SUBSTR", [x, y]) => {
-                    format!("array_element(regexp_match(({x}), '(' || ({y}) || ')'), 1)")
-                }
+                ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1)"),
+                ("REGEXP_SUBSTR", [x, y, p]) => format!("__lh_substr_re({x},{y},{p},1)"),
+                ("REGEXP_SUBSTR", [x, y, p, n]) => format!("__lh_substr_re({x},{y},{p},{n})"),
                 _ => return Err(unsupported(format!("Unsupported {name} arguments"))),
             };
             *expr = parse_expr_sql(&sql)?;
@@ -1982,10 +1982,68 @@ impl ScalarUDFImpl for DateDiffFn {
     }
 }
 
+fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
+    let scalar = args.iter().all(|v| matches!(v, ColumnarValue::Scalar(_)));
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let mut values = Vec::new();
+    let mut last: Option<regex::Regex> = None;
+    for i in 0..arrays[0].len() {
+        let [
+            ScalarValue::Utf8(Some(text)),
+            ScalarValue::Utf8(Some(pattern)),
+            ScalarValue::Int64(Some(pos)),
+            ScalarValue::Int64(Some(n)),
+        ] = [
+            ScalarValue::try_from_array(&arrays[0], i)?,
+            ScalarValue::try_from_array(&arrays[1], i)?,
+            ScalarValue::try_from_array(&arrays[2], i)?,
+            ScalarValue::try_from_array(&arrays[3], i)?,
+        ]
+        else {
+            values.push(ScalarValue::Utf8(None));
+            continue;
+        };
+        if pos < 1 || n < 1 {
+            return Err(DataFusionError::Execution(
+                "Expected positive position and occurrence".into(),
+            ));
+        }
+        if last.as_ref().is_none_or(|r| r.as_str() != pattern) {
+            last = Some(
+                regex::Regex::new(&pattern)
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+            );
+        }
+        let found = text
+            .char_indices()
+            .nth((pos - 1) as usize)
+            .and_then(|(start, _)| {
+                last.as_ref()?
+                    .find_iter(&text[start..])
+                    .nth((n - 1) as usize)
+            })
+            .map(|m| m.as_str().to_owned());
+        values.push(ScalarValue::Utf8(found));
+    }
+    finish_values(values, scalar, &DataType::Utf8)
+}
+
 /// Register Snowflake-compatible functions. DECODE uses a private function and
 /// does not shadow DataFusion's internal binary hex decode.
 pub(crate) fn register(ctx: &SessionContext) {
     compatibility::register(ctx);
+    ctx.register_udf(datafusion::logical_expr::create_udf(
+        "__lh_substr_re",
+        vec![
+            DataType::Utf8,
+            DataType::Utf8,
+            DataType::Int64,
+            DataType::Int64,
+        ],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(substr_re),
+    ));
     for (name, signature) in [
         ("__lh_mode", Signature::any(1, Volatility::Immutable)),
         (

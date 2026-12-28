@@ -51,12 +51,7 @@ def second_gap(cur, dest):
     )
 
     for row in results:
-        if not row["match"] and not (
-            row["expression"] == "TO_TIMESTAMP_TZ('2024-01-01 09:00:00 +09:00')"
-            and str(row.get("actual")) == "2024-01-01 00:00:00+00:00"
-            or row["expression"] == "REGEXP_SUBSTR('a12b34','[0-9]+',1,2)"
-            and row.get("error") == "FEATURE_NOT_SUPPORTED"
-        ):
+        if not row["match"]:
             raise AssertionError(row)
 
 
@@ -192,6 +187,10 @@ def measure(port, dest):
         dest.write_text(json.dumps(results, default=str, indent=2))
         verify(results)
         second_gap(cur, dest)
+        assert cur.execute(
+            "SELECT REGEXP_SUBSTR('雪1雪2','[0-9]',3), REGEXP_SUBSTR('a1','[0-9]',1,2)"
+        ).fetchone() == ("2", None)
+        assert str(cur.execute("SELECT TO_TIMESTAMP_TZ('2024-02-29T23:00:00-03:30')").fetchone()[0]) == "2024-02-29 23:00:00-03:30"
         assert cur.execute(
             "SELECT MODE(x), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1),(2),(3),(3),(NULL)) t(x)"
         ).fetchall() == [(3, 2)]
