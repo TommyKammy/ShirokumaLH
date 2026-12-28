@@ -71,6 +71,14 @@ def verify(cur, sql, expected, stored):
 def test_ctas(port, writer, db, wh):
     writer.execute(f"CREATE SCHEMA {db}.S")
     writer.execute(f"USE SCHEMA {db}.S")
+    boundaries = writer.execute("""SELECT DIV0(NULL,0), DIV0NULL(NULL,NULL),
+        TRY_TO_TIMESTAMP('2024-02-29T00:00:00.123456'),
+        TRY_TO_TIMESTAMP('2024-02-29T00:00:00Z'),
+        TRY_TO_TIMESTAMP('1709164800123456000'),
+        TRY_TO_TIMESTAMP('1709164800123456001')""").fetchall()
+    leap = datetime(2024, 2, 29, microsecond=123456)
+    assert boundaries == [(Decimal(0), Decimal(0), leap, None, leap, None)], boundaries
+    check_error(writer, "SELECT TRY_TO_TIMESTAMP('2024', 'YYYY')", "FEATURE_NOT_SUPPORTED")
     assert writer.execute("""SELECT TRY_TO_DATE('01-02-24'), TRY_TO_DATE('24-02-29'),
         TRY_TO_DATE('+2024-02-29'), TRY_TO_DATE('2024-1-1')""").fetchall() == [(None,) * 4]
     assert writer.execute("""SELECT SPLIT_PART('abc','',n)
