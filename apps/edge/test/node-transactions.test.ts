@@ -39,3 +39,27 @@ it.each(["POLICY_VIOLATION", "INVALID_VALUE_FOR_TYPE", "OPERATION_OUTCOME_UNKNOW
     }
   },
 );
+
+it("replays a completed COMMIT through the original MERGE ledger after restart", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const core = { call: () => ({ table: "T", keys: [1], sql: "MERGE" }) } as unknown as CoreWasm;
+    const session = { database: "D", schema: "S" } as SessionInfo;
+    const calls: unknown[] = [];
+    const send = (sql: string, op?: string) =>
+      transactions(db)(core, "a", sql, session, op, async (text, id) => {
+        calls.push([text, id]);
+        return new Response();
+      });
+    await send("BEGIN");
+    await send("DELETE FROM T WHERE id=1");
+    await send("COMMIT", "original");
+    await send("COMMIT", "original");
+    expect(calls.slice(-2)).toEqual([["MERGE", "original"], ["MERGE", "original"]]);
+    await send("BEGIN");
+    await expect(send("COMMIT", "original")).rejects.toThrow("Cannot reuse");
+    await send("ROLLBACK");
+  } finally {
+    db.close();
+  }
+});
