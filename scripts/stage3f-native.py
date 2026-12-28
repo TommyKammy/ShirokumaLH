@@ -79,6 +79,14 @@ def test_ctas(port, writer, db, wh):
     leap = datetime(2024, 2, 29, microsecond=123456)
     assert boundaries == [(Decimal(0), Decimal(0), leap, None, leap, None)], boundaries
     check_error(writer, "SELECT TRY_TO_TIMESTAMP('2024', 'YYYY')", "FEATURE_NOT_SUPPORTED")
+    writer.execute("""CREATE TABLE parsed_sales AS SELECT STRTOK(label,'./',2) AS category,
+        STARTSWITH(label,'JP') AS domestic, ENDSWITH(label,'csv') AS csv_file,
+        TRY_TO_BOOLEAN(active) AS active, TRY_TO_DOUBLE(rate) AS rate
+        FROM (VALUES ('JP//食品.csv','ON','1.5e-2'),('US','invalid','bad')) s(label,active,rate)""")
+    parsed = writer.execute("SELECT * FROM parsed_sales ORDER BY domestic").fetchall()
+    assert parsed == [(None, False, False, None, None), ("食品", True, True, True, 0.015)], parsed
+    assert writer.fetch_arrow_table().schema.types == [
+        pa.string(), pa.bool_(), pa.bool_(), pa.bool_(), pa.float64()]
     assert writer.execute("""SELECT TRY_TO_DATE('01-02-24'), TRY_TO_DATE('24-02-29'),
         TRY_TO_DATE('+2024-02-29'), TRY_TO_DATE('2024-1-1')""").fetchall() == [(None,) * 4]
     assert writer.execute("""SELECT SPLIT_PART('abc','',n)
@@ -101,7 +109,8 @@ def test_ctas(port, writer, db, wh):
         cur = reader.cursor()
         cur.execute(f"USE WAREHOUSE {wh}")
         cur.execute(f"USE SCHEMA {db}.S")
-        assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {"CONVERTED", "EMPTY_RESULT", "MART"}
+        assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {
+            "CONVERTED", "EMPTY_RESULT", "MART", "PARSED_SALES"}
         rows = cur.execute("SELECT * FROM mart ORDER BY i").fetchall()
         assert rows == [(1, "Thu", "Feb", "a", Decimal("0.00"), None),
                         (2, None, None, "c", Decimal("0.00"), None),

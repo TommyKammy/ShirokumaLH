@@ -35,6 +35,29 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
         ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
+        ("STRTOK", [_] | [_, _] | [_, _, _]) => {
+            let mut args = args;
+            if args.len() == 1 {
+                args.push(Expr::Value(
+                    Value::SingleQuotedString(" ".into()).with_empty_span(),
+                ));
+            }
+            if args.len() == 2 {
+                args.push(Expr::Value(
+                    Value::Number("1".into(), false).with_empty_span(),
+                ));
+            }
+            set_name(f, "__lh_strtok")?;
+            replace_args(f, args)?;
+        }
+        ("STARTSWITH", [_, _]) => set_name(f, "starts_with")?,
+        ("ENDSWITH", [_, _]) => set_name(f, "ends_with")?,
+        ("TRY_TO_BOOLEAN" | "TRY_TO_DOUBLE", [_]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
+        ("TRY_TO_DOUBLE", [_, _]) => {
+            return Err(unsupported("Numeric format models are not supported"));
+        }
         ("DIV0" | "DIV0NULL", [_, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
@@ -120,6 +143,9 @@ enum Operation {
     MonthName,
     TryDate,
     TryTimestamp,
+    TryBoolean,
+    TryDouble,
+    Strtok,
     Divide { null_divisor_zero: bool },
     SplitPart,
     NullIfZero,
@@ -160,7 +186,9 @@ impl ScalarUDFImpl for Compatible {
             )),
             (Operation::Number, [first, ..]) if text(first) => Ok(DataType::Decimal128(38, 0)),
             (Operation::Split, [a, b]) if text(a) && text(b) => Ok(DataType::Utf8),
-            (Operation::SplitPart, [a, b, pos])
+            (Operation::TryBoolean, [a]) if text(a) => Ok(DataType::Boolean),
+            (Operation::TryDouble, [a]) if text(a) => Ok(DataType::Float64),
+            (Operation::SplitPart | Operation::Strtok, [a, b, pos])
                 if text(a) && text(b) && (pos.is_integer() || *pos == DataType::Null) =>
             {
                 Ok(DataType::Utf8)
@@ -276,7 +304,28 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Utf8(date.map(|d| d.date().format(fmt).to_string()))
                 }
-                Operation::SplitPart => {
+                Operation::TryBoolean => {
+                    ScalarValue::Boolean(input.try_as_str().flatten().and_then(|s| {
+                        match s.to_ascii_lowercase().as_str() {
+                            "true" | "t" | "yes" | "y" | "on" | "1" => Some(true),
+                            "false" | "f" | "no" | "n" | "off" | "0" => Some(false),
+                            _ => None,
+                        }
+                    }))
+                }
+                Operation::TryDouble => {
+                    ScalarValue::Float64(input.try_as_str().flatten().and_then(|s| {
+                        let s = s.trim();
+                        let value = s.parse::<f64>().ok()?;
+                        // An overflowing numeric literal is not explicit infinity.
+                        let literal = s.trim_start_matches(['+', '-']);
+                        (!value.is_infinite()
+                            || literal.eq_ignore_ascii_case("inf")
+                            || literal.eq_ignore_ascii_case("infinity"))
+                        .then_some(value)
+                    }))
+                }
+                Operation::SplitPart | Operation::Strtok => {
                     let sep = ScalarValue::try_from_array(&arrays[1], i)?;
                     let pos = ScalarValue::try_from_array(&arrays[2], i)?;
                     let pair = input.try_as_str().flatten().zip(sep.try_as_str().flatten());
@@ -286,7 +335,18 @@ impl ScalarUDFImpl for Compatible {
                                 ScalarValue::UInt64(Some(n)) => i128::from(n),
                                 _ => i128::from(i64::try_from(pos.cast_to(&DataType::Int64)?)?),
                             };
-                            Some(split_part(s, delimiter, n).to_owned())
+                            if self.op == Operation::Strtok {
+                                n.checked_sub(1)
+                                    .and_then(|idx| usize::try_from(idx).ok())
+                                    .and_then(|idx| {
+                                        s.split(|c: char| delimiter.contains(c))
+                                            .filter(|part| !part.is_empty())
+                                            .nth(idx)
+                                    })
+                                    .map(str::to_owned)
+                            } else {
+                                Some(split_part(s, delimiter, n).to_owned())
+                            }
                         }
                         _ => None,
                     };
@@ -553,6 +613,9 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_last_day_year", Operation::LastDay(DatePart::Year), 1),
         ("__lh_split", Operation::Split, 2),
         ("__lh_split_part", Operation::SplitPart, 3),
+        ("__lh_strtok", Operation::Strtok, 3),
+        ("__lh_try_to_boolean", Operation::TryBoolean, 1),
+        ("__lh_try_to_double", Operation::TryDouble, 1),
         ("__lh_dayname", Operation::DayName, 1),
         ("__lh_monthname", Operation::MonthName, 1),
         ("__lh_try_to_date", Operation::TryDate, 1),

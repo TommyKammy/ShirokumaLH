@@ -415,3 +415,52 @@ async fn explicit_date_and_timestamp_models() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn tokenize_and_match_unicode() {
+    check(
+        "SELECT STRTOK('  one  two'), STRTOK('a..b@c','.@',2), STRTOK('a','','1'::BIGINT),
+        STRTOK('', ''), STRTOK('x/y','/',0), STRTOK('x/y','/',-1), STRTOK('x',NULL),
+        STRTOK('x','.',NULL), STRTOK('x', '.', 2), STRTOK('日・英／仏','・／',3),
+        STARTSWITH('日用品','日'), ENDSWITH('abc','C'), STARTSWITH(NULL,'x'), ENDSWITH('a','')",
+        &[
+            Some("one"),
+            Some("b"),
+            Some("a"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("仏"),
+            Some("true"),
+            Some("false"),
+            None,
+            Some("true"),
+        ],
+    )
+    .await;
+    check("SELECT STRTOK(s,d,n) FROM (VALUES (1,'x..z','.',2),(2,'a,b',',',1),(3,NULL,',',1)) v(i,s,d,n) ORDER BY i",
+          &[Some("z"),Some("a"),None]).await;
+}
+
+#[tokio::test]
+async fn try_boolean_and_double() {
+    check("SELECT TRY_TO_BOOLEAN(s),TRY_TO_DOUBLE(s) FROM
+        (VALUES (1,'YeS'),(2,'ofF'),(3,'0'),(4,'-3.5e1'),(5,'2'),(6,NULL),(7,'1e500'),(8,'bad')) v(i,s) ORDER BY i",
+        &[Some("true"),None, Some("false"),None,Some("false"),Some("0.0"),None,Some("-35.0"),
+          None,Some("2.0"),None,None,None,None,None,None]).await;
+    check(
+        "SELECT TRY_TO_DOUBLE('nan'),TRY_TO_DOUBLE('INF'),TRY_TO_DOUBLE('-Infinity')",
+        &[Some("NaN"), Some("inf"), Some("-inf")],
+    )
+    .await;
+    for sql in [
+        "SELECT TRY_TO_BOOLEAN(1)",
+        "SELECT TRY_TO_DOUBLE('1','99')",
+        "SELECT STRTOK('a','a','1')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

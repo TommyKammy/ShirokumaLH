@@ -301,7 +301,8 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
     match name.as_str() {
         "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "LAST_DAY" | "SPLIT" | "DAYNAME"
         | "DIV0" | "DIV0NULL" | "TRY_TO_TIMESTAMP" | "MONTHNAME" | "TRY_TO_DATE" | "SPLIT_PART"
-        | "NULLIFZERO" | "ZEROIFNULL" => {
+        | "NULLIFZERO" | "ZEROIFNULL" | "STRTOK" | "STARTSWITH" | "ENDSWITH" | "TRY_TO_BOOLEAN"
+        | "TRY_TO_DOUBLE" => {
             compatibility::rewrite(f, &name)?;
         }
         "IFF" => {
