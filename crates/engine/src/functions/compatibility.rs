@@ -310,6 +310,16 @@ fn try_date(text: &str) -> Option<i32> {
         let secs = i64::try_from(epoch.div_euclid(divisor)).ok()?;
         chrono::DateTime::from_timestamp(secs, 0)?.date_naive()
     } else {
+        // Chrono also accepts short or signed years and unpadded months/days.
+        // Never reinterpret an ambiguous local date as a different calendar year.
+        if text.len() != 10
+            || !text.bytes().enumerate().all(|(i, c)| match i {
+                4 | 7 => c == b'-',
+                _ => c.is_ascii_digit(),
+            })
+        {
+            return None;
+        }
         NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?
     };
     (1..=9999)

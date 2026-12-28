@@ -223,6 +223,22 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
 
 #[tokio::test]
 async fn calendar_names_and_try_date() {
+    check(
+        "SELECT TRY_TO_DATE('01-02-24'), TRY_TO_DATE('24-02-29'), TRY_TO_DATE('+2024-02-29'),
+        TRY_TO_DATE('2024-1-1'), TRY_TO_DATE('2024- 1-01'), TRY_TO_DATE('0000-01-01'),
+        TRY_TO_DATE('0001-01-01'), TRY_TO_DATE('9999-12-31')",
+        &[
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0001-01-01"),
+            Some("9999-12-31"),
+        ],
+    )
+    .await;
     check("SELECT DAYNAME(TRY_TO_DATE('2024-02-29')), MONTHNAME(TIMESTAMP '1969-12-31 20:00:00'),
         TRY_TO_DATE('2023-02-29'), TRY_TO_DATE('bad'), TRY_TO_DATE(NULL), DAYNAME(NULL), MONTHNAME(NULL)",
         &[Some("Thu"),Some("Dec"),None,None,None,None,None]).await;

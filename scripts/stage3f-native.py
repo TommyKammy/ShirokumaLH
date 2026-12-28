@@ -64,6 +64,8 @@ def verify(cur, sql, expected, stored):
 def test_ctas(port, writer, db, wh):
     writer.execute(f"CREATE SCHEMA {db}.S")
     writer.execute(f"USE SCHEMA {db}.S")
+    assert writer.execute("""SELECT TRY_TO_DATE('01-02-24'), TRY_TO_DATE('24-02-29'),
+        TRY_TO_DATE('+2024-02-29'), TRY_TO_DATE('2024-1-1')""").fetchall() == [(None,) * 4]
     assert writer.execute("""SELECT SPLIT_PART('abc','',n)
         FROM (VALUES (-2),(-1),(0),(1),(2)) v(n) ORDER BY n""").fetchall() == [
             ("",), ("abc",), ("abc",), ("abc",), ("",)]
