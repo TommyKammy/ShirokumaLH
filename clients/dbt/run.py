@@ -23,7 +23,7 @@ class DuckDBAdapter(BaseAdapter):
             if fetch:
                 names = [col[0].lower() for col in cursor.description]
                 data = table_from_data_flat([dict(zip(names, row)) for row in cursor.fetchall()], names)
-            return AdapterResponse(_message="LH OK", rows_affected=cursor.rowcount), data
+            return AdapterResponse(_message="LH " + str(cursor.query_id), rows_affected=cursor.rowcount), data
 
 
 if __name__ == "__main__":
@@ -31,4 +31,7 @@ if __name__ == "__main__":
     result = dbtRunner().invoke(sys.argv[1:])
     if result.exception:
         raise result.exception
+    if "--target-path" in sys.argv:
+        from trace_model import record
+        record(sys.argv[sys.argv.index("--target-path") + 1])
     sys.exit(0 if result.success else 1)

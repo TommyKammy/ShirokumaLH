@@ -1,0 +1,21 @@
+# ローカルの売上マートとdbt Core
+
+Python 3.11、ローカルカタログ、ビルド済みのネイティブサーバー・Node版Edgeを使う。リポジトリ直下で実行する。
+
+```sh
+uv venv --python 3.11 /tmp/lh-dbt-env
+uv pip install --python /tmp/lh-dbt-env/bin/python -r clients/dbt/requirements.txt
+export PATH="/tmp/lh-dbt-env/bin:$PATH"
+LH_DBT_ARTIFACTS="$(mktemp -d)/sales" bash scripts/stage3f-native.sh --dbt
+```
+
+指定先は新規ディレクトリに限る。省略時は一時保存して終了時に削除する。テスト用DBとウェアハウスは終了時に削除される。実行結果やログはローカルに保持する。
+
+## 対応範囲
+
+専用プロセスの中でdbt-duckdbのアダプターを拡張する。DuckDBはdbt内部の管理を担当する。付属のマテリアライゼーションと品質検査が生成する `/*lh*/` 付きSQLは既存PythonクライアントでループバックのShirokumaLHに送る。実行主体はローカル試験用のセッション。通常の `dbt run` だけではこの拡張は読み込まれない。汎用ドライバー、dbt seed、カタログ同期、任意のdbtプロジェクトは対象外。
+
+- 売上と返品をPythonで用意し、初回はCTAS、以後は入力全体を再集計してキー単位にMERGEする。売上1件につき返品は最大1件。入力から消えた行の自動削除や差分抽出は行わない。
+- 候補表のキー重複、NULL・負額、元表との金額・行の一致をdbt testで検査する。3件の合格を確認してから公開表を作成・更新する。単一の実行者を想定し、検査中の別書込みや複数文の原子性は保証しない。
+- 各実行の manifest.json と run_results.json の実行IDを照合する。lineage.json は親ノード、クエリID、モデルのコンパイル済みSELECTから求めた値の列依存を保持する。対象は明示的な列を持つ付属モデルで、結合条件による行の選択や一般的なSQLの全依存は含まない。
+- good、reject、accept の publication.json は検査対象のモデル実行、検査実行、公開先、判定、成功時の公開クエリを記録する。Icebergの物理スナップショット単位の系譜は未対応。
