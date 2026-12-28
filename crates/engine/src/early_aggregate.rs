@@ -6,7 +6,9 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, Result};
 use datafusion::functions_aggregate::{
+    average::avg_udaf,
     count::count_udaf,
+    min_max::{max, max_udaf, min, min_udaf},
     sum::{sum, sum_udaf},
 };
 use datafusion::logical_expr::{
@@ -43,17 +45,24 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
     let LogicalPlan::Join(j) = input else {
         return None;
     };
-    let [(left @ Expr::Column(l), Expr::Column(r))] = j.on.as_slice() else {
-        return None;
-    };
-    if l.relation.is_none()
-        || r.relation.is_none()
+    if j.on.is_empty()
         || j.join_type != JoinType::Inner
         || j.filter.is_some()
-        || !a.group_expr.contains(left)
         || a.aggr_expr.is_empty()
     {
         return None;
+    }
+    for (left, right) in &j.on {
+        let (Expr::Column(l), Expr::Column(r)) = (left, right) else {
+            return None;
+        };
+        l.relation.as_ref()?;
+        r.relation.as_ref()?;
+        j.left.schema().index_of_column(l).ok()?;
+        j.right.schema().index_of_column(r).ok()?;
+        if !a.group_expr.contains(left) {
+            return None;
+        }
     }
     let mut keys = vec![];
     for e in &a.group_expr {
@@ -88,6 +97,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         if j.schema.has_column_with_unqualified_name(&name) {
             return None;
         }
+        let mut combine: fn(Expr) -> Expr = sum;
         let part = if Arc::ptr_eq(&f.func, &count_udaf()) {
             match arg {
                 Expr::Literal(_, _) => (),
@@ -106,11 +116,35 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
             // A partial group may be discarded by the join. Widen before
             // summing so even u64::MAX rows of 18 digits fit the accumulator.
             sum(cast(arg.clone(), DataType::Decimal128(28, scale)))
+        } else if matches!(arg, Expr::Column(c) if c.relation.is_some()) {
+            let ty = arg.get_type(j.left.schema()).ok()?;
+            if Arc::ptr_eq(&f.func, &avg_udaf()) {
+                // Each output group has exactly one left group: every left
+                // join key and every other left grouping column is retained.
+                // Duplicate right matches replicate that whole group equally.
+                // MAX selects the identical partial AVG, including all-NULL.
+                // Allow 20 digits for row count and 4 for AVG scale expansion.
+                if !matches!(ty, DataType::Decimal128(1..=14, 0..=14)) {
+                    return None;
+                }
+                combine = max;
+            } else if ty.is_integer() || matches!(ty, DataType::Date32 | DataType::Decimal128(..)) {
+                combine = if Arc::ptr_eq(&f.func, &min_udaf()) {
+                    min
+                } else if Arc::ptr_eq(&f.func, &max_udaf()) {
+                    max
+                } else {
+                    return None;
+                };
+            } else {
+                return None;
+            }
+            Expr::AggregateFunction(f)
         } else {
             return None;
         };
         partial.push(part.alias(name.clone()));
-        totals.push(sum(Expr::Column(Column::new_unqualified(name))));
+        totals.push(combine(Expr::Column(Column::new_unqualified(name))));
     }
     let first = Aggregate::try_new(j.left.clone(), keys, partial).ok()?;
     let joined = Join::try_new(
@@ -136,7 +170,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         let field = a.schema.field(i);
         projection.push(if i < a.group_expr.len() {
             col
-        } else if field.data_type() == &DataType::Int64 {
+        } else if !field.is_nullable() && field.data_type() == &DataType::Int64 {
             // Preserve the physical NOT NULL field of COUNT as well as its value.
             when(col.clone().is_not_null(), col)
                 .otherwise(lit(0i64))
@@ -221,7 +255,8 @@ mod tests {
         for other in [
             sql.replace("JOIN", "LEFT JOIN"),
             sql.replace("COUNT(*)", "COUNT(DISTINCT f.amount)"),
-            sql.replace("SUM(f.amount)", "AVG(f.amount)"),
+            sql.replace("SUM(f.amount)", "AVG(CAST(f.amount AS DOUBLE))"),
+            sql.replace("SUM(f.amount)", "MIN(d.k)"),
             sql.replace("COUNT(*)", "COUNT(d.dept)"),
             sql.replace("SUM(f.amount)", "SUM(CAST(f.amount AS DOUBLE))"),
             sql.replace("f.k=d.k", "f.k=d.k AND f.month_id>d.k"),
@@ -235,5 +270,57 @@ mod tests {
             let after = optimize(before.clone()).unwrap();
             assert_eq!(before, after, "{other}");
         }
+    }
+    #[tokio::test]
+    async fn composite_keys_replicate_whole_decimal_groups() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for sql in [
+            "CREATE TABLE fact (k BIGINT, m BIGINT, v DECIMAL(12,2), n BIGINT)",
+            "CREATE TABLE dim (k BIGINT, m BIGINT, dept VARCHAR)",
+            "INSERT INTO fact VALUES (1,1,-1.00,2),(1,1,0.00,NULL),(1,1,0.00,6),(1,1,NULL,3),(1,2,NULL,NULL),(2,2,1.00,3)",
+            "INSERT INTO dim VALUES (1,1,'A'),(1,1,'A'),(1,1,'B'),(1,2,'A'),(2,1,'C')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let sql = "SELECT f.k,f.m,d.dept,COUNT(*),AVG(f.v),MIN(f.n),MAX(f.n),MAX(f.v)
+            FROM fact f JOIN dim d ON f.k=d.k AND f.m=d.m
+            GROUP BY f.k,f.m,d.dept ORDER BY f.m,d.dept";
+        let df = ctx.sql(sql).await.unwrap();
+        let plan = df.clone().into_optimized_plan().unwrap();
+        let split = optimize(plan.clone()).unwrap();
+        assert!(
+            split.display_indent().to_string().contains("__lh_partial_"),
+            "{plan:?}"
+        );
+        let mut rows = vec![];
+        for b in df.collect().await.unwrap() {
+            assert_eq!(b.schema().fields(), plan.schema().fields());
+            for i in 0..b.num_rows() {
+                rows.push(
+                    b.columns()
+                        .iter()
+                        .map(|c| array_value_to_string(c, i).unwrap())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                ["1", "1", "A", "8", "-0.333333", "2", "6", "0.00"],
+                ["1", "1", "B", "4", "-0.333333", "2", "6", "0.00"],
+                ["1", "2", "A", "1", "", "", "", ""],
+            ]
+        );
+        let missing = sql
+            .replace("f.k,f.m,d.dept", "f.k,d.dept")
+            .replace("ORDER BY f.m,d.dept", "ORDER BY d.dept");
+        let original = ctx
+            .sql(&missing)
+            .await
+            .unwrap()
+            .into_optimized_plan()
+            .unwrap();
+        assert_eq!(original, optimize(original.clone()).unwrap());
     }
 }
