@@ -1,4 +1,4 @@
-"""Offline mutations of the v7 templates and a synthetic evidence bundle."""
+"""Offline mutations of the v8 templates and a synthetic evidence bundle."""
 from pathlib import Path
 import json
 import shutil
@@ -13,14 +13,14 @@ class TestPlan(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        index = Path("docs/measurements/stage-3f-v7-sources.tsv")
+        index = Path("docs/measurements/stage-3f-v8-sources.tsv")
         for name in [index] + [Path(r.split("\t")[0]) for r in
                                (check.ROOT / index).read_text().splitlines()]:
             (self.root / name.parent).mkdir(exist_ok=True, parents=True)
             shutil.copy(check.ROOT / name, self.root / name)
         self.plan = self.root / "docs/plans/stage-3f/00.md"
         self.ticket = self.root / "docs/measurements/stage-3f/00.md"
-        self.lock = self.root / "docs/measurements/stage-3f-v7.tsv"
+        self.lock = self.root / "docs/measurements/stage-3f-v8.tsv"
 
     def change(self, path, old, new):
         text = path.read_text(encoding="utf-8")
@@ -76,7 +76,14 @@ class TestEvidence(unittest.TestCase):
         self.root = Path(tmp.name)
         self.make_bundle("00a")
 
-    def make_bundle(self, unit):
+    def make_bundle(self, unit, profiles=("small",)):
+        if unit and check.integrated(unit):
+            self.make_bundle(None, profiles)
+            self.scope = [r for r in self.scope if r[1].startswith(unit)]
+            self.rows = [r for r in self.rows if r[1].startswith(unit)]
+            self.freeze()
+            self.recapture(self.rows)
+            return
         self.manifest = self.root / "scope.tsv"
         self.results = self.root / "results.tsv"
         self.scope = []
@@ -90,9 +97,32 @@ class TestEvidence(unittest.TestCase):
         folder = self.root / "baselines"
         folder.mkdir(exist_ok=True)
         fixed = check.mandatory()
-        for name in {r[0][:3] for r in selected}:
+        mapping = check.retests()
+        index = {r[0]: r for r in selected}
+        release_hash = None
+        candidates = {}
+        for name in sorted({r[0][:3] for r in selected}, key=check.integrated):
+            candidates[name] = ("b" if name in {"05c", "09c", "06b", "10c"} else "a")*40
+            if check.integrated(name) and not release_hash:
+                origins = self.root / "origins.tsv"
+                self.save(origins, [check.EXPECTED] + [
+                    [check.LOCK, code, env, profile + ":1", candidates[code[:3]], self.version[code[:3]],
+                     index[code][3], index[code][4], "counter", index[code][5], "A", "B"]
+                    for code in mapping.values() for env in check.ENVS for profile in profiles])
+                self.artifacts = {env: {"package": str(i)*64, "guard": "d"*64, "config": "c"*64,
+                                        "profile": "small"}
+                                  for i, env in enumerate(check.ENVS)}
+                specs = {env: {"package": spec["package"], "guard": spec["guard"],
+                               "configs": {k: ("c" if k == "small" else "f")*64 for k in profiles}}
+                         for env, spec in self.artifacts.items()}
+                impact = self.dump(self.root / "impact.json", {k: "checked" for k in self.conditions})
+                release_hash = self.dump(self.root / "release.json", {
+                    "candidate": "a"*40, "approved_by": "C", "approved_at": self.date,
+                    "environments": specs, "impact": impact,
+                    "origins": check.digest(origins.read_bytes())})
             self.version[name] = self.dump(folder / (name + ".json"), {
-                "unit": name, "candidate": "a"*40, "registry": check.LOCK,
+                **({"release": release_hash} if check.integrated(name) else {}),
+                "unit": name, "candidate": candidates[name], "registry": check.LOCK,
                 "sources": check.SOURCES, "approved_by": "C", "approved_at": self.date,
                 "context": {k: "a"*64 for k in ("requirements", "dependencies", "inputs",
                                                  "config", "toolchain", "sampling")},
@@ -100,13 +130,24 @@ class TestEvidence(unittest.TestCase):
                           for r in self.conditions[name]}})
         for condition in selected:
             for env in check.ENVS:
-                for case in (["1", "2"] if unit else ["1"]):
-                    row = [check.LOCK, condition[0], env, case, "a"*40, self.version[condition[0][:3]],
-                           condition[3], condition[4], "counter", condition[5], "A", "B"]
+                for case in (["1", "2"] if unit else [k + ":1" for k in profiles]):
+                    code = condition[0]
+                    candidate = candidates[code[:3]]
+                    source = index[mapping.get(code, code)]
+                    extras = {}
+                    if check.integrated(code[:3]):
+                        extras["execution"] = {
+                            "candidate": candidate, "environment": env, "key": [code, env, case],
+                            "source": [source[0], env, case], "guard_active": True,
+                            "artifacts": dict(self.artifacts[env])}
+                        if case == "large:1":
+                            extras["execution"]["artifacts"].update(profile="large", config="f"*64)
+                    row = [check.LOCK, code, env, case, candidate, self.version[code[:3]],
+                           source[3], source[4], "counter", condition[5], "A", "B"]
                     self.scope.append(row)
                     name = str(len(self.scope)) + ".txt"
                     proof = ("\t".join(row) + "\n" + json.dumps({
-                        "observation": name,
+                        **extras, "observation": name,
                         "metrics": {"count": ["rows", 1], **{
                             k: [spec[0], spec[2]] for k, spec in fixed.get(condition[0], {}).items()
                         }}})).encode()
@@ -139,15 +180,22 @@ class TestEvidence(unittest.TestCase):
                               self.capture, self.recorded, self.inherit, self.ih, rh)
 
     def carry(self, unit="00a"):
-        directory = self.root / "v6" / unit
+        directory = self.root / "v7" / unit
         directory.mkdir(parents=True)
+        self.prior = directory / "baselines" / (unit + ".json")
+        self.prior.parent.mkdir()
+        old = json.loads((self.root / "baselines" / (unit + ".json")).read_text())
+        allowed = check.previous()
+        old.update(sources=check.V7_SOURCES, registry=check.V7,
+                   rules={k: v for k, v in old["rules"].items() if k in allowed})
+        priorhash = self.dump(self.prior, old)
         rows = []
         for key, r in check.previous().items():
             if key[:3] != unit:
                 continue
             for env in check.ENVS:
                 for case in ("1", "2"):
-                    row = [check.V6, key, env, case, "a"*40, "trial-v1", r[3], r[4],
+                    row = [check.V7, key, env, case, "a"*40, priorhash, r[3], r[4],
                            "counter", r[5], "A", "B"]
                     name = str(len(rows)) + ".txt"
                     proof = ("\t".join(row) + "\n" + json.dumps({
@@ -159,18 +207,17 @@ class TestEvidence(unittest.TestCase):
                   [check.CAPTURE] + [r[:-3] + [r[-1]] for r in rows])
         self.save(directory / "results.tsv", [check.ACTUAL] + rows)
         (directory / "verification.txt").write_text(
-            f"File correspondence only {unit} {len(rows)}\n"
-            "Plan v6 OK: 11 stages, 42 units, 1363 IDs, 2726 slots, depth 22. No sign-off.\n")
-        self.prior = directory / "baseline.json"
-        old = json.loads((self.root / "baselines" / (unit + ".json")).read_text())
-        self.dump(self.prior, {"unit": unit, "candidate": "a"*40, "registry": check.V6,
-                               "version": "trial-v1", "approved_by": "C",
-                               "approved_at": self.date, "context": old["context"],
-                               "rules": {r[1]: old["rules"][r[1]] for r in rows}})
+            f"Evidence checks OK {unit} {len(rows)}\n"
+            "Plan v7 OK: 11 stages, 42 units, 1806 IDs, 3612 slots, depth 22. No sign-off.\n")
         self.item = {f.stem: check.digest(f.read_bytes()) for f in directory.iterdir()
-                     if not f.stem.isdigit()}
+                     if f.is_file() and not f.stem.isdigit()}
+        self.item["baseline"] = priorhash
+        self.item["review"] = self.dump(directory / "review.json", {
+            **{k: self.item[k] for k in ("scope", "results", "capture")}, "inherit": None,
+            "decisions": [{"key": r[1:4], "reviewer": "B", "approved_at": self.date,
+                           "reason": "observed", "decision": "PASS"} for r in rows]})
         self.item["receipt"] = self.dump(directory / "receipt.json", {
-            **self.item, "checker": check.V6_CHECKER, "unit": unit, "registry": check.V6,
+            **self.item, "checker": check.V7_CHECKER, "unit": unit, "registry": check.V7,
             "reviewer": "D", "approved_at": self.date, "status": "verified"})
         self.item.update(ids=[unit + "-001"], reviewer="B", approved_at=self.date,
                          decision="unchanged", reason="same inputs")
@@ -193,15 +240,15 @@ class TestEvidence(unittest.TestCase):
     def test_mandatory_retest(self):
         self.make_bundle("02a")
         self.carry("02a")
-        self.item["ids"] = ["02a-006"]
+        self.item["ids"] = ["02a-007"]
         self.ih = self.dump(self.inherit, self.mapping)
         with self.assertRaisesRegex(ValueError, "retest required"):
             self.verify(self.rows[4:], "02a")
 
     def test_old_proof_unchanged(self):
         self.carry()
-        f = self.prior.parent / "0.txt"
-        f.write_bytes(f.read_bytes().replace(check.V6.encode(), check.LOCK.encode()))
+        f = self.prior.parent.parent / "0.txt"
+        f.write_bytes(f.read_bytes().replace(check.V7.encode(), check.LOCK.encode()))
         with self.assertRaisesRegex(ValueError, "record"):
             self.verify(self.rows[4:])
 
@@ -226,17 +273,24 @@ class TestEvidence(unittest.TestCase):
 
     def test_context_and_limit(self):
         self.carry()
+        path = self.root / "baselines/00a.json"
+        original = path.read_bytes()
         for key in ("dependencies", "sampling", "requirements", "rules"):
             value = json.loads((self.root / "baselines/00a.json").read_text())
-            value.update(version="trial-v1", registry=check.V6)
             if key == "rules":
                 value["rules"]["00a-001"]["count"][2] = 10
             else:
                 value["context"][key] = "b"*64
-            self.item["baseline"] = self.dump(self.prior, value)
+            stamp = self.dump(path, value)
+            for row in self.scope:
+                row[5] = stamp
+            self.freeze()
+            self.mapping["scope"] = self.approved
             self.ih = self.dump(self.inherit, self.mapping)
             with self.assertRaisesRegex(ValueError, "legacy (context|threshold)"):
                 self.verify(self.rows[4:])
+
+            path.write_bytes(original)
 
     def test_measurement(self):
         record = self.root / "1.txt"
@@ -354,8 +408,8 @@ class TestEvidence(unittest.TestCase):
 
     def test_legacy_receipt(self):
         self.carry()
-        receipt = self.prior.parent / "receipt.json"
-        for field in ("checker", "scope", "capture", "results", "baseline", "verification"):
+        receipt = self.prior.parent.parent / "receipt.json"
+        for field in ("checker", "scope", "capture", "results", "baseline", "verification", "review"):
             old = json.loads(receipt.read_text())
             self.item["receipt"] = self.dump(receipt, {**old, field: "f"*64})
             self.ih = self.dump(self.inherit, self.mapping)
@@ -382,9 +436,141 @@ class TestEvidence(unittest.TestCase):
                 check.evidence(self.conditions, self.manifest, self.approved, self.results, "00a",
                                self.capture, self.recorded, review_hash=self.dump(path, record))
 
+    def test_final_execution(self):
+        self.make_bundle("06c")
+        self.assertEqual(self.verify(self.rows, "06c"), len(self.rows))
+        row = next(r for r in self.rows if r[1] in check.retests())
+        path = self.root / row[-2]
+        header, data = path.read_bytes().split(b"\n", 1)
+        for key, bad in [("guard_active", False), ("candidate", "b"*40),
+                         ("source", row[1:4]), ("environment", check.ENVS[1]),
+                         ("artifacts", self.artifacts[check.ENVS[1]]),
+                         ("artifacts", {**self.artifacts[row[2]], "config": "f"*64}),
+                         ("artifacts", {**self.artifacts[row[2]], "guard": "a"*64}),
+                         ("key", ["05c-001", row[2], row[3]])]:
+            with self.subTest(key=key):
+                body = json.loads(data)
+                body["execution"][key] = bad
+                path.write_bytes(header + b"\n" + json.dumps(body).encode())
+                row[-1] = check.digest(path.read_bytes())
+                self.recapture(self.rows)
+                with self.assertRaisesRegex(ValueError, "execution|retest source"):
+                    self.verify(self.rows, "06c")
+
+    def test_mandatory_final_cases(self):
+        self.make_bundle("06c")
+        row = next(r for r in self.scope if r[1] in check.retests())
+        for field in (3, 6, 7, 8):
+            old = row[field]
+            row[field] = "small:changed"
+            self.freeze()
+            with self.assertRaisesRegex(ValueError, "retest cases|retest input"):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+            row[field] = old
+        self.scope.remove(row)
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "manifest coverage"):
+            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+
+    def test_final_baseline(self):
+        self.make_bundle("06c")
+        path = self.root / "baselines/06c.json"
+        meta = json.loads(path.read_text())
+        meta["rules"]["06c-100"]["count"][2] += 1
+        stamp = self.dump(path, meta)
+        for row in self.scope:
+            row[5] = stamp
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "retest thresholds"):
+            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+
+    def test_origin_and_release(self):
+        self.make_bundle(None)
+        for filename in ("release.json", "origins.tsv", "impact.json"):
+            path = self.root / filename
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                check.evidence(self.conditions, self.manifest, self.approved)
+            path.write_bytes(original)
+        row = next(r for r in self.scope if r[1] in check.retests().values())
+        row[6] = "changed"
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "origin version"):
+            check.evidence(self.conditions, self.manifest, self.approved)
+
+    def test_standalone_later(self):
+        self.make_bundle("07c", ("small", "large"))
+        self.assertEqual(self.verify(self.rows, "07c"), len(self.rows))
+
+
+    def test_all_profiles_required(self):
+        self.make_bundle("06c", ("small", "large"))
+        self.assertEqual(self.verify(self.rows, "06c"), len(self.rows))
+        self.scope.remove(next(r for r in self.scope if r[1] == "06c-100" and r[3] == "large:1"))
+        self.freeze()
+        with self.assertRaisesRegex(ValueError, "profile coverage"):
+            check.evidence(self.conditions, self.manifest, self.approved, unit="06c")
+
+    def test_unselected_old_measurement(self):
+        self.carry()
+        directory = self.prior.parent.parent
+        path = directory / "4.txt"
+        old = check.digest(path.read_bytes())
+        path.write_bytes(path.read_bytes().replace(b'["rows", 1]', b'["rows", 99]'))
+        for key in ("capture", "results"):
+            table = directory / (key + ".tsv")
+            table.write_text(table.read_text().replace(old, check.digest(path.read_bytes())))
+            self.item[key] = check.digest(table.read_bytes())
+        for key in ("review", "receipt"):
+            path = directory / (key + ".json")
+            record = json.loads(path.read_text())
+            record.update({k: self.item[k] for k in record if k in self.item})
+            self.item[key] = self.dump(path, record)
+        self.ih = self.dump(self.inherit, self.mapping)
+        with self.assertRaisesRegex(ValueError, "threshold"):
+            self.verify(self.rows[4:])
+
+    def test_standalone_prerequisites(self):
+        self.make_bundle("07c", ("small", "large"))
+        release_path = self.root / "release.json"
+        release = json.loads(release_path.read_text())
+        original = self.root / "baselines/05c.json"
+        parent = json.loads(original.read_text())
+        origins = self.root / "origins.tsv"
+        before = origins.read_bytes()
+        path = self.root / "baselines/07c.json"
+        meta = json.loads(path.read_text())
+        for field in ("rules", "context", "origins", "configs", "missing profile", "impact"):
+            bad = json.loads(json.dumps(release))
+            if field in ("rules", "context"):
+                stamp = self.dump(original, {**parent, field: {}})
+                origins.write_bytes(before.replace(self.version["05c"].encode(), stamp.encode()))
+                bad["origins"] = check.digest(origins.read_bytes())
+            elif field == "origins":
+                bad["origins"] = "a"*64
+            elif field == "missing profile":
+                origins.write_bytes(b"".join(line for line in before.splitlines(keepends=True)
+                                             if b"05c-090\tNative\tlarge:1" not in line))
+                bad["origins"] = check.digest(origins.read_bytes())
+            elif field == "impact":
+                bad["impact"] = self.dump(self.root / "impact.json", {"07c": "missing"})
+            else:
+                del bad["environments"][check.ENVS[0]]["configs"]["large"]
+            meta["release"] = self.dump(release_path, bad)
+            version = self.dump(path, meta)
+            for row in self.scope:
+                row[5] = version
+            self.freeze()
+            with self.subTest(field=field), self.assertRaisesRegex(
+                    ValueError, "origin rules|context|digest|trial profile|impact report|origin coverage"):
+                check.evidence(self.conditions, self.manifest, self.approved, unit="07c")
+            origins.write_bytes(before)
+            self.dump(original, parent)
+
     def test_all_slots(self):
         self.make_bundle(None)
-        self.assertEqual(self.verify(self.rows, None), 3612)
+        self.assertEqual(self.verify(self.rows, None), 4486)
 
     def test_complete_unit_not_full_exit(self):
         self.assertEqual(self.verify(self.rows), len(self.scope))
