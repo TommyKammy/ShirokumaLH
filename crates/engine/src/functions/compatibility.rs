@@ -274,7 +274,11 @@ impl ScalarUDFImpl for Compatible {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
                 Operation::DateFromParts => {
-                    if arrays.iter().any(|a| a.is_null(i)) {
+                    // An untyped SQL NULL is an Arrow NullArray without a validity bitmap.
+                    if arrays
+                        .iter()
+                        .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+                    {
                         ScalarValue::Date32(None)
                     } else {
                         let part = |a: &ArrayRef| {

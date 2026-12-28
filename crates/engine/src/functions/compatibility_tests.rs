@@ -473,6 +473,7 @@ async fn try_boolean_and_double() {
 
 #[tokio::test]
 async fn parts_normalize_before_applying_day_offset() {
+    check("SELECT DATE_FROM_PARTS(NULL,1,1), DATE_FROM_PARTS(2024,NULL,1), DATE_FROM_PARTS(2024,1,NULL)", &[None,None,None]).await;
     check(
         "SELECT DATE_FROM_PARTS(y,m,d) FROM (VALUES
         (1,2024,3,0),(2,2024,0,1),(3,2023,14,29),(4,2024,-1,-1),(5,NULL,1,1)
