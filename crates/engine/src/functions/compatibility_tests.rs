@@ -759,3 +759,22 @@ async fn base64_strings_binary_wrapping_and_errors() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn cleaning_unicode_labels_and_bounded_distance() {
+    check("SELECT INITCAP('a_B-X hi!foo+Z'), INITCAP('a_b-X hi!foo','_'), INITCAP('aB cD',''),
+        INITCAP('éTÉ雪hI','雪'), EDITDISTANCE('東京','京都'), EDITDISTANCE('abc','acb'),
+        EDITDISTANCE('kitten','sitting',2), EDITDISTANCE('snow','雪',-5),
+        EDITDISTANCE('🐻',''), TRANSLATE('x雪山y','雪山','熊'), TRANSLATE('aaba','aab','xyz'),
+        INITCAP('a',NULL), EDITDISTANCE(NULL,'x'), EDITDISTANCE('a','b',NULL), TRANSLATE('s',NULL,'')",
+        &[Some("A_B-X Hi!Foo+Z"),Some("A_B-x hi!foo"),Some("Ab cd"),Some("Été雪Hi"),
+          Some("2"),Some("2"),Some("2"),Some("0"),Some("1"),Some("x熊y"),Some("xxzx"),
+          None,None,None,None]).await;
+    for sql in [
+        "SELECT TRANSLATE('a','a','ab')",
+        "SELECT EDITDISTANCE('s','z',1.5)",
+        "SELECT INITCAP('a','b','c')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

@@ -895,7 +895,12 @@ impl<'a> ScopeCastPass<'a> {
                         "TRY_TO_DOUBLE" | "__LH_TRY_TO_DOUBLE" | "SQUARE" | "__LH_SQUARE" => {
                             Some("DOUBLE")
                         }
-                        "CHARINDEX" | "__LH_CHARINDEX" => Some("BIGINT"),
+                        "INITCAP" | "__LH_INITCAP" | "TRANSLATE" | "__LH_TRANSLATE" => {
+                            Some("VARCHAR")
+                        }
+                        "EDITDISTANCE" | "__LH_EDITDISTANCE" | "CHARINDEX" | "__LH_CHARINDEX" => {
+                            Some("BIGINT")
+                        }
                         "BASE64_ENCODE"
                         | "__LH_BASE64_ENCODE"
                         | "BASE64_DECODE_STRING"

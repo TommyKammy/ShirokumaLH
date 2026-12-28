@@ -64,7 +64,9 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
         ("BASE64_ENCODE", [_] | [_, _] | [_, _, _])
         | ("BASE64_DECODE_STRING" | "TRY_BASE64_DECODE_STRING", [_] | [_, _])
-        | ("CHARINDEX", [_, _] | [_, _, _])
+        | ("INITCAP", [_] | [_, _])
+        | ("TRANSLATE", [_, _, _])
+        | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
         | ("SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
@@ -223,6 +225,9 @@ enum Operation {
     TryBoolean,
     TryDouble,
     Strtok,
+    Initcap,
+    Translate,
+    EditDistance,
     CharIndex,
     Insert,
     Space,
@@ -264,8 +269,15 @@ impl ScalarUDFImpl for Compatible {
         let text = |ty: &DataType| is_string_like(ty) || *ty == DataType::Null;
         let integer = |ty: &DataType| ty.is_integer() || *ty == DataType::Null;
         match (&self.op, types) {
-            (Operation::CharIndex, [a, b]) if text(a) && text(b) => Ok(DataType::Int64),
-            (Operation::CharIndex, [a, b, pos]) if text(a) && text(b) && integer(pos) => {
+            (Operation::Initcap | Operation::Translate, args) if args.iter().all(text) => {
+                Ok(DataType::Utf8)
+            }
+            (Operation::EditDistance | Operation::CharIndex, [a, b]) if text(a) && text(b) => {
+                Ok(DataType::Int64)
+            }
+            (Operation::EditDistance | Operation::CharIndex, [a, b, pos])
+                if text(a) && text(b) && integer(pos) =>
+            {
                 Ok(DataType::Int64)
             }
             (Operation::Base64Encode, [a, rest @ ..])
@@ -601,6 +613,9 @@ impl ScalarUDFImpl for Compatible {
                 }
                 Operation::Base64Encode
                 | Operation::Base64Decode { .. }
+                | Operation::Initcap
+                | Operation::Translate
+                | Operation::EditDistance
                 | Operation::CharIndex
                 | Operation::Insert
                 | Operation::Space => {
@@ -716,6 +731,59 @@ fn base64_symbols(value: Option<&ScalarValue>) -> DFResult<[u8; 3]> {
     Err(engine_error(invalid_type("Invalid Base64 alphabet")))
 }
 
+fn alphabet(text: &str) -> DFResult<HashSet<char>> {
+    if text.len() > 65536 {
+        return Err(engine_error(unsupported("Delimiter set too large")));
+    }
+    Ok(text.chars().collect())
+}
+
+// Saturated Levenshtein distance. Only cells whose distance could be
+// strictly below the supplied limit need to be computed.
+fn edit_distance(left: &str, right: &str, limit: usize) -> DFResult<usize> {
+    if limit == 0 || left == right {
+        return Ok(0);
+    }
+    let (m, n) = (left.chars().count(), right.chars().count());
+    if m < n {
+        return edit_distance(right, left, limit);
+    }
+    if n == 0 || m - n >= limit {
+        return Ok(m.min(limit));
+    }
+    let cap = limit.min(m);
+    if n > 1_000_000 || m.saturating_mul(n.min(cap * 2 - 1)) > 64 * 1024 * 1024 {
+        return Err(engine_error(unsupported(
+            "EDITDISTANCE work limit exceeded",
+        )));
+    }
+    let short: Vec<_> = right.chars().collect();
+    let mut row: Vec<_> = (0..=n).map(|i| i.min(cap)).collect();
+    for (i, c) in left.chars().enumerate() {
+        let i = i + 1;
+        let lo = (i + 1).saturating_sub(cap).max(1);
+        let hi = (i + cap - 1).min(n);
+        let mut diagonal = row[lo - 1];
+        row[lo - 1] = if lo == 1 { i.min(cap) } else { cap };
+        let mut best = row[lo - 1];
+        for j in lo..=hi {
+            let above = row[j];
+            row[j] = (diagonal + usize::from(c != short[j - 1]))
+                .min(above.min(row[j - 1]) + 1)
+                .min(cap);
+            diagonal = above;
+            best = best.min(row[j]);
+        }
+        if best >= cap {
+            return Ok(cap);
+        }
+        if hi < n {
+            row[hi + 1] = cap;
+        }
+    }
+    Ok(row[n])
+}
+
 fn text_operation(
     op: &Operation,
     args: &[ScalarValue],
@@ -739,6 +807,73 @@ fn text_operation(
         Ok(())
     };
     let result = match op {
+        Operation::EditDistance => {
+            let limit = match args.get(2) {
+                None => usize::MAX,
+                Some(ScalarValue::UInt64(Some(n))) => usize::try_from(*n).unwrap_or(usize::MAX),
+                Some(v) => i64::try_from(v.cast_to(&DataType::Int64)?)?.max(0) as usize,
+            };
+            return Ok(ScalarValue::Int64(Some(
+                edit_distance(text(0)?, text(1)?, limit)? as i64,
+            )));
+        }
+        Operation::Initcap => {
+            let extra = if args.len() == 2 {
+                Some(alphabet(text(1)?)?)
+            } else {
+                None
+            };
+            let mut start = true;
+            let mut out = String::new();
+            for c in text(0)?.chars() {
+                if extra.as_ref().map_or_else(
+                    || c.is_whitespace() || "!?@\"^#$&~_,.:;+-*%/|\\[](){}<>".contains(c),
+                    |chars| chars.contains(&c),
+                ) {
+                    reserve(c.len_utf8())?;
+                    out.push(c);
+                    start = true;
+                } else {
+                    if start {
+                        for x in c.to_uppercase() {
+                            reserve(x.len_utf8())?;
+                            out.push(x);
+                        }
+                    } else {
+                        for x in c.to_lowercase() {
+                            reserve(x.len_utf8())?;
+                            out.push(x);
+                        }
+                    }
+                    start = false;
+                }
+            }
+            out
+        }
+        Operation::Translate => {
+            let from = text(1)?;
+            let mut to = text(2)?.chars();
+            if from.len() > 65536 {
+                return Err(engine_error(unsupported("Translation alphabet too large")));
+            }
+            let mut map = std::collections::HashMap::new();
+            for c in from.chars() {
+                map.entry(c).or_insert(to.next());
+            }
+            if to.next().is_some() {
+                return Err(engine_error(invalid_type(
+                    "TRANSLATE target alphabet is longer than source",
+                )));
+            }
+            let mut out = String::new();
+            for c in text(0)?.chars() {
+                if let Some(x) = map.get(&c).copied().unwrap_or(Some(c)) {
+                    reserve(x.len_utf8())?;
+                    out.push(x);
+                }
+            }
+            out
+        }
         Operation::CharIndex => {
             let (needle, haystack) = (text(0)?, text(1)?);
             let start = if args.len() == 3 {
@@ -1187,6 +1322,9 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_last_day_year", Operation::LastDay(DatePart::Year), 1),
         ("__lh_split", Operation::Split, 2),
         ("__lh_charindex", Operation::CharIndex, 2),
+        ("__lh_initcap", Operation::Initcap, 1),
+        ("__lh_translate", Operation::Translate, 3),
+        ("__lh_editdistance", Operation::EditDistance, 2),
         ("__lh_insert", Operation::Insert, 4),
         ("__lh_space", Operation::Space, 1),
         ("__lh_base64_encode", Operation::Base64Encode, 1),
@@ -1248,6 +1386,8 @@ pub(super) fn register(ctx: &SessionContext) {
         } else if matches!(
             op,
             Operation::Base64Decode { .. }
+                | Operation::EditDistance
+                | Operation::Initcap
                 | Operation::CharIndex
                 | Operation::TimeFromParts
                 | Operation::TimestampFromParts
@@ -1298,4 +1438,42 @@ fn text_positions_handle_unsigned_limits_and_shared_budget() {
         .is_err()
     );
     assert_eq!(budget, 3);
+}
+
+#[test]
+fn distance_band_matches_full_matrix() {
+    let words = [
+        "",
+        "a",
+        "aa",
+        "ab",
+        "ba",
+        "bbaa",
+        "aabba",
+        "bbabb",
+        "abab",
+        "雪🐻",
+        "雪aa🐻",
+    ];
+    for a in words {
+        for b in words {
+            let mut matrix = vec![vec![0; b.chars().count() + 1]; a.chars().count() + 1];
+            for (i, row) in matrix.iter_mut().enumerate() {
+                row[0] = i;
+            }
+            for (j, x) in matrix[0].iter_mut().enumerate() {
+                *x = j;
+            }
+            for (i, x) in a.chars().enumerate() {
+                for (j, y) in b.chars().enumerate() {
+                    matrix[i + 1][j + 1] = (matrix[i][j] + usize::from(x != y))
+                        .min(matrix[i + 1][j].min(matrix[i][j + 1]) + 1);
+                }
+            }
+            let d = matrix[a.chars().count()][b.chars().count()];
+            for k in 0..=7 {
+                assert_eq!(edit_distance(a, b, k).unwrap(), d.min(k), "{a},{b},{k}");
+            }
+        }
+    }
 }

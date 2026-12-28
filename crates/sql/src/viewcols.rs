@@ -687,7 +687,8 @@ impl<'a> ExprTypes<'a> {
                     {
                         Some("BIGINT".to_string())
                     }
-                    "ARRAY_SIZE" | "CHARINDEX" => Some("BIGINT".to_string()),
+                    "INITCAP" | "TRANSLATE" => Some("VARCHAR".to_string()),
+                    "ARRAY_SIZE" | "EDITDISTANCE" | "CHARINDEX" => Some("BIGINT".to_string()),
                     "BASE64_ENCODE"
                     | "BASE64_DECODE_STRING"
                     | "TRY_BASE64_DECODE_STRING"

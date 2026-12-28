@@ -82,6 +82,14 @@ def test_ctas(port, writer, db, wh):
     limits = writer.execute("""SELECT TRY_TO_DOUBLE('+inf'), TRY_TO_DOUBLE('-nan'),
         TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?)""", ("\u00a01\u00a0", "\t1.25\t")).fetchall()
     assert limits == [(float("inf"), None, None, 1.25)], limits
+    writer.execute("""CREATE TABLE cleaned_labels AS
+        SELECT i, INITCAP(v,'_') AS label, TRANSLATE(v,'_雪','-') AS normalized,
+               EDITDISTANCE(v,'A_B',cap) AS distance
+        FROM (VALUES (1,'a_b',1),(2,'A_雪B',3),(3,NULL,3)) s(i,v,cap)""")
+    cleaned = writer.execute("SELECT label, normalized, distance FROM cleaned_labels ORDER BY i").fetchall()
+    assert cleaned == [("A_B", "a-b", 1), ("A_雪b", "A-B", 1), (None, None, None)], cleaned
+    assert writer.fetch_arrow_table().schema.types == [pa.string(), pa.string(), pa.int64()]
+    check_error(writer, "SELECT TRANSLATE('a','a','ab')", "INVALID_VALUE_FOR_TYPE")
     writer.execute("""CREATE TABLE encoded_labels AS
         SELECT i, BASE64_ENCODE(v,0,'-_%') AS encoded,
         BASE64_DECODE_STRING(BASE64_ENCODE(v,4)) AS decoded,
@@ -122,7 +130,7 @@ def test_ctas(port, writer, db, wh):
         cur.execute(f"USE WAREHOUSE {wh}")
         cur.execute(f"USE SCHEMA {db}.S")
         assert {r[1] for r in cur.execute("SHOW TABLES").fetchall()} == {
-            "CONVERTED", "EMPTY_RESULT", "MART", "PARSED_SALES", "ENCODED_LABELS"}
+            "CONVERTED", "EMPTY_RESULT", "MART", "PARSED_SALES", "ENCODED_LABELS", "CLEANED_LABELS"}
         rows = cur.execute("SELECT * FROM mart ORDER BY i").fetchall()
         assert rows == [(1, "Thu", "Feb", "a", Decimal("0.00"), None),
                         (2, None, None, "c", Decimal("0.00"), None),
@@ -180,10 +188,12 @@ def test_calendar_fields(cur):
 
 def test_text_number(cur):
     cur.execute("""CREATE VIEW text_number AS SELECT CHARINDEX('茶','緑茶茶',3) AS idx,
-        INSERT('箱🍵',2,1,'茶') AS word, SPACE(2) AS blanks, SQUARE(-1.5) AS squared""")
+        INSERT('箱🍵',2,1,'茶') AS word, SPACE(2) AS blanks, SQUARE(-1.5) AS squared,
+        EDITDISTANCE('🐻','雪',1) AS distance, INITCAP('a_B','_') AS label,
+        TRANSLATE('雪山','雪山','熊') AS slug""")
     cur.execute("CREATE TABLE persisted_text AS SELECT * FROM text_number")
-    assert cur.execute("SELECT * FROM persisted_text").fetchall() == [(3, "箱茶", "  ", 2.25)]
-    print("OK native CHARINDEX, INSERT, SPACE, SQUARE, VIEW and CTAS")
+    assert cur.execute("SELECT * FROM persisted_text").fetchall() == [(3, "箱茶", "  ", 2.25, 1, "A_B", "熊")]
+    print("OK native CHARINDEX, INSERT, SPACE, SQUARE, EDITDISTANCE, INITCAP, TRANSLATE, VIEW and CTAS")
 
 
 def test_clock(cur):
