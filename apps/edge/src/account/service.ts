@@ -391,6 +391,7 @@ type WapSendOutcome = "committed" | "rejected" | "unknown";
 
 export class AccountService {
   private readonly previews = new Set<string>();
+  private readonly activePredicates = new Map<string, string>();
   private readonly sending = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
   private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
@@ -3088,7 +3089,12 @@ export class AccountService {
       // Only the first waiter can overlap its in-memory encoding with the
       // active writer. No speculative pin is admitted or persisted.
       const slot = key.replaceAll("-", "").toLowerCase();
-      const pending = preview && this.operations.has(slot) && !this.previews.has(slot);
+      // Scheduling hint only. Identical numeric point predicates usually
+      // replace the same file, making the preview wasted work. A false match
+      // merely selects the ordinary serial path, never authorizes reuse.
+      const predicate = /\bwhere\b[\s\S]*$/i.exec(sql)?.[0];
+      const same = predicate && !predicate.includes("?") && predicate === this.activePredicates.get(slot);
+      const pending = preview && !same && this.operations.has(slot) && !this.previews.has(slot);
       if (pending) this.previews.add(slot);
       const encoding = pending ? preview(target).then(() => null, (e: unknown) => ({ e }))
         .finally(() => this.previews.delete(slot)) : undefined;
@@ -3109,7 +3115,12 @@ export class AccountService {
             (current.table !== target.table || current.namespace !== target.namespace ||
              current.warehouse !== target.warehouse || current.request !== target.request))
           throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
-        return proceed(current);
+        if (predicate) this.activePredicates.set(slot, predicate);
+        try {
+          return await proceed(current);
+        } finally {
+          this.activePredicates.delete(slot);
+        }
       }, deadlineMs, queueDeadline);
     }, deadlineMs);
   }

@@ -442,7 +442,8 @@ it.each(["ok", "stale", "transport", "QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QU
   const hold = new Promise<void>(r => { release = r; });
   const preview = new Promise<void>(r => { started = r; });
   const events: string[] = [];
-  const attempt = (label: string) => h.account.withInsertLease(session, rewrite, uuid7(), async target => {
+  const attempt = (label: string) => h.account.withInsertLease(session,
+    label === "first" ? rewrite : rewrite.replace("WHERE id=1", "WHERE id=2"), uuid7(), async target => {
     events.push(label + ":inspect");
     return { table: target.table, namespace: target.namespace, table_uuid: "test",
       schema_id: 0, snapshot_id: label === "first" ? "1" : "2",
@@ -472,4 +473,26 @@ it.each(["ok", "stale", "transport", "QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QU
   }
   await Promise.all([first, second]);
   expect(events.slice(-2)).toEqual(["second:inspect", "second:lease:2"]);
+});
+
+it("skips redundant speculative encoding on identical predicates", async () => {
+  const { h, session } = await rewriteHarness();
+  let release!: () => void, entered!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  const ready = new Promise<void>(r => { entered = r; });
+  let previews = 0, leases = 0;
+  const run = (sql: string) => h.account.withInsertLease(session, sql, uuid7(), async target => ({
+    table: target.table, namespace: target.namespace, table_uuid: "test",
+    schema_id: 0, snapshot_id: "1", prefixes: ["test/data/op"], input: { request: target.request!, plan: "{}" },
+  }), async work => {
+    if (work.kind !== "prepare_insert") throw new Error("missing lease");
+    if (++leases === 1) { entered(); await hold; }
+  }, undefined, undefined, undefined, undefined, undefined, undefined, () => {}, async () => { previews++; });
+  const first = run(rewrite);
+  await ready;
+  const second = run(rewrite.replace("id+1", "id+2"));
+  await Promise.resolve();
+  release();
+  await Promise.all([first, second]);
+  expect([previews, leases]).toEqual([0, 2]);
 });
