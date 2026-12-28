@@ -47,6 +47,25 @@ class Proxy(BaseHTTPRequestHandler):
             )
             response = conn.getresponse()
             body = response.read()
+            if snapshot and response.status == 200 and os.getenv("LH_TRACE_FILES"):
+                for update in json.loads(data)["updates"]:
+                    if update["action"] == "add-snapshot":
+                        summary = update["snapshot"]["summary"]
+                        if not int(summary.get("deleted-data-files", 0)):
+                            continue
+                        with Path(os.environ["LH_TRACE_FILES"]).open("a") as trace:
+                            print(
+                                json.dumps(
+                                    [
+                                        int(summary.get(k, 0))
+                                        for k in (
+                                            "deleted-data-files",
+                                            "added-data-files",
+                                        )
+                                    ]
+                                ),
+                                file=trace,
+                            )
             # Lakekeeper supplies its own URI. Keep the client on the test proxy.
             if "/v1/config" in self.path and response.status == 200:
                 config = json.loads(body)

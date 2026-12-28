@@ -83,6 +83,11 @@ if [[ "${1:-}" == --stream-tests ]]; then
   cargo test --offline --locked -p shirokuma-engine --test stream
   exit 0
 fi
+if [[ "${1:-}" == --file-cost ]]; then
+  [[ -n "$project" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_TRACE_FILES="$work/files"
+  set -- --lost-commit "$@"
+fi
 if [[ "${1:-}" == --before-commit ]]; then
   [[ "${2:-}" == --restart ]] || { echo "--before-commit requires --restart" >&2; exit 2; }
   export LH_BEFORE=1
@@ -109,6 +114,10 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --file-cost ]]; then
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --compat78 ]]; then
   [[ -n "$project" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
