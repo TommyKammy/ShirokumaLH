@@ -190,9 +190,12 @@ for (const scopes of ["openid sql:read", "openid sql:write", "openid sql:read sq
 assert.equal((await (await insert(crypto.randomUUID())).json()).code, "INVALID_PARAMETER_VALUE");
 assert.equal((await (await insert(uuid7(), query.replace("INSERT INTO","INSERT OVERWRITE INTO"))).json()).code, "INSUFFICIENT_PRIVILEGES");
 assert.equal((await (await insert(crypto.randomUUID(), remove)).json()).code, "INVALID_PARAMETER_VALUE");
-assert.equal((await (await insert(uuid7(), `DELETE FROM ${delTable} USING ${src} WHERE ${delTable}.id = ${src}.id`)).json()).code, "FEATURE_NOT_SUPPORTED");
 assert.equal((await (await insert(crypto.randomUUID(), update)).json()).code, "INVALID_PARAMETER_VALUE");
 assert.equal((await (await insert(uuid7(), `UPDATE ${updTable} SET id = 0 FROM ${src}`)).json()).code, "FEATURE_NOT_SUPPORTED");
+// Supported equijoins lower to MERGE and return Arrow row counts.
+await seed("(42)");
+await affected(`UPDATE ${updTable} t SET id=s.id-33 FROM ${delTable} s WHERE t.id=s.id`, uuid7(), 1, "affected");
+await affected(`DELETE FROM ${delTable} t USING ${updTable} s WHERE t.id=s.id`, uuid7(), 1, "affected");
 // The ordinary warehouse route also rewrites rows with their physical IDs.
 const direct = await post("/v1/sql", {sql:`UPDATE ${updTable} SET id = id + 1`}, admin);
 assert.equal(direct.status, 200, direct.ok ? undefined : await direct.text());
