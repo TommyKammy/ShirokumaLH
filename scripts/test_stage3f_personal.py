@@ -242,6 +242,36 @@ class Personal(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 c.comparison_trials({**doc, **extra}, {"config": config}, rows)
 
+    def test_invalid_comparison_shapes(self):
+        for key in self.fx.context:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                c.comparison_context({**self.fx.context, key: []})
+        for section, key in (("dependencies", "plan"), ("toolchain", "instruments")):
+            changed = deepcopy(self.fx.context)
+            changed[section][key] = None
+            with self.assertRaises(ValueError):
+                c.comparison_context(changed)
+        group = {env: {"small": {"cores": 2}} for env in c.ENVS}
+        profiles = {env: {"small": "a"*64} for env in c.ENVS}
+        bad = {**group, "Native": ["small"]}
+        for spec, config in ((profiles, {}), (bad, {"expanded": group}),
+                             (profiles, {"expanded": bad})):
+            with self.assertRaisesRegex(ValueError, "00a profile"):
+                c.comparison_trials({"candidate": draft.BASE, "comparison_profiles": spec},
+                                    {"config": config}, [])
+
+    def test_comparison_proof(self):
+        key = ("00a-001", "Native", "small:1")
+        spec = {"Native": {"small": "a"*64}}
+        record = {"profile_config": "a"*64}
+        c.comparison_proof(spec, key, record)
+        for malformed in (None, [], {}, {"Native": ["small"]}, {"Native": {"other": "a"*64}}):
+            with self.assertRaisesRegex(ValueError, "00a profile proof"):
+                c.comparison_proof(malformed, key, record)
+        for evidence in ({}, {"profile_config": "b"*64}):
+            with self.assertRaisesRegex(ValueError, "00a profile proof"):
+                c.comparison_proof(spec, key, evidence)
+
     def test_profiles_even_when_not_in_origins(self):
         self.f.make_bundle(None)
         folder = self.f.root
@@ -305,6 +335,9 @@ class Personal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ledger required"):
             c.evidence(self.f.conditions, self.f.manifest, self.f.approved, unit="00a")
         proof = index["units"]["00a"]["end"]["proofs"]
+        expired = self.fx.record("00a", self.f.scope, proof, t("00a", 6))
+        with self.assertRaisesRegex(ValueError, "expired authorization window"):
+            self.fx.verify({**index, "outcome": None, "units": {"00a": {"pre": expired["pre"]}}})
         for limit in (4, 5, 6):
             entry = self.fx.record("00a", self.f.scope, proof, t("00a", limit))
             changed = {**index, "units": {"00a": entry}}

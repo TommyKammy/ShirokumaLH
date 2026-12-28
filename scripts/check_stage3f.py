@@ -19,7 +19,7 @@ EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
 SUMMARY = "f7a2a87ccb0a00d6aca9224cd00455f363bce737cda3863a1cb404233c05be8b"
-SOURCES = "6ce47d163c8e56c3a718148248ff04c9634d111d5196a838c548690d71e6a49c"
+SOURCES = "212cab2ca9686c588da777f5c20bf2c294322d7ff3096cc8e1fc1e12bcbbef9d"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -796,6 +796,14 @@ def measurements(record, rules):
                 f"threshold {name}")
 
 
+def comparison_proof(profiles, key, record):
+    group = profiles.get(key[1]) if isinstance(profiles, dict) else None
+    name, sep, _ = key[2].partition(":")
+    stamp = group.get(name) if isinstance(group, dict) else None
+    require(sep and isinstance(stamp, str) and re.fullmatch("[0-9a-f]{64}", stamp) and
+            record.get("profile_config") == stamp, "00a profile proof")
+
+
 def records(expected, recorded, results, hashes, version, meta=None):
     actual = read_rows(recorded, CAPTURE, version)
     require(actual.keys() == expected.keys(), "capture coverage")
@@ -821,9 +829,7 @@ def records(expected, recorded, results, hashes, version, meta=None):
             record = parse(body)
             measurements(record, effective(doc, k))
             if k[0].startswith("00a-") and "comparison_profiles" in doc:
-                name = k[2].partition(":")[0]
-                require(record.get("profile_config") == doc["comparison_profiles"][k[1]][name],
-                        "00a profile proof")
+                comparison_proof(doc["comparison_profiles"], k, record)
             if k[0] in resources:
                 profile = k[2].split(":", 1)[0]
                 require(record.get("profile_config") == doc["profiles"][k[1]][profile],
@@ -1091,12 +1097,16 @@ def comparison_context(data, count=288):
         "inputs": {"seed": 810033, "sha256":
                    "7c63ae6d324da2bd36915d231510644f3ff5541e6d216e33947fb197ebebf8c8"},
     }
+    require(isinstance(data, dict), "00a context")
     for section, fields in expected.items():
-        require(all(fingerprint(data[section].get(k)) == fingerprint(v) for k, v in fields.items()),
+        require(isinstance(data.get(section), dict) and
+                all(fingerprint(data[section].get(k)) == fingerprint(v) for k, v in fields.items()),
                 "00a " + section)
-    require(re.fullmatch("[0-9a-f]{40}", data["dependencies"]["plan"]), "plan commit")
-    require(fingerprint(data["inputs"]["reference"]) == data["inputs"]["sha256"], "reference")
-    tools = data["toolchain"]["instruments"]
+    plan = data["dependencies"].get("plan")
+    require(isinstance(plan, str) and re.fullmatch("[0-9a-f]{40}", plan), "plan commit")
+    require(fingerprint(data["inputs"].get("reference")) == data["inputs"]["sha256"], "reference")
+    tools = data["toolchain"].get("instruments")
+    require(isinstance(tools, dict), "00a instruments")
     for name in ("rehearse.py", "probe.mjs", "runtime.mjs", "draft.py", "handoff.py",
                  "test_preflight.py", "../check_stage3f.py", "../test_stage3f.py",
                  "../test_stage3f_personal.py"):
@@ -1156,7 +1166,8 @@ def personal_unit(folder, unit, record, rows, doc, proof, decisions, receipt, no
     canonical_tsv(independent)
     require(list(read_rows(independent, EXPECTED).values()) == rows, "independent scope")
     context_data = parse(attachment(folder, pre["context"]))
-    require({k: fingerprint(v) for k, v in context_data.items()} == doc["context"], "context drift")
+    require(isinstance(context_data, dict) and
+            {k: fingerprint(v) for k, v in context_data.items()} == doc["context"], "context drift")
     if unit == "00a":
         comparison_context(context_data, len(rows))
         for code, rules in doc["rules"].items():
