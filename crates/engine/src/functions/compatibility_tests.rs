@@ -206,7 +206,8 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
     )
     .unwrap();
     let sql = crate::variant::rewrite_sql_typed(
-        "SELECT LAST_DAY(ts), DAYOFWEEKISO(ts), WEEKISO(ts), QUARTER(ts) FROM stamps ORDER BY ts",
+        "SELECT LAST_DAY(ts), DAYOFWEEKISO(ts), WEEKISO(ts), QUARTER(ts),
+                HOUR(ts), MINUTE(ts), SECOND(ts) FROM stamps ORDER BY ts",
         &crate::variant::TypeCatalog::empty(),
     )
     .unwrap();
@@ -223,17 +224,18 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
     let parts = batches
         .iter()
         .flat_map(|b| {
-            (0..b.num_rows())
-                .map(|i| [1, 2, 3].map(|col| array_value_to_string(b.column(col), i).unwrap()))
+            (0..b.num_rows()).map(|i| {
+                [1, 2, 3, 4, 5, 6].map(|col| array_value_to_string(b.column(col), i).unwrap())
+            })
         })
         .collect::<Vec<_>>();
     assert_eq!(
         parts,
         [
-            ["7", "10", "1"],
-            ["7", "10", "1"],
-            ["7", "13", "1"],
-            ["1", "14", "2"]
+            ["7", "10", "1", "1", "59", "59"],
+            ["7", "10", "1", "3", "0", "0"],
+            ["7", "13", "1", "23", "30", "0"],
+            ["1", "14", "2", "0", "0", "0"]
         ]
     );
 }
@@ -691,6 +693,7 @@ async fn clock_parts_normalize_at_midnight_and_keep_microseconds() {
         "SELECT SECOND(1)",
         "SELECT TIME_FROM_PARTS(0,1,2,1)",
         "SELECT TIMESTAMP_FROM_PARTS(9999,12,31,24,0,0)",
+        "SELECT TIMESTAMP_FROM_PARTS(1,1,1,0,0,-1)",
         "SELECT TIME_FROM_PARTS(1.1,0,0)",
         "SELECT TIMESTAMP_FROM_PARTS(1,2)",
     ] {
