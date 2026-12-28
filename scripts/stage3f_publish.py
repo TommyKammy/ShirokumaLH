@@ -1,5 +1,6 @@
 """Single-writer publication checkpoint. A missing proof never permits a resend."""
 
+from contextlib import contextmanager
 import json
 import os
 import time
@@ -52,6 +53,22 @@ def publish(cur, path, batch, after_send=None):
     state = {"published": batch, "operation": op, "high": batch["high"]}
     save(path, state)
     return state
+
+
+@contextmanager
+def monthly_transaction(cur, journal):
+    """Single writer. Unpublished changes live only in the monthly working table."""
+    before = json.loads(journal.read_text())
+    if before.get("pending"):
+        raise RuntimeError("resolve publication before staging")
+    reset = "INSERT OVERWRITE INTO monthly SELECT * FROM released"
+    cur.execute(reset)
+    try:
+        yield
+    finally:
+        # A durable intent transfers responsibility to recovery, even on error.
+        if json.loads(journal.read_text()) == before:
+            cur.execute(reset)
 
 
 def worker(path, interrupt):

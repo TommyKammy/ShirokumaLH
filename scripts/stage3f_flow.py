@@ -83,7 +83,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     )
     # An already deleted group can still appear in the initial change log.
     cur.execute("INSERT INTO changed_groups VALUES (1, DATE '2026-02-01', 'Tools')")
-    from stage3f_publish import publish, save
+    from stage3f_publish import monthly_transaction, publish, save
 
     journal = dest / "checkpoint.json"
     invoke("initial", "run", 0, 1)
@@ -131,45 +131,61 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         )
         cur.execute("DELETE FROM mart_sales WHERE id=0")
         cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
-        for label, affected in (("delta", 2), ("retry", 0)):
-            report = invoke(label, "run", 1, 2)
-            assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (2,)
-            assert (
-                report["results"][-1]["adapter_response"]["rows_affected"] == affected
-            )
-        checks = invoke("final_test", "test", 1, 2)
-        batch = {
-            "low": 1,
-            "high": 2,
-            "model": report["metadata"]["invocation_id"],
-            "tests": checks["metadata"]["invocation_id"],
-        }
-        check("unpublished", False)
-
-        worker = [
-            sys.executable,
-            str(root / "scripts/stage3f_publish.py"),
-            str(journal),
-        ]
-        stopped = subprocess.run(
-            worker + ["--interrupt-after-commit"],
-            env=dict(env, LH_BATCH=json.dumps(batch)),
-            timeout=90,
+        with monthly_transaction(cur, journal):
+            cur.execute("DELETE FROM monthly WHERE category='Books'")
+            cur.execute("UPDATE monthly SET lines=0 WHERE category='Home'")
+            assert cur.execute("SELECT COUNT(*) FROM monthly").fetchone() == (96,)
+        assert (
+            cur.execute(
+                "SELECT * FROM monthly ORDER BY sold_month, category"
+            ).fetchall()
+            == cur.execute(
+                "SELECT * FROM released ORDER BY sold_month, category"
+            ).fetchall()
         )
-        pending = json.loads(journal.read_text())
-        if stopped.returncode != -signal.SIGKILL or pending["pending"] != batch:
-            raise RuntimeError("publication worker did not stop with pending batch")
-        started = time.perf_counter()
-        subprocess.run(worker, env=env, check=True, timeout=90)
-        recovered = json.loads(journal.read_text())
-        if (
-            recovered["operation"] != pending["operation"]
-            or recovered["published"] != batch
-        ):
-            raise RuntimeError("unexpected recovery")
-        timings["restart_reconciliation"] = time.perf_counter() - started
-        if publish(cur, journal, batch) != recovered or recovered["high"] != 2:
-            raise RuntimeError("checkpoint mismatch")
+        with monthly_transaction(cur, journal):
+            for label, affected in (("delta", 2), ("retry", 0)):
+                report = invoke(label, "run", 1, 2)
+                assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (
+                    2,
+                )
+                assert (
+                    report["results"][-1]["adapter_response"]["rows_affected"]
+                    == affected
+                )
+            checks = invoke("final_test", "test", 1, 2)
+            batch = {
+                "low": 1,
+                "high": 2,
+                "model": report["metadata"]["invocation_id"],
+                "tests": checks["metadata"]["invocation_id"],
+            }
+            check("unpublished", False)
+
+            worker = [
+                sys.executable,
+                str(root / "scripts/stage3f_publish.py"),
+                str(journal),
+            ]
+            stopped = subprocess.run(
+                worker + ["--interrupt-after-commit"],
+                env=dict(env, LH_BATCH=json.dumps(batch)),
+                timeout=90,
+            )
+            pending = json.loads(journal.read_text())
+            if stopped.returncode != -signal.SIGKILL or pending["pending"] != batch:
+                raise RuntimeError("publication worker did not stop with pending batch")
+            started = time.perf_counter()
+            subprocess.run(worker, env=env, check=True, timeout=90)
+            recovered = json.loads(journal.read_text())
+            if (
+                recovered["operation"] != pending["operation"]
+                or recovered["published"] != batch
+            ):
+                raise RuntimeError("unexpected recovery")
+            timings["restart_reconciliation"] = time.perf_counter() - started
+            if publish(cur, journal, batch) != recovered or recovered["high"] != 2:
+                raise RuntimeError("checkpoint mismatch")
         check("after", True)
     (dest / "timings.json").write_text(json.dumps(timings, indent=2))
     print("OK integrated", timings)
