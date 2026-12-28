@@ -98,3 +98,27 @@ cargo test --locked --offline -p shirokuma-engine --test scan_pruning -- --nocap
 UPDATE・DELETEのWHEREやMERGEのONに、上記の列で対象表を絞れる条件がある場合、同じスナップショットの統計から候補ファイルを選ぶ。元のファイル番号を維持し、候補内は行位置をずらさず読む。非該当行の再構成やコミット手順は従来どおり。保護表、単一ファイル、対象表に定数条件が伝わらない結合などは全候補を残す。
 
 上の走査試験の `rewrite_candidates_keep_original_file_and_row_numbers` は、3ファイルの中央の1行を選ぶ各DMLの対象探索クエリを比較する。3種類ともデータ読込が5,277 Bから1,759 Bになり、ファイル番号・行位置・未一致の結合結果も一致した。該当なしの場合は0 B。候補選択に追加のメタデータ走査がある。ヒットしたファイルの再読込や書込みを含む総処理時間は未測定。ネイティブ試験ではDELETEとMERGE（更新・追加）後の全行も照合する。
+
+### PythonとApache Supersetで月別売上を照合する
+
+ネイティブ試験の前提に加え、Python 3.11の専用環境にBI用パッケージを入れる。以下は依存関係をキャッシュ済みの場合。既存の環境にSupersetを混在させない。
+
+```sh
+bi=$(mktemp -d)/venv
+uv venv --offline --python 3.11 "$bi"
+uv pip install --python "$bi/bin/python" --offline apache-superset==6.1.0 pyarrow==18.1.0 sqlalchemy==1.4.54
+uv pip install --python "$bi/bin/python" --offline --no-deps --no-build-isolation clients/bi
+PATH="$bi/bin:$PATH" bash scripts/stage3f-native.sh --bi
+```
+
+[売上マート試験](../../scripts/stage3f_mart.py)は合成明細12,008件を500件ずつ投入する。うるう日・返品・数量が相殺される月を含む。日時か金額が不正な2件を除き、商品マスターと結合して月末・商品分類別にCTASする。Pythonの標準ライブラリで独立に計算した16行と、読取専用のPython接続で2行ずつ取得した明細数・純売上・数量・平均単価を照合する。
+
+Superset 6.1.0から同じローカルSQL APIに接続し、6列を認識してデータセットと表形式のチャートを作成する。商品分類ごとに月数と純売上を集計し、元明細1件のUPDATEとマートのINSERT OVERWRITE後、同じ保存済みチャートを強制再取得して再照合する。PythonとSupersetにはマートのみにSELECTを許可した一時読取トークンを渡し、終了時に失効させる。
+
+| 分類 | 月数 | 訂正前 | 訂正後 |
+|---|---:|---:|---:|
+| Books | 2 | 24.95 | 24.95 |
+| Food | 2 | 9.45 | 10.35 |
+| 日用品 | 12 | 233,790.00 | 233,790.00 |
+
+検証範囲はローカルのチャートAPI応答まで。ブラウザでの描画、自動キャッシュ更新、多人数の同時利用、大きな金額でのBI側の小数精度は未検証。

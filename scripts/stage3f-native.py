@@ -1,4 +1,5 @@
 """Real, local CTAS regression. Launched only by stage3f-native.sh."""
+import argparse
 import http.client
 import json
 import secrets
@@ -10,18 +11,24 @@ import pyarrow as pa
 import shirokumalh as lh
 
 
-def session(port):
+def local_api(port, method, path, body=None, token=None):
     origin = f"http://localhost:{port}"
+    headers = {"Origin": origin, "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        client.request("POST", "/v1/sessions", '{"user":"ADMIN"}',
-                     {"Origin": origin, "Content-Type": "application/json"})
+        client.request(method, path, json.dumps(body) if body else None, headers)
         reply = client.getresponse()
-        if reply.status != 201:
-            raise RuntimeError(f"local dev session failed: HTTP {reply.status}")
-        return lh.connect(origin, token=json.load(reply)["token"])
+        if reply.status != (204 if method == "DELETE" else 201):
+            raise RuntimeError(f"local {method} failed: HTTP {reply.status}")
+        return json.load(reply) if reply.status == 201 else None
     finally:
         client.close()
+
+
+def admin_token(port):
+    return local_api(port, "POST", "/v1/sessions", {"user": "ADMIN"})["token"]
 
 
 def check_error(cur, sql, expected):
@@ -82,7 +89,7 @@ def test_ctas(port, writer, db, wh):
         check_error(writer, f"CREATE TABLE bad AS SELECT {literal} AS v",
                     "NUMERIC_VALUE_OUT_OF_RANGE")
         check_error(writer, "SELECT * FROM bad", "OBJECT_NOT_FOUND")
-    with session(port) as reader:
+    with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as reader:
         cur = reader.cursor()
         cur.execute(f"USE WAREHOUSE {wh}")
         cur.execute(f"USE SCHEMA {db}.S")
@@ -124,10 +131,11 @@ def test_sparse_dates(cur):
         (11, None, 20), (13, None, 20)]
 
 
-def main(port):
+def main(port, bi):
     db = "F" + secrets.token_hex(8)
     wh = "W" + db
-    with session(port) as conn:
+    token = admin_token(port)
+    with lh.connect(f"http://localhost:{port}", token=token) as conn:
         cur = conn.cursor()
         cur.execute(f"CREATE WAREHOUSE {wh}")
         try:
@@ -136,6 +144,9 @@ def main(port):
             try:
                 test_ctas(port, cur, db, wh)
                 test_sparse_dates(cur)
+                if bi:
+                    from stage3f_mart import verify_mart
+                    verify_mart(port, cur, db.upper(), wh.upper(), local_api, token)
             finally:
                 cur.execute(f"DROP DATABASE {db}")
         finally:
@@ -147,4 +158,8 @@ def main(port):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
-    main(int(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("port", type=int)
+    parser.add_argument("--bi", action="store_true", help="run the local Superset sales mart test")
+    args = parser.parse_args()
+    main(args.port, args.bi)
