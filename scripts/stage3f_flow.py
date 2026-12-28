@@ -91,6 +91,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     invoke("quality", "test", 0, 1)
     cur.execute("CREATE TABLE released AS SELECT * FROM monthly")
 
+    cur.execute("CREATE STREAM sales_delta ON TABLE mart_sales")
     save(journal, {"high": 1, "source": latest(cur)})
     from datetime import date
 
@@ -144,7 +145,9 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         cur.execute("DELETE FROM mart_sales WHERE id=0")
         cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
         started = time.perf_counter()
-        source, groups = extract(cur, json.loads(journal.read_text())["source"], 2)
+        source, groups = extract(
+            cur, json.loads(journal.read_text())["source"], 2, stream=True
+        )
         timings["history"] = time.perf_counter() - started
         assert groups == 2
         with monthly_transaction(cur, journal):

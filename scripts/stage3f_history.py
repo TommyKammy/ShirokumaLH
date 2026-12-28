@@ -29,11 +29,18 @@ def changed(before, after):
     )
 
 
-def extract(cur, previous, seq):
+def extract(cur, previous, seq, *, stream=False):
     current = latest(cur)
     if current == previous:
         return current, 0
-    keys = changed(totals(cur, previous), totals(cur, current))
+    # The disposable flow creates this standard stream at the initial checkpoint.
+    # Include both DELETE and INSERT images, so moved keys invalidate both groups.
+    if stream:
+        keys = cur.execute(
+            "SELECT DISTINCT sold_month, category FROM sales_delta"
+        ).fetchall()
+    else:
+        keys = changed(totals(cur, previous), totals(cur, current))
     for month, category in keys:
         cur.execute(
             "INSERT INTO changed_groups VALUES (?, CAST(? AS DATE), ?)",
