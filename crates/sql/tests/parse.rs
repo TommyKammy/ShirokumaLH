@@ -1884,6 +1884,14 @@ fn closed_insert_transaction() {
         "INSERT INTO t VALUES (1, 'x;y'), (2, 'z')"
     );
     assert_eq!(command(&format!("{s}ROLLBACK")), Command::Rollback);
+    for modifier in ["IGNORE", "OVERWRITE"] {
+        assert!(
+            parse(&format!(
+                "BEGIN; INSERT {modifier} INTO t VALUES (1); COMMIT"
+            ))
+            .is_err()
+        );
+    }
     for tail in [
         "",
         "DELETE FROM t; COMMIT",

@@ -284,7 +284,22 @@ fn insert_transaction(sql: &str, tokens: &[crate::lexer::Token]) -> Result<Analy
             return Err(invalid());
         };
         let q = i.source.as_mut().ok_or_else(invalid)?;
-        if q.with.is_some()
+        if !matches!(i.table, sqlparser::ast::TableObject::TableName(_))
+            || i.ignore
+            || i.or.is_some()
+            || i.priority.is_some()
+            || i.table_alias.is_some()
+            || i.insert_alias.is_some()
+            || !i.assignments.is_empty()
+            || !i.after_columns.is_empty()
+            || i.settings.is_some()
+            || i.format_clause.is_some()
+            || !q.locks.is_empty()
+            || !q.pipe_operators.is_empty()
+            || q.settings.is_some()
+            || q.for_clause.is_some()
+            || q.format_clause.is_some()
+            || q.with.is_some()
             || q.limit_clause.is_some()
             || q.order_by.is_some()
             || q.fetch.is_some()
