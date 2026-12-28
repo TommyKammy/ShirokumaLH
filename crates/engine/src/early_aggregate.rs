@@ -323,4 +323,48 @@ mod tests {
             .unwrap();
         assert_eq!(original, optimize(original.clone()).unwrap());
     }
+    #[tokio::test]
+    async fn decimal_average_precision_boundary_and_date_extrema() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for sql in [
+            "CREATE TABLE vals (k INT, a DECIMAL(14,2), b DECIMAL(15,2), d DATE)",
+            "CREATE TABLE dim (k INT, g INT)",
+            "INSERT INTO vals VALUES (1,999999999999.99,1.00,DATE '1969-12-31'),(1,999999999999.98,2.00,DATE '2024-02-29')",
+            "INSERT INTO dim VALUES (1,2),(1,2)",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let sql = "SELECT v.k,d.g,AVG(v.a),MIN(v.a),MIN(v.d),MAX(v.d)
+                   FROM vals v JOIN dim d ON v.k=d.k GROUP BY v.k,d.g";
+        for (col, eligible) in [("v.a", true), ("v.b", false)] {
+            let df = ctx
+                .sql(&sql.replace("AVG(v.a)", &format!("AVG({col})")))
+                .await
+                .unwrap();
+            let orig = df.clone().into_optimized_plan().unwrap();
+            let split = optimize(orig.clone()).unwrap();
+            assert_eq!(orig != split, eligible);
+            let batches = df.collect().await.unwrap();
+            let b = &batches[0];
+            assert_eq!(b.schema().fields(), orig.schema().fields());
+            let metrics = [2, 3, 4, 5].map(|i| array_value_to_string(b.column(i), 0).unwrap());
+            let avg = if eligible {
+                "999999999999.985000"
+            } else {
+                "1.500000"
+            };
+            assert_eq!(
+                metrics,
+                [avg, "999999999999.98", "1969-12-31", "2024-02-29"]
+            );
+        }
+        ctx.sql("DELETE FROM dim")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let empty = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert!(empty.iter().all(|b| b.num_rows() == 0));
+    }
 }
