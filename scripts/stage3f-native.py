@@ -166,7 +166,7 @@ def test_sparse_dates(cur):
         (11, None, 20), (13, None, 20)]
 
 
-def main(port, bi, million):
+def main(port, bi, million, dashboard):
     db = "F" + secrets.token_hex(8)
     wh = "W" + db
     token = admin_token(port)
@@ -177,11 +177,15 @@ def main(port, bi, million):
             cur.execute(f"USE WAREHOUSE {wh}")
             cur.execute(f"CREATE DATABASE {db}")
             try:
-                if million:
-                    from stage3f_million import benchmark
+                if million or dashboard:
                     cur.execute(f"CREATE SCHEMA {db}.S")
                     cur.execute(f"USE SCHEMA {db}.S")
-                    benchmark(port, cur, db.upper(), wh.upper(), local_api, token)
+                    if dashboard:
+                        from stage3f_dashboard import run_dashboard
+                        run_dashboard(port, cur, db.upper(), wh.upper(), local_api, token, dashboard)
+                    else:
+                        from stage3f_million import benchmark
+                        benchmark(port, cur, db.upper(), wh.upper(), local_api, token)
                     return
                 test_ctas(port, cur, db, wh)
                 test_arrays(cur)
@@ -205,5 +209,6 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--million", action="store_true", help="benchmark a million sales locally")
     mode.add_argument("--bi", action="store_true", help="run the local Superset sales mart test")
+    mode.add_argument("--dashboard", metavar="DIR", help="render a local million-row dashboard and save evidence")
     args = parser.parse_args()
-    main(args.port, args.bi, args.million)
+    main(args.port, args.bi, args.million, args.dashboard)

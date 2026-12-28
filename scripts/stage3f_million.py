@@ -16,7 +16,7 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur):
+def load_sales(cur, months=12):
     cur.execute("""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
                  units BIGINT, net_sales NUMBER(12,2))""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")
@@ -31,7 +31,7 @@ def load_sales(cur):
             sales AS (SELECT {offset}+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n AS id
                       FROM digits a CROSS JOIN digits b CROSS JOIN digits c
                       CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < 5)
-            SELECT id, DATEADD(month,id%12,DATE '2024-01-01'),
+            SELECT id, DATEADD(month,id%{months},DATE '2024-01-01'),
                    CASE id%5 {case} END, id%7+1,
                    CAST((id%997+1)*0.01 AS NUMBER(12,2)) FROM sales""")
         if offset % 250000 == 0:

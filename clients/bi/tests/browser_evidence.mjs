@@ -112,22 +112,31 @@ try {
   await page.locator('#password').fill(password);
   await page.locator('button[type="submit"]').first().click();
   await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 30000 });
-  await page.goto(baseUrl + '/explore/?slice_id=' + encodeURIComponent(chartId), {
+  const dashboard = process.env.LH_BI_DASHBOARD_ID;
+  // Match a label and its metrics together despite table tabs and D3 minus signs.
+  const normalize = (value) => dashboard ? value.replaceAll('−', '-').replace(/\s+/g, ' ') : value;
+  const route = dashboard
+    ? '/superset/dashboard/' + encodeURIComponent(dashboard) + '/?force=true'
+    : '/explore/?slice_id=' + encodeURIComponent(chartId);
+  const start = performance.now();
+  await page.goto(baseUrl + route, {
     waitUntil: 'domcontentloaded',
     timeout: 60000,
   });
-  // Give the explore page's data request time to settle; wait for expected
+  // Give the page's data request time to settle; wait for expected
   // aggregate labels/values to be visible when provided.
   const deadline = Date.now() + 45000;
   let text = '';
   while (Date.now() < deadline) {
     text = await page.locator('body').innerText().catch(() => '');
+    text = normalize(text);
     const foundAll = expected.every((needle) => text.includes(needle));
     if (foundAll && text.length > 0) {
+      result.display_ms = Math.round(performance.now() - start);
       result.chart_text_found = true;
       break;
     }
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(dashboard ? 100 : 500);
   }
   if (!result.chart_text_found && expected.length === 0) {
     result.chart_text_found = text.length > 0;
@@ -136,6 +145,7 @@ try {
   result.url = page.url();
   result.title = await page.title();
   result.page_text = (await page.locator('body').innerText().catch(() => '')).slice(0, 4000);
+  result.page_text = normalize(result.page_text);
   fs.mkdirSync(evidenceDir, { recursive: true });
   const screenshotPath = path.join(evidenceDir, `${phase}.png`);
   await page.screenshot({ path: screenshotPath, fullPage: true });
