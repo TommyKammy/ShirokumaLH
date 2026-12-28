@@ -17,12 +17,20 @@ def verify(port, token, cur):
     cur.execute("INSERT INTO sales VALUES (1,100),(2,80)")
     cur.execute("INSERT INTO refunds VALUES (1,20)")
     with tempfile.TemporaryDirectory() as tmp:
-        def invoke(name, *args):
+        def invoke(name, *args, failures=0):
             dest = Path(tmp) / name
-            subprocess.run([sys.executable, "run.py", *args, "--profiles-dir", ".",
+            done = subprocess.run([sys.executable, "run.py", *args, "--profiles-dir", ".",
                             "--target-path", str(dest), "--log-path", str(dest / "logs")],
-                           cwd=project, env=env, check=True)
-            return json.loads((dest / "run_results.json").read_text())
+                           cwd=project, env=env, check=False)
+            report = json.loads((dest / "run_results.json").read_text())
+            outcomes = [r["status"] for r in report["results"]]
+            if args[0] == "test":
+                expected = ["fail"] * failures + ["pass"] * (3 - failures)
+            else:
+                expected = ["success"]
+            if done.returncode != int(bool(failures)) or sorted(outcomes) != expected:
+                raise RuntimeError(f"{name}: {outcomes}")
+            return report
 
         invoke("initial", "run", "--vars", '{"initial": true}')
         query = "SELECT * FROM net_sales ORDER BY id"
@@ -33,3 +41,18 @@ def verify(port, token, cur):
             invoke(name, "run")
             assert cur.execute(query).fetchall() == [(1,80),(2,70),(3,50)]
         print("OK dbt CTAS, MERGE and replay")
+
+        invoke("good", "test")
+        cur.execute("CREATE TABLE published_sales AS SELECT * FROM net_sales")
+        cur.execute("UPDATE refunds SET amount=200 WHERE id=1")
+        invoke("bad_input", "run")
+        invoke("reject", "test", failures=1)
+        assert cur.execute("SELECT net FROM published_sales WHERE id=1").fetchall() == [(80,)]
+        cur.execute("UPDATE refunds SET amount=25 WHERE id=1")
+        invoke("correct", "run")
+        invoke("accept", "test")
+        cur.execute("MERGE INTO published_sales t USING net_sales s ON t.id=s.id "
+                    "WHEN MATCHED THEN UPDATE SET net=s.net "
+                    "WHEN NOT MATCHED THEN INSERT (id,net) VALUES (s.id,s.net)")
+        assert cur.execute("SELECT net FROM published_sales WHERE id=1").fetchall() == [(75,)]
+        print("OK dbt quality rejection and corrected publication")
