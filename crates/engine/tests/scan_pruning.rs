@@ -529,6 +529,10 @@ async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
         ],
     );
     let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let hidden = dml::Hidden::choose(&Default::default());
+    let (_, raw) = dml::RawFiles::for_rewrite(&pinned, &ResolvedPolicies::none(), &hidden)
+        .await
+        .unwrap();
     let ctx = unprotected_session(pinned).await;
 
     counters.reset();
@@ -552,6 +556,13 @@ async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
     let rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K_RENAMED IN (1,201)").await);
     assert_eq!(rows, [1, 21]);
     assert_eq!(counters.path(&paths[1]), 0);
+
+    ctx.register_table("rewrite_target", Arc::new(raw)).unwrap();
+    counters.reset();
+    let rows = ids(&batches(&ctx, "SELECT ID FROM rewrite_target WHERE K_RENAMED = 107").await);
+    assert_eq!(rows, [17]);
+    let read = path_bytes(&counters, &paths);
+    assert!(read[0] == 0 && read[1] > 0 && read[2] == 0, "{read:?}");
 }
 
 #[tokio::test]
@@ -1084,7 +1095,16 @@ async fn rewrite_candidates_keep_original_file_and_row_numbers() {
     let ctx = shirokuma_engine::engine::session(&[]).unwrap();
     let baseline = dml::RawFiles::new(&tasks, table.file_io(), &pinned.schema(), &hidden);
     ctx.register_table("baseline", Arc::new(baseline)).unwrap();
-    ctx.register_table("target", Arc::new(raw)).unwrap();
+    // Match the owner DML path with no timezone conversions.
+    let target = AccessProvider::with_skip(
+        Arc::new(raw),
+        "TABLE",
+        "DB.S.T".to_owned(),
+        true,
+        true,
+        vec![hidden.file.clone(), hidden.row.clone()],
+    );
+    ctx.register_table("target", target).unwrap();
     let wanted = tasks
         .iter()
         .position(|t| t.data_file_path() == paths[1])
