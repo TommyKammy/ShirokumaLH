@@ -51,6 +51,8 @@ def accept(path, uid):
         server.bind(str(path))
         try:
             path.chmod(0o660)
+            need(path.stat().st_gid == path.parent.stat().st_gid and
+                 (path.stat().st_mode & 0o777) == 0o660, "socket group or mode")
             server.listen(1)
             server.settimeout(300)
             with server.accept()[0] as conn:
@@ -81,7 +83,9 @@ def serve(channel, pins):
             need(channel.read() == {"next": row[1:4]}, "trial order")
             need(r.instruments()["profile.json"] == request["profile"], "profile drift")
             sample = instrument00.measure(guest, row[2], stores) if int(row[1][-3:]) <= 6 else None
-            channel.send(observation=trials00.trial(row, facts, sample))
+            observation = trials00.trial(row, facts, sample)
+            observation.update(pre=facts["pre"], run=facts["run"], trial=r.check.fingerprint(row))
+            channel.send(observation=observation)
     need(pins() == tools, "worker drift")
     channel.send(done=facts["pre"])
 

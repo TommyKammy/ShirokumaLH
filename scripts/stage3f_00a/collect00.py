@@ -7,6 +7,9 @@ import tempfile
 
 import draft
 import independent
+import instrument00
+import trials00
+import json
 import worker00
 import qualify00
 import rehearse as r
@@ -118,7 +121,7 @@ def start_files(out, consent, raw, pre, at):
 
 
 def facts_for(pre, consent, start, context, rows):
-    return dict(candidate=r.BASE, plan=PLAN, legacy=c.V7_CHECKER, pre=c.fingerprint(pre),
+    return dict(candidate=r.BASE, plan=PLAN, legacy=c.V7_CHECKER, pre=c.fingerprint(pre), run=pre["run"],
                 b0=context["dependencies"]["local_acceptance"], scope=pre["scope"],
                 consent=c.fingerprint(consent), rules=pre["baseline"], limits=context["config"]["effective_limits"],
                 tools=context["toolchain"]["operations"], approved=consent["approved_at"], start=start,
@@ -146,7 +149,6 @@ def capture(out, rows, facts, reader, alive):
         if aborted:
             observation = dict(observation="interrupted" if error else "not-run", error=error,
                                metrics={"unexpected": ["count", 1]})
-        observation["pre"] = facts["pre"]
         item = "\t".join(row).encode() + b"\n" + v.blob(observation)
         if index == 0:
             raw.mkdir(mode=0o700)
@@ -227,11 +229,25 @@ def complete(root, head, source, ledger_pin):
                         "verified external completion", source, expected=before)
 
 
-def request_trial(channel, row):
+def request_trial(channel, row, facts, stores):
     channel.send(next=row[1:4])
     reply = channel.read()
     need("failure" not in reply, "worker interruption: " + str(reply.get("failure")))
-    return reply["observation"]
+    received = reply["observation"]
+    need(received.get("pre") == facts["pre"] and received.get("run") == facts["run"]
+         and received.get("trial") == c.fingerprint(row), "trial response binding")
+    control = None
+    if int(row[1][-3:]) <= 6:
+        normal = received["detail"]["normal"]
+        frames, bounds = normal.get("runtime"), normal.get("bracket_ms")
+        need(isinstance(frames, list) and len(frames) == 4 and isinstance(bounds, list)
+             and len(bounds) == 2 and all(type(n) is int for n in bounds), "missing runtime")
+        control = instrument00.decode([json.dumps(x) for x in frames], *bounds, row[2], stores)
+    # Preserve the worker's actual reply; compare against deterministic decoding.
+    expected = trials00.trial(row, facts, control)
+    expected.update(pre=facts["pre"], run=facts["run"], trial=c.fingerprint(row))
+    need(c.fingerprint(received) == c.fingerprint(expected), "response mismatch")
+    return received
 
 
 def collect(root, head, ledger_pin, consent_pin, path, uid):
@@ -275,7 +291,9 @@ def dispatch(root, head, ledger_pin, consent_pin, channel, uid):
         facts = facts_for(pre, consent, start.isoformat(), context, rows)
         channel.send(rows=rows, facts=facts, profile=context["config"]["profile_sha256"])
         need(channel.read() == {"prepared": facts["pre"]}, "worker build incomplete")
-        capture_pin = capture(inbox, rows, facts, lambda row: request_trial(channel, row), live)
+        stores = []
+        capture_pin = capture(inbox, rows, facts,
+                              lambda row: request_trial(channel, row, facts, stores), live)
         need(channel.read() == {"done": facts["pre"]}, "incomplete measurement")
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()

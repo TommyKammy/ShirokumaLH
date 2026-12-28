@@ -63,7 +63,7 @@ def decode(lines, lower, upper, env, previous):
     return dict(ticks=sample["ticks"], replay=sample["replay"], seed=result["seed"],
                 storage=[store, other], rows=sample["rows"], hash=r.check.fingerprint(sample["rows"]),
                 limits=dict(enter["limits"], runner_slots=1), unit="bytes", policy=spec["limits"][env],
-                runtime=[enter, built, leave], bracket_ms=[lower, upper])
+                runtime=[enter, built, result, leave], bracket_ms=[lower, upper])
 
 
 def measure(guest, env, previous):

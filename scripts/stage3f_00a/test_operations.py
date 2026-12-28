@@ -28,12 +28,25 @@ def healthy(env):
                 unit="bytes", limits=spec["limits"][env], policy=spec["limits"][env])
 
 
+def sample_envelope(guest, env, stores):
+    runtime = r.profile()["runtime"].copy()
+    bundles = runtime.pop("bundles")
+    limits = r.profile()["limits"][env].copy()
+    limits.pop("runner_slots")
+    frames = dict(limits=limits, env=env, utc_ms=1234, runtime=runtime)
+    toy = dict(healthy(env), storageEmpty=True, store=f"/data/lh00a-probe-{len(stores)}")
+    data = [dict(frames, phase="enter"),
+            dict(phase="before", wasm=r.profile()["files"]["apps/edge/wasm/core.wasm"], bundles=bundles),
+            dict(kind="local-00a", seed=r.SEED, bundles=bundles, **{env: toy}), dict(frames, phase="leave")]
+    return instrument00.decode(list(map(json.dumps, data)), 1233, 1236, env, stores)
+
+
 def matrix():
     return list(c.read_rows(independent.expand(reply(), "d"*64), c.EXPECTED).values())
 
 
 def inputs(rows):
-    return job.facts_for(dict(scope=c.scope_hash(rows), baseline="d"*64, roles=list(c.ROLES)),
+    return job.facts_for(dict(scope=c.scope_hash(rows), run="mock-run", baseline="d"*64, roles=list(c.ROLES)),
                          dict(approved_at="2001-01-01T00:00:00Z".replace("Z", "+00:00")),
                          "2001-01-01T00:00:01+00:00",
                          dict(dependencies=dict(local_acceptance="a"*64), config=dict(
@@ -387,6 +400,20 @@ class Temporary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "separate"):
                 worker00.separated(conn, os.geteuid())
 
+    def test_stale_worker(self):
+        from unittest.mock import Mock
+        rows = matrix()
+        facts = inputs(rows)
+        row = rows[0]
+        channel = Mock()
+        obs = trials00.trial(row, facts, healthy("Native"))
+        obs.update(pre=facts["pre"], run=facts["run"], trial=c.fingerprint(row))
+        for field in ("pre", "run", "trial"):
+            channel.read.return_value = {"observation": {**obs, field: "old"}}
+            self.assertRaisesRegex(ValueError, "response binding", job.request_trial, channel, row, facts, [])
+        channel.read.return_value = {"observation": obs}
+        self.assertRaisesRegex(ValueError, "missing runtime", job.request_trial, channel, row, facts, [])
+
     def test_local_channel(self):
         # No actual peer account or archive. Test messages over a transient socket only.
         from concurrent.futures import ThreadPoolExecutor
@@ -396,7 +423,7 @@ class Temporary(unittest.TestCase):
         profile = r.instruments()["profile.json"]
         a, b = socket.socketpair()
         with a, b, patch.object(instrument00, "prepare", return_value=nullcontext(None)), \
-                patch.object(instrument00, "measure", side_effect=lambda guest, env, stores: healthy(env)), \
+                patch.object(instrument00, "measure", side_effect=sample_envelope), \
                 ThreadPoolExecutor(max_workers=1) as pool:
             keeper = worker00.Channel(a)
             worker = worker00.Channel(b)
@@ -406,8 +433,9 @@ class Temporary(unittest.TestCase):
                 future = pool.submit(worker00.serve, worker, lambda: facts["tools"])
                 keeper.send(rows=rows, facts=facts, profile=profile)
                 self.assertEqual(keeper.read(), {"prepared": facts["pre"]})
+                stores = []
                 for row in rows:
-                    actual = job.request_trial(keeper, row)
+                    actual = job.request_trial(keeper, row, facts, stores)
                     self.assertEqual(actual["detail"]["id"], row[1:4])
                 future.result(timeout=10)
                 self.assertEqual(keeper.read(), {"done": facts["pre"]})
