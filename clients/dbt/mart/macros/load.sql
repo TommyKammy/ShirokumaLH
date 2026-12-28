@@ -15,7 +15,12 @@
   {% call statement('main', auto_begin=false) %}
     /*lh*/
     {% if var('initial', false) %}
-      create table {{ this.identifier }} as {{ sql }}
+      create table {{ this.identifier }} as
+      {% if this.identifier == 'monthly' %}
+        select * from ({{ sql }}) s where s.lines > 0
+      {% else %}
+        {{ sql }}
+      {% endif %}
     {% elif this.identifier == 'delta_months' %}
       insert overwrite into delta_months {{ sql }}
     {% else %}

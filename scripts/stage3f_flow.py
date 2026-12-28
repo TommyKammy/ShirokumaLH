@@ -79,6 +79,8 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     cur.execute(
         "CREATE TABLE changed_groups AS SELECT DISTINCT 1 AS seq,sold_month,category FROM mart_sales"
     )
+    # An already deleted group can still appear in the initial change log.
+    cur.execute("INSERT INTO changed_groups VALUES (1, DATE '2026-02-01', 'Tools')")
     from stage3f_publish import publish, save
 
     journal = dest / "checkpoint.json"
