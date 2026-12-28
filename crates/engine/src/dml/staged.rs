@@ -26,6 +26,7 @@ struct Entry {
     uuid: uuid::Uuid,
     schema: Arc<Schema>,
     spec_id: i32,
+    row_id: Option<i32>,
     task: FileScanTask,
     batches: Vec<RecordBatch>,
     files: Vec<(DataFile, bytes::Bytes)>,
@@ -101,6 +102,7 @@ impl Mode<'_> {
                     uuid: meta.uuid(),
                     schema: meta.current_schema().clone(),
                     spec_id: meta.default_partition_spec().spec_id(),
+                    row_id: crate::row_identity::field_id(meta)?,
                     task: task.clone(),
                     batches,
                     files,
@@ -113,6 +115,7 @@ impl Mode<'_> {
                     && entry.uuid == meta.uuid()
                     && &entry.schema == meta.current_schema()
                     && entry.spec_id == meta.default_partition_spec().spec_id()
+                    && entry.row_id == crate::row_identity::field_id(meta)?
                     && entry.batches == batches
                     && entry.files.iter().all(|(file, _)| {
                         file.file_path()

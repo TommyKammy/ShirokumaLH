@@ -3096,9 +3096,12 @@ export class AccountService {
         rewriteWait(Math.max(0, this.clock() - started));
         if (encoding) {
           const failed = await encoding;
-          if (failed && (!(failed.e instanceof CoreFailure) || failed.e.code !== "CATALOG_VERSION_CHANGED"))
-            throw failed.e;
           checkDeadline(deadlineMs);
+          // A stale plan or transport error during optional inspection is not
+          // evidence of a failed update. Cancellation and budgets still apply.
+          if (failed?.e instanceof CoreFailure &&
+              ["QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QUEUE_TIMEOUT"].includes(failed.e.code))
+            throw failed.e;
         }
         const current = probe();
         if (current.kind === "rewrite_busy") throw new CoreFailure(current.error_info);
@@ -3260,11 +3263,14 @@ export class AccountService {
       uploadTarget,
       queryId,
       deadlineMs,
-      sequenceRewrite ? (ms) => { queuedMs += ms; } : undefined,
+      sequenceRewrite ? (ms) => { queuedMs = Math.max(queuedMs, ms); } : undefined,
       sequenceRewrite === "update" ? async ({ warehouse, namespace, table, request }) => {
         if (!request) return;
         const reply = await engine(warehouse, { stage: "inspect", operation, namespace, table, request, preview: true }, execution());
-        ranMs += JSON.parse(reply).runUsedMs ?? 0;
+        const { queueUsedMs = 0, runUsedMs = 0 } = JSON.parse(reply);
+        // The warehouse and predecessor waits overlap.
+        queuedMs = Math.max(queuedMs, queueUsedMs);
+        ranMs += runUsedMs;
       } : undefined,
     );
   }

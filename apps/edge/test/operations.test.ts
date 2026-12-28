@@ -435,7 +435,8 @@ it("does not retry admission against an expired lease even with a live transport
   }
 });
 
-it("overlaps speculative encoding but inspects the committed snapshot again before admission", async () => {
+it.each(["ok", "stale", "transport", "QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QUEUE_TIMEOUT"])(
+  "speculative encoding %s respects cancellation and uses only the fresh inspection", async status => {
   const { h, session } = await rewriteHarness();
   let release!: () => void, started!: () => void;
   const hold = new Promise<void>(r => { release = r; });
@@ -453,6 +454,9 @@ it("overlaps speculative encoding but inspects the committed snapshot again befo
   }, undefined, undefined, undefined, undefined, undefined, undefined, () => {}, async () => {
     events.push(label + ":memory");
     started();
+    if (status === "transport") throw new Error("preview offline");
+    if (status !== "ok") throw new CoreFailure({code: status === "stale" ? "INVALID_ARGUMENT" : status,
+      message: "preview failed", status: 400, sqlstate: "57014"});
   });
   const first = attempt("first");
   await Promise.resolve();
@@ -460,6 +464,12 @@ it("overlaps speculative encoding but inspects the committed snapshot again befo
   await preview;
   expect(events).toEqual(["first:inspect", "first:lease:1", "second:memory"]);
   release();
+  if (["QUERY_CANCELLED", "STATEMENT_TIMEOUT", "QUEUE_TIMEOUT"].includes(status)) {
+    await expect(second).rejects.toMatchObject({ code: status });
+    await first;
+    expect(events.at(-1)).toBe("second:memory");
+    return;
+  }
   await Promise.all([first, second]);
   expect(events.slice(-2)).toEqual(["second:inspect", "second:lease:2"]);
 });
