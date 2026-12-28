@@ -88,6 +88,16 @@ if [[ "${1:-}" == --file-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
+if [[ "${1:-}" == --merge-crash ]]; then
+  [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_MERGE_HOLD=1
+  case "$2" in
+    before) export LH_BEFORE=1 ;;
+    after) unset LH_BEFORE ;;
+    *) exit 2 ;;
+  esac
+  set -- --lost-commit "$@"
+fi
 if [[ "${1:-}" == --before-commit ]]; then
   [[ "${2:-}" == --restart ]] || { echo "--before-commit requires --restart" >&2; exit 2; }
   export LH_BEFORE=1
@@ -121,6 +131,27 @@ fi
 if [[ "${1:-}" == --compat78 ]]; then
   [[ -n "$project" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
+  exit 0
+fi
+if [[ "${1:-}" == --merge-crash ]]; then
+  export PYTHONPATH=clients/python:scripts
+  LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
+  export LH_MERGE_SESSION
+  python3 -B scripts/stage3f_merge_restart.py "$edge" start "$work/op" &
+  worker=$!
+  for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
+  [[ -f "$work/arm.lost" ]] || exit 1
+  kill -KILL "${pids[0]}"
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=("${pids[1]}")
+  touch "$work/arm.release"
+  wait "$worker"
+  kill -KILL "${pids[0]}"
+  wait "${pids[0]}" 2>/dev/null || true
+  pids=()
+  start engine "$engine" run_engine
+  start edge "$edge" run_edge
+  python3 -B scripts/stage3f_merge_restart.py "$edge" retry "$work/op"
   exit 0
 fi
 if [[ "${1:-}" == --restart ]]; then

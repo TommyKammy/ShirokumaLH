@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,6 +18,11 @@ class Proxy(BaseHTTPRequestHandler):
             arm.rename(arm.with_suffix(".lost"))
         except FileNotFoundError:
             return False
+        if os.getenv("LH_MERGE_HOLD"):
+            for _ in range(600):
+                if arm.with_suffix(".release").exists():
+                    break
+                time.sleep(0.1)
         self.close_connection = True
         return True
 

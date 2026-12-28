@@ -153,30 +153,44 @@ def probe(port, phase, path):
                         "SELECT * FROM points ORDER BY id"
                     ).fetchall() == [(1, 15), (3, 30)]
                     print("OK native point transaction", flush=True)
-                    for action in ("ROLLBACK","COMMIT"):
+                    for action in ("ROLLBACK", "COMMIT"):
                         cur.execute("BEGIN")
                         cur.execute("INSERT INTO points (id,amount) VALUES (2,20)")
-                        cur.execute("UPDATE points SET amount=amount+3 WHERE id BETWEEN 1 AND 3")
+                        cur.execute(
+                            "UPDATE points SET amount=amount+3 WHERE id BETWEEN 1 AND 3"
+                        )
                         cur.execute("UPDATE points SET amount=amount-1 WHERE id=2")
                         cur.execute("UPDATE points SET amount=amount+1 WHERE id=1")
-                        assert cur.execute("SELECT SUM(amount) FROM points WHERE id BETWEEN 1 AND 3").fetchone()==(74,)
-                        assert sorted(cur.execute("SELECT id,amount FROM points WHERE id BETWEEN 1 AND 3").fetchall())==[(1,19),(2,22),(3,33)]
-                        assert reader.execute("SELECT COUNT(*) FROM points").fetchone()==(2,)
+                        assert cur.execute(
+                            "SELECT SUM(amount) FROM points WHERE id BETWEEN 1 AND 3"
+                        ).fetchone() == (74,)
+                        assert sorted(
+                            cur.execute(
+                                "SELECT id,amount FROM points WHERE id BETWEEN 1 AND 3"
+                            ).fetchall()
+                        ) == [(1, 19), (2, 22), (3, 33)]
+                        assert reader.execute(
+                            "SELECT COUNT(*) FROM points"
+                        ).fetchone() == (2,)
                         cur.execute(action)
-                    assert reader.execute("SELECT * FROM points ORDER BY id").fetchall()==[(1,19),(2,22),(3,33)]
+                    assert reader.execute(
+                        "SELECT * FROM points ORDER BY id"
+                    ).fetchall() == [(1, 19), (2, 22), (3, 33)]
                     cur.execute("BEGIN")
                     cur.execute("DELETE FROM points WHERE id BETWEEN 1 AND 2")
-                    assert cur.execute("SELECT COUNT(*) FROM points WHERE id BETWEEN 1 AND 3").fetchone()==(1,)
+                    assert cur.execute(
+                        "SELECT COUNT(*) FROM points WHERE id BETWEEN 1 AND 3"
+                    ).fetchone() == (1,)
                     cur.execute("ROLLBACK")
                     cur.execute("BEGIN")
                     try:
                         cur.execute("INSERT INTO points (id,amount) VALUES (2,999)")
                     except lh.Error as e:
-                        assert e.code=="COMMIT_CONFLICT",e
+                        assert e.code == "COMMIT_CONFLICT", e
                     else:
                         raise AssertionError("duplicate insert")
                     cur.execute("ROLLBACK")
-                    print("OK session mixed writes, ranges and reads",flush=True)
+                    print("OK session mixed writes, ranges and reads", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
 
