@@ -169,6 +169,17 @@ def test_calendar_fields(cur):
     print("OK native calendar fields, ISO week boundaries, VIEW and CTAS")
 
 
+def test_clock(cur):
+    cur.execute("""CREATE VIEW clock_values AS SELECT TIME_FROM_PARTS(23, 61, 2, 345000) AS t,
+        TIMESTAMP_FROM_PARTS(2024, 3, 1, 0, 0, -1, 1000) AS ts""")
+    cur.execute("""CREATE TABLE persisted_clock AS SELECT t, ts, HOUR(ts) AS hh, MINUTE(t) AS mm,
+        SECOND(ts) AS ss FROM clock_values""")
+    assert cur.execute("SELECT * FROM persisted_clock").fetchall() == [
+        (time(0, 1, 2, 345), datetime(2024, 2, 29, 23, 59, 59, 1), 23, 1, 59)]
+    check_error(cur, "SELECT TIME_FROM_PARTS(0, 0, 0, 1)", "FEATURE_NOT_SUPPORTED")
+    print("OK native time and timestamp parts, rollover and CTAS")
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -226,6 +237,7 @@ def main(port, bi, million, dashboard, ten_million, layout, batch_rows, join_fir
                 test_arrays(cur)
                 test_analytics_functions(cur)
                 test_calendar_fields(cur)
+                test_clock(cur)
                 test_sparse_dates(cur)
                 if bi:
                     from stage3f_mart import verify_mart

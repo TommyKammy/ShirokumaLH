@@ -895,7 +895,13 @@ impl<'a> ScopeCastPass<'a> {
                         "TRY_TO_DOUBLE" | "__LH_TRY_TO_DOUBLE" => Some("DOUBLE"),
                         "STRTOK" | "__LH_STRTOK" | "DAYNAME" | "MONTHNAME" | "SPLIT_PART"
                         | "__LH_DAYNAME" | "__LH_MONTHNAME" | "__LH_SPLIT_PART" => Some("VARCHAR"),
-                        "TRY_TO_TIMESTAMP" | "__LH_TRY_TO_TIMESTAMP" => Some("TIMESTAMP_NTZ"),
+                        "HOUR" | "MINUTE" | "SECOND" | "__LH_HOUR" | "__LH_MINUTE"
+                        | "__LH_SECOND" => Some("BIGINT"),
+                        "TIME_FROM_PARTS" | "__LH_TIME_FROM_PARTS" => Some("TIME"),
+                        "TIMESTAMP_FROM_PARTS"
+                        | "__LH_TIMESTAMP_FROM_PARTS"
+                        | "TRY_TO_TIMESTAMP"
+                        | "__LH_TRY_TO_TIMESTAMP" => Some("TIMESTAMP_NTZ"),
                         "TRY_TO_DATE"
                         | "__LH_TRY_TO_DATE"
                         | "LAST_DAY"

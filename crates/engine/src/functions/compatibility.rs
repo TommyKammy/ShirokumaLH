@@ -62,6 +62,11 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
+        ("HOUR" | "MINUTE" | "SECOND", [_])
+        | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
+        | ("TIMESTAMP_FROM_PARTS", [_, _, _, _, _, _] | [_, _, _, _, _, _, _]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
         ("DATE_FROM_PARTS", [_, _, _]) => set_name(f, "__lh_date_from_parts")?,
         ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
         ("STRTOK", [_] | [_, _] | [_, _, _]) => {
@@ -203,6 +208,9 @@ enum Operation {
     DayName,
     MonthName,
     TryDate,
+    Clock(DatePart),
+    TimeFromParts,
+    TimestampFromParts,
     DateFromParts,
     AddMonths,
     NextDay,
@@ -288,6 +296,25 @@ impl ScalarUDFImpl for Compatible {
                     day,
                 ],
             ) if text(day) => Ok(DataType::Date32),
+            (
+                Operation::Clock(_),
+                [
+                    DataType::Time32(_)
+                    | DataType::Time64(_)
+                    | DataType::Timestamp(_, _)
+                    | DataType::Null,
+                ],
+            ) => Ok(DataType::Int64),
+            (Operation::TimeFromParts, [_, _, _] | [_, _, _, _])
+                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
+            {
+                Ok(DataType::Time64(TimeUnit::Microsecond))
+            }
+            (Operation::TimestampFromParts, [_, _, _, _, _, _] | [_, _, _, _, _, _, _])
+                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
+            {
+                Ok(DataType::Timestamp(TimeUnit::Microsecond, None))
+            }
             (Operation::DateFromParts, [_, _, _])
                 if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
             {
@@ -400,6 +427,47 @@ impl ScalarUDFImpl for Compatible {
                             )
                         };
                         encode_temporal(&result, ty).map_err(engine_error)?
+                    }
+                }
+                Operation::Clock(part) => {
+                    let nanos = match &input {
+                        ScalarValue::Time32Second(v) => v.map(|n| i128::from(n) * NANOS_PER_SECOND),
+                        ScalarValue::Time32Millisecond(v) => {
+                            v.map(|n| i128::from(n) * NANOS_PER_MILLI)
+                        }
+                        ScalarValue::Time64Microsecond(v) => {
+                            v.map(|n| i128::from(n) * NANOS_PER_MICRO)
+                        }
+                        ScalarValue::Time64Nanosecond(v) => v.map(i128::from),
+                        _ => decode_temporal(&input, arrays[0].data_type())
+                            .map_err(engine_error)?
+                            .map(|t| epoch_nanos_from_naive(t.local()).rem_euclid(DAY_NS)),
+                    };
+                    let modulus = if part == DatePart::Hour { 24 } else { 60 };
+                    ScalarValue::Int64(
+                        nanos
+                            .map(|n| (n / part.unit_nanos().expect("clock unit") % modulus) as i64),
+                    )
+                }
+                Operation::TimeFromParts | Operation::TimestampFromParts => {
+                    if arrays
+                        .iter()
+                        .any(|a| a.data_type() == &DataType::Null || a.is_null(i))
+                    {
+                        null_scalar(ty).map_err(engine_error)?
+                    } else {
+                        let mut parts = [0i64; 7];
+                        let start = if self.op == Operation::TimeFromParts {
+                            3
+                        } else {
+                            0
+                        };
+                        for (a, n) in arrays.iter().zip(&mut parts[start..]) {
+                            *n = i64::try_from(
+                                ScalarValue::try_from_array(a, i)?.cast_to(&DataType::Int64)?,
+                            )?;
+                        }
+                        clock_from_parts(parts, start == 0).map_err(engine_error)?
                     }
                 }
                 Operation::DateFromParts => {
@@ -785,6 +853,36 @@ fn adjacent_weekday(date: NaiveDate, name: &str, forward: bool) -> Result<NaiveD
     add_days(date, days)
 }
 
+const DAY_NS: i128 = 86400 * NANOS_PER_SECOND;
+
+fn clock_from_parts([y, m, d, h, min, sec, ns]: [i64; 7], timestamp: bool) -> Result<ScalarValue> {
+    // Normalize signed components together before choosing the calendar date.
+    let nanos = ((i128::from(h) * 60 + i128::from(min)) * 60 + i128::from(sec)) * NANOS_PER_SECOND
+        + i128::from(ns);
+    if nanos % NANOS_PER_MICRO != 0 {
+        return Err(unsupported("Sub-microsecond precision is not supported"));
+    }
+    if !timestamp {
+        return Ok(ScalarValue::Time64Microsecond(Some(
+            (nanos.rem_euclid(DAY_NS) / NANOS_PER_MICRO) as i64,
+        )));
+    }
+    let range = || {
+        EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "TIMESTAMP_FROM_PARTS out of range",
+        )
+    };
+    let day = i64::try_from(i128::from(d) + nanos.div_euclid(DAY_NS)).map_err(|_| range())?;
+    let date = date_from_parts(y, m, day).ok_or_else(range)?;
+    let us = (i128::from((date - epoch_date()).num_days()) * DAY_NS + nanos.rem_euclid(DAY_NS))
+        / NANOS_PER_MICRO;
+    Ok(ScalarValue::TimestampMicrosecond(
+        Some(i64::try_from(us).map_err(|_| range())?),
+        None,
+    ))
+}
+
 fn date_from_parts(year: i64, month: i64, day: i64) -> Option<NaiveDate> {
     // Normalize month before applying the (possibly non-positive) day offset.
     let months = i128::from(year) * 12 + i128::from(month) - 1;
@@ -880,6 +978,15 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_add_months", Operation::AddMonths, 2),
         ("__lh_next_day", Operation::NextDay, 2),
         ("__lh_previous_day", Operation::PreviousDay, 2),
+        ("__lh_hour", Operation::Clock(DatePart::Hour), 1),
+        ("__lh_minute", Operation::Clock(DatePart::Minute), 1),
+        ("__lh_second", Operation::Clock(DatePart::Second), 1),
+        ("__lh_time_from_parts", Operation::TimeFromParts, 3),
+        (
+            "__lh_timestamp_from_parts",
+            Operation::TimestampFromParts,
+            6,
+        ),
         ("__lh_date_from_parts", Operation::DateFromParts, 3),
         ("__lh_try_to_timestamp", Operation::TryTimestamp, 1),
         (
@@ -903,6 +1010,11 @@ pub(super) fn register(ctx: &SessionContext) {
         let signature = if matches!(op, Operation::TryDate | Operation::TryTimestamp) {
             Signature::one_of(
                 vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Immutable,
+            )
+        } else if matches!(op, Operation::TimeFromParts | Operation::TimestampFromParts) {
+            Signature::one_of(
+                vec![TypeSignature::Any(arity), TypeSignature::Any(arity + 1)],
                 Volatility::Immutable,
             )
         } else if op == Operation::Number {

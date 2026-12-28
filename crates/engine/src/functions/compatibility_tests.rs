@@ -664,3 +664,36 @@ async fn calendar_fields_use_default_week_policy_and_local_date() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn clock_parts_normalize_at_midnight_and_keep_microseconds() {
+    check(
+        "SELECT HOUR(TIME '23:59:59'), MINUTE(TIMESTAMP '1969-12-31 23:58:59.999999'),
+        SECOND(TIME '00:00:07.999999'), HOUR(NULL), TIME_FROM_PARTS(0,100,0),
+        TIME_FROM_PARTS(0,0,-1,123456000), TIME_FROM_PARTS(NULL,0,0),
+        TIMESTAMP_FROM_PARTS(2024,3,1,0,0,-1), TIMESTAMP_FROM_PARTS(2024,2,29,24,0,0,1000),
+        TIMESTAMP_FROM_PARTS(2024,1,1,0,NULL,0)",
+        &[
+            Some("23"),
+            Some("58"),
+            Some("7"),
+            None,
+            Some("01:40:00"),
+            Some("23:59:59.123456"),
+            None,
+            Some("2024-02-29T23:59:59"),
+            Some("2024-03-01T00:00:00.000001"),
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT SECOND(1)",
+        "SELECT TIME_FROM_PARTS(0,1,2,1)",
+        "SELECT TIMESTAMP_FROM_PARTS(9999,12,31,24,0,0)",
+        "SELECT TIME_FROM_PARTS(1.1,0,0)",
+        "SELECT TIMESTAMP_FROM_PARTS(1,2)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
