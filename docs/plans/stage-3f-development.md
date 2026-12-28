@@ -47,6 +47,10 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 | [IS_ARRAY](https://docs.snowflake.com/en/sql-reference/functions/is_array)・[IS_OBJECT](https://docs.snowflake.com/en/sql-reference/functions/is_object) | 半構造化値の種別を判定。SQLのNULLはNULL、JSONのnullは偽 |
 | [ARRAY_SIZE](https://docs.snowflake.com/en/sql-reference/functions/array_size)・[ARRAY_REVERSE](https://docs.snowflake.com/en/sql-reference/functions/array_reverse) | JSON配列の要素数と逆順配列。null要素を保持。配列以外のVARIANTでは前者はNULL、後者はエラー。疎配列は未対応 |
 | [OBJECT_KEYS](https://docs.snowflake.com/en/sql-reference/functions/object_keys) | オブジェクトの最上位キーをARRAYで返す。配列の順序に依存しないこと。上記5関数にJSON文字列を直接渡す場合は先にPARSE_JSONが必要 |
+| [CHARINDEX](https://docs.snowflake.com/en/sql-reference/functions/charindex) | 文字列2引数と任意の正の整数開始位置。Unicode文字単位の1始まり。未発見は0、空検索語は1。BINARYは対象外 |
+| [INSERT](https://docs.snowflake.com/en/sql-reference/functions/insert) | 文字列、位置、置換文字数、挿入文字列。1始まりの有効な範囲を要求し、末尾追加、長さ0の挿入、空文字による削除も可能。BINARYは対象外 |
+| [SPACE](https://docs.snowflake.com/en/sql-reference/functions/space) | 非負整数個の空白。INSERT・SPACEでは1回の関数評価で生成する文字列の合計を16 MiBまでに制限 |
+| [SQUARE](https://docs.snowflake.com/en/sql-reference/functions/square) | 数値をDOUBLEに変換して二乗。DECFLOATは対象外 |
 | HOUR・MINUTE・SECOND | TIME・TIMESTAMPから時・分・秒の整数（BIGINT）を取得。NULLはNULL。秒未満は含めない |
 | [TIME_FROM_PARTS](https://docs.snowflake.com/en/sql-reference/functions/time_from_parts) | 整数3引数と任意のナノ秒。負値と桁あふれを通算し、24時間で折り返す |
 | [TIMESTAMP_FROM_PARTS](https://docs.snowflake.com/en/sql-reference/functions/timestamp_from_parts) | 整数6引数と任意のナノ秒。日付に繰上げ・繰下げを反映したTIMESTAMP_NTZ。DATEとTIMEを渡す形式は未対応。両FROM_PARTSともマイクロ秒で表せない端数を拒否 |
@@ -394,3 +398,68 @@ bash scripts/stage3f-native.sh --isolated --ten-million "$out/bi"
 予行を含む6回とも両読取りが更新前、事後の再読取りはすべて更新後と一致した。並行中に更新後を観測する経路は合成結果で別途検査し、正常な4組を許容、片方の明細だけが変わった結果2組と事後の古い結果2組を拒否した。最後に点更新・削除・MERGEを6巡し、残り9,999,994行と月次120組を検算した。複数書込みの競合や長時間の安定性は未測定。次の性能調査では同じ2ファイル更新の単独実行を追加し、ファイル再読取りと同時実行の影響を切り分ける。
 
 以上はローカルの合成売上マートによる開発試験。00a正式採取とCloudflare本番検証・課金は保留を継続する。
+
+### 複数ファイルの更新と複数書込みの競合（1,000万明細）
+
+比較の起点は `622ed0d`。これまでと同じローカル開発環境、5万行×200ファイル。試行専用のSeaweedFSは前節末尾と同じ容量設定を使用した。SQL互換性については、[既存のGap分析](../measurements/stage-3f-exit.md)にある関数登録と実行可否のずれを調べ、登録済みのCHARINDEX、INSERT、SPACE、SQUAREが旧版で実行エラーになることを確認した。上表の範囲で実装後、ローカルのビュー・CTAS・Python再読込みを検証した。過去の失敗件数とは個別に対応づけていない。
+
+#### 単独での複数ファイル更新
+
+ID 23、9,999,996の2行、次に3,000,123、6,500,123も含む4行で、各行の売上を1.00ずつ増額した。1文でそれぞれ2ファイル・4ファイルを更新し、件数と120組の集計を確認した。変更前バイナリに一時的な区間計測を追加したところ、予行1回後の5回の中央値は次の通り。各区間の中央値を足しても総時間とは一致しない。
+
+| 更新対象 | 全ファイル列挙 ms | 対象行抽出まで ms | 再読込み計 ms | 再構成計 ms | Parquet生成・書込み計 ms | コミット組立 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 2ファイル | 52.75 | 64.95 | 98.00 | 9.34 | 258.85 | 14.41 |
+| 4ファイル | 60.65 | 80.90 | 188.97 | 18.47 | 511.02 | 13.64 |
+
+UPDATE・DELETE・MERGEは、保護ポリシーがなく取得行数の制限がない初回の適格な走査で、候補が4ファイル以下の場合に元の物理列を再利用する。各ファイルは8 MiB・1,024バッチ以内かつ末尾まで走査済みの場合に限る。4ファイルで最大32 MiB分のバッチを保持できる。これは再利用分の制限で、プロセス全体のメモリ上限ではない。UPDATE・DELETEの再構成と書込みは2ファイルずつ進める。一方が失敗しても同じ組の処理が完了してからエラーを返し、後続の組とコミットには進まない。
+
+#### 分析SQLの対象拡張
+
+従来の単一キーに加え複数キーの内部等値結合にも対応した。すべての左結合キーがGROUP BYにあれば、出力グループに対応する左側の集計結果は1種類となる。右側の重複によって同一の平均値が繰り返されても、MAXで元の平均を取り出せる。AVGは小数点以下の拡張と積算時の桁数を考慮し、精度14桁以下かつ非負スケールのDecimal128に限定した。MIN・MAXは整数、日付（Date32）、Decimal128が対象。キーの欠落、外部結合、浮動小数AVGなどは元の経路を使う。
+
+性能比較には次の単一キーSQLを使用し、複数キーは重複とNULLを含むエンジン試験で検証した。
+
+```sql
+SELECT s.category, d.dept, s.sold_month, COUNT(*),
+       AVG(s.net_sales), MIN(s.units), MAX(s.units)
+FROM mart_sales s JOIN dim_category d ON s.category = d.category
+GROUP BY s.category, d.dept, s.sold_month
+ORDER BY s.category, s.sold_month
+```
+
+| 比較項目 | 変更前 ms | レビュー修正後 ms | 短縮率 |
+|---|---:|---:|---:|
+| 2ファイルのUPDATE | 544.95 | 419.75 | 23.0% |
+| 4ファイルのUPDATE | 918.87 | 660.86 | 28.1% |
+| AVG・MIN・MAXを含む分析SQL | 7,018.09 | 2,901.23 | 58.7% |
+
+Pythonからの往復時間。予行1回を除き更新は各5回、分析は3回の中央値。分析結果は変更前後で120組とも一致し、独立に整数セントから求めた小数6桁までの平均、件数、最小・最大とも一致した。同一ホストでコンパイルや別試験が走った区間があり、性能保証には使わない。複数ファイルのエラー試験では、3つのINSERTで作成した各ファイルを順番にNOT NULL制約違反にし、いずれの失敗でも成功側の変更が公開されず、次の正常な文で3行とも更新できた。
+
+#### Pythonの2書込みとSupersetの同時実行
+
+上記のローカルBI用仮想環境を使う。単独性能比較と競合試験は別の表で実施した。
+
+```sh
+out=$(mktemp -d)
+export PATH="$bi/bin:$PATH"
+PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/test_stage3f_contention.py
+bash scripts/stage3f-native.sh --isolated --contention "$out"
+```
+
+`contention.json` に予行を含めた各試行の結果と、検算に使った累積増額（セント）を記録する。2つのPythonセッションが各2行を1文で更新し、別の読取専用接続からSuperset保存チャートを強制再集計する。AはID 23と9,999,996に各1.00を加算、Bは同じ2行またはID 50,002と9,949,995に各7.00を加算する。別ファイル条件は計4ファイル・4分類。最初に各1回を予行し、以降は実行順を入れ替えながら各5回実施する。
+
+- 毎回3リクエストのクライアント側の時間の重なりを確認する。サーバー内部の同時実行度は推定しない。
+- Supersetの5分類の件数と合計は、成功した文を丸ごと適用した場合のいずれかの時点と一致することを要求する。2行中1行だけの反映は認めない。両書込み終了後に4行の値とチャートを再検算し、最後に月別・分類別の120組、総行数とIDの異なり数も照合する。
+- SQLSTATE 40001の明示的な競合2種は実際の値を確認後に1回だけ再試行する。40003のうち、ローカルの `check_physical_write` が返す特定の保留メッセージだけを `pending_fence` として数え、自動再送しない。結果不明の一般的なエラーをこの分類に含めない。
+
+| 競合条件（予行を除く各5回） | 成功した更新 ms | 保留メッセージまで ms | Superset POST ms | 3者の重なり ms |
+|---|---:|---:|---:|---:|
+| 同じ2行 | 830.87 | 807.86 | 2,794.03 | 807.86 |
+| 別々の2ファイルずつ | 821.15 | 802.00 | 2,811.70 | 801.98 |
+
+中央値。どちらも5回すべてで一方が成功し、他方は40003だった。Supersetは並行中に毎回更新前の値、再読込み時に成功した更新だけを含む値を返した。予行を含む12回でAが10回、Bが2回成功し、最終的にはID 23と9,999,996が各24.00増加した。全120組と1,000万個の一意なIDを照合した。初回から両方成功する場合と40001の再試行は実機で観測していない。
+
+別ファイルでも同じ表の保留中のコミットが後続を止める。現状は同じ表への書込みを直列にするのが実用的。次は、確定要求の送信前に競合が判明した場合と、送信後に成否が分からなくなった場合を区別できるようにする。今回の値の検算だけで、結果不明の操作全般が再送可能とは判断できない。
+
+00a正式採取とCloudflare本番検証・課金は引き続き保留。
