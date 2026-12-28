@@ -206,7 +206,7 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
     )
     .unwrap();
     let sql = crate::variant::rewrite_sql_typed(
-        "SELECT LAST_DAY(ts) FROM stamps ORDER BY ts",
+        "SELECT LAST_DAY(ts), DAYOFWEEKISO(ts), WEEKISO(ts), QUARTER(ts) FROM stamps ORDER BY ts",
         &crate::variant::TypeCatalog::empty(),
     )
     .unwrap();
@@ -218,6 +218,23 @@ async fn month_end_uses_local_calendar_at_dst_boundary() {
     assert_eq!(
         days,
         ["2024-03-31", "2024-03-31", "2024-03-31", "2024-04-30"]
+    );
+    // Midnight local time changes Sunday to Monday, the ISO week and the quarter.
+    let parts = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows())
+                .map(|i| [1, 2, 3].map(|col| array_value_to_string(b.column(col), i).unwrap()))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        [
+            ["7", "10", "1"],
+            ["7", "10", "1"],
+            ["7", "13", "1"],
+            ["1", "14", "2"]
+        ]
     );
 }
 
