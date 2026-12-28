@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { tableFromIPC } from "apache-arrow";
 import type { DatabaseSync } from "node:sqlite";
 import { CoreFailure, edgeError, uuid7, type CoreWasm } from "../core/wasm";
 import type { SessionInfo } from "../core/types";
@@ -111,7 +112,15 @@ export function transactions(db: DatabaseSync) {
           if (!batch.aborted && batch.locks.some(k => locks.includes(k)))
             throw edgeError("COMMIT_CONFLICT","Another transaction has reserved this key.");
         }
+        // Reserve before the asynchronous duplicate check. Direct writers
+        // outside this coordinator must not mutate this table during staging.
         save({...state, statements, locks});
+        if (plan.insertCheck) {
+          const check = await run(plan.insertCheck);
+          if (!check.ok || tableFromIPC(new Uint8Array(await check.clone().arrayBuffer())).numRows)
+            throw edgeError("COMMIT_CONFLICT", "INSERT requires a new ID.");
+          return check;
+        }
         const result = await run("ROLLBACK");
         if (!result.ok) save({...state, aborted:true});
         return result;
