@@ -4861,6 +4861,7 @@ dependencies = [
  "serde_json",
  "shirokuma-contracts",
  "shirokuma-core",
+ "shirokuma-sql",
  "tempfile",
  "tokio",
  "typetag",

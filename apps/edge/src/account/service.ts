@@ -2056,6 +2056,9 @@ export class AccountService {
         return maintenance ? { kind: "maintenance", ...base }
           : { kind: "truncate", ...base, missing: result.missing };
       }
+      if (result.merge && classification.joined) return { kind: classification.joined,
+        rows: result.merge[classification.joined === "update" ? 1 : 2]!, operation: operationId,
+        version: this.version(), queryId, queryTag, ...audit, ...(result.profile ? { profile: result.profile } : {}) };
       if (result.merge) return { kind: "merge", counts: result.merge, operation: operationId, version: this.version(), queryId, queryTag, ...audit,
         ...(result.profile ? { profile: result.profile } : {}) };
       if (result.copy) return { ...this.rows(session, result.copy), operation: operationId, ...audit,

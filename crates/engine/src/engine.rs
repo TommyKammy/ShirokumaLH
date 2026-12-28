@@ -3070,6 +3070,7 @@ pub(crate) fn parse_one(sql: &str) -> Result<DFStatement> {
         .ok_or_else(|| EngineError::syntax("exactly one statement is expected"))?;
     if let DFStatement::Statement(s) = &mut stmt {
         use datafusion::sql::sqlparser::ast::VisitMut;
+        shirokuma_sql::query::lower_joined_change(s);
         let _ = s.visit(&mut ColumnAliases);
     }
     Ok(stmt)
@@ -4806,7 +4807,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_from_and_delete_using_are_explicitly_unsupported() {
+    fn joined_changes_use_checked_merge() {
         for sql in [
             "UPDATE DB.S.T SET A = 1 FROM DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
             "DELETE FROM DB.S.T USING DB.S.U WHERE DB.S.T.ID = DB.S.U.ID",
@@ -4815,12 +4816,7 @@ mod tests {
             let DFStatement::Statement(stmt) = stmt else {
                 panic!("{sql}: expected statement");
             };
-            let err = match stmt.as_ref() {
-                Statement::Update(u) => update_table(u).unwrap_err(),
-                Statement::Delete(d) => delete_table(d).unwrap_err(),
-                other => panic!("{sql}: unexpected {other}"),
-            };
-            assert_eq!(err.code, ErrorCode::FeatureNotSupported, "{sql}: {err}");
+            assert!(matches!(stmt.as_ref(), Statement::Merge(_)));
         }
     }
 

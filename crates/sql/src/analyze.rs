@@ -199,7 +199,8 @@ pub fn parse_ddl_version(sql: &str, ddl_v2: bool) -> Result<Analysis> {
     } else {
         sql
     };
-    let stmt = query::parse_statement(sql)?;
+    let mut stmt = query::parse_statement(sql)?;
+    query::lower_joined_change(&mut stmt);
     check_supported(&stmt)?;
     let route = if classify::is_ai_usage_history(sql) {
         Route::Control

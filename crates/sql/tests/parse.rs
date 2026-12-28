@@ -1855,3 +1855,20 @@ fn type_aliases_parse_and_keep_declared_names() {
         ]
     );
 }
+
+#[test]
+fn joined_changes_only_lower_cross_table_equality() {
+    for sql in [
+        "UPDATE t SET a=u.b FROM u WHERE t.id=u.id",
+        "DELETE FROM t x USING u y WHERE y.id=x.id",
+    ] {
+        assert!(parse(sql).unwrap().is_merge());
+    }
+    for sql in [
+        "UPDATE t SET a=u.b FROM u WHERE t.id=t.id",
+        "DELETE FROM t USING u WHERE t.id>u.id",
+        "DELETE FROM t USING u",
+    ] {
+        assert!(!parse(sql).is_ok_and(|p| p.is_merge()));
+    }
+}

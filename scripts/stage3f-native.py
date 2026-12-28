@@ -222,6 +222,31 @@ def test_pair_rollback(cur):
     print("OK native multi-file statement rollback and next write")
 
 
+def test_joined_changes(cur):
+    cur.execute("CREATE TABLE jt (id BIGINT, v BIGINT)")
+    cur.execute("CREATE TABLE js (id BIGINT, v BIGINT)")
+    cur.execute("INSERT INTO jt VALUES (1,10),(2,20),(NULL,30)")
+    cur.execute("INSERT INTO js VALUES (1,42),(3,33),(NULL,99)")
+    update = "UPDATE jt t SET v=s.v FROM js s WHERE t.id=s.id"
+    delete = "DELETE FROM jt t USING js s WHERE t.id=s.id"
+    assert cur.execute(update).fetchall() == [(1,)]
+    assert cur.rowcount == 1
+    assert cur.execute("UPDATE jt SET v=js.v FROM js WHERE js.id=jt.id").fetchall() == [(1,)]
+    cur.execute("INSERT INTO js VALUES (1,42)")
+    for sql in (update, delete):
+        check_error(cur, sql, "INVALID_PARAMETER_VALUE")
+    cur.execute("INSERT INTO js VALUES (1,43)")
+    for sql in (update, delete):
+        check_error(cur, sql, "INVALID_PARAMETER_VALUE")
+    assert cur.execute("SELECT v FROM jt ORDER BY v").fetchall() == [(20,), (30,), (42,)]
+    cur.execute("DELETE FROM js WHERE id=1")
+    cur.execute("INSERT INTO js VALUES (1,88)")
+    assert cur.execute(delete).fetchall() == [(1,)]
+    assert cur.execute(delete).fetchall() == [(0,)]
+    assert cur.execute("SELECT v FROM jt ORDER BY v").fetchall() == [(20,), (30,)]
+    print("OK joined UPDATE and DELETE")
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -291,6 +316,7 @@ def main(port, bi, million, dashboard, ten_million, contention, layout, batch_ro
                 test_clock(cur)
                 test_text_number(cur)
                 test_sparse_dates(cur)
+                test_joined_changes(cur)
                 test_pair_rollback(cur)
                 if bi:
                     from stage3f_mart import verify_mart
