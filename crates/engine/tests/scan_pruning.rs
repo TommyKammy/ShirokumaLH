@@ -1268,3 +1268,32 @@ async fn merge_source_over_budget_replays_prefix_and_tail_once() {
         }
     }
 }
+
+#[tokio::test]
+async fn append_reuses_parent_manifests_and_rewrite_still_checks_missing_files() {
+    let counters = ReadCounters::default();
+    let (table, _) = three_file_table(counters.clone(), "memory://append-list").await;
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let batch = input_batch(&arrow_schema(&table), &[30], &[301], ["extra".to_owned()]);
+    let files = dml::write_data_files(&table, vec![batch], &evidence(11))
+        .await
+        .unwrap();
+    counters.reset();
+    let appended = commit_added(&table, files, 11).await;
+    assert!(counters.path(snapshot.manifest_list()) > 0);
+    for mf in list.entries() {
+        assert_eq!(counters.path(&mf.manifest_path), 0);
+    }
+    assert_eq!(dml::file_tasks(&appended).await.unwrap().len(), 4);
+    let mut change = SnapshotChange::default();
+    change.removed.insert("missing-file".into());
+    let err = build_commit(&appended, change, &evidence(12), "delete")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.code,
+        shirokuma_engine::error::ErrorCode::CatalogVersionChanged
+    );
+}

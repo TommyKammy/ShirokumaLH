@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use futures::{StreamExt, stream};
 use iceberg::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestFile,
     ManifestListWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotReference,
@@ -217,23 +218,39 @@ async fn build_commit_inner(
     let mut removed_deletes = 0u64;
     if let Some(parent) = &parent {
         let list = table.manifest_list_reader(parent).load().await?;
-        for mf in list.entries() {
-            if mf.content == ManifestContentType::Deletes {
-                if change.remove_all {
+        // Append only needs the parent list. For overwrites read a bounded
+        // window of manifests, preserving list order and serializing writes.
+        let inspect = change.remove_all || !change.removed.is_empty();
+        let mut entries = stream::iter(list.entries().iter().cloned())
+            .map(|mf| async move {
+                let manifest = if inspect
+                    && mf.content == ManifestContentType::Data
+                    && (mf.has_added_files() || mf.has_existing_files())
+                {
+                    Some(table.manifest_reader().read(&mf).await?)
+                } else {
+                    None
+                };
+                Ok::<_, EngineError>((mf, manifest))
+            })
+            .buffered(8);
+        while let Some(entry) = entries.next().await {
+            let (mf, manifest) = entry?;
+            let Some(manifest) = manifest else {
+                if mf.content == ManifestContentType::Deletes && change.remove_all {
                     removed_deletes += 1;
                 } else {
-                    manifests.push(mf.clone());
+                    manifests.push(mf);
                 }
                 continue;
-            }
-            let manifest = table.manifest_reader().read(mf).await?;
+            };
             let touches = change.remove_all
                 || manifest
                     .entries()
                     .iter()
                     .any(|e| e.is_alive() && change.removed.contains(e.data_file().file_path()));
             if !touches {
-                manifests.push(mf.clone());
+                manifests.push(mf);
                 continue;
             }
             // 書き直すマニフェストは、元のマニフェストのパーティションの指定のまま書く（指定を変えた表で、
