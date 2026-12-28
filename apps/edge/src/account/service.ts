@@ -390,6 +390,7 @@ type WapReconcileReply = WapReply & {
 type WapSendOutcome = "committed" | "rejected" | "unknown";
 
 export class AccountService {
+  private readonly sending = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
   private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
   private core: CoreWasm | undefined;
@@ -3030,9 +3031,15 @@ export class AccountService {
         if (actor) checkActor(this.sessionInfo(session), actor);
         if (allowed !== undefined) this.checkScope(session, sql, allowed);
         const request = { session, operation, query_id: queryId, sql, pin, now: this.clock() };
-        return this.apply(uploadTarget === undefined
+        const reply = this.apply(uploadTarget === undefined
           ? { type: "admit_insert", ...request }
           : { type: "admit_upload", object_id: uploadTarget, ...request });
+        if (!("error" in reply) && reply.kind === "rewrite_busy") {
+          if (!this.sending.has(reply.owner.replaceAll("-", "")) || this.clock() >= reply.expires)
+            throw edgeError("OPERATION_OUTCOME_UNKNOWN", "A pending commit on this table requires reconciliation.");
+          if (pin) throw new CoreFailure(reply.error_info);
+        }
+        return reply;
       };
       const probe = () => {
         const reply = admit(null);
@@ -3042,17 +3049,21 @@ export class AccountService {
       // Retry only a read-only admission probe. No reservation, preparation
       // or catalog send has occurred. A replay of an existing ID returns
       // insert_state directly and always follows the durable ledger.
-      let state: ApplyReply;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          state = probe();
-          break;
-        } catch (e) {
-          if (!(e instanceof CoreFailure) || e.code !== "COMMIT_CONFLICT" ||
-              e.sqlstate !== "40001" || attempt >= 3) throw e;
-          await new Promise<void>((resolve) => setTimeout(resolve, 20 * 2 ** attempt));
-          checkDeadline(deadlineMs);
-        }
+      let state = probe();
+      const seconds = state.kind === "rewrite_busy" || rewriteWait
+        ? this.sessionInfo(session).statement_queued_timeout_in_seconds : 0;
+      const queueDeadline = seconds > 0 ? started + seconds * 1000 : undefined;
+      for (let attempt = 0; state.kind === "rewrite_busy"; attempt++) {
+        const busy = state;
+        if (attempt >= 3) throw new CoreFailure(busy.error_info);
+        // Only a live catalog send can be awaited. A crashed sender has no
+        // local slot even if its persisted lease is still valid.
+        await this.withOperation(busy.owner, async () => {}, deadlineMs,
+          Math.min(queueDeadline ?? Infinity, busy.expires));
+        state = probe();
+        if ((state.kind === "inspect_insert" || state.kind === "rewrite_busy") &&
+            (busy.table !== state.table || busy.namespace !== state.namespace))
+          throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
       }
       const proceed = async (state: ApplyReply) => {
         if ("error" in state) throw new CoreFailure(state.error);
@@ -3072,11 +3083,10 @@ export class AccountService {
       if (!rewriteWait || state.kind !== "inspect_insert") return proceed(state);
       const target = state;
       const key = "rewrite:" + JSON.stringify([target.namespace, target.table]);
-      const seconds = this.sessionInfo(session).statement_queued_timeout_in_seconds;
-      const queueDeadline = seconds > 0 ? started + seconds * 1000 : undefined;
       return this.withOperation(key, async () => {
         rewriteWait(Math.max(0, this.clock() - started));
         const current = probe();
+        if (current.kind === "rewrite_busy") throw new CoreFailure(current.error_info);
         if (current.kind === "inspect_insert" &&
             (current.table !== target.table || current.namespace !== target.namespace ||
              current.warehouse !== target.warehouse || current.request !== target.request))
@@ -3213,12 +3223,16 @@ export class AccountService {
         if (dispatch.kind !== "insert_dispatch") throw edgeError("INTERNAL_ERROR", "Missing INSERT intent.");
         if (dispatch.send) checkpoint?.("claimed");
         let proof: string;
+        const key = operation.replaceAll("-", "").toLowerCase();
+        if (dispatch.send) this.sending.add(key);
         try {
           proof = dispatch.send
             ? await engine(dispatch.warehouse, { stage: "send", ...dispatch.intent })
             : await reconcile(dispatch.warehouse, dispatch.intent);
         } catch {
           proof = '{"kind":"unknown"}';
+        } finally {
+          if (dispatch.send) this.sending.delete(key);
         }
         if (dispatch.send) checkpoint?.("sent");
         const result = apply({ stage: "proof", proof });

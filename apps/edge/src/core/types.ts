@@ -434,6 +434,7 @@ export type ApplyReply =
   | {kind:"ctas_claim"; send:boolean}
   | CtasReservation
   | InsertState | InsertLease | InsertTarget
+  | { kind: "rewrite_busy"; owner: string; expires: number; namespace: string; table: string; error_info: CoreError }
   | { kind: "insert_dispatch"; send: boolean; warehouse: string; intent: DataIntent }
   | { kind: "insert_result"; state: string; statement?: string; missing?: boolean; result: string | null }
   | { kind: "reconcile_ctas"; actor:string; warehouse:string; reservation: CtasReservation }

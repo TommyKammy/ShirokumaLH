@@ -311,8 +311,8 @@ it.each(["prepared", "claim"])("settles an unsent rewrite at %s, never resends a
   });
   const failed = { state: "FAILED", error: { code: "COMMIT_CONFLICT", sqlstate: "40001" } };
   expect(await run(rejected)).toMatchObject(failed);
-  await expect(run(uuid7())).rejects.toMatchObject(failed.error);
   h.restartAccount();
+  await expect(run(uuid7())).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN", sqlstate: "40003" });
   expect(await run(rejected)).toMatchObject(failed);
   expect(await run(owner)).toMatchObject({ state: "UNKNOWN" });
   await expect(run(uuid7())).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN", sqlstate: "40003" });
@@ -410,4 +410,27 @@ it("never sends again after transport loss even across a restart", async () => {
   h.restartAccount();
   expect(await run(id)).toMatchObject({ state: "UNKNOWN" });
   expect(counts()).toEqual([1, 1]);
+});
+
+it("does not retry admission against an expired lease even with a live transport", async () => {
+  let release!: () => void, started!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  const sending = new Promise<void>(r => { started = r; });
+  const { run, counts } = await rewriteHarness(async () => {
+    started();
+    await hold;
+    return '{"kind":"unknown"}';
+  });
+  vi.useFakeTimers();
+  const owner = run(uuid7());
+  try {
+    await sending;
+    vi.setSystemTime(Date.now() + 3601000);
+    await expect(run(uuid7())).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN", sqlstate: "40003" });
+    expect(counts()).toEqual([1, 1]);
+  } finally {
+    release();
+    await owner;
+    vi.useRealTimers();
+  }
 });

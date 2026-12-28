@@ -37,7 +37,7 @@ struct Version {
     schema_id: i32,
 }
 
-fn pending_commit() -> Error {
+pub(super) fn pending_commit() -> Error {
     Error::new(
         ErrorCode::OperationOutcomeUnknown,
         "A pending commit on this table requires reconciliation.",
