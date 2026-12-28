@@ -228,6 +228,11 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("TRY_PARSE_JSON", R),
     ("TO_JSON", R),
     ("IS_NULL_VALUE", R),
+    ("ARRAY_SIZE", R),
+    ("ARRAY_REVERSE", R),
+    ("IS_ARRAY", R),
+    ("IS_OBJECT", R),
+    ("OBJECT_KEYS", R),
     // ベクトル演算（仕様書 §9.14.2、§10.1。外部送信なし）
     ("VECTOR_COSINE_SIMILARITY", R),
     ("VECTOR_INNER_PRODUCT", R),

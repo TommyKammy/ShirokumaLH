@@ -668,6 +668,9 @@ impl ScalarUDFImpl for VariantFn {
         Ok(match self.name {
             "parse_json" | "try_parse_json" | "to_json" | "__lh_variant_to_json" => DataType::Utf8,
             "is_null_value" | "__lh_value_is_null_value" => DataType::Boolean,
+            "__lh_is_array" | "__lh_is_object" => DataType::Boolean,
+            "__lh_array_size" => DataType::Int64,
+            "__lh_object_keys" | "__lh_array_reverse" => DataType::Utf8,
             "__lh_variant_get"
             | "__lh_variant_cast_varchar"
             | "__lh_variant_try_cast_varchar"
@@ -696,6 +699,58 @@ impl ScalarUDFImpl for VariantFn {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let scalar = all_scalar(&args.args);
         match self.name {
+            "__lh_array_size" | "__lh_array_reverse" | "__lh_is_array" | "__lh_is_object"
+            | "__lh_object_keys" => {
+                let cols = utf8_column(&args)?;
+                let strings = cols[0]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| udf_error("Expected a semi-structured value"))?;
+                let values = strings
+                    .iter()
+                    .map(|text| text.map(parse).transpose().map_err(|_| invalid_json()));
+                // Use the lossless JSON parser. Nested numbers must not pass through f64.
+                let result: ArrayRef = match self.name {
+                    "__lh_is_array" | "__lh_is_object" => {
+                        let array = self.name == "__lh_is_array";
+                        let rows = values
+                            .map(|v| {
+                                Ok(v?.map(|v| match v {
+                                    Json::Array(_) => array,
+                                    Json::Object(_) => !array,
+                                    _ => false,
+                                }))
+                            })
+                            .collect::<DFResult<Vec<_>>>()?;
+                        Arc::new(BooleanArray::from(rows))
+                    }
+                    "__lh_array_size" => {
+                        let rows = values
+                            .map(|v| {
+                                Ok(match v? {
+                                    Some(Json::Array(items)) => Some(items.len() as i64),
+                                    _ => None,
+                                })
+                            })
+                            .collect::<DFResult<Vec<_>>>()?;
+                        Arc::new(Int64Array::from(rows))
+                    }
+                    name => {
+                        let rows = values.map(|v| Ok(match (name, v?) {
+                            (_, None) => None,
+                            ("__lh_object_keys", Some(Json::Object(entries))) =>
+                                Some(Json::Array(entries.into_iter().map(|(k,_)| Json::String(k)).collect()).to_text()),
+                            ("__lh_array_reverse", Some(Json::Array(mut items))) => {
+                                items.reverse();
+                                Some(Json::Array(items).to_text())
+                            }
+                            _ => return Err(udf_error("Expected an object for OBJECT_KEYS or an array for ARRAY_REVERSE")),
+                        })).collect::<DFResult<Vec<_>>>()?;
+                        Arc::new(StringArray::from(rows))
+                    }
+                };
+                finish(result, scalar)
+            }
             "parse_json" | "try_parse_json" => {
                 let cols = utf8_column(&args)?;
                 let strings = cols[0]
@@ -1060,6 +1115,11 @@ pub fn register(ctx: &SessionContext) {
         "__lh_variant_to_json",
         "is_null_value",
         "__lh_value_is_null_value",
+        "__lh_array_size",
+        "__lh_array_reverse",
+        "__lh_object_keys",
+        "__lh_is_array",
+        "__lh_is_object",
     ] {
         ctx.register_udf(udf(name, any()));
     }

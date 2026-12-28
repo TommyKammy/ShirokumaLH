@@ -470,3 +470,64 @@ async fn try_boolean_and_double() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn parts_normalize_before_applying_day_offset() {
+    check(
+        "SELECT DATE_FROM_PARTS(y,m,d) FROM (VALUES
+        (1,2024,3,0),(2,2024,0,1),(3,2023,14,29),(4,2024,-1,-1),(5,NULL,1,1)
+        ) t(i,y,m,d) ORDER BY i",
+        &[
+            Some("2024-02-29"),
+            Some("2023-12-01"),
+            Some("2024-02-29"),
+            Some("2023-10-30"),
+            None,
+        ],
+    )
+    .await;
+    for sql in [
+        "SELECT DATE_FROM_PARTS(9999,13,1)",
+        "SELECT DATE_FROM_PARTS(2024,9223372036854775807,1)",
+        "SELECT DATE_FROM_PARTS('2024',1,1)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn inspect_and_reverse_semi_structured_values() {
+    check(
+        r#"SELECT ARRAY_SIZE(PARSE_JSON('[]')), ARRAY_SIZE(PARSE_JSON('[1,null,3]')),
+          ARRAY_SIZE(PARSE_JSON('null')), IS_ARRAY(NULL), IS_OBJECT(PARSE_JSON('null')),
+          IS_ARRAY(SPLIT('a,b',',')), IS_OBJECT(PARSE_JSON('{}')),
+          ARRAY_SIZE(OBJECT_KEYS(PARSE_JSON('{"x":1,"y":{"z":2}}'))),
+          TO_JSON(ARRAY_REVERSE(PARSE_JSON('[9007199254740993,null,"日本"]'))),
+          ARRAY_REVERSE(NULL), OBJECT_KEYS(NULL)"#,
+        &[
+            Some("0"),
+            Some("3"),
+            None,
+            None,
+            Some("false"),
+            Some("true"),
+            Some("true"),
+            Some("2"),
+            Some(r#"["日本",null,9007199254740993]"#),
+            None,
+            None,
+        ],
+    )
+    .await;
+    check("SELECT IS_ARRAY(v), IS_OBJECT(v), ARRAY_SIZE(v) FROM
+        (SELECT i, TRY_PARSE_JSON(s) AS v FROM (VALUES (1,'[1]'),(2,'{}'),(3,'bad')) a(i,s)) t ORDER BY i",
+        &[Some("true"),Some("false"),Some("1"),Some("false"),Some("true"),None,None,None,None]).await;
+    for sql in [
+        "SELECT ARRAY_SIZE('[1]')",
+        "SELECT OBJECT_KEYS(PARSE_JSON('[]'))",
+        "SELECT ARRAY_REVERSE(PARSE_JSON('true'))",
+        "SELECT IS_ARRAY('[]')",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

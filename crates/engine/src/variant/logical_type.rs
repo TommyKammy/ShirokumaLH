@@ -716,6 +716,29 @@ impl<'a> ScopeCastPass<'a> {
                 Ok(())
             }
             Expr::Function(f) => {
+                if let Some(parts) = function_parts(&f.name)
+                    && let [name] = parts.as_slice()
+                    && matches!(
+                        name.as_str(),
+                        "IS_ARRAY" | "IS_OBJECT" | "ARRAY_SIZE" | "ARRAY_REVERSE" | "OBJECT_KEYS"
+                    )
+                {
+                    let arg = single_function_arg(f).ok_or_else(|| {
+                        EngineError::syntax(format!("{name} expects one argument"))
+                    })?;
+                    let ty = self.expr_type(arg).0;
+                    if ty != "NULL" && !is_semi_structured_type(&ty) {
+                        return Err(EngineError::new(
+                            crate::error::ErrorCode::InvalidValueForType,
+                            format!("{name} requires a semi-structured argument"),
+                        ));
+                    }
+                    *expr = make_call(
+                        &format!("__lh_{}", name.to_ascii_lowercase()),
+                        std::slice::from_ref(arg),
+                    )?;
+                    return Ok(());
+                }
                 if function_parts(&f.name).is_some_and(|parts| parts == ["IS_NULL_VALUE"])
                     && let Some(arg) = single_function_arg(f)
                 {
@@ -839,6 +862,13 @@ impl<'a> ScopeCastPass<'a> {
                     let ty = match name.as_str() {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
                         "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
+                        "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
+                        "ARRAY_REVERSE" | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS"
+                        | "__LH_OBJECT_KEYS" => Some("ARRAY"),
+                        "IS_ARRAY" | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => {
+                            Some("BOOLEAN")
+                        }
+                        "DATE_FROM_PARTS" | "__LH_DATE_FROM_PARTS" => Some("DATE"),
                         "TRY_TO_BOOLEAN"
                         | "__LH_TRY_TO_BOOLEAN"
                         | "STARTSWITH"

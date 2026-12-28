@@ -674,6 +674,10 @@ impl<'a> ExprTypes<'a> {
                 let fixed = match name.as_str() {
                     "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
                     "TO_JSON" => Some("VARCHAR".to_string()),
+                    "IS_ARRAY" | "IS_OBJECT" => Some("BOOLEAN".to_string()),
+                    "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => Some("ARRAY".to_string()),
+                    "ARRAY_SIZE" => Some("BIGINT".to_string()),
+                    "DATE_FROM_PARTS" => Some("DATE".to_string()),
                     "IS_NULL_VALUE" | "RLIKE" | "REGEXP_LIKE" => Some("BOOLEAN".to_string()),
                     "LISTAGG" | "STRING_AGG" => Some("VARCHAR".to_string()),
                     "DATEDIFF" => Some("BIGINT".to_string()),

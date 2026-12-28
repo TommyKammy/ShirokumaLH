@@ -34,6 +34,7 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
             replace_args(f, vec![date.clone()])?;
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
+        ("DATE_FROM_PARTS", [_, _, _]) => set_name(f, "__lh_date_from_parts")?,
         ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
         ("STRTOK", [_] | [_, _] | [_, _, _]) => {
             let mut args = args;
@@ -142,6 +143,7 @@ enum Operation {
     DayName,
     MonthName,
     TryDate,
+    DateFromParts,
     TryTimestamp,
     TryBoolean,
     TryDouble,
@@ -187,6 +189,11 @@ impl ScalarUDFImpl for Compatible {
             (Operation::Number, [first, ..]) if text(first) => Ok(DataType::Decimal128(38, 0)),
             (Operation::Split, [a, b]) if text(a) && text(b) => Ok(DataType::Utf8),
             (Operation::TryBoolean, [a]) if text(a) => Ok(DataType::Boolean),
+            (Operation::DateFromParts, [_, _, _])
+                if types.iter().all(|t| t.is_integer() || *t == DataType::Null) =>
+            {
+                Ok(DataType::Date32)
+            }
             (Operation::TryDouble, [a]) if text(a) => Ok(DataType::Float64),
             (Operation::SplitPart | Operation::Strtok, [a, b, pos])
                 if text(a) && text(b) && (pos.is_integer() || *pos == DataType::Null) =>
@@ -266,6 +273,29 @@ impl ScalarUDFImpl for Compatible {
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
+                Operation::DateFromParts => {
+                    if arrays.iter().any(|a| a.is_null(i)) {
+                        ScalarValue::Date32(None)
+                    } else {
+                        let part = |a: &ArrayRef| {
+                            i64::try_from(
+                                ScalarValue::try_from_array(a, i)?.cast_to(&DataType::Int64)?,
+                            )
+                        };
+                        let date = date_from_parts(
+                            part(&arrays[0])?,
+                            part(&arrays[1])?,
+                            part(&arrays[2])?,
+                        )
+                        .ok_or_else(|| {
+                            engine_error(EngineError::new(
+                                ErrorCode::NumericValueOutOfRange,
+                                "DATE_FROM_PARTS out of range",
+                            ))
+                        })?;
+                        ScalarValue::Date32(Some((date - epoch_date()).num_days() as i32))
+                    }
+                }
                 Operation::ZeroIfNull | Operation::NullIfZero => {
                     let zero = ScalarValue::new_zero(ty)?;
                     if self.op == Operation::ZeroIfNull {
@@ -588,6 +618,18 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+fn date_from_parts(year: i64, month: i64, day: i64) -> Option<NaiveDate> {
+    // Normalize month before applying the (possibly non-positive) day offset.
+    let months = i128::from(year) * 12 + i128::from(month) - 1;
+    let first = NaiveDate::from_ymd_opt(
+        months.div_euclid(12).try_into().ok()?,
+        months.rem_euclid(12) as u32 + 1,
+        1,
+    )?;
+    let date = add_days(first, day.checked_sub(1)?).ok()?;
+    (1..=9999).contains(&date.year()).then_some(date)
+}
+
 fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
     let month = match part {
         DatePart::Year => 12,
@@ -622,6 +664,7 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_dayname", Operation::DayName, 1),
         ("__lh_monthname", Operation::MonthName, 1),
         ("__lh_try_to_date", Operation::TryDate, 1),
+        ("__lh_date_from_parts", Operation::DateFromParts, 3),
         ("__lh_try_to_timestamp", Operation::TryTimestamp, 1),
         (
             "__lh_div0",

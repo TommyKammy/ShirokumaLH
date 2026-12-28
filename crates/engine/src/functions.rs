@@ -302,7 +302,7 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         "COUNT_IF" | "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "LAST_DAY" | "SPLIT" | "DAYNAME"
         | "DIV0" | "DIV0NULL" | "TRY_TO_TIMESTAMP" | "MONTHNAME" | "TRY_TO_DATE" | "SPLIT_PART"
         | "NULLIFZERO" | "ZEROIFNULL" | "STRTOK" | "STARTSWITH" | "ENDSWITH" | "TRY_TO_BOOLEAN"
-        | "TRY_TO_DOUBLE" => {
+        | "TRY_TO_DOUBLE" | "DATE_FROM_PARTS" => {
             compatibility::rewrite(f, &name)?;
         }
         "IFF" => {

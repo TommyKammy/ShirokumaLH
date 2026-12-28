@@ -126,6 +126,21 @@ def test_ctas(port, writer, db, wh):
                          "BIGINT", "ARRAY", "NUMBER(4,2)", "DATE", "TIME"], types
 
 
+def test_arrays(cur):
+    cur.execute("""CREATE TABLE basket AS
+        SELECT DATE_FROM_PARTS(2024,3,0) AS d,
+               OBJECT_KEYS(PARSE_JSON('{"食品":1}')) AS labels,
+               ARRAY_REVERSE(PARSE_JSON('[9007199254740993,null,2]')) AS items""")
+    values = cur.execute("""SELECT d, TO_JSON(labels), ARRAY_SIZE(items),
+        IS_ARRAY(items), IS_OBJECT(PARSE_JSON('{}')), TO_JSON(items) FROM basket""").fetchall()
+    assert values == [(date(2024, 2, 29), '["食品"]', 3, True, True, '[2,null,9007199254740993]')], values
+    types = [r[1] for r in cur.execute("DESC TABLE basket").fetchall()]
+    assert types == ["DATE", "ARRAY", "ARRAY"], types
+    cur.execute("""CREATE VIEW basket_summary AS SELECT ARRAY_SIZE(items) AS n,
+        ARRAY_REVERSE(labels) AS labels, IS_ARRAY(items) AS ok FROM basket""")
+    assert cur.execute("SELECT n,ARRAY_SIZE(labels),ok FROM basket_summary").fetchall() == [(3, 1, True)]
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -169,6 +184,7 @@ def main(port, bi, million):
                     benchmark(port, cur, db.upper(), wh.upper(), local_api, token)
                     return
                 test_ctas(port, cur, db, wh)
+                test_arrays(cur)
                 test_sparse_dates(cur)
                 if bi:
                     from stage3f_mart import verify_mart
