@@ -237,8 +237,8 @@ async fn build_commit_inner(
         while let Some(entry) = entries.next().await {
             let (mf, manifest) = entry?;
             let Some(manifest) = manifest else {
-                if mf.content == ManifestContentType::Deletes && change.remove_all {
-                    removed_deletes += 1;
+                if change.remove_all {
+                    removed_deletes += u64::from(mf.content == ManifestContentType::Deletes);
                 } else {
                     manifests.push(mf);
                 }
