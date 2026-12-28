@@ -1586,6 +1586,11 @@ async fn groups_files_across_partitions_without_duplicating_rows_or_pushing_per_
         ids(&batches(&ctx, "SELECT ID FROM DB.S.T LIMIT 7").await).len(),
         7
     );
+    assert!(ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K > 999").await).is_empty());
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K >= 200").await),
+        (20..30).collect::<Vec<_>>()
+    );
     let sql = "SELECT COUNT(*) AS ID FROM DB.S.T";
     assert_eq!(ids(&batches(&ctx, sql).await), [30]);
 }

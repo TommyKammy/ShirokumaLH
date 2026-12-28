@@ -54,12 +54,8 @@ pub(crate) async fn split(
         }
         tasks.push(task);
     }
-    let n = partitions.min(8).min(tasks.len());
-    if n == 0 {
-        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-            plan.schema(),
-        )));
-    }
+    // Retain scan accounting even if all files were pruned.
+    let n = partitions.min(8).min(tasks.len()).max(1);
     let mut groups = vec![Vec::new(); n];
     for (i, task) in tasks.into_iter().enumerate() {
         groups[i % n].push(task);
@@ -94,14 +90,38 @@ impl ExecutionPlan for ParallelScan {
     }
     fn with_new_children(
         self: Arc<Self>,
-        _: Vec<Arc<dyn ExecutionPlan>>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Plan("Iceberg scan has no inputs".into()));
+        }
         Ok(self)
     }
     fn execute(&self, partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let files = self.groups[partition].clone();
+        let files = self
+            .groups
+            .get(partition)
+            .ok_or_else(|| DataFusionError::Execution("Invalid Iceberg scan partition".into()))?;
+        if files.is_empty() {
+            return Ok(Box::pin(
+                datafusion::physical_plan::stream::EmptyRecordBatchStream::new(self.schema()),
+            ));
+        }
+        let files = files.clone();
         let reader = ArrowReaderBuilder::new(self.io.clone(), Runtime::current())
             .with_data_file_concurrency_limit(2)
+            // Amortize Arrow conversions and aggregate setup on narrow scans.
+            .with_batch_size(
+                if self.schema().fields().len() <= 8
+                    && files
+                        .iter()
+                        .all(|f| f.file_size_in_bytes() <= 4 * 1024 * 1024)
+                {
+                    16_384
+                } else {
+                    1024
+                },
+            )
             // Avoid fetching half a MiB per footer on narrow projections.
             .with_metadata_size_hint(16 * 1024)
             .with_range_coalesce_bytes(16 * 1024)
