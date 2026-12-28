@@ -1872,3 +1872,26 @@ fn joined_changes_only_lower_cross_table_equality() {
         assert!(!parse(sql).is_ok_and(|p| p.is_merge()));
     }
 }
+
+#[test]
+fn closed_insert_transaction() {
+    let s = "BEGIN TRANSACTION; INSERT INTO t VALUES (1,'x;y'); INSERT INTO t VALUES (2,'z'); ";
+    let Statement::Query(stmt) = parse(&format!("{s}COMMIT;")).unwrap().statement else {
+        panic!()
+    };
+    assert_eq!(
+        stmt.to_string(),
+        "INSERT INTO t VALUES (1, 'x;y'), (2, 'z')"
+    );
+    assert_eq!(command(&format!("{s}ROLLBACK")), Command::Rollback);
+    for tail in [
+        "",
+        "DELETE FROM t; COMMIT",
+        "INSERT INTO t SELECT 1; COMMIT",
+        "INSERT INTO u VALUES(2); COMMIT",
+        "COMMIT; SELECT 1",
+        "INSERT INTO t VALUES (1+1); COMMIT",
+    ] {
+        assert!(parse(&format!("{s}{tail}")).is_err(), "{tail}");
+    }
+}
