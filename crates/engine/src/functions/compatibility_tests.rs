@@ -612,3 +612,17 @@ async fn boolean_groups_distinguish_zero_false_and_all_null() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn array_compact_removes_only_top_level_json_nulls() {
+    check(r#"SELECT TO_JSON(ARRAY_COMPACT(PARSE_JSON('[null,[null],false,"null",0,9007199254740993,null]'))),
+        ARRAY_SIZE(ARRAY_COMPACT(PARSE_JSON('[null,null]'))),
+        TO_JSON(ARRAY_COMPACT(SPLIT('a,,b',','))), ARRAY_COMPACT(NULL)"#,
+        &[Some(r#"[[null],false,"null",0,9007199254740993]"#),Some("0"),Some(r#"["a","","b"]"#),None]).await;
+    for sql in [
+        "SELECT ARRAY_COMPACT('[1]')",
+        "SELECT ARRAY_COMPACT(PARSE_JSON('{}'))",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

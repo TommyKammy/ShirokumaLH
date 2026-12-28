@@ -94,6 +94,8 @@ fn is_variant_function(name: &ObjectName) -> bool {
                 | "SPLIT"
                 | "__LH_SPLIT"
                 | "OBJECT_KEYS"
+                | "ARRAY_COMPACT"
+                | "__LH_ARRAY_COMPACT"
                 | "ARRAY_REVERSE"
                 | "__LH_OBJECT_KEYS"
                 | "__LH_ARRAY_REVERSE"

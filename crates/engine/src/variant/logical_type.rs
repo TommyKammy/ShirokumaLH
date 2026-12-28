@@ -720,7 +720,12 @@ impl<'a> ScopeCastPass<'a> {
                     && let [name] = parts.as_slice()
                     && matches!(
                         name.as_str(),
-                        "IS_ARRAY" | "IS_OBJECT" | "ARRAY_SIZE" | "ARRAY_REVERSE" | "OBJECT_KEYS"
+                        "IS_ARRAY"
+                            | "IS_OBJECT"
+                            | "ARRAY_SIZE"
+                            | "ARRAY_COMPACT"
+                            | "ARRAY_REVERSE"
+                            | "OBJECT_KEYS"
                     )
                 {
                     let arg = single_function_arg(f).ok_or_else(|| {
@@ -863,8 +868,10 @@ impl<'a> ScopeCastPass<'a> {
                         "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT"),
                         "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
                         "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
-                        "ARRAY_REVERSE" | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS"
-                        | "__LH_OBJECT_KEYS" => Some("ARRAY"),
+                        "ARRAY_COMPACT" | "__LH_ARRAY_COMPACT" | "ARRAY_REVERSE"
+                        | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS" | "__LH_OBJECT_KEYS" => {
+                            Some("ARRAY")
+                        }
                         "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOL_AND" | "BOOL_OR" | "IS_ARRAY"
                         | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => Some("BOOLEAN"),
                         "PREVIOUS_DAY"

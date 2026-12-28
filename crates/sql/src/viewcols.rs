@@ -677,7 +677,9 @@ impl<'a> ExprTypes<'a> {
                     "BOOLAND_AGG" | "BOOLOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => {
                         Some("BOOLEAN".to_string())
                     }
-                    "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => Some("ARRAY".to_string()),
+                    "ARRAY_COMPACT" | "ARRAY_REVERSE" | "OBJECT_KEYS" | "SPLIT" => {
+                        Some("ARRAY".to_string())
+                    }
                     "ARRAY_SIZE" => Some("BIGINT".to_string()),
                     "ADD_MONTHS" if args.len() == 2 => Some(self.typed(args[0])?.0),
                     "NEXT_DAY" | "PREVIOUS_DAY" | "DATE_FROM_PARTS" => Some("DATE".to_string()),

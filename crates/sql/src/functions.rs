@@ -231,6 +231,7 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("IS_NULL_VALUE", R),
     ("ARRAY_SIZE", R),
     ("ARRAY_REVERSE", R),
+    ("ARRAY_COMPACT", R),
     ("IS_ARRAY", R),
     ("IS_OBJECT", R),
     ("OBJECT_KEYS", R),

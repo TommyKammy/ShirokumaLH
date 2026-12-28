@@ -670,7 +670,7 @@ impl ScalarUDFImpl for VariantFn {
             "is_null_value" | "__lh_value_is_null_value" => DataType::Boolean,
             "__lh_is_array" | "__lh_is_object" => DataType::Boolean,
             "__lh_array_size" => DataType::Int64,
-            "__lh_object_keys" | "__lh_array_reverse" => DataType::Utf8,
+            "__lh_object_keys" | "__lh_array_reverse" | "__lh_array_compact" => DataType::Utf8,
             "__lh_variant_get"
             | "__lh_variant_cast_varchar"
             | "__lh_variant_try_cast_varchar"
@@ -699,8 +699,8 @@ impl ScalarUDFImpl for VariantFn {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let scalar = all_scalar(&args.args);
         match self.name {
-            "__lh_array_size" | "__lh_array_reverse" | "__lh_is_array" | "__lh_is_object"
-            | "__lh_object_keys" => {
+            "__lh_array_size" | "__lh_array_reverse" | "__lh_array_compact" | "__lh_is_array"
+            | "__lh_is_object" | "__lh_object_keys" => {
                 let cols = utf8_column(&args)?;
                 let strings = cols[0]
                     .as_any()
@@ -736,16 +736,38 @@ impl ScalarUDFImpl for VariantFn {
                         Arc::new(Int64Array::from(rows))
                     }
                     name => {
-                        let rows = values.map(|v| Ok(match (name, v?) {
-                            (_, None) => None,
-                            ("__lh_object_keys", Some(Json::Object(entries))) =>
-                                Some(Json::Array(entries.into_iter().map(|(k,_)| Json::String(k)).collect()).to_text()),
-                            ("__lh_array_reverse", Some(Json::Array(mut items))) => {
-                                items.reverse();
-                                Some(Json::Array(items).to_text())
-                            }
-                            _ => return Err(udf_error("Expected an object for OBJECT_KEYS or an array for ARRAY_REVERSE")),
-                        })).collect::<DFResult<Vec<_>>>()?;
+                        let rows = values
+                            .map(|v| {
+                                Ok(match (name, v?) {
+                                    (_, None) => None,
+                                    ("__lh_object_keys", Some(Json::Object(entries))) => Some(
+                                        Json::Array(
+                                            entries
+                                                .into_iter()
+                                                .map(|(k, _)| Json::String(k))
+                                                .collect(),
+                                        )
+                                        .to_text(),
+                                    ),
+                                    ("__lh_array_compact", Some(Json::Array(mut items))) => {
+                                        items.retain(|item| !matches!(item, Json::Null));
+                                        Some(Json::Array(items).to_text())
+                                    }
+                                    ("__lh_array_reverse", Some(Json::Array(mut items))) => {
+                                        items.reverse();
+                                        Some(Json::Array(items).to_text())
+                                    }
+                                    ("__lh_object_keys", _) => {
+                                        return Err(udf_error("Expected an object for OBJECT_KEYS"));
+                                    }
+                                    _ => {
+                                        return Err(udf_error(
+                                            "Expected an array for ARRAY_REVERSE or ARRAY_COMPACT",
+                                        ));
+                                    }
+                                })
+                            })
+                            .collect::<DFResult<Vec<_>>>()?;
                         Arc::new(StringArray::from(rows))
                     }
                 };
@@ -1117,6 +1139,7 @@ pub fn register(ctx: &SessionContext) {
         "__lh_value_is_null_value",
         "__lh_array_size",
         "__lh_array_reverse",
+        "__lh_array_compact",
         "__lh_object_keys",
         "__lh_is_array",
         "__lh_is_object",
