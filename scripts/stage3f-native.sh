@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 pids=()
 project=""
+proxy=""
 bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
@@ -12,6 +13,7 @@ cleanup() {
   trap '' INT TERM
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  if [[ -n "${proxy:-}" ]]; then kill "$proxy" || true; fi
   wait || true
   if [[ -n "$project" ]]; then
     bench_compose down -v || echo "Could not remove temporary project $project" >&2
@@ -81,6 +83,15 @@ if [[ "${1:-}" == --stream-tests ]]; then
   cargo test --offline --locked -p shirokuma-engine --test stream
   exit 0
 fi
+if [[ "${1:-}" == --lost-commit ]]; then
+  [[ -n "$project" ]] || exit 2
+  shift
+  export LH_ARM="$work/arm"
+  python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
+  proxy=$!
+  for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
+  catalog="127.0.0.1:$(cat "$LH_ARM.port")"
+fi
 start engine "$engine" run_engine
 secret=$(openssl rand -hex 32)
 run_edge() {
@@ -92,6 +103,11 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --compat78 ]]; then
+  [[ -n "$project" && ! -e "$2" ]] || exit 2
+  PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --restart ]]; then
   [[ -n "$project" ]] || { echo "--restart requires --isolated" >&2; exit 2; }
   probe() {

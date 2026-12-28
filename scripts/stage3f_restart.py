@@ -1,5 +1,6 @@
 """Only invoked on the isolated native stack. No session survives in this client."""
 
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -27,9 +28,23 @@ def probe(port, phase, path):
         op = path.read_text()
         if phase != "init":
             rows = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
-            assert len(rows) == 1 and rows[0][2] == "COMMITTED", rows
+            if phase == "engine" and "LH_ARM" in os.environ:
+                assert len(rows) == 1 and rows[0][2] in ("UNKNOWN", "COMMITTED"), rows
+            else:
+                assert len(rows) == 1 and rows[0][2] == "COMMITTED", rows
+        if phase == "init" and "LH_ARM" in os.environ:
+            arm = Path(os.environ["LH_ARM"])
+            arm.touch()
+            try:
+                cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
+            except lh.Error as error:
+                assert error.code == "OPERATION_OUTCOME_UNKNOWN", error.code
+                print("Lost acknowledgement", error.code, flush=True)
+            assert arm.with_suffix(".lost").exists()
+            return
         cur.execute("INSERT INTO sales VALUES (1)", operation_id=op)
         assert cur.execute("SELECT id FROM sales").fetchall() == [(1,)]
+        assert cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchone()[2] == "COMMITTED"
         if phase == "edge":
             block = "BEGIN TRANSACTION; INSERT INTO sales VALUES (2); INSERT INTO sales VALUES (3); "
             cur.execute(block + "ROLLBACK", operation_id=operation())

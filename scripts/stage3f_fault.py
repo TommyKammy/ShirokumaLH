@@ -1,0 +1,70 @@
+"""One-shot lost catalog response on a disposable Lakekeeper stack."""
+
+import json
+import http.client
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+class Proxy(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+        try:
+            data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            headers = dict(self.headers)
+            headers["Accept-Encoding"] = "identity"
+            conn.request(
+                self.command,
+                self.path,
+                data,
+                {
+                    k: v
+                    for k, v in headers.items()
+                    if k.lower() not in ("host", "connection")
+                },
+            )
+            response = conn.getresponse()
+            body = response.read()
+            # Lakekeeper supplies its own URI. Keep the client on the test proxy.
+            if "/v1/config" in self.path and response.status == 200:
+                config = json.loads(body)
+                config.get("overrides", {}).pop("uri", None)
+                config.get("defaults", {}).pop("uri", None)
+                body = json.dumps(config).encode()
+            if (
+                self.command == "POST"
+                and "/tables/" in self.path
+                and response.status == 200
+                and b"add-snapshot" in data
+                and arm.exists()
+            ):
+                arm.rename(arm.with_suffix(".lost"))
+                self.close_connection = True
+                return
+            self.send_response(response.status)
+            for k, v in response.getheaders():
+                if k.lower() not in (
+                    "connection",
+                    "transfer-encoding",
+                    "content-length",
+                ):
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            conn.close()
+
+    do_GET = do_POST = do_DELETE = do_HEAD = do_PUT = forward
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1])
+    arm = Path(sys.argv[2])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    arm.with_suffix(".port").write_text(str(server.server_port))
+    server.serve_forever()
