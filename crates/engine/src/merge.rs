@@ -402,41 +402,55 @@ pub(super) fn prepare<'a>(
         )?);
         let projection = physical_projection(target)?;
         let mut changed = inserted.clone();
-        for file in affected {
-            let task = tasks
-                .get(file as usize)
-                .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
-            let mut batches = raw.rewrite_batches(file, &physical).await?;
-            let mut deleted = std::collections::BTreeMap::new();
-            // Keep offsets stable across arms: apply disjoint updates first, then
-            // remove all deleted rows together. Row IDs stay in the physical batch.
-            for arm in &arms {
-                let Some(hits) = arm.hits.rows.get(&file) else {
-                    continue;
-                };
-                if matches!(arm.action, Action::Delete) {
-                    deleted.extend(hits);
-                    continue;
+        // Preserve file order and wait for both writes even if one fails.
+        let mut work = affected.into_iter().map(|file| {
+            let (tasks, raw, physical, arms, projection, evidence) =
+                (&tasks, &raw, &physical, &arms, &projection, &evidence);
+            async move {
+                let mut changed = Vec::new();
+                let task = tasks
+                    .get(file as usize)
+                    .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
+                let mut batches = raw.rewrite_batches(file, physical).await?;
+                let mut deleted = std::collections::BTreeMap::new();
+                // Keep offsets stable across arms: apply disjoint updates first, then
+                // remove all deleted rows together. Row IDs stay in the physical batch.
+                for arm in arms {
+                    let Some(hits) = arm.hits.rows.get(&file) else {
+                        continue;
+                    };
+                    if matches!(arm.action, Action::Delete) {
+                        deleted.extend(hits);
+                        continue;
+                    }
+                    let cols = arm
+                        .columns
+                        .iter()
+                        .map(|&i| projection[i])
+                        .collect::<Vec<_>>();
+                    let rewritten =
+                        dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
+                    for b in rewritten.updated {
+                        changed.push(b.project(projection)?);
+                    }
+                    batches = rewritten.kept;
                 }
-                let cols = arm
-                    .columns
-                    .iter()
-                    .map(|&i| projection[i])
-                    .collect::<Vec<_>>();
-                let rewritten = dml::rewrite_file(batches, hits, &arm.hits.values, Some(&cols))?;
-                for b in rewritten.updated {
-                    changed.push(b.project(&projection)?);
+                if !deleted.is_empty() {
+                    batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
                 }
-                batches = rewritten.kept;
+                let added = dml::write_data_files(table, batches, evidence).await?;
+                Ok::<_, EngineError>((task.data_file_path().to_string(), added, changed))
             }
-            if !deleted.is_empty() {
-                batches = dml::rewrite_file(batches, &deleted, &[], None)?.kept;
+        });
+        while work.len() > 0 {
+            for result in futures::future::join_all(work.by_ref().take(2)).await {
+                let (path, added, updated) = result?;
+                change.added_data.extend(added);
+                change.removed.insert(path);
+                changed.extend(updated);
             }
-            change
-                .added_data
-                .extend(dml::write_data_files(table, batches, &evidence).await?);
-            change.removed.insert(task.data_file_path().to_string());
         }
+        drop(work);
         dml::check_row_access(
             &resolved.security,
             &target.policies,
