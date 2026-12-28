@@ -431,6 +431,14 @@ class Temporary(unittest.TestCase):
             issue.assert_not_called()
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_worker_option_order(self):
+        import runpy
+        script = str(Path(worker00.__file__))
+        for options in (["local", "--keeper-uid", "1001"], ["--keeper-uid", "1001", "local"]):
+            with patch("sys.argv", [script, *options]), patch(
+                    "source00.private_clone", side_effect=ValueError("checked clone")):
+                self.assertRaisesRegex(ValueError, "checked clone", runpy.run_path, script, run_name="__main__")
+
     def test_peer_identity(self):
         conn, other = socket.socketpair()
         with conn, other:

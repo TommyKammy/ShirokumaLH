@@ -7,10 +7,13 @@ from pathlib import Path
 import socket
 import struct
 
-import sys
 from source00 import private_clone
 
-if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("socket", type=Path)
+    parser.add_argument("--keeper-uid", type=int, required=True)
+    args = parser.parse_args()
     # Before any application module reads Git metadata.
     private_clone(Path(__file__).resolve().parents[2])
 
@@ -98,12 +101,8 @@ def serve(channel, pins):
     channel.send(done=facts["pre"])
 
 
-def main():
+def main(args):
     from collect00 import pins
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("socket", type=Path)
-    parser.add_argument("--keeper-uid", type=int, required=True)
-    args = parser.parse_args()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.connect(str(args.socket))
         separated(conn, args.keeper_uid)
@@ -121,4 +120,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(args)
