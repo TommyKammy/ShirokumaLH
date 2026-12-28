@@ -12,6 +12,7 @@ from vault00 import blob, need, now, write
 
 PLAN = "9c0fca85f3a576369ac7e3376738837d3025e866"
 OLD = "a6648473745e9ac390c148b343575bff6c37130d"
+CHECKER = "217bfe555cdbe0da8fabf0b9d0af0fc4ea33eba3cef7debc8d438e3f5cb72471"
 SUITES = {
     "v7": (OLD, "scripts/test_stage3f.py", 31),
     "technical": (PLAN, "scripts/test_stage3f.py", 59),
@@ -26,6 +27,7 @@ def validate(data):
         info = data["suites"][name]
         need(info["commit"] == commit and info["path"] == path and info["returncode"] == 0,
              "test version")
+        need(info.get("checker") == (check.V7_CHECKER if commit == OLD else CHECKER), "checker pin")
         log = info["log"]
         passed = re.findall(r"^(test_\w+) .* \.\.\. ok$", log, flags=re.M)
         need(len(set(passed)) == len(passed) == count and log.rstrip().endswith("\nOK")
@@ -33,7 +35,6 @@ def validate(data):
         if name == "technical":
             for tests in REGRESSIONS.values():
                 need(all("test_" + t in passed for t in tests.split()), "required checker controls")
-    need(data["suites"]["v7"]["checker"] == check.V7_CHECKER, "legacy checker")
 
 
 def run():

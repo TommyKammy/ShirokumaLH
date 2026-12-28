@@ -129,7 +129,8 @@ def diagnose(code, d, f, contract):
         19: lambda: dict(version=d["version"] == old, repetitions=d["repetitions"] == 2),
         20: lambda: dict(header=d["header"] == old, body=d["body"] == "unchanged"),
         21: lambda: dict(retest=not d["retest"], impact=d["impact"] == "reviewed", valid=d["valid"]),
-        22: lambda: dict(replays=len(d["replays"]) == 156 and set(d["replays"]) == set(f["replays"])),
+        22: lambda: dict(replays=len(d["replays"]) == 156 and set(d["replays"]) == set(f["replays"]),
+                         added=d["added"] == ["00a-004"]),
         23: lambda: dict(enabled=d["enabled"], guard=d["guard"] == "v1", config=d["config"] == "small"),
         24: lambda: dict(replay_envs=set(d["replay_envs"]) == envs),
         25: lambda: dict(source=d["source"] == "fresh"),
@@ -180,7 +181,7 @@ def controls(code, branch, ordinal, facts, env):
         20: (dict(header=old, body="unchanged"), [("header", current), ("body", "changed")]),
         21: (dict(retest=[], impact="reviewed", valid=True),
              [("retest", [old]), ("impact", None), ("valid", False)]),
-        22: (dict(replays=facts["replays"]), [("replays", []), ("replays", facts["replays"][:-1])]),
+        22: (dict(replays=facts["replays"], added=["00a-004"]), [("replays", []), ("added", [])]),
         23: (dict(enabled=True, guard="v1", config="small"),
              [("enabled", False), ("guard", "v2"), ("config", "large")]),
         24: (dict(replay_envs=envs), [("replay_envs", envs[:1])]),
@@ -220,6 +221,12 @@ def controls(code, branch, ordinal, facts, env):
         changed[field] = value
     result = dict(normal=normal, injected=changed, expected=field,
                   observed=diagnose(code, changed, facts, normal))
+    if code == 33:
+        result["approved_environment"] = "Native" if branch == 1 else "Workersローカル"
+        result["approved_ms"] = 100 if branch == 1 else 200
+        if branch == 1:
+            result["normal"] = dict(normal, env="Native", raw=100, replay_limit=100)
+            result["injected"]["replay_limit"] = 100
     if code == 33 and branch in (0, 1):
         rule = {"duration": ["ms", "le", 100 if branch else 200]}
         result["rule"] = rule

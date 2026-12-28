@@ -56,6 +56,18 @@ def permission(consent, pre, at):
          c.moment(pre["expires"]), "authorization window")
 
 
+def validate_assessment(reply, pre):
+    # Only the new review session can provide the post-manifest binding.
+    lines = [line for line in reply.splitlines() if line.startswith("BINDING ")]
+    need(len(lines) == 1 and [line for line in reply.splitlines()
+         if line.startswith("VERDICT:")] == ["VERDICT: APPROVE"], "missing formal review")
+    binding = c.parse(lines[0][8:])
+    expected = {key: pre[key] for key in ("unit", "generation", "baseline", "run", "session",
+                                           "scope", "candidate", "review_model")}
+    need(c.fingerprint(binding) == c.fingerprint(expected), "reviewer binding mismatch")
+    return independent.expand(reply, pre["baseline"])
+
+
 def admit(bundle, generation, previous, ledger_pin, consent_pin):
     ledger, scope = bundle / "index.json", bundle / "scope.tsv"
     index = c.parse(c.hashed(ledger, ledger_pin))
@@ -66,7 +78,7 @@ def admit(bundle, generation, previous, ledger_pin, consent_pin):
     consent = c.parse(c.hashed(bundle / "consent.json", consent_pin))
     permission(consent, pre, v.now())
     reply = subject(bundle, pre, "assessment").decode()
-    need(independent.expand(reply, pre["baseline"]) == scope.read_bytes(), "independent trial matrix")
+    need(validate_assessment(reply, pre) == scope.read_bytes(), "independent trial matrix")
     restored = c.parse(subject(bundle, pre, "restore_test"))
     need(restored["kind"] == "separate-physical-media" and restored["verified"] is True
          and restored["generation"] == generation and restored["plan"] == PLAN
@@ -139,6 +151,48 @@ def capture(out, rows, facts, reader, alive):
     need(not aborted, "interrupted; remaining cases marked not-run")
 
 
+def hold_failure(root, ticket, gen, inbox):
+    """Never undo a concurrent revocation or silently discard partial files."""
+    try:
+        with v.lock(root):
+            return v.append(root, v.history(root, ticket), "failed", gen, "interrupted", inbox)
+    except (OSError, ValueError):
+        other = Path(tempfile.mkdtemp(prefix="00a-failed-", dir=root.parent))
+        print("detached failure archive", other, flush=True)
+        with v.lock(other):
+            return v.append(other, [], "failed", gen, "detached from " + ticket, inbox)
+
+
+def complete(root, head, source, ledger_pin):
+    """Seal independently supplied completion. This code cannot issue a PASS or approval."""
+    root = v.clean(root)
+    with v.lock(root):
+        chain = v.history(root, head)
+        need([x["kind"] for x in chain[-3:]] == ["ready", "started", "submitted"], "no submission")
+        ready, started, submitted = chain[-3:]
+        before = v.inventory(source)
+        for name, value in submitted["files"].items():
+            need(before.get(name) == value, "submission changed")
+        for name, value in ready["files"].items():
+            if name != "index.json":
+                need(before.get(name) == value, "approved files changed")
+        ledger = source / "index.json"
+        index = c.parse(c.hashed(ledger, ledger_pin))
+        original = root / f"{ready['sequence']:08d}" / "payload/index.json"
+        record = index["units"]["00a"]
+        need(record["pre"] == c.parse(original.read_bytes())["units"]["00a"]["pre"]
+             and c.parse((source / "start.json").read_bytes())["start"] == record["start"]
+             and c.moment(record["end"]["stored_at"]) >= c.moment(submitted["recorded"]),
+             "submission binding")
+        need(c.evidence(c.audit(), source / "scope.tsv", index["scope"], source / "results.tsv",
+                        unit="00a", capture=source / "capture.tsv", capture_hash=index["outcome"]["capture"],
+                        review_hash=index["outcome"]["review"], ledger=ledger, ledger_hash=ledger_pin) == 288,
+             "not an initial completion")
+        need(v.inventory(source) == before, "completion changed")
+        return v.append(root, chain, "completed", submitted["generation"],
+                        "verified external completion", source, expected=before)
+
+
 def collect(root, head, ledger_pin, consent_pin):
     """Custodian owns archive/lock; runtime guests see only isolated build inputs."""
     root = v.clean(root)
@@ -171,15 +225,13 @@ def collect(root, head, ledger_pin, consent_pin):
             capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()
+        with v.lock(root):
+            print("unreviewed receipt", v.append(root, v.history(root, ticket), "submitted", gen,
+                                                 "awaiting independent review", inbox))
     except BaseException as exc:
         v.write(inbox / "interruption.json", v.blob(dict(error=type(exc).__name__, time=v.now().isoformat())))
-        with v.lock(root):
-            print("failed receipt", v.append(root, v.history(root, ticket), "failed", gen,
-                                              "interrupted", inbox), flush=True)
+        print("failed receipt", hold_failure(root, ticket, gen, inbox), flush=True)
         raise
-    with v.lock(root):
-        print("unreviewed receipt", v.append(root, v.history(root, ticket), "submitted", gen,
-                                             "awaiting independent review", inbox))
 
 
 def main():
@@ -188,12 +240,19 @@ def main():
     draft_cli = cmd.add_parser("proposal")
     draft_cli.add_argument("qualification", type=Path)
     draft_cli.add_argument("destination", type=Path)
+    close = cmd.add_parser("complete")
+    close.add_argument("private_archive", type=Path)
+    close.add_argument("source", type=Path)
+    close.add_argument("--head", required=True)
+    close.add_argument("--ledger", required=True)
     formal = cmd.add_parser("collect")
     formal.add_argument("private_archive", type=Path)
     for key in ("head", "ledger", "consent"):
         formal.add_argument("--" + key, required=True)
     args = parser.parse_args()
-    if args.op == "proposal":
+    if args.op == "complete":
+        print(complete(args.private_archive, args.head, args.source, args.ledger))
+    elif args.op == "proposal":
         doc, context = proposal(args.qualification.read_bytes())
         dest = args.destination
         dest.mkdir(mode=0o700)

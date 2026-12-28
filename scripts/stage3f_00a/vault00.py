@@ -129,7 +129,7 @@ def history(root, pin, *, recovering=False):
     return chain
 
 
-def append(root, chain, kind, generation, reason, source=None):
+def append(root, chain, kind, generation, reason, source=None, *, expected=None):
     need(reason.strip() and type(generation) is int and generation > 0, "receipt fields")
     seq = len(chain) + 1
     prev = digest(blob(chain[-1])) if chain else EMPTY
@@ -137,6 +137,7 @@ def append(root, chain, kind, generation, reason, source=None):
         source = clean(source)
         apart(clean(root), source)
         before = inventory(source)
+        need(expected is None or expected == before, "changed before commit")
     stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=root))
     files = {}
     if source:
