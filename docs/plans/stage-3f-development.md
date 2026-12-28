@@ -37,6 +37,10 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 
 | SQLと照合先 | 今回の実装と制限 |
 |---|---|
+| [BOOLAND_AGG](https://docs.snowflake.com/en/sql-reference/functions/booland_agg)・[BOOLOR_AGG](https://docs.snowflake.com/en/sql-reference/functions/boolor_agg) | 真偽値と数値を集計。0は偽。NULLを除外し、空集合・全件NULLはNULL。OVER()・PARTITION BYに対応。ウィンドウ内の並び順・フレームと名前付きウィンドウは拒否 |
+| [ADD_MONTHS](https://docs.snowflake.com/en/sql-reference/functions/add_months) | DATE・TIMESTAMPと整数月数。入力が月末なら移動先でも月末を維持。時刻は保存。非整数月数の丸めは未対応 |
+| [NEXT_DAY](https://docs.snowflake.com/en/sql-reference/functions/next_day)・[PREVIOUS_DAY](https://docs.snowflake.com/en/sql-reference/functions/previous_day) | 前後の指定曜日をDATEで返す。英語の先頭2文字で判定し、入力と同じ曜日なら7日移動 |
+| [ARRAY_COMPACT](https://docs.snowflake.com/en/sql-reference/functions/array_compact) | JSON配列の直下にあるnull要素を除去。入れ子内のnull・文字列の“null”・空文字・0は保持。SQLのNULLはNULL |
 | [COUNT_IF](https://docs.snowflake.com/en/sql-reference/functions/count_if) | 真偽値を集計。OVER句も扱う。真の行がなければNULL |
 | [TRY_TO_NUMBER・TRY_TO_DECIMAL](https://docs.snowflake.com/en/sql-reference/functions/try_to_decimal) | 文字列の符号、小数、指数を扱い、既定はNUMBER(38,0)。精度は1〜38、スケールは0〜精度未満の整数リテラル。丸め後の桁あふれや不正な文字列はNULL。書式モデルは未対応 |
 | [IS_ARRAY](https://docs.snowflake.com/en/sql-reference/functions/is_array)・[IS_OBJECT](https://docs.snowflake.com/en/sql-reference/functions/is_object) | 半構造化値の種別を判定。SQLのNULLはNULL、JSONのnullは偽 |
@@ -199,3 +203,85 @@ PATH="$bi/bin:$PATH" bash scripts/stage3f-native.sh --dashboard "$out"
 ログイン後、ダッシュボードへの遷移開始から全13行の分類名・部門名と値が表示されるまで、訂正前1,114 ms、訂正後853 ms。各1回、約100 ms間隔で確認。出力は `before.png`、`after.png`、`dashboard.json`。Supersetはローカルの一時環境で、実行後に終了する。
 
 単独利用で訂正後の数値を確認する用途には使える。APIの強制取得後にブラウザで開いており、初回のキャッシュなし表示、開いたままの自動更新、同時利用の性能は未確認。12か月前の行を前年同月として扱うため、欠損月のある実データには月の補完か前年同月との日付結合が必要。
+
+### Parquetの内部行IDを辞書化しない場合の比較
+
+内部UUIDは行ごとに異なる。書込み先の物理スキーマと管理用フィールドIDで対象列を特定し、その列だけParquetの辞書化を無効にする。利用者の同名列や行IDのない旧表は設定を変えない。[符号化試験](../../crates/engine/src/dml/encoding.rs)ではParquetメタデータから辞書ページの有無を確認し、読み戻して全列を照合する。
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --offline -p shirokuma-engine --lib dml::encoding -- --include-ignored --nocapture
+```
+
+ローカルのRust devビルドで、NULLを含む分類文字列・内部UUID・連番BIGINTの5万行を同じArrowバッチからメモリに書いた。入力生成を除き、予行1回後の6回の中央値。バイト数はこの実行例。
+
+| 設定 | 生成時間 | ファイルサイズ |
+|---|---:|---:|
+| 従来の全列辞書化、非圧縮 | 59.37 ms | 2,560,229 B |
+| 内部UUIDだけ辞書なし、非圧縮 | 44.95 ms | 2,510,094 B |
+| 内部UUIDだけ辞書なし、Snappy圧縮 | 80.75 ms | 948,223 B |
+
+生成時間を優先し、非圧縮のまま内部UUIDだけ辞書を外した。生成時間は24.3%短縮。Snappyを採用した場合の転送時間を含む優劣は未測定。
+
+前節と同じ100万件の `--million` でエンジンを5a94b58・7a17488・7a17488・5a94b58の順に比較。旧版・新版とも10回の中央値（最小〜最大）、単位はms。別の開発作業とホストを共有しており、前節の値とは直接比較しない。
+
+| 処理 | 変更前 | 変更後 |
+|---|---:|---:|
+| UPDATE | 360.8 (336.6–387.0) | 349.0 (323.7–361.7) |
+| DELETE | 351.5 (333.3–377.9) | 344.8 (317.6–363.7) |
+| MERGE | 390.0 (368.5–432.8) | 373.1 (345.9–404.6) |
+
+実際の更新では中央値が1.9〜4.3%短くなった。各測定範囲に重なりがあり、短縮率の再現性は断定できない。
+
+ストレージ転送を切り分けるため、別のローカル計測用ビルドで非圧縮の100万件を再実行した。1ファイル約2.62 MBで、16 MiBのバッファに収まる。書込み全体は `write_parquet_files` 内のプロパティ生成からwriter.close完了まで。転送区間は `UniformPartsWriter::close` 内の残りバッファの書込みとストレージ側のclose完了まで。その他は各試行で全体から転送区間を引いた値で、符号化・統計生成・メモリコピー等を含む。いずれもカタログのコミットは含まない。処理ごとに初回を除いた中央値、単位はms。
+
+| 処理 | 試行 | 書込み全体 | 転送区間 | その他 |
+|---|---:|---:|---:|---:|
+| INSERT | 19 | 144.93 | 54.63 | 91.09 |
+| UPDATE | 5 | 130.01 | 39.21 | 88.94 |
+| DELETE | 5 | 133.03 | 44.31 | 88.19 |
+| MERGE | 5 | 128.52 | 38.82 | 89.43 |
+
+### 1,000万明細でのローカル実測
+
+同じBI環境で次を実行する。前節の100万件のダッシュボードと同じ列・24か月・5分類・3部門を使う。結果は一時ディレクトリの `dashboard.json`、`before.png`、`after.png`。既存の同名ファイルは上書きされる。
+
+```sh
+out=$(mktemp -d)
+PATH="$bi/bin:$PATH" bash scripts/stage3f-native.sh --ten-million "$out"
+```
+
+[計測処理](../../scripts/stage3f_scale.py)と[分析・検算SQL](../../scripts/stage3f_dashboard.py)を参照。単独クライアントの合成データで、Rust devビルド、ローカルNode、Lakekeeper、SeaweedFS、Python 3.11、Superset 6.1.0を使用。5万件ずつ200回のINSERTは計70.451秒。全件数とIDの一意性を確認した。
+
+| 処理 | 中央値 | 最小〜最大 |
+|---|---:|---:|
+| 結合・月次集計・前年比・移動平均・順位 | 6,492.00 ms | 6,482.08〜6,558.10 ms |
+| UPDATE 1行 | 1,052.09 ms | 1,020.53〜1,059.85 ms |
+| DELETE 1行 | 1,043.76 ms | 1,016.90〜1,070.59 ms |
+| MERGE 近接3行 | 1,079.25 ms | 1,038.30〜1,132.60 ms |
+
+予行1回後に5回、Pythonのexecuteからfetchallまで測定。結果キャッシュはPythonの当該セッションで無効。分析SQLは全120組を毎回照合。ダッシュボード検証後の同じ明細表で、各処理が異なるファイルに当たるように更新・削除・MERGEを順に実行し、毎回対象キーの金額と削除結果を確認。最後に再集計してPythonの独立計算と照合し、9,999,994行を確認した。
+
+| Superset | 売上訂正前 | 訂正後 |
+|---|---:|---:|
+| 明細を分類別に集計するチャートAPI | 1,985.37 ms | 2,102.71 ms |
+| 月次表で部門別の年次差を集計するチャートAPI | 72.27 ms | 69.87 ms |
+| 月次表で12月の順位等を取得するチャートAPI | 90.84 ms | 69.07 ms |
+| API確認後のChrome画面表示 | 733 ms | 627 ms |
+
+APIはチャート設定のGETとデータのPOST（force=true）を含む。3チャートを順番に確認し、その後にログイン済みブラウザで全13行の表示を確認した。各時点1回で、画面の数値は初回アクセスの所要時間には使えない。明細と月次表ではクエリ内容が異なる。Homeの売上を1,234.56増やして月次表を再作成すると、12月の順位は3位から1位、前年同月比増減率は−0.0023%から+0.2946%に変化した。
+
+| 処理区間 | Rustエンジン | Node | Pythonクライアント | Superset |
+|---|---:|---:|---:|---:|
+| 明細投入 | 155.4 | 227.1 | 120.7 | — |
+| 分析SQL | 1,237.4 | 227.8 | 121.2 | — |
+| チャートAPI | 955.4 | 229.5 | 121.8 | 386.6 |
+| ブラウザ表示中 | 918.0 | 229.7 | 121.8 | 388.1 |
+| UPDATE | 886.3 | 230.1 | 121.8 | — |
+| DELETE | 884.7 | 229.9 | 121.8 | — |
+| MERGE | 885.6 | 230.0 | 121.8 | — |
+
+単位はMiB。各プロセスのRSSをpsで処理区間の開始時と約200 msごとに観測した区間最大値。実行ファイル名を照合し、観測スレッドの終了後に集計。予行を含み、瞬間的なピークを見落とす可能性がある。先行クエリで確保されたメモリも含むため、単独の操作で必要となる追加量には換算できない。各列の最大値の発生時刻は異なる。Chrome、Docker内のストレージ・カタログと子プロセスは集計対象外。
+
+個人の定型BIでは、月次表の再作成後に参照する方法が実用的。全明細を読む複合分析は約6.5秒かかり、連続操作では待ち時間が出る。次の調査では同じ1,000万行でファイル数を変え、更新対象の探索とコミットの時間を分けて比較する。
+
+比較用に同じ実装で100万件の `--dashboard` を再実行し、分析SQLの中央値は731.65 msだった。1,000万件では約8.9倍。1,000万件の修正前後の実行で、売上訂正前・訂正後それぞれの表示13行が一致した。上の表にはRSSの実行ファイル確認と区間開始時の観測を追加した後の実行値を記載した。実測環境はmacOS arm64で、Linuxのプロセス名切詰め対応は模擬テストのみ。
