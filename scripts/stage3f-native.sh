@@ -4,13 +4,38 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 pids=()
+project=""
+bench_compose() {
+  docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
+}
 cleanup() {
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait || true
+  if [[ -n "$project" ]]; then
+    bench_compose down -v || echo "Could not remove temporary project $project" >&2
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
+# Large repeated fixtures can exhaust the writable volumes in a shared dev stack.
+# Only the per-run random project is removed. Docker chooses free loopback ports.
+if [[ "${1:-}" == --isolated ]]; then
+  shift
+  cat >"$work/ports.yaml" <<'YAML'
+services:
+  seaweedfs:
+    ports: !override ["127.0.0.1::8333"]
+  lakekeeper:
+    ports: !override ["127.0.0.1::8181"]
+YAML
+  project="lh-3f-$(openssl rand -hex 12)"
+  bench_compose up -d --pull never
+  [[ "$(docker wait "$(bench_compose ps -aq lakekeeper-setup)")" == 0 ]]
+  catalog=$(bench_compose port lakekeeper 8181)
+  store=$(bench_compose port seaweedfs 8333)
+  [[ "$catalog" =~ ^127\.0\.0\.1:[0-9]+$ && "$store" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+fi
 start() {
   local name=$1 port=$2
   shift 2
@@ -41,6 +66,9 @@ run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
      "$SHIROKUMA_S3_ENDPOINT" == http://localhost:8333 ]]
+  if [[ -n "$project" ]]; then
+    export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
 start engine "$engine" run_engine
