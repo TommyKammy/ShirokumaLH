@@ -1004,6 +1004,45 @@ async fn merge_rolls_back_duplicate_targets_and_postcheck_failures() {
 }
 
 #[tokio::test]
+async fn merge_single_key_keeps_unmatched_nulls_and_rolls_back_duplicates() {
+    let Some(f) = fixture(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    f.owner("INSERT INTO DB.S.T VALUES (1, 10), (2, 20)").await;
+    f.owner("INSERT INTO DB.S.T VALUES (101, 30), (102, 40)")
+        .await;
+    let before = f.snapshot().await;
+    let duplicate = "MERGE INTO DB.S.T T USING (SELECT 101 AS ID UNION ALL SELECT 101) S
+        ON T.ID=S.ID WHEN MATCHED THEN DELETE";
+    assert_eq!(
+        f.engine
+            .execute(duplicate, &[f.binding()], Some(evidence()))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidParameterValue
+    );
+    assert_eq!(before, f.snapshot().await);
+    f.owner(
+        "MERGE INTO DB.S.T T USING (SELECT 101 AS ID UNION ALL SELECT 103 UNION ALL SELECT NULL) S
+        ON T.ID=S.ID WHEN MATCHED THEN UPDATE SET V=T.V+1
+        WHEN NOT MATCHED THEN INSERT VALUES(CASE WHEN S.ID IS NULL THEN 104 ELSE S.ID END, 50)",
+    )
+    .await;
+    assert_eq!(
+        pairs(&f.owner("SELECT ID,V FROM DB.S.T").await.batches),
+        [
+            (1, "10".into()),
+            (2, "20".into()),
+            (101, "31".into()),
+            (102, "40".into()),
+            (103, "50".into()),
+            (104, "50".into())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn merge_concurrent_commits_require_the_same_parent() {
     let Some(f) = fixture(&[("ID", "BIGINT")]).await else {
         return;

@@ -302,7 +302,12 @@ pub(super) fn prepare<'a>(
         let mut affected = BTreeSet::new();
         let mut inserted = vec![];
         let mut counts = [0i64; 3];
-        for batch in df.collect().await? {
+        let batches = if tasks.len() > 1 && target.policies.is_empty() {
+            dml::collect_merge(df).await?
+        } else {
+            df.collect().await?
+        };
+        for batch in batches {
             let actions = batch
                 .column(batch.num_columns() - 1)
                 .as_any()

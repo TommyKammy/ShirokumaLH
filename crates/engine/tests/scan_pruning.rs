@@ -1115,6 +1115,10 @@ async fn rewrite_candidates_keep_original_file_and_row_numbers() {
         ("update", "SELECT F,R,K+1 FROM target WHERE K=107"),
         ("delete", "SELECT F,R FROM target WHERE K=107"),
         (
+            "dynamic",
+            "SELECT t.F,t.R FROM (VALUES (107),(999)) s(v) LEFT JOIN target t ON s.v=t.K",
+        ),
+        (
             "merge",
             "SELECT t.F,t.R FROM (VALUES (107),(999)) s(v) LEFT JOIN target t ON t.K=s.v AND t.K=107 ORDER BY s.v",
         ),
@@ -1124,7 +1128,13 @@ async fn rewrite_candidates_keep_original_file_and_row_numbers() {
         let total_before = counters.total();
         let full_bytes = path_bytes(&counters, &paths);
         counters.reset();
-        let selected = batches(&ctx, sql).await;
+        let selected = if label == "dynamic" {
+            dml::collect_merge(ctx.sql(sql).await.unwrap())
+                .await
+                .unwrap()
+        } else {
+            batches(&ctx, sql).await
+        };
         let selected_bytes = path_bytes(&counters, &paths);
         let positions = |rows: &[RecordBatch]| {
             rows.iter()
@@ -1135,10 +1145,13 @@ async fn rewrite_candidates_keep_original_file_and_row_numbers() {
                 })
                 .collect::<Vec<_>>()
         };
-        let actual = positions(&selected);
-        assert_eq!(actual, positions(&full));
+        let mut actual = positions(&selected);
+        let mut expected = positions(&full);
+        actual.sort_by_key(|v| v.0.is_none());
+        expected.sort_by_key(|v| v.0.is_none());
+        assert_eq!(actual, expected);
         assert_eq!(actual[0], (Some(wanted), Some(7)));
-        if label == "merge" {
+        if label == "merge" || label == "dynamic" {
             assert_eq!(actual[1], (None, None));
         }
         eprintln!(
@@ -1170,4 +1183,67 @@ async fn rewrite_candidates_keep_original_file_and_row_numbers() {
     counters.reset();
     batches(&ctx, "SELECT F,R FROM protected WHERE K=107").await;
     assert!(path_bytes(&counters, &paths).iter().all(|n| *n > 0));
+}
+
+#[tokio::test]
+async fn merge_source_over_budget_replays_prefix_and_tail_once() {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("K", DataType::Int64, true)]));
+    let batch = |keys: Vec<Option<i64>>| {
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(keys))]).unwrap()
+    };
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-budget").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (_, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    ctx.register_table("target", Arc::new(raw)).unwrap();
+    for (name, input, n, hits) in [
+        (
+            "many",
+            vec![
+                batch((0..33).map(Some).collect()),
+                batch(vec![Some(207), None]),
+            ],
+            35,
+            11,
+        ),
+        (
+            "repeated",
+            vec![batch(vec![Some(1); 4097]), batch(vec![Some(107)])],
+            4098,
+            4098,
+        ),
+        ("nulls", vec![batch(vec![None, None])], 2, 0),
+        ("empty_src", vec![batch(vec![])], 0, 0),
+    ] {
+        let src = MemTable::try_new(schema.clone(), vec![input]).unwrap();
+        ctx.register_table(name, Arc::new(src)).unwrap();
+        counters.reset();
+        let df = ctx
+            .sql(&format!(
+                "SELECT t.K FROM {name} s LEFT JOIN target t ON t.K=s.K"
+            ))
+            .await
+            .unwrap();
+        let result = dml::collect_merge(df).await.unwrap();
+        assert_eq!(result.iter().map(|b| b.num_rows()).sum::<usize>(), n);
+        assert_eq!(
+            result
+                .iter()
+                .map(|b| b.num_rows() - b.column(0).null_count())
+                .sum::<usize>(),
+            hits
+        );
+        if hits == 0 {
+            assert_eq!(path_bytes(&counters, &paths), [0, 0, 0]);
+        }
+    }
 }

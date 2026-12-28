@@ -12,6 +12,9 @@
 //! 4. **書き込み後の検査**: `UPDATE` 後の行と `INSERT` する行が、行アクセスポリシーを満たすこと（見えない範囲へ
 //!    移せない）。満たさない行があれば、文全体を `POLICY_VIOLATION` にし、何もコミットしない。
 
+mod merge_keys;
+pub use merge_keys::collect_merge;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
