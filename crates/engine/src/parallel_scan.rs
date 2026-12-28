@@ -57,6 +57,19 @@ pub(crate) async fn split(
         }
         tasks.push(task);
     }
+    // Only use the local cache under this table's own managed data path.
+    // Clones and externally located files keep their ordinary reader.
+    let cache = cache.filter(|_| {
+        let root = format!(
+            "{}/data/",
+            scan.table().metadata().location().trim_end_matches('/')
+        );
+        tasks.iter().all(|f| {
+            f.data_file_path()
+                .strip_prefix(&root)
+                .is_some_and(|relative| !relative.contains('/'))
+        })
+    });
     // Retain scan accounting even if all files were pruned.
     let n = partitions.min(8).min(tasks.len()).max(1);
     let mut groups = vec![Vec::new(); n];

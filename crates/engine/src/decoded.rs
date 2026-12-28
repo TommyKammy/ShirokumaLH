@@ -122,6 +122,9 @@ impl Cache {
         file: FileScanTask,
         load: impl FnOnce(FileScanTask) -> Result<Batches>,
     ) -> Result<Batches> {
+        if !Self::eligible(&file) {
+            return load(file);
+        }
         if let Ok(entries) = self.entries.lock()
             && let Some(hit) = entries.iter().find(|e| e.matches(uuid, &file))
         {
