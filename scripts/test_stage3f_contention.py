@@ -14,21 +14,23 @@ class ContentionTests(unittest.TestCase):
         initial = reference(0, count)[1]
         deltas = {"a": Counter({0: 100, 1: 100}), "b": Counter({0: 700, 1: 700})}
 
-        def check(chart, python, corrupt=False):
+        def check(chart, python, corrupt=False, other=None):
             sample = dict(a="ok", b="ok")
             observed = reference(0, count, chart)[1]
             expected = reference(0, count, python)[0]
             rows = [(m, c, *v, m.year*100+m.month) for (m, c), v in expected.items()]
             if corrupt:
                 rows[0] = (*rows[0][:-2], 999, rows[0][-1])
-            validate_read(initial, Counter(), deltas, sample, observed, rows, count)
+            validate_read(initial, Counter(), deltas, sample, observed, reference(0, count, other)[1], rows, count)
             return sample["seen"], sample["python_seen"]
 
         a, b = deltas.values()
         mixed = Counter({0: 100, 1: 700})
         self.assertEqual(check({}, a), ("before", "before+a"))
         self.assertEqual(check(b, a+b), ("before+b", "before+a+b"))
-        for args in [(mixed, a), (a, mixed), (a, b), (b, a), (a, a, True)]:
+        partial = Counter({0: 100})
+        for args in [(partial, {}), ({}, partial), ({}, {}, False, partial),
+                     (a, {}, False, b), (b, {}, False, mixed), (mixed, a), (a, mixed), (a, b), (b, a), (a, a, True)]:
             with self.assertRaises(AssertionError):
                 check(*args)
 

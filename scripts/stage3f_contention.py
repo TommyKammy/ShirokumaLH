@@ -1,4 +1,4 @@
-"""Two writers, a Python KPI query and a saved Superset chart on one sales table."""
+"""Two writers, a Python KPI query and two Superset users reading a saved chart on one sales table."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -25,8 +25,8 @@ def update(cur, keys, amount):
     return "ok"
 
 
-def race(pool, first, second, chart, analyze):
-    barrier = threading.Barrier(4)
+def race(pool, first, second, chart, chart2, analyze):
+    barrier = threading.Barrier(5)
 
     def timed(call):
         barrier.wait(timeout=30)
@@ -36,18 +36,20 @@ def race(pool, first, second, chart, analyze):
 
     b = pool.submit(timed, second)
     reader = pool.submit(timed, chart)
+    other = pool.submit(timed, chart2)
     python = pool.submit(timed, analyze)
     a = timed(first)
     b, reader, python = b.result(), reader.result(), python.result()
-    calls = a, b, reader, python
+    other = other.result()
+    calls = a, b, reader, other, python
     overlap = min(t[1] for t in calls) - max(t[0] for t in calls)
     assert overlap > 0, "no overlap between both writers, Python and Superset"
 
     def ms(t):
         return round((t[1]-t[0])*1000, 2)
 
-    return dict(a=a[2], b=b[2], a_ms=ms(a), b_ms=ms(b), superset_ms=ms(reader),
-                python_ms=ms(python), overlap_ms=round(overlap*1000, 2)), reader[2], python[2]
+    return dict(a=a[2], b=b[2], a_ms=ms(a), b_ms=ms(b), superset_ms=ms(reader), superset2_ms=ms(other),
+                python_ms=ms(python), overlap_ms=round(overlap*1000, 2)), reader[2], other[2], python[2]
 
 
 def check_keys(cur, keys, changes):
@@ -67,7 +69,7 @@ def category_totals(initial, changes):
     return result
 
 
-def validate_read(initial, before, deltas, sample, observed, rows, count):
+def validate_read(initial, before, deltas, sample, observed, other, rows, count):
     # A single reader can see a prefix of some serial order of successful writes.
     # Both updates touch different categories, and have distinguishable amounts.
     states = {"before": before}
@@ -78,6 +80,9 @@ def validate_read(initial, before, deltas, sample, observed, rows, count):
     matches = [k for k, v in states.items() if category_totals(initial, v) == observed]
     assert len(matches) == 1, (sample, observed, states)
     sample["seen"] = matches[0]
+    matches = [k for k, v in states.items() if category_totals(initial, v) == other]
+    assert len(matches) == 1, (sample, other, states)
+    sample["second_seen"] = matches[0]
     totals = {}
     for _, label, _, n, revenue, *_ in rows:
         number, value = totals.get(label, (0, Decimal(0)))
@@ -86,7 +91,7 @@ def validate_read(initial, before, deltas, sample, observed, rows, count):
     assert len(matches) == 1, (sample, totals, states)
     sample["python_seen"] = matches[0]
     # Two readers of the same serial history cannot see opposite first writers.
-    assert {sample["seen"], sample["python_seen"]} != {"before+a", "before+b"}, sample
+    assert not {"before+a", "before+b"} <= {sample["seen"], sample["second_seen"], sample["python_seen"]}, sample
     verify(rows, reference(0, count, states[matches[0]])[0])
 
 
@@ -109,9 +114,9 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
     assert len({k // 50_000 for k in keys}) == len({k % 5 for k in keys}) == 4
     with lh.connect(origin, token=writer) as conn, \
             read_token(port, cur, db, wh, local_api, token) as pat, \
-            saved_chart(origin, pat, parts, fields, "ID") as (api, cid, profile), \
+            saved_chart(origin, pat, parts, fields, "ID", second_user=True) as (api, cid, profile, api2), \
             lh.connect(origin, token=analyst) as analytics, \
-            ThreadPoolExecutor(max_workers=3) as pool:
+            ThreadPoolExecutor(max_workers=4) as pool:
         second = conn.cursor()
         analysis = analytics.cursor()
         for session in (second, analysis):
@@ -124,14 +129,14 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
 
         context = api.get_chart(cid)["query_context"]
 
-        def chart(index):
+        def chart(index, client=api):
             upper = count + index + 1
-            result = api.post_chart_data(context, force=True, where=f"ID < {upper}")
+            result = client.post_chart_data(context, force=True, where=f"ID < {upper}")
             assert bi.qualified_sql(parts) in result["query"] and str(upper) in result["query"]
             assert not result.get("is_cached")
             return bi.chart_aggregate(result, profile)
 
-        assert chart(0) == initial
+        assert chart(0) == chart(1, api2) == initial
         verify(analyze(), reference(0, count)[0])
         for i in range(6):
             modes = ("same", "disjoint")
@@ -139,15 +144,16 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
                 keys_b = keys_a if mode == "same" else other
                 deltas = {"a": Counter({k: 100 for k in keys_a}), "b": Counter({k: 700 for k in keys_b})}
                 calls = {"a": lambda: update(cur, keys_a, 1), "b": lambda: update(second, keys_b, 7)}
-                index = 1 + 2 * len(samples)
-                sample, observed, rows = race(pool, calls["a"], calls["b"], lambda: chart(index), analyze)
+                index = 2 + 4 * len(samples)
+                sample, observed, second_chart, rows = race(
+                    pool, calls["a"], calls["b"], lambda: chart(index), lambda: chart(index+1, api2), analyze)
                 sample.update(mode=mode, warmup=i == 0)
                 assert sample["a"] == sample["b"] == "ok", sample
-                validate_read(initial, changes, deltas, sample, observed, rows, count)
+                validate_read(initial, changes, deltas, sample, observed, second_chart, rows, count)
                 for delta in deltas.values():
                     changes.update(delta)
                 check_keys(cur, keys, changes)
-                assert chart(index+1) == category_totals(initial, changes)
+                assert chart(index+2) == chart(index+3, api2) == category_totals(initial, changes)
                 verify(analyze(), reference(0, count, changes)[0])
                 samples.append(sample)
                 print("contention", sample, flush=True)

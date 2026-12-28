@@ -82,13 +82,16 @@ def check_chart(api, chart_id, profile, parts, expected):
 
 
 @contextmanager
-def saved_chart(origin, pat, parts, fields, identifier):
+def saved_chart(origin, pat, parts, fields, identifier, *, second_user=False):
     db = parts[0]
     server = bi.SupersetFixtureServer(
         bi_python=sys.executable, pat=pat,
         shirokumalh_pythonpaths=[Path("clients/python").resolve()],
     )
     try:
+        if second_user:
+            import secrets
+            server.second_password = secrets.token_urlsafe(24)
         server.start()
         api = bi.SupersetApi(server.base_url, server.admin_user, server.admin_password)
         api.login()
@@ -104,7 +107,12 @@ def saved_chart(origin, pat, parts, fields, identifier):
         assert profile["metric_label"] == "SUM(NET_SALES)"
         params, context = bi.build_chart_payload(ds_id, profile)
         chart_id = api.create_chart(ds_id, "Sales by category", params, context)
-        yield api, chart_id, profile
+        if second_user:
+            other = bi.SupersetApi(server.base_url, "analyst2", server.second_password)
+            other.login()
+            yield api, chart_id, profile, other
+        else:
+            yield api, chart_id, profile
     finally:
         server.stop()
 
