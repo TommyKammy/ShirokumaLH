@@ -233,6 +233,48 @@ def measure_layout(cur, output, batch_rows, join_first):
     print("OK layout", count//batch_rows, "inserts", flush=True)
 
 
+def check_mixed(port, cur, db, wh, local_api, chart, totals, count, memory, before, sql):
+    import shirokumalh as lh
+    from stage3f_scale import measure_mixed
+
+    # Opposite ends of the table, different categories, same atomic UPDATE.
+    second = count - 4
+    assert 23 % 5 != second % 5 and 23 // 50000 != second // 50000
+    reader_token = local_api(port, "POST", "/v1/sessions", {"user": "ADMIN"})["token"]
+
+    def update():
+        return cur.execute("UPDATE mart_sales SET net_sales=net_sales+1.00 WHERE id IN (?, ?)",
+                           (23, second)).fetchall()
+
+    def check(i, rows, data, latest, fresh_chart):
+        nonlocal before
+        delta = (i+1)*100
+        after = reference(123456+delta, count, {second: delta})
+        # Either committed snapshot is legal for each independent reader. Select
+        # one version by a sentinel, then compare every KPI against that version.
+        key = date(2025, 12, 1), CATEGORIES[3]
+        sentinel, = [row[4] for row in rows if row[:2] == key]
+        old = sentinel == before[0][key][2]
+        verify(rows, (before if old else after)[0])
+        observed = totals(data, count+100+2*i)
+        assert observed == before[1] or observed == after[1], observed
+        versions = dict(python_version="before" if old else "after",
+                        superset_version="before" if observed == before[1] else "after")
+        verify(latest, after[0])
+        assert totals(fresh_chart, count+101+2*i) == after[1]
+        before = after
+        return versions
+
+    # The reader owns a separate session. Use a fresh cursor for each call.
+    with lh.connect(f"http://localhost:{port}", token=reader_token) as reader:
+        rc = reader.cursor()
+        rc.execute(f"USE WAREHOUSE {wh}")
+        rc.execute(f"USE SCHEMA {db}.S")
+        rc.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+        return measure_mixed(memory, lambda: reader.cursor().execute(sql).fetchall(),
+                             lambda n: chart(count+100+n), update, check)
+
+
 def _measure(port, cur, db, wh, local_api, token, out, count, memory):
     def phase_name(name):
         if memory:
@@ -244,13 +286,17 @@ def _measure(port, cur, db, wh, local_api, token, out, count, memory):
     setup_dimension(cur)
     initial = reference(0, count)
     phase_name("analysis")
-    samples = time_analysis(cur, ANALYSIS, initial[0])
+    # Keep the timed Python SQL identical in all modes. The saved dashboard
+    # still materializes the explicit monthly rollup as an independent check.
+    sql = JOIN_FIRST if memory else ANALYSIS
+    samples = time_analysis(cur, sql, initial[0])
     phase_name("verify")
     assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(count, count)]
     phase_name("ctas")
     cur.execute("CREATE TABLE analytics AS " + ANALYSIS)
     phase_name("superset_setup")
-    report = dict(rows=count, months=24, load_seconds=load_seconds, analysis_ms=samples, renders=[])
+    report = dict(rows=count, months=24, load_seconds=load_seconds, analysis_ms=samples, renders=[],
+                  python_sql="JOIN_FIRST" if memory else "ANALYSIS", dashboard_sql="ANALYSIS")
     with read_token(port, cur, db, wh, local_api, token) as pat:
         cur.execute(f"GRANT SELECT ON TABLE {db}.S.ANALYTICS TO ROLE BI_READ")
         server = bi.SupersetFixtureServer(
@@ -297,14 +343,19 @@ def _measure(port, cur, db, wh, local_api, token, out, count, memory):
                     # Same set of IDs, distinct SQL each time, no saved-chart mutation.
                     return api.post_chart_data(saved_context, force=True, where=f"ID < {upper}")
 
-                def verify_chart(data, upper):
+                def totals(data, upper):
                     assert bi.qualified_sql(parts) in data["query"]
                     assert str(upper) in data["query"] and not data.get("is_cached")
-                    assert bi.chart_aggregate(data, profile) == expected[1]
+                    return bi.chart_aggregate(data, profile)
+
+                def verify_chart(data, upper):
+                    assert totals(data, upper) == expected[1]
 
                 report["concurrency"] = measure_concurrent(
-                    memory, count, lambda: cur.execute(ANALYSIS).fetchall(),
+                    memory, count, lambda: cur.execute(sql).fetchall(),
                     lambda rows: verify(rows, expected[0]), chart, verify_chart)
+                report["mixed"] = check_mixed(port, cur, db, wh, local_api, chart, totals,
+                                               count, memory, expected, sql)
         finally:
             try:
                 if memory:
@@ -314,7 +365,9 @@ def _measure(port, cur, db, wh, local_api, token, out, count, memory):
     if memory:
         from stage3f_scale import measure_writes
         report["writes_ms"], changes = measure_writes(cur, memory)
-        verify(cur.execute(ANALYSIS).fetchall(), reference(123456, count, changes)[0])
+        correction = (1 + len(report["mixed"]["samples"])) * 100
+        changes[count-4] += correction
+        verify(cur.execute(ANALYSIS).fetchall(), reference(123456+correction, count, changes)[0])
         assert cur.execute("SELECT COUNT(*) FROM mart_sales").fetchall() == [(count-6,)]
     return report
 
@@ -329,7 +382,7 @@ def run_dashboard(port, cur, db, wh, local_api, token, output, *, count=N):
         report["executables"] = memory.commands
         report["rss_kib"] = dict(memory.peaks)
         report["samples"] = dict(memory.samples)
-        for name in ("load", "analysis", "update", "delete", "merge", "charts", "browser", "concurrent"):
+        for name in ("load", "analysis", "update", "delete", "merge", "charts", "browser", "concurrent", "mixed"):
             assert memory.peaks[name].get("engine", 0) > 0, name
         assert memory.peaks["browser"].get("superset", 0) > 0
     else:

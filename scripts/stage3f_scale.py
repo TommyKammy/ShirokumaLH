@@ -161,3 +161,39 @@ def measure_concurrent(memory, count, analysis, verify_sql, chart, verify_chart)
                 if i:
                     results[mode].append(sample)
     return results
+
+
+def measure_mixed(memory, analysis, chart, update, check, rounds=6):
+    """Require three overlapping client calls, one valid snapshot per reader,
+    and the latest committed values on both subsequent reads.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def timed(call, barrier):
+        barrier.wait(timeout=30)
+        start = time.perf_counter()
+        result = call()
+        return start, time.perf_counter(), result
+
+    results = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for i in range(rounds):
+            memory.enter("mixed")
+            barrier = threading.Barrier(3)
+            reader = pool.submit(timed, analysis, barrier)
+            superset = pool.submit(timed, lambda: chart(2*i), barrier)
+            u, v, affected = timed(update, barrier)
+            a, b, rows = reader.result()
+            c, d, data = superset.result()
+            assert affected == [(2,)], affected
+            overlap = min(b, d, v) - max(a, c, u)
+            assert overlap > 0, "no three-way overlap"
+            memory.enter("post_commit")
+            versions = check(i, rows, data, analysis(), chart(2*i+1))
+            sample = dict(python_ms=round((b-a)*1000, 2), superset_ms=round((d-c)*1000, 2),
+                          update_ms=round((v-u)*1000, 2), overlap_ms=round(overlap*1000, 2),
+                          elapsed_ms=round((max(b, d, v)-min(a, c, u))*1000, 2),
+                          **versions)
+            print("mixed", i, sample, flush=True)
+            results.append(sample)
+    return dict(warmup=results[0], samples=results[1:])
