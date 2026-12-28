@@ -1,47 +1,45 @@
 """Run with the same PYTHONPATH and packages as stage3f-native.sh."""
 from collections import Counter
-from decimal import Decimal
 import unittest
 from unittest.mock import Mock
 
 import shirokumalh as lh
 from stage3f_contention import update, validate_read
-from stage3f_million import CATEGORIES
+from stage3f_dashboard import reference
 
 
 class ContentionTests(unittest.TestCase):
     def test_only_whole_successful_updates_are_visible(self):
-        initial = {label: (1, Decimal(10)) for label in CATEGORIES}
+        count = 1200
+        initial = reference(0, count)[1]
         deltas = {"a": Counter({0: 100, 1: 100}), "b": Counter({0: 700, 1: 700})}
 
-        def check(a, b, left, right):
-            sample = dict(a=a, b=b)
-            observed = initial.copy()
-            observed[CATEGORIES[0]] = 1, Decimal(10+left)
-            observed[CATEGORIES[1]] = 1, Decimal(10+right)
-            validate_read(initial, Counter(), deltas, sample, observed)
-            return sample["seen"]
+        def check(chart, python, corrupt=False):
+            sample = dict(a="ok", b="ok")
+            observed = reference(0, count, chart)[1]
+            expected = reference(0, count, python)[0]
+            rows = [(m, c, *v, m.year*100+m.month) for (m, c), v in expected.items()]
+            if corrupt:
+                rows[0] = (*rows[0][:-2], 999, rows[0][-1])
+            validate_read(initial, Counter(), deltas, sample, observed, rows, count)
+            return sample["seen"], sample["python_seen"]
 
-        for n, state in [(0, "before"), (1, "before+a"), (7, "before+b"), (8, "before+a+b")]:
-            self.assertEqual(check("ok", "ok", n, n), state)
-        for args in [("ok", "ok", 1, 7), ("ok", "pending_fence", 8, 8),
-                     ("COMMIT_CONFLICT", "ok", 1, 1), ("pending_fence", "pending_fence", 0, 0)]:
+        a, b = deltas.values()
+        mixed = Counter({0: 100, 1: 700})
+        self.assertEqual(check({}, a), ("before", "before+a"))
+        self.assertEqual(check(b, a+b), ("before+b", "before+a+b"))
+        for args in [(mixed, a), (a, mixed), (a, b), (b, a), (a, a, True)]:
             with self.assertRaises(AssertionError):
                 check(*args)
 
-    def test_do_not_hide_unknown_outcomes(self):
-        cur = Mock()
-        for code, state, message, expected in [
-            ("COMMIT_CONFLICT", "40001", "", "COMMIT_CONFLICT"),
-            ("CATALOG_VERSION_CHANGED", "40001", "", "CATALOG_VERSION_CHANGED"),
-            ("OPERATION_OUTCOME_UNKNOWN", "40003",
-             "A pending commit on this table requires reconciliation.", "pending_fence"),
-        ]:
-            cur.execute.side_effect = lh.Error(message, code=code, sqlstate=state)
-            self.assertEqual(update(cur, (1, 2), 1), expected)
-        cur.execute.side_effect = lh.Error("unconfirmed", code="OPERATION_OUTCOME_UNKNOWN", sqlstate="40003")
-        with self.assertRaises(lh.Error):
-            update(cur, (1, 2), 1)
+    def test_no_benchmark_resubmission(self):
+        for code, state in [("COMMIT_CONFLICT", "40001"), ("CATALOG_VERSION_CHANGED", "40001"),
+                            ("OPERATION_OUTCOME_UNKNOWN", "40003")]:
+            cur = Mock()
+            cur.execute.side_effect = lh.Error("unconfirmed", code=code, sqlstate=state)
+            with self.assertRaises(lh.Error):
+                update(cur, (1, 2), 1)
+            cur.execute.assert_called_once()
 
 
 if __name__ == "__main__":

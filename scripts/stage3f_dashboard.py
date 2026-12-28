@@ -5,6 +5,7 @@ import time
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 
 import bi_e2e as bi
@@ -45,13 +46,19 @@ WITH by_category AS (
 )""" + WINDOWS
 
 
-def reference(correction, count=N, changes=None):
+@lru_cache(maxsize=1)
+def baseline(count):
     # Independent integer-cent model, including the first two partial windows.
     counts, cents = defaultdict(int), defaultdict(int)
     for i in range(count):
         key = i % 24, i % 5
         counts[key] += 1
         cents[key] += i % 997 + 1
+    return counts, cents
+
+
+def reference(correction, count=N, changes=None):
+    counts, cents = (values.copy() for values in baseline(count))
     cents[23, 3] += correction
     for i, delta in (changes or {}).items():
         key = i % 24, i % 5

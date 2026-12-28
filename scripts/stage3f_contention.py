@@ -1,4 +1,4 @@
-"""Two independent Python writers and a saved Superset chart on one sales table."""
+"""Two writers, a Python KPI query and a saved Superset chart on one sales table."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -14,25 +14,19 @@ from stage3f_mart import read_token, saved_chart
 from stage3f_million import CATEGORIES, load_sales
 
 
+ANALYSIS = JOIN_FIRST.replace(" JOIN dim_category", " LEFT JOIN dim_category")
+
+
 def update(cur, keys, amount):
-    try:
-        rows = cur.execute(f"UPDATE mart_sales SET net_sales=net_sales+{amount}.00 "
-                           "WHERE id IN (?,?)", keys).fetchall()
-    except lh.Error as exc:
-        # Only the exact local check_physical_write fence is observable here.
-        # Keep 40003 distinct from retryable serialization failures.
-        if (exc.sqlstate == "40003" and exc.code == "OPERATION_OUTCOME_UNKNOWN"
-                and exc.message == "A pending commit on this table requires reconciliation."):
-            return "pending_fence"
-        if exc.sqlstate != "40001" or exc.code not in ("COMMIT_CONFLICT", "CATALOG_VERSION_CHANGED"):
-            raise
-        return exc.code
+    # Each call must succeed on its own. Never resubmit an ambiguous write.
+    rows = cur.execute(f"UPDATE mart_sales SET net_sales=net_sales+{amount}.00 "
+                       "WHERE id IN (?,?)", keys).fetchall()
     assert rows == [(2,)], rows
     return "ok"
 
 
-def race(pool, first, second, chart):
-    barrier = threading.Barrier(3)
+def race(pool, first, second, chart, analyze):
+    barrier = threading.Barrier(4)
 
     def timed(call):
         barrier.wait(timeout=30)
@@ -42,16 +36,18 @@ def race(pool, first, second, chart):
 
     b = pool.submit(timed, second)
     reader = pool.submit(timed, chart)
+    python = pool.submit(timed, analyze)
     a = timed(first)
-    b, reader = b.result(), reader.result()
-    overlap = min(a[1], b[1], reader[1]) - max(a[0], b[0], reader[0])
-    assert overlap > 0, "no overlap between both writers and the BI request"
+    b, reader, python = b.result(), reader.result(), python.result()
+    calls = a, b, reader, python
+    overlap = min(t[1] for t in calls) - max(t[0] for t in calls)
+    assert overlap > 0, "no overlap between both writers, Python and Superset"
 
     def ms(t):
         return round((t[1]-t[0])*1000, 2)
 
     return dict(a=a[2], b=b[2], a_ms=ms(a), b_ms=ms(b), superset_ms=ms(reader),
-                overlap_ms=round(overlap*1000, 2)), reader[2]
+                python_ms=ms(python), overlap_ms=round(overlap*1000, 2)), reader[2], python[2]
 
 
 def check_keys(cur, keys, changes):
@@ -71,7 +67,7 @@ def category_totals(initial, changes):
     return result
 
 
-def validate_read(initial, before, deltas, sample, observed):
+def validate_read(initial, before, deltas, sample, observed, rows, count):
     # A single reader can see a prefix of some serial order of successful writes.
     # Both updates touch different categories, and have distinguishable amounts.
     states = {"before": before}
@@ -82,6 +78,16 @@ def validate_read(initial, before, deltas, sample, observed):
     matches = [k for k, v in states.items() if category_totals(initial, v) == observed]
     assert len(matches) == 1, (sample, observed, states)
     sample["seen"] = matches[0]
+    totals = {}
+    for _, label, _, n, revenue, *_ in rows:
+        number, value = totals.get(label, (0, Decimal(0)))
+        totals[label] = number + n, value + revenue
+    matches = [k for k, v in states.items() if category_totals(initial, v) == totals]
+    assert len(matches) == 1, (sample, totals, states)
+    sample["python_seen"] = matches[0]
+    # Two readers of the same serial history cannot see opposite first writers.
+    assert {sample["seen"], sample["python_seen"]} != {"before+a", "before+b"}, sample
+    verify(rows, reference(0, count, states[matches[0]])[0])
 
 
 def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000):
@@ -93,6 +99,7 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
     parts = db, "S", "MART_SALES"
     fields = {"ID", "SOLD_MONTH", "CATEGORY", "UNITS", "NET_SALES"}
     writer = local_api(port, "POST", "/v1/sessions", {"user": "ADMIN"})["token"]
+    analyst = local_api(port, "POST", "/v1/sessions", {"user": "ADMIN"})["token"]
     initial = reference(0, count)[1]
     changes = Counter()
     samples = []
@@ -103,11 +110,18 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
     with lh.connect(origin, token=writer) as conn, \
             read_token(port, cur, db, wh, local_api, token) as pat, \
             saved_chart(origin, pat, parts, fields, "ID") as (api, cid, profile), \
-            ThreadPoolExecutor(max_workers=2) as pool:
+            lh.connect(origin, token=analyst) as analytics, \
+            ThreadPoolExecutor(max_workers=3) as pool:
         second = conn.cursor()
-        second.execute(f"USE WAREHOUSE {wh}")
-        second.execute(f"USE SCHEMA {db}.S")
-        second.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+        analysis = analytics.cursor()
+        for session in (second, analysis):
+            session.execute(f"USE WAREHOUSE {wh}")
+            session.execute(f"USE SCHEMA {db}.S")
+            session.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+
+        def analyze():
+            return analysis.execute(ANALYSIS).fetchall()
+
         context = api.get_chart(cid)["query_context"]
 
         def chart(index):
@@ -118,6 +132,7 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
             return bi.chart_aggregate(result, profile)
 
         assert chart(0) == initial
+        verify(analyze(), reference(0, count)[0])
         for i in range(6):
             modes = ("same", "disjoint")
             for mode in modes if i % 2 == 0 else reversed(modes):
@@ -125,23 +140,15 @@ def run_contention(port, cur, db, wh, local_api, token, output, count=10_000_000
                 deltas = {"a": Counter({k: 100 for k in keys_a}), "b": Counter({k: 700 for k in keys_b})}
                 calls = {"a": lambda: update(cur, keys_a, 1), "b": lambda: update(second, keys_b, 7)}
                 index = 1 + 2 * len(samples)
-                sample, observed = race(pool, calls["a"], calls["b"], lambda: chart(index))
+                sample, observed, rows = race(pool, calls["a"], calls["b"], lambda: chart(index), analyze)
                 sample.update(mode=mode, warmup=i == 0)
-                validate_read(initial, changes, deltas, sample, observed)
-                for name in calls:
-                    if sample[name] == "ok":
-                        changes.update(deltas[name])
-                check_keys(cur, keys, changes)
-                # Retry only an explicitly rejected transaction, once, after
-                # checking the actual winners. Do not replay ambiguous errors.
-                for name, call in calls.items():
-                    if sample[name] in ("COMMIT_CONFLICT", "CATALOG_VERSION_CHANGED"):
-                        start = time.perf_counter()
-                        assert call() == "ok"
-                        sample["retry_ms"] = round((time.perf_counter()-start)*1000, 2)
-                        changes.update(deltas[name])
+                assert sample["a"] == sample["b"] == "ok", sample
+                validate_read(initial, changes, deltas, sample, observed, rows, count)
+                for delta in deltas.values():
+                    changes.update(delta)
                 check_keys(cur, keys, changes)
                 assert chart(index+1) == category_totals(initial, changes)
+                verify(analyze(), reference(0, count, changes)[0])
                 samples.append(sample)
                 print("contention", sample, flush=True)
         verify(cur.execute(JOIN_FIRST).fetchall(), reference(0, count, changes)[0])
