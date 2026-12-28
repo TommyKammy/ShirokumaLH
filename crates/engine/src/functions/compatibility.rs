@@ -4,7 +4,7 @@ use datafusion::arrow::datatypes::FieldRef;
 use datafusion::logical_expr::ReturnFieldArgs;
 
 pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
-    let window = if name == "COUNT_IF" {
+    let window = if matches!(name, "BOOLAND_AGG" | "BOOLOR_AGG" | "COUNT_IF") {
         f.over.take()
     } else {
         None
@@ -12,6 +12,28 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
     let args = positional_exprs(f)
         .ok_or_else(|| syntax(format!("{name} expects positional arguments")))?;
     match (name, args.as_slice()) {
+        ("BOOLAND_AGG" | "BOOLOR_AGG", [_]) => {
+            if let Some(window) = &window
+                && !matches!(window, ast::WindowType::WindowSpec(spec)
+                if spec.window_name.is_none() && spec.order_by.is_empty() && spec.window_frame.is_none())
+            {
+                return Err(unsupported(
+                    "Boolean aggregate windows support only PARTITION BY",
+                ));
+            }
+            let mut value = f.clone();
+            set_name(&mut value, "__lh_aggregate_bool")?;
+            set_name(
+                f,
+                if name == "BOOLAND_AGG" {
+                    "bool_and"
+                } else {
+                    "bool_or"
+                },
+            )?;
+            replace_args(f, vec![Expr::Function(value)])?;
+            f.over = window;
+        }
         ("COUNT_IF", [_]) => {
             // Validate before DataFusion can implicitly coerce the condition.
             // SUM ignores NULLs and yields NULL for empty or all-false groups.
@@ -139,6 +161,7 @@ fn decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Operation {
+    AggregateBool,
     CountIf,
     Number,
     Split,
@@ -188,6 +211,11 @@ impl ScalarUDFImpl for Compatible {
     fn return_type(&self, types: &[DataType]) -> DFResult<DataType> {
         let text = |ty: &DataType| is_string_like(ty) || *ty == DataType::Null;
         match (&self.op, types) {
+            (Operation::AggregateBool, [ty])
+                if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
+            {
+                Ok(DataType::Boolean)
+            }
             (Operation::CountIf, [DataType::Boolean | DataType::Null]) => Ok(DataType::Int64),
             (Operation::Number, [_, format, ..]) if is_string_like(format) => Err(engine_error(
                 unsupported("Numeric format models are not supported"),
@@ -442,6 +470,13 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Utf8(result)
                 }
+                Operation::AggregateBool => ScalarValue::Boolean(match input {
+                    ScalarValue::Boolean(v) => v,
+                    ref n if n.is_null() => None,
+                    ScalarValue::Float32(Some(x)) => Some(x != 0.0),
+                    ScalarValue::Float64(Some(x)) => Some(x != 0.0),
+                    n => Some(n != ScalarValue::new_zero(&n.data_type())?),
+                }),
                 Operation::CountIf => ScalarValue::Int64(
                     matches!(input, ScalarValue::Boolean(Some(true))).then_some(1),
                 ),
@@ -728,6 +763,7 @@ fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
 
 pub(super) fn register(ctx: &SessionContext) {
     for (name, op, arity) in [
+        ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (
             "__lh_last_day_month",

@@ -565,3 +565,50 @@ async fn business_calendar_month_ends_and_strict_weekdays() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn boolean_groups_distinguish_zero_false_and_all_null() {
+    check(
+        "SELECT BOOLAND_AGG(v), BOOLOR_AGG(v) FROM
+        (VALUES (1,1),(1,NULL),(2,-1),(2,0),(3,NULL)) t(k,v) GROUP BY k ORDER BY k",
+        &[
+            Some("true"),
+            Some("true"),
+            Some("false"),
+            Some("true"),
+            None,
+            None,
+        ],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(v) OVER (PARTITION BY k), BOOLOR_AGG(v) OVER ()
+        FROM (VALUES (1,FALSE),(1,NULL),(2,TRUE)) t(k,v) ORDER BY k",
+        &[
+            Some("false"),
+            Some("true"),
+            Some("false"),
+            Some("true"),
+            Some("true"),
+            Some("true"),
+        ],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(NULL), BOOLOR_AGG(TRUE) FROM (SELECT 1) t WHERE FALSE",
+        &[None, None],
+    )
+    .await;
+    check(
+        "SELECT BOOLAND_AGG(CAST('0' AS NUMBER(5,2))),BOOLOR_AGG(CAST('-0' AS DOUBLE))",
+        &[Some("false"), Some("false")],
+    )
+    .await;
+    for sql in [
+        "SELECT BOOLAND_AGG('1')",
+        "SELECT BOOLOR_AGG(FALSE) OVER (ORDER BY 1)",
+        "SELECT BOOLAND_AGG(TRUE) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+    ] {
+        assert!(query(sql).await.is_err(), "{sql}");
+    }
+}

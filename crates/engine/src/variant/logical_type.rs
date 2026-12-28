@@ -865,9 +865,8 @@ impl<'a> ScopeCastPass<'a> {
                         "ARRAY_SIZE" | "__LH_ARRAY_SIZE" => Some("BIGINT"),
                         "ARRAY_REVERSE" | "__LH_ARRAY_REVERSE" | "OBJECT_KEYS"
                         | "__LH_OBJECT_KEYS" => Some("ARRAY"),
-                        "IS_ARRAY" | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => {
-                            Some("BOOLEAN")
-                        }
+                        "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOL_AND" | "BOOL_OR" | "IS_ARRAY"
+                        | "__LH_IS_ARRAY" | "IS_OBJECT" | "__LH_IS_OBJECT" => Some("BOOLEAN"),
                         "PREVIOUS_DAY"
                         | "__LH_PREVIOUS_DAY"
                         | "NEXT_DAY"
