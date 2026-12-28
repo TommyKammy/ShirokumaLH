@@ -1,5 +1,5 @@
 // 制御プレーンの文の操作ID と SHOW OPERATIONS（段階1Aの1A-01、仕様書 §3.6.1・§3.6.7）。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { writeOutcome } from "../src/account/service";
 import { CoreFailure, uuid7 } from "../src/core/wasm";
 import { Harness, errorCode, standardSetup } from "./harness";
@@ -290,7 +290,7 @@ async function rewriteHarness(send = async () => '{"kind":"unknown"}') {
     },
     async reconcileData() { return '{"kind":"unknown"}'; },
   } });
-  await standardSetup(h);
+  const { admin } = await standardSetup(h);
   const record = h.log.entries.find((entry) => entry.type === "execute" && entry.sql === "CREATE WAREHOUSE wh");
   if (record?.type !== "execute") throw new Error("missing admin session");
   const run = (id: string, stop?: string) => h.account.durableWrite(record.session, rewrite, id,
@@ -299,7 +299,7 @@ async function rewriteHarness(send = async () => '{"kind":"unknown"}') {
     if (point === "prepared") onPrepare = fn;
     else onCheck = fn;
   };
-  return { h, session: record.session, run, block, counts: () => [inspections, sends] };
+  return { h, admin, session: record.session, run, block, counts: () => [inspections, sends] };
 }
 
 it.each(["prepared", "claim"])("settles an unsent rewrite at %s, never resends a claimed write", async (point) => {
@@ -358,4 +358,33 @@ it("queues fresh rewrites by physical table before inspection and releases on fa
   release();
   await Promise.all([first, second]);
   expect(order).toEqual(["first", "other", "second"]);
+});
+
+it("expires a queued rewrite on time without opening a gap in the table queue", async () => {
+  const { h, admin, session } = await rewriteHarness();
+  await h.ok(admin, "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 1");
+  let release!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  const order: string[] = [];
+  const run = (label: string) => h.account.withInsertLease(session, rewrite, uuid7(), async () => {
+    order.push(label);
+    if (label === "first") await hold;
+    throw new Error("stop");
+  }, async () => {}, undefined, undefined, undefined, undefined, undefined, undefined, () => {});
+  vi.useFakeTimers();
+  try {
+    const first = expect(run("first")).rejects.toThrow("stop");
+    const second = expect(run("second")).rejects.toMatchObject({ code: "QUEUE_TIMEOUT" });
+    await vi.advanceTimersByTimeAsync(1001);
+    await second;
+    const third = expect(run("third")).rejects.toThrow("stop");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(order).toEqual(["first"]);
+    release();
+    await Promise.all([first, third]);
+    expect(order).toEqual(["first", "third"]);
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
 });

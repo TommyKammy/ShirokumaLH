@@ -39,7 +39,7 @@ import {
 import { runAiSql, type AiSqlHost } from "../ai/sql-service";
 import { runMlSql, type MlSqlHost } from "../ml/service";
 import type { MlAction } from "../ml/contracts";
-import { checkDeadline } from "../mcp/deadline";
+import { checkDeadline, scheduleDeadline } from "../mcp/deadline";
 import type { AiSqlPlan } from "../ai/sql-batch";
 import {
   ASSISTANT_DEADLINE_MS,
@@ -3072,6 +3072,8 @@ export class AccountService {
       if (!rewriteWait || state.kind !== "inspect_insert") return proceed(state);
       const target = state;
       const key = "rewrite:" + JSON.stringify([target.namespace, target.table]);
+      const seconds = this.sessionInfo(session).statement_queued_timeout_in_seconds;
+      const queueDeadline = seconds > 0 ? started + seconds * 1000 : undefined;
       return this.withOperation(key, async () => {
         rewriteWait(Math.max(0, this.clock() - started));
         const current = probe();
@@ -3080,7 +3082,7 @@ export class AccountService {
              current.warehouse !== target.warehouse || current.request !== target.request))
           throw edgeError("CATALOG_VERSION_CHANGED", "Rewrite target changed while waiting.");
         return proceed(current);
-      }, deadlineMs);
+      }, deadlineMs, queueDeadline);
     }, deadlineMs);
   }
 
@@ -3229,28 +3231,35 @@ export class AccountService {
       uploadTarget,
       queryId,
       deadlineMs,
-      sequenceRewrite ? (ms) => {
-        queuedMs += ms;
-        const seconds = this.sessionInfo(session).statement_queued_timeout_in_seconds;
-        if (seconds > 0 && queuedMs >= seconds * 1000)
-          throw edgeError("QUEUE_TIMEOUT", "Timed out waiting for a previous rewrite.");
-      } : undefined,
+      sequenceRewrite ? (ms) => { queuedMs += ms; } : undefined,
     );
   }
 
-  private async withOperation<T>(operationId: string, work: () => Promise<T>, deadlineMs?: number): Promise<T> {
+  private async withOperation<T>(operationId: string, work: () => Promise<T>, deadlineMs?: number, queueDeadline?: number): Promise<T> {
     const key = operationId.replaceAll("-", "").toLowerCase();
     const previous = this.operations.get(key);
     let release!: () => void;
-    const current = new Promise<void>((resolve) => { release = resolve; });
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    // A timed-out waiter must never let the next writer pass its predecessor.
+    const current = previous ? previous.then(() => done) : done;
     this.operations.set(key, current);
+    const timeout = () => edgeError("QUEUE_TIMEOUT", "Timed out waiting for a previous rewrite.");
     try {
-      if (previous) await previous;
+      if (previous && queueDeadline !== undefined) {
+        let cancel!: () => void;
+        const expiry = new Promise<never>((_, reject) => {
+          cancel = scheduleDeadline(queueDeadline, this.clock, () => reject(timeout()));
+        });
+        try { await Promise.race([previous, expiry]); } finally { cancel(); }
+      } else if (previous) await previous;
       checkDeadline(deadlineMs);
+      if (queueDeadline !== undefined && this.clock() >= queueDeadline) throw timeout();
       return await work();
     } finally {
       release();
-      if (this.operations.get(key) === current) this.operations.delete(key);
+      void current.then(() => {
+        if (this.operations.get(key) === current) this.operations.delete(key);
+      });
     }
   }
 
