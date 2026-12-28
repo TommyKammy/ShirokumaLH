@@ -148,7 +148,11 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
         started = time.perf_counter()
         source, groups = extract(
-            cur, json.loads(journal.read_text())["source"], 2, stream=True
+            cur,
+            json.loads(journal.read_text())["source"],
+            2,
+            stream=True,
+            journal=dest / "extract2.json",
         )
         timings["history"] = time.perf_counter() - started
         assert groups == 2
@@ -232,9 +236,77 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             ) as verify_second,
             monthly_transaction(cur, journal),
         ):
-            cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
+            if os.getenv("SHIROKUMA_SESSION_TX") == "1" and count >= 200000:
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Barrier
+
+                import shirokumalh as lh
+                from stage3f_restart import admin_token
+
+                staged, release = Barrier(3, timeout=120), Barrier(3, timeout=120)
+
+                def writer(changes):
+                    with lh.connect(origin, token=admin_token(port)) as conn:
+                        c = conn.cursor()
+                        c.execute(f"USE WAREHOUSE {wh}")
+                        c.execute(f"USE SCHEMA {db}.S")
+                        c.execute("BEGIN")
+                        for key, d in changes:
+                            c.execute(
+                                f"UPDATE mart_sales SET net_sales=net_sales{d:+d} WHERE id={key}"
+                            )
+                        staged.wait()
+                        release.wait()
+                        start = time.perf_counter()
+                        c.execute("COMMIT")
+                        return time.perf_counter() - start
+
+                def abort_on_failure(job):
+                    if job.exception():
+                        staged.abort()
+                        release.abort()
+
+                with ThreadPoolExecutor(2) as pool:
+                    jobs = [
+                        pool.submit(writer, x)
+                        for x in ([(23, 1), (60023, 1)], [(120023, -1)])
+                    ]
+                    for job in jobs:
+                        job.add_done_callback(abort_on_failure)
+                    staged.wait()
+                    try:
+                        invoke("staged", "test", 1, 2)
+                    finally:
+                        release.wait()
+                    timings["commit_seconds"] = [job.result() for job in jobs]
+                # Key 23 already gained one in the first increment.
+                for key, d in [(23, 2), (60023, 1), (120023, -1)]:
+                    assert cur.execute(
+                        f"SELECT net_sales FROM mart_sales WHERE id={key}"
+                    ).fetchone() == (Decimal(key % 997 + 1) / 100 + d,)
+            else:
+                cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
             started = time.perf_counter()
-            source, groups = extract(cur, recovered["source"], 3, stream=True)
+            checkpoint = dest / "extract3.json"
+            cmd = [
+                sys.executable,
+                str(root / "scripts/stage3f_history.py"),
+                str(checkpoint),
+                recovered["source"],
+                "3",
+            ]
+            if "LH_ARM" in env:
+                stopped = subprocess.run(cmd, env=env, timeout=90, check=False)
+                pending = json.loads(checkpoint.read_text())
+                assert stopped.returncode == -signal.SIGKILL and "groups" not in pending
+                subprocess.run(cmd, env=env, timeout=90, check=True)
+                assert (
+                    json.loads(checkpoint.read_text())["operation"]
+                    == pending["operation"]
+                )
+            source, groups = extract(
+                cur, recovered["source"], 3, stream=True, journal=checkpoint
+            )
             timings["next_history"] = time.perf_counter() - started
             assert groups == 1
             run = invoke("second", "run", 2, 3)

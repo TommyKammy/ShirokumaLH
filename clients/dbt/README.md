@@ -43,3 +43,15 @@ SHIROKUMA_DECODED_CACHE_MIB=1024 bash scripts/stage3f-native.sh --isolated --dbt
 dbt増分実行から公開ワーカーの再起動まで、読取専用Python接続とSupersetの2アカウントが同じ公開表を繰り返し読む。各応答は旧版または新版に一致し、新版を見た後は旧版に戻らないことを検査する。Superset側は同一の読取専用接続を共有する。timings.jsonのpython・admin・analyst2には版別の観測数と最大応答秒数を記録する。
 
 複合障害試験は上記コマンドの `--isolated --dbt-flow` を `--isolated --lost-commit --dbt-flow` に置き換える。2回目の変更キー保存時、隔離カタログへのプロキシが成功応答を1回だけ遮断する。同じ操作ID・同じSQLを再提出し、1グループの反映を確認する。出力のsecond_readersは2回目の参照結果。親プロセスごと停止した場合の自動再開は対象外。
+
+### ローカルの並行更新と再開試験
+
+上記の隔離環境・dbtとBI用のPythonを準備し、出力先に未作成のディレクトリを指定する。
+
+```sh
+SHIROKUMA_SESSION_TX=1 bash scripts/stage3f-native.sh --isolated --lost-commit --dbt-flow /tmp/lh-dbt-new
+```
+
+既定1,000万件。20万件以上で2セッションが別のIDを予約し、未確定中にdbt testを実行後、同時にCOMMITを要求する。1回目にID 23へ+1、2回目に一方が23と60023へ+1、他方が120023へ−1。3行の最終値と同じ月・分類への純増1を別々に照合する。PythonとSupersetの参照先は公開済みのreleased。元表で2つのCOMMITが同時に可視化される保証はない。
+
+専用ディレクトリのextract2.jsonとextract3.jsonは各回の前後のスナップショットを指す文ID、連番と操作IDを送信前に保存する。第2増分で応答喪失後に抽出プロセスを停止し、同じ操作IDで再開する。Stream残件0を確認して件数を追記する。抽出中は元表を固定し、抽出者は1つに限る。境界が変われば停止する。試験全体の途中再起動には対応しない。
