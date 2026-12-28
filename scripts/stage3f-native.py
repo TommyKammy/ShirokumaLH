@@ -188,6 +188,21 @@ def test_clock(cur):
     print("OK native time and timestamp parts, rollover and CTAS")
 
 
+def test_pair_rollback(cur):
+    cur.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+    cur.execute("CREATE TABLE pair_target (id BIGINT, v BIGINT NOT NULL)")
+    for key in range(1, 4):
+        cur.execute("INSERT INTO pair_target VALUES (?, ?)", (key, key))
+    # Whichever file is invalid, the successful sibling must stay invisible.
+    for key in range(1, 4):
+        check_error(cur, f"UPDATE pair_target SET v=CASE WHEN id={key} THEN NULL ELSE v+1 END",
+                    "POLICY_VIOLATION")
+        assert cur.execute("SELECT * FROM pair_target ORDER BY id").fetchall() == [(1, 1), (2, 2), (3, 3)]
+    assert cur.execute("UPDATE pair_target SET v=v+1").fetchall() == [(3,)]
+    assert cur.execute("SELECT * FROM pair_target ORDER BY id").fetchall() == [(1, 2), (2, 3), (3, 4)]
+    print("OK native multi-file statement rollback and next write")
+
+
 def test_sparse_dates(cur):
     """Keep untouched rows across separate writes and a date correction."""
     cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
@@ -251,6 +266,7 @@ def main(port, bi, million, dashboard, ten_million, contention, layout, batch_ro
                 test_clock(cur)
                 test_text_number(cur)
                 test_sparse_dates(cur)
+                test_pair_rollback(cur)
                 if bi:
                     from stage3f_mart import verify_mart
                     verify_mart(port, cur, db.upper(), wh.upper(), local_api, token)
