@@ -16,27 +16,27 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur, months=12, count=N):
-    assert count > 0 and count % 50000 == 0
+def load_sales(cur, months=12, count=N, batch_rows=50_000):
+    assert batch_rows in (50_000, 100_000) and count > 0 and count % batch_rows == 0
     cur.execute("""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
                  units BIGINT, net_sales NUMBER(12,2))""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")
     cur.execute("INSERT INTO delta_sales VALUES (?), (?), (?)", KEYS)
-    # One INSERT per 50k consecutive IDs. Avoid a million client round trips.
+    # One INSERT per range of consecutive IDs. Avoid a million client round trips.
     digits = ",".join(f"({i})" for i in range(10))
     case = " ".join(f"WHEN {i} THEN '{s}'" for i, s in enumerate(CATEGORIES))
     start = time.perf_counter()
-    for offset in range(0, count, 50000):
+    for offset in range(0, count, batch_rows):
         cur.execute(f"""INSERT INTO mart_sales
             WITH digits AS (SELECT * FROM (VALUES {digits}) t(n)),
             sales AS (SELECT {offset}+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n AS id
                       FROM digits a CROSS JOIN digits b CROSS JOIN digits c
-                      CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < 5)
+                      CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < {batch_rows // 10_000})
             SELECT id, DATEADD(month,id%{months},DATE '2024-01-01'),
                    CASE id%5 {case} END, id%7+1,
                    CAST((id%997+1)*0.01 AS NUMBER(12,2)) FROM sales""")
         if offset % 250000 == 0:
-            print("Loaded", offset + 50000, flush=True)
+            print("Loaded", offset + batch_rows, flush=True)
     seconds = round(time.perf_counter()-start, 3)
     print(f"Load {count} rows: {seconds}s", flush=True)
     return seconds

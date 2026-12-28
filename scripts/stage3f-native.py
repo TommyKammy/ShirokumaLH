@@ -179,7 +179,7 @@ def test_sparse_dates(cur):
         (11, None, 20), (13, None, 20)]
 
 
-def main(port, bi, million, dashboard, ten_million):
+def main(port, bi, million, dashboard, ten_million, layout, batch_rows, join_first):
     db = "F" + secrets.token_hex(8)
     wh = "W" + db
     token = admin_token(port)
@@ -190,10 +190,13 @@ def main(port, bi, million, dashboard, ten_million):
             cur.execute(f"USE WAREHOUSE {wh}")
             cur.execute(f"CREATE DATABASE {db}")
             try:
-                if million or dashboard or ten_million:
+                if million or dashboard or ten_million or layout:
                     cur.execute(f"CREATE SCHEMA {db}.S")
                     cur.execute(f"USE SCHEMA {db}.S")
-                    if ten_million:
+                    if layout:
+                        from stage3f_dashboard import measure_layout
+                        measure_layout(cur, layout, batch_rows, join_first)
+                    elif ten_million:
                         from stage3f_dashboard import run_dashboard
                         run_dashboard(port, cur, db.upper(), wh.upper(), local_api, token,
                                       ten_million, count=10_000_000)
@@ -229,5 +232,10 @@ if __name__ == "__main__":
     mode.add_argument("--bi", action="store_true", help="run the local Superset sales mart test")
     mode.add_argument("--dashboard", metavar="DIR", help="render a local million-row dashboard and save evidence")
     mode.add_argument("--ten-million", metavar="DIR", help="measure writes, analytics, RSS and dashboard locally")
+    mode.add_argument("--layout", metavar="DIR", help="compare layouts of ten million sales without BI")
+    parser.add_argument("--batch-rows", type=int, choices=[50000, 100000], help="rows per INSERT in --layout")
+    parser.add_argument("--join-first", action="store_true", help="benchmark original SQL in --layout")
     args = parser.parse_args()
-    main(args.port, args.bi, args.million, args.dashboard, args.ten_million)
+    if (args.batch_rows or args.join_first) and not args.layout:
+        parser.error("--batch-rows/--join-first require --layout")
+    main(args.port, args.bi, args.million, args.dashboard, args.ten_million, args.layout, args.batch_rows or 50000, args.join_first)

@@ -12,12 +12,7 @@ from stage3f_mart import read_token
 from stage3f_million import CATEGORIES, N, load_sales
 
 DEPTS = ("Media", "Grocery", "Household", "Household", "Household")
-ANALYSIS = """
-WITH monthly AS (
-    SELECT s.sold_month, s.category, d.dept, COUNT(*) AS lines, CAST(SUM(s.net_sales) AS NUMBER(18,2)) AS revenue
-    FROM mart_sales s JOIN dim_category d ON s.category = d.category
-    GROUP BY s.sold_month, s.category, d.dept
-), trends AS (
+WINDOWS = """, trends AS (
     SELECT sold_month, category, dept, lines, revenue,
         LAG(revenue,12) OVER (PARTITION BY category ORDER BY sold_month) AS prior_sales,
         AVG(CAST(revenue AS DOUBLE)) OVER (PARTITION BY category ORDER BY sold_month
@@ -31,6 +26,23 @@ SELECT sold_month, category, dept, lines, revenue, revenue-prior_sales AS yoy_ch
        EXTRACT(YEAR FROM sold_month)*100 + EXTRACT(MONTH FROM sold_month) AS period_id
 FROM trends
 """
+
+JOIN_FIRST = """
+WITH monthly AS (
+    SELECT s.sold_month, s.category, d.dept, COUNT(*) AS lines, CAST(SUM(s.net_sales) AS NUMBER(18,2)) AS revenue
+    FROM mart_sales s JOIN dim_category d ON s.category = d.category
+    GROUP BY s.sold_month, s.category, d.dept
+)""" + WINDOWS
+
+# One row per dimension key is checked when loading this specific mart.
+ANALYSIS = """
+WITH by_category AS (
+    SELECT sold_month, category, COUNT(*) AS lines, CAST(SUM(net_sales) AS NUMBER(18,2)) AS revenue
+    FROM mart_sales GROUP BY sold_month, category
+), monthly AS (
+    SELECT t.sold_month, t.category, d.dept, t.lines, t.revenue
+    FROM by_category t JOIN dim_category d ON t.category = d.category
+)""" + WINDOWS
 
 
 def reference(correction, count=N, changes=None):
@@ -174,6 +186,53 @@ def check_dashboard(api, saved, expected, api_times):
     return visible
 
 
+def setup_dimension(cur):
+    cur.execute("CREATE TABLE dim_category (category VARCHAR, dept VARCHAR)")
+    cur.execute("INSERT INTO dim_category VALUES " + ",".join(["(?,?)"] * len(DEPTS)),
+                [v for pair in zip(CATEGORIES, DEPTS, strict=True) for v in pair])
+    assert cur.execute("SELECT COUNT(DISTINCT category) FROM dim_category").fetchall() == [(len(DEPTS),)]
+
+
+def time_analysis(cur, sql, expected):
+    verify(cur.execute(sql).fetchall(), expected)
+    samples = []
+    for _ in range(5):
+        start = time.perf_counter()
+        rows = cur.execute(sql).fetchall()
+        samples.append(round((time.perf_counter() - start) * 1000, 2))
+        verify(rows, expected)
+    print("Verified analytic SQL (ms)", samples, flush=True)
+    return samples
+
+
+def measure_layout(cur, output, batch_rows, join_first):
+    """Use a fresh engine per layout. Run the high-memory uniqueness check last."""
+    from stage3f_scale import ResidentMemory, measure_writes
+    count = 10_000_000
+    out = Path(output).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    cur.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+    with ResidentMemory().monitor() as memory:
+        memory.enter("load")
+        seconds = load_sales(cur, months=24, count=count, batch_rows=batch_rows)
+        setup_dimension(cur)
+        initial = reference(0, count)
+        sql = JOIN_FIRST if join_first else ANALYSIS
+        memory.enter("analysis")
+        samples = time_analysis(cur, sql, initial[0])
+        writes, changes = measure_writes(cur, memory)
+        memory.enter("verify")
+        expected = reference(0, count, changes)[0]
+        for query in (ANALYSIS, JOIN_FIRST):
+            verify(cur.execute(query).fetchall(), expected)
+        assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(count-6, count-6)]
+    report = dict(rows=count, join_first=join_first, batch_rows=batch_rows, inserts=count//batch_rows,
+                  load_seconds=seconds, analysis_ms=samples, writes_ms=writes,
+                  rss_kib=memory.peaks, samples=memory.samples, executables=memory.commands)
+    (out / "layout.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("OK layout", count//batch_rows, "inserts", flush=True)
+
+
 def _measure(port, cur, db, wh, local_api, token, out, count, memory):
     def phase_name(name):
         if memory:
@@ -182,21 +241,12 @@ def _measure(port, cur, db, wh, local_api, token, out, count, memory):
     cur.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
     phase_name("load")
     load_seconds = load_sales(cur, months=24, count=count)
-    phase_name("verify")
-    assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(count, count)]
-    cur.execute("CREATE TABLE dim_category (category VARCHAR, dept VARCHAR)")
-    cur.execute("INSERT INTO dim_category VALUES " + ",".join(["(?,?)"] * len(DEPTS)),
-                [v for pair in zip(CATEGORIES, DEPTS, strict=True) for v in pair])
+    setup_dimension(cur)
     initial = reference(0, count)
     phase_name("analysis")
-    verify(cur.execute(ANALYSIS).fetchall(), initial[0])
-    samples = []
-    for _ in range(5):
-        start = time.perf_counter()
-        rows = cur.execute(ANALYSIS).fetchall()
-        samples.append(round((time.perf_counter() - start) * 1000, 2))
-        verify(rows, initial[0])
-    print("Verified analytic SQL (ms)", samples, flush=True)
+    samples = time_analysis(cur, ANALYSIS, initial[0])
+    phase_name("verify")
+    assert cur.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales").fetchall() == [(count, count)]
     phase_name("ctas")
     cur.execute("CREATE TABLE analytics AS " + ANALYSIS)
     phase_name("superset_setup")
