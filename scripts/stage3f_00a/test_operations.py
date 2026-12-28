@@ -296,7 +296,17 @@ class Temporary(unittest.TestCase):
         start = job.start_files(inbox, consent, v.blob(consent), pre, at)
         opened = v.append(self.root, v.history(self.root, ready), "started", 1, "fixture", inbox)
         job.capture(inbox, rows, job.facts_for(pre, consent, at.isoformat(), context, rows), healthy, lambda: None)
-        sealed = v.append(self.root, v.history(self.root, opened), "submitted", 1, "fixture", inbox)
+        file = inbox / "start.json"
+        saved = file.read_bytes()
+        file.unlink()
+        for altered in (None, b"changed"):
+            if altered:
+                v.write(file, altered)
+            with self.assertRaisesRegex(ValueError, "started evidence"):
+                job.submit(self.root, opened, 1, inbox, rows)
+        file.unlink()
+        v.write(file, saved)
+        sealed = job.submit(self.root, opened, 1, inbox, rows)
         stored = clock()
         shutil.copytree(inbox, payload, dirs_exist_ok=True)
         captured = c.read_rows((payload / "capture.tsv").read_bytes(), c.CAPTURE)

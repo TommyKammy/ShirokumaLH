@@ -1,10 +1,7 @@
 """00a keeper entry point. No implicit authorization, test switch or review issuance."""
 import argparse
-import json
-import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 import draft
@@ -163,6 +160,26 @@ def hold_failure(root, ticket, gen, inbox):
             return v.append(other, [], "failed", gen, "detached from " + ticket, inbox)
 
 
+def unchanged_start(started, inventory):
+    need(started["kind"] == "started" and "start.json" in started["files"] and
+         all(inventory.get(k) == value for k, value in started["files"].items()),
+         "started evidence replaced")
+
+
+def submit(root, ticket, gen, inbox, rows):
+    with v.lock(root):
+        chain = v.history(root, ticket)
+        before = v.inventory(inbox)
+        unchanged_start(chain[-1], before)
+        records = c.read_rows((inbox / "capture.tsv").read_bytes(), c.CAPTURE)
+        need([line[:12] for line in records.values()] == rows, "not the approved trials")
+        for i, line in enumerate(records.values()):
+            name = f"raw/{i:04}.txt"
+            need(before[name][1] == line[-1], "raw submission changed")
+        return v.append(root, chain, "submitted", gen, "awaiting independent review",
+                        inbox, expected=before)
+
+
 def complete(root, head, source, ledger_pin):
     """Seal independently supplied completion. This code cannot issue a PASS or approval."""
     root = v.clean(root)
@@ -170,6 +187,7 @@ def complete(root, head, source, ledger_pin):
         chain = v.history(root, head)
         need([x["kind"] for x in chain[-3:]] == ["ready", "started", "submitted"], "no submission")
         ready, started, submitted = chain[-3:]
+        unchanged_start(started, submitted["files"])
         before = v.inventory(source)
         for name, value in submitted["files"].items():
             need(before.get(name) == value, "submission changed")
@@ -225,9 +243,7 @@ def collect(root, head, ledger_pin, consent_pin):
             capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()
-        with v.lock(root):
-            print("unreviewed receipt", v.append(root, v.history(root, ticket), "submitted", gen,
-                                                 "awaiting independent review", inbox))
+        print("unreviewed receipt", submit(root, ticket, gen, inbox, rows))
     except BaseException as exc:
         v.write(inbox / "interruption.json", v.blob(dict(error=type(exc).__name__, time=v.now().isoformat())))
         print("failed receipt", hold_failure(root, ticket, gen, inbox), flush=True)
