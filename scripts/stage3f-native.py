@@ -97,6 +97,22 @@ def test_ctas(port, writer, db, wh):
                          "BIGINT", "ARRAY", "NUMBER(4,2)", "DATE", "TIME"], types
 
 
+def test_sparse_dates(cur):
+    """Keep untouched rows across separate writes and a date correction."""
+    cur.execute("CREATE TABLE sales (id BIGINT, d DATE, cents BIGINT)")
+    for i, day in enumerate(("1969-12-31", "1970-01-01", "1970-01-02"), start=1):
+        cur.execute(f"INSERT INTO sales VALUES ({i}, DATE '{day}', 10), ({i+10}, NULL, 20)")
+    selected = """SELECT id, cents FROM sales
+                  WHERE d IN (DATE '1969-12-31', DATE '1970-01-02') ORDER BY id"""
+    assert cur.execute(selected).fetchall() == [(1, 10), (3, 10)]
+    cur.execute("UPDATE sales SET d = DATE '1970-01-01' WHERE id IN (1, 3)")
+    assert cur.execute(selected).fetchall() == []
+    assert cur.execute("SELECT id FROM sales WHERE d = DATE '1970-01-01' ORDER BY id").fetchall() == [
+        (1,), (2,), (3,)]
+    assert cur.execute("SELECT id, cents FROM sales ORDER BY id").fetchall() == [
+        (1, 10), (2, 10), (3, 10), (11, 20), (12, 20), (13, 20)]
+
+
 def main(port):
     db = "F" + secrets.token_hex(8)
     wh = "W" + db
@@ -108,11 +124,13 @@ def main(port):
             cur.execute(f"CREATE DATABASE {db}")
             try:
                 test_ctas(port, cur, db, wh)
+                test_sparse_dates(cur)
             finally:
                 cur.execute(f"DROP DATABASE {db}")
         finally:
             cur.execute(f"DROP WAREHOUSE {wh}")
     print("OK native CTAS: SELECT, persisted and empty tables, schema, second session, precision rejection")
+    print("OK native sparse dates: three inserts, date correction, no missing or duplicated rows")
 
 
 if __name__ == "__main__":

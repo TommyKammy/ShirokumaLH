@@ -179,6 +179,10 @@ impl Storage for CountingStorage {
 // ---- 合成テーブル ----
 
 fn metadata(location: &str) -> TableMetadata {
+    metadata_with_key(location, PrimitiveType::Long)
+}
+
+fn metadata_with_key(location: &str, key: PrimitiveType) -> TableMetadata {
     let schema = Schema::builder()
         .with_schema_id(0)
         .with_fields(vec![
@@ -187,11 +191,7 @@ fn metadata(location: &str) -> TableMetadata {
                 "ID",
                 Type::Primitive(PrimitiveType::Long),
             )),
-            Arc::new(NestedField::optional(
-                2,
-                "K",
-                Type::Primitive(PrimitiveType::Long),
-            )),
+            Arc::new(NestedField::optional(2, "K", Type::Primitive(key))),
             Arc::new(NestedField::optional(
                 3,
                 "PAYLOAD",
@@ -548,6 +548,10 @@ async fn rename_maps_with_snapshot_field_id_and_keeps_pruning() {
         per_path[2], 0,
         "renamed column filter must still skip the last file: {per_path:?}"
     );
+    counters.reset();
+    let rows = ids(&batches(&ctx, "SELECT ID FROM DB.S.T WHERE K_RENAMED IN (1,201)").await);
+    assert_eq!(rows, [1, 21]);
+    assert_eq!(counters.path(&paths[1]), 0);
 }
 
 #[tokio::test]
@@ -863,6 +867,10 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
         filtered_paths, all_paths,
         "masked-column filtering must read the same files as the unfiltered scan"
     );
+    counters.reset();
+    let rows = batches(&masked_ctx, "SELECT ID, K FROM DB.S.T WHERE K IN (1,201)").await;
+    assert!(ids(&rows).is_empty());
+    assert_eq!(path_bytes(&counters, &paths), all_paths);
 
     let pinned = PinnedTable::pin(table, None, None).unwrap();
     let measured = ResolvedPolicies {
@@ -883,6 +891,10 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
     counters.reset();
     let rows = ids(&batches(&protected_ctx, "SELECT ID FROM DB.S.T").await);
     let row_access_paths: Vec<u64> = paths.iter().map(|path| counters.path(path)).collect();
+    counters.reset();
+    let sparse = batches(&protected_ctx, "SELECT ID FROM DB.S.T WHERE K IN (1,201)").await;
+    assert_eq!(ids(&sparse), [21]);
+    assert_eq!(path_bytes(&counters, &paths), row_access_paths);
     assert_eq!(rows, (10..30).collect::<Vec<_>>());
     assert!(
         row_access_paths.iter().all(|&bytes| bytes > 0),
@@ -893,4 +905,165 @@ async fn protected_table_disables_pruning_and_does_not_use_masked_column_stats()
         "MEASURE protected masked_all={all_paths:?} masked_filtered={filtered_paths:?} \
          row_access={row_access_paths:?}"
     );
+}
+
+#[tokio::test]
+async fn sparse_equalities_skip_the_middle_file() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://scan-sparse").await;
+    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    for predicate in [
+        "K IN (1, 201, 201)",
+        "K = 1 OR 201 = K",
+        "K IN (0,1,2,3,4,200,201,202,203,204)",
+        "K IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215)",
+    ] {
+        let sql = format!("SELECT ID, K FROM DB.S.T WHERE {predicate} ORDER BY ID");
+        counters.reset();
+        let reference = ids(&batches(
+            &ctx,
+            &sql.replacen("WHERE K", "WHERE ABS(K)", 1)
+                .replace("= K", "= ABS(K)"),
+        )
+        .await);
+        let full = path_bytes(&counters, &paths);
+        counters.reset();
+        let actual = ids(&batches(&ctx, &sql).await);
+        let filtered = path_bytes(&counters, &paths);
+        eprintln!("MEASURE {predicate} full={full:?} filtered={filtered:?}");
+        assert_eq!(actual, reference);
+        assert!(full.iter().all(|&n| n > 0));
+        assert_eq!(filtered[1], 0, "{sql}");
+        assert!(filtered[0] > 0 && filtered[2] > 0);
+    }
+}
+
+#[tokio::test]
+async fn one_percent_sparse_selection_skips_row_groups() {
+    let (pinned, path, counters) = row_group_table(ReadCounters::default()).await;
+    let ctx = unprotected_session(pinned).await;
+    let sql = "SELECT K, PAYLOAD FROM DB.S.T WHERE K IN (7, 87, 257)";
+    counters.reset();
+    let reference = batches(&ctx, &sql.replace("WHERE K", "WHERE ABS(K)")).await;
+    let full = counters.path(&path);
+    counters.reset();
+    let actual = batches(&ctx, sql).await;
+    let filtered = counters.path(&path);
+    eprintln!("MEASURE sparse 3/300 full={full} filtered={filtered}");
+    assert_eq!(row_keys(&actual), vec![7, 87, 257]);
+    assert_eq!(row_keys(&actual), row_keys(&reference));
+    assert!(filtered > 0 && filtered < full);
+}
+
+#[tokio::test]
+async fn sparse_dates_keep_duplicate_rows_and_files_with_unknown_stats() {
+    use datafusion::arrow::array::Date32Array;
+    use iceberg::spec::DataFileBuilder;
+
+    let counters = ReadCounters::default();
+    let base = table_on(
+        metadata_with_key("memory://scan-days", PrimitiveType::Date),
+        counting_file_io(counters.clone()),
+    );
+    let mut files = Vec::new();
+    for (index, day) in [-1, 0, 1, 2].into_iter().enumerate() {
+        let id = index as i64;
+        let batch = RecordBatch::try_new(
+            arrow_schema(&base),
+            vec![
+                Arc::new(Int64Array::from(vec![id, id, id])),
+                Arc::new(Date32Array::from(vec![Some(day), Some(day), None])),
+                Arc::new(StringArray::from(vec!["d"; 3])),
+            ],
+        )
+        .unwrap();
+        let mut written = dml::write_data_files(&base, vec![batch], &evidence(index as u128 + 1))
+            .await
+            .unwrap();
+        let file = written.pop().unwrap();
+        if day == 2 {
+            // The manifest cannot establish whether this file can be skipped.
+            files.push(
+                DataFileBuilder::default()
+                    .content(file.content_type())
+                    .file_path(file.file_path().to_owned())
+                    .file_format(file.file_format())
+                    .record_count(file.record_count())
+                    .file_size_in_bytes(file.file_size_in_bytes())
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+            );
+        } else {
+            files.push(file);
+        }
+    }
+    let paths: Vec<_> = files.iter().map(|f| f.file_path().to_owned()).collect();
+    let table = commit_added(&base, files, 10).await;
+    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    for (filter, expected) in [
+        ("K = DATE '1969-12-31'", vec![0, 0]),
+        (
+            "K IN (DATE '1969-12-31', DATE '1970-01-02')",
+            vec![0, 0, 2, 2],
+        ),
+        (
+            "K IN (DATE '1969-12-31', DATE '1970-01-03')",
+            vec![0, 0, 3, 3],
+        ),
+    ] {
+        counters.reset();
+        let sql = format!("SELECT ID FROM DB.S.T WHERE {filter}");
+        assert_eq!(ids(&batches(&ctx, &sql).await), expected);
+        let reads = path_bytes(&counters, &paths);
+        eprintln!("MEASURE {filter} data={reads:?}");
+        assert_eq!(reads[1], 0);
+        assert!(
+            reads[3] > 0,
+            "missing file metrics must not exclude a candidate"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sparse_filter_rejects_unsafe_or_excessive_sets() {
+    use datafusion::logical_expr::TableProviderFilterPushDown::{Inexact, Unsupported};
+    use datafusion::prelude::{ident, lit};
+    let (table, _) = three_file_table(ReadCounters::default(), "memory://set-limits").await;
+    let table = PinnedTable::pin(table, None, None).unwrap();
+    let list = |n: i64| ident("K").in_list((0..n).map(lit).collect(), false);
+    for (expr, expected) in [
+        (list(32), Inexact),
+        (list(33), Unsupported),
+        (list(0), Unsupported),
+        (
+            ident("K").in_list(vec![lit(1i64), lit(2i64)], true),
+            Unsupported,
+        ),
+        (
+            ident("K").in_list(
+                vec![lit(1i64), lit(datafusion::scalar::ScalarValue::Int64(None))],
+                false,
+            ),
+            Unsupported,
+        ),
+        (
+            ident("K").in_list(vec![lit(1i32), lit(2i32)], false),
+            Unsupported,
+        ),
+        (
+            ident("K").eq(lit(1i64)).or(ident("ID").eq(lit(1i64))),
+            Unsupported,
+        ),
+        (
+            ident("PAYLOAD").in_list(vec![lit("a"), lit("b")], false),
+            Unsupported,
+        ),
+    ] {
+        assert_eq!(
+            table.supports_filters_pushdown(&[&expr]).unwrap(),
+            vec![expected],
+            "{expr}"
+        );
+    }
 }
