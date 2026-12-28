@@ -154,17 +154,22 @@ def probe(port, phase, path):
                     ).fetchall() == [(1, 15), (3, 30)]
                     cur.execute("BEGIN")
                     cur.execute("UPDATE points SET amount=amount+1 WHERE id=1")
-                    for direct in ("/*update*/ UPDATE TEST_DB.S.points SET amount=0", "DELETE FROM points WHERE id=3","INSERT INTO points VALUES (4,11)", "MERGE INTO points t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE"):
+                    for direct in (
+                        "/*update*/ UPDATE TEST_DB.S.points SET amount=0",
+                        "DELETE FROM points WHERE id=3",
+                        "INSERT INTO points VALUES (4,11)",
+                        "MERGE INTO points t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE",
+                    ):
                         try:
                             reader.execute(direct)
                         except lh.Error as err:
-                            assert err.code=="COMMIT_CONFLICT",err
+                            assert err.code == "COMMIT_CONFLICT", err
                         else:
                             raise AssertionError(direct)
                     reader.execute("UPDATE sales SET id=4 WHERE id=4")
                     cur.execute("ROLLBACK")
                     reader.execute("UPDATE points SET amount=15 WHERE id=1")
-                    print("OK direct DML exclusion",flush=True)
+                    print("OK direct DML exclusion", flush=True)
                     print("OK native point transaction", flush=True)
                     for action in ("ROLLBACK", "COMMIT"):
                         cur.execute("BEGIN")
@@ -204,6 +209,37 @@ def probe(port, phase, path):
                         raise AssertionError("duplicate insert")
                     cur.execute("ROLLBACK")
                     print("OK session mixed writes, ranges and reads", flush=True)
+                    cur.execute(
+                        "CREATE TABLE typed (id BIGINT, label VARCHAR, sold DATE, net NUMBER(12,2))"
+                    )
+                    cur.execute(
+                        "INSERT INTO typed VALUES (1,'old',DATE '2024-01-01',10.20),(3,'other',DATE '2024-02-01',3.00)"
+                    )
+                    cur.execute("BEGIN")
+                    cur.execute(
+                        "INSERT INTO typed (label,id,sold,net) VALUES ('雪''山',2,DATE '2024-02-29',12.30)"
+                    )
+                    cur.execute("UPDATE typed SET label='雪''山' WHERE id=1")
+                    cur.execute("UPDATE typed SET sold=DATE '2024-02-29' WHERE id=1")
+                    cur.execute("UPDATE typed SET net=net+0.15 WHERE id IN (2,1,1)")
+                    from datetime import date
+                    from decimal import Decimal
+
+                    wanted = [
+                        (1, "雪'山", date(2024, 2, 29), Decimal("10.35")),
+                        (2, "雪'山", date(2024, 2, 29), Decimal("12.45")),
+                    ]
+                    sql = "SELECT id,label,sold,net FROM typed WHERE id IN (1,2)"
+                    assert sorted(cur.execute(sql).fetchall()) == wanted
+                    assert cur.execute(
+                        "SELECT label,COUNT(*),SUM(net) FROM typed WHERE sold=DATE '2024-02-29' GROUP BY label"
+                    ).fetchall() == [("雪'山", 2, Decimal("22.80"))]
+                    assert cur.execute(
+                        "SELECT MIN(net),MAX(net) FROM typed WHERE net>10.00"
+                    ).fetchall() == [(Decimal("10.35"), Decimal("12.45"))]
+                    cur.execute("COMMIT")
+                    assert sorted(reader.execute(sql).fetchall()) == wanted
+                    print("OK typed writes, IN and GROUP BY", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
 
