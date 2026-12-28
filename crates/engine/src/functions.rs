@@ -2026,10 +2026,15 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
                     .map_err(|e| DataFusionError::Execution(e.to_string()))?,
             );
         }
-        let found = text
-            .char_indices()
-            .nth((pos - 1) as usize)
-            .and_then(|(start, _)| {
+        let start = if pos == 1 {
+            Some(0)
+        } else {
+            text.char_indices()
+                .nth((pos - 1) as usize)
+                .map(|(offset, _)| offset)
+        };
+        let found = start
+            .and_then(|start| {
                 last.as_ref()?
                     .find_iter(&text[start..])
                     .nth((n - 1) as usize)
@@ -2107,6 +2112,11 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, StringArray};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
+    #[tokio::test]
+    async fn regexp_empty_and_unicode() {
+        let rows=run("SELECT REGEXP_SUBSTR('', 'a*'),REGEXP_SUBSTR('あ1い2','[0-9]',3),REGEXP_SUBSTR('a','a',1,2)").await.unwrap();
+        assert_eq!(rows[0], [Some(String::new()), Some("2".into()), None]);
+    }
     #[tokio::test]
     async fn window_aggregates_keep_rows() {
         let rows=run("SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k").await.unwrap();
