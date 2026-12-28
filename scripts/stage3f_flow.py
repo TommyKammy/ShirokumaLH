@@ -36,18 +36,27 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         if not all(r['status'] == ('pass' if command=='test' else 'success')
                    and r['adapter_response']['query_id'] for r in result['results']):
             raise RuntimeError('unverified dbt result')
+        if command == 'run':
+            events = json.loads((folder/'lineage.json').read_text())['events']
+            model = next(e for e in events if e['table']=='monthly')
+            if model['origins']['net_sales'] != ['mart_sales.net_sales'] or model['origins']['code'] != ['category_map.code']:
+                raise RuntimeError("incomplete lineage")
         return result
 
     invoke('seed','seed',0,1)
     assert cur.execute("SELECT category FROM category_map ORDER BY code").fetchall() == [(x,) for x in CATEGORIES]
     count = int(os.environ.get("LH_FLOW_ROWS", "10000000"))
+    timings['rows'] = count
     timings['load'] = load_sales(cur,24,count)
     cur.execute("UPDATE mart_sales SET sold_month=DATE '2026-01-01' WHERE id=0")
     cur.execute("CREATE TABLE changed_groups AS SELECT DISTINCT 1 AS seq,sold_month,category FROM mart_sales")
+    from stage3f_publish import publish, save
+    journal = dest/'checkpoint.json'
     invoke('initial','run',0,1)
     invoke('quality','test',0,1)
     cur.execute("CREATE TABLE released AS SELECT * FROM monthly")
 
+    save(journal,dict(high=1))
     from stage3f_dashboard import reference
     from datetime import date
     origin = f"http://localhost:{port}"
@@ -81,8 +90,25 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             report = invoke(label,'run',1,2)
             assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone()==(2,)
             assert report["results"][-1]["adapter_response"]["rows_affected"]==affected
-        invoke('final_test','test',1,2)
-        cur.execute("INSERT OVERWRITE INTO released SELECT * FROM monthly")
+        checks = invoke('final_test','test',1,2)
+        batch = dict(low=1, high=2, model=report["metadata"]["invocation_id"],
+                     tests=checks["metadata"]["invocation_id"])
+        check("unpublished",False)
+
+        def lost_response():
+            raise ConnectionError("simulated interruption after commit")
+
+        try:
+            publish(cur,journal,batch,lost_response)
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("interruption not exercised")
+        started = time.perf_counter()
+        recovered = publish(cur,journal,batch)
+        timings['reconciliation'] = time.perf_counter()-started
+        if publish(cur,journal,batch) != recovered or recovered["high"] != 2:
+            raise RuntimeError("checkpoint mismatch")
         check("after",True)
     (dest/'timings.json').write_text(json.dumps(timings, indent=2))
     print("OK integrated",timings)

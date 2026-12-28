@@ -1,0 +1,44 @@
+"""Single-writer publication checkpoint. A missing proof never permits a resend."""
+import json
+import os
+import time
+import uuid
+
+
+def save(path, state):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as stream:
+        json.dump(state, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def operation():
+    value = (time.time_ns() // 1_000_000) << 80 | (7 << 76)
+    return str(uuid.UUID(int=value | (uuid.uuid4().int & ((1 << 76)-1))))
+
+
+def publish(cur, path, batch, after_send=None):
+    """Only enter with a validated candidate and a private journal per stream."""
+    state = json.loads(path.read_text())
+    if state.get("pending"):
+        if state["pending"] != batch:
+            raise RuntimeError("resolve the earlier publication first")
+        op = str(uuid.UUID(state["operation"]))
+        rows = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+        if len(rows) != 1 or rows[0][0] != op or rows[0][2] != "COMMITTED":
+            raise RuntimeError("no commit proof; publication remains pending")
+    elif state.get("published") == batch:
+        return state
+    else:
+        if state["high"] != batch["low"] or batch["high"] <= batch["low"]:
+            raise ValueError("overlap or gap in change interval")
+        op = operation()
+        save(path, {**state, "pending":batch, "operation":op})
+        cur.execute("INSERT OVERWRITE INTO released SELECT * FROM monthly", operation_id=op)
+        if after_send:
+            after_send()
+    state = {"published":batch, "operation":op, "high":batch["high"]}
+    save(path,state)
+    return state
