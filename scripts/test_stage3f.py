@@ -661,6 +661,20 @@ class TestEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile coverage"):
             check.evidence(self.conditions, self.manifest, self.approved)
 
+    def test_late_impact_requires_qualified_unit(self):
+        self.make_bundle(None, additional=("01c-001",))
+        check.evidence(self.conditions, self.manifest, self.approved)
+        for code in ("01c-001", "01c-002"):
+            row = next(r for r in self.scope if r[1] == code)
+            original = row[3]
+            row[3] = "1"
+            self.freeze()
+            with self.assertRaisesRegex(ValueError, "trial profile"):
+                check.evidence(self.conditions, self.manifest, self.approved)
+            row[3] = original
+        self.freeze()
+        self.assertEqual(self.verify(self.rows, None), 4506)
+
     def test_all_slots(self):
         self.make_bundle(None)
         self.assertEqual(self.verify(self.rows, None), 4506)

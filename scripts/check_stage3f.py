@@ -18,8 +18,8 @@ FIELDS = ["条件ID", "由来", "指摘", "入力・着眼点", "期待結果", 
 EXPECTED = ["registry", "id", "environment", "case", "candidate", "baseline",
             "input", "oracle", "counterexample", "evidence", "owner", "reviewer"]
 CAPTURE = EXPECTED + ["sha256"]
-SUMMARY = "60549cdc830127e334bf1cdf6dc55392b5ada5ae7a76676c07c24d4e5c81ecfb"
-SOURCES = "21ac0b09843ad1dde92e0a3710dec4c53ae498a7a54ef0b1e7f0a6a2035ce82c"
+SUMMARY = "619acaaaea0a2f328f1f5371feaac067b929c5e11a79796f7abd6b1add13e884"
+SOURCES = "2e0fe3fb4b9e1c2f4e7025f22ccb43002b249942ca46cdee8ac585de3543b776"
 ACTUAL = EXPECTED + ["result", "file", "sha256"]
 
 
@@ -370,7 +370,8 @@ def release_checks(folder, expected, meta, conditions):
     covered = set()
     # For multiple profiles, require full evidence for every contributing unit.
     expanded = any(len(spec["configs"]) > 1 for spec in release["environments"].values())
-    original_units = {code[:3] for code in sources} if expanded else set()
+    # A newly assessed unit needs qualified, fresh records even with one profile.
+    original_units = {code[:3] for code in (sources if expanded else extra)}
     for k, row in expected.items():
         require(row[10] != impact["approved_by"], "impact owner")
         if integrated(k[0][:3]) or k[0][:3] in original_units:
@@ -630,7 +631,7 @@ def evidence(conditions, manifest, approved_hash, results=None, unit=None,
     carried = inherited(inherit, inherit_hash, expected, meta, conditions, hashes, approved_hash)
     if "06c" in meta:
         require(not any(k[0][:3] in meta["06c"]["_fresh_units"] for k in carried),
-                "expanded profiles require fresh records")
+                "source units require fresh records")
     if results is None:
         require(not capture and not capture_hash and not review_hash, "capture requires results")
         return len(expected)
