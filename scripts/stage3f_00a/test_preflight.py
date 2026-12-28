@@ -25,7 +25,7 @@ def simulate(record, expected):
 class Preflight(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.scope, cls.baseline, cls.context = draft.draft()
+        cls.scope, cls.baseline, cls.context = draft.expand(check.audit()["00a"])
         cls.expected = {
             "B-0": cls.context["dependencies"]["local_acceptance"],
             "conditions": check.LOCK, "standards": check.fingerprint(cls.baseline["rules"]),
@@ -38,7 +38,7 @@ class Preflight(unittest.TestCase):
         }
 
     def test_draft_integrity(self):
-        files = draft.package()
+        files = draft.package((self.scope, self.baseline, self.context))
         stamp = check.digest(files["SHA256SUMS"])
         self.assertEqual(self.baseline["context"],
                          {k: check.fingerprint(v) for k, v in self.context.items()})

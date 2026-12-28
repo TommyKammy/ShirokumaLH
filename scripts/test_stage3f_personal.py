@@ -34,7 +34,7 @@ class Synthetic:
     def __init__(self, root):
         self.root = root
         (root / "objects").mkdir()
-        self.context = draft.draft()[2]
+        self.context = draft.expand(c.audit()["00a"])[2]
         self.data = old.TestEvidence()
         self.data.root = root
         self.data.dump = self.dump

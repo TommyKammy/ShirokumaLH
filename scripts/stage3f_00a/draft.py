@@ -36,7 +36,10 @@ def trials(conditions):
 
 
 def draft():
-    conditions = verify_plan()
+    return expand(verify_plan())
+
+
+def expand(conditions):
     rows = list(trials(conditions))
     require(len(rows) == len({tuple(r[1:4]) for r in rows}) == 288, "draft expansion")
     for env in check.ENVS:
@@ -76,8 +79,8 @@ def draft():
     return scope, baseline, context
 
 
-def package():
-    scope, baseline, context = draft()
+def package(documents):
+    scope, baseline, context = documents
     files = {"scope.draft.tsv": scope.encode()}
     for name, data in (("00a.draft", baseline), ("context.draft", context)):
         files[name + ".json"] = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
@@ -102,7 +105,7 @@ def main():
     parser.add_argument("directory", type=Path, help="review-only directory")
     parser.add_argument("--verify", metavar="SHA256", help="verify an existing draft against its index and source")
     args = parser.parse_args()
-    files = package()
+    files = package(draft())
     if args.verify is None:
         args.directory.mkdir(mode=0o700, exist_ok=False)
         for name, content in files.items():
