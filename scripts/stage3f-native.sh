@@ -9,6 +9,7 @@ bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
 cleanup() {
+  trap '' INT TERM
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait || true
@@ -18,6 +19,8 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # Large repeated fixtures can exhaust the writable volumes in a shared dev stack.
 # Only the per-run random project is removed. Docker chooses free loopback ports.
 if [[ "${1:-}" == --isolated ]]; then
