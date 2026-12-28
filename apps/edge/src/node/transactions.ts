@@ -41,6 +41,8 @@ export function transactions(db: DatabaseSync) {
         if (result.ok) clear();
         return result;
       }
+      if (state.pending && state.context !== context)
+        throw edgeError("COMMIT_CONFLICT", "Restore original session context and retry COMMIT.");
       if (state.context !== context || state.aborted)
         throw edgeError("COMMIT_CONFLICT", "Transaction aborted. Issue ROLLBACK.");
       if (cmd === "COMMIT") {
