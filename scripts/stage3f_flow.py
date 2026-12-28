@@ -3,8 +3,8 @@
 import json
 import os
 import signal
-import sys
 import subprocess
+import sys
 import time
 from collections import defaultdict
 from decimal import Decimal
@@ -100,11 +100,22 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     parts = db, "S", "RELEASED"
     fields = {"SOLD_MONTH", "CATEGORY", "CODE", "LINES", "NET_SALES"}
 
-    def check(label, changed):
+    def oracle(changed):
         ref = reference(0, count, {0: None, 23: 100} if changed else {0: None})[0]
         expected = {k: (v[1], v[2]) for k, v in ref.items()}
         if not changed:
             expected[date(2026, 1, 1), "Books"] = (1, Decimal("0.01"))
+        totals = defaultdict(lambda: (0, Decimal(0)))
+        for (_, category), (_, amount) in expected.items():
+            n, v = totals[category]
+            totals[category] = n + 1, v + amount
+        return expected, totals
+
+    versions = (oracle(False), oracle(True))
+    from stage3f_readers import readers
+
+    def check(label, changed):
+        expected, totals = versions[int(changed)]
         started = time.perf_counter()
         rows = cur.execute(
             "SELECT sold_month,category,lines,net_sales FROM released"
@@ -114,17 +125,20 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             len(rows) == len(expected)
             and {(m, c): (n, v) for m, c, n, v in rows} == expected
         )
-        totals = defaultdict(lambda: (0, Decimal(0)))
-        for (_, category), (_, amount) in expected.items():
-            n, v = totals[category]
-            totals[category] = n + 1, v + amount
+        if label == "unpublished":
+            return
         started = time.perf_counter()
         check_chart(api, cid, profile, parts, totals)
         timings[label + "_bi"] = time.perf_counter() - started
 
     with (
         read_token(port, cur, db, wh, local_api, token, released=True) as pat,
-        saved_chart(origin, pat, parts, fields, "LINES") as (api, cid, profile),
+        saved_chart(origin, pat, parts, fields, "LINES", second_user=True) as (
+            api,
+            cid,
+            profile,
+            other,
+        ),
     ):
         check("before", False)
         cur.execute("DELETE FROM mart_sales WHERE id=0")
@@ -145,7 +159,12 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
                 "SELECT * FROM released ORDER BY sold_month, category"
             ).fetchall()
         )
-        with monthly_transaction(cur, journal):
+        with (
+            readers(
+                origin, pat, parts, (api, other), cid, profile, versions, timings
+            ) as verify_pending,
+            monthly_transaction(cur, journal),
+        ):
             for label, affected in (("delta", 2), ("retry", 0)):
                 report = invoke(label, "run", 1, 2)
                 assert cur.execute("SELECT COUNT(*) FROM delta_months").fetchone() == (
@@ -175,11 +194,13 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             stopped = subprocess.run(
                 worker + ["--interrupt-after-commit"],
                 env=dict(env, LH_BATCH=json.dumps(batch)),
+                check=False,
                 timeout=90,
             )
             pending = json.loads(journal.read_text())
             if stopped.returncode != -signal.SIGKILL or pending["pending"] != batch:
                 raise RuntimeError("publication worker did not stop with pending batch")
+            verify_pending()
             started = time.perf_counter()
             subprocess.run(worker, env=env, check=True, timeout=90)
             recovered = json.loads(journal.read_text())

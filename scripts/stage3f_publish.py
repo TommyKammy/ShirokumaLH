@@ -1,10 +1,10 @@
 """Single-writer publication checkpoint. A missing proof never permits a resend."""
 
-from contextlib import contextmanager
 import json
 import os
 import time
 import uuid
+from contextlib import contextmanager
 
 # SHOW OPERATIONS stores the statement label, not the original SQL text.
 PUBLISH_KIND = "INSERT OVERWRITE"
@@ -76,6 +76,7 @@ def monthly_transaction(cur, journal):
 def worker(path, interrupt):
     """Fresh client process. Recover solely from the local journal."""
     import signal
+
     import shirokumalh as lh
 
     def stop():
