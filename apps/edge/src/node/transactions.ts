@@ -66,7 +66,7 @@ export function transactions(db: DatabaseSync) {
           } catch (error) {
             if (error instanceof CoreFailure && ["COMMIT_CONFLICT","INVALID_PARAMETER_VALUE",
               "INSUFFICIENT_PRIVILEGES","SYNTAX_ERROR","OBJECT_NOT_FOUND","FEATURE_NOT_SUPPORTED",
-              "NUMERIC_VALUE_OUT_OF_RANGE"].includes(error.code)) {
+              "POLICY_VIOLATION","INVALID_VALUE_FOR_TYPE","NUMERIC_VALUE_OUT_OF_RANGE"].includes(error.code)) {
               delete state.pending;
               state.aborted = true;
               save(state);
