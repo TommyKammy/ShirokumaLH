@@ -673,8 +673,8 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     if auto && let Ok(epoch) = text.parse::<i128>() {
         let nanos = epoch.checked_mul(match epoch {
             ..31_536_000_000 => 1_000_000_000,
-            ..31_536_000_000_000 => 1_000_000,
-            ..31_536_000_000_000_000 => 1_000,
+            31_536_000_000..31_536_000_000_000 => 1_000_000,
+            31_536_000_000_000..31_536_000_000_000_000 => 1_000,
             _ => 1,
         })?;
         if timestamp && nanos % 1000 != 0 {
