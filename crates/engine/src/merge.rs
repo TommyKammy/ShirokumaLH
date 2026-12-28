@@ -457,7 +457,10 @@ pub(super) fn prepare<'a>(
         let built = if total == 0 {
             None
         } else {
-            Some(build_commit(table, change, &evidence, "merge").await?)
+            Some(
+                crate::snapshot::build_rewrite_commit(table, change, &evidence, "merge", &tasks)
+                    .await?,
+            )
         };
         let mut w = write_result(
             target,

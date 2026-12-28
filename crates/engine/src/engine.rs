@@ -4434,11 +4434,12 @@ fn prepare_rewrite<'a>(
             )
             .await?;
         }
-        let built = build_commit(
+        let built = crate::snapshot::build_rewrite_commit(
             table,
             change,
             &evidence,
             if is_update { "update" } else { "delete" },
+            &tasks,
         )
         .await?;
         Ok(write_result(

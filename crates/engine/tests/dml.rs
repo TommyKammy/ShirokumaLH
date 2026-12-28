@@ -1089,3 +1089,38 @@ async fn merge_concurrent_commits_require_the_same_parent() {
         );
     }
 }
+
+#[tokio::test]
+async fn rewrite_spans_disjoint_sequences_and_reuses_untouched_manifest() {
+    let Some(f) = fixture_with_identity(&[("ID", "BIGINT"), ("V", "BIGINT")], true).await else {
+        return;
+    };
+    for id in 1..=3 {
+        f.owner(&format!("INSERT INTO DB.S.T VALUES ({id}, {id})"))
+            .await;
+    }
+    async fn manifests(f: &Fixture) -> Vec<String> {
+        let t = f.engine.load(&f.ns, &f.table).await.unwrap();
+        t.manifest_list_reader(t.metadata().current_snapshot().unwrap())
+            .load()
+            .await
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|m| m.manifest_path.clone())
+            .collect()
+    }
+    let before = manifests(&f).await;
+    assert_eq!(before.len(), 3);
+    let changed = f.owner("UPDATE DB.S.T SET V=V+10 WHERE ID=1 OR ID=3").await;
+    assert_eq!(count(&changed), 2);
+    let after = manifests(&f).await;
+    assert_eq!(before.iter().filter(|m| after.contains(m)).count(), 1);
+    let deleted = f.owner("DELETE FROM DB.S.T WHERE ID=3").await;
+    assert_eq!(count(&deleted), 1);
+    let rows = f.owner("SELECT ID,V FROM DB.S.T").await;
+    assert_eq!(
+        pairs(&rows.batches),
+        vec![(1, "11".into()), (2, "2".into())]
+    );
+}

@@ -129,7 +129,36 @@ pub async fn build_commit(
     evidence: &Evidence,
     statement: &str,
 ) -> Result<BuiltCommit> {
-    build_commit_inner(table, change, evidence, statement, None, None, Vec::new()).await
+    build_commit_inner(table, change, evidence, statement, None, None, None).await
+}
+
+/// The caller supplies all unsplit tasks from the same pinned snapshot. A
+/// missing sequence disables pruning for the entire statement. File paths
+/// remain authoritative and build_commit_inner still verifies removal count.
+pub(crate) async fn build_rewrite_commit(
+    table: &Table,
+    change: SnapshotChange,
+    evidence: &Evidence,
+    statement: &str,
+    tasks: &[iceberg::scan::FileScanTask],
+) -> Result<BuiltCommit> {
+    let mut found = 0;
+    let sequences: Option<BTreeSet<i64>> = tasks
+        .iter()
+        .filter(|t| change.removed.contains(t.data_file_path()))
+        .map(|task| {
+            found += 1;
+            task.data_sequence_number().filter(|n| *n >= 0)
+        })
+        .collect();
+    let sequences = sequences.filter(|_| !change.remove_all && found == change.removed.len());
+    build_commit_inner(table, change, evidence, statement, None, None, sequences).await
+}
+
+// V2 data files can retain an older sequence across rewrites. A manifest's
+// own sequence is an upper bound, not an equality key.
+fn may_contain_sequence(min: i64, max: i64, sequences: Option<&BTreeSet<i64>>) -> bool {
+    min < 0 || max < min || sequences.is_none_or(|s| s.range(min..=max).next().is_some())
 }
 
 /// WAP の監査用ブランチへスナップショットを積む。main は更新しない。
@@ -143,16 +172,7 @@ pub async fn build_branch_commit(
     if branch.is_empty() || branch == "main" {
         return Err(EngineError::internal("Invalid WAP branch name"));
     }
-    build_commit_inner(
-        table,
-        change,
-        evidence,
-        statement,
-        Some(branch),
-        None,
-        Vec::new(),
-    )
-    .await
+    build_commit_inner(table, change, evidence, statement, Some(branch), None, None).await
 }
 
 /// 保守（CLUSTER BY / DROP CLUSTERING KEY / COMPACT）の `replace` スナップショットを組み立てる。
@@ -170,8 +190,8 @@ pub(crate) async fn build_replace_commit(
         evidence,
         statement,
         None,
-        Some(Operation::Replace),
-        extra_updates,
+        Some(extra_updates),
+        None,
     )
     .await
 }
@@ -182,9 +202,11 @@ async fn build_commit_inner(
     evidence: &Evidence,
     statement: &str,
     branch: Option<&str>,
-    operation_override: Option<Operation>,
-    extra_updates: Vec<TableUpdate>,
+    replace_updates: Option<Vec<TableUpdate>>,
+    sequences: Option<BTreeSet<i64>>,
 ) -> Result<BuiltCommit> {
+    let operation_override = replace_updates.as_ref().map(|_| Operation::Replace);
+    let extra_updates = replace_updates.unwrap_or_default();
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V2 {
         return Err(EngineError::unsupported(
@@ -221,11 +243,13 @@ async fn build_commit_inner(
         // Append only needs the parent list. For overwrites read a bounded
         // window of manifests, preserving list order and serializing writes.
         let inspect = change.remove_all || !change.removed.is_empty();
+        let sequences = sequences.as_ref();
         let mut entries = stream::iter(list.entries().iter().cloned())
             .map(|mf| async move {
                 let manifest = if inspect
                     && mf.content == ManifestContentType::Data
                     && (mf.has_added_files() || mf.has_existing_files())
+                    && may_contain_sequence(mf.min_sequence_number, mf.sequence_number, sequences)
                 {
                     Some(table.manifest_reader().read(&mf).await?)
                 } else {
@@ -532,4 +556,21 @@ pub async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_invalid_bounds_keep_manifests_and_gaps_are_skipped() {
+        let removed = BTreeSet::from([3, 9]);
+        for (min, max) in [(3, 3), (1, 3), (3, 6), (6, 9), (0, 10), (-1, 2), (5, 4)] {
+            assert!(may_contain_sequence(min, max, Some(&removed)));
+        }
+        for (min, max) in [(0, 2), (4, 8), (10, 10)] {
+            assert!(!may_contain_sequence(min, max, Some(&removed)));
+            assert!(may_contain_sequence(min, max, None));
+        }
+    }
 }
