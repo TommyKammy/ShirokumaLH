@@ -74,6 +74,13 @@ run_engine() {
   fi
   exec env SHIROKUMA_LISTEN="127.0.0.1:$engine" "${CARGO_TARGET_DIR:-target}/debug/shirokuma-server"
 }
+if [[ "${1:-}" == --stream-tests ]]; then
+  [[ -n "$project" ]] || { echo "--stream-tests requires --isolated" >&2; exit 2; }
+  source deploy/native/env.sh
+  export SHIROKUMA_CATALOG_URI="http://$catalog/catalog" SHIROKUMA_S3_ENDPOINT="http://$store"
+  cargo test --offline --locked -p shirokuma-engine --test stream
+  exit 0
+fi
 start engine "$engine" run_engine
 secret=$(openssl rand -hex 32)
 run_edge() {

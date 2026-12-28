@@ -18,6 +18,7 @@ use datafusion::sql::sqlparser::ast::VisitMut;
 use datafusion::sql::sqlparser::ast::{
     self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
 };
+use iceberg::scan::FileScanTask;
 use iceberg::spec::Type;
 use iceberg::table::Table;
 
@@ -179,9 +180,43 @@ struct SnapshotRead<'a> {
     zones: &'a [(u32, String)],
 }
 
+// file_tasks_at guarantees one task per path. Immutable data shared by both
+// endpoints cannot generate changes unless an endpoint carries delete files.
+fn prune_shared(old: &mut Vec<FileScanTask>, new: &mut Vec<FileScanTask>) {
+    let by_path: BTreeMap<_, _> = old.iter().map(|t| (t.data_file_path(), t)).collect();
+    let mut skip = BTreeSet::new();
+    new.retain(|t| {
+        if t.deletes().is_empty()
+            && t.key_metadata().is_none()
+            && let Some(prev) = by_path.get(t.data_file_path())
+            && prev.deletes().is_empty()
+            && prev.key_metadata().is_none()
+            && crate::decoded::same_projection(prev, t)
+        {
+            skip.insert(t.data_file_path().to_string());
+            return false;
+        }
+        true
+    });
+    old.retain(|t| !skip.contains(t.data_file_path()));
+}
+
 impl SnapshotRead<'_> {
     async fn read(&self, snapshot: Option<i64>) -> Result<SnapshotRows> {
         let batches = dml::read_snapshot(self.table, snapshot, self.physical_schema).await?;
+        self.decode(batches).await
+    }
+
+    async fn read_tasks(&self, tasks: Vec<FileScanTask>) -> Result<SnapshotRows> {
+        let mut batches = Vec::new();
+        for task in tasks {
+            batches
+                .extend(dml::read_file(&task, self.table.file_io(), self.physical_schema).await?);
+        }
+        self.decode(batches).await
+    }
+
+    async fn decode(&self, batches: Vec<RecordBatch>) -> Result<SnapshotRows> {
         let raw_rows = rows_from_batches(&batches, self.hidden_id, self.hidden_name, self.user)?;
         let mem = MemTable::try_new(Arc::clone(self.physical_schema), vec![batches])?;
         let raw: Arc<dyn TableProvider> = Arc::new(mem);
@@ -327,10 +362,10 @@ pub(crate) async fn evaluate(
         security,
         zones: &source.timestamp_zones,
     };
-    let initial = reader.read(start).await?;
 
     let mut out = Vec::new();
     if stream.append_only {
+        let initial = reader.read(start).await?;
         let initial_ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
         let mut emitted = BTreeSet::new();
         for id in chain {
@@ -350,7 +385,13 @@ pub(crate) async fn evaluate(
             }
         }
     } else {
-        let end_rows = reader.read(end).await?;
+        let mut old = dml::file_tasks_at(&table, start, "read as a stream").await?;
+        let mut new = dml::file_tasks_at(&table, end, "read as a stream").await?;
+        if policies.is_empty() {
+            prune_shared(&mut old, &mut new);
+        }
+        let initial = reader.read_tasks(old).await?;
+        let end_rows = reader.read_tasks(new).await?;
         let mut ids: BTreeSet<String> = initial.raw.keys().cloned().collect();
         ids.extend(end_rows.raw.keys().cloned());
         for row_id in ids {
@@ -508,4 +549,37 @@ pub(crate) fn rewrite_has_data(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iceberg::spec::{DataFileFormat, Schema};
+
+    #[test]
+    fn common_files_require_matching_projections() {
+        let task = |id: usize, col| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(42)
+                .with_start(0)
+                .with_length(42)
+                .with_record_count(Some(2))
+                .with_data_file_path(format!("data/{id}.parquet"))
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::new(Schema::builder().build().unwrap()))
+                .with_project_field_ids(vec![col])
+                .with_case_sensitive(true)
+                .build()
+                .unwrap()
+        };
+        let mut old: Vec<_> = (0..200).map(|i| task(i, 1)).collect();
+        let mut new: Vec<_> = (1..201).map(|i| task(i, 1)).collect();
+        new[0] = task(1, 2);
+        prune_shared(&mut old, &mut new);
+        assert_eq!(old.len(), 2);
+        assert_eq!(new.len(), 2);
+        assert_eq!(old[0].data_file_path(), "data/0.parquet");
+        assert_eq!(new[0].data_file_path(), "data/1.parquet");
+        assert_eq!(new[1].data_file_path(), "data/200.parquet");
+    }
 }

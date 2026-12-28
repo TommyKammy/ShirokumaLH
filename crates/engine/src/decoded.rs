@@ -57,26 +57,28 @@ fn managed(path: &str) -> bool {
 
 impl Entry {
     fn matches(&self, uuid: Uuid, f: &FileScanTask) -> bool {
-        let t = &self.file;
-        // Only the pruning predicate may differ. PinnedTable advertises
-        // Inexact pushdown, so the caller filters the full projection again.
-        self.uuid == uuid
-            && t.data_file_path() == f.data_file_path()
-            && t.project_field_ids() == f.project_field_ids()
-            && t.schema() == f.schema()
-            && t.case_sensitive() == f.case_sensitive()
-            && t.file_size_in_bytes() == f.file_size_in_bytes()
-            && t.start() == f.start()
-            && t.length() == f.length()
-            && t.record_count() == f.record_count()
-            && t.data_file_format() == f.data_file_format()
-            && t.first_row_id() == f.first_row_id()
-            && t.data_sequence_number() == f.data_sequence_number()
-            && t.partition() == f.partition()
-            && t.partition_spec() == f.partition_spec()
-            && t.name_mapping() == f.name_mapping()
-            && t.unified_partition_type() == f.unified_partition_type()
+        self.uuid == uuid && same_projection(&self.file, f)
     }
+}
+
+pub(crate) fn same_projection(t: &FileScanTask, f: &FileScanTask) -> bool {
+    // Only the pruning predicate may differ. PinnedTable advertises
+    // Inexact pushdown, so the caller filters the full projection again.
+    t.data_file_path() == f.data_file_path()
+        && t.project_field_ids() == f.project_field_ids()
+        && t.schema() == f.schema()
+        && t.case_sensitive() == f.case_sensitive()
+        && t.file_size_in_bytes() == f.file_size_in_bytes()
+        && t.start() == f.start()
+        && t.length() == f.length()
+        && t.record_count() == f.record_count()
+        && t.data_file_format() == f.data_file_format()
+        && t.first_row_id() == f.first_row_id()
+        && t.data_sequence_number() == f.data_sequence_number()
+        && t.partition() == f.partition()
+        && t.partition_spec() == f.partition_spec()
+        && t.name_mapping() == f.name_mapping()
+        && t.unified_partition_type() == f.unified_partition_type()
 }
 
 impl Cache {
