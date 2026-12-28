@@ -1562,3 +1562,30 @@ async fn two_nonadjacent_rewrite_candidates_reuse_separate_complete_files() {
         assert_eq!(counters.path(&paths[i]), 0);
     }
 }
+
+#[tokio::test]
+async fn groups_files_across_partitions_without_duplicating_rows_or_pushing_per_partition_limits() {
+    let (table, _) = three_file_table(Default::default(), "memory://parallel-scan").await;
+    let ctx = unprotected_session(PinnedTable::pin(table, None, None).unwrap()).await;
+    let sql = "SELECT ID FROM DB.S.T WHERE K >= 105 ORDER BY ID";
+    let physical = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let plan = datafusion::physical_plan::displayable(physical.as_ref())
+        .indent(false)
+        .to_string();
+    if ctx.state().config().target_partitions() > 1 {
+        assert!(plan.contains("ParallelIcebergScan partitions=2"), "{plan}");
+    }
+    assert_eq!(ids(&batches(&ctx, sql).await), (15..30).collect::<Vec<_>>());
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM DB.S.T LIMIT 7").await).len(),
+        7
+    );
+    let sql = "SELECT COUNT(*) AS ID FROM DB.S.T";
+    assert_eq!(ids(&batches(&ctx, sql).await), [30]);
+}

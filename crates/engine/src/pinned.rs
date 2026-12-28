@@ -456,6 +456,8 @@ impl TableProvider for PinnedTable {
         let inner_plan = inner
             .scan(state, Some(&inner_projection), &mapped_filters, limit)
             .await?;
+        let inner_plan =
+            crate::parallel_scan::split(inner_plan, state.config().target_partitions()).await?;
         let inner_schema = inner_plan.schema();
 
         let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(wanted.len());

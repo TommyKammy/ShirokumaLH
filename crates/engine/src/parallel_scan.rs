@@ -1,0 +1,119 @@
+//! Keep Iceberg's own bound projection, predicates, sequence numbers and
+//! delete tasks. Split its single output stream before DataFusion aggregation.
+use std::fmt;
+use std::sync::Arc;
+
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+};
+use futures::{StreamExt, TryStreamExt};
+use iceberg::{Runtime, arrow::ArrowReaderBuilder, io::FileIO, scan::FileScanTask};
+use iceberg_datafusion::physical_plan::IcebergTableScan;
+
+fn external(e: iceberg::Error) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+#[derive(Debug)]
+struct ParallelScan {
+    groups: Vec<Vec<FileScanTask>>,
+    io: FileIO,
+    properties: Arc<PlanProperties>,
+}
+
+pub(crate) async fn split(
+    plan: Arc<dyn ExecutionPlan>,
+    partitions: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(scan) = plan.downcast_ref::<IcebergTableScan>() else {
+        return Ok(plan);
+    };
+    let Some(id) = scan.snapshot_id() else {
+        return Ok(plan);
+    };
+    if scan.limit().is_some() || partitions < 2 {
+        return Ok(plan);
+    }
+    let builder = scan.table().scan().snapshot_id(id);
+    let mut builder = match scan.projection() {
+        Some(fields) => builder.select(fields.to_vec()),
+        None => builder.select_all(),
+    };
+    if let Some(filter) = scan.predicates() {
+        builder = builder.with_filter(filter.clone());
+    }
+    let scan_plan = builder.build().map_err(external)?;
+    let mut stream = scan_plan.plan_files().await.map_err(external)?;
+    let mut tasks = Vec::new();
+    while let Some(task) = stream.try_next().await.map_err(external)? {
+        if tasks.len() == 4096 {
+            return Ok(plan);
+        }
+        tasks.push(task);
+    }
+    let n = partitions.min(8).min(tasks.len());
+    if n == 0 {
+        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+            plan.schema(),
+        )));
+    }
+    let mut groups = vec![Vec::new(); n];
+    for (i, task) in tasks.into_iter().enumerate() {
+        groups[i % n].push(task);
+    }
+    Ok(Arc::new(ParallelScan {
+        groups,
+        io: scan.table().file_io().clone(),
+        properties: Arc::new(
+            plan.properties()
+                .as_ref()
+                .clone()
+                .with_partitioning(Partitioning::UnknownPartitioning(n)),
+        ),
+    }))
+}
+
+impl DisplayAs for ParallelScan {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "ParallelIcebergScan partitions={}", self.groups.len())
+    }
+}
+
+impl ExecutionPlan for ParallelScan {
+    fn name(&self) -> &str {
+        "ParallelIcebergScan"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        _: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+    fn execute(&self, partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let files = self.groups[partition].clone();
+        let reader = ArrowReaderBuilder::new(self.io.clone(), Runtime::current())
+            .with_data_file_concurrency_limit(2)
+            // Avoid fetching half a MiB per footer on narrow projections.
+            .with_metadata_size_hint(16 * 1024)
+            .with_range_coalesce_bytes(16 * 1024)
+            .build();
+        let batches = reader
+            .read(Box::pin(futures::stream::iter(files.into_iter().map(Ok))))
+            .map_err(external)?
+            .stream()
+            .map(|b| b.map_err(external));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            batches,
+        )))
+    }
+}

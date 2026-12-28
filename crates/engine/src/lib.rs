@@ -36,6 +36,7 @@ pub mod metadata;
 pub mod ml;
 pub mod numeric;
 pub mod operations;
+mod parallel_scan;
 pub mod physical;
 pub mod pinned;
 pub mod policy;

@@ -51,6 +51,7 @@ pub(crate) fn operator(name: &str) -> &str {
         | "IcebergCommitExec"
         | "IcebergMetadataScan"
         | "IcebergTableScan"
+        | "ParallelIcebergScan"
         | "IcebergWriteExec"
         | "InterleaveExec"
         | "LazyMemoryExec"
