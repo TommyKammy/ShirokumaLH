@@ -1,4 +1,4 @@
-//! Reduce the fact side of grouped inner equijoins. Re-aggregate after the
+//! Reduce the fact side of grouped inner and left equijoins. Re-aggregate after the
 //! join: matching dimension rows need not be unique (or even exist).
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
         return None;
     };
     if j.on.is_empty()
-        || j.join_type != JoinType::Inner
+        || !matches!(j.join_type, JoinType::Inner | JoinType::Left)
         || j.filter.is_some()
         || a.aggr_expr.is_empty()
     {
@@ -76,7 +76,9 @@ fn split(a: &Aggregate) -> Option<LogicalPlan> {
             j.right.schema().index_of_column(c).ok()?;
         }
     }
-    if keys.is_empty() || keys.len() == a.group_expr.len() {
+    // Right-hand grouping is optional. For a LEFT join an unmatched
+    // key contributes its complete partial group once, with NULL right keys.
+    if keys.is_empty() {
         return None;
     }
     let mut partial = vec![];
@@ -253,7 +255,8 @@ mod tests {
             ]
         );
         for other in [
-            sql.replace("JOIN", "LEFT JOIN"),
+            sql.replace("JOIN", "RIGHT JOIN"),
+            sql.replace("JOIN", "FULL JOIN"),
             sql.replace("COUNT(*)", "COUNT(DISTINCT f.amount)"),
             sql.replace("SUM(f.amount)", "AVG(CAST(f.amount AS DOUBLE))"),
             sql.replace("SUM(f.amount)", "MIN(d.k)"),
@@ -271,6 +274,65 @@ mod tests {
             assert_eq!(before, after, "{other}");
         }
     }
+    #[tokio::test]
+    async fn unmatched_left_groups_and_fact_only_grouping() {
+        let ctx = crate::engine::session(&[]).unwrap();
+        for sql in [
+            "CREATE TABLE f (k BIGINT, v DECIMAL(10,2))",
+            "CREATE TABLE d (k BIGINT, label VARCHAR)",
+            "INSERT INTO f VALUES (1,1.00),(1,3.00),(1,NULL),(2,NULL),(NULL,7.00),(NULL,8.00)",
+            "INSERT INTO d VALUES (1,'A'),(1,'A'),(1,'B'),(NULL,'X')",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        for (join, group, expected) in [
+            (
+                "LEFT JOIN",
+                ",d.label",
+                vec![
+                    "1,A,6,4,8.00,2.000000",
+                    "1,B,3,2,4.00,2.000000",
+                    "2,,1,0,,",
+                    ",,2,2,15.00,7.500000",
+                ],
+            ),
+            (
+                "LEFT JOIN",
+                "",
+                vec!["1,9,6,12.00,2.000000", "2,1,0,,", ",2,2,15.00,7.500000"],
+            ),
+            ("JOIN", "", vec!["1,9,6,12.00,2.000000"]),
+        ] {
+            let sql = format!(
+                "SELECT f.k{group},COUNT(*),COUNT(f.v),SUM(f.v),AVG(f.v)
+                FROM f {join} d ON f.k=d.k GROUP BY f.k{group} ORDER BY f.k NULLS LAST{group}"
+            );
+            let df = ctx.sql(&sql).await.unwrap();
+            let plan = df.clone().into_optimized_plan().unwrap();
+            let after = optimize(plan.clone()).unwrap();
+            assert!(
+                after.display_indent().to_string().contains("__lh_partial_"),
+                "{plan:?}"
+            );
+            assert_eq!(plan.schema(), after.schema());
+            let mut actual = vec![];
+            for batch in df.collect().await.unwrap() {
+                assert_eq!(batch.schema().fields(), plan.schema().fields());
+                for i in 0..batch.num_rows() {
+                    actual.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|c| array_value_to_string(c, i).unwrap())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+            }
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
     #[tokio::test]
     async fn composite_keys_replicate_whole_decimal_groups() {
         let ctx = crate::engine::session(&[]).unwrap();
