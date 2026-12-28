@@ -15,7 +15,7 @@ const { build } = requireEdge("esbuild");
 const requireWrangler = createRequire(realpathSync(join(edge, "node_modules/wrangler/package.json")));
 const { Miniflare, convertV4MiniflareOptions } = requireWrangler("miniflare");
 const wasm = readFileSync(join(edge, "wasm/core.wasm"));
-const scratch = mkdtempSync(join(tmpdir(), "lh00a-probe-"));
+const scratch = mkdtempSync(join(process.env.LH_PLATFORM ? "/data" : tmpdir(), "lh00a-probe-"));
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const common = `
   import { AccountService } from "./src/account/service";
@@ -125,9 +125,15 @@ try {
   const cf = await bundle("worker", worker);
   const info = {seed, kind:"discard-only", bundles:[node,cf].map(p => digest(readFileSync(p)))};
   const prepared = JSON.stringify({phase:"before", bundles:info.bundles, wasm:digest(wasm)});
+  if (process.env.LH_PLATFORM) {
+    const spec = JSON.parse(readFileSync("profile.json", "utf8"));
+    assert.deepEqual(info.bundles, spec.runtime.bundles);
+    assert.equal(digest(wasm),spec.files["apps/edge/wasm/core.wasm"]);
+  }
   process.stdout.write(prepared + "\n");
   // No raw log entries, credentials, approved manifests or formal metrics leave this process.
   for (const [name, run, path] of [["Native",native,node],["Workersローカル",workers,cf]]) {
+    if (process.env.LH_PLATFORM && process.env.LH_PLATFORM !== name) continue;
     const {ticks, replay, rows, storageEmpty} = await run(path, seed);
     assert.equal(storageEmpty, true);
     assert.equal(ticks.length, 6);

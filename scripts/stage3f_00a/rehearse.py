@@ -110,20 +110,37 @@ def build_env():
     return env
 
 
-def isolated_build(work):
+def profile():
+    data = (M / "stage-3f-00a/profile.json").read_bytes()
+    require(check.digest(data) == "771d6bc24c9d3bc6a490f3b186c7f27bd07db01078433d03622338fbb28bee69",
+            "unreviewed profile")
+    return json.loads(data)
+
+
+def export(work):
     # Only tracked files from the comparison commit. No working-copy .env or target.
     archive = work.parent / "baseline.tar"
     subprocess.run(["git", "archive", BASE, "-o", archive], cwd=ROOT, check=True)
     subprocess.run(["tar", "-xf", archive, "-C", work], check=True)
     archive.unlink()
+
+
+def isolated_build(work, spec):
+    export(work)
     env = build_env()
     for cmd in (
         "pnpm install --offline --frozen-lockfile --ignore-scripts",
         "pnpm --filter @shirokumalh/edge build:node",
         "cargo build --frozen --profile wasm --target wasm32-unknown-unknown -p shirokuma-adapters-cloudflare",
-        "cargo build --frozen -p shirokuma-server -j 8",
+
     ):
         subprocess.run(cmd.split(), cwd=work, env=env, check=True, stdout=sys.stderr)
+    # Rebuild the comparison binary with no incremental object names or debug paths.
+    require(set(spec["build"]) == {"CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_DEBUG",
+                                  "RUSTFLAGS", "SOURCE_DATE_EPOCH"}, "build keys")
+    opts = {k: v.format(root=work.resolve()) for k, v in spec["build"].items()}
+    subprocess.run("cargo build --frozen -j 7 -p shirokuma-server".split(), cwd=work,
+                   env={**env, **opts}, check=True, stdout=sys.stderr)
     wasm = work / "apps/edge/wasm/core.wasm"
     wasm.parent.mkdir(exist_ok=True)
     shutil.copyfile(work / "target/wasm32-unknown-unknown/wasm/shirokuma_adapters_cloudflare.wasm", wasm)
@@ -145,7 +162,7 @@ def versions(work):
         "seed": SEED, "oracle": ORACLE, "business_reference": LEGACY,
         "base": BASE, "plan": PLAN, "registry": check.LOCK, "sources": check.SOURCES,
         "files": {name: sha(work / name) for name in paths},
-        "instruments": {f.name: sha(f) for f in (HERE / "probe.mjs", HERE / "rehearse.py")},
+        "instruments": {f.name: sha(f) for f in (HERE / "probe.mjs", HERE / "runtime.mjs", HERE / "rehearse.py")},
         "tools": tools,
         "host": platform.platform(), "visible_cpus": os.cpu_count(),
         "free_bytes": shutil.disk_usage(work).free, "clock": time.get_clock_info("monotonic").implementation,
@@ -155,32 +172,97 @@ def versions(work):
     }
 
 
-def exercise(work):
+def verify_build(snapshot, spec):
+    for key in ("host", "tools", "files"):
+        require(snapshot[key] == spec[key], "build drift: " + key)
+
+
+def container(work, env, spec):
+    # Never inherit a remote Docker context. No socket, host home or credentials in the guest.
+    docker = ["docker", "--host", "unix://" + str(Path.home() / ".colima/shirokumalh/docker.sock")]
+    safe = {"PATH": os.environ["PATH"], "HOME": str(Path.home())}
+    machine = run(*docker, "info", "--format", "{{.NCPU}} {{.MemTotal}} {{.ServerVersion}}", env=safe)
+    require(machine == "4 8309272576 28.4.0", "VM drift")
+    args = [*docker, "create", "--pull=never", "--name=lh-00a-local-slot",
+            "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--user=1000:1000", "--cpus=2", "--memory=2g", "--memory-swap=2g", "--pids-limit=128",
+            "--tmpfs=/data:rw,size=256m", "--tmpfs=/spill:rw,size=128m",
+            "--mount", f"type=bind,src={work},dst=/src,readonly", "-w", "/src",
+            "-e", "HOME=/data", "-e", "TMPDIR=/spill", "-e", "LH_PLATFORM=" + env,
+            spec["image"], "node", "runtime.mjs"]
+    cid = run(*args, env=safe)
+    try:
+        # The daemon reserves the same name across processes for both environments.
+        second = subprocess.run(args, capture_output=True, text=True, env=safe)
+        if not second.returncode:
+            run(*docker, "rm", second.stdout.strip(), env=safe)
+            raise ValueError("slot conflict accepted")
+        require("already in use" in second.stderr and cid in second.stderr, "slot conflict")
+        lower = time.time_ns() // 1000000
+        start = time.monotonic_ns()
+        output = run(*docker, "start", "-a", cid, env=safe, timeout=90)
+        upper = time.time_ns() // 1000000
+        require(abs((upper - lower) - (time.monotonic_ns() - start) / 1e6) < 100, "host clock")
+        require(run(*docker, "inspect", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.Image}}",
+                    cid, env=safe) == "0 false " + spec["image"], "container failure")
+        return output.splitlines(), lower, upper
+    finally:
+        run(*docker, "rm", "-f", cid, env=safe)
+
+
+def validate(lines, lower, upper, env, spec):
+    require(len(lines) == 4, "probe protocol")
+    entry, compiled, observed, leave = map(json.loads, lines)
+    for phase, sample in (("enter", entry), ("leave", leave)):
+        require(sample["phase"] == phase and sample["env"] == env, "environment")
+        measured = dict(sample["limits"], runner_slots=1)
+        require(check.fingerprint(measured) == check.fingerprint(spec["limits"][env]), "limits")
+        require({**sample["runtime"], "bundles": compiled["bundles"]} == spec["runtime"], "runtime")
+    require(lower <= entry["utc_ms"] <= leave["utc_ms"] <= upper and upper-lower <= 5000, "clock")
+    require(compiled["phase"] == "before" and compiled["bundles"] == observed["bundles"]
+            and compiled["wasm"] == spec["files"]["apps/edge/wasm/core.wasm"], "probe identity")
+    require(observed["kind"] == "discard-only" and set(observed).intersection(check.ENVS) == {env},
+            "rehearsal only")
+    record = observed[env]
+    compare(observed["seed"], record["rows"])
+    counterexamples(record["rows"])
+    require(record["continuous"] and record["replayMatches"] and record["changes"] == 4,
+            "log continuity")
+    return {"environment": env, "limits": measured, "host_bracket_ms": upper-lower,
+            "checks": ["runtime", "slot", "reference", "log", "replay", "roles", "grants", "negative controls"]}
+
+
+def instruments():
+    return {path.name: sha(path) for path in (HERE / "probe.mjs", HERE / "runtime.mjs",
+            HERE / "rehearse.py", M / "stage-3f-00a/profile.json")}
+
+
+def exercise(work, spec, pinned):
     before = versions(work)
-    print(json.dumps({"preflight_only": before}, sort_keys=True), flush=True)
-    safe = dict(PATH=os.environ["PATH"], HOME=str(work), TMPDIR=str(work))
-    first = None
-    for repeat in (1, 2):
-        lines = run("node", HERE / "probe.mjs", cwd=work, env=safe, timeout=90).splitlines()
-        require(len(lines) == 2, "probe protocol")
-        compiled, observed = map(json.loads, lines)
-        require(compiled["phase"] == "before" and compiled["bundles"] == observed["bundles"]
-                and compiled["wasm"] == before["files"]["apps/edge/wasm/core.wasm"], "probe identity")
-        if first is None:
-            first = compiled
-        require(first == compiled, "bundle drift")
-        require(observed["kind"] == "discard-only", "rehearsal only")
-        for env in check.ENVS:
-            record = observed[env]
-            compare(observed["seed"], record["rows"])
-            counterexamples(record["rows"])
-            require(record["continuous"] and record["replayMatches"] and
-                    record["changes"] == 4, "log continuity")
-        print(json.dumps({"discarded_iteration": repeat, "compilation": compiled,
-                          "checks": ["Native", "Workers local", "reference", "log", "replay", "roles", "grants", "negative controls"]}))
+    require(instruments() == pinned, "instrument drift")
+    print(json.dumps({"preflight_only": before, "pinned": pinned}, sort_keys=True), flush=True)
+    verify_build(before, spec)
+    # A separate, shareable export for Linux dependencies. Never mount the macOS build.
+    with tempfile.TemporaryDirectory(prefix=".lh00a-linux-", dir=Path.home()) as temp:
+        guest = Path(temp) / "src"
+        guest.mkdir()
+        export(guest)
+        subprocess.run(("pnpm install --offline --ignore-scripts --frozen-lockfile "
+                        "--cpu=arm64 --os=linux --libc=glibc").split(), cwd=guest, env=build_env(),
+                       check=True, stdout=sys.stderr)
+        (guest / "apps/edge/wasm").mkdir(exist_ok=True)
+        shutil.copyfile(work / "apps/edge/wasm/core.wasm", guest / "apps/edge/wasm/core.wasm")
+        for path in (HERE / "probe.mjs", HERE / "runtime.mjs", M / "stage-3f-00a/profile.json"):
+            shutil.copyfile(path, guest / path.name)
+        for repeat in (1, 2):
+            for env in check.ENVS:
+                for name in ("probe.mjs", "runtime.mjs", "profile.json"):
+                    require(sha(guest / name) == pinned[name], "guest drift: " + name)
+                summary = validate(*container(guest, env, spec), env, spec)
+                print(json.dumps({"discarded_iteration": repeat, **summary}, ensure_ascii=False))
     after = versions(work)
-    for key in ("files", "instruments", "tools"):
-        require(before[key] == after[key], "changed " + key)
+    verify_build(after, spec)
+    require(before["instruments"] == after["instruments"] and instruments() == pinned, "changed instruments")
 
 
 def main():
@@ -190,8 +272,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="lh00a-dry-") as tmp:
         work = Path(tmp) / "src"
         work.mkdir()
-        isolated_build(work)
-        exercise(work)
+        pinned = instruments()
+        spec = profile()
+        require(instruments() == pinned, "profile drift")
+        isolated_build(work, spec)
+        exercise(work, spec, pinned)
     require(not Path(tmp).exists(), "cleanup")
     print("DISCARDED. No formal collection, sign-off, deployment or billing.")
 

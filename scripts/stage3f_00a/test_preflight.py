@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import draft
+import handoff
 import rehearse as r
 from rehearse import check
 
@@ -36,6 +37,100 @@ class Preflight(unittest.TestCase):
             "reviewed": "2000-01-01T00:01:00+00:00", "start": "2000-01-01T00:03:00+00:00",
         }
 
+    def test_draft_integrity(self):
+        files = draft.package()
+        stamp = check.digest(files["SHA256SUMS"])
+        self.assertEqual(self.baseline["context"],
+                         {k: check.fingerprint(v) for k, v in self.context.items()})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, data in files.items():
+                (root / name).write_bytes(data)
+            draft.verify_package(root, files, stamp)
+            with self.assertRaisesRegex(ValueError, "package version"):
+                draft.verify_package(root, files, "0"*64)
+            for name, data in files.items():
+                (root / name).write_bytes(data + b" ")
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "drift"):
+                    draft.verify_package(root, files, stamp)
+                (root / name).write_bytes(data)
+            (root / "approval").touch()
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                draft.verify_package(root, files, stamp)
+
+    def test_build_pins(self):
+        spec = r.profile()
+        r.verify_build(spec, spec)
+        for key in ("tools", "files", "host"):
+            with self.assertRaisesRegex(ValueError, "build drift"):
+                r.verify_build({**spec, key: None}, spec)
+        changed = deepcopy(spec)
+        changed["files"]["target/debug/shirokuma-server"] = "0"*64
+        with self.assertRaisesRegex(ValueError, "build drift"):
+            r.verify_build(changed, spec)
+
+    def test_envelopes(self):
+        spec = r.profile()
+        for env in check.ENVS:
+            runtime = dict(spec["runtime"])
+            bundles = runtime.pop("bundles")
+            limits = dict(spec["limits"][env])
+            self.assertEqual(limits.pop("runner_slots"), 1)
+            entry = dict(env=env, phase="enter", limits=limits, runtime=runtime, utc_ms=10)
+            leave = dict(entry, phase="leave", utc_ms=20)
+            compiled = dict(phase="before", bundles=bundles, wasm=spec["files"]["apps/edge/wasm/core.wasm"])
+            result = dict(kind="discard-only", seed=r.SEED, bundles=bundles)
+            result[env] = dict(rows=r.reference(), continuous=True, replayMatches=True, changes=4)
+
+            def verify(a=entry, b=leave, c=compiled, upper=22):
+                lines = list(map(json.dumps, (a, c, result, b)))
+                return r.validate(lines, 9, upper, env, spec)
+            self.assertEqual(verify()["limits"], spec["limits"][env])
+            for name in limits:
+                bad = dict(limits)
+                del bad[name]
+                for sample in ("a", "b"):
+                    for value in (bad, {**limits, name: "wrong"}):
+                        with self.subTest(name=name, env=env), self.assertRaisesRegex(ValueError, "limits"):
+                            verify(**{sample: dict(entry if sample == "a" else leave, limits=value)})
+            for overrides in ({"a": dict(entry, env="unknown")}, {"b": dict(leave, utc_ms=8)},
+                              {"upper": 5010}, {"c": dict(compiled, bundles=[])},
+                              {"c": dict(compiled, wasm="other")}):
+                with self.assertRaises(ValueError):
+                    verify(**overrides)
+
+    def test_separation(self):
+        units = set(check.audit())
+        roster = {unit: ["A"] for unit in units}
+        handoff.distinct(roster, "B", "C", "U")
+        for roles in (("a", "C", "U"), ("B", " A ", "U"), ("B", "C", "A"),
+                      ("B", "B", "U"), ("B", "C", "b"), ("B", "C", "C"),
+                      ("未定", "C", "U"), ("未確認", "C", "U"), ("-", "C", "U"), ("未記入", "C", "U")):
+            with self.assertRaises(ValueError):
+                handoff.distinct(roster, *roles)
+        for value in ([], ["D", "C"]):
+            with self.assertRaises(ValueError):
+                handoff.distinct(dict(roster, **{"10a": value}), "B", "C", "U")
+        roster.pop("00a")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            handoff.distinct(roster, "B", "C", "U")
+
+    def test_custody_ledger(self):
+        stamp = "a"*64
+        record = dict(sequence=2, state="active", digest=stamp,
+                      effective="2000-01-01T00:00:00+00:00", expires="2000-01-02T00:00:00+00:00")
+        now = datetime.fromisoformat(record["effective"])
+        handoff.current(record, 2, stamp, now)
+        for n, h in ((None, stamp), (True, stamp), (0, stamp), (1, None), (1, "abc")):
+            with self.assertRaises(ValueError):
+                handoff.current(dict(record, sequence=n, digest=h), n, h, now)
+        for changes in (dict(sequence=1), dict(state="revoked"), dict(state="hold"),
+                        dict(digest="other"), dict(effective=record["expires"]),
+                        dict(expires=record["effective"]), dict(expires="2000-01-02")):
+            with self.assertRaises(ValueError):
+                handoff.current(dict(record, **changes), 2, stamp, now)
+
+
     def test_input(self):
         rows = r.reference()
         r.compare(r.SEED, rows)
@@ -60,7 +155,7 @@ class Preflight(unittest.TestCase):
     def test_no_signoff(self):
         self.assertIsNone(self.baseline["approved_at"])
         self.assertIsNone(self.context["config"]["approval"])
-        self.assertIsNone(self.context["config"]["effective_limits"])
+        self.assertEqual(self.context["config"]["effective_limits"], r.profile()["limits"])
         with self.assertRaisesRegex(ValueError, "row 2"):
             check.read_rows(self.scope.encode(), check.EXPECTED)
 
@@ -128,7 +223,7 @@ class Preflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "baselines").mkdir()
-            doc = dict(self.baseline, approved_by="fixture-C",
+            doc = dict(self.baseline, approved_by="fixture-B",
                        approved_at=self.expected["reviewed"])
             path = root / "baselines" / "00a.json"
             path.write_text(json.dumps(doc))
@@ -144,6 +239,18 @@ class Preflight(unittest.TestCase):
                 return check.evidence(conditions, manifest, r.sha(manifest), unit="00a")
 
             self.assertEqual(verify(rows), 288)
+            original = manifest.read_bytes()
+            self.assertEqual(handoff.compare_scope(original, original),
+                             (r.sha(manifest), check.scope_hash(rows[1:])))
+            reordered = original.splitlines(keepends=True)
+            reordered[1], reordered[2] = reordered[2], reordered[1]
+            with self.assertRaisesRegex(ValueError, "independent scope"):
+                handoff.compare_scope(b"".join(reordered), original)
+            self.assertEqual(verify(rows[:-1]), 287)  # frozen checker only checks ID x environment
+            with self.assertRaisesRegex(ValueError, "trial coverage"):
+                handoff.compare_scope(manifest.read_bytes(), original)
+            with self.assertRaisesRegex(ValueError, "independent scope"):
+                handoff.compare_scope(original.replace(b"fixture-A", b"fixture-D", 1), original)
             with self.assertRaisesRegex(ValueError, "manifest coverage"):
                 verify([row for row in rows if row[1:3] != ["00a-033", "Native"]])
             with self.assertRaisesRegex(ValueError, "invalid"):
