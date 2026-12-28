@@ -390,6 +390,7 @@ type WapReconcileReply = WapReply & {
 type WapSendOutcome = "committed" | "rejected" | "unknown";
 
 export class AccountService {
+  private readonly previews = new Set<string>();
   private readonly sending = new Set<string>();
   private readonly operations = new Map<string, Promise<void>>();
   private readonly activeAiQueries = new Map<string, ActiveAiQuery>();
@@ -2045,7 +2046,7 @@ export class AccountService {
         classification.simple_delete || classification.simple_update || classification.truncate || maintenance) {
       const queryTag = this.sessionInfo(session).query_tag ?? "";
       const result = await this.durableWrite(session, sql, operationId, undefined, allowed, queryId, recordWarehouse, actor, undefined, deadlineMs,
-        classification.simple_update || classification.simple_delete);
+        classification.simple_update ? "update" : classification.simple_delete ? "delete" : undefined);
       if (result.state === "FAILED") throw new CoreFailure(result.error);
       if (result.state === "UNKNOWN") throw edgeError("OPERATION_OUTCOME_UNKNOWN", "The write requires reconciliation.");
       if ("status" in result) {
@@ -3024,6 +3025,7 @@ export class AccountService {
     queryId: string = crypto.randomUUID(),
     deadlineMs?: number,
     rewriteWait?: (ms: number) => void,
+    preview?: (target: InsertTarget) => Promise<void>,
   ): Promise<T> {
     return this.withOperation(operation, async () => {
       const started = this.clock();
@@ -3083,8 +3085,21 @@ export class AccountService {
       if (!rewriteWait || state.kind !== "inspect_insert") return proceed(state);
       const target = state;
       const key = "rewrite:" + JSON.stringify([target.namespace, target.table]);
+      // Only the first waiter can overlap its in-memory encoding with the
+      // active writer. No speculative pin is admitted or persisted.
+      const slot = key.replaceAll("-", "").toLowerCase();
+      const pending = preview && this.operations.has(slot) && !this.previews.has(slot);
+      if (pending) this.previews.add(slot);
+      const encoding = pending ? preview(target).then(() => null, (e: unknown) => ({ e }))
+        .finally(() => this.previews.delete(slot)) : undefined;
       return this.withOperation(key, async () => {
         rewriteWait(Math.max(0, this.clock() - started));
+        if (encoding) {
+          const failed = await encoding;
+          if (failed && (!(failed.e instanceof CoreFailure) || failed.e.code !== "CATALOG_VERSION_CHANGED"))
+            throw failed.e;
+          checkDeadline(deadlineMs);
+        }
         const current = probe();
         if (current.kind === "rewrite_busy") throw new CoreFailure(current.error_info);
         if (current.kind === "inspect_insert" &&
@@ -3108,7 +3123,7 @@ export class AccountService {
     actor?: StatementActor,
     uploadTarget?: string,
     deadlineMs?: number,
-    sequenceRewrite = false,
+    sequenceRewrite?: "update" | "delete",
   ): Promise<WriteOutcome> {
     const physical = this.physical;
     if (!physical.insertStep || !physical.reconcileData)
@@ -3138,7 +3153,7 @@ export class AccountService {
         const inspected = JSON.parse(await engine(warehouse, { stage: "inspect", operation, namespace, table, ...(request ? { request } : {}) }, execution()));
         const { queueUsedMs = 0, runUsedMs = 0, ...pin } = inspected;
         queuedMs += queueUsedMs;
-        ranMs = runUsedMs;
+        ranMs += runUsedMs;
         if (copy) {
           if (!pin.input) throw edgeError("INTERNAL_ERROR", "Missing COPY binding.");
           pin.input.copy = (await stage()).selection;
@@ -3246,6 +3261,11 @@ export class AccountService {
       queryId,
       deadlineMs,
       sequenceRewrite ? (ms) => { queuedMs += ms; } : undefined,
+      sequenceRewrite === "update" ? async ({ warehouse, namespace, table, request }) => {
+        if (!request) return;
+        const reply = await engine(warehouse, { stage: "inspect", operation, namespace, table, request, preview: true }, execution());
+        ranMs += JSON.parse(reply).runUsedMs ?? 0;
+      } : undefined,
     );
   }
 

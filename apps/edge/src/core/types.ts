@@ -78,7 +78,7 @@ export type InsertEngineRequest =
   | {stage:"check_ctas_mappings"; plan:string}
   | {stage:"prepare_ctas"; operation:string; plan:string; pin:PreparePin; target?:string}
   | {stage:"plan_ctas"; request:string}
-  | { stage: "inspect"; request?: string; operation: string; namespace: string; table: string }
+  | { stage: "inspect"; preview?: boolean; request?: string; operation: string; namespace: string; table: string }
   | { stage: "prepare"; copy?: CopyRead; operation: string; request: string; pin: PreparePin }
   | {
       stage: "prepare_wap_write";

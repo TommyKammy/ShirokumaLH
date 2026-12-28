@@ -434,3 +434,32 @@ it("does not retry admission against an expired lease even with a live transport
     vi.useRealTimers();
   }
 });
+
+it("overlaps speculative encoding but inspects the committed snapshot again before admission", async () => {
+  const { h, session } = await rewriteHarness();
+  let release!: () => void, started!: () => void;
+  const hold = new Promise<void>(r => { release = r; });
+  const preview = new Promise<void>(r => { started = r; });
+  const events: string[] = [];
+  const attempt = (label: string) => h.account.withInsertLease(session, rewrite, uuid7(), async target => {
+    events.push(label + ":inspect");
+    return { table: target.table, namespace: target.namespace, table_uuid: "test",
+      schema_id: 0, snapshot_id: label === "first" ? "1" : "2",
+      prefixes: ["test/data/op"], input: { request: target.request!, plan: "{}" } };
+  }, async work => {
+    if (work.kind !== "prepare_insert") throw new Error("missing lease");
+    events.push(label + ":lease:" + work.pin.snapshot_id);
+    if (label === "first") await hold;
+  }, undefined, undefined, undefined, undefined, undefined, undefined, () => {}, async () => {
+    events.push(label + ":memory");
+    started();
+  });
+  const first = attempt("first");
+  await Promise.resolve();
+  const second = attempt("second");
+  await preview;
+  expect(events).toEqual(["first:inspect", "first:lease:1", "second:memory"]);
+  release();
+  await Promise.all([first, second]);
+  expect(events.slice(-2)).toEqual(["second:inspect", "second:lease:2"]);
+});

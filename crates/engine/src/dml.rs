@@ -64,6 +64,8 @@ use crate::physical::Evidence;
 use crate::policy::{ResolvedPolicies, ResolvedTable, guard};
 use crate::snapshot::operation_tag;
 
+pub(crate) mod staged;
+
 pub(crate) const FIELD_ID_KEY: &str = "PARQUET:field_id";
 
 /// 生の読み込みに付ける隠れた列の名前。表の列とポリシーの引数の名前と重ならないものを選ぶ。
@@ -241,6 +243,7 @@ pub struct RawFiles {
     partitions: Vec<Arc<FilePart>>,
     candidates: Option<crate::pinned::PinnedTable>,
     complete: Option<Arc<CompleteFiles>>,
+    pub(crate) preview: bool,
 }
 
 impl RawFiles {
@@ -273,6 +276,7 @@ impl RawFiles {
             partitions,
             candidates: None,
             complete: None,
+            preview: false,
         }
     }
 
@@ -402,6 +406,9 @@ impl TableProvider for RawFiles {
                     .is_none_or(|paths| paths.contains(p.task.data_file_path()))
             })
             .collect();
+        if self.preview && !staged::small_scan(&selected) {
+            return Err(DataFusionError::Plan("Skip speculative rewrite".into()));
+        }
         let capture = self
             .complete
             .as_ref()
@@ -884,6 +891,16 @@ async fn write_parquet_files(
     evidence: &Evidence,
     schema: Arc<Schema>,
 ) -> Result<Vec<DataFile>> {
+    encode_parquet(table, batches, evidence, schema, table.file_io().clone()).await
+}
+
+async fn encode_parquet(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    evidence: &Evidence,
+    schema: Arc<Schema>,
+    io: FileIO,
+) -> Result<Vec<DataFile>> {
     let props = parquet_properties(&schema, crate::row_identity::field_id(table.metadata())?);
     let parquet = ParquetWriterBuilder::new(props, schema);
     let location = DefaultLocationGenerator::new(table.metadata())?;
@@ -892,12 +909,8 @@ async fn write_parquet_files(
         None,
         DataFileFormat::Parquet,
     );
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        parquet,
-        table.file_io().clone(),
-        location,
-        file_name,
-    );
+    let rolling =
+        RollingFileWriterBuilder::new_with_default_file_size(parquet, io, location, file_name);
     let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
     for batch in batches {
         if batch.num_rows() > 0 {
