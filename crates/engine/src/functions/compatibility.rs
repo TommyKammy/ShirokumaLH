@@ -283,7 +283,7 @@ impl ScalarUDFImpl for Compatible {
 
 fn split_part<'a>(s: &'a str, delimiter: &str, n: i128) -> &'a str {
     if delimiter.is_empty() {
-        return s;
+        return if (-1..=1).contains(&n) { s } else { "" };
     }
     // Split from the left even for negative positions: delimiters can overlap.
     let mut parts = s.split(delimiter);

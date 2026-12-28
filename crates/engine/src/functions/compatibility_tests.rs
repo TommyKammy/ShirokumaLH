@@ -252,6 +252,11 @@ async fn calendar_names_and_try_date() {
 #[tokio::test]
 async fn part_numbers_are_one_based_in_both_directions() {
     check(
+        "SELECT SPLIT_PART('abc', '', n) FROM (VALUES (-2),(-1),(0),(1),(2)) t(n) ORDER BY n",
+        &[Some(""), Some("abc"), Some("abc"), Some("abc"), Some("")],
+    )
+    .await;
+    check(
         "SELECT SPLIT_PART('foo.bar', '.', 0), SPLIT_PART('a::::b','::',2),
         SPLIT_PART('a・雪・b','・',-2), SPLIT_PART('aaaaa','aa',-1), SPLIT_PART('abc','',3),
         SPLIT_PART('abc',',',-9), SPLIT_PART('abc',',',NULL), SPLIT_PART(NULL,',',1),
@@ -261,7 +266,7 @@ async fn part_numbers_are_one_based_in_both_directions() {
             Some(""),
             Some("雪"),
             Some("a"),
-            Some("abc"),
+            Some(""),
             Some(""),
             None,
             None,
