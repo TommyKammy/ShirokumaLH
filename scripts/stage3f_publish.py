@@ -51,6 +51,8 @@ def publish(cur, path, batch, after_send=None):
         if after_send:
             after_send()
     state = {"published": batch, "operation": op, "high": batch["high"]}
+    if "source" in batch:
+        state["source"] = batch["source"]
     save(path, state)
     return state
 

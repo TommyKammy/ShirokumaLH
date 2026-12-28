@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 def run_flow(port, token, cur, db, wh, local_api, directory):
+    from stage3f_history import extract, latest
     from stage3f_mart import check_chart, read_token, saved_chart
     from stage3f_million import CATEGORIES, load_sales
 
@@ -90,7 +91,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
     invoke("quality", "test", 0, 1)
     cur.execute("CREATE TABLE released AS SELECT * FROM monthly")
 
-    save(journal, {"high": 1})
+    save(journal, {"high": 1, "source": latest(cur)})
     from datetime import date
 
     from stage3f_dashboard import reference
@@ -126,11 +127,12 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         saved_chart(origin, pat, parts, fields, "LINES") as (api, cid, profile),
     ):
         check("before", False)
-        cur.execute(
-            "INSERT INTO changed_groups SELECT 2,sold_month,category FROM mart_sales WHERE id IN (0,23)"
-        )
         cur.execute("DELETE FROM mart_sales WHERE id=0")
         cur.execute("UPDATE mart_sales SET net_sales=net_sales+1 WHERE id=23")
+        started = time.perf_counter()
+        source, groups = extract(cur, json.loads(journal.read_text())["source"], 2)
+        timings["history"] = time.perf_counter() - started
+        assert groups == 2
         with monthly_transaction(cur, journal):
             cur.execute("DELETE FROM monthly WHERE category='Books'")
             cur.execute("UPDATE monthly SET lines=0 WHERE category='Home'")
@@ -157,11 +159,14 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
             batch = {
                 "low": 1,
                 "high": 2,
+                "source": source,
                 "model": report["metadata"]["invocation_id"],
                 "tests": checks["metadata"]["invocation_id"],
             }
             check("unpublished", False)
 
+            if latest(cur) != source:
+                raise RuntimeError("source advanced during build")
             worker = [
                 sys.executable,
                 str(root / "scripts/stage3f_publish.py"),
