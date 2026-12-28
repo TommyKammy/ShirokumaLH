@@ -841,6 +841,7 @@ impl<'a> ScopeCastPass<'a> {
                         "SPLIT" | "__LH_SPLIT" => Some("ARRAY"),
                         "DAYNAME" | "MONTHNAME" | "SPLIT_PART" | "__LH_DAYNAME"
                         | "__LH_MONTHNAME" | "__LH_SPLIT_PART" => Some("VARCHAR"),
+                        "TRY_TO_TIMESTAMP" | "__LH_TRY_TO_TIMESTAMP" => Some("TIMESTAMP_NTZ"),
                         "TRY_TO_DATE"
                         | "__LH_TRY_TO_DATE"
                         | "LAST_DAY"

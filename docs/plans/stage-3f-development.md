@@ -42,7 +42,9 @@ GROUP BY LAST_DAY(d) ORDER BY end_date
 | [SPLIT](https://docs.snowflake.com/en/sql-reference/functions/split) | ARRAYとして扱い、空要素を保持。区切り文字が空なら入力全体を1要素にする |
 | [LAST_DAY](https://docs.snowflake.com/en/sql-reference/functions/last_day) | DATE・TIMESTAMPから月末、四半期末、年末のDATEを返す。既定は月末。週末は未対応 |
 | [DAYNAME](https://docs.snowflake.com/en/sql-reference/functions/dayname)・[MONTHNAME](https://docs.snowflake.com/en/sql-reference/functions/monthname) | DATE・TIMESTAMPから英語の3文字略称を取得 |
-| [TRY_TO_DATE](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | 年月日（YYYY-MM-DD）と整数文字列に対応。整数は行ごとに秒・ミリ秒・マイクロ秒・ナノ秒を判定。年は1〜9999。不正な値はNULL。書式指定とAUTO全般は未対応 |
+| [TRY_TO_DATE](https://docs.snowflake.com/en/sql-reference/functions/try_to_date) | 年月日（YYYY-MM-DD）と整数文字列に対応。整数は行ごとに秒・ミリ秒・マイクロ秒・ナノ秒を判定。年は1〜9999。不正な値はNULL。書式リテラルはAUTO、YYYY-MM-DD、YYYYMMDD、YYYY/MM/DD、MM/DD/YYYYに対応。AUTOの全形式には未対応 |
+| [TRY_TO_TIMESTAMP](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | TIMESTAMP_NTZ（マイクロ秒）。上記の日付形式、YYYY-MM-DD HH24:MI:SSと末尾の.FF3・.FF6、AUTOではT区切り・1〜6桁の秒未満・整数のエポック時刻にも対応。オフセット付き文字列や精度超過はNULL |
+| [DIV0](https://docs.snowflake.com/en/sql-reference/functions/div0)・[DIV0NULL](https://docs.snowflake.com/en/sql-reference/functions/div0null) | 分母0は0。分母NULLは前者がNULL、後者が0。固定小数と整数はNUMBER(38,s)、sは分子のスケールに6を加え12まで、元が12超なら元を維持。端数は四捨五入し、38桁を超えたらエラー。浮動小数を含むとDOUBLE |
 | [SPLIT_PART](https://docs.snowflake.com/en/sql-reference/functions/split_part) | 文字列と整数の位置を指定。0を先頭、負数を末尾からの位置として扱い、範囲外は空文字 |
 | [ZEROIFNULL](https://docs.snowflake.com/en/sql-reference/functions/zeroifnull)・[NULLIFZERO](https://docs.snowflake.com/en/sql-reference/functions/nullifzero) | 数値のNULLとゼロを相互変換。小数の精度・スケールを保持。型のないNULLはBIGINTとする |
 | CREATE TABLE AS SELECT | TIME・TIMESTAMP_NTZはマイクロ秒、UInt64の順位はBIGINTに変換。表現できない端数・範囲外の値はデータファイル書込前に拒否。タイムゾーン付き時刻列の保存は未対応 |

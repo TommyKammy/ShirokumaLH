@@ -35,10 +35,34 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         }
         ("SPLIT", [_, _]) => set_name(f, "__lh_split")?,
         ("SPLIT_PART", [_, _, _]) => set_name(f, "__lh_split_part")?,
-        ("DAYNAME" | "MONTHNAME" | "TRY_TO_DATE" | "ZEROIFNULL" | "NULLIFZERO", [_]) => {
+        ("DIV0" | "DIV0NULL", [_, _]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
+        }
+        ("TRY_TO_DATE" | "TRY_TO_TIMESTAMP", [_] | [_, _]) => {
+            let model = match args.get(1) {
+                None => "AUTO".to_owned(),
+                Some(Expr::Value(v)) => v
+                    .clone()
+                    .into_string()
+                    .ok_or_else(|| unsupported("Expected a date format literal"))?
+                    .to_ascii_uppercase(),
+                _ => return Err(unsupported("Expected a date format literal")),
+            };
+            let valid = match model.as_str() {
+                "AUTO" | "YYYY-MM-DD" | "YYYYMMDD" | "YYYY/MM/DD" | "MM/DD/YYYY" => true,
+                "YYYY-MM-DD HH24:MI:SS"
+                | "YYYY-MM-DD HH24:MI:SS.FF3"
+                | "YYYY-MM-DD HH24:MI:SS.FF6" => name == "TRY_TO_TIMESTAMP",
+                _ => false,
+            };
+            if !valid {
+                return Err(unsupported("Unsupported date or timestamp format"));
+            }
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?;
         }
-        ("TRY_TO_DATE", [_, _]) => return Err(unsupported("Date format models are not supported")),
+        ("DAYNAME" | "MONTHNAME" | "ZEROIFNULL" | "NULLIFZERO", [_]) => {
+            set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?;
+        }
         ("TRY_TO_NUMBER" | "TRY_TO_DECIMAL", [_, rest @ ..]) if rest.len() <= 3 => {
             // The four-argument form always includes a format model.
             if rest.len() == 3
@@ -95,6 +119,8 @@ enum Operation {
     DayName,
     MonthName,
     TryDate,
+    TryTimestamp,
+    Divide { null_divisor_zero: bool },
     SplitPart,
     NullIfZero,
     ZeroIfNull,
@@ -139,7 +165,14 @@ impl ScalarUDFImpl for Compatible {
             {
                 Ok(DataType::Utf8)
             }
-            (Operation::TryDate, [a]) if text(a) => Ok(DataType::Date32),
+            (Operation::TryDate | Operation::TryTimestamp, [a] | [a, _]) if text(a) => {
+                Ok(if self.op == Operation::TryDate {
+                    DataType::Date32
+                } else {
+                    DataType::Timestamp(TimeUnit::Microsecond, None)
+                })
+            }
+            (Operation::Divide { .. }, [a, b]) => division_type(a, b),
             (Operation::NullIfZero | Operation::ZeroIfNull, [DataType::Null]) => {
                 Ok(DataType::Int64)
             }
@@ -191,6 +224,17 @@ impl ScalarUDFImpl for Compatible {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let ty = args.return_field.data_type();
         let mut values = Vec::with_capacity(arrays[0].len());
+        let model = match (&self.op, args.args.get(1)) {
+            (Operation::TryDate | Operation::TryTimestamp, Some(ColumnarValue::Scalar(v))) => v
+                .try_as_str()
+                .flatten()
+                .ok_or_else(|| engine_error(unsupported("Expected date format literal")))?
+                .to_ascii_uppercase(),
+            (Operation::TryDate | Operation::TryTimestamp, Some(_)) => {
+                return Err(engine_error(unsupported("Expected date format literal")));
+            }
+            _ => String::new(),
+        };
         for i in 0..arrays[0].len() {
             let input = ScalarValue::try_from_array(&arrays[0], i)?;
             let value = match self.op {
@@ -208,8 +252,19 @@ impl ScalarUDFImpl for Compatible {
                         input
                     }
                 }
-                Operation::TryDate => {
-                    ScalarValue::Date32(input.try_as_str().flatten().and_then(try_date))
+                Operation::TryDate | Operation::TryTimestamp => {
+                    let us = input.try_as_str().flatten().and_then(|s| {
+                        try_temporal(s.trim(), &model, self.op == Operation::TryTimestamp)
+                    });
+                    if self.op == Operation::TryDate {
+                        ScalarValue::Date32(us.map(|v| v.div_euclid(86_400_000_000) as i32))
+                    } else {
+                        ScalarValue::TimestampMicrosecond(us, None)
+                    }
+                }
+                Operation::Divide { null_divisor_zero } => {
+                    let rhs = ScalarValue::try_from_array(&arrays[1], i)?;
+                    divide(&input, &rhs, ty, null_divisor_zero)?
                 }
                 Operation::DayName | Operation::MonthName => {
                     let date =
@@ -297,34 +352,177 @@ fn split_part<'a>(s: &'a str, delimiter: &str, n: i128) -> &'a str {
     index.and_then(|i| parts.nth(i)).unwrap_or("")
 }
 
-fn try_date(text: &str) -> Option<i32> {
-    let text = text.trim();
-    let date = if let Ok(epoch) = text.parse::<i128>() {
-        // Snowflake chooses the epoch unit independently for each input row.
-        let divisor = match epoch {
-            ..31_536_000_000 => 1,
-            ..31_536_000_000_000 => 1_000,
-            ..31_536_000_000_000_000 => 1_000_000,
-            _ => 1_000_000_000,
+fn division_type(left: &DataType, right: &DataType) -> DFResult<DataType> {
+    let scale = |ty: &DataType| match ty {
+        DataType::Decimal128(p, s) if *s >= 0 && (*s as u8) <= *p && *p <= 38 => Ok(*s),
+        DataType::Null | DataType::Float32 | DataType::Float64 => Ok(0),
+        ty if ty.is_integer() => Ok(0),
+        _ => Err(engine_error(invalid_type(
+            "Expected numeric arguments for division",
+        ))),
+    };
+    let s = scale(left)?;
+    scale(right)?;
+    if left.is_floating() || right.is_floating() {
+        return Ok(DataType::Float64);
+    }
+    Ok(DataType::Decimal128(38, s.max((s + 6).min(12))))
+}
+
+// Preserve the significant digits of both fixed-point operands. Adding half
+// the absolute divisor before division rounds ties away from zero.
+fn quotient(a: i128, b: i128, shift: u32) -> Option<i128> {
+    use datafusion::arrow::datatypes::i256;
+    let left = i256::from_i128(a).checked_abs()?;
+    let right = i256::from_i128(b).checked_abs()?;
+    let scaled = left.checked_mul(i256::from_i128(10).checked_pow(shift)?)?;
+    let half = right.checked_div(i256::from_i128(2))?;
+    let value = scaled.checked_add(half)?.checked_div(right)?.to_i128()?;
+    (value < 10i128.pow(38)).then_some(if (a < 0) != (b < 0) { -value } else { value })
+}
+
+fn divide(
+    left: &ScalarValue,
+    right: &ScalarValue,
+    ty: &DataType,
+    null_divisor_zero: bool,
+) -> DFResult<ScalarValue> {
+    if right.is_null() {
+        return if null_divisor_zero {
+            ScalarValue::new_zero(ty)
+        } else {
+            ScalarValue::try_from(ty)
         };
-        let secs = i64::try_from(epoch.div_euclid(divisor)).ok()?;
-        chrono::DateTime::from_timestamp(secs, 0)?.date_naive()
-    } else {
-        // Chrono also accepts short or signed years and unpadded months/days.
-        // Never reinterpret an ambiguous local date as a different calendar year.
-        if text.len() != 10
-            || !text.bytes().enumerate().all(|(i, c)| match i {
-                4 | 7 => c == b'-',
-                _ => c.is_ascii_digit(),
-            })
-        {
+    }
+    if *ty == DataType::Float64 {
+        let float = |v: &ScalarValue| f64::try_from(v.cast_to(&DataType::Float64)?);
+        let b = float(right)?;
+        return Ok(ScalarValue::Float64(if b == 0.0 {
+            Some(0.0)
+        } else if left.is_null() {
+            None
+        } else {
+            Some(float(left)? / b)
+        }));
+    }
+    let fixed = |v: &ScalarValue| -> DFResult<(i128, i8)> {
+        if let ScalarValue::Decimal128(Some(n), _, s) = v {
+            return Ok((*n, *s));
+        }
+        let ScalarValue::Decimal128(Some(n), _, _) = v.cast_to(&DataType::Decimal128(38, 0))?
+        else {
+            return Err(engine_error(invalid_type("Expected integer or decimal")));
+        };
+        Ok((n, 0))
+    };
+    let (b, sb) = fixed(right)?;
+    if b == 0 {
+        return ScalarValue::new_zero(ty);
+    }
+    if left.is_null() {
+        return ScalarValue::try_from(ty);
+    }
+    let (a, sa) = fixed(left)?;
+    let DataType::Decimal128(p, s) = *ty else {
+        return Err(engine_error(invalid_type("Expected decimal output")));
+    };
+    let n = quotient(a, b, (s - sa + sb) as u32).ok_or_else(|| {
+        engine_error(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "Division result exceeds NUMBER precision",
+        ))
+    })?;
+    Ok(ScalarValue::Decimal128(Some(n), p, s))
+}
+
+fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
+    let auto = matches!(model, "" | "AUTO");
+    if auto && let Ok(epoch) = text.parse::<i128>() {
+        let nanos = epoch.checked_mul(match epoch {
+            ..31_536_000_000 => 1_000_000_000,
+            ..31_536_000_000_000 => 1_000_000,
+            ..31_536_000_000_000_000 => 1_000,
+            _ => 1,
+        })?;
+        if timestamp && nanos % 1000 != 0 {
             return None;
         }
-        NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?
+        let us = i64::try_from(nanos.div_euclid(1000)).ok()?;
+        return (1..=9999)
+            .contains(&chrono::DateTime::from_timestamp_micros(us)?.year())
+            .then_some(us);
+    }
+    // Chrono accepts short and signed years. Check the exact width and
+    // separators first so ambiguous inputs cannot silently change year.
+    let shape = |s: &str, pattern: &str| {
+        s.len() == pattern.len()
+            && s.bytes().zip(pattern.bytes()).all(|(c, p)| {
+                if p == b'#' {
+                    c.is_ascii_digit()
+                } else {
+                    c == p
+                }
+            })
     };
-    (1..=9999)
-        .contains(&date.year())
-        .then(|| (date - epoch_date()).num_days() as i32)
+    let day = match model {
+        "YYYYMMDD" if shape(text, "########") => NaiveDate::parse_from_str(text, "%Y%m%d").ok()?,
+        "YYYY/MM/DD" if shape(text, "####/##/##") => {
+            NaiveDate::parse_from_str(text, "%Y/%m/%d").ok()?
+        }
+        "MM/DD/YYYY" if shape(text, "##/##/####") => {
+            NaiveDate::parse_from_str(text, "%m/%d/%Y").ok()?
+        }
+        _ if auto || model.starts_with("YYYY-MM-DD") => {
+            let prefix = text.get(..10)?;
+            if !shape(prefix, "####-##-##") {
+                return None;
+            }
+            NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()?
+        }
+        _ => return None,
+    };
+    if day.year() == 0 {
+        return None;
+    }
+    if text.len() <= 10 {
+        if model.contains("HH24") {
+            return None;
+        }
+        return Some(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_micros());
+    }
+    if !timestamp || (!auto && !model.contains("HH24")) {
+        return None;
+    }
+    if !(text.as_bytes()[10] == b' ' || (auto && text.as_bytes()[10] == b'T')) {
+        return None;
+    }
+    let clock = text.get(11..19)?;
+    if !shape(clock, "##:##:##") || &clock[6..] == "60" {
+        return None;
+    }
+    let tail = &text[19..];
+    let digits = if tail.is_empty() {
+        0
+    } else {
+        let s = tail.strip_prefix('.')?;
+        if s.is_empty() || s.len() > 6 || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.len()
+    };
+    if !auto
+        && digits
+            != (if model.ends_with("FF3") {
+                3
+            } else if model.ends_with("FF6") {
+                6
+            } else {
+                0
+            })
+    {
+        return None;
+    }
+    crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
 fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
@@ -358,11 +556,31 @@ pub(super) fn register(ctx: &SessionContext) {
         ("__lh_dayname", Operation::DayName, 1),
         ("__lh_monthname", Operation::MonthName, 1),
         ("__lh_try_to_date", Operation::TryDate, 1),
+        ("__lh_try_to_timestamp", Operation::TryTimestamp, 1),
+        (
+            "__lh_div0",
+            Operation::Divide {
+                null_divisor_zero: false,
+            },
+            2,
+        ),
+        (
+            "__lh_div0null",
+            Operation::Divide {
+                null_divisor_zero: true,
+            },
+            2,
+        ),
         ("__lh_nullifzero", Operation::NullIfZero, 1),
         ("__lh_zeroifnull", Operation::ZeroIfNull, 1),
         ("__lh_try_to_number", Operation::Number, 1),
     ] {
-        let signature = if op == Operation::Number {
+        let signature = if matches!(op, Operation::TryDate | Operation::TryTimestamp) {
+            Signature::one_of(
+                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
+                Volatility::Immutable,
+            )
+        } else if op == Operation::Number {
             Signature::one_of(
                 (1..=3).map(TypeSignature::Any).collect(),
                 Volatility::Immutable,

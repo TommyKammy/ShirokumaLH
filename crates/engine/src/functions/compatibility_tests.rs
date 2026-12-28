@@ -332,3 +332,86 @@ async fn null_and_zero_keep_decimal_scale() {
         assert!(query(q).await.is_err(), "{q}");
     }
 }
+
+#[tokio::test]
+async fn zero_safe_division() {
+    check(
+        "SELECT DIV0(2,3),DIV0(-1,128),DIV0(4,0),DIV0(1,NULL),DIV0(NULL,2),DIV0NULL(1,NULL),
+           DIV0NULL(7,0), DIV0NULL(NULL,3), DIV0(CAST(1 AS DOUBLE),CAST('-0' AS DOUBLE))",
+        &[
+            Some("0.666667"),
+            Some("-0.007813"),
+            Some("0.000000"),
+            None,
+            None,
+            Some("0.000000"),
+            Some("0.000000"),
+            None,
+            Some("0.0"),
+        ],
+    )
+    .await;
+    let sql="SELECT DIV0(TRY_TO_NUMBER(s, 18, 2), TRY_TO_NUMBER(d,5,2))
+             FROM (VALUES (0,'10.25','3'),(1,'bad','2'),(2,'3','0'),(3,'-1','0.01')) t(i,s,d) ORDER BY i";
+    check(
+        sql,
+        &[
+            Some("3.41666667"),
+            None,
+            Some("0.00000000"),
+            Some("-100.00000000"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        query(sql).await.unwrap()[0].column(0).data_type(),
+        &DataType::Decimal128(38, 8)
+    );
+    check(
+        "SELECT DIV0(TRY_TO_NUMBER('9007199254740993'),1)",
+        &[Some("9007199254740993.000000")],
+    )
+    .await;
+    assert_eq!(
+        query("SELECT DIV0(TRY_TO_NUMBER('99999999999999999999999999999999999999'),1)")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NumericValueOutOfRange
+    );
+    assert!(query("SELECT DIV0('4',2)").await.is_err());
+}
+
+#[tokio::test]
+async fn explicit_date_and_timestamp_models() {
+    check(
+        "SELECT TRY_TO_DATE('20240229','YYYYMMDD'), TRY_TO_DATE('20230229','YYYYMMDD'),
+             TRY_TO_DATE('12/31/2025','mm/dd/yyyy'), TRY_TO_DATE('01/02/24','MM/DD/YYYY'),
+             TRY_TO_DATE('2024-03-04','AUTO'), TRY_TO_DATE('2024/03/04','YYYY/MM/DD')",
+        &[
+            Some("2024-02-29"),
+            None,
+            Some("2025-12-31"),
+            None,
+            Some("2024-03-04"),
+            Some("2024-03-04"),
+        ],
+    )
+    .await;
+    check(
+        "SELECT TRY_TO_TIMESTAMP('1969-12-31 23:59:59.999999'),TRY_TO_TIMESTAMP('2024-02-30'),
+        TRY_TO_TIMESTAMP('2024-02-29 14:23:45','YYYY-MM-DD HH24:MI:SS'),TRY_TO_TIMESTAMP(NULL),
+        TRY_TO_TIMESTAMP('2024-02-29 14:23:45.1234567'),TRY_TO_TIMESTAMP('24-01-01'),
+        TRY_TO_TIMESTAMP('2024-01-01 12:30:40.012','YYYY-MM-DD HH24:MI:SS.FF3')",
+        &[
+            Some("1969-12-31T23:59:59.999999"),
+            None,
+            Some("2024-02-29T14:23:45"),
+            None,
+            None,
+            None,
+            Some("2024-01-01T12:30:40.012"),
+        ],
+    )
+    .await;
+}
