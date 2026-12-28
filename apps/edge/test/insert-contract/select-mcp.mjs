@@ -194,8 +194,8 @@ assert.equal((await (await insert(crypto.randomUUID(), update)).json()).code, "I
 assert.equal((await (await insert(uuid7(), `UPDATE ${updTable} SET id = 0 FROM ${src}`)).json()).code, "FEATURE_NOT_SUPPORTED");
 // Supported equijoins lower to MERGE and return Arrow row counts.
 await seed("(42)");
-await affected(`UPDATE ${updTable} t SET id=s.id-33 FROM ${delTable} s WHERE t.id=s.id`, uuid7(), 1, "affected");
-await affected(`DELETE FROM ${delTable} t USING ${updTable} s WHERE t.id=s.id`, uuid7(), 1, "affected");
+await affected(`UPDATE ${updTable} t SET id=s.id-33 FROM ${delTable} s WHERE t.id=s.id`, uuid7(), 1, "updated");
+await affected(`DELETE FROM ${delTable} t USING ${updTable} s WHERE t.id=s.id`, uuid7(), 1, "deleted");
 // The ordinary warehouse route also rewrites rows with their physical IDs.
 const direct = await post("/v1/sql", {sql:`UPDATE ${updTable} SET id = id + 1`}, admin);
 assert.equal(direct.status, 200, direct.ok ? undefined : await direct.text());
