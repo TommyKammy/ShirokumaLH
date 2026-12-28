@@ -21,8 +21,8 @@ def harness():
 @contextmanager
 def prepare():
     spec = r.profile()
-    with TemporaryDirectory(prefix="lh-build-") as mac, \
-            TemporaryDirectory(prefix=".lh-guest-", dir=Path.home()) as linux:
+    with TemporaryDirectory(prefix="lh00a-dry-") as mac, \
+            TemporaryDirectory(prefix=".lh00a-linux-", dir=Path.home()) as linux:
         work, guest = Path(mac) / "src", Path(linux) / "src"
         work.mkdir()
         guest.mkdir()

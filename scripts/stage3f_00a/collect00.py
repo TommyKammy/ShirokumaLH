@@ -112,7 +112,7 @@ def start_files(out, consent, raw, pre, at):
 
 
 def facts_for(pre, consent, start, context, rows):
-    return dict(candidate=r.BASE, plan=PLAN, legacy=c.V7_CHECKER,
+    return dict(candidate=r.BASE, plan=PLAN, legacy=c.V7_CHECKER, pre=c.fingerprint(pre),
                 b0=context["dependencies"]["local_acceptance"], scope=pre["scope"],
                 consent=c.fingerprint(consent), rules=pre["baseline"], limits=context["config"]["effective_limits"],
                 tools=context["toolchain"]["operations"], approved=consent["approved_at"], start=start,
@@ -140,12 +140,14 @@ def capture(out, rows, facts, reader, alive):
         if aborted:
             observation = dict(observation="interrupted" if error else "not-run", error=error,
                                metrics={"unexpected": ["count", 1]})
+        observation["pre"] = facts["pre"]
         item = "\t".join(row).encode() + b"\n" + v.blob(observation)
         stamp = v.write(raw / f"{index:04}.txt", item)
         capture_rows.append(row + [stamp])
     data = "".join("\t".join(row) + "\n" for row in capture_rows).encode()
-    v.write(out / "capture.tsv", data)
+    pin = v.write(out / "capture.tsv", data)
     need(not aborted, "interrupted; remaining cases marked not-run")
+    return pin
 
 
 def hold_failure(root, ticket, gen, inbox):
@@ -166,12 +168,13 @@ def unchanged_start(started, inventory):
          "started evidence replaced")
 
 
-def submit(root, ticket, gen, inbox, rows):
+def submit(root, ticket, gen, inbox, rows, pin):
     with v.lock(root):
         chain = v.history(root, ticket)
         before = v.inventory(inbox)
         unchanged_start(chain[-1], before)
-        records = c.read_rows((inbox / "capture.tsv").read_bytes(), c.CAPTURE)
+        need(before["capture.tsv"][1] == pin, "capture replaced")
+        records = c.read_rows(c.hashed(inbox / "capture.tsv", pin), c.CAPTURE)
         need([line[:12] for line in records.values()] == rows, "not the approved trials")
         for i, line in enumerate(records.values()):
             name = f"raw/{i:04}.txt"
@@ -240,10 +243,10 @@ def collect(root, head, ledger_pin, consent_pin):
         facts = facts_for(pre, consent, start.isoformat(), context, rows)
         with instrument00.prepare() as guest:
             stores = []
-            capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
+            capture_pin = capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()
-        print("unreviewed receipt", submit(root, ticket, gen, inbox, rows))
+        print("unreviewed receipt", submit(root, ticket, gen, inbox, rows, capture_pin))
     except BaseException as exc:
         v.write(inbox / "interruption.json", v.blob(dict(error=type(exc).__name__, time=v.now().isoformat())))
         print("failed receipt", hold_failure(root, ticket, gen, inbox), flush=True)
