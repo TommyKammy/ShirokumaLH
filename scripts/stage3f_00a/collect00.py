@@ -1,0 +1,209 @@
+"""00a keeper entry point. No implicit authorization, test switch or review issuance."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import draft
+import independent
+import instrument00
+import qualify00
+import rehearse as r
+from rehearse import check as c
+import trials00
+import vault00 as v
+from vault00 import need
+
+PLAN = qualify00.PLAN
+TOOLS = ("collect00.py", "vault00.py", "instrument00.py", "trials00.py", "qualify00.py",
+         "independent.py", "restore_drill.py")
+
+
+def pins():
+    for name in ("rehearse.py", "draft.py", "probe.mjs", "runtime.mjs", "handoff.py",
+                 "test_preflight.py", "../check_stage3f.py", "../test_stage3f.py",
+                 "../test_stage3f_personal.py"):
+        f = (r.HERE / name).resolve()
+        need(r.sha(f) == c.digest(subprocess.check_output(
+            ["git", "show", PLAN + ":" + str(f.relative_to(r.ROOT))], cwd=r.ROOT)), "frozen " + name)
+    return {name: r.sha(r.HERE / name) for name in TOOLS}
+
+
+def proposal(log):
+    """Supplementary fields for a new unsigned proposal, not an approval tool."""
+    qualify00.validate(c.parse(log))
+    _, doc, context = draft.draft()
+    context["dependencies"]["plan"] = PLAN
+    context["toolchain"]["operations"] = pins()
+    context["requirements"]["qualification"] = c.digest(log)
+    doc["context"] = {key: c.fingerprint(value) for key, value in context.items()}
+    return doc, context
+
+
+def subject(directory, pre, key):
+    envelope = c.parse(c.attachment(directory, pre[key]))
+    return c.attachment(directory, envelope["content"])
+
+
+def permission(consent, pre, at):
+    need(set(consent) == {"pre", "approved_by", "approved_at", "action"} and
+         consent["action"] == "authorize-local" and consent["approved_by"] == "maintainer" and
+         consent["pre"] == c.fingerprint(pre), "separate local consent required")
+    need(c.moment(pre["reviewed_at"]) <= c.moment(consent["approved_at"]) < at <
+         c.moment(pre["expires"]), "authorization window")
+
+
+def admit(bundle, generation, previous, ledger_pin, consent_pin):
+    ledger, scope = bundle / "index.json", bundle / "scope.tsv"
+    index = c.parse(c.hashed(ledger, ledger_pin))
+    need(c.evidence(c.audit(), scope, index["scope"], unit="00a", ledger=ledger,
+                    ledger_hash=ledger_pin) == 288, "not an initial scope")
+    pre = index["units"]["00a"]["pre"]
+    need(pre["generation"] == generation and pre["previous"] == previous, "generation")
+    consent = c.parse(c.hashed(bundle / "consent.json", consent_pin))
+    permission(consent, pre, v.now())
+    reply = subject(bundle, pre, "assessment").decode()
+    need(independent.expand(reply, pre["baseline"]) == scope.read_bytes(), "independent trial matrix")
+    restored = c.parse(subject(bundle, pre, "restore_test"))
+    need(restored["kind"] == "separate-physical-media" and restored["verified"] is True
+         and restored["generation"] == generation and restored["plan"] == PLAN
+         and c.valid(restored["report"]) and c.valid(restored["clock_source"]), "physical recovery")
+    c.attachment(bundle, restored["report"])
+    qualification = (bundle / "qualification.json").read_bytes()
+    doc, context = proposal(qualification)
+    baseline = c.parse(c.hashed(bundle / "baselines/00a.json", pre["baseline"]))
+    approved = c.approval(baseline, "approved_by")
+    need(c.moment(c.parse(qualification)["finished"]) <= approved, "late qualification")
+    context["config"]["approval"] = "maintainer"
+    doc.update(approved_by="maintainer", approved_at=baseline["approved_at"])
+    doc["context"]["config"] = c.fingerprint(context["config"])
+    need(c.fingerprint(baseline) == c.fingerprint(doc) and
+         c.fingerprint(c.parse(c.attachment(bundle, pre["context"]))) == c.fingerprint(context),
+         "approved plan or tool drift")
+    return pre, consent, list(c.read_rows(scope.read_bytes(), c.EXPECTED).values()), context
+
+
+def start_files(out, consent, raw, pre, at):
+    permission(consent, pre, at)
+    need(c.parse(raw) == consent, "consent bytes")
+    objects = out / "objects"
+    objects.mkdir(mode=0o700)
+
+    def put(data):
+        return v.write(objects / c.digest(data), data)
+
+    auth = put(raw)
+    log = dict(consent=auth, run=pre["run"], started_at=at.isoformat())
+    stamp = put(v.blob(dict(consent, consent=auth, started_at=log["started_at"], log=put(v.blob(log)))))
+    v.write(out / "start.json", v.blob(dict(start=stamp, unit="00a", parents={})))
+    return stamp
+
+
+def facts_for(pre, consent, start, context, rows):
+    return dict(candidate=r.BASE, plan=PLAN, legacy=c.V7_CHECKER,
+                b0=context["dependencies"]["local_acceptance"], scope=pre["scope"],
+                consent=c.fingerprint(consent), rules=pre["baseline"], limits=context["config"]["effective_limits"],
+                tools=context["toolchain"]["operations"], approved=consent["approved_at"], start=start,
+                reviewer=pre["roles"][1], qualification=context["requirements"]["qualification"],
+                replays=list(c.retests().values()), branches=len({(x[1], x[3].split(":")[1]) for x in rows}),
+                repeats=sum(x[2] == "Native" for x in rows), records=len(rows))
+
+
+def capture(out, rows, facts, reader, alive):
+    """No PASS column. Every trial is written before any technical disposition."""
+    raw = out / "raw"
+    raw.mkdir(mode=0o700)
+    capture_rows = [c.CAPTURE]
+    aborted = False
+    for index, row in enumerate(rows):
+        error = None
+        if not aborted:
+            try:
+                alive()
+                sample = reader(row[2]) if int(row[1][-3:]) <= 6 else None
+                observation = trials00.trial(row, facts, sample)
+            except Exception as exc:
+                aborted = True
+                error = dict(type=type(exc).__name__, detail=str(exc)[:1024])
+        if aborted:
+            observation = dict(observation="interrupted" if error else "not-run", error=error,
+                               metrics={"unexpected": ["count", 1]})
+        item = "\t".join(row).encode() + b"\n" + v.blob(observation)
+        stamp = v.write(raw / f"{index:04}.txt", item)
+        capture_rows.append(row + [stamp])
+    data = "".join("\t".join(row) + "\n" for row in capture_rows).encode()
+    v.write(out / "capture.tsv", data)
+    need(not aborted, "interrupted; remaining cases marked not-run")
+
+
+def collect(root, head, ledger_pin, consent_pin):
+    """Custodian owns archive/lock; runtime guests see only isolated build inputs."""
+    root = v.clean(root)
+    v.apart(root, r.ROOT.resolve())
+    with v.lock(root):
+        chain = v.history(root, head)
+        need(chain and chain[-1]["kind"] == "ready", "no current ready generation")
+        ready = chain[-1]
+        gen = ready["generation"]
+        previous = ready["previous"] if gen > 1 else None
+        bundle = root / f"{len(chain):08d}" / "payload"
+        pre, consent, rows, context = admit(bundle, gen, previous, ledger_pin, consent_pin)
+        need(not any(x["kind"] == "started" and x["reason"] == pre["run"] for x in chain),
+             "run already consumed")
+        # A durable start consumes this head even on a hard crash.
+        inbox = Path(tempfile.mkdtemp(prefix="00a-inbox-", dir=root.parent))
+        start = v.now()
+        start_files(inbox, consent, c.hashed(bundle / "consent.json", consent_pin), pre, start)
+        ticket = v.append(root, chain, "started", gen, pre["run"], inbox)
+        print("started receipt", ticket, "inbox", inbox, flush=True)
+
+    def live():
+        need(v.history(root, ticket)[-1]["kind"] == "started", "revoked run")
+
+    try:
+        live()
+        facts = facts_for(pre, consent, start.isoformat(), context, rows)
+        with instrument00.prepare() as guest:
+            stores = []
+            capture(inbox, rows, facts, lambda env: instrument00.measure(guest, env, stores), live)
+        need(pins() == context["toolchain"]["operations"], "tool drift")
+        live()
+    except BaseException as exc:
+        v.write(inbox / "interruption.json", v.blob(dict(error=type(exc).__name__, time=v.now().isoformat())))
+        with v.lock(root):
+            print("failed receipt", v.append(root, v.history(root, ticket), "failed", gen,
+                                              "interrupted", inbox), flush=True)
+        raise
+    with v.lock(root):
+        print("unreviewed receipt", v.append(root, v.history(root, ticket), "submitted", gen,
+                                             "awaiting independent review", inbox))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmd = parser.add_subparsers(dest="op", required=True)
+    draft_cli = cmd.add_parser("proposal")
+    draft_cli.add_argument("qualification", type=Path)
+    draft_cli.add_argument("destination", type=Path)
+    formal = cmd.add_parser("collect")
+    formal.add_argument("private_archive", type=Path)
+    for key in ("head", "ledger", "consent"):
+        formal.add_argument("--" + key, required=True)
+    args = parser.parse_args()
+    if args.op == "proposal":
+        doc, context = proposal(args.qualification.read_bytes())
+        dest = args.destination
+        dest.mkdir(mode=0o700)
+        v.write(dest / "00a.draft.json", v.blob(doc))
+        v.write(dest / "context.draft.json", v.blob(context))
+        v.write(dest / "scope.draft.tsv", draft.draft()[0].encode())
+        print("UNAPPROVED 00a proposal. No start.")
+    else:
+        collect(args.private_archive, args.head, args.ledger, args.consent)
+
+
+if __name__ == "__main__":
+    main()
