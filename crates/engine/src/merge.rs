@@ -246,7 +246,8 @@ pub(super) fn prepare<'a>(
         let scan = format!("target_{tag}");
         let (tasks, raw) =
             dml::RawFiles::for_rewrite(&target.pinned, &target.policies, &hidden).await?;
-        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        let raw = Arc::new(raw);
+        let provider = crate::formats::timestamp_view(raw.clone(), &target.timestamp_zones)?;
         let provider = crate::access::AccessProvider::with_skip(
             provider,
             "TABLE",
@@ -405,7 +406,7 @@ pub(super) fn prepare<'a>(
             let task = tasks
                 .get(file as usize)
                 .ok_or_else(|| EngineError::internal("Unknown MERGE file"))?;
-            let mut batches = dml::read_file(task, table.file_io(), &physical).await?;
+            let mut batches = raw.rewrite_batches(file, &physical).await?;
             let mut deleted = std::collections::BTreeMap::new();
             // Keep offsets stable across arms: apply disjoint updates first, then
             // remove all deleted rows together. Row IDs stay in the physical batch.

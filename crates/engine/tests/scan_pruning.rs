@@ -1297,3 +1297,63 @@ async fn append_reuses_parent_manifests_and_rewrite_still_checks_missing_files()
         shirokuma_engine::error::ErrorCode::CatalogVersionChanged
     );
 }
+
+#[tokio::test]
+async fn rewrite_reuses_only_the_complete_file_with_matching_schema() {
+    let counters = ReadCounters::default();
+    let (table, paths) = three_file_table(counters.clone(), "memory://cow-reuse").await;
+    let pinned = PinnedTable::pin(table, None, None).unwrap();
+    let (tasks, raw) = dml::RawFiles::for_rewrite(
+        &pinned,
+        &ResolvedPolicies::none(),
+        &dml::Hidden::choose(&Default::default()),
+    )
+    .await
+    .unwrap();
+    let ctx = shirokuma_engine::engine::session(&[]).unwrap();
+    let raw = Arc::new(raw);
+    ctx.register_table("target", raw.clone()).unwrap();
+    let file = |path: &str| {
+        tasks
+            .iter()
+            .position(|t| t.data_file_path() == path)
+            .unwrap() as u32
+    };
+
+    // Only the ID is projected and only one row matches, but rewrite needs all rows/columns.
+    assert_eq!(
+        ids(&batches(&ctx, "SELECT ID FROM target WHERE K=107").await),
+        [17]
+    );
+    let first_read = counters.path(&paths[1]);
+    assert!(first_read > 0);
+    let saved = raw
+        .rewrite_batches(file(&paths[1]), &pinned.schema())
+        .await
+        .unwrap();
+    assert_eq!(ids(&saved), (10..20).collect::<Vec<_>>());
+    assert_eq!(counters.path(&paths[1]), first_read);
+    assert_eq!(
+        saved,
+        dml::read_file(
+            &tasks[file(&paths[1]) as usize],
+            pinned.table().file_io(),
+            &pinned.schema()
+        )
+        .await
+        .unwrap()
+    );
+
+    counters.reset();
+    raw.rewrite_batches(file(&paths[0]), &pinned.schema())
+        .await
+        .unwrap();
+    assert!(counters.path(&paths[0]) > 0);
+    let narrower = Arc::new(pinned.schema().project(&[0]).unwrap());
+    let projected = raw
+        .rewrite_batches(file(&paths[1]), &narrower)
+        .await
+        .unwrap();
+    assert_eq!(projected[0].num_columns(), 1);
+    assert!(counters.path(&paths[1]) > 0);
+}

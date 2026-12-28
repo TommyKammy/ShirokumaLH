@@ -7,7 +7,7 @@
 //!    読むと、削除済みの行が書き戻されて復活する。
 //! 2. **利用者の式**: 生の読み込みをポリシーで包んだもの（行アクセスで絞り、マスクを掛けた値）を、対象の名前で
 //!    登録し、利用者の `WHERE` と `SET` の右辺をそれに対して評価する。見えない行は該当しない。
-//! 3. **書き換え**: 該当した行を持つファイルだけを、生の読み込みでもう一度読み、該当した行を除く（`DELETE`）か、
+//! 3. **書き換え**: 該当した行を持つファイルだけを、生の読み込みから復元し、該当した行を除く（`DELETE`）か、
 //!    代入する列だけを新しい値に差し替える（`UPDATE`）。変更しない列は元の値のまま書き戻す。見えない行もそのまま残る。
 //! 4. **書き込み後の検査**: `UPDATE` 後の行と `INSERT` する行が、行アクセスポリシーを満たすこと（見えない範囲へ
 //!    移せない）。満たさない行があれば、文全体を `POLICY_VIOLATION` にし、何もコミットしない。
@@ -214,12 +214,18 @@ pub async fn read_file(
     Ok(out)
 }
 
+// Per statement, publish only an entire raw file at EOF. No projected,
+// masked or partially consumed batch may become the basis for a rewrite.
+type CompleteFile = Arc<std::sync::OnceLock<(u32, Vec<RecordBatch>)>>;
+const REUSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// 生の読み込み（削除ファイルを適用した後、ポリシーを適用する前）を、隠れた列付きで返すテーブルプロバイダ。
 #[derive(Debug)]
 pub struct RawFiles {
     schema: SchemaRef,
     partitions: Vec<Arc<FilePart>>,
     candidates: Option<crate::pinned::PinnedTable>,
+    complete: Option<CompleteFile>,
 }
 
 impl RawFiles {
@@ -239,6 +245,7 @@ impl RawFiles {
             .map(|(i, t)| {
                 Arc::new(FilePart {
                     index: i as u32,
+                    capture: None,
                     task: t.clone(),
                     file_io: file_io.clone(),
                     base: Arc::clone(base),
@@ -250,6 +257,7 @@ impl RawFiles {
             schema,
             partitions,
             candidates: None,
+            complete: None,
         }
     }
 
@@ -265,7 +273,29 @@ impl RawFiles {
         if tasks.len() > 1 && policies.is_empty() {
             raw.candidates = Some(pinned.clone());
         }
+        if policies.is_empty() {
+            raw.complete = Some(Arc::default());
+        }
         Ok((tasks, raw))
+    }
+
+    /// A physical schema with hidden row identities must still be read in full.
+    pub async fn rewrite_batches(
+        &self,
+        index: u32,
+        schema: &SchemaRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let part = self
+            .partitions
+            .get(index as usize)
+            .ok_or_else(|| EngineError::internal("Unknown rewrite file"))?;
+        if part.base == *schema
+            && let Some((file, batches)) = self.complete.as_ref().and_then(|slot| slot.get())
+            && *file == index
+        {
+            return Ok(batches.clone());
+        }
+        read_file(&part.task, &part.file_io, schema).await
     }
 
     async fn candidate_paths(&self, filters: &[Expr]) -> Result<Option<BTreeSet<String>>> {
@@ -344,6 +374,7 @@ impl TableProvider for RawFiles {
             .candidate_paths(filters)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let single = paths.as_ref().map_or(self.partitions.len(), BTreeSet::len) == 1;
         let partitions: Vec<Arc<dyn PartitionStream>> = self
             .partitions
             .iter()
@@ -352,7 +383,16 @@ impl TableProvider for RawFiles {
                     .as_ref()
                     .is_none_or(|paths| paths.contains(p.task.data_file_path()))
             })
-            .map(|p| p.clone() as Arc<dyn PartitionStream>)
+            .map(|p| -> Arc<dyn PartitionStream> {
+                if single && let Some(slot) = &self.complete {
+                    Arc::new(FilePart {
+                        capture: Some(slot.clone()),
+                        ..(**p).clone()
+                    })
+                } else {
+                    p.clone()
+                }
+            })
             .collect();
         if partitions.is_empty() {
             let schema = match projection {
@@ -374,8 +414,9 @@ impl TableProvider for RawFiles {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FilePart {
+    capture: Option<CompleteFile>,
     index: u32,
     task: FileScanTask,
     file_io: FileIO,
@@ -403,22 +444,42 @@ impl PartitionStream for FilePart {
             }
         };
         let out_schema = Arc::clone(&schema);
-        let stream = inner.scan(0u64, move |offset, batch| {
-            let result = (|| -> Result<RecordBatch> {
-                let batch = align(&batch.map_err(EngineError::from)?, &base)?;
-                let n = batch.num_rows();
-                let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-                cols.push(Arc::new(UInt32Array::from(vec![index; n])));
-                cols.push(Arc::new(UInt64Array::from_iter_values(
-                    (*offset..*offset + n as u64).collect::<Vec<_>>(),
-                )));
-                *offset += n as u64;
-                Ok(RecordBatch::try_new(Arc::clone(&out_schema), cols)?)
-            })();
-            futures::future::ready(Some(
-                result.map_err(|e| DataFusionError::External(Box::new(e))),
-            ))
-        });
+        let capture = self.capture.clone().map(|slot| (slot, 0usize, Vec::new()));
+        let stream = futures::stream::try_unfold(
+            (inner, 0u64, capture),
+            move |(mut inner, offset, mut capture)| {
+                let base = base.clone();
+                let out_schema = out_schema.clone();
+                async move {
+                    let Some(batch) = inner.next().await else {
+                        if let Some((slot, _, batches)) = capture {
+                            let _ = slot.set((index, batches));
+                        }
+                        return Ok(None);
+                    };
+                    let batch = batch
+                        .map_err(EngineError::from)
+                        .and_then(|batch| align(&batch, &base))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let n = batch.num_rows();
+                    let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+                    if let Some((_, size, batches)) = &mut capture {
+                        *size = size.saturating_add(batch.get_array_memory_size());
+                        if *size <= REUSE_BYTES && batches.len() < 1024 {
+                            batches.push(batch);
+                        } else {
+                            capture = None;
+                        }
+                    }
+                    cols.push(Arc::new(UInt32Array::from(vec![index; n])));
+                    cols.push(Arc::new(UInt64Array::from_iter_values(
+                        offset..offset + n as u64,
+                    )));
+                    let out = RecordBatch::try_new(out_schema, cols)?;
+                    Ok(Some((out, (inner, offset + n as u64, capture))))
+                }
+            },
+        );
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }

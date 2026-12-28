@@ -4296,7 +4296,8 @@ fn prepare_rewrite<'a>(
             })
             .collect::<Result<Vec<_>>>()?;
         crate::access::record_modified(&target.name, modified);
-        let provider = crate::formats::timestamp_view(Arc::new(raw), &target.timestamp_zones)?;
+        let raw = Arc::new(raw);
+        let provider = crate::formats::timestamp_view(raw.clone(), &target.timestamp_zones)?;
         let provider = AccessProvider::with_skip(
             provider,
             "TABLE",
@@ -4405,7 +4406,7 @@ fn prepare_rewrite<'a>(
             let task = tasks
                 .get(*file as usize)
                 .ok_or_else(|| EngineError::internal("unknown data file"))?;
-            let batches = dml::read_file(task, table.file_io(), &rewrite_schema).await?;
+            let batches = raw.rewrite_batches(*file, &rewrite_schema).await?;
             let rewritten = dml::rewrite_file(
                 batches,
                 file_hits,
