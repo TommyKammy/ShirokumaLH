@@ -51,7 +51,9 @@ def guest(role):
     rows = test.matrix()
     facts = test.inputs(rows)
     with worker.accept(SOCKET, 1002) as channel:
-        channel.send(rows=rows, facts=facts, profile=test.r.instruments()["profile.json"])
+        profile = test.r.instruments()["profile.json"]
+        need(channel.read() == {"worker_tools": facts["tools"], "profile": profile}, "worker tools")
+        channel.send(rows=rows, facts=facts, profile=profile)
         need(channel.read() == {"prepared": facts["pre"]}, "preparation")
         stores = []
         for row in rows:

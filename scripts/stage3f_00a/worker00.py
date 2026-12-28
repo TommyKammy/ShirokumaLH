@@ -7,6 +7,13 @@ from pathlib import Path
 import socket
 import struct
 
+import sys
+from source00 import private_clone
+
+if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    # Before any application module reads Git metadata.
+    private_clone(Path(__file__).resolve().parents[2])
+
 import instrument00
 import rehearse as r
 import trials00
@@ -67,10 +74,11 @@ def accept(path, uid):
 
 
 def serve(channel, pins):
-    # The keeper has already consumed the approved generation before this message.
+    # Complete local Git and instrument checks before the keeper creates the start.
+    tools = pins()
+    channel.send(worker_tools=tools, profile=r.instruments()["profile.json"])
     request = channel.read()
     rows, facts = request["rows"], request["facts"]
-    tools = pins()
     need(facts["tools"] == tools and request["profile"] == r.instruments()["profile.json"],
          "measurement implementation changed")
     need(len(rows) == 288 and r.check.scope_hash(rows) == facts["scope"] and

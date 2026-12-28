@@ -6,6 +6,13 @@ import subprocess
 import tempfile
 import time
 
+import sys
+from source00 import private_clone
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("collect", "complete"):
+    # Before any application module reads Git metadata.
+    private_clone(Path(__file__).resolve().parents[2])
+
 import draft
 import independent
 import instrument00
@@ -20,7 +27,7 @@ from vault00 import need
 
 PLAN = qualify00.PLAN
 TOOLS = ("collect00.py", "vault00.py", "instrument00.py", "trials00.py", "qualify00.py",
-         "independent.py", "restore_drill.py", "worker00.py")
+         "independent.py", "restore_drill.py", "worker00.py", "source00.py")
 
 
 def pins():
@@ -261,12 +268,16 @@ def collect(root, head, ledger_pin, consent_pin, path, uid):
         chain = v.history(root, head)
         need(chain and chain[-1]["kind"] == "ready" and not any(
             item["kind"] == "synthetic" for item in chain), "no current ready generation")
+    private_clone(r.ROOT)
     with worker00.accept(path, uid) as channel:
         dispatch(root, head, ledger_pin, consent_pin, channel, uid)
 
 
 def dispatch(root, head, ledger_pin, consent_pin, channel, uid):
-    """Custodian owns archive/lock; runtime guests see only isolated build inputs."""
+    """Check both sources before consuming the authorization."""
+    private_clone(r.ROOT)
+    peer = channel.read()
+    need(peer == {"worker_tools": pins(), "profile": r.instruments()["profile.json"]}, "worker source")
     root = v.clean(root)
     v.apart(root, r.ROOT.resolve())
     with v.lock(root):
@@ -301,6 +312,7 @@ def dispatch(root, head, ledger_pin, consent_pin, channel, uid):
         capture_pin = capture(inbox, rows, facts,
                               lambda row: request_trial(channel, row, facts, stores), live)
         need(channel.read() == {"done": facts["pre"]}, "incomplete measurement")
+        private_clone(r.ROOT)
         need(pins() == context["toolchain"]["operations"], "tool drift")
         live()
         print("unreviewed receipt", submit(root, ticket, gen, inbox, rows, capture_pin))

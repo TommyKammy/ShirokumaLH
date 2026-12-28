@@ -395,6 +395,42 @@ class Temporary(unittest.TestCase):
         self.assertEqual(trials00.controls(33, 1, 0, facts, "Native")["approved_ms"], 100)
         self.assertEqual(trials00.controls(33, 2, 0, facts, "Native")["approved_ms"], 200)
 
+    def test_private_sources(self):
+        root = self.parent / "clone"
+        root.mkdir(mode=0o700)
+        git = root / ".git"
+        git.mkdir()
+        tools = root / "scripts/stage3f_00a"
+        tools.mkdir(parents=True)
+        profile = root / "docs/measurements/stage-3f-00a/profile.json"
+        profile.parent.mkdir(parents=True)
+        profile.touch(mode=0o600)
+        with patch.dict(os.environ, {}, clear=True):
+            job.private_clone(root)
+            for path in (root, git, tools, profile):
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o020)
+                with self.assertRaises(ValueError):
+                    job.private_clone(root)
+                path.chmod(mode)
+            with patch("os.geteuid", return_value=os.geteuid()+1):
+                self.assertRaisesRegex(ValueError, "private clone", job.private_clone, root)
+            with patch.dict(os.environ, {"GIT_DIR": "other"}):
+                self.assertRaisesRegex(ValueError, "external Git", job.private_clone, root)
+            (git / "commondir").touch()
+            self.assertRaisesRegex(ValueError, "shared Git", job.private_clone, root)
+
+    def test_before_start_peer_mismatch(self):
+        from unittest.mock import Mock
+        peer = Mock()
+        peer.read.return_value = {"worker_tools": "old", "profile": "old"}
+        with patch.object(job, "private_clone"), patch.object(job, "pins", return_value={}), \
+                patch.object(job, "start_files") as issue:
+            self.assertRaisesRegex(ValueError, "worker source", job.dispatch,
+                                   self.root, "x", "y", "z", peer, 1002)
+            issue.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_peer_identity(self):
         conn, other = socket.socketpair()
         with conn, other:
@@ -437,6 +473,7 @@ class Temporary(unittest.TestCase):
             b.settimeout(10)
             with keeper.reader, worker.reader:
                 future = pool.submit(worker00.serve, worker, lambda: facts["tools"])
+                self.assertEqual(keeper.read(), {"worker_tools": facts["tools"], "profile": profile})
                 keeper.send(rows=rows, facts=facts, profile=profile)
                 self.assertEqual(keeper.read(), {"prepared": facts["pre"]})
                 stores = []
