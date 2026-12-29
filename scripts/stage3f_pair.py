@@ -143,6 +143,15 @@ with (
         a.execute(f"UPDATE wide SET grp='updated',{changes} WHERE grp='{tag}'")
         assert a.execute(f"SELECT {','.join(names)} FROM wide").fetchone() == (1,)*50
         a.rollback()
+        # 32 different filters used to exceed the internal SQL budget at 11.
+        a.begin()
+        for i in range(1, 33):
+            a.execute(f"UPDATE aa SET v=v+1 WHERE id>0 AND id<{i}")
+        assert a.execute("SELECT SUM(v) FROM aa").fetchone() == (101,)
+        a.commit()
+        assert b.execute("SELECT SUM(v) FROM aa").fetchone() == (101,)
+        a.execute("UPDATE aa SET v=10 WHERE id=1")
+        a.execute("UPDATE aa SET v=30 WHERE id=2")
         reservation_probe(a,b)
         a.execute("CREATE TABLE copies (id BIGINT,v BIGINT)")
         for reverse in (False, True):

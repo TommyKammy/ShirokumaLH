@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 fn invalid() -> Error {
     Error::new(
         ErrorCode::FeatureNotSupported,
-        "Expected one table, integer ID points, IN or bounded BETWEEN, at most 64 writes and 256 keys.",
+        "Unsupported session SQL or batch combination (64 writes, 256 point keys, 64 KiB generated SQL).",
     )
 }
 fn ident(t: &Token) -> Result<String> {
@@ -1062,7 +1062,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
             }
             if change.deleted {
                 let combined = match prior.deleted.take() {
-                    Some(old) => format!("({old}) OR ({filter})"),
+                    Some(old) => format!("{old} OR ({filter})"),
                     None => filter,
                 };
                 if combined.len() > 65536 {
@@ -1070,18 +1070,36 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 }
                 prior.deleted = Some(combined);
             } else {
-                let mut next = Row {
-                    fields: prior.change.fields.clone(),
-                    ..Default::default()
-                };
-                apply_set(&mut next, &head[3..], "")?;
-                for c in change.fields.keys() {
-                    let old = prior.change.fields.get(c).unwrap_or(c);
-                    let value = &next.fields[c];
-                    if filter.len() + value.len() + old.len() > 65500 {
+                // Move the condition to the increment. Repeating the entire
+                // previous value in both branches doubled SQL size each step.
+                // Preserve left-to-right evaluation and never sum deltas ahead
+                // of time (intermediate overflow must remain visible).
+                for assignment in head[3..].split(|t| t.is_symbol(",")) {
+                    let [col, _, rhs @ ..] = assignment else {
                         return Err(invalid());
-                    }
-                    let expr = format!("(CASE WHEN {filter} THEN {value} ELSE {old} END)");
+                    };
+                    let c = ident(col)?;
+                    let old = prior.change.fields.get(&c).unwrap_or(&c);
+                    let expr = match rhs {
+                        [_, op, n]
+                            if (op.is_symbol("+") || op.is_symbol("-")) && number(n).is_ok() =>
+                        {
+                            let op = if op.is_symbol("+") { "+" } else { "-" };
+                            format!(
+                                "{old} {op} (CASE WHEN {filter} THEN {} ELSE 0 END)",
+                                number(n)?
+                            )
+                        }
+                        _ => {
+                            let mut tmp = Row::default();
+                            tmp.fields.insert(c.clone(), old.clone());
+                            apply_set(&mut tmp, assignment, "")?;
+                            format!(
+                                "(CASE WHEN {filter} THEN {} ELSE {old} END)",
+                                tmp.fields[&c]
+                            )
+                        }
+                    };
                     prior.change.fields.insert(c.clone(), expr);
                     if prior.change.fields.values().map(String::len).sum::<usize>() > 65536 {
                         return Err(invalid());
@@ -1090,7 +1108,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 prior.filter = if prior.filter.is_empty() {
                     filter
                 } else {
-                    format!("({}) OR ({filter})", prior.filter)
+                    format!("{} OR ({filter})", prior.filter)
                 };
                 if prior.filter.len() > 65536 {
                     return Err(invalid());
@@ -1581,4 +1599,14 @@ fn captured_rows_are_stable() {
             .unwrap()
             .deferred
     );
+}
+#[test]
+fn varying_predicate_length() {
+    let mut writes = Vec::new();
+    for i in 1..=64 {
+        writes.push(format!("UPDATE t SET v=v+1 WHERE grp={i}"));
+        let p = plan(&writes).unwrap();
+        assert!(p.sql.len() < 100 + i * 60);
+        crate::parse(&p.sql).unwrap();
+    }
 }
