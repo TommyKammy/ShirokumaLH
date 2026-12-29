@@ -1,6 +1,7 @@
 """Four or eight native transactions and three readers of a disposable local mart."""
 
 import json
+import os
 import runpy
 import sys
 import threading
@@ -16,10 +17,10 @@ from stage3f_contention import ANALYSIS, category_totals, check_keys, validate_r
 from stage3f_dashboard import reference, setup_dimension, verify
 from stage3f_mart import read_token, saved_chart
 from stage3f_million import load_sales
-from stage3f_restart import admin_token
+from stage3f_restart import admin_token, operation
 
 
-def run(port, output, width=4):
+def run(port, output, width=4, live=False):
     local_api = runpy.run_path(str(Path(__file__).with_name("stage3f-native.py")))[
         "local_api"
     ]
@@ -64,7 +65,8 @@ def run(port, output, width=4):
             )
             return bi.chart_aggregate(answer, profile)
 
-        writers = [cursor(admin_token(port)) for _ in range(width)]
+        tokens = [admin_token(port) for _ in range(width)]
+        writers = [cursor(t) for t in tokens]
         analyst = cursor(admin_token(port))
         for c in [*writers, analyst]:
             c.execute("USE WAREHOUSE FOUR_WH")
@@ -72,7 +74,7 @@ def run(port, output, width=4):
             c.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
         assert chart(api, 0) == chart(other, 1) == initial
         pool = stack.enter_context(ThreadPoolExecutor(width + 3))
-        for turn in range(4):
+        for turn in range(1 if live else 4):
             # Same physical file in odd rounds, distinct files in even rounds.
             keys = [i + 1 + (0 if turn % 2 else 50000 * i) for i in range(width)]
             deltas = {str(i): Counter({k: 100 * (2**i)}) for i, k in enumerate(keys)}
@@ -89,15 +91,27 @@ def run(port, output, width=4):
                 value = fn(*args)
                 return start, time.perf_counter(), value
 
-            def commit(c):
-                c.execute("COMMIT")
+            def commit(c, op):
+                try:
+                    c.execute("COMMIT", operation_id=op)
+                except lh.Error as exc:
+                    if not live:
+                        raise
+                    return str(exc.code)
+
                 return "ok"
 
-            def analyze():
+            def analyze(analyst=analyst):
                 return analyst.execute(ANALYSIS).fetchall()
 
             idx = turn * 4 + 2
-            jobs = [pool.submit(timed, commit, c) for c in writers]
+            ops = [operation() if live else None for _ in writers]
+            if live:
+                Path(os.environ["LH_ARM"]).touch()
+            jobs = [
+                pool.submit(timed, commit, c, op)
+                for c, op in zip(writers, ops, strict=True)
+            ]
             jobs.extend(
                 [
                     pool.submit(timed, chart, api, idx),
@@ -105,6 +119,12 @@ def run(port, output, width=4):
                     pool.submit(timed, analyze),
                 ]
             )
+            if live:
+                marker = Path(os.environ["LH_LIVE"])
+                for j in jobs[width:]:
+                    j.result(timeout=45)
+                assert not any(j.done() for j in jobs[:width])
+                marker.touch()
             calls = [j.result() for j in jobs]
             overlap = min(t[1] for t in calls) - max(t[0] for t in calls)
             assert overlap > 0
@@ -114,6 +134,67 @@ def run(port, output, width=4):
                 overlap_ms=round(overlap * 1000, 2),
                 ms=[round((end - start) * 1000, 2) for start, end, _ in calls],
             )
+            if live:
+                sample["interrupted"] = [v[2] for v in calls[:width]]
+                assert "ok" not in sample["interrupted"]
+                for _ in range(600):
+                    if marker.with_suffix(".ready").exists():
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise TimeoutError("local restart")
+                cur = cursor(admin_token(port))
+                analyst = cur
+                for sql in (
+                    "USE WAREHOUSE FOUR_WH",
+                    "USE SCHEMA FOUR_DB.S",
+                    "ALTER SESSION SET USE_CACHED_RESULT = FALSE",
+                ):
+                    cur.execute(sql)
+                # The proxy holds the first acknowledgement, so exactly one publication is visible.
+                partial = cur.execute(
+                    "SELECT id,net_sales FROM mart_sales WHERE id IN ("
+                    + ",".join(map(str, keys))
+                    + ") ORDER BY id"
+                ).fetchall()
+                assert len(partial) == width
+                changed = [k for k, v in partial if v * 100 != k % 997 + 1]
+                assert len(changed) == 1, partial
+                winner = keys.index(changed[0])
+                sample["published_first"] = winner
+                check_keys(cur, keys, deltas[str(winner)])
+                # Reconcile the operation already in the catalog ledger before
+                # releasing queued writes which have no ledger entry yet.
+                recorded = []
+                for i, op in enumerate(ops):
+                    try:
+                        proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+                    except lh.Error as exc:
+                        if exc.code != "OBJECT_NOT_FOUND":
+                            raise
+                    else:
+                        assert len(proof) == 1 and proof[0][:2] == (op, "MERGE")
+                        recorded.append(i)
+                assert recorded == [winner], recorded
+                for i in recorded + [j for j in range(width) if j not in recorded]:
+                    auth, op = tokens[i], ops[i]
+                    retry = cursor(auth)
+                    retry.execute("COMMIT", operation_id=op)
+                    retry.execute("COMMIT", operation_id=op)
+                    proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+                    assert len(proof) == 1 and proof[0][:3] == (
+                        op,
+                        "MERGE",
+                        "COMMITTED",
+                    )
+                    sample[str(i)] = "ok"
+                cur.execute("BEGIN")
+                cur.execute(
+                    "UPDATE mart_sales SET net_sales=net_sales+1 WHERE id IN ("
+                    + ",".join(map(str, keys))
+                    + ")"
+                )
+                cur.execute("ROLLBACK")
             validate_read(
                 initial,
                 changes,
@@ -122,6 +203,9 @@ def run(port, output, width=4):
                 *[v for _, _, v in calls[width:]],
                 count,
             )
+            if live:
+                for field in ("seen", "second_seen", "python_seen"):
+                    assert sample[field] in ("before", f"before+{winner}")
             for delta in deltas.values():
                 changes.update(delta)
             check_keys(cur, tuple(sorted(changes)), changes)
@@ -130,7 +214,7 @@ def run(port, output, width=4):
                 == chart(other, idx + 3)
                 == category_totals(initial, changes)
             )
-            verify(analyze(), reference(0, count, changes)[0])
+            verify(analyze(analyst), reference(0, count, changes)[0])
             results.append(sample)
             print(sample, flush=True)
         assert cur.execute(
@@ -150,4 +234,9 @@ def run(port, output, width=4):
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), Path(sys.argv[2]), 8 if sys.argv[3:] == ["eight"] else 4)
+    run(
+        int(sys.argv[1]),
+        Path(sys.argv[2]),
+        8 if sys.argv[3:] in (["eight"], ["live"]) else 4,
+        sys.argv[3:] == ["live"],
+    )

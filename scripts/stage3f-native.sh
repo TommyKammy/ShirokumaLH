@@ -6,11 +6,13 @@ work=$(mktemp -d)
 pids=()
 project=""
 proxy=""
+worker=""
 bench_compose() {
   docker compose -p "$project" -f deploy/native/compose.yaml -f "$work/ports.yaml" "$@"
 }
 cleanup() {
   trap '' INT TERM
+  if [[ -n "$worker" ]]; then kill "$worker" 2>/dev/null || true; fi
   # Bash 3.2 treats an empty array as unset under nounset.
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   if [[ -n "${proxy:-}" ]]; then kill "$proxy" || true; fi
@@ -88,7 +90,11 @@ if [[ "${1:-}" == --file-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS
+unset LH_EIGHT LH_RESULTS LH_LIVE
+if [[ "${1:-}" == --eight-live ]]; then
+  export LH_LIVE="$work/live"
+  set -- --eight "${2:-}"
+fi
 if [[ "${1:-}" == --eight ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_EIGHT="$2"
@@ -146,6 +152,26 @@ if [[ "${1:-}" == --compat78 ]]; then
 fi
 if [[ "${1:-}" == --merge-crash ]]; then
   export PYTHONPATH=clients/python:scripts:clients/bi/tests
+  if [[ -n "${LH_LIVE:-}" ]]; then
+    python3 -B scripts/stage3f_four.py "$edge" "$LH_EIGHT" live &
+    worker=$!
+    for _ in {1..600}; do
+      [[ -f "$work/arm.lost" && -f "$LH_LIVE" ]] && break
+      kill -0 "$worker" || break
+      sleep 0.5
+    done
+    [[ -f "$work/arm.lost" && -f "$LH_LIVE" ]] || exit 1
+    kill -KILL "${pids[1]}" "${pids[0]}"
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    pids=()
+    touch "$work/arm.release"
+    start engine "$engine" run_engine
+    start edge "$edge" run_edge
+    touch "$LH_LIVE.ready"
+    wait "$worker"
+    worker=""
+    exit 0
+  fi
   if [[ -n "${LH_EIGHT:-}" ]]; then
     python3 -B scripts/stage3f_four.py "$edge" "$work/results" eight
     export LH_RESULTS="$work/results"
@@ -161,6 +187,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   pids=("${pids[1]}")
   touch "$work/arm.release"
   wait "$worker"
+  worker=""
   kill -KILL "${pids[0]}"
   wait "${pids[0]}" 2>/dev/null || true
   pids=()
