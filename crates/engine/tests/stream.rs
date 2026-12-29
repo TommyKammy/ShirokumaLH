@@ -1042,3 +1042,37 @@ async fn sql_pair_replays_after_catalog_loss() {
         .is_empty()
     );
 }
+
+#[tokio::test]
+async fn interactive_atomic_overlay_and_rollback() {
+    use shirokuma_engine::engine::{AtomicReply, AtomicSession};
+    let Some(f) = Fixture::new(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
+        return;
+    };
+    let other = f.new_table("B", &[("ID", "BIGINT"), ("V", "BIGINT")]).await;
+    let scope = StatementScope {
+        bindings: vec![f.raw_binding("A"), Binding::table("B", &f.ns, &other)],
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for end in ["ROLLBACK", "COMMIT"] {
+        let mut tx = AtomicSession::new(&f.engine, &scope, dir.path(), evidence().operation);
+        for sql in [
+            "BEGIN;",
+            "INSERT INTO a (id,v) VALUES (1,10)",
+            "INSERT INTO b (id,v) VALUES (1,20)",
+        ] {
+            tx.execute(sql).await.unwrap();
+        }
+        for (sql, n) in [("SELECT v FROM a", "10"), ("SELECT SUM(v) FROM b", "20")] {
+            let AtomicReply::Rows(r) = tx.execute(sql).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(rows(&r), vec![vec![n.to_string()]]);
+        }
+        assert_eq!(f.snapshot().await, None);
+        tx.execute(end).await.unwrap();
+        assert!(tx.execute("ROLLBACK").await.is_err());
+        assert_eq!(f.snapshot().await.is_some(), end == "COMMIT");
+    }
+}

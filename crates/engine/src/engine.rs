@@ -334,6 +334,7 @@ pub struct StatementResult {
 
 #[path = "atomic_sql.rs"]
 mod atomic_sql;
+pub use atomic_sql::{AtomicReply, AtomicSession};
 #[path = "copy.rs"]
 mod copy;
 #[path = "ctas.rs"]

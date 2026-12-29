@@ -222,11 +222,152 @@ impl Engine {
             })
             .collect();
         let response = self.rest.commit_tables(changes).await.ok();
-        if let Err(err) = check_atomic_response(response) {
-            if !self.confirmed_sql(j, op).await? {
-                return Err(err);
-            }
+        if let Err(err) = check_atomic_response(response)
+            && !self.confirmed_sql(j, op).await?
+        {
+            return Err(err);
         }
         Ok(ids)
+    }
+}
+
+/// Single transaction on a trusted native connection. Reads overlay the
+/// deferred point changes on current committed data (not snapshot isolation).
+pub struct AtomicSession<'a> {
+    engine: &'a Engine,
+    scope: &'a StatementScope,
+    dir: &'a Path,
+    operation: OperationId,
+    writes: Vec<String>,
+    tables: BTreeMap<String, Vec<String>>,
+    state: State,
+}
+#[derive(PartialEq)]
+enum State {
+    New,
+    Open,
+    Failed,
+    Pending,
+    Closed,
+}
+pub enum AtomicReply {
+    Buffered,
+    Rows(Box<StatementResult>),
+    Committed(Vec<i64>),
+    RolledBack,
+}
+
+impl<'a> AtomicSession<'a> {
+    pub fn new(
+        engine: &'a Engine,
+        scope: &'a StatementScope,
+        dir: &'a Path,
+        operation: OperationId,
+    ) -> Self {
+        Self {
+            engine,
+            scope,
+            dir,
+            operation,
+            writes: vec![],
+            tables: BTreeMap::new(),
+            state: State::New,
+        }
+    }
+
+    /// Use a fresh operation ID per transaction. Once COMMIT starts, only
+    /// COMMIT can be repeated. For a new process use Engine::execute_atomic_sql.
+    pub async fn execute(&mut self, sql: &str) -> Result<AtomicReply> {
+        let cmd = sql.trim().strip_suffix(';').unwrap_or(sql.trim()).trim();
+        let invalid = || EngineError::unsupported("Invalid atomic session statement or state");
+        if self.state == State::New && cmd.eq_ignore_ascii_case("BEGIN") {
+            if self
+                .dir
+                .join(format!("{:032x}.json", self.operation.0))
+                .try_exists()
+                .map_err(|_| unknown())?
+            {
+                return Err(EngineError::new(
+                    ErrorCode::CommitConflict,
+                    "Recover the original transaction",
+                ));
+            }
+            self.state = State::Open;
+            self.writes.push("BEGIN".into());
+            return Ok(AtomicReply::Buffered);
+        }
+        if matches!(self.state, State::Open | State::Failed) && cmd.eq_ignore_ascii_case("ROLLBACK")
+        {
+            self.state = State::Closed;
+            return Ok(AtomicReply::RolledBack);
+        }
+        if matches!(self.state, State::Open | State::Pending) && cmd.eq_ignore_ascii_case("COMMIT")
+        {
+            if self.state == State::Open {
+                if self.tables.len() < 2 {
+                    self.state = State::Failed;
+                    return Err(invalid());
+                }
+                self.writes.push("COMMIT".into());
+                self.state = State::Pending;
+            }
+            let result = self
+                .engine
+                .execute_atomic_sql(&self.writes, self.scope, self.operation, self.dir)
+                .await;
+            if !matches!(&result,Err(e) if e.code==ErrorCode::OperationOutcomeUnknown) {
+                self.state = State::Closed
+            }
+            return result.map(AtomicReply::Committed);
+        }
+        if self.state != State::Open {
+            return Err(invalid());
+        }
+        self.state = State::Failed;
+        if cmd.len() > 2048 {
+            return Err(invalid());
+        }
+        let one = cmd.to_string();
+        let first = session_batch::plan(std::slice::from_ref(&one)).map_err(|_| invalid())?;
+        let table = first.table;
+        let bindings: Vec<_> = self
+            .scope
+            .bindings
+            .iter()
+            .filter(|b| b.name == table)
+            .collect();
+        let [binding] = bindings.as_slice() else {
+            return Err(invalid());
+        };
+        let mut local = self.tables.get(&table).cloned().unwrap_or_default();
+        local.push(one.clone());
+        let plan = session_batch::plan(&local).map_err(|_| invalid())?;
+        let reply = if plan.read {
+            let scope = StatementScope {
+                bindings: vec![(*binding).clone()],
+                security: self.scope.security.clone(),
+                ..Default::default()
+            };
+            AtomicReply::Rows(Box::new(
+                self.engine.execute_scoped(&plan.sql, &scope, None).await?,
+            ))
+        } else {
+            if self.writes.len() > 64
+                || (!self.tables.contains_key(&table) && self.tables.len() >= 16)
+                || (local.len() > 1
+                    && (plan.insert_check.is_some()
+                        || session_batch::plan(&local[..1])
+                            .map_err(|_| invalid())?
+                            .insert_check
+                            .is_some()))
+            {
+                return Err(invalid());
+            }
+            self.tables.insert(table, local);
+            self.writes.push(one);
+            AtomicReply::Buffered
+        };
+        self.state = State::Open;
+        Ok(reply)
     }
 }
