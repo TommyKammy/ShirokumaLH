@@ -1,5 +1,5 @@
 // 3C-04 MCP の日時・高精度数値・NULL（既存の Web 表示と結果上限の契約を保つ）。
-import { Field, Struct, Int16, Int32, makeData as structData,
+import { Field, List, Struct, Int16, Int32, makeData as structData,
   DateDay,
   DateMillisecond,
   Decimal,
@@ -201,8 +201,15 @@ it("renders stored and projected timestamp pairs without losing microseconds", a
       structData({ type: utc, data: BigInt64Array.of(-1n, 1n) }),
       structData({ type: zone, data: zone.bitWidth === 16 ? Int16Array.of(330, -210) : Int32Array.of(330, -210) }),
     ] }));
-    const table = new Table({ z });
+    const series = makeVector(structData({
+      type: new List(new Field("item", type, true)), length: 2,
+      valueOffsets: Int32Array.of(0, 1, 2), child: z.data[0]!,
+    }));
+    const table = new Table({ z, series });
     const result = await decodeResult(ipc(table));
-    expect(result.rows).toEqual([["1970-01-01 05:29:59.999999 +0530"], ["1969-12-31 20:30:00.000001 -0330"]]);
+    expect(result.rows).toEqual([
+      ["1970-01-01 05:29:59.999999 +0530", ["1970-01-01 05:29:59.999999 +0530"]],
+      ["1969-12-31 20:30:00.000001 -0330", ["1969-12-31 20:30:00.000001 -0330"]],
+    ]);
   }
 });

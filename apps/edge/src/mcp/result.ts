@@ -342,6 +342,7 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
     const columns = fields.map((f) => ({ name: f.name, type: String(f.type) }));
     // 列は位置で読む（同じ名前の列が2つあっても取り違えない）。
     const vectors = fields.map((_, j) => table.getChildAt(j));
+    const arrayPairs = fields.map((f) => DataType.isList(f.type) ? offsetPair(f.type.valueType) : null);
     const pairs = fields.map((f) => offsetPair(f.type));
     const timestamps = fields.map((f) => (DataType.isTimestamp(f.type) ? timestampText(f.type) : null));
     const arrowInput: Record<string, unknown> = {
@@ -360,7 +361,17 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
         const format = timestamps[j];
         let value: unknown;
         const pair = pairs[j];
-        if (pair) {
+        const arrayPair = arrayPairs[j];
+        if (arrayPair) {
+          const entries = vectors[j]?.get(index) as Vector | null;
+          if (entries && entries.length > limit) return TOO_LARGE;
+          const utc = entries?.getChildAt(0);
+          const zones = entries?.getChildAt(1);
+          value = entries ? Array.from({ length: entries.length }, (_, k) => {
+            const raw = entries.isValid(k) ? rawTimestamp(utc, k) : null;
+            return raw === null ? null : arrayPair(raw, zones!.get(k));
+          }) : null;
+        } else if (pair) {
           const v = vectors[j];
           const raw = v?.isValid(index) ? rawTimestamp(v.getChildAt(0), index) : null;
           value = cell(raw === null ? null : pair(raw, v!.getChildAt(1)!.get(index)), fields[j]!.type, limit);

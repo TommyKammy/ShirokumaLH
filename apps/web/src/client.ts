@@ -1,4 +1,4 @@
-import { DataType, tableFromIPC, type Timestamp } from "apache-arrow";
+import { DataType, tableFromIPC, type Timestamp, type Vector } from "apache-arrow";
 import type { Session } from "./shared";
 
 export interface Result {
@@ -226,6 +226,7 @@ export async function decode(response: Response, path?: string): Promise<Result>
     const table = tableFromIPC(bytes);
     // 同名の列も保持するため、名前ではなく位置で読む。
     const fields = table.schema.fields;
+    const arrayPairs = fields.map((f) => DataType.isList(f.type) ? offsetPair(f.type.valueType) : null);
     const pairs = fields.map((f) => offsetPair(f.type));
     const times = fields.map((f) => (DataType.isTimestamp(f.type) ? timestampText(f.type) : null));
     const rows: unknown[][] = [];
@@ -234,6 +235,15 @@ export async function decode(response: Response, path?: string): Promise<Result>
       for (let i = 0; i < batch.numRows; i++) {
         rows.push(
           vectors.map((vector, j) => {
+            const arrayPair = arrayPairs[j];
+            if (arrayPair) {
+              const entries = vector.get(i) as Vector | null;
+              if (!entries) return null;
+              const utc = entries.getChildAt(0)!;
+              const zone = entries.getChildAt(1)!;
+              return Array.from({ length: entries.length }, (_, k) =>
+                entries.isValid(k) && utc.isValid(k) ? arrayPair(utc.data[0]!.values[k], zone.get(k)) : null);
+            }
             const pair = pairs[j];
             if (pair) {
               if (!vector.isValid(i)) return null;
