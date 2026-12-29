@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
 from typing import Any, Iterable, Iterator, Tuple
 
 import pyarrow as pa
 
+from ._types import is_offset_timestamp
 from .errors import OperationalError, client_error
 
 _STREAM_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
@@ -206,7 +208,17 @@ def iter_table_rows(table: pa.Table) -> Iterator[Tuple[Any, ...]]:
             for _ in range(batch.num_rows):
                 yield ()
             continue
-        columns = [column.to_pylist() for column in batch.columns]
+        columns = []
+        for column in batch.columns:
+            values = column.to_pylist()
+            if is_offset_timestamp(column.type):
+                values = [
+                    None if value is None else value["__lh_utc_us"].astimezone(
+                        timezone(timedelta(minutes=value["__lh_offset_minutes"]))
+                    )
+                    for value in values
+                ]
+            columns.append(values)
         for row in zip(*columns):
             yield tuple(row)
 

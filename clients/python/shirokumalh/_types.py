@@ -33,6 +33,14 @@ ROWID = DBAPITypeObject("ROWID")
 BOOLEAN = DBAPITypeObject("BOOLEAN")
 
 
+def is_offset_timestamp(dtype: pa.DataType) -> bool:
+    """Recognize the mixed-offset timestamp transport by its full Arrow shape."""
+    return pa.types.is_struct(dtype) and dtype == pa.struct([
+        ("__lh_utc_us", pa.timestamp("us", tz="UTC")),
+        ("__lh_offset_minutes", pa.int16()),
+    ])
+
+
 def type_code_for(data_type: pa.DataType) -> DBAPITypeObject | str:
     """Map an Arrow data type to a DB-API type object."""
     if pa.types.is_string(data_type) or pa.types.is_large_string(data_type) or pa.types.is_string_view(data_type):
@@ -46,7 +54,8 @@ def type_code_for(data_type: pa.DataType) -> DBAPITypeObject | str:
     ):
         return NUMBER
     if (
-        pa.types.is_timestamp(data_type)
+        is_offset_timestamp(data_type)
+        or pa.types.is_timestamp(data_type)
         or pa.types.is_date(data_type)
         or pa.types.is_time(data_type)
         or pa.types.is_duration(data_type)

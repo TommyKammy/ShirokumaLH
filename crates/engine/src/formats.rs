@@ -190,6 +190,23 @@ pub(crate) fn parse_timestamp(text: &str, model: &str, timezone: &str, ntz: bool
         .ok_or_else(|| invalid("Ambiguous or nonexistent local timestamp"))
 }
 
+// Arrow timestamps have one zone per field. At the outer result boundary
+// retain each instant and its offset as a typed pair for varying text input.
+fn offset_type() -> DataType {
+    use datafusion::arrow::datatypes::Field;
+    DataType::Struct(
+        vec![
+            Field::new(
+                "__lh_utc_us",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("__lh_offset_minutes", DataType::Int16, true),
+        ]
+        .into(),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Conversion {
     name: &'static str,
@@ -210,6 +227,21 @@ impl Conversion {
     fn timestamp(&self, text: &str, model: &str) -> Result<i64> {
         let ntz = matches!(self.name, "to_timestamp" | "to_timestamp_ntz");
         parse_timestamp(text, model, self.setting("TIMEZONE", "UTC"), ntz)
+    }
+    fn offset(&self, text: &str, model: &str) -> Result<chrono::FixedOffset> {
+        if model.eq_ignore_ascii_case("AUTO") {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(text)
+                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
+            {
+                return Ok(*dt.offset());
+            }
+        } else if let Ok(dt) = parse_timestamp_model(text, model)?.to_datetime() {
+            return Ok(*dt.offset());
+        }
+        // Freeze the session offset at this instant, including daylight saving.
+        let instant = DateTime::from_timestamp_micros(self.timestamp(text, model)?)
+            .ok_or_else(|| invalid("Timestamp out of range"))?;
+        Ok(instant.with_timezone(&self.zone()?).offset().fix())
     }
     fn output(&self, v: &ScalarValue, explicit: Option<&str>) -> Result<String> {
         match v.data_type() {
@@ -363,7 +395,9 @@ impl ScalarUDFImpl for Conversion {
             "to_timestamp" if types.first().is_some_and(DataType::is_numeric) => {
                 DataType::Timestamp(TimeUnit::Nanosecond, None)
             }
-            "to_timestamp_tz" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            "to_timestamp_tz" | "__lh_tz_result" => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            }
             "to_timestamp_ltz" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(self.zone()?.name().into()))
             }
@@ -371,7 +405,7 @@ impl ScalarUDFImpl for Conversion {
         })
     }
     // Arrow has one timezone per field. Only specialize a constant input;
-    // columns that may contain multiple offsets continue to use UTC.
+    // nonconstant text uses an offset pair only for direct result projections.
     fn return_field_from_args(
         &self,
         args: datafusion::logical_expr::ReturnFieldArgs<'_>,
@@ -382,7 +416,7 @@ impl ScalarUDFImpl for Conversion {
             .map(|f| f.data_type().clone())
             .collect::<Vec<_>>();
         let mut ty = self.return_type(&types)?;
-        if self.name == "to_timestamp_tz" {
+        if matches!(self.name, "to_timestamp_tz" | "__lh_tz_result") {
             let literal = |i: usize| {
                 args.scalar_arguments
                     .get(i)
@@ -395,27 +429,17 @@ impl ScalarUDFImpl for Conversion {
                 literal(1)
             };
             if let (Some(text), Some(model)) = (literal(0), model) {
-                let offset = if model.eq_ignore_ascii_case("AUTO") {
-                    DateTime::parse_from_rfc3339(text)
-                        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
-                        .ok()
-                        .map(|dt| *dt.offset())
-                } else {
-                    parse_timestamp_model(text, model)
-                        .ok()
-                        .and_then(|p| p.to_datetime().ok())
-                        .map(|dt| *dt.offset())
-                };
-                // Freeze the session's offset at the input instant, including DST.
-                let offset = offset.or_else(|| {
-                    let instant =
-                        DateTime::from_timestamp_micros(self.timestamp(text, model).ok()?)?;
-                    Some(instant.with_timezone(&self.zone().ok()?).offset().fix())
-                });
-                if let Some(offset) = offset {
+                if let Ok(offset) = self.offset(text, model) {
                     ty =
                         DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into()));
                 }
+            } else if self.name == "__lh_tz_result"
+                && matches!(
+                    types.first(),
+                    Some(DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                )
+            {
+                ty = offset_type();
             } else if let Some(DataType::Timestamp(_, Some(zone))) = types.first() {
                 ty = DataType::Timestamp(TimeUnit::Microsecond, Some(zone.clone()));
             }
@@ -431,7 +455,7 @@ impl ScalarUDFImpl for Conversion {
             if self.name == "to_date" {
                 return datetime::to_date().invoke_with_args(args);
             }
-            if self.name.starts_with("to_timestamp") {
+            if self.name.starts_with("to_timestamp") || self.name == "__lh_tz_result" {
                 let native = datetime::to_timestamp(&args.config_options);
                 let native_type = native.inner().return_type(std::slice::from_ref(&input))?;
                 let output = self.return_type(&[input])?;
@@ -452,6 +476,39 @@ impl ScalarUDFImpl for Conversion {
         }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let ty = args.return_field.data_type().clone();
+        if let DataType::Struct(fields) = &ty {
+            use datafusion::arrow::array::{Int16Array, StructArray, TimestampMicrosecondArray};
+            let mut instants = Vec::with_capacity(arrays[0].len());
+            let mut offsets = Vec::with_capacity(arrays[0].len());
+            for i in 0..arrays[0].len() {
+                if arrays.iter().any(|a| a.is_null(i)) {
+                    instants.push(None);
+                    offsets.push(None);
+                    continue;
+                }
+                let text = ScalarValue::try_from_array(&arrays[0], i)?.to_string();
+                let explicit = arrays
+                    .get(1)
+                    .map(|a| ScalarValue::try_from_array(a, i).map(|v| v.to_string()))
+                    .transpose()?;
+                let model = explicit
+                    .as_deref()
+                    .unwrap_or(self.setting("TIMESTAMP_INPUT_FORMAT", "AUTO"));
+                instants.push(Some(self.timestamp(&text, model)?));
+                let seconds = self.offset(&text, model)?.local_minus_utc();
+                if seconds % 60 != 0 {
+                    return Err(invalid("Sub-minute offset is not supported"));
+                }
+                offsets.push(Some((seconds / 60) as i16));
+            }
+            let utc = TimestampMicrosecondArray::from(instants).with_timezone("UTC");
+            let valid = utc.nulls().cloned();
+            return Ok(ColumnarValue::Array(Arc::new(StructArray::try_new(
+                fields.clone(),
+                vec![Arc::new(utc), Arc::new(Int16Array::from(offsets))],
+                valid,
+            )?)));
+        }
         let mut out = Vec::with_capacity(arrays[0].len());
         for i in 0..arrays[0].len() {
             if arrays.iter().any(|a| a.is_null(i)) {
@@ -498,6 +555,7 @@ pub fn register(ctx: &SessionContext, params: &BTreeMap<String, String>) {
         "to_timestamp",
         "to_timestamp_ntz",
         "to_timestamp_tz",
+        "__lh_tz_result",
         "to_timestamp_ltz",
     ] {
         ctx.register_udf(ScalarUDF::new_from_impl(Conversion {

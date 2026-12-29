@@ -3578,6 +3578,7 @@ fn run_statement<'a>(
                 Statement::Query(mut q) => {
                     let ctx = resolved.session().await?;
                     crate::functions::dynamic_pivot(&ctx, &mut q).await?;
+                    crate::functions::offset_results(&mut q)?;
                     let (schema, batches) = run_query(ctx, q.to_string()).await?;
                     let (schema, batches) =
                         annotate_logical_types(schema, batches, query_types.as_deref())?;

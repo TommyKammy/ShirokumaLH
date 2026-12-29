@@ -564,6 +564,52 @@ impl VisitorMut for FunctionRewriter {
     }
 }
 
+// Limit the Arrow transport representation to the final projection.
+// Keep equality, grouping and write expressions on the native instant type.
+pub(crate) fn offset_results(q: &mut ast::Query) -> Result<()> {
+    let ast::SetExpr::Select(select) = q.body.as_mut() else {
+        return Ok(());
+    };
+    if select.distinct.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !matches!(&select.group_by,ast::GroupByExpr::Expressions(exprs,mods) if exprs.is_empty() && mods.is_empty())
+    {
+        return Ok(());
+    }
+    for item in &mut select.projection {
+        let (expr, alias) = match item {
+            ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+            ast::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.as_str())),
+            _ => continue,
+        };
+        let Expr::Function(f) = expr else { continue };
+        if single_name(&f.name).as_deref() != Some("TO_TIMESTAMP_TZ") {
+            continue;
+        }
+        // An ordinal or an expression in ORDER BY can depend on this result.
+        // Do not change the sort key to a pair of instant and offset.
+        if let Some(order) = &q.order_by
+            && !matches!(&order.kind,ast::OrderByKind::Expressions(keys)
+                if keys.iter().all(|key| matches!(&key.expr,Expr::Identifier(i)
+                    if !alias.is_some_and(|a|a.eq_ignore_ascii_case(&i.value)))))
+        {
+            continue;
+        }
+        let name = alias
+            .is_none()
+            .then(|| Ident::with_quote('"', f.to_string()));
+        set_name(f, "__lh_tz_result")?;
+        if let Some(alias) = name {
+            *item = ast::SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias,
+            };
+        }
+    }
+    Ok(())
+}
+
 fn week_extractor(unit: &str) -> Option<&'static str> {
     Some(match unit {
         "week" | "wk" | "w" | "ww" | "weekofyear" | "woy" => "__lh_week",
