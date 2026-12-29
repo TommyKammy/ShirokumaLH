@@ -123,8 +123,13 @@ fn arm(
     let state = ctx.state();
     let expressions = values
         .into_iter()
-        .map(|e| {
-            let expr = df.parse_sql_expr(&e.to_string())?;
+        .zip(&columns)
+        .map(|(e, p)| {
+            let mut value = e.clone();
+            if crate::formats::stored_tz(base.field(*p).data_type()) {
+                crate::functions::preserve_offset(&mut value)?;
+            }
+            let expr = df.parse_sql_expr(&value.to_string())?;
             let expr = crate::numeric::rewrite_expr(expr, df.schema())?;
             // Standalone physical expressions skip the SELECT optimizer.
             // DataFusion's COALESCE requires lowering to CASE. Do only this

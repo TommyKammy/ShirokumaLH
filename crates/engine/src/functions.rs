@@ -564,23 +564,21 @@ impl VisitorMut for FunctionRewriter {
     }
 }
 
-// Limit the Arrow transport representation to the final projection.
-// Keep equality, grouping and write expressions on the native instant type.
-pub(crate) fn offset_insert(q: &mut ast::Query, indices: &[usize]) -> Result<()> {
-    fn preserve(expr: &mut Expr) -> Result<()> {
-        if let Expr::Function(f) = expr
-            && single_name(&f.name).as_deref() == Some("TO_TIMESTAMP_TZ")
-        {
-            set_name(f, "__lh_tz_store")?;
-        }
-        Ok(())
+pub(crate) fn preserve_offset(expr: &mut Expr) -> Result<()> {
+    if let Expr::Function(f) = expr
+        && single_name(&f.name).as_deref() == Some("TO_TIMESTAMP_TZ")
+    {
+        set_name(f, "__lh_tz_store")?;
     }
+    Ok(())
+}
+pub(crate) fn offset_insert(q: &mut ast::Query, indices: &[usize]) -> Result<()> {
     for &i in indices {
         match q.body.as_mut() {
             ast::SetExpr::Values(v) => {
                 for row in &mut v.rows {
                     if let Some(expr) = row.get_mut(i) {
-                        preserve(expr)?;
+                        preserve_offset(expr)?;
                     }
                 }
             }
@@ -590,7 +588,7 @@ pub(crate) fn offset_insert(q: &mut ast::Query, indices: &[usize]) -> Result<()>
                     | ast::SelectItem::ExprWithAlias { expr, .. },
                 ) = s.projection.get_mut(i)
                 {
-                    preserve(expr)?;
+                    preserve_offset(expr)?;
                 }
             }
             _ => {}
@@ -671,9 +669,13 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         format: None,
         ..
     } = expr
-        && data_type.to_string().eq_ignore_ascii_case("TIMESTAMP_TZ")
+        && let name = data_type.to_string().to_ascii_uppercase()
+        && matches!(
+            name.as_str(),
+            "TIMESTAMP_TZ" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ"
+        )
     {
-        *expr = parse_expr_sql(&format!("TO_TIMESTAMP_TZ({input})"))?;
+        *expr = parse_expr_sql(&format!("TO_{name}({input})"))?;
         return Ok(());
     }
     if let Expr::RLike {

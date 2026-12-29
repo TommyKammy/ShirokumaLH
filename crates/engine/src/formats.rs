@@ -377,6 +377,24 @@ impl Conversion {
         }
     }
     fn convert(&self, value: ScalarValue, model: Option<&str>) -> Result<ScalarValue> {
+        let value = if let ScalarValue::Struct(s) = &value
+            && stored_tz(s.data_type())
+        {
+            let t = timestamp_value(&ScalarValue::try_from_array(s.column(0), 0)?)?;
+            let ScalarValue::Int32(Some(m)) = ScalarValue::try_from_array(s.column(1), 0)? else {
+                return Err(invalid("Missing timestamp offset"));
+            };
+            let offset = m
+                .checked_mul(60)
+                .and_then(chrono::FixedOffset::east_opt)
+                .ok_or_else(|| invalid("Invalid timestamp offset"))?;
+            ScalarValue::TimestampMicrosecond(
+                Some(t.timestamp_micros()),
+                Some(offset.to_string().into()),
+            )
+        } else {
+            value
+        };
         if matches!(self.name, "to_char" | "to_varchar") {
             return Ok(ScalarValue::Utf8(Some(self.output(&value, model)?)));
         }
@@ -508,7 +526,14 @@ impl ScalarUDFImpl for Conversion {
             .map(|f| f.data_type().clone())
             .collect::<Vec<_>>();
         let mut ty = self.return_type(&types)?;
-        if matches!(self.name, "to_timestamp_tz" | "__lh_tz_result") {
+        let pair = matches!(self.name, "__lh_tz_result" | "__lh_tz_store");
+        if self.name == "to_timestamp_tz" || pair {
+            if let Some(t) = types.first()
+                && stored_tz(t)
+                && pair
+            {
+                return Ok(Arc::clone(&args.arg_fields[0]));
+            }
             let literal = |i: usize| {
                 args.scalar_arguments
                     .get(i)
@@ -520,15 +545,22 @@ impl ScalarUDFImpl for Conversion {
             } else {
                 literal(1)
             };
-            if let (Some(text), Some(model)) = (literal(0), model) {
+            if self.name == "__lh_tz_store" && ty == offset_type() {
+                // VALUES must share one type even when literal offsets differ.
+            } else if let (Some(text), Some(model)) = (literal(0), model) {
                 if let Ok(offset) = self.offset(text, model) {
                     ty =
                         DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into()));
                 }
-            } else if self.name == "__lh_tz_result"
+            } else if pair
                 && matches!(
                     types.first(),
-                    Some(DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+                    Some(
+                        DataType::Utf8
+                            | DataType::Utf8View
+                            | DataType::LargeUtf8
+                            | DataType::Timestamp(_, None)
+                    )
                 )
             {
                 ty = offset_type();
@@ -542,12 +574,17 @@ impl ScalarUDFImpl for Conversion {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let input = args.args[0].data_type();
+        if stored_tz(&input) && stored_tz(args.return_field.data_type()) {
+            return Ok(args.args[0].clone());
+        }
         if input.is_numeric() {
             use datafusion::functions::datetime;
             if self.name == "to_date" {
                 return datetime::to_date().invoke_with_args(args);
             }
-            if self.name.starts_with("to_timestamp") || self.name == "__lh_tz_result" {
+            if self.name.starts_with("to_timestamp")
+                || matches!(self.name, "__lh_tz_result" | "__lh_tz_store")
+            {
                 let native = datetime::to_timestamp(&args.config_options);
                 let native_type = native.inner().return_type(std::slice::from_ref(&input))?;
                 let output = self.return_type(&[input])?;
@@ -578,7 +615,28 @@ impl ScalarUDFImpl for Conversion {
                     offsets.push(None);
                     continue;
                 }
-                let text = ScalarValue::try_from_array(&arrays[0], i)?.to_string();
+                let input = ScalarValue::try_from_array(&arrays[0], i)?;
+                if matches!(input.data_type(), DataType::Timestamp(_, None)) {
+                    let ScalarValue::TimestampMicrosecond(Some(us), _) =
+                        self.convert(input, None)?
+                    else {
+                        return Err(invalid("Invalid timestamp"));
+                    };
+                    let utc = DateTime::from_timestamp_micros(us)
+                        .ok_or_else(|| invalid("Timestamp out of range"))?;
+                    let seconds = utc
+                        .with_timezone(&self.zone()?)
+                        .offset()
+                        .fix()
+                        .local_minus_utc();
+                    if seconds % 60 != 0 {
+                        return Err(invalid("Sub-minute offset is not supported"));
+                    }
+                    instants.push(Some(us));
+                    offsets.push(Some((seconds / 60) as i16));
+                    continue;
+                }
+                let text = input.to_string();
                 let explicit = arrays
                     .get(1)
                     .map(|a| ScalarValue::try_from_array(a, i).map(|v| v.to_string()))

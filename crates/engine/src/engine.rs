@@ -4526,8 +4526,15 @@ fn prepare_rewrite<'a>(
         };
         let set_exprs: Vec<String> = assignments
             .iter()
-            .map(|a| requalify(&a.value).to_string())
-            .collect();
+            .zip(&assign)
+            .map(|(a, p)| {
+                let mut expr = requalify(&a.value);
+                if crate::formats::stored_tz(base.field(*p).data_type()) {
+                    crate::functions::preserve_offset(&mut expr)?;
+                }
+                Ok(expr.to_string())
+            })
+            .collect::<Result<_>>()?;
         let where_sql = selection
             .map(|e| format!(" WHERE {}", requalify(e)))
             .unwrap_or_default();
@@ -4787,7 +4794,7 @@ fn prepare_insert<'a>(
                     Some(p) => match vector {
                         Some(_) => crate::vector_storage::coerce_vector_array(b.column(p), field)?,
                         None if crate::formats::stored_tz(field.data_type()) => {
-                            crate::formats::store_tz(&ctx, b.column(p), field.data_type())?
+                            crate::formats::store_tz(ctx, b.column(p), field.data_type())?
                         }
                         None => cast_with_options(
                             b.column(p),

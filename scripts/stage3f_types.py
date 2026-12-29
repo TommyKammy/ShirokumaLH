@@ -39,6 +39,31 @@ def decimals(row):
     assert tuple(row) == tuple(map(Decimal, expected)), row
 
 
+ZONES = """SELECT
+CAST(event_at AS TIMESTAMP_NTZ) AS wall,
+CAST(event_at AS TIMESTAMP_LTZ) AS local_time,
+TO_TIMESTAMP_TZ(event_at) AS original,
+TO_TIMESTAMP_TZ(CAST('2024-03-10 01:59:59' AS TIMESTAMP_NTZ)) AS before_dst,
+TO_TIMESTAMP_TZ(CAST('2024-03-10 03:00:00' AS TIMESTAMP_NTZ)) AS after_dst,
+TO_TIMESTAMP_LTZ(TO_TIMESTAMP_TZ('2024-11-03T01:30:00-04:00')) AS first_hour,
+TO_TIMESTAMP_LTZ(TO_TIMESTAMP_TZ('2024-11-03T01:30:00-05:00')) AS second_hour
+FROM saved_times WHERE id=1"""
+
+
+def zones(row):
+    assert all(type(x) is datetime for x in row), row
+    values = [x.isoformat() for x in row]
+    assert values == [
+        "2024-01-01T12:00:00",
+        "2024-01-01T01:30:00-05:00",
+        "2024-01-01T12:00:00+05:30",
+        "2024-03-10T01:59:59-05:00",
+        "2024-03-10T03:00:00-04:00",
+        "2024-11-03T01:30:00-04:00",
+        "2024-11-03T01:30:00-05:00",
+    ], values
+
+
 def offsets(rows):
     values = [r[0].isoformat() if r[0] is not None else None for r in rows]
     assert values == ["2024-01-01T12:00:00+05:30", "2024-01-01T03:00:00-03:30", None], (
@@ -186,6 +211,35 @@ def run(port, work):
                 assert exc.code == "NUMERIC_VALUE_OUT_OF_RANGE", exc
             else:
                 raise AssertionError(query)
+        cur.execute("ALTER SESSION SET TIMEZONE='America/New_York'")
+        zones(cur.execute(ZONES).fetchone())
+        cur.execute(
+            "MERGE INTO saved_times t USING raw_times s ON t.id=s.id WHEN MATCHED THEN UPDATE SET event_at=TO_TIMESTAMP_TZ(s.raw_ts)"
+        )
+        offsets(cur.execute(saved).fetchall())
+        cur.execute("CREATE TABLE converted (id BIGINT, t TIMESTAMP_TZ)")
+        cur.execute(
+            "INSERT INTO converted SELECT id,TO_TIMESTAMP_TZ(event_at) FROM saved_times"
+        )
+        offsets(cur.execute("SELECT t FROM converted ORDER BY id").fetchall())
+        cur.execute(
+            "INSERT INTO converted VALUES (4, TO_TIMESTAMP_TZ(CAST('2024-03-10 01:59:59' AS TIMESTAMP_NTZ))), (5, TO_TIMESTAMP_TZ('2024-03-10T03:00:00-04:00'))"
+        )
+        assert [
+            r[0].isoformat()
+            for r in cur.execute(
+                "SELECT t FROM converted WHERE id>=4 ORDER BY id"
+            ).fetchall()
+        ] == ["2024-03-10T01:59:59-05:00", "2024-03-10T03:00:00-04:00"]
+        for local in ("2024-03-10 02:30:00", "2024-11-03 01:30:00"):
+            try:
+                cur.execute(
+                    f"SELECT TO_TIMESTAMP_LTZ(CAST('{local}' AS TIMESTAMP_NTZ))"
+                )
+            except lh.Error as exc:
+                assert "Ambiguous or nonexistent" in str(exc), exc
+            else:
+                raise AssertionError(local)
         os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
         project = work / "types"
         (project / "macros").mkdir(parents=True)
@@ -199,7 +253,9 @@ def run(port, work):
             + saved
             + "{% endset %}{% do run_query(m) %}{% set n %}/*lh*/ "
             + DECIMALS
-            + "{% endset %}{% do run_query(n) %}{% endmacro %}"
+            + "{% endset %}{% do run_query(n) %}{% set d %}/*lh*/ "
+            + ZONES
+            + "{% endset %}{% do run_query(d) %}{% endmacro %}"
         )
         tables = []
 
@@ -222,12 +278,13 @@ def run(port, work):
                 str(profiles),
             ]
         )
-        assert result.success and len(tables) == 3 and len(tables[0].rows) == 1, (
+        assert result.success and len(tables) == 4 and len(tables[0].rows) == 1, (
             result.exception
         )
         verify(tuple(tables[0].rows[0]))
         offsets(tables[1].rows)
         decimals(tables[2].rows[0])
+        zones(tables[3].rows[0])
         print("OK dbt and DB-API type contract")
 
 
