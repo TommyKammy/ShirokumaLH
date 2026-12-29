@@ -408,24 +408,35 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let source = keys
-        .iter()
-        .map(|id| format!("SELECT {id} AS K"))
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
+    // A single Values node avoids planning a union of up to 64 projections.
+    let source = if keys.len() == 1 {
+        format!("SELECT {ids} AS K")
+    } else {
+        let values = keys
+            .iter()
+            .map(|id| format!("({id})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("SELECT K FROM (VALUES {values}) LHV(K)")
+    };
     let mut clauses = Vec::new();
+    let mut matched = BTreeMap::<String, Vec<String>>::new();
     let mut inserts = Vec::new();
     for (key, row) in rows {
-        let action = if row.inserted {
+        if row.inserted {
             if row.deleted {
                 continue;
             }
             inserts.push(key.to_string());
             let c = row.fields.keys().cloned().collect::<Vec<_>>().join(",");
             let v = row.fields.values().cloned().collect::<Vec<_>>().join(",");
-            format!("NOT MATCHED AND LHS.K={key} THEN INSERT (ID,{c}) VALUES ({key},{v})")
-        } else if row.deleted {
-            format!("MATCHED AND LHS.K={key} THEN DELETE")
+            clauses.push(format!(
+                "WHEN NOT MATCHED AND LHS.K={key} THEN INSERT (ID,{c}) VALUES ({key},{v})"
+            ));
+            continue;
+        }
+        let action = if row.deleted {
+            "DELETE".into()
         } else {
             let set = row
                 .fields
@@ -433,9 +444,17 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
                 .map(|(c, v)| format!("{c}={v}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("MATCHED AND LHS.K={key} THEN UPDATE SET {set}")
+            format!("UPDATE SET {set}")
         };
-        clauses.push(format!("WHEN {action}"));
+        matched.entry(action).or_default().push(key.to_string());
+    }
+    for (action, points) in matched {
+        let guard = if points.len() == keys.len() {
+            String::new()
+        } else {
+            format!(" AND LHS.K IN ({})", points.join(","))
+        };
+        clauses.push(format!("WHEN MATCHED{guard} THEN {action}"));
     }
     if clauses.is_empty() {
         clauses.push("WHEN MATCHED AND FALSE THEN DELETE".into());
@@ -583,4 +602,16 @@ fn multiple_values_and_nulls() {
     ] {
         assert!(plan(&[bad.into()]).is_err());
     }
+}
+
+#[test]
+fn coalesce_identical_mutations() {
+    let plan = plan(&[
+        "UPDATE t SET a=a+1 WHERE id BETWEEN 1 AND 64".into(),
+        "DELETE FROM t WHERE id=2".into(),
+    ])
+    .unwrap();
+    assert_eq!(plan.sql.matches("WHEN MATCHED").count(), 2);
+    assert!(plan.sql.contains("LHS.K IN (2) THEN DELETE"));
+    assert_eq!(plan.keys.len(), 64);
 }
