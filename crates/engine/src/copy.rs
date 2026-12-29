@@ -325,6 +325,10 @@ impl Decoder<'_> {
                     };
                 crate::vector_storage::coerce_vector_array(&vector_input, field)?
             } else if crate::formats::stored_tz(field.data_type())
+                && matches!(input.data_type(), DataType::Timestamp(..))
+            {
+                crate::formats::native_pairs(&input, field.data_type()).map_err(|_| bad())?
+            } else if crate::formats::stored_tz(field.data_type())
                 && input.data_type() == &DataType::Utf8
             {
                 use datafusion::arrow::array::{
@@ -1052,8 +1056,19 @@ mod tests {
         let bytes: &[u8] = &[0xff, 0, 0x80];
         let binary = BinaryArray::from(vec![Some(bytes), None, Some(bytes), Some(bytes)]);
         let ids = StringArray::from(vec!["1", "2", "invalid", "4"]);
+        use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+        let stamps = TimestampMicrosecondArray::from(vec![Some(-1), None, Some(0), Some(1)])
+            .with_timezone("UTC");
+        let tz = DataType::Struct(
+            vec![
+                Field::new("__lh_utc_us", stamps.data_type().clone(), true),
+                Field::new("__lh_offset_minutes", DataType::Int32, true),
+            ]
+            .into(),
+        );
         let names = StringArray::from(vec!["one", "two", "ok", "long"]);
         let source = RecordBatch::try_from_iter(vec![
+            ("stamp", Arc::new(stamps) as ArrayRef),
             ("bytes", Arc::new(binary) as ArrayRef),
             ("id", Arc::new(ids) as ArrayRef),
             ("name", Arc::new(names) as ArrayRef),
@@ -1078,6 +1093,7 @@ mod tests {
                 Field::new("BYTES", DataType::Binary, true),
                 Field::new("NAME", DataType::Utf8, false),
                 Field::new("MISSING", DataType::Int64, true),
+                Field::new("STAMP", tz, true),
             ])),
             limits: &[(2, 3)],
             variants: &[],
@@ -1100,6 +1116,28 @@ mod tests {
         assert_eq!(data.value(0), bytes);
         assert!(data.is_null(1));
         assert_eq!(batch.column(3).null_count(), 2);
+        let pair = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(pair.is_null(1));
+        assert_eq!(
+            pair.column(0)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap()
+                .value(0),
+            -1
+        );
+        assert_eq!(
+            pair.column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
     }
 
     #[test]

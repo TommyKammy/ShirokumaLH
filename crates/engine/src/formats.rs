@@ -201,20 +201,44 @@ pub(crate) fn store_tz(
     input: &datafusion::arrow::array::ArrayRef,
     target: &DataType,
 ) -> Result<datafusion::arrow::array::ArrayRef> {
-    use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
-    let DataType::Struct(fields) = target else {
-        return Err(invalid("Expected offset timestamp"));
-    };
     let state = ctx.state();
     let conv = state
         .scalar_functions()
         .get("to_timestamp_tz")
         .and_then(|u| u.inner().downcast_ref::<Conversion>())
         .ok_or_else(|| invalid("Missing timestamp conversion"))?;
+    store_pairs(conv, input, target)
+}
+
+/// Native Arrow timestamps already carry their instant. Zone-less Parquet
+/// timestamps use UTC, as in the previous primitive timestamp cast.
+pub(crate) fn native_pairs(
+    input: &datafusion::arrow::array::ArrayRef,
+    target: &DataType,
+) -> Result<datafusion::arrow::array::ArrayRef> {
+    let conv = Conversion {
+        name: "to_timestamp_tz",
+        aliases: vec![],
+        params: BTreeMap::new(),
+        signature: Signature::any(1, Volatility::Stable),
+    };
+    store_pairs(&conv, input, target)
+}
+
+fn store_pairs(
+    conv: &Conversion,
+    input: &datafusion::arrow::array::ArrayRef,
+    target: &DataType,
+) -> Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+    let DataType::Struct(fields) = target else {
+        return Err(invalid("Expected offset timestamp"));
+    };
     let mut times = Vec::with_capacity(input.len());
     let mut offsets = Vec::with_capacity(input.len());
     for i in 0..input.len() {
-        if input.is_null(i) {
+        // NullArray has no physical validity bitmap.
+        if input.data_type() == &DataType::Null || input.is_null(i) {
             times.push(None);
             offsets.push(None);
             continue;

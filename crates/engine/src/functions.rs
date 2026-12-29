@@ -1232,6 +1232,13 @@ fn common_type(types: &[DataType]) -> Result<DataType> {
         if current == ty {
             continue;
         }
+        if crate::formats::stored_tz(current) && matches!(ty, DataType::Timestamp(_, Some(_))) {
+            continue;
+        }
+        if crate::formats::stored_tz(ty) && matches!(current, DataType::Timestamp(_, Some(_))) {
+            out = Some(ty.clone());
+            continue;
+        }
         let merged = if is_string_like(current) && is_string_like(ty) {
             DataType::Utf8
         } else if is_binary_like(current) && is_binary_like(ty) {
@@ -1262,6 +1269,11 @@ fn null_scalar(ty: &DataType) -> Result<ScalarValue> {
 }
 
 fn cast_array(array: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if crate::formats::stored_tz(target)
+        && matches!(array.data_type(), DataType::Timestamp(_, Some(_)))
+    {
+        return crate::formats::native_pairs(array, target).map_err(EngineError::from);
+    }
     if array.data_type() == target {
         return Ok(Arc::clone(array));
     }
