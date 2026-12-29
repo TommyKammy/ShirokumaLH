@@ -848,7 +848,7 @@ fn rewrite_with_formats(
                 w.params.distinct = false;
                 changed = true;
             }
-            if w.params.distinct && w.fun.name() == "count" {
+            if (w.params.distinct && w.fun.name() == "count") || w.fun.name() == "approx_distinct" {
                 for arg in &mut w.params.args {
                     let t = instant(arg.clone(), schema)?;
                     changed |= t.transformed;
@@ -1072,6 +1072,21 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
     expr.transform_up(|e| {
         if let Expr::AggregateFunction(AggregateFunction { func, params }) = &e {
             let name = func.name().to_ascii_lowercase();
+            if name == "approx_distinct"
+                && let [arg] = params.args.as_slice()
+            {
+                let key = instant(arg.clone(), schema)?;
+                if key.transformed {
+                    let mut a = params.clone();
+                    a.args = vec![key.data];
+                    return Ok(Transformed::yes(Expr::AggregateFunction(
+                        AggregateFunction {
+                            func: func.clone(),
+                            params: a,
+                        },
+                    )));
+                }
+            }
             if params.distinct && name == "count" && params.args.len() > 1 {
                 let mut a = params.clone();
                 let keys = a

@@ -252,6 +252,8 @@ def run(port, work):
             LEAST(TO_TIMESTAMP_TZ(0),z) AS earlier FROM boundary_times ORDER BY id""").fetchall()
         assert [x.utcoffset().total_seconds() for x,_ in extremes[:2]] == [19800,-12600], extremes
         assert all(y.timestamp()==0 for _,y in extremes[:2]) and extremes[2]==(None,None), extremes
+        assert cur.execute("SELECT APPROX_COUNT_DISTINCT(z) FROM boundary_times").fetchone() == (1,)
+        assert cur.execute("SELECT APPROX_COUNT_DISTINCT(z) OVER () FROM boundary_times").fetchall() == [(1,)] * 3
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
