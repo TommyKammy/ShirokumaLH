@@ -19,6 +19,48 @@ def setup(c):
     c.execute("USE SCHEMA AD.S")
 
 
+def seed_returns(conn):
+    for sql in (
+        "CREATE TABLE sale_line (id BIGINT, qty BIGINT, cents BIGINT, state_code BIGINT)",
+        "INSERT INTO sale_line VALUES (1,2,2000,0),(2,1,700,0)",
+        "CREATE TABLE stock (id BIGINT, available BIGINT)",
+        "INSERT INTO stock VALUES (1,8),(2,9)",
+        "CREATE TABLE refund_input (id BIGINT, cents BIGINT)",
+        "INSERT INTO refund_input VALUES (1,1000),(2,700)",
+        "CREATE TABLE refund_log (id BIGINT, cents BIGINT)",
+        "CREATE TABLE posting (id BIGINT, cents BIGINT)",
+        "INSERT INTO posting VALUES (1,2000),(2,700)",
+    ):
+        conn.execute(sql)
+
+
+def adjust_sales(conn):
+    # Return one of two units and cancel the second order in full.
+    for sql in (
+        "UPDATE sale_line SET qty=qty-1,cents=cents-1000,state_code=1 WHERE id=1",
+        "UPDATE sale_line SET qty=0,cents=0,state_code=2 WHERE id=2",
+        "UPDATE stock SET available=available+1 WHERE id IN (1,2)",
+        "INSERT INTO refund_log SELECT id,cents FROM refund_input",
+        "MERGE INTO posting t USING sale_line s ON t.id=s.id WHEN MATCHED THEN UPDATE SET cents=s.cents",
+    ):
+        conn.execute(sql)
+
+
+def verify_sales(conn, adjusted):
+    def rows(table, fields):
+        return sorted(conn.execute(f"SELECT id,{fields} FROM {table}").fetchall())
+
+    sales = rows("sale_line", "qty,cents,state_code")
+    stock = rows("stock", "available")
+    refunds = rows("refund_log", "cents")
+    posted = rows("posting", "cents")
+    assert sales == ([(1,1,1000,1),(2,0,0,2)] if adjusted else [(1,2,2000,0),(2,1,700,0)])
+    assert refunds == ([(1,1000),(2,700)] if adjusted else [])
+    assert posted == [(k, amount) for k, _, amount, _ in sales]
+    assert stock == [(k, 10 - qty) for k, qty, _, _ in sales]
+    assert sum(v for _, v in posted + refunds) == 2700
+
+
 def reservation_probe(a, b):
     # Compare equal row sets on the same fixture. Time BEGIN through both
     # commits, including retry for the broader predicate.
@@ -194,6 +236,7 @@ with (
         assert b.execute(totals).fetchone() == (42,58)
         a.execute("UPDATE aa SET v=10 WHERE id=1")
         a.execute("UPDATE bb SET v=20 WHERE id=1")
+        seed_returns(a)
         for end in ["ROLLBACK", "COMMIT"]:
             a.begin()
             # Exercise table reservations across a pre-publication crash and
@@ -212,8 +255,12 @@ with (
                     assert e.code == "COMMIT_CONFLICT", e
                 else:
                     raise AssertionError(table)
+            adjust_sales(a)
+            verify_sales(a, True)
+            verify_sales(b, False)
             if end == "ROLLBACK":
                 a.rollback()
+                verify_sales(b, False)
             else:
                 op = a.transaction_id
                 Path(path).write_text(op)
@@ -241,7 +288,8 @@ with (
             a.execute("COMMIT", operation_id=Path(path).read_text())
         assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (11,)
         assert b.execute("SELECT v FROM bb WHERE id=1").fetchone() == (21,)
-        print("OK atomic Edge retry", flush=True)
+        verify_sales(b, True)
+        print("OK atomic Edge retry, return, cancellation, stock and posting", flush=True)
         for c, key, tables in [(a, 1, ["aa", "bb"]), (b, 2, ["bb", "aa"])]:
             c.begin()
             assert c.in_transaction
