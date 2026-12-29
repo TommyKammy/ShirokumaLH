@@ -532,6 +532,13 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                 changed |= t.transformed;
                 *key = t.data;
             }
+            if w.params.distinct {
+                for arg in &mut w.params.args {
+                    let t = instant(arg.clone(), schema)?;
+                    changed |= t.transformed;
+                    *arg = t.data;
+                }
+            }
             let e = Expr::WindowFunction(w);
             return Ok(if changed {
                 Transformed::yes(e)
@@ -852,7 +859,7 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 };
                 aggr.push(inner);
             }
-            // グループ化の式も同じ規則で書き換え、元の名前を保つ（GROUPING SETS などはそのまま）。
+            // グループ化の式も同じ規則で書き換え、元の名前を保つ（GROUPING SETS 内のキーも含む）。
             let mut group = Vec::with_capacity(agg.group_expr.len());
             for e in &agg.group_expr {
                 group.push(match e {
@@ -861,7 +868,23 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                             .data
                             .alias_qualified(col.relation.clone(), col.name.clone())
                     }
-                    Expr::GroupingSet(_) => e.clone(),
+                    Expr::GroupingSet(_) => {
+                        e.clone()
+                            .map_children(|key| {
+                                let t = rewrite_division(key.clone(), &input_schema)?
+                                    .transform_data(|x| instant(x, &input_schema))?;
+                                if !t.transformed {
+                                    return Ok(t);
+                                }
+                                Ok(Transformed::yes(match &key {
+                                    Expr::Column(c) => {
+                                        t.data.alias_qualified(c.relation.clone(), c.name.clone())
+                                    }
+                                    _ => keep_name(&key, t)?,
+                                }))
+                            })?
+                            .data
+                    }
                     Expr::Alias(a) => {
                         let t = rewrite_division(*a.expr.clone(), &input_schema)?
                             .transform_data(|x| instant(x, &input_schema))?;
