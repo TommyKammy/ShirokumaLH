@@ -86,18 +86,33 @@ impl ScalarUDFImpl for Discrete {
                     .downcast_ref::<ListArray>()
                     .ok_or_else(|| DataFusionError::Execution("Expected list".into()))?
                     .value(row);
+                // Compare instants but return an original, offset-bearing value.
+                let times = if crate::formats::stored_tz(list.data_type())
+                    || list.data_type() == &crate::formats::offset_type()
+                {
+                    Some(
+                        list.as_any()
+                            .downcast_ref::<datafusion::arrow::array::StructArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal("Expected timestamp pair".into())
+                            })?
+                            .column(0),
+                    )
+                } else {
+                    None
+                };
                 let mut counts = HashMap::new();
                 let mut best = 0;
                 for i in 0..list.len() {
                     if list.is_null(i) {
                         continue;
                     }
-                    let v = ScalarValue::try_from_array(&list, i)?;
-                    let n = counts.entry(v.clone()).or_insert(0usize);
+                    let key = ScalarValue::try_from_array(times.unwrap_or(&list), i)?;
+                    let n = counts.entry(key).or_insert(0usize);
                     *n += 1;
                     if *n > best {
                         best = *n;
-                        result = v;
+                        result = ScalarValue::try_from_array(&list, i)?;
                     }
                 }
             }

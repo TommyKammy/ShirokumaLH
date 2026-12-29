@@ -203,6 +203,20 @@ def run(port, work):
         assert shifts[1][0].utcoffset().total_seconds() == 19800 and shifts[0][1].utcoffset().total_seconds() == -12600
         result = cur.execute("SELECT ARRAY_AGG(DISTINCT z) FROM boundary_times WHERE z IS NOT NULL").fetchone()[0]
         assert len(result) == 1 and result[0]["__lh_offset_minutes"] in (330,-210), result
+        cur.execute("CREATE TABLE frequency_times (k BIGINT, z TIMESTAMP_TZ)")
+        cur.execute("""INSERT INTO frequency_times VALUES
+            (1,'1970-01-01T05:30:00+05:30'), (1,'1970-01-01T05:30:00+05:30'),
+            (1,'1970-01-01T00:00:00Z'), (1,'1970-01-01T00:00:00Z'),
+            (2,'1970-01-02T00:00:00Z'), (2,'1970-01-02T00:00:00Z'),
+            (2,'1970-01-02T00:00:00Z'), (NULL,'1970-01-03T00:00:00Z'), (3,NULL)""")
+        counts = cur.execute("""SELECT COUNT(DISTINCT z,k) AS a, COUNT(DISTINCT k,z) AS b,
+            COUNT(DISTINCT z,k,z) AS c FROM frequency_times""").fetchone()
+        assert counts == (2, 2, 2), counts
+        assert cur.execute("SELECT COUNT(DISTINCT z,k) OVER () FROM frequency_times").fetchall() == [(2,)] * 9
+        mode = cur.execute("SELECT MODE(z) FROM frequency_times").fetchone()[0]
+        assert mode.timestamp() == 0 and mode.utcoffset().total_seconds() in (0, 19800), mode
+        local_mode = cur.execute("SELECT MODE(z) FROM boundary_times WHERE id=1").fetchone()[0]
+        assert local_mode.utcoffset().total_seconds() == 19800, local_mode
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
