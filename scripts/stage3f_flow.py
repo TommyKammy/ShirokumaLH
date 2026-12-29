@@ -26,7 +26,7 @@ def dbt_runner(port, token, directory):
     )
     timings = {}
 
-    def invoke(name, command, low, high, *, op=None, interrupt=None):
+    def invoke(name, command, low, high, *, op=None, interrupt=None, stage="monthly"):
         started = time.perf_counter()
         folder = dest / name
         args = [
@@ -48,7 +48,8 @@ def dbt_runner(port, token, directory):
         if op:
             child["LH_DBT_OPERATION"] = op
         if interrupt:
-            marker = folder / "monthly.accepted"
+            marker = folder / f"{stage}.accepted"
+            child["LH_DBT_STAGE"] = stage
             child["LH_DBT_PAUSE"] = str(marker)
             with subprocess.Popen(args, cwd=project / "mart", env=child) as proc:
                 try:
@@ -57,9 +58,7 @@ def dbt_runner(port, token, directory):
                             proc.poll() is not None
                             or time.perf_counter() - started > 150
                         ):
-                            raise RuntimeError(
-                                "monthly MERGE acknowledgement not reached"
-                            )
+                            raise RuntimeError(f"{stage} acknowledgement not reached")
                         time.sleep(0.05)
                     interrupt()
                 finally:

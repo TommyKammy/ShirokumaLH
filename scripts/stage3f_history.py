@@ -35,7 +35,7 @@ def changed(before, after):
     )
 
 
-def extract(cur, previous, seq, *, stream=False, journal=None):
+def extract(cur, previous, seq, *, stream=False, journal=None, interrupt=None):
     current = latest(cur)
     saved = json.loads(journal.read_text()) if journal and journal.exists() else None
     bounds = {"previous": previous, "current": current, "seq": seq}
@@ -56,6 +56,8 @@ def extract(cur, previous, seq, *, stream=False, journal=None):
         op = saved["operation"] if saved else operation()
         if journal and not saved:
             save(journal, dict(bounds, operation=op))
+            if interrupt == "prepared":
+                os.kill(os.getpid(), signal.SIGKILL)
         if not saved and seq == 3 and "LH_ARM" in os.environ:
             arm = Path(os.environ["LH_ARM"])
             arm.touch()
@@ -71,6 +73,8 @@ def extract(cur, previous, seq, *, stream=False, journal=None):
             if journal:
                 os.kill(os.getpid(), signal.SIGKILL)
         cur.execute(sql, operation_id=op)
+        if interrupt == "consumed":
+            os.kill(os.getpid(), signal.SIGKILL)
         if cur.execute("SELECT COUNT(*) FROM sales_delta").fetchone() != (0,):
             raise RuntimeError("stream not drained")
         groups = cur.execute(
@@ -103,4 +107,5 @@ if __name__ == "__main__":
             int(sys.argv[3]),
             stream=True,
             journal=Path(sys.argv[1]),
+            interrupt=sys.argv[4] if len(sys.argv) == 5 else None,
         )

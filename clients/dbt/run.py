@@ -22,7 +22,11 @@ class DuckDBAdapter(BaseAdapter):
             op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
             cursor.execute(statement, operation_id=op)
             # Local fault injection between server success and dbt acknowledgement.
-            if op and os.getenv("LH_DBT_PAUSE"):
+            pause = os.getenv("LH_DBT_STAGE", "monthly")
+            delta = statement.lower().startswith("insert overwrite into delta_months ")
+            if os.getenv("LH_DBT_PAUSE") and (
+                (op and pause == "monthly") or (delta and pause == "delta")
+            ):
                 import time
                 from pathlib import Path
 

@@ -3,6 +3,8 @@
 import json
 import os
 import runpy
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -51,7 +53,9 @@ def run(port, output, width=4, live=False):
             from stage3f_flow import dbt_runner
             from stage3f_history import extract, latest
 
-            invoke, dbt, dest, _, _ = dbt_runner(port, token, os.environ["LH_COMBINED"])
+            invoke, dbt, dest, child, root = dbt_runner(
+                port, token, os.environ["LH_COMBINED"]
+            )
             invoke("seed", "seed", 0, 1)
             cur.execute(
                 "CREATE TABLE changed_groups AS SELECT DISTINCT 1 AS seq,sold_month,category FROM mart_sales"
@@ -221,11 +225,35 @@ def run(port, output, width=4, live=False):
             "SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales"
         ).fetchone() == (count, count)
         if dbt:
+            journal = dest / "stream.json"
+            for phase in ("prepared", "consumed"):
+                failed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(root / "scripts/stage3f_history.py"),
+                        str(journal),
+                        str(baseline),
+                        "2",
+                        phase,
+                    ],
+                    env=child,
+                    timeout=90,
+                    check=False,
+                )
+                assert failed.returncode == -signal.SIGKILL
+                saved = json.loads(journal.read_text())
+                assert "groups" not in saved
+                pending = cur.execute("SELECT COUNT(*) FROM sales_delta").fetchone()[0]
+                assert (pending > 0) if phase == "prepared" else (pending == 0)
+                dbt[phase + "_remaining"] = pending
             checkpoint, groups = extract(
                 cur, baseline, 2, stream=True, journal=dest / "stream.json"
             )
             assert 0 < groups <= width
             dbt["groups"] = groups
+            before = latest(cur, "monthly")
+            invoke("delta_stop", "run", 1, 2, stage="delta", interrupt=lambda: None)
+            assert latest(cur, "monthly") == before
             op = operation()
             extra = [cursor(t) for t in tokens[:2]]
             for c in extra:
