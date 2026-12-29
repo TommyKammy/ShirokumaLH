@@ -55,6 +55,93 @@ def second_gap(cur, dest):
             raise AssertionError(row)
 
 
+def third_gap(cur, dest):
+    """Multi-row analytical contracts, with explicit NULL and tie handling."""
+    prefix = "WITH s AS (SELECT * FROM (VALUES (1,'A',10),(2,'A',20),(3,'B',5),(4,'B',NULL)) t(id,g,v)) "
+    cases = {
+        "control": ("SELECT COUNT(*),SUM(v) FROM s", [(4, 35)]),
+        "qualify": (
+            "SELECT id FROM s QUALIFY ROW_NUMBER() OVER(PARTITION BY g ORDER BY id)=1 ORDER BY id",
+            [(1,), (3,)],
+        ),
+        "lag": (
+            "SELECT LAG(v,1,0) OVER(ORDER BY id) FROM s ORDER BY id",
+            [(0,), (10,), (20,), (5,)],
+        ),
+        "frame": (
+            "SELECT SUM(v) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s ORDER BY id",
+            [(10,), (30,), (25,), (5,)],
+        ),
+        "group_all": (
+            "SELECT g,SUM(v) FROM s GROUP BY ALL ORDER BY g",
+            [("A", 30), ("B", 5)],
+        ),
+        "sets": (
+            "SELECT g,SUM(v) FROM s GROUP BY GROUPING SETS ((g),()) ORDER BY g NULLS LAST",
+            [("A", 30), ("B", 5), (None, 35)],
+        ),
+        "count_if": ("SELECT COUNT_IF(v>6) FROM s", [(2,)]),
+        "ratio": (
+            "SELECT RATIO_TO_REPORT(v) OVER(PARTITION BY g) FROM s WHERE g='B' ORDER BY id",
+            [(1,), (None,)],
+        ),
+        "listagg": (
+            "SELECT LISTAGG(g,',') WITHIN GROUP (ORDER BY id) FROM s",
+            [("A,A,B,B",)],
+        ),
+        "median": ("SELECT MEDIAN(v) FROM s", [(10,)]),
+        "percentile": (
+            "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) FROM s",
+            [(10,)],
+        ),
+        "ignore": (
+            "SELECT LAST_VALUE(v) IGNORE NULLS OVER(ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY id",
+            [(10,), (20,), (5,), (5,)],
+        ),
+        "pivot": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT (SUM(v) FOR g IN ('A','B'))",
+            [(30, 5)],
+        ),
+        "anti": (
+            "SELECT id FROM s a WHERE NOT EXISTS (SELECT 1 FROM s b WHERE b.g=a.g AND b.id>a.id) ORDER BY id",
+            [(2,), (4,)],
+        ),
+        "regex_group": (
+            "SELECT REGEXP_SUBSTR('ab42','([a-z]+)([0-9]+)',1,1,'e',2)",
+            [("42",)],
+        ),
+        "div0null": ("SELECT DIV0NULL(10,NULL)", [(0,)]),
+    }
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {
+            "sql": prefix + sql,
+            "expected": expected,
+            "match": False,
+        }
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as error:
+            row.update(error=error.code, detail=str(error)[:180])
+    dest.with_suffix(".gap3.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    known = {
+        "ratio": "OBJECT_NOT_FOUND",
+        "pivot": "FEATURE_NOT_SUPPORTED",
+        "regex_group": "FEATURE_NOT_SUPPORTED",
+    }
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    if failures != known:
+        raise AssertionError(failures)
+    print(
+        f"Third gap: {len(results) - len(failures)}/{len(results)} matched, gaps: {failures}"
+    )
+
+
 def verify(results):
     """Value and broad DB-API type expectations in original fixture order."""
     from datetime import datetime
@@ -187,6 +274,7 @@ def measure(port, dest):
         dest.write_text(json.dumps(results, default=str, indent=2))
         verify(results)
         second_gap(cur, dest)
+        third_gap(cur, dest)
         assert (
             cur.execute(
                 "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"
