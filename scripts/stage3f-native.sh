@@ -85,7 +85,7 @@ if [[ "${1:-}" == --stream-tests ]]; then
   cargo test --offline --locked -p shirokuma-engine --test stream
   exit 0
 fi
-if [[ "${1:-}" == --file-cost ]]; then
+if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
@@ -136,8 +136,8 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
-if [[ "${1:-}" == --file-cost ]]; then
-  LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2"
+if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
+  LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2" "$1"
   exit 0
 fi
 if [[ "${1:-}" == --four ]]; then

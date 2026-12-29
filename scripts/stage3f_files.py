@@ -1,4 +1,4 @@
-"""Fixed eight mutations per transaction on one, two, four or eight physical files."""
+"""Measure eight scattered keys or one 64-key range per transaction."""
 
 import json
 import os
@@ -17,15 +17,21 @@ from stage3f_million import load_sales
 from stage3f_restart import admin_token
 
 
-def measure(cur, trace):
+def measure(cur, trace, *, contiguous=False):
     cur.execute("CREATE WAREHOUSE FILE_WH")
     cur.execute("USE WAREHOUSE FILE_WH")
     cur.execute("CREATE DATABASE FILE_DB")
     cur.execute("CREATE SCHEMA FILE_DB.S")
     cur.execute("USE SCHEMA FILE_DB.S")
-    load = load_sales(cur, 24, 10_000_000)
+    count = 50_000 if contiguous else 10_000_000
+    load = load_sales(cur, 24, count)
     trace.touch()
-    samples = {n: [] for n in [1, 2, 4, 8]}
+    orders = (
+        [(1,)] * 8
+        if contiguous
+        else [(1, 2, 4, 8), (8, 4, 2, 1), (2, 8, 1, 4), (4, 1, 8, 2)]
+    )
+    samples = {n: [] for n in orders[0]}
     changes = Counter()
     peaks = {n: [] for n in samples}
 
@@ -47,12 +53,19 @@ def measure(cur, trace):
             if stop.wait(0.04):
                 break
 
-    for order in [(1, 2, 4, 8), (8, 4, 2, 1), (2, 8, 1, 4), (4, 1, 8, 2)]:
+    for order in orders:
         for n in order:
-            keys = [i % n * 50000 + i + 1 for i in range(8)]
+            keys = [i % n * 50000 + i + 1 for i in range(64 if contiguous else 8)]
             cur.execute("BEGIN")
-            for k in keys:
-                cur.execute(f"UPDATE mart_sales SET net_sales=net_sales+1 WHERE id={k}")
+            if contiguous:
+                cur.execute(
+                    "UPDATE mart_sales SET net_sales=net_sales+1 WHERE id BETWEEN 1 AND 64"
+                )
+            else:
+                for k in keys:
+                    cur.execute(
+                        f"UPDATE mart_sales SET net_sales=net_sales+1 WHERE id={k}"
+                    )
             before = trace.stat().st_size
             rss = []
             stop = threading.Event()
@@ -80,9 +93,9 @@ def measure(cur, trace):
     assert len(rows) == len(changes) and dict(rows) == {
         k: Decimal(k % 997 + 1) / 100 + d for k, d in changes.items()
     }
-    assert cur.execute("SELECT COUNT(*) FROM mart_sales").fetchone() == (10_000_000,)
+    assert cur.execute("SELECT COUNT(*) FROM mart_sales").fetchone() == (count,)
     return {
-        "rows": 10000000,
+        "rows": count,
         "load": load,
         "commit_seconds": samples,
         "peak_engine_rss_mib": peaks,
@@ -93,7 +106,11 @@ def measure(cur, trace):
 if __name__ == "__main__":
     port = int(sys.argv[1])
     with lh.connect(f"http://localhost:{port}", token=admin_token(port)) as conn:
-        result = measure(conn.cursor(), Path(sys.argv[2]))
+        result = measure(
+            conn.cursor(),
+            Path(sys.argv[2]),
+            contiguous=sys.argv[4:] == ["--range-cost"],
+        )
         with Path(sys.argv[3]).open("x") as out:
             json.dump(result, out, indent=2)
         print(result)
