@@ -882,6 +882,11 @@ async fn bitwise_and_exactly_one_truth() {
 
 #[tokio::test]
 async fn scalar_bit_functions_keep_signed_bits_and_nulls() {
+    check(
+        "SELECT BITAND('9007199254740993.0',1), BITAND('9007199254740992.5',1)",
+        &[Some("1"), Some("1")],
+    )
+    .await;
     check("SELECT BITAND(-1,7),BITOR(4,3),BITXOR(5,3),BITNOT(0),BITNOT(NULL),BITAND('9007199254740993',1)",&[Some("7"),Some("7"),Some("6"),Some("-1"),None,Some("1")]).await;
     assert_eq!(
         query("SELECT BITAND('-9223372036854775809',1)")

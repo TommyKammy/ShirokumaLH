@@ -1383,14 +1383,16 @@ fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
     }
     let number = if let Some(text) = v.try_as_str().flatten() {
         let text = text.trim();
-        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return text.parse::<i64>().map(Some).map_err(|_| overflow());
+        if let Some(n) = decimal(text, 38, 0) {
+            return i64::try_from(n).map(Some).map_err(|_| overflow());
         }
-        let Ok(n) = text.trim().parse::<f64>() else {
-            return Ok(None);
+        // Distinguish malformed text from overflow. Never use a float's
+        // rounded significand for the resulting bits.
+        return match text.parse::<f64>() {
+            Err(_) => Ok(None),
+            Ok(0.0) => Ok(Some(0)),
+            Ok(_) => Err(overflow()),
         };
-        n
     } else {
         f64::try_from(v.cast_to(&DataType::Float64)?)?
     };
