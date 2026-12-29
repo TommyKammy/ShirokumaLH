@@ -291,7 +291,8 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         if (db.prepare("SELECT 1 FROM direct_fences WHERE target IN (?, '*')").get(target))
           throw edgeError("COMMIT_CONFLICT","Resolve direct write before reserving keys.");
         const retained = state.locks.filter(k => JSON.stringify(JSON.parse(k).slice(0,3)) !== target);
-        const locks = [...retained,...plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
+        const reservations = plan.keys.length ? plan.keys : ["*"];
+        const locks = [...retained,...reservations.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
         // No await between conflict check and reservation.
         for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {
           const batch: Batch = JSON.parse(String(other.payload));
@@ -299,7 +300,11 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
             batch.aborted = true;
             db.prepare("UPDATE point_batches SET payload=? WHERE id=?").run(JSON.stringify(batch), other.id!);
           }
-          if (!batch.aborted && batch.locks.some(k => locks.includes(k)))
+          if (!batch.aborted && batch.locks.some(k => {
+            const held = JSON.parse(k);
+            return JSON.stringify(held.slice(0,3)) === target &&
+              (held[3] === "*" || !plan.keys.length || locks.includes(k));
+          }))
             throw edgeError("COMMIT_CONFLICT","Another transaction has reserved this key.");
         }
         // Reserve before the asynchronous duplicate check. Direct writers

@@ -188,3 +188,23 @@ it("resumes confirmed publication without submitting the atomic write again", as
     db.close();
   }
 });
+
+it.each([[true,false],[false,true],[true,true]])("fences table and point writers across restarts (%s,%s)", async (first, second) => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const core = { call: ({statements}: {statements:string[]}) =>
+      ({table:"T", keys:statements[0]==="condition" ? [] : ["1"], sql:"UPDATE"}) } as unknown as CoreWasm;
+    const session = {database:"D",schema:"S"} as SessionInfo;
+    let dispatch = transactions(db);
+    const send = (key:string, sql:string) => dispatch(core,key,sql,session,undefined,async()=>new Response());
+    await send("a","BEGIN");
+    await send("a",first?"condition":"point");
+    dispatch = transactions(db);
+    await send("b","BEGIN");
+    await expect(send("b",second?"condition":"point")).rejects.toThrow("reserved");
+    await send("a","ROLLBACK");
+    await send("b","ROLLBACK");
+    await send("b","BEGIN");
+    await send("b","condition");
+  } finally { db.close(); }
+});
