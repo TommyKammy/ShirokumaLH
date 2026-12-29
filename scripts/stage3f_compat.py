@@ -363,6 +363,49 @@ def seventh_gap(cur, dest):
     assert not failures, failures
 
 
+def eighth_gap(cur, dest):
+    from decimal import Decimal
+
+    base = "WITH s AS (SELECT k,v,CAST(v AS NUMBER(20,2)) AS n FROM (VALUES(1,3),(1,5),(1,3),(2,6),(2,NULL)) t(k,v)) "
+    cases = {
+        "sum_avg": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n) FROM s",
+            [(Decimal("14.00"), Decimal("4.666667"))],
+        ),
+        "group": (
+            "SELECT k,AVG(DISTINCT n),SUM(DISTINCT n) FROM s GROUP BY k ORDER BY k",
+            [(1, 4, 8), (2, 6, 6)],
+        ),
+        "empty": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n) FROM s WHERE v IS NULL",
+            [(None, None)],
+        ),
+        "separate": (
+            "SELECT SUM(DISTINCT n), AVG(DISTINCT n+1) FROM s",
+            [(14, Decimal("5.666667"))],
+        ),
+        "and": ("SELECT BITAND_AGG(v) FROM s", [(0,)]),
+        "or": ("SELECT BITOR_AGG(v) FROM s", [(7,)]),
+        "xor": ("SELECT BITXOR_AGG(v) FROM s", [(3,)]),
+        "xor_distinct": ("SELECT BITXOR_AGG(DISTINCT v) FROM s", [(3,)]),
+        "bit_empty": ("SELECT BITOR_AGG(v) FROM s WHERE v IS NULL", [(None,)]),
+        "bit_round": ("SELECT BITOR_AGG(CAST('2.5' AS NUMBER(3,1)))", [(3,)]),
+        "bit_window": (
+            "SELECT DISTINCT k,BITAND_AGG(v) OVER(PARTITION BY k) FROM s ORDER BY k",
+            [(1, 1), (2, 6)],
+        ),
+        "one_true": ("SELECT BOOLXOR_AGG(v=5) FROM s", [(True,)]),
+        "three_true": ("SELECT BOOLXOR_AGG(v<6) FROM s", [(False,)]),
+        "zero_true": ("SELECT BOOLXOR_AGG(v=0) FROM s", [(False,)]),
+        "null_bool": ("SELECT BOOLXOR_AGG(v=0) FROM s WHERE v IS NULL", [(None,)]),
+        "bool_window": (
+            "SELECT DISTINCT k,BOOLXOR_AGG(v=5) OVER(PARTITION BY k) FROM s ORDER BY k",
+            [(1, True), (2, False)],
+        ),
+    }
+    compare_gap(cur, dest, base, cases, 8)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -520,6 +563,7 @@ def measure(port, dest):
         fifth_gap(cur, dest)
         sixth_gap(cur, dest)
         seventh_gap(cur, dest)
+        eighth_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

@@ -255,6 +255,7 @@ enum Operation {
     Calendar(CalendarField),
     WeekTrunc,
     AggregateBool,
+    BitInteger,
     CountIf,
     Number,
     Split,
@@ -380,6 +381,11 @@ impl ScalarUDFImpl for Compatible {
                     | DataType::Null),
                 ],
             ) => Ok(ty.clone()),
+            (Operation::BitInteger, [ty])
+                if is_numeric_type(ty) || is_string_like(ty) || *ty == DataType::Null =>
+            {
+                Ok(DataType::Int64)
+            }
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
             {
@@ -767,6 +773,7 @@ impl ScalarUDFImpl for Compatible {
                     };
                     ScalarValue::Utf8(result)
                 }
+                Operation::BitInteger => ScalarValue::Int64(bit_integer(input)?),
                 Operation::AggregateBool => ScalarValue::Boolean(match input {
                     ScalarValue::Boolean(v) => v,
                     ref n if n.is_null() => None,
@@ -1294,6 +1301,44 @@ fn try_temporal(text: &str, model: &str, timestamp: bool) -> Option<i64> {
     crate::formats::parse_timestamp(text, "AUTO", "UTC", true).ok()
 }
 
+fn bit_integer(v: ScalarValue) -> DFResult<Option<i64>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let overflow = || {
+        engine_error(EngineError::new(
+            ErrorCode::NumericValueOutOfRange,
+            "Bit aggregate input exceeds BIGINT",
+        ))
+    };
+    if let ScalarValue::Decimal128(Some(x), _, s @ 0..=38) = v {
+        let d = 10i128.pow(s as u32);
+        let rounded = x / d
+            + if d > 1 && (x % d).abs() >= d / 2 {
+                x.signum()
+            } else {
+                0
+            };
+        return i64::try_from(rounded).map(Some).map_err(|_| overflow());
+    }
+    if v.data_type().is_integer() {
+        return Ok(Some(i64::try_from(v.cast_to(&DataType::Int64)?)?));
+    }
+    let number = if let Some(text) = v.try_as_str().flatten() {
+        let Ok(n) = text.trim().parse::<f64>() else {
+            return Ok(None);
+        };
+        n
+    } else {
+        f64::try_from(v.cast_to(&DataType::Float64)?)?
+    };
+    let rounded = number.round();
+    if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&rounded) {
+        return Err(overflow());
+    }
+    Ok(Some(rounded as i64))
+}
+
 // Unlike DATEADD, a month-end input must stay at the end of the destination month.
 fn add_calendar_months(value: TemporalValue, amount: i64) -> Result<TemporalValue> {
     let start = value.date();
@@ -1424,6 +1469,7 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
             Operation::Calendar(CalendarField::Quarter),
             1,
         ),
+        ("__lh_bit_integer", Operation::BitInteger, 1),
         ("__lh_aggregate_bool", Operation::AggregateBool, 1),
         ("__lh_count_if_value", Operation::CountIf, 1),
         (

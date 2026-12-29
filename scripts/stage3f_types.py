@@ -82,6 +82,16 @@ UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a
 FROM (SELECT CAST(x AS NUMBER(38,8)) AS v FROM (VALUES ('1.00000001'),('2.00000002'),('1.00000001'),(NULL)) t(x)) d"""
 
 
+FLAGS = """SELECT BITAND_AGG(v) AS all_bits,BITOR_AGG(v) AS any_bits,BITXOR_AGG(v) AS odd_bits,
+BOOLXOR_AGG(v=5) AS one_match, BOOLXOR_AGG(v<6) AS many_matches
+FROM (VALUES(3),(5),(3),(6),(NULL)) t(v)"""
+
+
+def flags(row):
+    assert tuple(row) == (0, 7, 3, True, False), row
+    assert [type(x) for x in row] == [int, int, int, bool, bool], row
+
+
 def unique(row):
     assert all(type(v) is Decimal for v in row), row
     assert tuple(row) == (Decimal("3.00000003"), Decimal("1.50000002")), row
@@ -214,6 +224,11 @@ def run(port, work):
         assert cur.execute(
             "SELECT AVG(CAST(x AS NUMBER(6,2))) OVER(ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES(1),(2),(4)) t(x) ORDER BY x"
         ).fetchall() == [(Decimal(1),), (Decimal("1.5"),), (Decimal(3),)]
+        flags(cur.execute(FLAGS).fetchone())
+        assert (
+            cur.execute(FLAGS).fetch_arrow_table().schema.types
+            == [pa.int64()] * 3 + [pa.bool_()] * 2
+        )
         unique(cur.execute(UNIQUE).fetchone())
         assert (
             cur.execute(UNIQUE).fetch_arrow_table().schema.types
@@ -359,7 +374,9 @@ def run(port, work):
             + CALENDAR
             + "{% endset %}{% do run_query(c) %}{% set u %}/*lh*/ "
             + UNIQUE
-            + "{% endset %}{% do run_query(u) %}{% endmacro %}"
+            + "{% endset %}{% do run_query(u) %}{% set b %}/*lh*/ "
+            + FLAGS
+            + "{% endset %}{% do run_query(b) %}{% endmacro %}"
         )
         tables = []
 
@@ -382,7 +399,7 @@ def run(port, work):
                 str(profiles),
             ]
         )
-        assert result.success and len(tables) == 6 and len(tables[0].rows) == 1, (
+        assert result.success and len(tables) == 7 and len(tables[0].rows) == 1, (
             result.exception
         )
         verify(tuple(tables[0].rows[0]))
@@ -391,6 +408,7 @@ def run(port, work):
         zones(tables[3].rows[0])
         calendar(tables[4].rows[0])
         unique(tables[5].rows[0])
+        flags(tables[6].rows[0])
         print("OK dbt and DB-API type contract")
 
 

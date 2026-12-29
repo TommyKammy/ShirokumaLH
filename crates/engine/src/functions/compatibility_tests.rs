@@ -854,3 +854,28 @@ async fn wednesday_week_boundary_and_extract() {
         .collect::<Vec<_>>();
     assert_eq!(values, ["1", "3", "2021", "53", "2020-12-30"]);
 }
+
+#[tokio::test]
+async fn bitwise_and_exactly_one_truth() {
+    assert!(
+        query("SELECT BITOR_AGG(CAST('9223372036854775808' AS NUMBER(38,0)))")
+            .await
+            .is_err()
+    );
+    check("SELECT BITAND_AGG(n),BITOR_AGG(n),BITXOR_AGG(DISTINCT n),BOOLXOR_AGG(n) FROM (VALUES (1),(1),(1),(0),(NULL)) t(n)",&[Some("0"),Some("1"),Some("1"),Some("false")]).await;
+    check(
+        "SELECT BITOR_AGG(x) FROM (VALUES ('bad'),('2.5'),('4')) t(x)",
+        &[Some("7")],
+    )
+    .await;
+    check(
+        "SELECT BITAND_AGG(CAST('-2.5' AS NUMBER(3,1))),BOOLXOR_AGG(NULL)",
+        &[Some("-3"), None],
+    )
+    .await;
+    assert!(
+        query("SELECT BITOR_AGG(x) OVER (ORDER BY x) FROM (VALUES(1)) t(x)")
+            .await
+            .is_err()
+    );
+}

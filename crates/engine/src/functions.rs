@@ -701,7 +701,8 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
     };
     let over = match (name.as_str(), &f.over) {
         (
-            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC",
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC" | "BITAND_AGG" | "BITOR_AGG"
+            | "BITXOR_AGG" | "BOOLXOR_AGG",
             Some(ast::WindowType::WindowSpec(spec)),
         ) if spec.window_name.is_none()
             && spec.order_by.is_empty()
@@ -709,12 +710,43 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         {
             format!(" OVER ({spec})")
         }
-        ("RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC", Some(_)) => {
+        (
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC" | "BITAND_AGG" | "BITOR_AGG"
+            | "BITXOR_AGG" | "BOOLXOR_AGG",
+            Some(_),
+        ) => {
             return Err(unsupported("Only full partition windows are supported"));
         }
         _ => String::new(),
     };
     match name.as_str() {
+        "BITAND_AGG" | "BITOR_AGG" | "BITXOR_AGG" | "BOOLXOR_AGG" => {
+            f.over = None;
+            if name != "BOOLXOR_AGG"
+                && let FunctionArguments::List(list) = &mut f.args
+            {
+                // Snowflake ignores DISTINCT for bitwise aggregates, including XOR.
+                list.duplicate_treatment = None;
+            }
+            let args = positional_exprs(f).ok_or_else(|| syntax("Expected one aggregate input"))?;
+            let [x] = args.as_slice() else {
+                return Err(syntax("Expected one aggregate input"));
+            };
+            let sql = match name.as_str() {
+                "BOOLXOR_AGG" => {
+                    format!("(SUM(CAST(__lh_aggregate_bool({x}) AS BIGINT)){over} = 1)")
+                }
+                _ => {
+                    let fun = match name.as_str() {
+                        "BITAND_AGG" => "bit_and",
+                        "BITOR_AGG" => "bit_or",
+                        _ => "bit_xor",
+                    };
+                    format!("{fun}(__lh_bit_integer({x})){over}")
+                }
+            };
+            *expr = parse_expr_sql(&sql)?;
+        }
         "DATE_TRUNC" | "DATE_PART" => {
             if let Some(args) = positional_exprs(f)
                 && let [unit, value] = args.as_slice()
