@@ -34,6 +34,18 @@ class ContentionTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check(*args)
 
+    def test_four_writers_require_nested_observations(self):
+        count = 1200
+        initial = reference(0, count)[1]
+        deltas = {str(i): Counter({i: 100}) for i in range(4)}
+        sample = {k: "ok" for k in deltas}
+        left = reference(0, count, deltas["0"] + deltas["1"])[1]
+        right = reference(0, count, deltas["2"] + deltas["3"])[1]
+        rows = [(m, c, *v, m.year*100+m.month) for (m, c), v in reference(0, count)[0].items()]
+        validate_read(initial, Counter(), deltas, sample, left, initial, rows, count)
+        with self.assertRaises(AssertionError):
+            validate_read(initial, Counter(), deltas, sample, left, right, rows, count)
+
     def test_no_benchmark_resubmission(self):
         for code, state in [("COMMIT_CONFLICT", "40001"), ("CATALOG_VERSION_CHANGED", "40001"),
                             ("OPERATION_OUTCOME_UNKNOWN", "40003")]:

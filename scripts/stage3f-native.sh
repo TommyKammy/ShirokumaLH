@@ -128,6 +128,11 @@ if [[ "${1:-}" == --file-cost ]]; then
   LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2"
   exit 0
 fi
+if [[ "${1:-}" == --four ]]; then
+  [[ -n "$project" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_four.py "$edge" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --compat78 ]]; then
   [[ -n "$project" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"

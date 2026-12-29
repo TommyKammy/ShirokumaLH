@@ -90,8 +90,9 @@ def validate_read(initial, before, deltas, sample, observed, other, rows, count)
     matches = [k for k, v in states.items() if category_totals(initial, v) == totals]
     assert len(matches) == 1, (sample, totals, states)
     sample["python_seen"] = matches[0]
-    # Two readers of the same serial history cannot see opposite first writers.
-    assert not {"before+a", "before+b"} <= {sample["seen"], sample["second_seen"], sample["python_seen"]}, sample
+    # Prefixes of one commit order must form a chain under set inclusion.
+    prefixes = [set(sample[k].split("+")[1:]) for k in ("seen", "second_seen", "python_seen")]
+    assert all(a <= b or b <= a for a in prefixes for b in prefixes), sample
     verify(rows, reference(0, count, states[matches[0]])[0])
 
 
