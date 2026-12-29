@@ -216,6 +216,8 @@ fn parameters_match_spec_section_5_3() {
         names,
         [
             "TIMEZONE",
+            "WEEK_START",
+            "WEEK_OF_YEAR_POLICY",
             "STATEMENT_TIMEOUT_IN_SECONDS",
             "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
             "QUERY_TAG",

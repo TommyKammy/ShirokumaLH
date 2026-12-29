@@ -485,6 +485,8 @@ pub fn bind_with_history_stage(
 fn cache_session_params(catalog: &Catalog, session: &Session) -> BTreeMap<String, String> {
     [
         Param::Timezone,
+        Param::WeekStart,
+        Param::WeekOfYearPolicy,
         Param::QuotedIdentifiersIgnoreCase,
         Param::DateInputFormat,
         Param::DateOutputFormat,
@@ -526,6 +528,8 @@ pub fn security_context(catalog: &Catalog, session: &Session, roles: &RoleSet) -
     use shirokuma_core::param::Param::*;
     let formats = [
         Timezone,
+        WeekStart,
+        WeekOfYearPolicy,
         DateInputFormat,
         DateOutputFormat,
         TimestampInputFormat,

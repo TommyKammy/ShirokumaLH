@@ -10,6 +10,8 @@ use crate::error::{Error, ErrorCode, Result};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Param {
     Timezone,
+    WeekStart,
+    WeekOfYearPolicy,
     StatementTimeoutInSeconds,
     StatementQueuedTimeoutInSeconds,
     QueryTag,
@@ -68,6 +70,8 @@ pub type Params = BTreeMap<Param, ParamValue>;
 impl Param {
     pub const ALL: &'static [Param] = &[
         Param::Timezone,
+        Param::WeekStart,
+        Param::WeekOfYearPolicy,
         Param::StatementTimeoutInSeconds,
         Param::StatementQueuedTimeoutInSeconds,
         Param::QueryTag,
@@ -90,6 +94,8 @@ impl Param {
     pub const fn name(self) -> &'static str {
         match self {
             Param::Timezone => "TIMEZONE",
+            Param::WeekStart => "WEEK_START",
+            Param::WeekOfYearPolicy => "WEEK_OF_YEAR_POLICY",
             Param::StatementTimeoutInSeconds => "STATEMENT_TIMEOUT_IN_SECONDS",
             Param::StatementQueuedTimeoutInSeconds => "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS",
             Param::QueryTag => "QUERY_TAG",
@@ -134,6 +140,7 @@ impl Param {
     /// 既定値。
     pub fn default_value(self) -> ParamValue {
         match self {
+            Param::WeekStart | Param::WeekOfYearPolicy => ParamValue::Int(0),
             Param::Timezone => ParamValue::Str("UTC".to_string()),
             Param::StatementTimeoutInSeconds => ParamValue::Int(172_800),
             Param::StatementQueuedTimeoutInSeconds => ParamValue::Int(0),
@@ -209,6 +216,8 @@ impl Param {
             (ParamValue::Int(_), ParamValue::Int(n)) => {
                 let n = *n;
                 match self {
+                    Param::WeekStart if !(0..=7).contains(&n) => invalid("expected 0..7"),
+                    Param::WeekOfYearPolicy if !(0..=1).contains(&n) => invalid("expected 0 or 1"),
                     Param::DataRetentionTimeInDays if !(0..=90).contains(&n) => {
                         invalid("must be between 0 and 90")
                     }

@@ -2348,7 +2348,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
     crate::context::register(&ctx, security);
     crate::variant::register(&ctx);
     crate::vector::register(&ctx);
-    crate::functions::register(&ctx);
+    crate::functions::register(&ctx, security);
     ctx
 }
 

@@ -614,6 +614,32 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         _ => String::new(),
     };
     match name.as_str() {
+        "DATE_TRUNC" | "DATE_PART" => {
+            if let Some(args) = positional_exprs(f)
+                && let [unit, value] = args.as_slice()
+            {
+                let part = match unit {
+                    Expr::Identifier(i) => i.value.to_ascii_lowercase(),
+                    Expr::Value(v) => match &v.value {
+                        Value::SingleQuotedString(t) => t.to_ascii_lowercase(),
+                        _ => return Ok(()),
+                    },
+                    _ => return Ok(()),
+                };
+                let target = match (name.as_str(), part.as_str()) {
+                    ("DATE_TRUNC", "week" | "wk" | "w" | "ww") => "__lh_week_trunc",
+                    ("DATE_PART", "week" | "wk" | "w" | "ww" | "weekofyear") => "__lh_week",
+                    ("DATE_PART", "weekiso" | "week_iso") => "__lh_weekiso",
+                    ("DATE_PART", "dayofweek" | "dow") => "__lh_dayofweek",
+                    ("DATE_PART", "dayofweekiso" | "dayofweek_iso") => "__lh_dayofweekiso",
+                    ("DATE_PART", "yearofweek") => "__lh_yearofweek",
+                    ("DATE_PART", "yearofweekiso") => "__lh_yearofweekiso",
+                    _ => return Ok(()),
+                };
+                set_name(f, target)?;
+                replace_args(f, vec![value.clone()])?;
+            }
+        }
         "MIN_BY" | "MAX_BY" => {
             // positional_exprs rejects filters, windows and DISTINCT.
 
@@ -2118,7 +2144,12 @@ fn calendar_add_temporal(
     }
 }
 
-fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -> Result<i64> {
+fn datediff_scalar(
+    weeks: compatibility::WeekRules,
+    part: DatePart,
+    start: &TemporalValue,
+    end: &TemporalValue,
+) -> Result<i64> {
     let diff = if part.is_subday() {
         let unit = part.unit_nanos().unwrap_or(1);
         let start = epoch_nanos_from_naive(start.local()).div_euclid(unit);
@@ -2143,7 +2174,7 @@ fn datediff_scalar(part: DatePart, start: &TemporalValue, end: &TemporalValue) -
             DatePart::Week => {
                 let index = |date: NaiveDate| -> i64 {
                     let days = date.signed_duration_since(epoch_date()).num_days();
-                    let offset = i64::from(date.weekday().num_days_from_monday());
+                    let offset = weeks.offset(date);
                     (days - offset).div_euclid(7)
                 };
                 index(end_date) - index(start_date)
@@ -2264,6 +2295,7 @@ impl ScalarUDFImpl for DateAddFn {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DateDiffFn {
+    weeks: compatibility::WeekRules,
     part: DatePart,
     name: &'static str,
     signature: Signature,
@@ -2287,6 +2319,7 @@ impl DateDiffFn {
         (
             name,
             Self {
+                weeks: Default::default(),
                 part,
                 name,
                 signature: Signature::any(2, Volatility::Immutable),
@@ -2348,7 +2381,8 @@ impl ScalarUDFImpl for DateDiffFn {
                 values.push(null_out.clone());
                 continue;
             };
-            let diff = datediff_scalar(self.part, &start, &end).map_err(engine_error)?;
+            let diff =
+                datediff_scalar(self.weeks, self.part, &start, &end).map_err(engine_error)?;
             values.push(ScalarValue::Int64(Some(diff)));
         }
         finish_values(values, scalar, &DataType::Int64)
@@ -2439,8 +2473,9 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
 
 /// Register Snowflake-compatible functions. DECODE uses a private function and
 /// does not shadow DataFusion's internal binary hex decode.
-pub(crate) fn register(ctx: &SessionContext) {
-    compatibility::register(ctx);
+pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) {
+    let weeks = compatibility::WeekRules::new(&security.formats);
+    compatibility::register(ctx, weeks);
     ctx.register_udf(datafusion::logical_expr::create_udf(
         "__lh_substr_re",
         vec![
@@ -2493,7 +2528,8 @@ pub(crate) fn register(ctx: &SessionContext) {
     for part in DatePart::ALL {
         let (_, add) = DateAddFn::for_part(part);
         ctx.register_udf(ScalarUDF::new_from_impl(add));
-        let (_, diff) = DateDiffFn::for_part(part);
+        let (_, mut diff) = DateDiffFn::for_part(part);
+        diff.weeks = weeks;
         ctx.register_udf(ScalarUDF::new_from_impl(diff));
     }
     ctx.register_udaf(AggregateUDF::new_from_impl(ListAggFn::new()));

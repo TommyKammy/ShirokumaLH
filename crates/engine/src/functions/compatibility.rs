@@ -52,8 +52,13 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
                 .map(date_part_arg)
                 .transpose()?
                 .unwrap_or(DatePart::Month);
-            if !matches!(part, DatePart::Month | DatePart::Quarter | DatePart::Year) {
-                return Err(unsupported("LAST_DAY supports month, quarter and year"));
+            if !matches!(
+                part,
+                DatePart::Month | DatePart::Quarter | DatePart::Year | DatePart::Week
+            ) {
+                return Err(unsupported(
+                    "LAST_DAY supports week, month, quarter and year",
+                ));
             }
             set_name(f, &format!("__lh_last_day_{}", part.canonical()))?;
             replace_args(f, vec![date.clone()])?;
@@ -186,7 +191,49 @@ enum CalendarField {
     Quarter,
 }
 
-// WEEK_START=0, WEEK_OF_YEAR_POLICY=0. Only DAYOFWEEK differs from ISO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(super) struct WeekRules {
+    start: u32,
+    jan1: bool,
+}
+
+impl WeekRules {
+    pub(super) fn new(params: &std::collections::BTreeMap<String, String>) -> Self {
+        Self {
+            start: params
+                .get("WEEK_START")
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n <= 7)
+                .unwrap_or(0),
+            jan1: params.get("WEEK_OF_YEAR_POLICY").is_some_and(|v| v == "1"),
+        }
+    }
+
+    pub(super) fn offset(self, date: NaiveDate) -> i64 {
+        i64::from((date.weekday().num_days_from_monday() + 7 - self.start.saturating_sub(1)) % 7)
+    }
+
+    fn first(self, date: NaiveDate) -> Result<NaiveDate> {
+        add_days(date, -self.offset(date))
+    }
+
+    fn parts(self, date: NaiveDate) -> Result<(i64, i64)> {
+        let first_day = self.first(date)?;
+        // Policy 0 assigns the week to the year containing its fourth day.
+        let year = if self.jan1 {
+            date.year()
+        } else {
+            add_days(first_day, 3)?.year()
+        };
+        let anchor = NaiveDate::from_ymd_opt(year, 1, if self.jan1 { 1 } else { 4 })
+            .ok_or_else(|| invalid_type("Week year out of range"))?;
+        Ok((
+            i64::from(year),
+            1 + (first_day - self.first(anchor)?).num_days() / 7,
+        ))
+    }
+}
+
 impl CalendarField {
     fn extract(&self, d: NaiveDate) -> i64 {
         match self {
@@ -206,6 +253,7 @@ impl CalendarField {
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Operation {
     Calendar(CalendarField),
+    WeekTrunc,
     AggregateBool,
     CountIf,
     Number,
@@ -242,6 +290,7 @@ enum Operation {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Compatible {
+    weeks: WeekRules,
     name: &'static str,
     op: Operation,
     signature: Signature,
@@ -306,6 +355,15 @@ impl ScalarUDFImpl for Compatible {
                     | DataType::Null,
                 ],
             ) => Ok(DataType::Int64),
+            (
+                Operation::WeekTrunc,
+                [
+                    ty @ (DataType::Date32
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Null),
+                ],
+            ) => Ok(ty.clone()),
             (Operation::AggregateBool, [ty])
                 if matches!(ty, DataType::Boolean | DataType::Null) || is_numeric_type(ty) =>
             {
@@ -448,7 +506,36 @@ impl ScalarUDFImpl for Compatible {
                 Operation::Calendar(ref field) => {
                     let value =
                         decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
-                    ScalarValue::Int64(value.map(|v| field.extract(v.date())))
+                    ScalarValue::Int64(
+                        value
+                            .map(|v| -> Result<i64> {
+                                let date = v.date();
+                                Ok(match self.name {
+                                    "__lh_week" | "__lh_weekofyear" => self.weeks.parts(date)?.1,
+                                    "__lh_yearofweek" => self.weeks.parts(date)?.0,
+                                    "__lh_dayofweek" if self.weeks.start != 0 => {
+                                        self.weeks.offset(date) + 1
+                                    }
+                                    _ => field.extract(date),
+                                })
+                            })
+                            .transpose()
+                            .map_err(engine_error)?,
+                    )
+                }
+                Operation::WeekTrunc => {
+                    if let Some(v) = decode_temporal(&input, ty).map_err(engine_error)? {
+                        let date = self.weeks.first(v.date()).map_err(engine_error)?;
+                        let local = date.and_hms_opt(0, 0, 0).expect("midnight");
+                        let value = match v {
+                            TemporalValue::Date(_) => TemporalValue::Date(date),
+                            TemporalValue::Naive(_) => TemporalValue::Naive(local),
+                            TemporalValue::Zoned { tz, .. } => TemporalValue::Zoned { local, tz },
+                        };
+                        encode_temporal(&value, ty).map_err(engine_error)?
+                    } else {
+                        null_scalar(ty).map_err(engine_error)?
+                    }
                 }
                 Operation::AddMonths | Operation::NextDay | Operation::PreviousDay => {
                     let arg = ScalarValue::try_from_array(&arrays[1], i)?;
@@ -698,9 +785,16 @@ impl ScalarUDFImpl for Compatible {
                     let date =
                         decode_temporal(&input, arrays[0].data_type()).map_err(engine_error)?;
                     ScalarValue::Date32(
-                        date.map(|d| last_day(d.date(), part))
-                            .transpose()
-                            .map_err(engine_error)?,
+                        date.map(|d| {
+                            if part == DatePart::Week {
+                                Ok((add_days(self.weeks.first(d.date())?, 6)? - epoch_date())
+                                    .num_days() as i32)
+                            } else {
+                                last_day(d.date(), part)
+                            }
+                        })
+                        .transpose()
+                        .map_err(engine_error)?,
                     )
                 }
             };
@@ -1260,8 +1354,10 @@ fn last_day(date: NaiveDate, part: DatePart) -> Result<i32> {
     Ok((end - epoch_date()).num_days() as i32)
 }
 
-pub(super) fn register(ctx: &SessionContext) {
+pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
     for (name, op, arity) in [
+        ("__lh_week_trunc", Operation::WeekTrunc, 1),
+        ("__lh_last_day_week", Operation::LastDay(DatePart::Week), 1),
         ("__lh_day", Operation::Calendar(CalendarField::Day), 1),
         (
             "__lh_dayofmonth",
@@ -1405,6 +1501,7 @@ pub(super) fn register(ctx: &SessionContext) {
             Signature::any(arity, Volatility::Immutable)
         };
         ctx.register_udf(ScalarUDF::new_from_impl(Compatible {
+            weeks,
             name,
             op,
             signature,

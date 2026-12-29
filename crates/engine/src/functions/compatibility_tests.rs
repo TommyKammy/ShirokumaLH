@@ -115,7 +115,7 @@ async fn invalid_forms_are_not_successes() {
         "SELECT TRY_TO_NUMBER('12.3', '99.9', 4, 1)",
         "SELECT TRY_TO_DECIMAL('12.3', $$99.9$$)",
         "SELECT TRY_TO_NUMBER('12', fmt) FROM (VALUES ('99')) t(fmt)",
-        "SELECT LAST_DAY(DATE '2024-01-01', week)",
+        "SELECT LAST_DAY(DATE '2024-01-01', hour)",
     ] {
         let error = query(sql).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::FeatureNotSupported, "{sql}: {error}");
@@ -808,4 +808,32 @@ async fn timestamp_offset_survives_model_cast_and_calendar_math() {
     check("SELECT TO_CHAR(CAST('2024-02-29T23:30:00-03:30' AS TIMESTAMP_TZ),'YYYY-MM-DD HH24:MI TZH:TZM') AS a,
         TO_CHAR(DATEADD(month,1,TO_TIMESTAMP_TZ('2024-01-31 00:30:00 +0545','YYYY-MM-DD HH24:MI:SS TZHTZM')),'YYYY-MM-DD HH24:MI TZH:TZM') AS b",
         &[Some("2024-02-29 23:30 -03:30"),Some("2024-02-29 00:30 +05:45")]).await;
+}
+
+#[tokio::test]
+async fn configurable_weeks_keep_iso_fields_stable() {
+    let sql=crate::variant::rewrite_sql_typed("SELECT WEEK(d),YEAROFWEEK(d),DAYOFWEEK(d),WEEKISO(d),YEAROFWEEKISO(d),DAYOFWEEKISO(d),DATE_TRUNC('week',d),LAST_DAY(d,'week'),DATEDIFF(week,DATE '2021-01-02',d) FROM (VALUES(DATE '2021-01-03')) t(d)",&crate::variant::TypeCatalog::empty()).unwrap();
+    for (start, policy, week, year, weekday, first, last, diff) in [
+        ("0", "0", "53", "2020", "0", "2020-12-28", "2021-01-03", "0"),
+        ("1", "1", "1", "2021", "7", "2020-12-28", "2021-01-03", "0"),
+        ("7", "0", "1", "2021", "1", "2021-01-03", "2021-01-09", "1"),
+        ("7", "1", "2", "2021", "1", "2021-01-03", "2021-01-09", "1"),
+    ] {
+        let mut security = crate::SecurityContext::default();
+        security.formats.insert("WEEK_START".into(), start.into());
+        security
+            .formats
+            .insert("WEEK_OF_YEAR_POLICY".into(), policy.into());
+        let ctx = crate::engine::base_session(&security);
+        let rows = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let values = rows[0]
+            .columns()
+            .iter()
+            .map(|c| array_value_to_string(c, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [week, year, weekday, "53", "2020", "7", first, last, diff]
+        );
+    }
 }

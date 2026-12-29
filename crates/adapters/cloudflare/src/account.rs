@@ -634,6 +634,8 @@ fn request_context(catalog: &Catalog, session: &Session) -> String {
     let id = |id: Option<ObjectId>| id.map(|id| format!("{:032x}", id.0)).unwrap_or_default();
     let params = [
         Param::Timezone,
+        Param::WeekStart,
+        Param::WeekOfYearPolicy,
         Param::QuotedIdentifiersIgnoreCase,
         Param::DateInputFormat,
         Param::DateOutputFormat,
@@ -644,6 +646,11 @@ fn request_context(catalog: &Catalog, session: &Session) -> String {
         Param::RowsPerResultset,
     ]
     .into_iter()
+    // Keep pre-existing operation fingerprints stable under the default calendar.
+    .filter(|p| {
+        !matches!(p, Param::WeekStart | Param::WeekOfYearPolicy)
+            || catalog.session_param(session, *p) != p.default_value()
+    })
     .map(|p| {
         format!(
             "{}={}",
