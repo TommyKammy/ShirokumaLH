@@ -837,3 +837,20 @@ async fn configurable_weeks_keep_iso_fields_stable() {
         );
     }
 }
+
+#[tokio::test]
+async fn wednesday_week_boundary_and_extract() {
+    let mut security = crate::SecurityContext::default();
+    security.formats.insert("WEEK_START".into(), "3".into());
+    let ctx = crate::engine::base_session(&security);
+    let query=crate::variant::rewrite_sql_typed(
+        "SELECT EXTRACT(WEEK FROM d) AS w,EXTRACT(DOW FROM d) AS dow,DATE_PART('yearofweek',d) AS y, DATE_PART('WEEKISO',d) AS iso, DATE_TRUNC('week',d) AS first FROM (VALUES(DATE '2021-01-01')) t(d)",
+        &crate::variant::TypeCatalog::empty()).unwrap();
+    let rows = ctx.sql(&query).await.unwrap().collect().await.unwrap();
+    let values = rows[0]
+        .columns()
+        .iter()
+        .map(|c| array_value_to_string(c, 0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["1", "3", "2021", "53", "2020-12-30"]);
+}

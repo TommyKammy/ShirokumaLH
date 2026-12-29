@@ -564,7 +564,27 @@ impl VisitorMut for FunctionRewriter {
     }
 }
 
+fn week_extractor(unit: &str) -> Option<&'static str> {
+    Some(match unit {
+        "week" | "wk" | "w" | "ww" | "weekofyear" | "woy" => "__lh_week",
+        "weekiso" | "week_iso" | "weekofyeariso" => "__lh_weekiso",
+        "dayofweek" | "dow" | "dw" => "__lh_dayofweek",
+        "dayofweekiso" | "dayofweek_iso" | "isodow" => "__lh_dayofweekiso",
+        "yearofweek" => "__lh_yearofweek",
+        "yearofweekiso" => "__lh_yearofweekiso",
+        _ => return None,
+    })
+}
+
 fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()> {
+    if let Expr::Extract {
+        field, expr: value, ..
+    } = expr
+        && let Some(target) = week_extractor(&field.to_string().to_ascii_lowercase())
+    {
+        *expr = parse_expr_sql(&format!("{target}({value})"))?;
+        return Ok(());
+    }
     if let Expr::Cast {
         kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
         expr: input,
@@ -628,12 +648,12 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 };
                 let target = match (name.as_str(), part.as_str()) {
                     ("DATE_TRUNC", "week" | "wk" | "w" | "ww") => "__lh_week_trunc",
-                    ("DATE_PART", "week" | "wk" | "w" | "ww" | "weekofyear") => "__lh_week",
-                    ("DATE_PART", "weekiso" | "week_iso") => "__lh_weekiso",
-                    ("DATE_PART", "dayofweek" | "dow") => "__lh_dayofweek",
-                    ("DATE_PART", "dayofweekiso" | "dayofweek_iso") => "__lh_dayofweekiso",
-                    ("DATE_PART", "yearofweek") => "__lh_yearofweek",
-                    ("DATE_PART", "yearofweekiso") => "__lh_yearofweekiso",
+                    ("DATE_PART", unit) => {
+                        let Some(target) = week_extractor(unit) else {
+                            return Ok(());
+                        };
+                        target
+                    }
                     _ => return Ok(()),
                 };
                 set_name(f, target)?;
