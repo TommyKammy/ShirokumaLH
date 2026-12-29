@@ -130,7 +130,7 @@ it("drains all overlapping point writes before admitting a mixed MERGE", async (
       }
       return new Response();
     });
-    const inputs=["UPDATE T SET v=v+1 WHERE id=1","UPDATE T SET v=v+2 WHERE id=2","DELETE FROM T WHERE id=3","UPDATE T SET v=v+3 WHERE id=4"];
+    const inputs=["UPDATE T SET v=v+1 WHERE id=1","UPDATE T SET v=v+2 WHERE id=2","UPDATE T SET v=v+3 WHERE id=3","DELETE FROM T WHERE id=4","UPDATE T SET v=v+3 WHERE id=5"];
     for(const [i,sql] of inputs.entries()){
       await send(String(i),"BEGIN");
       await send(String(i),sql);
@@ -144,11 +144,14 @@ it("drains all overlapping point writes before admitting a mixed MERGE", async (
     expect(active).toHaveLength(2);
     release.get("0")!();
     await tick();
-    expect(active[2]).toBe("MERGE");
+    expect(active).toEqual(inputs.slice(0,3));
     release.get("2")!();
     await tick();
-    expect(active[3]).toBe(inputs[3]);
+    expect(active[3]).toBe("MERGE");
     release.get("3")!();
+    await tick();
+    expect(active[4]).toBe(inputs[4]);
+    release.get("4")!();
     await Promise.all(jobs);
   } finally { db.close(); }
 });
