@@ -78,7 +78,8 @@ def calendar(row):
     assert row[2] == "2023-12-31 12:00:00 +05:30", row
 
 
-UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a,COUNT(DISTINCT v) AS c, BITXOR(13,7) AS mask
+UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a,COUNT(DISTINCT v) AS c, BITXOR(13,7) AS mask,
+UNICODE('雪') AS codepoint, BIT_LENGTH('雪🐻') AS bits, -1/2000000 AS quotient, CAST('1.25' AS NUMBER(3,2))*9223372036854775807 AS product
 FROM (SELECT CAST(x AS NUMBER(38,8)) AS v FROM (VALUES ('1.00000001'),('2.00000002'),('1.00000001'),(NULL)) t(x)) d"""
 
 
@@ -93,8 +94,26 @@ def flags(row):
 
 
 def unique(row):
-    assert [type(v) for v in row] == [Decimal, Decimal, int, int], row
-    assert tuple(row) == (Decimal("3.00000003"), Decimal("1.50000002"), 2, 10), row
+    assert [type(v) for v in row] == [
+        Decimal,
+        Decimal,
+        int,
+        int,
+        int,
+        int,
+        Decimal,
+        Decimal,
+    ], row
+    assert tuple(row) == (
+        Decimal("3.00000003"),
+        Decimal("1.50000002"),
+        2,
+        10,
+        38634,
+        56,
+        Decimal("-0.000001"),
+        Decimal("11529215046068469758.75"),
+    ), row
 
 
 def offsets(rows):
@@ -230,10 +249,9 @@ def run(port, work):
             == [pa.int64()] * 3 + [pa.bool_()] * 2
         )
         unique(cur.execute(UNIQUE).fetchone())
-        assert (
-            cur.execute(UNIQUE).fetch_arrow_table().schema.types
-            == [pa.decimal128(38, 8)] * 2 + [pa.int64()] * 2
-        )
+        assert cur.execute(UNIQUE).fetch_arrow_table().schema.types == [
+            pa.decimal128(38, 8)
+        ] * 2 + [pa.int64()] * 4 + [pa.decimal128(38, 6), pa.decimal128(22, 2)]
         assert cur.execute(
             "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(NULL AS NUMBER(38,4)) x) t"
         ).fetchone() == (None, None)
@@ -298,6 +316,13 @@ def run(port, work):
         )
         for table in ("copied_times", "projected_times"):
             offsets(cur.execute(f"SELECT event_at FROM {table} ORDER BY id").fetchall())
+        cur.execute(
+            "CREATE TABLE shifted_times AS SELECT id, ADD_MONTHS(event_at,1) AS z FROM copied_times"
+        )
+        assert [
+            r[0].isoformat() if r[0] else None
+            for r in cur.execute("SELECT z FROM shifted_times ORDER BY id").fetchall()
+        ] == ["2024-02-01T12:00:00+05:30", "2024-02-01T03:00:00-03:30", None]
         calendar(cur.execute(CALENDAR).fetchone())
         cur.execute(
             "CREATE TABLE distinct_times AS SELECT DISTINCT TO_TIMESTAMP_TZ(raw_ts) AS z FROM raw_times"

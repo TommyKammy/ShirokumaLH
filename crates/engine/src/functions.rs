@@ -925,6 +925,8 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         | "BITOR"
         | "BITXOR"
         | "BITNOT"
+        | "UNICODE"
+        | "BIT_LENGTH"
         | "SQUARE"
         | "SPLIT_PART"
         | "NULLIFZERO"

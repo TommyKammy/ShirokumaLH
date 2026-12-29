@@ -120,6 +120,8 @@ const SCALARS: &[(&str, Capabilities)] = &[
     ("UNIFORM", R),
     // 文字列
     ("ASCII", R),
+    ("UNICODE", R),
+    ("BIT_LENGTH", R),
     ("BASE64_DECODE_STRING", R),
     ("BASE64_ENCODE", R),
     ("TRY_BASE64_DECODE_STRING", R),

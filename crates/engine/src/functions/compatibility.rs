@@ -74,7 +74,10 @@ pub(super) fn rewrite(f: &mut Function, name: &str) -> Result<()> {
         | ("EDITDISTANCE" | "CHARINDEX", [_, _] | [_, _, _])
         | ("INSERT", [_, _, _, _])
         | ("BITAND" | "BITOR" | "BITXOR", [_, _])
-        | ("BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND", [_])
+        | (
+            "UNICODE" | "BIT_LENGTH" | "BITNOT" | "SPACE" | "SQUARE" | "HOUR" | "MINUTE" | "SECOND",
+            [_],
+        )
         | ("TIME_FROM_PARTS", [_, _, _] | [_, _, _, _])
         | ("TIMESTAMP_FROM_PARTS", [_, _, _, _, _, _] | [_, _, _, _, _, _, _]) => {
             set_name(f, &format!("__lh_{}", name.to_ascii_lowercase()))?
@@ -256,6 +259,8 @@ enum Operation {
     Calendar(CalendarField),
     WeekTrunc,
     AggregateBool,
+    Unicode,
+    BitLength,
     BitInteger,
     BitAnd,
     BitOr,
@@ -364,6 +369,19 @@ impl ScalarUDFImpl for Compatible {
                 if text(a) && integer(pos) && integer(len) && text(b) =>
             {
                 Ok(DataType::Utf8)
+            }
+            (Operation::Unicode, [a]) if text(a) => Ok(DataType::Int64),
+            (Operation::BitLength, [a])
+                if text(a)
+                    || matches!(
+                        a,
+                        DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::BinaryView
+                            | DataType::FixedSizeBinary(_)
+                    ) =>
+            {
+                Ok(DataType::Int64)
             }
             (Operation::Square, [a]) if is_numeric_type(a) || *a == DataType::Null => {
                 Ok(DataType::Float64)
@@ -731,6 +749,22 @@ impl ScalarUDFImpl for Compatible {
                             || literal.eq_ignore_ascii_case("infinity"))
                         .then_some(value)
                     }))
+                }
+                Operation::Unicode => ScalarValue::Int64(
+                    input
+                        .try_as_str()
+                        .flatten()
+                        .map(|s| s.chars().next().map_or(0, |v| v as i64)),
+                ),
+                Operation::BitLength => {
+                    let length = match &input {
+                        ScalarValue::Binary(Some(v))
+                        | ScalarValue::LargeBinary(Some(v))
+                        | ScalarValue::BinaryView(Some(v))
+                        | ScalarValue::FixedSizeBinary(_, Some(v)) => Some(v.len()),
+                        v => v.try_as_str().flatten().map(str::len),
+                    };
+                    ScalarValue::Int64(length.map(|n| n as i64 * 8))
                 }
                 Operation::Square => {
                     let ScalarValue::Float64(v) = input.cast_to(&DataType::Float64)? else {
@@ -1533,6 +1567,8 @@ pub(super) fn register(ctx: &SessionContext, weeks: WeekRules) {
             Operation::Base64Decode { tolerant: true },
             1,
         ),
+        ("__lh_unicode", Operation::Unicode, 1),
+        ("__lh_bit_length", Operation::BitLength, 1),
         ("__lh_square", Operation::Square, 1),
         ("__lh_split_part", Operation::SplitPart, 3),
         ("__lh_strtok", Operation::Strtok, 3),

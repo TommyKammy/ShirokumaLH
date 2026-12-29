@@ -440,6 +440,39 @@ def ninth_gap(cur, dest):
     compare_gap(cur, dest, base, cases, 9)
 
 
+def tenth_gap(cur, dest):
+    from decimal import Decimal
+
+    cases = {
+        "round_pos": ("SELECT 1/2000000", [(Decimal("0.000001"),)]),
+        "round_neg": ("SELECT -1/2000000", [(Decimal("-0.000001"),)]),
+        "div": (
+            "SELECT 9223372036854775807/3",
+            [(Decimal("3074457345618258602.333333"),)],
+        ),
+        "mul": (
+            "SELECT CAST('1.25' AS NUMBER(3,2))*9223372036854775807",
+            [(Decimal("11529215046068469758.75"),)],
+        ),
+        "empty": ("SELECT UNICODE('')", [(0,)]),
+        "ascii": ("SELECT UNICODE('Aa')", [(65,)]),
+        "kanji": ("SELECT UNICODE('雪だるま')", [(38634,)]),
+        "emoji": ("SELECT UNICODE('🐻')", [(128059,)]),
+        "null": ("SELECT UNICODE(CAST(NULL AS VARCHAR))", [(None,)]),
+        "bits": ("SELECT BIT_LENGTH('abc')", [(24,)]),
+        "utf8": ("SELECT BIT_LENGTH('雪🐻')", [(56,)]),
+        "bytes": ("SELECT BIT_LENGTH(TO_BINARY('00FF','HEX'))", [(16,)]),
+        "bits_null": ("SELECT BIT_LENGTH(CAST(NULL AS VARCHAR))", [(None,)]),
+        "zero": ("SELECT BIT_LENGTH('')", [(0,)]),
+        "groups": (
+            "SELECT BIT_LENGTH(x),COUNT(*) FROM (VALUES('A'),('猫'),('B')) s(x) GROUP BY BIT_LENGTH(x) ORDER BY 1",
+            [(8, 2), (24, 1)],
+        ),
+        "nested": ("SELECT BITAND(UNICODE('A'),7)", [(1,)]),
+    }
+    compare_gap(cur, dest, "", cases, 10)
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -599,6 +632,7 @@ def measure(port, dest):
         seventh_gap(cur, dest)
         eighth_gap(cur, dest)
         ninth_gap(cur, dest)
+        tenth_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

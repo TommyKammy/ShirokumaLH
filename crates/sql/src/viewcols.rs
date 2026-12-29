@@ -674,8 +674,8 @@ impl<'a> ExprTypes<'a> {
                 let fixed = match name.as_str() {
                     "PARSE_JSON" | "TRY_PARSE_JSON" => Some("VARIANT".to_string()),
                     "TO_JSON" => Some("VARCHAR".to_string()),
-                    "BITAND" | "BITOR" | "BITXOR" | "BITNOT" | "BITAND_AGG" | "BITOR_AGG"
-                    | "BITXOR_AGG" => Some("BIGINT".to_string()),
+                    "BIT_LENGTH" | "UNICODE" | "BITAND" | "BITOR" | "BITXOR" | "BITNOT"
+                    | "BITAND_AGG" | "BITOR_AGG" | "BITXOR_AGG" => Some("BIGINT".to_string()),
                     "BOOLAND_AGG" | "BOOLOR_AGG" | "BOOLXOR_AGG" | "IS_ARRAY" | "IS_OBJECT" => {
                         Some("BOOLEAN".to_string())
                     }
