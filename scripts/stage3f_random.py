@@ -60,6 +60,12 @@ def measure(cur, port, output, result, rss, process):
         )
         return round(elapsed, 4)
 
+    if os.getenv("LH_RANDOM_BI") == "1":
+        result["bi"] = bi_readers(port, cur, run, rss)
+        result["complete"] = True
+        with output.open("x") as f:
+            json.dump(result, f, indent=2)
+        return
     for name in cases:
         run(cur, name, 0)
         pos = len(rss)
@@ -113,3 +119,90 @@ def measure(cur, port, output, result, rss, process):
     result["complete"] = True
     with output.open("x") as f:
         json.dump(result, f, indent=2)
+
+
+def bi_readers(port, cur, run, rss):
+    import runpy
+    from pathlib import Path
+
+    import bi_e2e as bi
+    from stage3f_mart import read_token, saved_chart
+    from stage3f_million import CATEGORIES
+
+    local_api = runpy.run_path(str(Path(__file__).with_name("stage3f-native.py")))[
+        "local_api"
+    ]
+    origin = f"http://localhost:{port}"
+    parts = ("PERF_DB", "S", "MART_SALES")
+    fields = {
+        "ID",
+        "SOLD_MONTH",
+        "CATEGORY",
+        "UNITS",
+        "NET_SALES",
+        "SPARSE_N",
+        "RANDOM_N",
+    }
+    with (
+        read_token(port, cur, parts[0], "PERF_WH", local_api, admin_token(port)) as pat,
+        saved_chart(origin, pat, parts, fields, "ID", second_user=True) as (
+            api,
+            cid,
+            profile,
+            other,
+        ),
+        ThreadPoolExecutor(3) as pool,
+    ):
+        saved = json.loads(api.get_chart(cid)["query_context"])
+        metric = {
+            "expressionType": "SQL",
+            "sqlExpression": "SUM(DISTINCT RANDOM_N)",
+            "label": "UNIQUE_TOTAL",
+            "hasCustomLabel": True,
+            "optionName": profile["metric_option"],
+        }
+        for block in (saved["queries"][0], saved["form_data"]):
+            block["metrics"] = ["count", metric]
+        context = json.dumps(saved)
+        profile = dict(profile, metric_label=metric["label"])
+
+        def chart(client, marker):
+            cutoff = 10_000_000 - marker - 1
+            # Different row counts detect accidentally reused responses. Each
+            # excluded key is still present in the preceding 99 cycles.
+            expected = {
+                key: ((cutoff + 4 - i) // 5, 10_000) for i, key in enumerate(CATEGORIES)
+            }
+            answer = client.post_chart_data(context, force=True, where=f"ID < {cutoff}")
+            assert not answer.get("is_cached") and "DISTINCT" in answer["query"].upper()
+            assert bi.qualified_sql(parts) in answer["query"]
+            assert len(answer["data"]) == len(CATEGORIES)
+            actual = bi.chart_aggregate(answer, profile)
+            assert actual == expected, actual
+
+        results = []
+        for turn in range(3):
+            barrier = threading.Barrier(3, timeout=60)
+
+            def timed(client, turn=turn, barrier=barrier):
+                barrier.wait()
+                start = time.perf_counter()
+                if client is None:
+                    run(cur, "random_n_triple", 200 + turn)
+                else:
+                    chart(client, 2 * turn + int(client is other))
+                return start, time.perf_counter()
+
+            pos = len(rss)
+            spans = list(pool.map(timed, [None, api, other]))
+            overlap = min(b for _, b in spans) - max(a for a, _ in spans)
+            assert overlap > 0
+            results.append(
+                {
+                    "python_bi1_bi2_s": [round(b - a, 4) for a, b in spans],
+                    "overlap_s": round(overlap, 4),
+                    "peak_mib": round(max(rss[pos:]) / 2**20, 1),
+                }
+            )
+            print(results[-1], flush=True)
+        return results
