@@ -11,11 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def run_flow(port, token, cur, db, wh, local_api, directory):
-    from stage3f_history import extract, latest
-    from stage3f_mart import check_chart, read_token, saved_chart
-    from stage3f_million import CATEGORIES, load_sales
-
+def dbt_runner(port, token, directory):
     root = Path(__file__).resolve().parents[1]
     project = root / "clients/dbt"
     dest = Path(directory).resolve()
@@ -34,7 +30,7 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
         started = time.perf_counter()
         folder = dest / name
         args = [
-            os.environ["LH_DBT_PYTHON"],
+            os.environ.get("LH_DBT_PYTHON", sys.executable),
             str(project / "run.py"),
             command,
             "--profiles-dir",
@@ -71,6 +67,15 @@ def run_flow(port, token, cur, db, wh, local_api, directory):
                 raise RuntimeError("incomplete lineage")
         return result
 
+    return invoke, timings, dest, env, root
+
+
+def run_flow(port, token, cur, db, wh, local_api, directory):
+    from stage3f_history import extract, latest
+    from stage3f_mart import check_chart, read_token, saved_chart
+    from stage3f_million import CATEGORIES, load_sales
+
+    invoke, timings, dest, env, root = dbt_runner(port, token, directory)
     invoke("seed", "seed", 0, 1)
     assert cur.execute(
         "SELECT category FROM category_map ORDER BY code"

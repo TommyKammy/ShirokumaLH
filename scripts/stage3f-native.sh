@@ -90,7 +90,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
 fi
-unset LH_EIGHT LH_RESULTS LH_LIVE
+unset LH_EIGHT LH_RESULTS LH_LIVE LH_COMBINED
+if [[ "${1:-}" == --eight-dbt ]]; then
+  export LH_COMBINED="$work/dbt"
+  set -- --eight-live "${2:-}"
+fi
 if [[ "${1:-}" == --eight-live ]]; then
   export LH_LIVE="$work/live"
   set -- --eight "${2:-}"

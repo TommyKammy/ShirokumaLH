@@ -13,6 +13,7 @@ from pathlib import Path
 
 import bi_e2e as bi
 import shirokumalh as lh
+from shirokumalh.recovery import replay_commits
 from stage3f_contention import ANALYSIS, category_totals, check_keys, validate_read
 from stage3f_dashboard import reference, setup_dimension, verify
 from stage3f_mart import read_token, saved_chart
@@ -45,6 +46,19 @@ def run(port, output, width=4, live=False):
         ):
             cur.execute(sql)
         seconds = load_sales(cur, 24, count)
+        dbt = {}
+        if live and os.environ.get("LH_COMBINED"):
+            from stage3f_flow import dbt_runner
+            from stage3f_history import extract, latest
+
+            invoke, dbt, dest, _, _ = dbt_runner(port, token, os.environ["LH_COMBINED"])
+            invoke("seed", "seed", 0, 1)
+            cur.execute(
+                "CREATE TABLE changed_groups AS SELECT DISTINCT 1 AS seq,sold_month,category FROM mart_sales"
+            )
+            invoke("initial", "run", 0, 1)
+            cur.execute("CREATE STREAM sales_delta ON TABLE mart_sales")
+            baseline = latest(cur)
         setup_dimension(cur)
         initial = reference(0, count)[1]
         pat = stack.enter_context(read_token(port, cur, db, wh, local_api, token))
@@ -165,28 +179,14 @@ def run(port, output, width=4, live=False):
                 check_keys(cur, keys, deltas[str(winner)])
                 # Reconcile the operation already in the catalog ledger before
                 # releasing queued writes which have no ledger entry yet.
-                recorded = []
-                for i, op in enumerate(ops):
-                    try:
-                        proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
-                    except lh.Error as exc:
-                        if exc.code != "OBJECT_NOT_FOUND":
-                            raise
-                    else:
-                        assert len(proof) == 1 and proof[0][:2] == (op, "MERGE")
-                        recorded.append(i)
-                assert recorded == [winner], recorded
-                for i in recorded + [j for j in range(width) if j not in recorded]:
-                    auth, op = tokens[i], ops[i]
-                    retry = cursor(auth)
-                    retry.execute("COMMIT", operation_id=op)
-                    retry.execute("COMMIT", operation_id=op)
-                    proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
-                    assert len(proof) == 1 and proof[0][:3] == (
-                        op,
-                        "MERGE",
-                        "COMMITTED",
-                    )
+                retries = [
+                    (cursor(auth), op) for auth, op in zip(tokens, ops, strict=True)
+                ]
+                recorded = replay_commits(cur, retries)
+                assert ops[winner] in recorded
+                sample["ledger_before"] = len(recorded)
+                assert len(replay_commits(cur, retries)) == width
+                for i in range(width):
                     sample[str(i)] = "ok"
                 cur.execute("BEGIN")
                 cur.execute(
@@ -220,12 +220,25 @@ def run(port, output, width=4, live=False):
         assert cur.execute(
             "SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales"
         ).fetchone() == (count, count)
+        if dbt:
+            _, groups = extract(
+                cur, baseline, 2, stream=True, journal=dest / "stream.json"
+            )
+            assert 0 < groups <= width
+            dbt["groups"] = groups
+            invoke("incremental", "run", 1, 2)
+            invoke("quality", "test", 1, 2)
+            assert cur.execute("SELECT SUM(lines) FROM monthly").fetchone() == (count,)
+            assert (
+                chart(api, 20) == chart(other, 21) == category_totals(initial, changes)
+            )
         with output.open("x") as f:
             json.dump(
                 {
                     "rows": count,
                     "load": seconds,
                     "samples": results,
+                    "dbt": dbt,
                     "final_cents": dict(changes),
                 },
                 f,
