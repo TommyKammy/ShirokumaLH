@@ -215,6 +215,58 @@ def fourth_gap(cur, dest):
         raise AssertionError(failures)
 
 
+def fifth_gap(cur, dest):
+    base = "WITH s AS (SELECT * FROM (VALUES (1,3),(2,5),(3,7),(4,NULL)) t(x,y)) "
+    cases = {
+        "slope": ("SELECT REGR_SLOPE(y,x) FROM s", [(2,)]),
+        "intercept": ("SELECT REGR_INTERCEPT(y,x) FROM s", [(1,)]),
+        "regr_count": ("SELECT REGR_COUNT(y,x) FROM s", [(3,)]),
+        "corr": ("SELECT ROUND(CORR(y,x),6) FROM s", [(1,)]),
+        "variance": ("SELECT VARIANCE(y) FROM s", [(4,)]),
+        "stddev": ("SELECT STDDEV(y) FROM s", [(2,)]),
+        "median_null": ("SELECT MEDIAN(y),COUNT(y) FROM s", [(5, 3)]),
+        "ntile": (
+            "SELECT NTILE(2) OVER(ORDER BY x) FROM s ORDER BY x",
+            [(1,), (1,), (2,), (2,)],
+        ),
+        "lead_ignore": (
+            "SELECT LEAD(y) IGNORE NULLS OVER(ORDER BY x DESC) FROM s ORDER BY x",
+            [(None,), (3,), (5,), (7,)],
+        ),
+        # No matching rows => NULL per https://docs.snowflake.com/en/sql-reference/functions/count_if
+        "running_count": (
+            "SELECT COUNT_IF(y>3) OVER(ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY x",
+            [(None,), (1,), (2,), (2,)],
+        ),
+        "json_null": ("SELECT IS_NULL_VALUE(PARSE_JSON('null'))", [(True,)]),
+        "json_size": ("SELECT ARRAY_SIZE(PARSE_JSON('[1,null,3]'))", [(3,)]),
+        "json_bad": ("SELECT TRY_PARSE_JSON('{') IS NULL", [(True,)]),
+        "nested": ("""SELECT PARSE_JSON('{"a":[1,5]}'):a[1]::INT""", [(5,)]),
+        "split_neg": ("SELECT SPLIT_PART('a/b/c','/',-1)", [("c",)]),
+        "iso": (
+            "SELECT WEEKISO(DATE '2021-01-01'),YEAROFWEEKISO(DATE '2021-01-01')",
+            [(53, 2020)],
+        ),
+    }
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(".gap5.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    print("Fifth gap", failures)
+    if failures:
+        raise AssertionError(failures)
+
+
 def verify(results):
     """Value and broad DB-API type expectations in original fixture order."""
     from datetime import datetime
@@ -349,6 +401,7 @@ def measure(port, dest):
         second_gap(cur, dest)
         third_gap(cur, dest)
         fourth_gap(cur, dest)
+        fifth_gap(cur, dest)
         assert (
             cur.execute(
                 "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"
