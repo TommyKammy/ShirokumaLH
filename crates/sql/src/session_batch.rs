@@ -745,6 +745,38 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         if i >= 64 || (conditional.is_some() && first.is_word("INSERT")) {
             return Err(invalid());
         }
+        // Source-bearing DML is bound by the ordinary operation path at
+        // COMMIT. Never expose an unmodified target as a transaction preview.
+        if first.is_word("MERGE")
+            || (first.is_word("INSERT") && tokens.iter().any(|t| t.is_word("SELECT")))
+        {
+            let [_, into, target, rest @ ..] = tokens.as_slice() else {
+                return Err(invalid());
+            };
+            if statements.len() != 1
+                || !into.is_word("INTO")
+                || rest.first().is_some_and(|t| t.is_symbol("."))
+                || tokens.iter().any(|t| t.is_symbol(";"))
+            {
+                return Err(invalid());
+            }
+            let table = ident(target)?;
+            if direct_name(&tokens) != Some(vec![table.clone()]) {
+                return Err(invalid());
+            }
+            let analysis = crate::parse(sql)?;
+            if !(analysis.is_merge() || analysis.is_insert_select()) {
+                return Err(invalid());
+            }
+            return Ok(Plan {
+                table,
+                sql: sql.clone(),
+                join_table: None,
+                keys: vec![],
+                insert_check: None,
+                read: false,
+            });
+        }
         if first.is_word("INSERT") {
             if let Some(p) = literal_append(&tokens, statements)? {
                 if i != 0 {
@@ -1267,4 +1299,17 @@ fn filtered_left_group() {
     );
     crate::parse(&p.sql).unwrap();
     assert!(plan(&[query.replace("a.x", "c.x")]).is_err());
+}
+
+#[test]
+fn deferred_sources() {
+    for sql in [
+        "INSERT INTO t SELECT id,v FROM src",
+        "MERGE INTO t USING src ON t.id=src.id WHEN MATCHED THEN DELETE",
+    ] {
+        let p = plan(&[sql.into()]).unwrap();
+        assert!(p.keys.is_empty() && !p.read && p.sql == sql);
+        assert!(plan(&[sql.into(), "SELECT v FROM t".into()]).is_err());
+        assert!(plan(&[format!("{sql}; DELETE FROM t")]).is_err());
+    }
 }

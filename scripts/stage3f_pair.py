@@ -81,6 +81,18 @@ with (
         assert a.execute(left).fetchall() == [(2,0)]
         assert b.execute(left).fetchall() == [(2,1)]
         a.rollback()
+        a.execute("CREATE TABLE copies (id BIGINT,v BIGINT)")
+        for cancel in [True, False]:
+            a.begin()
+            a.execute("INSERT INTO copies SELECT id,v FROM aa")
+            assert b.execute("SELECT COUNT(*) FROM copies").fetchone() == (0,)
+            a.rollback() if cancel else a.commit()
+        for cancel in [True, False]:
+            a.begin()
+            a.execute("MERGE INTO copies t USING bb s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v")
+            assert b.execute("SELECT SUM(v) FROM copies").fetchone() == (40,)
+            a.rollback() if cancel else a.commit()
+        assert b.execute("SELECT SUM(v) FROM copies").fetchone() == (60,)
         a.begin()
         a.execute("UPDATE aa SET v=v+2 WHERE v=10")
         a.execute("UPDATE bb SET v=v-2 WHERE v=20")
