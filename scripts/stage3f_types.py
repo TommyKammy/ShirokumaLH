@@ -111,6 +111,14 @@ def run(port, work):
         assert len(grouped) == 1 and grouped[0][1] == 2, grouped
         cur.execute("SELECT TO_TIMESTAMP_TZ(raw_ts) AS z FROM raw_times ORDER BY z")
         assert pa.types.is_timestamp(cur.fetch_arrow_table().column(0).type)
+        cur.execute("CREATE TABLE saved_times (id BIGINT, event_at TIMESTAMP_TZ)")
+        cur.execute("INSERT INTO saved_times SELECT id,raw_ts FROM raw_times")
+        saved = "SELECT event_at FROM saved_times ORDER BY id"
+        offsets(cur.execute(saved).fetchall())
+        cur.execute("UPDATE saved_times SET event_at='2024-01-01T07:30:00+01:00' WHERE id=1")
+        assert cur.execute(saved).fetchone()[0].isoformat()=="2024-01-01T07:30:00+01:00"
+        cur.execute("UPDATE saved_times SET event_at='2024-01-01T12:00:00+05:30' WHERE id=1")
+        offsets(cur.execute(saved).fetchall())
         os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
         project = work / "types"
         (project / "macros").mkdir(parents=True)
@@ -121,7 +129,7 @@ def run(port, work):
             "{% macro probe() %}{% set q %}/*lh*/ "
             + SQL
             + "{% endset %}{% do run_query(q) %}{% set m %}/*lh*/ "
-            + MIXED
+            + saved
             + "{% endset %}{% do run_query(m) %}{% endmacro %}"
         )
         tables = []

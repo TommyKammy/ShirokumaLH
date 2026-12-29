@@ -192,6 +192,90 @@ pub(crate) fn parse_timestamp(text: &str, model: &str, timezone: &str, ntz: bool
 
 // Arrow timestamps have one zone per field. At the outer result boundary
 // retain each instant and its offset as a typed pair for varying text input.
+pub(crate) fn stored_tz(t: &DataType) -> bool {
+    matches!(t, DataType::Struct(f) if f.len()==2 && f[0].name()=="__lh_utc_us" && f[1].name()=="__lh_offset_minutes" && matches!(f[0].data_type(),DataType::Timestamp(TimeUnit::Microsecond,Some(_))) && f[1].data_type()==&DataType::Int32)
+}
+
+pub(crate) fn store_tz(
+    ctx: &SessionContext,
+    input: &datafusion::arrow::array::ArrayRef,
+    target: &DataType,
+) -> Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+    let DataType::Struct(fields) = target else {
+        return Err(invalid("Expected offset timestamp"));
+    };
+    let state = ctx.state();
+    let conv = state
+        .scalar_functions()
+        .get("to_timestamp_tz")
+        .and_then(|u| u.inner().downcast_ref::<Conversion>())
+        .ok_or_else(|| invalid("Missing timestamp conversion"))?;
+    let mut times = Vec::with_capacity(input.len());
+    let mut offsets = Vec::with_capacity(input.len());
+    for i in 0..input.len() {
+        if input.is_null(i) {
+            times.push(None);
+            offsets.push(None);
+            continue;
+        }
+        let v = ScalarValue::try_from_array(input, i)?;
+        let (us, seconds) = if let ScalarValue::Struct(s) = &v {
+            if !stored_tz(s.data_type()) && s.data_type() != &offset_type() {
+                return Err(invalid("Invalid timestamp fields"));
+            }
+            let instant = timestamp_value(&ScalarValue::try_from_array(s.column(0), 0)?)?;
+            let ScalarValue::Int32(Some(m)) =
+                ScalarValue::try_from_array(s.column(1), 0)?.cast_to(&DataType::Int32)?
+            else {
+                return Err(invalid("Invalid offset"));
+            };
+            if !(-1439..=1439).contains(&m) {
+                return Err(invalid("Invalid offset"));
+            }
+            (instant.timestamp_micros(), m * 60)
+        } else {
+            let ScalarValue::TimestampMicrosecond(Some(us), _) = conv.convert(v.clone(), None)?
+            else {
+                return Err(invalid("Invalid timestamp"));
+            };
+            let utc = DateTime::from_timestamp_micros(us)
+                .ok_or_else(|| invalid("Timestamp out of range"))?;
+            let seconds = match v.data_type() {
+                DataType::Timestamp(_, Some(zone)) => utc
+                    .with_timezone(&arrow_zone(&zone)?)
+                    .offset()
+                    .fix()
+                    .local_minus_utc(),
+                DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64 => utc
+                    .with_timezone(&conv.zone()?)
+                    .offset()
+                    .fix()
+                    .local_minus_utc(),
+                _ => conv
+                    .offset(
+                        &v.to_string(),
+                        conv.setting("TIMESTAMP_INPUT_FORMAT", "AUTO"),
+                    )?
+                    .local_minus_utc(),
+            };
+            (us, seconds)
+        };
+        if seconds % 60 != 0 {
+            return Err(invalid("Sub-minute offset is not supported"));
+        }
+        times.push(Some(us));
+        offsets.push(Some(seconds / 60));
+    }
+    let utc = TimestampMicrosecondArray::from(times).with_data_type(fields[0].data_type().clone());
+    let valid = utc.nulls().cloned();
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        vec![Arc::new(utc), Arc::new(Int32Array::from(offsets))],
+        valid,
+    )?))
+}
+
 fn offset_type() -> DataType {
     use datafusion::arrow::datatypes::Field;
     DataType::Struct(

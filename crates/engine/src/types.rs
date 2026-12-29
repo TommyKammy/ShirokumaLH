@@ -55,6 +55,32 @@ pub(crate) fn vector_iceberg_type(element_id: i32) -> Type {
 /// 新しく割り当てるフィールドIDを使ってIceberg型を作る。
 /// `next_id` はVECTORの要素フィールドIDの割り当てにだけ進める。
 pub(crate) fn iceberg_type_with_next_id(logical: &str, next_id: &mut i32) -> Result<Type> {
+    if logical
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("TIMESTAMP_TZ")
+    {
+        let id = *next_id;
+        *next_id = id
+            .checked_add(2)
+            .ok_or_else(|| EngineError::internal("field id overflow"))?;
+        return Ok(Type::Struct(iceberg::spec::StructType::new(vec![
+            NestedField::optional(
+                id,
+                "__lh_utc_us",
+                Type::Primitive(PrimitiveType::Timestamptz),
+            )
+            .into(),
+            NestedField::optional(
+                id + 1,
+                "__lh_offset_minutes",
+                Type::Primitive(PrimitiveType::Int),
+            )
+            .into(),
+        ])));
+    }
     if vector_dimension(logical)?.is_some() {
         let id = *next_id;
         *next_id = next_id

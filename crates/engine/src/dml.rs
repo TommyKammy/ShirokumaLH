@@ -558,7 +558,9 @@ pub async fn collect_hits(ctx: &SessionContext, sql: &str, targets: &[Arc<Field>
         let mut values = Vec::with_capacity(targets.len());
         for (k, field) in targets.iter().enumerate() {
             // 代入できない値をNULLにしない（安全でない変換はエラー）。
-            let value = if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
+            let value = if crate::formats::stored_tz(field.data_type()) {
+                crate::formats::store_tz(ctx, b.column(2 + k), field.data_type())?
+            } else if matches!(field.data_type(), DataType::FixedSizeList(_, _)) {
                 crate::vector_storage::coerce_vector_array(b.column(2 + k), field)?
             } else {
                 cast_with_options(

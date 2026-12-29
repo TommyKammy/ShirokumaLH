@@ -4780,6 +4780,9 @@ fn prepare_insert<'a>(
                 let mut col = match positions[i] {
                     Some(p) => match vector {
                         Some(_) => crate::vector_storage::coerce_vector_array(b.column(p), field)?,
+                        None if crate::formats::stored_tz(field.data_type()) => {
+                            crate::formats::store_tz(&ctx, b.column(p), field.data_type())?
+                        }
                         None => cast_with_options(
                             b.column(p),
                             field.data_type(),

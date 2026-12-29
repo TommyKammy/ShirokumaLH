@@ -35,10 +35,14 @@ BOOLEAN = DBAPITypeObject("BOOLEAN")
 
 def is_offset_timestamp(dtype: pa.DataType) -> bool:
     """Recognize the mixed-offset timestamp transport by its full Arrow shape."""
-    return pa.types.is_struct(dtype) and dtype == pa.struct([
-        ("__lh_utc_us", pa.timestamp("us", tz="UTC")),
-        ("__lh_offset_minutes", pa.int16()),
-    ])
+    return (
+        pa.types.is_struct(dtype)
+        and dtype.num_fields == 2
+        and dtype[0].name == "__lh_utc_us"
+        and dtype[0].type in (pa.timestamp("us", tz="UTC"), pa.timestamp("us", tz="+00:00"))
+        and dtype[1].name == "__lh_offset_minutes"
+        and dtype[1].type in (pa.int16(), pa.int32())
+    )
 
 
 def type_code_for(data_type: pa.DataType) -> DBAPITypeObject | str:
