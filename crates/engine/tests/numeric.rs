@@ -432,3 +432,37 @@ async fn sort_join_and_filter_expressions_follow_the_numeric_rules() {
     let batches = run("SELECT N FROM T WHERE N / 2 = 3").await.unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
 }
+
+#[tokio::test]
+async fn mixed_decimal_precision_and_wide_intermediate() {
+    for (expr, p, s, n) in [
+        (
+            "CAST('0.99999999999999999999' AS NUMBER(20,20))*CAST('0.99999999999999999999' AS NUMBER(20,20))",
+            20,
+            20,
+            99999999999999999998_i128,
+        ),
+        (
+            "CAST('12.34' AS NUMBER(8,2))+CAST('0.005' AS NUMBER(6,3))",
+            10,
+            3,
+            12345,
+        ),
+        ("CAST('1.00' AS NUMBER(6,2))/3", 12, 8, 33333333),
+        ("CAST('1.00' AS NUMBER(6,2))*3", 25, 2, 300),
+    ] {
+        assert_eq!(
+            decimal_value(&format!("SELECT {expr}")).await,
+            (DataType::Decimal128(p, s), n)
+        );
+    }
+}
+
+#[tokio::test]
+async fn wide_product_uses_analyzed_avg_scale() {
+    let (ty,value)=decimal_value("SELECT AVG(CAST('0.5' AS NUMBER(38,20))) * CAST('0.5' AS NUMBER(38,20)) FROM (VALUES(1)) t(x)").await;
+    assert_eq!(
+        (ty, value),
+        (DataType::Decimal128(38, 20), 25000000000000000000_i128)
+    );
+}

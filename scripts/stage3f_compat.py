@@ -286,6 +286,83 @@ def sixth_gap(cur, dest):
     compare_gap(cur, dest, base, cases, 6)
 
 
+def seventh_gap(cur, dest):
+    """Exact decimal and timezone boundaries. Compare text to include offsets."""
+    cases = {
+        "mixed_add": (
+            "CAST('12.34' AS NUMBER(8,2))+CAST('0.005' AS NUMBER(6,3))",
+            "12.345",
+        ),
+        "mixed_sub": (
+            "CAST('12.34' AS NUMBER(8,2))-CAST('0.005' AS NUMBER(6,3))",
+            "12.335",
+        ),
+        "mixed_mul": (
+            "CAST('-1.23' AS NUMBER(5,2))*CAST('0.125' AS NUMBER(5,3))",
+            "-0.15375",
+        ),
+        "mixed_div": ("CAST('1.00' AS NUMBER(6,2))/3", "0.33333333"),
+        "carry": (
+            "CAST('99999999999999999999999999999999999999' AS NUMBER)+CAST('0.0' AS NUMBER(2,1))",
+            "9" * 38,
+        ),
+        "wide_product": (
+            "CAST('0.99999999999999999999' AS NUMBER(20,20))*CAST('0.99999999999999999999' AS NUMBER(20,20))",
+            "0.99999999999999999998",
+        ),
+        "signed_tie": ("ROUND(CAST('-0.005' AS NUMBER(5,3)),2)", "-0.01"),
+        "divide_null": ("CAST(NULL AS NUMBER(8,2))/3", None),
+        "avg": (
+            "AVG(CAST(v AS NUMBER(6,2))) FROM (VALUES(1),(2),(2),(NULL)) t(v)",
+            "1.666667",
+        ),
+        "sum": (
+            "SUM(CAST(v AS NUMBER(6,2))) FROM (VALUES(1),(2),(2),(NULL)) t(v)",
+            "5.00",
+        ),
+        "empty_avg": ("AVG(CAST(NULL AS NUMBER(6,2)))", None),
+        "empty_sum": ("SUM(CAST(NULL AS NUMBER(6,2)))", None),
+        "ntz": (
+            "CAST(TO_TIMESTAMP_TZ('2024-01-01T00:15:00+05:45') AS TIMESTAMP_NTZ)",
+            "2024-01-01 00:15:00",
+        ),
+        "ltz": (
+            "CAST(TO_TIMESTAMP_TZ('2024-01-01T00:15:00+05:45') AS TIMESTAMP_LTZ)",
+            "2023-12-31 18:30:00+00:00",
+        ),
+        "tz": (
+            "CAST('2024-03-01T00:00:00-03:30' AS TIMESTAMP_TZ)",
+            "2024-03-01 00:00:00-03:30",
+        ),
+        "leap": (
+            "DATEADD(month,1,TO_TIMESTAMP_TZ('2024-01-31T00:15:00+05:45'))",
+            "2024-02-29 00:15:00+05:45",
+        ),
+    }
+    results = {}
+    for name, (expr, expected) in cases.items():
+        sql = "SELECT " + expr
+        row = results[name] = {"sql": sql, "expected": expected, "match": False}
+        try:
+            value = cur.execute(sql).fetchone()[0]
+            actual = None if value is None else str(value)
+            kind = cur.description[0][1].name
+            expected_type = (
+                "DATETIME" if name in ("ntz", "ltz", "tz", "leap") else "NUMBER"
+            )
+            row.update(
+                actual=actual,
+                type=kind,
+                match=actual == expected and kind == expected_type,
+            )
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(".gap7.json").write_text(json.dumps(results, indent=2))
+    failures = {k: r for k, r in results.items() if not r["match"]}
+    print("Gap 7", failures)
+    assert not failures, failures
+
+
 def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
@@ -442,6 +519,7 @@ def measure(port, dest):
         fourth_gap(cur, dest)
         fifth_gap(cur, dest)
         sixth_gap(cur, dest)
+        seventh_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"

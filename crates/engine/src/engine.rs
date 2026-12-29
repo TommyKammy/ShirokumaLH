@@ -2335,14 +2335,18 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         .position(|r| r.name() == datafusion::optimizer::AnalyzerRule::name(&TypeCoercion::new()))
         .unwrap_or(rules.len());
     rules.insert(at, Arc::new(NumericRules));
-    let state = SessionStateBuilder::new()
+    let mut state = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(crate::runtime::env())
         .with_default_features()
         .with_analyzer_rules(rules)
         .with_type_planner(Arc::new(crate::numeric::SnowflakeTypePlanner))
-        .with_query_planner(Arc::new(ShirokumaQueryPlanner))
-        .build();
+        .with_query_planner(Arc::new(ShirokumaQueryPlanner));
+    state
+        .expr_planners()
+        .get_or_insert_with(Vec::new)
+        .insert(0, Arc::new(crate::numeric::WideProduct));
+    let state = state.build();
     let ctx = SessionContext::new_with_state(state);
     crate::visibility::register(&ctx);
     crate::context::register(&ctx, security);

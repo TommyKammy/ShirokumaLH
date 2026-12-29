@@ -319,6 +319,13 @@ impl ScalarUDFImpl for Fixed {
         };
         let x = decimal(0)?;
         let y = decimal(arrays.len() - 1)?;
+        if let FixedOp::Binary(_, a, b, _) = self.op
+            && (x.scale() != a || y.scale() != b)
+        {
+            return Err(DataFusionError::Internal(
+                "Decimal operand scales changed after analysis".into(),
+            ));
+        }
         let mut values = Vec::with_capacity(x.len());
         for (a, b) in x.iter().zip(y.iter()) {
             values.push(a.zip(b).map(|(v, w)| self.apply(v, w)).transpose()?);
@@ -327,6 +334,11 @@ impl ScalarUDFImpl for Fixed {
             unreachable!()
         };
         let result = Decimal128Array::from(values).with_precision_and_scale(p, s)?;
+        if p < 38 {
+            result
+                .validate_decimal_precision(p)
+                .map_err(|_| overflow())?;
+        }
         if scalar {
             Ok(ColumnarValue::Scalar(
                 datafusion::scalar::ScalarValue::try_from_array(&result, 0)?,
@@ -349,6 +361,20 @@ fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
+        // SQL planning can see an AVG before the aggregate analyzer replaces
+        // it. Recompute wide products using the analyzed child scales.
+        let e = if let Expr::ScalarFunction(f) = &e
+            && let Some(fixed) = f.func.inner().downcast_ref::<Fixed>()
+            && matches!(fixed.op, FixedOp::Binary(Operator::Multiply, ..))
+        {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(f.args[0].clone()),
+                Operator::Multiply,
+                Box::new(f.args[1].clone()),
+            ))
+        } else {
+            e
+        };
         if let Expr::BinaryExpr(b) = &e
             && matches!(
                 b.op,
@@ -844,4 +870,34 @@ pub(crate) fn decimal_aggregate(input: DataType, scale: i8, average: bool) -> Ar
         }),
         Arc::new(vec![DataType::Decimal256(76, scale), DataType::UInt64]),
     ))
+}
+
+// The default SQL planner rejects a scale sum above 38 before analyzer rules run.
+#[derive(Debug)]
+pub(crate) struct WideProduct;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+impl ExprPlanner for WideProduct {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        if matches!(
+            expr.op,
+            datafusion::sql::sqlparser::ast::BinaryOperator::Multiply
+        ) && let Ok(DataType::Decimal128(_, a @ 0..=38)) = expr.left.get_type(schema)
+            && let Ok(DataType::Decimal128(_, b @ 0..=38)) = expr.right.get_type(schema)
+            && a + b > 38
+        {
+            let binary = Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(expr.left),
+                Operator::Multiply,
+                Box::new(expr.right),
+            ));
+            return Ok(PlannerResult::Planned(
+                rewrite_division(binary, schema)?.data,
+            ));
+        }
+        Ok(PlannerResult::Original(expr))
+    }
 }
