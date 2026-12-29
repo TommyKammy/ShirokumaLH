@@ -44,6 +44,12 @@ const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
     ("REGR_SLOPE", R),
     ("REGR_INTERCEPT", R),
     ("REGR_COUNT", R),
+    ("REGR_AVGX", R),
+    ("REGR_AVGY", R),
+    ("REGR_R2", R),
+    ("REGR_SXX", R),
+    ("REGR_SXY", R),
+    ("REGR_SYY", R),
     ("VARIANCE", R),
     // ウィンドウ
     ("CUME_DIST", R),

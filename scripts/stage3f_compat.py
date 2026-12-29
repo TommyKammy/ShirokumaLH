@@ -249,6 +249,44 @@ def fifth_gap(cur, dest):
             [(53, 2020)],
         ),
     }
+    compare_gap(cur, dest, base, cases, 5)
+
+
+def sixth_gap(cur, dest):
+    base = (
+        "WITH s AS (SELECT * FROM (VALUES (1,3),(2,5),(3,7),(4,NULL),(NULL,8)) t(x,y)) "
+    )
+    cases = {
+        "avgx": ("SELECT REGR_AVGX(y,x) FROM s", [(2,)]),
+        "avgy": ("SELECT REGR_AVGY(y,x) FROM s", [(5,)]),
+        "sxx": ("SELECT REGR_SXX(y,x) FROM s", [(2,)]),
+        "syy": ("SELECT REGR_SYY(y,x) FROM s", [(8,)]),
+        "sxy": ("SELECT REGR_SXY(y,x) FROM s", [(4,)]),
+        "r2": ("SELECT ROUND(REGR_R2(y,x),6) FROM s", [(1,)]),
+        "empty_pairs": (
+            "SELECT REGR_COUNT(y,x) FROM s WHERE x IS NULL OR y IS NULL",
+            [(0,)],
+        ),
+        "constant_x": ("SELECT REGR_SLOPE(y,1) FROM s", [(None,)]),
+        "singleton": ("SELECT STDDEV_SAMP(x) FROM s WHERE x=2", [(None,)]),
+        "cov_pop": ("SELECT ROUND(COVAR_POP(y,x)*3,6) FROM s", [(4,)]),
+        "cov_samp": ("SELECT COVAR_SAMP(y,x) FROM s", [(2,)]),
+        "negative": ("SELECT REGR_SLOPE(-y,x) FROM s", [(-2,)]),
+        "null_eq": ("SELECT EQUAL_NULL(NULL,0),EQUAL_NULL(NULL,NULL)", [(False, True)]),
+        "bad_cast": ("SELECT TRY_TO_DECIMAL('1000',3,0)", [(None,)]),
+        "iso_boundary": (
+            "SELECT WEEKISO(DATE '2019-12-30'),YEAROFWEEKISO(DATE '2019-12-30')",
+            [(1, 2020)],
+        ),
+        "leap": (
+            "SELECT CAST(ADD_MONTHS(DATE '2020-02-29',12) AS VARCHAR)",
+            [("2021-02-28",)],
+        ),
+    }
+    compare_gap(cur, dest, base, cases, 6)
+
+
+def compare_gap(cur, dest, base, cases, number):
     results = {}
     for name, (sql, expected) in cases.items():
         row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
@@ -257,13 +295,13 @@ def fifth_gap(cur, dest):
             row.update(actual=actual, match=actual == expected)
         except lh.Error as exc:
             row.update(error=exc.code, detail=str(exc)[:180])
-    dest.with_suffix(".gap5.json").write_text(
+    dest.with_suffix(f".gap{number}.json").write_text(
         json.dumps(results, default=str, indent=2)
     )
     failures = {
         k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
     }
-    print("Fifth gap", failures)
+    print(f"Gap {number}", failures)
     if failures:
         raise AssertionError(failures)
 
@@ -403,6 +441,7 @@ def measure(port, dest):
         third_gap(cur, dest)
         fourth_gap(cur, dest)
         fifth_gap(cur, dest)
+        sixth_gap(cur, dest)
         if os.getenv("SHIROKUMA_SESSION_TX") == "1":
             cur.execute(
                 "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"
