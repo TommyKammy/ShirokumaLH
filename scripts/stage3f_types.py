@@ -25,6 +25,20 @@ WEEKISO(DATE '2021-01-03') AS iso_wk"""
 MIXED = "SELECT TO_TIMESTAMP_TZ(raw_ts) AS event_at FROM raw_times ORDER BY id"
 
 
+DECIMALS = """SELECT CAST('12.34' AS NUMBER(8,2))+CAST('0.005' AS NUMBER(6,3)) AS plus_n,
+CAST('12.34' AS NUMBER(8,2))-CAST('0.005' AS NUMBER(6,3)) AS minus_n,
+CAST('-1.23' AS NUMBER(5,2))*CAST('0.125' AS NUMBER(5,3)) AS mul_n,
+CAST('1.00' AS NUMBER(6,2))/3 AS div_n,
+SUM(x) AS sum_n,AVG(x) AS avg_n
+FROM (SELECT CAST(v AS NUMBER(38,2)) x FROM (VALUES ('1.00'),('2.00'),('2.00'),(NULL)) t(v)) a"""
+
+
+def decimals(row):
+    expected = ("12.345", "12.335", "-0.15375", "0.33333333", "5.00", "1.666667")
+    assert all(type(x) is Decimal for x in row), row
+    assert tuple(row) == tuple(map(Decimal, expected)), row
+
+
 def offsets(rows):
     values = [r[0].isoformat() if r[0] is not None else None for r in rows]
     assert values == ["2024-01-01T12:00:00+05:30", "2024-01-01T03:00:00-03:30", None], (
@@ -115,15 +129,63 @@ def run(port, work):
         cur.execute("INSERT INTO saved_times SELECT id,raw_ts FROM raw_times")
         saved = "SELECT event_at FROM saved_times ORDER BY id"
         offsets(cur.execute(saved).fetchall())
-        cur.execute("UPDATE saved_times SET event_at='2024-01-01T07:30:00+01:00' WHERE id=1")
-        assert cur.execute(saved).fetchone()[0].isoformat()=="2024-01-01T07:30:00+01:00"
-        cur.execute("UPDATE saved_times SET event_at='2024-01-01T12:00:00+05:30' WHERE id=1")
+        cur.execute(
+            "UPDATE saved_times SET event_at='2024-01-01T07:30:00+01:00' WHERE id=1"
+        )
+        assert (
+            cur.execute(saved).fetchone()[0].isoformat() == "2024-01-01T07:30:00+01:00"
+        )
+        cur.execute(
+            "UPDATE saved_times SET event_at='2024-01-01T12:00:00+05:30' WHERE id=1"
+        )
         offsets(cur.execute(saved).fetchall())
-        cur.execute("INSERT OVERWRITE INTO saved_times SELECT id,TO_TIMESTAMP_TZ(raw_ts) FROM raw_times")
+        cur.execute(
+            "INSERT OVERWRITE INTO saved_times SELECT id,TO_TIMESTAMP_TZ(raw_ts) FROM raw_times"
+        )
         offsets(cur.execute(saved).fetchall())
-        assert cur.execute("SELECT COUNT(DISTINCT event_at) FROM saved_times").fetchone()[0]==1
-        assert cur.execute("SELECT COUNT(*) FROM saved_times WHERE event_at IS NOT NULL GROUP BY event_at").fetchall()==[(2,)]
-        assert cur.execute("SELECT COUNT(*) FROM saved_times WHERE event_at=TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z')").fetchone()[0]==2
+        assert (
+            cur.execute("SELECT COUNT(DISTINCT event_at) FROM saved_times").fetchone()[
+                0
+            ]
+            == 1
+        )
+        assert cur.execute(
+            "SELECT COUNT(*) FROM saved_times WHERE event_at IS NOT NULL GROUP BY event_at"
+        ).fetchall() == [(2,)]
+        assert (
+            cur.execute(
+                "SELECT COUNT(*) FROM saved_times WHERE event_at=TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z')"
+            ).fetchone()[0]
+            == 2
+        )
+        decimals(cur.execute(DECIMALS).fetchone())
+        assert cur.execute(DECIMALS).fetch_arrow_table().schema.types == [
+            pa.decimal128(p, s)
+            for p, s in ((10, 3), (10, 3), (10, 5), (12, 8), (38, 2), (38, 6))
+        ]
+        assert cur.execute(
+            "SELECT AVG(CAST(x AS NUMBER(6,2))) OVER(ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES(1),(2),(4)) t(x) ORDER BY x"
+        ).fetchall() == [(Decimal(1),), (Decimal("1.5"),), (Decimal(3),)]
+        maximum = "9" * 38
+
+        def total(values, fn):
+            rows = ",".join(f"('{v}')" for v in values)
+            return f"SELECT {fn}(CAST(v AS NUMBER(38,0))) FROM (VALUES {rows}) t(v)"
+
+        assert cur.execute(total([maximum, maximum, "-" + maximum], "SUM")).fetchone()[
+            0
+        ] == Decimal(maximum)
+        for query in (
+            total([maximum, 1], "SUM"),
+            total([maximum], "AVG"),
+            f"SELECT CAST('{maximum}' AS NUMBER)*CAST('1.1' AS NUMBER(2,1))",
+        ):
+            try:
+                cur.execute(query)
+            except lh.Error as exc:
+                assert exc.code == "NUMERIC_VALUE_OUT_OF_RANGE", exc
+            else:
+                raise AssertionError(query)
         os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
         project = work / "types"
         (project / "macros").mkdir(parents=True)
@@ -135,7 +197,9 @@ def run(port, work):
             + SQL
             + "{% endset %}{% do run_query(q) %}{% set m %}/*lh*/ "
             + saved
-            + "{% endset %}{% do run_query(m) %}{% endmacro %}"
+            + "{% endset %}{% do run_query(m) %}{% set n %}/*lh*/ "
+            + DECIMALS
+            + "{% endset %}{% do run_query(n) %}{% endmacro %}"
         )
         tables = []
 
@@ -158,11 +222,12 @@ def run(port, work):
                 str(profiles),
             ]
         )
-        assert result.success and len(tables) == 2 and len(tables[0].rows) == 1, (
+        assert result.success and len(tables) == 3 and len(tables[0].rows) == 1, (
             result.exception
         )
         verify(tuple(tables[0].rows[0]))
         offsets(tables[1].rows)
+        decimals(tables[2].rows[0])
         print("OK dbt and DB-API type contract")
 
 

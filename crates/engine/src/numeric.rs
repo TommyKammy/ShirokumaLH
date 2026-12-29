@@ -186,7 +186,7 @@ impl ScalarUDFImpl for CheckedIntegerOp {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum FixedOp {
-    Binary(Operator),
+    Binary(Operator, i8, i8, u8),
     Round(i64),
 }
 
@@ -199,6 +199,28 @@ struct Fixed {
 
 fn overflow() -> DataFusionError {
     DataFusionError::Execution("NUMBER(38) overflow".into())
+}
+
+use datafusion::arrow::datatypes::i256;
+fn power(n: i8) -> i256 {
+    // At most 44 digits for division and 38 for multiplication.
+    i256::from_i128(10)
+        .checked_pow(n as u32)
+        .expect("bounded decimal scale")
+}
+fn rounded_ratio(x: i256, y: i256) -> Option<i128> {
+    let q = x.checked_div(y)?;
+    let r = x.checked_rem(y)?.checked_abs()?;
+    let correction = if r + r >= y.checked_abs()? {
+        if (x < i256::ZERO) == (y < i256::ZERO) {
+            1
+        } else {
+            -1
+        }
+    } else {
+        0
+    };
+    q.to_i128()?.checked_add(correction)
 }
 
 impl Fixed {
@@ -214,16 +236,30 @@ impl Fixed {
 
     fn apply(&self, x: i128, y: i128) -> Result<i128> {
         let value = match self.op {
-            FixedOp::Binary(Operator::Plus) => x.checked_add(y),
-            FixedOp::Binary(Operator::Minus) => x.checked_sub(y),
-            FixedOp::Binary(Operator::Multiply) => x.checked_mul(y),
-            FixedOp::Binary(Operator::Divide) => {
-                if y == 0 {
-                    return Err(DataFusionError::from(
-                        datafusion::arrow::error::ArrowError::DivideByZero,
-                    ));
+            FixedOp::Binary(op, a, b, _) => {
+                let x = i256::from_i128(x);
+                let y = i256::from_i128(y);
+                let scale = self.scale;
+                match op {
+                    Operator::Plus | Operator::Minus => {
+                        let common = a.max(b);
+                        let l = x * power(common - a);
+                        let r = y * power(common - b);
+                        rounded_ratio(
+                            if op == Operator::Plus { l + r } else { l - r },
+                            power(common - scale),
+                        )
+                    }
+                    Operator::Multiply => rounded_ratio(x * y, power(a + b - scale)),
+                    Operator::Divide => {
+                        if y == i256::ZERO {
+                            return Err(datafusion::arrow::error::ArrowError::DivideByZero.into());
+                        }
+                        x.checked_mul(power(scale + b - a))
+                            .and_then(|v| rounded_ratio(v, y))
+                    }
+                    _ => unreachable!(),
                 }
-                crate::functions::quotient(x, y, 6)
             }
             FixedOp::Round(places) => {
                 let digits = i64::from(self.scale) - places;
@@ -242,7 +278,6 @@ impl Fixed {
                     };
                 rounded.checked_mul(10i128.pow((-places).max(0) as u32))
             }
-            _ => unreachable!(),
         };
         value
             .filter(|n| n.unsigned_abs() < 10u128.pow(38))
@@ -253,10 +288,10 @@ impl Fixed {
 impl ScalarUDFImpl for Fixed {
     fn name(&self) -> &str {
         match self.op {
-            FixedOp::Binary(Operator::Plus) => "lh_number_add",
-            FixedOp::Binary(Operator::Minus) => "lh_number_sub",
-            FixedOp::Binary(Operator::Multiply) => "lh_number_mul",
-            FixedOp::Binary(_) => "lh_number_div",
+            FixedOp::Binary(Operator::Plus, ..) => "lh_number_add",
+            FixedOp::Binary(Operator::Minus, ..) => "lh_number_sub",
+            FixedOp::Binary(Operator::Multiply, ..) => "lh_number_mul",
+            FixedOp::Binary(..) => "lh_number_div",
             FixedOp::Round(_) => "lh_number_round",
         }
     }
@@ -266,8 +301,7 @@ impl ScalarUDFImpl for Fixed {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(match self.op {
             FixedOp::Round(n) => DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8),
-            FixedOp::Binary(Operator::Divide) => FRACTION_TYPE,
-            _ => SUM_TYPE,
+            FixedOp::Binary(_, _, _, p) => DataType::Decimal128(p, self.scale),
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -372,15 +406,40 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         {
             let l = left.get_type(schema)?;
             let r = right.get_type(schema)?;
-            let whole = |t: &DataType| is_integer(t) || matches!(t, DataType::Decimal128(_, 0));
-            if (l == SUM_TYPE || r == SUM_TYPE) && whole(&l) && whole(&r) {
+            let fixed = |t: &DataType| match t {
+                DataType::Decimal128(_, s) if (0..=38).contains(s) => Some(*s),
+                t if is_integer(t) => Some(0),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (fixed(&l), fixed(&r))
+                && !(is_integer(&l) && is_integer(&r))
+            {
+                let digits = |t: &DataType| match t {
+                    DataType::Decimal128(p, s) => *p as i8 - *s,
+                    _ => 19,
+                };
+                let (x, y) = (digits(&l), digits(&r));
+                let leading = match op {
+                    Operator::Multiply => x + y,
+                    Operator::Divide => x + b,
+                    _ => x.max(y) + 1,
+                };
+                let scale = match op {
+                    Operator::Multiply => (a + b).min(a.max(b).max(12)),
+                    Operator::Divide => a.max((a + 6).min(12)),
+                    _ => a.max(b).min(38 - x.max(y)),
+                };
+                let arg = |e: &Expr, t: &DataType| {
+                    if is_integer(t) {
+                        cast(e.clone(), SUM_TYPE)
+                    } else {
+                        e.clone()
+                    }
+                };
                 return Ok(Transformed::yes(Fixed::expr(
-                    FixedOp::Binary(*op),
-                    0,
-                    vec![
-                        cast((**left).clone(), SUM_TYPE),
-                        cast((**right).clone(), SUM_TYPE),
-                    ],
+                    FixedOp::Binary(*op, a, b, (leading + scale).min(38) as u8),
+                    scale,
+                    vec![arg(left, &l), arg(right, &r)],
                 )));
             }
         }
@@ -450,6 +509,17 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
             }
             if (name == "sum" || name == "avg") && params.args.len() == 1 {
                 let arg_type = params.args[0].get_type(schema)?;
+                if let DataType::Decimal128(_, scale) = arg_type
+                    && (0..=38).contains(&scale)
+                    && !params.distinct
+                {
+                    return Ok(Transformed::yes(Expr::AggregateFunction(
+                        AggregateFunction {
+                            func: decimal_aggregate(arg_type, scale, name == "avg"),
+                            params: params.clone(),
+                        },
+                    )));
+                }
                 if is_integer(&arg_type) {
                     let target = if name == "sum" {
                         SUM_TYPE
@@ -480,6 +550,18 @@ fn rewrite_window(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             let name = func.name().to_ascii_lowercase();
             if (name == "sum" || name == "avg") && w.params.args.len() == 1 {
                 let arg_type = w.params.args[0].get_type(schema)?;
+                if let DataType::Decimal128(_, scale) = arg_type
+                    && (0..=38).contains(&scale)
+                    && !w.params.distinct
+                {
+                    let mut w = (**w).clone();
+                    w.fun = WindowFunctionDefinition::AggregateUDF(decimal_aggregate(
+                        arg_type,
+                        scale,
+                        name == "avg",
+                    ));
+                    return Ok(Transformed::yes(Expr::WindowFunction(Box::new(w))));
+                }
                 if is_integer(&arg_type) {
                     let target = if name == "sum" {
                         SUM_TYPE
@@ -640,4 +722,126 @@ impl AnalyzerRule for NumericRules {
     fn name(&self) -> &str {
         "shirokuma_numeric_rules"
     }
+}
+
+use datafusion::arrow::array::{ArrayRef, Decimal128Array, Decimal256Array, UInt64Array};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{Accumulator, AggregateUDF, create_udaf};
+
+// Carry a wide partial sum across partitions. Narrow only after final division.
+#[derive(Debug)]
+struct DecimalTotal {
+    total: i256,
+    count: u64,
+    scale: i8,
+    average: bool,
+}
+impl DecimalTotal {
+    fn add(&mut self, x: i256, n: u64) -> Result<()> {
+        self.total = self.total.checked_add(x).ok_or_else(overflow)?;
+        self.count = self.count.checked_add(n).ok_or_else(overflow)?;
+        Ok(())
+    }
+}
+impl Accumulator for DecimalTotal {
+    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let xs = v[0]
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .ok_or_else(|| DataFusionError::Internal("decimal input".into()))?;
+        for x in xs.iter().flatten() {
+            self.add(i256::from_i128(x), 1)?;
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn retract_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let xs = v[0]
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .ok_or_else(|| DataFusionError::Internal("decimal input".into()))?;
+        for x in xs.iter().flatten() {
+            self.total = self
+                .total
+                .checked_sub(i256::from_i128(x))
+                .ok_or_else(overflow)?;
+            self.count = self.count.checked_sub(1).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let sums = v[0]
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .ok_or_else(|| DataFusionError::Internal("decimal state".into()))?;
+        let counts = v[1]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| DataFusionError::Internal("count state".into()))?;
+        for (s, n) in sums.iter().zip(counts.iter()) {
+            if let Some((x, count)) = s.zip(n) {
+                self.add(x, count)?;
+            }
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![
+            ScalarValue::Decimal256(Some(self.total), 76, self.scale),
+            ScalarValue::UInt64(Some(self.count)),
+        ])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let scale = if self.average {
+            self.scale.max(6)
+        } else {
+            self.scale
+        };
+        let value = if self.count == 0 {
+            None
+        } else {
+            let n = if self.average {
+                rounded_ratio(
+                    self.total * power(scale - self.scale),
+                    i256::from_i128(self.count.into()),
+                )
+            } else {
+                self.total.to_i128()
+            };
+            Some(
+                n.filter(|v| v.unsigned_abs() < 10u128.pow(38))
+                    .ok_or_else(overflow)?,
+            )
+        };
+        Ok(ScalarValue::Decimal128(value, 38, scale))
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+pub(crate) fn decimal_aggregate(input: DataType, scale: i8, average: bool) -> Arc<AggregateUDF> {
+    Arc::new(create_udaf(
+        if average {
+            "lh_decimal_avg"
+        } else {
+            "lh_decimal_sum"
+        },
+        vec![input],
+        Arc::new(DataType::Decimal128(
+            38,
+            if average { scale.max(6) } else { scale },
+        )),
+        Volatility::Immutable,
+        Arc::new(move |_| {
+            Ok(Box::new(DecimalTotal {
+                total: i256::ZERO,
+                count: 0,
+                scale,
+                average,
+            }))
+        }),
+        Arc::new(vec![DataType::Decimal256(76, scale), DataType::UInt64]),
+    ))
 }
