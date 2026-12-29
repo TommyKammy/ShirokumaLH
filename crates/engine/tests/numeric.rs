@@ -466,3 +466,44 @@ async fn wide_product_uses_analyzed_avg_scale() {
         (DataType::Decimal128(38, 20), 25000000000000000000_i128)
     );
 }
+
+#[tokio::test]
+async fn distinct_decimals_retract_only_the_last_copy() {
+    for (name, scale, expected) in [
+        (
+            "SUM",
+            2,
+            vec![Some(100), Some(100), Some(300), Some(200), None],
+        ),
+        (
+            "AVG",
+            6,
+            vec![
+                Some(1000000),
+                Some(1000000),
+                Some(1500000),
+                Some(2000000),
+                None,
+            ],
+        ),
+    ] {
+        let batches=run(&format!("SELECT {name}(DISTINCT CAST(v AS NUMBER(20,2))) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM (VALUES(1,1),(2,1),(3,2),(4,NULL),(5,NULL)) t(id,v) ORDER BY id")).await.unwrap();
+        assert_eq!(
+            single_decimal(&batches),
+            (DataType::Decimal128(38, scale), expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn distinct_decimal_union_and_signed_half() {
+    let source = "(SELECT '1.00' AS v UNION ALL SELECT '1.00' UNION ALL SELECT '2.00' UNION ALL SELECT NULL) t";
+    assert_eq!(
+        decimal_value(&format!(
+            "SELECT SUM(DISTINCT CAST(v AS NUMBER(38,2))) FROM {source}"
+        ))
+        .await,
+        (DataType::Decimal128(38, 2), 300)
+    );
+    assert_eq!(decimal_value("SELECT AVG(DISTINCT CAST(v AS NUMBER(38,8))) FROM (VALUES ('-1.00000001'),('-2.00000002'),('-1.00000001')) t(v)").await,(DataType::Decimal128(38,8),-150000002));
+}

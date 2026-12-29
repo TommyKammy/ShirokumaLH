@@ -78,6 +78,15 @@ def calendar(row):
     assert row[2] == "2023-12-31 12:00:00 +05:30", row
 
 
+UNIQUE = """SELECT SUM(DISTINCT v) AS s,AVG(DISTINCT v) AS a
+FROM (SELECT CAST(x AS NUMBER(38,8)) AS v FROM (VALUES ('1.00000001'),('2.00000002'),('1.00000001'),(NULL)) t(x)) d"""
+
+
+def unique(row):
+    assert all(type(v) is Decimal for v in row), row
+    assert tuple(row) == (Decimal("3.00000003"), Decimal("1.50000002")), row
+
+
 def offsets(rows):
     values = [r[0].isoformat() if r[0] is not None else None for r in rows]
     assert values == ["2024-01-01T12:00:00+05:30", "2024-01-01T03:00:00-03:30", None], (
@@ -205,6 +214,14 @@ def run(port, work):
         assert cur.execute(
             "SELECT AVG(CAST(x AS NUMBER(6,2))) OVER(ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES(1),(2),(4)) t(x) ORDER BY x"
         ).fetchall() == [(Decimal(1),), (Decimal("1.5"),), (Decimal(3),)]
+        unique(cur.execute(UNIQUE).fetchone())
+        assert (
+            cur.execute(UNIQUE).fetch_arrow_table().schema.types
+            == [pa.decimal128(38, 8)] * 2
+        )
+        assert cur.execute(
+            "SELECT SUM(DISTINCT x),AVG(DISTINCT x) FROM (SELECT CAST(NULL AS NUMBER(38,4)) x) t"
+        ).fetchone() == (None, None)
         maximum = "9" * 38
 
         def total(values, fn):
@@ -215,6 +232,8 @@ def run(port, work):
             0
         ] == Decimal(maximum)
         for query in (
+            total([maximum, 1, 1], "SUM").replace("SUM(", "SUM(DISTINCT "),
+            total([maximum, maximum], "AVG").replace("AVG(", "AVG(DISTINCT "),
             total([maximum, 1], "SUM"),
             total([maximum], "AVG"),
             f"SELECT CAST('{maximum}' AS NUMBER)*CAST('1.1' AS NUMBER(2,1))",
@@ -310,7 +329,9 @@ def run(port, work):
             + ZONES
             + "{% endset %}{% do run_query(d) %}{% set c %}/*lh*/ "
             + CALENDAR
-            + "{% endset %}{% do run_query(c) %}{% endmacro %}"
+            + "{% endset %}{% do run_query(c) %}{% set u %}/*lh*/ "
+            + UNIQUE
+            + "{% endset %}{% do run_query(u) %}{% endmacro %}"
         )
         tables = []
 
@@ -333,7 +354,7 @@ def run(port, work):
                 str(profiles),
             ]
         )
-        assert result.success and len(tables) == 5 and len(tables[0].rows) == 1, (
+        assert result.success and len(tables) == 6 and len(tables[0].rows) == 1, (
             result.exception
         )
         verify(tuple(tables[0].rows[0]))
@@ -341,6 +362,7 @@ def run(port, work):
         decimals(tables[2].rows[0])
         zones(tables[3].rows[0])
         calendar(tables[4].rows[0])
+        unique(tables[5].rows[0])
         print("OK dbt and DB-API type contract")
 
 

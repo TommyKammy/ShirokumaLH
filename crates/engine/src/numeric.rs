@@ -540,13 +540,15 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
                 let arg_type = params.args[0].get_type(schema)?;
                 if let DataType::Decimal128(_, scale) = arg_type
                     && (0..=38).contains(&scale)
-                    && !params.distinct
                 {
+                    let mut params = params.clone();
+                    let func = if std::mem::take(&mut params.distinct) {
+                        distinct_total(arg_type, scale, name == "avg")
+                    } else {
+                        decimal_aggregate(arg_type, scale, name == "avg")
+                    };
                     return Ok(Transformed::yes(Expr::AggregateFunction(
-                        AggregateFunction {
-                            func: decimal_aggregate(arg_type, scale, name == "avg"),
-                            params: params.clone(),
-                        },
+                        AggregateFunction { func, params },
                     )));
                 }
                 if is_integer(&arg_type) {
@@ -581,10 +583,14 @@ fn rewrite_window(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 let arg_type = w.params.args[0].get_type(schema)?;
                 if let DataType::Decimal128(_, scale) = arg_type
                     && (0..=38).contains(&scale)
-                    && !w.params.distinct
                 {
                     let mut w = (**w).clone();
-                    w.fun = WindowFunctionDefinition::AggregateUDF(decimal_aggregate(
+                    let aggregate = if std::mem::take(&mut w.params.distinct) {
+                        distinct_total
+                    } else {
+                        decimal_aggregate
+                    };
+                    w.fun = WindowFunctionDefinition::AggregateUDF(aggregate(
                         arg_type,
                         scale,
                         name == "avg",
@@ -895,6 +901,112 @@ pub(crate) fn decimal_aggregate(input: DataType, scale: i8, average: bool) -> Ar
             }))
         }),
         Arc::new(vec![DataType::Decimal256(76, scale), DataType::UInt64]),
+    ))
+}
+
+// Partial sums cannot be added for DISTINCT: a key may occur in several
+// partitions. Send the unique unscaled values and union them on merge.
+// Sliding windows also need multiplicities when a duplicate leaves the frame.
+#[derive(Debug)]
+struct UniqueTotal {
+    inner: DecimalTotal,
+    keys: datafusion::common::HashMap<i128, u64>,
+}
+impl Accumulator for UniqueTotal {
+    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let xs = v[0]
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .ok_or_else(|| DataFusionError::Internal("decimal distinct input".into()))?;
+        for x in xs.iter().flatten() {
+            let n = self.keys.entry(x).or_default();
+            if *n == 0 {
+                self.inner.add(i256::from_i128(x), 1)?;
+            }
+            *n = n.checked_add(1).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn retract_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let xs = v[0]
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .ok_or_else(|| DataFusionError::Internal("decimal distinct input".into()))?;
+        for x in xs.iter().flatten() {
+            let n = self
+                .keys
+                .get_mut(&x)
+                .ok_or_else(|| DataFusionError::Internal("Unknown decimal leaving frame".into()))?;
+            *n -= 1;
+            if *n == 0 {
+                self.keys.remove(&x);
+                self.inner.total = self
+                    .inner
+                    .total
+                    .checked_sub(i256::from_i128(x))
+                    .ok_or_else(overflow)?;
+                self.inner.count -= 1;
+            }
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let lists = v[0]
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .ok_or_else(|| DataFusionError::Internal("decimal distinct state".into()))?;
+        for list in lists.iter().flatten() {
+            self.update_batch(&[list])?;
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values = Decimal128Array::from_iter_values(self.keys.keys().copied())
+            .with_precision_and_scale(38, self.inner.scale)?;
+        Ok(vec![
+            datafusion::common::utils::SingleRowListArrayBuilder::new(Arc::new(values))
+                .build_list_scalar(),
+        ])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.inner.evaluate()
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.keys.capacity() * (std::mem::size_of::<(i128, u64)>() + 1)
+    }
+}
+fn distinct_total(input: DataType, scale: i8, average: bool) -> Arc<AggregateUDF> {
+    Arc::new(create_udaf(
+        if average {
+            "lh_unique_avg"
+        } else {
+            "lh_unique_sum"
+        },
+        vec![input],
+        Arc::new(DataType::Decimal128(
+            38,
+            if average { scale.max(6) } else { scale },
+        )),
+        Volatility::Immutable,
+        Arc::new(move |_| {
+            Ok(Box::new(UniqueTotal {
+                keys: Default::default(),
+                inner: DecimalTotal {
+                    total: i256::ZERO,
+                    count: 0,
+                    scale,
+                    average,
+                },
+            }))
+        }),
+        Arc::new(vec![DataType::new_list(
+            DataType::Decimal128(38, scale),
+            true,
+        )]),
     ))
 }
 
