@@ -16,12 +16,18 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur, months=12, count=N, batch_rows=50_000, *, cardinalities=()):
+def load_sales(cur, months=12, count=N, batch_rows=50_000, *, cardinalities=(), extreme=False):
     assert batch_rows in (50_000, 100_000) and count > 0 and count % batch_rows == 0
     extra_columns = "".join(f", price_{int(n)} NUMBER(12,2)" for n in cardinalities)
     extra_values = "".join(
         f", CAST((id%{int(n)}+1)*0.01 AS NUMBER(12,2))" for n in cardinalities
     )
+    if extreme:
+        extra_columns += ", sparse_n NUMBER(12,0), wide_n NUMBER(38,0)"
+        extra_values += """, (id%100000)*19997,
+            CASE WHEN id%200000 < 100000
+              THEN CAST('10000000000000000000000000000000000000' AS NUMBER(38,0)) + id%100000
+              ELSE CAST('-10000000000000000000000000000000000000' AS NUMBER(38,0)) - id%100000 END"""
     cur.execute(f"""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
                  units BIGINT, net_sales NUMBER(12,2){extra_columns})""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")

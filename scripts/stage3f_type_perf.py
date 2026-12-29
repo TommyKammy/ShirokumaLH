@@ -46,6 +46,13 @@ def main(port, pid, output):
             "USE SCHEMA PERF_DB.S",
         ):
             cur.execute(statement)
+        if os.getenv("LH_EXTREME") == "1":
+            from stage3f_extreme import measure
+
+            measure(cur, port, output, result, rss, process)
+            stop.set()
+            thread.join()
+            return
         sizes = (
             (10_000, 100_000, 1_000_000)
             if os.getenv("LH_HIGH_CARDINALITY") == "1"
