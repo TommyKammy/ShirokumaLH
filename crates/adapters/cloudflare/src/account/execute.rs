@@ -306,7 +306,7 @@ impl Account {
             target_table: None,
             expected_version: 0,
         };
-        let mut working = self.ledger.clone();
+        let mut working = self.ledger.control_stage(request.id);
         match working.begin(request, ledger_now) {
             Ok(Begun::Existing(op)) => {
                 if call.durable_columns && !op.state.is_decided() {
@@ -414,8 +414,8 @@ impl Account {
                 Some(reply.to_string()),
                 ledger_now,
             )?;
-            working.purge(ledger_now);
-            self.ledger = working;
+            self.ledger.publish_control(working)?;
+            self.ledger.purge(ledger_now);
             return Ok(Applied {
                 changed: true,
                 reply,
@@ -612,8 +612,8 @@ impl Account {
             let id = OperationId(operation.0);
             reply["operation"] = json!(format_operation_id(id));
             working.finish_without_changes(id, epoch, Some(reply.to_string()), ledger_now)?;
-            working.purge(ledger_now);
-            self.ledger = working;
+            self.ledger.publish_control(working)?;
+            self.ledger.purge(ledger_now);
             changed = true;
         }
         Ok(Applied { changed, reply })
@@ -687,7 +687,7 @@ impl Account {
     ) -> Result<Applied> {
         if let (Some(wh), Some((working, _))) = (state.column_warehouse, state.ledger) {
             let reply = json!({"kind":"column_step","warehouse":wh,"pending":pending_columns_json(&pending)});
-            self.ledger = working;
+            self.ledger.publish_control(working)?;
             self.pending_columns.insert(pending.operation.0, pending);
             return Ok(Applied {
                 changed: true,

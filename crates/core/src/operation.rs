@@ -528,6 +528,40 @@ impl Ledger {
         }
     }
 
+    /// Isolated scratch space for one synchronous control request with no table target.
+    /// Preserve duplicate detection without copying unrelated operation results.
+    pub fn control_stage(&self, id: OperationId) -> Self {
+        let mut stage = Self::new(self.config);
+        stage.oldest_accepted_millis = self.oldest_accepted_millis;
+        if let Some(op) = self.operations.get(&id) {
+            stage.operations.insert(id, op.clone());
+        }
+        stage
+    }
+
+    /// Publish only a newly admitted control operation. Existing IDs return
+    /// through the replay path and must never overwrite the canonical record.
+    pub fn publish_control(&mut self, mut stage: Self) -> Result<()> {
+        if stage.operations.len() != 1 || stage.config != self.config {
+            return Err(invalid_state("Invalid control stage"));
+        }
+        let (id, op) = stage.operations.pop_first().unwrap();
+        if self.operations.contains_key(&id)
+            || op.target_table.is_some()
+            || !matches!(
+                op.kind,
+                OperationKind::Control | OperationKind::SchemaChange
+            )
+        {
+            return Err(invalid_state("Invalid control operation"));
+        }
+        self.oldest_accepted_millis = self
+            .oldest_accepted_millis
+            .max(stage.oldest_accepted_millis);
+        self.operations.insert(id, op);
+        Ok(())
+    }
+
     pub fn config(&self) -> LedgerConfig {
         self.config
     }
@@ -1451,6 +1485,14 @@ impl Ledger {
         self.advance(now);
         let window = self.config.list_days * MILLIS_PER_DAY;
         let oldest = self.oldest_accepted_millis;
+        // UUIDv7 sorts by its leading 48-bit millisecond timestamp.
+        if self
+            .operations
+            .first_key_value()
+            .is_none_or(|(id, _)| (id.0 >> 80) as i64 >= oldest)
+        {
+            return 0;
+        }
         let before = self.operations.len();
         self.operations.retain(|id, op| {
             let Some(decided) = op.decided_at else {
