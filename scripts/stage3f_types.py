@@ -248,6 +248,10 @@ def run(port, work):
         assert len(picked) == 1 and picked[0][0].utcoffset().total_seconds() in (19800,-12600), picked
         picked = cur.execute("SELECT DISTINCT ON (z) z,id FROM boundary_times ORDER BY z NULLS LAST,id DESC").fetchall()
         assert len(picked)==2 and picked[0][1]==2 and picked[0][0].utcoffset().total_seconds()==-12600 and picked[1]==(None,3), picked
+        extremes = cur.execute("""SELECT GREATEST(z,TO_TIMESTAMP_TZ(0)) AS later,
+            LEAST(TO_TIMESTAMP_TZ(0),z) AS earlier FROM boundary_times ORDER BY id""").fetchall()
+        assert [x.utcoffset().total_seconds() for x,_ in extremes[:2]] == [19800,-12600], extremes
+        assert all(y.timestamp()==0 for _,y in extremes[:2]) and extremes[2]==(None,None), extremes
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

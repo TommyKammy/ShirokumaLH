@@ -415,6 +415,51 @@ fn timestamp_nullif(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     }
 }
 
+fn timestamp_extreme(args: &[ColumnarValue], greatest: bool) -> Result<ColumnarValue> {
+    use datafusion::arrow::array::{Array, StructArray, TimestampMicrosecondArray};
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let instants = arrays
+        .iter()
+        .map(|a| {
+            a.as_any()
+                .downcast_ref::<StructArray>()
+                .and_then(|s| {
+                    s.column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                })
+                .ok_or_else(|| DataFusionError::Internal("Expected aligned timestamps".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut indices = Vec::with_capacity(arrays[0].len());
+    for row in 0..arrays[0].len() {
+        let mut best = 0;
+        for (i, array) in arrays.iter().enumerate() {
+            // Snowflake GREATEST/LEAST propagate NULL and retain the winning offset.
+            if array.is_null(row) {
+                best = i;
+                break;
+            }
+            let order = instants[i].value(row).cmp(&instants[best].value(row));
+            if if greatest {
+                order.is_gt()
+            } else {
+                order.is_lt()
+            } {
+                best = i;
+            }
+        }
+        indices.push((best, row));
+    }
+    let inputs = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+    let out = datafusion::arrow::compute::interleave(&inputs, &indices)?;
+    if args.iter().all(|x| matches!(x, ColumnarValue::Scalar(_))) {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+    } else {
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
 impl ScalarUDFImpl for OffsetAware {
     fn simplify(
         &self,
@@ -444,7 +489,7 @@ impl ScalarUDFImpl for OffsetAware {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        if self.name() == "coalesce" {
+        if matches!(self.name(), "coalesce" | "greatest" | "least") {
             // Defer heterogeneous timestamp branches until the analyzer can insert PairCast.
             if types.iter().any(crate::formats::stored_tz)
                 && types.iter().all(|t| {
@@ -514,6 +559,16 @@ impl ScalarUDFImpl for OffsetAware {
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::TimeUnit;
+        if matches!(self.name(), "greatest" | "least") {
+            if args
+                .args
+                .iter()
+                .any(|a| crate::formats::stored_tz(&a.data_type()))
+            {
+                return timestamp_extreme(&args.args, self.name() == "greatest");
+            }
+            return self.native.invoke_with_args(args);
+        }
         if self.name() == "nullif" {
             if args
                 .args
@@ -633,7 +688,7 @@ fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
     };
     let mut changed = false;
     for (branch, t) in branches.into_iter().zip(types) {
-        if matches!(t, DataType::Timestamp(_, Some(_)))
+        if matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
             || (t != target && crate::formats::stored_tz(&t))
         {
             *branch = ScalarUDF::new_from_impl(PairCast(
@@ -709,7 +764,7 @@ fn rewrite_with_formats(
                     .collect(),
                 schema,
             )?,
-            Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case("coalesce") => {
+            Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "greatest" | "least") => {
                 align_branches(f.args.iter_mut().collect(), schema)?
             }
             _ => false,

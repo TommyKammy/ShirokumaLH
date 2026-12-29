@@ -2726,6 +2726,8 @@ pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) 
     for udf in [
         datafusion::functions::core::coalesce(),
         datafusion::functions::core::nullif(),
+        datafusion::functions::core::greatest(),
+        datafusion::functions::core::least(),
         datafusion::functions::datetime::date_part(),
         datafusion::functions::datetime::date_trunc(),
     ] {
