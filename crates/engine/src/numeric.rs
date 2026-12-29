@@ -649,6 +649,18 @@ fn rewrite_with_formats(
             return Ok(Transformed::yes(e));
         }
         if let Expr::Cast(c) = &e
+            && crate::formats::stored_tz(c.field.data_type())
+            && matches!(c.expr.get_type(schema)?, DataType::Timestamp(_, Some(_)))
+        {
+            return Ok(Transformed::yes(
+                ScalarUDF::new_from_impl(PairCast(
+                    c.field.data_type().clone(),
+                    Signature::any(1, Volatility::Immutable),
+                ))
+                .call(vec![*c.expr.clone()]),
+            ));
+        }
+        if let Expr::Cast(c) = &e
             && matches!(
                 c.field.data_type(),
                 DataType::Date32 | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
@@ -676,6 +688,14 @@ fn rewrite_with_formats(
                 let t = instant(key.clone(), schema)?;
                 changed |= t.transformed;
                 *key = t.data;
+            }
+            if w.params.distinct
+                && matches!(w.fun.name(), "min" | "max")
+                && w.params.args.len() == 1
+                && crate::formats::stored_tz(&w.params.args[0].get_type(schema)?)
+            {
+                w.params.distinct = false;
+                changed = true;
             }
             if w.params.distinct {
                 for arg in &mut w.params.args {
@@ -852,7 +872,15 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
                 && crate::formats::stored_tz(&params.args[0].get_type(schema)?)
             {
                 let mut a = params.clone();
-                a.args = vec![instant(a.args[0].clone(), schema)?.data];
+                // Extrema are duplicate insensitive. Arrow compares structs by
+                // UTC first, keeping the offset as a tie breaker and as output.
+                if matches!(name.as_str(), "min" | "max") {
+                    a.distinct = false;
+                } else if name == "count" {
+                    a.args = vec![instant(a.args[0].clone(), schema)?.data];
+                } else {
+                    return Ok(Transformed::no(e));
+                }
                 return Ok(Transformed::yes(Expr::AggregateFunction(
                     AggregateFunction {
                         func: func.clone(),

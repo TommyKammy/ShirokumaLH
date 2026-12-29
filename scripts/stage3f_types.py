@@ -184,6 +184,13 @@ def run(port, work):
         assert cur.execute("SELECT id FROM boundary_times WHERE id=1 AND z IN (SELECT z FROM boundary_times WHERE id=2)").fetchall() == [(1,)]
         group_row = cur.execute("SELECT z,DATE_PART('year',z) FROM boundary_times WHERE id=1 GROUP BY z").fetchone()
         assert group_row[0].utcoffset().total_seconds() == 19800 and group_row[1] == 2024, group_row
+        extrema = cur.execute("SELECT MIN(DISTINCT z),MAX(DISTINCT z),DATE_PART('year',MIN(DISTINCT z)) FROM boundary_times WHERE id=1").fetchone()
+        assert extrema[2] == 2024 and all(t.utcoffset().total_seconds() == 19800 for t in extrema[:2]), extrema
+        cur.execute("CREATE MASKING POLICY tz_replacement AS (v TIMESTAMP_TZ) RETURNS TIMESTAMP_TZ -> TO_TIMESTAMP_TZ('2000-01-01T00:00:00Z')")
+        cur.execute("ALTER TABLE epoch_times MODIFY COLUMN z SET MASKING POLICY tz_replacement")
+        assert [t.year for t, in cur.execute("SELECT z FROM epoch_times").fetchall()] == [2000] * 3
+        cur.execute("ALTER TABLE epoch_times MODIFY COLUMN z UNSET MASKING POLICY")
+        cur.execute("DROP MASKING POLICY tz_replacement")
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
