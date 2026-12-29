@@ -802,3 +802,10 @@ async fn number38_checked_arithmetic() {
     check("SELECT ROUND(CAST('-12345678901234567890123456789012345675' AS NUMBER),-1) AS a, TO_NUMBER('12.5',38,0) AS b,ROUND(CAST('-1.5' AS NUMBER(38,1))) AS c",
         &[Some("-12345678901234567890123456789012345680"),Some("13"),Some("-2")]).await;
 }
+
+#[tokio::test]
+async fn timestamp_offset_survives_model_cast_and_calendar_math() {
+    check("SELECT TO_CHAR(CAST('2024-02-29T23:30:00-03:30' AS TIMESTAMP_TZ),'YYYY-MM-DD HH24:MI TZH:TZM') AS a,
+        TO_CHAR(DATEADD(month,1,TO_TIMESTAMP_TZ('2024-01-31 00:30:00 +0545','YYYY-MM-DD HH24:MI:SS TZHTZM')),'YYYY-MM-DD HH24:MI TZH:TZM') AS b",
+        &[Some("2024-02-29 23:30 -03:30"),Some("2024-02-29 00:30 +05:45")]).await;
+}

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::format::{Item, Numeric, Parsed, StrftimeItems, parse_and_remainder};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{Array, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -382,17 +382,43 @@ impl ScalarUDFImpl for Conversion {
             .map(|f| f.data_type().clone())
             .collect::<Vec<_>>();
         let mut ty = self.return_type(&types)?;
-        if self.name == "to_timestamp_tz"
-            && types.len() == 1
-            && self
-                .setting("TIMESTAMP_INPUT_FORMAT", "AUTO")
-                .eq_ignore_ascii_case("AUTO")
-            && let Some(Some(value)) = args.scalar_arguments.first()
-            && let Some(Some(text)) = value.try_as_str()
-            && let Ok(dt) = DateTime::parse_from_rfc3339(text)
-                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
-        {
-            ty = DataType::Timestamp(TimeUnit::Microsecond, Some(dt.offset().to_string().into()));
+        if self.name == "to_timestamp_tz" {
+            let literal = |i: usize| {
+                args.scalar_arguments
+                    .get(i)
+                    .and_then(|v| *v)
+                    .and_then(|v| v.try_as_str().flatten())
+            };
+            let model = if types.len() == 1 {
+                Some(self.setting("TIMESTAMP_INPUT_FORMAT", "AUTO"))
+            } else {
+                literal(1)
+            };
+            if let (Some(text), Some(model)) = (literal(0), model) {
+                let offset = if model.eq_ignore_ascii_case("AUTO") {
+                    DateTime::parse_from_rfc3339(text)
+                        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
+                        .ok()
+                        .map(|dt| *dt.offset())
+                } else {
+                    parse_timestamp_model(text, model)
+                        .ok()
+                        .and_then(|p| p.to_datetime().ok())
+                        .map(|dt| *dt.offset())
+                };
+                // Freeze the session's offset at the input instant, including DST.
+                let offset = offset.or_else(|| {
+                    let instant =
+                        DateTime::from_timestamp_micros(self.timestamp(text, model).ok()?)?;
+                    Some(instant.with_timezone(&self.zone().ok()?).offset().fix())
+                });
+                if let Some(offset) = offset {
+                    ty =
+                        DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into()));
+                }
+            } else if let Some(DataType::Timestamp(_, Some(zone))) = types.first() {
+                ty = DataType::Timestamp(TimeUnit::Microsecond, Some(zone.clone()));
+            }
         }
         Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
             self.name, ty, true,

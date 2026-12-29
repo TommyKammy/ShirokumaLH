@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, Int64Array, ListArray, StringArray, new_empty_array,
 };
@@ -565,6 +565,18 @@ impl VisitorMut for FunctionRewriter {
 }
 
 fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()> {
+    if let Expr::Cast {
+        kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+        expr: input,
+        data_type,
+        format: None,
+        ..
+    } = expr
+        && data_type.to_string().eq_ignore_ascii_case("TIMESTAMP_TZ")
+    {
+        *expr = parse_expr_sql(&format!("TO_TIMESTAMP_TZ({input})"))?;
+        return Ok(());
+    }
     if let Expr::RLike {
         negated,
         expr: subject,
