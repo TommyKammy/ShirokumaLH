@@ -270,7 +270,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         const statements = [...state.statements, sql];
         const first = core.call({op:"session_batch", statements:[sql]});
         const prior = groups(core,state.statements);
-        const local = [...(prior.get(first.table) ?? []),sql];
+        const local = first.joinTable ? statements : [...(prior.get(first.table) ?? []),sql];
         const plan = core.call({op:"session_batch", statements:local});
         if (plan.read) {
           save(state);

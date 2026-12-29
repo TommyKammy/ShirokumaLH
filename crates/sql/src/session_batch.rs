@@ -29,6 +29,7 @@ fn number(t: &Token) -> Result<i64> {
 }
 pub struct Plan {
     pub table: String,
+    pub join_table: Option<String>,
     pub keys: Vec<i64>,
     pub sql: String,
     pub read: bool,
@@ -392,6 +393,117 @@ fn preview(
     Ok((target, sql))
 }
 pub fn plan(statements: &[String]) -> Result<Plan> {
+    let (last, writes) = statements.split_last().ok_or_else(invalid)?;
+    if writes.len() > 64 {
+        return Err(invalid());
+    }
+    let mut ts = tokenize(last)?;
+    if ts.first().is_some_and(|t| t.is_word("SELECT")) && ts.iter().any(|t| t.is_word("JOIN")) {
+        if ts.last().is_some_and(|t| t.is_symbol(";")) {
+            ts.pop();
+        }
+        return joined(&ts, writes);
+    }
+    local_plan(statements)
+}
+
+// Reuse each target's preview so inserts, deletes and assignments have exactly
+// the single-table semantics. Issue one bound query for both snapshots.
+fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
+    let from = ts
+        .iter()
+        .position(|t| t.is_word("FROM"))
+        .ok_or_else(invalid)?;
+    let [left, j, right, on, a, dot, x, eq, b, dot2, y] = &ts[from + 1..] else {
+        return Err(invalid());
+    };
+    let names = [ident(left)?, ident(right)?];
+    if !j.is_word("JOIN")
+        || !on.is_word("ON")
+        || !dot.is_symbol(".")
+        || !eq.is_symbol("=")
+        || !dot2.is_symbol(".")
+        || names[0] == names[1]
+        || ident(a)? != names[0]
+        || ident(b)? != names[1]
+    {
+        return Err(invalid());
+    }
+    let keys = [ident(x)?, ident(y)?];
+    let mut cols = keys.clone().map(|k| std::collections::BTreeSet::from([k]));
+    let mut projections = Vec::new();
+    for item in ts[1..from].split(|t| t.is_symbol(",")) {
+        let (expr, alias) = match item {
+            [rest @ .., kw, c] if kw.is_word("AS") => (rest, format!(" AS {}", ident(c)?)),
+            _ => (item, String::new()),
+        };
+        let (field, agg) = match expr {
+            [op, l, inner @ .., r] if l.is_symbol("(") && r.is_symbol(")") => {
+                let func = ident(op)?;
+                if !matches!(func.as_str(), "SUM" | "COUNT" | "MIN" | "MAX" | "AVG") {
+                    return Err(invalid());
+                }
+                (inner, Some(func))
+            }
+            _ => (expr, None),
+        };
+        let val = match field {
+            [star] if star.is_symbol("*") && agg.as_deref() == Some("COUNT") => "*".to_owned(),
+            [t, d, c] if d.is_symbol(".") => {
+                let name = ident(t)?;
+                let side = names.iter().position(|n| n == &name).ok_or_else(invalid)?;
+                let col = ident(c)?;
+                cols[side].insert(col.clone());
+                format!("LH{side}.{col}")
+            }
+            _ => return Err(invalid()),
+        };
+        let out = if let Some(op) = agg {
+            format!("{op}({val})")
+        } else {
+            val
+        };
+        projections.push(out + &alias);
+    }
+    let mut parts = [Vec::new(), Vec::new()];
+    for text in writes {
+        let target = direct_name(&tokenize(text)?).ok_or_else(invalid)?;
+        let [name] = target.as_slice() else {
+            return Err(invalid());
+        };
+        if let Some(i) = names.iter().position(|n| n == name) {
+            parts[i].push(text.clone());
+        }
+    }
+    let mut sources = Vec::new();
+    for (i, fields) in cols.into_iter().enumerate() {
+        let list = fields.into_iter().collect::<Vec<_>>().join(",");
+        parts[i].push(format!("SELECT {list} FROM {}", names[i]));
+        sources.push(local_plan(&parts[i])?.sql);
+    }
+    let sql = format!(
+        "SELECT {} FROM ({}) LH0 JOIN ({}) LH1 ON LH0.{}=LH1.{}",
+        projections.join(","),
+        sources[0],
+        sources[1],
+        keys[0],
+        keys[1]
+    );
+    if sql.len() > 65536 {
+        return Err(invalid());
+    }
+    let [table, right] = names;
+    Ok(Plan {
+        table,
+        join_table: Some(right),
+        keys: vec![],
+        sql,
+        read: true,
+        insert_check: None,
+    })
+}
+
+fn local_plan(statements: &[String]) -> Result<Plan> {
     if statements.is_empty() || statements.len() > 65 {
         return Err(invalid());
     }
@@ -407,6 +519,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
         if first.is_word("SELECT") && i + 1 == statements.len() {
             let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref())?;
             return Ok(Plan {
+                join_table: None,
                 table,
                 sql,
                 keys: vec![],
@@ -513,6 +626,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
             format!("UPDATE {table} SET {set} WHERE {filter}")
         };
         return Ok(Plan {
+            join_table: None,
             table,
             keys: vec![],
             sql,
@@ -591,6 +705,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
         )
     });
     Ok(Plan {
+        join_table: None,
         table,
         keys,
         sql,
@@ -802,5 +917,29 @@ fn conditional_writes() {
         "DELETE FROM t WHERE v=1; DELETE FROM t",
     ] {
         assert!(plan(&[bad.into()]).is_err());
+    }
+}
+
+#[test]
+fn joined_previews_use_each_table_only() {
+    let mut lines = vec![
+        "UPDATE a SET n=n+7 WHERE code='x'".into(),
+        "DELETE FROM b WHERE id=11".into(),
+        "UPDATE c SET n=99 WHERE id=12".into(),
+        "SELECT a.n AS k,b.n FROM a JOIN b ON a.code=b.code".into(),
+    ];
+    let p = plan(&lines).unwrap();
+    assert_eq!(p.join_table.as_deref(), Some("B"));
+    assert!(p.read && p.sql.contains("CODE = 'x'") && !p.sql.contains("99"));
+    assert!(p.sql.contains("LHT.ID <> 11"));
+    crate::parse(&p.sql).unwrap();
+    for sql in [
+        "SELECT c.n FROM a JOIN b ON a.code=b.code",
+        "SELECT a.n FROM a JOIN b ON a.code=a.code",
+        "SELECT a.n FROM a JOIN a ON a.code=a.code",
+        "SELECT a.n FROM a JOIN b ON a.code=b.code; DELETE FROM a",
+    ] {
+        *lines.last_mut().unwrap() = sql.into();
+        assert!(plan(&lines).is_err());
     }
 }

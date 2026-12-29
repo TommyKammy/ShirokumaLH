@@ -48,10 +48,21 @@ with (
         assert a.execute("SELECT SUM(v) FROM orders").fetchone() == (50,)
         a.rollback()
         assert b.execute("SELECT SUM(v) FROM orders").fetchone() == (70,)
+        a.begin()
+        a.execute("UPDATE aa SET v=v+2 WHERE v=10")
+        a.execute("UPDATE bb SET v=v-2 WHERE v=20")
+        totals = "SELECT SUM(aa.v) AS l,SUM(bb.v) AS r FROM aa JOIN bb ON aa.id=bb.id"
+        assert a.execute(totals).fetchone() == (42,58)
+        assert b.execute(totals).fetchone() == (40,60)
+        a.commit()
+        assert b.execute(totals).fetchone() == (42,58)
+        a.execute("UPDATE aa SET v=10 WHERE id=1")
+        a.execute("UPDATE bb SET v=20 WHERE id=1")
         for end in ["ROLLBACK", "COMMIT"]:
             a.begin()
             a.execute("UPDATE aa SET v=v+1 WHERE id=1")
             a.execute("UPDATE bb SET v=v+1 WHERE id=1")
+            assert a.execute(totals).fetchone() == (41,61)
             assert a.execute("SELECT v FROM aa WHERE id=1").fetchone() == (11,)
             assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (10,)
             for table in ["aa", "bb"]:

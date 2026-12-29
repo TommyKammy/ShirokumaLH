@@ -830,7 +830,7 @@ export type CoreReply<R extends CoreRequest> = R extends { op: "apply" }
           : R extends { op: "stage_query_plan" } ? StageQueryPlan
           : R extends { op: "stage_match" } ? boolean[]
           : R extends { op: "classify_operation" } ? { operation_id_required: boolean }
-          : R extends { op: "session_batch" } ? { table: string; keys: string[]; sql: string; read: boolean; insertCheck?: string | null }
+          : R extends { op: "session_batch" } ? { table: string; joinTable?: string | null; keys: string[]; sql: string; read: boolean; insertCheck?: string | null }
           : R extends { op: "classify" }
             ? { route: Route; write_table?: string[] | null; joined?: "update" | "delete" | null; merge?: boolean; overwrite?: boolean; copy_into?: boolean; copy_export?: boolean; stage_select?: boolean; files?: StagePlan["action"]; credentials?: StageCredentials; insert_values?: boolean; insert_select?: boolean; simple_delete?: boolean; simple_update?: boolean; alter_columns?: boolean; stream_create?: boolean; truncate?: boolean; maintenance?: boolean; clone_object?: boolean; empty_create?: boolean; ctas?: boolean; wap_write?: boolean; wap_audit?: boolean; wap_publish?: boolean; wap_discard?: boolean; grant?: GrantAudit; reconcile_operation?: string; cancel_query?: string; ai_model?: AiModelRegistration; ai_history?: boolean; ai_sql?: AiSqlPlan; ml?: "train" | "infer" }
             : R extends { op: "ai_context" } ? AiContext

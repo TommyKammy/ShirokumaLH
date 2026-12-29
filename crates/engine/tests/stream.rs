@@ -1136,7 +1136,11 @@ async fn interactive_atomic_overlay_and_rollback() {
         ] {
             tx.execute(sql).await.unwrap();
         }
-        for (sql, n) in [("SELECT v FROM a", "10"), ("SELECT SUM(v) FROM b", "20")] {
+        for (sql, n) in [
+            ("SELECT v FROM a", "10"),
+            ("SELECT SUM(v) FROM b", "20"),
+            ("SELECT SUM(b.v) FROM a JOIN b ON a.id=b.id", "20"),
+        ] {
             let AtomicReply::Rows(r) = tx.execute(sql).await.unwrap() else {
                 panic!()
             };

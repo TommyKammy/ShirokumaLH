@@ -386,6 +386,27 @@ impl<'a> AtomicSession<'a> {
         }
         let one = cmd.to_string();
         let first = session_batch::plan(std::slice::from_ref(&one)).map_err(|_| invalid())?;
+        if let Some(right) = first.join_table {
+            let mut all = self.writes[1..].to_vec();
+            all.push(one);
+            let plan = session_batch::plan(&all).map_err(|_| invalid())?;
+            let mut scope = StatementScope {
+                security: self.scope.security.clone(),
+                ..Default::default()
+            };
+            for name in [&first.table, &right] {
+                let mut matches = self.scope.bindings.iter().filter(|b| &b.name == name);
+                scope
+                    .bindings
+                    .push(matches.next().ok_or_else(invalid)?.clone());
+                if matches.next().is_some() {
+                    return Err(invalid());
+                }
+            }
+            let rows = self.engine.execute_scoped(&plan.sql, &scope, None).await?;
+            self.state = State::Open;
+            return Ok(AtomicReply::Rows(Box::new(rows)));
+        }
         let table = first.table;
         let bindings: Vec<_> = self
             .scope
