@@ -255,6 +255,8 @@ def run(port, output, width=4, live=False):
             invoke("delta_stop", "run", 1, 2, stage="delta", interrupt=lambda: None)
             assert latest(cur, "monthly") == before
             op = operation()
+            cur.execute("CREATE TABLE pair_counts (id BIGINT, n BIGINT)")
+            cur.execute("INSERT INTO pair_counts VALUES (2,0),(50002,0)")
             extra = [cursor(t) for t in tokens[:2]]
             for c in extra:
                 c.execute("USE WAREHOUSE FOUR_WH")
@@ -268,11 +270,15 @@ def run(port, output, width=4, live=False):
                     c.execute(
                         f"UPDATE mart_sales SET net_sales=net_sales+1 WHERE id={key}"
                     )
+                    c.execute(f"UPDATE pair_counts SET n=n+1 WHERE id={key}")
                     barrier.wait()
-                    c.execute("COMMIT", operation_id=operation())
+                    c.connection.commit()
 
                 with ThreadPoolExecutor(2) as pool:
                     list(pool.map(write, extra, [2, 50002]))
+                pairs = cur.execute("SELECT id,n FROM pair_counts ORDER BY id").fetchall()
+                assert pairs == [(2,1),(50002,1)],pairs
+                dbt["atomic_pairs"] = len(pairs)
                 changes.update({2: 100, 50002: 100})
 
             invoke("interrupted", "run", 1, 2, op=op, interrupt=concurrent_writes)

@@ -69,6 +69,10 @@ with socket.socket() as a, socket.socket() as b:
     print(a.getsockname()[1], b.getsockname()[1])
 PY
 )
+if [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]]; then
+  export SHIROKUMA_ATOMIC_DIR="$work/atomic-journal"
+  mkdir "$SHIROKUMA_ATOMIC_DIR"
+fi
 run_engine() {
   source deploy/native/env.sh
   [[ "$SHIROKUMA_CATALOG_URI" == http://localhost:8181/catalog &&
@@ -105,6 +109,10 @@ if [[ "${1:-}" == --client-crash ]]; then
   export LH_CLIENT_KILL=1
   set -- --merge-crash after
 fi
+if [[ "${1:-}" == --atomic-edge ]]; then
+  export LH_CLIENT_KILL=1 LH_EDGE_PAIR=1
+  set -- --merge-crash after
+fi
 if [[ "${1:-}" == --eight-dbt ]]; then
   export LH_COMBINED="$work/dbt"
   set -- --eight-live "${2:-}"
@@ -138,6 +146,7 @@ if [[ "${1:-}" == --lost-commit ]]; then
   [[ -n "$project" ]] || exit 2
   shift
   export LH_ARM="$work/arm"
+  if [[ -n "${LH_EDGE_PAIR:-}" ]]; then export LH_ATOMIC_ARM="$LH_ARM"; fi
   python3 -B scripts/stage3f_fault.py "${catalog##*:}" "$LH_ARM" &
   proxy=$!
   for _ in {1..50}; do [[ -s "$LH_ARM.port" ]] && break; sleep 0.1; done
@@ -196,7 +205,9 @@ if [[ "${1:-}" == --merge-crash ]]; then
   fi
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
-  python3 -B scripts/stage3f_merge_restart.py "$edge" start "$work/op" &
+  probe_script=scripts/stage3f_merge_restart.py
+  if [[ -n "${LH_EDGE_PAIR:-}" ]]; then probe_script=scripts/stage3f_pair.py; fi
+  python3 -B "$probe_script" "$edge" start "$work/op" &
   worker=$!
   for _ in {1..600}; do [[ -f "$work/arm.lost" ]] && break; kill -0 "$worker" || break; sleep .1; done
   [[ -f "$work/arm.lost" ]] || exit 1
@@ -217,7 +228,7 @@ if [[ "${1:-}" == --merge-crash ]]; then
   pids=()
   start engine "$engine" run_engine
   start edge "$edge" run_edge
-  python3 -B scripts/stage3f_merge_restart.py "$edge" retry "$work/op"
+  python3 -B "$probe_script" "$edge" retry "$work/op"
   exit 0
 fi
 if [[ "${1:-}" == --restart ]]; then
