@@ -668,3 +668,38 @@ SHIROKUMA_SESSION_TX=1 SHIROKUMA_DECODED_CACHE_MIB=1024 bash scripts/stage3f-nat
 ```
 
 今回の計測はローカル開発用であり、00a 正式採取、段階3Eの実行、Snowflake実機との比較は含まない。
+
+## 第八次 SQL Gap と固定小数点 DISTINCT の共有
+
+基準 6af6eef、変更 6a22706・924c5ba、共通の計測コード b5a1045。ローカル開発ビルドでの比較。00a 正式採取、段階3E、Snowflake 実機比較は含まない。
+
+同じ集計ノードで引数・条件が一致する固定小数点の SUM(DISTINCT) と AVG(DISTINCT) は一度だけ重複を除く。スケールを除いた整数が符号付き32ビットに収まれば RoaringBitmap、それ以外は i128 の集合を使う。部分集計を統合し、合計と件数から各出力を個別に評価する。未使用の SUM の桁あふれで AVG が失敗しないようにした。入力の異なる組、揮発性関数、副問い合わせ、GROUPING SETS、窓関数は共有の対象外。
+
+第八次は変更前 4/16、変更後 16/16。既存174式を合わせて190式が期待値と一致した。新規の12式で未解決だった関数は [BITAND_AGG](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg)、[BITOR_AGG](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg)、[BITXOR_AGG](https://docs.snowflake.com/en/sql-reference/functions/bitxor_agg)、[BOOLXOR_AGG](https://docs.snowflake.com/en/sql-reference/functions/boolxor_agg)。ビット集計は符号付き64ビット範囲に限定し、文字列と浮動小数点の変換は2の53乗を超える整数の精度を保証しない。窓指定は ORDER BY と明示フレームを許可しない。
+
+SQL、Arrow、Python DB-API、dbt run-operation の型試験で、重複除去後の合計 3.00000003 と平均 1.50000002（DECIMAL(38,8)、Python Decimal）、ビット集計 0・7・3（Int64、int）、真が1件と複数件の場合の真偽値（Boolean、bool）を検証した。
+
+### 1,000万行の売上マート
+
+24か月、5カテゴリ、10万行ずつ投入。各金額列は NUMBER(12,2) で (id % N + 1) / 100。カテゴリ別は各 N/5 種類。全体とカテゴリ別で件数、合計、平均を等差数列の期待値と照合。997種類は従来の net_sales 列を使用。各クエリは投影する定数を変えて予熱1回、本測定3回。応答は中央値、RSS は SQL サーバーを20 ms間隔で観測した本測定の最大値。キャッシュ設定は1,024 MiB。初回の基準計測はビルドと重なったため比較には再測定を使用した。
+
+| 集計 | 変更前 秒 | 変更後 秒 | 時間短縮率 | 変更前 MiB | 変更後 MiB |
+|---|---:|---:|---:|---:|---:|
+| group | 0.8006 | 0.7657 | 4.4% | 304.2 | 325.1 |
+| distinct | 0.6727 | 0.6544 | 2.7% | 305.6 | 326.2 |
+| group_distinct | 0.7929 | 0.7104 | 10.4% | 320.1 | 329.4 |
+| all_10000 | 0.8410 | 0.6789 | 19.3% | 321.4 | 329.9 |
+| category_10000 | 0.7887 | 0.7651 | 3.0% | 270.5 | 237.7 |
+| all_100000 | 1.8656 | 0.7216 | 61.3% | 677.0 | 238.5 |
+| category_100000 | 1.1066 | 0.7686 | 30.5% | 1153.2 | 244.9 |
+| all_1000000 | 6.0618 | 0.7438 | 87.7% | 2427.5 | 246.4 |
+| category_1000000 | 1.7700 | 0.8229 | 53.5% | 2195.3 | 336.0 |
+
+group は通常集計、distinct と group_distinct は997種類の全体とカテゴリ別。100万種類の全体では応答が約8.15倍に高速化し、ピークRSSは89.8%低下した。一方、1万種類の全体は8.5 MiB増え、通常集計でも20.9 MiB増えた。RSSは前のクエリやキャッシュを含むプロセス全体の値で、個別の集合の使用量とは区別する。今回の連続した金額は圧縮しやすい。疎な金額、32ビットを超える金額、多数のグループ、同時実行での効果は未測定。共有と圧縮を合わせた比較であり、各変更の寄与は分離していない。
+
+再現は前節の環境でサーバービルドごとに以下を実行する。SQL互換試験は同じスクリプトの `--isolated --compat78` で第八次まで実行する。
+
+```bash
+out=$(mktemp -d)
+SHIROKUMA_SESSION_TX=1 SHIROKUMA_DECODED_CACHE_MIB=1024 LH_HIGH_CARDINALITY=1 bash scripts/stage3f-native.sh --isolated --type-perf "$out/perf.json"
+```
