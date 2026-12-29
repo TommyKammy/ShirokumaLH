@@ -1,10 +1,10 @@
 """One local session across a lost MERGE acknowledgement and process death."""
 
-from contextlib import closing, nullcontext
 import json
 import os
 import sys
 from collections import Counter
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import shirokumalh as lh
