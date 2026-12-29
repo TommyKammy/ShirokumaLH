@@ -1025,7 +1025,7 @@ fn division_type(left: &DataType, right: &DataType) -> DFResult<DataType> {
 
 // Preserve the significant digits of both fixed-point operands. Adding half
 // the absolute divisor before division rounds ties away from zero.
-fn quotient(a: i128, b: i128, shift: u32) -> Option<i128> {
+pub(crate) fn quotient(a: i128, b: i128, shift: u32) -> Option<i128> {
     use datafusion::arrow::datatypes::i256;
     let left = i256::from_i128(a).checked_abs()?;
     let right = i256::from_i128(b).checked_abs()?;

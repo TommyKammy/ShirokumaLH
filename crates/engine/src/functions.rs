@@ -39,6 +39,7 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 use crate::error::{EngineError, ErrorCode, Result};
 
 mod compatibility;
+pub(crate) use compatibility::quotient;
 mod discrete;
 
 fn engine_error(err: EngineError) -> DataFusionError {
@@ -697,6 +698,19 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 ("TO_DOUBLE", [x]) => format!("CAST(({x}) AS DOUBLE)"),
                 ("TO_DECIMAL" | "TO_NUMBER" | "TO_NUMERIC", [x]) => {
                     format!("CAST(({x}) AS DECIMAL(38,0))")
+                }
+                ("TO_DECIMAL" | "TO_NUMBER" | "TO_NUMERIC", [x, p] | [x, p, _]) => {
+                    let integer = |e: &Expr| {
+                        e.to_string()
+                            .parse::<u8>()
+                            .map_err(|_| syntax("Expected literal precision or scale"))
+                    };
+                    let precision = integer(p)?;
+                    let scale = args.get(2).map(integer).transpose()?.unwrap_or(0);
+                    if !(1..=38).contains(&precision) || scale > precision {
+                        return Err(syntax("Invalid NUMBER precision or scale"));
+                    }
+                    format!("CAST(({x}) AS DECIMAL({precision},{scale}))")
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),

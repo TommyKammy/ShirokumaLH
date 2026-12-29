@@ -184,9 +184,176 @@ impl ScalarUDFImpl for CheckedIntegerOp {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum FixedOp {
+    Binary(Operator),
+    Round(i64),
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Fixed {
+    op: FixedOp,
+    signature: Signature,
+    scale: i8,
+}
+
+fn overflow() -> DataFusionError {
+    DataFusionError::Execution("NUMBER(38) overflow".into())
+}
+
+impl Fixed {
+    fn expr(op: FixedOp, scale: i8, args: Vec<Expr>) -> Expr {
+        let signature = Signature::any(args.len(), Volatility::Immutable);
+        ScalarUDF::new_from_impl(Self {
+            op,
+            signature,
+            scale,
+        })
+        .call(args)
+    }
+
+    fn apply(&self, x: i128, y: i128) -> Result<i128> {
+        let value = match self.op {
+            FixedOp::Binary(Operator::Plus) => x.checked_add(y),
+            FixedOp::Binary(Operator::Minus) => x.checked_sub(y),
+            FixedOp::Binary(Operator::Multiply) => x.checked_mul(y),
+            FixedOp::Binary(Operator::Divide) => {
+                if y == 0 {
+                    return Err(DataFusionError::from(
+                        datafusion::arrow::error::ArrowError::DivideByZero,
+                    ));
+                }
+                crate::functions::quotient(x, y, 6)
+            }
+            FixedOp::Round(places) => {
+                let digits = i64::from(self.scale) - places;
+                if digits <= 0 {
+                    return Ok(x);
+                }
+                if digits > 38 {
+                    return Ok(0);
+                }
+                let divisor = 10i128.pow(digits as u32);
+                let rounded = x / divisor
+                    + if (x % divisor).abs() >= divisor / 2 {
+                        x.signum()
+                    } else {
+                        0
+                    };
+                rounded.checked_mul(10i128.pow((-places).max(0) as u32))
+            }
+            _ => unreachable!(),
+        };
+        value
+            .filter(|n| n.unsigned_abs() < 10u128.pow(38))
+            .ok_or_else(overflow)
+    }
+}
+
+impl ScalarUDFImpl for Fixed {
+    fn name(&self) -> &str {
+        match self.op {
+            FixedOp::Binary(Operator::Plus) => "lh_number_add",
+            FixedOp::Binary(Operator::Minus) => "lh_number_sub",
+            FixedOp::Binary(Operator::Multiply) => "lh_number_mul",
+            FixedOp::Binary(_) => "lh_number_div",
+            FixedOp::Round(_) => "lh_number_round",
+        }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(match self.op {
+            FixedOp::Round(n) => DataType::Decimal128(38, n.clamp(0, i64::from(self.scale)) as i8),
+            FixedOp::Binary(Operator::Divide) => FRACTION_TYPE,
+            _ => SUM_TYPE,
+        })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::Decimal128Array;
+        let scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let decimal = |i: usize| {
+            arrays[i]
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(|| DataFusionError::Internal("Expected Decimal128".into()))
+        };
+        let x = decimal(0)?;
+        let y = decimal(arrays.len() - 1)?;
+        let mut values = Vec::with_capacity(x.len());
+        for (a, b) in x.iter().zip(y.iter()) {
+            values.push(a.zip(b).map(|(v, w)| self.apply(v, w)).transpose()?);
+        }
+        let DataType::Decimal128(p, s) = self.return_type(&[])? else {
+            unreachable!()
+        };
+        let result = Decimal128Array::from(values).with_precision_and_scale(p, s)?;
+        if scalar {
+            Ok(ColumnarValue::Scalar(
+                datafusion::scalar::ScalarValue::try_from_array(&result, 0)?,
+            ))
+        } else {
+            Ok(ColumnarValue::Array(Arc::new(result)))
+        }
+    }
+}
+
 /// 式の中の整数の演算を書き換える: 除算は `NUMBER(38,6)`、`+`・`-`・`*` はあふれを検査する。
 fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
+        if let Expr::ScalarFunction(f) = &e
+            && f.func.name() == "round"
+            && (1..=2).contains(&f.args.len())
+            && let DataType::Decimal128(_, scale @ 0..=38) = f.args[0].get_type(schema)?
+        {
+            use datafusion::scalar::ScalarValue;
+            let places = match f.args.get(1) {
+                None => Some(0),
+                Some(Expr::Literal(ScalarValue::Int64(n), _)) => *n,
+                Some(Expr::Negative(n)) => match n.as_ref() {
+                    Expr::Literal(ScalarValue::Int64(Some(n)), _) => n.checked_neg(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(n) = places {
+                if !(-38..=38).contains(&n) {
+                    return Err(DataFusionError::Execution(
+                        "ROUND scale outside -38..38".into(),
+                    ));
+                }
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::Round(n),
+                    scale,
+                    vec![f.args[0].clone()],
+                )));
+            }
+        }
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
+            && matches!(
+                op,
+                Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide
+            )
+        {
+            let l = left.get_type(schema)?;
+            let r = right.get_type(schema)?;
+            let whole = |t: &DataType| is_integer(t) || matches!(t, DataType::Decimal128(_, 0));
+            if (l == SUM_TYPE || r == SUM_TYPE) && whole(&l) && whole(&r) {
+                return Ok(Transformed::yes(Fixed::expr(
+                    FixedOp::Binary(*op),
+                    0,
+                    vec![
+                        cast((**left).clone(), SUM_TYPE),
+                        cast((**right).clone(), SUM_TYPE),
+                    ],
+                )));
+            }
+        }
         if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &e
             && matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
         {

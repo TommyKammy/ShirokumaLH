@@ -778,3 +778,27 @@ async fn cleaning_unicode_labels_and_bounded_distance() {
         assert!(query(sql).await.is_err(), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn number38_checked_arithmetic() {
+    let max = "9".repeat(38);
+    let m = format!("CAST('{max}' AS NUMBER(38,0))");
+    for expr in [
+        format!("{m}+1"),
+        format!("(-{m})-1"),
+        format!("{m}*2"),
+        format!("{m}/1"),
+        format!("ROUND({m},-1)"),
+    ] {
+        let error = query(&format!("SELECT {expr}")).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::NumericValueOutOfRange,
+            "{expr}: {error}"
+        );
+    }
+    check(&format!("SELECT {m}-1 AS a, {m}/{m} AS b, CAST(-2 AS NUMBER)/3 AS c, CAST(NULL AS NUMBER)+1 AS d"),
+        &[Some("99999999999999999999999999999999999998"),Some("1.000000"),Some("-0.666667"),None]).await;
+    check("SELECT ROUND(CAST('-12345678901234567890123456789012345675' AS NUMBER),-1) AS a, TO_NUMBER('12.5',38,0) AS b,ROUND(CAST('-1.5' AS NUMBER(38,1))) AS c",
+        &[Some("-12345678901234567890123456789012345680"),Some("13"),Some("-2")]).await;
+}
