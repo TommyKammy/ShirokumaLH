@@ -200,6 +200,7 @@ class Connection:
         self._cursors: weakref.WeakSet[Cursor] = weakref.WeakSet()
         self.autocommit = True
         self.in_transaction = False
+        self.transaction_id: str | None = None
 
     @property
     def origin(self) -> str:
@@ -267,15 +268,20 @@ class Connection:
         self._ensure_open()
         return transaction(self, table)
 
+    def begin(self) -> None:
+        """Start a local session transaction on an enabled Node Edge."""
+        self.execute("BEGIN").close()
+
     def commit(self) -> None:
+        """Retry an unresolved session with the same operation ID."""
         self._ensure_open()
-        # Statements are auto-committed by the server; COMMIT is a no-op.
-        return None
+        if self.in_transaction:
+            self.execute("COMMIT", operation_id=self.transaction_id).close()
 
     def rollback(self) -> None:
         self._ensure_open()
-        # The server has no multi-statement transactions; ROLLBACK is a no-op.
-        return None
+        if self.in_transaction:
+            self.execute("ROLLBACK").close()
 
     def __enter__(self) -> "Connection":
         self._ensure_open()
@@ -797,6 +803,12 @@ class Cursor:
             self._client_request_id = client_request_id
             self._executing = True
         try:
+            command = bound_sql.strip().removesuffix(";").strip().upper()
+            if command == "COMMIT" and self._connection.in_transaction:
+                if operation_id is None:
+                    operation_id = self._connection.transaction_id
+                else:
+                    self._connection.transaction_id = operation_id
             table, query_id = self._connection._run_sql(
                 bound_sql,
                 page_size=chosen_page_size,
@@ -806,6 +818,14 @@ class Cursor:
                 on_query_id=self._note_header_query_id,
                 client_request_id=client_request_id,
             )
+            if command in ("BEGIN", "BEGIN TRANSACTION", "START TRANSACTION"):
+                from .recovery import _operation
+
+                self._connection.transaction_id = _operation()
+                self._connection.in_transaction = True
+            elif command in ("COMMIT", "ROLLBACK"):
+                self._connection.in_transaction = False
+                self._connection.transaction_id = None
             with self._lock:
                 self._ensure_open_locked()
                 self._set_result_locked(table, query_id)
