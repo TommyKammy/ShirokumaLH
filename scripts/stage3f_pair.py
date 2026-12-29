@@ -81,6 +81,14 @@ with (
         assert a.execute(left).fetchall() == [(2,0)]
         assert b.execute(left).fetchall() == [(2,1)]
         a.rollback()
+        a.begin()
+        b.begin()
+        a.execute("UPDATE aa SET v=v+1 WHERE id=1 AND v=10")
+        b.execute("UPDATE aa SET v=v+2 WHERE v=30 AND id=2")
+        assert a.execute("SELECT SUM(v) FROM aa").fetchone() == (41,)
+        assert b.execute("SELECT SUM(v) FROM aa").fetchone() == (42,)
+        a.rollback()
+        b.rollback()
         a.execute("CREATE TABLE copies (id BIGINT,v BIGINT)")
         for cancel in [True, False]:
             a.begin()

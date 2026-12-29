@@ -293,6 +293,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         const retained = state.locks.filter(k => JSON.stringify(JSON.parse(k).slice(0,3)) !== target);
         const reservations = plan.keys.length ? plan.keys : ["*"];
         const locks = [...retained,...reservations.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
+        const reserved = new Set(locks);
         // No await between conflict check and reservation.
         for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {
           const batch: Batch = JSON.parse(String(other.payload));
@@ -303,7 +304,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
           if (!batch.aborted && batch.locks.some(k => {
             const held = JSON.parse(k);
             return JSON.stringify(held.slice(0,3)) === target &&
-              (held[3] === "*" || !plan.keys.length || locks.includes(k));
+              (held[3] === "*" || !plan.keys.length || reserved.has(k));
           }))
             throw edgeError("COMMIT_CONFLICT","Another transaction has reserved this key.");
         }

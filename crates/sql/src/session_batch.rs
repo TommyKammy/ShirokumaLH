@@ -723,6 +723,9 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         return Err(invalid());
     }
     let mut conditional = None;
+    // Only narrow a reservation when every OR branch of every write
+    // contains an immutable integer ID equality. Unknown coverage is sticky.
+    let mut guarded = Some(std::collections::BTreeSet::new());
     let mut table = String::new();
     let mut rows = BTreeMap::<i64, Row>::new();
     for (i, sql) in statements.iter().enumerate() {
@@ -845,6 +848,24 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 deleted: None,
             });
             let filter = comparison(tail, &mut Default::default(), &prior.change.fields)?;
+            if let Some(keys) = &mut guarded {
+                for branch in tail.split(|t| t.is_word("OR")) {
+                    let point = branch
+                        .split(|t| t.is_word("AND"))
+                        .find_map(|part| match part {
+                            [id, eq, n] if id.is_word("ID") && eq.is_symbol("=") => number(n).ok(),
+                            _ => None,
+                        });
+                    if let Some(id) = point
+                        && keys.len() < 256
+                    {
+                        keys.insert(id);
+                    } else {
+                        guarded = None;
+                        break;
+                    }
+                }
+            }
             let mut change = Row::default();
             match head {
                 [d, f, _] if d.is_word("DELETE") && f.is_word("FROM") => change.deleted = true,
@@ -934,7 +955,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         return Ok(Plan {
             join_table: None,
             table,
-            keys: vec![],
+            keys: guarded.unwrap_or_default().into_iter().collect(),
             sql,
             read: false,
             insert_check: None,
@@ -1312,4 +1333,14 @@ fn deferred_sources() {
         assert!(plan(&[sql.into(), "SELECT v FROM t".into()]).is_err());
         assert!(plan(&[format!("{sql}; DELETE FROM t")]).is_err());
     }
+}
+
+#[test]
+fn reservation_coverage() {
+    let a = "UPDATE t SET v=3 WHERE id=1 AND v=2 OR v=4 AND id=8".to_string();
+    let b = "DELETE FROM t WHERE id=2 AND v>0".to_string();
+    let broad = "DELETE FROM t WHERE id=3 OR v=0".to_string();
+    assert_eq!(plan(&[a.clone(), b.clone()]).unwrap().keys, [1, 2, 8]);
+    assert!(plan(&[a, broad.clone(), b]).unwrap().keys.is_empty());
+    assert!(plan(&[broad]).unwrap().keys.is_empty());
 }
