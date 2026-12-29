@@ -1,6 +1,7 @@
 """Run the original 78 expressions through the local native SQL API."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -402,6 +403,27 @@ def measure(port, dest):
         third_gap(cur, dest)
         fourth_gap(cur, dest)
         fifth_gap(cur, dest)
+        if os.getenv("SHIROKUMA_SESSION_TX") == "1":
+            cur.execute(
+                "CREATE TABLE limits_tx (id BIGINT,v BIGINT,n NUMBER(38,0),f NUMBER(38,38))"
+            )
+            cur.execute("INSERT INTO limits_tx VALUES (1,0,0,0)")
+            cur.execute("BEGIN")
+            cur.execute(
+                "UPDATE limits_tx SET v=-9223372036854775808,n="
+                + "9" * 38
+                + ",f=0."
+                + "1" * 38
+                + " WHERE id=1"
+            )
+            cur.execute("COMMIT")
+            values = cur.execute("SELECT v,n,f FROM limits_tx").fetchone()
+            assert tuple(map(str, values)) == (
+                "-9223372036854775808",
+                "9" * 38,
+                "0." + "1" * 38,
+            ), values
+            print("OK signed minimum and 38-digit transaction round trip")
         assert (
             cur.execute(
                 "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"

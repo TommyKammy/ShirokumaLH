@@ -58,7 +58,14 @@ fn literal(ts: &[Token]) -> Result<String> {
         ] if d.is_word("DATE") => Ok(format!("DATE {}", quote(v))),
         [n] if n.is_word("NULL") => Ok("NULL".into()),
         [n] => numeric(n),
-        [minus, n] if minus.is_symbol("-") => Ok(format!("(-{})", numeric(n)?)),
+        [sign, n] if sign.is_symbol("+") => numeric(n),
+        [sign, n] if sign.is_symbol("-") => {
+            if matches!(&n.kind, Kind::Number(s) if s.trim_start_matches('0') == "9223372036854775808")
+            {
+                return Ok("CAST('-9223372036854775808' AS BIGINT)".into());
+            }
+            Ok(format!("(-{})", numeric(n)?))
+        }
         _ => Err(invalid()),
     }
 }
@@ -67,13 +74,23 @@ fn numeric(t: &Token) -> Result<String> {
         return Err(invalid());
     };
     if let Some((a, b)) = s.split_once('.') {
-        let digits = a.len() + b.len();
+        let digits = a.trim_start_matches('0').len() + b.len();
         if digits > 38 || b.is_empty() || !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
             return Err(invalid());
         }
         return Ok(format!("CAST('{s}' AS DECIMAL({digits},{}))", b.len()));
     }
-    Ok(number(t)?.to_string())
+    if let Ok(value) = number(t) {
+        return Ok(value.to_string());
+    }
+    let magnitude = s.trim_start_matches('0');
+    if !(1..=38).contains(&magnitude.len()) || !magnitude.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "CAST('{magnitude}' AS DECIMAL({},0))",
+        magnitude.len()
+    ))
 }
 
 fn insert(tokens: &[Token]) -> Result<(String, i64, Row)> {
@@ -634,4 +651,28 @@ fn separate_read_target() {
     ])
     .unwrap();
     assert!(p.read && p.table == "B" && !p.sql.contains("42"));
+}
+
+#[test]
+fn signed_and_fixed_point_boundaries() {
+    for (literal, expected) in [
+        (
+            "-9223372036854775808",
+            "CAST('-9223372036854775808' AS BIGINT)",
+        ),
+        ("+9223372036854775807", "9223372036854775807"),
+        ("99999999999999999999999999999999999999", "DECIMAL(38,0)"),
+        ("0.12345678901234567890123456789012345678", "DECIMAL(38,38)"),
+    ] {
+        let batch = plan(&[format!("UPDATE t SET v={literal} WHERE id=1")]).unwrap();
+        assert!(batch.sql.contains(expected), "{}", batch.sql);
+        crate::parse(&batch.sql).unwrap();
+    }
+    for sql in [
+        "UPDATE t SET v=100000000000000000000000000000000000000 WHERE id=1",
+        "UPDATE t SET v=1 WHERE id=9223372036854775808",
+        "UPDATE t SET v=1.12345678901234567890123456789012345678 WHERE id=1",
+    ] {
+        assert!(plan(&[sql.into()]).is_err());
+    }
 }
