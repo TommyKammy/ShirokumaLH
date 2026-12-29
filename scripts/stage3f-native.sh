@@ -125,7 +125,7 @@ run_edge() {
 }
 start edge "$edge" run_edge
 if [[ "${1:-}" == --file-cost ]]; then
-  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2"
+  LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2"
   exit 0
 fi
 if [[ "${1:-}" == --compat78 ]]; then
