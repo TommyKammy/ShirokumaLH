@@ -151,24 +151,30 @@ with (
                 mixed.reverse()
             a.begin()
             a.execute(mixed[0])
-            try:
-                a.execute(mixed[1])
-            except lh.Error as exc:
-                assert exc.code == "FEATURE_NOT_SUPPORTED", exc
-                a.rollback()
-            else:
-                raise AssertionError("mixed source write accepted")
+            a.execute(mixed[1])
+            expected = 40 if reverse else 129
+            assert a.execute("SELECT SUM(v) FROM copies").fetchone() == (expected,)
+            assert b.execute("SELECT COUNT(*) FROM copies").fetchone() == (0,)
+            a.commit()
+            assert b.execute("SELECT SUM(v) FROM copies").fetchone() == (expected,)
+            a.execute("DELETE FROM copies WHERE id>=0")
+            a.execute("UPDATE aa SET v=10 WHERE id=1")
         for cancel in [True, False]:
             a.begin()
             a.execute("INSERT INTO copies SELECT id,v FROM aa")
+            assert a.execute("SELECT SUM(v) FROM copies").fetchone() == (40,)
             assert b.execute("SELECT COUNT(*) FROM copies").fetchone() == (0,)
             a.rollback() if cancel else a.commit()
         for cancel in [True, False]:
             a.begin()
             a.execute("MERGE INTO copies t USING bb s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v")
+            a.execute("UPDATE bb SET v=99 WHERE id=1")
+            assert a.execute("SELECT SUM(v) FROM copies").fetchone() == (60,)
             assert b.execute("SELECT SUM(v) FROM copies").fetchone() == (40,)
             a.rollback() if cancel else a.commit()
         assert b.execute("SELECT SUM(v) FROM copies").fetchone() == (60,)
+        assert b.execute("SELECT SUM(v) FROM bb").fetchone() == (139,)
+        a.execute("UPDATE bb SET v=20 WHERE id=1")
         a.begin()
         a.execute("UPDATE aa SET v=v+2 WHERE v=10")
         a.execute("UPDATE bb SET v=v-2 WHERE v=20")

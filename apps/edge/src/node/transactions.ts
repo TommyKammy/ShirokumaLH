@@ -1,5 +1,6 @@
 // Local single-Edge session coordinator. SQL planning is in the Rust core.
 // Buffered writes are deferred until COMMIT; use the original operation on retry.
+import { captureSource } from "./transaction-source";
 import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 import type { DatabaseSync } from "node:sqlite";
@@ -49,7 +50,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
-    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor) {
+    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor, readInput: (sql:string)=>Promise<Response> = run) {
     operation = operation?.toLowerCase();
     const cmd = sql.trim().replace(/;$/, "").trim().toUpperCase();
     const begin = /^(BEGIN( TRANSACTION)?|START TRANSACTION)$/.test(cmd);
@@ -267,11 +268,14 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
       if (state.pending) throw edgeError("COMMIT_CONFLICT", "Resolve pending COMMIT first.");
       try {
         if (sql.length > 2048) throw edgeError("INVALID_PARAMETER_VALUE","Transaction statement too long.");
-        const statements = [...state.statements, sql];
         const first = core.call({op:"session_batch", statements:[sql]});
         const prior = groups(core,state.statements);
-        const local = first.joinTable ? statements : [...(prior.get(first.table) ?? []),sql];
+        const staged = first.deferred ? await captureSource(core,prior,first.table,sql,readInput) ?? [sql] : [sql];
+        const statements = [...state.statements,...staged];
+        const local = first.joinTable ? statements : [...(prior.get(first.table) ?? []),...staged];
         const plan = core.call({op:"session_batch", statements:local});
+        if (plan.table !== first.table || plan.read !== first.read)
+          throw edgeError("FEATURE_NOT_SUPPORTED","Transaction target changed during staging.");
         if (plan.read) {
           save(state);
           return await run(plan.sql);

@@ -267,7 +267,7 @@ fn preview(
     rows: &BTreeMap<i64, Row>,
     table: &str,
     conditional: Option<&Conditional>,
-    appended: Option<&BTreeMap<String, String>>,
+    appended: &[BTreeMap<String, String>],
 ) -> Result<(String, String)> {
     let from = tokens
         .iter()
@@ -280,7 +280,7 @@ fn preview(
     if !table.is_empty() && table != target {
         // Other tables are read through the normal bound session, without
         // projecting any uncommitted values from the write target.
-        return preview(tokens, &BTreeMap::new(), "", None, None);
+        return preview(tokens, &BTreeMap::new(), "", None, &[]);
     }
     let mut cols = std::collections::BTreeSet::new();
     if !rows.is_empty() {
@@ -400,7 +400,7 @@ fn preview(
         });
     }
     let mut inserts = String::new();
-    if let Some(row) = appended {
+    for row in appended {
         let mut values = Vec::new();
         for c in &cols {
             values.push(row.get(c).ok_or_else(invalid)?.clone());
@@ -408,7 +408,7 @@ fn preview(
         if values.is_empty() {
             values.push("1".into())
         }
-        inserts = format!(" UNION ALL SELECT {}", values.join(","));
+        inserts += &format!(" UNION ALL SELECT {}", values.join(","));
     }
     let mut filter = String::new();
     if projections.is_empty() {
@@ -714,7 +714,7 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
         if !tokens.first().is_some_and(|t| t.is_word("SELECT")) {
             return Err(invalid());
         }
-        let (table, sql) = preview(&tokens, &BTreeMap::new(), &table, None, Some(&row))?;
+        let (table, sql) = preview(&tokens, &BTreeMap::new(), &table, None, &[row])?;
         return Ok(Some(Plan {
             deferred: false,
             table,
@@ -789,6 +789,96 @@ fn uniform_updates(statements: &[String], tail: &[Token]) -> Result<bool> {
     Ok(true)
 }
 
+// Captured INSERT SELECT input is a bounded literal relation. Parse it again
+// on restart and in the engine rather than trusting a client-supplied plan.
+fn captured_insert(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
+    let [ins, into, t, l, rest @ ..] = ts else {
+        return Ok(None);
+    };
+    if !ins.is_word("INSERT") || !into.is_word("INTO") || !l.is_symbol("(") {
+        return Ok(None);
+    }
+    let end = rest
+        .iter()
+        .position(|t| t.is_symbol(")"))
+        .ok_or_else(invalid)?;
+    let mut source = &rest[end + 1..];
+    if !source.first().is_some_and(|t| t.is_word("SELECT"))
+        || source.iter().any(|t| t.is_word("FROM"))
+    {
+        return Ok(None);
+    }
+    let table = ident(t)?;
+    let cols = columns(&rest[..end])?;
+    let mut rows = Vec::new();
+    let mut tuples = Vec::new();
+    loop {
+        let [select, tail @ ..] = source else {
+            return Err(invalid());
+        };
+        if !select.is_word("SELECT") || rows.len() >= 64 {
+            return Err(invalid());
+        }
+        let n = tail
+            .iter()
+            .position(|t| t.is_word("UNION"))
+            .unwrap_or(tail.len());
+        let args = tail[..n]
+            .split(|t| t.is_symbol(","))
+            .map(literal)
+            .collect::<Result<Vec<_>>>()?;
+        if args.len() != cols.len() {
+            return Err(invalid());
+        }
+        tuples.push(format!("({})", args.join(",")));
+        rows.push(cols.iter().cloned().zip(args).collect());
+        if n == tail.len() {
+            break;
+        }
+        let [_, all, more @ ..] = &tail[n..] else {
+            return Err(invalid());
+        };
+        if !all.is_word("ALL") {
+            return Err(invalid());
+        }
+        source = more;
+    }
+    let (sql, read) = match statements {
+        [_] => (
+            format!(
+                "INSERT INTO {table} ({}) VALUES {}",
+                cols.join(","),
+                tuples.join(",")
+            ),
+            false,
+        ),
+        [_, query] => {
+            let mut q = tokenize(query)?;
+            if q.last().is_some_and(|t| t.is_symbol(";")) {
+                q.pop();
+            }
+            if !q.first().is_some_and(|t| t.is_word("SELECT")) {
+                return Err(invalid());
+            }
+            let (target, sql) = preview(&q, &BTreeMap::new(), &table, None, &rows)?;
+            if target != table {
+                return Err(invalid());
+            }
+            (sql, true)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Some(Plan {
+        table,
+        sql,
+        read,
+        keys: vec![],
+        insert_check: None,
+        join_table: None,
+        deferred: false,
+    }))
+}
+
 fn local_plan(statements: &[String]) -> Result<Plan> {
     if statements.is_empty() || statements.len() > 65 {
         return Err(invalid());
@@ -807,7 +897,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         }
         let first = tokens.first().ok_or_else(invalid)?;
         if first.is_word("SELECT") && i + 1 == statements.len() {
-            let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref(), None)?;
+            let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref(), &[])?;
             return Ok(Plan {
                 deferred: false,
                 join_table: None,
@@ -820,6 +910,12 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         }
         if i >= 64 || (conditional.is_some() && first.is_word("INSERT")) {
             return Err(invalid());
+        }
+        if i == 0
+            && sql.ends_with(" /*LH_CAPTURE*/")
+            && let Some(p) = captured_insert(&tokens, statements)?
+        {
+            return Ok(p);
         }
         // Source-bearing DML is bound by the ordinary operation path at
         // COMMIT. Never expose an unmodified target as a transaction preview.
@@ -1470,5 +1566,19 @@ fn guarded_batch_limits() {
             "SELECT v FROM t".into()
         ])
         .is_err()
+    );
+}
+
+#[test]
+fn captured_rows_are_stable() {
+    let sql = "INSERT INTO t (id,v) SELECT 1,10 UNION ALL SELECT 1,20 /*LH_CAPTURE*/";
+    let p = plan(&[sql.into()]).unwrap();
+    assert!(!p.deferred && p.keys.is_empty() && p.sql.ends_with("VALUES (1,10),(1,20)"));
+    let p = plan(&[sql.into(), "SELECT SUM(v) FROM t".into()]).unwrap();
+    assert!(p.read && p.sql.contains("UNION ALL SELECT 10 UNION ALL SELECT 20"));
+    assert!(
+        plan(&["INSERT INTO t (id,v) SELECT 1,2+3".into()])
+            .unwrap()
+            .deferred
     );
 }
