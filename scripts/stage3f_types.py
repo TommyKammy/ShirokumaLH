@@ -191,6 +191,12 @@ def run(port, work):
         assert [t.year for t, in cur.execute("SELECT z FROM epoch_times").fetchall()] == [2000] * 3
         cur.execute("ALTER TABLE epoch_times MODIFY COLUMN z UNSET MASKING POLICY")
         cur.execute("DROP MASKING POLICY tz_replacement")
+        assert cur.execute("""SELECT DATE_PART('year',TO_TIMESTAMP_TZ(z)) AS y1,DATE_PART('year',z::TIMESTAMP_TZ) AS y2
+            FROM boundary_times WHERE id=1""").fetchone() == (2024,2024)
+        a = "SELECT z FROM boundary_times WHERE id=1"
+        b = "SELECT TO_TIMESTAMP_TZ(0) AS z"
+        for query in (a + " UNION ALL " + b, b + " UNION ALL " + a):
+            assert sorted(t.utcoffset().total_seconds() for t, in cur.execute(query).fetchall()) == [0,19800]
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

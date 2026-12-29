@@ -548,7 +548,6 @@ impl ScalarUDFImpl for Conversion {
         if self.name == "to_timestamp_tz" || pair {
             if let Some(t) = types.first()
                 && stored_tz(t)
-                && pair
             {
                 return Ok(Arc::clone(&args.arg_fields[0]));
             }

@@ -1011,6 +1011,54 @@ fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<L
                 keys, selected, None, input,
             )?))
         }
+        LogicalPlan::Union(mut union) => {
+            // The loose UNION schema inherits the left type, so inspect every
+            // input before choosing the physical timestamp representation.
+            let targets: Vec<_> = (0..union.schema.fields().len())
+                .map(|i| {
+                    union
+                        .inputs
+                        .iter()
+                        .filter_map(|p| p.schema().fields().get(i))
+                        .map(|f| f.data_type())
+                        .find(|t| crate::formats::stored_tz(t))
+                        .cloned()
+                })
+                .collect();
+            for input in &mut union.inputs {
+                let mut changed = false;
+                let mut exprs = vec![];
+                for (i, col) in input.schema().columns().into_iter().enumerate() {
+                    let ty = input.schema().field(i).data_type();
+                    let e = Expr::Column(col.clone());
+                    if let Some(Some(target)) = targets.get(i)
+                        && target != ty
+                        && (matches!(ty, DataType::Timestamp(_, Some(_)) | DataType::Null)
+                            || crate::formats::stored_tz(ty))
+                    {
+                        changed = true;
+                        exprs.push(
+                            ScalarUDF::new_from_impl(PairCast(
+                                target.clone(),
+                                Signature::any(1, Volatility::Immutable),
+                            ))
+                            .call(vec![e])
+                            .alias(col.name),
+                        );
+                    } else {
+                        exprs.push(e);
+                    }
+                }
+                if changed {
+                    *input = Arc::new(LogicalPlan::Projection(
+                        datafusion::logical_expr::Projection::try_new(exprs, input.clone())?,
+                    ));
+                }
+            }
+            LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(
+                union.inputs,
+            )?)
+        }
         LogicalPlan::Aggregate(agg) => {
             let input_schema = Arc::clone(agg.input.schema());
             let mut aggr = Vec::with_capacity(agg.aggr_expr.len());
