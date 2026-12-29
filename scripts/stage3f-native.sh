@@ -84,9 +84,15 @@ if [[ "${1:-}" == --stream-tests ]]; then
   exit 0
 fi
 if [[ "${1:-}" == --file-cost ]]; then
-  [[ -n "$project" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   export LH_TRACE_FILES="$work/files"
   set -- --lost-commit "$@"
+fi
+unset LH_EIGHT LH_RESULTS
+if [[ "${1:-}" == --eight ]]; then
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  export LH_EIGHT="$2"
+  set -- --merge-crash after
 fi
 if [[ "${1:-}" == --merge-crash ]]; then
   [[ -n "$project" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
@@ -129,17 +135,21 @@ if [[ "${1:-}" == --file-cost ]]; then
   exit 0
 fi
 if [[ "${1:-}" == --four ]]; then
-  [[ -n "$project" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_four.py "$edge" "$2"
   exit 0
 fi
 if [[ "${1:-}" == --compat78 ]]; then
-  [[ -n "$project" && ! -e "$2" ]] || exit 2
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" ]] || exit 2
   PYTHONPATH=clients/python python3 -B scripts/stage3f_compat.py "$edge" "$2"
   exit 0
 fi
 if [[ "${1:-}" == --merge-crash ]]; then
-  export PYTHONPATH=clients/python:scripts
+  export PYTHONPATH=clients/python:scripts:clients/bi/tests
+  if [[ -n "${LH_EIGHT:-}" ]]; then
+    python3 -B scripts/stage3f_four.py "$edge" "$work/results" eight
+    export LH_RESULTS="$work/results"
+  fi
   LH_MERGE_SESSION=$(python3 -B -c 'import sys; from stage3f_restart import admin_token; print(admin_token(int(sys.argv[1])))' "$edge")
   export LH_MERGE_SESSION
   python3 -B scripts/stage3f_merge_restart.py "$edge" start "$work/op" &

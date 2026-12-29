@@ -1,4 +1,4 @@
-"""Four native transactions and three readers of a disposable local mart."""
+"""Four or eight native transactions and three readers of a disposable local mart."""
 
 import json
 import runpy
@@ -19,7 +19,7 @@ from stage3f_million import load_sales
 from stage3f_restart import admin_token
 
 
-def run(port, output):
+def run(port, output, width=4):
     local_api = runpy.run_path(str(Path(__file__).with_name("stage3f-native.py")))[
         "local_api"
     ]
@@ -64,24 +64,24 @@ def run(port, output):
             )
             return bi.chart_aggregate(answer, profile)
 
-        writers = [cursor(admin_token(port)) for _ in range(4)]
+        writers = [cursor(admin_token(port)) for _ in range(width)]
         analyst = cursor(admin_token(port))
         for c in [*writers, analyst]:
             c.execute("USE WAREHOUSE FOUR_WH")
             c.execute("USE SCHEMA FOUR_DB.S")
             c.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
         assert chart(api, 0) == chart(other, 1) == initial
-        pool = stack.enter_context(ThreadPoolExecutor(7))
+        pool = stack.enter_context(ThreadPoolExecutor(width + 3))
         for turn in range(4):
-            # Same physical file in odd rounds, four distinct files in even rounds.
-            keys = [i + 1 + (0 if turn % 2 else 50000 * i) for i in range(4)]
-            deltas = {str(i): Counter({k: 100 * (i + 1)}) for i, k in enumerate(keys)}
+            # Same physical file in odd rounds, distinct files in even rounds.
+            keys = [i + 1 + (0 if turn % 2 else 50000 * i) for i in range(width)]
+            deltas = {str(i): Counter({k: 100 * (2**i)}) for i, k in enumerate(keys)}
             for i, c in enumerate(writers):
                 c.execute("BEGIN")
                 c.execute(
-                    f"UPDATE mart_sales SET net_sales=net_sales+{i + 1} WHERE id={keys[i]}"
+                    f"UPDATE mart_sales SET net_sales=net_sales+{2**i} WHERE id={keys[i]}"
                 )
-            barrier = threading.Barrier(7, timeout=30)
+            barrier = threading.Barrier(width + 3, timeout=30)
 
             def timed(fn, *args, barrier=barrier):
                 barrier.wait()
@@ -108,14 +108,19 @@ def run(port, output):
             calls = [j.result() for j in jobs]
             overlap = min(t[1] for t in calls) - max(t[0] for t in calls)
             assert overlap > 0
-            sample = {str(i): calls[i][2] for i in range(4)}
+            sample = {str(i): calls[i][2] for i in range(width)}
             sample.update(
                 layout="same" if turn % 2 else "separate",
                 overlap_ms=round(overlap * 1000, 2),
                 ms=[round((end - start) * 1000, 2) for start, end, _ in calls],
             )
             validate_read(
-                initial, changes, deltas, sample, *[v for _, _, v in calls[4:]], count
+                initial,
+                changes,
+                deltas,
+                sample,
+                *[v for _, _, v in calls[width:]],
+                count,
             )
             for delta in deltas.values():
                 changes.update(delta)
@@ -145,4 +150,4 @@ def run(port, output):
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), Path(sys.argv[2]))
+    run(int(sys.argv[1]), Path(sys.argv[2]), 8 if sys.argv[3:] == ["eight"] else 4)
