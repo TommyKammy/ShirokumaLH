@@ -48,7 +48,7 @@ fn candidate(e: &Expr) -> Option<(&AggregateFunction, Measure)> {
 
 pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
     let n = agg.group_expr.len();
-    if agg.aggr_expr.len() < 2
+    if agg.aggr_expr.is_empty()
         || agg
             .group_expr
             .iter()
@@ -62,6 +62,7 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
         .into_iter()
         .map(Expr::Column)
         .collect::<Vec<_>>();
+    let mut changed = false;
     let mut keep = vec![];
     let mut used = vec![false; agg.aggr_expr.len()];
     for (i, e) in agg.aggr_expr.iter().enumerate() {
@@ -87,13 +88,15 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
                 }
             }
         }
-        if matches.len() < 2 {
+        // DataFusion has a vectorized standalone COUNT(DISTINCT).
+        if matches.len() == 1 && kind == Measure::Count {
             keep.push(e.clone());
             continue;
         }
         let input = f.params.args[0].get_type(agg.input.schema())?;
-        let DataType::Decimal128(_, scale) = input else {
-            unreachable!()
+        let DataType::Decimal128(_, scale @ 0..=38) = input else {
+            keep.push(e.clone());
+            continue;
         };
         let name = format!("__lh_distinct_pair_{i}");
         if agg.schema.has_column_with_unqualified_name(&name) {
@@ -104,6 +107,7 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
             func: aggregate(input, scale),
             params,
         };
+        changed = true;
         keep.push(Expr::AggregateFunction(expr).alias(&name));
         for (index, measure) in matches {
             used[index] = true;
@@ -120,7 +124,7 @@ pub(super) fn combine(agg: Aggregate) -> Result<LogicalPlan> {
             fields[n + index] = result.alias_qualified(q.cloned(), field.name());
         }
     }
-    if keep.len() == agg.aggr_expr.len() {
+    if !changed {
         return Ok(LogicalPlan::Aggregate(agg));
     }
     let inner = Aggregate::try_new(agg.input, agg.group_expr, keep)?;
@@ -231,6 +235,8 @@ fn finish(scale: i8, measure: Measure) -> ScalarUDF {
 #[derive(Debug, Default)]
 struct Keys {
     pages: Vec<(i128, roaring::RoaringBitmap)>,
+    dispersed: bool,
+    narrow: datafusion::common::HashSet<i32>,
     wide: datafusion::common::HashSet<i128>,
     scale: i8,
 }
@@ -241,11 +247,38 @@ const PAGE_BITS: u32 = 22;
 const PAGE_MASK: i128 = (1 << PAGE_BITS) - 1;
 
 impl Keys {
+    fn fallback(&mut self, x: i128) {
+        if let Ok(n) = i32::try_from(x) {
+            self.narrow.insert(n);
+        } else {
+            self.wide.insert(x);
+        }
+    }
+    fn insert(&mut self, x: i128) {
+        if let Some(page) = self.page(x & !PAGE_MASK) {
+            page.insert((x & PAGE_MASK) as u32);
+        } else {
+            self.fallback(x);
+        }
+    }
     fn page(&mut self, base: i128) -> Option<&mut roaring::RoaringBitmap> {
+        if self.dispersed {
+            return None;
+        }
         if let Some(i) = self.pages.iter().position(|(key, _)| *key == base) {
             return Some(&mut self.pages[i].1);
         }
         if self.pages.len() == 4 {
+            // If the first four ranges barely filled, avoid probing all
+            // four bitmaps per row. Move their keys exactly once.
+            if self.pages.iter().map(|(_, p)| p.len()).sum::<u64>() < 4096 {
+                self.dispersed = true;
+                for (prefix, page) in std::mem::take(&mut self.pages) {
+                    for v in page {
+                        self.fallback(prefix | i128::from(v));
+                    }
+                }
+            }
             return None;
         }
         self.pages.push((base, roaring::RoaringBitmap::new()));
@@ -259,23 +292,31 @@ impl Accumulator for Keys {
             .as_any()
             .downcast_ref::<Decimal128Array>()
             .ok_or_else(|| DataFusionError::Internal("Expected decimal keys".into()))?;
-        for x in xs.iter().flatten() {
-            if let Some(page) = self.page(x & !PAGE_MASK) {
-                page.insert((x & PAGE_MASK) as u32);
-            } else {
-                self.wide.insert(x);
+        if self.dispersed {
+            for x in xs.iter().flatten() {
+                self.fallback(x);
+            }
+        } else {
+            for x in xs.iter().flatten() {
+                self.insert(x);
             }
         }
         Ok(())
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut bytes = Vec::new();
-        for (base, page) in &self.pages {
+        // DataFusion consumes state here. Release hash tables before the
+        // next partition starts merging its partial results.
+        let mut bytes = Vec::with_capacity(1 + self.narrow.len() * 4);
+        bytes.push(self.pages.len() as u8);
+        for (base, page) in self.pages.drain(..) {
             bytes.extend_from_slice(&base.to_le_bytes());
             page.serialize_into(&mut bytes)?;
         }
-        let values = Decimal128Array::from_iter_values(self.wide.iter().copied())
+        for n in std::mem::take(&mut self.narrow) {
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        let values = Decimal128Array::from_iter_values(std::mem::take(&mut self.wide))
             .with_precision_and_scale(38, self.scale)?;
         Ok(vec![
             ScalarValue::Binary(Some(bytes)),
@@ -297,7 +338,9 @@ impl Accumulator for Keys {
         for bytes in sets.iter().flatten() {
             use std::io::Read;
             let mut input = bytes;
-            while !input.is_empty() {
+            let mut count = [0];
+            input.read_exact(&mut count)?;
+            for _ in 0..count[0] {
                 let mut prefix = [0; 16];
                 input.read_exact(&mut prefix)?;
                 let base = i128::from_le_bytes(prefix);
@@ -305,9 +348,15 @@ impl Accumulator for Keys {
                 if let Some(page) = self.page(base) {
                     *page |= values;
                 } else {
-                    self.wide
-                        .extend(values.iter().map(|v| base | i128::from(v)));
+                    for v in values.iter() {
+                        self.fallback(base | i128::from(v));
+                    }
                 }
+            }
+            while !input.is_empty() {
+                let mut n = [0; 4];
+                input.read_exact(&mut n)?;
+                self.insert(i32::from_le_bytes(n).into());
             }
         }
         for list in lists.iter().flatten() {
@@ -331,6 +380,8 @@ impl Accumulator for Keys {
                 + i256::from_i128(offsets);
             total.add(sum, page.len())?;
         }
+        let small = self.narrow.iter().copied().map(i64::from).sum::<i64>();
+        total.add(i256::from_i128(small.into()), self.narrow.len() as u64)?;
         for &x in &self.wide {
             total.add(i256::from_i128(x), 1)?;
         }
@@ -339,6 +390,7 @@ impl Accumulator for Keys {
 
     fn size(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.narrow.capacity() * 5
             + self.wide.capacity() * 17
             + self.pages.capacity() * std::mem::size_of::<(i128, roaring::RoaringBitmap)>()
             + self
@@ -380,6 +432,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_page_and_hash_states_deduplicate_in_both_orders() {
+        let large = 10i128.pow(37);
+        let mut values = (0..5000).map(i128::from).collect::<Vec<_>>();
+        values.extend([large, -large, 1 << 25, 1 << 28, 1 << 32]);
+        let expected = pair(&DecimalTotal {
+            total: i256::from_i128(values.iter().sum()),
+            count: values.len() as u64,
+            scale: 0,
+            average: false,
+        })
+        .unwrap();
+        for reverse in [false, true] {
+            let mut merged = Keys::default();
+            for sparse_first in [reverse, !reverse] {
+                let mut v = values.clone();
+                if sparse_first {
+                    v.reverse();
+                }
+                let mut source = Keys::default();
+                source
+                    .update_batch(&[Arc::new(Decimal128Array::from(v))])
+                    .unwrap();
+                assert_eq!(source.dispersed, sparse_first);
+                let arrays = source
+                    .state()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_array().unwrap())
+                    .collect::<Vec<_>>();
+                merged.merge_batch(&arrays).unwrap();
+            }
+            assert_eq!(merged.evaluate().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dispersed_memory_is_lower_than_retractable_state() {
+        for multiplier in [19997i128, 10i128.pow(32) + 177] {
+            let xs: ArrayRef = Arc::new(Decimal128Array::from_iter_values(
+                (0..100000).map(|i| i128::from(i) * multiplier),
+            ));
+            let mut prior = UniqueTotal {
+                inner: DecimalTotal {
+                    total: i256::ZERO,
+                    count: 0,
+                    scale: 0,
+                    average: false,
+                },
+                keys: Default::default(),
+            };
+            let mut keys = Keys::default();
+            prior.update_batch(std::slice::from_ref(&xs)).unwrap();
+            keys.update_batch(&[xs]).unwrap();
+            assert_eq!(keys.evaluate().unwrap(), pair(&prior.inner).unwrap());
+            eprintln!(
+                "100k keys stride={multiplier} old_bytes={} new_bytes={}",
+                prior.size(),
+                keys.size()
+            );
+            assert!(keys.size() < prior.size());
+        }
+    }
+
+    #[test]
     fn merge_routes_partial_pages_by_value_not_slot() {
         let large = 10i128.pow(37);
         let values = [
@@ -403,6 +519,7 @@ mod tests {
             local
                 .update_batch(&[Arc::new(Decimal128Array::from(part.to_vec()))])
                 .unwrap();
+            assert!(local.dispersed);
             let arrays = local
                 .state()
                 .unwrap()

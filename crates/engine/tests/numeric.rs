@@ -549,7 +549,7 @@ async fn distinct_fusion_preserves_names_groups_and_filter_boundaries() {
             .unwrap()
             .display_indent()
             .to_string();
-        assert!(!plan.contains("lh_unique_pair("), "{plan}");
+        assert_eq!(plan.matches("lh_unique_pair(").count(), 2, "{plan}");
     }
 }
 
