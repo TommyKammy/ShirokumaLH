@@ -1163,6 +1163,29 @@ fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<L
         }
     }
     let plan = match plan {
+        LogicalPlan::Distinct(Distinct::On(mut on)) => {
+            let schema = on.input.schema();
+            // DISTINCT ON requires the ORDER BY prefix to match the keys.
+            // Only comparisons use instants; project the complete chosen row.
+            for key in on
+                .on_expr
+                .iter_mut()
+                .chain(on.sort_expr.iter_mut().flatten().map(|sort| &mut sort.expr))
+            {
+                *key = rewrite_division(key.clone(), schema)?
+                    .transform_data(|expr| instant(expr, schema))?
+                    .data;
+            }
+            for expr in &mut on.select_expr {
+                *expr = keep_name(expr, rewrite_division(expr.clone(), schema)?)?;
+            }
+            LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
+                on.on_expr,
+                on.select_expr,
+                on.sort_expr,
+                on.input,
+            )?))
+        }
         LogicalPlan::Distinct(Distinct::All(input))
             if input.schema().fields().iter().any(|f| {
                 crate::formats::stored_tz(f.data_type())

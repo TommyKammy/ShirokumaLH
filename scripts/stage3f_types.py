@@ -244,6 +244,10 @@ def run(port, work):
         assert [[v.utcoffset().total_seconds() for v in r[:3]] for r in dual] == [[19800]*3,[-12600]*3], dual
         assert [r[3] for r in dual] == [1,0] and all(str(t)=="00:30:00.123456" for t in dual[0][4:]), dual
         assert dual[1][4:] == (None,None,None), dual
+        picked = cur.execute("SELECT DISTINCT ON (z) z FROM boundary_times WHERE z IS NOT NULL").fetchall()
+        assert len(picked) == 1 and picked[0][0].utcoffset().total_seconds() in (19800,-12600), picked
+        picked = cur.execute("SELECT DISTINCT ON (z) z,id FROM boundary_times ORDER BY z NULLS LAST,id DESC").fetchall()
+        assert len(picked)==2 and picked[0][1]==2 and picked[0][0].utcoffset().total_seconds()==-12600 and picked[1]==(None,3), picked
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
