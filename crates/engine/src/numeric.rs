@@ -104,7 +104,7 @@ impl TypePlanner for SnowflakeTypePlanner {
 }
 
 #[derive(Debug, Default)]
-pub struct NumericRules;
+pub struct NumericRules(pub std::collections::BTreeMap<String, String>);
 
 fn is_integer(t: &DataType) -> bool {
     matches!(
@@ -365,12 +365,12 @@ fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
 }
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct OffsetCalendar {
+pub(crate) struct OffsetAware {
     native: Arc<ScalarUDF>,
     signature: Signature,
 }
 
-impl OffsetCalendar {
+impl OffsetAware {
     pub(crate) fn wrap(native: Arc<ScalarUDF>) -> ScalarUDF {
         ScalarUDF::new_from_impl(Self {
             native,
@@ -379,7 +379,28 @@ impl OffsetCalendar {
     }
 }
 
-impl ScalarUDFImpl for OffsetCalendar {
+impl ScalarUDFImpl for OffsetAware {
+    fn simplify(
+        &self,
+        args: Vec<Expr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        if self.name() == "coalesce" {
+            self.native.inner().simplify(args, info)
+        } else {
+            Ok(datafusion::logical_expr::simplify::ExprSimplifyResult::Original(args))
+        }
+    }
+    fn conditional_arguments<'a>(
+        &self,
+        args: &'a [Expr],
+    ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
+        self.native.inner().conditional_arguments(args)
+    }
+    fn short_circuits(&self) -> bool {
+        self.native.inner().short_circuits()
+    }
+
     fn name(&self) -> &str {
         self.native.name()
     }
@@ -387,6 +408,18 @@ impl ScalarUDFImpl for OffsetCalendar {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if self.name() == "coalesce" {
+            // Defer heterogeneous timestamp branches until the analyzer can insert PairCast.
+            if types.iter().any(crate::formats::stored_tz)
+                && types.iter().all(|t| {
+                    crate::formats::stored_tz(t)
+                        || matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
+                })
+            {
+                return Ok(types.to_vec());
+            }
+            return self.native.inner().coerce_types(types);
+        }
         if let [DataType::Utf8 | DataType::Utf8View, t] = types
             && crate::formats::stored_tz(t)
         {
@@ -424,7 +457,7 @@ impl ScalarUDFImpl for OffsetCalendar {
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::TimeUnit;
-        if !crate::formats::stored_tz(&args.args[1].data_type()) {
+        if self.name() == "coalesce" || !crate::formats::stored_tz(&args.args[1].data_type()) {
             return self.native.invoke_with_args(args);
         }
         let trunc = self.name() == "date_trunc";
@@ -496,7 +529,64 @@ impl ScalarUDFImpl for OffsetCalendar {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PairCast(DataType, Signature);
+impl ScalarUDFImpl for PairCast {
+    fn name(&self) -> &str {
+        "__lh_pair_cast"
+    }
+    fn signature(&self) -> &Signature {
+        &self.1
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(self.0.clone())
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let input = &args.args[0];
+        let scalar = matches!(input, ColumnarValue::Scalar(_));
+        let a = input
+            .clone()
+            .into_array(if scalar { 1 } else { args.number_rows })?;
+        let out = crate::formats::native_pairs(&a, &self.0)?;
+        if scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+        } else {
+            Ok(ColumnarValue::Array(out))
+        }
+    }
+}
+
+fn align_branches(branches: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
+    let types = branches
+        .iter()
+        .map(|e| e.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(target) = types.iter().find(|t| crate::formats::stored_tz(t)).cloned() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (branch, t) in branches.into_iter().zip(types) {
+        if matches!(t, DataType::Timestamp(_, Some(_))) {
+            *branch = ScalarUDF::new_from_impl(PairCast(
+                target.clone(),
+                Signature::any(1, Volatility::Immutable),
+            ))
+            .call(vec![branch.clone()]);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    rewrite_with_formats(expr, schema, &Default::default())
+}
+
+fn rewrite_with_formats(
+    expr: Expr,
+    schema: &DFSchema,
+    formats: &std::collections::BTreeMap<String, String>,
+) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
         // SQL planning can see an AVG before the aggregate analyzer replaces
         // it. Recompute wide products using the analyzed child scales.
@@ -512,11 +602,38 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         } else {
             e
         };
+        let mut e = e;
+        let changed = match &mut e {
+            Expr::Case(c) => align_branches(
+                c.when_then_expr
+                    .iter_mut()
+                    .map(|(_, v)| v.as_mut())
+                    .chain(c.else_expr.as_deref_mut())
+                    .collect(),
+                schema,
+            )?,
+            Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case("coalesce") => {
+                align_branches(f.args.iter_mut().collect(), schema)?
+            }
+            _ => false,
+        };
+        if changed {
+            return Ok(Transformed::yes(e));
+        }
         if let Expr::Cast(c) = &e
-            && c.field.data_type() == &DataType::Date32
+            && matches!(
+                c.field.data_type(),
+                DataType::Date32 | DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+            )
             && crate::formats::stored_tz(&c.expr.get_type(schema)?)
         {
-            return Ok(Transformed::yes(crate::formats::stored_date(
+            return Ok(Transformed::yes(crate::formats::stored_conversion(
+                formats,
+                if c.field.data_type() == &DataType::Date32 {
+                    "to_date"
+                } else {
+                    "to_varchar"
+                },
                 *c.expr.clone(),
             )));
         }
@@ -804,7 +921,8 @@ fn keep_name(original: &Expr, rewritten: Transformed<Expr>) -> Result<Expr> {
     })
 }
 
-fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<LogicalPlan>> {
+    let rewrite_division = |e, s: &DFSchema| rewrite_with_formats(e, s, &rules.0);
     use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn};
     // Join.on stores equijoin keys separately, without a BinaryExpr.
     let mut plan = plan;
@@ -979,7 +1097,9 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 
 impl AnalyzerRule for NumericRules {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        Ok(plan.transform_up_with_subqueries(rewrite_node)?.data)
+        Ok(plan
+            .transform_up_with_subqueries(|p| rewrite_node(p, self))?
+            .data)
     }
 
     fn name(&self) -> &str {

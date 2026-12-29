@@ -732,11 +732,15 @@ impl ScalarUDFImpl for Conversion {
     }
 }
 
-pub(crate) fn stored_date(expr: datafusion::logical_expr::Expr) -> datafusion::logical_expr::Expr {
+pub(crate) fn stored_conversion(
+    params: &BTreeMap<String, String>,
+    name: &'static str,
+    expr: datafusion::logical_expr::Expr,
+) -> datafusion::logical_expr::Expr {
     ScalarUDF::new_from_impl(Conversion {
-        name: "to_date",
+        name,
         aliases: vec![],
-        params: BTreeMap::new(),
+        params: params.clone(),
         signature: Signature::any(1, Volatility::Stable),
     })
     .call(vec![expr])

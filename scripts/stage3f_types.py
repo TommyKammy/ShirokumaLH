@@ -172,6 +172,14 @@ def run(port, work):
         for grouping in ("ROLLUP(z)", "CUBE(z)", "GROUPING SETS ((z), ())"):
             counts = cur.execute(f"SELECT COUNT(*) FROM epoch_times GROUP BY {grouping}").fetchall()
             assert counts == [(3,), (3,)], (grouping, counts)
+        projected = cur.execute("""SELECT COALESCE(z,TO_TIMESTAMP_TZ(0)) AS a,
+            CASE WHEN z IS NULL THEN TO_TIMESTAMP_TZ(0) ELSE z END AS b,
+            CAST(z AS VARCHAR) AS s, z::VARCHAR AS t, TO_VARCHAR(z) AS u FROM boundary_times ORDER BY id""").fetchall()
+        assert [int(a.utcoffset().total_seconds()) for a,*_ in projected] == [19800,-12600,0], projected
+        assert all(a == b and s == t == u for a,b,s,t,u in projected), projected
+        cur.execute("ALTER SESSION SET TIMESTAMP_OUTPUT_FORMAT='YYYY-MM-DD HH24:MI TZHTZM'")
+        assert cur.execute("SELECT z::VARCHAR FROM boundary_times WHERE id=1").fetchone()[0] == "2024-01-01 00:30 +0530"
+        cur.execute("ALTER SESSION UNSET TIMESTAMP_OUTPUT_FORMAT")
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

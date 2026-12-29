@@ -2345,7 +2345,7 @@ pub fn base_session(security: &SecurityContext) -> SessionContext {
         .iter()
         .position(|r| r.name() == datafusion::optimizer::AnalyzerRule::name(&TypeCoercion::new()))
         .unwrap_or(rules.len());
-    rules.insert(at, Arc::new(NumericRules));
+    rules.insert(at, Arc::new(NumericRules(security.formats.clone())));
     let mut state = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(crate::runtime::env())
