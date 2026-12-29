@@ -978,14 +978,16 @@ DROP TAG sensitivity;
 | `SELECT ... FROM t AT｜BEFORE (...)` | 1B | WH | 同上 | sqlparser | 可 |
 | `INSERT INTO t [(列)] VALUES｜SELECT` | 0 | WH | `INSERT` | sqlparser | 可 |
 | `INSERT OVERWRITE INTO t VALUES｜SELECT` | 1B | WH | `INSERT`、`DELETE`、入力表の `SELECT` | sqlparser | [可](../measurements/1b-06-merge.md) |
-| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可（実行は単一表と WHERE のみ。FROM は未対応） |
-| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（実行は単一表と WHERE のみ。USING は未対応） |
+| `UPDATE t SET ... [FROM ...] [WHERE ...]` | 0 | WH | `UPDATE`（条件で読む列は `SELECT`） | sqlparser | 可（FROMはキー一致の結合に限定） |
+| `DELETE FROM t [USING ...] [WHERE ...]` | 0 | WH | `DELETE` | sqlparser | 可（USINGはキー一致の結合に限定） |
 | `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...` | 1B | WH | 対象と入力の `SELECT`、使う句に応じた `UPDATE`・`DELETE`・`INSERT` | sqlparser | [可](../measurements/1b-06-merge.md) |
 | `EXPLAIN [USING TEXT｜JSON] <文>` | 1A | WH | 文の実行に必要な権限 | sqlparser | 可（問い合わせのプラン。JSONでもポリシーとSecure Viewの可視性を適用） |
 | `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK` | 範囲外 | 制御 | ― | 手書き | 可 |
 
 - `UPDATE`・`DELETE`・`MERGE` で使う値と、行アクセスポリシーのあるテーブルへの `TRUNCATE`・`INSERT OVERWRITE` の制限は §8.4。
-- すべての文は自動コミット。複数の文にまたがるトランザクションは持たない（§11）。`BEGIN`・`START TRANSACTION` は `FEATURE_NOT_SUPPORTED`。開いているトランザクションがないので、`COMMIT`・`ROLLBACK` は何もせず成功を返す（Snowflakeでも、トランザクションがないときの `COMMIT` は成功する）。
+- 既定は文ごとの自動コミット。Nativeで `SHIROKUMA_SESSION_TX=1` を設定した単一Node Edgeでは `BEGIN`・`START TRANSACTION` から確定または取消まで変更を保留する。複数表は共有エンジンとローカルジャーナルを使用。最大64書込み文、16表。複数表の確定は各表で変更スナップショットが必要。
+- 整数IDの点指定・IN・限定BETWEENは表ごとに最大256キー。その他のUPDATE・DELETEは表ごとに1文で、同一表の他の書込みと混在不可。対象表の書込みを予約し、確定時に条件を評価する。列と文字列・DATE・数値リテラルの比較、IS [NOT] NULL、AND・ORを扱う。括弧付き条件、列同士の比較、ID列の変更は対象外。既存のINSERTは整数ID指定。
+- 未確定変更の参照は単表または2表の等値内部結合。例 `SELECT SUM(a.v) AS x, SUM(b.v) AS y FROM a JOIN b ON a.id=b.id`。列は表名修飾、集計はSUM・AVG・MIN・MAX・COUNTに限定。結合時の表別名、追加WHERE、GROUP BYは対象外。1文ごとに評価し、複数文の同一スナップショットは保証しない。
 - 変換ツール（dbt、SQLMeshなど）が `BEGIN` を発行すると失敗する。変換ツールのADRでは、`BEGIN` を発行しない設定や実装が使えるかを確かめる。
 - 複数テーブルへの `INSERT ALL｜FIRST` は、複数のテーブルへの書き込みを1つの文として原子的にできるまで対象外とする（段階は未定）。
 
@@ -1014,7 +1016,7 @@ DROP TAG sensitivity;
 - **DATEADD/DATEDIFF のタイムゾーン**: タイムゾーン付き時刻は保持したタイムゾーンのローカル時刻で暦計算する。夏時間の曖昧な時刻は最早の解釈を使い、存在しない結果時刻は `INVALID_VALUE_FOR_TYPE` で拒否する。
 - **DECODE の内部形式（履歴・アップロード）**: 履歴ビュー（`crates/sql/src/history.rs`）は引用符・バックスラッシュを含む検索値を UTF-8 バイト列の16進で `CAST(__lh_text_from_hex('<hex>') AS VARCHAR)` として生成する。Web アップロード（`apps/edge/src/upload.ts`）の `INSERT ... VALUES` は、引用符・バックスラッシュを含む文字列セルを `CAST(decode('<hex>', 'hex') AS VARCHAR)` として生成する。エンジンは `INSERT ... VALUES` 内の「16進文字列 + `'hex'`（大文字小文字を区別しない）」の2引数 `decode` だけを `__lh_text_from_hex('<hex>')` に変換し、通常の `DECODE` としては受け付けない。`SELECT` など他の場所の2引数 `decode('<hex>', 'hex')` は `SYNTAX_ERROR` とする。
 
-**3A-05 の未対応・制限の要約**: `DATEADD`/`DATEDIFF` の TIME 型・文字列入力、`LISTAGG` の NULL 区切りとウィンドウ/filter の併用・リテラル以外の区切り、`SAMPLE` の ROWS/SEED/明示方式、`UPDATE ... FROM`・`DELETE ... USING`、CTAS の TIMESTAMP/TIME、分割表への DML は明示エラーで未対応。gzip ステージ直接参照は CSV の `AUTO`/`NONE`/`GZIP` に限る。`EXPLAIN` の公開内部関数を型カタログなしで直接呼ぶ経路は型情報を保持しない。
+**3A-05 当時の未対応・制限の要約（現状は§11優先）**: `DATEADD`/`DATEDIFF` の TIME 型・文字列入力、`LISTAGG` の NULL 区切りとウィンドウ/filter の併用・リテラル以外の区切り、`SAMPLE` の ROWS/SEED/明示方式、`UPDATE ... FROM`・`DELETE ... USING`、CTAS の TIMESTAMP/TIME、分割表への DML は明示エラーで未対応。gzip ステージ直接参照は CSV の `AUTO`/`NONE`/`GZIP` に限る。`EXPLAIN` の公開内部関数を型カタログなしで直接呼ぶ経路は型情報を保持しない。
 
 ### 9.12 クエリの管理とメタデータ
 
@@ -1335,7 +1337,7 @@ model は登録した SQL 名を表す文字列リテラル。省略形の関数
 | `TIME` | `time` | 0 | マイクロ秒精度（Snowflakeはナノ秒まで） |
 | `TIMESTAMP_NTZ`、`DATETIME` | `timestamp` | 0 | マイクロ秒精度。Iceberg v3の `timestamp_ns` への移行は別に決める |
 | `TIMESTAMP_LTZ` | `timestamptz` | 0 | 表示はセッションの `TIMEZONE` に変換する |
-| `TIMESTAMP_TZ` | `timestamptz` | 1A | **差異**: 入力の時差（オフセット）を保持せず、UTCに変換して保存する。表示は常にUTC（`+0000`）。`TIMESTAMP_LTZ` とは論理型で区別し、表示が `TIMEZONE` に従わない点が異なる |
+| `TIMESTAMP_TZ` | 新規はUTC時刻と時差の構造体、旧列は `timestamptz` | 1A・3F | 新規列の時差を分単位で保持。旧列に元の時差はない（§11） |
 | `TIMESTAMP` | `TIMESTAMP_NTZ` の別名 | 0 | Snowflakeの既定と同じ |
 | `VARIANT`、`OBJECT`、`ARRAY` | `string`（JSON） | 2 | 論理型ごとに保存時に検証する。§10.1.1 |
 | `GEOGRAPHY`、`GEOMETRY` | ― | 範囲外 | |
@@ -1422,7 +1424,7 @@ DataFusionの既定の振る舞いがこの規則と違う場合は、エンジ�
 |---|---|---|---|
 | テナント | 組織の中に複数のアカウント | 1デプロイ＝1アカウント。ORGADMINはない | シングルテナント（ADR-0001 §1） |
 | 認証 | `PASSWORD`、キーペア、SSOをSQLで設定 | ログインはBetter Authが扱う。SQLではユーザーとログインIDの対応と属性だけを扱う | 認証はIdentity層に任せる |
-| トランザクション | 複数の文にまたがるトランザクション | 既定は自動コミット。Nativeのセッション機能有効時はBEGIN・COMMIT・ROLLBACK、整数ID指定の更新、2〜16表の原子的バッチに対応 | 単一Edgeと共有エンジンに限定 |
+| トランザクション | 複数の文にまたがるトランザクション | 既定は自動コミット。Nativeのセッション機能有効時はBEGIN・COMMIT・ROLLBACK、整数ID指定・条件更新、2表JOIN、2〜16表の原子的バッチに対応 | 単一Edgeと共有エンジンに限定 |
 | 整数型 | `NUMBER(38,0)` の別名 | 64ビット整数と明示的なNUMBER(38,s)を区別。混合演算と高精度集計に対応 | 暗黙変換の全組合せは未検証 |
 | `TIMESTAMP_TZ` | オフセットを保持 | 新規列はUTCマイクロ秒と分単位のオフセットを保持。比較はUTC、暦演算は行の時差を使用 | 旧UTC列の元の時差は復元不可 |
 | Fail-safe | 保持期間の後に7日間 | なし | 個人運用のスコープ外 |
