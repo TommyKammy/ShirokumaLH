@@ -375,6 +375,9 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         } else {
             e
         };
+        if matches!(e, Expr::Between(_) | Expr::InList(_)) {
+            return e.map_children(|child| instant(child, schema));
+        }
         if let Expr::BinaryExpr(b) = &e
             && matches!(
                 b.op,
@@ -617,7 +620,30 @@ fn keep_name(original: &Expr, rewritten: Transformed<Expr>) -> Result<Expr> {
 }
 
 fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn};
     let plan = match plan {
+        LogicalPlan::Distinct(Distinct::All(input))
+            if input
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| crate::formats::stored_tz(f.data_type())) =>
+        {
+            // Group by absolute instant while returning one complete original row.
+            let selected: Vec<_> = input
+                .schema()
+                .columns()
+                .into_iter()
+                .map(Expr::Column)
+                .collect();
+            let keys = selected
+                .iter()
+                .map(|e| instant(e.clone(), input.schema()).map(|t| t.data))
+                .collect::<Result<Vec<_>>>()?;
+            LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
+                keys, selected, None, input,
+            )?))
+        }
         LogicalPlan::Aggregate(agg) => {
             let input_schema = Arc::clone(agg.input.schema());
             let mut aggr = Vec::with_capacity(agg.aggr_expr.len());

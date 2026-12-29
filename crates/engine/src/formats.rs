@@ -276,7 +276,7 @@ pub(crate) fn store_tz(
     )?))
 }
 
-fn offset_type() -> DataType {
+pub(crate) fn offset_type() -> DataType {
     use datafusion::arrow::datatypes::Field;
     DataType::Struct(
         vec![

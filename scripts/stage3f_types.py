@@ -64,6 +64,20 @@ def zones(row):
     ], values
 
 
+CALENDAR = """SELECT DATEADD(hour,2,DATEADD(month,1,event_at)) AS shifted,
+DATEDIFF(minute,event_at,TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z')) AS elapsed,
+TO_CHAR(DATEADD(day,-1,event_at),'YYYY-MM-DD HH24:MI:SS TZH:TZM') AS rendered
+FROM copied_times WHERE id=1"""
+
+
+def calendar(row):
+    assert (
+        type(row[0]) is datetime and row[0].isoformat() == "2024-02-01T14:00:00+05:30"
+    ), row
+    assert type(row[1]) is int and row[1] == 0, row
+    assert row[2] == "2023-12-31 12:00:00 +05:30", row
+
+
 def offsets(rows):
     values = [r[0].isoformat() if r[0] is not None else None for r in rows]
     assert values == ["2024-01-01T12:00:00+05:30", "2024-01-01T03:00:00-03:30", None], (
@@ -244,6 +258,41 @@ def run(port, work):
                 assert "Ambiguous or nonexistent" in str(exc), exc
             else:
                 raise AssertionError(local)
+        cur.execute("CREATE TABLE copied_times AS SELECT id,event_at FROM saved_times")
+        cur.execute(
+            "CREATE TABLE projected_times AS SELECT id,TO_TIMESTAMP_TZ(raw_ts) AS event_at FROM raw_times"
+        )
+        for table in ("copied_times", "projected_times"):
+            offsets(cur.execute(f"SELECT event_at FROM {table} ORDER BY id").fetchall())
+        calendar(cur.execute(CALENDAR).fetchone())
+        fold = cur.execute(
+            "SELECT DATEDIFF(minute,a,b),DATEADD(hour,0,b),DATEADD(hour,1,a) FROM (SELECT TO_TIMESTAMP_LTZ('2024-11-03T01:30:00-04:00') a,TO_TIMESTAMP_LTZ('2024-11-03T01:30:00-05:00') b) t"
+        ).fetchone()
+        assert fold[0] == 60 and all(
+            v.isoformat() == "2024-11-03T01:30:00-05:00" for v in fold[1:]
+        ), fold
+        dedup = cur.execute("SELECT DISTINCT event_at FROM copied_times").fetchall()
+        assert (
+            len(dedup) == 2
+            and (None,) in dedup
+            and any(
+                r[0] is not None
+                and r[0].isoformat()
+                in ("2024-01-01T12:00:00+05:30", "2024-01-01T03:00:00-03:30")
+                for r in dedup
+            )
+        ), dedup
+        for predicate in (
+            "event_at BETWEEN TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z') AND TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z')",
+            "event_at IN (TO_TIMESTAMP_TZ('2024-01-01T06:30:00Z'),NULL)",
+            "event_at NOT IN (TO_TIMESTAMP_TZ('2024-01-02T06:30:00Z'))",
+        ):
+            assert (
+                cur.execute(
+                    "SELECT COUNT(*) FROM copied_times WHERE " + predicate
+                ).fetchone()[0]
+                == 2
+            ), predicate
         os.environ.update(LH_PORT=str(port), LH_TOKEN=token)
         project = work / "types"
         (project / "macros").mkdir(parents=True)
@@ -259,7 +308,9 @@ def run(port, work):
             + DECIMALS
             + "{% endset %}{% do run_query(n) %}{% set d %}/*lh*/ "
             + ZONES
-            + "{% endset %}{% do run_query(d) %}{% endmacro %}"
+            + "{% endset %}{% do run_query(d) %}{% set c %}/*lh*/ "
+            + CALENDAR
+            + "{% endset %}{% do run_query(c) %}{% endmacro %}"
         )
         tables = []
 
@@ -282,13 +333,14 @@ def run(port, work):
                 str(profiles),
             ]
         )
-        assert result.success and len(tables) == 4 and len(tables[0].rows) == 1, (
+        assert result.success and len(tables) == 5 and len(tables[0].rows) == 1, (
             result.exception
         )
         verify(tuple(tables[0].rows[0]))
         offsets(tables[1].rows)
         decimals(tables[2].rows[0])
         zones(tables[3].rows[0])
+        calendar(tables[4].rows[0])
         print("OK dbt and DB-API type contract")
 
 

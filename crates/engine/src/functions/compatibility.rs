@@ -337,6 +337,22 @@ impl ScalarUDFImpl for Compatible {
                 Ok(DataType::Utf8)
             }
             (Operation::Base64Decode { .. }, args) if args.iter().all(text) => Ok(DataType::Utf8),
+            (Operation::Calendar(_) | Operation::Clock(_), [t]) if crate::formats::stored_tz(t) => {
+                Ok(DataType::Int64)
+            }
+            (Operation::WeekTrunc, [t]) if crate::formats::stored_tz(t) => Ok(t.clone()),
+            (Operation::AddMonths, [t, n]) if crate::formats::stored_tz(t) && integer(n) => {
+                Ok(t.clone())
+            }
+            (Operation::LastDay(_), [t]) if crate::formats::stored_tz(t) => Ok(DataType::Date32),
+            (Operation::NextDay | Operation::PreviousDay, [t, d])
+                if crate::formats::stored_tz(t) && text(d) =>
+            {
+                Ok(DataType::Date32)
+            }
+            (Operation::DayName | Operation::MonthName, [t]) if crate::formats::stored_tz(t) => {
+                Ok(DataType::Utf8)
+            }
             (Operation::Space, [n]) if integer(n) => Ok(DataType::Utf8),
             (Operation::Insert, [a, pos, len, b])
                 if text(a) && integer(pos) && integer(len) && text(b) =>
@@ -530,7 +546,12 @@ impl ScalarUDFImpl for Compatible {
                         let value = match v {
                             TemporalValue::Date(_) => TemporalValue::Date(date),
                             TemporalValue::Naive(_) => TemporalValue::Naive(local),
-                            TemporalValue::Zoned { tz, .. } => TemporalValue::Zoned { local, tz },
+                            TemporalValue::Zoned { tz, .. } => TemporalValue::Zoned {
+                                local,
+                                tz,
+                                epoch: local_to_epoch_nanos(local, Some(tz))
+                                    .map_err(engine_error)?,
+                            },
                         };
                         encode_temporal(&value, ty).map_err(engine_error)?
                     } else {

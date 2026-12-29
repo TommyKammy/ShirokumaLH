@@ -147,6 +147,7 @@ impl Engine {
         }
         .session()
         .await?;
+        crate::functions::offset_results(&mut query)?;
         let physical = ctx
             .sql(&query.to_string())
             .await?
@@ -278,6 +279,11 @@ impl Engine {
             })
             .await;
             let result = result?;
+            let conversion = target
+                .fields()
+                .iter()
+                .any(|f| crate::formats::stored_tz(f.data_type()))
+                .then(|| base_session(&plan.scope.security));
             let mut batches = Vec::new();
             for batch in result.batches {
                 let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
@@ -286,7 +292,13 @@ impl Engine {
                     let mut col = if vectors.iter().any(|v| v.name == field.name().as_str()) {
                         crate::vector_storage::coerce_vector_array(column, field)?
                     } else {
-                        cast_ctas_column(column, field.data_type())?
+                        if let Some(ctx) = &conversion
+                            && crate::formats::stored_tz(field.data_type())
+                        {
+                            crate::formats::store_tz(ctx, column, field.data_type())?
+                        } else {
+                            cast_ctas_column(column, field.data_type())?
+                        }
                     };
                     if let Some(kind) = plan
                         .columns
@@ -398,6 +410,10 @@ fn ctas_logical_type(f: &Field, variant: Option<&str>) -> Result<String> {
         Date32 | Date64 => "DATE".into(),
         Time32(_) | Time64(_) => "TIME".into(),
         Timestamp(_, None) => "TIMESTAMP_NTZ".into(),
+        Timestamp(_, Some(zone)) if zone.starts_with(['+', '-']) => "TIMESTAMP_TZ".into(),
+        ty if crate::formats::stored_tz(ty) || ty == &crate::formats::offset_type() => {
+            "TIMESTAMP_TZ".into()
+        }
         FixedSizeList(child, size) if child.data_type() == &DataType::Float32 => {
             let dimension = u32::try_from(*size).map_err(|_| {
                 EngineError::new(

@@ -1986,7 +1986,11 @@ fn epoch_nanos_to_raw(nanos: i128, unit: TimeUnit) -> Result<i64> {
 enum TemporalValue {
     Date(NaiveDate),
     Naive(NaiveDateTime),
-    Zoned { local: NaiveDateTime, tz: Tz },
+    Zoned {
+        local: NaiveDateTime,
+        tz: Tz,
+        epoch: i128,
+    },
 }
 
 impl TemporalValue {
@@ -2010,6 +2014,22 @@ fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<Tempo
         return Ok(None);
     }
     match dtype {
+        ty if crate::formats::stored_tz(ty) => {
+            let ScalarValue::Struct(pair) = value else {
+                return Err(invalid_type("Expected timestamp pair"));
+            };
+            let ScalarValue::Int32(Some(m)) = scalar_from_array(pair.column(1), 0)? else {
+                return Err(invalid_type("Missing timestamp offset"));
+            };
+            let offset = m
+                .checked_mul(60)
+                .and_then(chrono::FixedOffset::east_opt)
+                .ok_or_else(|| invalid_type("Invalid timestamp offset"))?;
+            decode_temporal(
+                &scalar_from_array(pair.column(0), 0)?,
+                &DataType::Timestamp(TimeUnit::Microsecond, Some(offset.to_string().into())),
+            )
+        }
         DataType::Time64(unit) => {
             let raw = match value {
                 ScalarValue::Time64Microsecond(Some(v))
@@ -2055,7 +2075,11 @@ fn decode_temporal(value: &ScalarValue, dtype: &DataType) -> Result<Option<Tempo
                 let tz = parse_tz(zone)?;
                 let utc = naive_from_epoch_nanos(nanos)?;
                 let local = Utc.from_utc_datetime(&utc).with_timezone(&tz).naive_local();
-                Ok(Some(TemporalValue::Zoned { local, tz }))
+                Ok(Some(TemporalValue::Zoned {
+                    local,
+                    tz,
+                    epoch: nanos,
+                }))
             } else {
                 Ok(Some(TemporalValue::Naive(naive_from_epoch_nanos(nanos)?)))
             }
@@ -2112,13 +2136,35 @@ fn encode_temporal(value: &TemporalValue, dtype: &DataType) -> Result<ScalarValu
                 .num_milliseconds();
             Ok(ScalarValue::Date64(Some(ms)))
         }
+        DataType::Struct(fields) if crate::formats::stored_tz(dtype) => {
+            use chrono::Offset;
+            use datafusion::arrow::array::{Int32Array, StructArray, TimestampMicrosecondArray};
+            let TemporalValue::Zoned { local, tz, epoch } = value else {
+                return Err(invalid_type("Expected zoned result"));
+            };
+            let utc = epoch_nanos_to_raw(*epoch, TimeUnit::Microsecond)?;
+            let minutes = tz
+                .offset_from_local_datetime(local)
+                .single()
+                .ok_or_else(|| invalid_type("Invalid offset"))?
+                .fix()
+                .local_minus_utc()
+                / 60;
+            let instant = TimestampMicrosecondArray::from(vec![utc])
+                .with_data_type(fields[0].data_type().clone());
+            Ok(ScalarValue::Struct(Arc::new(StructArray::try_new(
+                fields.clone(),
+                vec![Arc::new(instant), Arc::new(Int32Array::from(vec![minutes]))],
+                None,
+            )?)))
+        }
         DataType::Timestamp(unit, tz) => {
             let nanos = match value {
                 TemporalValue::Date(date) => {
                     epoch_nanos_from_naive(date.and_hms_opt(0, 0, 0).expect("valid midnight"))
                 }
                 TemporalValue::Naive(dt) => epoch_nanos_from_naive(*dt),
-                TemporalValue::Zoned { local, tz } => local_to_epoch_nanos(*local, Some(*tz))?,
+                TemporalValue::Zoned { epoch, .. } => *epoch,
             };
             let raw = epoch_nanos_to_raw(nanos, *unit)?;
             let tz = tz.clone();
@@ -2188,6 +2234,9 @@ fn calendar_add_temporal(
     amount: i64,
     value: &TemporalValue,
 ) -> Result<TemporalValue> {
+    if amount == 0 && matches!(value, TemporalValue::Zoned { .. }) {
+        return Ok(value.clone());
+    }
     let adjust_date = |date: NaiveDate| -> Result<NaiveDate> {
         match part {
             DatePart::Year => add_months(
@@ -2222,15 +2271,22 @@ fn calendar_add_temporal(
             TemporalValue::Date(date) => date.and_hms_opt(0, 0, 0).expect("valid midnight"),
             TemporalValue::Naive(dt) | TemporalValue::Zoned { local: dt, .. } => *dt,
         };
-        let next = add_duration_nanos(base, delta)?;
-        return match value {
-            TemporalValue::Date(_) => Ok(TemporalValue::Naive(next)),
-            TemporalValue::Naive(_) => Ok(TemporalValue::Naive(next)),
-            TemporalValue::Zoned { tz, .. } => Ok(TemporalValue::Zoned {
-                local: next,
+        if let TemporalValue::Zoned { tz, epoch, .. } = value {
+            let epoch = epoch
+                .checked_add(delta)
+                .ok_or_else(|| invalid_type("DATEADD overflow"))?;
+            let local = Utc
+                .from_utc_datetime(&naive_from_epoch_nanos(epoch)?)
+                .with_timezone(tz)
+                .naive_local();
+            return Ok(TemporalValue::Zoned {
+                local,
                 tz: *tz,
-            }),
-        };
+                epoch,
+            });
+        }
+        let next = add_duration_nanos(base, delta)?;
+        return Ok(TemporalValue::Naive(next));
     }
     match value {
         TemporalValue::Date(date) => Ok(TemporalValue::Date(adjust_date(*date)?)),
@@ -2238,10 +2294,14 @@ fn calendar_add_temporal(
             adjust_date(dt.date())?,
             dt.time(),
         ))),
-        TemporalValue::Zoned { local, tz } => Ok(TemporalValue::Zoned {
-            local: NaiveDateTime::new(adjust_date(local.date())?, local.time()),
-            tz: *tz,
-        }),
+        TemporalValue::Zoned { local, tz, .. } => {
+            let local = NaiveDateTime::new(adjust_date(local.date())?, local.time());
+            Ok(TemporalValue::Zoned {
+                local,
+                tz: *tz,
+                epoch: local_to_epoch_nanos(local, Some(*tz))?,
+            })
+        }
     }
 }
 
@@ -2253,8 +2313,22 @@ fn datediff_scalar(
 ) -> Result<i64> {
     let diff = if part.is_subday() {
         let unit = part.unit_nanos().unwrap_or(1);
-        let start = epoch_nanos_from_naive(start.local()).div_euclid(unit);
-        let end = epoch_nanos_from_naive(end.local()).div_euclid(unit);
+        let boundary = |v: &TemporalValue| -> Result<i128> {
+            let nanos = match v {
+                TemporalValue::Zoned { epoch, .. }
+                    if matches!(
+                        (start, end),
+                        (TemporalValue::Zoned { .. }, TemporalValue::Zoned { .. })
+                    ) =>
+                {
+                    *epoch
+                }
+                _ => epoch_nanos_from_naive(v.local()),
+            };
+            Ok(nanos.div_euclid(unit))
+        };
+        let start = boundary(start)?;
+        let end = boundary(end)?;
         i64::try_from(end.checked_sub(start).ok_or_else(|| {
             EngineError::new(ErrorCode::NumericValueOutOfRange, "DATEDIFF overflow")
         })?)
@@ -2297,6 +2371,7 @@ fn dateadd_return_type(part: DatePart, input: &DataType) -> Result<DataType> {
                 Ok(DataType::Date32)
             }
         }
+        t if crate::formats::stored_tz(t) => Ok(input.clone()),
         DataType::Timestamp(_, _) => Ok(input.clone()),
         DataType::Null => Ok(DataType::Null),
         other => Err(unsupported(format!(
@@ -2450,10 +2525,15 @@ impl ScalarUDFImpl for DateDiffFn {
             return Ok(datediff_return_type());
         }
         for ty in arg_types {
-            if !matches!(
-                ty,
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
-            ) {
+            if !crate::formats::stored_tz(ty)
+                && !matches!(
+                    ty,
+                    DataType::Date32
+                        | DataType::Date64
+                        | DataType::Timestamp(_, _)
+                        | DataType::Null
+                )
+            {
                 return Err(engine_error(unsupported(format!(
                     "DATEDIFF does not support input type {ty}."
                 ))));
