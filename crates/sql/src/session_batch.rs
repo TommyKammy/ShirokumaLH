@@ -210,6 +210,13 @@ fn apply_set(row: &mut Row, assignments: &[Token], prefix: &str) -> Result<()> {
 
 // Only column-to-literal comparisons. Preserve SQL precedence and NULL semantics.
 fn condition(ts: &[Token], cols: &mut std::collections::BTreeSet<String>) -> Result<String> {
+    comparison(ts, cols, &BTreeMap::new())
+}
+fn comparison(
+    ts: &[Token],
+    cols: &mut std::collections::BTreeSet<String>,
+    prior: &BTreeMap<String, String>,
+) -> Result<String> {
     let mut out = String::new();
     let mut start = 0;
     for end in 0..=ts.len() {
@@ -231,7 +238,11 @@ fn condition(ts: &[Token], cols: &mut std::collections::BTreeSet<String>) -> Res
             }
             _ => return Err(invalid()),
         };
-        out += &format!("{name} {comparison}");
+        let lhs = prior.get(&name).unwrap_or(&name);
+        if out.len() + lhs.len() + comparison.len() > 65536 {
+            return Err(invalid());
+        }
+        out += &format!("{lhs} {comparison}");
         if end < ts.len() {
             out += if ts[end].is_word("AND") {
                 " AND "
@@ -247,6 +258,7 @@ fn condition(ts: &[Token], cols: &mut std::collections::BTreeSet<String>) -> Res
 struct Conditional {
     filter: String,
     change: Row,
+    deleted: Option<String>,
 }
 fn preview(
     tokens: &[Token],
@@ -348,7 +360,8 @@ fn preview(
         if let Some(cond) = conditional
             && let Some(v) = cond.change.fields.get(c)
         {
-            cases += &format!(" WHEN {} THEN {v}", cond.filter);
+            projections.push(format!("{v} AS {c}"));
+            continue;
         }
         projections.push(if cases.is_empty() {
             format!("LHT.{c} AS {c}")
@@ -362,9 +375,9 @@ fn preview(
         projections.push("1 AS LHONE".into());
     }
     if let Some(cond) = conditional
-        && cond.change.deleted
+        && let Some(delete) = &cond.deleted
     {
-        filter = format!(" AND NOT COALESCE(({}), FALSE)", cond.filter);
+        filter = format!(" AND NOT COALESCE(({delete}), FALSE)");
     }
     for (key, row) in rows {
         if row.deleted {
@@ -528,7 +541,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 insert_check: None,
             });
         }
-        if i >= 64 || conditional.is_some() {
+        if i >= 64 || (conditional.is_some() && first.is_word("INSERT")) {
             return Err(invalid());
         }
         if first.is_word("INSERT") {
@@ -579,7 +592,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         table = name;
         let tail = &tokens[idx + 1..];
         let Ok(points) = predicate(tail) else {
-            if i != 0 {
+            if !rows.is_empty() {
                 return Err(invalid());
             }
             // Do not reinterpret an overflowing point ID as a broad update.
@@ -587,7 +600,12 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
             {
                 return Err(invalid());
             }
-            let filter = condition(tail, &mut Default::default())?;
+            let prior = conditional.get_or_insert_with(|| Conditional {
+                filter: String::new(),
+                change: Row::default(),
+                deleted: None,
+            });
+            let filter = comparison(tail, &mut Default::default(), &prior.change.fields)?;
             let mut change = Row::default();
             match head {
                 [d, f, _] if d.is_word("DELETE") && f.is_word("FROM") => change.deleted = true,
@@ -596,9 +614,47 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 }
                 _ => return Err(invalid()),
             }
-            conditional = Some(Conditional { filter, change });
+            if change.deleted {
+                let combined = match prior.deleted.take() {
+                    Some(old) => format!("({old}) OR ({filter})"),
+                    None => filter,
+                };
+                if combined.len() > 65536 {
+                    return Err(invalid());
+                }
+                prior.deleted = Some(combined);
+            } else {
+                let mut next = Row {
+                    fields: prior.change.fields.clone(),
+                    ..Default::default()
+                };
+                apply_set(&mut next, &head[3..], "")?;
+                for c in change.fields.keys() {
+                    let old = prior.change.fields.get(c).unwrap_or(c);
+                    let value = &next.fields[c];
+                    if filter.len() + value.len() + old.len() > 65500 {
+                        return Err(invalid());
+                    }
+                    let expr = format!("(CASE WHEN {filter} THEN {value} ELSE {old} END)");
+                    prior.change.fields.insert(c.clone(), expr);
+                    if prior.change.fields.values().map(String::len).sum::<usize>() > 65536 {
+                        return Err(invalid());
+                    }
+                }
+                prior.filter = if prior.filter.is_empty() {
+                    filter
+                } else {
+                    format!("({}) OR ({filter})", prior.filter)
+                };
+                if prior.filter.len() > 65536 {
+                    return Err(invalid());
+                }
+            }
             continue;
         };
+        if conditional.is_some() {
+            return Err(invalid());
+        }
         for k in points {
             let row = rows.entry(k).or_default();
             match head {
@@ -614,18 +670,28 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         }
     }
     // Empty write keys denote an exclusive table reservation in the local coordinator.
-    if let Some(Conditional { filter, change }) = conditional {
-        let sql = if change.deleted {
-            format!("DELETE FROM {table} WHERE {filter}")
-        } else {
-            let set = change
-                .fields
-                .iter()
-                .map(|(c, v)| format!("{c}={v}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("UPDATE {table} SET {set} WHERE {filter}")
+    if let Some(Conditional {
+        filter,
+        change,
+        deleted,
+    }) = conditional
+    {
+        let set = change
+            .fields
+            .iter()
+            .map(|(c, v)| format!("{c}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = match deleted {
+            Some(d) if set.is_empty() => format!("DELETE FROM {table} WHERE {d}"),
+            Some(d) => format!(
+                "MERGE INTO {table} LHT USING (SELECT 1 AS LHFLAG) LHS ON ({filter}) OR ({d}) WHEN MATCHED AND ({d}) THEN DELETE WHEN MATCHED THEN UPDATE SET {set}"
+            ),
+            None => format!("UPDATE {table} SET {set} WHERE {filter}"),
         };
+        if sql.len() > 65536 {
+            return Err(invalid());
+        }
         return Ok(Plan {
             join_table: None,
             table,
@@ -912,10 +978,7 @@ fn conditional_writes() {
         let view = plan(&[update.into(), query.into()]).unwrap();
         assert!(view.sql.contains("LHT.ID AS ID"));
     }
-    for other in [
-        "UPDATE t SET v=9 WHERE id=1",
-        "DELETE FROM t WHERE code='x'",
-    ] {
+    for other in ["UPDATE t SET v=9 WHERE id=1", "DELETE FROM t WHERE id=2"] {
         assert!(plan(&[update.into(), other.into()]).is_err());
         assert!(plan(&[other.into(), update.into()]).is_err());
     }
@@ -950,4 +1013,20 @@ fn joined_previews_use_each_table_only() {
         *lines.last_mut().unwrap() = sql.into();
         assert!(plan(&lines).is_err());
     }
+}
+
+#[test]
+fn sequential_conditionals() {
+    let mut ops = vec![
+        "UPDATE t SET v=v+2 WHERE code='A'".into(),
+        "UPDATE t SET v=v+3 WHERE v=17".into(),
+        "DELETE FROM t WHERE v=20".into(),
+    ];
+    let p = plan(&ops).unwrap();
+    assert!(p.sql.starts_with("MERGE INTO T") && p.sql.contains("THEN DELETE"));
+    crate::parse(&p.sql).unwrap();
+    ops.push("SELECT v FROM t".into());
+    let p = plan(&ops).unwrap();
+    assert!(p.sql.contains("NOT COALESCE"));
+    crate::parse(&p.sql).unwrap();
 }
