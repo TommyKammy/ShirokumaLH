@@ -339,3 +339,10 @@ def test_mixed_offsets_preserve_instants_and_nulls():
     assert first[0].isoformat() == "1970-01-01T05:30:00+05:30"
     assert second[0].isoformat() == "1969-12-31T20:30:00-03:30"
     assert missing == (None,)
+    inner = pa.struct([("key", pa.int32()), ("ts", pa.list_(dtype))])
+    nested = pa.table({"events": pa.array([[{"key": 7, "ts": [(1, -210), None]}], None, []], type=pa.list_(inner))})
+    decoded = list(iter_table_rows(nested))
+    assert decoded[0][0][0]["key"] == 7
+    assert decoded[0][0][0]["ts"][0].isoformat() == "1969-12-31T20:30:00.000001-03:30"
+    assert decoded[0][0][0]["ts"][1] is None
+    assert decoded[1:] == [(None,), ([],)]

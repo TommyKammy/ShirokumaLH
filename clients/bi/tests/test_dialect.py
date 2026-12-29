@@ -46,6 +46,13 @@ class DialectTests(unittest.TestCase):
             self.assertEqual(rows[0][0].isoformat(), "1970-01-01T05:29:59.999999+05:30")
             self.assertEqual(rows[1], (None,))
             self.assertEqual(rows[2][0].isoformat(), "1969-12-31T20:30:00.000001-03:30")
+            inner = pa.struct([("key", pa.int32()), ("ts", pa.list_(dtype))])
+            nested = pa.table({"events": pa.array([[{"key": 7, "ts": [(1, -210), None]}], None, []], type=pa.list_(inner))})
+            decoded = list(dbapi._rows_from_table(nested))
+            assert decoded[0][0][0]["key"] == 7
+            assert decoded[0][0][0]["ts"][0].isoformat() == "1969-12-31T20:30:00.000001-03:30"
+            assert decoded[0][0][0]["ts"][1] is None
+            assert decoded[1:] == [(None,), ([],)]
 
     def test_installed_entry_points_load_dialect_and_superset_spec(self) -> None:
         self.assertEqual(importlib.metadata.version("shirokumalh-bi"), "0.1.0")

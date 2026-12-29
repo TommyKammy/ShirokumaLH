@@ -205,13 +205,15 @@ def run(port, work):
         assert shifts[0][0].timestamp() == shifts[2][1].timestamp() == 0, shifts
         assert shifts[1][0].utcoffset().total_seconds() == 19800 and shifts[0][1].utcoffset().total_seconds() == -12600
         result = cur.execute("SELECT ARRAY_AGG(DISTINCT z) FROM boundary_times WHERE z IS NOT NULL").fetchone()[0]
-        assert len(result) == 1 and result[0]["__lh_offset_minutes"] in (330,-210), result
+        assert len(result) == 1 and result[0].utcoffset().total_seconds() in (19800,-12600), result
+        raw_array = cur.execute("SELECT ARRAY_AGG(z) FROM boundary_times").fetchone()[0]
+        assert raw_array.count(None)==1 and sorted(v.utcoffset().total_seconds() for v in raw_array if v)==[-12600,19800]
         arrays = cur.execute("""SELECT ARRAY_AGG(DISTINCT z) OVER () AS all_z,
             ARRAY_AGG(DISTINCT z) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_z
             FROM boundary_times ORDER BY id""").fetchall()
         assert all(len(a) == 2 and a.count(None) == 1 for a, _ in arrays), arrays
-        assert arrays[0][1][0]["__lh_offset_minutes"] == 330 and len(arrays[1][1]) == 1, arrays
-        assert [v["__lh_offset_minutes"] for v in arrays[2][1] if v] == [-210], arrays
+        assert arrays[0][1][0].utcoffset().total_seconds() == 19800 and len(arrays[1][1]) == 1, arrays
+        assert [v.utcoffset().total_seconds() for v in arrays[2][1] if v] == [-12600], arrays
         cur.execute("CREATE TABLE frequency_times (k BIGINT, z TIMESTAMP_TZ)")
         cur.execute("""INSERT INTO frequency_times VALUES
             (1,'1970-01-01T05:30:00+05:30'), (1,'1970-01-01T05:30:00+05:30'),

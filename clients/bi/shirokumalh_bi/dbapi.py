@@ -354,19 +354,41 @@ def _description_from_table(table: _pa.Table) -> tuple[tuple[Any, ...], ...] | N
     )
 
 
+def _offset_decoder(dtype: _pa.DataType):
+    """Build a converter only for branches containing offset timestamp pairs."""
+    if _offset_pair(dtype):
+        return lambda v: None if v is None else v["__lh_utc_us"].astimezone(
+            _datetime.timezone(_datetime.timedelta(minutes=v["__lh_offset_minutes"]))
+        )
+    if _pa.types.is_dictionary(dtype):
+        return _offset_decoder(dtype.value_type)
+    if _pa.types.is_list(dtype) or _pa.types.is_large_list(dtype) or _pa.types.is_fixed_size_list(dtype):
+        child = _offset_decoder(dtype.value_type)
+        if child:
+            return lambda v: None if v is None else [child(item) for item in v]
+    if _pa.types.is_struct(dtype):
+        fields = {f.name: decode for f in dtype if (decode := _offset_decoder(f.type))}
+        if fields:
+            return lambda v: None if v is None else {**v, **{k: fn(v[k]) for k, fn in fields.items()}}
+    if _pa.types.is_map(dtype):
+        key = _offset_decoder(dtype.key_type)
+        item = _offset_decoder(dtype.item_type)
+        if key or item:
+            return lambda v: None if v is None else [
+                (key(k) if key else k, item(x) if item else x) for k, x in v
+            ]
+    return None
+
+
 def _rows_from_table(table: _pa.Table) -> list[tuple[Any, ...]]:
     if table is None or table.num_columns == 0:
         return []
     columns = []
     for column in table.columns:
         values = column.to_pylist()
-        if _offset_pair(column.type):
-            values = [
-                None if v is None else v["__lh_utc_us"].astimezone(
-                    _datetime.timezone(_datetime.timedelta(minutes=v["__lh_offset_minutes"]))
-                )
-                for v in values
-            ]
+        decode = _offset_decoder(column.type)
+        if decode:
+            values = [decode(v) for v in values]
         columns.append(values)
     return [tuple(row) for row in zip(*columns)]
 
