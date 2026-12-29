@@ -76,9 +76,8 @@ def main(port, phase, path):
                 raise AssertionError("lost pending reservation")
             if journal:
                 assert journal.resume(r, {"writer": c}) == [op]
-                reopened = CommitJournal(path, "local/merge")
-                assert reopened.pending() == {} and reopened.resume(r, {}) == []
-                reopened.close()
+                with closing(CommitJournal(path, "local/merge")) as reopened:
+                    assert reopened.pending() == {} and reopened.resume(r, {}) == []
                 print("OK durable client replay after SIGKILL", flush=True)
             before = bool(os.getenv("LH_BEFORE"))
             try:

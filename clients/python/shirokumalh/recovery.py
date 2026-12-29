@@ -160,6 +160,8 @@ class CommitJournal:
         if not pending:
             return []
         pairs = [(cursors[label], op) for label, op in pending.items()]
+        if any(c is observer for c, _ in pairs):
+            raise ValueError("Expected a separate observer cursor")
         if len({id(c) for c, _ in pairs}) != len(pairs):
             raise ValueError("Expected distinct session cursors")
 

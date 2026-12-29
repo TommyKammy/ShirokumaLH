@@ -78,6 +78,8 @@ def test_journal_resumes_only_unconfirmed_after_restart(tmp_path):
     j = CommitJournal(path, "batch")
     with pytest.raises(ValueError):
         j.resume(observer, {"first": a, "second": a})
+    with pytest.raises(ValueError):
+        j.resume(observer, {"first": observer, "second": b})
     with pytest.raises(TimeoutError):
         j.resume(observer, {"first": a, "second": b})
     j.close()
