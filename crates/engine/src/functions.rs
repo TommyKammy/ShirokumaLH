@@ -266,9 +266,105 @@ struct FunctionRewriter {
     upload_hex_in_values: bool,
 }
 
+// Restrict static SUM pivots to explicit projections so no grouping column is lost.
+fn lower_pivot(node: &mut ast::TableFactor) -> Result<()> {
+    let ast::TableFactor::Pivot {
+        table,
+        aggregate_functions,
+        value_column,
+        value_source: ast::PivotValueSource::List(values),
+        default_on_null: None,
+        alias,
+    } = node
+    else {
+        return Ok(());
+    };
+    let bad = || unsupported("Expected static SUM pivot over projected columns");
+    let ast::TableFactor::Derived { subquery, .. } = table.as_ref() else {
+        return Err(bad());
+    };
+    let ast::SetExpr::Select(sel) = subquery.body.as_ref() else {
+        return Err(bad());
+    };
+    let ([agg], [Expr::Identifier(key)]) =
+        (aggregate_functions.as_slice(), value_column.as_slice())
+    else {
+        return Err(bad());
+    };
+    let Expr::Function(f) = &agg.expr else {
+        return Err(bad());
+    };
+    if agg.alias.is_some() || single_name(&f.name).as_deref() != Some("SUM") {
+        return Err(bad());
+    }
+    let args = positional_exprs(f).ok_or_else(bad)?;
+    let [Expr::Identifier(metric)] = args.as_slice() else {
+        return Err(bad());
+    };
+    let mut groups = vec![];
+    let mut found = (None, None);
+    let same = |a: &ast::Ident, b: &ast::Ident| {
+        a == b
+            || (a.quote_style.is_none()
+                && b.quote_style.is_none()
+                && a.value.eq_ignore_ascii_case(&b.value))
+    };
+    for item in &sel.projection {
+        let ast::SelectItem::UnnamedExpr(Expr::Identifier(id)) = item else {
+            return Err(bad());
+        };
+        if same(id, key) {
+            found.0 = Some(id);
+        } else if same(id, metric) {
+            found.1 = Some(id);
+        } else {
+            groups.push(id.to_string());
+        }
+    }
+    let (Some(key), Some(metric)) = found else {
+        return Err(bad());
+    };
+    let by = if groups.is_empty() {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", groups.join(","))
+    };
+    for v in values {
+        let Expr::Value(lit) = &v.expr else {
+            return Err(bad());
+        };
+        let col = v
+            .alias
+            .clone()
+            .unwrap_or_else(|| ast::Ident::with_quote('"', lit.to_string()));
+        groups.push(format!(
+            "SUM(CASE WHEN {key} IS NOT DISTINCT FROM {lit} THEN {metric} END) AS {col}"
+        ));
+    }
+    let suffix = alias
+        .as_ref()
+        .map(|a| format!(" AS {a}"))
+        .unwrap_or_default();
+    let sql = format!("(SELECT {} FROM {table}{by}){suffix}", groups.join(","));
+    let mut parser = Parser::new(&SnowflakeDialect {})
+        .try_with_sql(&sql)
+        .map_err(|_| bad())?;
+    *node = parser.parse_table_factor().map_err(|_| bad())?;
+    if parser.peek_token().token != Token::EOF {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 impl VisitorMut for FunctionRewriter {
     type Break = EngineError;
 
+    fn post_visit_table_factor(&mut self, t: &mut ast::TableFactor) -> ControlFlow<EngineError> {
+        match lower_pivot(t) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
+        }
+    }
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<EngineError> {
         if let Err(err) = rewrite_expr_inner(expr, self.upload_hex_in_values) {
             return ControlFlow::Break(err);
@@ -300,19 +396,34 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
         return Ok(());
     };
     let over = match (name.as_str(), &f.over) {
-        ("MODE" | "PERCENTILE_DISC", Some(ast::WindowType::WindowSpec(spec)))
-            if spec.window_name.is_none()
-                && spec.order_by.is_empty()
-                && spec.window_frame.is_none() =>
+        (
+            "RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC",
+            Some(ast::WindowType::WindowSpec(spec)),
+        ) if spec.window_name.is_none()
+            && spec.order_by.is_empty()
+            && spec.window_frame.is_none() =>
         {
             format!(" OVER ({spec})")
         }
-        ("MODE" | "PERCENTILE_DISC", Some(_)) => {
+        ("RATIO_TO_REPORT" | "MODE" | "PERCENTILE_DISC", Some(_)) => {
             return Err(unsupported("Only full partition windows are supported"));
         }
         _ => String::new(),
     };
     match name.as_str() {
+        "RATIO_TO_REPORT" => {
+            if over.is_empty() {
+                return Err(syntax("Expected OVER"));
+            }
+            f.over = None;
+            let args = positional_exprs(f).ok_or_else(|| syntax("Invalid ratio"))?;
+            let [x] = args.as_slice() else {
+                return Err(syntax("Expected one argument"));
+            };
+            *expr = parse_expr_sql(&format!(
+                "(CAST(({x}) AS DOUBLE) / NULLIF(SUM({x}){over},0))"
+            ))?;
+        }
         "MODE" => {
             f.over = None;
             let a = positional_exprs(f).ok_or_else(|| syntax("Invalid MODE"))?;
@@ -371,9 +482,15 @@ fn rewrite_expr_inner(expr: &mut Expr, upload_hex_in_values: bool) -> Result<()>
                 }
                 ("EQUAL_NULL", [x, y]) => format!("(({x}) IS NOT DISTINCT FROM ({y}))"),
                 ("MOD", [x, y]) => format!("(({x}) % ({y}))"),
-                ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1)"),
-                ("REGEXP_SUBSTR", [x, y, p]) => format!("__lh_substr_re({x},{y},{p},1)"),
-                ("REGEXP_SUBSTR", [x, y, p, n]) => format!("__lh_substr_re({x},{y},{p},{n})"),
+                ("REGEXP_SUBSTR", [x, y]) => format!("__lh_substr_re({x},{y},1,1,'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p]) => format!("__lh_substr_re({x},{y},{p},1,'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p, n]) => format!("__lh_substr_re({x},{y},{p},{n},'',0)"),
+                ("REGEXP_SUBSTR", [x, y, p, n, flags]) => {
+                    format!("__lh_substr_re({x},{y},{p},{n},{flags},0)")
+                }
+                ("REGEXP_SUBSTR", [x, y, p, n, flags, g]) => {
+                    format!("__lh_substr_re({x},{y},{p},{n},{flags},{g})")
+                }
                 _ => return Err(unsupported(format!("Unsupported {name} arguments"))),
             };
             *expr = parse_expr_sql(&sql)?;
@@ -2005,11 +2122,15 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
             ScalarValue::Utf8(Some(pattern)),
             ScalarValue::Int64(Some(pos)),
             ScalarValue::Int64(Some(n)),
+            ScalarValue::Utf8(Some(flags)),
+            ScalarValue::Int64(Some(group)),
         ] = [
             ScalarValue::try_from_array(&arrays[0], i)?,
             ScalarValue::try_from_array(&arrays[1], i)?,
             ScalarValue::try_from_array(&arrays[2], i)?,
             ScalarValue::try_from_array(&arrays[3], i)?,
+            ScalarValue::try_from_array(&arrays[4], i)?,
+            ScalarValue::try_from_array(&arrays[5], i)?,
         ]
         else {
             values.push(ScalarValue::Utf8(None));
@@ -2020,6 +2141,33 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
                 "Expected positive position and occurrence".into(),
             ));
         }
+        if !(0..=1024).contains(&group) || !flags.chars().all(|c| "icmse".contains(c)) {
+            return Err(DataFusionError::Execution(
+                "Invalid REGEXP_SUBSTR options".into(),
+            ));
+        }
+        let mut opts = String::new();
+        if flags
+            .rfind(['c', 'i'])
+            .is_some_and(|i| flags[i..].starts_with('i'))
+        {
+            opts.push('i');
+        }
+        for c in ['m', 's'] {
+            if flags.contains(c) {
+                opts.push(c);
+            }
+        }
+        let pattern = if opts.is_empty() {
+            pattern
+        } else {
+            format!("(?{opts}){pattern}")
+        };
+        let group = if group == 0 && flags.contains('e') {
+            1
+        } else {
+            group as usize
+        };
         if last.as_ref().is_none_or(|r| r.as_str() != pattern) {
             last = Some(
                 regex::Regex::new(&pattern)
@@ -2036,10 +2184,10 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
         let found = start
             .and_then(|start| {
                 last.as_ref()?
-                    .find_iter(&text[start..])
+                    .captures_iter(&text[start..])
                     .nth((n - 1) as usize)
             })
-            .map(|m| m.as_str().to_owned());
+            .and_then(|m| m.get(group).map(|v| v.as_str().to_owned()));
         values.push(ScalarValue::Utf8(found));
     }
     finish_values(values, scalar, &DataType::Utf8)
@@ -2055,6 +2203,8 @@ pub(crate) fn register(ctx: &SessionContext) {
             DataType::Utf8,
             DataType::Utf8,
             DataType::Int64,
+            DataType::Int64,
+            DataType::Utf8,
             DataType::Int64,
         ],
         DataType::Utf8,
@@ -2112,6 +2262,22 @@ mod tests {
     use datafusion::arrow::array::{RecordBatch, StringArray};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
+    #[tokio::test]
+    async fn third_gap_boundaries() {
+        let rows=run("SELECT * FROM (SELECT k,g,v FROM (VALUES (1,'a',7),(2,'b',8)) t(k,g,v)) PIVOT(SUM(V) FOR G IN ('a' AS aa,'b' AS bb)) ORDER BY k").await.unwrap();
+        assert_eq!(rows[0], vec![Some("1".into()), Some("7".into()), None]);
+        assert_eq!(rows[1], vec![Some("2".into()), None, Some("8".into())]);
+        let rows = run("SELECT RATIO_TO_REPORT(v) OVER () FROM (VALUES (3),(-3)) t(v)")
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![vec![None], vec![None]]);
+        let rows = run(
+            "SELECT REGEXP_SUBSTR('A1a2','a([0-9])',1,2,'ie'),REGEXP_SUBSTR('a','(a)',1,1,'e',2)",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0], vec![Some("2".into()), None]);
+    }
     #[tokio::test]
     async fn regexp_empty_and_unicode() {
         let rows=run("SELECT REGEXP_SUBSTR('', 'a*'),REGEXP_SUBSTR('あ1い2','[0-9]',3),REGEXP_SUBSTR('a','a',1,2)").await.unwrap();

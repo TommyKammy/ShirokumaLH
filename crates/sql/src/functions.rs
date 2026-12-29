@@ -29,6 +29,7 @@ const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
     ("MEDIAN", R),
     ("MIN", R),
     ("MODE", R),
+    ("RATIO_TO_REPORT", R),
     ("PERCENTILE_CONT", R),
     ("PERCENTILE_DISC", R),
     ("STDDEV", R),

@@ -127,15 +127,10 @@ def third_gap(cur, dest):
     dest.with_suffix(".gap3.json").write_text(
         json.dumps(results, default=str, indent=2)
     )
-    known = {
-        "ratio": "OBJECT_NOT_FOUND",
-        "pivot": "FEATURE_NOT_SUPPORTED",
-        "regex_group": "FEATURE_NOT_SUPPORTED",
-    }
     failures = {
         k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
     }
-    if failures != known:
+    if failures:
         raise AssertionError(failures)
     print(
         f"Third gap: {len(results) - len(failures)}/{len(results)} matched, gaps: {failures}"
