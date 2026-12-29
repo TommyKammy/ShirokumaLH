@@ -702,7 +702,17 @@ fn rewrite_with_formats(
                 w.params.distinct = false;
                 changed = true;
             }
-            if w.params.distinct {
+            if w.params.distinct
+                && w.fun.name() == "array_agg"
+                && let [arg] = w.params.args.as_slice()
+                && let ty = arg.get_type(schema)?
+                && crate::formats::stored_tz(&ty)
+            {
+                w.fun = WindowFunctionDefinition::AggregateUDF(distinct_times(ty));
+                w.params.distinct = false;
+                changed = true;
+            }
+            if w.params.distinct && w.fun.name() == "count" {
                 for arg in &mut w.params.args {
                     let t = instant(arg.clone(), schema)?;
                     changed |= t.transformed;
@@ -1531,10 +1541,11 @@ impl Accumulator for UniqueTotal {
 #[derive(Debug)]
 struct TimeSet {
     ty: DataType,
-    values: std::collections::BTreeMap<Option<i64>, Option<i32>>,
+    // A sliding frame can lose the current representative before its peers.
+    values: std::collections::BTreeMap<Option<(i64, i32)>, usize>,
 }
-impl Accumulator for TimeSet {
-    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+impl TimeSet {
+    fn change(&mut self, v: &[ArrayRef], remove: bool) -> Result<()> {
         use datafusion::arrow::array::{Array, StructArray, TimestampMicrosecondArray};
         let pair = v[0]
             .as_any()
@@ -1551,12 +1562,31 @@ impl Accumulator for TimeSet {
             .downcast_ref::<datafusion::arrow::array::Int32Array>()
             .ok_or_else(|| DataFusionError::Internal("timestamp array offset".into()))?;
         for i in 0..pair.len() {
-            let key = pair.is_valid(i).then(|| utc.value(i));
-            self.values
-                .entry(key)
-                .or_insert_with(|| key.map(|_| offsets.value(i)));
+            let key = pair.is_valid(i).then(|| (utc.value(i), offsets.value(i)));
+            if remove {
+                let count = self.values.get_mut(&key).ok_or_else(|| {
+                    DataFusionError::Internal("Unknown timestamp leaving frame".into())
+                })?;
+                *count -= 1;
+                if *count == 0 {
+                    self.values.remove(&key);
+                }
+            } else {
+                *self.values.entry(key).or_default() += 1;
+            }
         }
         Ok(())
+    }
+}
+impl Accumulator for TimeSet {
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        self.change(v, false)
+    }
+    fn retract_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        self.change(v, true)
     }
     fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
         let lists = v[0]
@@ -1579,10 +1609,14 @@ impl Accumulator for TimeSet {
         let DataType::Struct(fields) = &self.ty else {
             return Err(DataFusionError::Internal("timestamp array fields".into()));
         };
-        let utc = TimestampMicrosecondArray::from_iter(self.values.keys().copied())
-            .with_data_type(fields[0].data_type().clone());
+        let mut representatives = self.values.keys().copied().collect::<Vec<_>>();
+        representatives.dedup_by_key(|pair| pair.map(|v| v.0));
+        let utc = TimestampMicrosecondArray::from_iter(
+            representatives.iter().map(|pair| pair.map(|v| v.0)),
+        )
+        .with_data_type(fields[0].data_type().clone());
         let valid = utc.nulls().cloned();
-        let offsets = Int32Array::from_iter(self.values.values().copied());
+        let offsets = Int32Array::from_iter(representatives.iter().map(|pair| pair.map(|v| v.1)));
         let values = StructArray::try_new(
             fields.clone(),
             vec![Arc::new(utc), Arc::new(offsets)],
@@ -1595,7 +1629,7 @@ impl Accumulator for TimeSet {
     }
     fn size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.values.len() * (std::mem::size_of::<(Option<i64>, Option<i32>)>() + 32)
+            + self.values.len() * (std::mem::size_of::<(Option<(i64, i32)>, usize)>() + 32)
     }
 }
 fn distinct_times(ty: DataType) -> Arc<AggregateUDF> {
