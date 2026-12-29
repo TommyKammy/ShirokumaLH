@@ -460,6 +460,75 @@ fn timestamp_extreme(args: &[ColumnarValue], greatest: bool) -> Result<ColumnarV
     }
 }
 
+// Shift UTC to each row's civil time before calendar operations. A null
+// interval can introduce an additional null when shifting the result back.
+fn shift_clock(
+    pair: &datafusion::arrow::array::StructArray,
+    array: &ArrayRef,
+    sign: i64,
+) -> Result<datafusion::arrow::array::TimestampMicrosecondArray> {
+    use datafusion::arrow::array::{Array, Int32Array, TimestampMicrosecondArray};
+    let minutes = pair
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| DataFusionError::Internal("Expected offset minutes".into()))?;
+
+    let clock = array
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .ok_or_else(|| DataFusionError::Internal("Expected microsecond timestamp".into()))?;
+    let values = (0..pair.len())
+        .map(|i| {
+            if pair.is_null(i) || (sign < 0 && clock.is_null(i)) {
+                return Ok(None);
+            }
+            if clock.is_null(i) || minutes.is_null(i) {
+                return Err(DataFusionError::Execution("Invalid timestamp pair".into()));
+            }
+            let delta = i64::from(minutes.value(i)) * 60_000_000 * sign;
+            clock
+                .value(i)
+                .checked_add(delta)
+                .map(Some)
+                .ok_or_else(overflow)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(TimestampMicrosecondArray::from(values))
+}
+
+fn offset_interval(args: &[ColumnarValue], subtract: bool) -> Result<ColumnarValue> {
+    use datafusion::arrow::array::{Array, StructArray};
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let pair = arrays[0]
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| DataFusionError::Internal("Expected timestamp pair".into()))?;
+    let local: ArrayRef = Arc::new(shift_clock(pair, pair.column(0), 1)?);
+    let adjusted = if subtract {
+        numeric::sub(&local, &arrays[1])?
+    } else {
+        numeric::add(&local, &arrays[1])?
+    };
+    let utc = shift_clock(pair, &adjusted, -1)?.with_data_type(pair.column(0).data_type().clone());
+    let valid = utc.nulls().cloned();
+    let result = StructArray::try_new(
+        pair.fields().clone(),
+        vec![Arc::new(utc), pair.column(1).clone()],
+        valid,
+    )?;
+    if args
+        .iter()
+        .all(|arg| matches!(arg, ColumnarValue::Scalar(_)))
+    {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &result, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
 impl ScalarUDFImpl for OffsetAware {
     fn simplify(
         &self,
@@ -557,7 +626,7 @@ impl ScalarUDFImpl for OffsetAware {
         self.native.return_field_from_args(args)
     }
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
+        use datafusion::arrow::array::{Array, StructArray};
         use datafusion::arrow::datatypes::TimeUnit;
         if matches!(self.name(), "greatest" | "least") {
             if args
@@ -592,37 +661,7 @@ impl ScalarUDFImpl for OffsetAware {
             .as_any()
             .downcast_ref::<StructArray>()
             .ok_or_else(|| DataFusionError::Internal("Expected timestamp pair".into()))?;
-        let minutes = pair
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .ok_or_else(|| DataFusionError::Internal("Expected offset minutes".into()))?;
-        // Civil parts use the per-row wall clock. Epoch is always UTC.
-        let shift = |array: &ArrayRef, sign: i64| -> Result<TimestampMicrosecondArray> {
-            let clock = array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal("Expected microsecond timestamp".into())
-                })?;
-            let values = (0..pair.len())
-                .map(|i| {
-                    if pair.is_null(i) {
-                        return Ok(None);
-                    }
-                    if clock.is_null(i) || minutes.is_null(i) {
-                        return Err(DataFusionError::Execution("Invalid timestamp pair".into()));
-                    }
-                    let delta = i64::from(minutes.value(i)) * 60_000_000 * sign;
-                    clock
-                        .value(i)
-                        .checked_add(delta)
-                        .map(Some)
-                        .ok_or_else(overflow)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(TimestampMicrosecondArray::from(values))
-        };
+        let shift = |a: &ArrayRef, sign| shift_clock(pair, a, sign);
         let field = Arc::new(datafusion::arrow::datatypes::Field::new(
             "wall_clock",
             DataType::Timestamp(TimeUnit::Microsecond, None),
@@ -1864,6 +1903,37 @@ impl ExprPlanner for WideProduct {
         expr: RawBinaryExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
+        use datafusion::sql::sqlparser::ast::BinaryOperator;
+        if matches!(expr.op, BinaryOperator::Plus | BinaryOperator::Minus)
+            && let (Ok(left), Ok(right)) = (expr.left.get_type(schema), expr.right.get_type(schema))
+        {
+            let subtract = expr.op == BinaryOperator::Minus;
+            let reverse = !subtract && matches!(left, DataType::Interval(_));
+            let (time, interval) = if reverse {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            if crate::formats::stored_tz(&time) && matches!(interval, DataType::Interval(_)) {
+                let args = if reverse {
+                    vec![expr.right, expr.left]
+                } else {
+                    vec![expr.left, expr.right]
+                };
+                let udf = datafusion::logical_expr::create_udf(
+                    if subtract {
+                        "__lh_interval_sub"
+                    } else {
+                        "__lh_interval_add"
+                    },
+                    vec![time.clone(), interval],
+                    time,
+                    Volatility::Immutable,
+                    Arc::new(move |args| offset_interval(args, subtract)),
+                );
+                return Ok(PlannerResult::Planned(udf.call(args)));
+            }
+        }
         if matches!(
             expr.op,
             datafusion::sql::sqlparser::ast::BinaryOperator::Multiply

@@ -732,3 +732,64 @@ async fn try_cast_timestamp_only_nulls_invalid_offsets() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn stored_timestamp_interval_preserves_offset_and_nulls() {
+    use datafusion::arrow::array::{
+        ArrayRef, Int32Array, IntervalMonthDayNanoArray, StructArray, TimestampMicrosecondArray,
+    };
+    let ctx = ctx().await;
+    let utc = TimestampMicrosecondArray::from(vec![0, 0, 0]).with_timezone("UTC");
+    let offsets = Int32Array::from(vec![330, -210, 0]);
+    let pair = StructArray::from(vec![
+        (
+            Arc::new(Field::new("__lh_utc_us", utc.data_type().clone(), true)),
+            Arc::new(utc) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("__lh_offset_minutes", DataType::Int32, true)),
+            Arc::new(offsets) as ArrayRef,
+        ),
+    ]);
+    use datafusion::arrow::datatypes::IntervalMonthDayNanoType;
+    let month = IntervalMonthDayNanoType::make_value(1, 0, 0);
+    let delta = IntervalMonthDayNanoArray::from(vec![Some(month), Some(month), None]);
+    let batch = RecordBatch::try_from_iter([
+        ("Z", Arc::new(pair) as ArrayRef),
+        ("D", Arc::new(delta) as ArrayRef),
+    ])
+    .unwrap();
+    ctx.register_batch("tz_delta", batch).unwrap();
+    let rows = ctx
+        .sql("SELECT Z + D AS a, D + Z AS b, Z - D AS c FROM tz_delta")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let day = 86_400_000_000_i64;
+    // UTC midnight is Dec 31 at -03:30. Subtracting a month clamps to Nov 30.
+    for (i, days) in [[31, 31], [31, 31], [-31, -31]].into_iter().enumerate() {
+        let pair = rows[0]
+            .column(i)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(pair.is_null(2));
+        let utc = pair
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(
+            utc.iter().collect::<Vec<_>>(),
+            vec![Some(days[0] * day), Some(days[1] * day), None]
+        );
+        let offsets = pair
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(&offsets.values()[..2], &[330, -210]);
+    }
+}

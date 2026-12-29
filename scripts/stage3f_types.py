@@ -260,6 +260,16 @@ def run(port, work):
         clustered = cur.execute("SELECT z FROM boundary_times ORDER BY id").fetchall()
         assert [int(t.utcoffset().total_seconds()) if t else None for t, in clustered] == [19800,-12600,None], clustered
         cur.execute("ALTER TABLE boundary_times DROP CLUSTERING KEY")
+        shifted = cur.execute("""SELECT z + INTERVAL '1 day' AS later, z - INTERVAL '1 day' AS earlier,
+            INTERVAL '1 day' + z AS swapped, z - INTERVAL '1 month' AS prior_month,
+            z + INTERVAL '1 month' AS next_month FROM boundary_times ORDER BY id""").fetchall()
+        assert [t.isoformat() for t in shifted[0]] == [
+            "2024-01-02T00:30:00+05:30", "2023-12-31T00:30:00+05:30",
+            "2024-01-02T00:30:00+05:30", "2023-12-01T00:30:00+05:30",
+            "2024-02-01T00:30:00+05:30"], shifted
+        assert shifted[1][3].isoformat() == "2023-11-30T15:30:00-03:30" and shifted[2] == (None,)*5, shifted
+        micro = cur.execute("SELECT a + INTERVAL '1 microsecond' FROM dual_times WHERE id=1").fetchone()[0]
+        assert micro.isoformat() == "2024-01-01T00:30:00.123457+05:30", micro
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
