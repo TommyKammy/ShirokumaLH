@@ -609,3 +609,27 @@ Edge選定54件（SQLite試験を含む）が合格。Rust fmt・対象Clippy、
 - 2021-01-03 は既定で第53週。WEEK_START=7、WEEK_OF_YEAR_POLICY=1 では2021年第2週、週初と週末は1月3日と9日（date）。WEEKISO は第53週のまま。無効な設定は INVALID_PARAMETER_VALUE。
 
 参照した Snowflake 仕様は [算術](https://docs.snowflake.com/en/sql-reference/operators-arithmetic)、[ROUND](https://docs.snowflake.com/en/sql-reference/functions/round)、[日時型](https://docs.snowflake.com/en/sql-reference/data-types-datetime)、[週の規則](https://docs.snowflake.com/en/sql-reference/functions-date-time)。
+
+## 第七次 SQL Gap 分析と型の永続化（個人開発用）
+
+前節は 8255340 時点の記録。以下は新規テーブルを含むローカル実装の結果。第8.2版の固定資料と旧列は変更していない。
+
+### 確認結果
+
+- 既存158式が一致。第七次は初回15/16。NUMBER(20,20) 同士の積が解析規則に届く前に拒否された。乗算の中間値に256ビットを使い、SQLの計画段階で処理し、集計結果の型が決まった後に再計画するよう修正。再試験は16/16。実機のSnowflakeとの相互比較ではない。
+- NUMBER(8,2) と NUMBER(6,3) の加減算は NUMBER(10,3)。NUMBER(6,2) の 1.00 を整数3で割ると NUMBER(12,8) の 0.33333333。固定小数の通常の SUM と AVG は256ビットで部分和を統合し、最終結果を38桁に制限する。SUM は入力の小数桁、AVG は最低6桁。38桁最大値2件とその負値1件の和は正しく最大値。収まらない SUM・AVG・積は NUMERIC_VALUE_OUT_OF_RANGE。移動窓と結合前集計も検査した。DISTINCT 付き SUM・AVG は従来経路で、この精度保証の対象外。
+- 新規 TIMESTAMP_TZ は Iceberg の struct（__lh_utc_us は timestamptz、__lh_offset_minutes は int）。VARCHAR 変換の直接投影では時差が int16 の場合もある。Python DB-API と dbt では時差付き datetime、Arrow の直接取得と外部 Iceberg リーダーでは構造体となる。旧列を移行する場合、元の時差を復元するには入力データが必要。TIMESTAMP_LTZ の保存形式は従来どおり。
+- 保存した同じ瞬間の +05:30 と -03:30 は直接取得時に区別し、単純な等値比較・GROUP BY・COUNT(DISTINCT 列) ではUTCで比較。INSERT、上書き、UPDATE、MERGE、別表への再保存、NULLを検査。SELECT DISTINCT、BETWEEN、IN、窓のキー、入れ子の日時演算や任意のCTASへの一般化は未保証。新旧物理列の混在を伴う全DMLを確認したわけではない。
+- America/New_York の春の切替前後と秋の同一壁時計時刻を Python と dbt で確認。NTZ は時差のない datetime、LTZ はセッションの現地時刻、TZ は固定オフセットを持つ。時差指定のない欠落時刻・重複時刻は推測せずエラーとする。これは本実装の選択であり、Snowflakeと同じ曖昧時刻の解決規則とは判定していない。
+
+### 再現
+
+ビルド済みのローカルサーバー、Node Edge、Docker、Python の pyarrow と dbt-duckdb を用意する。前節の --type-contract に加えて次を実施する。第七次の各SQLと値・DB-API型の照合結果は sql.gap7.json に出力される。
+
+```bash
+out=$(mktemp -d)
+SHIROKUMA_SESSION_TX=1 SHIROKUMA_DECODED_CACHE_MIB=1024 bash scripts/stage3f-native.sh --isolated --compat78 "$out/sql.json"
+cargo test --offline -p shirokuma-engine --test numeric
+```
+
+参照した仕様は [Snowflake の算術精度](https://docs.snowflake.com/en/sql-reference/operators-arithmetic) と [日時型](https://docs.snowflake.com/en/sql-reference/data-types-datetime)。00a 正式採取・段階3E・本番観測は含まない。

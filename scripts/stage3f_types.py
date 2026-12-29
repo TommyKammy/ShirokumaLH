@@ -217,6 +217,10 @@ def run(port, work):
             "MERGE INTO saved_times t USING raw_times s ON t.id=s.id WHEN MATCHED THEN UPDATE SET event_at=TO_TIMESTAMP_TZ(s.raw_ts)"
         )
         offsets(cur.execute(saved).fetchall())
+        cur.execute("CREATE TABLE updates_tz (id BIGINT, src VARCHAR, t TIMESTAMP_TZ)")
+        cur.execute("INSERT INTO updates_tz (id,src) SELECT id,raw_ts FROM raw_times")
+        cur.execute("UPDATE updates_tz SET t=TO_TIMESTAMP_TZ(src)")
+        offsets(cur.execute("SELECT t FROM updates_tz ORDER BY id").fetchall())
         cur.execute("CREATE TABLE converted (id BIGINT, t TIMESTAMP_TZ)")
         cur.execute(
             "INSERT INTO converted SELECT id,TO_TIMESTAMP_TZ(event_at) FROM saved_times"
