@@ -180,6 +180,10 @@ def run(port, work):
         cur.execute("ALTER SESSION SET TIMESTAMP_OUTPUT_FORMAT='YYYY-MM-DD HH24:MI TZHTZM'")
         assert cur.execute("SELECT z::VARCHAR FROM boundary_times WHERE id=1").fetchone()[0] == "2024-01-01 00:30 +0530"
         cur.execute("ALTER SESSION UNSET TIMESTAMP_OUTPUT_FORMAT")
+        assert cur.execute("SELECT CASE z WHEN TO_TIMESTAMP_TZ(0) THEN 1 ELSE 0 END FROM epoch_times").fetchall() == [(1,)] * 3
+        assert cur.execute("SELECT id FROM boundary_times WHERE id=1 AND z IN (SELECT z FROM boundary_times WHERE id=2)").fetchall() == [(1,)]
+        group_row = cur.execute("SELECT z,DATE_PART('year',z) FROM boundary_times WHERE id=1 GROUP BY z").fetchone()
+        assert group_row[0].utcoffset().total_seconds() == 19800 and group_row[1] == 2024, group_row
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

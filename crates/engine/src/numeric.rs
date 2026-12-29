@@ -603,6 +603,34 @@ fn rewrite_with_formats(
             e
         };
         let mut e = e;
+        let mut comparison_changed = false;
+        if let Expr::Case(c) = &mut e
+            && let Some(base) = &mut c.expr
+        {
+            for key in std::iter::once(base).chain(c.when_then_expr.iter_mut().map(|(k, _)| k)) {
+                let t = instant(*key.clone(), schema)?;
+                comparison_changed |= t.transformed;
+                **key = t.data;
+            }
+        }
+        if let Expr::InSubquery(q) = &mut e {
+            let t = instant(*q.expr.clone(), schema)?;
+            comparison_changed |= t.transformed;
+            *q.expr = t.data;
+            let plan = &q.subquery.subquery;
+            if let [col] = plan.schema().columns().as_slice() {
+                let inner = instant(Expr::Column(col.clone()), plan.schema())?;
+                if inner.transformed {
+                    q.subquery.subquery = Arc::new(LogicalPlan::Projection(
+                        datafusion::logical_expr::Projection::try_new(
+                            vec![inner.data.alias(col.name.clone())],
+                            plan.clone(),
+                        )?,
+                    ));
+                    comparison_changed = true;
+                }
+            }
+        }
         let changed = match &mut e {
             Expr::Case(c) => align_branches(
                 c.when_then_expr
@@ -617,7 +645,7 @@ fn rewrite_with_formats(
             }
             _ => false,
         };
-        if changed {
+        if changed || comparison_changed {
             return Ok(Transformed::yes(e));
         }
         if let Expr::Cast(c) = &e
@@ -1019,7 +1047,43 @@ fn rewrite_node(plan: LogicalPlan, rules: &NumericRules) -> Result<Transformed<L
                     }
                 });
             }
-            shared::combine(Aggregate::try_new(agg.input, group, aggr)?)?
+            // Keep one full value per instant. A rollup subtotal has no key
+            // and must not expose the first row's timestamp.
+            let mut representatives = vec![];
+            for (i, key) in
+                datafusion::logical_expr::utils::grouping_set_to_exprlist(&agg.group_expr)?
+                    .into_iter()
+                    .enumerate()
+            {
+                let expr = rewrite_division(key.clone(), &input_schema)?.data;
+                if instant(expr.clone(), &input_schema)?.transformed {
+                    representatives.push(i);
+                    aggr.push(
+                        datafusion::functions_aggregate::first_last::first_value(expr, vec![])
+                            .alias(format!("__lh_group_time_{i}")),
+                    );
+                }
+            }
+            let plan = shared::combine(Aggregate::try_new(agg.input, group, aggr)?)?;
+            if representatives.is_empty() {
+                plan
+            } else {
+                let mut cols = plan.schema().columns();
+                let extra = cols.split_off(cols.len() - representatives.len());
+                let mut select = cols.iter().cloned().map(Expr::Column).collect::<Vec<_>>();
+                for (i, rep) in representatives.into_iter().zip(extra) {
+                    select[i] = datafusion::logical_expr::expr_fn::when(
+                        Expr::Column(cols[i].clone()).is_not_null(),
+                        Expr::Column(rep),
+                    )
+                    .end()?
+                    .alias_qualified(cols[i].relation.clone(), cols[i].name.clone());
+                }
+                LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new(
+                    select,
+                    Arc::new(plan),
+                )?)
+            }
         }
         LogicalPlan::Window(w) => {
             let input_schema = Arc::clone(w.input.schema());
