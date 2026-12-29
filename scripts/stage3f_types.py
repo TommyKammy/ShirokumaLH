@@ -156,10 +156,15 @@ def run(port, work):
         cur.execute("ALTER TABLE boundary_times ALTER COLUMN z SET DATA TYPE TIMESTAMP_TZ")
         assert cur.execute("""SELECT COUNT(*) FROM boundary_times a CROSS JOIN boundary_times b
             WHERE EQUAL_NULL(a.z,b.z)""").fetchone()[0] == 5
+        assert cur.execute("SELECT COUNT(*) OVER (PARTITION BY z) FROM boundary_times ORDER BY id").fetchall() == [(2,), (2,), (1,)]
+        assert cur.execute("SELECT COUNT(*) FROM boundary_times WHERE z IS NOT NULL GROUP BY DATEADD(day,0,z)").fetchall() == [(2,)]
         cur.execute("CREATE TABLE epoch_times (z TIMESTAMP_TZ)")
         cur.execute("""INSERT INTO epoch_times VALUES (TO_TIMESTAMP_TZ(0)),
             (TO_TIMESTAMP_TZ('1970-01-01T01:00:00+01:00'))""")
         assert cur.execute("SELECT COUNT(DISTINCT z), COUNT(*) FROM epoch_times").fetchone() == (1, 2)
+        cur.execute("INSERT INTO epoch_times VALUES(NULL)")
+        cur.execute("UPDATE epoch_times SET z=IFF(z IS NULL,TO_TIMESTAMP_TZ(0),z)")
+        assert cur.execute("SELECT COUNT(DISTINCT z),COUNT(z) FROM epoch_times").fetchone() == (1,3)
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

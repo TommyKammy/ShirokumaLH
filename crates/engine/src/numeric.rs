@@ -512,6 +512,25 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
         } else {
             e
         };
+        if let Expr::WindowFunction(mut w) = e {
+            let mut changed = false;
+            for key in w
+                .params
+                .partition_by
+                .iter_mut()
+                .chain(w.params.order_by.iter_mut().map(|s| &mut s.expr))
+            {
+                let t = instant(key.clone(), schema)?;
+                changed |= t.transformed;
+                *key = t.data;
+            }
+            let e = Expr::WindowFunction(w);
+            return Ok(if changed {
+                Transformed::yes(e)
+            } else {
+                Transformed::no(e)
+            });
+        }
         if matches!(e, Expr::Between(_) | Expr::InList(_)) {
             return e.map_children(|child| instant(child, schema));
         }
@@ -836,7 +855,8 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                     }
                     Expr::GroupingSet(_) => e.clone(),
                     Expr::Alias(a) => {
-                        let t = rewrite_division(*a.expr.clone(), &input_schema)?;
+                        let t = rewrite_division(*a.expr.clone(), &input_schema)?
+                            .transform_data(|x| instant(x, &input_schema))?;
                         Expr::Alias(datafusion::logical_expr::expr::Alias::new(
                             t.data,
                             a.relation.clone(),
@@ -844,7 +864,8 @@ fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                         ))
                     }
                     other => {
-                        let t = rewrite_division(other.clone(), &input_schema)?;
+                        let t = rewrite_division(other.clone(), &input_schema)?
+                            .transform_data(|x| instant(x, &input_schema))?;
                         keep_name(other, t)?
                     }
                 });
