@@ -16,10 +16,14 @@ GROUP_SQL = """SELECT sold_month, category, COUNT(*), SUM(units), SUM(net_sales)
     FROM mart_sales GROUP BY sold_month, category ORDER BY sold_month, category"""
 
 
-def load_sales(cur, months=12, count=N, batch_rows=50_000):
+def load_sales(cur, months=12, count=N, batch_rows=50_000, *, cardinalities=()):
     assert batch_rows in (50_000, 100_000) and count > 0 and count % batch_rows == 0
-    cur.execute("""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
-                 units BIGINT, net_sales NUMBER(12,2))""")
+    extra_columns = "".join(f", price_{int(n)} NUMBER(12,2)" for n in cardinalities)
+    extra_values = "".join(
+        f", CAST((id%{int(n)}+1)*0.01 AS NUMBER(12,2))" for n in cardinalities
+    )
+    cur.execute(f"""CREATE TABLE mart_sales (id BIGINT, sold_month DATE, category VARCHAR,
+                 units BIGINT, net_sales NUMBER(12,2){extra_columns})""")
     cur.execute("CREATE TABLE delta_sales (id BIGINT)")
     cur.execute("INSERT INTO delta_sales VALUES (?), (?), (?)", KEYS)
     # One INSERT per range of consecutive IDs. Avoid a million client round trips.
@@ -34,7 +38,7 @@ def load_sales(cur, months=12, count=N, batch_rows=50_000):
                       CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < {batch_rows // 10_000})
             SELECT id, DATEADD(month,id%{months},DATE '2024-01-01'),
                    CASE id%5 {case} END, id%7+1,
-                   CAST((id%997+1)*0.01 AS NUMBER(12,2)) FROM sales""")
+                   CAST((id%997+1)*0.01 AS NUMBER(12,2)){extra_values} FROM sales""")
         if offset % 250000 == 0:
             print("Loaded", offset + batch_rows, flush=True)
     seconds = round(time.perf_counter()-start, 3)

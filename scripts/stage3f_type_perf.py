@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 import shirokumalh as lh
-from stage3f_million import GROUP_SQL, load_sales
+from stage3f_million import CATEGORIES, GROUP_SQL, load_sales
 from stage3f_restart import admin_token
 
 
@@ -46,13 +46,27 @@ def main(port, pid, output):
             "USE SCHEMA PERF_DB.S",
         ):
             cur.execute(statement)
-        result["load_seconds"] = load_sales(cur, 24, 10_000_000, 100_000)
+        sizes = (
+            (10_000, 100_000, 1_000_000)
+            if os.getenv("LH_HIGH_CARDINALITY") == "1"
+            else ()
+        )
+        result["load_seconds"] = load_sales(
+            cur, 24, 10_000_000, 100_000, cardinalities=sizes
+        )
         result["load_peak_mib"] = round(max(rss) / 2**20, 1)
         queries = {
             "group": GROUP_SQL,
             "distinct": "SELECT COUNT(*), SUM(DISTINCT net_sales), AVG(DISTINCT net_sales) FROM mart_sales",
             "group_distinct": "SELECT category, SUM(DISTINCT net_sales), AVG(DISTINCT net_sales) FROM mart_sales GROUP BY category ORDER BY category",
         }
+        for n in sizes:
+            for grouped in (False, True):
+                name = f"{'category' if grouped else 'all'}_{n}"
+                queries[name] = (
+                    f"SELECT {'category,' if grouped else ''} COUNT(*),SUM(DISTINCT price_{n}),AVG(DISTINCT price_{n}) FROM mart_sales"
+                    + (" GROUP BY category ORDER BY category" if grouped else "")
+                )
         for name, sql in queries.items():
             timings = []
             peaks = []
@@ -66,7 +80,23 @@ def main(port, pid, output):
                 elapsed = time.perf_counter() - start
                 peak = max(rss[pos:] + [process.memory_info().rss])
                 assert all(r[0] == i for r in rows)
-                if name == "group":
+                if name.startswith(("all_", "category_")):
+                    grouped = name.startswith("category_")
+                    n = int(name.split("_")[-1])
+                    stride = 5 if grouped else 1
+                    assert len(rows) == stride
+                    if grouped:
+                        assert {row[1] for row in rows} == set(CATEGORIES)
+                    for row in rows:
+                        first = CATEGORIES.index(row[1]) + 1 if grouped else 1
+                        last = first + n - stride
+                        mean = Decimal(first + last) / 200
+                        assert row[-3] == 10_000_000 // stride and row[-2:] == (
+                            mean * (n // stride),
+                            mean,
+                        ), row
+                        assert all(type(x) is Decimal for x in row[-2:])
+                elif name == "group":
                     assert len(rows) == 120 and sum(r[3] for r in rows) == 10_000_000
                     q, r = divmod(10_000_000, 997)
                     assert (
@@ -90,6 +120,8 @@ def main(port, pid, output):
                 "peak_mib": max(peaks),
             }
             print(name, result[name], flush=True)
+            if os.getenv("LH_HIGH_CARDINALITY") == "1":
+                result["cardinalities"] = sizes
 
     stop.set()
     thread.join()
