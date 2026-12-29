@@ -56,6 +56,24 @@ with (
         assert b.execute("SELECT SUM(v) FROM orders").fetchone() == (70,)
         a.commit()
         assert b.execute("SELECT SUM(v) FROM orders").fetchone() == (35,)
+        a.execute("CREATE TABLE labels (id VARCHAR, region VARCHAR, v BIGINT)")
+        a.begin()
+        a.execute("INSERT INTO labels (id,region,v) VALUES ('sku','EU',1)")
+        assert a.execute("SELECT v FROM labels WHERE id='sku'").fetchone() == (1,)
+        a.commit()
+        insert = "INSERT INTO labels (id,region,v) KEY (id,region) VALUES ('sku','JP',2)"
+        a.begin()
+        a.execute(insert)
+        a.commit()
+        a.begin()
+        try:
+            a.execute(insert)
+        except lh.Error as exc:
+            assert exc.code == "COMMIT_CONFLICT", exc
+            a.rollback()
+        else:
+            raise AssertionError("accepted duplicate key")
+        assert b.execute("SELECT SUM(v) FROM labels").fetchone() == (3,)
         a.begin()
         a.execute("UPDATE aa SET v=v+2 WHERE v=10")
         a.execute("UPDATE bb SET v=v-2 WHERE v=20")

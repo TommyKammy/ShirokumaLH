@@ -265,6 +265,7 @@ fn preview(
     rows: &BTreeMap<i64, Row>,
     table: &str,
     conditional: Option<&Conditional>,
+    appended: Option<&BTreeMap<String, String>>,
 ) -> Result<(String, String)> {
     let from = tokens
         .iter()
@@ -277,7 +278,7 @@ fn preview(
     if !table.is_empty() && table != target {
         // Other tables are read through the normal bound session, without
         // projecting any uncommitted values from the write target.
-        return preview(tokens, &BTreeMap::new(), "", None);
+        return preview(tokens, &BTreeMap::new(), "", None, None);
     }
     let mut cols = std::collections::BTreeSet::new();
     if !rows.is_empty() {
@@ -370,6 +371,16 @@ fn preview(
         });
     }
     let mut inserts = String::new();
+    if let Some(row) = appended {
+        let mut values = Vec::new();
+        for c in &cols {
+            values.push(row.get(c).ok_or_else(invalid)?.clone());
+        }
+        if values.is_empty() {
+            values.push("1".into())
+        }
+        inserts = format!(" UNION ALL SELECT {}", values.join(","));
+    }
     let mut filter = String::new();
     if projections.is_empty() {
         projections.push("1 AS LHONE".into());
@@ -517,6 +528,130 @@ fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
     })
 }
 
+fn columns(tokens: &[Token]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for part in tokens.split(|t| t.is_symbol(",")) {
+        let [col] = part else { return Err(invalid()) };
+        let name = ident(col)?;
+        if names.contains(&name) {
+            return Err(invalid());
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+// Optional local KEY clause is stripped before sending the ordinary INSERT.
+// Without a declared key, a string ID is the only inferred uniqueness check.
+fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
+    let [_, into, t, l, tail @ ..] = ts else {
+        return Ok(None);
+    };
+    if !into.is_word("INTO") || !l.is_symbol("(") {
+        return Ok(None);
+    }
+    let end = tail
+        .iter()
+        .position(|t| t.is_symbol(")"))
+        .ok_or_else(invalid)?;
+    let cols = columns(&tail[..end])?;
+    let mut rest = &tail[end + 1..];
+    let mut keys = vec![];
+    if let [k, o, items @ ..] = rest
+        && k.is_word("KEY")
+        && o.is_symbol("(")
+    {
+        let e = items
+            .iter()
+            .position(|t| t.is_symbol(")"))
+            .ok_or_else(invalid)?;
+        keys = columns(&items[..e])?;
+        rest = &items[e + 1..];
+    }
+    let [v, l, values @ .., r] = rest else {
+        return Ok(None);
+    };
+    if !v.is_word("VALUES") || !l.is_symbol("(") || !r.is_symbol(")") {
+        return Ok(None);
+    }
+    let fields = values.split(|t| t.is_symbol(",")).collect::<Vec<_>>();
+    if keys.is_empty()
+        && let Some(index) = cols.iter().position(|c| c == "ID")
+    {
+        if !matches!(
+            fields.get(index),
+            Some([Token {
+                kind: Kind::Str(_),
+                ..
+            }])
+        ) {
+            return Ok(None);
+        }
+        keys.push("ID".into());
+    }
+    if fields.len() != cols.len() {
+        return Err(invalid());
+    }
+    let vals = fields
+        .into_iter()
+        .map(literal)
+        .collect::<Result<Vec<_>>>()?;
+    let row = cols
+        .iter()
+        .cloned()
+        .zip(vals.iter().cloned())
+        .collect::<BTreeMap<_, _>>();
+    let table = ident(t)?;
+    if let [_, query] = statements {
+        let mut tokens = tokenize(query)?;
+        if tokens.last().is_some_and(|t| t.is_symbol(";")) {
+            tokens.pop();
+        }
+        if !tokens.first().is_some_and(|t| t.is_word("SELECT")) {
+            return Err(invalid());
+        }
+        let (table, sql) = preview(&tokens, &BTreeMap::new(), &table, None, Some(&row))?;
+        return Ok(Some(Plan {
+            table,
+            join_table: None,
+            sql,
+            keys: vec![],
+            insert_check: None,
+            read: true,
+        }));
+    }
+    if statements.len() != 1 {
+        return Err(invalid());
+    }
+    let mut checks = Vec::new();
+    for k in keys {
+        let value = row.get(&k).ok_or_else(invalid)?;
+        if value == "NULL" {
+            return Err(invalid());
+        }
+        checks.push(format!("{k}={value}"));
+    }
+    let insert_check = (!checks.is_empty()).then(|| {
+        format!(
+            "SELECT 1 FROM {table} WHERE {} LIMIT 1",
+            checks.join(" AND ")
+        )
+    });
+    let sql = format!(
+        "INSERT INTO {table} ({}) VALUES ({})",
+        cols.join(","),
+        vals.join(",")
+    );
+    Ok(Some(Plan {
+        table,
+        join_table: None,
+        sql,
+        keys: vec![],
+        insert_check,
+        read: false,
+    }))
+}
+
 fn local_plan(statements: &[String]) -> Result<Plan> {
     if statements.is_empty() || statements.len() > 65 {
         return Err(invalid());
@@ -531,7 +666,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         }
         let first = tokens.first().ok_or_else(invalid)?;
         if first.is_word("SELECT") && i + 1 == statements.len() {
-            let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref())?;
+            let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref(), None)?;
             return Ok(Plan {
                 join_table: None,
                 table,
@@ -545,6 +680,12 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
             return Err(invalid());
         }
         if first.is_word("INSERT") {
+            if let Some(p) = literal_append(&tokens, statements)? {
+                if i != 0 {
+                    return Err(invalid());
+                }
+                return Ok(p);
+            }
             let start = tokens
                 .iter()
                 .position(|t| t.is_word("VALUES"))
@@ -1029,4 +1170,22 @@ fn sequential_conditionals() {
     let p = plan(&ops).unwrap();
     assert!(p.sql.contains("NOT COALESCE"));
     crate::parse(&p.sql).unwrap();
+}
+
+#[test]
+fn named_insert_keys() {
+    let stmt = "INSERT INTO t (sku,site,v) KEY (sku,site) VALUES ('A','JP',1)";
+    let p = plan(&[stmt.into()]).unwrap();
+    assert!(p.insert_check.unwrap().contains("SKU='A' AND SITE='JP'"));
+    assert!(!p.sql.contains(" KEY "));
+    crate::parse(&p.sql).unwrap();
+    let preview = plan(&[stmt.into(), "SELECT COUNT(*) FROM t".into()]).unwrap();
+    assert!(preview.sql.contains("UNION ALL SELECT 1"));
+    for bad in [
+        stmt.replace("sku,site)", "sku,sku)"),
+        stmt.replace("'JP'", "NULL"),
+        stmt.replace("sku,site)", "missing)"),
+    ] {
+        assert!(plan(&[bad]).is_err())
+    }
 }

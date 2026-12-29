@@ -117,7 +117,7 @@ impl Engine {
                     // A standalone INSERT uses normal SQL append semantics. Never
                     // turn an insert into a silent no-op on a matched key.
                     let mut normalized;
-                    let statement = if plan.insert_check.is_some() {
+                    let statement = if plan.insert_check.is_some() && !plan.keys.is_empty() {
                         if sql.len() != 1 {
                             return Err(EngineError::unsupported(
                                 "Use a standalone INSERT per table",

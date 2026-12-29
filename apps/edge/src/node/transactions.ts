@@ -170,7 +170,7 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
                 let security;
                 for (const [table, statements] of targets) {
                   const plan = core.call({op:"session_batch", statements});
-                  const bound = atomic.account.bindAtomic(key,plan.insertCheck ? statements[0]! : plan.sql,allowed,actor);
+                  const bound = atomic.account.bindAtomic(key,plan.insertCheck && plan.keys.length ? statements[0]! : plan.sql,allowed,actor);
                   if (security && JSON.stringify(security) !== JSON.stringify(bound.security))
                     throw edgeError("FEATURE_NOT_SUPPORTED","Atomic execution contexts differ.");
                   security = bound.security;
