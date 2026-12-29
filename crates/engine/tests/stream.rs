@@ -981,10 +981,34 @@ async fn sql_pair_replays_after_catalog_loss() {
         std::fs::write(path, "after").unwrap();
     }
     let fresh = Engine::connect(&config().unwrap()).await.unwrap();
-    let ids = fresh
-        .execute_atomic_sql(&insert, &scope, op, dir.path())
-        .await
-        .unwrap();
+    let ids = if arm.is_some() {
+        let wrong = StatementScope::default();
+        assert_eq!(
+            fresh
+                .resume_atomic_sql(&wrong, op, dir.path())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::CommitConflict
+        );
+        fresh
+            .resume_atomic_sql(&scope, op, dir.path())
+            .await
+            .unwrap()
+    } else {
+        fresh
+            .execute_atomic_sql(&insert, &scope, op, dir.path())
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        fresh
+            .resume_atomic_sql(&scope, evidence().operation, dir.path())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::OperationOutcomeUnknown
+    );
     if let Some(path) = &arm {
         assert!(path.with_extension("lost").exists())
     }

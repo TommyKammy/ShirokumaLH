@@ -181,6 +181,43 @@ impl Engine {
         self.publish_sql(&journal, op).await
     }
 
+    /// Resolve a previously submitted COMMIT from a private journal. This
+    /// path never prepares SQL again. Missing or incomplete records are unknown.
+    pub async fn resume_atomic_sql(
+        &self,
+        scope: &StatementScope,
+        op: OperationId,
+        dir: &Path,
+    ) -> Result<Vec<i64>> {
+        let path = dir.join(format!("{:032x}.json", op.0));
+        let bytes = fs::read(path).map_err(|_| unknown())?;
+        let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+        let lines: Vec<String> =
+            serde_json::from_value(journal.request[1].clone()).map_err(|_| unknown())?;
+        if journal.request != serde_json::json!([format!("{:032x}", op.0), lines, scope]) {
+            return Err(EngineError::new(
+                ErrorCode::CommitConflict,
+                "Restore original atomic SQL context",
+            ));
+        }
+        let groups = group(&lines).map_err(|_| unknown())?;
+        if !lines.last().unwrap().trim().eq_ignore_ascii_case("COMMIT")
+            || groups.len() != journal.targets.len()
+            || groups.keys().zip(&journal.targets).any(|(name, t)| {
+                !scope
+                    .bindings
+                    .iter()
+                    .any(|b| &b.name == name && b.namespace == t.namespace && b.table == t.table)
+            })
+        {
+            return Err(unknown());
+        }
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| unknown())?;
+        self.publish_sql(&journal, op).await
+    }
+
     async fn confirmed_sql(&self, j: &Journal, op: OperationId) -> Result<bool> {
         let mut count = 0;
         for (child, t) in j.targets.iter().enumerate() {
@@ -276,7 +313,7 @@ impl<'a> AtomicSession<'a> {
     }
 
     /// Use a fresh operation ID per transaction. Once COMMIT starts, only
-    /// COMMIT can be repeated. For a new process use Engine::execute_atomic_sql.
+    /// COMMIT can be repeated. For a new process use Engine::resume_atomic_sql.
     pub async fn execute(&mut self, sql: &str) -> Result<AtomicReply> {
         let cmd = sql.trim().strip_suffix(';').unwrap_or(sql.trim()).trim();
         let invalid = || EngineError::unsupported("Invalid atomic session statement or state");
