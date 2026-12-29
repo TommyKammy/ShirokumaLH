@@ -137,6 +137,84 @@ def third_gap(cur, dest):
     )
 
 
+def fourth_gap(cur, dest):
+    base = "WITH s AS (SELECT * FROM (VALUES (1,'B',3),(1,'A',7),(2,'A',5),(2,'A',9)) t(k,g,v)) "
+    cases = {
+        "any": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(SUM(v) FOR g IN (ANY))",
+            [(21, 3)],
+        ),
+        "desc": (
+            "SELECT * FROM (SELECT k,g,v FROM s) PIVOT(MAX(v) FOR g IN (ANY ORDER BY G DESC)) ORDER BY k",
+            [(1, 3, 7), (2, None, 9)],
+        ),
+        "min": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(MIN(v) FOR g IN ('A','B'))",
+            [(5, 3)],
+        ),
+        "count": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(COUNT(v) FOR g IN ('B','C'))",
+            [(1, 0)],
+        ),
+        "avg": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(AVG(v) FOR g IN ('A','B'))",
+            [(7, 3)],
+        ),
+        "default": (
+            "SELECT * FROM (SELECT g,v FROM s) PIVOT(SUM(v) FOR g IN ('C') DEFAULT ON NULL (0))",
+            [(0,)],
+        ),
+        "by_name": (
+            "SELECT 1 AS a,2 AS b UNION ALL BY NAME SELECT 3 AS b,4 AS a ORDER BY a",
+            [(1, 2), (4, 3)],
+        ),
+        "exclude": (
+            "SELECT * EXCLUDE g FROM s ORDER BY k,v",
+            [(1, 3), (1, 7), (2, 5), (2, 9)],
+        ),
+        "top": ("SELECT TOP 2 v FROM s ORDER BY v DESC", [(9,), (7,)]),
+        "rollup": (
+            "SELECT k,SUM(v) FROM s GROUP BY ROLLUP(k) ORDER BY k NULLS LAST",
+            [(1, 10), (2, 14), (None, 24)],
+        ),
+        "nested": (
+            "SELECT k,SUM(SUM(v)) OVER() FROM s GROUP BY k ORDER BY k",
+            [(1, 24), (2, 24)],
+        ),
+        "conditional": (
+            "SELECT CONDITIONAL_TRUE_EVENT(v>5) OVER(ORDER BY v) FROM s ORDER BY v",
+            [(0,), (0,), (1,), (2,)],
+        ),
+        "min_by": ("SELECT MIN_BY(g,v),MAX_BY(g,v) FROM s", [("B", "A")]),
+        "any_value": ("SELECT ANY_VALUE(g) FROM s WHERE k=2", [("A",)]),
+        "percent_rank": (
+            "SELECT PERCENT_RANK() OVER(ORDER BY v) FROM s WHERE k=1 ORDER BY v",
+            [(0,), (1,)],
+        ),
+        "unpivot": (
+            "SELECT val FROM (SELECT 1 AS a,2 AS b) UNPIVOT(val FOR col IN (a,b)) ORDER BY val",
+            [(1,), (2,)],
+        ),
+    }
+    results = {}
+    for name, (sql, expected) in cases.items():
+        row = results[name] = {"sql": base + sql, "expected": expected, "match": False}
+        try:
+            actual = cur.execute(row["sql"]).fetchall()
+            row.update(actual=actual, match=actual == expected)
+        except lh.Error as exc:
+            row.update(error=exc.code, detail=str(exc)[:180])
+    dest.with_suffix(".gap4.json").write_text(
+        json.dumps(results, default=str, indent=2)
+    )
+    failures = {
+        k: v.get("error", "wrong result") for k, v in results.items() if not v["match"]
+    }
+    print("Fourth gap", failures)
+    if failures:
+        raise AssertionError(failures)
+
+
 def verify(results):
     """Value and broad DB-API type expectations in original fixture order."""
     from datetime import datetime
@@ -270,6 +348,7 @@ def measure(port, dest):
         verify(results)
         second_gap(cur, dest)
         third_gap(cur, dest)
+        fourth_gap(cur, dest)
         assert (
             cur.execute(
                 "SELECT MODE(x) OVER (), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x DESC) OVER (PARTITION BY k) FROM (VALUES (1,1),(1,1),(1,2),(2,9),(2,NULL)) t(k,x) ORDER BY k"

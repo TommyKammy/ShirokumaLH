@@ -3518,8 +3518,9 @@ fn run_statement<'a>(
         let need_target = || target.ok_or_else(|| not_found(target_name.unwrap_or("")));
         match stmt {
             DFStatement::Statement(s) => match *s {
-                Statement::Query(q) => {
+                Statement::Query(mut q) => {
                     let ctx = resolved.session().await?;
+                    crate::functions::dynamic_pivot(&ctx, &mut q).await?;
                     let (schema, batches) = run_query(ctx, q.to_string()).await?;
                     let (schema, batches) =
                         annotate_logical_types(schema, batches, query_types.as_deref())?;
