@@ -75,6 +75,13 @@ with (
             raise AssertionError("accepted duplicate key")
         assert b.execute("SELECT SUM(v) FROM labels").fetchone() == (3,)
         a.begin()
+        a.execute("DELETE FROM bb WHERE id=2")
+        left = ("SELECT aa.id AS item, COUNT(bb.v) AS hits FROM aa LEFT JOIN bb ON aa.id=bb.id "
+                "WHERE bb.v IS NULL OR aa.v>20 GROUP BY aa.id")
+        assert a.execute(left).fetchall() == [(2,0)]
+        assert b.execute(left).fetchall() == [(2,1)]
+        a.rollback()
+        a.begin()
         a.execute("UPDATE aa SET v=v+2 WHERE v=10")
         a.execute("UPDATE bb SET v=v-2 WHERE v=20")
         totals = "SELECT SUM(aa.v) AS l,SUM(bb.v) AS r FROM aa JOIN bb ON aa.id=bb.id"

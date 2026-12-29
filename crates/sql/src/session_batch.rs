@@ -439,7 +439,14 @@ fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
         .iter()
         .position(|t| t.is_word("FROM"))
         .ok_or_else(invalid)?;
-    let [left, j, right, on, a, dot, x, eq, b, dot2, y] = &ts[from + 1..] else {
+    let (kind, tail) = match &ts[from + 1..] {
+        [_, l, rest @ ..] if l.is_word("LEFT") => ("LEFT JOIN", rest),
+        [_, inner, rest @ ..] if inner.is_word("INNER") => ("JOIN", rest),
+        [_, rest @ ..] => ("JOIN", rest),
+        _ => return Err(invalid()),
+    };
+    let left = &ts[from + 1];
+    let [j, right, on, a, dot, x, eq, b, dot2, y, clauses @ ..] = tail else {
         return Err(invalid());
     };
     let names = [ident(left)?, ident(right)?];
@@ -490,6 +497,65 @@ fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
         };
         projections.push(out + &alias);
     }
+    let mut suffix = String::new();
+    let group = clauses
+        .iter()
+        .position(|t| t.is_word("GROUP"))
+        .unwrap_or(clauses.len());
+    let (where_part, group_part) = clauses.split_at(group);
+    let mut qualified = |ts: &[Token]| -> Result<String> {
+        let [t, d, c] = ts else { return Err(invalid()) };
+        if !d.is_symbol(".") {
+            return Err(invalid());
+        }
+        let table = ident(t)?;
+        let index = names.iter().position(|n| n == &table).ok_or_else(invalid)?;
+        let col = ident(c)?;
+        cols[index].insert(col.clone());
+        Ok(format!("LH{index}.{col}"))
+    };
+    if !where_part.is_empty() {
+        if !where_part[0].is_word("WHERE") {
+            return Err(invalid());
+        }
+        suffix += " WHERE ";
+        let mut start = 1;
+        for end in 1..=where_part.len() {
+            if end < where_part.len()
+                && !where_part[end].is_word("AND")
+                && !where_part[end].is_word("OR")
+            {
+                continue;
+            }
+            let item = &where_part[start..end];
+            let name = qualified(item.get(..3).ok_or_else(invalid)?)?;
+            let test = condition(&item[2..], &mut Default::default())?;
+            let col = ident(&item[2])?;
+            suffix += &name;
+            suffix += test.strip_prefix(&col).ok_or_else(invalid)?;
+            if end < where_part.len() {
+                suffix += if where_part[end].is_word("AND") {
+                    " AND "
+                } else {
+                    " OR "
+                };
+            }
+            start = end + 1;
+        }
+    }
+    if !group_part.is_empty() {
+        let [_, by, items @ ..] = group_part else {
+            return Err(invalid());
+        };
+        if !by.is_word("BY") {
+            return Err(invalid());
+        }
+        let groups = items
+            .split(|t| t.is_symbol(","))
+            .map(qualified)
+            .collect::<Result<Vec<_>>>()?;
+        suffix += &format!(" GROUP BY {}", groups.join(","));
+    }
     let mut parts = [Vec::new(), Vec::new()];
     for text in writes {
         let target = direct_name(&tokenize(text)?).ok_or_else(invalid)?;
@@ -507,7 +573,7 @@ fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
         sources.push(local_plan(&parts[i])?.sql);
     }
     let sql = format!(
-        "SELECT {} FROM ({}) LH0 JOIN ({}) LH1 ON LH0.{}=LH1.{}",
+        "SELECT {} FROM ({}) LH0 {kind} ({}) LH1 ON LH0.{}=LH1.{}{suffix}",
         projections.join(","),
         sources[0],
         sources[1],
@@ -1188,4 +1254,17 @@ fn named_insert_keys() {
     ] {
         assert!(plan(&[bad]).is_err())
     }
+}
+
+#[test]
+fn filtered_left_group() {
+    let query = "SELECT a.k, SUM(b.v) FROM a LEFT JOIN b ON a.id=b.id WHERE b.n IS NULL OR a.x>2 GROUP BY a.k";
+    let p = plan(&[query.into()]).unwrap();
+    assert!(
+        p.sql.contains("LEFT JOIN")
+            && p.sql
+                .contains("WHERE LH1.N IS NULL OR LH0.X > 2 GROUP BY LH0.K")
+    );
+    crate::parse(&p.sql).unwrap();
+    assert!(plan(&[query.replace("a.x", "c.x")]).is_err());
 }
