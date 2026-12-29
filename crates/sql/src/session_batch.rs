@@ -56,6 +56,7 @@ fn literal(ts: &[Token]) -> Result<String> {
                 kind: Kind::Str(v), ..
             },
         ] if d.is_word("DATE") => Ok(format!("DATE {}", quote(v))),
+        [n] if n.is_word("NULL") => Ok("NULL".into()),
         [n] => numeric(n),
         [minus, n] if minus.is_symbol("-") => Ok(format!("(-{})", numeric(n)?)),
         _ => Err(invalid()),
@@ -202,6 +203,18 @@ fn preview(tokens: &[Token], rows: &BTreeMap<i64, Row>, table: &str) -> Result<(
     };
     let condition = match tail {
         [] => String::new(),
+        [w, c, is, n] if w.is_word("WHERE") && is.is_word("IS") && n.is_word("NULL") => {
+            let col = ident(c)?;
+            cols.insert(col.clone());
+            format!(" WHERE {col} IS NULL")
+        }
+        [w, c, is, no, n]
+            if w.is_word("WHERE") && is.is_word("IS") && no.is_word("NOT") && n.is_word("NULL") =>
+        {
+            let col = ident(c)?;
+            cols.insert(col.clone());
+            format!(" WHERE {col} IS NOT NULL")
+        }
         [w, rest @ ..] if w.is_word("WHERE") => {
             if let Ok(keys) = predicate(rest) {
                 format!(
@@ -298,12 +311,36 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
             return Err(invalid());
         }
         if first.is_word("INSERT") {
-            let (name, key, row) = insert(&tokens)?;
-            if (!table.is_empty() && table != name) || rows.len() >= 64 || rows.contains_key(&key) {
-                return Err(invalid());
+            let start = tokens
+                .iter()
+                .position(|t| t.is_word("VALUES"))
+                .ok_or_else(invalid)?
+                + 1;
+            let mut rest = &tokens[start..];
+            loop {
+                let end = rest
+                    .iter()
+                    .position(|t| t.is_symbol(")"))
+                    .ok_or_else(invalid)?;
+                let mut one = tokens[..start].to_vec();
+                one.extend_from_slice(&rest[..=end]);
+                let (name, key, row) = insert(&one)?;
+                if (!table.is_empty() && table != name)
+                    || rows.len() >= 64
+                    || rows.insert(key, row).is_some()
+                {
+                    return Err(invalid());
+                }
+                table = name;
+                rest = &rest[end + 1..];
+                if rest.is_empty() {
+                    break;
+                }
+                if !rest[0].is_symbol(",") {
+                    return Err(invalid());
+                }
+                rest = &rest[1..];
             }
-            table = name;
-            rows.insert(key, row);
             continue;
         }
         let idx = tokens
@@ -323,35 +360,39 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
             let row = rows.entry(k).or_default();
             match head {
                 [d, f, _] if d.is_word("DELETE") && f.is_word("FROM") => row.deleted = true,
-                [u, _, s, c, e, rest @ ..]
-                    if u.is_word("UPDATE")
-                        && s.is_word("SET")
-                        && e.is_symbol("=")
-                        && !c.is_word("ID") =>
-                {
-                    let col = ident(c)?;
-                    let prior = row
-                        .fields
-                        .get(&col)
-                        .cloned()
-                        .unwrap_or_else(|| format!("LHT.{col}"));
-                    if row.inserted && !row.fields.contains_key(&col) {
-                        return Err(invalid());
-                    }
-                    let value = match rest {
-                        [a, op, b]
-                            if ident(a)? == col && (op.is_symbol("+") || op.is_symbol("-")) =>
-                        {
-                            format!(
-                                "({prior} {} {})",
-                                if op.is_symbol("+") { "+" } else { "-" },
-                                numeric(b)?
-                            )
+                [u, _, s, assignments @ ..] if u.is_word("UPDATE") && s.is_word("SET") => {
+                    let mut assigned = std::collections::BTreeSet::new();
+                    for item in assignments.split(|t| t.is_symbol(",")) {
+                        let [c, e, rest @ ..] = item else {
+                            return Err(invalid());
+                        };
+                        if !e.is_symbol("=") || c.is_word("ID") || !assigned.insert(ident(c)?) {
+                            return Err(invalid());
                         }
-                        _ => literal(rest)?,
-                    };
-                    if !row.deleted {
-                        row.fields.insert(col, value);
+                        let col = ident(c)?;
+                        let prior = row
+                            .fields
+                            .get(&col)
+                            .cloned()
+                            .unwrap_or_else(|| format!("LHT.{col}"));
+                        if row.inserted && !row.fields.contains_key(&col) {
+                            return Err(invalid());
+                        }
+                        let value = match rest {
+                            [a, op, b]
+                                if ident(a)? == col && (op.is_symbol("+") || op.is_symbol("-")) =>
+                            {
+                                format!(
+                                    "({prior} {} {})",
+                                    if op.is_symbol("+") { "+" } else { "-" },
+                                    numeric(b)?
+                                )
+                            }
+                            _ => literal(rest)?,
+                        };
+                        if !row.deleted {
+                            row.fields.insert(col, value);
+                        }
                     }
                 }
                 _ => return Err(invalid()),
@@ -523,5 +564,23 @@ fn typed_values_and_sets() {
         "SELECT COUNT(*) FROM t WHERE id=1 OR id=2",
     ] {
         assert!(plan(&[bad.into()]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn multiple_values_and_nulls() {
+    let mut sql = vec![
+        "INSERT INTO t (id,a,b) VALUES (1,NULL,2),(2,'x',3)".into(),
+        "UPDATE t SET a=NULL,b=b+2 WHERE ID IN (1,2)".into(),
+    ];
+    assert_eq!(plan(&sql).unwrap().keys, vec![1, 2]);
+    sql.push("SELECT COUNT(*) FROM t WHERE a IS NULL".into());
+    assert!(plan(&sql).unwrap().read);
+    for bad in [
+        "INSERT INTO t(id,a) VALUES(1,NULL),(1,3)",
+        "UPDATE t SET a=1,a=NULL WHERE id=1",
+        "INSERT INTO t(id,a) VALUES(1,NULL),",
+    ] {
+        assert!(plan(&[bad.into()]).is_err());
     }
 }
