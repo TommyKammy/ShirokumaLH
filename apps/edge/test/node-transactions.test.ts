@@ -155,3 +155,36 @@ it("drains all overlapping point writes before admitting a mixed MERGE", async (
     await Promise.all(jobs);
   } finally { db.close(); }
 });
+
+it("resumes confirmed publication without submitting the atomic write again", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    let attempts = 0;
+    const account = {
+      publishAtomic(id: string) {
+        expect(id).toBe("op1");
+        if (++attempts === 1) throw new Error("publication interrupted");
+      },
+    } as unknown as import("../src/account/service").AccountService;
+    const restart = () => transactions(db, Date.now, { account, url: "unused" });
+    let dispatch = restart();
+    const core = {
+      call: ({ statements }: { statements: string[] }) => ({ table: statements[0] }),
+    } as unknown as CoreWasm;
+    const session = { database: "D", schema: "S" } as SessionInfo;
+    const payload = {
+      context: JSON.stringify([null, null, "D", "S", null]),
+      statements: ["T", "U"], locks: [], pending: "op1", confirmed: [{}, {}],
+    };
+    db.prepare("INSERT INTO point_batches VALUES (?,?)").run("a", JSON.stringify(payload));
+    const retry = (id?: string) =>
+      dispatch(core, "a", "COMMIT", session, id, async () => new Response());
+    await expect(retry()).rejects.toMatchObject({ code: "OPERATION_OUTCOME_UNKNOWN" });
+    dispatch = restart();
+    expect((await retry()).ok).toBe(true);
+    expect((await retry("op1")).ok).toBe(true);
+    expect(attempts).toBe(2);
+  } finally {
+    db.close();
+  }
+});

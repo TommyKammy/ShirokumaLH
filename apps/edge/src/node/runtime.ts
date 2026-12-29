@@ -495,7 +495,7 @@ export function createNodeEdge(config: NodeEdgeConfig) {
   };
   const observation = config.observation ?? observationConfigFromEnv(process.env);
   const deps = {
-    ...(process.env.SHIROKUMA_SESSION_TX === "1" && { transaction: transactions(accountDb) }),
+    ...(process.env.SHIROKUMA_SESSION_TX === "1" && { transaction: transactions(accountDb, Date.now, command ? undefined : {account, url:config.engineUrl}) }),
     core: new CoreWasm(coreModule),
     account: accountApi,
     results: pages,

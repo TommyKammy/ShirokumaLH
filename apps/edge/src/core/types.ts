@@ -141,6 +141,7 @@ export type InsertEngineRequest =
   | ({ stage: "send" } & DataIntent);
 
 export type SequenceRanges = Record<string, [string, string, number]>;
+export type AtomicChange = {namespace:string;schema:number;table:string; uuid:string; snapshot:string; parent:string|null; at:number};
 export type Entry =
   | { type: "reserve_sequences"; ids: Record<string, number> }
   | {type:"prepare_clone"; session:string; operation:string; sql:string; seed:string; now:number}
@@ -261,6 +262,7 @@ export type Entry =
   | { type: "admin_create_proof"; session: string; actor: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "finish_create"; session: string; operation: string; proof: CreateProof | null; now: number }
   | { type: "publish_table"; session: string; operation: string; now: number; schema_id?: number }
+  | { type: "atomic_published"; operation:string; changes: AtomicChange[] }
   | { type: "register_table_data"; table: string; table_uuid: string }
   | { type: "abandon_table"; session: string; operation: string; now: number }
   | { type: "publish_columns"; session: string; operation: string; now: number; schema_id: number; added_field?: number; base_schema_id?: number }

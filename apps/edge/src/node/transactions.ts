@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { tableFromIPC } from "apache-arrow";
 import type { DatabaseSync } from "node:sqlite";
 import { CoreFailure, edgeError, uuid7, type CoreWasm } from "../core/wasm";
-import type { SessionInfo } from "../core/types";
+import type { AccountService } from "../account/service";
+import type { StatementActor } from "../core/wasm";
+import type { Capability, SessionInfo } from "../core/types";
 
 interface Batch {
   context: string;
@@ -12,6 +14,7 @@ interface Batch {
   locks: string[];
   pending?: string;
   prepared?: string;
+  confirmed?: import("../core/types").AtomicChange[];
   aborted?: boolean;
   touched?: number;
 }
@@ -23,7 +26,20 @@ function expired(batch: Batch, now: number) {
   return !batch.pending && batch.touched !== undefined && now - batch.touched >= idleLimit;
 }
 
-export function transactions(db: DatabaseSync, clock = Date.now) {
+type Atomic = {account: AccountService; url: string};
+
+function groups(core: CoreWasm, statements: string[]) {
+  const result = new Map<string,string[]>();
+  for (const text of statements) {
+    const {table} = core.call({op:"session_batch", statements:[text]});
+    const group = result.get(table) ?? [];
+    group.push(text);
+    result.set(table,group);
+  }
+  return result;
+}
+
+export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic) {
   db.exec("CREATE TABLE IF NOT EXISTS point_batches (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   db.exec("CREATE TABLE IF NOT EXISTS point_receipts (id TEXT, operation TEXT, context TEXT NOT NULL, statement TEXT NOT NULL, PRIMARY KEY(id, operation))");
   db.exec("CREATE TABLE IF NOT EXISTS direct_fences (operation TEXT PRIMARY KEY, target TEXT, digest TEXT)");
@@ -33,7 +49,7 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
   const commits = new Map<string, {done:Promise<void>, previous:Promise<void>, point:boolean}>();
   const busy = new Set<string>();
   return async function dispatch(core: CoreWasm, key: string, sql: string, session: SessionInfo,
-    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>) {
+    operation: string | undefined, run: (sql: string, id?: string) => Promise<Response>, allowed?: Capability[], actor?: StatementActor) {
     operation = operation?.toLowerCase();
     const cmd = sql.trim().replace(/;$/, "").trim().toUpperCase();
     const begin = /^(BEGIN( TRANSACTION)?|START TRANSACTION)$/.test(cmd);
@@ -94,11 +110,17 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
     const context = JSON.stringify([session.user_id,session.role,session.database,session.schema,session.warehouse_id]);
     try {
       // Reuse the ledger path (including its authorization checks) on lost replies.
+      if (cmd === "COMMIT" && !operation && row)
+        operation = (JSON.parse(String(row.payload)) as Batch).pending?.toLowerCase();
       if (cmd === "COMMIT" && operation) {
         const receipt = db.prepare("SELECT context, statement FROM point_receipts WHERE id=? AND operation=? COLLATE NOCASE").get(key, operation);
         if (receipt) {
           if ((row && JSON.parse(String(row.payload)).pending?.toLowerCase() !== operation) || receipt.context !== context)
             throw edgeError("COMMIT_CONFLICT", "Cannot reuse completed COMMIT in another transaction or context.");
+          if (receipt.statement === "ATOMIC") {
+            if (row) clear();
+            return await run("COMMIT");
+          }
           if (!row) return await run(String(receipt.statement), operation);
         }
       }
@@ -128,6 +150,73 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
           throw edgeError("INVALID_PARAMETER_VALUE", "Retry COMMIT with the original operation.");
         let result: Response;
         if (state.statements.length) {
+          const targets = groups(core,state.statements);
+          if (targets.size > 1) {
+            if (!atomic) throw edgeError("FEATURE_NOT_SUPPORTED","Requires a shared local engine.");
+            // Reserve the whole set synchronously, then wait for predecessors.
+            // No nested locks: opposite table orders cannot deadlock.
+            const tables = [...targets.keys()].map(name => JSON.stringify([session.database,session.schema,name]));
+            const previous = Promise.all(tables.map(t => commits.get(t)?.done)).then(() => {});
+            let release!: () => void;
+            const next = new Promise<void>(resolve => { release=resolve; });
+            const cohort = {point:false, previous, done:Promise.all([previous,next]).then(() => {})};
+            for (const table of tables) commits.set(table,cohort);
+            try {
+            await previous;
+              const id = state.pending ?? operation ?? uuid7();
+              const unknown = () => edgeError("OPERATION_OUTCOME_UNKNOWN","Retry COMMIT with the original operation.");
+              if (!state.confirmed) {
+                const bindings = [];
+                let security;
+                for (const [table, statements] of targets) {
+                  const plan = core.call({op:"session_batch", statements});
+                  const bound = atomic.account.bindAtomic(key,plan.insertCheck ? statements[0]! : plan.sql,allowed,actor);
+                  if (security && JSON.stringify(security) !== JSON.stringify(bound.security))
+                    throw edgeError("FEATURE_NOT_SUPPORTED","Atomic execution contexts differ.");
+                  security = bound.security;
+                  const binding = bound.bindings[0] as Record<string,unknown>;
+                  if (binding.policies || binding.history || binding.frozen)
+                    throw edgeError("FEATURE_NOT_SUPPORTED","Atomic target needs an ordinary unrestricted table.");
+                  bindings.push({...binding,name:table});
+                }
+                const lines = ["BEGIN",...state.statements,"COMMIT"];
+                const body = JSON.stringify({scope:{bindings,security},lines});
+                const digest = createHash("sha256").update(body).digest("hex");
+                if (state.pending && state.prepared !== digest)
+                  throw edgeError("COMMIT_CONFLICT","Restore original table bindings before retry.");
+                state.prepared = digest;
+                state.pending = id;
+                save(state);
+                const response = await fetch(new URL("/v1/operations/atomic",atomic.url),{
+                  method:"POST",headers:{"content-type":"application/json"},
+                  body:JSON.stringify({operation:id,scope:{bindings,security},lines}),
+                  signal:AbortSignal.timeout(120000)
+                }).catch(()=>{throw unknown()});
+                const ack = await response.json().catch(()=>{throw unknown()}) as {changes?:import("../core/types").AtomicChange[];operation?:string;tables?:number;sqlstate?:string;code?:string;message?:string};
+                if (!response.ok) {
+                  if (!ack.code || !["FEATURE_NOT_SUPPORTED","COMMIT_CONFLICT","INVALID_PARAMETER_VALUE","OBJECT_NOT_FOUND","INVALID_VALUE_FOR_TYPE","NUMERIC_VALUE_OUT_OF_RANGE"].includes(ack.code))
+                    throw unknown();
+                  delete state.pending;
+                  save({...state,aborted:true});
+                  throw new CoreFailure({code:ack.code,sqlstate:ack.sqlstate ?? "HY000",status:response.status,message:ack.message ?? "Atomic commit rejected"});
+                }
+                if (ack.operation !== id || ack.tables !== targets.size || ack.changes?.length !== targets.size ||
+                    new Set(ack.changes.map(c=>c.table)).size !== targets.size ||
+                    !bindings.every(b=>ack.changes!.some(c=>"t_"+c.table===(b as Record<string,unknown>).table))) throw unknown();
+                // A crash after publishing the pins must not require rebinding
+                // the old version. Only a verified engine reply reaches here.
+                state.confirmed = ack.changes;
+                save(state);
+              }
+              try { atomic.account.publishAtomic(id,state.confirmed); } catch { throw unknown(); }
+              db.prepare("INSERT OR IGNORE INTO point_receipts VALUES (?,?,?,?)").run(key,id,context,"ATOMIC");
+              clear();
+              return await run("COMMIT");
+            } finally {
+              release();
+              for (const table of tables) if (commits.get(table)===cohort) commits.delete(table);
+            }
+          }
           const plan = core.call({op:"session_batch", statements:state.statements});
           const single = state.statements.length === 1 ? state.statements[0]! : "";
           const point = /^UPDATE [a-z_][a-z0-9_]* SET ([a-z_][a-z0-9_]*)=\1\+[0-9]+ WHERE id=[0-9]+$/i.test(single)
@@ -179,15 +268,30 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
       try {
         if (sql.length > 2048) throw edgeError("INVALID_PARAMETER_VALUE","Transaction statement too long.");
         const statements = [...state.statements, sql];
-        const plan = core.call({op:"session_batch", statements});
+        const first = core.call({op:"session_batch", statements:[sql]});
+        const prior = groups(core,state.statements);
+        const local = [...(prior.get(first.table) ?? []),sql];
+        const plan = core.call({op:"session_batch", statements:local});
         if (plan.read) {
           save(state);
           return await run(plan.sql);
         }
+        if (statements.length>64 || (!prior.has(plan.table) && prior.size>=16))
+          throw edgeError("FEATURE_NOT_SUPPORTED","Atomic transaction exceeds statement or table limit.");
+        if (prior.size && (prior.size>1 || !prior.has(plan.table))) {
+          const all = new Map(prior).set(plan.table, local);
+          for (const texts of all.values()) {
+            if (texts.length>1 && texts.some(text=>core.call({op:"session_batch",statements:[text]}).insertCheck))
+              throw edgeError("FEATURE_NOT_SUPPORTED","Use one standalone INSERT per atomic target.");
+          }
+        }
+        if (!prior.has(plan.table) && prior.size && !atomic)
+          throw edgeError("FEATURE_NOT_SUPPORTED","Requires a shared local engine.");
         const target = JSON.stringify([session.database,session.schema,plan.table]);
         if (db.prepare("SELECT 1 FROM direct_fences WHERE target IN (?, '*')").get(target))
           throw edgeError("COMMIT_CONFLICT","Resolve direct write before reserving keys.");
-        const locks = plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]));
+        const retained = state.locks.filter(k => JSON.stringify(JSON.parse(k).slice(0,3)) !== target);
+        const locks = [...retained,...plan.keys.map(id => JSON.stringify([session.database,session.schema,plan.table,id]))];
         // No await between conflict check and reservation.
         for (const other of db.prepare("SELECT id, payload FROM point_batches WHERE id<>?").all(key)) {
           const batch: Batch = JSON.parse(String(other.payload));
