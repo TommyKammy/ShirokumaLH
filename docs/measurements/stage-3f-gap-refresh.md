@@ -596,3 +596,16 @@ bash scripts/stage3f-native.sh --isolated --file-cost "$(mktemp -d)/files.json"
 Edge選定54件（SQLite試験を含む）が合格。Rust fmt・対象Clippy、型検査、対象Ruff、
 シェル構文、計画照合が成功した。Antigravity（Gemini 4 Neon Low）の独立レビューは、
 試験設計と、追加試験・実測値を含む最終判定の2回とも承認。修正指摘なし。
+
+## 数値・日時の追加検証（個人開発用、ローカル）
+
+隔離したローカル環境で SQL エンジン、Edge、Arrow、Python DB-API、dbt のアダプターを通す。
+実行は `SHIROKUMA_SESSION_TX=1 SHIROKUMA_DECODED_CACHE_MIB=1024 bash scripts/stage3f-native.sh --isolated --type-contract`。
+期待値は scripts/stage3f_types.py に固定した。Snowflake 実機との比較、00a 正式採取、段階3E は含まない。
+
+- NUMBER(38,0) と整数または小数部のない固定小数の四則演算を検査する。最大値への加算は NUMERIC_VALUE_OUT_OF_RANGE。2 / 3 は decimal128(38,6) の 0.666667。負の桁への ROUND も Decimal で確認。動的な丸め桁と集約全般は互換性保証の対象外。
+- 日時定数は Arrow timestamp(us, offset)。+05:45 の1月末に1か月を加えた閏日と -03:30 の CAST は、Python と dbt で時差付き datetime。
+- VARCHAR からの TO_TIMESTAMP_TZ を直接返す場合、同一瞬間の +05:30 と -03:30 と NULL を区別する。行別の時差を持つ Arrow 列は struct（__lh_utc_us、__lh_offset_minutes）。DB-API の fetchall で復元する。グループ化、DISTINCT、変換結果や修飾列名（ORDER BY t.id）による並べ替え等では時刻の比較を優先し、元の時差は保証しない。入れ子の式や Iceberg の UTC 列への保存後も同様。元の時差が必要な場合は入力文字列も保持する。
+- 2021-01-03 は既定で第53週。WEEK_START=7、WEEK_OF_YEAR_POLICY=1 では2021年第2週、週初と週末は1月3日と9日（date）。WEEKISO は第53週のまま。無効な設定は INVALID_PARAMETER_VALUE。
+
+参照した Snowflake 仕様は [算術](https://docs.snowflake.com/en/sql-reference/operators-arithmetic)、[ROUND](https://docs.snowflake.com/en/sql-reference/functions/round)、[日時型](https://docs.snowflake.com/en/sql-reference/data-types-datetime)、[週の規則](https://docs.snowflake.com/en/sql-reference/functions-date-time)。
