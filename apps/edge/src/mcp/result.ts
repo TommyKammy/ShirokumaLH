@@ -24,18 +24,32 @@ export function decimalString(words: Uint32Array, scale: number): string {
 const TIMESTAMP_DIGITS = [0, 3, 6, 9] as const;
 
 /** ArrowのTimestampを、Webの結果表示（apps/web/src/client.ts）と同じ形式で秒未満の整数を保って表す。 */
-function timestampText(type: Timestamp): (raw: bigint) => string {
+function offsetPair(t: DataType) {
+  if (!DataType.isStruct(t) || t.children.length !== 2) return null;
+  const [utc, zone] = t.children;
+  return utc?.name === "__lh_utc_us" && DataType.isTimestamp(utc.type) && utc.type.unit === 2 && utc.type.timezone &&
+    zone?.name === "__lh_offset_minutes" && DataType.isInt(zone.type) && zone.type.isSigned && [16, 32].includes(zone.type.bitWidth)
+    ? timestampText(utc.type) : null;
+}
+
+function timestampText(type: Timestamp): (raw: bigint, minutes?: number) => string {
   const digits = TIMESTAMP_DIGITS[type.unit]!;
   const unit = 10n ** BigInt(digits);
   // TZはUTC、LTZは実行時のTIMEZONEがArrowに付く。NTZは時差を付けない。
   const zone = type.timezone && type.timezone !== "UTC"
     ? new Intl.DateTimeFormat("en-US", { timeZone: type.timezone, timeZoneName: "longOffset" })
     : null;
-  return (raw: bigint) => {
+  return (raw: bigint, minutes?: number) => {
     const remainder = ((raw % unit) + unit) % unit;
     const ms = Number((raw - remainder) / unit) * 1000;
     const fraction = digits ? "." + String(remainder).padStart(digits, "0") : "";
     // 夏時間を含めて、その行の時点の時差を使う。longOffsetはGMTまたはGMT±hh:mm。
+    if (minutes !== undefined) {
+      if (!Number.isInteger(minutes) || Math.abs(minutes) >= 1440) throw new Error("Invalid timestamp offset");
+      const n = Math.abs(minutes);
+      const suffix = (minutes < 0 ? "-" : "+") + String(Math.floor(n / 60)).padStart(2, "0") + String(n % 60).padStart(2, "0");
+      return new Date(ms + minutes * 60000).toISOString().slice(0, -5).replace("T", " ") + fraction + " " + suffix;
+    }
     const offset =
       zone?.formatToParts(ms).find((part) => part.type === "timeZoneName")?.value.slice(3) || "+00:00";
     const [h, m, s = 0] = offset.slice(1).split(":").map(Number);
@@ -328,6 +342,7 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
     const columns = fields.map((f) => ({ name: f.name, type: String(f.type) }));
     // 列は位置で読む（同じ名前の列が2つあっても取り違えない）。
     const vectors = fields.map((_, j) => table.getChildAt(j));
+    const pairs = fields.map((f) => offsetPair(f.type));
     const timestamps = fields.map((f) => (DataType.isTimestamp(f.type) ? timestampText(f.type) : null));
     const arrowInput: Record<string, unknown> = {
       ...(queryId ? { query_id: queryId } : {}),
@@ -344,7 +359,12 @@ export async function decodeResult(res: Response): Promise<SqlResult> {
       for (let j = 0; j < fields.length; j++) {
         const format = timestamps[j];
         let value: unknown;
-        if (format) {
+        const pair = pairs[j];
+        if (pair) {
+          const v = vectors[j];
+          const raw = v?.isValid(index) ? rawTimestamp(v.getChildAt(0), index) : null;
+          value = cell(raw === null ? null : pair(raw, v!.getChildAt(1)!.get(index)), fields[j]!.type, limit);
+        } else if (format) {
           const raw = rawTimestamp(vectors[j], index);
           value = cell(raw === null ? null : format(raw), fields[j]!.type, limit);
         } else {

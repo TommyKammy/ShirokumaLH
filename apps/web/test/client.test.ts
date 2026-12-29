@@ -1,6 +1,6 @@
-import { makeVector, Table, tableFromArrays, tableToIPC, TimestampMicrosecond, TimestampNanosecond } from "apache-arrow";
+import { Field, Struct, Int16, Int32, makeData as structData, makeVector, Table, tableFromArrays, tableToIPC, TimestampMicrosecond, TimestampNanosecond } from "apache-arrow";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ApiError, Client, literal, quote } from "../src/client";
+import { ApiError, decode, Client, literal, quote } from "../src/client";
 import { csvBlob } from "../src/worksheet";
 import type { Session } from "../src/shared";
 
@@ -382,4 +382,18 @@ it("上限の種類に応じて対処を案内し、未知の理由は保持す�
   expect(error(storage)).toMatchObject({ code: "RESOURCE_LIMIT_EXCEEDED", status: 429, message: expect.stringContaining("保存量") });
   expect(new ApiError("OTHER", storage).message).toBe(storage);
   expect(error("different limit").message).toBe("different limit");
+});
+
+it("renders stored and projected timestamp pairs without losing microseconds", async () => {
+  for (const zone of [new Int16(), new Int32()]) {
+    const utc = new TimestampMicrosecond("UTC");
+    const type = new Struct([new Field("__lh_utc_us", utc), new Field("__lh_offset_minutes", zone)]);
+    const z = makeVector(structData({ type, length: 2, children: [
+      structData({ type: utc, data: BigInt64Array.of(-1n, 1n) }),
+      structData({ type: zone, data: zone.bitWidth === 16 ? Int16Array.of(330, -210) : Int32Array.of(330, -210) }),
+    ] }));
+    const table = new Table({ z });
+    const result = await decode(new Response(new Uint8Array(tableToIPC(table)), { headers: { "content-type": "application/vnd.apache.arrow.stream" } }));
+    expect(result.rows).toEqual([["1970-01-01 05:29:59.999999 +0530"], ["1969-12-31 20:30:00.000001 -0330"]]);
+  }
 });
