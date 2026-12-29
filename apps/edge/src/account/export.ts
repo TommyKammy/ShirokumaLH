@@ -8,6 +8,7 @@ interface ColumnVector {
   data: { values: ArrayLike<bigint | number> }[];
   isValid(index: number): boolean;
   get(index: number): unknown;
+  getChildAt(index: number): ColumnVector | null;
 }
 
 type ColumnType = DataType & {
@@ -78,13 +79,13 @@ function dateText(vector: ColumnVector, row: number, type: ColumnType): string {
   throw unsupported("Unsupported DATE unit for CSV export.");
 }
 
-function timestampText(vector: ColumnVector, row: number, type: ColumnType): string {
+function timestampText(vector: ColumnVector, row: number, type: ColumnType, offset = 0): string {
   const digits = UNIT_DIGITS[type.unit ?? -1];
   if (digits === undefined) throw unsupported("Unsupported TIMESTAMP unit for CSV export.");
   const raw = BigInt(rawValue(vector, row));
   const unit = 10n ** BigInt(digits);
   const fraction = mod(raw, unit);
-  const seconds = floorDiv(raw, unit);
+  const seconds = floorDiv(raw, unit) + BigInt(offset) * 60n;
   const days = floorDiv(seconds, 86_400n);
   const daySeconds = mod(seconds, 86_400n);
   const hh = String(Number(daySeconds / 3600n)).padStart(2, "0");
@@ -92,6 +93,12 @@ function timestampText(vector: ColumnVector, row: number, type: ColumnType): str
   const ss = String(Number(daySeconds % 60n)).padStart(2, "0");
   const fractionText = digits > 0 ? "." + fraction.toString().padStart(digits, "0") : "";
   const date = civilDate(days);
+  if (offset !== 0) {
+    const minutes = Math.abs(offset);
+    const zone = (offset < 0 ? "-" : "+") + String(Math.floor(minutes / 60)).padStart(2, "0") +
+      ":" + String(minutes % 60).padStart(2, "0");
+    return `${date}T${hh}:${mm}:${ss}${fractionText}${zone}`;
+  }
   if (type.timezone) return `${date}T${hh}:${mm}:${ss}${fractionText}Z`;
   return `${date} ${hh}:${mm}:${ss}${fractionText}`;
 }
@@ -159,6 +166,25 @@ function columnFormatter(type: DataType): (vector: ColumnVector, row: number) =>
       };
     case Type.Date:
       return (vector, row) => (vector.isValid(row) ? dateText(vector, row, t) : null);
+    case Type.Struct: {
+      const [utc, zone] = type.children;
+      if (type.children.length !== 2 || utc?.name !== "__lh_utc_us" ||
+          !DataType.isTimestamp(utc.type) || utc.type.unit !== 2 || !utc.type.timezone ||
+          zone?.name !== "__lh_offset_minutes" || !DataType.isInt(zone.type) ||
+          !zone.type.isSigned || ![16, 32].includes(zone.type.bitWidth)) {
+        throw unsupported("Unsupported struct for CSV export.");
+      }
+      return (vector, row) => {
+        if (!vector.isValid(row)) return null;
+        const instant = vector.getChildAt(0);
+        const offset = vector.getChildAt(1)?.get(row);
+        if (!instant?.isValid(row) || typeof offset !== "number" ||
+            !Number.isInteger(offset) || Math.abs(offset) >= 1440) {
+          throw unsupported("Invalid TIMESTAMP_TZ value for CSV export.");
+        }
+        return timestampText(instant, row, utc.type, offset);
+      };
+    }
     case Type.Timestamp:
       return (vector, row) => (vector.isValid(row) ? timestampText(vector, row, t) : null);
     case Type.Time:

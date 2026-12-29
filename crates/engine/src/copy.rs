@@ -324,6 +324,46 @@ impl Decoder<'_> {
                         Arc::clone(&input)
                     };
                 crate::vector_storage::coerce_vector_array(&vector_input, field)?
+            } else if crate::formats::stored_tz(field.data_type())
+                && input.data_type() == &DataType::Utf8
+            {
+                use datafusion::arrow::array::{
+                    Int32Array, StructArray, TimestampMicrosecondArray,
+                };
+                let DataType::Struct(fields) = field.data_type() else {
+                    return Err(bad());
+                };
+                // Null children on malformed text feed the usual ON_ERROR row checks below.
+                let (times, offsets): (Vec<_>, Vec<_>) = input
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|text| {
+                        text.and_then(|s| {
+                            let us =
+                                crate::formats::parse_timestamp(s, "AUTO", "UTC", false).ok()?;
+                            let offset = chrono::DateTime::parse_from_rfc3339(s)
+                                .or_else(|_| {
+                                    chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %z")
+                                })
+                                .map_or(0, |dt| dt.offset().local_minus_utc() / 60);
+                            Some((Some(us), Some(offset)))
+                        })
+                        .unwrap_or_default()
+                    })
+                    .unzip();
+                let utc = TimestampMicrosecondArray::from(times)
+                    .with_data_type(fields[0].data_type().clone());
+                let valid = utc.nulls().cloned();
+                Arc::new(
+                    StructArray::try_new(
+                        fields.clone(),
+                        vec![Arc::new(utc), Arc::new(Int32Array::from(offsets))],
+                        valid,
+                    )
+                    .map_err(|_| bad())?,
+                ) as ArrayRef
             } else {
                 cast(input.as_ref(), field.data_type()).map_err(|_| bad())?
             };
