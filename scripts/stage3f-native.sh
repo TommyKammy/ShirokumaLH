@@ -187,6 +187,11 @@ if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2" "$1"
   exit 0
 fi
+if [[ "${1:-}" == --3g-writers ]]; then
+  [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3g_writers.py "$edge" "${pids[0]}" "$2"
+  exit 0
+fi
 if [[ "${1:-}" == --four ]]; then
   [[ -n "$project" && -n "${2:-}" && ! -e "$2" && "${SHIROKUMA_SESSION_TX:-}" == 1 ]] || exit 2
   PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_four.py "$edge" "$2"

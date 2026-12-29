@@ -1,0 +1,75 @@
+"""Eight guarded writers on a disposable ten-million-row native sales mart."""
+import json
+import sys
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from decimal import Decimal
+from pathlib import Path
+
+import psutil
+import shirokumalh as lh
+from stage3f_million import load_sales
+from stage3f_restart import admin_token
+
+
+def main(port, pid, output):
+    n = 10_000_000
+    results = []
+    process = psutil.Process(pid)
+    with ExitStack() as stack:
+        def connect():
+            return stack.enter_context(lh.connect(f"http://localhost:{port}", token=admin_token(port)))
+
+        reader = connect()
+        for sql in ("CREATE WAREHOUSE SW", "CREATE DATABASE SD", "CREATE SCHEMA SD.S"):
+            reader.execute(sql)
+        writers = [connect() for _ in range(8)]
+        for session in [reader, *writers]:
+            session.execute("USE WAREHOUSE SW")
+            session.execute("USE SCHEMA SD.S")
+            session.execute("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+        load = load_sales(reader.cursor(), 24, n)
+        q, r = divmod(n, 997)
+        cents = q * 997 * 998 // 2 + r * (r + 1) // 2
+        changes = Counter()
+        pool = stack.enter_context(ThreadPoolExecutor(8))
+        for turn in range(6):
+            spread = turn % 2 == 0
+            keys = [1+i+(50000*i if spread else 0) for i in range(8)]
+            for i, (conn, key) in enumerate(zip(writers, keys)):
+                conn.begin()
+                conn.execute(f"UPDATE mart_sales SET net_sales=net_sales+{i+1} WHERE id={key} AND units={key%7+1}")
+                changes[key] += i+1
+            gate = threading.Barrier(8, timeout=30)
+
+            def commit(conn, barrier=gate):
+                barrier.wait()
+                start = time.perf_counter()
+                conn.commit()
+                return start, time.perf_counter()
+
+            futures = [pool.submit(commit, conn) for conn in writers]
+            peak = process.memory_info().rss
+            while not all(f.done() for f in futures):
+                peak = max(peak, process.memory_info().rss)
+                time.sleep(0.02)
+            times = [f.result() for f in futures]
+            start, end = zip(*times)
+            assert min(end) > max(start)
+            ids = ",".join(map(str, changes))
+            actual = reader.execute(f"SELECT id,net_sales FROM mart_sales WHERE id IN ({ids})").fetchall()
+            expected = {k: Decimal(k%997+1)/100+delta for k, delta in changes.items()}
+            assert len(actual) == len(expected) and dict(actual) == expected, actual
+            totals = reader.execute("SELECT COUNT(*), SUM(net_sales) FROM mart_sales").fetchone()
+            assert totals == (n, Decimal(cents)/100+sum(changes.values())), totals
+            results.append(dict(spread=spread, wall=max(end)-min(start), overlap=min(end)-max(start),
+                                seconds=[b-a for a,b in times], peak_mib=peak/2**20))
+            print("verified", results[-1], flush=True)
+    Path(output).write_text(json.dumps(dict(load=load, rounds=results), indent=2))
+
+
+if __name__ == "__main__":
+    main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3])
