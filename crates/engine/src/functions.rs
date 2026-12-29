@@ -2695,6 +2695,12 @@ fn substr_re(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
 pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) {
     let weeks = compatibility::WeekRules::new(&security.formats);
     compatibility::register(ctx, weeks);
+    for udf in [
+        datafusion::functions::datetime::date_part(),
+        datafusion::functions::datetime::date_trunc(),
+    ] {
+        ctx.register_udf(crate::numeric::OffsetCalendar::wrap(udf));
+    }
     ctx.register_udf(datafusion::logical_expr::create_udf(
         "__lh_substr_re",
         vec![

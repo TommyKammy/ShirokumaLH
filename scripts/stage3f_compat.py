@@ -303,8 +303,8 @@ def seventh_gap(cur, dest):
         ),
         "mixed_div": ("CAST('1.00' AS NUMBER(6,2))/3", "0.33333333"),
         "carry": (
-            "CAST('99999999999999999999999999999999999999' AS NUMBER)+CAST('0.0' AS NUMBER(2,1))",
-            "9" * 38,
+            "CAST('9999999999999999999999999999999999999' AS NUMBER)+CAST('0.1' AS NUMBER(2,1))",
+            "9" * 37 + ".1",
         ),
         "wide_product": (
             "CAST('0.99999999999999999999' AS NUMBER(20,20))*CAST('0.99999999999999999999' AS NUMBER(20,20))",

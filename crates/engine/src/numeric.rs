@@ -364,6 +364,138 @@ fn instant(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Ok(Transformed::no(expr))
     }
 }
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct OffsetCalendar {
+    native: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+impl OffsetCalendar {
+    pub(crate) fn wrap(native: Arc<ScalarUDF>) -> ScalarUDF {
+        ScalarUDF::new_from_impl(Self {
+            native,
+            signature: Signature::user_defined(Volatility::Immutable),
+        })
+    }
+}
+
+impl ScalarUDFImpl for OffsetCalendar {
+    fn name(&self) -> &str {
+        self.native.name()
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if let [DataType::Utf8 | DataType::Utf8View, t] = types
+            && crate::formats::stored_tz(t)
+        {
+            return Ok(types.to_vec());
+        }
+        let fields = types
+            .iter()
+            .map(|t| {
+                Arc::new(datafusion::arrow::datatypes::Field::new(
+                    "f",
+                    t.clone(),
+                    true,
+                ))
+            })
+            .collect::<Vec<_>>();
+        Ok(
+            datafusion::logical_expr::type_coercion::functions::fields_with_udf(
+                &fields,
+                self.native.as_ref(),
+            )?
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect(),
+        )
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.native.inner().return_type(types)
+    }
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<FieldRef> {
+        self.native.return_field_from_args(args)
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::TimeUnit;
+        if !crate::formats::stored_tz(&args.args[1].data_type()) {
+            return self.native.invoke_with_args(args);
+        }
+        let trunc = self.name() == "date_trunc";
+        let epoch = matches!(&args.args[0],ColumnarValue::Scalar(v) if v.try_as_str().flatten().is_some_and(|s|s.eq_ignore_ascii_case("epoch")));
+        let scalar = matches!(args.args[1], ColumnarValue::Scalar(_));
+        let input = args.args[1]
+            .clone()
+            .into_array(if scalar { 1 } else { args.number_rows })?;
+        let pair = input
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| DataFusionError::Internal("Expected timestamp pair".into()))?;
+        let minutes = pair
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| DataFusionError::Internal("Expected offset minutes".into()))?;
+        // Civil parts use the per-row wall clock. Epoch is always UTC.
+        let shift = |array: &ArrayRef, sign: i64| -> Result<TimestampMicrosecondArray> {
+            let clock = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Expected microsecond timestamp".into())
+                })?;
+            let values = (0..pair.len())
+                .map(|i| {
+                    if pair.is_null(i) {
+                        return Ok(None);
+                    }
+                    if clock.is_null(i) || minutes.is_null(i) {
+                        return Err(DataFusionError::Execution("Invalid timestamp pair".into()));
+                    }
+                    let delta = i64::from(minutes.value(i)) * 60_000_000 * sign;
+                    clock
+                        .value(i)
+                        .checked_add(delta)
+                        .map(Some)
+                        .ok_or_else(overflow)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(TimestampMicrosecondArray::from(values))
+        };
+        let field = Arc::new(datafusion::arrow::datatypes::Field::new(
+            "wall_clock",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ));
+        args.arg_fields[1] = field.clone();
+        if trunc {
+            args.return_field = field;
+        }
+        args.args[1] =
+            ColumnarValue::Array(Arc::new(shift(pair.column(0), if epoch { 0 } else { 1 })?));
+        let mut out = self.native.invoke_with_args(args)?.into_array(pair.len())?;
+        if trunc {
+            let utc = shift(&out, -1)?.with_data_type(pair.column(0).data_type().clone());
+            out = Arc::new(StructArray::try_new(
+                pair.fields().clone(),
+                vec![Arc::new(utc), pair.column(1).clone()],
+                pair.nulls().cloned(),
+            )?);
+        }
+        if scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+        } else {
+            Ok(ColumnarValue::Array(out))
+        }
+    }
+}
+
 fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
         // SQL planning can see an AVG before the aggregate analyzer replaces
@@ -464,7 +596,7 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
                 let scale = match op {
                     Operator::Multiply => (a + b).min(a.max(b).max(12)),
                     Operator::Divide => a.max((a + 6).min(12)),
-                    _ => a.max(b).min(38 - x.max(y)),
+                    _ => a.max(b),
                 };
                 let arg = |e: &Expr, t: &DataType| {
                     if is_integer(t) {
@@ -638,6 +770,14 @@ fn keep_name(original: &Expr, rewritten: Transformed<Expr>) -> Result<Expr> {
 
 fn rewrite_node(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn};
+    // Join.on stores equijoin keys separately, without a BinaryExpr.
+    let mut plan = plan;
+    if let LogicalPlan::Join(join) = &mut plan {
+        for (left, right) in &mut join.on {
+            *left = instant(left.clone(), join.left.schema())?.data;
+            *right = instant(right.clone(), join.right.schema())?.data;
+        }
+    }
     let plan = match plan {
         LogicalPlan::Distinct(Distinct::All(input))
             if input.schema().fields().iter().any(|f| {

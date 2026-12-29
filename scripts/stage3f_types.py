@@ -150,6 +150,27 @@ def run(port, work):
             "USE SCHEMA TYPE_DB.S",
         ):
             cur.execute(sql)
+        cur.execute("CREATE TABLE boundary_times (id BIGINT, z TIMESTAMP_TZ)")
+        cur.execute("""INSERT INTO boundary_times VALUES
+            (1,'2024-01-01T00:30:00+05:30'),(2,'2023-12-31T15:30:00-03:30'),(3,NULL)""")
+        pairs = cur.execute(
+            "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
+        ).fetchall()
+        assert pairs == [(1, 1), (1, 2), (2, 1), (2, 2)], pairs
+        assert cur.execute("SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b USING(z) ORDER BY 1,2").fetchall() == pairs
+        parts = cur.execute("""SELECT DATE_PART('year',z), DATE_PART('hour',z),
+            DATE_TRUNC('day',z) FROM boundary_times ORDER BY id""").fetchall()
+        assert [(y, h, t.isoformat() if t else None) for y, h, t in parts] == [
+            (2024, 0, "2024-01-01T00:00:00+05:30"),
+            (2023, 15, "2023-12-31T00:00:00-03:30"),
+            (None, None, None),
+        ], parts
+        assert (
+            cur.execute("""SELECT CAST(1 AS NUMBER(38,0))+CAST('0.25' AS NUMBER(12,2)),
+            CAST(1 AS NUMBER)-CAST('0.25' AS NUMBER(12,2)),
+            BITAND('9007199254740993.0',1),BITOR('9223372036854775807.0',0)""").fetchone()
+            == (Decimal("1.25"), Decimal("0.75"), 1, 9223372036854775807)
+        )
         assert cur.execute(SQL).fetchone()[5] == 53
         for key, value in [("WEEK_START", 7), ("WEEK_OF_YEAR_POLICY", 1)]:
             cur.execute(f"ALTER SESSION SET {key}={value}")

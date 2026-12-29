@@ -322,6 +322,7 @@ async fn decimal_boundaries_and_overflow_are_exact_and_checked() {
     }
 
     for sql in [
+        "SELECT CAST('99999999999999999999999999999999999999' AS NUMBER)+CAST('0.0' AS NUMBER(2,1))",
         "SELECT CAST('10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
         "SELECT CAST('-10000000000000000000000000000.0000000000' AS NUMBER(38,10)) AS V",
         "SELECT CAST(10000000000000000000000000000.0000000000 AS NUMBER(38,10)) AS V",
@@ -655,4 +656,17 @@ async fn unsigned_rank_arithmetic_and_signed_rounding() {
             .await,
         (DataType::Decimal128(38, 0), 9223372036854775807)
     );
+}
+
+#[tokio::test]
+async fn mixed_full_width_add_preserves_fraction() {
+    for (op, raw) in [("+", 125), ("-", 75)] {
+        assert_eq!(
+            decimal_value(&format!(
+                "SELECT CAST(1 AS NUMBER(38,0)) {op} CAST('0.25' AS NUMBER(12,2))"
+            ))
+            .await,
+            (DataType::Decimal128(38, 2), raw)
+        );
+    }
 }
