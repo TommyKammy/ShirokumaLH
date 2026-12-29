@@ -379,6 +379,42 @@ impl OffsetAware {
     }
 }
 
+// NULLIF compares the instants, while its output type and offset come from
+// the left operand. Avoid evaluating that operand twice in a CASE rewrite.
+fn timestamp_nullif(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    use datafusion::arrow::array::{Array, BooleanArray, StructArray};
+    let arrays = ColumnarValue::values_to_arrays(args)?;
+    let mut keys = Vec::new();
+    for a in &arrays {
+        keys.push(
+            if let Some(pair) = a.as_any().downcast_ref::<StructArray>() {
+                pair.flatten().1[0].clone()
+            } else {
+                a.clone()
+            },
+        );
+    }
+    let [a, b] = keys.as_slice() else {
+        return Err(DataFusionError::Internal("NULLIF arity".into()));
+    };
+    let mut same = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        same.push(
+            a.is_valid(i)
+                && b.is_valid(i)
+                && crate::formats::timestamp_value(&ScalarValue::try_from_array(a, i)?)?
+                    == crate::formats::timestamp_value(&ScalarValue::try_from_array(b, i)?)?,
+        );
+    }
+    let out =
+        datafusion::arrow::compute::kernels::nullif::nullif(&arrays[0], &BooleanArray::from(same))?;
+    if args.iter().all(|x| matches!(x, ColumnarValue::Scalar(_))) {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+    } else {
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
 impl ScalarUDFImpl for OffsetAware {
     fn simplify(
         &self,
@@ -420,7 +456,28 @@ impl ScalarUDFImpl for OffsetAware {
             }
             return self.native.inner().coerce_types(types);
         }
-        if let [DataType::Utf8 | DataType::Utf8View, t] = types
+        if self.name() == "nullif"
+            && types.len() == 2
+            && types.iter().any(crate::formats::stored_tz)
+            && types.iter().all(|t| {
+                crate::formats::stored_tz(t)
+                    || matches!(t, DataType::Timestamp(_, Some(_)) | DataType::Null)
+            })
+        {
+            let target = types.iter().find(|t| crate::formats::stored_tz(t)).unwrap();
+            return Ok(types
+                .iter()
+                .map(|t| {
+                    if t == &DataType::Null {
+                        target.clone()
+                    } else {
+                        t.clone()
+                    }
+                })
+                .collect());
+        }
+        if self.name() != "nullif"
+            && let [DataType::Utf8 | DataType::Utf8View, t] = types
             && crate::formats::stored_tz(t)
         {
             return Ok(types.to_vec());
@@ -457,6 +514,16 @@ impl ScalarUDFImpl for OffsetAware {
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::TimeUnit;
+        if self.name() == "nullif" {
+            if args
+                .args
+                .iter()
+                .any(|v| crate::formats::stored_tz(&v.data_type()))
+            {
+                return timestamp_nullif(&args.args);
+            }
+            return self.native.invoke_with_args(args);
+        }
         if self.name() == "coalesce" || !crate::formats::stored_tz(&args.args[1].data_type()) {
             return self.native.invoke_with_args(args);
         }

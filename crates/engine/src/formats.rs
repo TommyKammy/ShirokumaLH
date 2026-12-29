@@ -49,7 +49,7 @@ pub fn timestamp_view(
     )
 }
 
-fn timestamp_value(v: &ScalarValue) -> Result<DateTime<Utc>> {
+pub(crate) fn timestamp_value(v: &ScalarValue) -> Result<DateTime<Utc>> {
     match v {
         ScalarValue::TimestampSecond(Some(n), _) => DateTime::<Utc>::from_timestamp(*n, 0),
         ScalarValue::TimestampMillisecond(Some(n), _) => DateTime::from_timestamp_millis(*n),

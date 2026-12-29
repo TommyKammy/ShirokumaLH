@@ -2721,6 +2721,7 @@ pub(crate) fn register(ctx: &SessionContext, security: &crate::SecurityContext) 
     compatibility::register(ctx, weeks);
     for udf in [
         datafusion::functions::core::coalesce(),
+        datafusion::functions::core::nullif(),
         datafusion::functions::datetime::date_part(),
         datafusion::functions::datetime::date_trunc(),
     ] {

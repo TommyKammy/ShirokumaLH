@@ -226,6 +226,13 @@ def run(port, work):
         assert mode.timestamp() == 0 and mode.utcoffset().total_seconds() in (0, 19800), mode
         local_mode = cur.execute("SELECT MODE(z) FROM boundary_times WHERE id=1").fetchone()[0]
         assert local_mode.utcoffset().total_seconds() == 19800, local_mode
+        nullified = cur.execute("""SELECT NULLIF(z,TO_TIMESTAMP_TZ(0)) AS keep_z,
+            NULLIF(TO_TIMESTAMP_TZ(0),z) AS keep_epoch,
+            NULLIF(z,TO_TIMESTAMP_TZ('2023-12-31T19:00:00Z')) AS drop_z
+            FROM boundary_times ORDER BY id""").fetchall()
+        assert [r[0].utcoffset().total_seconds() for r in nullified[:2]] == [19800,-12600], nullified
+        assert nullified[2][0] is None and all(b.timestamp()==0 and c is None for _,b,c in nullified)
+        assert cur.execute("SELECT NULLIF(z,TO_TIMESTAMP_TZ(0)) FROM epoch_times").fetchall() == [(None,)]*3
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
