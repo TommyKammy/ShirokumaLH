@@ -36,6 +36,17 @@ from shirokumalh_bi.dialect import ShirokumaDialect, _parse_logical_type  # noqa
 
 
 class DialectTests(unittest.TestCase):
+    def test_offset_timestamp_metadata_and_rows(self) -> None:
+        for width in (pa.int16(), pa.int32()):
+            dtype = pa.struct([("__lh_utc_us", pa.timestamp("us", tz="UTC")),
+                               ("__lh_offset_minutes", width)])
+            table = pa.table({"z": pa.array([(-1, 330), None, (1, -210)], type=dtype)})
+            self.assertEqual(dbapi._description_from_table(table)[0][1], "TIMESTAMP_TZ")
+            rows = dbapi._rows_from_table(table)
+            self.assertEqual(rows[0][0].isoformat(), "1970-01-01T05:29:59.999999+05:30")
+            self.assertEqual(rows[1], (None,))
+            self.assertEqual(rows[2][0].isoformat(), "1969-12-31T20:30:00.000001-03:30")
+
     def test_installed_entry_points_load_dialect_and_superset_spec(self) -> None:
         self.assertEqual(importlib.metadata.version("shirokumalh-bi"), "0.1.0")
         eps = importlib.metadata.entry_points()

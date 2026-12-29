@@ -282,6 +282,17 @@ class Connection:
 # ---------------------------------------------------------------------------
 # Arrow -> DB-API description / rows
 # ---------------------------------------------------------------------------
+def _offset_pair(dtype: Any) -> bool:
+    return (
+        _pa.types.is_struct(dtype)
+        and dtype.num_fields == 2
+        and dtype[0].name == "__lh_utc_us"
+        and dtype[0].type in (_pa.timestamp("us", tz="UTC"), _pa.timestamp("us", tz="+00:00"))
+        and dtype[1].name == "__lh_offset_minutes"
+        and dtype[1].type in (_pa.int16(), _pa.int32())
+    )
+
+
 def _arrow_type_name(dtype: Any) -> str:
     if _pa.types.is_dictionary(dtype):
         return _arrow_type_name(dtype.value_type)
@@ -314,6 +325,8 @@ def _arrow_type_name(dtype: Any) -> str:
         return "DATE"
     if _pa.types.is_time(dtype):
         return "TIME"
+    if _offset_pair(dtype):
+        return "TIMESTAMP_TZ"
     if _pa.types.is_timestamp(dtype):
         return "TIMESTAMP_TZ" if dtype.tz else "TIMESTAMP_NTZ"
     if _pa.types.is_null(dtype):
@@ -344,7 +357,17 @@ def _description_from_table(table: _pa.Table) -> tuple[tuple[Any, ...], ...] | N
 def _rows_from_table(table: _pa.Table) -> list[tuple[Any, ...]]:
     if table is None or table.num_columns == 0:
         return []
-    columns = [table.column(i).to_pylist() for i in range(table.num_columns)]
+    columns = []
+    for column in table.columns:
+        values = column.to_pylist()
+        if _offset_pair(column.type):
+            values = [
+                None if v is None else v["__lh_utc_us"].astimezone(
+                    _datetime.timezone(_datetime.timedelta(minutes=v["__lh_offset_minutes"]))
+                )
+                for v in values
+            ]
+        columns.append(values)
     return [tuple(row) for row in zip(*columns)]
 
 
