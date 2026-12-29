@@ -45,8 +45,8 @@ export function transactions(db: DatabaseSync, clock = Date.now) {
           const proof=data.rows?.[0];
           if (data.rows?.length===1 && proof && typeof proof[0]==="string" &&
               (proof[2]==="COMMITTED" || (proof[2]==="FAILED" && proof.at(-1)==="RETRY_WITH_NEW_ID")) &&
-              !directBusy.has(proof[0]))
-            db.prepare("DELETE FROM direct_fences WHERE operation=?").run(proof[0]);
+              !directBusy.has(proof[0].toLowerCase()))
+            db.prepare("DELETE FROM direct_fences WHERE operation=?").run(proof[0].toLowerCase());
         }
         return result;
       }
