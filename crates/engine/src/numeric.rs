@@ -679,6 +679,11 @@ fn rewrite_with_formats(
         }
         if let Expr::WindowFunction(mut w) = e {
             let mut changed = false;
+            if matches!(w.fun.name(), "lag" | "lead")
+                && let [value, _, fallback] = w.params.args.as_mut_slice()
+            {
+                changed |= align_branches(vec![value, fallback], schema)?;
+            }
             for key in w
                 .params
                 .partition_by
@@ -874,6 +879,15 @@ fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>>
                 let mut a = params.clone();
                 // Extrema are duplicate insensitive. Arrow compares structs by
                 // UTC first, keeping the offset as a tie breaker and as output.
+                if name == "array_agg" && a.order_by.is_empty() {
+                    a.distinct = false;
+                    return Ok(Transformed::yes(Expr::AggregateFunction(
+                        AggregateFunction {
+                            func: distinct_times(a.args[0].get_type(schema)?),
+                            params: a,
+                        },
+                    )));
+                }
                 if matches!(name.as_str(), "min" | "max") {
                     a.distinct = false;
                 } else if name == "count" {
@@ -1444,6 +1458,94 @@ impl Accumulator for UniqueTotal {
             + self.keys.capacity() * (std::mem::size_of::<(i128, u64)>() + 1)
     }
 }
+// Merge full representatives across partitions but key them only by UTC.
+#[derive(Debug)]
+struct TimeSet {
+    ty: DataType,
+    values: std::collections::BTreeMap<Option<i64>, Option<i32>>,
+}
+impl Accumulator for TimeSet {
+    fn update_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        use datafusion::arrow::array::{Array, StructArray, TimestampMicrosecondArray};
+        let pair = v[0]
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| DataFusionError::Internal("timestamp array input".into()))?;
+        let utc = pair
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .ok_or_else(|| DataFusionError::Internal("timestamp array instant".into()))?;
+        let offsets = pair
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int32Array>()
+            .ok_or_else(|| DataFusionError::Internal("timestamp array offset".into()))?;
+        for i in 0..pair.len() {
+            let key = pair.is_valid(i).then(|| utc.value(i));
+            self.values
+                .entry(key)
+                .or_insert_with(|| key.map(|_| offsets.value(i)));
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, v: &[ArrayRef]) -> Result<()> {
+        let lists = v[0]
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::ListArray>()
+            .ok_or_else(|| DataFusionError::Internal("timestamp array state".into()))?;
+        for list in lists.iter().flatten() {
+            self.update_batch(&[list])?;
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.values.is_empty() {
+            return ScalarValue::try_from(&DataType::new_list(self.ty.clone(), true));
+        }
+        use datafusion::arrow::array::{Array, Int32Array, StructArray, TimestampMicrosecondArray};
+        let DataType::Struct(fields) = &self.ty else {
+            return Err(DataFusionError::Internal("timestamp array fields".into()));
+        };
+        let utc = TimestampMicrosecondArray::from_iter(self.values.keys().copied())
+            .with_data_type(fields[0].data_type().clone());
+        let valid = utc.nulls().cloned();
+        let offsets = Int32Array::from_iter(self.values.values().copied());
+        let values = StructArray::try_new(
+            fields.clone(),
+            vec![Arc::new(utc), Arc::new(offsets)],
+            valid,
+        )?;
+        Ok(
+            datafusion::common::utils::SingleRowListArrayBuilder::new(Arc::new(values))
+                .build_list_scalar(),
+        )
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.values.len() * (std::mem::size_of::<(Option<i64>, Option<i32>)>() + 32)
+    }
+}
+fn distinct_times(ty: DataType) -> Arc<AggregateUDF> {
+    let list = DataType::new_list(ty.clone(), true);
+    Arc::new(create_udaf(
+        "lh_distinct_times",
+        vec![ty.clone()],
+        Arc::new(list.clone()),
+        Volatility::Immutable,
+        Arc::new(move |_| {
+            Ok(Box::new(TimeSet {
+                ty: ty.clone(),
+                values: Default::default(),
+            }))
+        }),
+        Arc::new(vec![list]),
+    ))
+}
+
 fn distinct_total(input: DataType, scale: i8, average: bool) -> Arc<AggregateUDF> {
     Arc::new(create_udaf(
         if average {

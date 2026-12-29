@@ -197,6 +197,12 @@ def run(port, work):
         b = "SELECT TO_TIMESTAMP_TZ(0) AS z"
         for query in (a + " UNION ALL " + b, b + " UNION ALL " + a):
             assert sorted(t.utcoffset().total_seconds() for t, in cur.execute(query).fetchall()) == [0,19800]
+        shifts = cur.execute("""SELECT LAG(z,1,TO_TIMESTAMP_TZ(0)) OVER(ORDER BY id) AS prev_z,
+            LEAD(z,1,TO_TIMESTAMP_TZ(0)) OVER(ORDER BY id) AS next_z FROM boundary_times ORDER BY id""").fetchall()
+        assert shifts[0][0].timestamp() == shifts[2][1].timestamp() == 0, shifts
+        assert shifts[1][0].utcoffset().total_seconds() == 19800 and shifts[0][1].utcoffset().total_seconds() == -12600
+        result = cur.execute("SELECT ARRAY_AGG(DISTINCT z) FROM boundary_times WHERE z IS NOT NULL").fetchone()[0]
+        assert len(result) == 1 and result[0]["__lh_offset_minutes"] in (330,-210), result
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()
