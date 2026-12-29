@@ -110,8 +110,8 @@ if [[ "${1:-}" == --client-crash ]]; then
   set -- --merge-crash after
 fi
 if [[ "${1:-}" == --atomic-edge ]]; then
-  export LH_CLIENT_KILL=1 LH_EDGE_PAIR=1
-  set -- --merge-crash after
+  export LH_CLIENT_KILL=1 LH_EDGE_PAIR="${2:-after}"
+  set -- --merge-crash "$LH_EDGE_PAIR"
 fi
 if [[ "${1:-}" == --eight-dbt ]]; then
   export LH_COMBINED="$work/dbt"
