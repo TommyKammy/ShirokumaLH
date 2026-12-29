@@ -939,6 +939,16 @@ async fn atomic_pair_rejects_stale_second_write() {
 
 #[tokio::test]
 async fn sql_pair_replays_after_catalog_loss() {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("LH_ATOMIC_CHILD") {
+        let dir = std::path::PathBuf::from(path);
+        let scope: StatementScope =
+            serde_json::from_slice(&std::fs::read(dir.join("scope")).unwrap()).unwrap();
+        let op = OperationId(std::env::var("LH_ATOMIC_OP").unwrap().parse().unwrap());
+        let child = Engine::connect(&config().unwrap()).await.unwrap();
+        child.resume_atomic_sql(&scope, op, &dir).await.unwrap();
+        panic!("expected process death before catalog reply");
+    }
     let Some(f) = Fixture::new(&[("ID", "BIGINT"), ("V", "BIGINT")]).await else {
         return;
     };
@@ -978,7 +988,44 @@ async fn sql_pair_replays_after_catalog_loss() {
             None
         );
         std::fs::remove_file(path.with_extension("lost")).unwrap();
-        std::fs::write(path, "after").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let release = path.with_extension("release");
+            if release.exists() {
+                std::fs::remove_file(&release).unwrap();
+            }
+            std::fs::write(path, "after").unwrap();
+            std::fs::write(
+                dir.path().join("scope"),
+                serde_json::to_vec(&scope).unwrap(),
+            )
+            .unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sql_pair_replays_after_catalog_loss",
+                    "--nocapture",
+                ])
+                .env("LH_ATOMIC_CHILD", dir.path())
+                .env("LH_ATOMIC_OP", op.0.to_string())
+                .spawn()
+                .unwrap();
+            let lost = path.with_extension("lost");
+            for _ in 0..400 {
+                if lost.exists() || child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let held = lost.exists();
+            let killed = child.kill();
+            let status = child.wait().unwrap();
+            std::fs::write(path.with_extension("release"), "").unwrap();
+            assert!(held, "catalog did not accept child request");
+            killed.unwrap();
+            assert_eq!(status.signal(), Some(9));
+        }
     }
     let fresh = Engine::connect(&config().unwrap()).await.unwrap();
     let ids = if arm.is_some() {
@@ -1009,6 +1056,7 @@ async fn sql_pair_replays_after_catalog_loss() {
             .code,
         ErrorCode::OperationOutcomeUnknown
     );
+    #[cfg(unix)]
     if let Some(path) = &arm {
         assert!(path.with_extension("lost").exists())
     }

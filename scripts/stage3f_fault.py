@@ -18,9 +18,15 @@ class Proxy(BaseHTTPRequestHandler):
             arm.rename(arm.with_suffix(".lost"))
         except FileNotFoundError:
             return False
-        if os.getenv("LH_MERGE_HOLD"):
+        if os.getenv("LH_MERGE_HOLD") or (
+            os.getenv("LH_ATOMIC_ARM")
+            and arm.with_suffix(".lost").read_text() == "after"
+            and os.name == "posix"
+        ):
             for _ in range(600):
                 if arm.with_suffix(".release").exists():
+                    if os.getenv("LH_ATOMIC_ARM"):
+                        arm.with_suffix(".release").unlink(missing_ok=True)
                     break
                 time.sleep(0.1)
         self.close_connection = True
