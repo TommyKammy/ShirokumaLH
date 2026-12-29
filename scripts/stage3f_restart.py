@@ -250,6 +250,21 @@ def probe(port, phase, path):
                     assert sorted(reader.execute(check).fetchall()) == expected
                     assert reader.execute("SELECT net FROM typed WHERE id=5").fetchone() == (None,)
                     print("OK multi-row, multi-column and nulls",flush=True)
+                    from shirokumalh.recovery import TableGroup
+                    for name in ("multi_a","multi_b"):
+                        cur.execute(f"CREATE TABLE {name} (id BIGINT,v BIGINT)")
+                        cur.execute(f"INSERT INTO {name} VALUES "+",".join(f"({i},0)" for i in range(256)))
+                    for finish in ("rollback","commit"):
+                        group=TableGroup({"a":cur,"b":reader}).begin()
+                        cur.execute("UPDATE multi_a SET v=v+1 WHERE id BETWEEN 0 AND 255")
+                        reader.execute("UPDATE multi_b SET v=v+2 WHERE id BETWEEN 0 AND 255")
+                        assert cur.execute("SELECT SUM(v) FROM multi_b").fetchone()==(0,)
+                        assert cur.execute("SELECT SUM(v) FROM multi_a").fetchone()==(256,)
+                        getattr(group,finish)()
+                        expected=0 if finish=="rollback" else 256
+                        assert reader.execute("SELECT SUM(v) FROM multi_a").fetchone()==(expected,)
+                        assert cur.execute("SELECT SUM(v) FROM multi_b").fetchone()==(expected*2,)
+                    print("OK independent two-table group, 256 keys",flush=True)
                     print("OK typed writes, IN and GROUP BY", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)

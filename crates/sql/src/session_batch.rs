@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 fn invalid() -> Error {
     Error::new(
         ErrorCode::FeatureNotSupported,
-        "Expected one table, integer ID points, IN or bounded BETWEEN, at most 64 writes and keys.",
+        "Expected one table, integer ID points, IN or bounded BETWEEN, at most 64 writes and 256 keys.",
     )
 }
 fn ident(t: &Token) -> Result<String> {
@@ -129,7 +129,7 @@ fn predicate(tokens: &[Token]) -> Result<Vec<i64>> {
         [id, eq, n] if id.is_word("ID") && eq.is_symbol("=") => Ok(vec![number(n)?]),
         [id, b, l, and, h] if id.is_word("ID") && b.is_word("BETWEEN") && and.is_word("AND") => {
             let (lo, hi) = (number(l)?, number(h)?);
-            if hi < lo || hi.abs_diff(lo) >= 64 {
+            if hi < lo || hi.abs_diff(lo) >= 256 {
                 return Err(invalid());
             }
             Ok((lo..=hi).collect())
@@ -146,7 +146,7 @@ fn predicate(tokens: &[Token]) -> Result<Vec<i64>> {
                 .collect::<Result<Vec<_>>>()?;
             keys.sort_unstable();
             keys.dedup();
-            if keys.len() > 64 {
+            if keys.len() > 256 {
                 return Err(invalid());
             }
             Ok(keys)
@@ -165,7 +165,9 @@ fn preview(tokens: &[Token], rows: &BTreeMap<i64, Row>, table: &str) -> Result<(
     };
     let target = ident(t)?;
     if !table.is_empty() && table != target {
-        return Err(invalid());
+        // Other tables are read through the normal bound session, without
+        // projecting any uncommitted values from the write target.
+        return preview(tokens, &BTreeMap::new(), "");
     }
     let mut cols = std::collections::BTreeSet::from(["ID".to_string()]);
     let mut select = Vec::new();
@@ -326,7 +328,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
                 one.extend_from_slice(&rest[..=end]);
                 let (name, key, row) = insert(&one)?;
                 if (!table.is_empty() && table != name)
-                    || rows.len() >= 64
+                    || rows.len() >= 256
                     || rows.insert(key, row).is_some()
                 {
                     return Err(invalid());
@@ -398,7 +400,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
                 _ => return Err(invalid()),
             }
         }
-        if rows.len() > 64 {
+        if rows.len() > 256 {
             return Err(invalid());
         }
     }
@@ -408,7 +410,7 @@ pub fn plan(statements: &[String]) -> Result<Plan> {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    // A single Values node avoids planning a union of up to 64 projections.
+    // A single Values node avoids planning a union of up to 256 projections.
     let source = if keys.len() == 1 {
         format!("SELECT {ids} AS K")
     } else {
@@ -493,7 +495,7 @@ mod tests {
         assert_eq!(batch.keys, [1, 50001]);
         assert!(crate::parse(&batch.sql).is_ok());
         for invalid in [
-            "DELETE FROM sales WHERE id BETWEEN 1 AND 65",
+            "DELETE FROM sales WHERE id BETWEEN 1 AND 257",
             "DELETE FROM sales WHERE id BETWEEN -1 AND 2",
             "DELETE FROM sales WHERE id BETWEEN 0 AND 9223372036854775807",
             "DELETE FROM sales",
@@ -614,4 +616,22 @@ fn coalesce_identical_mutations() {
     assert_eq!(plan.sql.matches("WHEN MATCHED").count(), 2);
     assert!(plan.sql.contains("LHS.K IN (2) THEN DELETE"));
     assert_eq!(plan.keys.len(), 64);
+}
+
+#[test]
+fn expanded_bounds() {
+    for n in [65, 256, 257] {
+        let p = plan(&[format!("UPDATE t SET v=v+1 WHERE id BETWEEN 1 AND {n}")]);
+        assert_eq!(p.is_ok(), n <= 256);
+    }
+}
+
+#[test]
+fn separate_read_target() {
+    let p = plan(&[
+        "UPDATE a SET v=42 WHERE id=1".into(),
+        "SELECT id,v FROM b".into(),
+    ])
+    .unwrap();
+    assert!(p.read && p.table == "B" && !p.sql.contains("42"));
 }
