@@ -100,3 +100,25 @@ fn measure_encoding() {
         }
     }
 }
+
+#[test]
+fn high_cardinality_sample_preserves_values() {
+    let data = batch(4096);
+    let props = sampled_properties(
+        parquet_properties(&schema(), Some(2)),
+        std::slice::from_ref(&data),
+    );
+    let bytes = encode(&data, props);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+    let group = reader.metadata().row_group(0);
+    assert!(group.column(0).dictionary_page_offset().is_some());
+    assert!(group.column(2).dictionary_page_offset().is_none());
+    let decoded = reader
+        .with_batch_size(data.num_rows())
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.columns(), data.columns());
+}

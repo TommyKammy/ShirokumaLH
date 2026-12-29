@@ -609,27 +609,34 @@ pub fn rewrite_file(
     let mut offset = 0u64;
     for b in batches {
         let n = b.num_rows();
-        let hit: BooleanArray = (0..n)
-            .map(|i| Some(file_hits.contains_key(&(offset + i as u64))))
-            .collect();
+        let end = offset + n as u64;
+        let hits = file_hits.range(offset..end);
+        if hits.clone().next().is_none() {
+            kept.push(b);
+            offset = end;
+            continue;
+        }
+        let mut mask = vec![false; n];
+        for (&pos, _) in hits.clone() {
+            mask[(pos - offset) as usize] = true;
+        }
+        let hit = BooleanArray::from(mask);
         match assign {
             None => {
                 let keep = datafusion::arrow::compute::not(&hit)?;
                 kept.push(filter_record_batch(&b, &keep)?);
             }
             Some(assign) => {
+                let mut indices: Vec<_> = (0..n).map(|i| (0usize, i)).collect();
+                for (&pos, &(bi, ri)) in hits {
+                    indices[(pos - offset) as usize] = (bi + 1, ri);
+                }
                 let mut cols = b.columns().to_vec();
                 for (k, pos) in assign.iter().enumerate() {
                     let mut sources: Vec<&dyn Array> = vec![b.column(*pos).as_ref()];
                     for v in values {
                         sources.push(v[k].as_ref());
                     }
-                    let indices: Vec<(usize, usize)> = (0..n)
-                        .map(|i| match file_hits.get(&(offset + i as u64)) {
-                            Some((bi, ri)) => (1 + *bi, *ri),
-                            None => (0, i),
-                        })
-                        .collect();
                     cols[*pos] = interleave(&sources, &indices)?;
                 }
                 check_required_fields(&b.schema(), &cols)?;
@@ -894,6 +901,31 @@ async fn write_parquet_files(
     encode_parquet(table, batches, evidence, schema, table.file_io().clone()).await
 }
 
+// A dictionary for near-unique i64 columns holds both values and indices.
+fn sampled_properties(props: WriterProperties, batches: &[RecordBatch]) -> WriterProperties {
+    let Some(b) = batches.iter().find(|b| b.num_rows() >= 1024) else {
+        return props;
+    };
+    let mut builder = props.into_builder();
+    for (field, col) in b.schema().fields().iter().zip(b.columns()) {
+        let Some(ids) = col.as_any().downcast_ref::<Int64Array>() else {
+            continue;
+        };
+        if ids
+            .iter()
+            .take(1024)
+            .flatten()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            >= 1000
+        {
+            builder = builder
+                .set_column_dictionary_enabled(ColumnPath::new(vec![field.name().clone()]), false);
+        }
+    }
+    builder.build()
+}
+
 async fn encode_parquet(
     table: &Table,
     batches: Vec<RecordBatch>,
@@ -902,7 +934,7 @@ async fn encode_parquet(
     io: FileIO,
 ) -> Result<Vec<DataFile>> {
     let props = parquet_properties(&schema, crate::row_identity::field_id(table.metadata())?);
-    let parquet = ParquetWriterBuilder::new(props, schema);
+    let parquet = ParquetWriterBuilder::new(sampled_properties(props, &batches), schema);
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let file_name = DefaultFileNameGenerator::new(
         format!("{}-{}", operation_tag(evidence), uuid::Uuid::now_v7()),

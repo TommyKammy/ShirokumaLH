@@ -402,7 +402,19 @@ pub(super) fn prepare<'a>(
         )?);
         let projection = physical_projection(target)?;
         let mut changed = inserted.clone();
-        // Preserve file order and wait for both writes even if one fails.
+        // Bound concurrent rewrites by the largest input. On unknown size or
+        // large row counts, avoid overlapping full decoded files.
+        let width = affected
+            .iter()
+            .filter_map(|&i| tasks.get(i as usize))
+            .map(|t| match (t.file_size_in_bytes(), t.record_count()) {
+                (1..=4_194_304, Some(1..=60_000)) => 4,
+                (1..=8_388_608, Some(1..=120_000)) => 2,
+                _ => 1,
+            })
+            .min()
+            .unwrap_or(1);
+        // Preserve file order and wait for every started write even on failure.
         let mut work = affected.into_iter().map(|file| {
             let (tasks, raw, physical, arms, projection, evidence) =
                 (&tasks, &raw, &physical, &arms, &projection, &evidence);
@@ -443,7 +455,7 @@ pub(super) fn prepare<'a>(
             }
         });
         while work.len() > 0 {
-            for result in futures::future::join_all(work.by_ref().take(2)).await {
+            for result in futures::future::join_all(work.by_ref().take(width)).await {
                 let (path, added, updated) = result?;
                 change.added_data.extend(added);
                 change.removed.insert(path);
