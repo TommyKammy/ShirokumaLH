@@ -103,7 +103,8 @@ impl Engine {
                     let [binding] = matches.as_slice() else {
                         return Err(EngineError::unsupported("Expected one binding per table"));
                     };
-                    if plan.read
+                    if plan.deferred
+                        || plan.read
                         || plan.table != name
                         || !seen.insert((&binding.namespace, &binding.table))
                     {
@@ -430,7 +431,8 @@ impl<'a> AtomicSession<'a> {
                 self.engine.execute_scoped(&plan.sql, &scope, None).await?,
             ))
         } else {
-            if self.writes.len() > 64
+            if plan.deferred
+                || self.writes.len() > 64
                 || (!self.tables.contains_key(&table) && self.tables.len() >= 16)
                 || (local.len() > 1
                     && (plan.insert_check.is_some()

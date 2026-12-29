@@ -126,8 +126,38 @@ with (
         assert b.execute("SELECT SUM(v) FROM aa").fetchone() == (42,)
         a.rollback()
         b.rollback()
+        a.begin()
+        for _ in range(64):
+            a.execute("UPDATE aa SET v=v+1 WHERE id=1 AND id>0")
+        assert a.execute("SELECT v FROM aa WHERE id=1").fetchone() == (74,)
+        a.commit()
+        assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (74,)
+        a.execute("UPDATE aa SET v=10 WHERE id=1")
+        names = [f"c{i}" for i in range(50)]
+        columns = ",".join(f"{c} BIGINT" for c in names)
+        a.execute(f"CREATE TABLE wide (grp VARCHAR,{columns})")
+        tag = "x" * 1400
+        a.execute(f"INSERT INTO wide VALUES ('{tag}',{','.join(['0']*50)})")
+        a.begin()
+        changes = ",".join(f"{c}=1" for c in names)
+        a.execute(f"UPDATE wide SET grp='updated',{changes} WHERE grp='{tag}'")
+        assert a.execute(f"SELECT {','.join(names)} FROM wide").fetchone() == (1,)*50
+        a.rollback()
         reservation_probe(a,b)
         a.execute("CREATE TABLE copies (id BIGINT,v BIGINT)")
+        for reverse in (False, True):
+            mixed = ["UPDATE aa SET v=99 WHERE id=1", "INSERT INTO copies SELECT id,v FROM aa"]
+            if reverse:
+                mixed.reverse()
+            a.begin()
+            a.execute(mixed[0])
+            try:
+                a.execute(mixed[1])
+            except lh.Error as exc:
+                assert exc.code == "FEATURE_NOT_SUPPORTED", exc
+                a.rollback()
+            else:
+                raise AssertionError("mixed source write accepted")
         for cancel in [True, False]:
             a.begin()
             a.execute("INSERT INTO copies SELECT id,v FROM aa")

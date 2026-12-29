@@ -281,7 +281,10 @@ export function transactions(db: DatabaseSync, clock = Date.now, atomic?: Atomic
         if (prior.size && (prior.size>1 || !prior.has(plan.table))) {
           const all = new Map(prior).set(plan.table, local);
           for (const texts of all.values()) {
-            if (texts.length>1 && texts.some(text=>core.call({op:"session_batch",statements:[text]}).insertCheck))
+            const plans = texts.map(text=>core.call({op:"session_batch",statements:[text]}));
+            if (plans.some(p=>p.deferred))
+              throw edgeError("FEATURE_NOT_SUPPORTED","MERGE and INSERT SELECT require a single write target.");
+            if (texts.length>1 && plans.some(p=>p.insertCheck))
               throw edgeError("FEATURE_NOT_SUPPORTED","Use one standalone INSERT per atomic target.");
           }
         }

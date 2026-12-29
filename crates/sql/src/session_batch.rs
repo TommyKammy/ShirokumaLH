@@ -29,6 +29,7 @@ fn number(t: &Token) -> Result<i64> {
 }
 pub struct Plan {
     pub table: String,
+    pub deferred: bool,
     pub join_table: Option<String>,
     pub keys: Vec<i64>,
     pub sql: String,
@@ -256,6 +257,7 @@ fn comparison(
 }
 
 struct Conditional {
+    uniform: bool,
     filter: String,
     change: Row,
     deleted: Option<String>,
@@ -347,6 +349,24 @@ fn preview(
         }
         _ => return Err(invalid()),
     };
+    let mut source = target.clone();
+    let mut shared = false;
+    if let Some(cond) = conditional
+        && cond.uniform
+        && cols
+            .iter()
+            .filter(|c| cond.change.fields.contains_key(*c))
+            .take(2)
+            .count()
+            == 2
+    {
+        let fields = cols.iter().cloned().collect::<Vec<_>>().join(",");
+        source = format!(
+            r#"(SELECT {fields}, ({}) AS "LhMatched" FROM {target})"#,
+            cond.filter
+        );
+        shared = true;
+    }
     let mut projections = vec![];
     for c in &cols {
         let mut cases = String::new();
@@ -361,7 +381,16 @@ fn preview(
         if let Some(cond) = conditional
             && let Some(v) = cond.change.fields.get(c)
         {
-            projections.push(format!("{v} AS {c}"));
+            if cond.uniform {
+                let test = if shared {
+                    r#"LHT."LhMatched""#
+                } else {
+                    &cond.filter
+                };
+                projections.push(format!("CASE WHEN {test} THEN {v} ELSE LHT.{c} END AS {c}"));
+            } else {
+                projections.push(format!("{v} AS {c}"));
+            }
             continue;
         }
         projections.push(if cases.is_empty() {
@@ -408,7 +437,7 @@ fn preview(
         }
     }
     let sql = format!(
-        "SELECT {} FROM (SELECT {} FROM {target} LHT WHERE TRUE{filter}{inserts}) LHVIEW{condition}{group}",
+        "SELECT {} FROM (SELECT {} FROM {source} LHT WHERE TRUE{filter}{inserts}) LHVIEW{condition}{group}",
         select.join(","),
         projections.join(",")
     );
@@ -585,6 +614,7 @@ fn joined(ts: &[Token], writes: &[String]) -> Result<Plan> {
     }
     let [table, right] = names;
     Ok(Plan {
+        deferred: false,
         table,
         join_table: Some(right),
         keys: vec![],
@@ -668,6 +698,14 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
         .zip(vals.iter().cloned())
         .collect::<BTreeMap<_, _>>();
     let table = ident(t)?;
+    let mut checks = Vec::new();
+    for k in keys {
+        let value = row.get(&k).ok_or_else(invalid)?;
+        if value == "NULL" {
+            return Err(invalid());
+        }
+        checks.push(format!("{k}={value}"));
+    }
     if let [_, query] = statements {
         let mut tokens = tokenize(query)?;
         if tokens.last().is_some_and(|t| t.is_symbol(";")) {
@@ -678,6 +716,7 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
         }
         let (table, sql) = preview(&tokens, &BTreeMap::new(), &table, None, Some(&row))?;
         return Ok(Some(Plan {
+            deferred: false,
             table,
             join_table: None,
             sql,
@@ -688,14 +727,6 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
     }
     if statements.len() != 1 {
         return Err(invalid());
-    }
-    let mut checks = Vec::new();
-    for k in keys {
-        let value = row.get(&k).ok_or_else(invalid)?;
-        if value == "NULL" {
-            return Err(invalid());
-        }
-        checks.push(format!("{k}={value}"));
     }
     let insert_check = (!checks.is_empty()).then(|| {
         format!(
@@ -709,6 +740,7 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
         vals.join(",")
     );
     Ok(Some(Plan {
+        deferred: false,
         table,
         join_table: None,
         sql,
@@ -718,11 +750,51 @@ fn literal_append(ts: &[Token], statements: &[String]) -> Result<Option<Plan>> {
     }))
 }
 
+// If no assignment can change the common predicate, keep it outside SET.
+fn uniform_updates(statements: &[String], tail: &[Token]) -> Result<bool> {
+    if statements.len() == 1
+        || (statements.len() == 2
+            && tokenize(&statements[1])?
+                .first()
+                .is_some_and(|t| t.is_word("SELECT")))
+    {
+        return Ok(true);
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    let filter = condition(tail, &mut referenced)?;
+    for (i, sql) in statements.iter().enumerate() {
+        let mut ts = tokenize(sql)?;
+        if ts.last().is_some_and(|t| t.is_symbol(";")) {
+            ts.pop();
+        }
+        if i + 1 == statements.len() && ts.first().is_some_and(|t| t.is_word("SELECT")) {
+            break;
+        }
+        if !ts.first().is_some_and(|t| t.is_word("UPDATE")) {
+            return Ok(false);
+        }
+        let idx = ts
+            .iter()
+            .position(|t| t.is_word("WHERE"))
+            .ok_or_else(invalid)?;
+        if idx < 4 || condition(&ts[idx + 1..], &mut Default::default())? != filter {
+            return Ok(false);
+        }
+        for assignment in ts[3..idx].split(|t| t.is_symbol(",")) {
+            if referenced.contains(&ident(assignment.first().ok_or_else(invalid)?)?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn local_plan(statements: &[String]) -> Result<Plan> {
     if statements.is_empty() || statements.len() > 65 {
         return Err(invalid());
     }
-    let mut conditional = None;
+    let mut conditional: Option<Conditional> = None;
+    let mut uniform = false;
     // Only narrow a reservation when every OR branch of every write
     // contains an immutable integer ID equality. Unknown coverage is sticky.
     let mut guarded = Some(std::collections::BTreeSet::new());
@@ -737,6 +809,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         if first.is_word("SELECT") && i + 1 == statements.len() {
             let (table, sql) = preview(&tokens, &rows, &table, conditional.as_ref(), None)?;
             return Ok(Plan {
+                deferred: false,
                 join_table: None,
                 table,
                 sql,
@@ -772,6 +845,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                 return Err(invalid());
             }
             return Ok(Plan {
+                deferred: true,
                 table,
                 sql: sql.clone(),
                 join_table: None,
@@ -842,7 +916,11 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
             {
                 return Err(invalid());
             }
+            if i == 0 && first.is_word("UPDATE") {
+                uniform = uniform_updates(statements, tail)?;
+            }
             let prior = conditional.get_or_insert_with(|| Conditional {
+                uniform,
                 filter: String::new(),
                 change: Row::default(),
                 deleted: None,
@@ -873,6 +951,18 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
                     apply_set(&mut change, items, "")?
                 }
                 _ => return Err(invalid()),
+            }
+            if uniform {
+                apply_set(&mut prior.change, &head[3..], "")?;
+                // SET arithmetic only permits left-associative +/- literals.
+                // Keep the chain flat to avoid exceeding parser nesting limits.
+                for v in prior.change.fields.values_mut() {
+                    if let Some(flat) = v.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                        *v = flat.to_owned();
+                    }
+                }
+                prior.filter = filter;
+                continue;
             }
             if change.deleted {
                 let combined = match prior.deleted.take() {
@@ -934,6 +1024,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         filter,
         change,
         deleted,
+        ..
     }) = conditional
     {
         let set = change
@@ -945,7 +1036,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         let sql = match deleted {
             Some(d) if set.is_empty() => format!("DELETE FROM {table} WHERE {d}"),
             Some(d) => format!(
-                "MERGE INTO {table} LHT USING (SELECT 1 AS LHFLAG) LHS ON ({filter}) OR ({d}) WHEN MATCHED AND ({d}) THEN DELETE WHEN MATCHED THEN UPDATE SET {set}"
+                "MERGE INTO {table} LHT USING (SELECT 1 AS \"LhInternalMarker\") LHS ON ({filter}) OR ({d}) WHEN MATCHED AND ({d}) THEN DELETE WHEN MATCHED THEN UPDATE SET {set}"
             ),
             None => format!("UPDATE {table} SET {set} WHERE {filter}"),
         };
@@ -953,6 +1044,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
             return Err(invalid());
         }
         return Ok(Plan {
+            deferred: false,
             join_table: None,
             table,
             keys: guarded.unwrap_or_default().into_iter().collect(),
@@ -1032,6 +1124,7 @@ fn local_plan(statements: &[String]) -> Result<Plan> {
         )
     });
     Ok(Plan {
+        deferred: false,
         join_table: None,
         table,
         keys,
@@ -1329,7 +1422,7 @@ fn deferred_sources() {
         "MERGE INTO t USING src ON t.id=src.id WHEN MATCHED THEN DELETE",
     ] {
         let p = plan(&[sql.into()]).unwrap();
-        assert!(p.keys.is_empty() && !p.read && p.sql == sql);
+        assert!(p.deferred && p.keys.is_empty() && !p.read && p.sql == sql);
         assert!(plan(&[sql.into(), "SELECT v FROM t".into()]).is_err());
         assert!(plan(&[format!("{sql}; DELETE FROM t")]).is_err());
     }
@@ -1343,4 +1436,39 @@ fn reservation_coverage() {
     assert_eq!(plan(&[a.clone(), b.clone()]).unwrap().keys, [1, 2, 8]);
     assert!(plan(&[a, broad.clone(), b]).unwrap().keys.is_empty());
     assert!(plan(&[broad]).unwrap().keys.is_empty());
+}
+
+#[test]
+fn guarded_batch_limits() {
+    assert!(plan(&["UPDATE t SET id=2 WHERE id=1 AND v=10".into()]).is_err());
+    let mut ops = vec!["UPDATE t SET v=v+1 WHERE grp=1".into(); 64];
+    let p = plan(&ops).unwrap();
+    assert!(p.sql.len() < 1024 && !p.sql.contains("CASE"));
+    crate::parse(&p.sql).unwrap();
+    ops.push("SELECT v FROM t".into());
+    assert_eq!(plan(&ops).unwrap().sql.matches("CASE").count(), 1);
+    let fields = (0..50)
+        .map(|i| format!("v{i}=1"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let wide = format!(
+        "UPDATE t SET grp='new',{fields} WHERE grp='{}'",
+        "x".repeat(1400)
+    );
+    assert!(plan(std::slice::from_ref(&wide)).unwrap().sql.len() < 2048);
+    let list = (0..50)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let view = plan(&[wide, format!("SELECT {list} FROM t")]).unwrap();
+    assert_eq!(view.sql.matches(&"x".repeat(1400)).count(), 1);
+    assert!(view.sql.len() < 8192);
+    crate::parse(&view.sql).unwrap();
+    assert!(
+        plan(&[
+            "INSERT INTO t (sku,v) KEY (missing) VALUES ('A',1)".into(),
+            "SELECT v FROM t".into()
+        ])
+        .is_err()
+    );
 }
