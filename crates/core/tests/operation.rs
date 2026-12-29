@@ -1135,7 +1135,9 @@ fn dml_history_preserves_every_retry_decision() {
         }
         let mut restored = Ledger::default();
         let start = Instant::now();
-        for record in log.chunks_exact(9) {
+        let (records, remainder) = log.as_chunks::<9>();
+        assert!(remainder.is_empty());
+        for record in records {
             apply(
                 &mut restored,
                 u64::from_le_bytes(record[..8].try_into().unwrap()),
