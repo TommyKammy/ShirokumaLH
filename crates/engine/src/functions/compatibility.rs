@@ -1394,6 +1394,12 @@ fn rounded_flag(v: ScalarValue) -> DFResult<Option<bool>> {
         ScalarValue::Decimal128(Some(x), _, s @ 1..=38) => {
             x.unsigned_abs() >= 10u128.pow(s as u32) / 2
         }
+        ScalarValue::Decimal256(Some(x), _, s @ 1..=76) => {
+            let text = x.to_string();
+            let digits = text.trim_start_matches('-');
+            digits.len() > s as usize
+                || (digits.len() == s as usize && digits.as_bytes()[0] >= b'5')
+        }
         ScalarValue::Float32(Some(x)) => x.round() != 0.0,
         ScalarValue::Float64(Some(x)) => x.round() != 0.0,
         n => n != ScalarValue::new_zero(&n.data_type())?,

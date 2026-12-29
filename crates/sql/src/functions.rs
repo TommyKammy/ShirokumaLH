@@ -20,10 +20,6 @@ const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
     ("BITAND_AGG", R),
     ("BITOR_AGG", R),
     ("BITXOR_AGG", R),
-    ("BOOLAND", R),
-    ("BOOLOR", R),
-    ("BOOLXOR", R),
-    ("BOOLNOT", R),
     ("BOOLXOR_AGG", R),
     ("BOOLAND_AGG", R),
     ("BOOLOR_AGG", R),
@@ -74,6 +70,10 @@ const AGGREGATE_AND_WINDOW: &[(&str, Capabilities)] = &[
 ];
 const SCALARS: &[(&str, Capabilities)] = &[
     // 条件・NULL
+    ("BOOLAND", R),
+    ("BOOLOR", R),
+    ("BOOLXOR", R),
+    ("BOOLNOT", R),
     ("COALESCE", R),
     ("DECODE", R),
     ("EQUAL_NULL", R),
