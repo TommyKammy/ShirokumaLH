@@ -519,6 +519,8 @@ fn rewrite_division(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> 
             && matches!(
                 b.op,
                 Operator::Eq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
                     | Operator::NotEq
                     | Operator::Gt
                     | Operator::GtEq

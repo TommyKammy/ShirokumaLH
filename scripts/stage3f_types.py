@@ -153,6 +153,13 @@ def run(port, work):
         cur.execute("CREATE TABLE boundary_times (id BIGINT, z TIMESTAMP_TZ)")
         cur.execute("""INSERT INTO boundary_times VALUES
             (1,'2024-01-01T00:30:00+05:30'),(2,'2023-12-31T15:30:00-03:30'),(3,NULL)""")
+        cur.execute("ALTER TABLE boundary_times ALTER COLUMN z SET DATA TYPE TIMESTAMP_TZ")
+        assert cur.execute("""SELECT COUNT(*) FROM boundary_times a CROSS JOIN boundary_times b
+            WHERE EQUAL_NULL(a.z,b.z)""").fetchone()[0] == 5
+        cur.execute("CREATE TABLE epoch_times (z TIMESTAMP_TZ)")
+        cur.execute("""INSERT INTO epoch_times VALUES (TO_TIMESTAMP_TZ(0)),
+            (TO_TIMESTAMP_TZ('1970-01-01T01:00:00+01:00'))""")
+        assert cur.execute("SELECT COUNT(DISTINCT z), COUNT(*) FROM epoch_times").fetchone() == (1, 2)
         pairs = cur.execute(
             "SELECT a.id AS l,b.id AS r FROM boundary_times a JOIN boundary_times b ON a.z=b.z ORDER BY 1,2"
         ).fetchall()

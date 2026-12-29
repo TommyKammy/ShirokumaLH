@@ -2076,7 +2076,18 @@ impl Engine {
                 let same_logical_vector =
                     crate::vector_storage::is_vector_iceberg_type(&f.field_type)
                         && crate::vector_storage::is_vector_iceberg_type(&new_type);
-                if *f.field_type == new_type || same_logical_vector {
+                use iceberg::spec::PrimitiveType;
+                let same_offset = logical_type
+                    .split('(')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("TIMESTAMP_TZ")
+                    && matches!(f.field_type.as_ref(), Type::Struct(s) if matches!(s.fields(), [utc,offset]
+                        if utc.name=="__lh_utc_us" && offset.name=="__lh_offset_minutes"
+                        && *utc.field_type==Type::Primitive(PrimitiveType::Timestamptz)
+                        && *offset.field_type==Type::Primitive(PrimitiveType::Int)));
+                if *f.field_type == new_type || same_logical_vector || same_offset {
                     // 論理型だけの変更（文字列の長さ、VECTORの次元など）。Iceberg側は変えない。
                     ("set-type", None)
                 } else {

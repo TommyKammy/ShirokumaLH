@@ -497,14 +497,8 @@ impl ScalarUDFImpl for Conversion {
             "to_timestamp" if types.first().is_some_and(DataType::is_numeric) => {
                 DataType::Timestamp(TimeUnit::Nanosecond, None)
             }
-            "__lh_tz_store"
-                if matches!(
-                    types.first(),
-                    Some(DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
-                ) =>
-            {
-                offset_type()
-            }
+            // convert() requests the underlying timestamp with no argument types.
+            "__lh_tz_store" if !types.is_empty() => offset_type(),
             "__lh_tz_store" | "to_timestamp_tz" | "__lh_tz_result" => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
@@ -601,11 +595,18 @@ impl ScalarUDFImpl for Conversion {
                 );
                 let epoch = native.invoke_with_args(ScalarFunctionArgs {
                     return_field,
-                    ..args
+                    ..args.clone()
                 })?;
                 // Epoch numbers are instants even when DataFusion emits a timezone-free timestamp.
                 let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
-                return epoch.cast_to(&utc, None)?.cast_to(&output, None);
+                let epoch = epoch.cast_to(&utc, None)?;
+                if self.name == "__lh_tz_store" {
+                    // Share the offset pair representation with text and temporal VALUES.
+                    let mut converted = args;
+                    converted.args = vec![epoch];
+                    return self.invoke_with_args(converted);
+                }
+                return epoch.cast_to(&output, None);
             }
         }
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
