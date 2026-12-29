@@ -239,6 +239,17 @@ def probe(port, phase, path):
                     ).fetchall() == [(Decimal("10.35"), Decimal("12.45"))]
                     cur.execute("COMMIT")
                     assert sorted(reader.execute(sql).fetchall()) == wanted
+                    cur.execute("BEGIN")
+                    cur.execute("INSERT INTO typed (id,label,sold,net) VALUES (4,NULL,NULL,5.50),(5,'test',DATE '2024-02-28',NULL)")
+                    cur.execute("UPDATE typed SET label=NULL,net=net+1 WHERE id IN (3,4)")
+                    check = "SELECT id,label,net FROM typed WHERE label IS NULL"
+                    expected = [(3,None,Decimal("4.00")),(4,None,Decimal("6.50"))]
+                    assert sorted(cur.execute(check).fetchall()) == expected
+                    assert cur.execute("SELECT COUNT(*) FROM typed WHERE net IS NOT NULL").fetchone() == (4,)
+                    cur.execute("COMMIT")
+                    assert sorted(reader.execute(check).fetchall()) == expected
+                    assert reader.execute("SELECT net FROM typed WHERE id=5").fetchone() == (None,)
+                    print("OK multi-row, multi-column and nulls",flush=True)
                     print("OK typed writes, IN and GROUP BY", flush=True)
                 print("OK session rollback, commit and stale snapshot", flush=True)
         print("OK replay", phase, flush=True)
