@@ -1033,6 +1033,35 @@ impl Engine {
         })
     }
 
+    /// Publish distinct, nonempty writes in one Iceberg REST transaction.
+    /// Never fall back to separate commits. On an ambiguous response inspect
+    /// the original evidence before attempting any further writes.
+    pub async fn commit_atomic(&self, writes: &[PreparedWrite]) -> Result<Vec<StatementResult>> {
+        let mut seen = std::collections::BTreeSet::new();
+        if !(2..=16).contains(&writes.len()) {
+            return Err(EngineError::unsupported("Expected 2 to 16 writes"));
+        }
+        let mut changes = Vec::new();
+        for w in writes {
+            if !seen.insert((&w.namespace, &w.table)) || w.snapshot_id.is_none() {
+                return Err(EngineError::unsupported(
+                    "Expected one changed snapshot per table",
+                ));
+            }
+            let body = w
+                .body
+                .as_ref()
+                .ok_or_else(|| EngineError::unsupported("Empty atomic write"))?;
+            changes.push(
+                serde_json::json!({"identifier":{"namespace":[w.namespace],"name":w.table},
+                "requirements":body.requirements,"updates":body.updates}),
+            );
+        }
+        let response = self.rest.commit_tables(changes).await.ok();
+        check_atomic_response(response)?;
+        Ok(writes.iter().map(|w| w.result(w.snapshot_id)).collect())
+    }
+
     /// 準備した書き込みを送り、応答を文の結果にする。`idempotency_key` を省くと、カタログが冪等キーの
     /// 有効期間を広告していれば、証跡から作ったキーを付ける。
     pub async fn commit_prepared(
@@ -2493,6 +2522,31 @@ pub enum CommitOutcome {
     Rejected,
     /// 成否が分からない（5xx、処理中、認証・認可、出所を特定できない応答）。
     Unknown,
+}
+
+fn check_atomic_response(response: Option<CommitResponse>) -> Result<()> {
+    if let Some(resp) = response {
+        match resp.status {
+            200 | 204 => return Ok(()),
+            409 if matches!(commit_outcome(&resp), CommitOutcome::Rejected) => {
+                return Err(EngineError::new(
+                    ErrorCode::CommitConflict,
+                    "Atomic table requirements changed",
+                ));
+            }
+            400 | 404 | 405 | 501 => {
+                return Err(EngineError::unsupported(format!(
+                    "Catalog rejected atomic transaction (HTTP {})",
+                    resp.status
+                )));
+            }
+            _ => {}
+        }
+    }
+    Err(EngineError::new(
+        ErrorCode::OperationOutcomeUnknown,
+        "Verify all original transaction snapshots before retrying.",
+    ))
 }
 
 /// 元の要求への直接の応答を解釈する。`409` は、コミットの要件の不一致だけを拒否とし、
@@ -4806,6 +4860,33 @@ fn prepare_insert<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_outcomes_fail_closed() {
+        let check = |status| {
+            check_atomic_response(Some(CommitResponse {
+                status,
+                body: serde_json::Value::Null,
+            }))
+        };
+        for status in [200, 204] {
+            check(status).unwrap();
+        }
+        for status in [400, 404, 405, 501] {
+            assert_eq!(
+                check(status).unwrap_err().code,
+                ErrorCode::FeatureNotSupported
+            );
+        }
+        for result in [
+            check_atomic_response(None),
+            check(202),
+            check(409),
+            check(500),
+        ] {
+            assert_eq!(result.unwrap_err().code, ErrorCode::OperationOutcomeUnknown);
+        }
+    }
 
     #[test]
     fn joined_changes_use_checked_merge() {

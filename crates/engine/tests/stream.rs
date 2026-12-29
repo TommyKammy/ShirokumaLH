@@ -842,3 +842,97 @@ async fn stream_gc_keeps_contiguous_history_and_reclaims_old_snapshots() {
     assert!(after.metadata().snapshot_by_id(first).is_none());
     assert!(after.metadata().snapshot_by_id(current).is_some());
 }
+
+#[tokio::test]
+async fn atomic_pair_rejects_stale_second_write() {
+    let Some(f) = Fixture::new(&[("ID", "BIGINT")]).await else {
+        return;
+    };
+    let other = f.new_table("DST", &[("ID", "BIGINT")]).await;
+    let observer = Engine::connect(&config().unwrap()).await.unwrap();
+    let tables = [&f.source, &other];
+    let mut writes = vec![];
+    for t in tables {
+        let scope = StatementScope {
+            bindings: vec![Binding::table("DB.S.T", &f.ns, t)],
+            ..Default::default()
+        };
+        let Prepared::Write(w) = f
+            .engine
+            .prepare_scoped("INSERT INTO DB.S.T VALUES (1)", &scope, Some(evidence()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        writes.push(w);
+        assert_eq!(
+            observer
+                .current_version(&f.ns, t)
+                .await
+                .unwrap()
+                .snapshot_id,
+            None
+        );
+    }
+    for invalid in [
+        &writes[..1],
+        &[writes[0].clone(), writes[0].clone()][..],
+        &vec![writes[0].clone(); 17][..],
+    ] {
+        assert_eq!(
+            f.engine.commit_atomic(invalid).await.unwrap_err().code,
+            ErrorCode::FeatureNotSupported
+        );
+    }
+    f.engine.commit_atomic(&writes).await.unwrap();
+    for (t, w) in tables.into_iter().zip(&writes) {
+        assert_eq!(
+            observer
+                .current_version(&f.ns, t)
+                .await
+                .unwrap()
+                .snapshot_id,
+            w.snapshot_id
+        );
+    }
+    let mut stale = vec![];
+    for t in tables {
+        let scope = StatementScope {
+            bindings: vec![Binding::table("DB.S.T", &f.ns, t)],
+            ..Default::default()
+        };
+        let Prepared::Write(w) = f
+            .engine
+            .prepare_scoped(
+                "UPDATE DB.S.T SET ID=2 WHERE ID=1",
+                &scope,
+                Some(evidence()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        stale.push(w);
+    }
+    f.engine.commit_prepared(&stale[1], None).await.unwrap();
+    let err = f.engine.commit_atomic(&stale).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::CommitConflict, "{err:?}");
+    assert_eq!(
+        observer
+            .current_version(&f.ns, &f.source)
+            .await
+            .unwrap()
+            .snapshot_id,
+        writes[0].snapshot_id
+    );
+    assert_eq!(
+        observer
+            .current_version(&f.ns, &other)
+            .await
+            .unwrap()
+            .snapshot_id,
+        stale[1].snapshot_id
+    );
+}
