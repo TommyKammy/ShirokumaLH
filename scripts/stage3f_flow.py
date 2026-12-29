@@ -26,7 +26,7 @@ def dbt_runner(port, token, directory):
     )
     timings = {}
 
-    def invoke(name, command, low, high):
+    def invoke(name, command, low, high, *, op=None, interrupt=None):
         started = time.perf_counter()
         folder = dest / name
         args = [
@@ -42,7 +42,33 @@ def dbt_runner(port, token, directory):
             "--vars",
             json.dumps({"initial": low == 0, "low": low, "high": high}),
         ]
-        subprocess.run(args, cwd=project / "mart", env=env, check=True)
+        child = env.copy()
+        child.pop("LH_DBT_PAUSE", None)
+        child.pop("LH_DBT_OPERATION", None)
+        if op:
+            child["LH_DBT_OPERATION"] = op
+        if interrupt:
+            marker = folder / "monthly.accepted"
+            child["LH_DBT_PAUSE"] = str(marker)
+            with subprocess.Popen(args, cwd=project / "mart", env=child) as proc:
+                try:
+                    while not marker.exists():
+                        if (
+                            proc.poll() is not None
+                            or time.perf_counter() - started > 150
+                        ):
+                            raise RuntimeError(
+                                "monthly MERGE acknowledgement not reached"
+                            )
+                        time.sleep(0.05)
+                    interrupt()
+                finally:
+                    proc.kill()
+                    status = proc.wait(timeout=15)
+                assert status == -signal.SIGKILL
+            timings[name] = round(time.perf_counter() - started, 3)
+            return
+        subprocess.run(args, cwd=project / "mart", env=child, check=True)
         result = json.loads((folder / "run_results.json").read_text())
         timings[name] = round(time.perf_counter() - started, 3)
         expected = {

@@ -7,9 +7,11 @@ import signal
 from pathlib import Path
 
 
-def latest(cur):
+def latest(cur, table="MART_SALES"):
+    if table not in ("MART_SALES", "monthly"):
+        raise ValueError(table)
     rows = cur.execute(
-        "SELECT committed_at, query_id FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('MART_SALES')) "
+        f"SELECT committed_at, query_id FROM TABLE(INFORMATION_SCHEMA.TABLE_SNAPSHOTS('{table}')) "
         "ORDER BY committed_at DESC LIMIT 2"
     ).fetchall()
     if not rows or not rows[0][1] or (len(rows) > 1 and rows[0][0] == rows[1][0]):

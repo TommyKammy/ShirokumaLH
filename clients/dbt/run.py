@@ -2,12 +2,12 @@
 import os
 import sys
 
-from dbt.adapters.duckdb import DuckDBAdapter as BaseAdapter, Plugin
+import shirokumalh as lh
 from dbt.adapters.contracts.connection import AdapterResponse
+from dbt.adapters.duckdb import DuckDBAdapter as BaseAdapter
+from dbt.adapters.duckdb import Plugin
 from dbt.cli.main import dbtRunner
 from dbt_common.clients.agate_helper import empty_table, table_from_data_flat
-
-import shirokumalh as lh
 
 
 class DuckDBAdapter(BaseAdapter):
@@ -19,7 +19,16 @@ class DuckDBAdapter(BaseAdapter):
                         token=os.environ["LH_TOKEN"]) as connection:
             cursor = connection.cursor()
             statement = sql.lstrip()[len(marker):].strip()
-            cursor.execute(statement)
+            op = os.getenv("LH_DBT_OPERATION") if statement.lower().startswith("merge into monthly ") else None
+            cursor.execute(statement, operation_id=op)
+            # Local fault injection between server success and dbt acknowledgement.
+            if op and os.getenv("LH_DBT_PAUSE"):
+                import time
+                from pathlib import Path
+
+                Path(os.environ["LH_DBT_PAUSE"]).touch(exist_ok=False)
+                time.sleep(120)
+                raise TimeoutError("dbt fault injection timed out")
             affected = None
             if statement.lower().startswith("merge into"):
                 inserted, updated, deleted = cursor.fetchone()

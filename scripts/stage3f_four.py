@@ -221,13 +221,46 @@ def run(port, output, width=4, live=False):
             "SELECT COUNT(*), COUNT(DISTINCT id) FROM mart_sales"
         ).fetchone() == (count, count)
         if dbt:
-            _, groups = extract(
+            checkpoint, groups = extract(
                 cur, baseline, 2, stream=True, journal=dest / "stream.json"
             )
             assert 0 < groups <= width
             dbt["groups"] = groups
-            invoke("incremental", "run", 1, 2)
-            invoke("quality", "test", 1, 2)
+            op = operation()
+            extra = [cursor(t) for t in tokens[:2]]
+            for c in extra:
+                c.execute("USE WAREHOUSE FOUR_WH")
+                c.execute("USE SCHEMA FOUR_DB.S")
+
+            def concurrent_writes():
+                barrier = threading.Barrier(2, timeout=20)
+
+                def write(c, key):
+                    c.execute("BEGIN")
+                    c.execute(
+                        f"UPDATE mart_sales SET net_sales=net_sales+1 WHERE id={key}"
+                    )
+                    barrier.wait()
+                    c.execute("COMMIT", operation_id=operation())
+
+                with ThreadPoolExecutor(2) as pool:
+                    list(pool.map(write, extra, [2, 50002]))
+                changes.update({2: 100, 50002: 100})
+
+            invoke("interrupted", "run", 1, 2, op=op, interrupt=concurrent_writes)
+            proof = cur.execute(f"SHOW OPERATIONS ID = '{op}'").fetchall()
+            assert len(proof) == 1 and proof[0][2] == "COMMITTED"
+            published = latest(cur, "monthly")
+            invoke("incremental", "run", 1, 2, op=op)
+            assert latest(cur, "monthly") == published
+            _, catchup = extract(
+                cur, checkpoint, 4, stream=True, journal=dest / "stream4.json"
+            )
+            assert 0 < catchup <= 2
+            dbt["catchup_groups"] = catchup
+            invoke("catchup", "run", 2, 4)
+            invoke("quality", "test", 2, 4)
+            check_keys(cur, tuple(sorted(changes)), changes)
             assert cur.execute("SELECT SUM(lines) FROM monthly").fetchone() == (count,)
             assert (
                 chart(api, 20) == chart(other, 21) == category_totals(initial, changes)
