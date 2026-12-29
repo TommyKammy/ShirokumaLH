@@ -670,3 +670,19 @@ async fn mixed_full_width_add_preserves_fraction() {
         );
     }
 }
+
+#[tokio::test]
+async fn multi_column_count_uses_typed_keys_and_excludes_partial_nulls() {
+    let batches=run("SELECT COUNT(DISTINCT a,b) AS pairs, COUNT(DISTINCT a,b,NULL) AS none FROM (VALUES ('a','bc'),('ab','c'),('a','bc'),(NULL,'bc'),('a',NULL)) t(a,b)").await.unwrap();
+    for (i, expected) in [2, 0].into_iter().enumerate() {
+        assert_eq!(
+            batches[0]
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+}

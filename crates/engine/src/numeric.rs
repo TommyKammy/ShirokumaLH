@@ -709,6 +709,10 @@ fn rewrite_with_formats(
                     *arg = t.data;
                 }
             }
+            if w.params.distinct && w.fun.name() == "count" && w.params.args.len() > 1 {
+                w.params.args = vec![count_tuple(w.params.args)];
+                changed = true;
+            }
             let e = Expr::WindowFunction(w);
             return Ok(if changed {
                 Transformed::yes(e)
@@ -867,11 +871,76 @@ pub(crate) fn rewrite_expr(expr: Expr, schema: &DFSchema) -> Result<Expr> {
     Ok(rewrite_division(expr, schema)?.data)
 }
 
+// DataFusion accepts one DISTINCT key. Make a typed tuple, with a null
+// parent whenever any argument is null. Evaluate each argument just once.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CountTuple(Signature);
+impl ScalarUDFImpl for CountTuple {
+    fn name(&self) -> &str {
+        "__lh_count_tuple"
+    }
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        use datafusion::arrow::datatypes::Field;
+        Ok(DataType::Struct(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Field::new(format!("k{i}"), t.clone(), true))
+                .collect(),
+        ))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::{array::StructArray, buffer::NullBuffer};
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let DataType::Struct(fields) = args.return_field.data_type() else {
+            return Err(DataFusionError::Internal("Expected tuple fields".into()));
+        };
+        let valid = arrays.iter().fold(None, |valid, a| {
+            NullBuffer::union(valid.as_ref(), a.logical_nulls().as_ref())
+        });
+        let out = StructArray::try_new(fields.clone(), arrays, valid)?;
+        if args
+            .args
+            .iter()
+            .all(|v| matches!(v, ColumnarValue::Scalar(_)))
+        {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
+        } else {
+            Ok(ColumnarValue::Array(Arc::new(out)))
+        }
+    }
+}
+fn count_tuple(args: Vec<Expr>) -> Expr {
+    ScalarUDF::new_from_impl(CountTuple(Signature::any(
+        args.len(),
+        Volatility::Immutable,
+    )))
+    .call(args)
+}
+
 /// 集約の `SUM(整数)` と `AVG(整数)` を書き換える。
 fn rewrite_aggregate(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr.transform_up(|e| {
         if let Expr::AggregateFunction(AggregateFunction { func, params }) = &e {
             let name = func.name().to_ascii_lowercase();
+            if params.distinct && name == "count" && params.args.len() > 1 {
+                let mut a = params.clone();
+                let keys = a
+                    .args
+                    .into_iter()
+                    .map(|e| instant(e, schema).map(|t| t.data))
+                    .collect::<Result<Vec<_>>>()?;
+                a.args = vec![count_tuple(keys)];
+                return Ok(Transformed::yes(Expr::AggregateFunction(
+                    AggregateFunction {
+                        func: func.clone(),
+                        params: a,
+                    },
+                )));
+            }
             if params.distinct
                 && params.args.len() == 1
                 && crate::formats::stored_tz(&params.args[0].get_type(schema)?)
