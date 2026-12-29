@@ -110,8 +110,8 @@ if [[ "${1:-}" == --client-crash ]]; then
   set -- --merge-crash after
 fi
 if [[ "${1:-}" == --atomic-edge ]]; then
-  export LH_CLIENT_KILL=1 LH_EDGE_PAIR=1
-  set -- --merge-crash after
+  export LH_CLIENT_KILL=1 LH_EDGE_PAIR="${2:-after}"
+  set -- --merge-crash "$LH_EDGE_PAIR"
 fi
 if [[ "${1:-}" == --eight-dbt ]]; then
   export LH_COMBINED="$work/dbt"
@@ -163,6 +163,11 @@ run_edge() {
   node dist/node-server.mjs
 }
 start edge "$edge" run_edge
+if [[ "${1:-}" == --dbt-rebuild ]]; then
+  [[ -n "$project" ]] || exit 2
+  PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_rebuild.py "$edge" "$work/dbt"
+  exit 0
+fi
 if [[ "${1:-}" == --file-cost || "${1:-}" == --range-cost ]]; then
   LH_ENGINE_PID="${pids[0]}" PYTHONPATH=clients/python:clients/bi/tests python3 -B scripts/stage3f_files.py "$edge" "$LH_TRACE_FILES" "$2" "$1"
   exit 0

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import shirokumalh as lh
-from stage3f_restart import admin_token
+from stage3f_restart import admin_token, operation
 
 port, phase, path = sys.argv[1:]
 origin = f"http://localhost:{port}"
@@ -53,11 +53,26 @@ with (
             else:
                 op = a.transaction_id
                 Path(path).write_text(op)
-                Path(os.environ["LH_ARM"]).write_text("after")
+                Path(os.environ["LH_ARM"]).write_text(os.environ["LH_EDGE_PAIR"])
                 a.commit()
                 raise AssertionError("Expected interruption")
     else:
         setup(b)
+        try:
+            a.execute("COMMIT", operation_id=operation())
+        except lh.Error as error:
+            assert error.code == "INVALID_PARAMETER_VALUE", error
+        else:
+            raise AssertionError("accepted a different commit ID")
+        for table, old in [("aa", 10), ("bb", 20)]:
+            if os.environ["LH_EDGE_PAIR"] == "before":
+                assert b.execute(f"SELECT v FROM {table} WHERE id=1").fetchone() == (old,)
+            try:
+                b.execute(f"UPDATE {table} SET v=99 WHERE id=1")
+            except lh.Error as error:
+                assert error.code == "COMMIT_CONFLICT", error
+            else:
+                raise AssertionError("lost reservation on " + table)
         for _ in range(2):
             a.execute("COMMIT", operation_id=Path(path).read_text())
         assert b.execute("SELECT v FROM aa WHERE id=1").fetchone() == (11,)
